@@ -1094,10 +1094,13 @@ def test_builtin_workload_keeps_default_flow_shift() -> None:
 @pytest.fixture
 def benchmark_git_checkout(tmp_path) -> tuple[Path, str]:
     root = tmp_path / "benchmark-source"
+    empty_gitconfig = tmp_path / "empty.gitconfig"
+    empty_gitconfig.write_text("", encoding="utf-8")
     environment = {
         "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path),
         "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_GLOBAL": str(empty_gitconfig),
         "GIT_AUTHOR_NAME": "Benchmark fixture",
         "GIT_AUTHOR_EMAIL": "benchmark@example.invalid",
         "GIT_COMMITTER_NAME": "Benchmark fixture",
@@ -1137,3 +1140,332 @@ def test_source_benchmark_records_its_own_git_revision(benchmark_git_checkout, t
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(realtime, "REPO_ROOT", root)
     assert realtime.git_revision() == revision
+
+
+def test_finalize_omits_diagnostics_when_no_perf_events_present() -> None:
+    from vllm_omni.benchmarks.realtime_video.client import SessionResult
+    from vllm_omni.benchmarks.realtime_video.serving import (
+        RealtimeVideoOptions,
+        RealtimeVideoRequestOutput,
+        RealtimeVideoSampleRequest,
+        finalize_realtime_video,
+    )
+
+    workload = _workload(num_chunks=8, fps=16)
+    options = RealtimeVideoOptions(warmup_chunks=6)
+    records = _records([1.0] + [0.5] * 7)
+    events = [
+        {"type": "video.chunk_metadata", "kind": "media", "generation_chunk_index": i, "num_frames": r.num_frames}
+        for i, r in enumerate(records)
+    ]
+    done_event = {"type": "session.done", "chunks": 8, "stopped": False}
+    session_result = SessionResult(
+        request_id="req-disabled",
+        records=records,
+        media=b"",
+        ttfc_s=1.0,
+        video_start_s=0.05,
+        wall_s=4.5,
+        done_event=done_event,
+        events=[*events, done_event],
+    )
+    sample = RealtimeVideoSampleRequest(
+        prompt="", prompt_len=0, expected_output_len=0, workload=workload, options=options
+    )
+    output = RealtimeVideoRequestOutput(success=True, latency=4.5, session_result=session_result)
+    result = finalize_realtime_video(
+        [sample],
+        [output],
+        [],
+        duration=4.5,
+        endpoint="http://127.0.0.1:8000",
+        model="lingbot-world",
+        selected_percentile_metrics=["video_ttfc", "video_steady_interval", "video_rtf", "video_fps", "e2el"],
+        selected_percentiles=[50.0, 95.0],
+    )
+    doc = result["realtime_video"]
+    assert doc["passed"] is True
+    assert "diagnostics" not in doc
+    assert "diagnostics" not in doc["sessions"][0]
+
+
+def test_finalize_summarizes_perf_diagnostics_for_all_and_steady_chunks() -> None:
+    from vllm_omni.benchmarks.realtime_video.client import SessionResult
+    from vllm_omni.benchmarks.realtime_video.serving import (
+        RealtimeVideoOptions,
+        RealtimeVideoRequestOutput,
+        RealtimeVideoSampleRequest,
+        finalize_realtime_video,
+    )
+
+    workload = _workload(num_chunks=9, fps=16)
+    options = RealtimeVideoOptions(warmup_chunks=6)
+    records = _records([1.0] + [0.5] * 8)
+    # Chunk indices 0..8; warmup_chunks=6 -> steady chunks are 6 and 7 (excluding terminal chunk 8).
+    events: list[dict[str, object]] = []
+    for i, rec in enumerate(records):
+        diffuse_ms = 100.0 if i < 6 else (300.0 + 10.0 * (i - 6))
+        events.append(
+            {
+                "type": "video.chunk_metadata",
+                "kind": "media",
+                "generation_chunk_index": i,
+                "num_frames": rec.num_frames,
+                "perf": {
+                    "schema_version": 1,
+                    "generation_chunk_index": i,
+                    "stage_durations_ms": {
+                        "LingBot.diffuse": diffuse_ms,
+                        "LingBot._streaming_decode_chunk": 20.0 + i,
+                    },
+                    "stage_durations_inclusive": True,
+                    "encode_queue_ms": 1.0 + i,
+                    "media_encode_ms": 10.0 + i,
+                    "peak_memory_mb": 2000.0 + i * 10.0,
+                    "memory_scope": "request_peak_reserved_mib",
+                    "memory_rank": 0,
+                },
+            }
+        )
+    done_event = {
+        "type": "session.done",
+        "chunks": 9,
+        "stopped": False,
+        "perf": {
+            "schema_version": 1,
+            "chunks_sent": 9,
+            "trailer_flush_ms": 4.25,
+            "send_wait_ms": [{"transport_chunk_index": i, "send_wait_ms": 2.0 + i} for i in range(9)],
+            "send_wait_ms_truncated": False,
+            "send_wait_ms_summary": {"count": 9, "mean": 6.0, "p50": 6.0, "p95": 9.6, "max": 10.0},
+        },
+    }
+    session_result = SessionResult(
+        request_id="req-enabled",
+        records=records,
+        media=b"",
+        ttfc_s=1.0,
+        video_start_s=0.05,
+        wall_s=5.0,
+        done_event=done_event,
+        events=[*events, done_event],
+    )
+    sample = RealtimeVideoSampleRequest(
+        prompt="", prompt_len=0, expected_output_len=0, workload=workload, options=options
+    )
+    output = RealtimeVideoRequestOutput(success=True, latency=5.0, session_result=session_result)
+    result = finalize_realtime_video(
+        [sample],
+        [output],
+        [],
+        duration=5.0,
+        endpoint="http://127.0.0.1:8000",
+        model="lingbot-world",
+        selected_percentile_metrics=["video_ttfc", "video_steady_interval", "video_rtf", "video_fps", "e2el"],
+        selected_percentiles=[50.0, 95.0],
+    )
+    doc = result["realtime_video"]
+    assert doc["passed"] is True
+    session_diag = doc["sessions"][0]["diagnostics"]
+    agg_diag = doc["diagnostics"]
+    assert session_diag == agg_diag
+
+    all_diffuse = agg_diag["stage_durations_ms"]["all"]["LingBot.diffuse"]
+    steady_diffuse = agg_diag["stage_durations_ms"]["steady"]["LingBot.diffuse"]
+    assert all_diffuse["count"] == 9
+    # Steady chunks are indices 6 (300.0) and 7 (310.0); chunk 8 (320.0) is terminal and excluded.
+    assert steady_diffuse["count"] == 2
+    assert steady_diffuse["mean"] == pytest.approx(305.0)
+    assert steady_diffuse["p50"] == pytest.approx(305.0)
+    assert steady_diffuse["max"] == pytest.approx(310.0)
+    assert agg_diag["encode_queue_ms"]["count"] == 9
+    assert agg_diag["media_encode_ms"]["count"] == 9
+    assert agg_diag["send_wait_ms"]["count"] == 9
+    assert agg_diag["send_wait_ms"]["mean"] == pytest.approx(6.0)
+    assert agg_diag["trailer_flush_ms"]["mean"] == pytest.approx(4.25)
+    assert agg_diag["max_peak_memory_mb"] == pytest.approx(2080.0)
+    # Timed benchmark metrics remain intact.
+    assert result["mean_video_ttfc_ms"] == pytest.approx(1000.0)
+    assert result["mean_video_steady_interval_ms"] == pytest.approx(500.0)
+
+
+def test_diagnostics_consumes_pending_samples_by_generation_index_and_on_done() -> None:
+    """Zero-packet pending samples must keep their own generation_chunk_index and be consumed on session.done."""
+    from vllm_omni.benchmarks.realtime_video.client import SessionResult
+    from vllm_omni.benchmarks.realtime_video.serving import _build_session_diagnostics
+
+    # warmup_chunks=6, num_chunks=9 -> steady chunks are 6 and 7; chunk 5 is warmup; chunk 8 is terminal.
+    events = [
+        {
+            "type": "video.chunk_metadata",
+            "kind": "media",
+            "generation_chunk_index": 6,
+            "perf": {
+                "schema_version": 1,
+                "generation_chunk_index": 6,
+                "stage_durations_ms": {"LingBot.diffuse": 200.0},
+                "encode_queue_ms": 1.0,
+                "media_encode_ms": 10.0,
+                "peak_memory_mb": 2000.0,
+                "pending_samples": [
+                    {
+                        "generation_chunk_index": 5,
+                        "stage_durations_ms": {"LingBot.diffuse": 500.0},
+                        "encode_queue_ms": 0.5,
+                        "media_encode_ms": 5.0,
+                        "peak_memory_mb": 1900.0,
+                    }
+                ],
+            },
+        }
+    ]
+    done_event = {
+        "type": "session.done",
+        "chunks": 1,
+        "stopped": False,
+        "perf": {
+            "schema_version": 1,
+            "chunks_sent": 1,
+            "trailer_flush_ms": 3.5,
+            "send_wait_ms": [{"transport_chunk_index": 0, "send_wait_ms": 2.0}],
+            "send_wait_ms_truncated": False,
+            "send_wait_ms_summary": {"count": 1, "mean": 2.0, "p50": 2.0, "p95": 2.0, "max": 2.0},
+            "pending_samples": [
+                {
+                    "generation_chunk_index": 7,
+                    "stage_durations_ms": {"LingBot.diffuse": 220.0},
+                    "encode_queue_ms": 1.5,
+                    "media_encode_ms": 11.0,
+                    "peak_memory_mb": 2100.0,
+                },
+                {
+                    "generation_chunk_index": 8,
+                    "stage_durations_ms": {"LingBot.diffuse": 900.0},
+                    "encode_queue_ms": 2.0,
+                    "media_encode_ms": 12.0,
+                    "peak_memory_mb": 2200.0,
+                },
+            ],
+        },
+    }
+    session_result = SessionResult(
+        request_id="req-pending",
+        records=[],
+        media=b"",
+        ttfc_s=1.0,
+        video_start_s=0.05,
+        wall_s=3.0,
+        done_event=done_event,
+        events=[*events, done_event],
+    )
+    diag = _build_session_diagnostics(session_result, warmup_chunks=6, num_chunks=9)
+    assert diag is not None
+    # All 4 samples (5, 6, 7, 8) appear in all.
+    assert diag["stage_durations_ms"]["all"]["LingBot.diffuse"]["count"] == 4
+    # Only steady indices 6 (200.0) and 7 (220.0) appear in steady; warmup 5 (500.0) and terminal 8 (900.0) are excluded.
+    steady = diag["stage_durations_ms"]["steady"]["LingBot.diffuse"]
+    assert steady["count"] == 2
+    assert steady["mean"] == pytest.approx(210.0)
+    assert steady["max"] == pytest.approx(220.0)
+    assert diag["max_peak_memory_mb"] == pytest.approx(2200.0)
+
+
+def test_diagnostics_pools_truncated_multi_session_send_waits_and_marks_partial() -> None:
+    """Pooled diagnostics across truncated sessions must expose partial percentiles and exact totals."""
+    from vllm_omni.benchmarks.realtime_video.client import SessionResult
+    from vllm_omni.benchmarks.realtime_video.serving import (
+        RealtimeVideoRequestOutput,
+        _aggregate_session_diagnostics,
+    )
+
+    def _make_output(req_id: str, wire_vals: list[float], *, truncated: bool, summary: dict[str, object] | None):
+        done_event = {
+            "type": "session.done",
+            "chunks": len(wire_vals),
+            "stopped": False,
+            "perf": {
+                "schema_version": 1,
+                "chunks_sent": summary["count"] if isinstance(summary, dict) else len(wire_vals),
+                "trailer_flush_ms": 2.0,
+                "send_wait_ms": [{"transport_chunk_index": i, "send_wait_ms": val} for i, val in enumerate(wire_vals)],
+                "send_wait_ms_truncated": truncated,
+                "send_wait_ms_summary": summary,
+            },
+        }
+        sr = SessionResult(
+            request_id=req_id,
+            records=[],
+            media=b"",
+            ttfc_s=1.0,
+            video_start_s=0.05,
+            wall_s=5.0,
+            done_event=done_event,
+            events=[done_event],
+        )
+        return RealtimeVideoRequestOutput(success=True, latency=5.0, session_result=sr)
+
+    out0 = _make_output(
+        "req-0",
+        [1.0, 2.0, 3.0],
+        truncated=True,
+        summary={
+            "count": 600,
+            "mean": 300.5,
+            "p50": 2.0,
+            "p95": 2.9,
+            "max": 600.0,
+            "truncated": True,
+            "partial_percentiles": True,
+            "percentiles_sample_count": 3,
+        },
+    )
+    out1 = _make_output(
+        "req-1",
+        [10.0, 20.0],
+        truncated=False,
+        summary={"count": 2, "mean": 15.0, "p50": 15.0, "p95": 19.5, "max": 20.0},
+    )
+
+    pooled = _aggregate_session_diagnostics([out0, out1], warmup_chunks=6, num_chunks=9)
+    assert pooled is not None
+    sw = pooled["send_wait_ms"]
+    assert sw["count"] == 602
+    assert sw["mean"] == pytest.approx((300.5 * 600 + 30.0) / 602, abs=1e-4)
+    assert sw["max"] == pytest.approx(600.0)
+    assert sw["truncated"] is True
+    assert sw["partial_percentiles"] is True
+    assert sw["percentiles_sample_count"] == 5
+
+
+def test_diagnostics_extracts_partial_perf_from_terminal_error_event() -> None:
+    """Failed sessions with terminal error.perf retain send_wait and trailer_flush diagnostics."""
+    from vllm_omni.benchmarks.realtime_video.client import SessionResult
+    from vllm_omni.benchmarks.realtime_video.serving import _build_session_diagnostics
+
+    error_event = {
+        "type": "error",
+        "message": "TimeoutError",
+        "perf": {
+            "schema_version": 1,
+            "chunks_sent": 1,
+            "trailer_flush_ms": 1.25,
+            "send_wait_ms": [{"transport_chunk_index": 0, "send_wait_ms": 4.5}],
+            "send_wait_ms_truncated": False,
+            "send_wait_ms_summary": {"count": 1, "mean": 4.5, "p50": 4.5, "p95": 4.5, "max": 4.5},
+        },
+    }
+    sr = SessionResult(
+        request_id="req-err",
+        records=[],
+        media=b"",
+        ttfc_s=1.0,
+        video_start_s=0.05,
+        wall_s=1.5,
+        done_event={},
+        events=[error_event],
+    )
+    diag = _build_session_diagnostics(sr, warmup_chunks=6, num_chunks=9)
+    assert diag is not None
+    assert diag["send_wait_ms"]["count"] == 1
+    assert diag["send_wait_ms"]["mean"] == pytest.approx(4.5)
+    assert diag["trailer_flush_ms"]["mean"] == pytest.approx(1.25)

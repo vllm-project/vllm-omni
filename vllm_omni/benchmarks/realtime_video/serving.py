@@ -42,6 +42,7 @@ from vllm_omni.benchmarks.realtime_video.workload import (
     compute_metrics,
     default_workload,
     load_workload,
+    percentile,
     pixel_frames_in_chunk,
     warmup_workload,
 )
@@ -235,9 +236,332 @@ async def async_request_realtime_video(
     return output
 
 
-def _session_payload(output: RealtimeVideoRequestOutput, index: int, *, measured: bool) -> dict[str, Any]:
-    result = output.session_result
+def _is_finite_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _summarize_diagnostic_ms(values: list[float]) -> dict[str, Any]:
+    if not values:
+        return {"count": 0, "mean": None, "p50": None, "p95": None, "max": None}
     return {
+        "count": len(values),
+        "mean": round(sum(values) / len(values), 4),
+        "p50": round(percentile(values, 0.5), 4),
+        "p95": round(percentile(values, 0.95), 4),
+        "max": round(max(values), 4),
+    }
+
+
+def _extract_valid_send_wait_totals(
+    wire_values: list[float],
+    truncated: bool,
+    done_summary: dict[str, Any] | None,
+) -> tuple[int, float, float] | None:
+    """Return ``(count, sum_ms, max_ms)`` for one session's send waits."""
+    if truncated:
+        if isinstance(done_summary, dict):
+            count = done_summary.get("count")
+            mean = done_summary.get("mean")
+            max_val = done_summary.get("max")
+            if (
+                isinstance(count, int)
+                and not isinstance(count, bool)
+                and count > 0
+                and _is_finite_number(mean)
+                and _is_finite_number(max_val)
+            ):
+                return count, float(mean) * count, float(max_val)
+        return None
+    if not wire_values:
+        return 0, 0.0, 0.0
+    return len(wire_values), float(sum(wire_values)), float(max(wire_values))
+
+
+def _collect_session_perf_samples(
+    result: SessionResult,
+    *,
+    warmup_chunks: int,
+    num_chunks: int | None = None,
+) -> dict[str, Any] | None:
+    """Extract raw perf diagnostic samples from a session's events and done_event.
+
+    Returns ``None`` when no event carries a ``"perf"`` payload so disabled
+    sessions emit no ``"diagnostics"`` field.
+    """
+    events = result.events if isinstance(result.events, list) else []
+    done_event = result.done_event if isinstance(result.done_event, dict) else {}
+
+    done_perf = done_event.get("perf") if isinstance(done_event.get("perf"), dict) else None
+    non_done_perf_events: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        perf = event.get("perf")
+        if not isinstance(perf, dict):
+            continue
+        event_type = event.get("type")
+        if event_type in {"session.done", "error"}:
+            if done_perf is None or event_type == "session.done":
+                done_perf = perf
+            continue
+        non_done_perf_events.append((event, perf))
+
+    if not non_done_perf_events and done_perf is None:
+        return None
+
+    steady_start = max(1, warmup_chunks)
+    if num_chunks is not None and num_chunks > 0:
+        terminal_chunk_index = num_chunks - 1
+    elif result.records:
+        terminal_chunk_index = max(record.index for record in result.records)
+    else:
+        media_indices: list[Any] = []
+        for event, perf in non_done_perf_events:
+            if event.get("kind") == "media":
+                media_indices.append(perf.get("generation_chunk_index", event.get("generation_chunk_index")))
+            pending_samples = perf.get("pending_samples")
+            if isinstance(pending_samples, list):
+                for pending in pending_samples:
+                    if isinstance(pending, dict):
+                        media_indices.append(pending.get("generation_chunk_index"))
+        if done_perf is not None and isinstance(done_perf.get("pending_samples"), list):
+            for pending in done_perf["pending_samples"]:
+                if isinstance(pending, dict):
+                    media_indices.append(pending.get("generation_chunk_index"))
+        valid_indices = [idx for idx in media_indices if isinstance(idx, int) and not isinstance(idx, bool)]
+        terminal_chunk_index = max(valid_indices) if valid_indices else -1
+
+    stage_all: dict[str, list[float]] = {}
+    stage_steady: dict[str, list[float]] = {}
+    encode_queue_ms: list[float] = []
+    media_encode_ms: list[float] = []
+    trailer_flush_ms: list[float] = []
+    send_wait_ms: list[float] = []
+    peak_memory_mb: list[float] = []
+    trailer_flush_from_chunk: float | None = None
+
+    def _record_perf_sample(
+        sample: dict[str, Any],
+        *,
+        default_gen_idx: Any = None,
+        is_media_kind: bool = True,
+    ) -> None:
+        if sample.get("worker_metrics_emitted") is False:
+            return
+        gen_idx = sample.get("generation_chunk_index")
+        if not (isinstance(gen_idx, int) and not isinstance(gen_idx, bool)):
+            gen_idx = default_gen_idx
+        is_steady = (
+            is_media_kind
+            and isinstance(gen_idx, int)
+            and not isinstance(gen_idx, bool)
+            and steady_start <= gen_idx < terminal_chunk_index
+        )
+        stage_durations = sample.get("stage_durations_ms")
+        if isinstance(stage_durations, dict):
+            for stage_name, duration in stage_durations.items():
+                if isinstance(stage_name, str) and _is_finite_number(duration):
+                    val = float(duration)
+                    stage_all.setdefault(stage_name, []).append(val)
+                    if is_steady:
+                        stage_steady.setdefault(stage_name, []).append(val)
+        if _is_finite_number(sample.get("encode_queue_ms")):
+            encode_queue_ms.append(float(sample["encode_queue_ms"]))
+        if _is_finite_number(sample.get("media_encode_ms")):
+            media_encode_ms.append(float(sample["media_encode_ms"]))
+        if _is_finite_number(sample.get("peak_memory_mb")):
+            peak_memory_mb.append(float(sample["peak_memory_mb"]))
+
+    def _record_pending_samples(perf_obj: dict[str, Any]) -> None:
+        pending_list = perf_obj.get("pending_samples")
+        if isinstance(pending_list, list):
+            for pending in pending_list:
+                if isinstance(pending, dict):
+                    _record_perf_sample(pending, is_media_kind=True)
+
+    for event, perf in non_done_perf_events:
+        kind = event.get("kind")
+        _record_pending_samples(perf)
+        _record_perf_sample(
+            perf,
+            default_gen_idx=event.get("generation_chunk_index"),
+            is_media_kind=(kind == "media"),
+        )
+        if kind == "trailer" and _is_finite_number(perf.get("trailer_flush_ms")):
+            trailer_flush_from_chunk = float(perf["trailer_flush_ms"])
+
+    done_send_wait_summary: dict[str, Any] | None = None
+    send_wait_truncated = False
+    if done_perf is not None:
+        _record_pending_samples(done_perf)
+        if _is_finite_number(done_perf.get("trailer_flush_ms")):
+            trailer_flush_ms.append(float(done_perf["trailer_flush_ms"]))
+        elif trailer_flush_from_chunk is not None:
+            trailer_flush_ms.append(trailer_flush_from_chunk)
+        raw_send_waits = done_perf.get("send_wait_ms")
+        if isinstance(raw_send_waits, list):
+            for entry in raw_send_waits:
+                if isinstance(entry, dict) and _is_finite_number(entry.get("send_wait_ms")):
+                    send_wait_ms.append(float(entry["send_wait_ms"]))
+        if done_perf.get("send_wait_ms_truncated") is True:
+            send_wait_truncated = True
+            summary = done_perf.get("send_wait_ms_summary")
+            if isinstance(summary, dict):
+                done_send_wait_summary = summary
+    elif trailer_flush_from_chunk is not None:
+        trailer_flush_ms.append(trailer_flush_from_chunk)
+
+    return {
+        "stage_all": stage_all,
+        "stage_steady": stage_steady,
+        "encode_queue_ms": encode_queue_ms,
+        "media_encode_ms": media_encode_ms,
+        "trailer_flush_ms": trailer_flush_ms,
+        "send_wait_ms": send_wait_ms,
+        "send_wait_truncated": send_wait_truncated,
+        "done_send_wait_summary": done_send_wait_summary,
+        "send_wait_session_totals": _extract_valid_send_wait_totals(
+            send_wait_ms,
+            send_wait_truncated,
+            done_send_wait_summary,
+        ),
+        "peak_memory_mb": peak_memory_mb,
+    }
+
+
+def _summarize_perf_samples(samples: dict[str, Any]) -> dict[str, Any]:
+    if samples.get("send_wait_truncated"):
+        if isinstance(samples.get("done_send_wait_summary"), dict):
+            send_wait_summary = dict(samples["done_send_wait_summary"])
+            send_wait_summary.setdefault("truncated", True)
+            send_wait_summary.setdefault("partial_percentiles", True)
+            send_wait_summary.setdefault("percentiles_sample_count", len(samples["send_wait_ms"]))
+        else:
+            send_wait_summary = _summarize_diagnostic_ms(samples["send_wait_ms"])
+            totals = samples.get("pooled_send_wait_totals")
+            if isinstance(totals, tuple) and len(totals) == 3 and totals[0] > 0:
+                total_count, total_sum, overall_max = totals
+                send_wait_summary["count"] = total_count
+                send_wait_summary["mean"] = round(total_sum / total_count, 4)
+                send_wait_summary["max"] = round(overall_max, 4)
+            send_wait_summary["truncated"] = True
+            send_wait_summary["partial_percentiles"] = True
+            send_wait_summary["percentiles_sample_count"] = len(samples["send_wait_ms"])
+    else:
+        send_wait_summary = _summarize_diagnostic_ms(samples["send_wait_ms"])
+    peak_memory_samples = samples["peak_memory_mb"]
+    return {
+        "stage_durations_ms": {
+            "all": {stage: _summarize_diagnostic_ms(vals) for stage, vals in sorted(samples["stage_all"].items())},
+            "steady": {
+                stage: _summarize_diagnostic_ms(vals) for stage, vals in sorted(samples["stage_steady"].items())
+            },
+        },
+        "encode_queue_ms": _summarize_diagnostic_ms(samples["encode_queue_ms"]),
+        "media_encode_ms": _summarize_diagnostic_ms(samples["media_encode_ms"]),
+        "send_wait_ms": send_wait_summary,
+        "trailer_flush_ms": _summarize_diagnostic_ms(samples["trailer_flush_ms"]),
+        "max_peak_memory_mb": round(max(peak_memory_samples), 4) if peak_memory_samples else None,
+    }
+
+
+def _build_session_diagnostics(
+    result: SessionResult | None,
+    *,
+    warmup_chunks: int = 6,
+    num_chunks: int | None = None,
+) -> dict[str, Any] | None:
+    if result is None:
+        return None
+    samples = _collect_session_perf_samples(result, warmup_chunks=warmup_chunks, num_chunks=num_chunks)
+    if samples is None:
+        return None
+    return _summarize_perf_samples(samples)
+
+
+def _aggregate_session_diagnostics(
+    outputs: list[RequestFuncOutput],
+    *,
+    warmup_chunks: int,
+    num_chunks: int | None = None,
+) -> dict[str, Any] | None:
+    pooled: dict[str, Any] = {
+        "stage_all": {},
+        "stage_steady": {},
+        "encode_queue_ms": [],
+        "media_encode_ms": [],
+        "trailer_flush_ms": [],
+        "send_wait_ms": [],
+        "send_wait_truncated": False,
+        "done_send_wait_summary": None,
+        "pooled_send_wait_totals": None,
+        "peak_memory_mb": [],
+    }
+    saw_perf = False
+    session_count = 0
+    has_exact_send_wait_totals = True
+    pooled_send_wait_count = 0
+    pooled_send_wait_sum = 0.0
+    pooled_send_wait_max: float | None = None
+    for output in outputs:
+        if not isinstance(output, RealtimeVideoRequestOutput) or output.session_result is None:
+            continue
+        samples = _collect_session_perf_samples(
+            output.session_result,
+            warmup_chunks=warmup_chunks,
+            num_chunks=num_chunks,
+        )
+        if samples is None:
+            continue
+        saw_perf = True
+        session_count += 1
+        for stage, vals in samples["stage_all"].items():
+            pooled["stage_all"].setdefault(stage, []).extend(vals)
+        for stage, vals in samples["stage_steady"].items():
+            pooled["stage_steady"].setdefault(stage, []).extend(vals)
+        pooled["encode_queue_ms"].extend(samples["encode_queue_ms"])
+        pooled["media_encode_ms"].extend(samples["media_encode_ms"])
+        pooled["trailer_flush_ms"].extend(samples["trailer_flush_ms"])
+        pooled["send_wait_ms"].extend(samples["send_wait_ms"])
+        pooled["peak_memory_mb"].extend(samples["peak_memory_mb"])
+        if samples["send_wait_truncated"]:
+            pooled["send_wait_truncated"] = True
+        if session_count == 1 and samples["send_wait_truncated"]:
+            pooled["done_send_wait_summary"] = samples["done_send_wait_summary"]
+        elif session_count > 1:
+            pooled["done_send_wait_summary"] = None
+        session_totals = samples.get("send_wait_session_totals")
+        if session_totals is None:
+            has_exact_send_wait_totals = False
+        elif has_exact_send_wait_totals:
+            s_count, s_sum, s_max = session_totals
+            if s_count > 0:
+                pooled_send_wait_count += s_count
+                pooled_send_wait_sum += s_sum
+                pooled_send_wait_max = s_max if pooled_send_wait_max is None else max(pooled_send_wait_max, s_max)
+    if not saw_perf:
+        return None
+    if (
+        pooled["send_wait_truncated"]
+        and session_count > 1
+        and has_exact_send_wait_totals
+        and pooled_send_wait_count > 0
+    ):
+        assert pooled_send_wait_max is not None
+        pooled["pooled_send_wait_totals"] = (pooled_send_wait_count, pooled_send_wait_sum, pooled_send_wait_max)
+    return _summarize_perf_samples(pooled)
+
+
+def _session_payload(
+    output: RealtimeVideoRequestOutput,
+    index: int,
+    *,
+    measured: bool,
+    warmup_chunks: int = 6,
+    num_chunks: int | None = None,
+) -> dict[str, Any]:
+    result = output.session_result
+    payload: dict[str, Any] = {
         "session_index": index,
         "measured": measured,
         "success": output.success,
@@ -253,6 +577,10 @@ def _session_payload(output: RealtimeVideoRequestOutput, index: int, *, measured
         "events": result.events if result is not None else [],
         "done_event": result.done_event if result is not None else {},
     }
+    diagnostics = _build_session_diagnostics(result, warmup_chunks=warmup_chunks, num_chunks=num_chunks)
+    if diagnostics is not None:
+        payload["diagnostics"] = diagnostics
+    return payload
 
 
 def finalize_realtime_video(
@@ -277,7 +605,13 @@ def finalize_realtime_video(
     finalization_errors: list[str] = []
     for index, output in enumerate(outputs):
         assert isinstance(output, RealtimeVideoRequestOutput)
-        payload = _session_payload(output, index, measured=True)
+        payload = _session_payload(
+            output,
+            index,
+            measured=True,
+            warmup_chunks=options.warmup_chunks,
+            num_chunks=workload.num_chunks,
+        )
         if output.success and output.session_result is not None:
             result = output.session_result
             try:
@@ -318,7 +652,14 @@ def finalize_realtime_video(
         session_payloads.append(payload)
     for index, output in enumerate(warmups):
         assert isinstance(output, RealtimeVideoRequestOutput)
-        warmup_payloads.append(_session_payload(output, index, measured=False))
+        warmup_payloads.append(
+            _session_payload(
+                output,
+                index,
+                measured=False,
+                warmup_chunks=options.warmup_chunks,
+            )
+        )
     completed = sum(output.success for output in outputs)
     failed_warmups = sum(not output.success for output in warmups)
     if options.save_video is not None and outputs:
@@ -368,6 +709,13 @@ def finalize_realtime_video(
         "errors": [payload["error"] for payload in [*warmup_payloads, *session_payloads] if not payload["success"]]
         + finalization_errors,
     }
+    aggregate_diagnostics = _aggregate_session_diagnostics(
+        outputs,
+        warmup_chunks=options.warmup_chunks,
+        num_chunks=workload.num_chunks,
+    )
+    if aggregate_diagnostics is not None:
+        document["diagnostics"] = aggregate_diagnostics
     print(f"Realtime video: {completed}/{len(requests)} measured sessions completed; {failed_warmups} failed warmups")
     result_json: dict[str, Any] = {
         "duration": duration,

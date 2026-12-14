@@ -152,6 +152,13 @@ aborts the internal request and unwinds engine startup. The request explicitly
 supplies model-specific inputs and a finite frame count; playback pacing is
 rejected because there is no player. Omitting the option skips this warmup.
 
+On `/v1/realtime/video`, a stall sends one terminal `error` and aborts the
+engine request once; an in-flight media send gets a bounded grace window.
+Per-chunk `perf` diagnostics are attached only when stage 0 enables
+`enable_diffusion_pipeline_profiler`. The
+[streaming video output guide](../../serving/streaming_video_output_api.md)
+documents both.
+
 When `--api-server-count` is greater than one, the serve composition root
 starts the frontend process manager while a parent-owned `StageRuntime`
 launches the shared local stage engines. Each frontend receives only its own
