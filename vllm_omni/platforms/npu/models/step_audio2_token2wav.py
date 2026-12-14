@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """NPU patches for Step-Audio2 / MiniCPM Token2Wav.
 
 Ascend-specific workarounds that must not live in the shared GPU model file:
@@ -46,6 +46,43 @@ def _linear_downsample_even_scale(x: torch.Tensor, scale: int) -> torch.Tensor:
     return (x[..., left::scale] + x[..., right::scale]) * 0.5
 
 
+def _is_310p_device(device: torch.device) -> bool:
+    """True on Ascend 310P, where ``aclnnUpsampleLinear1d`` is unavailable offline.
+
+    Imported lazily so the module still loads in CPU-only test harnesses.
+    """
+    if device.type != "npu":
+        return False
+    try:
+        from vllm_ascend.device.device_config import is_310p
+
+        return bool(is_310p())
+    except Exception:  # noqa: BLE001 - older vllm-ascend builds may not expose it
+        return False
+
+
+def _linear_upsample_310p(x: torch.Tensor, scale: float) -> torch.Tensor:
+    """``F.interpolate(mode="linear")`` over the last dim without ``linear1d``.
+
+    310P only provides ``aclnnUpsampleLinear1d`` through a dynamic-shape
+    ``ResizeD`` kernel whose JSON config is missing from the op package, so the
+    call fails with error 561103 while JIT compile is off. Gather the two
+    neighbouring frames with ATen's ``align_corners=False`` coordinates and
+    lerp them in FP32 instead.
+    """
+    length = int(x.shape[-1])
+    output_length = int(length * scale)
+    positions = torch.arange(output_length, device=x.device, dtype=torch.float32)
+    source = (length / output_length) * (positions + 0.5) - 0.5
+    source = source.clamp_min(0)
+    lower = source.floor().to(torch.long)
+    upper = (lower + 1).clamp_max(length - 1)
+    weight = source - lower.to(torch.float32)
+    values = x.to(torch.float32)
+    interpolated = values.index_select(-1, lower) * (1 - weight) + values.index_select(-1, upper) * weight
+    return interpolated.to(x.dtype)
+
+
 def _run_original_f02sine_on_cpu(self, f0_values: torch.Tensor) -> torch.Tensor:
     """Run the unmodified ``_f02sine`` without invoking NPU ``linear1d``."""
     output_device = f0_values.device
@@ -74,12 +111,12 @@ def _f02sine_with_npu_safe_downsample(self, f0_values: torch.Tensor) -> torch.Te
 
     rad_values = _linear_downsample_even_scale(rad_values.transpose(1, 2), scale).transpose(1, 2)
     phase = torch.cumsum(rad_values, dim=1) * 2 * np.pi
-    phase = F.interpolate(
-        phase.transpose(1, 2) * self.upsample_scale,
-        scale_factor=self.upsample_scale,
-        mode="linear",
-    ).transpose(1, 2)
-    return torch.sin(phase)
+    phase = phase.transpose(1, 2) * self.upsample_scale
+    if _is_310p_device(phase.device):
+        phase = _linear_upsample_310p(phase, self.upsample_scale)
+    else:
+        phase = F.interpolate(phase, scale_factor=self.upsample_scale, mode="linear")
+    return torch.sin(phase.transpose(1, 2))
 
 
 def patch_step_audio2_hift_for_npu(hift: torch.nn.Module) -> None:

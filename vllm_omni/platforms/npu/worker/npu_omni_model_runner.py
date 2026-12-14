@@ -23,7 +23,16 @@ from vllm.logger import init_logger
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu import model_runner as gpu_runner
 from vllm_ascend.worker.v2 import model_runner as ascend_runner
-from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+from vllm_omni.platforms.npu._310p import is_310p
+
+if is_310p():
+    # 310P keeps its request state, input batches, host-side sampling and NZ
+    # KV allocation in its own V2 runner; the 910B runner would stage Triton
+    # writes and size attention buffers for the wrong layout.
+    from vllm_ascend._310p.worker.v2.model_runner import NPUModelRunner310V2 as NPUModelRunner
+else:
+    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
 from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import (
     MINICPMO_TALKER_FRAMES_MAX,
@@ -42,6 +51,21 @@ if TYPE_CHECKING:
     from vllm_omni.distributed.omni_connectors.utils.kv_utils import LayerKV
 
 logger = init_logger(__name__)
+
+
+def _apply_310p_model_patches(model_config: Any) -> None:
+    """Install the arch-dispatched 310P patches before the model is built.
+
+    Model Runner V1 called this hook from ``load_model``; the V2 runners do
+    not, so without it the 310P model patches never reach an MRv2 stage.
+    """
+    from vllm_omni.platforms.npu._310p import is_310p
+
+    if not is_310p():
+        return
+    from vllm_omni.platforms.npu._310p.patch import apply_model_patches
+
+    apply_model_patches(model_config)
 
 
 def _bound_kv_caches_for_transfer(
@@ -243,6 +267,17 @@ class NPUOmniV2RunnerMixin:
         is_padding: bool,
     ) -> Any:
         del is_padding  # Ascend's dummy batch marks itself and fills seq_lens_np.
+        if is_310p():
+            # The 310P runner profiles and samples with its own batch, which
+            # carries the host copies its Triton-free sampler reads.
+            from vllm_ascend._310p.worker.v2.input_batch import Ascend310PInputBatch
+
+            return Ascend310PInputBatch.make_dummy(
+                num_reqs,
+                num_tokens,
+                self.input_buffers,
+                max_query_len=max_query_len,
+            )
         from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
         return AscendInputBatch.make_dummy(
@@ -422,6 +457,23 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
         # real talker step goes through the model's MRv2 sampler (no logprobs),
         # so skipping this warmup pass only costs first-step kernel compilation.
         if self._kstep_active():
+            return
+        sampler = self.sampler
+        if sampler is not None and not hasattr(sampler, "logits_processors"):
+            # Triton-free 310P platform sampler: its add_request rejects the
+            # profiling-only warmup params (min_p, penalties, logprobs) and it
+            # has no logits-processor pipeline. Run the default pass so the
+            # sampler kernels compile, then stop -- the same trade-off as the
+            # K-step skip above.
+            num_reqs = hidden_states.shape[0]
+            logits = self.model.compute_logits(hidden_states)
+            dummy_batch = self._make_dummy_input_batch(
+                num_reqs,
+                num_reqs,
+                max_query_len=None,
+                is_padding=True,
+            )
+            sampler(logits, dummy_batch)
             return
         return super()._dummy_sampler_run(hidden_states)
 
@@ -747,6 +799,7 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
             logger.info("NPU MRv2 stage-output prefix cache initialized.")
 
     def load_model(self, *args: Any, **kwargs: Any) -> None:
+        _apply_310p_model_patches(self.model_config)
         OmniGPUModelRunner.load_model(self, *args, **kwargs)
         if not getattr(self.model_state, "uses_ascend_attn_metadata", False):
             raise NotImplementedError(

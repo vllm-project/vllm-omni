@@ -1,8 +1,8 @@
 # MiniCPM-o 4.5: Offline inference
 
-Two-stage pipeline: **thinker** (multimodal understanding) → **talker + Token2Wav**
-(24 kHz speech). Deploy config auto-loads from
-`vllm_omni/deploy/minicpmo_4_5.yaml` (2-GPU default).
+Three-stage pipeline: **thinker** (multimodal understanding) → **talker**
+(codec tokens) → **Code2Wav** (24 kHz speech). Deploy config auto-loads from
+`vllm_omni/deploy/minicpmo_4_5.yaml` (single-GPU co-location default).
 
 ## Setup
 
@@ -83,7 +83,8 @@ python end2end.py --query-type text \
 - Output WAV is **24 kHz mono**.
 - Placeholders in the prompt are MiniCPM-style:
   `(<image>./</image>)`, `(<audio>./</audio>)`, `(<video>./</video>)`.
-- Default layout needs **2 GPUs**. Async chunking is off in the bundled YAMLs.
+- The default layout co-locates all three stages on **one GPU**; the 2-GPU and
+  3-GPU configs spread them out. Async chunking is on in the bundled YAMLs.
 
 ## Online serving
 

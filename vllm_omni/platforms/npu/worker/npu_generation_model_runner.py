@@ -2,9 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Ascend generation runner with the shared V2 chunk lifecycle."""
 
-from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+from typing import Any
 
-from vllm_omni.platforms.npu.worker.npu_omni_model_runner import NPUOmniV2RunnerMixin
+from vllm_omni.platforms.npu.worker.npu_omni_model_runner import (
+    NPUModelRunner,  # the 310P V2 runner on that SoC, the 910B one otherwise
+    NPUOmniV2RunnerMixin,
+    _apply_310p_model_patches,
+)
 from vllm_omni.worker_v2.omni_generation_model_runner import OmniGenerationModelRunner
 
 
@@ -15,3 +19,7 @@ class NPUGenerationModelRunnerV2(NPUOmniV2RunnerMixin, OmniGenerationModelRunner
     runner keeps exact codec shapes and recycles each completed chunk's slot;
     its non-CUDA output path finishes the host copy before publishing audio.
     """
+
+    def load_model(self, *args: Any, **kwargs: Any) -> None:
+        _apply_310p_model_patches(self.model_config)
+        OmniGenerationModelRunner.load_model(self, *args, **kwargs)
