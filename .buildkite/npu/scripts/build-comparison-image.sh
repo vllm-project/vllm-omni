@@ -30,6 +30,18 @@ fi
 if ! python3 -c 'import tomllib' 2>/dev/null; then
   python3 -m pip install tomli==2.4.1
 fi
+if ! command -v crane >/dev/null; then
+  if [[ -z "${scratch}" ]]; then
+    scratch=$(mktemp -d)
+  fi
+  crane_dir="${scratch}/bin"
+  mkdir -p "${crane_dir}"
+  "${resume_download[@]}" \
+    --url https://github.com/google/go-containerregistry/releases/download/v0.20.6/go-containerregistry_Linux_arm64.tar.gz \
+    --output "${crane_dir}/crane.tar.gz"
+  tar -xzf "${crane_dir}/crane.tar.gz" -C "${crane_dir}" crane
+  export PATH="${crane_dir}:${PATH}"
+fi
 python3 .buildkite/npu/scripts/comparison_image.py
 if [[ "${image_only}" == 1 ]]; then
   # test-sglang-omni.yml names the image before the upstream SHA is known.
@@ -41,14 +53,6 @@ if [[ "${image_only}" == 1 ]]; then
     python3 -c 'import sys; sys.path.insert(0, ".buildkite/npu/scripts"); from comparison_image import IMAGE; print(IMAGE)'
   )
   alias="${image}:${BUILDKITE_COMMIT}-a3"
-  if ! command -v crane >/dev/null; then
-    crane_dir=$(mktemp -d)
-    "${resume_download[@]}" \
-      --url https://github.com/google/go-containerregistry/releases/download/v0.20.6/go-containerregistry_Linux_arm64.tar.gz \
-      --output "${crane_dir}/crane.tar.gz"
-    tar -xzf "${crane_dir}/crane.tar.gz" -C "${crane_dir}" crane
-    export PATH="${crane_dir}:${PATH}"
-  fi
   export DOCKER_CONFIG="${DOCKER_CONFIG:-/home/user/.docker}"
   crane copy "${ref}" "${alias}"
   exit 0

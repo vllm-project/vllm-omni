@@ -182,6 +182,9 @@ def assemble_dockerfile(upstream: bytes, extra: bytes | None = None) -> bytes:
 
 
 def build_image(directory: Path, checkout: Path, source: dict) -> str:
+    from comparison_diffusion_image import resolve_release_files
+
+    source["release_files_image"] = resolve_release_files(directory / "release")
     recipe = directory / "recipe"
     recipe.mkdir()
     (recipe / "Dockerfile").write_bytes(assemble_dockerfile((checkout / "docker/npu.Dockerfile").read_bytes()))
@@ -212,6 +215,8 @@ def build_image(directory: Path, checkout: Path, source: dict) -> str:
         "context:comparison-evidence=local:evidence",
         "--opt",
         "context:vllm-omni=local:vllm-omni",
+        "--opt",
+        f"context:release-files=docker-image://{source['release_files_image']}",
         "--opt",
         "platform=linux/arm64",
         "--opt",

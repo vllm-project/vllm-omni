@@ -205,13 +205,12 @@ def test_append_layer_installs_formal_client_packages():
     assert "vllm" not in server_pip
     assert official not in server_pip
     assert renamed not in server_pip
-    rename = f"mv /tmp/{official} /tmp/{renamed}"
+    rename = f"cp /artifacts/{official} /tmp/{renamed}"
     assert "urlretrieve" not in text
     checkout_copy = text.index("COPY --from=vllm-omni . /opt/vllm-omni")
-    assert text.index("docker/scripts/resume_download.py") < client_install < checkout_copy
+    assert text.index("--mount=from=release-files") < client_install < checkout_copy
     assert checkout_copy < text.index("--no-deps --force-reinstall -e /opt/vllm-omni") < installed
-    assert "--sha256 2621c0e1f231b09bd225f316447ad87ad9a857e582c08ed7f5cf735a3084225d" in text
-    assert "--size 78561625" in text
+    assert "2621c0e1f231b09bd225f316447ad87ad9a857e582c08ed7f5cf735a3084225d" in text
     assert text.index(official) < text.index(rename) < client_install
     assert f"/tmp/{renamed}" in client_block
     assert "github.com/vllm-project/vllm/releases" not in client_block
@@ -266,6 +265,11 @@ def test_reject_base_with_wrong_identity(builder, upstream, replacement):
 
 
 def test_image_build_freezes_main_in_process_and_writes_json(builder, upstream, tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / ".buildkite/npu/scripts"))
+    import comparison_diffusion_image
+
+    release_image = f"{builder.IMAGE}@sha256:{'c' * 64}"
+    monkeypatch.setattr(comparison_diffusion_image, "resolve_release_files", lambda directory: release_image)
     subprocess.run(["git", "init", "-qb", "main", str(upstream)], check=True)
     git = ["git", "-C", str(upstream)]
     subprocess.run([*git, "add", "."], check=True)
@@ -294,6 +298,7 @@ def test_image_build_freezes_main_in_process_and_writes_json(builder, upstream, 
         if args[0] == "git":
             return original_run(*args)
         if args[0] == "buildctl":
+            assert f"context:release-files=docker-image://{release_image}" in args
             builds.append(args)
             mirror = builder.nju_sglang_pull(BASE)
             assert mirror == "quay.nju.edu.cn/ascend/sglang:v0.5.23-cann9.1.0-a3@" + DIGEST
@@ -483,10 +488,9 @@ def test_checksum_mismatch_rejects_the_file(monkeypatch, tmp_path):
     assert not dest.exists()
 
 
-def test_generated_npu_recipe_resumes_the_published_cpu_wheel(builder):
+def test_generated_npu_recipe_verifies_the_mirrored_cpu_wheel(builder):
     text = builder.assemble_dockerfile(b"ARG SGLANG_IMAGE\nFROM ${SGLANG_IMAGE}\n").decode()
-    assert "docker/scripts/resume_download.py" in text
-    assert "--sha256 2621c0e1f231b09bd225f316447ad87ad9a857e582c08ed7f5cf735a3084225d" in text
-    assert "--size 78561625" in text
+    assert "--mount=from=release-files" in text
+    assert "sha256sum -c -" in text
+    assert "2621c0e1f231b09bd225f316447ad87ad9a857e582c08ed7f5cf735a3084225d" in text
     assert "urlretrieve" not in text
-    assert "Range" in (ROOT / "docker/scripts/resume_download.py").read_text()

@@ -178,20 +178,17 @@ def image_digest(value: str) -> str:
     return value
 
 
-def build_image(directory: Path, source: dict) -> str:
+def release_build(directory: Path, dockerfile: str, pin: str) -> tuple[str, ...]:
     recipe = directory / "recipe"
-    recipe.mkdir()
-    dockerfile = dockerfile_text()
-    validate_dockerfile(dockerfile)
+    recipe.mkdir(parents=True)
     (recipe / "Dockerfile").write_text(dockerfile)
     (directory / "empty").mkdir()
-    result = directory / "buildkit.json"
     credentials = Path("/home/user/.docker")
     os.environ["DOCKER_CONFIG"] = str(credentials)
-    mirror = nju_sglang_pull(source["sglang_base_image"])
-    if mirror == source["sglang_base_image"] or "lmsysorg/sglang" in mirror:
+    mirror = nju_sglang_pull(pin)
+    if mirror == pin or "lmsysorg/sglang" in mirror:
         raise ValueError("A3 BuildKit must pull the NJU mirror, not Docker Hub")
-    build = (
+    return (
         "buildctl",
         "--addr=" + os.environ.get("BUILDKITD_ADDR", "tcp://buildkitd-service.buildkitd:1234"),
         f"--tlscacert={credentials}/ca.pem",
@@ -215,6 +212,13 @@ def build_image(directory: Path, source: dict) -> str:
         f"build-arg:PIP_INDEX_URL={PYPI_INDEX_URL}",
         "--progress=plain",
     )
+
+
+def resolve_release_files(directory: Path, dockerfile: str | None = None) -> str:
+    if dockerfile is None:
+        dockerfile = dockerfile_text()
+    pin = validate_dockerfile(dockerfile)
+    os.environ["DOCKER_CONFIG"] = "/home/user/.docker"
     release_recipe = dockerfile.split("FROM ${RELEASE_FILES_IMAGE}", 1)[0]
     recipe_key = hashlib.sha256(release_recipe.encode()).hexdigest()
     release_tag = f"{IMAGE}:a3-diffusion-release-files-{recipe_key}"
@@ -222,6 +226,8 @@ def build_image(directory: Path, source: dict) -> str:
     if lookup.returncode == 0:
         release_digest = image_digest(lookup.stdout.strip())
     elif any(code in lookup.stderr for code in ("MANIFEST_UNKNOWN", "NAME_UNKNOWN")):
+        build = release_build(directory, dockerfile, pin)
+        result = directory / "buildkit.json"
         run(
             *build,
             "--opt",
@@ -235,7 +241,14 @@ def build_image(directory: Path, source: dict) -> str:
     else:
         raise RuntimeError(f"Could not look up {release_tag}: {lookup.stderr.strip()}")
 
-    source["release_files_image"] = f"{IMAGE}@{release_digest}"
+    return f"{IMAGE}@{release_digest}"
+
+
+def build_image(directory: Path, source: dict) -> str:
+    dockerfile = dockerfile_text()
+    source["release_files_image"] = resolve_release_files(directory / "release", dockerfile)
+    build = release_build(directory, dockerfile, source["sglang_base_image"])
+    result = directory / "buildkit.json"
     run(
         *build,
         "--opt",
