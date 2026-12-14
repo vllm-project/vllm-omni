@@ -1,14 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Unit tests for HunyuanVideo-1.5 quant_config propagation through transformer creation.
-
-Tests cover:
-- HunyuanVideo15Pipeline passes quant_config to HunyuanVideo15Transformer3DModel
-- HunyuanVideo15I2VPipeline passes quant_config to HunyuanVideo15Transformer3DModel
-"""
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Component loading and quantization in both HunyuanVideo 1.5 pipelines."""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import PIL.Image
 import pytest
@@ -16,6 +11,7 @@ import torch
 
 import vllm_omni.diffusion.models.hunyuan_video.pipeline_hunyuan_video_1_5 as t2v_module
 import vllm_omni.diffusion.models.hunyuan_video.pipeline_hunyuan_video_1_5_i2v as i2v_module
+from vllm_omni.diffusion.data import OmniDiffusionConfig, TransformerConfig
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -35,142 +31,60 @@ def test_i2v_pre_process_uses_single_request_prompt():
     assert request.sampling_params.width == 896
 
 
-class TestHunyuanVideoQuantConfigPropagation:
-    """Verify quant_config is propagated to the transformer model in HunyuanVideo-1.5 pipelines."""
-
-    @patch(
-        "vllm_omni.diffusion.models.hunyuan_video.pipeline_hunyuan_video_1_5.get_local_device",
-        return_value="cpu",
-    )
-    @patch("vllm_omni.diffusion.models.hunyuan_video.pipeline_hunyuan_video_1_5.prefetch_subfolders")
-    @patch(
-        "vllm_omni.diffusion.models.hunyuan_video.pipeline_hunyuan_video_1_5.from_pretrained_with_prefetch",
-        return_value=MagicMock(),
-    )
-    @patch(
-        "vllm_omni.diffusion.models.hunyuan_video.pipeline_hunyuan_video_1_5.Qwen2Tokenizer.from_pretrained",
-        return_value=MagicMock(),
-    )
-    @patch(
-        "vllm_omni.diffusion.models.hunyuan_video.pipeline_hunyuan_video_1_5.ByT5Tokenizer.from_pretrained",
-        return_value=MagicMock(),
-    )
-    @patch(
-        "vllm_omni.diffusion.models.hunyuan_video.pipeline_hunyuan_video_1_5.AutoConfig.from_pretrained",
-        return_value=MagicMock(),
-    )
-    @patch(
-        "vllm_omni.diffusion.models.hunyuan_video.pipeline_hunyuan_video_1_5.T5EncoderModel",
-        return_value=MagicMock(),
-    )
-    @patch(
-        "vllm_omni.diffusion.models.hunyuan_video.pipeline_hunyuan_video_1_5.FlowMatchEulerDiscreteScheduler.from_pretrained",
-        return_value=MagicMock(),
-    )
-    @patch(
-        "vllm_omni.diffusion.models.hunyuan_video.pipeline_hunyuan_video_1_5.get_transformer_config_kwargs",
-        return_value={},
-    )
-    def test_t2v_quant_config_passed_through(
-        self,
-        mock_get_kwargs,
-        mock_scheduler,
-        mock_t5_encoder,
-        mock_auto_config,
-        mock_byt5_tok,
-        mock_qwen2_tok,
-        mock_from_pretrained,
-        mock_prefetch,
-        mock_get_device,
+@pytest.mark.parametrize("pipeline_cls", [t2v_module.HunyuanVideo15Pipeline, i2v_module.HunyuanVideo15I2VPipeline])
+def test_pipeline_component_loading(monkeypatch, pipeline_cls):
+    is_i2v = pipeline_cls is i2v_module.HunyuanVideo15I2VPipeline
+    prefetch = MagicMock()
+    load = MagicMock()
+    transformer = MagicMock()
+    processor = MagicMock()
+    monkeypatch.setattr(t2v_module, "get_local_device", lambda: "cpu")
+    monkeypatch.setattr(t2v_module, "prefetch_subfolders", prefetch)
+    monkeypatch.setattr(t2v_module, "from_pretrained_with_prefetch", load)
+    monkeypatch.setattr(i2v_module, "from_pretrained_with_prefetch", load)
+    for component in (
+        "Qwen2Tokenizer",
+        "ByT5Tokenizer",
+        "AutoConfig",
+        "T5EncoderModel",
+        "FlowMatchEulerDiscreteScheduler",
     ):
-        captured_kwargs = {}
+        monkeypatch.setattr(t2v_module, component, MagicMock())
+    monkeypatch.setattr(i2v_module, "SiglipImageProcessor", processor)
+    monkeypatch.setattr(t2v_module, "get_transformer_config_kwargs", lambda *_: {})
+    monkeypatch.setattr(t2v_module, "HunyuanVideo15Transformer3DModel", transformer)
 
-        class FakeTransformer:
-            def __init__(self, **kwargs):
-                captured_kwargs.update(kwargs)
+    config = MagicMock(
+        spec=OmniDiffusionConfig,
+        model="fake-model",
+        dtype=torch.bfloat16,
+        flow_shift=3.0,
+        tf_model_config=TransformerConfig(params={"use_meanflow": True}),
+        quantization_config=object(),
+        enable_diffusion_pipeline_profiler=False,
+    )
+    pipe = pipeline_cls(od_config=config)
 
-        with patch.object(t2v_module, "HunyuanVideo15Transformer3DModel", FakeTransformer):
-            fake_qc = MagicMock()
-            od_config = SimpleNamespace(
-                model="fake-t2v-model",
-                dtype=torch.bfloat16,
-                flow_shift=None,
-                tf_model_config=SimpleNamespace(),
-                quantization_config=fake_qc,
-                enable_diffusion_pipeline_profiler=False,
-            )
-
-            t2v_module.HunyuanVideo15Pipeline(od_config=od_config)
-
-            assert captured_kwargs.get("quant_config") is fake_qc
-
-    @patch(
-        "vllm_omni.diffusion.models.hunyuan_video.pipeline_hunyuan_video_1_5_i2v.get_local_device",
-        return_value="cpu",
+    transformer.assert_called_once_with(od_config=config, quant_config=config.quantization_config)
+    assert pipe.scheduler._shift == config.flow_shift
+    assert pipe.use_meanflow
+    assert pipe.support_image_input is is_i2v
+    assert ("image_encoder" in pipe._encoder_modules) is is_i2v
+    assert [source.prefix for source in pipe.weights_sources] == ["transformer.", "text_encoder_2."]
+    folders = ["tokenizer", "text_encoder", "tokenizer_2", "text_encoder_2"]
+    if is_i2v:
+        folders += ["image_encoder", "feature_extractor"]
+        processor.from_pretrained.assert_called_once_with(
+            config.model, subfolder="feature_extractor", local_files_only=False
+        )
+        assert pipe.image_encoder is not None
+    else:
+        processor.from_pretrained.assert_not_called()
+        assert not hasattr(pipe, "image_encoder")
+    folders += ["vae", "scheduler"]
+    prefetch.assert_called_once_with(config.model, folders, local_files_only=False)
+    assert all(call.kwargs["prefetch_list"] == folders for call in load.call_args_list)
+    assert [call.kwargs["subfolder"] for call in load.call_args_list] == (
+        ["text_encoder", "image_encoder", "vae"] if is_i2v else ["text_encoder", "vae"]
     )
-    @patch("vllm_omni.diffusion.models.hunyuan_video.pipeline_hunyuan_video_1_5_i2v.prefetch_subfolders")
-    @patch(
-        "vllm_omni.diffusion.models.hunyuan_video.pipeline_hunyuan_video_1_5_i2v.from_pretrained_with_prefetch",
-        return_value=MagicMock(),
-    )
-    @patch(
-        "vllm_omni.diffusion.models.hunyuan_video.pipeline_hunyuan_video_1_5_i2v.Qwen2Tokenizer.from_pretrained",
-        return_value=MagicMock(),
-    )
-    @patch(
-        "vllm_omni.diffusion.models.hunyuan_video.pipeline_hunyuan_video_1_5_i2v.ByT5Tokenizer.from_pretrained",
-        return_value=MagicMock(),
-    )
-    @patch(
-        "vllm_omni.diffusion.models.hunyuan_video.pipeline_hunyuan_video_1_5_i2v.AutoConfig.from_pretrained",
-        return_value=MagicMock(),
-    )
-    @patch(
-        "vllm_omni.diffusion.models.hunyuan_video.pipeline_hunyuan_video_1_5_i2v.T5EncoderModel",
-        return_value=MagicMock(),
-    )
-    @patch(
-        "vllm_omni.diffusion.models.hunyuan_video.pipeline_hunyuan_video_1_5_i2v.SiglipImageProcessor.from_pretrained",
-        return_value=MagicMock(),
-    )
-    @patch(
-        "vllm_omni.diffusion.models.hunyuan_video.pipeline_hunyuan_video_1_5_i2v.FlowMatchEulerDiscreteScheduler.from_pretrained",
-        return_value=MagicMock(),
-    )
-    @patch(
-        "vllm_omni.diffusion.models.hunyuan_video.pipeline_hunyuan_video_1_5_i2v.get_transformer_config_kwargs",
-        return_value={},
-    )
-    def test_i2v_quant_config_passed_through(
-        self,
-        mock_get_kwargs,
-        mock_scheduler,
-        mock_siglip_processor,
-        mock_t5_encoder,
-        mock_auto_config,
-        mock_byt5_tok,
-        mock_qwen2_tok,
-        mock_from_pretrained,
-        mock_prefetch,
-        mock_get_device,
-    ):
-        captured_kwargs = {}
-
-        class FakeTransformer:
-            def __init__(self, **kwargs):
-                captured_kwargs.update(kwargs)
-
-        with patch.object(i2v_module, "HunyuanVideo15Transformer3DModel", FakeTransformer):
-            fake_qc = MagicMock()
-            od_config = SimpleNamespace(
-                model="fake-i2v-model",
-                dtype=torch.bfloat16,
-                flow_shift=None,
-                tf_model_config=SimpleNamespace(),
-                quantization_config=fake_qc,
-                enable_diffusion_pipeline_profiler=False,
-            )
-
-            i2v_module.HunyuanVideo15I2VPipeline(od_config=od_config)
-
-            assert captured_kwargs.get("quant_config") is fake_qc
+    assert load.call_args.kwargs["torch_dtype"] == torch.float32
