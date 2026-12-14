@@ -75,6 +75,7 @@ from .tensor_utils import (
     restore_tensor_storage,
     set_tensor_storage,
     tensor_storage_metadata,
+    zero_tensor_storage,
     zeros_for_storage,
 )
 from .tensor_utils import (
@@ -210,6 +211,228 @@ class _FusedMmapSource:
         return self.layout
 
 
+_MAX_COMPILED_MMAP_SPANS = 4096
+_MAX_ELEMENT_PROBE_NUMEL = 1_048_576
+
+
+def _extract_index_runs(flat_idx: torch.Tensor) -> list[tuple[int, int, int]] | None:
+    """Group 1-based source indices (0 = zero-fill) into contiguous runs."""
+    length = int(flat_idx.numel())
+    if length == 0:
+        return []
+    is_break = torch.ones(length, dtype=torch.bool, device="cpu")
+    if length > 1:
+        same_run = (flat_idx[1:] > 0) & (flat_idx[:-1] > 0) & (flat_idx[1:] == flat_idx[:-1] + 1)
+        zero_run = (flat_idx[1:] == 0) & (flat_idx[:-1] == 0)
+        is_break[1:] = ~(same_run | zero_run)
+    start_tensor = torch.nonzero(is_break, as_tuple=False).reshape(-1)
+    if int(start_tensor.numel()) > _MAX_COMPILED_MMAP_SPANS:
+        return None
+    starts = start_tensor.tolist()
+    vals = flat_idx[start_tensor].tolist()
+    return [
+        (int(begin), int(starts[idx + 1]) if idx + 1 < len(starts) else length, int(val))
+        for idx, (begin, val) in enumerate(zip(starts, vals, strict=True))
+    ]
+
+
+def _verify_runs_and_build_segments(
+    runs: Sequence[tuple[int, int, int]],
+    raw_units: torch.Tensor,
+    out_units: torch.Tensor,
+    unit_width: int,
+) -> list[tuple[int, int, int]] | None:
+    """Verify candidate copy/zero runs byte-for-byte against runtime_local."""
+    in_count = int(raw_units.shape[0])
+    raw_bytes = raw_units.view(torch.uint8)
+    out_bytes = out_units.view(torch.uint8)
+    segments: list[tuple[int, int, int]] = []
+    for u_begin, u_end, u_val in runs:
+        if u_val < 0 or u_val > in_count:
+            return None
+        if u_val == 0:
+            if not bool((out_bytes[u_begin:u_end] == 0).all().item()):
+                return None
+        else:
+            s_begin = u_val - 1
+            s_end = s_begin + (u_end - u_begin)
+            if s_end > in_count or not torch.equal(out_bytes[u_begin:u_end], raw_bytes[s_begin:s_end]):
+                return None
+            segments.append((u_begin * unit_width, u_end * unit_width, s_begin * unit_width))
+    return segments
+
+
+def _compile_allgather_mmap_segments(
+    raw_local: torch.Tensor,
+    runtime_local: torch.Tensor,
+    transform: Callable[[torch.Tensor], torch.Tensor] | None,
+    expected_numel: int,
+) -> list[tuple[int, int, int]] | None:
+    """Compile a slice/permutation transform into byte-verified mmap copy segments."""
+    if not raw_local.is_contiguous():
+        return None
+    if not callable(transform):
+        return [(0, expected_numel, 0)] if expected_numel > 0 else []
+    n_elem = int(raw_local.numel())
+    if n_elem == 0 or expected_numel == 0:
+        return None
+
+    row_compatible = (
+        raw_local.ndim >= 2
+        and runtime_local.ndim >= 2
+        and raw_local.shape[1:] == runtime_local.shape[1:]
+        and runtime_local.is_contiguous()
+    )
+    if row_compatible:
+        in_rows = int(raw_local.shape[0])
+        out_rows = int(runtime_local.shape[0])
+        row_width = int(raw_local[0].numel())
+        if in_rows > 0 and row_width > 1 and out_rows * row_width == expected_numel:
+            try:
+                probe_shape = (in_rows, *(1 for _ in raw_local.shape[1:]))
+                expected_probe_shape = (out_rows, *(1 for _ in runtime_local.shape[1:]))
+                row_probe = torch.arange(1, in_rows + 1, dtype=torch.int32, device="cpu").reshape(probe_shape)
+                row_out = transform(row_probe)
+                if (
+                    isinstance(row_out, torch.Tensor)
+                    and row_out.dtype == torch.int32
+                    and tuple(row_out.shape) == expected_probe_shape
+                ):
+                    row_runs = _extract_index_runs(row_out.reshape(-1))
+                    if row_runs is not None:
+                        verified = _verify_runs_and_build_segments(
+                            row_runs,
+                            raw_local.reshape(in_rows, -1),
+                            runtime_local.reshape(out_rows, -1),
+                            row_width,
+                        )
+                        if verified is not None:
+                            return verified
+            except Exception:
+                pass
+
+    if n_elem <= _MAX_ELEMENT_PROBE_NUMEL:
+        try:
+            expected_stride = tuple(runtime_local.stride())
+            elem_probe = torch.arange(1, n_elem + 1, dtype=torch.int32, device="cpu").reshape(raw_local.shape)
+            elem_out = transform(elem_probe)
+            if (
+                isinstance(elem_out, torch.Tensor)
+                and elem_out.dtype == torch.int32
+                and tuple(elem_out.shape) == tuple(runtime_local.shape)
+            ):
+                if row_compatible and elem_out.is_contiguous():
+                    in_rows = int(raw_local.shape[0])
+                    out_rows = int(runtime_local.shape[0])
+                    row_width = int(raw_local[0].numel())
+                    if in_rows > 0 and row_width > 1 and out_rows * row_width == expected_numel:
+                        col0 = elem_out.reshape(out_rows, row_width)[:, 0]
+                        row_idx = torch.where(
+                            col0 > 0,
+                            torch.div(col0 - 1, row_width, rounding_mode="floor") + 1,
+                            0,
+                        )
+                        row_runs = _extract_index_runs(row_idx)
+                        if row_runs is not None:
+                            verified = _verify_runs_and_build_segments(
+                                row_runs,
+                                raw_local.reshape(in_rows, -1),
+                                runtime_local.reshape(out_rows, -1),
+                                row_width,
+                            )
+                            if verified is not None:
+                                return verified
+                if (
+                    elem_out.is_contiguous()
+                    and elem_out.stride() == expected_stride
+                    and elem_out.numel() == expected_numel
+                ):
+                    flat_idx = elem_out.reshape(-1)
+                else:
+                    flat_idx = torch.zeros(expected_numel, dtype=torch.int32, device="cpu")
+                    torch.as_strided(flat_idx, size=elem_out.shape, stride=expected_stride).copy_(elem_out)
+                elem_runs = _extract_index_runs(flat_idx)
+                if elem_runs is not None:
+                    flat_runtime = flatten_physical_storage(runtime_local, expected_numel)
+                    return _verify_runs_and_build_segments(
+                        elem_runs,
+                        raw_local.reshape(n_elem, 1),
+                        flat_runtime.reshape(expected_numel, 1),
+                        1,
+                    )
+        except Exception:
+            pass
+
+    return None
+
+
+def _intersect_copy_spans(
+    overlaps: Sequence[tuple[int, int, int]],
+    segments: Sequence[tuple[int, int, int]],
+) -> tuple[tuple[int, int, int], ...]:
+    """Intersect rank chunk overlaps with compiled runtime-to-mmap source segments."""
+    spans: list[tuple[int, int, int]] = []
+    for dst_offset, rel_begin, count in overlaps:
+        rel_end = rel_begin + count
+        for seg_begin, seg_end, seg_src in segments:
+            if seg_end <= rel_begin:
+                continue
+            if seg_begin >= rel_end:
+                break
+            lo = max(rel_begin, seg_begin)
+            hi = min(rel_end, seg_end)
+            cur_dst = dst_offset + (lo - rel_begin)
+            cur_src = seg_src + (lo - seg_begin)
+            cur_cnt = hi - lo
+            if spans and spans[-1][0] + spans[-1][2] == cur_dst and spans[-1][1] + spans[-1][2] == cur_src:
+                prev_dst, prev_src, prev_cnt = spans[-1]
+                spans[-1] = (prev_dst, prev_src, prev_cnt + cur_cnt)
+            else:
+                spans.append((cur_dst, cur_src, cur_cnt))
+    return tuple(spans)
+
+
+@dataclass(frozen=True)
+class _AllGatherMmapCopyPlan:
+    """Precomputed copy spans into one dtype host staging slot."""
+
+    local_numel: int
+    sources: tuple[tuple[torch.Tensor, tuple[tuple[int, int, int], ...]], ...]
+
+
+@dataclass(frozen=True)
+class _RestoreStatusScratch:
+    """Pre-allocated device and host status buffers reused across disable() collectives."""
+
+    dev_zero: torch.Tensor
+    dev_one: torch.Tensor
+    dev_out: torch.Tensor
+    host_out: torch.Tensor
+    host_view: memoryview
+
+    @classmethod
+    def allocate(cls, device: torch.device, dp_size: int) -> _RestoreStatusScratch:
+        dev_zero = torch.empty(1, dtype=torch.int32, device=device)
+        dev_one = torch.empty(1, dtype=torch.int32, device=device)
+        dev_out = torch.empty(dp_size, dtype=torch.int32, device=device)
+        if not dev_zero.is_meta:
+            dev_zero.zero_()
+            dev_one.fill_(1)
+            dev_out.zero_()
+        host_out = (
+            dev_out
+            if device.type == "cpu" and not dev_out.is_meta
+            else torch.zeros(dp_size, dtype=torch.int32, device="cpu")
+        )
+        return cls(
+            dev_zero=dev_zero,
+            dev_one=dev_one,
+            dev_out=dev_out,
+            host_out=host_out,
+            host_view=memoryview(host_out.numpy()),
+        )
+
+
 class DistributedLayerwiseOffloadHook(ModelHook):
     """Hook for distributed layerwise offloading with fixed double-buffer.
 
@@ -241,6 +464,9 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         chunk_size_bytes: int = 64 * 1024 * 1024,
         tensor_inventory: OffloadTensorInventory = OffloadTensorInventory(),
         pack_rank_local_bf16: bool = False,
+        allgather_mmap: bool = False,
+        sync_restore_staging: bool | None = None,
+        restore_status_scratch: _RestoreStatusScratch | None = None,
     ):
         assert isinstance(next_block, nn.Module), "transformer block must be type `torch.nn.Module`"
         if type(dp_size) is not int or dp_size < 1:
@@ -249,8 +475,14 @@ class DistributedLayerwiseOffloadHook(ModelHook):
             raise ValueError(f"rank must satisfy 0 <= rank < dp_size, got rank={rank!r}, dp_size={dp_size}")
         if dp_size > 1 and dp_group is None:
             raise ValueError("dp_group is required when dp_size is greater than one")
+        if rank_local_mmap and allgather_mmap:
+            raise ValueError("rank_local_mmap and allgather_mmap are mutually exclusive")
         if rank_local_mmap and dp_size != 1:
             raise ValueError("rank_local_mmap requires dp_size=1")
+        if allgather_mmap and dp_size <= 1:
+            raise ValueError("allgather_mmap requires dp_size > 1")
+        if allgather_mmap and pin_memory:
+            raise ValueError("allgather_mmap requires pin_memory=False")
 
         self.next_block = next_block
         self.device = device
@@ -259,6 +491,15 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         self.rank = rank
         self.pin_memory = pin_memory
         self.rank_local_mmap = rank_local_mmap
+        self.allgather_mmap = allgather_mmap
+        self._sync_restore_staging = allgather_mmap if sync_restore_staging is None else sync_restore_staging
+        self._restore_status_scratch = (
+            restore_status_scratch
+            if restore_status_scratch is not None
+            else (
+                _RestoreStatusScratch.allocate(device, dp_size) if self._sync_restore_staging and dp_size > 1 else None
+            )
+        )
         self.pack_rank_local_bf16 = pack_rank_local_bf16
         self.packed_bf16: torch.Tensor | None = None
         self.packed_bf16_scratch: torch.Tensor | None = None
@@ -275,6 +516,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         self.manifest: PartManifest | None = None
         self._h2d_done_events = [current_omni_platform.Event(), current_omni_platform.Event()]
         self._ag_done_events = [current_omni_platform.Event(), current_omni_platform.Event()]
+        self._cpu_staging_done_events = [current_omni_platform.Event(), current_omni_platform.Event()]
         # Hook-local events protect chunk-input reuse within this hook. Across
         # hooks, post_forward queues the ready-event wait on the compute stream,
         # and prefetch_layer carries it into the copy stream via wait_stream.
@@ -300,6 +542,10 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         # these remain immutable views of the checkpoint and are never pinned
         # or flattened into a model-sized private allocation.
         self.cpu_sources: dict[torch.dtype, list[dict[str, Any]]] = {}
+        self._allgather_copy_plans: dict[torch.dtype, _AllGatherMmapCopyPlan] = {}
+        self._allgather_baked_bytes: int = 0
+        self._last_prefetch_completed_collectives: bool = False
+        self._last_restore_completed_collectives: bool = False
         self.metadata: dict[torch.dtype, list[dict[str, Any]]] = {}
 
         # Rank-local mmap uses two host staging slots shared by every hook in
@@ -373,6 +619,16 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                 self.next_block_buffers,
                 self.tensor_transforms,
                 self.fused_sources,
+            )
+        elif self.allgather_mmap:
+            (
+                self._allgather_copy_plans,
+                self._allgather_baked_bytes,
+                self.metadata,
+                self.manifest,
+            ) = self._collect_allgather_mmap_sources(
+                self.next_block_parameters,
+                self.next_block_buffers,
             )
         elif self.dp_size > 1:
             self.cpu_shards, self.metadata, self.manifest = self._pack_chunk_shards(
@@ -533,6 +789,53 @@ class DistributedLayerwiseOffloadHook(ModelHook):
 
         return cpu_sources, metadata
 
+    @staticmethod
+    def _apply_chunked_transform(
+        name: str,
+        local: torch.Tensor,
+        transform: Callable[[torch.Tensor], torch.Tensor],
+    ) -> torch.Tensor:
+        dtype, shape = local.dtype, tuple(local.shape)
+        transformed = transform(local)
+        if transformed.dtype != dtype or tuple(transformed.shape) != shape:
+            raise ValueError(
+                "chunked weight transform changed tensor metadata for "
+                f"{name!r}: expected dtype={dtype}, shape={shape}, "
+                f"got dtype={transformed.dtype}, shape={tuple(transformed.shape)}"
+            )
+        return transformed
+
+    @staticmethod
+    def _manifest_to_metadata(manifest: PartManifest) -> dict[torch.dtype, list[dict[str, Any]]]:
+        return {
+            dtype_manifest.dtype: [
+                {
+                    "name": tensor.name,
+                    "offset": tensor.offset,
+                    "numel": tensor.numel,
+                    "shape": torch.Size(tensor.shape),
+                    "stride": tensor.stride,
+                }
+                for tensor in dtype_manifest.tensors
+            ]
+            for dtype_manifest in manifest.dtypes
+        }
+
+    def _build_block_manifest(
+        self,
+        specs: list[tuple[str, torch.Tensor, bool]],
+    ) -> PartManifest:
+        alignment_bytes = 256 if self.device.type != "cpu" else 1
+        return build_part_manifest(
+            specs,
+            block_id=id(self.next_block),
+            part_id="block",
+            weight_shard_size=self.dp_size,
+            weight_shard_rank=self.rank,
+            chunk_size_bytes=self.chunk_size_bytes,
+            alignment_bytes=alignment_bytes,
+        )
+
     def _pack_chunk_shards(
         self,
         params: dict[str, nn.Parameter],
@@ -544,44 +847,105 @@ class DistributedLayerwiseOffloadHook(ModelHook):
             local = target.to_local() if hasattr(target, "to_local") else target
             transform = self.tensor_transforms.get(id(target))
             if callable(transform):
-                dtype, shape = local.dtype, tuple(local.shape)
-                local = transform(local)
-                if local.dtype != dtype or tuple(local.shape) != shape:
-                    raise ValueError(
-                        "chunked weight transform changed tensor metadata for "
-                        f"{name!r}: expected dtype={dtype}, shape={shape}, "
-                        f"got dtype={local.dtype}, shape={tuple(local.shape)}"
-                    )
+                local = self._apply_chunked_transform(name, local, transform)
             specs.append((name, local, name in bufs))
-        alignment_bytes = 256 if self.device.type != "cpu" else 1
-        manifest = build_part_manifest(
-            specs,
-            block_id=id(self.next_block),
-            part_id="block",
-            weight_shard_size=self.dp_size,
-            weight_shard_rank=self.rank,
-            chunk_size_bytes=self.chunk_size_bytes,
-            alignment_bytes=alignment_bytes,
-        )
+        manifest = self._build_block_manifest(specs)
 
         def _alloc(numel: int, dtype: torch.dtype) -> torch.Tensor:
             tensor = torch.empty(numel, dtype=dtype, device="cpu")
             return tensor.pin_memory() if self.pin_memory else tensor
 
         cpu_shards = pack_local_shard(specs, manifest, allocator=_alloc)
-        metadata: dict[torch.dtype, list[dict[str, Any]]] = {}
+        return cpu_shards, self._manifest_to_metadata(manifest), manifest
+
+    def _collect_allgather_mmap_sources(
+        self,
+        params: dict[str, nn.Parameter],
+        bufs: dict[str, torch.Tensor],
+    ) -> tuple[
+        dict[torch.dtype, _AllGatherMmapCopyPlan],
+        int,
+        dict[torch.dtype, list[dict[str, Any]]],
+        PartManifest,
+    ]:
+        """Compile mmap-to-staging copy plans for unpinned AllGather.
+
+        Slice and permutation transforms compile directly to spans over the
+        immutable file-backed checkpoint views; non-compilable transforms
+        retain a pre-sliced rank-local fallback shard sized to ``_allgather_baked_bytes``.
+        """
+        specs: list[tuple[str, torch.Tensor, bool]] = []
+        raw_entries: dict[str, tuple[torch.Tensor, Callable[[torch.Tensor], torch.Tensor] | None, torch.Tensor]] = {}
+        for name, target in chain(params.items(), bufs.items()):
+            local = target.to_local() if hasattr(target, "to_local") else target
+            if local.device.type != "cpu":
+                raise ValueError(
+                    f"AllGather mmap storage requires CPU checkpoint views, but {name!r} is on {local.device}."
+                )
+            transform = self.tensor_transforms.get(id(target))
+            raw_detached = local.detach()
+            runtime_local = raw_detached
+            resolved_transform: Callable[[torch.Tensor], torch.Tensor] | None = None
+            if callable(transform):
+                with torch.no_grad():
+                    runtime_local = self._apply_chunked_transform(name, local, transform).detach()
+                resolved_transform = transform
+            specs.append((name, runtime_local, name in bufs))
+            raw_entries[name] = (raw_detached, resolved_transform, runtime_local)
+
+        manifest = self._build_block_manifest(specs)
+        copy_plans: dict[torch.dtype, _AllGatherMmapCopyPlan] = {}
+        baked_bytes = 0
         for dtype_manifest in manifest.dtypes:
-            metadata[dtype_manifest.dtype] = [
-                {
-                    "name": tensor.name,
-                    "offset": tensor.offset,
-                    "numel": tensor.numel,
-                    "shape": torch.Size(tensor.shape),
-                    "stride": tensor.stride,
-                }
-                for tensor in dtype_manifest.tensors
-            ]
-        return cpu_shards, metadata, manifest
+            plan_sources: list[tuple[torch.Tensor, tuple[tuple[int, int, int], ...]]] = []
+            for tensor_meta in dtype_manifest.tensors:
+                tensor_begin = tensor_meta.offset
+                tensor_end = tensor_begin + tensor_meta.numel
+                overlaps: list[tuple[int, int, int]] = []
+                for chunk in dtype_manifest.chunks:
+                    begin = chunk.full_offset + self.rank * chunk.local_numel
+                    end = min(begin + chunk.local_numel, chunk.full_offset + chunk.valid_numel)
+                    overlap_begin = max(begin, tensor_begin)
+                    overlap_end = min(end, tensor_end)
+                    if overlap_begin < overlap_end:
+                        count = overlap_end - overlap_begin
+                        dst = chunk.cpu_offset + overlap_begin - begin
+                        overlaps.append((dst, overlap_begin - tensor_begin, count))
+                if not overlaps:
+                    continue
+
+                raw_local, resolved_transform, runtime_local = raw_entries[tensor_meta.name]
+                segments = _compile_allgather_mmap_segments(
+                    raw_local,
+                    runtime_local,
+                    resolved_transform,
+                    tensor_meta.numel,
+                )
+                if segments is not None:
+                    spans = _intersect_copy_spans(overlaps, segments)
+                    if spans:
+                        plan_sources.append((raw_local.reshape(-1), spans))
+                else:
+                    flat_runtime = flatten_physical_storage(runtime_local, tensor_meta.numel)
+                    total_overlap = sum(cnt for _, _, cnt in overlaps)
+                    baked = zeros_for_storage(total_overlap, dtype_manifest.dtype)
+                    baked_bytes += int(baked.untyped_storage().nbytes())
+                    baked_spans: list[tuple[int, int, int]] = []
+                    cursor = 0
+                    with torch.no_grad():
+                        for dst, rel_begin, cnt in overlaps:
+                            baked[cursor : cursor + cnt].copy_(flat_runtime[rel_begin : rel_begin + cnt])
+                            baked_spans.append((dst, cursor, cnt))
+                            cursor += cnt
+                    plan_sources.append((baked, tuple(baked_spans)))
+
+            copy_plans[dtype_manifest.dtype] = _AllGatherMmapCopyPlan(
+                local_numel=dtype_manifest.local_numel,
+                sources=tuple(plan_sources),
+            )
+
+        raw_entries.clear()
+        return copy_plans, baked_bytes, self._manifest_to_metadata(manifest), manifest
 
     @staticmethod
     def _shard_and_pin(
@@ -642,12 +1006,11 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         return cpu_shards, dtype_metadata
 
     def _allocate_device_buffers(self) -> None:
-        """Pre-allocate exactly two device buffers (one per slot)."""
+        """Pre-allocate two device buffers and any standalone staging slots."""
         for slot in range(2):
             gpu_weights: dict[torch.dtype, torch.Tensor] = {}
             for dtype, metas in self.metadata.items():
                 total_numel = sum(m["numel"] for m in metas)
-                # AllGather output = dp_size * shard_size (padded)
                 padded = total_numel
                 if self.dp_size > 1:
                     if self.manifest is not None:
@@ -658,6 +1021,16 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                         padded = shard_sz * self.dp_size
                 gpu_weights[dtype] = torch.empty(padded, dtype=dtype, device=self.device)
             self.gpu_buffers[slot] = gpu_weights
+            if self.dp_size > 1 and self.manifest is not None and self.gpu_shard_buffers[slot] is None:
+                self.gpu_shard_buffers[slot] = {
+                    dm.dtype: torch.empty(2 * max(dm.local_chunk_numel, 1), dtype=dm.dtype, device=self.device)
+                    for dm in self.manifest.dtypes
+                }
+            if self.allgather_mmap and self.manifest is not None and self.cpu_staging_buffers[slot] is None:
+                self.cpu_staging_buffers[slot] = {
+                    dm.dtype: torch.empty(dm.local_numel, dtype=dm.dtype, device="cpu", pin_memory=False)
+                    for dm in self.manifest.dtypes
+                }
 
     @property
     def is_materialized(self) -> bool:
@@ -721,23 +1094,42 @@ class DistributedLayerwiseOffloadHook(ModelHook):
             staged[dtype] = destination
         return staged
 
-    def _stage_mmap_sources(self, slot: int) -> dict[torch.dtype, torch.Tensor]:
-        """Pack this block's mmap views into one bounded host staging slot."""
+    def _acquire_cpu_staging_slot(self, slot: int) -> dict[torch.dtype, torch.Tensor]:
         previous_copy = self.cpu_staging_events[slot]
         if previous_copy is not None:
             synchronize = getattr(previous_copy, "synchronize", None)
             if callable(synchronize):
                 synchronize()
             else:
-                # Platform events normally expose synchronize().  Retain a
-                # correctness fallback for test and non-CUDA platform shims.
                 current_omni_platform.synchronize()
             self.cpu_staging_events[slot] = None
 
         slot_buffers = self.cpu_staging_buffers[slot]
         if slot_buffers is None:
             raise RuntimeError(f"cpu_staging_buffers[{slot}] was not allocated")
+        return slot_buffers
+
+    def _stage_mmap_sources(self, slot: int) -> dict[torch.dtype, torch.Tensor]:
+        """Pack this block's mmap views into one bounded host staging slot."""
+        slot_buffers = self._acquire_cpu_staging_slot(slot)
         return self._pack_mmap_sources(self.cpu_sources, self.metadata, slot_buffers)
+
+    def _stage_allgather_mmap_shard(self, slot: int) -> dict[torch.dtype, torch.Tensor]:
+        """Pack this block's local AllGather shard from mmap views into one bounded host slot."""
+        if self.manifest is None:
+            raise RuntimeError("allgather_mmap requires an initialized PartManifest")
+        if not self.manifest.dtypes:
+            return {}
+        slot_buffers = self._acquire_cpu_staging_slot(slot)
+        staged: dict[torch.dtype, torch.Tensor] = {}
+        for dtype, plan in self._allgather_copy_plans.items():
+            destination = slot_buffers[dtype][: plan.local_numel]
+            zero_tensor_storage(destination)
+            for flat_source, spans in plan.sources:
+                for dst_start, src_start, count in spans:
+                    destination[dst_start : dst_start + count].copy_(flat_source[src_start : src_start + count])
+            staged[dtype] = destination
+        return staged
 
     @staticmethod
     def _copy_mmap_sources_to_device(
@@ -765,14 +1157,41 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                         stride=source.stride(),
                     ).copy_(source, non_blocking=async_copy)
 
+    def _exchange_restore_status(self, local_failed: bool) -> bool:
+        """AllGather one pre-allocated int32 status flag across dp_group without runtime allocations."""
+        scratch = self._restore_status_scratch
+        if scratch is None or self.dp_group is None:
+            return local_failed
+        self.comm_stream.wait_stream(self.copy_stream)
+        with current_omni_platform.stream(self.comm_stream):
+            src = scratch.dev_one if local_failed else scratch.dev_zero
+            _all_gather_shard(scratch.dev_out, src, self.dp_group)
+        current_omni_platform.synchronize()
+        if scratch.host_out is not scratch.dev_out:
+            scratch.host_out.copy_(scratch.dev_out)
+        failed = any(scratch.host_view)
+        if failed:
+            scratch.host_out.zero_()
+            if scratch.dev_out is not scratch.host_out:
+                with current_omni_platform.stream(self.comm_stream):
+                    scratch.dev_out.zero_()
+        return failed
+
     @torch.compiler.disable
-    def prefetch_layer(self, slot: int, non_blocking: bool = True) -> None:
+    def prefetch_layer(
+        self,
+        slot: int,
+        non_blocking: bool = True,
+        *,
+        sync_peer_staging: bool = False,
+    ) -> None:
         """Prepare next block's weights into the shared device buffer for *slot*.
 
         Uses the pre-allocated ``self.gpu_buffers[slot]`` instead of
         allocating fresh tensors every layer.  This enforces the fixed
         double-buffer memory bound (exactly 2 blocks on device).
         """
+        self._last_prefetch_completed_collectives = False
         self.copy_stream.wait_stream(current_omni_platform.current_stream())
 
         evt = current_omni_platform.Event()
@@ -827,10 +1246,25 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                             local_shard,
                             self.dp_group,
                         )
+                    self._last_prefetch_completed_collectives = True
                     evt.record(self.comm_stream)
             else:
+                if sync_peer_staging:
+                    local_error: Exception | None = None
+                    cpu_shards: dict[torch.dtype, torch.Tensor] = {}
+                    try:
+                        cpu_shards = self._stage_allgather_mmap_shard(slot) if self.allgather_mmap else self.cpu_shards
+                    except Exception as exc:
+                        local_error = exc
+                    if self._exchange_restore_status(local_error is not None):
+                        if local_error is not None:
+                            raise local_error
+                        raise RuntimeError("Peer rank failed while staging AllGather block for CPU restoration")
+                else:
+                    cpu_shards = self._stage_allgather_mmap_shard(slot) if self.allgather_mmap else self.cpu_shards
+                used_async_h2d = False
                 for dtype_manifest in self.manifest.dtypes:
-                    cpu_shard = self.cpu_shards[dtype_manifest.dtype]
+                    cpu_shard = cpu_shards[dtype_manifest.dtype]
                     buf = shard_bufs[dtype_manifest.dtype]
                     for chunk in dtype_manifest.chunks:
                         if buf.numel() >= 2 * chunk.local_numel:
@@ -845,7 +1279,9 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                         local_input = buf[input_slot * width : input_slot * width + chunk.local_numel]
                         source = cpu_shard[chunk.cpu_offset : chunk.cpu_offset + chunk.local_numel]
                         with current_omni_platform.stream(self.copy_stream):
-                            local_input.copy_(source, non_blocking=non_blocking)
+                            async_copy = (non_blocking and source.is_pinned()) if self.allgather_mmap else non_blocking
+                            used_async_h2d = used_async_h2d or async_copy
+                            local_input.copy_(source, non_blocking=async_copy)
                             self._h2d_done_events[input_slot].record(self.copy_stream)
                         self.comm_stream.wait_event(self._h2d_done_events[input_slot])
                         with current_omni_platform.stream(self.comm_stream):
@@ -859,6 +1295,15 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                             )
                             self._ag_done_events[input_slot].record(self.comm_stream)
                         self._chunk_reuse_events[input_slot] = self._ag_done_events[input_slot]
+                self._last_prefetch_completed_collectives = True
+                if self.allgather_mmap:
+                    if used_async_h2d:
+                        slot_evt = self._cpu_staging_done_events[slot]
+                        with current_omni_platform.stream(self.copy_stream):
+                            slot_evt.record(self.copy_stream)
+                        self.cpu_staging_events[slot] = slot_evt
+                    else:
+                        self.cpu_staging_events[slot] = None
                 with current_omni_platform.stream(self.comm_stream):
                     evt.record(self.comm_stream)
 
@@ -912,6 +1357,19 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         clear_block_storage(self.block_parameters, self.block_buffers, self._prefetch_done)
         self._prefetch_done = None
 
+    def _release_retained_sources(self) -> None:
+        """Break circular hook links and release retained host/device views."""
+        self._prev_hook = None
+        self._allgather_copy_plans.clear()
+        self._allgather_baked_bytes = 0
+        self._restore_status_scratch = None
+        self.cpu_sources.clear()
+        self.cpu_shards.clear()
+        self.cpu_staging_buffers = [None, None]
+        self.cpu_staging_events = [None, None]
+        self.gpu_buffers = [None, None]
+        self.gpu_shard_buffers = [None, None]
+
     @torch.compiler.disable
     def restore_next_block_to_cpu(self) -> None:
         """Restore hook-owned master weights before removing the hook.
@@ -920,7 +1378,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         Dropping that hook while the module points at rotating device buffers
         or placeholders would make a later enable shard invalid tensors.
         """
-
+        self._last_restore_completed_collectives = False
         if self.rank_local_mmap:
             for dtype, metas in self.metadata.items():
                 for source_info, meta in zip(self.cpu_sources[dtype], metas, strict=True):
@@ -957,7 +1415,11 @@ class DistributedLayerwiseOffloadHook(ModelHook):
 
         if self.dp_group is None:
             raise RuntimeError("Cannot restore distributed offload weights without the DLO process group")
-        self.prefetch_layer(0, non_blocking=False)
+        self._last_prefetch_completed_collectives = False
+        try:
+            self.prefetch_layer(0, non_blocking=False, sync_peer_staging=self._sync_restore_staging)
+        finally:
+            self._last_restore_completed_collectives = self._last_prefetch_completed_collectives
         current_omni_platform.synchronize()
         for target in chain(self.next_block_parameters.values(), self.next_block_buffers.values()):
             local = target.to_local() if hasattr(target, "to_local") else target
@@ -1047,6 +1509,9 @@ def apply_distributed_block_hook(
     chunk_size_bytes: int = 64 * 1024 * 1024,
     tensor_inventory: OffloadTensorInventory = OffloadTensorInventory(),
     pack_rank_local_bf16: bool = False,
+    allgather_mmap: bool = False,
+    sync_restore_staging: bool | None = None,
+    restore_status_scratch: _RestoreStatusScratch | None = None,
 ) -> DistributedLayerwiseOffloadHook:
     """Register a DistributedLayerwiseOffloadHook on *module*."""
     registry = HookRegistry.get_or_create(module)
@@ -1067,6 +1532,9 @@ def apply_distributed_block_hook(
         chunk_size_bytes=chunk_size_bytes,
         tensor_inventory=tensor_inventory,
         pack_rank_local_bf16=pack_rank_local_bf16,
+        allgather_mmap=allgather_mmap,
+        sync_restore_staging=sync_restore_staging,
+        restore_status_scratch=restore_status_scratch,
     )
     registry.register_hook(DistributedLayerwiseOffloadHook._HOOK_NAME, hook)
     return hook
@@ -1374,6 +1842,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         self._staged_components: list[nn.Module] = []
         self._using_mmap = False
         self._using_rank_local_mmap = False
+        self._using_allgather_mmap = False
         self._using_registered_mmap = False
         self._pack_rank_local_bf16 = False
         self.host_weight_plan = host_weight_plan
@@ -1561,9 +2030,10 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         then realized from the loader's prevalidated plan: params become mmap
         views, and fused runtime tensors keep their checkpoint slices so the
         bounded staging path can assemble them on demand. The views point to OS
-        page cache shared across ranks. AllGather mode copies only the rank's
-        1/dp_size shard to a persistent private buffer; rank-local mode retains
-        the views and packs one block at a time into bounded staging storage.
+        page cache shared across ranks. Pinned AllGather mode copies only the
+        rank's 1/dp_size shard to a persistent private buffer; unpinned AllGather
+        and rank-local modes retain the views and stage one block or local shard
+        at a time into bounded host storage.
 
         Components outside the plan (VAEs, non-streamed encoders) are NOT
         affected — they were created with real weights by the ordinary loader.
@@ -1695,11 +2165,15 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             # validation. They are constructor-derived and intentionally have
             # no checkpoint binding.
             bufs = saved_buffers.get(id(dit_module), {})
-            for name, buf in bufs.items():
-                parent_path, _, leaf_name = name.rpartition(".")
-                parent = dit_module.get_submodule(parent_path)
-                restore_device = torch.device("cpu") if self._using_rank_local_mmap else self.device
-                parent._buffers[leaf_name] = buf.to(restore_device)
+            if bufs:
+                use_cpu_mmap_sources = self._component_mmap_eligible(
+                    component
+                ) or self._component_allgather_mmap_eligible(component, plan=plan)
+                restore_device = torch.device("cpu") if use_cpu_mmap_sources else self.device
+                for name, buf in bufs.items():
+                    parent_path, _, leaf_name = name.rpartition(".")
+                    parent = dit_module.get_submodule(parent_path)
+                    parent._buffers[leaf_name] = buf.to(restore_device)
 
             post_load_weights = getattr(dit_module, "post_load_weights", None)
             if callable(post_load_weights):
@@ -1854,6 +2328,31 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         """
         return component.selected and self._using_rank_local_mmap and component.backing is BackingKind.CHECKPOINT_MMAP
 
+    def _component_allgather_mmap_eligible(
+        self,
+        component: ResolvedComponent,
+        plan: HostWeightPlan | None = None,
+    ) -> bool:
+        """Whether a planned DiT component stages AllGather shards from mmap on demand.
+
+        When ``pin_cpu_memory=False`` and a loader-owned ``checkpoint_mmap`` plan
+        backs a multi-rank AllGather DiT, retaining the shared file mappings and
+        staging one local shard per slot avoids materializing ``N_blocks``
+        persistent anonymous host shards in every local worker process.
+        """
+        config = getattr(self, "config", None)
+        active_plan = getattr(self, "host_weight_plan", None) if plan is None else plan
+        return (
+            config is not None
+            and not config.pin_cpu_memory
+            and active_plan is not None
+            and active_plan.backing_kind == "checkpoint_mmap"
+            and component.selected
+            and component.backing is BackingKind.CHECKPOINT_MMAP
+            and self._component_transport(DIT_COMPONENT)[1] > 1
+            and any(name.startswith(f"{component.path}.") for name in active_plan.bindings)
+        )
+
     def _reject_fused_bindings_on_collective_transport(
         self,
         components: Sequence[ResolvedComponent],
@@ -1890,11 +2389,14 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         component: str,
         *,
         use_dit_mmap: bool = False,
+        use_allgather_mmap: bool = False,
     ) -> list[DistributedLayerwiseOffloadHook]:
         """Install one circular block ring with the shared slot protocol.
 
         ``use_dit_mmap`` selects rank-local staging from the checkpoint mmap
-        source.  Plan-owned transforms are passed for every transport: a
+        source. ``use_allgather_mmap`` selects bounded host-slot staging for
+        unpinned multi-rank AllGather from the retained checkpoint mmap source.
+        Plan-owned transforms are passed for every transport: a
         multi-rank AllGather still packs each rank's shard from the raw
         checkpoint view, so it needs the same layout conversion as the
         ordinary loader.  The map is keyed by tensor identity, so tensors
@@ -1905,6 +2407,10 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             raise ValueError("A distributed layerwise hook group requires at least two blocks")
 
         group, group_size, group_rank = self._component_transport(component)
+        sync_restore_staging = component == DIT_COMPONENT and not self.config.pin_cpu_memory and group_size > 1
+        restore_status_scratch = (
+            _RestoreStatusScratch.allocate(self.device, group_size) if sync_restore_staging else None
+        )
         hooks: list[DistributedLayerwiseOffloadHook] = []
         self._all_hook_groups.append(hooks)
         self._blocks.append(block_list)
@@ -1937,6 +2443,9 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                     chunk_size_bytes=self.config.chunk_size_bytes,
                     tensor_inventory=self._tensor_inventory,
                     pack_rank_local_bf16=self._pack_rank_local_bf16 and component == DIT_COMPONENT,
+                    allgather_mmap=use_allgather_mmap,
+                    sync_restore_staging=sync_restore_staging,
+                    restore_status_scratch=restore_status_scratch,
                 )
             )
 
@@ -2015,7 +2524,12 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             self.device,
             tensor_inventory=self._tensor_inventory,
         )
-        self._install_hook_group(stack.blocks, DIT_COMPONENT, use_dit_mmap=self._component_mmap_eligible(component))
+        self._install_hook_group(
+            stack.blocks,
+            DIT_COMPONENT,
+            use_dit_mmap=self._component_mmap_eligible(component),
+            use_allgather_mmap=self._component_allgather_mmap_eligible(component),
+        )
 
     def _prepare_dit_non_block_modules(
         self,
@@ -2251,7 +2765,12 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 logger.info("All blocks for %s are resident; no streaming hooks required", component.path)
                 continue
 
-            self._install_hook_group(streaming, DIT_COMPONENT, use_dit_mmap=self._component_mmap_eligible(component))
+            self._install_hook_group(
+                streaming,
+                DIT_COMPONENT,
+                use_dit_mmap=self._component_mmap_eligible(component),
+                use_allgather_mmap=self._component_allgather_mmap_eligible(component),
+            )
         if self._resident_blocks:
             if len(resident_eligibility) > 1:
                 # Residents with different host backings cannot share one
@@ -2309,23 +2828,30 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 sum(size for _, size in packed_hooks) / 1024**3,
             )
         allgather_hooks = [hook for hook in all_hooks if hook.dp_size > 1]
-        mmap_hooks = [hook for hook in all_hooks if hook.rank_local_mmap]
+        self._using_allgather_mmap = any(hook.allgather_mmap for hook in all_hooks)
+        mmap_hooks = [hook for hook in all_hooks if hook.rank_local_mmap or hook.allgather_mmap]
         unified_shard_buffers = self._allocate_shared_shard_buffers(allgather_hooks) if allgather_hooks else None
         unified_cpu_staging = None
         cpu_staging_events = None
-        if self._using_rank_local_mmap and not self._using_registered_mmap:
+        if (self._using_rank_local_mmap and not self._using_registered_mmap) or self._using_allgather_mmap:
+            staging_hooks = [hook for hook in mmap_hooks if hook.allgather_mmap or not self._using_registered_mmap]
+            staging_resident = (
+                self._resident_layer_group
+                if self._resident_layer_group is not None
+                and self._resident_layer_group.rank_local_mmap
+                and not self._using_registered_mmap
+                else None
+            )
             unified_cpu_staging = self._allocate_shared_cpu_staging_buffers(
-                mmap_hooks,
-                self._resident_layer_group,
+                staging_hooks,
+                staging_resident,
             )
             cpu_staging_events = [None, None]
-            if self._resident_layer_group is not None:
-                # Resident and streamed layers execute in the same stage and
-                # reuse the same host slots. Events serialize slot reuse.
-                self._resident_layer_group._cpu_staging_buffers = [
+            if staging_resident is not None:
+                staging_resident._cpu_staging_buffers = [
                     buffers for buffers in unified_cpu_staging if buffers is not None
                 ]
-                self._resident_layer_group._cpu_staging_events = cpu_staging_events
+                staging_resident._cpu_staging_events = cpu_staging_events
 
         # Shared slot-group tracker: _shared_slot_group[slot] = group_id
         # that last wrote to that slot.  Group-first hooks use this to
@@ -2339,7 +2865,11 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 hook._owns_buffers = False
                 if unified_shard_buffers is not None and hook.dp_size > 1:
                     hook.gpu_shard_buffers = unified_shard_buffers
-                if hook.rank_local_mmap and unified_cpu_staging is not None and cpu_staging_events is not None:
+                if (
+                    (hook.rank_local_mmap or hook.allgather_mmap)
+                    and unified_cpu_staging is not None
+                    and cpu_staging_events is not None
+                ):
                     hook.cpu_staging_buffers = unified_cpu_staging
                     hook.cpu_staging_events = cpu_staging_events
                 hook._group_id = group_idx
@@ -2368,10 +2898,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
 
         self.enabled = True
 
-        if self._using_mmap and not self._using_rank_local_mmap:
-            # AllGather mode copied each rank's persistent shard, so the source
-            # mappings are no longer needed. Rank-local mode retains them as
-            # the node-shared host master until disable().
+        if self._using_mmap and not self._using_rank_local_mmap and not self._using_allgather_mmap:
             self._release_mmap_handles()
 
         self._cleanup_after_loading()
@@ -2474,33 +3001,66 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 "recreate the backend and reload the pipeline before retrying"
             )
 
-        collective_error = None
+        collective_error: Exception | None = None
+        writeback_error: Exception | None = None
         if restore_allgather_weights:
-            # Run collective-bearing restores before any rank-local operation:
-            # a local failure must never keep this rank out of a later AllGather.
-            collective_error = run_cleanup_steps(
-                ("restoring an AllGather block", hook.restore_next_block_to_cpu) for hook in allgather_hooks
-            )
+            for hook in allgather_hooks:
+                try:
+                    hook.restore_next_block_to_cpu()
+                except Exception as exc:
+                    if getattr(hook, "_last_restore_completed_collectives", False) is True:
+                        logger.exception("Cleanup failed while writing restored AllGather block to CPU")
+                        if writeback_error is None:
+                            writeback_error = exc
+                    else:
+                        logger.exception("Cleanup failed while restoring an AllGather block")
+                        collective_error = exc
+                        break
+            if collective_error is None:
+                sync_hook = next(
+                    (
+                        hook
+                        for hook in allgather_hooks
+                        if getattr(hook, "_sync_restore_staging", False) is True and hook.dp_group is not None
+                    ),
+                    None,
+                )
+                if sync_hook is not None:
+                    try:
+                        if sync_hook._exchange_restore_status(writeback_error is not None):
+                            collective_error = (
+                                writeback_error
+                                if writeback_error is not None
+                                else RuntimeError("Peer rank failed while writing restored AllGather block to CPU")
+                            )
+                    except Exception as exc:
+                        logger.exception("Cleanup failed while synchronizing AllGather CPU writeback status")
+                        collective_error = writeback_error or exc
+            if collective_error is None and writeback_error is not None:
+                collective_error = writeback_error
         rank_local_error = None
         if restore_host_weights:
             rank_local_error = run_cleanup_steps(
                 ("restoring a rank-local block", hook.restore_next_block_to_cpu) for hook in rank_local_hooks
             )
-        removal_error = run_cleanup_steps(
-            (
-                "removing a distributed block hook",
-                partial(remove_distributed_block_hook, block),
+        removal_error = None
+        encoder_error = None
+        if collective_error is None:
+            removal_error = run_cleanup_steps(
+                (
+                    "removing a distributed block hook",
+                    partial(remove_distributed_block_hook, block),
+                )
+                for blocks in self._blocks
+                for block in blocks
             )
-            for blocks in self._blocks
-            for block in blocks
-        )
-        encoder_error = run_cleanup_steps(
-            (
-                "clearing distributed encoder state",
-                partial(clear_encoder_layerwise_state, module),
+            encoder_error = run_cleanup_steps(
+                (
+                    "clearing distributed encoder state",
+                    partial(clear_encoder_layerwise_state, module),
+                )
+                for module in self._encoder_modules
             )
-            for module in self._encoder_modules
-        )
 
         resident_error = None
         if restore_host_weights and self._resident_layer_group is not None:
@@ -2538,6 +3098,9 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         if cleanup_error is not None:
             raise cleanup_error
 
+        for hook in chain.from_iterable(self._all_hook_groups):
+            hook._release_retained_sources()
+
         release_error = run_cleanup_steps([("releasing DLO mmap handles", self._release_mmap_handles)])
 
         self._blocks.clear()
@@ -2554,6 +3117,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         self._pack_rank_local_bf16 = False
         self._using_mmap = False
         self._using_rank_local_mmap = False
+        self._using_allgather_mmap = False
         self._using_registered_mmap = False
         self.enabled = False
         logger.info("Distributed layer-wise offloading disabled")
@@ -2620,12 +3184,19 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         hooks: list[DistributedLayerwiseOffloadHook],
         resident_group: PinnedResidentLayerGroup | None = None,
     ) -> list[dict[torch.dtype, torch.Tensor] | None]:
-        """Allocate two bounded host slots for rank-local mmap -> device copies."""
+        """Allocate two bounded host slots for mmap -> device staging."""
         max_sizes: dict[torch.dtype, int] = {}
         for hook in hooks:
-            for dtype, metas in hook.metadata.items():
-                total = sum(meta["numel"] for meta in metas)
-                max_sizes[dtype] = max(max_sizes.get(dtype, 0), total)
+            if hook.allgather_mmap and hook.manifest is not None:
+                for dtype_manifest in hook.manifest.dtypes:
+                    max_sizes[dtype_manifest.dtype] = max(
+                        max_sizes.get(dtype_manifest.dtype, 0),
+                        dtype_manifest.local_numel,
+                    )
+            else:
+                for dtype, metas in hook.metadata.items():
+                    total = sum(meta["numel"] for meta in metas)
+                    max_sizes[dtype] = max(max_sizes.get(dtype, 0), total)
         if resident_group is not None:
             for state in resident_group._states:
                 for dtype, metas in state["metadata"].items():
@@ -2647,7 +3218,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             shared_staging[slot] = buffers
 
         logger.info(
-            "Allocated 2 shared host staging buffers for rank-local mmap (max block size: %s, pinned=%s)",
+            "Allocated 2 shared host staging buffers for mmap staging (max slot size: %s, pinned=%s)",
             {str(k): f"{v * _dtype_size(k) / 1024 / 1024:.1f}MB" for k, v in max_sizes.items()},
             pin_memory,
         )

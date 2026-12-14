@@ -266,12 +266,16 @@ With direct checkpoint mmap, the loader:
 6. preserves `post_load_weights()` and `validate_loaded_weights()` lifecycle
    hooks.
 
-For a DiT using `allgather` with a group larger than one, each process copies
-only its persistent shard and then releases the source mapping. For a DiT using
-`rank-local`, each process keeps the mapping open and packs complete blocks
-through two bounded pinned staging slots. Processes mapping the same files on
-one node share the immutable pages; rank-local transfer still performs a
-complete-block H2D copy in each process.
+For a DiT using `allgather` with a group larger than one, `pin_memory=true`
+copies each process's persistent shard and releases the source mapping, whereas
+`pin_memory=false` retains the mapping and repacks one local block shard at a
+time through two bounded unpinned host staging slots (trading per-prefetch host
+repacking and synchronous host-to-device copies for lower private host memory).
+For a DiT using `rank-local`, each
+process keeps the mapping open and packs complete blocks through two bounded
+host staging slots. Processes mapping the same files on one node share the
+immutable pages; rank-local transfer still performs a complete-block H2D copy in
+each process.
 
 When the effective DLO group size is one, `weight_transfer="allgather"` does not
 perform a collective and uses the same rank-local transfer behavior.

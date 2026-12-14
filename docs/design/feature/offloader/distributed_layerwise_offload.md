@@ -129,11 +129,15 @@ checkpoint adapter beside the ordinary loader.
 
 ### AllGather path
 
-For a component configured with `weight_transfer="allgather"`, each rank stores approximately
-`1 / group_size` of each streamable block in pinned host memory. The next
-block's shard is copied to a device buffer and reconstructed with
+For a component configured with `weight_transfer="allgather"`, each rank
+transfers approximately `1 / group_size` of each streamable block from host
+memory (either persistent per-block shards or, when `pin_cpu_memory=False` with
+direct checkpoint mmap, two bounded host staging slots backed by shared file
+mappings). When host shards are pinned (`pin_cpu_memory=True`), the next
+block's shard is copied asynchronously to a device buffer and reconstructed with
 `all_gather_into_tensor` on a communication stream while the current block is
-executing.
+executing; unpinned mmap-staged host shards use synchronous host-to-device copies
+(`non_blocking=False`) before the AllGather collective.
 
 Weights are packed into chunk-major rank shards. `dlo_chunk_size_mb` (default
 64 MiB) bounds each collective, allowing the next chunk's host-to-device copy
@@ -159,10 +163,18 @@ Buffers:    [current slot]       [prefetch slot]       [current slot]
 The backend uses two shared device buffers, so accelerator weight residency is
 bounded by the largest streamed blocks rather than the complete model.
 
-When direct checkpoint mmap is selected, the checkpoint mappings are only the
-source used to prepare each rank's persistent shard. They can be closed after
-shard preparation. Across the AllGather group, those private shards total
-approximately one runtime model copy.
+When direct checkpoint mmap is selected with `pin_cpu_memory=True`, the
+checkpoint mappings are only the source used to prepare each rank's persistent
+pinned shard and are closed after shard preparation; across the AllGather
+group, those private shards total approximately one runtime model copy. When
+`pin_cpu_memory=False`, each rank retains the shared read-only checkpoint
+mappings until `disable()` or `shutdown()` and copies precompiled local shard
+slices on demand through two bounded unpinned host staging buffers (with
+transforms that cannot compile into bounded contiguous slice runs retaining a
+pre-sliced rank-local fallback shard at setup time so runtime staging avoids
+temporary weight allocations), trading host staging copies and synchronous
+host-to-device copies (`non_blocking=False`) for lower per-process private host
+memory.
 
 An effective DLO group size of one performs no collective; it follows the
 rank-local transfer path described below.
