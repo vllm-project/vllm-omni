@@ -82,6 +82,12 @@ def _render(changed_files: list[str]) -> str:
             "nightly-omni-performance-async-chunk",
             "image-build-a3",
         ),
+        (
+            NPU_BOOTSTRAP_STEPS,
+            "/ci-npu nightly-diffusion-x2v-minimax-h3-ref2va-a5",
+            "nightly-diffusion-x2v-minimax-h3-ref2va-a5",
+            "image-build-a5",
+        ),
         (NPU_BOOTSTRAP_STEPS, "/ci-npu lingbot-npu-nightly-accuracy", None, None),
         (NPU_BOOTSTRAP_STEPS, "/ci-cuda ready-platforms-test", None, None),
     ],
@@ -231,14 +237,14 @@ def _comment_upload(
             NPU_BOOTSTRAP_STEPS,
             "/ci-npu nightly-test",
             "nightly",
-            {"image-build-a2", "image-build-a3"},
+            {"image-build-a2", "image-build-a3", "image-build-a5"},
             set(),
         ),
         (
             NPU_BOOTSTRAP_STEPS,
             "/ci-npu nightly",
             "nightly",
-            {"image-build-a2", "image-build-a3"},
+            {"image-build-a2", "image-build-a3", "image-build-a5"},
             set(),
         ),
     ],
@@ -301,7 +307,7 @@ def test_comment_tier_upload(monkeypatch, bootstrap, body, tier, image_keys, for
         assert ":card_index_dividers: E2E Tests" not in uploaded_groups
 
 
-def _leaf_labels(steps: list) -> list[str]:
+def _leaf_labels(steps: list | None) -> list[str]:
     labels: list[str] = []
     for step in steps or []:
         if not isinstance(step, dict):
@@ -316,7 +322,7 @@ def _leaf_labels(steps: list) -> list[str]:
 
 
 def test_comment_ready_keeps_ready_label_group():
-    steps = [
+    steps: list[dict] = [
         {"group": "Ready", "if": 'build.pull_request.labels includes "ready"', "steps": [{"command": "pytest"}]},
         {"group": "Scheduled", "if": 'build.env("WEEKLY") == "1"', "steps": [{"command": "pytest"}]},
         {"group": "Different label", "if": 'build.pull_request.labels includes "ready-test"', "steps": []},
