@@ -606,6 +606,9 @@ def _conv_verdict_key(conv: nn.Module, x: torch.Tensor, cache_frames: int) -> tu
         conv.weight.stride(),
         torch.get_autocast_dtype(x.device.type) if autocast else None,
         torch.backends.cudnn.allow_tf32,
+        # torch-npu's counterpart of ``cudnn.allow_tf32``: it changes conv rounding,
+        # so a verdict must not survive a toggle. ``None`` off Ascend.
+        getattr(getattr(getattr(torch, "npu", None), "conv", None), "allow_hf32", None),
         torch.backends.cudnn.enabled,
         torch.backends.cudnn.deterministic,
         torch.backends.cudnn.benchmark,

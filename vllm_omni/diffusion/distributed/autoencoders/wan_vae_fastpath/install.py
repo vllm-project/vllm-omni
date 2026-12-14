@@ -172,7 +172,7 @@ def install_wan_vae_fastpath(
     vae: nn.Module,
     *,
     level: str = "lossless",
-    npu_spatial_padding_only: bool | None = None,
+    spatial_padding_only: bool = False,
 ) -> WanVaeFastPathReport:
     """Install the decoder fast path on one loaded Wan-family VAE (see :mod:`.families`). Idempotent.
 
@@ -180,6 +180,11 @@ def install_wan_vae_fastpath(
       * ``"off"``: do nothing.
       * ``"lossless"``: bind the bit-exact replacement forwards (Tier 1).
       * ``"channels_last"``: Tier 1 plus channels-last conv weights (not bit-exact).
+
+    ``spatial_padding_only`` forces the internal causal-Conv3D spatial padding as the
+    only rewrite, even when the VAE is still on CPU. A VAE already resident on an
+    Ascend device takes that path regardless, so this only adds the mode; it cannot
+    turn it off.
 
     The installer refuses unregistered Wan-family VAEs.
     Active multi-GPU spatial decode defers installation until its halo wrappers
@@ -226,8 +231,8 @@ def install_wan_vae_fastpath(
     device = next((p.device for p in decoder.parameters()), torch.device("cpu"))
     # The family entry point supplies the platform because installation can happen
     # before a VAE is moved off CPU. Direct callers retain device-based detection.
-    use_npu_spatial_padding_only = device.type == "npu" or npu_spatial_padding_only is True
-    if use_npu_spatial_padding_only:
+    use_spatial_padding_only = device.type == "npu" or spatial_padding_only
+    if use_spatial_padding_only:
         if level == "channels_last":
             return _skip(level, "channels_last is only supported on CUDA and XPU")
         if family is not fam.WAN:
@@ -239,7 +244,7 @@ def install_wan_vae_fastpath(
         modules.append(("post_quant_conv", post_quant_conv))
     replacements: Mapping[type[nn.Module], Callable[..., Any]] = (
         {family.causal_conv: forwards.causal_conv_forward}
-        if use_npu_spatial_padding_only
+        if use_spatial_padding_only
         else _decoder_replacements(family, level)
     )
     bindings: list[tuple[nn.Module, Callable[..., Any]]] = []
@@ -249,14 +254,14 @@ def install_wan_vae_fastpath(
         replacement = replacements.get(type(module))
         if spatial and module is decoder:
             replacement = None  # Preserve the split/halo/gather execution boundary.
-        if not use_npu_spatial_padding_only and forwards.is_diffusers_rms_norm(module):
+        if not use_spatial_padding_only and forwards.is_diffusers_rms_norm(module):
             replacement = forwards.rms_norm_forward
             bypassed.add(module)
         if replacement is not None:
             bindings.append((module, replacement))
         if isinstance(module, (nn.Conv2d, nn.Conv3d)):
             convs.append(module)
-        if not use_npu_spatial_padding_only:
+        if not use_spatial_padding_only:
             if type(module) in (family.resample, family.dup_up, nn.SiLU) or (
                 type(module) is family.causal_conv and module is not post_quant_conv
             ):

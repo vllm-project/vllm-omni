@@ -36,7 +36,7 @@ class WanFamilyVaeFastPath:
         package = importlib.import_module(__package__)
         # The platform comes from the context: at load time the VAE can still be on CPU.
         platform = ctx.platform
-        is_npu = platform is not None and not (platform.is_cuda() or platform.is_xpu()) and bool(platform.is_npu())
+        is_npu = platform is not None and platform.is_npu()
         if component == "decoder":
             # LingBot-World installs its own spatial decoder before registry discovery.
             if (
@@ -48,7 +48,7 @@ class WanFamilyVaeFastPath:
                     level=level, installed=False, reason="pipeline owns spatial decoder"
                 )
             if is_npu:
-                return package.install_wan_vae_fastpath(vae, level=level, npu_spatial_padding_only=True)
+                return package.install_wan_vae_fastpath(vae, level=level, spatial_padding_only=True)
             return package.install_wan_vae_fastpath(vae, level=level)
         if component == "encoder":
             if is_npu:

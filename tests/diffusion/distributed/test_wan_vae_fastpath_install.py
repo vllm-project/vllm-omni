@@ -754,7 +754,10 @@ def test_single_gpu_spatial_fallback_preserves_fastpath(mocker, level, parallel_
     # Also cover a multi-rank request whose actual process group has one rank.
     mocker.patch("torch.distributed.is_initialized", return_value=True)
     mocker.patch("torch.distributed.get_world_size", return_value=1)
-    mocker.patch.object(registry_module, "current_omni_platform").is_cuda.return_value = True
+    platform = mocker.patch.object(registry_module, "current_omni_platform")
+    platform.is_cuda.return_value = True
+    # Spell out the negative too: a bare Mock answers every is_*() truthily.
+    platform.is_npu.return_value = False
     config = SimpleNamespace() if level is None else SimpleNamespace(vae_fast_path=level)
     registry_module._apply_vae_fast_paths_if_enabled(_StubPipeline(vae), config)
     selected = "lossless" if level is None else level

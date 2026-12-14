@@ -407,7 +407,7 @@ def main() -> None:
             f"--vae-patch-parallel-size {args.vae_patch_parallel_size} needs torchrun with at least that many "
             f"processes (WORLD_SIZE={world_size})"
         )
-    device = torch.device(accelerator.type, torch.accelerator.current_device_index()) if world_size > 1 else accelerator
+    device = torch.device(accelerator.type, torch.accelerator.current_device_index())
     dtype = DTYPES[args.dtype]
     if args.first_frame_ablation:
         if accelerator.type not in ("cuda", "xpu"):
@@ -423,6 +423,7 @@ def main() -> None:
             raise SystemExit(f"unknown fast-path level {level!r}; choose from {VAE_FAST_PATH_LEVELS}")
     if "off" not in levels:
         levels = ["off", *levels]
+
     if rank == 0:
         parallel_desc = f" vae_parallel={args.vae_parallel_mode}x{args.vae_patch_parallel_size}" if parallel else ""
         print(
