@@ -591,6 +591,124 @@ def test_response_create_marker_is_consumed_once_per_unit(initially_ended):
     assert state.current_turn_ended is False
 
 
+# ---- allow_speech_interruption: speech-gated listen yielding ----
+
+
+def _sample_listen(state, payload: dict[str, object]) -> int:
+    """One decode step that draws ``<|listen|>`` on ``payload``: the accepted token after the rewrite."""
+    model = _policy_model_with_state(state)
+    model.prepare_duplex_sampling(torch.zeros(1, VOCAB), None, rows=(_policy_row(payload),))
+    model._record_minicpmo45_duplex_generation_token(0, LISTEN)
+    token = model._finalize_minicpmo45_native_duplex_sample(0, LISTEN, TOKEN_IDS)
+    model._record_minicpmo45_duplex_terminator(0, token, TOKEN_IDS)
+    return token
+
+
+@pytest.mark.parametrize(
+    ("state_kwargs", "payload", "kept"),
+    [
+        ({}, {"type": "audio", "is_speech": True}, False),
+        ({"keep_listen_on_speech": True}, {"type": "audio", "is_speech": True}, True),
+        ({"keep_listen_on_speech": True}, {"type": "audio", "is_speech": False}, False),
+        # The engine's silence continuation carries no ``is_speech`` key.
+        ({"keep_listen_on_speech": True}, {"type": "audio", "audio": "", "format": "pcm_f32le"}, False),
+    ],
+    ids=["off-speech", "on-speech", "on-silent", "on-engine-silence"],
+)
+def test_only_an_opted_in_session_keeps_a_listen_on_a_speech_unit(state_kwargs, payload, kept):
+    state = _MiniCPMO45Stage0SessionState(session_id="s0", current_turn_ended=False, **state_kwargs)
+    assert _sample_listen(state, payload) == (LISTEN if kept else TOKEN_IDS["tts_bos_token_id"])
+    assert state.current_turn_ended is kept
+    assert state.pending_speech_response_open is False
+
+
+@pytest.mark.parametrize("post_idle", [True, False], ids=["post-idle", "explicit-reply"])
+def test_opt_in_keeps_the_pending_speech_rewrite_on_a_non_speech_unit(post_idle):
+    state = _MiniCPMO45Stage0SessionState(
+        session_id="s0", keep_listen_on_speech=True, pending_speech_context=True, idle_reply_due=post_idle
+    )
+    assert _sample_listen(state, {} if post_idle else {"_native_explicit_reply": True}) == TOKEN_IDS["tts_bos_token_id"]
+    assert not state.current_turn_ended and state.pending_speech_response_open
+
+
+def test_opt_in_keeps_the_listen_when_an_explicit_reply_unit_carries_user_speech():
+    """A final speech-carrying append under a precreated response: the speech gate wins over the explicit-reply rewrite."""
+    state = _MiniCPMO45Stage0SessionState(
+        session_id="s0", keep_listen_on_speech=True, pending_speech_context=True, idle_reply_due=False
+    )
+    assert _sample_listen(state, {"_native_explicit_reply": True, "is_speech": True}) == TOKEN_IDS["listen_token_id"]
+    assert state.current_turn_ended
+
+
+def _listen_step(monkeypatch, state, payload: dict[str, object], *, deferred: bool, winner: int = LISTEN):
+    """One greedy Stage-0 step that draws ``winner`` on ``payload`` through the chosen sampler path."""
+    model = _policy_model_with_state(state)
+    if not deferred:
+        monkeypatch.setattr(model, "_sample_minicpmo45_native_duplex_rows_deferred", lambda *a, **k: None)
+    logits = torch.full((1, VOCAB), -100.0)
+    logits[0, winner] = 100.0
+    model.prepare_duplex_sampling(logits, None, rows=(_policy_row(payload),))
+    md = SimpleNamespace(
+        all_greedy=True,
+        generators={0: torch.Generator().manual_seed(0)},
+        output_token_ids=[[]],
+        temperature=torch.tensor([0.0]),
+        top_k=torch.tensor([0]),
+        top_p=torch.tensor([1.0]),
+    )
+    output = model._sample_minicpmo45_native_duplex_stage0(logits, md, duplex_rows=[0])
+    return model, output.sampled_token_ids.item()
+
+
+@pytest.mark.parametrize("deferred", [False, True], ids=["sync", "deferred"])
+@pytest.mark.parametrize(
+    ("state_kwargs", "payload", "kept"),
+    [
+        ({"keep_listen_on_speech": True}, {"type": "audio", "is_speech": True}, True),
+        ({}, {"type": "audio", "is_speech": True}, False),
+        ({"keep_listen_on_speech": True}, {"type": "audio", "is_speech": False}, False),
+    ],
+    ids=["kept-speech", "opted-out", "silent-unit"],
+)
+def test_the_step_flag_marks_a_unit_whose_listen_is_kept(monkeypatch, deferred, state_kwargs, payload, kept):
+    state = _MiniCPMO45Stage0SessionState(session_id="s0", current_turn_ended=False, **state_kwargs)
+    model, token = _listen_step(monkeypatch, state, payload, deferred=deferred)
+    assert token == (LISTEN if kept else TOKEN_IDS["tts_bos_token_id"])
+    assert state.keep_listen_this_step is kept
+    state.keep_listen_this_step = False
+    model._commit_minicpmo45_duplex_pending_samples()
+    assert state.keep_listen_this_step is False
+    assert state.current_turn_ended is kept
+
+
+@pytest.mark.parametrize("deferred", [False, True], ids=["sync", "deferred"])
+def test_an_idle_speech_listen_is_kept_but_not_a_yield(monkeypatch, deferred):
+    # Nothing continues an ended turn, so the listen is no yield.
+    state = _MiniCPMO45Stage0SessionState(session_id="s0", current_turn_ended=True, keep_listen_on_speech=True)
+    model, token = _listen_step(monkeypatch, state, {"type": "audio", "is_speech": True}, deferred=deferred)
+    assert token == LISTEN
+    assert state.keep_listen_this_step is False
+    assert state.current_turn_ended is True
+
+
+@pytest.mark.parametrize("deferred", [False, True], ids=["sync", "deferred"])
+def test_a_forced_listen_is_not_a_speech_yield(monkeypatch, deferred):
+    state = _MiniCPMO45Stage0SessionState(session_id="s0", current_turn_ended=False, keep_listen_on_speech=True)
+    payload = {"type": "audio", "is_speech": True, "force_listen": True}
+    model, token = _listen_step(monkeypatch, state, payload, deferred=deferred)
+    assert token == LISTEN
+    assert state.keep_listen_this_step is False
+
+
+@pytest.mark.parametrize("deferred", [False, True], ids=["sync", "deferred"])
+def test_the_step_flag_is_true_whatever_the_step_draws_and_the_data_plane_needs_the_listen(monkeypatch, deferred):
+    state = _MiniCPMO45Stage0SessionState(session_id="s0", current_turn_ended=False, keep_listen_on_speech=True)
+    model, token = _listen_step(monkeypatch, state, {"type": "audio", "is_speech": True}, deferred=deferred, winner=39)
+    assert token == 39
+    assert state.keep_listen_this_step is True
+    assert state.current_turn_ended is False
+
+
 # ---- listen_prob_scale / listen_top_k (the released StreamDecoder knobs) ----
 
 
