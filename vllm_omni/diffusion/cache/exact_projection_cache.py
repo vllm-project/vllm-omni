@@ -44,6 +44,13 @@ class ExactProjectionCache:
             raise ValueError("Projection cache budget must be a nonnegative byte count")
         self.max_bytes = max_bytes
         self._entries: dict[tuple[Any, str, tuple[Any, ...]], tuple[Any, torch.Tensor, int]] = {}
+        self._step_entries: dict[
+            Any,
+            dict[tuple[str, tuple[Any, ...]], tuple[weakref.ref[nn.Module], tuple[Any, ...], torch.Tensor]],
+        ] = {}
+        self._active_step: (
+            dict[tuple[str, tuple[Any, ...]], tuple[weakref.ref[nn.Module], tuple[Any, ...], torch.Tensor]] | None
+        ) = None
         self._bytes = 0
         self._input: weakref.ReferenceType[torch.Tensor] | None = None
         self._key: Any | None = None
@@ -51,6 +58,8 @@ class ExactProjectionCache:
 
     def clear(self) -> None:
         self._entries.clear()
+        self._step_entries.clear()
+        self._active_step = None
         self._bytes = 0
         self._input = None
         self._key = None
@@ -75,10 +84,38 @@ class ExactProjectionCache:
             key = digest
         self._input = None
         self._key = None
+        self._active_step = None
         if not self.max_bytes or torch.is_grad_enabled() or torch.compiler.is_compiling():
             return
         self._key = key if key is not None else tensor_digest(embedding)
         self._input = weakref.ref(embedding)
+        step_map = self._step_entries.get(self._key)
+        ready = bool(step_map)
+        if ready:
+            assert step_map is not None
+            try:
+                for (name, settings), (mod_ref, sig, _) in step_map.items():
+                    mod = mod_ref()
+                    cached = self._entries.get((self._key, name, settings))
+                    if (
+                        mod is None
+                        or cached is None
+                        or cached[0] != sig
+                        or self._has_forward_hooks(mod)
+                        or self._signature(mod) != sig
+                    ):
+                        ready = False
+                        break
+            except RuntimeError:
+                ready = False
+        from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
+
+        world_size = get_tensor_model_parallel_world_size()
+        if world_size > 1 and self._step_entries:
+            vote = torch.tensor([int(ready)], device=embedding.device, dtype=torch.int32)
+            ready = int(get_tp_group().all_reduce(vote).item()) == world_size
+        if ready:
+            self._active_step = step_map
 
     @staticmethod
     def _numerical_settings(device_type: str) -> tuple[Any, ...]:
@@ -135,7 +172,8 @@ class ExactProjectionCache:
             or self._input() is not embedding
         ):
             return compute()
-        key = self._key, name, self._numerical_settings(embedding.device.type)
+        settings = self._numerical_settings(embedding.device.type)
+        key = self._key, name, settings
         signature: tuple[Any, ...] | None
         try:
             signature = self._signature(module)
@@ -147,6 +185,15 @@ class ExactProjectionCache:
             # Inference tensors without version counters cannot establish that
             # weights stayed unchanged. Still participate in the TP vote.
             signature = None
+        active = self._active_step
+        if active is not None:
+            step_entry = active.get((name, settings))
+            if step_entry is not None and signature is not None:
+                mod_ref, step_sig, step_val = step_entry
+                if mod_ref() is module and step_sig == signature:
+                    self.hits += 1
+                    return step_val
+            self._active_step = None
         cached = self._entries.get(key)
         hit = signature is not None and cached is not None and cached[0] == signature
         from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
@@ -158,6 +205,8 @@ class ExactProjectionCache:
         if hit:
             assert cached is not None
             self.hits += 1
+            if signature is not None:
+                self._record_step_entry(key, module, signature, cached[1])
             return cached[1]
         self.misses += 1
         value = (
@@ -165,26 +214,53 @@ class ExactProjectionCache:
         )
         if value is None:
             value = compute()
-        self._store(key, signature, value)
+        self._store(key, signature, value, module=module)
         return value
+
+    def _record_step_entry(
+        self,
+        key: tuple[Any, str, tuple[Any, ...]],
+        module: nn.Module,
+        signature: tuple[Any, ...],
+        owned_value: torch.Tensor,
+    ) -> None:
+        step_key, name, settings = key
+        step_map = self._step_entries.get(step_key)
+        if step_map is None:
+            if len(self._step_entries) >= 64:
+                return
+            step_map = {}
+            self._step_entries[step_key] = step_map
+        step_map[(name, settings)] = (weakref.ref(module), signature, owned_value)
 
     def _store(
         self,
         key: tuple[Any, str, tuple[Any, ...]],
         signature: tuple[Any, ...] | None,
         value: torch.Tensor,
+        *,
+        module: nn.Module | None = None,
     ) -> None:
         previous = self._entries.pop(key, None)
         if previous is not None:
             self._bytes -= previous[2]
+        step_key, name, settings = key
+        step_map = self._step_entries.get(step_key)
+        if step_map is not None:
+            step_map.pop((name, settings), None)
+            if not step_map:
+                self._step_entries.pop(step_key, None)
         size = value.numel() * value.element_size()
         if signature is not None and self._bytes + size <= self.max_bytes:
             # Retain a reusable subset when a long denoising schedule exceeds
             # the budget. LRU would evict every entry before the next request
             # reaches it, producing zero hits for a repeated cyclic schedule.
             # Own the cached storage even if a provider returns workspace views.
-            self._entries[key] = (signature, value.detach().clone(), size)
+            owned = value.detach().clone()
+            self._entries[key] = (signature, owned, size)
             self._bytes += size
+            if module is not None:
+                self._record_step_entry(key, module, signature, owned)
 
     def _lookup_precomputed(self, name: str, embedding: torch.Tensor, signature: Any) -> torch.Tensor | None:
         """Return a validated TP1 projection, or None to execute the original.

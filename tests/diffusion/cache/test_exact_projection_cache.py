@@ -268,3 +268,60 @@ def test_inference_weights_without_versions_use_safe_runtime_path(mocker):
         linear.weight.add_(1)
         assert torch.equal(cache.project("a", linear, x, compute), linear(x))
         assert compute.call_count == 2 and not cache._entries
+
+
+def test_tp_step_level_vote_skips_per_block_all_reduce_syncs(monkeypatch, mocker):
+    import vllm.distributed
+
+    cache = ExactProjectionCache()
+    blocks = [torch.nn.Linear(4, 8) for _ in range(4)]
+    x = torch.ones(1, 4)
+    all_reduce_calls = []
+
+    def fake_all_reduce(t):
+        all_reduce_calls.append(int(t.item()))
+        return torch.tensor([int(t.item()) * 2], dtype=t.dtype, device=t.device)
+
+    monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: SimpleNamespace(all_reduce=fake_all_reduce))
+
+    with torch.no_grad():
+        # Step 1 (cold): 1 all_reduce per block during warmup.
+        cache.prepare(x)
+        for i, blk in enumerate(blocks):
+            out = cache.project(f"b{i}", blk, x, lambda b=blk: b(x))
+            assert torch.equal(out, blk(x))
+        assert len(all_reduce_calls) == len(blocks)
+
+        # Step 2 (warm): only 1 vote in prepare(), zero votes across all 4 blocks!
+        all_reduce_calls.clear()
+        computes = [mocker.Mock(side_effect=lambda b=blk: b(x)) for blk in blocks]
+        cache.prepare(x)
+        assert len(all_reduce_calls) == 1
+        for i, (blk, comp) in enumerate(zip(blocks, computes)):
+            out = cache.project(f"b{i}", blk, x, comp)
+            assert torch.equal(out, blk(x))
+            assert comp.call_count == 0
+        assert len(all_reduce_calls) == 1
+        assert cache.hits == len(blocks)
+
+        # Weight mutation invalidates step fast-hit cleanly via prepare() vote.
+        blocks[2].weight.add_(0.5)
+        all_reduce_calls.clear()
+        cache.prepare(x)
+        assert cache._active_step is None
+        assert len(all_reduce_calls) == 1  # voted not-ready (0)
+        assert torch.equal(cache.project("b2", blocks[2], x, lambda: blocks[2](x)), blocks[2](x))
+        assert len(all_reduce_calls) == 2
+
+        # Hook registration or clear() also invalidates step fast-hit.
+        cache.prepare(x)
+        hook = blocks[0].register_forward_hook(lambda m, args, out: out + 1)
+        try:
+            cache.prepare(x)
+            assert cache._active_step is None
+        finally:
+            hook.remove()
+        cache.clear()
+        assert not cache._step_entries
+        assert cache._active_step is None
