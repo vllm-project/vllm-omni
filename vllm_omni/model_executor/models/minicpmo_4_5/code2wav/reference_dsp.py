@@ -58,7 +58,11 @@ def _reference_constants(device):
 
 
 def reference_dsp_24k(waves, device):
-    wave = _h2d_async(torch.stack(waves), device)
+    return reference_dsp_waveforms(_h2d_async(torch.stack(waves), device))
+
+
+def reference_dsp_waveforms(wave):
+    device = wave.device
     kernel, width, mel_filter, window, povey, kaldi_filter = _reference_constants(device)
     rows, samples = wave.shape
     out_length = (samples * 2 + 2) // 3
