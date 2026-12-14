@@ -6,6 +6,7 @@ import io
 import os
 import wave
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -23,17 +24,15 @@ pytestmark = [pytest.mark.full_model, pytest.mark.slow, pytest.mark.tts]
 MODEL = "meituan-longcat/LongCat-AudioDiT2-AR-2.5B"
 REVISION = "7bf00c25a1e2904e8ab36a2f0d768a0dc0d702e1"
 SERVED_MODEL = "longcat-audiodit2-ar-2.5b"
-CHINESE = "\u96e8\u505c\u4ee5\u540e\uff0c\u6211\u4eec\u6cbf\u7740\u6cb3\u8fb9\u6563\u6b65\u3002"
-REF_TEXT = (
-    "\u5c0f\u5077\u5374\u4e00\u70b9\u4e5f\u4e0d\u6c14\u9981\uff0c\u7ee7\u7eed\u5728\u62bd\u5c49\u91cc\u7ffb\u627e\u3002"
-)
+CHINESE = "雨停以后，我们沿着河边散步。"
+REF_TEXT = "小偷却一点也不气馁，继续在抽屉里翻找。"
 
 
 @pytest.fixture(scope="module", params=["dmdr", "nft"])
 def checkpoint(request: pytest.FixtureRequest) -> Path:
-    pytest.importorskip("longcat_audiodit", reason="Install the pinned LongCat runtime from the A3 recipe")
     root = os.environ.get("LONGCAT_MODEL_ROOT")
     if root is None:
+        pytest.importorskip("longcat_audiodit", reason="Install the pinned LongCat runtime from the A3 recipe")
         root = snapshot_download(
             MODEL,
             revision=REVISION,
@@ -54,10 +53,10 @@ def longcat_server(checkpoint: Path) -> Iterator[OmniServer]:
         yield server
 
 
-def _post(server: OmniServer, **fields: str) -> requests.Response:
+def _post(server: OmniServer, *, seed: int = 1024, **fields: object) -> requests.Response:
     return requests.post(
         f"http://{server.host}:{server.port}/v1/audio/speech",
-        json={"model": SERVED_MODEL, "seed": 1024, "response_format": "wav", **fields},
+        json={"model": SERVED_MODEL, "seed": seed, "response_format": "wav", **fields},
         timeout=480,
     )
 
@@ -97,11 +96,39 @@ def test_bilingual_speech_and_determinism(longcat_server: OmniServer) -> None:
 
 
 @hardware_test(res={"npu": "A3"}, num_cards=1)
+def test_unsupported_controls_return_bad_request(longcat_server: OmniServer) -> None:
+    for fields in (
+        {"speaker_embedding": [0.2, 0.8]},
+        {"extra_params": {"num_inference_steps": 4}},
+        {"extra_params": {"guidance_scale": 0.0}},
+    ):
+        assert _post(longcat_server, input=CHINESE, **fields).status_code == 400
+
+
+@hardware_test(res={"npu": "A3"}, num_cards=1)
+def test_concurrent_seeds_match_serial_outputs(longcat_server: OmniServer) -> None:
+    def render(seed: int) -> bytes:
+        response = _post(longcat_server, input=CHINESE, seed=seed)
+        _assert_wav(response)
+        return response.content
+
+    seeds = (0, 1024)
+    serial = [render(seed) for seed in seeds]
+    assert serial[0] != serial[1]
+    with ThreadPoolExecutor(max_workers=2) as clients:
+        assert list(clients.map(render, seeds)) == serial
+
+
+@hardware_test(res={"npu": "A3"}, num_cards=1)
 def test_voice_cloning_requires_paired_reference(longcat_server: OmniServer, checkpoint: Path) -> None:
-    text = "\u8fd9\u662f\u4e00\u6bb5\u6d4b\u8bd5\u97f3\u9891\u3002"
+    text = "这是一段测试音频。"
     encoded = base64.b64encode((checkpoint.parent / "assets" / "prompt.wav").read_bytes()).decode("ascii")
     audio = f"data:audio/wav;base64,{encoded}"
-    _assert_wav(_post(longcat_server, input=text, ref_audio=audio, ref_text=REF_TEXT))
+    plain = _post(longcat_server, input=text)
+    cloned = _post(longcat_server, input=text, ref_audio=audio, ref_text=REF_TEXT)
+    _assert_wav(plain)
+    _assert_wav(cloned)
+    assert cloned.content != plain.content
     assert _post(longcat_server, input=text, ref_audio=audio).status_code == 400
     assert _post(longcat_server, input=text, ref_text=REF_TEXT).status_code == 400
 

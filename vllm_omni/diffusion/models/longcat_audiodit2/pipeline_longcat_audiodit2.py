@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+"""Load a merged LongCat checkpoint and synthesize one waveform per request."""
+
 from collections.abc import Iterable
 from contextlib import nullcontext
 from pathlib import Path
@@ -24,6 +26,7 @@ def load_longcat_checkpoint(
     checkpoint: str | Path,
     device: torch.device,
 ) -> tuple["LongCatAudioDiT", "PreTrainedTokenizerBase"]:
+    """Restore UMT5 weight sharing and non-persistent RoPE buffers for Transformers 5."""
     path = Path(checkpoint)
     if not (path / "config.json").is_file():
         raise ValueError("Pass a downloaded LongCat-AudioDiT2-AR-2.5B dmdr/ or nft/ checkpoint directory.")
@@ -33,7 +36,7 @@ def load_longcat_checkpoint(
     except ModuleNotFoundError as exc:
         if exc.name != "longcat_audiodit":
             raise
-        raise ImportError("Install the pinned LongCat runtime using the Ascend A3 deployment recipe.") from exc
+        raise ImportError("Install the pinned LongCat runtime using the A3 deployment recipe.") from exc
 
     class LongCatTransformers5(LongCatAudioDiT):
         _tied_weights_keys = {
@@ -54,6 +57,8 @@ def load_longcat_checkpoint(
 
 
 class LongCatAudioDiT2Pipeline(nn.Module):
+    """Run the official LongCat sampler on a single FP32 device."""
+
     support_audio_output = True
     audio_sample_rate = 24000
     dummy_run_num_frames = 0
@@ -67,11 +72,13 @@ class LongCatAudioDiT2Pipeline(nn.Module):
         self.device = get_local_device()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        """Load the local checkpoint via Transformers and report the loaded parameter names."""
         self.model, self.tokenizer = load_longcat_checkpoint(self.checkpoint, self.device)
         return set(dict(self.named_parameters()))
 
     @torch.inference_mode()
     def forward(self, batch: DiffusionRequestBatch) -> list[DiffusionOutput]:
+        """Synthesize text with optional reference audio and a request-local seed."""
         outputs = []
         for request in batch.requests:
             prompt = request.prompt

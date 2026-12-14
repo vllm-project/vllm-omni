@@ -25,6 +25,23 @@ def adapter() -> LongCatAudioDiT2Adapter:
 
 
 @pytest.mark.parametrize(
+    ("fields", "key"),
+    [
+        ({"speaker_embedding": [0.2, 0.8]}, "speaker_embedding"),
+        ({"extra_params": {"num_inference_steps": 4}}, "num_inference_steps"),
+        ({"extra_params": {"guidance_scale": 0.0}}, "guidance_scale"),
+    ],
+)
+def test_unsupported_controls_are_rejected(adapter: LongCatAudioDiT2Adapter, fields: dict, key: str) -> None:
+    error = adapter.validate(OpenAICreateSpeechRequest(input="Hello", **fields))
+    assert error is not None and key in error
+
+
+def test_zero_seed_is_allowed(adapter: LongCatAudioDiT2Adapter) -> None:
+    assert adapter.validate(OpenAICreateSpeechRequest(input="Hello", extra_params={"seed": 0})) is None
+
+
+@pytest.mark.parametrize(
     ("fields", "message"),
     [
         ({"input": " "}, "Input text cannot be empty"),

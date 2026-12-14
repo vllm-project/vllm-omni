@@ -13,6 +13,8 @@ Deploy either the DMDR or NFT checkpoint on A3 in eager FP32. LongCat-AudioDiT2 
 
 Both tasks use `/v1/audio/speech` and accept a request `seed`. Choose the downloaded merged `dmdr/` or `nft/` directory at startup.
 The serving engine assigns a random seed when the request omits it. Pass an explicit seed to reproduce the output.
+Omit `voice` or use `"default"`. The model accepts a reference waveform and transcript for cloning.
+Requests with `speaker_embedding`, `extra_params.num_inference_steps`, or `extra_params.guidance_scale` return HTTP 400.
 
 ## Software environment
 
@@ -53,9 +55,44 @@ curl -f http://127.0.0.1:8000/v1/audio/speech \
 
 For voice cloning, include both `ref_audio` and `ref_text`. Use a WAV URL or a base64 audio data URL for `ref_audio` and the exact spoken transcript for `ref_text`. The server returns a complete WAV in one response.
 
+To clone the sample voice included with the checkpoint, run the following in a second terminal from the download directory.
+
+```bash
+python - <<'PY'
+import base64
+from pathlib import Path
+
+import requests
+
+reference = Path("longcat-audiodit2/assets/prompt.wav").read_bytes()
+response = requests.post(
+    "http://127.0.0.1:8000/v1/audio/speech",
+    json={
+        "model": "longcat-audiodit2",
+        "input": "雨停以后，我们沿着河边散步。",
+        "ref_audio": "data:audio/wav;base64," + base64.b64encode(reference).decode("ascii"),
+        "ref_text": "小偷却一点也不气馁，继续在抽屉里翻找。",
+        "seed": 1024,
+        "response_format": "wav",
+    },
+    timeout=480,
+)
+response.raise_for_status()
+Path("clone.wav").write_bytes(response.content)
+PY
+```
+
 ## Regression tests
 
-Use the same checkpoint root to run the RoPE loading regression and online tests for both variants.
+Run the CPU tests from the repository root with the vLLM-Omni test dependencies and a matching torchaudio installation. They do not load weights.
+
+```bash
+python -m pytest -q tests/entrypoints/openai_api/test_longcat_audiodit2_adapter.py \
+  tests/diffusion/models/test_longcat_audiodit2.py -m cpu --run-level core_model
+```
+
+For the A3 tests, install the pinned runtime above, stop any manual server on the test device, and set `LONGCAT_MODEL_ROOT` to the directory containing `dmdr/`, `nft/`, and `assets/`.
+The suite starts its own server for each checkpoint. It checks weight tying, RoPE, bilingual synthesis, concurrent requests against serial outputs, and cloning with native and 16 kHz references.
 
 ```bash
 LONGCAT_MODEL_ROOT="$PWD/longcat-audiodit2" \
