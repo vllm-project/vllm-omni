@@ -249,3 +249,32 @@ def test_missing_backup_helper_preserves_free_and_shutdown(allocator, allocator_
     assert shutdown_data.cpu_backup_tensor is None
     assert allocator.get_current_usage() == 0
     assert allocator.calls == [("unmap", HANDLE)]
+
+
+@pytest.mark.parametrize("module_helper", ["unmap_and_release", "create_and_map"])
+def test_required_helpers_resolve_independently(allocator, allocator_api, monkeypatch, module_helper):
+    allocator, is_rocm = allocator
+    owner, prefix = allocator_api
+    alternate = cumem_module if prefix else CuMemAllocator
+    alternate_prefix = "" if prefix else "_"
+    hook = getattr(owner, prefix + module_helper)
+    monkeypatch.setattr(
+        alternate,
+        alternate_prefix + module_helper,
+        staticmethod(hook) if alternate_prefix else hook,
+        raising=False,
+    )
+    monkeypatch.delattr(owner, prefix + module_helper)
+    monkeypatch.setattr(CuMemAllocator, "_python_free_callback", lambda self, ptr: None)
+    omni_patch._patch_cumem_free_callback_cuda()
+    unmap, _, _ = omni_patch._cumem_allocator_helpers(cumem_module)
+    allocator.pointer_to_data[PTR] = AllocationData(HANDLE, "weights")
+
+    unmap(allocator._python_free_callback(PTR))
+    expected_handle = EMPTY_HANDLE if is_rocm else HANDLE
+    assert allocator._python_free_callback(PTR) == expected_handle
+    allocator.pointer_to_data[PTR] = AllocationData(HANDLE, "weights")
+    assert omni_patch.release_cumem_allocations_for_shutdown(allocator) == HANDLE[1]
+    assert allocator._python_free_callback(PTR) == expected_handle
+    assert allocator.get_current_usage() == 0
+    assert allocator.calls == ([("unmap", HANDLE)] + ([] if is_rocm else [("map", HANDLE)])) * 2
