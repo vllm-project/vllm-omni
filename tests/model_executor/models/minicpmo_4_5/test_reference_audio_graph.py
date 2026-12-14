@@ -344,11 +344,12 @@ def test_single_runtime_reference_uses_warmed_frontend_or_original_extractor(moc
 
 
 @pytest.mark.cpu
-@pytest.mark.parametrize("max_rows,expected", [(1, [1]), (4, [1, 4])])
-def test_warm_reference_tokenizer_submits_distinct_shapes_on_feature_stream(mocker, max_rows, expected):
+@pytest.mark.parametrize(("hip", "max_rows", "expected"), [(None, 1, [1]), (None, 4, [1, 4]), ("test-rocm", 4, [])])
+def test_warm_reference_tokenizer_submits_distinct_shapes_on_feature_stream(mocker, hip, max_rows, expected):
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import reference_dsp
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav
 
+    mocker.patch.object(torch.version, "hip", hip)
     device = torch.device("cuda")
     feature_stream = object()
     tokenizer = mocker.Mock()
