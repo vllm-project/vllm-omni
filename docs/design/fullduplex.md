@@ -501,6 +501,15 @@ prompt. The configured generation/storage limit remains unchanged;
 length-truncated output is rejected without advancing source coverage.
 Reaching the trigger does not require a full batch to be available.
 
+Qwen formats the original messages retained by the history policy in the same
+way as `full_history`. Consecutive user items form one message, with media
+before text in the final user turn. For example, two camera frames followed
+by a question share one user message. An assistant reply, even an empty one,
+separates turns. Dialogue and visual summaries remain separate reference
+messages before the original items, so the template cannot concatenate a
+summary directly with the current question. This formatting only affects
+model input. Session records and the order of images and audio stay intact.
+
 Built-in visual compression records a short chronological account of observed
 events, interactions and state changes. Both original-frame batches and
 consolidation of earlier visual notes use this contract, retaining source

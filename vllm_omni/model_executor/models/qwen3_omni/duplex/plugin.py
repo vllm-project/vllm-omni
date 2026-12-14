@@ -48,7 +48,11 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import (
     live_audio_bindings,
     select_committed_audio_sources,
 )
-from vllm_omni.model_executor.models.qwen3_omni.duplex.history_runtime import HISTORY_PROMPT, QwenHistoryRuntime
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_runtime import (
+    HISTORY_PROMPT,
+    QwenHistoryRuntime,
+    format_qwen_history,
+)
 from vllm_omni.model_executor.models.qwen3_omni.duplex.session import QwenDuplexSessionState
 from vllm_omni.model_executor.models.qwen3_omni.duplex.tools_utils import (
     ThinkerToolCursor,
@@ -1282,30 +1286,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             parts = [{"type": "text", "text": transcript}]
         return parts
 
-    @staticmethod
-    def format_history(messages):
-        """Merge user items as Qwen's official web_demo.format_history does.
-
-        This is a model-input view, not a mutation of addressable session items.
-        Empty assistant messages remain boundaries for interrupted/unheard turns.
-        """
-        formatted = []
-        pending = []
-        for message in messages:
-            if message.get("role") == "user":
-                content = message.get("content")
-                pending.extend([{"type": "text", "text": content}] if isinstance(content, str) else content or [])
-                continue
-            if pending:
-                formatted.append({"role": "user", "content": pending})
-                pending = []
-            formatted.append(message)
-        if pending:
-            # The official demo puts media before the final turn's instruction.
-            media = [part for part in pending if part.get("type") != "text"]
-            text = [part for part in pending if part.get("type") == "text"]
-            formatted.append({"role": "user", "content": media + text})
-        return formatted
+    format_history = staticmethod(format_qwen_history)
 
     @staticmethod
     def _trim_prompt_images(messages, images, *, max_images=MAX_PROMPT_IMAGES):

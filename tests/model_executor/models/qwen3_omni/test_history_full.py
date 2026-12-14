@@ -761,3 +761,58 @@ def test_original_audio_retention_rejects_missing_pcm_even_when_overflow_can_fit
     assert len(shown["multi_modal_data"].get("audio", ())) == int(not use_view)
     assert len(state.audio_history) == 1
     assert plan(plugin, history, state=state)["multi_modal_data"]["audio"][0][0][0] == 1
+
+
+@pytest.mark.parametrize("previous_answer", [None, "", "Player A"])
+def test_camera_question_uses_full_history_layout_before_compression(previous_answer):
+    history = []
+    for index, color in enumerate(("red", "blue")):
+        frame = image_message(color)
+        frame["content"].insert(0, {"type": "text", "text": f"<{index}.000 seconds>"})
+        history.append(frame)
+        if index == 0 and previous_answer is not None:
+            history.extend(
+                [
+                    {"role": "user", "content": "Who served?"},
+                    {"role": "assistant", "content": previous_answer},
+                ]
+            )
+    history.append({"role": "user", "content": "What is the score?"})
+    original = json.dumps(history)
+    runtime_config = {"instructions": "Use the video."}
+    full = plan(plugin_for("full_history"), history, runtime=runtime_config)
+    plugin = plugin_for("incremental")
+    state = plugin.create_session_state()
+    bind_history(state.history_policy_state, history)
+    actual = plan(plugin, history, state=state, runtime=runtime_config)
+
+    def user_turns(prompt):
+        return [msg["content"] for msg in json.loads(prompt["prompt"]) if msg["role"] == "user"]
+
+    turns = user_turns(actual)
+    assert turns == user_turns(full)
+    assert len(turns) == (1 if previous_answer is None else 2)
+    assert turns[-1][0] == {"type": "image"}
+    assert turns[-1][-1] == {"type": "text", "text": "What is the score?"}
+    assert actual["multi_modal_data"]["image"] == full["multi_modal_data"]["image"]
+    assert json.dumps(history) == original
+
+
+def test_compressed_memory_stays_separate_from_current_frame_and_question():
+    owner = runtime()
+    state = owner.create_state()
+    history = [image_message(), {"role": "user", "content": "What is the score?"}]
+    bind_history(state, history)
+    state.reconcile(history)
+    context = replace(
+        owner.foreground(state, {}), summary="Player A served.", visual_summaries=("Score 15.", "Score 30.")
+    )
+    messages = json.loads(owner.build_foreground(context, {}, 64)["prompt"])
+    assert len(messages) == 4
+    assert messages[0]["content"].endswith("Player A served.")
+    assert messages[1]["content"].endswith("Score 15.")
+    assert messages[2]["content"].endswith("Score 30.")
+    assert messages[3] == {
+        "role": "user",
+        "content": [{"type": "image"}, {"type": "text", "text": "What is the score?"}],
+    }

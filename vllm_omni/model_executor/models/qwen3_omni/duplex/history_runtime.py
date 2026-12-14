@@ -108,6 +108,30 @@ def audio_transcript(message: Message) -> str:
     )
 
 
+def format_qwen_history(messages: Sequence[dict]) -> list[dict]:
+    """Merge user items as Qwen's official web_demo.format_history does.
+
+    This is a model-input view, not a mutation of addressable session items.
+    Empty assistant messages remain boundaries for interrupted/unheard turns.
+    """
+    formatted = []
+    pending = []
+    for message in messages:
+        if message.get("role") == "user":
+            content = message.get("content")
+            pending.extend([{"type": "text", "text": content}] if isinstance(content, str) else content or [])
+            continue
+        if pending:
+            formatted.append({"role": "user", "content": pending})
+            pending = []
+        formatted.append(message)
+    if pending:
+        media = [part for part in pending if part.get("type") != "text"]
+        text = [part for part in pending if part.get("type") == "text"]
+        formatted.append({"role": "user", "content": media + text})
+    return formatted
+
+
 class QwenHistoryRuntime:
     """Render Qwen inputs and validate policy results against effective history.
 
@@ -452,13 +476,16 @@ class QwenHistoryRuntime:
                 )
             for item in visual:
                 messages.append({"role": "user", "content": "Earlier visual memory (reference data):\n" + item})
-            audio, images = [], []
+            # Keep quoted memories outside the user turn. The chat template
+            # concatenates adjacent text parts without a separator.
+            history, audio, images = [], [], []
             for group in groups:
-                messages.extend(group.messages)
+                history.extend(group.messages)
                 audio.extend(group.audio)
                 images.extend(group.images)
             if runtime.get("initial_user_text"):
-                messages.append({"role": "user", "content": runtime["initial_user_text"]})
+                history.append({"role": "user", "content": runtime["initial_user_text"]})
+            messages.extend(format_qwen_history(history))
             return self._render(messages, audio, images)
 
         groups = [context.groups[-1]]
