@@ -36,6 +36,7 @@ from diffusers.video_processor import VideoProcessor
 from PIL import Image
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.distributed.text_encoder_tp import maybe_shard_text_encoder
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.models.interface import (
     SupportAudioOutput,
@@ -252,15 +253,12 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
         "pipeline_parallel_size",
         "ring_degree",
         "allgather_degree",
-        "text_encoder_tp_size",
     ):
         value = getattr(parallel, name, 1)
         if value not in (None, 1):
             unsupported.append(f"{name}={value}")
     if getattr(parallel, "enable_expert_parallel", False):
         unsupported.append("enable_expert_parallel")
-    if od_config.quantization_config is not None:
-        unsupported.append("quantization")
     if unsupported:
         raise ValueError(
             "MAGI-2 Preview uses Ulysses sequence parallelism and MoE-head "
@@ -370,10 +368,68 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
         )
 
 
+def _resolve_magi2_quant_config(od_config: OmniDiffusionConfig, checkpoint_root: str) -> object | None:
+    """Resolve the Preview transformer's quantization config.
+
+    Startup auto-detected metadata describes the checkpoint, not a user
+    policy, and is ignored for resolution. Mirrors the Wan2.2 contract (``resolve_wan_transformer_quant_config``):
+    the per-component CLI config selects the ``transformer`` component and
+    the checkpoint's ``preview/config.json`` is reconciled generically by
+    ``resolve_quant_config_from_disk`` — auto-detect from the checkpoint
+    marker, method-mismatch rejection, serialized-flag upgrade. MAGI-2's
+    quantized trees carry ``is_checkpoint_mxfp4_serialized`` in that file, so
+    pre-quantized checkpoints load offline with no load-time quantization.
+
+    Format support is NOT filtered here — exactly as in Wan2.2, it is
+    enforced where the layers are built: each quant config's
+    ``get_quant_method`` raises for unsupported combinations on MAGI-2's
+    model-owned grouped/MoE layers (e.g. W4A4 grouped layers, serialized
+    int8/mxfp8), and the model wiring validates per format at construction.
+    """
+    from vllm_omni.quantization.component_config import ComponentQuantizationConfig
+    from vllm_omni.quantization.factory import resolve_quant_config_from_disk
+
+    raw_config = getattr(od_config, "quantization_config", None)
+    if getattr(od_config, "quantization_config_is_auto_detected", False):
+        raw_config = None
+    component_config = (
+        raw_config.component_configs.get("transformer", raw_config.default_config)
+        if isinstance(raw_config, ComponentQuantizationConfig)
+        else raw_config
+    )
+    quantization_disabled = isinstance(raw_config, ComponentQuantizationConfig) and component_config is None
+
+    disk_config: dict | str | None = None
+    preview_config_path = Path(checkpoint_root) / "preview" / "config.json"
+    if preview_config_path.is_file():
+        disk_config = json.loads(preview_config_path.read_text()).get("quantization_config")
+    resolved = resolve_quant_config_from_disk(component_config, disk_config)
+    if quantization_disabled and resolved is not None:
+        raise ValueError(
+            "Quantization is disabled for component 'transformer', but its checkpoint "
+            "declares quantization. Use a BF16 checkpoint for this component or enable "
+            "its matching quantization method."
+        )
+    return resolved
+
+
 def _seed_request(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed % (2**32))
     torch.manual_seed(seed)
+
+
+def _resolve_kv_quant_dtype(od_config: OmniDiffusionConfig) -> str | None:
+    """Normalize ``diffusion_kv_cache_dtype`` into the packed-kernel selection.
+
+    ``None``/``auto``/``float``/``""`` all mean "no attention quantization";
+    any other value is passed through for ``Magi2PackedAttentionKernel`` to
+    validate (``mxfp8``/``fp8``/``int8``, else ``NotImplementedError``).
+    """
+    kv_quant_dtype = getattr(od_config, "diffusion_kv_cache_dtype", None)
+    if kv_quant_dtype in ("auto", "float", ""):
+        return None
+    return kv_quant_dtype
 
 
 def _resolve_request_seed(sampling: object) -> int:
@@ -577,6 +633,9 @@ class Magi2Pipeline(
             int(getattr(od_config.parallel_config, "data_parallel_size", 1) or 1)
         )
         self._is_output_rank = self._parallel_group.rank == 0
+        # Qwen3.5 encoder TP: every rank of the TP group holds a shard and encodes in lockstep, so
+        # the output rank no longer has to stage its DiT shard out to make room for the encoder.
+        self._text_encoder_tp = int(getattr(od_config.parallel_config, "text_encoder_tp_size", 1) or 1)
         self._offload_aux_after_use = True
         self._transformer_is_layerwise_offloaded = offload_streams_blocks(od_config)
         self._transformer_is_hsdp = bool(getattr(od_config.parallel_config, "use_hsdp", False))
@@ -592,18 +651,32 @@ class Magi2Pipeline(
             resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
             and resolved_offload.uses_allgather(DIT_COMPONENT)
         )
+        quant_config = _resolve_magi2_quant_config(od_config, self.checkpoint_root)
+        if mmap_dlo and quant_config is not None:
+            raise ValueError(
+                "MAGI-2 quantization requires materialized weights and is "
+                "incompatible with the AllGather mmap DLO path (which binds "
+                "checkpoint tensors as mmap views and cannot run the online "
+                "quantization pass). Use DLO without allgather or the "
+                "resident/layerwise path."
+            )
+        kv_quant_dtype = _resolve_kv_quant_dtype(od_config)
         if mmap_dlo:
             # AllGather DLO binds checkpoint tensors as mmap views and copies
             # only this rank's orthogonal DP shard.  Constructing the 212-GiB
             # Preview transformer on CPU first would defeat that memory model.
             with torch.device("meta"):
-                self.transformer = Magi2PreviewTransformer(MAGI2_PREVIEW_CONFIG)
+                self.transformer = Magi2PreviewTransformer(
+                    MAGI2_PREVIEW_CONFIG, quant_config=quant_config, kv_quant_dtype=kv_quant_dtype
+                )
             # The mmap path is inference-only. Removing autograd ownership here
             # lets the shared DLO backend shard views without a MAGI-specific
             # detach branch.
             self.transformer.requires_grad_(False)
         else:
-            self.transformer = Magi2PreviewTransformer(MAGI2_PREVIEW_CONFIG)
+            self.transformer = Magi2PreviewTransformer(
+                MAGI2_PREVIEW_CONFIG, quant_config=quant_config, kv_quant_dtype=kv_quant_dtype
+            )
         self.data_proxy = Magi2DataProxy()
         self.sampler = Magi2PreviewSampler(
             self.transformer,
@@ -617,11 +690,16 @@ class Magi2Pipeline(
         # TurboVAE decode is the only case that materializes a codec on every
         # rank; Qwen, image VAE, and Oobleck remain output-rank-only.
         with torch.device("cpu"):
-            if self._is_output_rank:
-                text_encoder: nn.Module = Magi2Qwen35TextEncoder(
+            text_encoder: nn.Module = nn.Identity()
+            if self._is_output_rank or self._text_encoder_tp > 1:
+                text_encoder = Magi2Qwen35TextEncoder(
                     str(root / "text_encoder"),
                     dtype=self.dtype,
                 )
+                if self._text_encoder_tp > 1:
+                    # Qwen3.5 has 4 KV heads, so TP8 keeps one whole KV head per rank.
+                    maybe_shard_text_encoder(text_encoder.text_model, od_config, replicate_kv=True)
+            if self._is_output_rank:
                 from vllm_omni.diffusion.models.lance.wan_vae import LanceWanVAE
 
                 image_vae: nn.Module = LanceWanVAE(
@@ -635,7 +713,6 @@ class Magi2Pipeline(
                     dtype=torch.float32,
                 )
             else:
-                text_encoder = nn.Identity()
                 image_vae = nn.Identity()
                 audio_decoder = nn.Identity()
 
@@ -757,6 +834,7 @@ class Magi2Pipeline(
             self._is_output_rank
             and not self._transformer_is_layerwise_offloaded
             and not getattr(self, "_transformer_is_hsdp", False)
+            and self._text_encoder_tp == 1
         )
         if stage_transformer:
             self.transformer.to("cpu")
@@ -797,6 +875,10 @@ class Magi2Pipeline(
         return output
 
     def _encode_prompts(self, prompts: tuple[str, ...]) -> tuple[torch.Tensor, ...]:
+        if self._text_encoder_tp > 1:
+            # Sharded encoder: all ranks encode the same prompts and each ends up with the full output.
+            with self._component_on_device(self.text_encoder) as text_encoder:
+                return tuple(text_encoder.encode(prompt).to(self.dtype) for prompt in prompts)
         encoded: list[torch.Tensor | None] = [None] * len(prompts)
         if self._is_output_rank:
             with self._component_on_device(self.text_encoder) as text_encoder:

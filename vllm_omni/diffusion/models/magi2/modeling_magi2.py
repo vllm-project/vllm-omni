@@ -8,6 +8,11 @@ The architecture and mHC/MoE equations are adapted from SandAI's Apache-2.0
 MAGI-2 Preview implementation.  This modified vLLM-Omni version removes the
 external ``inference`` package, MagiCompiler, and SandAI process manager while
 preserving the released checkpoint module names and tensor layouts.
+
+Runtime quant prefixes (and ``ignored_layers`` entries) keep the released
+checkpoint's ``transformer.`` root — e.g.
+``transformer.block.layers.0.attention.linear_qkv`` or
+``transformer.block.layers.2.mlp.moe_mlp`` (``_QUANT_PREFIX_BASE``).
 """
 
 from __future__ import annotations
@@ -20,13 +25,16 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+from vllm.logger import init_logger
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.layer import Attention
+from vllm_omni.diffusion.utils.torch_utils import add_stored_gemm_outputs
 
 from .attention import Magi2PackedAttentionKernel, VarlenHandler
 from .common_layers import (
     ElementWiseFourierEmbed,
+    Magi2GroupedLinear,
     MHCTensorTuple,
     ModalityDispatcher,
     make_grouped_linear,
@@ -42,6 +50,8 @@ from .layers import (
 )
 from .parallel import Magi2SequenceDispatcher
 
+logger = init_logger(__name__)
+
 
 class Modality(IntEnum):
     VIDEO = 0
@@ -50,16 +60,39 @@ class Modality(IntEnum):
     TIME = 3
 
 
+_QUANT_PREFIX_BASE = "transformer"
+
+
 class Magi2Attention(nn.Module):
+    """Modality-grouped attention routed through the packed varlen kernel.
+
+    MAGI-2's packed CFG sequences, learned sink logits, softcap, and uneven
+    Ulysses splits require a model kernel, so it is routed through the
+    framework Attention layer: compile/dispatch ownership remains shared
+    while the model kernel owns its specialized communication.
+    ``disable_kv_quant`` stays True on that layer — it guards the framework's
+    dense-backend KV quant path, which this model never registers. The 8-bit
+    attention selection (``kv_quant_dtype``, the ``diffusion_kv_cache_dtype``
+    value) is passed to the model kernel at construction instead of through
+    the framework's metadata key, which the shared layer normalizes and strips
+    for custom-attention forwards.
+    """
+
     def __init__(
         self,
         config: Magi2PreviewConfig,
         *,
         num_modality: int,
+        quant_config: object | None = None,
+        prefix: str = "",
+        kv_quant_dtype: str | None = None,
     ) -> None:
         super().__init__()
         self.config = config
         self.num_modality = num_modality
+        if kv_quant_dtype == "float":
+            kv_quant_dtype = None
+        self.kv_quant_dtype = kv_quant_dtype
         self.head_dim = config.head_dim
         global_q_size = config.num_heads_q * self.head_dim
         global_kv_size = config.num_heads_kv * self.head_dim
@@ -75,6 +108,8 @@ class Magi2Attention(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="column",
+            quant_config=quant_config,
+            prefix=f"{prefix}.linear_g",
         )
         self.linear_qkv = make_grouped_linear(
             config.hidden_size,
@@ -84,6 +119,8 @@ class Magi2Attention(nn.Module):
             dtype=config.params_dtype,
             parallel_mode="column",
             qkv_splits=(global_q_size, global_kv_size, global_kv_size),
+            quant_config=quant_config,
+            prefix=f"{prefix}.linear_qkv",
         )
         self.linear_proj = make_grouped_linear(
             global_q_size,
@@ -92,6 +129,8 @@ class Magi2Attention(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="row",
+            quant_config=quant_config,
+            prefix=f"{prefix}.linear_proj",
         )
         self.tp_group = self.linear_qkv.tp_group
         self.num_heads_q = config.num_heads_q // self.tp_group.world_size
@@ -111,10 +150,10 @@ class Magi2Attention(nn.Module):
             num_modality=num_modality,
             out_dtype=torch.float32,
         )
-        # MAGI-2's packed CFG sequences, learned sink logits, softcap, and
-        # uneven Ulysses splits require a model kernel. Route it through the
-        # framework Attention layer so compile/dispatch ownership remains
-        # shared while the model kernel owns its specialized communication.
+        attention_fp8 = bool(getattr(quant_config, "attention_fp8", False)) if quant_config is not None else False
+        attention_kv_int8 = (
+            bool(getattr(quant_config, "attention_kv_int8", False)) if quant_config is not None else False
+        )
         self.packed_attention = Attention(
             num_heads=self.num_heads_q,
             num_kv_heads=self.num_heads_kv,
@@ -124,7 +163,12 @@ class Magi2Attention(nn.Module):
             qkv_layout="THD",
             skip_sequence_parallel=True,
             disable_kv_quant=True,
-            custom_attention=Magi2PackedAttentionKernel(config.attention_softcap),
+            custom_attention=Magi2PackedAttentionKernel(
+                config.attention_softcap,
+                fp8_attention=attention_fp8,
+                kv_int8_attention=attention_kv_int8,
+                kv_quant_dtype=self.kv_quant_dtype,
+            ),
         )
 
     def _shard_sinks(self, checkpoint_tensor: torch.Tensor) -> torch.Tensor:
@@ -165,6 +209,24 @@ class Magi2Attention(nn.Module):
         v = v.squeeze(0).to(self.config.params_dtype)
         return q, k, v, gates
 
+    def _packed_attention_extra(
+        self,
+        varlen_handler: VarlenHandler,
+        cp_split_sizes: list[int] | torch.Tensor,
+    ) -> dict:
+        """Metadata extras for the packed kernel.
+
+        The ``diffusion_kv_cache_dtype`` selection is a kernel constructor
+        argument, so the framework's ``kv_cache_dtype`` key is not used here.
+        """
+
+        extra = {
+            "magi2_varlen": varlen_handler,
+            "magi2_split_sizes": cp_split_sizes,
+            "magi2_sink": self.sinks,
+        }
+        return extra
+
     def attend(
         self,
         q: torch.Tensor,
@@ -177,13 +239,7 @@ class Magi2Attention(nn.Module):
             q,
             k,
             v,
-            AttentionMetadata(
-                extra={
-                    "magi2_varlen": varlen_handler,
-                    "magi2_split_sizes": cp_split_sizes,
-                    "magi2_sink": self.sinks,
-                }
-            ),
+            AttentionMetadata(extra=self._packed_attention_extra(varlen_handler, cp_split_sizes)),
         )
 
     def output(
@@ -209,6 +265,8 @@ class Magi2MLP(nn.Module):
         config: Magi2PreviewConfig,
         *,
         num_modality: int,
+        quant_config: object | None = None,
+        prefix: str = "",
     ) -> None:
         super().__init__()
         intermediate_size = int(config.hidden_size * config.intermediate_factor * 2 / 3) // 128 * 128
@@ -225,6 +283,8 @@ class Magi2MLP(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="column",
+            quant_config=quant_config,
+            prefix=f"{prefix}.up_gate_proj",
         )
         self.down_proj = make_grouped_linear(
             intermediate_size,
@@ -233,6 +293,8 @@ class Magi2MLP(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="row",
+            quant_config=quant_config,
+            prefix=f"{prefix}.down_proj",
         )
 
     def forward(self, hidden_states: torch.Tensor, dispatcher: ModalityDispatcher) -> torch.Tensor:
@@ -243,7 +305,7 @@ class Magi2MLP(nn.Module):
 
 
 class Magi2MultiHeadMoELayer(nn.Module):
-    def __init__(self, config: Magi2PreviewConfig) -> None:
+    def __init__(self, config: Magi2PreviewConfig, *, quant_config: object | None = None, prefix: str = "") -> None:
         super().__init__()
         moe = config.moe
         self.config = config
@@ -254,6 +316,8 @@ class Magi2MultiHeadMoELayer(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="column",
+            quant_config=quant_config,
+            prefix=f"{prefix}.split_linear",
         )
         self.moe_mlp = Magi2MultiHeadMoE(
             Magi2MultiHeadMoEConfig(
@@ -266,7 +330,9 @@ class Magi2MultiHeadMoELayer(nn.Module):
                 score_func=moe.score_function,  # type: ignore[arg-type]
                 route_norm=moe.normalize_routing_weights,
                 route_scale=moe.routing_scale,
-            )
+            ),
+            quant_config=quant_config,
+            prefix=f"{prefix}.moe_mlp",
         )
         self.merge_linear = make_grouped_linear(
             config.hidden_size,
@@ -274,6 +340,8 @@ class Magi2MultiHeadMoELayer(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="row",
+            quant_config=quant_config,
+            prefix=f"{prefix}.merge_linear",
         )
         self.shared_expert_fc1 = make_grouped_linear(
             config.hidden_size,
@@ -281,6 +349,8 @@ class Magi2MultiHeadMoELayer(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="column",
+            quant_config=quant_config,
+            prefix=f"{prefix}.shared_expert_fc1",
         )
         self.shared_expert_fc2 = make_grouped_linear(
             moe.shared_expert_intermediate_size,
@@ -288,6 +358,8 @@ class Magi2MultiHeadMoELayer(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="row",
+            quant_config=quant_config,
+            prefix=f"{prefix}.shared_expert_fc2",
         )
         self.modality_specific_shared_expert_fc1 = make_grouped_linear(
             config.hidden_size,
@@ -296,6 +368,8 @@ class Magi2MultiHeadMoELayer(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="column",
+            quant_config=quant_config,
+            prefix=f"{prefix}.modality_specific_shared_expert_fc1",
         )
         self.modality_specific_shared_expert_fc2 = make_grouped_linear(
             moe.modality_shared_expert_intermediate_size,
@@ -304,6 +378,8 @@ class Magi2MultiHeadMoELayer(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="row",
+            quant_config=quant_config,
+            prefix=f"{prefix}.modality_specific_shared_expert_fc2",
         )
 
     def _shared_experts(
@@ -315,7 +391,10 @@ class Magi2MultiHeadMoELayer(nn.Module):
         # separately keeps both GEMM outputs and the down-projection inputs dense.
         shared = swiglu7(self.shared_expert_fc1(normalized))
         modality = swiglu7(self.modality_specific_shared_expert_fc1(normalized, dispatcher))
-        return self.shared_expert_fc2(shared) + self.modality_specific_shared_expert_fc2(modality, dispatcher)
+        return add_stored_gemm_outputs(
+            self.shared_expert_fc2(shared),
+            self.modality_specific_shared_expert_fc2(modality, dispatcher),
+        )
 
     def route_input(
         self,
@@ -331,7 +410,10 @@ class Magi2MultiHeadMoELayer(nn.Module):
         routed: torch.Tensor,
         dispatcher: ModalityDispatcher,
     ) -> torch.Tensor:
-        return self.merge_linear(routed) + self._shared_experts(normalized, dispatcher)
+        return add_stored_gemm_outputs(
+            self.merge_linear(routed),
+            self._shared_experts(normalized, dispatcher),
+        )
 
 
 class Magi2PreAdapter(nn.Module):
@@ -431,17 +513,36 @@ class Magi2PostAdapter(nn.Module):
 
 
 class Magi2TransformerLayer(nn.Module):
-    def __init__(self, config: Magi2PreviewConfig, layer_index: int) -> None:
+    def __init__(
+        self,
+        config: Magi2PreviewConfig,
+        layer_index: int,
+        *,
+        quant_config: object | None = None,
+        kv_quant_dtype: str | None = None,
+    ) -> None:
         super().__init__()
         num_modality = 3 if layer_index in config.multimodal_layers else 1
         self.config = config
-        self.attention = Magi2Attention(config, num_modality=num_modality)
+        prefix = f"{_QUANT_PREFIX_BASE}.block.layers.{layer_index}"
+        self.attention = Magi2Attention(
+            config,
+            num_modality=num_modality,
+            quant_config=quant_config,
+            prefix=f"{prefix}.attention",
+            kv_quant_dtype=kv_quant_dtype,
+        )
         self.mlp: nn.Module
         if layer_index in config.moe.layers:
-            self.mlp = Magi2MultiHeadMoELayer(config)
+            self.mlp = Magi2MultiHeadMoELayer(config, quant_config=quant_config, prefix=f"{prefix}.mlp")
             self.region_methods = ("_attention_input", "_moe_input", "_moe_output")
         else:
-            self.mlp = Magi2MLP(config, num_modality=num_modality)
+            self.mlp = Magi2MLP(
+                config,
+                num_modality=num_modality,
+                quant_config=quant_config,
+                prefix=f"{prefix}.mlp",
+            )
             self.region_methods = ("_attention_input", "_dense_output")
         self._init_mhc(num_modality)
 
@@ -629,10 +730,19 @@ class Magi2TransformerLayer(nn.Module):
 
 
 class Magi2TransformerBlock(nn.Module):
-    def __init__(self, config: Magi2PreviewConfig) -> None:
+    def __init__(
+        self,
+        config: Magi2PreviewConfig,
+        *,
+        quant_config: object | None = None,
+        kv_quant_dtype: str | None = None,
+    ) -> None:
         super().__init__()
         self.config = config
-        self.layers = nn.ModuleList(Magi2TransformerLayer(config, index) for index in range(config.num_layers))
+        self.layers = nn.ModuleList(
+            Magi2TransformerLayer(config, index, quant_config=quant_config, kv_quant_dtype=kv_quant_dtype)
+            for index in range(config.num_layers)
+        )
 
     def __iter__(self):
         """Expose checkpoint-nested layers to the layerwise offload backends."""
@@ -678,17 +788,28 @@ class Magi2PreviewTransformer(nn.Module):
         ".moe_mlp.W_gate",
         ".moe_mlp.W_up",
         ".moe_mlp.W_down",
+        ".moe_mlp.W_gate_scale",
+        ".moe_mlp.W_up_scale",
+        ".moe_mlp.W_down_scale",
         ".moe_mlp.router.expert_bias",
         ".moe_mlp.router.expert_bias_ema",
     )
 
-    def __init__(self, config: Magi2PreviewConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: Magi2PreviewConfig | None = None,
+        *,
+        quant_config: object | None = None,
+        kv_quant_dtype: str | None = None,
+    ) -> None:
         super().__init__()
         self.config = config or Magi2PreviewConfig()
         self.config.validate()
+        self.quant_config = quant_config
+        self.kv_quant_dtype = kv_quant_dtype
         self.pre_adapter = Magi2PreAdapter(self.config)
         self.post_adapter = Magi2PostAdapter(self.config)
-        self.block = Magi2TransformerBlock(self.config)
+        self.block = Magi2TransformerBlock(self.config, quant_config=quant_config, kv_quant_dtype=kv_quant_dtype)
         # SP doubles as MAGI's MoE-head parallel axis. These modules therefore
         # contain different checkpoint slices on each SP rank and must remain
         # rank-local while HSDP shards the replicated parameters around them.
@@ -697,6 +818,25 @@ class Magi2PreviewTransformer(nn.Module):
             for index, layer in enumerate(self.block.layers)
             if isinstance(layer.mlp, Magi2MultiHeadMoELayer)
         ]
+        self._validate_quant_layers(quant_config)
+
+    def _validate_quant_layers(self, quant_config: object | None) -> None:
+        """Reject unknown ignored_layers paths before any weights load."""
+        ignored = list(getattr(quant_config, "ignored_layers", []) or [])
+        if not ignored:
+            return
+        modules = {f"{_QUANT_PREFIX_BASE}.{name}": module for name, module in self.named_modules()}
+        invalid: list[str] = []
+        for name in ignored:
+            module = modules.get(name)
+            if not isinstance(module, (Magi2GroupedLinear, Magi2MultiHeadMoE)):
+                invalid.append(name)
+        if invalid:
+            raise ValueError(
+                "ignored_layers requires exact runtime paths (with the 'transformer.' root) of "
+                f"MAGI-2 grouped linears or MoE modules; unknown/unsupported paths: {invalid}. "
+                'Example: "transformer.block.layers.0.attention.linear_qkv".'
+            )
 
     @property
     def layers(self) -> nn.ModuleList:
@@ -774,10 +914,43 @@ class Magi2PreviewTransformer(nn.Module):
         This is the ordinary loader used by resident and rank-local DLO
         deployments.  DLO+AllGather uses the pipeline's mmap mapping and the
         same per-parameter transforms before orthogonal DP sharding.
+
+        Weights of quantized Magi2GroupedLinear / Magi2MultiHeadMoE modules
+        stream-quantize: every weight that lands triggers its module's online
+        quantization as soon as the module's LAST parameter arrives,
+        releasing the BF16 originals immediately. Without this the pass runs
+        only after full BF16 residency (59G/rank) and transiently needs the
+        int4 copies on top — a ~85G peak that deadlocks 86G cards
+        rank-asymmetrically (observed 2026-12-03: one rank releases to 27G
+        while the rest pin at 98.8% and the DP collective wave times out).
         """
 
         targets = self.state_dict(keep_vars=True)
         loaded: set[str] = set()
+        streaming_quant_owners: dict[str, torch.nn.Module] = {}
+        streaming_quant_pending: dict[int, set[str]] = {}
+        for module_name, module in self.named_modules():
+            if not isinstance(module, (Magi2GroupedLinear, Magi2MultiHeadMoE)):
+                continue
+            params = {f"{module_name}.{part}" for part, _ in module.state_dict(keep_vars=True).items()}
+            if not params:
+                continue
+            streaming_quant_pending[id(module)] = set(params)
+            for param in params:
+                streaming_quant_owners[param] = module
+
+        def _maybe_stream_quantize(name: str) -> None:
+            module = streaming_quant_owners.get(name)
+            if module is None:
+                return
+            pending = streaming_quant_pending[id(module)]
+            pending.discard(name)
+            is_quantized = module.quant_experts if isinstance(module, Magi2MultiHeadMoE) else module.is_quantized()
+            if pending or not is_quantized:
+                return
+            module.process_quant_weights()
+            del streaming_quant_pending[id(module)]
+
         for raw_name, checkpoint_tensor in weights:
             name = raw_name.removeprefix("transformer.")
             if name not in targets:
@@ -796,6 +969,7 @@ class Magi2PreviewTransformer(nn.Module):
             with torch.no_grad():
                 target.copy_(checkpoint_tensor.to(device=target.device, dtype=target.dtype))
             loaded.add(name)
+            _maybe_stream_quantize(name)
 
         if (os.environ.get("MAGI2_ROUTER_BIAS_SOURCE") or "ema").strip().lower() != "main":
             for module_name, module in self.named_modules():
@@ -808,10 +982,48 @@ class Magi2PreviewTransformer(nn.Module):
             if isinstance(module, Magi2MultiHeadMoE):
                 module.prepare_bf16_weights()
 
+        for module in self.modules():
+            if isinstance(module, Magi2MultiHeadMoE):
+                module.process_quant_weights()
+            elif isinstance(module, Magi2GroupedLinear):
+                module.process_quant_weights()
+
         missing = set(targets) - loaded
         if missing:
             raise ValueError(f"MAGI-2 preview checkpoint is missing {len(missing)} weights: {sorted(missing)[:8]}")
+        self._log_quant_load_summary()
         return loaded
+
+    def _log_quant_load_summary(self) -> None:
+        """One-line post-load quantization state (Wan2.2 summary-log pattern).
+
+        Reports what actually happened — not what was configured — so a
+        silently-BF16 module (ignored_layers, shape fallbacks) is visible.
+        """
+
+        formats: dict[str, int] = {}
+        grouped_quantized = grouped_serialized = moe_quantized = moe_serialized = 0
+        for module in self.modules():
+            if isinstance(module, Magi2GroupedLinear) and module.is_quantized():
+                grouped_quantized += 1
+                grouped_serialized += int(module.mxfp4_serialized)
+                formats[module._quant_format()] = formats.get(module._quant_format(), 0) + 1
+            elif isinstance(module, Magi2MultiHeadMoE) and module.quant_experts:
+                moe_quantized += 1
+                moe_serialized += int(getattr(module, "_mxfp4_serialized", False))
+                formats[module.quant_format] = formats.get(module.quant_format, 0) + 1
+        if not formats:
+            return
+        serialized = grouped_serialized + moe_serialized
+        logger.info(
+            "MAGI-2 quantized load ready: %d grouped linears + %d MoE blocks (formats: %s; "
+            "%d/%d from serialized checkpoint tensors, rest quantized online at load)",
+            grouped_quantized,
+            moe_quantized,
+            ", ".join(f"{name}={count}" for name, count in sorted(formats.items())),
+            serialized,
+            grouped_quantized + moe_quantized,
+        )
 
 
 __all__ = [

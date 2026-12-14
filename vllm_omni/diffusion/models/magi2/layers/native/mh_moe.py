@@ -14,6 +14,7 @@ from typing import Literal
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from vllm.logger import init_logger
 
 from ...parallel import Magi2ParallelGroup, ep_dispatch, ep_undispatch, get_magi2_ep_group
 
@@ -49,9 +50,6 @@ def _reference_topk_probs_and_indices(
     selection_scores = router_scores
     if expert_bias is not None:
         selection_scores = selection_scores + expert_bias.view(router_logits.shape[0], 1, -1)
-    # Keep the reference's default sorted=True behavior.  Besides defining the
-    # route order for ties, this also fixes the reduction order used by the
-    # following L1 normalization.
     topk_indices = torch.topk(selection_scores, top_k, dim=-1).indices
     topk_probs = router_scores.gather(-1, topk_indices)
     if route_norm:
@@ -144,6 +142,9 @@ def torch_mh_moe_forward(
     return output
 
 
+logger = init_logger(__name__)
+
+
 @dataclass(frozen=True)
 class Magi2MultiHeadMoEConfig:
     hidden_size: int
@@ -158,7 +159,14 @@ class Magi2MultiHeadMoEConfig:
 
 
 class Magi2MultiHeadMoE(nn.Module):
-    """Checkpoint-compatible head-routed experts with a pure-Torch fallback."""
+    """Checkpoint-compatible head-routed experts with a pure-Torch fallback.
+
+    Expert weights quantize to MXFP8/INT8 (W8A8), INT4-pack (w4a8) or MXFP4
+    W4A8 — online or, for mxfp4 W4A8, serialized pre-packed checkpoints. The
+    router stays in fp32 and is never quantized. The format is resolved once
+    in ``__init__`` so that both the construction-time logging and the
+    load-time processing agree.
+    """
 
     _compute_topk_probs_and_indices = staticmethod(compute_topk_probs_and_indices)
 
@@ -171,6 +179,8 @@ class Magi2MultiHeadMoE(nn.Module):
         config: Magi2MultiHeadMoEConfig,
         *,
         ep_group: Magi2ParallelGroup | None = None,
+        quant_config: object | None = None,
+        prefix: str | None = None,
     ) -> None:
         super().__init__()
         if config.hidden_size % config.num_heads:
@@ -221,6 +231,239 @@ class Magi2MultiHeadMoE(nn.Module):
             parameter = getattr(target, parts[-1])
             parameter.mmap_weight_transform = self.ep_slice
 
+        self.prefix = prefix
+        self.quant_format = None
+        self._mxfp4_serialized = False
+        self.quant_experts = self._resolve_expert_quant(quant_config, prefix)
+        if self.quant_experts and self._mxfp4_serialized:
+            self._create_serialized_mxfp4_expert_params()
+
+    def _create_serialized_mxfp4_expert_params(self) -> None:
+        """Swap the BF16 expert tensors for packed MXFP4 checkpoint parameters.
+
+        Serialized W4A8 MoE checkpoints carry per ``W_*`` tensor ``(E, N, K/2)``
+        uint8 FP4 pairs plus ``(E, N, K/32)`` uint8 E8M0 group scales (both
+        N-major; the NPU expert loop transposes per-expert slices as views) —
+        byte-identical to what the online ``process_quant_weights`` produces.
+        The loader copies them straight in; the load-time pass then only
+        relayouts the scales to ``(E, N, K/64, 2)`` blocks. The dim-0
+        (head,expert) rows shard exactly like the BF16 experts — the
+        direct-mmap loader stages each parameter through its
+        ``mmap_weight_transform``
+        (model_loader/checkpoint_adapters/direct_mmap.py) — so the replaced
+        packed weights need it just like the scales.
+        """
+
+        from vllm.model_executor.utils import replace_parameter
+
+        experts = self.local_flatten_num_experts
+        packed_shapes = {
+            "W_gate": (experts, self.d_expert, self.d_head // 2),
+            "W_up": (experts, self.d_expert, self.d_head // 2),
+            "W_down": (experts, self.d_head, self.d_expert // 2),
+        }
+        for name, shape in packed_shapes.items():
+            replace_parameter(
+                self,
+                name,
+                nn.Parameter(torch.empty(*shape, dtype=torch.uint8), requires_grad=False),
+            )
+            self.register_parameter(
+                f"{name}_scale",
+                nn.Parameter(
+                    torch.empty(shape[0], shape[1], shape[2] // 16, dtype=torch.uint8),
+                    requires_grad=False,
+                ),
+            )
+            getattr(self, name).mmap_weight_transform = self.ep_slice
+            getattr(self, f"{name}_scale").mmap_weight_transform = self.ep_slice
+
+    def _resolve_expert_quant(self, quant_config: object | None, prefix: str | None) -> bool:
+        if quant_config is None:
+            return False
+        if prefix is None:
+            raise ValueError("a quantized MAGI-2 MoE requires its runtime prefix")
+        name = quant_config.get_name()
+        if name == "mxfp4":
+            if getattr(quant_config, "act_quant", "fp4") != "fp8":
+                raise ValueError(
+                    "MAGI-2 MoE expert quantization with mxfp4 requires the W4A8 preset "
+                    "(act_quant='fp8'); W4A4 experts are not supported."
+                )
+            self._mxfp4_scale_alg = int(getattr(quant_config, "mxfp4_scale_alg", 0))
+            self._mxfp4_serialized = bool(getattr(quant_config, "is_checkpoint_mxfp4_serialized", False))
+            if self._mxfp4_serialized and (self.d_head % 64 or self.d_expert % 64):
+                raise ValueError(
+                    "Serialized MAGI-2 MoE mxfp4 experts need d_head % 64 == 0 and "
+                    "d_expert % 64 == 0 (fp4 pairs + even E8M0 groups); offline "
+                    "checkpoints cannot pad a ragged K."
+                )
+        elif name not in ("mxfp8", "int8", "w4a8"):
+            raise ValueError(
+                f"MAGI-2 MoE expert quantization supports mxfp8, int8 (W8A8), w4a8 (W4) "
+                f"or mxfp4 W4A8 (act_quant='fp8'), got {name!r}"
+            )
+        serialized = (
+            getattr(quant_config, "is_checkpoint_mxfp8_serialized", False)
+            or getattr(quant_config, "is_checkpoint_int8_serialized", False)
+            or getattr(quant_config, "is_checkpoint_w4a8_serialized", False)
+            or getattr(quant_config, "is_checkpoint_mxfp4_serialized", False)
+        )
+        if serialized and name != "mxfp4":
+            raise NotImplementedError(
+                "MAGI-2 MoE expert quantization supports pre-quantized serialized "
+                "checkpoints for the mxfp4 W4A8 preset only; mxfp8/int8/w4a8 "
+                "remain online-mode only."
+            )
+        from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
+
+        if is_layer_skipped(
+            prefix=prefix,
+            ignored_layers=list(getattr(quant_config, "ignored_layers", []) or []),
+            fused_mapping=getattr(quant_config, "packed_modules_mapping", None),
+        ):
+            return False
+        from vllm_omni.platforms import current_omni_platform
+
+        if not current_omni_platform.is_npu():
+            raise NotImplementedError(
+                "MAGI-2 MoE expert quantization (W8A8 MXFP8/INT8, W4 INT4, MXFP4 W4A8) is only supported on Ascend NPU."
+            )
+        if name == "w4a8":
+            from vllm_omni.quantization.w4a8_ops import _resolve_w4_group_size
+
+            if (
+                self.d_expert % 8
+                or self.d_head % 8
+                or _resolve_w4_group_size(self.d_head) is None
+                or _resolve_w4_group_size(self.d_expert) is None
+            ):
+                logger.warning_once(
+                    "%s: MoE dims (d_expert=%d, d_head=%d) are incompatible with int4x8 "
+                    "packing; keeping these experts on BF16.",
+                    prefix,
+                    self.d_expert,
+                    self.d_head,
+                )
+                return False
+        self.quant_format = name if isinstance(name, str) else str(name)
+        return True
+
+    def process_quant_weights(self) -> None:
+        """Quantize the loaded expert weights to per-expert quantized GEMMs.
+
+        ``W_gate``/``W_up`` become ``(E, d_expert, d_head)``-wide and
+        ``W_down`` ``(E, d_head, d_expert)``-wide stores — per-expert GEMM
+        operands — plus matching ``*_scale`` parameters:
+
+          MXFP4: fp4 data ``(E, N, K)`` N-major with ``(E, N, K_groups/2, 2)``
+                 E8M0 block scales (the W4A8 GEMM helper transposes views)
+          MXFP8: fp8 data ``(E, N, K)`` N-major with ``(E, N, K_groups/2, 2)``
+                 E8M0 block scales (the GEMM helper transposes views)
+          INT8 : int8 data ``(E, K, N)`` K-major with ``(E, N)``
+                 per-output-channel float32 scales
+          W4A8 : int4x8-packed int32 ``(E, K, N // 8)`` K-major with
+                 ``(E, K // 64, N)`` BF16 group scales
+
+        Serialized W4A8 checkpoints arrive pre-packed — ``(E, N, K/2)`` uint8
+        FP4 pairs + ``(E, N, K/32)`` uint8 E8M0 groups — so that branch runs
+        no quantization op (CPU-safe, mirroring the grouped-linear path): the
+        packed weights already are the runtime storage and only the scales
+        are relayouted to the ``(E, N, K/64, 2)`` blocks the expert GEMM
+        consumes.
+
+        The fp32 router (``gate``/``router.expert_bias*``) is left untouched.
+        """
+        if not self.quant_experts or getattr(self, "_quant_weights_processed", False):
+            return
+        from vllm.model_executor.utils import replace_parameter
+
+        if getattr(self, "_mxfp4_serialized", False):
+            for name in ("W_gate", "W_up", "W_down"):
+                weight = getattr(self, name)
+                scale = getattr(self, f"{name}_scale")
+                if weight.dtype is not torch.uint8 or scale.dtype is not torch.uint8:
+                    raise ValueError(
+                        f"Serialized MAGI-2 MoE {name}/_scale must be uint8 packed MXFP4 "
+                        f"tensors, got {weight.dtype}/{scale.dtype}."
+                    )
+                replace_parameter(
+                    self,
+                    f"{name}_scale",
+                    nn.Parameter(scale.data.reshape(scale.shape[0], scale.shape[1], -1, 2), requires_grad=False),
+                )
+            self._quant_weights_processed = True
+            return
+
+        experts = self.local_flatten_num_experts
+
+        if self.quant_format == "mxfp8":
+            from vllm_omni.quantization.mx_ops import npu_mx_quantize
+
+            def _prepare(weight: torch.Tensor, out_second: int) -> tuple[torch.Tensor, torch.Tensor]:
+                """Quantize the (N, K) view over all experts at once.
+
+                Scales are per row, so experts stay independent; the N-major
+                layouts are kept — (E, N, K) fp8 + (E, N, K_groups/2, 2)
+                scale — and the GEMM helper transposes per-expert slices as
+                views.
+                """
+                flat = weight.transpose(1, 2).reshape(experts * out_second, -1)
+                weight_fp8, scale_raw = npu_mx_quantize(flat)
+                weight_chunks = weight_fp8.view(experts, out_second, -1).contiguous()
+                scale_chunks = scale_raw.reshape(experts, out_second, -1, 2).contiguous()
+                return weight_chunks, scale_chunks
+
+        elif self.quant_format == "mxfp4":
+            from vllm_omni.quantization.mx_ops import npu_w4a8_pack_weight
+
+            def _prepare(weight: torch.Tensor, out_second: int) -> tuple[torch.Tensor, torch.Tensor]:
+                """Same (E, N, K) row-wise view as MXFP8, quantized to MXFP4.
+
+                One op call — E8M0 scales are per row, so experts stay
+                independent: (E, N, K) fp4 + (E, N, K_groups/2, 2) E8M0
+                scale, both N-major — the W4A8 GEMM helper transposes
+                per-expert slices as views.
+                """
+                flat = weight.transpose(1, 2).reshape(experts * out_second, -1)
+                weight_fp4, scale_chunks = npu_w4a8_pack_weight(flat, scale_alg=self._mxfp4_scale_alg)
+                weight_chunks = weight_fp4.view(experts, out_second, -1).contiguous()
+                scale_chunks = scale_chunks.view(experts, out_second, -1, 2).contiguous()
+                return weight_chunks, scale_chunks
+
+        elif self.quant_format == "w4a8":
+            from vllm_omni.quantization.w4a8_ops import npu_w4_pack_weight
+
+            def _prepare(weight: torch.Tensor, out_second: int) -> tuple[torch.Tensor, torch.Tensor]:
+                chunks_w, chunks_s = [], []
+                for expert in range(experts):
+                    packed_e, scale_e = npu_w4_pack_weight(weight[expert].t())
+                    chunks_w.append(packed_e)
+                    chunks_s.append(scale_e)
+                return torch.stack(chunks_w, 0).contiguous(), torch.stack(chunks_s, 0).contiguous()
+
+        else:
+            from vllm_omni.quantization.int8_ops import npu_int8_quantize
+
+            def _prepare(weight: torch.Tensor, out_second: int) -> tuple[torch.Tensor, torch.Tensor]:
+                flat = weight.transpose(1, 2).reshape(experts * out_second, -1)
+                weight_q, scale_flat = npu_int8_quantize(flat)
+                weight_chunks = weight_q.view(experts, out_second, -1).transpose(1, 2).contiguous()
+                scale_chunks = scale_flat.reshape(experts, out_second).contiguous()
+                return weight_chunks, scale_chunks
+
+        gate_w, gate_s = _prepare(self.W_gate.data, self.d_expert)
+        up_w, up_s = _prepare(self.W_up.data, self.d_expert)
+        down_w, down_s = _prepare(self.W_down.data, self.d_head)
+
+        replace_parameter(self, "W_gate", nn.Parameter(gate_w, requires_grad=False))
+        replace_parameter(self, "W_up", nn.Parameter(up_w, requires_grad=False))
+        replace_parameter(self, "W_down", nn.Parameter(down_w, requires_grad=False))
+        self.register_parameter("W_gate_scale", nn.Parameter(gate_s, requires_grad=False))
+        self.register_parameter("W_up_scale", nn.Parameter(up_s, requires_grad=False))
+        self.register_parameter("W_down_scale", nn.Parameter(down_s, requires_grad=False))
+        self._quant_weights_processed = True
+
     def prepare_bf16_weights(self) -> None:
         """No derived weight layout is required by the native or NPU backend."""
 
@@ -267,6 +510,11 @@ class Magi2MultiHeadMoE(nn.Module):
         return probs * self.config.route_scale, indices
 
     def _local_forward(self, x_heads: torch.Tensor) -> torch.Tensor:
+        if getattr(self, "quant_experts", False):
+            raise RuntimeError(
+                "quantized MAGI-2 MoE experts require the Ascend NPU fused path; "
+                "the native fallback only supports BF16 experts"
+            )
         probabilities, indices = self._route(x_heads)
         gather_ids, sorted_probs, offsets = global_sort_routes(probabilities, indices, self.num_experts)
         return torch_mh_moe_forward(x_heads, gather_ids, sorted_probs, offsets, self.W_gate, self.W_up, self.W_down)

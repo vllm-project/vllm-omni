@@ -137,6 +137,33 @@ def _build_mxfp4(**kw: Any) -> QuantizationConfig:
     return DiffusionMXFP4Config(**kw)
 
 
+def _build_w4a8(**kw: Any) -> QuantizationConfig:
+    """Lazy import for W4 groupwise INT4 diffusion config (NPU only).
+
+    The MAGI-2 "W4A8C8" serving preset: true int4 weight storage with a
+    fused dequant GEMM. Activations run BF16 — the SoC rejects the fused
+    activation-quant input — and C8 has no diffusion analogue. See
+    ``w4a8_config.py`` for the validated hardware notes.
+    """
+    from .w4a8_config import DiffusionW4A8Config
+
+    return DiffusionW4A8Config(**kw)
+
+
+def _build_w4a8_mxfp4(**kw: Any) -> QuantizationConfig:
+    """Lazy import for the MXFP4 W4A8 diffusion preset (NPU only).
+
+    The MAGI-2 "W4A8C8" MX recipe: MXFP4 weights (the W4A4 weight format)
+    with FP8 activations on every step (``act_quant="fp8"``), optionally
+    paired with INT8 k/v attention (``attention_kv_int8=true``). Registered
+    separately from ``mxfp4`` so plain W4A4 stays that name's default.
+    """
+    from .mxfp4_config import DiffusionMXFP4Config
+
+    kw.setdefault("act_quant", "fp8")
+    return DiffusionMXFP4Config(**kw)
+
+
 def _build_mxfp4_dualscale(**kw: Any) -> QuantizationConfig:
     """Lazy import for MXFP4 DualScale + BF16 mixed diffusion config (NPU only).
 
@@ -204,6 +231,9 @@ _OVERRIDES: dict[str, Callable[..., QuantizationConfig]] = {
     "mxfp8": _build_mxfp8,
     "mxfp4": _build_mxfp4,
     "mxfp4_dualscale": _build_mxfp4_dualscale,
+    "w4a8": _build_w4a8,
+    "w4a8c8": _build_w4a8,
+    "w4a8_mxfp4": _build_w4a8_mxfp4,
     "svdquant": _build_svdquant,
     "inc": _build_inc,
     "auto-round": _build_inc,
@@ -250,7 +280,19 @@ def _build_reverse_alias_map() -> dict[str, str]:
     for key, builder in _OVERRIDES.items():
         canonical = builder_to_first_key[builder]
         result[key.lower().replace("-", "_")] = canonical
+    # Preset names that build through a dedicated _OVERRIDES builder but
+    # whose configs report the base family name from get_name(): normalize
+    # them to that family for checkpoint reconciliation
+    # (resolve_quant_config_from_disk) — _build_single routes them through
+    # _OVERRIDES before any alias lookup, so the preset build is unaffected.
+    result.update(_PRESET_METHOD_ALIASES)
     return result
+
+
+# Manual alias entries for preset method names (see _build_reverse_alias_map).
+_PRESET_METHOD_ALIASES = {
+    "w4a8_mxfp4": "mxfp4",
+}
 
 
 _CACHED_ALIAS_MAP: dict[str, str] | None = None

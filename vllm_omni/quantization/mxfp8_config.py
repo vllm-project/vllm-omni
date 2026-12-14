@@ -97,10 +97,15 @@ class DiffusionMXFP8Config(QuantizationConfig):
         self,
         is_checkpoint_mxfp8_serialized: bool = False,
         ignored_layers: list[str] | None = None,
+        attention_fp8: bool = False,
     ) -> None:
         super().__init__()
         self.is_checkpoint_mxfp8_serialized = is_checkpoint_mxfp8_serialized
         self.ignored_layers = ignored_layers or []
+        # Experimental: feed FP8 q/k/v into the fused NPU attention op
+        # (per-token/per-head dequant scales). Off by default; only read by
+        # models that wire it explicitly (MAGI-2).
+        self.attention_fp8 = attention_fp8
 
     @classmethod
     def get_name(cls) -> QuantizationMethods:
@@ -128,9 +133,11 @@ class DiffusionMXFP8Config(QuantizationConfig):
         ignored_layers = cls.get_from_keys_or(config, ["ignored_layers"], None)
         if not ignored_layers:
             ignored_layers = cls.get_from_keys_or(config, ["modules_to_not_convert"], None)
+        attention_fp8 = cls.get_from_keys_or(config, ["attention_fp8"], False)
         return cls(
             is_checkpoint_mxfp8_serialized=is_serialized,
             ignored_layers=ignored_layers,
+            attention_fp8=attention_fp8,
         )
 
     _XPU_OFFLINE_UNSUPPORTED = (
@@ -144,7 +151,11 @@ class DiffusionMXFP8Config(QuantizationConfig):
         layer: torch.nn.Module,
         prefix: str,
     ) -> QuantizeMethodBase | None:
-        if isinstance(layer, LinearBase):
+        # Duck-typed extension point: model-owned linear layers that are not
+        # vLLM ``LinearBase`` subclasses (e.g. MAGI-2's Magi2GroupedLinear)
+        # opt in through this class attribute. They must carry a 2-D
+        # ``(N, K)`` weight and reuse the NPUMxfp8 method contract directly.
+        if isinstance(layer, LinearBase) or getattr(layer, "accepts_diffusion_mx_quant", False):
             if is_layer_skipped(
                 prefix=prefix,
                 ignored_layers=self.ignored_layers,
@@ -350,9 +361,11 @@ class NPUMxfp8LinearMethod(MXFPLinearMethodBase):
     """NPU W8A8 MXFP8 offline linear method for pre-quantized checkpoints.
 
     Weight canonical layout after process_weights_after_loading:
-      weight      : (K, N)              float8_e4m3fn   – pre-transposed for GEMM
-      weight_scale: (K_groups/2, N, 2)  float8_e8m0fnu  – reshaped + pre-transposed
+      weight      : (N, K)              float8_e4m3fn   – NOT pre-transposed
+      weight_scale: (N, K_groups/2, 2)  float8_e8m0fnu  – N-major (not transposed)
 
+    Both are transposed to the K-major GEMM orientation as views inside
+    ``_quant_matmul`` (same convention as the MXFP4 methods).
     NPUMxfp8OnlineLinearMethod normalises to the same layout so apply() is shared.
     """
 
@@ -410,15 +423,16 @@ class NPUMxfp8LinearMethod(MXFPLinearMethodBase):
 
         import torch_npu
 
-        # Weight: BF16 → float8_e4m3fn via npu_dtype_cast, then transpose (N,K) → (K,N).
+        # Weight: BF16 → float8_e4m3fn via npu_dtype_cast. Stays (N, K); the
+        # GEMM transposes it as a view.
         w = layer.weight
         if w.dtype != torch_npu.float8_e4m3fn:
             w = torch_npu.npu_dtype_cast(w.npu(), torch_npu.float8_e4m3fn)
-        w = w.transpose(0, 1).contiguous()
+        w = w.contiguous()
 
         # Scale: checkpoint stores uint8 bytes that ARE float8_e8m0fnu bits.
         # Only convert if neither uint8 nor the target NPU dtype already.
-        # Pad K_groups to even so the (K_groups/2, N, 2) reshape is always valid.
+        # Pad K_groups to even so the (N, K_groups/2, 2) reshape is always valid.
         s = layer.weight_scale.data
         if s.dtype not in (torch.uint8, torch_npu.float8_e8m0fnu):
             s = s.to(torch_npu.float8_e8m0fnu)
@@ -426,7 +440,7 @@ class NPUMxfp8LinearMethod(MXFPLinearMethodBase):
         if K_groups % 2 == 1:
             s = torch.cat([s, torch.zeros(N, 1, dtype=s.dtype, device=s.device)], dim=1)
             K_groups += 1
-        s = s.reshape(N, K_groups // 2, 2).transpose(0, 1).contiguous()
+        s = s.reshape(N, K_groups // 2, 2).contiguous()
 
         replace_parameter(layer, "weight", w)
         replace_parameter(layer, "weight_scale", s)
@@ -454,8 +468,8 @@ class NPUMxfp8LinearMethod(MXFPLinearMethodBase):
             bias = bias.to(torch.float32)
         return torch_npu.npu_quant_matmul(
             x_q,
-            layer.weight,  # (K, N) float8_e4m3fn
-            layer.weight_scale,  # (S/2, N, 2) float8_e8m0fnu
+            layer.weight.transpose(0, 1),  # (K, N) view
+            layer.weight_scale.transpose(0, 1),  # (S/2, N, 2) view
             scale_dtype=torch_npu.float8_e8m0fnu,
             pertoken_scale=x_scale,
             pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
@@ -499,12 +513,13 @@ class NPUMxfp8OnlineLinearMethod(_LazyWeightMixin, NPUMxfp8LinearMethod):
             layer.register_parameter("weight", weight)
             initialize_single_dummy_weight(layer.weight)
 
-        # NPU: quantize BF16/FP16 (N, K) → FP8 (N, K) + MX scale (N, S).
+        # NPU: quantize BF16/FP16 (N, K) → FP8 (N, K) + MX scale (N, S/2, 2).
         weight_fp8, weight_scale_raw = torch_npu.npu_dynamic_mx_quant(layer.weight, dst_type=torch_npu.float8_e4m3fn)
 
-        # Normalize to canonical layout shared with offline path.
-        weight_scale = weight_scale_raw.reshape(weight_scale_raw.shape[0], -1, 2).transpose(0, 1).contiguous()
-        weight_fp8 = weight_fp8.transpose(0, 1).contiguous()
+        # Normalize to the canonical layout shared with the offline path:
+        # N-major weight and scale; _quant_matmul transposes both as views.
+        weight_scale = weight_scale_raw.reshape(weight_scale_raw.shape[0], -1, 2).contiguous()
+        weight_fp8 = weight_fp8.contiguous()
 
         replace_parameter(layer, "weight", weight_fp8)
         replace_parameter(layer, "weight_scale", weight_scale)

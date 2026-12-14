@@ -57,6 +57,9 @@ def packed_attention_with_sink(
     *,
     softcap: float = -1.0,
     sink: torch.Tensor | None = None,
+    fp8: bool = False,
+    kv_int8: bool = False,
+    kv_dtype: str | None = None,
 ) -> torch.Tensor:
     """Run the selected platform layer after Ulysses head exchange."""
 
@@ -71,6 +74,9 @@ def packed_attention_with_sink(
         max_seqlen_k=max_k,
         softcap=softcap,
         sink=sink,
+        fp8=fp8,
+        kv_int8=kv_int8,
+        kv_dtype=kv_dtype,
     )
 
 
@@ -84,6 +90,9 @@ def ulysses_packed_attention_with_sink(
     softcap: float = -1.0,
     sink: torch.Tensor | None = None,
     group: Magi2ParallelGroup | None = None,
+    fp8: bool = False,
+    kv_int8: bool = False,
+    kv_dtype: str | None = None,
 ) -> torch.Tensor:
     """MAGI-2 attention with overlapping Ulysses CP/head exchange."""
 
@@ -96,7 +105,9 @@ def ulysses_packed_attention_with_sink(
             if sink.shape[-1] % group.world_size:
                 raise ValueError("attention sink heads must divide across Ulysses ranks")
             sink = torch.chunk(sink, group.world_size, dim=-1)[group.rank].contiguous()
-    output = packed_attention_with_sink(q, k, v, varlen, softcap=softcap, sink=sink)
+    output = packed_attention_with_sink(
+        q, k, v, varlen, softcap=softcap, sink=sink, fp8=fp8, kv_int8=kv_int8, kv_dtype=kv_dtype
+    )
     if group.world_size > 1:
         output = scatter_seqlen_gather_heads(output.contiguous(), split_sizes, group)
         assert isinstance(output, torch.Tensor)
@@ -104,11 +115,36 @@ def ulysses_packed_attention_with_sink(
 
 
 class Magi2PackedAttentionKernel(nn.Module):
-    """Model kernel plugged into the shared diffusion Attention contract."""
+    """Model kernel plugged into the shared diffusion Attention contract.
 
-    def __init__(self, softcap: float) -> None:
+    The ``diffusion_kv_cache_dtype`` selection is passed in at construction
+    and owned by this kernel. MAGI-2 holds no persistent KV cache, so the
+    selection only decides how Q/K/V are quantized at the attention boundary.
+    """
+
+    def __init__(
+        self,
+        softcap: float,
+        *,
+        fp8_attention: bool = False,
+        kv_int8_attention: bool = False,
+        kv_quant_dtype: str | None = None,
+    ) -> None:
         super().__init__()
+        if fp8_attention and kv_int8_attention:
+            raise ValueError("fp8_attention and kv_int8_attention are mutually exclusive")
+        if kv_quant_dtype == "float":
+            kv_quant_dtype = None
+        if kv_quant_dtype is not None and kv_quant_dtype not in ("mxfp8", "fp8", "int8"):
+            raise NotImplementedError(
+                f"MAGI-2 supports diffusion_kv_cache_dtype 'mxfp8' (native fused MX), "
+                f"'fp8'/'int8' (decomposed quantized GEMM) on this runtime; got {kv_quant_dtype!r}. "
+                "Use one of those or 'auto'."
+            )
         self.softcap = softcap
+        self.fp8_attention = fp8_attention
+        self.kv_int8_attention = kv_int8_attention
+        self.kv_quant_dtype = kv_quant_dtype
 
     def forward(
         self,
@@ -119,6 +155,7 @@ class Magi2PackedAttentionKernel(nn.Module):
     ) -> torch.Tensor:
         if attn_metadata is None:
             raise ValueError("MAGI-2 packed attention requires attention metadata")
+        kv_dtype = self.kv_quant_dtype
         varlen = attn_metadata.extra.get("magi2_varlen")
         split_sizes = attn_metadata.extra.get("magi2_split_sizes")
         sink = attn_metadata.extra.get("magi2_sink")
@@ -136,6 +173,9 @@ class Magi2PackedAttentionKernel(nn.Module):
             split_sizes,
             softcap=self.softcap,
             sink=sink,
+            fp8=self.fp8_attention,
+            kv_int8=self.kv_int8_attention,
+            kv_dtype=kv_dtype,
         )
 
 
