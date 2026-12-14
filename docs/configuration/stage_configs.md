@@ -98,7 +98,7 @@ The new deploy schema lives under `vllm_omni/deploy/` and is paired with a froze
 
 | Field | Type | Required | Default | Description |
 | ------- | ------ | ---------- | --------- | ------------- |
-| `base_config` | str (path) | optional | — | Overlay parent (relative or absolute). `stages:` / `platforms:` deep-merged by stage_id; other scalars overlay-wins. Intended for user-authored overlays; prod yamls stay flat. |
+| `base_config` | str (path) | optional | — | Overlay parent (relative or absolute). `stages:` merge by stage_id; `platforms:` merge per platform, with stages by stage_id. Named `connectors:` deep-merge recursively, including `extra`, at the top level and within platforms. Other scalars overlay-wins. |
 | `async_chunk` | bool | optional | `true` | Enable chunked streaming between stages. Pin to `false` if the pipeline runs end-to-end. |
 | `session_mode` | str | optional | `"turn"` | Session behavior. For pipelines with a `duplex_plugin`, explicitly select `"duplex"` for the duplex engine or `"turn"` for the ordinary online serving stack. The shipped MiniCPM-o 4.5 default remains `"duplex"`. See [Full Duplex](../serving/full_duplex_api.md#enable-full-duplex). |
 | `active_stream_window` | int | optional | `0` | Number of active downstream stream slots; `0` preserves all-stream cycling. |
@@ -772,9 +772,8 @@ vllm serve Qwen/Qwen3-TTS-12Hz-1.7B-Base --omni \
 
 `qwen3_tts_a10_low_latency.yaml` is purely additive: it inherits
 `qwen3_tts.yaml` and enables the two opt-in residual-predictor paths,
-`code_predictor_kv_cache` and `code_predictor_fused`. Measured on a sliced A10
-(11 GB visible, sm_86) it cut RTF by 29% at c=1 and c=4 with no TTFP regression
-at c=1. Reusing a frame's keys and values changes GEMM shapes and attention
+`code_predictor_kv_cache` and `code_predictor_fused`. Reusing a frame's keys
+and values changes GEMM shapes and attention
 reduction order, so this profile is **not** bitwise equivalent to the re-prefill
 default and the same seed does not reproduce the same audio across profiles;
 validate audio quality for your workload. The fused predictor activates only for
