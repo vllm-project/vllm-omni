@@ -498,7 +498,7 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
             if resp == INFO_NOT_FOUND:
                 return None
 
-            query_resp = msgspec.msgpack.decode(resp, type=QueryResponse)
+            query_resp: QueryResponse = msgspec.msgpack.decode(resp, type=QueryResponse)
             return {
                 "source_host": host,
                 "source_port": port,
@@ -848,13 +848,15 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
                     if socket_obj in events:
                         frames = socket_obj.recv_multipart()
                         if len(frames) >= 2:
-                            self._control_executor.submit(
-                                self._handle_control_request,
-                                response_queue,
-                                notify_addr,
-                                frames[0],
-                                frames[-1],
-                            )
+                            executor = self._control_executor
+                            if executor is not None:
+                                executor.submit(
+                                    self._handle_control_request,
+                                    response_queue,
+                                    notify_addr,
+                                    frames[0],
+                                    frames[-1],
+                                )
                 except zmq.ContextTerminated:
                     break
                 except Exception:
@@ -884,7 +886,7 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
 
     def _handle_query_request(self, response_queue: queue.Queue, notify_addr: str, identity, payload: bytes) -> None:
         try:
-            query = msgspec.msgpack.decode(payload, type=QueryRequest)
+            query: QueryRequest = msgspec.msgpack.decode(payload, type=QueryRequest)
             with self._local_buffers_lock:
                 item = self._local_buffers.get(query.request_id)
 
@@ -909,7 +911,7 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
 
     def _handle_cleanup_request(self, response_queue: queue.Queue, notify_addr: str, identity, payload: bytes) -> None:
         try:
-            request = msgspec.msgpack.decode(payload, type=CleanupRequest)
+            request: CleanupRequest = msgspec.msgpack.decode(payload, type=CleanupRequest)
             self.cleanup(request.request_id)
             response_queue.put((identity, ACK_OK))
         except Exception as exc:
