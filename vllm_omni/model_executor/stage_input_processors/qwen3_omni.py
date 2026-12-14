@@ -1103,7 +1103,14 @@ def talker2code2wav_async_chunk(
                 bool(flag.numel() and flag.reshape(-1)[-1].item()) if isinstance(flag, torch.Tensor) else bool(flag)
             )
 
-    if isinstance(frame_valid, torch.Tensor) and frame_valid.numel() > 0:
+    if (
+        isinstance(multimodal_output, Mapping)
+        and isinstance(meta, Mapping)
+        and meta.get("owned_frame") is True
+        and isinstance(code_predictor_codes, torch.Tensor)
+    ):
+        append_codes = True
+    elif isinstance(frame_valid, torch.Tensor) and frame_valid.numel() > 0:
         # Token-major codes with explicit per-row validity (MRv2 eager
         # frames): a step's frame, if any, is the last row of its span, and a
         # multi-row prefill span carries its first frame there.
@@ -1218,6 +1225,32 @@ def talker2code2wav_async_chunk(
             finished=torch.tensor(is_finished, dtype=torch.bool),
         ),
     )
+
+
+def _defer_frame(manager: Any, request_id: str, payload: dict) -> bool:
+    """Keep only interior rows locally, leaving all packet boundaries to the normal builder."""
+    if payload.get("meta.owned_frame") is not True or payload.get("meta.first_audio"):
+        return False
+    cfg = getattr(getattr(manager, "connector", None), "config", None) or {}
+    cfg = cfg.get("extra", cfg)
+    if cfg.get("codec_chunk_ramp") or not cfg.get("talker_compact_frames"):
+        return False
+    initial = int(cfg.get("initial_codec_chunk_frames") or 0)
+    steady = int(cfg.get("codec_chunk_frames", 25))
+    frames = manager.code_prompt_token_ids[request_id]
+    length = len(frames) + 1
+    if initial < 0 or steady <= 0:
+        return False
+    if initial and not manager.ramp_chunk_count.get(request_id, 0):
+        if length >= initial:
+            return False
+    elif (length - initial) % steady == 0:
+        return False
+    frames.append(payload["codes.audio"])
+    return True
+
+
+setattr(talker2code2wav_async_chunk, "_defer_frame", _defer_frame)
 
 
 def talker2code2wav_full_payload(

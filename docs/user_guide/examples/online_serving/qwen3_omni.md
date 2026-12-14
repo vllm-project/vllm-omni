@@ -14,6 +14,16 @@ Please refer to [README.md](https://github.com/vllm-project/vllm-omni/tree/main/
 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091
 ```
 
+For high concurrency on two CUDA GPUs with enough memory for 64 codec slots,
+run from the repository root with the optional [throughput profile](../../../design/qwen3_omni_streaming_performance.md#high-throughput-cuda-turn-serving).
+The Talker runs alone on GPU 1. The Thinker and Code2Wav share GPU 0.
+Use a shared Linux `/dev/shm` namespace. Omit the flag to restore the default placement.
+
+```bash
+vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091 \
+    --deploy-config vllm_omni/deploy/qwen3_omni_moe_high_throughput.yaml
+```
+
 For a local deployment with multiple API frontend processes sharing one set
 of stage engines, add `--api-server-count`:
 

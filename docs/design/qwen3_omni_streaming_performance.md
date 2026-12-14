@@ -42,6 +42,28 @@ from 34.34 to 43.95 requests/s. Mean client text TTFT rose from 75.18 to
 108.87 ms. Each setting completed 1,088 requests after 64 warmups.
 [Timings and paired outputs](https://github.com/psv666/vllm-omni/tree/975637d165354859ca69ba8b1396eb17430ff04a/review-3502835/seedtts)
 
+## High-throughput CUDA turn serving
+
+The optional `qwen3_omni_moe_high_throughput.yaml` profile gives the Talker
+GPU 1 and puts Code2Wav on GPU 0 with the Thinker. The Thinker memory
+fraction is 0.82. Code2Wav retains 64 request slots. The profile keeps the
+four-frame first packet, 25-frame continuation and 25-frame left context.
+Larger mixed prefill graphs cover up to 1024 Thinker and 224 Talker tokens.
+These settings need additional graph and codec state memory.
+
+On complete sampling steps the Thinker copies one batch of embeddings to
+the host and restores one view per request. Partial prefills retain their
+empty row markers. During decode the Talker stages text rows together.
+Only a finished, non-resumable stream with an empty text queue and an
+emitted EOS can use the constant pad step. Each completed CPU snapshot
+selects the last valid codec row for each request. Interior frames can
+accumulate locally. Packet boundaries, ramps and terminal flushes still
+use the regular chunk builder.
+
+Short text-only chat requests can render inline with the same template and
+cache salt. This trades event-loop time for fewer dispatches. Check first
+audio and tail latency as well as throughput before adopting the profile.
+
 ## Ramped streaming profiles
 
 The H200, duplex and non-CUDA deployments use the codec chunk ramp

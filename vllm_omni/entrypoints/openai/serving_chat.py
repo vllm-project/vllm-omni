@@ -1179,15 +1179,47 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             )
 
         render_chat = partial(self._render_chat_deferred, renderer) if entry_stage_id else renderer.render_chat_async
-        (conversation,), (engine_prompt,) = await render_chat(
-            [messages],
-            chat_params,
-            tok_params,
+        render_kwargs = dict(
             prompt_extras={
                 k: v for k in ("mm_processor_kwargs", "cache_salt") if (v := getattr(request, k, None)) is not None
             },
             skip_mm_cache=skip_mm_cache,
         )
+
+        def short_text(content: object) -> bool:
+            if isinstance(content, str):
+                return len(content) <= 2048
+            return (
+                isinstance(content, list)
+                and len(content) == 1
+                and (
+                    isinstance(content[0], dict)
+                    and content[0].get("type") == "text"
+                    and isinstance(content[0].get("text"), str)
+                    and len(content[0]["text"]) <= 2048
+                )
+            )
+
+        connector = getattr(getattr(self, "model_config", None), "stage_connector_config", None) or {}
+        if (
+            not entry_stage_id
+            and not tool_dicts
+            and not documents
+            and (connector.get("extra") or {}).get("inline_short_text") is True
+            and getattr(self.model_config.hf_config, "model_type", "") in ("qwen3_omni_moe", "qwen3_omni_moe_thinker")
+            and 0 < len(messages) <= 3
+            and not getattr(request, "chat_template", None)
+            and all(
+                isinstance(m, dict) and m.get("role") in ("user", "system") and short_text(m.get("content"))
+                for m in messages
+            )
+        ):
+            logger.info_once("Using inline Qwen3-Omni text rendering")
+            (conversation,), (engine_prompt,) = renderer.render_chat(
+                [messages], chat_params, tok_params, **render_kwargs
+            )
+        else:
+            (conversation,), (engine_prompt,) = await render_chat([messages], chat_params, tok_params, **render_kwargs)
 
         tokenizer = renderer.get_tokenizer()
 

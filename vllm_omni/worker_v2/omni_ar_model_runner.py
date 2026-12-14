@@ -545,6 +545,22 @@ class OmniARModelRunner(OmniGPUModelRunner):
             and getattr(self, "_omni_data_plane", None) is not None
             and bool(getattr(self._omni_data_plane, "_can_send", False))
         )
+        frame_hook = getattr(self.model, "make_frame_finalizer", None)
+        if (
+            callable(frame_hook)
+            and materialize_native
+            and async_chunk
+            and publish_multimodal
+            and not client_output_keys
+            and finalize_multimodal is None
+            and finalize_pooler_payload is None
+            and streaming_audio is None
+            and draft_inputs is None
+            and prefix_cache_rewrite is None
+            and mooncake_rewrite is None
+            and getattr(self.model, "eager_frames_active", False)
+        ):
+            finalize_multimodal = frame_hook(input_batch)
         async_output = OmniAsyncOutput(
             model_runner_output=model_runner_output,
             sampler_output=sampler_output,
@@ -1424,15 +1440,16 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                     # once its completion event has been observed.
                     extra_outputs, extra_ready = extra_multimodal_outputs
                     copy_stream.wait_event(extra_ready)
-                    self._mm_snapshot = _merge_payload_trees(
-                        self._mm_snapshot,
-                        _async_copy_mm(
-                            extra_outputs,
-                            self._total_tokens,
-                            copy_stream=copy_stream,
-                            pin_memory=pin_memory,
-                        ),
+                    extra_cpu = _async_copy_mm(
+                        extra_outputs,
+                        self._total_tokens,
+                        copy_stream=copy_stream,
+                        pin_memory=pin_memory,
                     )
+                    embed = extra_cpu.get("embed")
+                    if isinstance(embed, dict) and "_sampled_batch" in embed:
+                        embed["sampled"] = list(embed.pop("_sampled_batch").split(1, dim=0))
+                    self._mm_snapshot = _merge_payload_trees(self._mm_snapshot, extra_cpu)
             elif self._need_pooler and self._defer_full_payload_d2h:
                 with _stream(main_stream, copy_stream):
                     if text_hidden is not None:

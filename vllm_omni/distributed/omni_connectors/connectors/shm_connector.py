@@ -47,6 +47,8 @@ class SharedMemoryConnector(OmniConnectorBase):
 
     def _shm_name(self, key: str) -> str:
         """Map a logical key to an OS segment name."""
+        if self._atomic_dir:
+            return os.path.basename(self._atomic_dir) + "/" + hashlib.sha256(key.encode()).hexdigest()
         return key
 
     def _shm_exists(self, key: str) -> bool:
@@ -73,6 +75,9 @@ class SharedMemoryConnector(OmniConnectorBase):
 
     def _unlink_segment(self, name: str) -> None:
         """Unlink a segment by its OS name; raise FileNotFoundError if absent."""
+        if self._atomic_dir:
+            os.unlink(f"{self.shm_directory}/{name}")
+            return
         seg = shm_pkg.SharedMemory(name=name)
         seg.close()
         seg.unlink()
@@ -113,6 +118,11 @@ class SharedMemoryConnector(OmniConnectorBase):
         self._wake_closed = False
         self._visibility_path: str | None = None
         self._publish_visibility()
+        self._atomic_dir: str | None = None
+        if config.get("atomic_chunk_shm") and type(self) is SharedMemoryConnector:
+            self._atomic_dir = self._visibility_directory() + "_chunks"
+            os.makedirs(self._atomic_dir, mode=0o700, exist_ok=True)
+            logger.info("Atomic SHM chunks enabled for stage %s", self.stage_id)
 
     def _visibility_directory(self) -> str:
         # Key by deployment, as the wakeup directory does: an unrelated
@@ -297,6 +307,45 @@ class SharedMemoryConnector(OmniConnectorBase):
                     # Other receivers may still own FIFOs in this deployment.
                     pass
 
+    def _publish_atomic(self, name: str, payload: memoryview) -> None:
+        path = f"{self.shm_directory}/{name}"
+        temp = f"{path}.{uuid.uuid4().hex}"
+        try:
+            fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileNotFoundError:
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            while payload:
+                n = os.write(fd, payload)
+                if not n:
+                    raise OSError("Short write to shared memory")
+                payload = payload[n:]
+            os.link(temp, path)
+        finally:
+            os.close(fd)
+            os.unlink(temp)
+
+    def _consume_atomic(self, key: str) -> tuple[Any, int] | None:
+        path = f"{self.shm_directory}/{self._shm_name(key)}"
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return None
+        try:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                return None
+            with os.fdopen(fd, "rb", closefd=False) as src:
+                raw = src.read()
+        finally:
+            os.close(fd)
+        with self._pending_keys_lock:
+            self._pending_keys.pop(key, None)
+        self._metrics["gets"] += 1
+        return self._serde.deserialize(raw), len(raw)
+
     def put(
         self,
         from_stage: str,
@@ -320,11 +369,15 @@ class SharedMemoryConnector(OmniConnectorBase):
             payload = memoryview(buffer)[:size]
 
             name = self._shm_name(put_key)
-            lock_file = self._lock_file(name)
-            with open(lock_file, "wb+") as lockf:
-                fcntl.flock(lockf, fcntl.LOCK_EX)
-                meta = self._write_bytes(payload, name)
-                fcntl.flock(lockf, fcntl.LOCK_UN)
+            if self._atomic_dir:
+                self._publish_atomic(name, payload)
+                meta = {"name": name, "size": size}
+            else:
+                lock_file = self._lock_file(name)
+                with open(lock_file, "wb+") as lockf:
+                    fcntl.flock(lockf, fcntl.LOCK_EX)
+                    meta = self._write_bytes(payload, name)
+                    fcntl.flock(lockf, fcntl.LOCK_UN)
 
             # meta contains {'name': ..., 'size': ...}
             metadata = {"shm": meta, "size": size}
@@ -382,6 +435,8 @@ class SharedMemoryConnector(OmniConnectorBase):
         get_key: str,
         metadata=None,
     ) -> tuple[Any, int] | None:
+        if self._atomic_dir:
+            return self._consume_atomic(get_key)
         if metadata is not None:
             if isinstance(metadata, dict) and get_key in metadata:
                 metadata = metadata.get(get_key)
@@ -420,6 +475,8 @@ class SharedMemoryConnector(OmniConnectorBase):
                 pass
             except Exception as e:
                 logger.debug("cleanup: failed to unlink SHM segment %s: %s", key, e)
+            if self._atomic_dir:
+                return unlinked
             lock_file = self._lock_file(self._shm_name(key))
             if os.path.exists(lock_file):
                 try:
@@ -447,6 +504,11 @@ class SharedMemoryConnector(OmniConnectorBase):
             self.cleanup(key)
         self._drop_visibility()
         self._close_wakeups()
+        if self._atomic_dir:
+            try:
+                os.rmdir(self._atomic_dir)
+            except OSError:
+                pass
 
     def reap_consumed(self, *, max_keys: int = 64) -> None:
         """Bounded round-robin sweep; receivers unlink SHM in another process."""

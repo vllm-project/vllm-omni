@@ -74,8 +74,10 @@ def _make_request(modalities):
         (None, ["text"]),
     ],
 )
+@pytest.mark.parametrize("inline", [False, True])
 async def test_preprocess_chat_owns_output_modalities_template_kwarg(
     mocker,
+    inline,
     request_modalities,
     client_template_modalities,
 ):
@@ -94,13 +96,17 @@ async def test_preprocess_chat_owns_output_modalities_template_kwarg(
     renderer.tokenizer = None
     renderer.get_tokenizer.return_value = mocker.Mock()
     renderer.render_chat_async = mocker.AsyncMock(return_value=([[]], [{}]))
+    renderer.render_chat.return_value = ([[]], [{}])
+    serving.model_config.stage_connector_config = {"extra": {"inline_short_text": inline}}
+    serving.model_config.hf_config.model_type = "qwen3_omni_moe"
 
     chat_params = ChatParams(chat_template_kwargs={"vllm_omni_output_modalities": client_template_modalities})
     request = mocker.Mock(spec=ChatCompletionRequest)
     request.messages = [{"role": "user", "content": "hello"}]
     request.modalities = request_modalities
     request.mm_processor_kwargs = None
-    request.cache_salt = None
+    request.cache_salt = "isolated"
+    request.chat_template = None
     request.tool_choice = None
     request.additional_information = None
     request.voice = None
@@ -119,7 +125,11 @@ async def test_preprocess_chat_owns_output_modalities_template_kwarg(
         renderer=renderer,
     )
 
-    rendered_chat_params = renderer.render_chat_async.call_args.args[1]
+    selected = renderer.render_chat if inline else renderer.render_chat_async
+    assert renderer.render_chat_async.await_count == int(not inline)
+    assert renderer.render_chat.call_count == int(inline)
+    assert selected.call_args.kwargs["prompt_extras"]["cache_salt"] == "isolated"
+    rendered_chat_params = selected.call_args.args[1]
     assert rendered_chat_params.chat_template_kwargs["vllm_omni_output_modalities"] == request_modalities
 
 

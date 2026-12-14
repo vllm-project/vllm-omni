@@ -1875,6 +1875,34 @@ stages:
         assert deploy.custom_voice_dir == str(custom_voice_dir)
         assert {s.yaml_engine_args.get("custom_voice_dir") for s in stages} == {str(custom_voice_dir)}
 
+    def test_qwen3_omni_high_throughput_cuda_profile(self):
+        def resolve(name):
+            return _apply_platform_overrides(load_deploy_config(get_deploy_config_path(name)), platform="cuda")
+
+        stock = resolve("qwen3_omni_moe.yaml")
+        tuned = resolve("qwen3_omni_moe_high_throughput.yaml")
+        assert [s.devices for s in stock.stages] == ["0", "1", "1"]
+        assert [s.devices for s in tuned.stages] == ["0", "1", "0"]
+        assert tuned.cuda_mps and tuned.async_chunk
+        assert tuned.stages[0].gpu_memory_utilization == 0.82
+        assert tuned.stages[0].compilation_config["custom_ops"] == ["+rotary_embedding"]
+        for stage, cap in zip(tuned.stages[:2], (1024, 224), strict=True):
+            assert max(stage.compilation_config["prefill_cudagraph_capture_token_sizes"]) == cap
+        default = stock.connectors["connector_of_shared_memory"]["extra"]
+        extra = tuned.connectors["connector_of_shared_memory"]["extra"]
+        assert default["codec_state_slots"] == 32
+        assert extra["codec_state_slots"] == 64
+        assert (extra["initial_codec_chunk_frames"], extra["codec_chunk_frames"]) == (4, 25)
+        assert not extra["codec_chunk_ramp"] and not extra["talker_first_audio"]
+        for opt in (
+            "atomic_chunk_shm",
+            "talker_batch_decode",
+            "talker_compact_frames",
+            "batch_sampled_embeddings",
+            "inline_short_text",
+        ):
+            assert extra[opt] and not default.get(opt)
+
     def test_load_qwen3_omni_moe_deploy_config(self):
         deploy_path = Path(get_deploy_config_path("qwen3_omni_moe.yaml"))
         deploy = load_deploy_config(deploy_path)

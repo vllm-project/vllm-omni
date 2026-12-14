@@ -293,6 +293,45 @@ def _rows(*values: float) -> torch.Tensor:
     return torch.tensor([[value] * _H for value in values])
 
 
+def test_batch_decode_preserves_request_order_and_waits_for_terminal_text():
+    model = _talker()
+    inputs = torch.zeros((2, _H))
+    infos = [
+        {"meta": {"prefill_consumed_text_tokens": 1}, "embed": {"decode": _rows(7, 9)}},
+        {"meta": {"decode_flag": True, "num_processed_tokens": 5, "eos_emitted": True}},
+    ]
+    _, _, hidden, steps, updates = model._talker_batch_decode(
+        input_ids=torch.tensor([11, 12]), input_embeds=inputs, req_infos=infos
+    )
+    assert hidden.shape == (2, 0)
+    assert torch.equal(steps, _rows(7, -2))
+    assert torch.equal(updates[0]["embed"]["cached_decode"], _rows(9))
+    assert updates[0]["meta"]["num_processed_tokens"] == 2
+    assert updates[1]["meta"]["num_processed_tokens"] == 6
+    assert not model._text_exhausted(infos[1])
+    infos[1]["meta"]["finished"] = True
+    assert model._text_exhausted(infos[1])
+    infos[1]["meta"]["resumable"] = True
+    assert not model._text_exhausted(infos[1])
+
+
+def test_frame_finalizer_uses_owned_offsets_and_last_valid_rows(mocker):
+    batch = mocker.Mock(num_reqs=3, num_scheduled_tokens=[2, 1, 1], query_start_loc_np=torch.tensor([0, 2, 3, 4]))
+    finalize = _talker()._frame_finalizer(batch)
+    batch.query_start_loc_np.zero_()
+    codes = torch.arange(4 * _Q).reshape(4, _Q)
+    snapshot = {
+        "codes": {"audio": codes},
+        "meta": {"codec_frame_valid": torch.tensor([0, 1, 0, 1]), "first_audio": torch.zeros(4)},
+    }
+    first, empty, last = finalize(snapshot, None).inter_stage
+    assert torch.equal(first["codes.audio"], codes[1:2])
+    assert empty is None
+    assert torch.equal(last["codes.audio"], codes[3:4])
+    snapshot["other"] = {}
+    assert finalize(snapshot, None) is snapshot
+
+
 def _step(model, payload: dict) -> torch.Tensor:
     update: dict = {}
     text_step = model._thinker_decode_to_talker_decode(payload, torch.device("cpu"), update)

@@ -1,0 +1,24 @@
+base_config: qwen3_omni_moe.yaml
+
+platforms:
+  cuda:
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          codec_state_slots: 64
+          atomic_chunk_shm: true
+          talker_batch_decode: true
+          talker_compact_frames: true
+          batch_sampled_embeddings: true
+          inline_short_text: true
+    stages:
+      - stage_id: 0
+        gpu_memory_utilization: 0.82
+        compilation_config:
+          custom_ops: ["+rotary_embedding"]
+          prefill_cudagraph_capture_token_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 144, 160, 176, 192, 224, 256, 288, 320, 384, 448, 512, 640, 768, 896, 1024]
+      - stage_id: 1
+        compilation_config:
+          prefill_cudagraph_capture_token_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 144, 160, 176, 192, 208, 224]
+      - stage_id: 2
+        devices: "0"

@@ -837,3 +837,28 @@ def test_registration_rejects_stale_prefetched_deployment_id():
     ensure_matching_deployment_id(expected="same-id", actual="same-id")
     with pytest.raises(RuntimeError, match="deployment id changed"):
         ensure_matching_deployment_id(expected="prefetch-old", actual="register-new")
+
+
+def test_atomic_chunks_are_scoped_and_single_use(tmp_path, monkeypatch):
+    monkeypatch.setattr(SharedMemoryConnector, "shm_directory", str(tmp_path))
+    config = {"atomic_chunk_shm": True, "wakeup_scope": "first"}
+    producer = SharedMemoryConnector({**config, "stage_id": 0})
+    reader = SharedMemoryConnector({**config, "stage_id": 1})
+    other = SharedMemoryConnector({**config, "stage_id": 1, "wakeup_scope": "second"})
+    key = "request/0"
+    try:
+        ok, size, metadata = producer.put("0", "1", key, {"tokens": [4, 25]})
+        assert ok and size > 0
+        assert not producer.put("0", "1", key, {"tokens": [99]})[0]
+        assert other.get("0", "1", key) is None
+        assert reader.get("0", "1", key, metadata) == ({"tokens": [4, 25]}, size)
+        assert reader.get("0", "1", key) is None
+        assert not producer.cleanup(key)
+        assert producer.put("0", "1", "r_0", False)[0]
+        assert producer.cleanup_prefix("r_") == 1
+        assert reader.get("0", "1", "r_0") is None
+    finally:
+        reader.close()
+        producer.close()
+        other.close()
+    assert not list(tmp_path.rglob("*_chunks"))

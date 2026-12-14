@@ -18,6 +18,13 @@ connectors:
     name: SharedMemoryConnector
 ```
 
+The optional `extra.atomic_chunk_shm` setting uses a private, deployment-scoped
+directory under `/dev/shm` on Linux. Both ends must use the same option and
+scope. A sender writes the serialized bytes before creating a hard link at
+the hashed chunk key. The reader that unlinks the key consumes the open
+file. Use this mode only for unique, single-consumer chunk keys. Cleanup
+remains keyed by the original request and chunk IDs.
+
 ## Notes
 
 - Auto-mode uses SharedMemoryConnector if no connector is declared for an edge.

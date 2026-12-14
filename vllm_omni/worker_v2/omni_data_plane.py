@@ -772,6 +772,16 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 self._drop_full_payload_token_end(req_id)
                 payload = self._materialize_full_payload_entry(accumulated)[0] if accumulated is not None else None
             if self._async_chunk and isinstance(payload, dict):
+                defer = getattr(getattr(self, "_custom_process_func", None), "_defer_frame", None)
+                if (
+                    defer is not None
+                    and not state.finished
+                    and not state.resumable
+                    and not perf_chunks
+                    and not self._native_send_lock.locked()
+                    and defer(self, state.external_req_id, payload)
+                ):
+                    continue
                 payload = unflatten_payload(payload)
             token_only_producer = bool(
                 getattr(getattr(self, "_custom_process_func", None), "_requires_full_token_history", False)
