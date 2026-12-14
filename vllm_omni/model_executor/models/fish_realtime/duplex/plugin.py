@@ -17,7 +17,6 @@ import asyncio
 import json
 import logging
 import math
-import re
 from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -26,6 +25,7 @@ from typing import Any, Literal
 
 import numpy as np
 import pybase64 as base64
+import regex as re
 import torch
 from vllm import SamplingParams
 

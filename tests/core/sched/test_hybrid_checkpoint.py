@@ -117,6 +117,11 @@ class _FakeRequest:
     num_stale_output_tokens: int = 0
     mm_features: list[Any] = field(default_factory=list)
     num_computed_encoder_tokens: int = 0
+    arrival_time: float = 0.0
+    sampling_params: Any = None
+    output_token_ids: list[int] = field(default_factory=list)
+    model_intermediate_buffer: dict[str, Any] | None = None
+    additional_information: dict[str, Any] | None = None
 
     def __hash__(self) -> int:
         return hash(self.request_id)

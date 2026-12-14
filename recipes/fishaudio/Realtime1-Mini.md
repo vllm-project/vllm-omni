@@ -6,10 +6,10 @@
 
 - Vendor: FishAudio
 - Models:
-  - Thinker (Stage 0): `fishaudio/realtime1-mini-thinker` (35B-A3B Qwen3.5 MoE + causal audio encoder + 1L MTP)
-  - Turn Controller Sidecar (Stage 1): `fishaudio/realtime1-mini-atd` (4B Qwen3.5 hybrid + 320 ms audio turn detection)
-  - Default Talker + Vocoder (Stages 2–3): `fishaudio/s2-pro` (Fish Speech S2 Pro 4B dual-AR + 44.1 kHz DAC)
-  - Optional Talker + Vocoder (Stages 2–3): `fishaudio/drama-3` (35B-A3B MoE + 10-codebook tower + 44.1 kHz DAC) or `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice` (24 kHz)
+    - Thinker (Stage 0): `fishaudio/realtime1-mini-thinker` (35B-A3B Qwen3.5 MoE + causal audio encoder + 1L MTP)
+    - Turn Controller Sidecar (Stage 1): `fishaudio/realtime1-mini-atd` (4B Qwen3.5 hybrid + 320 ms audio turn detection)
+    - Default Talker + Vocoder (Stages 2–3): `fishaudio/s2-pro` (Fish Speech S2 Pro 4B dual-AR + 44.1 kHz DAC)
+    - Optional Talker + Vocoder (Stages 2–3): `fishaudio/drama-3` (35B-A3B MoE + 10-codebook tower + 44.1 kHz DAC) or `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice` (24 kHz)
 - Mode: Full-duplex WebSocket (`/v1/realtime?duplex=1`)
 
 ## Architecture

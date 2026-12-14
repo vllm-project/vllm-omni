@@ -12,12 +12,12 @@ from __future__ import annotations
 
 import json
 import math
-import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import regex as re
 import torch
 
 from vllm_omni.inputs.data import OmniTokensPrompt
