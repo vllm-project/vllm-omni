@@ -223,6 +223,7 @@ from .sampling import MiniMaxH3Model, MiniMaxH3ModelBatch
 from .time_request import (
     MINIMAX_H3_DEFAULT_NUM_INFERENCE_STEPS,
     MINIMAX_H3_SHAPE_PLANNER,
+    minimax_h3_requested_num_frames,
     minimax_h3_time_shift_sigmas,
 )
 from .vae import (
@@ -531,26 +532,37 @@ def _prepare_minimax_h3_video_output(video: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def _resolve_minimax_h3_requested_num_frames(sampling: Any) -> int | None:
-    """Recover the caller's frame request before 17n+5 alignment.
+def _suppress_trim_for_requested_content(
+    requested_num_frames: int | None,
+    *,
+    conditioning: Any,
+) -> int | None:
+    """Drop the trim when requested content would extend past it.
 
-    ``resolve_minimax_h3_shape`` snaps ``num_frames``/``duration_seconds`` up
-    to the chunked VAE grid, so the aligned count loses the original request.
-    ``None`` means the request took the task default (or no explicit length),
-    which is already on the grid and needs no trim.
+    The DiT denoises and anchors every FL2VA end keyframe and timeline guide
+    against the aligned ``conditioning.num_frames``; cropping back to a lower
+    requested count would silently drop the end keyframe or trailing guide
+    frames/audio. Suppress the trim (keep the aligned output) whenever any
+    keyframe index or guide extent reaches or passes ``requested_num_frames``.
     """
-    extra = getattr(sampling, "extra_args", None) or {}
-    target = extra.get("target")
-    target = target if isinstance(target, Mapping) else {}
-    duration = target.get("duration_seconds", extra.get("duration_seconds", extra.get("duration")))
-    if duration is not None:
-        try:
-            return int(round(float(duration) * MINIMAX_H3_FPS))
-        except (TypeError, ValueError):
+    if requested_num_frames is None or requested_num_frames >= conditioning.num_frames:
+        return requested_num_frames
+    if any(i < 0 or i >= requested_num_frames for i in conditioning.keyframe_frame_indices):
+        return None
+    for block in conditioning.guide_blocks:
+        frame_index = int(block.get("frame_index", 0))
+        kind = block.get("kind")
+        if frame_index < 0 or frame_index >= requested_num_frames:
             return None
-    if int(getattr(sampling, "num_frames", None) or 1) > 1:
-        return int(sampling.num_frames)
-    return None
+        if kind in ("video", "video_audio"):
+            guide_frames = MINIMAX_H3_SHAPE_PLANNER.frame_count_from_video_latent_t(int(block.get("latent_t", 1)))
+            if frame_index + guide_frames > requested_num_frames:
+                return None
+        if kind in ("audio", "video_audio"):
+            ref_audio_t = int(block.get("ref_audio_t", 0) or 0)
+            if 5 * frame_index + 3 * ref_audio_t > 3 * ((5 * requested_num_frames + 1) // 3):
+                return None
+    return requested_num_frames
 
 
 def _trim_minimax_h3_output_frames(
@@ -4497,7 +4509,10 @@ class MiniMaxH3Pipeline(
             "width": conditioning.width,
             "num_frames": conditioning.num_frames,
             "requested_num_frames": (
-                _resolve_minimax_h3_requested_num_frames(sampling)
+                _suppress_trim_for_requested_content(
+                    minimax_h3_requested_num_frames(sampling),
+                    conditioning=conditioning,
+                )
                 if continuation is None and latent_continuation is None
                 else None
             ),

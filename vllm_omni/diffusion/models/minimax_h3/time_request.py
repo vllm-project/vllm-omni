@@ -106,6 +106,37 @@ class MiniMaxH3ShapePlanner:
 
 MINIMAX_H3_SHAPE_PLANNER = MiniMaxH3ShapePlanner()
 
+MINIMAX_H3_REQUEST_FPS = 24
+
+
+def minimax_h3_requested_num_frames(sampling: object) -> int | None:
+    """Recover the caller's frame request before 17n+5 alignment.
+
+    ``resolve_minimax_h3_shape`` snaps ``num_frames``/``duration_seconds`` up
+    to the chunked VAE grid, so the aligned count loses the original request.
+    This resolver owns the request-side precedence and the duration-to-frames
+    conversion so the trim target cannot drift from the alignment input.
+    ``None`` means the request took the task default (or no explicit length).
+    """
+    from collections.abc import Mapping
+
+    extra = getattr(sampling, "extra_args", None) or {}
+    target = extra.get("target")
+    target = target if isinstance(target, Mapping) else {}
+    duration = target.get("duration_seconds", extra.get("duration_seconds", extra.get("duration")))
+    if duration is not None:
+        try:
+            return int(round(float(duration) * MINIMAX_H3_REQUEST_FPS))
+        except (TypeError, ValueError):
+            return None
+    num_frames = getattr(sampling, "num_frames", None)
+    try:
+        num_frames = int(num_frames) if num_frames is not None else 0
+    except (TypeError, ValueError):
+        return None
+    return num_frames if num_frames > 1 else None
+
+
 # Default denoise step count when a request omits ``num_inference_steps``;
 # the diffusion-stage resolver and the split-stage intake must agree on it.
 MINIMAX_H3_DEFAULT_NUM_INFERENCE_STEPS = 50

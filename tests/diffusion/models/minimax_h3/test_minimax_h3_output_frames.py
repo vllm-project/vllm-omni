@@ -20,8 +20,9 @@ from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import (
     _STEP_BRANCH,
     _STEP_SHAPE,
     MiniMaxH3Pipeline,
-    _resolve_minimax_h3_requested_num_frames,
+    _suppress_trim_for_requested_content,
     _trim_minimax_h3_output_frames,
+    minimax_h3_requested_num_frames,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
@@ -70,7 +71,7 @@ def test_trim_tolerates_absent_audio():
 def test_requested_num_frames_resolution(num_frames, extra, expected):
     sampling = SimpleNamespace(num_frames=num_frames, extra_args=extra)
 
-    assert _resolve_minimax_h3_requested_num_frames(sampling) == expected
+    assert minimax_h3_requested_num_frames(sampling) == expected
 
 
 def _post_decode_output(requested_num_frames, aligned_frames=107, samples=1426):
@@ -127,3 +128,40 @@ def test_post_decode_keeps_aligned_output():
     video, audio = output.output
     assert video.shape == (1, 107, 8, 8, 3)
     assert audio.shape == (1, 2, 1426)
+
+
+def _conditioning(num_frames: int = 107, keyframes=(), guides=()):
+    return SimpleNamespace(num_frames=num_frames, keyframe_frame_indices=list(keyframes), guide_blocks=list(guides))
+
+
+def test_guard_keeps_trim_when_no_content_extends_past_request():
+    cond = _conditioning(keyframes=[0, 96], guides=[{"frame_index": 50, "kind": "image", "latent_t": 1}])
+    assert _suppress_trim_for_requested_content(97, conditioning=cond) == 97
+
+
+def test_guard_suppresses_trim_for_end_keyframe():
+    # An FL2VA end keyframe at the aligned tail (106) would be cropped by a 97 trim.
+    cond = _conditioning(keyframes=[0, 106])
+    assert _suppress_trim_for_requested_content(97, conditioning=cond) is None
+
+
+def test_guard_suppresses_trim_for_trailing_guide():
+    cond = _conditioning(guides=[{"frame_index": 100, "kind": "image", "latent_t": 1}])
+    assert _suppress_trim_for_requested_content(97, conditioning=cond) is None
+
+
+def test_guard_suppresses_trim_for_overlong_video_guide():
+    # latent_t=7 decodes as ((7-2)//5)*17+5 = 22 frames starting at 90 -> 112 > 97.
+    cond = _conditioning(guides=[{"frame_index": 90, "kind": "video", "latent_t": 7}])
+    assert _suppress_trim_for_requested_content(97, conditioning=cond) is None
+
+
+def test_guard_suppresses_trim_for_excess_guide_audio():
+    # 5*90 + 3*40 = 570 audio positions > 3*((5*97+1)//3) = 486.
+    cond = _conditioning(guides=[{"frame_index": 90, "kind": "audio", "latent_t": 1, "ref_audio_t": 40}])
+    assert _suppress_trim_for_requested_content(97, conditioning=cond) is None
+
+
+def test_guard_no_trim_needed_when_request_meets_aligned_count():
+    cond = _conditioning(keyframes=[0, 106])
+    assert _suppress_trim_for_requested_content(107, conditioning=cond) == 107
