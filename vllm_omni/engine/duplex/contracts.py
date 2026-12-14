@@ -120,6 +120,11 @@ class DuplexOutputContext:
     # Snapshot the producer's model turn before the bridge advances it. The
     # protocol response can still belong to an earlier, draining Talker turn.
     model_turn_id: int | None = None
+    # Set on capture-step deliveries only: the step's serialized payload,
+    # validated at ledger ingest, ``None`` when the step sampled no unit.
+    segment_capture_payload: bytes | None = None
+    # Fail closed: only a producer-marked non-unit step may omit the payload.
+    segment_unit_bearing: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "segment_token_ids", tuple(self.segment_token_ids))

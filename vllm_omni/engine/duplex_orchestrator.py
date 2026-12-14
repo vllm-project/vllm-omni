@@ -1008,6 +1008,28 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             is_final_update=followup.is_final_update,
         )
 
+    async def _route_capture_step(self, stage_id: int, eco: Any, req_state: Any, segment_finished: bool) -> None:
+        if not isinstance(req_state, DuplexOrchestratorRequestState) or req_state.fence is None:
+            return
+        runner = self.session_manager.runner_for_request_id(req_state.request_id)
+        if runner is None:
+            return
+        payload = getattr(eco, "action_capture_payload", None)
+        runner.submit_capture_step(
+            stage_id,
+            req_state.request_id,
+            DuplexOutputContext(
+                identity=DuplexRequestIdentity(
+                    session_id=req_state.session_id,
+                    fence=req_state.stage_fences.get(stage_id, req_state.fence),
+                ),
+                final_stage_id=req_state.final_stage_id,
+                segment_finished=segment_finished,
+                segment_capture_payload=bytes(payload) if payload is not None else None,
+                segment_unit_bearing=bool(getattr(eco, "action_capture_expected", False)),
+            ),
+        )
+
     async def _route_output(
         self,
         stage_id: int,
