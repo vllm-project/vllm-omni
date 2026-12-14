@@ -1167,7 +1167,6 @@ class TestStreamingSpeechWebSocket:
     def test_idle_timeout_override(self, mocker: MockerFixture, idle_timeout):
         """Assert that the idle_timeout for the streaming handler is overwritten and the timeout matches the value supplied"""
         app, speech_service = _build_test_app(idle_timeout=idle_timeout, mocker=mocker)
-        print(speech_service)
 
         with TestClient(app) as client:
             with client.websocket_connect("/v1/audio/speech/stream") as ws:
@@ -2114,9 +2113,6 @@ class TestSessionConfigLogging:
     def test_debug_logging_with_request_logger_shows_all_fields_with_truncation(
         self, mocker: MockerFixture, monkeypatch, caplog
     ):
-        monkeypatch.setenv("VLLM_LOGGING_LEVEL", "DEBUG")
-        logging.getLogger("vllm_omni.entrypoints.openai.serving_speech_stream").setLevel(logging.DEBUG)
-        logging.getLogger("vllm").setLevel(logging.DEBUG)
         app, _ = _build_test_app(mocker=mocker, request_logger=RequestLogger(max_log_len=1000))
 
         long_instructions = "A" * 150  # Over 100 chars to trigger truncation
@@ -2147,9 +2143,6 @@ class TestSessionConfigLogging:
 
     @pytest.mark.parametrize(("max_log_len"), [0, 50])
     def test_debug_logging_respects_max_log_len(self, mocker: MockerFixture, monkeypatch, caplog, max_log_len):
-        monkeypatch.setenv("VLLM_LOGGING_LEVEL", "DEBUG")
-        logging.getLogger("vllm_omni.entrypoints.openai.serving_speech_stream").setLevel(logging.DEBUG)
-        logging.getLogger("vllm").setLevel(logging.DEBUG)
         app, _ = _build_test_app(mocker=mocker, request_logger=RequestLogger(max_log_len=max_log_len))
 
         base_message = "Streaming speech session configured: "
@@ -2166,9 +2159,9 @@ class TestSessionConfigLogging:
                         }
                     )
 
-                    message = caplog.record_tuples[0][2]
-                    assert message.startswith(base_message)
-                    assert len(message) == max(max_log_len, len(base_message))
+                    ws.send_json({"type": "session.close"})
+        message = [r for r in caplog.records if r.levelno == logging.DEBUG and r.getMessage().startswith(base_message)]
+        assert len(message[0].msg) == max(max_log_len, len(base_message))
 
 
 class TestWebSocketSentenceSplitting:

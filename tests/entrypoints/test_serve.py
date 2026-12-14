@@ -819,17 +819,14 @@ def test_serve_parser_rejects_negative_robot_openpi_idle_timeout() -> None:
         parser.parse_args(["serve", "fake-model", "--omni", "--robot-openpi-idle-timeout", "-1"])
 
 
-def test_serve_parser_accepts_tts_streaming_idle_timeout() -> None:
+@pytest.mark.parametrize("timeout", ["0.01", "45"])
+def test_serve_parser_accepts_tts_streaming_idle_timeout(timeout: str) -> None:
     parser = TrackingArgumentParser()
     subparsers = parser.add_subparsers(dest="subcommand")
     OmniServeCommand().subparser_init(subparsers)
 
-    args = parser.parse_args(["serve", "fake-model", "--omni", "--tts-streaming-idle-timeout", "45"])
+    args = parser.parse_args(["serve", "fake-model", "--omni", "--tts-streaming-idle-timeout", timeout])
 
-<<<<<<< Updated upstream
-    assert args.tts_streaming_idle_timeout == 45
-    assert args.get_explicit_kwargs_dict()["tts_streaming_idle_timeout"] == 45
-=======
     assert args.tts_streaming_idle_timeout == float(timeout)
     assert args.get_explicit_kwargs_dict()["tts_streaming_idle_timeout"] == float(timeout)
 
@@ -842,7 +839,6 @@ def test_serve_parser_rejects_negative_tts_streaming_idle_timeout(invalid_value:
 
     with pytest.raises(SystemExit):
         parser.parse_args(["serve", "fake-model", "--omni", "--tts-streaming-idle-timeout", invalid_value])
->>>>>>> Stashed changes
 
 
 @pytest.mark.parametrize("flag", ["--ulysses-a2a-permute", "--no-ulysses-a2a-permute"])

@@ -302,6 +302,7 @@ class OmniStreamingSpeechHandler:
                         continue  # Keep serving with the previous config
                     else:
                         base_message = "Streaming speech session configured: "
+                        logger.info(base_message + str(new_config))
                         if self._speech_service.request_logger is not None:
                             debug_message = new_config.debug()
                             base_len = len(base_message)
@@ -309,8 +310,6 @@ class OmniStreamingSpeechHandler:
                             cap = raw_max if isinstance(raw_max, int) else 200
                             msg = debug_message[: max(cap - base_len, 0)]
                             logger.debug(base_message + msg)
-                        else:
-                            logger.info(base_message + str(new_config))
 
                     config = new_config
                     splitter = SpeechTextSplitter(config.split_granularity)
