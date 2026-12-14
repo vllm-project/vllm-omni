@@ -9,7 +9,7 @@ T5Gemma text encoder on the same GPU.
 
 | Component | Tested version |
 | --- | --- |
-| vLLM-Omni | `0b865e9c5e6d50ee660726ccdb7b76249eadf0ea` |
+| vLLM-Omni | `6435c04434bc572723ea336556a4293ad2d63bec` |
 | NVIDIA driver | `595.71.05` |
 | Python | 3.12 |
 | vLLM | `0.35.0` at `4cc0dd4cb95e7cbe783e2532778520cfda95b914`, CUDA 13.2 wheel |
@@ -20,10 +20,11 @@ T5Gemma text encoder on the same GPU.
 
 Start in a clean vLLM-Omni checkout on Linux x86-64 with Python 3.12, a
 CUDA 13.2-compatible driver, and `ffmpeg` and `ffprobe` on `PATH`. Select the
-Omni revision used for the measurements before installing the CUDA wheel.
+Omni revision used for the measurements before installing the CUDA wheel. The
+measured checkout was this `main` commit plus this recipe's documentation.
 
 ```bash
-OMNI_COMMIT=0b865e9c5e6d50ee660726ccdb7b76249eadf0ea
+OMNI_COMMIT=6435c04434bc572723ea336556a4293ad2d63bec
 git fetch --no-tags https://github.com/vllm-project/vllm-omni.git "$OMNI_COMMIT"
 git switch --detach "$OMNI_COMMIT"
 export CHECKOUT="$PWD"
