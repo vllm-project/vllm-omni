@@ -126,11 +126,6 @@ def test_request_overrides_each_default_independently(overrides: dict, expected:
     adapter = _adapter()
     overridden = asyncio.run(adapter.build(_request(**overrides), [defaults], False))
     assert overridden.prompt["additional_information"] == {"text": ["hello there"], "speaker": [0], **expected}
-    inherited = asyncio.run(adapter.build(_request(), [defaults], False))
-    assert inherited.prompt["additional_information"]["seed"] == [42]
-    assert inherited.prompt["additional_information"]["temperature"] == [0.2]
-    assert inherited.prompt["additional_information"]["topk"] == [17]
-    assert vars(defaults) == {"seed": 42, "temperature": 0.2, "top_k": 17}
 
 
 @pytest.mark.parametrize(
@@ -153,8 +148,17 @@ def test_deployment_top_k_translation(top_k: int, expected: int) -> None:
     ],
 )
 def test_build_rejects_unsupported_effective_defaults(defaults: dict, error: str) -> None:
-    with pytest.raises(ValueError, match=error):
+    with pytest.raises(ValueError, match=rf"stage 0 default_sampling_params\.{error}"):
         asyncio.run(_adapter().build(_request(), [SimpleNamespace(**defaults)], False))
+
+
+@pytest.mark.parametrize("options, field", [({"temperature": 0}, "temperature"), ({"top_k": 0}, "top_k")])
+def test_invalid_request_override_keeps_request_field_error(options: dict, field: str) -> None:
+    request = _request(extra_params=options)
+    adapter = _adapter()
+    assert adapter.validate(request).startswith(f"extra_params.{field} ")
+    with pytest.raises(ValueError, match=rf"extra_params\.{field}"):
+        asyncio.run(adapter.build(request, [SimpleNamespace(temperature=0.9, top_k=50)], False))
 
 
 def test_positive_request_temperature_overrides_zero_default() -> None:

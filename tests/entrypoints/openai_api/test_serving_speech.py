@@ -2100,7 +2100,7 @@ class TestTTSMethods:
     def test_miso_zero_default_temperature_rejected_before_engine(self, miso_speech_server):
         server = miso_speech_server
         server.engine_client.default_sampling_params_list[0] = SamplingParams(temperature=0)
-        with pytest.raises(ValueError, match="temperature"):
+        with pytest.raises(ValueError, match=r"stage 0 default_sampling_params\.temperature"):
             asyncio.run(server._prepare_speech_generation(OpenAICreateSpeechRequest(input="Hello world.")))
         server.engine_client.generate.assert_not_called()
 

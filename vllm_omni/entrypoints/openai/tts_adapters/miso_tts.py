@@ -58,7 +58,9 @@ class MisoTTSAdapter(ARTTSAdapter):
     def _load_supported_speakers(self) -> list[str]:
         return list(MISO_SPEAKERS)
 
-    def _validate_sampling(self, options: dict[str, Any]) -> str | None:
+    def _validate_sampling(
+        self, options: dict[str, Any], *, request_options: dict[str, Any] | None = None
+    ) -> str | None:
         if options.get("top_p") is not None:
             return "Miso TTS does not support extra_params.top_p"
         temperature = options.get("temperature")
@@ -68,10 +70,16 @@ class MisoTTSAdapter(ARTTSAdapter):
             or not math.isfinite(temperature)
             or temperature <= 0
         ):
-            return "extra_params.temperature must be a finite number greater than 0"
+            field = "extra_params.temperature"
+            if request_options is not None and request_options.get("temperature") is None:
+                field = "stage 0 default_sampling_params.temperature"
+            return f"{field} must be a finite number greater than 0"
         top_k = options.get("top_k")
         if top_k is not None and (type(top_k) is not int or not 1 <= top_k <= MISO_AUDIO_VOCAB_SIZE):
-            return f"extra_params.top_k must be an integer in [1,{MISO_AUDIO_VOCAB_SIZE}]"
+            field = "extra_params.top_k"
+            if request_options is not None and request_options.get("top_k") is None:
+                field = "stage 0 default_sampling_params.top_k"
+            return f"{field} must be an integer in [1,{MISO_AUDIO_VOCAB_SIZE}]"
         return None
 
     def _validate_prompt_budget(self, request: "OpenAICreateSpeechRequest") -> str | None:
@@ -112,7 +120,7 @@ class MisoTTSAdapter(ARTTSAdapter):
                 if name == "top_k" and value in (-1, 0):
                     value = MISO_AUDIO_VOCAB_SIZE
                 options[name] = value
-        if error := self._validate_sampling(options):
+        if error := self._validate_sampling(options, request_options=_sampling_options(request)):
             raise ValueError(error)
         seed = request.seed if request.seed is not None else getattr(stage0, "seed", None)
         speaker = int((request.voice or MISO_DEFAULT_SPEAKER).strip())
