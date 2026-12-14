@@ -48,7 +48,7 @@ def test_dense_attention_import_without_paged_spec(spec_source: str):
                         if (
                             name == kv_cache_interface.__name__
                             and globals is not None
-                            and globals.get("__name__") == layer_module
+                            and globals.get("__name__", "").startswith("vllm_omni.")
                             and "FullAttentionSpec" in (fromlist or ())
                         ):
                             raise ImportError("cannot import name 'FullAttentionSpec' from " + name)
@@ -75,20 +75,11 @@ def test_dense_attention_import_without_paged_spec(spec_source: str):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_paged_attention_still_requires_native_spec(monkeypatch):
-    layer = _attention_layer("self")
-    monkeypatch.delattr(kv_cache_interface, "FullAttentionSpec", raising=False)
-
-    with pytest.raises(ImportError, match="FullAttentionSpec"):
-        layer.get_kv_cache_spec(None)
-
-
 @pytest.mark.parametrize("causal", [False, True])
-def test_paged_attention_preserves_native_spec(causal):
-    spec_type = getattr(kv_cache_interface, "FullAttentionSpec", None)
-    if spec_type is None:
-        pytest.skip("The installed vLLM does not expose the legacy paged cache API")
-    assert isinstance(spec_type, type)
+def test_paged_attention_preserves_native_spec(causal, monkeypatch):
+    from vllm_omni.diffusion.attention.layer import DiffusionFullAttentionSpec
+
+    monkeypatch.delattr(kv_cache_interface, "FullAttentionSpec", raising=False)
 
     from vllm_omni.diffusion.attention.backends.sdpa import SDPABackend
 
@@ -108,4 +99,5 @@ def test_paged_attention_preserves_native_spec(causal):
     assert spec.dtype == torch.bfloat16
     assert spec.non_causal is not causal
     assert spec.page_size_bytes == 1024
-    assert type(spec) is spec_type
+    assert isinstance(spec, kv_cache_interface.AttentionSpec)
+    assert type(spec) is DiffusionFullAttentionSpec
