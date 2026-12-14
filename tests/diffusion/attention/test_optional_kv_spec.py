@@ -41,17 +41,22 @@ def test_dense_attention_import_without_paged_spec(spec_source: str):
 
                 layer_module = "vllm_omni.diffusion.attention.layer"
                 assert layer_module not in sys.modules
+                removed = {
+                    kv_cache_interface.__name__: {"FullAttentionSpec"},
+                    "vllm.v1.core.kv_cache_planning": {"get_kv_cache_configs"},
+                    "vllm.v1.core.kv_cache_utils": {"generate_scheduler_kv_cache_config"},
+                }
                 if sys.argv[1] == "simulated":
                     original_import = builtins.__import__
 
                     def import_without_paged_spec(name, globals=None, locals=None, fromlist=(), level=0):
                         if (
-                            name == kv_cache_interface.__name__
+                            name in removed
                             and globals is not None
                             and globals.get("__name__", "").startswith("vllm_omni.")
-                            and "FullAttentionSpec" in (fromlist or ())
+                            and removed[name].intersection(fromlist or ())
                         ):
-                            raise ImportError("cannot import name 'FullAttentionSpec' from " + name)
+                            raise ImportError("optional paged cache API is unavailable: " + name)
                         return original_import(name, globals, locals, fromlist, level)
 
                     builtins.__import__ = import_without_paged_spec
@@ -60,6 +65,10 @@ def test_dense_attention_import_without_paged_spec(spec_source: str):
 
                 from vllm_omni.diffusion.attention.layer import Attention
 
+                from vllm_omni.diffusion.data import OmniDiffusionConfig
+                from vllm_omni.diffusion.diffusion_kv.initialization import initialize_diffusion_kv_control_plane
+
+                assert initialize_diffusion_kv_control_plane(None, OmniDiffusionConfig()) is None
                 layer = Attention.__new__(Attention)
                 torch.nn.Module.__init__(layer)
                 layer.paged_kv_cache_role = None
@@ -101,3 +110,13 @@ def test_paged_attention_preserves_native_spec(causal, monkeypatch):
     assert spec.page_size_bytes == 1024
     assert isinstance(spec, kv_cache_interface.AttentionSpec)
     assert type(spec) is DiffusionFullAttentionSpec
+
+
+def test_paged_builder_rejects_missing_native_planner(monkeypatch):
+    from vllm.v1.core import kv_cache_planning
+
+    from vllm_omni.diffusion.diffusion_kv.initialization import build_native_kv_cache_configs
+
+    monkeypatch.delattr(kv_cache_planning, "get_kv_cache_configs", raising=False)
+    with pytest.raises(ImportError, match="get_kv_cache_configs"):
+        build_native_kv_cache_configs(None, [], [])
