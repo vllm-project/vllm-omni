@@ -82,6 +82,8 @@ PY
 
 ## Regression tests
 
+The LongCat runtime expects a merged checkpoint with UMT5 and WavVAE. The dedicated CPU and real-weight A3 tests below cover this integration in place of the common tiny diffusion model suite.
+
 Run the CPU tests from the repository root with the vLLM-Omni test dependencies and a matching torchaudio installation. They do not load weights.
 
 ```bash
