@@ -47,6 +47,7 @@ import io
 import json
 import os
 import subprocess
+import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
@@ -111,7 +112,9 @@ from .utils import (
     ViduS3EditingBackboneRequest,
     ViduS3EditingRefinerRequest,
     ascend_avatar_acceleration,
+    is_gpu_device,
     parse_prompt_timeline,
+    same_device,
     watermark_frames,
 )
 from .vae import ViduS3VideoCodec
@@ -352,6 +355,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             raise ValueError("sm90_int8_kernel must be a boolean")
         self.sm90_int8_kernel = sm90_int8_kernel
         self._offloaded_stage_bytes = 0
+        self._audio_stage_lock = threading.Lock()
         self._active_session: str | None = None
         self._bound_ar_kv: ARDiffusionSegmentedKVState | None = None
 
@@ -454,7 +458,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         # ── audio components (Avatar only) ────────────────────────────────────
         if self.task == "avatar" and conditioning_rank:
-            audio_device = self.text_encoder_device if self.ascend_avatar_fast else torch.device("cpu")
+            if self.ascend_avatar_fast or (
+                is_gpu_device(self.text_encoder_device) and not same_device(self.text_encoder_device, self.device)
+            ):
+                audio_device = self.text_encoder_device
+            else:
+                audio_device = torch.device("cpu")
             self.audio_vae = DacAudioVAE(self.model_root / "audio_vae", device=audio_device)
             local_w2v = self.model_root / "local" / "wav2vec"
             w2v_path = str(local_w2v) if local_w2v.is_dir() else HF_WAV2VEC
@@ -467,12 +476,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         The ranks run their collectives together, so one rank that reloads each
         stage sets the pace for all of them: residency is all or none. Only
-        CUDA devices are measured; every rank shares the device type, so on
+        GPU devices are measured; every rank shares the device type, so on
         any other device all of them answer False without a collective. A rank
         that cannot measure its room votes False, so every rank still reaches
         the reduction.
         """
-        if self.device.type != "cuda":
+        if not is_gpu_device(self.device):
             return False
         try:
             extra_working_bytes = (AVATAR_GRAPH_POOL_BYTES if self.avatar_cuda_graph else 0) + (
@@ -622,6 +631,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             graph_kv_bytes = (
                 4 * layers * heads * head_size * (static_kv_tokens + cond_kv_tokens) + AVATAR_GRAPH_POOL_BYTES
             )
+        elif avatar and self.variant == "mini" and self.device.type == "musa":
+            static_kv_tokens = (limit + frames) * self.ar_grid_tokens + BODY_AUDIO + MAX_TEXT_TOKENS
+            graph_kv_bytes = 4 * layers * heads * head_size * static_kv_tokens
         refiner_graph_bytes = REFINER_GRAPH_POOL_BYTES if getattr(self, "refiner_cuda_graph", False) else 0
         return ARDiffusionKVCacheSpec(
             num_layers=layers,
@@ -733,6 +745,28 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         embeds, masks = self._encode_text([prompt], get_world_group())
         return embeds[0], masks[0]
 
+    def _encode_avatar_audio(self, wave: torch.Tensor, duration: float) -> torch.Tensor:
+        with self._audio_stage_lock:
+            stage_on_gpu = (
+                self.audio_vae is not None and is_gpu_device(self.device) and not is_gpu_device(self.audio_vae.device)
+            )
+            try:
+                if stage_on_gpu:
+                    self.audio_vae.to(self.device)
+                    self.audio_vae.device = self.device
+                return build_avatar_audio(
+                    wave,
+                    duration,
+                    self.audio_vae,
+                    self.speech_encoder,
+                    device=self.device,
+                ).cpu()
+            finally:
+                if stage_on_gpu:
+                    cpu = torch.device("cpu")
+                    self.audio_vae.to(cpu)
+                    self.audio_vae.device = cpu
+
     def _prepare_rollout(self, payload: dict, group) -> _ViduS3Rollout:
         task = payload["task"]
         num_frames = payload["num_frames"]
@@ -785,9 +819,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                     conditions = self.conditioning.get(
                         "audio",
                         lambda: (duration, hashlib.sha256(wave.numpy().tobytes()).hexdigest()),
-                        lambda: build_avatar_audio(
-                            wave, duration, self.audio_vae, self.speech_encoder, device=self.device
-                        ).cpu(),
+                        lambda: self._encode_avatar_audio(wave, duration),
                     )
                     soundtrack_holder.append(F.pad(wave[0], (SAMPLES_PER_FRAME, 0)))
                     return conditions
@@ -1161,7 +1193,7 @@ def models_fit_resident(
     card is already taken. ``RESIDENT_WORKING_BYTES`` stands for the activations,
     KV windows and allocator slack a request needs beside the weights.
     """
-    if device.type != "cuda":
+    if not is_gpu_device(device):
         return False
     weights = wan_vae.stat().st_size
     for directory in (checkpoint.backbone, checkpoint.refiner):
