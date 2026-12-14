@@ -105,7 +105,6 @@ def test_unrelated_tests_cannot_inherit_diffusion_marks(monkeypatch):
 
 def test_bare_platform_mark_is_rejected(monkeypatch):
     path = "tests/test_bare_platform.py"
-    # Split so this file itself does not contain a bare platform mark literal.
     for name in ("cuda", "npu", "gpu", "musa", "rocm", "xpu"):
         bare = "pytest.mark." + name
         monkeypatch.setattr(
@@ -407,3 +406,20 @@ def test_cuda_buildkite_preset_card_limit():
 def test_cuda_buildkite_step_dependencies(steps, expected):
     path = REPO_ROOT / ".buildkite/cuda/test-ready.yml"
     assert check_buildkite._dependency_errors(path, {"steps": steps}) == expected
+
+
+@pytest.mark.parametrize(("filename", "expected"), [("cuda_graph_decoder_wrapper.py", 0), ("shared_model.py", 1)])
+def test_forbidden_api_cuda_allowlist(tmp_path, monkeypatch, filename, expected):
+    path = Path("vllm_omni/model_executor/models/qwen3_tts") / filename
+    fixture = tmp_path / path
+    fixture.parent.mkdir(parents=True)
+    fixture.write_text('torch.device("cuda")\n', encoding="utf-8")
+    monkeypatch.setenv("VLLM_OMNI_PRE_COMMIT_FULL_SCAN", "1")
+    checker = REPO_ROOT / "tools/pre_commit/check_forbidden_api.py"
+
+    result = subprocess.run(
+        [sys.executable, str(checker), path.as_posix()], cwd=tmp_path, capture_output=True, text=True, check=False
+    )
+
+    assert result.returncode == expected, result.stderr
+    assert ("Use the tensor device" in result.stdout) == bool(expected)

@@ -136,10 +136,10 @@ file is on the pickle allowlist.
 
 #### `torch.cuda` call sites
 
-Prefer `current_omni_platform` / `OmniPlatform`. Platform adapters under
-`vllm_omni/platforms/` are allowed; other files must not add new
-`torch.cuda.*` helpers (`device_count`, `synchronize`, `empty_cache`,
-`device()`, `manual_seed`, and similar). `import torch` is fine.
+Prefer `current_omni_platform` / `OmniPlatform` for device selection and CUDA
+helpers such as `torch.cuda.synchronize()`. Both the direct `torch.cuda.*`
+check and the literal CUDA selection check honor `ALLOWED_FILES` and
+`ALLOWED_PREFIXES`, including platform adapters under `vllm_omni/platforms/`.
 
 #### shellcheck
 

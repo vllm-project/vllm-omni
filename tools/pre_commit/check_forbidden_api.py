@@ -123,10 +123,8 @@ def _shared_model_findings(path: str, source: bytes) -> Iterator[tuple[int, str,
 
 def main():
     returncode = 0
-    paths = [_normalize_path(filename) for filename in sys.argv[1:]]
+    paths = [path for path in map(_normalize_path, sys.argv[1:]) if not _is_allowed(path)]
     for path in paths:
-        if _is_allowed(path):
-            continue
         returncode |= scan_file(path)
     return returncode | check_new_findings(
         (path for path in paths if path.startswith(_SHARED_MODELS)), _shared_model_findings
