@@ -1912,12 +1912,17 @@ class DiffusionWorker:
             if mgr is None:
                 mgr = getattr(model_runner, "_kv_transfer_manager", None)
             offload_backend = getattr(model_runner, "offload_backend", None)
-            del model_runner
             try:
                 if offload_backend is not None:
                     offload_backend.shutdown()
             except Exception:
                 logger.exception("Failed to shut down diffusion offload backend during shutdown")
+            try:
+                if hasattr(getattr(model_runner, "pipeline", None), "close_checkpoint_mappings"):
+                    model_runner.pipeline.close_checkpoint_mappings()
+            except Exception:
+                logger.exception("Failed to close diffusion checkpoint mappings during shutdown")
+            del model_runner
             try:
                 if mgr is not None:
                     mgr.close()

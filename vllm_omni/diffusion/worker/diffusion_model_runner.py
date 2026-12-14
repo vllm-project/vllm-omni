@@ -586,6 +586,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         shared_group = getattr(self.od_config, "weight_sharing", None)
         if shared_group is not None and load_format not in (None, "default"):
             raise ValueError(f"shared-backbone loading requires load_format='default', got {load_format!r}")
+        if load_format != "default" and (getattr(self.od_config, "additional_config", None) or {}).get(
+            "minimax_h3_dormant_vision_mmap", False
+        ):
+            raise ValueError("MiniMax H3 vision mmap requires the default pipeline loader")
         if load_format == "dummy":
             return
 
