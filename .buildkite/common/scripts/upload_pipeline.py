@@ -986,7 +986,6 @@ def _comment_group_dependency(platform: str, tier: str) -> str | None:
 
 
 def _comment_entry_runs_for_pr_label(entry: dict[str, Any], tier: str) -> bool:
-    """Match an unconditional entry or its tier label in the final OR clause."""
     condition = entry.get("if")
     if not condition:
         return True
@@ -1035,7 +1034,6 @@ def _comment_job_selector(platform: str) -> str:
 
 
 def _render_comment_pipeline(selector: str, bootstrap_path: Path) -> str:
-    """Upload a whole CI tier or one job from a PR comment, independent of PR labels."""
     platform = _get_bootstrap_platform(bootstrap_path)
     tiers = _comment_platform_tiers(platform)
     if selector in _COMMENT_TIER_ALIASES:
@@ -1053,12 +1051,6 @@ def _select_comment_tier_entries(
     platform: str,
     tier: str,
 ) -> list[dict[str, Any]]:
-    """Keep the tier entries a PR with that tier label would run.
-
-    The tier's own PR-label ``if`` is removed so the comment can stand in for
-    that label. Scheduled-only entries stay excluded. Nested gates, such as an
-    extra ``npu-test`` label, are left in place.
-    """
     group_dependency = _comment_group_dependency(platform, tier)
     selected_entries: list[dict[str, Any]] = []
     for entry in doc["steps"]:
@@ -1099,7 +1091,6 @@ def _render_comment_tier_tests(
     force_all: bool = False,
     e2e_only: bool = False,
 ) -> str:
-    """Render a tier YAML for a whole-tier comment, keeping changed-file filtering."""
     platform = _get_bootstrap_platform(path)
     doc = yaml.safe_load(path.read_text(encoding="utf-8"))
     selected_entries = _select_comment_tier_entries(doc, platform=platform, tier=tier)
@@ -1130,15 +1121,6 @@ def _comment_needed_image_keys(platform: str, tier: str, bootstrap_path: Path, u
 
 
 def _render_comment_tier(tier: str, bootstrap_path: Path) -> str:
-    """Upload the bootstrap image builds and the tier's Upload Pipeline step.
-
-    The comment stands in for the tier label. The requested upload step is
-    kept even when the skip decision would drop it, including a docs-only
-    ``skip_all``. Scheduled-only ``if`` gates on that step, and on the image
-    builds it needs, are removed so the comment build uploads the tier. The
-    upload step then applies the normal changed-file filter, which can still
-    leave the tier with no jobs.
-    """
     platform = _get_bootstrap_platform(bootstrap_path)
     bootstrap_yaml = _load_bootstrap_steps(bootstrap_path)
     rendered = _render_bootstrap_pipeline(

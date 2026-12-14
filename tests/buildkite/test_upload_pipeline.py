@@ -349,7 +349,6 @@ def test_comment_cuda_tier_keeps_images_required_by_its_upload_step(monkeypatch)
 
 
 def test_comment_tier_keeps_changed_file_filter(monkeypatch):
-    """A whole-tier comment uses the same changed-file filter as that tier's upload."""
     changed = ["docs/contributing/ci/ci_settings.md"]
     code, uploads, _ = _comment_upload(
         monkeypatch,
@@ -400,7 +399,6 @@ def _comment_step_command(step: dict) -> str:
     ],
 )
 def test_comment_tier_keeps_upload_when_skip_disables_tier(monkeypatch, bootstrap, body, tier, changed_files):
-    """A whole-tier comment keeps its upload step when skip would disable that tier."""
     decision = resolve_ci_decision(changed_files)
     assert decision.skip_all or decision.skip_l2_l3
 
@@ -441,7 +439,6 @@ def test_comment_tier_keeps_upload_when_skip_disables_tier(monkeypatch, bootstra
 
 
 def test_comment_nightly_changed_file_filter_can_leave_no_jobs(monkeypatch):
-    """Nightly comment uploads still drop every job when the diff matches none."""
     changed = ["docs/only-docs.md"]
     code, uploads, _ = _comment_upload(
         monkeypatch,
