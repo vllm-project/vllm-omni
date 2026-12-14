@@ -741,8 +741,6 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 device=input_ids.device,
             )
             pad_embeds = self.get_input_embeddings(pad_ids).to(dtype=full_req_embeds.dtype)
-            # Keep the unit at the decode end of its reservation. On the
-            # first append the template and the unit have separate budgets.
             if first_header and header_padding < pad_len:
                 full_req_embeds = torch.cat(
                     (

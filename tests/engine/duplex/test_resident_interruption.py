@@ -1016,7 +1016,6 @@ async def test_final_ack_then_hard_truncate_reaches_evicted_playback_boundaries(
         await h.settle(idle_s=0)
     assert find(events, "response.done").response_id == response_id
     assert h.runner.run.submitted_unit_ledger[0].seq == 5
-    # The window can still be asked to restore sampling history before unit 1.
     assert h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["playback_rollback_floor_seq"] == 0
     for cutoff, expected in [(30, 3), (11, 2), (10, 1), (0, 0)]:
         stopped = await h.run(commands.TruncateItem(item_id=f"item_{response_id}", audio_end_ms=cutoff))
@@ -1275,7 +1274,6 @@ async def test_early_pcm_before_listen_and_speak_keeps_the_heard_input(h, decisi
     request_id = h.stage0_request_id()
     events = await h.deliver_and_settle(tts_output(request_id, tts_is_last_chunk=True), stage_id=2)
     await h.run(commands.AckPlayback(response_id=find(events, "response.created").response_id, played_ms=100))
-    # This input was submitted after the PCM and cannot have produced it.
     await h.run(append_audio())
     if decisions_arrived:
         await h.deliver_and_settle(
@@ -1633,7 +1631,6 @@ async def test_barge_in_after_drained_audio_rewinds_the_zero_pcm_synthetic_tail(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("h", [{"stages": 3}], indirect=True)
 async def test_batched_decisions_publish_all_newly_settled_listen_ranges(h):
-    # All inputs arrive before the model chooses which ones produce audio.
     for _ in range(3):
         for _ in range(50):
             h.submit(append_audio(is_speech=False))

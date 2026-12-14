@@ -650,7 +650,7 @@ def _apply_first_append_context_tokens(
     initial_user_text: object,
     ref_sample_count: int | None,
 ) -> None:
-    """Record the physical session-context reservation for the engine.
+    """Precompute the exact session-context token count for the engine.
 
     The first data-plane append carries the system template and optional
     reference-audio embeddings ahead of the first unit. The engine reserves

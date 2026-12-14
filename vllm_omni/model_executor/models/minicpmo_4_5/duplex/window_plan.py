@@ -253,7 +253,6 @@ def stage0_unit_closure_tokens(duplex: dict[str, object]) -> int:
 
 
 def carried_unit_record(unit: dict[str, Any]) -> dict[str, Any]:
-    """Keep eviction metadata only. Input sequences restart in the new epoch."""
     return {"length": unit["length"], "generated_token_ids": unit["generated_token_ids"], "turn_closed": True}
 
 
@@ -343,13 +342,6 @@ def plan_tail_rollback(
     open_unit: dict[str, object],
     min_cut_pos: int = 0,
 ) -> TailRollbackPlan | None:
-    """Plan unit-level tail KV truncation past ``keep_seq``.
-
-    Unplayed ``silence_continuation`` units are dropped outright. Unplayed real
-    media units keep their pure input span (``input_length``) and are closed with
-    ``<|listen|></unit>`` (``input_length + 2``) so user speech/video during an
-    interruption is never lost while unplayed assistant speech leaves the KV.
-    """
     keep = max(0, int(keep_seq))
     open_seq = open_unit.get("seq")
     open_input_len = open_unit.get("input_length")
@@ -465,7 +457,6 @@ def plan_tail_rollback(
 def basic_window_eviction(
     units: list[dict[str, Any]], projected_len: int, window: dict[str, Any]
 ) -> tuple[int, int] | None:
-    """Count whole units and tokens to evict. Both watermarks include the prefix."""
     try:
         high = int(window.get("basic_window_high_tokens", 8000))
         low = int(window.get("basic_window_low_tokens", 6000))
@@ -501,8 +492,6 @@ class EvictionCheckpoints(OrderedDict[int, _Checkpoint]):
         while self._idle and self._idle[0][1] <= floor + 1:
             self._idle.popleft()
         for start, stop in idle_ranges:
-            # Decisions can arrive before or after the oldest resident unit
-            # is evicted. Retire existing snapshots and remember future evictions.
             for seq in range(max(start, floor + 1), min(stop, self._last_evicted + 1)):
                 self.pop(seq, None)
             start = max(start, self._last_evicted + 1, floor + 1)

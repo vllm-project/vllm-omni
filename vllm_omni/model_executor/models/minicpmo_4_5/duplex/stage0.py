@@ -206,7 +206,6 @@ class _MiniCPMO45CarriedWindow:
 
     def unpack(self) -> list[_MiniCPMO45WindowUnit]:
         if self.units is not None or self.embeds is None:
-            # Sequence numbers and sampling snapshots belong to the source epoch.
             return [_MiniCPMO45WindowUnit(unit.embeds, unit.token_ids) for unit in self.units or ()]
         parts = iter(self.embeds.to(self.device, non_blocking=True).split(self.rows))
         return [
@@ -232,7 +231,6 @@ class _MiniCPMO45Stage0SessionState(MiniCPMO45TurnState):
     context_suffix_embeds: list[Any] = field(default_factory=list)
     context_suffix_token_ids: list[int] = field(default_factory=list)
     window_units: list[_MiniCPMO45WindowUnit] = field(default_factory=list)
-    # Sampling history before evicted units still eligible for playback rollback.
     evicted_sampling_history: EvictionCheckpoints[list[int] | None] = field(default_factory=EvictionCheckpoints)
     window_enabled: bool = False
     window_previous_ids: list[int] = field(default_factory=list)
@@ -1165,7 +1163,6 @@ class MiniCPMO45Stage0DuplexRuntime:
         append_identity: tuple[int | None, int] | None,
         start_time: float,
     ) -> dict[str, object]:
-        """Truncate unplayed trailing units and replay retained real media units as ``<|listen|>``."""
         import torch
 
         raw_kept = tail_rb.get("kept_unit_count", 0)
@@ -1442,7 +1439,6 @@ class MiniCPMO45Stage0DuplexRuntime:
     def _retain_evicted_history(
         state: _MiniCPMO45Stage0SessionState, evicted: list[_MiniCPMO45WindowUnit], plan: dict[str, Any]
     ) -> None:
-        """Keep host-side sampling snapshots for evicted units still eligible for rollback."""
         floor = plan.get("playback_rollback_floor_seq")
         if not isinstance(floor, int):
             return

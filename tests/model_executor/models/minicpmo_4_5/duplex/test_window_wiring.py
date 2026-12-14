@@ -1600,7 +1600,6 @@ def test_flattened_layout_preflight_preserves_storage():
 
 
 def test_truncate_tail_blocks_frees_unplayed_pages_and_clamps_cached_count():
-    """Tail KV truncation frees pages past cdiv(keep_tokens, block_size) and clamps num_cached_block."""
     mgr = MiniCPMO45DuplexWindowManager.__new__(MiniCPMO45DuplexWindowManager)
     mgr.enable_caching = False
     mgr.block_size = 16
@@ -1629,9 +1628,12 @@ def _rollback_scheduler(duplex_manager, *, max_model_len=40960):
         if duplex_manager is not None
         else None
     )
+    model_config = SimpleNamespace(max_model_len=max_model_len)
     return SimpleNamespace(
         cache_config=SimpleNamespace(block_size=16),
-        model_config=SimpleNamespace(max_model_len=max_model_len),
+        model_config=model_config,
+        vllm_config=SimpleNamespace(model_config=model_config),
+        max_model_len=max_model_len,
         kv_cache_manager=cache_manager,
     )
 
@@ -1669,7 +1671,6 @@ def test_long_passive_listen_releases_evicted_scheduler_and_worker_checkpoints()
     session = SimpleNamespace()
     worker = _MiniCPMO45Stage0SessionState(session_id="passive")
     for seq in range(1, 301):
-        # Window eviction leads the session's settled prefix by 128 units.
         idle_stop = max(3, seq - 127)
         idle_ranges = [(idle_stop - 1, idle_stop)] if idle_stop > 3 else []
         record_window_eviction(session, [{"seq": seq}], 0, idle_ranges)
@@ -1747,7 +1748,6 @@ def test_rollback_across_eviction_restores_previous_and_sampling_history(
     rt._window_replacement_parts(worker, duplex["stage0_window"])
     compacted = [*baseline, 21][-2:] if mode == "context" else []
     assert worker.window_previous_ids == compacted
-    # KV preemption can rebuild the physical prompt between eviction and cancel.
     rt._window_replacement_parts(
         worker,
         {
@@ -1852,7 +1852,6 @@ def _rollback_worker_unit(runtime, seq, input_embeds, history, generated=None):
 def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_worker(
     in_place: bool, invalid_cache: str | None, mocker, rollback_runtime
 ):
-    """Scheduler tail rollback and Stage-0 worker build identical layouts, keeping real media as listen."""
     prefix_tokens = 20
     unit_end_id = rollback_runtime.unit_end_token_id
     listen_id = rollback_runtime.listen_token_id
@@ -2016,7 +2015,6 @@ def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_work
 
 
 def test_tail_rollback_restores_exact_history_evicts_over_watermark_and_preserves_speech_latch(rollback_runtime):
-    """Tail rollback restores history_before across repetition cap, evicts head over watermark, and keeps speech latch."""
     prefix_tokens = 16
     unit_id, unit_end_id = rollback_runtime.unit_token_id, rollback_runtime.unit_end_token_id
     listen_id = rollback_runtime.listen_token_id
@@ -2151,7 +2149,7 @@ def test_tail_rollback_restores_exact_history_evicts_over_watermark_and_preserve
 def test_basic_kv_sink_cannot_pin_an_unheard_unit(rollback_runtime, mocker, header, keep_seq):
     rt = rollback_runtime
     cfg = {
-        "duplex_window_prefix_tokens": 95,  # Physical header includes the suffix.
+        "duplex_window_prefix_tokens": 95,
         "duplex_first_append_context_tokens": header,
         "duplex_window_config": {
             "sliding_window_mode": "basic",

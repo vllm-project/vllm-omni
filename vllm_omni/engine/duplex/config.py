@@ -427,11 +427,6 @@ DEFAULT_SILENCE_CONTINUATION_MAX_LEAD_UNITS = 2
 
 
 def resolve_silence_continuation_max_lead_units(extra_body: Mapping[str, object] | None) -> int | None:
-    """Resolve the optional silence-continuation lookahead cap in units.
-
-    Returns ``None`` when unconfigured (adaptive once ``playback.ack`` arrives),
-    ``0`` when explicitly disabled (``0`` or ``False``), or a positive integer cap.
-    """
     if not extra_body:
         return None
     value = extra_body.get(SILENCE_CONTINUATION_MAX_LEAD_UNITS_KEY)

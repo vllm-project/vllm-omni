@@ -98,10 +98,8 @@ class _PlaybackBoundary:
 
 @dataclass(slots=True)
 class _PendingTTSSegment:
-    """PCM observed before its Stage-0 SPEAK decision reaches the mailbox."""
-
     turn_id: int
-    through_seq: int  # Latest submitted input that could have produced this segment.
+    through_seq: int
     audio_start_ms: int | None = None
     audio_completed: bool = False
     audio_end_ms: int | None = None
@@ -272,8 +270,6 @@ class ModelChannel:
         interruption_payload = getattr(ctx.plugin, "interruption_payload", None)
         self._tracks_unit_playback = interruption_payload is not None and interruption_payload() is not None
         self._pending_tts: deque[_PendingTTSSegment] = deque()
-        # Settled prefix in submission order. Real LISTEN needs no boundary;
-        # consecutive inaudible units share the first one's rollback point.
         self._playback_boundaries: deque[_PlaybackBoundary] = deque()
         self._reported_compacted_seq = 0
         self._ledger_epoch: int | None = None
@@ -695,8 +691,6 @@ class ModelChannel:
                     seed=session.config.seed,
                     response_index=session.capture_scope_index(),
                 )
-            # A resident stage can deliver LISTEN, SPEAK or PCM while submit awaits
-            # downstream admission. Give that output its input identity immediately.
             interruption = isinstance(payload, Mapping) and payload.get("duplex_interruption") is True
             unit = None
             if not interruption:
@@ -711,14 +705,10 @@ class ModelChannel:
                 if unit is not None:
                     mib = prompt.get("model_intermediate_buffer")
                     if isinstance(mib, dict) and isinstance(mib.get("duplex"), dict):
-                        # The window can forget eviction history older than every
-                        # possible playback rollback in this epoch.
                         first_live_seq = self._ctx.run.submitted_unit_ledger[0].seq
                         boundaries = self._playback_boundaries
                         floor = (boundaries[0].seq if boundaries else first_live_seq) - 1
                         window_playback: dict[str, object] = {"playback_rollback_floor_seq": floor}
-                        # Send every newly settled gap once, even when multiple
-                        # SPEAK/LISTEN decisions arrived between two appends.
                         start = max(floor, self._reported_compacted_seq) + 1
                         stop = first_live_seq
                         gaps = []
@@ -2607,8 +2597,6 @@ class ModelChannel:
         ledger = self._ctx.run.submitted_unit_ledger
         if unit in ledger:
             ledger.remove(unit)
-        # A buffered PCM segment can still belong to an older undecided
-        # input. It must never match a retry reusing the rejected sequence.
         if not self._pending_tts or self._pending_tts[-1].through_seq != unit.seq:
             return
         undecided = (u for u in ledger if u.stage0_decided is None and u.seq < unit.seq)
@@ -2628,8 +2616,6 @@ class ModelChannel:
         """Compact settled entries, retaining rewind points for the latest playback owner."""
         ledger = self._ctx.run.submitted_unit_ledger
         session = self._ctx.session
-        # Cancellation clears the playback cursor before its ordered control
-        # runs. Keep the captured turn available until that control is accepted.
         if self._ctx.run.interruption_pending or not ledger or self._ledger_epoch != session.epoch:
             return
         if len(ledger) <= 128 and not self._playback_boundaries:
@@ -2667,7 +2653,6 @@ class ModelChannel:
             del ledger[:count]
 
     def _advance_queued_unit_turns(self, turn_id: int) -> None:
-        """Advance undecided inputs together when their model turn overtakes the input fence."""
         for unit in self._ctx.run.submitted_unit_ledger:
             if unit.epoch == self._ctx.session.epoch and unit.stage0_decided is None:
                 unit.turn_id = max(unit.turn_id, turn_id)
@@ -2675,7 +2660,6 @@ class ModelChannel:
     def _pending_output_unit(
         self, turn_id: int | None, *, decision: str | None = None
     ) -> SubmittedUnitAudioSpan | None:
-        """Consume Stage-0 decisions in submission order and match TTS by the confirmed turn."""
         epoch = self._ctx.session.epoch
         oldest = None
         for unit in self._ctx.run.submitted_unit_ledger:
@@ -2836,8 +2820,6 @@ class ModelChannel:
             and not u.audio_completed
             and u.audio_start_ms is None
         )
-        # A late decision must not charge the same silence once as queued
-        # input and again as generated PCM. Discount only unambiguous matches.
         if self._pending_tts:
             undecided = (
                 u for u in self._ctx.run.submitted_unit_ledger if u.epoch == session.epoch and u.stage0_decided is None
@@ -2853,8 +2835,6 @@ class ModelChannel:
                     unvoiced_units -= 1
         if max(0, audio_ms - acked_ms) + unvoiced_units * chunk_period_ms >= effective_max_lead * chunk_period_ms:
             return True
-        # Short TTS segments can fit several complete units into a single
-        # chunk period. Each unit with any outstanding PCM consumes a slot.
         voiced_units = sum(
             u.audio_end_ms is not None and u.audio_end_ms > acked_ms
             for u in self._ctx.run.submitted_unit_ledger
@@ -2885,7 +2865,6 @@ class ModelChannel:
         playback_owner_turn = session.active_response_turn_id
         if playback_owner_turn is None:
             playback_owner_turn = session.last_response_turn_id
-        # A fully played response can still have a silent synthetic tail.
         active_turn = session.turn_id if playback_owner_turn is None else playback_owner_turn
         inflight_speak_turns = [
             u.turn_id
@@ -2906,8 +2885,6 @@ class ModelChannel:
 
     def resolve_interruption_rollback_seq(self, snapshot: InterruptionPlaybackSnapshot) -> int | None:
         """Find the unheard suffix after the last audible unit once preceding appends have settled."""
-        # Match unresolved TTS segments from the tail. Their FIFO order and
-        # submission fences give the latest possible producer of each segment.
         segments = reversed(self._pending_tts)
         pending = next(segments, None)
         keep_seq = None

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import time
+from collections import deque
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -40,6 +41,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import (
     MiniCPMO45CarriedWindows,
+    MiniCPMO45DuplexWindowManager,
     MiniCPMO45SchedulerWindowPolicy,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_plan import (
@@ -1618,7 +1620,7 @@ def test_tokenizerless_context_eviction_keeps_previous_text_inside_the_physical_
     reserve = cfg["duplex_first_append_context_tokens"]
     helper = _worker()
     helper.stage_padding_token_id = lambda: 99
-    header = [10, 11, 12]  # Prefix, then the two suffix tokens from the worker tokenizer.
+    header = [10, 11, 12]
     state = _state(
         context_prefix_token_ids=header[:1], context_suffix_token_ids=header[1:], pending_window_unit=_unit_of([20])
     )
@@ -1651,11 +1653,8 @@ def test_tokenizerless_context_eviction_keeps_previous_text_inside_the_physical_
     expected_prompt = [99] * (reserve - len(header)) + header + [99] * unit_padding + [20]
     assert ids.tolist() == embeds[:, 0].tolist() == expected_prompt
     assert state.replay_inputs[1][2] == [99] * unit_padding + [20]
-    # Chunked prefill of this same append reuses the prepared physical rows.
     assert state.prepared_input_token_ids == expected_prompt
     assert state.prepared_inputs_embeds[:, 0].tolist() == expected_prompt
-    # Evict the first completed unit under context_max_units=1. Its generated
-    # text joins the system template and the newer unit stays after the suffix.
     session = _new_request(_stage0_id("s", 0))
     session.num_prompt_tokens = reserve + 5 + 6
     session._minicpmo45_window_open_start = reserve + 5
@@ -1809,3 +1808,70 @@ def test_unowned_window_handoff_while_interrupting_first_unit(mode, trim):
     assert len(new.prompt_token_ids) == len(expected)
     assert state.generated_tokens == [71]
     assert new._minicpmo45_window_units[-1]["generated_token_ids"] == []
+
+
+@pytest.mark.parametrize(
+    ("max_len_source", "limit", "sample_room", "expect_overflow"),
+    [
+        ("scheduler", 12, 1, True),
+        ("vllm_config", 14, 3, True),
+        ("model_config_only", 12, 1, False),
+    ],
+)
+def test_tail_rollback_max_model_len_overflow_finishes_request_without_mutating_state(
+    max_len_source: str,
+    limit: int,
+    sample_room: int,
+    expect_overflow: bool,
+):
+    sched = _scheduler()
+    sched.finish_requests = MagicMock()
+    sched.num_sampled_tokens_per_step = sample_room
+    session = _new_request(_stage0_id("rb-ovf", 0))
+    _first_input(session, "basic")
+    session.streaming_queue = deque([object()])
+
+    duplex_mgr = None
+    if expect_overflow:
+        duplex_mgr = MiniCPMO45DuplexWindowManager.__new__(MiniCPMO45DuplexWindowManager)
+        duplex_mgr.enable_caching = False
+        duplex_mgr.block_size = 16
+        duplex_mgr._null_block = -1
+        duplex_mgr.req_to_blocks = {session.request_id: [0, 1]}
+        duplex_mgr.num_cached_block = {session.request_id: 1}
+        sched.kv_cache_manager = SimpleNamespace(coordinator=SimpleNamespace(single_type_managers=[duplex_mgr]))
+    if max_len_source == "scheduler":
+        sched.max_model_len = limit
+    elif max_len_source == "vllm_config":
+        sched.max_model_len = None
+        sched.vllm_config.model_config.max_model_len = limit
+    else:
+        sched.max_model_len = None
+        sched.model_config = SimpleNamespace(max_model_len=limit)
+
+    update = _second_append("basic", high=100, low=80)
+    update.prompt_token_ids = [0] * 4
+    control = update.model_intermediate_buffer["duplex"]
+    control["payload"] = {
+        "type": "text",
+        "force_listen": True,
+        "duplex_interruption": True,
+        "rollback_after_seq": 0,
+    }
+
+    applied = sched._update_request_as_session(session, update)
+    if expect_overflow:
+        assert applied is False
+        assert duplex_mgr is not None and duplex_mgr.req_to_blocks[session.request_id] == [0, 1]
+        assert "stage0_window" not in control
+        assert list(session.streaming_queue) == []
+        sched.finish_requests.assert_called_once_with((session.request_id,), RequestStatus.FINISHED_ERROR)
+        _, reason = sched._streaming_context_overflow[session.request_id]
+        assert reason.startswith("context_length_exceeded:")
+        assert "12" in reason
+    else:
+        assert applied is True
+        sched.finish_requests.assert_not_called()
+        assert control["stage0_window"]["tail_rollback"]["in_place"] is False
+        assert len(update.prompt_token_ids) == 12
+        assert len(session.prompt_token_ids) == 12

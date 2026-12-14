@@ -353,7 +353,6 @@ def _unit_rec(
 
 
 def test_plan_tail_rollback_drops_silence_and_replays_real_media_as_listen():
-    """Unplayed silence units disappear; unplayed real media units keep input_length + <|listen|></unit>."""
     u1 = _unit_rec(1, input_len=11, gen_len=3, silence=False, turn_closed=False)
     u2 = _unit_rec(2, input_len=11, gen_len=4, silence=True, turn_closed=False)
     u3_open = _unit_rec(3, input_len=11, gen_len=5, silence=False, turn_closed=False)
@@ -376,7 +375,6 @@ def test_plan_tail_rollback_drops_silence_and_replays_real_media_as_listen():
 
 
 def test_plan_tail_rollback_to_zero_preserves_initial_real_input_as_listen():
-    """When playback.ack reports 0 ms heard, cut_pos returns to prefix end and real unit 1 replays as listen."""
     u1 = _unit_rec(1, input_len=11, gen_len=6, silence=False, turn_closed=False)
     u2_open = _unit_rec(2, input_len=11, gen_len=4, silence=True, turn_closed=False)
 
@@ -396,7 +394,6 @@ def test_plan_tail_rollback_to_zero_preserves_initial_real_input_as_listen():
 
 
 def test_plan_tail_rollback_respects_already_heard_and_interruption_barriers():
-    """No rollback when keep_seq covers open_unit or when bounded by an earlier interruption barrier."""
     u1 = _unit_rec(1, input_len=11, gen_len=2, turn_closed=True)
     u2_ctrl = _unit_rec(2, input_len=1, gen_len=0, turn_closed=True, interruption=True)
     u3_open = _unit_rec(3, input_len=11, gen_len=4)
@@ -435,7 +432,6 @@ def test_closed_unit_record_tracks_turn_closure():
 
 
 def test_plan_tail_rollback_treats_head_compacted_fragments_and_sink_end_as_barriers():
-    """Sink-retained fragments lacking unit closure and head-sliced units cannot be cut across."""
     u1_sink_frag = {
         "length": 12,
         "generated_token_ids": [],

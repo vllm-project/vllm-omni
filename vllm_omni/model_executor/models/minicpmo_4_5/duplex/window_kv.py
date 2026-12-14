@@ -692,8 +692,6 @@ class MiniCPMO45DuplexWindowPolicy:
         base_len = int(getattr(session, "num_computed_tokens", 0) or 0)
         prefix_tokens = int(runtime_config.get("duplex_window_prefix_tokens", 96) or 96)
         if segment_output_ids is not None:
-            # Playback can rewind into the very first unit. A page containing
-            # both header and unit rows cannot be kept as a permanent KV sink.
             physical_prefix = runtime_config.get("duplex_first_append_context_tokens")
             if not isinstance(physical_prefix, int):
                 return None
@@ -1292,9 +1290,15 @@ class MiniCPMO45SchedulerWindowPolicy:
             final_open_start = plan.new_open_start
         final_projected_len = final_open_start + 1
 
-        model_cfg = getattr(scheduler, "model_config", None)
-        raw_max_len = getattr(scheduler, "max_model_len", None) or getattr(model_cfg, "max_model_len", None)
-        max_model_len = int(raw_max_len) if isinstance(raw_max_len, int) and raw_max_len > 0 else 0
+        raw_max_len = getattr(scheduler, "max_model_len", None)
+        if raw_max_len is None:
+            vllm_cfg = getattr(scheduler, "vllm_config", None)
+            raw_max_len = getattr(getattr(vllm_cfg, "model_config", None), "max_model_len", None)
+        max_model_len = (
+            int(raw_max_len)
+            if not isinstance(raw_max_len, bool) and isinstance(raw_max_len, int) and raw_max_len > 0
+            else 0
+        )
         sample_room_fn = getattr(scheduler, "_streaming_sample_room", None)
         sample_room = int(sample_room_fn()) if callable(sample_room_fn) else 1
         if max_model_len > 0 and final_projected_len + sample_room > max_model_len:
@@ -1379,7 +1383,7 @@ class MiniCPMO45SchedulerWindowPolicy:
             stage0_window["completed_terminator_token_id"] = int(completed_terminator)
         duplex["stage0_window"] = stage0_window
         session._minicpmo45_carried_window = None
-        checkpoints.clear()  # The accepted interruption seals this playback ledger.
+        checkpoints.clear()
         session._minicpmo45_window_units = retained_units
         session._minicpmo45_window_open_start = final_open_start
         session._minicpmo45_window_planned = True
