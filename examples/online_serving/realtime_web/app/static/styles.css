@@ -118,6 +118,12 @@ button:disabled { opacity: .46; cursor: default; }
 .meter-track { height: 8px; flex: 1; overflow: hidden; background: #444d56; border-radius: 4px; }
 .meter-fill { width: 0; height: 100%; background: #54bd7d; transition: width 70ms linear; }
 
+.wire-audio { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; font-size: 13px; }
+.wire-audio[hidden] { display: none; }
+.wire-audio select { font: inherit; padding: 4px 6px; border-radius: 6px; }
+.wire-status { display: flex; flex-wrap: wrap; gap: 8px 20px; margin: 0; }
+.wire-status dt, .wire-status dd { display: inline; }
+.wire-status dd { margin: 0 0 0 6px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .runtime-status { margin: 0; display: flex; gap: 24px; }
 .runtime-status div { min-width: 68px; }
 .runtime-status dt { color: #9fa8b1; font-size: 10px; text-transform: uppercase; }
