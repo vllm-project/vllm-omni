@@ -70,6 +70,22 @@
     }
   },
   "benchmark_overrides": {
+    "required_duplex_metrics": {
+      "expected": [
+        "duplex_client_rtf",
+        "duplex_client_ttfp_ms",
+        "duplex_client_ttft_ms",
+        "duplex_busy_rtf",
+        "duplex_stall_ratio"
+      ],
+      "value": [
+        "real_time_factor",
+        "duplex_client_rtf",
+        "duplex_client_ttfp_ms",
+        "duplex_client_ttft_ms"
+      ],
+      "reason": "Match the H100 C1 gate for PCM arrival RTF and client response timings. Server stage spans are unavailable in SGLang Session."
+    },
     "duplex_eval_evaluate": {
       "expected": true,
       "value": false,

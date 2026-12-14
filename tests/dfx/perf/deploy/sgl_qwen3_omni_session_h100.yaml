@@ -9,18 +9,12 @@
 # depends on the device: per-stage GPUs and memory budgets and the number of
 # concurrent sessions those budgets hold.
 #
-# The thinker and talker fractions are the disaggregated BF16 speech CI
-# server's. One H100 cannot hold the BF16 thinker, talker, encoders and their
-# working memory together under audio input, so the thinker and the image
-# encoder take GPU 0 and the talker and code2wav GPU 1. The audio encoder runs on
-# GPU 1 as well: across inputs of varying length it grows past twice its
-# budget, and GPU 1 keeps over 40 GB free while GPU 0 keeps about 6 GB.
-# max_sessions: the thinker's KV pool at these fractions holds 83,502 tokens,
-# and a session retains at most max_seq_len (32768) thinker tokens, so two
-# full-length conversations fit. This file sets eight so the server can admit
-# the C8 client concurrency, matching the source duplex_session.max_sessions
-# of 8. Short conversations such as the Full-Duplex-Bench CI's stay far below
-# 20,875 tokens each. Set 2 for full-length conversations.
+# GPU 0 hosts the thinker and image encoder. GPU 1 hosts the audio encoder,
+# talker, and Code2Wav. On GPU 0 the C8 warmups exhausted device memory after
+# the CUDA IPC pools were allocated, leaving only 253 MiB for a 1.12 GiB
+# temporary tensor. Reserve additional headroom by reducing the thinker KV
+# budget. Eight sessions still match the C8 client concurrency. The lower
+# KV capacity needs to be validated under concurrent requests.
 config_cls: Qwen3OmniSessionPipelineConfig
 model_path: Qwen/Qwen3-Omni-30B-A3B-Instruct
 max_sessions: 8
@@ -38,7 +32,7 @@ stages:
       cuda_ipc_pool_size_mb: 1536
   thinker:
     gpu: 0
-    gpu_memory_fraction: 0.82
+    gpu_memory_fraction: 0.76
     comm:
       cuda_ipc_pool_size_mb: 1536
     engine:
