@@ -240,6 +240,11 @@ additional_config:
     backend: vllm_ascend
 ```
 
+When EP spans independent CFG or DP inputs, each SP group partitions its own
+prompt prefix. The runner dispatches each prefix shard together with the valid
+local image tokens, aligns the row counts across EP ranks, and gathers the
+prompt outputs within each SP group. Image padding stays zero in the output.
+
 MindIE-SD supports floating-point experts and both online and offline quantization
 for INT8 on A2/A3 and MXFP8 on A5.
 

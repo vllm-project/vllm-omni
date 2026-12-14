@@ -4,6 +4,7 @@
 """MindIE-SD execution for diffusion routed experts on Ascend."""
 
 from dataclasses import dataclass
+from typing import cast
 
 import torch
 from torch import nn
@@ -220,22 +221,24 @@ class MindIESDFusedMoE(nn.Module):
         self.inputs_sharded = bool(self.ep and self.ep.world_size > (self.tp.world_size if self.tp else 1))
         self.independent_inputs = False
         if self.inputs_sharded:
-            from vllm_omni.diffusion.distributed.parallel_state import get_sequence_parallel_world_size
+            from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
 
-            sp_size = get_sequence_parallel_world_size()
-            self.independent_inputs = self.ep.world_size > sp_size * (self.tp.world_size if self.tp else 1)
+            self.sp = get_sp_group()
+            self.independent_inputs = self.ep.world_size > self.sp.world_size * (self.tp.world_size if self.tp else 1)
         self.shared_experts = shared_experts
         self.num_experts = num_experts
         self.top_k = top_k
         self.renormalize = renormalize
         self.route = custom_routing_function
         self.routed_scaling_factor = routed_scaling_factor
-        from vllm_omni.platforms.npu.platform import get_modelslim_layer_quant_type
+        method = None
+        if quant_config is not None:
+            from vllm_omni.platforms.npu.platform import get_modelslim_layer_quant_type
 
-        if get_modelslim_layer_quant_type(quant_config, prefix) == "W8A8_MXFP8":
-            method = self.create_expert_quant_method("mxfp8", prefix, offline=True)
-        else:
-            method = quant_config.get_quant_method(self, prefix) if quant_config is not None else None
+            if get_modelslim_layer_quant_type(quant_config, prefix) == "W8A8_MXFP8":
+                method = self.create_expert_quant_method("mxfp8", prefix, offline=True)
+            else:
+                method = quant_config.get_quant_method(self, prefix)
         if method is None:
             method = MindIESDExpertMethod(None, prefix)
         elif not isinstance(method, MindIESDExpertMethod):
@@ -258,15 +261,9 @@ class MindIESDFusedMoE(nn.Module):
         self, hidden_states: torch.Tensor, router_logits: torch.Tensor, *, layout: MindIESDMoELayout | None = None
     ) -> torch.Tensor:
         if self.independent_inputs:
-            # CFG and DP ranks can have different prompt lengths. Static EP gathers
-            # equal-size tensors, so align the rows before entering the dispatcher.
-            rows = hidden_states.shape[0]
-            maximum = torch.tensor(rows, dtype=torch.int64, device="cpu")
-            torch.distributed.all_reduce(maximum, op=torch.distributed.ReduceOp.MAX, group=self.ep.cpu_group)
-            pad = maximum.item() - rows
-            hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad))
-            router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad))
-            return self._forward_rows(hidden_states, router_logits, True)[:rows]
+            if layout is None:
+                return self._forward_independent_rows(hidden_states, router_logits)
+            return self._forward_independent_sp(hidden_states, router_logits, layout)
 
         if layout is None or (not self.inputs_sharded and layout.valid_tokens == layout.padded_tokens):
             return self._forward_rows(hidden_states, router_logits, self.inputs_sharded)
@@ -286,6 +283,38 @@ class MindIESDFusedMoE(nn.Module):
                 rows = hidden[:, start:stop].flatten(0, 1).contiguous()
                 scores = logits[:, start:stop].flatten(0, 1).contiguous()
                 out[:, start:stop] = self._forward_rows(rows, scores, sharded).view_as(hidden[:, start:stop])
+        return out.flatten(0, 1)
+
+    def _forward_independent_rows(self, hidden_states, router_logits):
+        rows = hidden_states.shape[0]
+        maximum = torch.tensor(rows, dtype=torch.int64, device="cpu")
+        torch.distributed.all_reduce(maximum, op=torch.distributed.ReduceOp.MAX, group=self.ep.cpu_group)
+        pad = maximum.item() - rows
+        hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad))
+        router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad))
+        return self._forward_rows(hidden_states, router_logits, True)[:rows]
+
+    def _forward_independent_sp(self, hidden_states, router_logits, layout):
+        """Shard each replicated prefix within its SP group before dispatching independent EP inputs."""
+        prefix = layout.prefix_tokens
+        width = (prefix + self.sp.world_size - 1) // self.sp.world_size
+        start = self.sp.rank_in_group * width
+        stop = min(start + width, prefix)
+        local_prefix = max(0, stop - start)
+
+        def pack(tensor):
+            batch = tensor.unflatten(0, (-1, layout.padded_tokens))
+            return torch.cat((batch[:, start:stop], batch[:, prefix : layout.valid_tokens]), dim=1).flatten(0, 1)
+
+        hidden = hidden_states.unflatten(0, (-1, layout.padded_tokens))
+        rows = self._forward_independent_rows(pack(hidden_states), pack(router_logits))
+        rows = rows.unflatten(0, (hidden.shape[0], -1))
+        out = torch.zeros_like(hidden)
+        if prefix:
+            shard = nn.functional.pad(rows[:, :local_prefix], (0, 0, 0, width - local_prefix))
+            gathered = cast(torch.Tensor, self.sp.all_gather(shard, dim=1))
+            out[:, :prefix] = gathered[:, :prefix]
+        out[:, prefix : layout.valid_tokens] = rows[:, local_prefix:]
         return out.flatten(0, 1)
 
     def _forward_rows(self, hidden_states, router_logits, inputs_sharded):
