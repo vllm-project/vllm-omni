@@ -52,7 +52,6 @@ from .graphs import (
     _euler_timeline,
     _format_memory_delta,
     _materialize_att_rows,
-    _materialize_replay_rows,
     _memory_snapshot,
     _pack_att_cache,
     _packed_att_buffer,
@@ -2303,11 +2302,11 @@ class BatchedToken2Wav(nn.Module):
         assert discard_rows is not None
         segmented_input = att_rows is not None and any(isinstance(row, SegmentedAttCache) for row in att_rows)
         if att_rows is not None:
-            att_rows = _materialize_replay_rows(att_rows, keep_streaming=False)
+            att_rows = _materialize_att_rows(att_rows, keep_segmented=True)
         if row_offsets is not None:
             offset = max(row_offsets)
         if row_offsets is not None and len(set(row_offsets)) > 1 and not segmented_input:
-            att_rows = [F.pad(row, (0, 0, 0, offset - int(row.shape[5]))) for row in _materialize_att_rows(att_rows)]
+            att_rows = [F.pad(row, (0, 0, 0, offset - int(row.shape[5]))) for row in att_rows]
         ragged_segmented = [isinstance(row, SegmentedAttCache) for row in att_rows] if segmented_input else None
 
         next_cnn: list[torch.Tensor] = []

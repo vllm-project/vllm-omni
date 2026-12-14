@@ -1461,19 +1461,12 @@ class StreamingAttCache:
         self.recent = min(self.recent + count, self.capacity)
 
 
-def _materialize_att_rows(rows: list, *, keep_streaming: bool = False) -> list[torch.Tensor]:
-    types: tuple[type, ...] = (
-        (ResidentAttCache, SegmentedAttCache)
-        if keep_streaming
-        else (ResidentAttCache, SegmentedAttCache, StreamingAttCache, PromptBackedAttCache)
-    )
-    return [row.materialize() if isinstance(row, types) else row for row in rows]
-
-
-def _materialize_replay_rows(rows: list, *, keep_streaming: bool) -> list:
-    types: tuple[type, ...] = (
-        (ResidentAttCache,) if keep_streaming else (ResidentAttCache, StreamingAttCache, PromptBackedAttCache)
-    )
+def _materialize_att_rows(rows: list, *, keep_streaming: bool = False, keep_segmented: bool = False) -> list:
+    types: tuple[type, ...] = (ResidentAttCache,)
+    if not keep_streaming:
+        types += (StreamingAttCache, PromptBackedAttCache)
+    if not keep_segmented:
+        types += (SegmentedAttCache,)
     return [row.materialize() if isinstance(row, types) else row for row in rows]
 
 
@@ -2788,7 +2781,7 @@ class WholeEulerCFMGraphWrapper:
             return None
         stream_history = x.is_cuda and not self.att_slots and discard_history is not None and pad_frames == 0
         if att_rows is not None:
-            att_rows = _materialize_replay_rows(att_rows, keep_streaming=stream_history)
+            att_rows = _materialize_att_rows(att_rows, keep_streaming=stream_history, keep_segmented=True)
         segment_att_rows = (
             valid_lengths is not None and x.device.type == "npu" and self.segmented_att_copy_max_bytes > 0
         )

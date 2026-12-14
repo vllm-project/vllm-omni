@@ -2826,6 +2826,30 @@ def test_estimator_step_preserves_precomputed_time_embedding(monkeypatch):
     assert seen[0] is supplied
 
 
+@pytest.mark.parametrize(("keep_streaming", "keep_segmented"), [(False, False), (False, True), (True, True)])
+def test_attention_history_materialization(keep_streaming, keep_segmented):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import (
+        PromptBackedAttCache,
+        SegmentedAttCache,
+        StreamingAttCache,
+        _materialize_att_rows,
+    )
+
+    dense = torch.arange(8).reshape(4, 2)
+    rows = [
+        PromptBackedAttCache(dense, (), 4),
+        StreamingAttCache(dense, (2, 2)),
+        SegmentedAttCache((dense[:1], dense[1:])),
+        dense,
+    ]
+    result = _materialize_att_rows(rows, keep_streaming=keep_streaming, keep_segmented=keep_segmented)
+    for source, actual, keep in zip(rows, result, (keep_streaming, keep_streaming, keep_segmented, True), strict=True):
+        if keep:
+            assert actual is source
+        else:
+            torch.testing.assert_close(actual, dense)
+
+
 def test_replay_rows_match_dense_rows_for_prompt_backed_and_streaming_caches():
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import PromptBackedAttCache, StreamingAttCache
 
