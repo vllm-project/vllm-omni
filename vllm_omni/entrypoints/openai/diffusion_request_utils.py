@@ -37,7 +37,7 @@ def _bound(args: dict[str, object]) -> None:
         args.update(_DiffusionRequestBounds.model_validate(args).model_dump(exclude_unset=True))
     except ValidationError as exc:
         errors = "; ".join(f"{error['loc'][0]}: {error['msg']}" for error in exc.errors())
-        raise ValueError(f"Invalid diffusion request parameters: {errors}.") from None
+        raise ValueError(f"Invalid diffusion request parameters: {errors}.") from exc
 
 
 def _request_mapping(name: str, value: object | None) -> dict[str, object]:
