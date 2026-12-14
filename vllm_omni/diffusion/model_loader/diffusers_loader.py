@@ -488,6 +488,41 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         if callable(callback):
             callback(prefix, weights_dir, tuple(weight_files) if weight_files is not None else None)
 
+    @staticmethod
+    def _should_delegate_network_fs_prefetch(
+        hf_weights_files: list[str],
+        safetensors_load_strategy: str | None,
+    ) -> str | None:
+        """Return the network filesystem name when vLLM's auto-prefetch applies.
+
+        ``multi_thread_safetensors_weights_iterator`` always uses lazy mmap and
+        bypasses ``safetensors_weights_iterator``'s network-FS page-cache
+        prefetch. Mirror vLLM's ``(nfs, nfs4, lustre)`` + 90% available-RAM
+        gate so local disks keep the multi-thread loader untouched.
+        """
+        if safetensors_load_strategy is not None or not hf_weights_files:
+            return None
+        try:
+            from vllm.model_executor.model_loader.weight_utils import (
+                _get_checkpoints_size_bytes,
+                _get_fs_type,
+                get_available_memory,
+            )
+        except ImportError:
+            return None
+
+        try:
+            fs_type = _get_fs_type(hf_weights_files)
+            if fs_type not in ("nfs", "nfs4", "lustre"):
+                return None
+            total_bytes = _get_checkpoints_size_bytes(hf_weights_files)
+            avail_bytes = get_available_memory()
+        except (OSError, TypeError):
+            return None
+        if total_bytes <= 0.9 * avail_bytes:
+            return fs_type
+        return None
+
     def _get_weights_iterator(
         self,
         source: "ComponentSource",
@@ -518,10 +553,23 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             and self.od_config.enable_multithread_weight_load
             and self.load_config.safetensors_load_strategy != "torchao"
         )
+        if use_multithread and self.od_config.num_weight_load_threads == OmniDiffusionConfig.num_weight_load_threads:
+            net_fs = self._should_delegate_network_fs_prefetch(
+                hf_weights_files,
+                self.load_config.safetensors_load_strategy,
+            )
+            if net_fs is not None:
+                logger.info_once(
+                    "Network filesystem (%s) detected for safetensors weights; "
+                    "delegating to safetensors_weights_iterator for automatic "
+                    "page-cache prefetch. Set --num-weight-load-threads to a "
+                    "non-default value to keep multi-thread mmap loading.",
+                    net_fs.upper(),
+                )
+                use_multithread = False
+        sorted_hf_weights_files = sorted(hf_weights_files, key=_natural_sort_key)
         if use_multithread:
             num_threads = self.od_config.num_weight_load_threads
-            # Keep deterministic shard order before passing to vLLM helper.
-            sorted_hf_weights_files = sorted(hf_weights_files, key=_natural_sort_key)
             weights_iterator = multi_thread_safetensors_weights_iterator(
                 sorted_hf_weights_files,
                 self.load_config.use_tqdm_on_load,
@@ -529,7 +577,6 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             )
         elif not use_safetensors:
             # PyTorch pickles (.bin/.pt/.pth); torchao-serialized checkpoints take this path too.
-            sorted_hf_weights_files = sorted(hf_weights_files, key=_natural_sort_key)
             weights_iterator = pt_weights_iterator(
                 sorted_hf_weights_files,
                 self.load_config.use_tqdm_on_load,
@@ -544,7 +591,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             patterns = source.weight_name_patterns
 
             def filtered_safetensors_iterator():
-                for filename in sorted(hf_weights_files, key=_natural_sort_key):
+                for filename in sorted_hf_weights_files:
                     with safe_open(filename, framework="pt") as handle:
                         for name in handle.keys():  # noqa: SIM118
                             if any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns):
@@ -553,7 +600,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             weights_iterator = filtered_safetensors_iterator()
         else:
             weights_iterator = safetensors_weights_iterator(
-                hf_weights_files,
+                sorted_hf_weights_files,
                 self.load_config.use_tqdm_on_load,
                 self.load_config.safetensors_load_strategy,
             )

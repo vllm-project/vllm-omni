@@ -3,8 +3,13 @@
 Large diffusion models can take several minutes to load at startup. vLLM-Omni
 loads safetensors shards in parallel to reduce this initialization time.
 
-Multi-thread weight loading is enabled by default with four threads. No
-configuration is needed for the default behavior.
+Multi-thread weight loading is enabled by default with four threads on local
+storage. When checkpoints reside on a recognized network filesystem
+(`nfs`, `nfs4`, or `lustre`) and fit within vLLM's available-RAM threshold,
+the loader automatically delegates to vLLM's `safetensors_weights_iterator`
+for sequential page-cache prefetch unless you explicitly override
+`--num-weight-load-threads` (or `num_weight_load_threads`) to a non-default
+value. No configuration is needed for the default behavior.
 
 ## Configuration
 
