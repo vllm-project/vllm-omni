@@ -2595,21 +2595,20 @@ class SpargeAttnSpec:
 
 @dataclass
 class AiterMhaV4Spec:
-    """Typed configuration for the ROCm AITER quantized attention backend."""
+    """Typed configuration for the ROCm AITER_MHA_V4 attention backend.
 
-    format: str = "fp8"
-    # KV-split count for MHA v4: "auto", a positive integer, or None for the AITER default.
-    kv_splits: str | int | None = None
+    ``format`` selects the operand formats. ``kv_splits="auto"`` lets MHA v4 split the keys of
+    each call into ranges when that fills the GPU better; None keeps the AITER default of one range.
+    """
+
+    format: str = "bf16"
+    kv_splits: str | None = None
     _VALID_FORMATS = frozenset({"bf16", "f6f4", "f8f6", "fp8", "i8fp8", "mxfp4", "mxfp6", "mxfp8"})
 
     def __post_init__(self) -> None:
         self.format = str(self.format).lower()
-        if self.kv_splits is not None and self.kv_splits != "auto":
-            if isinstance(self.kv_splits, bool) or int(self.kv_splits) < 1:
-                raise ValueError(
-                    f"aiter_mha_v4.kv_splits must be 'auto' or a positive integer, got {self.kv_splits!r}."
-                )
-            self.kv_splits = int(self.kv_splits)
+        if self.kv_splits not in (None, "auto"):
+            raise ValueError(f"aiter_mha_v4.kv_splits must be 'auto' or unset, got {self.kv_splits!r}.")
         if self.format not in self._VALID_FORMATS:
             raise ValueError(
                 f"aiter_mha_v4.format={self.format!r} unsupported; use one of {sorted(self._VALID_FORMATS)}."
@@ -2837,7 +2836,6 @@ class AttentionSpec:
                     quant_kw[name] = value
             if quant_kw:
                 kw["quant"] = quant_kw
-            kw["quant"] = quant_kw
         if self.aiter_mha_v4 is not None:
             kw["format"] = self.aiter_mha_v4.format
             if self.aiter_mha_v4.kv_splits is not None:

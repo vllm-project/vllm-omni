@@ -161,6 +161,7 @@ class RocmOmniPlatform(OmniPlatform, RocmPlatform):
 
     @classmethod
     def get_gfx_arch(cls) -> str | None:
+        """Return ``"gfx942"`` or ``"gfx950"`` on those GPUs, else None."""
         if on_gfx942():
             return "gfx942"
         if on_gfx950():

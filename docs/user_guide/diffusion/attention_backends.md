@@ -147,8 +147,9 @@ to `TORCH_SDPA`. `CUDNN_ATTN` and `FLASHINFER_ATTN` remain explicit options.
 
 ROCm automatically selects `FLASH_ATTN` when a compatible AITER installation
 is available and otherwise falls back to `TORCH_SDPA`. `AITER_MHA_V4` is
-an explicit option; selecting it never changes the backend or quantization
-format silently.
+an explicit option. It runs the calls that MHA v4 does not cover, such as
+causal attention and dense masks, in BF16 and logs a warning; see
+[AITER MHA v4](attention_backends/aiter_mha_v4.md#attention-paths).
 
 Other platforms validate an explicit backend and choose their own default
 through the platform implementation. Check the startup log to confirm the

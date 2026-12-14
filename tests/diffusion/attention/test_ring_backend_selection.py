@@ -149,6 +149,7 @@ def test_explicit_ring_backend_does_not_fallback_to_sdpa(monkeypatch):
 @pytest.mark.parametrize(
     "backend_pref",
     [
+        "AITER_MHA_V4",
         "CUDNN_ATTN",
         "FLASH_ATTN_HUB",
         "FLASH_ATTN_3_HUB",

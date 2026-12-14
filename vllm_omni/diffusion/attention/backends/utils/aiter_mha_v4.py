@@ -1,5 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Calls into AITER's ``mha_v4`` for each AITER_MHA_V4 operand format.
+
+``_RECIPES`` maps each format to its Q/K format, its V format and whether Q/K use E8M0 block
+scales. ``"fp8"`` there is the GPU's native FP8 format: OCP on gfx950, FNUZ on gfx942.
+
+The AITER import is optional: on a machine without ``aiter.ops.mha_v4`` this module still
+imports, and ``check_aiter_mha_v4_available`` reports the import error.
+"""
 
 import functools
 import inspect
@@ -7,8 +15,6 @@ from collections.abc import Callable
 
 import torch
 
-# Guarded so that importing this module never fails on a machine without a usable
-# aiter.ops.mha_v4; ``check_aiter_mha_v4_available`` reports the problem instead.
 try:
     from aiter.ops.mha_v4 import (
         AttentionFormat as _AiterAttentionFormat,
@@ -31,14 +37,22 @@ except ImportError as exc:
     _aiter_native_fp8_format = None
     _MHA_V4_IMPORT_ERROR = exc
 
-# Keyword arguments ``_aiter_mixed_attn_call`` passes to ``mha_v4``. Keep in sync with that
-# call: ``check_aiter_mha_v4_available`` verifies the installed aiter accepts every one.
 _MHA_V4_REQUIRED_KWARGS = ("softmax_scale", "q_scale_mode", "k_scale_mode", "v_scale_mode")
 
+_RECIPES: dict[str, tuple[str, str, bool]] = {
+    "bf16": ("BF16", "BF16", False),
+    "fp8": ("fp8", "fp8", False),
+    "i8fp8": ("INT8", "fp8", False),
+    "mxfp8": ("fp8", "fp8", True),
+    "mxfp6": ("MXFP6", "fp8", False),
+    "mxfp4": ("MXFP4", "MXFP4", False),
+    "f8f6": ("fp8", "MXFP6", False),
+    "f6f4": ("MXFP6", "MXFP4", False),
+}
 
-@functools.cache
-def _mha_v4_accepts(name: str) -> bool:
-    """Whether the installed ``mha_v4`` takes the keyword argument ``name``."""
+
+def mha_v4_accepts(name: str) -> bool:
+    """Return whether the installed ``mha_v4`` takes the keyword argument ``name``."""
     return _aiter_mha_v4 is not None and name in inspect.signature(_aiter_mha_v4).parameters
 
 
@@ -50,197 +64,55 @@ def check_aiter_mha_v4_available() -> None:
             f"(AttentionFormat, AttentionScaleMode, mha_v4, native_fp8_format): {_MHA_V4_IMPORT_ERROR}. "
             "Please install or upgrade aiter."
         ) from _MHA_V4_IMPORT_ERROR
-    accepted = inspect.signature(_aiter_mha_v4).parameters
-    missing = [name for name in _MHA_V4_REQUIRED_KWARGS if name not in accepted]
+    missing = [name for name in _MHA_V4_REQUIRED_KWARGS if not mha_v4_accepts(name)]
     if missing:
         raise RuntimeError(
             f"AITER_MHA_V4 requires a newer AITER: mha_v4 does not accept {missing}. Please upgrade aiter."
         )
 
 
-def _aiter_mixed_attn_call(
-    query,
-    key,
-    value,
-    qk_format,
-    v_format,
-    scale_modes=None,
-    softmax_scale=None,
-    kv_splits=None,
-    causal=False,
-    seqlens_k=None,
-):
-    """Call MHA v4; ``scale_modes`` is a (q, k, v) triple, or None for the canonical modes.
+def _aiter_format(name: str):
+    return _aiter_native_fp8_format() if name == "fp8" else getattr(_AiterAttentionFormat, name)
 
-    ``softmax_scale=None`` lets AITER use its default of ``128**-0.5``.
+
+def _mha_v4(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    format_name: str,
+    softmax_scale: float | None = None,
+    kv_splits: str | None = None,
+    seqlens_k: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run AITER ``mha_v4`` on ``[B, S, H, D]`` tensors in the operand formats of ``format_name``.
+
+    ``kv_splits`` and ``seqlens_k`` are passed only when set; the caller checks that the
+    installed ``mha_v4`` accepts them.
     """
-    scale_kwargs = {}
-    if scale_modes is not None:
-        q_scale_mode, k_scale_mode, v_scale_mode = scale_modes
-        scale_kwargs = {
-            "q_scale_mode": q_scale_mode,
-            "k_scale_mode": k_scale_mode,
-            "v_scale_mode": v_scale_mode,
-        }
-
+    qk_name, v_name, block_scaled = _RECIPES[format_name]
+    qk_format = _aiter_format(qk_name)
+    kwargs: dict = {}
+    if block_scaled:
+        kwargs["q_scale_mode"] = _AiterAttentionScaleMode.E8M0_PER_1X32
+        kwargs["k_scale_mode"] = _AiterAttentionScaleMode.E8M0_PER_1X32
+        kwargs["v_scale_mode"] = _AiterAttentionScaleMode.F32_PER_TENSOR
     if kv_splits is not None:
-        if _mha_v4_accepts("kv_splits"):
-            scale_kwargs["kv_splits"] = kv_splits
-        elif kv_splits not in ("auto", 1):
-            raise RuntimeError(f"kv_splits={kv_splits!r} needs an AITER whose mha_v4 accepts kv_splits.")
-
-    if causal:
-        raise NotImplementedError("Causal attention runs outside MHA v4; see AiterMhaV4Impl._attend.")
+        kwargs["kv_splits"] = kv_splits
     if seqlens_k is not None:
-        if not _mha_v4_accepts("seqlens_k"):
-            raise RuntimeError("Key-length AITER_MHA_V4 needs an AITER whose mha_v4 accepts seqlens_k.")
-        scale_kwargs["seqlens_k"] = seqlens_k
-
-    query = query.contiguous()
-    key = key.contiguous()
-    value = value.contiguous()
-
-    return _aiter_mha_v4(query, key, value, qk_format, qk_format, v_format, softmax_scale=softmax_scale, **scale_kwargs)
-
-
-def _aiter_forward_bf16(query, key, value, softmax_scale=None, kv_splits=None, causal=False, seqlens_k=None):
-    """Run the AITER MHA v4 BF16 Q/K/V recipe."""
-    return _aiter_mixed_attn_call(
-        query,
-        key,
-        value,
-        _AiterAttentionFormat.BF16,
-        _AiterAttentionFormat.BF16,
+        kwargs["seqlens_k"] = seqlens_k
+    return _aiter_mha_v4(
+        query.contiguous(),
+        key.contiguous(),
+        value.contiguous(),
+        qk_format,
+        qk_format,
+        _aiter_format(v_name),
         softmax_scale=softmax_scale,
-        kv_splits=kv_splits,
-        causal=causal,
-        seqlens_k=seqlens_k,
+        **kwargs,
     )
-
-
-def _aiter_forward_fp8(query, key, value, softmax_scale=None, kv_splits=None, causal=False, seqlens_k=None):
-    """Run the AITER per-tensor FP8 Q/K/V recipe."""
-    fp8_format = _aiter_native_fp8_format()
-    return _aiter_mixed_attn_call(
-        query,
-        key,
-        value,
-        fp8_format,
-        fp8_format,
-        softmax_scale=softmax_scale,
-        kv_splits=kv_splits,
-        causal=causal,
-        seqlens_k=seqlens_k,
-    )
-
-
-def _aiter_forward_i8fp8(query, key, value, softmax_scale=None, kv_splits=None, causal=False, seqlens_k=None):
-    """Run the AITER INT8 Q/K and FP8 V recipe."""
-    return _aiter_mixed_attn_call(
-        query,
-        key,
-        value,
-        _AiterAttentionFormat.INT8,
-        _aiter_native_fp8_format(),
-        softmax_scale=softmax_scale,
-        kv_splits=kv_splits,
-        causal=causal,
-        seqlens_k=seqlens_k,
-    )
-
-
-def _aiter_forward_mxfp8(query, key, value, softmax_scale=None, kv_splits=None, causal=False, seqlens_k=None):
-    """Run the AITER MXFP8 Q/K and per-tensor FP8 V recipe."""
-    fp8_format = _aiter_native_fp8_format()
-    return _aiter_mixed_attn_call(
-        query,
-        key,
-        value,
-        fp8_format,
-        fp8_format,
-        scale_modes=(
-            _AiterAttentionScaleMode.E8M0_PER_1X32,
-            _AiterAttentionScaleMode.E8M0_PER_1X32,
-            _AiterAttentionScaleMode.F32_PER_TENSOR,
-        ),
-        softmax_scale=softmax_scale,
-        kv_splits=kv_splits,
-        causal=causal,
-        seqlens_k=seqlens_k,
-    )
-
-
-def _aiter_forward_mxfp6(query, key, value, softmax_scale=None, kv_splits=None, causal=False, seqlens_k=None):
-    """Run the AITER MXFP6 Q/K and FP8 V recipe."""
-    return _aiter_mixed_attn_call(
-        query,
-        key,
-        value,
-        _AiterAttentionFormat.MXFP6,
-        _aiter_native_fp8_format(),
-        softmax_scale=softmax_scale,
-        kv_splits=kv_splits,
-        causal=causal,
-        seqlens_k=seqlens_k,
-    )
-
-
-def _aiter_forward_mxfp4(query, key, value, softmax_scale=None, kv_splits=None, causal=False, seqlens_k=None):
-    """Run the AITER MXFP4 Q/K/V recipe."""
-    return _aiter_mixed_attn_call(
-        query,
-        key,
-        value,
-        _AiterAttentionFormat.MXFP4,
-        _AiterAttentionFormat.MXFP4,
-        softmax_scale=softmax_scale,
-        kv_splits=kv_splits,
-        causal=causal,
-        seqlens_k=seqlens_k,
-    )
-
-
-def _aiter_forward_f8f6(query, key, value, softmax_scale=None, kv_splits=None, causal=False, seqlens_k=None):
-    """Run the AITER per-tensor FP8 Q/K and MXFP6 V recipe."""
-    return _aiter_mixed_attn_call(
-        query,
-        key,
-        value,
-        _aiter_native_fp8_format(),
-        _AiterAttentionFormat.MXFP6,
-        softmax_scale=softmax_scale,
-        kv_splits=kv_splits,
-        causal=causal,
-        seqlens_k=seqlens_k,
-    )
-
-
-def _aiter_forward_f6f4(query, key, value, softmax_scale=None, kv_splits=None, causal=False, seqlens_k=None):
-    """Run the AITER MXFP6 Q/K and MXFP4 V recipe."""
-    return _aiter_mixed_attn_call(
-        query,
-        key,
-        value,
-        _AiterAttentionFormat.MXFP6,
-        _AiterAttentionFormat.MXFP4,
-        softmax_scale=softmax_scale,
-        kv_splits=kv_splits,
-        causal=causal,
-        seqlens_k=seqlens_k,
-    )
-
-
-_FORWARD_FNS: dict[str, Callable[..., torch.Tensor]] = {
-    "bf16": _aiter_forward_bf16,
-    "fp8": _aiter_forward_fp8,
-    "i8fp8": _aiter_forward_i8fp8,
-    "mxfp8": _aiter_forward_mxfp8,
-    "mxfp6": _aiter_forward_mxfp6,
-    "mxfp4": _aiter_forward_mxfp4,
-    "f8f6": _aiter_forward_f8f6,
-    "f6f4": _aiter_forward_f6f4,
-}
 
 
 def get_forward_fn(format_name: str) -> Callable[..., torch.Tensor]:
-    return _FORWARD_FNS[format_name.lower()]
+    """Return the ``mha_v4`` call for ``format_name`` (one of the keys of ``_RECIPES``)."""
+    return functools.partial(_mha_v4, format_name=format_name.lower())

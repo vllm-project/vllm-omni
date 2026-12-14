@@ -257,7 +257,7 @@ class OmniPlatform(Platform):
 
     @classmethod
     def get_gfx_arch(cls) -> str | None:
-        """Return the ROCm gfx architecture, if applicable."""
+        """Return ``"gfx942"`` or ``"gfx950"`` on those ROCm GPUs, else None."""
         return None
 
     @classmethod
