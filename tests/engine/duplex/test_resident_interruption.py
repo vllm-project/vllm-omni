@@ -1654,3 +1654,42 @@ async def test_batched_decisions_publish_all_newly_settled_listen_ranges(h):
     duplex = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]
     assert duplex["playback_rollback_floor_seq"] == 0
     assert duplex["playback_rollback_idle_ranges"] == [(2, 12), (13, 23)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ack_second_turn_ms", [None, 0, 100])
+@pytest.mark.parametrize("h", [{"stages": 3}], indirect=True)
+async def test_later_turn_rollback_preserves_completed_earlier_turn_and_uses_owner_cursor(h, ack_second_turn_ms):
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+    events = await h.deliver_and_settle(
+        tts_output(request_id, samples=4800, text="turn0", turn_end=True, tts_is_last_chunk=True, turn_id=0),
+        stage_id=2,
+    )
+    first_owner = find(events, "response.done").response_id
+    await h.run(commands.AckPlayback(response_id=first_owner, played_ms=200))
+
+    await h.run(append_audio())
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=1)
+    second_events = await h.deliver_and_settle(
+        tts_output(request_id, samples=9600, text="turn1a", tts_is_last_chunk=True, turn_id=1),
+        stage_id=2,
+    )
+    second_owner = find(second_events, "response.created").response_id
+    await h.run(append_audio())
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=1)
+    await h.deliver_and_settle(
+        tts_output(request_id, samples=14400, text="turn1b", tts_is_last_chunk=True, turn_id=1),
+        stage_id=2,
+    )
+    if ack_second_turn_ms is not None:
+        await h.run(commands.AckPlayback(response_id=second_owner, played_ms=ack_second_turn_ms))
+
+    assert [u.turn_id for u in h.runner.run.submitted_unit_ledger] == [0, 1, 1]
+    await h.run(commands.BargeIn())
+    expected_keep = 2 if ack_second_turn_ms == 100 else 1
+    assert (
+        h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]["rollback_after_seq"]
+        == expected_keep
+    )

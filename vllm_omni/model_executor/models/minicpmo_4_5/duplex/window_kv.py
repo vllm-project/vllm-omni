@@ -349,7 +349,7 @@ class MiniCPMO45DuplexWindowManager(ChunkWindowManager):
                 self.free_blocks_range(request_id, keep_blocks, end)
                 self.compact_block_table(request_id, sink_blocks=keep_blocks)
             else:
-                del blocks[keep_blocks:end]
+                raise RuntimeError("duplex block-table truncation requires block removal support")
         if hasattr(self, "num_cached_block") and request_id in self.num_cached_block:
             self.num_cached_block[request_id] = min(self.num_cached_block[request_id], full_blocks)
         return max(0, end - keep_blocks)

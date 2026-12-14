@@ -1064,7 +1064,11 @@ for queue updates and the final validity check before delivery.
   audio immediately. While a response is running, `silence_continuation_max_lead_units`
   (adaptive default `2` once `playback.ack` is observed; `0` or `false` disables)
   bounds how many unacknowledged audio units synthetic silence continuation may
-  run ahead of client playback. Each unit with outstanding PCM consumes one
+  run ahead of client playback. Once a session sends `playback.ack`, the
+  adaptive cap remains active for the rest of the session, so clients that opt
+  into ACKs must keep advancing `playback.ack` during active playback (or set
+  `0` / `false` if they only acknowledge at `response.done`). Each unit with
+  outstanding PCM consumes one
   slot, even when it produces less audio than one input chunk period. Once
   playback catches up, clearing a partial
   real input also lets a deferred silence continuation resume.

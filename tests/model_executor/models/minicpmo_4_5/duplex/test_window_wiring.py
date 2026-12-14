@@ -1621,6 +1621,14 @@ def test_truncate_tail_blocks_frees_unplayed_pages_and_clamps_cached_count():
     assert mgr.req_to_blocks["req-tail"] == [10, 11, 12]
     assert mgr.num_cached_block["req-tail"] == 2
 
+    unsupported = MiniCPMO45DuplexWindowManager.__new__(MiniCPMO45DuplexWindowManager)
+    unsupported.enable_caching = False
+    unsupported.block_size = 16
+    unsupported.req_to_blocks = {"req-tail": [10, 11, 12]}
+    with pytest.raises(RuntimeError, match="block removal support"):
+        unsupported.truncate_tail_blocks("req-tail", keep_tokens=16)
+    assert unsupported.req_to_blocks["req-tail"] == [10, 11, 12]
+
 
 def _rollback_scheduler(duplex_manager, *, max_model_len=40960):
     cache_manager = (
