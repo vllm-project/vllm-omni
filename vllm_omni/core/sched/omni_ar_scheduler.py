@@ -441,8 +441,11 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                                 ),
                             )
                         return
+        is_initial = request.request_id not in self.requests
         super().add_request(request)
-        if ckpt_coord is not None:
+        # A streaming update may still be queued behind the current prefill.
+        # Only _update_request_as_session may arm the save for that update.
+        if ckpt_coord is not None and is_initial and self.requests.get(request.request_id) is request:
             from vllm_omni.core.sched.hybrid_checkpoint import extract_checkpoint_directive
 
             for info in (
@@ -2657,6 +2660,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             session._queued_interruption_barriers = max(0, queued_barriers - 1)
         # Hybrid (KV + GDN/Mamba) state checkpoint directives on streaming updates.
         ckpt_coord = getattr(self, "_hybrid_checkpoint_coordinator", None)
+        pending_save = None
         if ckpt_coord is not None:
             from vllm_omni.core.sched.hybrid_checkpoint import (
                 DeferredCheckpointRestore,
@@ -2707,7 +2711,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     )
                     return True
                 if save_tag is not None:
-                    ckpt_coord.arm_save(req_id, tag=save_tag, encoder_cursor=enc_cursor)
+                    pending_save = (save_tag, enc_cursor)
                 break
         if self.chunk_transfer_adapter and self.chunk_transfer_adapter.receives_chunks:
             self.chunk_transfer_adapter.requests_num_chunks_sent.pop(session.external_req_id, None)
@@ -2863,6 +2867,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 self._new_prompt_len_snapshot[req_id] = prior_prompt_len_snapshot
             self._snapshot_dropped_streaming_update_reply(session)
             return False
+        if pending_save is not None and ckpt_coord is not None:
+            ckpt_coord.arm_save(req_id, tag=pending_save[0], encoder_cursor=pending_save[1])
         if hasattr(update, "model_intermediate_buffer"):
             session.model_intermediate_buffer = update.model_intermediate_buffer
         # Stage 0 extends the prompt through upstream's body; propagate its

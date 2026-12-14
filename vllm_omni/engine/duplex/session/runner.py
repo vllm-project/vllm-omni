@@ -3177,7 +3177,13 @@ class DuplexSessionRunner:
             stage_count = int(getattr(self.stage_port, "stage_count", 0) or 0)
             draining = declare_draining(stage_count=stage_count)
             if draining:
-                await abort_downstream(active_req_id, from_stage_id=min(draining))
+                try:
+                    await abort_downstream(active_req_id, from_stage_id=min(draining))
+                except Exception:
+                    # No barrier will complete this interruption. Retire the
+                    # resident stream through the existing epoch-fenced path.
+                    self._mailbox.put_nowait(_Internal("interruption_submit_failed", {"epoch": session.epoch}))
+                    raise
         if not cancelled and reason == "output_audio_buffer_clear":
             # Input can still be in flight after the failed response released its binding.
             self._emit_events([OutputAudioCleared(response_id=session.last_response_id)])

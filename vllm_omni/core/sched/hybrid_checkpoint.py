@@ -174,7 +174,7 @@ def _truncate_and_append_mm_features(
 
 
 class HybridCheckpointSlotAllocator:
-    """Fixed-capacity slot allocator enforcing at most 1 active slot per session."""
+    """Fixed-capacity slot allocator with one active slot per (request, tag)."""
 
     def __init__(self, max_slots: int) -> None:
         if max_slots < 0:
@@ -368,7 +368,6 @@ class HybridCheckpointCoordinator:
         self.allocator = HybridCheckpointSlotAllocator(max_slots=max_slots)
         self._records: dict[str, dict[HybridCheckpointTag, HybridCheckpointRecord]] = {}
         self._latest_tag: dict[str, HybridCheckpointTag] = {}
-        self._generations: dict[str, int] = {}
         self._armed_saves: dict[str, tuple[HybridCheckpointTag, int]] = {}
         self._pending_pause_and_park: set[str] = set()
         self._deferred_restores: dict[str, DeferredCheckpointRestore] = {}
@@ -483,8 +482,10 @@ class HybridCheckpointCoordinator:
             return None
         tag, encoder_cursor = self._armed_saves.pop(req_id)
         slot_id = self.allocator.acquire(self._slot_key(req_id, tag))
-        generation = self._generations.get(req_id, 0) + 1
-        self._generations[req_id] = generation
+        # Preemption can discard the slots without ending the request. Keep
+        # the counter on its owner, not in a permanent map of past sessions.
+        generation = getattr(request, "_hybrid_checkpoint_generation", 0) + 1
+        request._hybrid_checkpoint_generation = generation
         record = HybridCheckpointRecord(
             tag=tag,
             generation=generation,

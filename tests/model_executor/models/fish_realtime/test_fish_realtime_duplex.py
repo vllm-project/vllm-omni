@@ -284,6 +284,55 @@ async def test_barge_in_preserves_contiguous_mel_and_resets_cache_on_first_audio
 
 
 @pytest.mark.asyncio
+async def test_short_barge_in_eager_resume_keeps_one_user_header_and_resets_once():
+    from vllm_omni.engine.duplex.contracts import DuplexFence, duplex_resource_request_id
+    from vllm_omni.model_executor.models.fish_realtime.duplex.plugin import FishRealtimeDuplexPlugin
+
+    plugin = FishRealtimeDuplexPlugin(lambda *args: "")
+    state = plugin.create_session_state()
+    fence = DuplexFence(session_id="short", epoch=0)
+    rid = duplex_resource_request_id(fence, "stage0")
+    plugin._fish_data_plane.bind_session_state(fence.session_id, state)
+    events = (TurnControllerEvent.TAKEN, TurnControllerEvent.EAGER_END, TurnControllerEvent.RESUMED)
+    state.coordinator.turn_controller = _ScriptedTurnController([[TurnControllerOutput(event)] for event in events])
+    state.coordinator.set_assistant_playing(True)
+    samples = np.arange(16500, dtype=np.float32)
+    prompts: list[dict[str, Any]] = []
+    for frame in (samples[:5120], samples[5120:10240], samples[10240:]):
+        _, actions = await state.coordinator.on_client_audio(frame, played_text_on_barge_in="好")
+        item = state.audio_buffer.prepare_append(
+            {"control_plane_actions": actions}, operation_id="append", chunk_period_ms=320, allow_emit=True
+        )
+        while item is not None:
+            plan = plugin.plan_append(
+                request_id=rid,
+                fence=fence,
+                session_config={},
+                runtime_config={},
+                seq=len(prompts),
+                turn_seq=0,
+                payload=item.payload,
+                final=False,
+                sampling_params=None,
+            )
+            prompts.append(plan.prompt)
+            item.commit()
+            item = state.audio_buffer.prepare_backlog(operation_id="next", chunk_period_ms=320)
+    history, floor, tail, generate, restore, block = prompts
+    assert history["prompt"] == "<|im_start|>assistant\n好<|im_end|>\n"
+    assert floor["model_intermediate_buffer"][CHECKPOINT_SAVE_TAG_KEY] == "floor"
+    assert tail["mm_processor_kwargs"]["audio_reset_cache"] is True
+    assert tail["mm_processor_kwargs"]["audio_advance_cache"] is False
+    assert generate["prompt"].startswith("<|im_start|>assistant")
+    assert restore["model_intermediate_buffer"][CHECKPOINT_RESTORE_TAG_KEY] == "floor"
+    assert block["mm_processor_kwargs"]["audio_reset_cache"] is False
+    assert floor["prompt"] + restore["prompt"] + block["prompt"] == (
+        "<|im_start|>user\n<|audio_start|><|audio_pad|><|audio_end|>"
+    )
+    np.testing.assert_array_equal(block["multi_modal_data"]["audio"][0][0], samples[:16240])
+
+
+@pytest.mark.asyncio
 async def test_fish_atd_turn_controller_streaming_and_duplex_pipeline_yamls():
     # Mock ATD scorer returning sharp one-hot logits for TAKEN -> EAGER -> SILENT x 3 (TURN_END).
     seq = [EV_TAKEN, EV_EAGER, BG_SILENT, BG_SILENT, BG_SILENT, BG_SILENT]
@@ -698,6 +747,253 @@ async def test_atd_scorer_returns_tensor_and_context_reset_closes_sidecar():
     await state._score_atd_chunk_via_stage(np.zeros((128, 300), dtype=np.float32), False, 1)
     assert len(submitted_ids) == 2
     assert submitted_ids[1] != submitted_ids[0]
+
+
+@pytest.mark.asyncio
+async def test_atd_onset_and_end_are_invariant_to_client_packet_size():
+    from vllm_omni.model_executor.models.fish_realtime.decode_chain import BG_SPEAK, EV_TURN_END
+    from vllm_omni.model_executor.models.fish_realtime.duplex.plugin import FishRealtimeDuplexPlugin
+
+    async def score(window, playing, index):
+        token = [EV_TAKEN, BG_SPEAK, BG_SPEAK, BG_SPEAK, EV_TURN_END][index]
+        logits = torch.full((8,), -100.0)
+        logits[TURN_TOKEN_ORDER.index(token)] = 100
+        return logits
+
+    async def replay(packets):
+        plugin = FishRealtimeDuplexPlugin(lambda *args: "")
+        state = plugin.create_session_state()
+        state.coordinator.turn_controller = FishAtdTurnController(score)
+        session = SimpleNamespace(session_id="burst", active_request_id=None)
+        actions = []
+        for i, packet in enumerate(packets):
+            result = await plugin.step_control_plane_audio(
+                state, SimpleNamespace(), {"audio": packet}, assistant_playing=i == 0, session=session
+            )
+            if i == 0:
+                assert result["turn_controller_event"] == "taken"
+            actions.extend(result["control_plane_payload"]["control_plane_actions"])
+        assert [a.kind for a in actions] == ["barge_in", "prefill_audio_block", "commit_user_turn"]
+        return np.concatenate([actions[1].pcm[:16000], actions[2].pcm])
+
+    speech = np.arange(chunk_available_at_samples(4), dtype=np.float32)
+    packet = np.concatenate([speech, np.full(1000, -1, dtype=np.float32)])
+    np.testing.assert_array_equal(await replay([packet]), speech)
+    np.testing.assert_array_equal(await replay(np.split(packet, [5360, 10480, 15600, 20720])), speech)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delayed_taken", [True, False])
+async def test_same_packet_atd_transitions_never_replay_audio_or_unsubmitted_drafts(delayed_taken):
+    from vllm_omni.model_executor.models.fish_realtime.decode_chain import BG_SPEAK, EV_RESUMED, EV_TURN_END
+
+    tokens = (
+        [BG_SPEAK] * 4 + [EV_TAKEN, EV_TURN_END]
+        if delayed_taken
+        else [EV_TAKEN, EV_EAGER, EV_RESUMED, BG_SPEAK, EV_TURN_END]
+    )
+
+    async def score(window, playing, index):
+        logits = torch.full((8,), -100.0)
+        logits[TURN_TOKEN_ORDER.index(tokens[index])] = 100
+        return logits
+
+    session = FishRealtimeDuplexSession(FishAtdTurnController(score))
+    pcm = np.arange(chunk_available_at_samples(len(tokens) - 1), dtype=np.float32)
+    _, actions = await session.on_client_audio(pcm)
+    assert not any(a.kind in ("start_eager_draft", "rollback_eager_draft") for a in actions)
+    block, tail = [a.pcm for a in actions if a.pcm is not None]
+    np.testing.assert_array_equal(np.concatenate([block[:16000], tail]), pcm)
+
+
+@pytest.mark.asyncio
+async def test_atd_preserves_rolling_history_without_retaining_the_call():
+    from vllm_omni.model_executor.models.fish_realtime.audio_frontend import StreamingLogMel
+
+    wav = np.random.default_rng(35).standard_normal(5120 * 50 + 240).astype(np.float32)
+    reference = StreamingLogMel()
+    reference.append(wav)
+    seen = []
+
+    async def score(window, playing, index):
+        torch.testing.assert_close(window, reference.history_window(index), atol=1e-5, rtol=1e-5)
+        seen.append(index)
+        return torch.zeros(8)
+
+    controller = FishAtdTurnController(score)
+    for batch in np.array_split(wav, 17):
+        await controller.step(batch, assistant_playing=False)
+        assert sum(t.size(1) for t in controller._mel._frames) <= 300
+    assert seen == list(range(50))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_first_close", [False, True])
+async def test_atd_first_submit_timeout_closes_registered_request_and_restarts_prompt(fail_first_close):
+    import asyncio
+
+    from vllm_omni.model_executor.models.fish_realtime.duplex.plugin import FishRealtimeSessionState
+
+    state = FishRealtimeSessionState(atd_timeout_s=0.05)
+    registered = set()
+    prompts = []
+
+    async def submit(ctx, prompt, *, already_submitted):
+        registered.add(ctx.request_id)
+        prompts.append(prompt["prompt"])
+        if len(prompts) == 1:
+            await asyncio.Future()
+        state.resolve_atd_output(SimpleNamespace(outputs=[]), request_id=ctx.request_id)
+
+    async def close(request_id, *, abort):
+        nonlocal fail_first_close
+        assert abort
+        if fail_first_close:
+            fail_first_close = False
+            await asyncio.Future()
+        registered.remove(request_id)
+
+    state._active_session = SimpleNamespace(session_id="first-timeout")
+    state._active_stage_port = SimpleNamespace(
+        sampling_defaults=tuple,
+        turn_controller_stage_id=lambda: 1,
+        submit_turn_controller=submit,
+        close_turn_controller=close,
+    )
+    mel = np.zeros((128, 300), dtype=np.float32)
+    await state._score_atd_chunk_via_stage(mel, False, 0)
+    assert not state._atd_inflight
+    stale = registered.copy()
+    await state._score_atd_chunk_via_stage(mel, False, 1)
+    assert registered.isdisjoint(stale) and len(registered) == 1
+    await state._score_atd_chunk_via_stage(mel, False, 2)
+    assert prompts[1].startswith("<|background_user_silent|>")
+    assert prompts[2].startswith("<|turn_slot|>")
+
+
+def test_manual_commit_can_retry_all_checkpoint_units_in_wire_order():
+    from vllm_omni.model_executor.models.fish_realtime.duplex.plugin import (
+        FishRealtimeDuplexAction,
+        FishRealtimePcmBuffer,
+    )
+
+    buf = FishRealtimePcmBuffer()
+    block = FishRealtimeDuplexAction("prefill_audio_block", 1, pcm=np.zeros(16240, dtype=np.float32))
+    turn = FishRealtimeDuplexAction(
+        "commit_user_turn",
+        1,
+        pcm=np.zeros(512, dtype=np.float32),
+        checkpoint_directives={CHECKPOINT_SAVE_TAG_KEY: "turn"},
+    )
+    buffered = buf.prepare_append(
+        {"control_plane_actions": [block, turn]}, operation_id="0", chunk_period_ms=320, allow_emit=False
+    )
+    assert buffered is not None and buffered.payload is None
+    buffered.commit()
+    expected = (16240 + 512) * 4
+    for attempt in range(2):
+        assert buf.pending_byte_count == expected
+        prefixes = []
+        while prefix := buf.prepare_commit_prefix(operation_id="prefix", chunk_period_ms=320):
+            prefixes.append(prefix)
+        reservations = [*prefixes, buf.prepare_commit(operation_id="last", chunk_period_ms=320)]
+        assert [item.payload["control_plane_actions"][0].kind for item in reservations] == [
+            "prefill_audio_block",
+            "save_turn_boundary",
+            "commit_user_turn",
+        ]
+        assert sum(item.byte_count for item in reservations) == expected
+        assert not buf.has_pending() and buf.has_reserved()
+        if attempt == 0:
+            prefixes[0].rollback()
+        else:
+            buf.clear()
+            prefixes[0].rollback()
+        assert not any(r.active for r in reservations)
+    assert buf.pending_byte_count == 0 and not buf.has_pending()
+    rejected = buf.prepare_append(
+        {"control_plane_actions": [block, turn]}, operation_id="rejected", chunk_period_ms=320, allow_emit=False
+    )
+    assert rejected is not None
+    rejected.rollback()
+    assert not buf.has_pending() and buf.pending_byte_count == 0
+    buffered = buf.prepare_append(
+        {"control_plane_actions": [turn]}, operation_id="clear", chunk_period_ms=320, allow_emit=False
+    )
+    assert buffered is not None
+    buf.clear()
+    buffered.rollback()
+    assert not buffered.active and not buf.has_pending()
+
+
+@pytest.mark.asyncio
+async def test_restarted_chain_drops_old_audio_and_terminal_before_output_processing(monkeypatch):
+    from vllm_omni.engine.duplex.contracts import DuplexFence, duplex_resource_request_id
+    from vllm_omni.engine.duplex_orchestrator import DuplexOrchestrator, DuplexOrchestratorRequestState
+    from vllm_omni.engine.orchestrator import Orchestrator
+    from vllm_omni.engine.stage_pool import StagePool
+
+    rid = duplex_resource_request_id(DuplexFence(session_id="overlap", epoch=0), "stage0")
+    state = DuplexOrchestratorRequestState(request_id=rid, final_stage_id=3)
+    orch = DuplexOrchestrator.__new__(DuplexOrchestrator)
+    orch.stage_pools = [StagePool(i, []) for i in range(4)]
+    orch.request_states = {rid: state}
+    orch.plugin = SimpleNamespace(isolate_draining_requests=True)
+    orch._bind_downstream_workers(state, 2)
+    old = state.downstream_worker_ids[2]
+    assert state.downstream_worker_ids == {2: old, 3: old}
+    await orch.abort_downstream_stages(rid, from_stage_id=2)
+    orch._bind_downstream_workers(state, 2)
+    new = state.downstream_worker_ids[3]
+    assert new != old and new == state.downstream_worker_ids[2]
+
+    async def dispatch(self, stage_id, replica_id, raw_outputs, terminal):
+        return [(item.request_id, item.audio) for item in raw_outputs.outputs]
+
+    monkeypatch.setattr(Orchestrator, "_process_llm_stage_outputs", dispatch)
+    batch = SimpleNamespace(
+        outputs=[
+            SimpleNamespace(request_id=old, audio=b"old audio", finish_reason="stop"),
+            SimpleNamespace(request_id=new, audio=b"new audio"),
+        ]
+    )
+    assert await orch._process_llm_stage_outputs(3, 0, batch, set()) == [(rid, b"new audio")]
+
+
+@pytest.mark.asyncio
+async def test_expiry_releases_only_the_owning_sessions_sidecars(mocker):
+    from vllm_omni.engine.duplex_orchestrator import DuplexOrchestrator, DuplexOrchestratorRequestState
+
+    orch = DuplexOrchestrator.__new__(DuplexOrchestrator)
+    orch.request_states = {
+        rid: DuplexOrchestratorRequestState(request_id=rid, session_id=sid, is_control_plane=sidecar)
+        for rid, sid, sidecar in (("old", "a", True), ("thinker", "a", False), ("other", "b", True))
+    }
+    close = mocker.patch.object(orch, "close_turn_controller")
+    await orch.release_session_window("a")
+    close.assert_awaited_once_with("old", abort=True)
+
+
+@pytest.mark.asyncio
+async def test_downstream_abort_failure_keeps_retry_route_and_retires_other_stages(mocker):
+    from vllm_omni.engine.duplex_orchestrator import DuplexOrchestrator, DuplexOrchestratorRequestState
+    from vllm_omni.engine.stage_pool import StagePool
+
+    state = DuplexOrchestratorRequestState(request_id="r", final_stage_id=3, stage_submit_ts={0: 1, 2: 2, 3: 3})
+    orch = DuplexOrchestrator.__new__(DuplexOrchestrator)
+    orch.stage_pools = [StagePool(i, []) for i in range(4)]
+    orch.request_states = {"r": state}
+    orch._bind_downstream_workers(state, 2)
+    worker_id = state.downstream_worker_ids[2]
+    mocker.patch.object(orch.stage_pools[2], "abort_requests", side_effect=[RuntimeError("timeout"), []])
+    abort_peer = mocker.patch.object(orch.stage_pools[3], "abort_requests", return_value=[])
+    with pytest.raises(RuntimeError, match="timeout"):
+        await orch.abort_downstream_stages("r", from_stage_id=2)
+    abort_peer.assert_awaited_once_with(["r"])
+    assert state.downstream_worker_ids == {2: worker_id}
+    await orch.abort_downstream_stages("r", from_stage_id=2)
+    assert state.stage_submit_ts == {0: 1}
+    assert not state.downstream_worker_ids
 
 
 @pytest.mark.asyncio

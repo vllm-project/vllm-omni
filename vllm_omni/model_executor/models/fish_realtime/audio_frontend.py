@@ -268,6 +268,7 @@ class StreamingLogMel:
         self._pcm = torch.zeros(0, dtype=torch.float32, device=self._device)
         self._pcm_offset = 0
         self._frames: list[Tensor] = []
+        self._frame_offset = 0
         self._n_frames = 0
         self.samples_seen = 0
 
@@ -315,12 +316,22 @@ class StreamingLogMel:
             self._pcm_offset += keep_from
         return new_count
 
+    def discard_before(self, frame: int) -> None:
+        """Release consumed history without moving the absolute STFT clock."""
+        if frame <= self._frame_offset:
+            return
+        retained = self.raw_log10(frame, self._n_frames)
+        self._frames = [retained.clone()] if retained.numel() else []
+        self._frame_offset = frame
+
     def raw_log10(self, lo: int, hi: int) -> Tensor:
-        if hi > self._n_frames or lo < 0 or lo > hi:
+        if hi > self._n_frames or lo < self._frame_offset or lo > hi:
             raise ValueError(f"frames [{lo}, {hi}) unavailable ({self._n_frames} final)")
+        if not self._frames:
+            return self._pcm.new_empty((self.calibration.n_mels, 0))
         if len(self._frames) > 1:
             self._frames = [torch.cat(self._frames, dim=1)]
-        return self._frames[0][:, lo:hi]
+        return self._frames[0][:, lo - self._frame_offset : hi - self._frame_offset]
 
     def history_window(self, chunk: int, frames: int = 300, start_frame: int = 0) -> Tensor | None:
         """Return ``[n_mels, frames]`` normalized window ending at chunk ``chunk``, left zero-padded."""

@@ -19,6 +19,7 @@ from ..audio_frontend import (
     CHUNK_FRAMES,
     MelCalibration,
     StreamingLogMel,
+    chunk_available_at_samples,
 )
 from ..decode_chain import (
     BG_SILENT,
@@ -105,6 +106,11 @@ class FishAtdTurnController(TurnController):
     def ctx_chunk(self) -> int:
         return self._ctx_chunk
 
+    @property
+    def samples_to_decision(self) -> int:
+        """Remaining PCM to finalize the next ATD window, including lookahead."""
+        return chunk_available_at_samples(self._next_chunk) - self._mel.samples_seen
+
     async def reset(self) -> None:
         self._mel = StreamingLogMel(self._calibration, device="cpu")
         self._aggregator.reset()
@@ -180,6 +186,10 @@ class FishAtdTurnController(TurnController):
                 )
             )
 
+        # Only discard after draining all completed chunks: a single client
+        # append can contain several windows. Keep the next partial chunk too.
+        next_start = (self._next_chunk + 1) * CHUNK_FRAMES - self._enc_frames
+        self._mel.discard_before(max(self._mel_start_frame, next_start))
         return outputs
 
 

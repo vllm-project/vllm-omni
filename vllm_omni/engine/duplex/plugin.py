@@ -943,6 +943,10 @@ class DuplexModelPlugin(ABC):
         del stage_count
         return frozenset()
 
+    # A resident request can restart its draining stages for each utterance.
+    # Opt in when those stages form an independent async-chunk chain.
+    isolate_draining_requests: bool = False
+
     def draining_stage_ids(self, *, stage_count: int) -> frozenset[int]:
         """Output stages that may keep running after the next user turn starts.
 

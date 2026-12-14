@@ -54,6 +54,7 @@ from vllm_omni.engine.duplex.contracts import (
     duplex_turn_controller_request_id,
     duplex_turn_id_from_request_id,
 )
+from vllm_omni.engine.duplex.pcm_reservation import commit_ordered_reservation
 from vllm_omni.engine.duplex.plugin import (
     DefaultDuplexModelSessionState,
     DuplexDataPlane,
@@ -72,6 +73,7 @@ from vllm_omni.engine.duplex.turn_controller import (
     TurnControllerOutput,
 )
 from vllm_omni.outputs.duplex import get_duplex_output_decision
+from vllm_omni.protocol.duplex import base64_decoded_size
 
 from ..audio_frontend import CHUNK_OVERHANG_SAMPLES
 from ..decode_chain import DEFAULT_TURN_TOKEN_IDS
@@ -102,6 +104,7 @@ def _estimate_spoken_duration_ms(text: str) -> float:
 THINKER_BLOCK_SAMPLES = 16000  # 1.0 s @ 16 kHz -> 100 mel frames -> 13 audio tokens
 
 DuplexActionKind = Literal[
+    "open_user_turn",
     "prefill_audio_block",
     "save_turn_boundary",
     "start_eager_draft",
@@ -233,8 +236,35 @@ class FishRealtimeDuplexSession:
         *,
         played_text_on_barge_in: str | None = None,
     ) -> tuple[list[TurnControllerOutput], list[FishRealtimeDuplexAction]]:
-        """Process one incoming 16 kHz float32 PCM frame through ATD + Thinker state machine."""
+        """Apply decisions at their STFT boundaries, independent of client packet size."""
         arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
+        if not isinstance(self.turn_controller, FishAtdTurnController):
+            return await self._step_audio(arr, played_text_on_barge_in)
+
+        outputs: list[TurnControllerOutput] = []
+        actions: list[FishRealtimeDuplexAction] = []
+        while arr.size:
+            # Append only through the next decision to the lookback ring. A
+            # TAKEN near the beginning of a long packet must recover its own
+            # onset, and TURN_END must not consume the start of the next turn.
+            count = self.turn_controller.samples_to_decision
+            if count <= 0:
+                raise RuntimeError("ATD did not advance its audio clock")
+            decisions, units = await self._step_audio(arr[:count], played_text_on_barge_in)
+            outputs.extend(decisions)
+            for unit in units:
+                # A pause and resumption in one client packet never reached
+                # the scheduler. Do not launch a draft just to roll it back.
+                if unit.kind == "rollback_eager_draft" and actions and actions[-1].kind == "start_eager_draft":
+                    actions.pop()
+                else:
+                    actions.append(unit)
+            arr = arr[count:]
+        return outputs, actions
+
+    async def _step_audio(
+        self, arr: np.ndarray, played_text_on_barge_in: str | None
+    ) -> tuple[list[TurnControllerOutput], list[FishRealtimeDuplexAction]]:
         self.lookback.append(arr)
 
         # Feed ATD sidecar with live reverse assistant_playing signal.
@@ -276,12 +306,19 @@ class FishRealtimeDuplexSession:
                 self._reset_playback_marks()
                 self.output_router.reset(starts_in_think=True)
                 self.turn_state = DuplexTurnState.USER_SPEAKING
+                self._encoder_cursor = 0
+                self._has_floor_checkpoint = False
                 recovered = self.lookback.slice_lookback(out.onset_lookback_ms or 640)
                 self._user_pcm_buf = recovered.copy()
                 actions.extend(self._drain_full_1s_blocks())
                 continue
 
             if ev == TurnControllerEvent.TAKEN:
+                if self.turn_state == DuplexTurnState.USER_SPEAKING and not self.assistant_playing:
+                    # BG_SPEAK may have opened this same turn before ATD
+                    # confirms TAKEN. The current frame is already buffered;
+                    # rewinding by 640 ms would duplicate or cut prior audio.
+                    continue
                 is_barge_in = self.assistant_playing or self.turn_state in (
                     DuplexTurnState.ASSISTANT_GENERATING,
                     DuplexTurnState.ASSISTANT_PLAYING,
@@ -296,6 +333,8 @@ class FishRealtimeDuplexSession:
                 self.output_router.reset(starts_in_think=True)
                 self.assistant_playing = False
                 self.turn_state = DuplexTurnState.USER_SPEAKING
+                self._encoder_cursor = 0
+                self._has_floor_checkpoint = False
 
                 recovered = self.lookback.slice_lookback(out.onset_lookback_ms or 640)
 
@@ -308,7 +347,6 @@ class FishRealtimeDuplexSession:
                         CHECKPOINT_PAUSE_AND_PARK_KEY: True,
                         CHECKPOINT_RESTORE_TAG_KEY: "turn",
                     }
-                    self._has_floor_checkpoint = False
                     actions.append(
                         FishRealtimeDuplexAction(
                             kind="barge_in",
@@ -328,8 +366,21 @@ class FishRealtimeDuplexSession:
                     self._reset_playback_marks()
                     self.output_router.reset(starts_in_think=True)
                     self.turn_state = DuplexTurnState.USER_SPEAKING
+                    self._encoder_cursor = 0
+                    self._has_floor_checkpoint = False
                     self._user_pcm_buf = self.lookback.slice_lookback(out.onset_lookback_ms or 640).copy()
                 if self.turn_state == DuplexTurnState.USER_SPEAKING:
+                    if not self._has_floor_checkpoint:
+                        # A short draft still needs a restore point *before*
+                        # its uncommitted tail, even on the very first turn.
+                        actions.append(
+                            FishRealtimeDuplexAction(
+                                kind="open_user_turn",
+                                epoch=self.epoch,
+                                checkpoint_directives={CHECKPOINT_SAVE_TAG_KEY: "floor"},
+                            )
+                        )
+                        self._has_floor_checkpoint = True
                     self._draft_counter += 1
                     draft_id = f"draft-{self.epoch}-{self._draft_counter}"
                     self.eager_gate.start_draft(draft_id=draft_id, epoch=self.epoch)
@@ -364,9 +415,8 @@ class FishRealtimeDuplexSession:
                     rollback_directives: dict[str, Any] = {
                         CHECKPOINT_PAUSE_AND_PARK_KEY: True,
                         CHECKPOINT_ENCODER_CURSOR_KEY: self._encoder_cursor,
+                        CHECKPOINT_RESTORE_TAG_KEY: "floor",
                     }
-                    if self._has_floor_checkpoint:
-                        rollback_directives[CHECKPOINT_RESTORE_TAG_KEY] = "floor"
                     actions.append(
                         FishRealtimeDuplexAction(
                             kind="rollback_eager_draft",
@@ -484,11 +534,25 @@ class FishRealtimeDuplexSession:
 class _FishRealtimePcmReservation(PcmAppendReservation):
     """Single-payload reservation handed back to ``DuplexSessionRunner``."""
 
-    def __init__(self, operation_id: str, payload: dict[str, object] | None, byte_count: int) -> None:
+    def __init__(
+        self,
+        owner: FishRealtimePcmBuffer,
+        operation_id: str,
+        payload: dict[str, object] | None,
+        byte_count: int,
+        *,
+        buffered_units: int = 0,
+    ) -> None:
+        self._owner = owner
+        self._buffered_units = buffered_units
         self.operation_id = operation_id
         self.payload = payload
         self._byte_count = byte_count
-        self._active = payload is not None
+        self._active = True
+        if buffered_units:
+            owner._buffered_append = self
+        else:
+            owner._reservations.append(self)
 
     @property
     def active(self) -> bool:
@@ -499,10 +563,34 @@ class _FishRealtimePcmReservation(PcmAppendReservation):
         return self._byte_count
 
     def commit(self) -> None:
-        self._active = False
+        if not self._active:
+            return
+        if self._buffered_units:
+            self._active = False
+            self._owner._buffered_append = None
+            return
+        commit_ordered_reservation(self._owner._reservations, self, head_only=True)
 
     def rollback(self) -> None:
-        self._active = False
+        if not self._active:
+            return
+        if self._buffered_units:
+            # The runner accepts/rejects the pending-byte delta synchronously
+            # before another append can mutate the queue.
+            for _ in range(self._buffered_units):
+                _, size = self._owner._action_backlog.pop()
+                self._owner._pending_bytes -= size
+            self._owner._buffered_append = None
+            self._active = False
+            return
+        reservations = self._owner._reservations
+        index = reservations.index(self)
+        for item in reversed(reservations[index:]):
+            item._active = False
+            assert item.payload is not None
+            self._owner._action_backlog.appendleft((item.payload, item.byte_count))
+            self._owner._pending_bytes += item.byte_count
+        del reservations[index:]
 
 
 class FishRealtimePcmBuffer(PcmAppendBuffer):
@@ -510,9 +598,10 @@ class FishRealtimePcmBuffer(PcmAppendBuffer):
 
     def __init__(self) -> None:
         self._pending: list[dict[str, object]] = []
-        self._action_backlog: deque[dict[str, object]] = deque()
+        self._action_backlog: deque[tuple[dict[str, object], int]] = deque()
         self._pending_bytes: int = 0
-        self._reserved: _FishRealtimePcmReservation | None = None
+        self._reservations: list[_FishRealtimePcmReservation] = []
+        self._buffered_append: _FishRealtimePcmReservation | None = None
 
     @property
     def pending_byte_count(self) -> int:
@@ -522,19 +611,24 @@ class FishRealtimePcmBuffer(PcmAppendBuffer):
         self._pending.clear()
         self._action_backlog.clear()
         self._pending_bytes = 0
-        self._reserved = None
+        if self._buffered_append is not None:
+            self._buffered_append._active = False
+            self._buffered_append = None
+        for reservation in self._reservations:
+            reservation._active = False
+        self._reservations.clear()
 
     def clear_force_listen(self) -> None:
         for item in self._pending:
             item.pop("force_listen", None)
-        for item in self._action_backlog:
+        for item, _ in self._action_backlog:
             item.pop("force_listen", None)
 
     def has_pending(self) -> bool:
         return bool(self._pending or self._action_backlog)
 
     def has_reserved(self) -> bool:
-        return self._reserved is not None and self._reserved.active
+        return bool(self._reservations)
 
     @staticmethod
     def _split_thinker_action_units(
@@ -556,6 +650,10 @@ class FishRealtimePcmBuffer(PcmAppendBuffer):
         base = dict(payload)
         base.pop("control_plane_actions", None)
         base.pop("fish_realtime_actions", None)
+        # The actions own their PCM. Do not retain the whole client input on
+        # every split boundary (or replay it again on a control-only append).
+        base.pop("audio", None)
+        base.pop("data", None)
 
         def _wrap(act: FishRealtimeDuplexAction) -> dict[str, object]:
             unit = dict(base)
@@ -595,10 +693,14 @@ class FishRealtimePcmBuffer(PcmAppendBuffer):
         del chunk_period_ms
         if not self._action_backlog:
             return None
-        unit = self._action_backlog.popleft()
-        res = _FishRealtimePcmReservation(operation_id, unit, 0)
-        self._reserved = res
-        return res
+        unit, size = self._action_backlog.popleft()
+        self._pending_bytes -= size
+        return _FishRealtimePcmReservation(self, operation_id, unit, size)
+
+    def prepare_commit_prefix(self, *, operation_id: str, chunk_period_ms: int) -> PcmAppendReservation | None:
+        if len(self._action_backlog) + bool(self._pending) <= 1:
+            return None
+        return self.prepare_backlog(operation_id=operation_id, chunk_period_ms=chunk_period_ms)
 
     def prepare_append(
         self,
@@ -608,14 +710,20 @@ class FishRealtimePcmBuffer(PcmAppendBuffer):
         chunk_period_ms: int,
         allow_emit: bool,
     ) -> PcmAppendReservation | None:
-        del chunk_period_ms
         if payload.get("resident_interruption") is True:
             if allow_emit:
-                res = _FishRealtimePcmReservation(operation_id, dict(payload), 0)
-                self._reserved = res
-                return res
-            self._pending.append(dict(payload))
+                return _FishRealtimePcmReservation(self, operation_id, dict(payload), 0)
+            self._action_backlog.append((dict(payload), 0))
             return None
+        raw_audio = payload.get("audio", payload.get("data"))
+        if isinstance(raw_audio, str):
+            nbytes = base64_decoded_size(raw_audio) or 0
+        elif isinstance(raw_audio, (bytes, bytearray, memoryview)):
+            nbytes = memoryview(raw_audio).nbytes
+        elif isinstance(raw_audio, np.ndarray):
+            nbytes = int(raw_audio.nbytes)
+        else:
+            nbytes = 0
         # In control-plane ATD mode, only submit to Thinker when ATD actually
         # emitted a Thinker-bound action (1s audio block prefill, eager draft,
         # commit, rollback, barge-in, or history strip). Empty/listen chunks and
@@ -634,6 +742,7 @@ class FishRealtimePcmBuffer(PcmAppendBuffer):
                 if isinstance(a, FishRealtimeDuplexAction)
                 and a.kind
                 in (
+                    "open_user_turn",
                     "prefill_audio_block",
                     "save_turn_boundary",
                     "start_eager_draft",
@@ -646,49 +755,48 @@ class FishRealtimePcmBuffer(PcmAppendBuffer):
             if not thinker_actions:
                 return None
             units = self._split_thinker_action_units(payload, actions_key, thinker_actions)
+            # Charge the input once, not the overlapping lookahead or the
+            # synthetic boundary/generate units. Deferred units retain PCM
+            # from earlier appends which the runner has already released.
+            for idx, unit in enumerate(units):
+                size = nbytes if idx == 0 else 0
+                if not allow_emit:
+                    unit_actions = unit[actions_key]
+                    assert isinstance(unit_actions, list)
+                    pcm = unit_actions[0].pcm
+                    size = pcm.nbytes if pcm is not None else 0
+                self._action_backlog.append((unit, size))
+                self._pending_bytes += size
             if allow_emit:
-                first_unit = units[0]
-                for extra_unit in units[1:]:
-                    self._action_backlog.append(extra_unit)
-                res = _FishRealtimePcmReservation(operation_id, first_unit, 0)
-                self._reserved = res
-                return res
-            for unit in units:
-                self._action_backlog.append(unit)
-            return None
-        raw_audio = payload.get("audio")
-        if isinstance(raw_audio, (str, bytes, bytearray)):
-            nbytes = len(raw_audio)
-        elif isinstance(raw_audio, np.ndarray):
-            nbytes = int(raw_audio.nbytes)
-        else:
-            nbytes = 0
+                return self.prepare_backlog(operation_id=operation_id, chunk_period_ms=chunk_period_ms)
+            return _FishRealtimePcmReservation(self, operation_id, None, 0, buffered_units=len(units))
         if allow_emit:
-            res = _FishRealtimePcmReservation(operation_id, dict(payload), nbytes)
-            self._reserved = res
-            return res
+            return _FishRealtimePcmReservation(self, operation_id, dict(payload), nbytes)
         self._pending.append(dict(payload))
         self._pending_bytes += nbytes
         return None
 
     def prepare_commit(self, *, operation_id: str, chunk_period_ms: int) -> PcmAppendReservation:
-        del chunk_period_ms
+        if self._action_backlog:
+            reservation = self.prepare_backlog(operation_id=operation_id, chunk_period_ms=chunk_period_ms)
+            assert reservation is not None
+            return reservation
         pending_bytes = self._pending_bytes
-        merged = self.flush(chunk_period_ms=320) or {
+        merged = self.flush(chunk_period_ms=chunk_period_ms) or {
             "type": "audio",
             "audio": "",
             "format": "pcm_f32le",
             "sample_rate_hz": 16000,
         }
-        res = _FishRealtimePcmReservation(operation_id, merged, pending_bytes)
-        self._reserved = res
-        return res
+        return _FishRealtimePcmReservation(self, operation_id, merged, pending_bytes)
 
     def flush(self, *, chunk_period_ms: int) -> dict[str, object] | None:
         del chunk_period_ms
+        if self._action_backlog:
+            unit, size = self._action_backlog.popleft()
+            self._pending_bytes -= size
+            return unit
         if not self._pending:
-            if self._action_backlog:
-                return self._action_backlog.popleft()
             return None
         items = list(self._pending)
         self._pending.clear()
@@ -697,8 +805,6 @@ class FishRealtimePcmBuffer(PcmAppendBuffer):
             return dict(items[0])
 
         merged: dict[str, object] = dict(items[-1])
-        merged_actions: list[object] = []
-        has_actions_key = False
         b64_raw_chunks: list[bytes] = []
         bytes_chunks: list[bytes] = []
         nd_chunks: list[np.ndarray] = []
@@ -707,15 +813,6 @@ class FishRealtimePcmBuffer(PcmAppendBuffer):
         saw_ndarray = False
 
         for item in items:
-            if "control_plane_actions" in item or "fish_realtime_actions" in item:
-                has_actions_key = True
-                act = (
-                    item.get("control_plane_actions")
-                    if "control_plane_actions" in item
-                    else item.get("fish_realtime_actions")
-                )
-                if isinstance(act, list):
-                    merged_actions.extend(act)
             raw = item.get("audio")
             if isinstance(raw, str):
                 saw_str = True
@@ -743,9 +840,6 @@ class FishRealtimePcmBuffer(PcmAppendBuffer):
             merged["audio"] = np.concatenate(non_empty) if non_empty else np.zeros(0, dtype=np.float32)
             merged["format"] = "pcm_f32le"
 
-        if has_actions_key:
-            merged["control_plane_actions"] = merged_actions
-            merged["fish_realtime_actions"] = merged_actions
         return merged
 
 
@@ -759,6 +853,7 @@ class FishRealtimeSessionState(DefaultDuplexModelSessionState):
         self.turn_controller_submitted: bool = False
         self.atd_timeout_s: float = max(0.05, float(atd_timeout_s))
         self._atd_reset_generation: int = 0
+        self._atd_close_pending = False
         self._atd_chunk_seq: int = 0
         self._atd_inflight: dict[str, deque[tuple[int, asyncio.Future[torch.Tensor]]]] = {}
         self.coordinator = FishRealtimeDuplexSession(
@@ -774,6 +869,7 @@ class FishRealtimeSessionState(DefaultDuplexModelSessionState):
         self._system_prompt_sent: bool = False
         self._user_turn_open: bool = False
         self._pending_encoder_reset = False
+        self._audio_start_open = False
 
     def _cancel_inflight_atd(self, req_id: str | None) -> None:
         if not req_id:
@@ -786,16 +882,24 @@ class FishRealtimeSessionState(DefaultDuplexModelSessionState):
 
     async def _on_atd_context_reset(self, reason: str) -> None:
         """Close the sidecar ATD request so KV+GDN state resets cleanly on 906/2000-chunk policy."""
-        del reason
         old_req_id = self.turn_controller_request_id
-        was_submitted = self.turn_controller_submitted
         self.turn_controller_request_id = None
         self.turn_controller_submitted = False
         self._atd_reset_generation += 1
         self._cancel_inflight_atd(old_req_id)
         stage_port = self._active_stage_port
-        if was_submitted and old_req_id and stage_port is not None:
-            await stage_port.close_turn_controller(old_req_id, abort=True)
+        # The orchestrator registers ownership before awaiting the first
+        # submit, so even a cancelled/failed initial submit needs cleanup.
+        if old_req_id and stage_port is not None:
+            try:
+                await asyncio.wait_for(stage_port.close_turn_controller(old_req_id, abort=True), self.atd_timeout_s)
+            except BaseException:
+                # Keep the failed ID available for retry or final teardown,
+                # but never reuse it for a fresh score.
+                self.turn_controller_request_id = old_req_id
+                self._atd_close_pending = True
+                raise
+            self._atd_close_pending = False
 
     async def _score_atd_chunk_via_stage(
         self,
@@ -811,6 +915,12 @@ class FishRealtimeSessionState(DefaultDuplexModelSessionState):
         tc_stage_id = stage_port.turn_controller_stage_id()
         if tc_stage_id is None:
             return torch.zeros(len(DEFAULT_TURN_TOKEN_IDS), dtype=torch.float32)
+        if self._atd_close_pending:
+            try:
+                await self._on_atd_context_reset("retry")
+            except Exception:
+                logger.warning("ATD cleanup still pending; skipping chunk %s", chunk_index, exc_info=True)
+                return torch.zeros(len(DEFAULT_TURN_TOKEN_IDS), dtype=torch.float32)
         if self.turn_controller_request_id is None:
             if self._atd_reset_generation == 0:
                 self.turn_controller_request_id = duplex_turn_controller_request_id(session.session_id)
@@ -823,7 +933,7 @@ class FishRealtimeSessionState(DefaultDuplexModelSessionState):
         tag = "<|asst_playing|>" if assistant_playing else "<|asst_idle|>"
         # Exact Fish ATD 8-token chunk layout (feedback="none"):
         # chunk 0 starts with <|background_user_silent|>; chunks >= 1 start with <|turn_slot|>.
-        lead_tok = "<|background_user_silent|>" if chunk_index == 0 else "<|turn_slot|>"
+        lead_tok = "<|turn_slot|>" if self.turn_controller_submitted else "<|background_user_silent|>"
         prompt = {
             "prompt": f"{lead_tok}<|audio_start|><|audio_pad|><|audio_end|>{tag}",
             "multi_modal_data": {"audio": [(mel_window, 16000)]},
@@ -843,17 +953,14 @@ class FishRealtimeSessionState(DefaultDuplexModelSessionState):
             config_generation=self._atd_reset_generation,
             sampling_params=stage_port.sampling_defaults(),
         )
-        submitted = False
 
         async def _submit_and_wait() -> torch.Tensor:
-            nonlocal submitted
             await stage_port.submit_turn_controller(
                 ctx,
                 prompt,
                 already_submitted=self.turn_controller_submitted,
             )
             self.turn_controller_submitted = True
-            submitted = True
             return await fut
 
         try:
@@ -865,33 +972,23 @@ class FishRealtimeSessionState(DefaultDuplexModelSessionState):
                 req_id,
                 seq,
             )
-            self._remove_inflight_entry(req_id, seq)
-            if not fut.done():
-                fut.cancel()
             if req_id == self.turn_controller_request_id:
-                # Rotate sidecar generation so late/lost outputs from req_id can never
-                # poison or stall subsequent frames (including if submission itself hung).
-                was_submitted = submitted or self.turn_controller_submitted
-                self.turn_controller_request_id = None
-                self.turn_controller_submitted = False
-                self._atd_reset_generation += 1
-                self._cancel_inflight_atd(req_id)
-                if was_submitted:
-                    try:
-                        await stage_port.close_turn_controller(req_id, abort=True)
-                    except Exception:
-                        logger.debug("Failed closing timed-out ATD sidecar req=%s", req_id, exc_info=True)
+                try:
+                    await self._on_atd_context_reset("timeout")
+                except Exception:
+                    logger.warning("Timed-out ATD request %s still needs cleanup", req_id, exc_info=True)
             return torch.zeros(len(DEFAULT_TURN_TOKEN_IDS), dtype=torch.float32)
         except BaseException:
+            if req_id == self.turn_controller_request_id:
+                try:
+                    await self._on_atd_context_reset("submission_failed")
+                except Exception:
+                    logger.exception("Could not close failed ATD request %s", req_id)
+            raise
+        finally:
             self._remove_inflight_entry(req_id, seq)
             if not fut.done():
                 fut.cancel()
-            if submitted and req_id == self.turn_controller_request_id:
-                self.turn_controller_request_id = None
-                self.turn_controller_submitted = False
-                self._atd_reset_generation += 1
-                self._cancel_inflight_atd(req_id)
-            raise
 
     def _remove_inflight_entry(self, req_id: str, seq: int) -> None:
         queue = self._atd_inflight.get(req_id)
@@ -1571,6 +1668,8 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
         """Preserve the resident Stage 0 Thinker KV+GDN request on barge-in (ordered resident interruption)."""
         return {"type": "control", "resident_interruption": True}
 
+    isolate_draining_requests = True
+
     def draining_stage_ids(self, *, stage_count: int) -> frozenset[int]:
         if self.tts_stage_id is None or stage_count <= self.tts_stage_id:
             return frozenset()
@@ -1689,6 +1788,12 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
         actions.extend(new_actions)
         promoted_model_events: list[dict[str, object]] = []
         active_req_id = getattr(session, "active_request_id", None)
+        # While an eager reply is held, no visible response may own the
+        # resident request yet. Rollback must still retire its codec workers.
+        if not active_req_id and isinstance(getattr(session, "fence", None), DuplexFence):
+            candidate = duplex_resource_request_id(session.fence, f"stage{self.thinker_stage_id}")
+            if session.stage_request_submitted(self.thinker_stage_id, candidate):
+                active_req_id = candidate
         active_turn_id = getattr(session, "turn_id", None)
         sess_cfg = getattr(session, "config", None)
         sess_fmt = self._fish_data_plane._normalize_audio_format(getattr(sess_cfg, "response_format", "pcm"))
@@ -1723,7 +1828,11 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
         }
         if promoted_model_events:
             result["promoted_model_events"] = promoted_model_events
-        if tc_outputs:
+        if any(action.kind == "barge_in" for action in actions):
+            # An intervening SPEAK/SILENT in the same append must not mask
+            # the interruption when the runner chooses its overlap policy.
+            result["turn_controller_event"] = TurnControllerEvent.TAKEN.value
+        elif tc_outputs:
             result["turn_controller_event"] = tc_outputs[-1].event.value
         return result
 
@@ -1810,6 +1919,9 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
                     state._pending_post_turn_actions.clear()
                     if state.coordinator.turn_state != DuplexTurnState.USER_SPEAKING:
                         state.coordinator.turn_state = DuplexTurnState.IDLE
+                        state._audio_start_open = False
+                        state._user_turn_open = False
+                        pending_reset = True
                 is_interruption = True
                 has_actions_key = True
                 is_generating = False
@@ -1835,6 +1947,16 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
                             pending_reset = True
                             if state is not None:
                                 state._user_turn_open = False
+                                state._audio_start_open = False
+                        if action.kind == "open_user_turn":
+                            _ensure_user_turn_open()
+                        if action.kind == "rollback_eager_draft" and state is not None:
+                            # C_floor is inside the current user message. A
+                            # restore prefill needs a real token; consume the
+                            # next audio opener here, never a second user role.
+                            prompt_text += "<|audio_start|>"
+                            state._user_turn_open = True
+                            state._audio_start_open = True
                         if action.history_text:
                             prompt_text += action.history_text
                         if action.pcm is not None and action.pcm.size > 0:
@@ -1844,8 +1966,17 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
                             mm_reset_flags.append(pending_reset)
                             mm_streaming_block_flags.append(bool(action.metadata.get("is_streaming_block", False)))
                             pending_reset = False
-                            prompt_text += "<|audio_start|><|audio_pad|><|audio_end|>"
+                            if state is not None and state._audio_start_open:
+                                state._audio_start_open = False
+                            else:
+                                prompt_text += "<|audio_start|>"
+                            prompt_text += "<|audio_pad|><|audio_end|>"
                         if action.kind == "save_turn_boundary":
+                            if state is not None and state._audio_start_open:
+                                # An empty explicit commit can close a resumed
+                                # turn before a new block has arrived.
+                                prompt_text += "<|audio_end|>"
+                                state._audio_start_open = False
                             # Close user turn right before `<|im_start|>assistant\n` so
                             # C_turn aligns verbatim with chat_template.jinja:103.
                             prompt_text += "<|im_end|>\n"

@@ -546,6 +546,37 @@ def test_omni_mamba_hybrid_auto_binds_kv_cache_specs_dict():
     assert state._mamba_live_state_tensors == [conv0, ssm0, conv1, ssm1]
 
 
+def test_queued_turn_save_does_not_overwrite_active_floor_prefill(monkeypatch):
+    from vllm_omni.core.sched.hybrid_checkpoint import CHECKPOINT_SAVE_TAG_KEY
+    from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler, OmniSchedulerMixin
+
+    sched = OmniARScheduler.__new__(OmniARScheduler)
+    sched.requests = {}
+    sched._window_policy = None
+    coord = sched._hybrid_checkpoint_coordinator = HybridCheckpointCoordinator(max_slots=2)
+    queued = []
+
+    def admit_or_queue(self, req):
+        if req.request_id in self.requests:
+            queued.append(req)
+        else:
+            self.requests[req.request_id] = req
+
+    monkeypatch.setattr(OmniSchedulerMixin, "add_request", admit_or_queue)
+    floor = _FakeRequest("r", [1, 2], model_intermediate_buffer={CHECKPOINT_SAVE_TAG_KEY: "floor"})
+    turn = _FakeRequest("r", [3], model_intermediate_buffer={CHECKPOINT_SAVE_TAG_KEY: "turn"})
+    sched.add_request(floor)
+    assert coord.emit_save_op_if_segment_prefill_complete(floor, post_step_computed_tokens=1) is None
+    sched.add_request(turn)
+    assert queued == [turn]
+    op = coord.emit_save_op_if_segment_prefill_complete(floor, post_step_computed_tokens=2)
+    assert op is not None and op.tag == "floor"
+    coord.on_request_preempted_or_finished(floor)
+    coord.arm_save("r", tag="floor")
+    after_resume = coord.emit_save_op_if_segment_prefill_complete(floor, post_step_computed_tokens=2)
+    assert after_resume is not None and after_resume.generation > op.generation
+
+
 def test_scheduler_pause_and_park_preempts_running_and_avoids_double_enqueue():
     """Active-draft rollback preempts RUNNING drafts in add_request() and never double-enqueues."""
     from vllm_omni.core.sched.hybrid_checkpoint import (
