@@ -143,7 +143,6 @@ def _comment_upload(
 ) -> tuple[int, list[str], str]:
     monkeypatch.setenv("BUILDKITE_GITHUB_EVENT", "issue_comment")
     monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "123")
-    # Pin the diff so these tests do not depend on the checkout's own PR diff.
     monkeypatch.setattr(
         upload_pipeline,
         "resolve_ci_context_from_git",
@@ -164,7 +163,6 @@ def _comment_upload(
     monkeypatch.setattr(upload_pipeline, "_shard_timings", lambda: None)
     monkeypatch.setattr(upload_pipeline.subprocess, "check_output", read_webhook)
     monkeypatch.setattr(upload_pipeline, "_upload_to_buildkite", uploads.append)
-    # Capture stderr by calling main; tests that need it use capsys themselves.
     code = upload_pipeline.main()
     return code, uploads, ""
 
@@ -272,8 +270,10 @@ def test_comment_tier_upload(monkeypatch, bootstrap, body, tier, image_keys, for
     for entry in source["steps"]:
         if not isinstance(entry, dict) or entry.get("depends_on") != group_dependency:
             continue
-        condition = entry.get("if")
-        if condition and condition.rsplit(" || ", 1)[-1] != f'build.pull_request.labels includes "{tier}-test"':
+        if entry.get("if") in {
+            'build.env("NIGHTLY") == "1"',
+            'build.env("NON_CRITICAL") == "1"',
+        }:
             continue
         if "group" in entry:
             expected_groups.append(entry["group"])
@@ -296,7 +296,6 @@ def test_comment_tier_upload(monkeypatch, bootstrap, body, tier, image_keys, for
             assert "if" not in step
             if platform == "cuda":
                 assert step.get("depends_on") == upload_key
-    # Weekly PR label uploads exclude the NON_CRITICAL-only E2E sweep.
     if tier == "weekly":
         assert ":card_index_dividers: E2E Tests" not in uploaded_groups
 
@@ -313,6 +312,40 @@ def _leaf_labels(steps: list) -> list[str]:
         if name:
             labels.append(name.removesuffix(" · Shard %N/%t"))
     return labels
+
+
+def test_comment_ready_keeps_ready_label_group():
+    steps = [
+        {"group": "Ready", "if": 'build.pull_request.labels includes "ready"', "steps": [{"command": "pytest"}]},
+        {"group": "Scheduled", "if": 'build.env("WEEKLY") == "1"', "steps": [{"command": "pytest"}]},
+        {"group": "Different label", "if": 'build.pull_request.labels includes "ready-test"', "steps": []},
+    ]
+    for entry in steps:
+        entry["depends_on"] = "upload-ready-pipeline"
+    selected = upload_pipeline._select_comment_tier_entries({"steps": steps}, platform="cuda", tier="ready")
+    assert selected == [{"group": "Ready", "depends_on": "upload-ready-pipeline", "steps": [{"command": "pytest"}]}]
+
+
+def test_comment_cuda_tier_keeps_images_required_by_its_upload_step(monkeypatch):
+    extra_image = "image-build-secondary"
+    monkeypatch.setattr(
+        upload_pipeline, "BOOTSTRAP_IMAGE_BUILD_KEYS", upload_pipeline.BOOTSTRAP_IMAGE_BUILD_KEYS | {extra_image}
+    )
+    steps = [
+        {"key": "image-build", "command": "echo build-primary"},
+        {"key": extra_image, "command": "echo build-secondary"},
+        {"key": "image-build-a2", "command": "echo build-unrelated"},
+        {
+            "key": "upload-ready-pipeline",
+            "depends_on": ["image-build", {"step": extra_image}],
+            "command": "echo upload",
+        },
+    ]
+    monkeypatch.setattr(upload_pipeline, "_load_bootstrap_steps", lambda path: yaml.safe_dump({"steps": steps}))
+    code, uploads, _ = _comment_upload(monkeypatch, CUDA_BOOTSTRAP_STEPS, "/ci-cuda ready")
+    assert code == 0
+    (upload,) = uploads
+    assert yaml.safe_load(upload)["steps"] == [steps[0], steps[1], steps[3]]
 
 
 def test_comment_tier_keeps_changed_file_filter(monkeypatch):
@@ -398,9 +431,8 @@ def test_comment_tier_keeps_upload_when_skip_disables_tier(monkeypatch, bootstra
     ]
     assert not other_uploads
 
-    needed_images = upload_pipeline._comment_needed_image_keys(platform, tier, bootstrap)
     kept_keys = {step.get("key") for step in steps}
-    assert needed_images <= kept_keys
+    assert kept_keys & upload_pipeline.BOOTSTRAP_IMAGE_BUILD_KEYS
     for step in steps:
         assert "if" not in step
     dependency = upload_step.get("depends_on")

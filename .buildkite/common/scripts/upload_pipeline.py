@@ -961,9 +961,6 @@ def _upload_to_buildkite(content: str) -> None:
     )
 
 
-# Exact comment selectors that upload a whole CI tier (not a single job).
-# Short names map to the YAML file stem; merge/nightly/weekly also accept the
-# PR-label form with a ``-test`` suffix. Ready uses the label ``ready``.
 _COMMENT_TIER_ALIASES = {
     "ready": "ready",
     "merge": "merge",
@@ -989,16 +986,12 @@ def _comment_group_dependency(platform: str, tier: str) -> str | None:
 
 
 def _comment_entry_runs_for_pr_label(entry: dict[str, Any], tier: str) -> bool:
-    """Return whether a tier YAML entry would run for a PR carrying that tier label.
-
-    Groups/steps with no ``if`` always qualify. Entries whose final ``||`` clause
-    is the ``{tier}-test`` label check qualify (nightly/weekly). Scheduled-only
-    gates such as ``NIGHTLY=1`` or ``NON_CRITICAL=1`` alone do not.
-    """
+    """Match an unconditional entry or its tier label in the final OR clause."""
     condition = entry.get("if")
     if not condition:
         return True
-    return condition.rsplit(" || ", 1)[-1] == f'build.pull_request.labels includes "{tier}-test"'
+    label = "ready" if tier == "ready" else f"{tier}-test"
+    return condition.rsplit(" || ", 1)[-1] == f'build.pull_request.labels includes "{label}"'
 
 
 def _comment_dependency_keys(dependency: Any) -> set[str]:
@@ -1123,13 +1116,14 @@ def _render_comment_tier_tests(
     return yaml.safe_dump(selected, sort_keys=False, width=4096)
 
 
-def _comment_needed_image_keys(platform: str, tier: str, bootstrap_path: Path) -> set[str]:
+def _comment_needed_image_keys(platform: str, tier: str, bootstrap_path: Path, upload_step: dict[str, Any]) -> set[str]:
     if platform == "cuda":
-        return {"image-build"}
-    path = _comment_test_yaml(bootstrap_path, platform, tier)
-    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
-    selected_entries = _select_comment_tier_entries(doc, platform=platform, tier=tier)
-    needed = _comment_collect_image_keys(selected_entries)
+        needed = _comment_dependency_keys(upload_step.get("depends_on")) & BOOTSTRAP_IMAGE_BUILD_KEYS
+    else:
+        path = _comment_test_yaml(bootstrap_path, platform, tier)
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        selected_entries = _select_comment_tier_entries(doc, platform=platform, tier=tier)
+        needed = _comment_collect_image_keys(selected_entries)
     if not needed:
         raise ValueError(f"could not identify CI image builds for {platform.upper()} tier {tier!r}")
     return needed
@@ -1146,20 +1140,27 @@ def _render_comment_tier(tier: str, bootstrap_path: Path) -> str:
     leave the tier with no jobs.
     """
     platform = _get_bootstrap_platform(bootstrap_path)
+    bootstrap_yaml = _load_bootstrap_steps(bootstrap_path)
     rendered = _render_bootstrap_pipeline(
-        _load_bootstrap_steps(bootstrap_path),
+        bootstrap_yaml,
         decision=resolve_ci_context_from_git().decision,
         path=bootstrap_path,
     )
     doc = yaml.safe_load(rendered)
-    original = yaml.safe_load(_load_bootstrap_steps(bootstrap_path))
+    original = yaml.safe_load(bootstrap_yaml)
     upload_key = f"upload-{tier}-pipeline"
-    needed_images = _comment_needed_image_keys(platform, tier, bootstrap_path)
+    original_steps = original["steps"]
+    upload_step = next(
+        (step for step in original_steps if isinstance(step, dict) and step.get("key") == upload_key), None
+    )
+    if upload_step is None:
+        raise ValueError(f"no {platform.upper()} bootstrap upload step for tier {tier!r}")
+    needed_images = _comment_needed_image_keys(platform, tier, bootstrap_path, upload_step)
     rendered_by_key = {
         step.get("key"): step for step in doc.get("steps") or [] if isinstance(step, dict) and step.get("key")
     }
     kept: list[Any] = []
-    for step in original.get("steps") or []:
+    for step in original_steps:
         if not isinstance(step, dict):
             continue
         key = step.get("key")
