@@ -366,6 +366,7 @@ x-minicpmo-4-5-perf: &minicpmo_perf
   - vllm_omni/benchmarks/data_modules/seed_tts_eval.py
 
 x-minicpmo-4-5-ascend: &minicpmo_4_5_ascend
+  - vllm_omni/platforms/npu/models/minicpmo_4_5_code2wav.py
   - vllm_omni/platforms/npu/minicpmo_shared_kv.py
   - vllm_omni/platforms/npu/models/minicpmo_dspark_sampler.py
   - vllm_omni/platforms/npu/models/minicpmo_worker.py
@@ -1110,7 +1111,6 @@ source_file_dependencies:
   omni_minicpmo_4_5_npu_function:
     - *omni_minicpmo_4_5_function
     - *minicpmo_4_5_ascend
-    - vllm_omni/platforms/npu/models/minicpmo_4_5_code2wav.py
 
   omni_minicpmo_4_5_reliability:
     - *minicpmo_4_5
@@ -1177,7 +1177,6 @@ source_file_dependencies:
   omni_minicpmo_4_5_npu_perf:
     - *minicpmo_ready_perf
     - *minicpmo_4_5_ascend
-    - vllm_omni/platforms/npu/models/minicpmo_4_5_code2wav.py
 
   omni_minicpmo_4_5_a3_2card_perf:
     - *test_infrastructure
@@ -1238,7 +1237,6 @@ source_file_dependencies:
   omni_minicpmo_4_5_duplex_npu_function:
     - *omni_minicpmo_4_5_duplex_function
     - *minicpmo_4_5_ascend
-    - vllm_omni/platforms/npu/models/minicpmo_4_5_code2wav.py
 
   omni_minicpmo_4_5_live_function:
     - *minicpmo_4_5
