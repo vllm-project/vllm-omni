@@ -85,6 +85,23 @@ def _command(*args):
         return ""
 
 
+def _topology_files():
+    # Only report open results. RootInfo can contain node-specific addresses.
+    results = {}
+    for name in (
+        "/etc/hccl_rootinfo.json",
+        "/etc/hccl_rootInfo.json",
+        "/var/run/ascend-topologyd/virtualTopology.xml",
+        "/etc/ascend_install.info",
+    ):
+        try:
+            with Path(name).open("rb") as stream:
+                results[name] = "readable" if stream.read(1) else "empty"
+        except OSError as exc:
+            results[name] = f"errno={exc.errno}"
+    return results
+
+
 def _environment():
     packages: dict[str, str | None] = {}
     for name in ("torch", "torch-npu", "vllm", "vllm-ascend", "vllm-omni", "mindiesd"):
@@ -97,6 +114,8 @@ def _environment():
     driver = re.search(r"(?im)^version\s*=\s*([\w.-]+)", _read("/usr/local/Ascend/driver/version.info"))
     toolkit = Path("/usr/local/Ascend/ascend-toolkit/latest")
     return {
+        "topology_files": _topology_files(),
+        "page_bytes": resource.getpagesize(),
         "arch": platform.machine(),
         "kernel": platform.release(),
         "git": _command("git", "rev-parse", "HEAD"),
@@ -147,7 +166,11 @@ def observe(path: Path, **profile):
             **profile,
             **extra,
             "groups": [{key: value for key in GROUP_KEYS if (value := _read(group / key))} for group in groups],
-            "host": _fields("/proc/meminfo", {"MemTotal", "MemAvailable", "Mlocked", "Unevictable"}),
+            "buddy": _read("/proc/buddyinfo").splitlines(),
+            "compaction": [
+                line for line in _read("/proc/vmstat").splitlines() if line.startswith(("compact_", "thp_fault_"))
+            ],
+            "host": _fields("/proc/meminfo", {"MemFree", "MemTotal", "MemAvailable", "Mlocked", "Unevictable"}),
             "numa": {
                 p.parent.name: [line for line in _read(p).splitlines() if "MemFree" in line or "HugePages_" in line]
                 for p in Path("/sys/devices/system/node").glob("node*/meminfo")
