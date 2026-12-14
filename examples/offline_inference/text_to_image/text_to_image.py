@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import torch
 
 from vllm_omni.diffusion.data import logger
 from vllm_omni.diffusion.utils.image_output import extract_images_from_outputs
@@ -95,6 +94,7 @@ def _normalize_images_for_save(images: list[Any]) -> list[Any]:
     for image in images:
         if isinstance(image, np.ndarray):
             from diffusers.utils import numpy_to_pil
+
             normalized.extend(numpy_to_pil(image))
         else:
             normalized.append(image)
