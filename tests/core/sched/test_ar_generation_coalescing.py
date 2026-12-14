@@ -186,10 +186,49 @@ def test_talker_refill_is_allowed_when_execution_coalescing_is_disabled(target, 
         extras=knobs(
             generation_min_batch_size=target,
             generation_max_wait_ms=wait_ms,
-            minicpmo_talker_refill_coalesce=True,
+            coalesce_kstep_refill=True,
         )
     )
     assert s._talker_refill_coalesce
+
+
+@pytest.mark.parametrize(
+    "extras, expected",
+    [
+        ({}, False),
+        ({"coalesce_kstep_refill": True}, True),
+        ({"minicpmo_talker_refill_coalesce": True, "coalesce_kstep_refill": False}, False),
+    ],
+)
+def test_ascend_kstep_refill_requires_opt_in_and_defers_one_near_full_step(monkeypatch, extras, expected):
+    capacity = 16
+    s = scheduler(native=True, extras=extras)
+    s.vllm_config.device_config = SimpleNamespace(device_type="npu")
+    s.vllm_config.model_config.model_stage = "tts"
+    s.vllm_config.speculative_config = SimpleNamespace(method="ngram", num_speculative_tokens=15)
+    s.max_num_running_reqs = capacity
+    s.num_spec_tokens = 15
+    _init_policies(s)
+    assert s._talker_refill_coalesce is expected
+
+    waiting = s.requests["0"]
+    waiting.arrival_time = 10.0
+    s.waiting.add_request(waiting)
+    s.running = [
+        SimpleNamespace(
+            resumable=False,
+            num_in_flight_tokens=0,
+            num_computed_tokens=8,
+            prompt_token_ids=[1] * 8,
+            spec_token_ids=[0] * 15,
+        )
+        for _ in range(capacity - 2)
+    ]
+    s.num_waiting_for_streaming_input = 0
+    monkeypatch.setattr("vllm_omni.core.sched.omni_ar_scheduler.time.time", lambda: 10.2)
+    assert s._should_coalesce_talker_refill() is expected
+    s._last_talker_refill_deferred = True
+    assert not s._should_coalesce_talker_refill()
 
 
 def test_deadline_does_not_restart_on_partial_arrivals(monkeypatch):
@@ -521,29 +560,36 @@ def test_real_upstream_empty_step_preserves_tokens_and_emits_finished_ids(
     monkeypatch.setattr(s, "_postprocess_omni_schedule_output", lambda *args, **kwargs: None)
     monkeypatch.setattr(s, "get_finished_requests_needing_kv_transfer", lambda: {})
     monkeypatch.setattr(s, "_wrap_omni_scheduler_output", lambda output, **kwargs: output)
+    # __new__ skips Scheduler.__init__: the state below is what it leaves on a
+    # TP1/PP1 stage with no KV connector, stats or profiler, as the release
+    # schedule() reads it.
     s.current_step = 0
     s.vllm_config.speculative_config = None
+    s.vllm_config.profiler_config = SimpleNamespace(profiler=None)
     s.scheduler_config = s.vllm_config.scheduler_config
     s.scheduler_config.max_num_batched_tokens = 128
     s.scheduler_config.long_prefill_token_threshold = 0
     s.scheduler_config.enable_chunked_prefill = True
+    s.scheduler_config.max_async_kv_loads_per_step = None
+    s.scheduler_config.max_num_inflight_kv_loads = None
     s.adaptive_long_prefill_threshold = False
     s.cache_aware_window = 0
     s.prefill_capacity_bound = False
+    s.pp_microbatch_cap = None
+    s.skip_idle_steps = False
     s.max_num_encoder_input_tokens = 0
     s.num_waiting_for_streaming_input = 0
     s.lora_config = None
-    s.async_kv_waiting = {}
+    s.async_kv_waiting = create_request_queue(s.policy)
+    s._kv_transfer_req_ids = set()
     s.finished_req_ids = {"finished"}
     s.reset_preempted_req_ids = set()
     s.num_spec_tokens = 0
     s.can_skip_drafts = False
-    s.local_prefill_interval = 1
-    s.num_executed_steps = 0
     s.model_uses_mrope = False
     s._pending_encoder_input_ids = {}
     s.dynamic_sd_lookup = None
-    s.log_stats = False
+    s.collect_stats = False
     s.defer_block_free = False
     s.connector = s.aux_output_connector = s.ec_connector = None
     s.needs_kv_cache_zeroing = False

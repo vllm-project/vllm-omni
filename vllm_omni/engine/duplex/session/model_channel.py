@@ -198,7 +198,7 @@ def _with_action_capture_envelope(
     prompt: dict[str, object], *, seed: int | None, response_index: int
 ) -> dict[str, object]:
     """Stamp ``duplex.action_capture`` on the append envelope (enabled flag,
-    seed, response index); mirrors ``with_perf_chunk`` for envelope-less prompts."""
+    seed, scope index); mirrors ``with_perf_chunk`` for envelope-less prompts."""
     buffer = prompt.get("model_intermediate_buffer")
     if buffer is None:
         buffer = {}
@@ -647,7 +647,7 @@ class ModelChannel:
                 prompt = _with_action_capture_envelope(
                     prompt,
                     seed=session.config.seed,
-                    response_index=session.capture_response_count,
+                    response_index=session.capture_scope_index(),
                 )
             try:
                 runtime_patch = self._ctx.plugin.runtime_patch_for_submitted_prompt(prompt)
@@ -963,7 +963,8 @@ class ModelChannel:
 
         A step the producer marked as not unit-bearing may carry no payload. A
         unit-bearing step without one lost it in transit, terminal or not. An
-        invalid payload closes the session either way.
+        invalid payload closes the session either way. A unit that lands for a
+        scope already spilled is dropped with one warning; the session records on.
         """
         session = self._ctx.session
         actions = session.actions
@@ -986,7 +987,7 @@ class ModelChannel:
             )
             return
         try:
-            actions.ingest(
+            index = actions.ingest(
                 payload,
                 epoch=expected_epoch,
                 turn_id=item.context.identity.fence.turn_id,
@@ -996,6 +997,15 @@ class ModelChannel:
             )
         except (ActionLedgerError, ActionPayloadError) as exc:
             await self._fail_action_capture(str(exc))
+        else:
+            if index < 0:
+                logger.warning(
+                    "duplex action capture payload dropped: its sealed scope was spilled: "
+                    "session=%s stage=%s request=%s",
+                    session.session_id,
+                    item.stage_id,
+                    item.request_id,
+                )
 
     async def _fail_action_capture(self, message: str, *, code: str | None = None) -> None:
         error_code = code if code is not None else "action_capture_invalid"

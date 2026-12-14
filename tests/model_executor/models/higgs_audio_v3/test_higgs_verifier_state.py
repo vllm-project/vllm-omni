@@ -39,6 +39,9 @@ def make_state():
     state.parked = {}
     state.restored_rows = None
     state.metadata_key = state.metadata = None
+    # Real disabled default of upstream DefaultModelState.mm_prefix_ranges:
+    # populated only for mm-prefix-LM configs; these fixtures bypass __init__.
+    state.mm_prefix_ranges = None
     state.intermediate_buffer = OmniIntermediateBuffer(4)
     state.model = SimpleNamespace(
         on_requests_finished=Mock(),
