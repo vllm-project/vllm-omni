@@ -99,7 +99,6 @@ class MatrixGame3ActionModule(nn.Module):
             hidden_size * windows_size * vae_time_compression_ratio, keyboard_hidden_dim * 2, bias=False
         )
         self.proj_keyboard = nn.Linear(keyboard_hidden_dim, img_hidden_size, bias=False)
-        # Only the temporal RoPE axis varies: the spatial axes sit at position 0.
         self.rope_temporal_dim = rope_dim_list[0]
         self.rope_theta = rope_theta
 
@@ -143,7 +142,6 @@ class MatrixGame3ActionModule(nn.Module):
         memory_frames = 0 if mouse_memory is None else mouse_memory.shape[1]
         window = self.ratio * self.windows_size
 
-        # Mouse: self-attention along time at each spatial position, conditioned on the action window.
         group_mouse = self._window(mouse, frames - memory_frames)
         if mouse_memory is not None:
             group_mouse = torch.cat([mouse_memory.unsqueeze(2).repeat(1, 1, window, 1), group_mouse], dim=1)
@@ -156,7 +154,6 @@ class MatrixGame3ActionModule(nn.Module):
         attn = attn.transpose(1, 2).flatten(2).unflatten(0, (batch, spatial)).transpose(1, 2).flatten(1, 2)
         x = x + self.proj_mouse(attn)
 
-        # Keyboard: every spatial position attends the per-frame keyboard window embeddings.
         keyboard = keyboard.to(self.keyboard_embed[0].weight.dtype)
         group_keyboard = self._window(self.keyboard_embed(keyboard), frames - memory_frames)
         if keyboard_memory is not None:
@@ -263,7 +260,6 @@ class MatrixGame3Block(nn.Module):
         camera_hidden = self.cam_injector_layer2(F.silu(self.cam_injector_layer1(camera))) + camera
         x = (1.0 + self.cam_scale_layer(camera_hidden)) * x + self.cam_shift_layer(camera_hidden)
 
-        # The reference adds cross-attention to the normalized stream, not to its input.
         x = self.norm3(x)
         x = x + self.cross_attn(x.to(dtype), context=context)
         if self.action_model is not None:
@@ -324,7 +320,6 @@ class MatrixGame3Transformer3DModel(nn.Module):
     def _rope(self, frame_indices: torch.Tensor, height: int, width: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Per-token, per-head (cos, sin) [L, heads, head_dim / 2] for (time, height, width) positions."""
         device = self.patch_embedding.weight.device
-        # Per-head RoPE base: theta * (1 + sigma_theta * eps_h), eps_h spaced over [-1, 1].
         theta = 10000.0 * (1 + self.config["sigma_theta"] * torch.linspace(-1, 1, self.num_heads, dtype=torch.float64))
         omega_t, omega_h, omega_w = (
             (1.0 / theta[:, None] ** (torch.arange(c, dtype=torch.float64) / c)).to(device) for c in self.rope_split
@@ -370,7 +365,6 @@ class MatrixGame3Transformer3DModel(nn.Module):
         frames, height, width = grid
         x = x.flatten(2).transpose(1, 2)
 
-        # Zero rows are padded before the embedding MLP, which maps them to non-zero keys.
         context = self.text_embedding(F.pad(context.to(self.dtype), (0, 0, 0, self.text_len - context.shape[1])))
 
         b, c = camera.shape[:2]
@@ -379,7 +373,6 @@ class MatrixGame3Transformer3DModel(nn.Module):
         camera = self.patch_embedding_wancamctrl(camera)
         camera = camera + self.c2ws_hidden_states_layer2(F.silu(self.c2ws_hidden_states_layer1(camera)))
 
-        # Timestep conditioning is shared by every token of a frame, so it is computed per frame (in fp32).
         sinusoid = _sinusoidal_embedding(self.freq_dim, timestep.flatten()).float()
         e = self._linear_fp32(self.time_embedding[2], F.silu(self._linear_fp32(self.time_embedding[0], sinusoid)))
         e0 = self._linear_fp32(self.time_projection[1], F.silu(e)).unflatten(-1, (6, -1))

@@ -600,7 +600,6 @@ _NO_CACHE_ACCELERATION = {
     "Praxis1Pipeline",
     # Kyutai AURA runs 4 causal steps per chunk over its own rolling K/V history.
     "KyutaiAuraPipeline",
-    # Matrix-Game 3.0 runs few-step segments with re-injected and memory latents.
     "MatrixGame3I2VPipeline",
     # Pipelines that do not support cache acceleration (cache_dit / tea_cache).
     "NextStep11Pipeline",

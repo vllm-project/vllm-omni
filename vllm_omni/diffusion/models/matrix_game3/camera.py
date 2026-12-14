@@ -13,11 +13,10 @@ import math
 import numpy as np
 import torch
 
-_MOVE_STEP = 12.35  # world units per frame for one WASD direction
-_DIAGONAL_STEP = 8.73  # _MOVE_STEP / sqrt(2)
-_MOUSE_DEGREES = 15.0  # degrees per unit of mouse input
+_MOVE_STEP = 12.35
+_DIAGONAL_STEP = 8.73
+_MOUSE_DEGREES = 15.0
 _MOUSE_DEADZONE = 0.02
-# Maps the camera axes (x right, y down, z forward) onto the world frame.
 _CAMERA_TO_WORLD = np.array([[0, 0, 1], [1, 0, 0], [0, -1, 0]], dtype=np.float64)
 
 
@@ -26,7 +25,7 @@ def poses_from_actions(keyboard: np.ndarray, mouse: np.ndarray) -> torch.Tensor:
 
     ``keyboard`` [T, 6] starts with W/S/A/D; ``mouse`` [T, 2] is (pitch, yaw) speed.
     """
-    poses = np.zeros((len(keyboard), 5), dtype=np.float32)  # x, y, z, pitch, yaw
+    poses = np.zeros((len(keyboard), 5), dtype=np.float32)
     for i in range(len(keyboard) - 1):
         x, y, z, pitch, yaw = poses[i]
         w, s, a, d = keyboard[i][:4]
@@ -96,7 +95,7 @@ def plucker_rays(poses: torch.Tensor, height: int, width: int, latent_height: in
     directions = directions / directions.norm(dim=-1, keepdim=True)
     rays_d = torch.einsum("hwj,fij->fhwi", directions, poses[:, :3, :3])
     rays_o = poses[:, None, None, :3, 3].expand_as(rays_d)
-    rays = torch.cat([rays_o, rays_d], dim=-1)  # [F, H, W, 6]
+    rays = torch.cat([rays_o, rays_d], dim=-1)
     frames, fold_h, fold_w = poses.shape[0], height // latent_height, width // latent_width
     rays = rays.view(frames, latent_height, fold_h, latent_width, fold_w, 6)
     return rays.permute(5, 2, 4, 0, 1, 3).reshape(1, -1, frames, latent_height, latent_width)

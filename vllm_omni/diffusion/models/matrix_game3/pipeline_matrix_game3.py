@@ -39,11 +39,11 @@ from .camera import plucker_rays, poses_from_actions, relative_poses, select_mem
 from .matrix_game3_transformer import MatrixGame3Transformer3DModel
 
 _FIRST_SEGMENT_FRAMES = 57
-_SEGMENT_FRAMES = 56  # each later segment overlaps the previous one by 16 frames
+_SEGMENT_FRAMES = 56
 _NEW_FRAMES = 40
 _REINJECTED_LATENTS = 4
-_MEMORY_OFFSETS = range(1, 34, 8)  # memory queries: 1, 9, 17, 25, 33 frames before the segment end
-_DEFAULT_NUM_FRAMES = _FIRST_SEGMENT_FRAMES + 11 * _NEW_FRAMES  # the reference's 12 iterations
+_MEMORY_OFFSETS = range(1, 34, 8)
+_DEFAULT_NUM_FRAMES = _FIRST_SEGMENT_FRAMES + 11 * _NEW_FRAMES
 _TEXT_LEN = 512
 _NEGATIVE_PROMPT = (
     "Vibrant colors, overexposure, static, blurred details, subtitles, style, artwork, painting, still image, "
@@ -88,7 +88,6 @@ class MatrixGame3I2VPipeline(nn.Module, SupportImageInput, SupportsComponentDisc
         self.device = get_local_device()
         dtype = getattr(od_config, "dtype", torch.bfloat16)
         model_config = getattr(od_config, "model_config", None) or {}
-        # ``base_distilled_model`` (3-step DMD, no CFG) or ``base_model`` (50 steps with CFG).
         subfolder = model_config.get("transformer_subfolder", "base_distilled_model")
         self.distilled = subfolder == "base_distilled_model"
 
@@ -244,7 +243,6 @@ class MatrixGame3I2VPipeline(nn.Module, SupportImageInput, SupportsComponentDisc
                 end = _FIRST_SEGMENT_FRAMES + segment * _NEW_FRAMES
                 start = 0 if first else end - _SEGMENT_FRAMES
                 lat_start, lat_end = _latent_index(start), _latent_index(end)
-                # One camera pose per latent frame: frames 0, 4, ... (first) or start + 3, start + 7, ... (later).
                 pose_frames = list(range(0 if first else start + 3, end, 4))
                 camera = plucker_rays(relative_poses(c2ws[pose_frames], framewise=True), height, width, lat_h, lat_w)
                 predict_indices = torch.arange(lat_start, lat_end)
@@ -262,11 +260,11 @@ class MatrixGame3I2VPipeline(nn.Module, SupportImageInput, SupportsComponentDisc
                 memory = None
                 if not first:
                     memory_frames = select_memory_frames(c2ws, start, [end - o for o in _MEMORY_OFFSETS])
-                    memory_frames[-1] = 4  # the reference always keeps the opening frames in memory
+                    memory_frames[-1] = 4
                     memory_latents = [_latent_index(f) for f in memory_frames]
                     memory_cameras = []
                     for frame, query in zip(memory_frames, (end - o for o in _MEMORY_OFFSETS)):
-                        block_end = (frame - 1) // 4 * 4 + 4  # last frame of the memory latent's 4-frame block
+                        block_end = (frame - 1) // 4 * 4 + 4
                         pair = relative_poses(torch.stack([c2ws[query], c2ws[block_end]]), framewise=False)
                         memory_cameras.append(plucker_rays(pair[1:], height, width, lat_h, lat_w))
                     camera = torch.cat([*memory_cameras, camera], dim=2)
@@ -284,7 +282,6 @@ class MatrixGame3I2VPipeline(nn.Module, SupportImageInput, SupportsComponentDisc
                 fixed = reinjected.shape[2]
                 latents = torch.cat([reinjected, noise[:, :, fixed:]], dim=2)
                 for t in scheduler.timesteps:
-                    # The reference builds timesteps in the latent dtype, so the model sees them rounded.
                     timestep = torch.full((1, latents.shape[2]), float(t), device=device, dtype=dtype).float()
                     timestep[:, :fixed] = 0
                     if memory is None:
