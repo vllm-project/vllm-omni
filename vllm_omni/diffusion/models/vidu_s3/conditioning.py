@@ -35,6 +35,8 @@ from safetensors import safe_open
 from torch import nn
 from transformers import Wav2Vec2FeatureExtractor, Wav2Vec2Model
 
+from vllm_omni.platforms import current_omni_platform
+
 from .utils import resolve_gpu_device
 
 # ===========================================================================
@@ -650,6 +652,11 @@ class DacAudioVAE(nn.Module):
                 if k.startswith("encoder.")
             }
         self.encoder.load_state_dict(encoder_weights, strict=True)
+        for module in self.encoder.modules():
+            if nn.utils.parametrize.is_parametrized(module, "weight"):
+                nn.utils.parametrize.remove_parametrizations(module, "weight", leave_parametrized=True)
+            elif "weight_g" in module._parameters and "weight_v" in module._parameters:
+                nn.utils.remove_weight_norm(module)
 
         if self.norm_latents:
             mean, var = config.get("latents_mean"), config.get("latents_var")
@@ -677,7 +684,15 @@ class DacAudioVAE(nn.Module):
             raise ValueError(f"audio must be [C, L] or [B, C, L], got {tuple(audio.shape)}")
         if audio.shape[1] != self.io_channels:
             raise ValueError(f"audio must have {self.io_channels} channels, got {audio.shape[1]}")
-        latents = self.encoder(audio.to(self.encoder.proj_out.weight)).chunk(2, dim=1)[0]
+        native_convolutions = (
+            torch.backends.cudnn.flags(
+                enabled=False, benchmark=None, benchmark_limit=None, deterministic=None, allow_tf32=None
+            )
+            if current_omni_platform is not None and current_omni_platform.is_rocm()
+            else nullcontext()
+        )
+        with native_convolutions:
+            latents = self.encoder(audio.to(self.encoder.proj_out.weight)).chunk(2, dim=1)[0]
         if self.norm_latents:
             latents = (latents - self.latents_mean.view(1, -1, 1)) / self.latents_std.view(1, -1, 1)
         return latents

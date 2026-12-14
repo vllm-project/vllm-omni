@@ -14,8 +14,8 @@ parameters are the same as in the [H200 recipe](./Hy-Nomas.md).
 No ROCm-specific setting is required. The DiT uses FlexAttention compiled by
 Inductor, PixelUMM local attention uses the aiter variable-length flash
 attention, and the text token refiner uses PyTorch scaled dot-product
-attention. PixelUMM's fused Triton QK-norm and MRoPE kernel serves CUDA only;
-ROCm uses the `torch.compile` tier, which matches eager PyTorch bit for bit.
+attention. PixelUMM's fused Triton QK-norm and MRoPE kernel runs on ROCm and
+matches eager PyTorch bit for bit.
 
 Optional FP8 PixelUMM decoding was not validated on ROCm.
 
@@ -97,7 +97,7 @@ HY_NOMAS_MODEL=./Hy-Nomas-Diffusers \
   pytest -v tests/diffusion/models/hy_nomas/test_pixelumm_parallel_cuda.py
 ```
 
-On ROCm the Triton-tier decoder cases and the FP8 decoder cases are skipped.
+On ROCm the FP8 decoder cases are skipped.
 
 ## Validated output
 

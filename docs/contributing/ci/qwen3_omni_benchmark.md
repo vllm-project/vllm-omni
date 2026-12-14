@@ -136,7 +136,6 @@ The numerical performance check uses mean busy RTF. The other measurements below
 | Mean client RTF | 0.777752 | 0.794242 | +2.12% |
 | Mean audio RTF | 0.771014 | 0.788487 | +2.27% |
 | Mean stall ratio | 0.053411 | 0.053518 | +0.20% |
-| Mean client TTFT (ms) | 529.631 | 576.200 | +8.79% |
 | Mean client TTFP (ms) | 812.461 | 884.290 | +8.84% |
 | Mean response TTFT (ms) | 400.083 | 449.960 | +12.47% |
 | Mean response TTFP (ms) | 661.450 | 738.439 | +11.64% |
