@@ -1570,9 +1570,12 @@ steps:
         artifact_paths:
           - artifacts/rocm-kandinsky6-weekly/**/*
         commands:
+          # A failed download must stop the step here; `export X="$(...)"` would hide it.
           - >-
-            export KANDINSKY6_MODEL="$$(python3 -c 'from huggingface_hub import snapshot_download;
+            KANDINSKY6_MODEL="$$(python3 -c 'from huggingface_hub import snapshot_download;
             print(snapshot_download("kandinskylab/Kandinsky-6.0-Pro-5s-Diffusers", max_workers=16))')"
+            || { echo "Kandinsky 6 checkpoint download failed; the agents' HF account must accept the repo gate" >&2; exit 1; }
+          - export KANDINSKY6_MODEL
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
             1 2 60m rocm-kandinsky6-weekly
