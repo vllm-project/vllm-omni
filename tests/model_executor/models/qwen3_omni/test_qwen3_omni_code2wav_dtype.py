@@ -119,22 +119,22 @@ def test_invalid_fallback_option_fails_before_model_construction(mocker, value):
         _codec(mocker, torch.float32, device="cpu", connector={"extra": {"codec_cudnn_fp32_fallback": value}})
 
 
-@pytest.mark.parametrize(
-    ("profile", "first_frame_enabled"),
-    [("qwen3_omni_moe.yaml", False), ("qwen3_omni_moe_codec.yaml", True), ("qwen3_omni_moe_mrv2.yaml", True)],
-)
+@pytest.mark.parametrize("first_frame_enabled", [False, True])
 @pytest.mark.parametrize("fallback", [False, True])
 def test_deploy_option_reaches_both_decoder_placements(
-    mocker, blackwell_cudnn, tmp_path, profile, first_frame_enabled, fallback
+    mocker, blackwell_cudnn, tmp_path, first_frame_enabled, fallback
 ):
     from tests.helpers.stage_config import get_deploy_config_path
+    from vllm_omni.config.omni_config import VllmOmniConfig
+    from vllm_omni.config.pipeline_registry import resolve_pipeline_config
     from vllm_omni.config.stage_config import resolve_deploy_yaml
     from vllm_omni.distributed.omni_connectors.utils.initialization import load_omni_transfer_config
     from vllm_omni.engine.arg_utils import OmniEngineArgs
     from vllm_omni.engine.stage_init_utils import get_stage_connector_spec
     from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
 
-    mocker.patch.dict("os.environ", {"VLLM_OMNI_TALKER_FIRST_AUDIO": "1"})
+    profile = "qwen3_omni_duplex.yaml" if first_frame_enabled else "qwen3_omni_moe.yaml"
+    mocker.patch.object(current_omni_platform, "device_name", "cuda")
     overlay = tmp_path / "deploy.yaml"
     overlay.write_text(
         f"base_config: {get_deploy_config_path(profile)}\n"
@@ -147,9 +147,20 @@ def test_deploy_option_reaches_both_decoder_placements(
     )
     checkpoint_dir = tmp_path / "model"
     config.save_pretrained(checkpoint_dir)
+    stages = VllmOmniConfig.from_pipeline_config(
+        resolve_pipeline_config("qwen3_omni_moe", config),
+        deploy_config_path=str(overlay),
+        cli_overrides={"model": str(checkpoint_dir)},
+    ).stage_configs
     decoders = []
     for stage_id in (1, 2):
-        spec = get_stage_connector_spec(transfer, stage_id, async_chunk=True)
+        spec = get_stage_connector_spec(
+            transfer,
+            stage_id,
+            async_chunk=True,
+            stage_config=next(stage for stage in stages if stage.stage_id == stage_id),
+            local_stages=stages,
+        )
         model_config = OmniEngineArgs(
             model=str(checkpoint_dir),
             skip_tokenizer_init=True,
