@@ -116,3 +116,19 @@ def test_retained_history_matches_reference_frame_indices(options):
 def test_invalid_override_rejected(overrides):
     with pytest.raises(ValueError):
         Cosmos3NanoSimBimanualManifest.from_od_config(config(**overrides))
+
+
+def test_bimanual_rejects_attention_strategy_at_startup(monkeypatch):
+    from tests.helpers.attention_strategy import configure_strategy_test
+    from vllm_omni.diffusion.config import set_current_diffusion_config
+    from vllm_omni.diffusion.models.cosmos3_nano_sim_bimanual.transformer_cosmos3_nano_sim_bimanual import (
+        Cosmos3NanoSimBimanualTransformer,
+    )
+
+    common, _ = configure_strategy_test(monkeypatch, "cpu", "cosmos3.gen")
+    od_config = SimpleNamespace(**vars(config()), **common, enforce_eager=True)
+    with (
+        set_current_diffusion_config(od_config),
+        pytest.raises(ValueError, match="BimanualTransformer does not support"),
+    ):
+        Cosmos3NanoSimBimanualTransformer(od_config)

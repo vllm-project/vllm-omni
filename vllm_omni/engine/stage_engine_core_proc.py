@@ -179,6 +179,11 @@ class StageEngineCoreProc(EngineCoreProc):
         config = self.vllm_config.model_config
         model_cls, _ = config.registry.resolve_model_cls(config.architectures, config)
         self._input_stream_factory = getattr(model_cls, "create_input_stream", None)
+        self._early_input_prefetch = None
+        if isinstance(self.model_executor, UniProcExecutor):
+            worker = getattr(getattr(self.model_executor, "driver_worker", None), "worker", None)
+            model = getattr(getattr(worker, "model_runner", None), "model", None)
+            self._early_input_prefetch = getattr(model, "early_input_prefetch", None)
         _bind_first_audio_sink(self.model_executor, self.output_queue, self.scheduler)
         if _bind_native_data_plane_ready_sink(self.model_executor, self.scheduler, self.input_queue):
             logger.info("Bound native MRv2 connector readiness directly to the scheduler inbox.")
@@ -281,6 +286,13 @@ class StageEngineCoreProc(EngineCoreProc):
             extra_args = getattr(getattr(request, "sampling_params", None), "extra_args", None)
             return_hidden_states = bool(isinstance(extra_args, dict) and extra_args.get("return_hidden_states"))
         scheduler_request.return_hidden_states = return_hidden_states
+        prefetch = getattr(self, "_early_input_prefetch", None)
+        buffer = getattr(request, "model_intermediate_buffer", None)
+        if callable(prefetch) and isinstance(buffer, dict):
+            try:
+                prefetch(buffer)
+            except Exception:  # noqa: BLE001
+                logger.debug("Native input prefetch failed for %s", request.request_id, exc_info=True)
         return scheduler_request, current_wave
 
     def omni_update_dit_load(self, dit_load: dict) -> None:

@@ -59,19 +59,24 @@ def test_pipeline_registry_order_and_disambiguation(monkeypatch: pytest.MonkeyPa
     )
 
 
-def test_sage_interaction_deploy_yaml_resolves_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("mode,suffix", [("duplex", ""), ("turn", "_turn")])
+def test_sage_interaction_deploy_yaml_resolves_cuda(monkeypatch: pytest.MonkeyPatch, mode, suffix) -> None:
     monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
     deploy_cfg = _apply_platform_overrides(
-        load_deploy_config(str(_DEPLOY_DIR / "sage_interaction.yaml")),
+        load_deploy_config(str(_DEPLOY_DIR / f"sage_interaction{suffix}.yaml")),
         platform="cuda",
     )
     assert deploy_cfg.pipeline == "sage_interaction"
-    assert deploy_cfg.session_mode == "duplex"
+    assert deploy_cfg.session_mode == mode
     assert deploy_cfg.duplex_session is not None
     assert deploy_cfg.duplex_session.max_sessions == 16
 
     stages = merge_pipeline_deploy(SAGE_INTERACTION_PIPELINE, deploy_cfg)
     assert len(stages) == 3
+    assert [s.yaml_engine_args["max_num_seqs"] for s in stages] == [16, 16, 8]
+    assert all(not s.yaml_engine_args.get("additional_config") for s in stages[1:])
+    assert (stages[2].yaml_runtime["devices"], stages[2].yaml_runtime["num_replicas"]) == ("0,0", 2)
+    assert deploy_cfg.connectors["connector_of_shared_memory"]["extra"]["token2wav_runtime_prompt_cache_size"] == 4
     assert [s.yaml_engine_args["use_v2_model_runner"] for s in stages] == [True, True, True]
     assert [s.yaml_engine_args["async_chunk"] for s in stages] == [True, True, True]
     assert SAGE_INTERACTION_PIPELINE.duplex_plugin == (
