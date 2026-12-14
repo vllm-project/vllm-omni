@@ -7,22 +7,26 @@ Reuse evidence from the applicable checklists.
 
 ## What belongs in the change?
 
-- **Scope.** Name the bottleneck or defect. For each group of edits, ask what
-  breaks if it is reverted. Keep required loading, fallback, tests and docs.
-  Separate independent gains before attributing them. Suggest splitting
-  unrelated cleanup when the change stands on its own. For example, a
-  checkpoint loader change may be essential to a new offload path even
-  though only the transfer itself gets faster.
-- **Simplicity.** Count work per model load, request, denoising step and block.
-  Can a repeated conversion or allocation move out of the loop? Check what
-  varies with timestep, conditioning, device and request before caching.
-  Removing a layout guard can introduce a copy on every fallback call.
-- **Abstraction.** Find the existing implementation in Omni or vLLM. Check
-  whether model-specific math belongs in the pipeline, device selection in
-  a backend, or shared policy in the runtime. Consolidate repeated decisions
-  when their invariants and lifetimes match. Name the smaller alternative
-  and how to verify it before recommending a refactor. Check whether
-  caller-specific flags in a proposed abstraction hide different contracts.
+Name the bottleneck or defect. For each group of edits, ask what would
+break if you reverted it.
+
+| Role in the change | Recommendation |
+| --- | --- |
+| Direct fix or speedup | Keep it and identify the affected request. |
+| Required loading, fallback, tests or docs | Keep it and explain the dependency. A new offload path may need a loader change. |
+| Independent optimization | Measure it separately before attributing a gain. Consider a separate PR. |
+| Unrelated refactor or formatting | Split the refactor or drop incidental edits. |
+
+Count conversions and allocations per load, request, denoising step and block.
+Before moving work out of a loop, identify what varies with
+timestep, conditioning, device and request. Removing a layout guard may
+add a copy to every fallback call.
+
+Use the simplification pass to check ownership. Does a fix belong to one
+pipeline, a device backend or the shared runtime? Compare a second caller's
+state lifetime and output contract before extracting a shared policy.
+For example, moving a PIL transfer into the runtime must preserve callers
+that expect device tensors.
 
 ## Which behavior is at risk?
 
@@ -49,15 +53,23 @@ unsupported combinations for a safe fallback or an actionable error.
   bitwise equality, numerical tolerance and perceptual quality. Surface any
   proposed change to the default quality contract for an owner decision.
 - **Performance.** Use the [measurement contract](../../diffusion-perf-test/references/measurement-contract.md).
-  Compare against the existing dispatched path with matched work. Separate
-  fewer steps or lower resolution from faster execution of the same workload.
-  Compare repeated end-to-end results and peak memory with stage timings.
-  Keep diagnostic profiling separate. Distinguish client concurrency, server
-  batch size and queue time. If a claimed gain exceeds the time the affected
-  stage could save, check overlap, configuration and measurement noise.
-  Account for added synchronization, layout copies, compilation and memory
-  costs at the request shapes the PR claims to improve.
+  Check actual steps, resolution, per-rank shapes and memory budgets.
+  Separate client concurrency, batch size and queue time. Keep diagnostic
+  profiling separate from timing runs. If a gain exceeds what the affected
+  stage could save, check overlap, configuration and run-to-run variation.
 
-Keep the author report short. For each material issue, give the location,
-affected request, observed effect and smallest fix or missing check. Label
-unverified configurations explicitly. A proposed cleanup alone is advisory.
+## Does the benefit justify the complexity?
+
+Check the actual baseline. If the default already fuses matrix multiplication
+and activation in Triton, compare the new kernel against that fused path at
+the same shape, precision and device. Verify dispatch in the end-to-end run.
+
+What would users lose if the new path were removed? Weigh repeatable
+end-to-end latency, throughput or peak memory gains against new layout
+state, copies, synchronization, fallback paths and maintenance. Could
+extending the existing path capture most of the benefit?
+
+If the gain falls within measurement noise, narrow the claim or ask for
+better evidence. For a repeatable but workload-specific gain, explain the
+trade-off between default and opt-in behavior for the owner to decide.
+A cleanup preference alone is advisory.

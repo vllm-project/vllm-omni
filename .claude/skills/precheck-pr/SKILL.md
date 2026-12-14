@@ -95,22 +95,13 @@ git diff --name-only "${BASE_SHA}...${HEAD_SHA}"
 
 ### Step 2: Validate PR Title
 
-Check the most recent commit message (or branch name if no commit yet) against the project convention. Valid prefixes:
+For an existing PR, check its current GitHub title against the
+[title checklist](references/checklists.md#all-prs-title-format-check-first).
+If the title is unavailable, mark it unverified. A merge or fixup commit
+can have a different subject.
 
-| Prefix | Applies to |
-|--------|-----------|
-| `[Bugfix]` | Bug fixes |
-| `[CI/Build]` | Build or CI improvements |
-| `[Doc]` | Documentation changes |
-| `[Model]` | New/improved models (include model name) |
-| `[Frontend]` | Frontend changes (API server, OmniLLM class, etc.) |
-| `[Kernel]` | CUDA/kernel changes |
-| `[Core]` | Core logic changes (OmniProcessor, OmniARScheduler, etc.) |
-| `[Hardware][Vendor]` | Hardware-specific (e.g., `[Hardware][Ascend]`) |
-| `[Misc]` | Other changes (use sparingly) |
-
-✗ if: missing prefix, wrong case (`[bugfix]`), or WIP/Draft in title.
-⚠ if: `[Model]` prefix without the model identifier (e.g., `[Model] Add new model` — should be `[Model] Add <ModelName> ...`).
+Before opening a PR, use the author's proposed title. If none is available,
+treat the latest commit subject or branch name as a provisional suggestion.
 
 ### Step 3: Categorize the PR
 
@@ -119,7 +110,7 @@ Check the most recent commit message (or branch name if no commit yet) against t
 | New files under `vllm_omni/model_executor/models/<name>/` | **New Model** |
 | Changes to diffusion models, runtime, kernels or effective diffusion settings | **Diffusion Model** |
 | `[Bugfix]` prefix or single-file fix | **Bug Fix** |
-| Perf/benchmark/throughput claims in commit msg or diff | **Performance** |
+| Performance claims in the title, description, commit message or diff | **Performance** |
 | Everything else | **General** |
 
 Combine applicable checklists. A new diffusion model also uses **New Model**.
@@ -176,6 +167,9 @@ Include the score, reviewed base and head, and material validation gaps in the P
 description. Existing human review, evidence, and CI requirements apply.
 
 ### Step 6: Print Report
+
+For review or re-review readiness, include the recommendation and a local
+[author self-review draft](references/review-readiness.md#author-self-review-draft).
 
 ```
 Pre-check report for <branch>

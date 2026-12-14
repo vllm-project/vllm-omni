@@ -353,6 +353,7 @@ Before asking a maintainer to review your work, try this prompt in your checkout
 Use precheck-pr to check whether my branch is ready for review.
 What should I fix or verify first? What needs a maintainer's decision?
 If this PR has prior feedback, check what the current revision addresses.
+Draft a short English self-review for me to verify. Keep it local.
 ```
 
 ### Local Test
