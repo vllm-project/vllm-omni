@@ -70,6 +70,11 @@ def shuffle_weighted_sum(
     assert permutation.shape[0] == output.shape[0]
     if output.numel() == 0:
         return
+    if inputs.device.type == "npu":
+        from vllm_omni.platforms.npu.models.vidu_s3 import shuffle_weighted_sum as npu_shuffle_weighted_sum
+
+        npu_shuffle_weighted_sum(inputs, output, permutation, weights)
+        return
     tokens, hidden = output.shape
     topk = permutation.shape[1]
     rows = inputs.shape[0]
