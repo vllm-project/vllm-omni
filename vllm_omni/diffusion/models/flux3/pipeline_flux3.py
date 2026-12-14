@@ -36,7 +36,7 @@ from vllm.lora.peft_helper import PEFTHelper
 from vllm.lora.request import LoRARequest
 from vllm.model_executor.models.utils import AutoWeightsLoader
 
-from vllm_omni.diffusion.cache.cachedit import CacheDiTAdapterConfig
+from vllm_omni.diffusion.cache.cachedit import CacheDiTAdapterConfig, set_separate_cfg
 from vllm_omni.diffusion.compile import regionally_compile
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
@@ -664,11 +664,11 @@ class Flux3Pipeline(
         # Cache-DiT's two-stream wrapper has no per-sample attention lengths, so it keeps
         # two B=1 forwards for unequal lengths.
         cache_dit = getattr(self.transformer, "_is_cached", False)
-        batch_cfg_enabled = self.batch_cfg and latents.shape[0] == 1
-        pad_cfg_text = batch_cfg_enabled and text_len_neg != text_len_pos and not cache_dit
-        batch_cfg = batch_cfg_enabled and (text_len_neg == text_len_pos or pad_cfg_text)
+        pad_cfg_text = self.batch_cfg and latents.shape[0] == 1 and text_len_neg != text_len_pos and not cache_dit
+        batch_cfg = self.batch_cfg and (text_len_neg == text_len_pos or pad_cfg_text)
 
         use_cfg = guidance_scale != 1.0
+        set_separate_cfg(self.transformer, use_cfg and not batch_cfg)
 
         # Precompute text and positional encodings that are constant across all denoising steps.
         # ids_by_mod collects all latent positional ID tensors (fixed geometry, never change).

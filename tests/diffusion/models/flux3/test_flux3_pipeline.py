@@ -895,6 +895,70 @@ class TestTextConditioning:
         assert fake_transformer.precompute_ctx_shapes == [(1, 8, self.CTX_DIM), (1, 16, self.CTX_DIM)]
         assert fake_transformer.forward_ctx_shapes == [(1, 16, self.CTX_DIM), (1, 8, self.CTX_DIM)]
 
+    @pytest.mark.parametrize(
+        ("negative_length", "positive_length", "cached", "guidance", "expected_shapes", "separate"),
+        [
+            (8, 8, True, 3.5, [(4, 8, 32)], False),
+            (8, 16, True, 3.5, [(2, 16, 32), (2, 8, 32)], True),
+            (8, 8, True, 1.0, [(2, 8, 32)], False),
+            (8, 16, False, 3.5, [(2, 16, 32), (2, 8, 32)], True),
+        ],
+    )
+    def test_batched_cfg_forward_and_cache_mode(
+        self, negative_length, positive_length, cached, guidance, expected_shapes, separate
+    ):
+        import torch.nn as nn
+
+        from vllm_omni.diffusion.models.flux3.pipeline_flux3 import Flux3Pipeline
+
+        class FakeTransformer(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self._is_cached = cached
+                self.shapes = []
+
+            def precompute_static_conditioning(self, *args, **kwargs):
+                return {}
+
+            def forward(self, **kwargs):
+                self.shapes.append(tuple(kwargs["ctx"].shape))
+                return {"x_image": torch.zeros_like(kwargs["x_image"])}
+
+        class NoopProgress:
+            def update(self):
+                pass
+
+        @contextmanager
+        def progress_bar(*, total):
+            yield NoopProgress()
+
+        def branch(length):
+            return (
+                torch.zeros(2, length, 32, dtype=torch.bfloat16),
+                torch.zeros(2, length, 4),
+                torch.zeros(2, self.VEC_DIM, dtype=torch.bfloat16),
+                torch.zeros(2, length, dtype=torch.bfloat16),
+            )
+
+        pipe = object.__new__(Flux3Pipeline)
+        nn.Module.__init__(pipe)
+        pipe.od_config = SimpleNamespace(dtype=torch.bfloat16)
+        pipe.batch_cfg = True
+        pipe.transformer = FakeTransformer()
+        pipe.progress_bar = progress_bar
+        latents = torch.ones(2, 2, 128, dtype=torch.bfloat16)
+        with mock.patch("vllm_omni.diffusion.models.flux3.pipeline_flux3.set_separate_cfg") as set_cfg:
+            out = pipe.diffuse(
+                latents,
+                torch.zeros(2, 2, 4),
+                timesteps=torch.tensor([1.0, 0.0], dtype=torch.bfloat16),
+                text_conditioning=(branch(negative_length), branch(positive_length)),
+                guidance_scale=guidance,
+            )
+        assert torch.equal(out, latents)
+        assert pipe.transformer.shapes == expected_shapes
+        set_cfg.assert_called_once_with(pipe.transformer, separate)
+
     def test_flow_map_diffuse_passes_next_timestep_without_cfg(self):
         import torch.nn as nn
 
