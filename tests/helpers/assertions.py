@@ -1159,7 +1159,6 @@ def assert_audio_speech_response(response: Any, request_config: dict[str, Any], 
         n = int(min_audio)
         if n > 0:
             ab = response.audio_bytes
-            assert ab is not None, "Expected audio bytes when min_audio_bytes is set"
             assert len(ab) > n, f"Audio payload too small: {len(ab)} bytes, expected more than {n} (min_audio_bytes)"
 
     req_fmt = request_config.get("response_format")
