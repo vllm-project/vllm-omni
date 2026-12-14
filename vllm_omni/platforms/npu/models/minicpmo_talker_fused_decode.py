@@ -23,7 +23,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.platforms.npu.attention import static_shape_decode
 from vllm_omni.platforms.npu.attention.static_shape_backend import OmniStaticShapeAttentionBackendImpl
-from vllm_omni.platforms.npu.worker.talker_context import (
+from vllm_omni.platforms.npu.models.minicpmo_talker_context import (
     SHORT_CONTEXT,
     hybrid_enabled,
     scheduled_length,
@@ -96,7 +96,6 @@ def prepare_step(runner, talker, batch_desc, model_inputs, batch):
     infos = model_inputs.get("model_intermediate_buffer", ())
     if len(infos) != 1:
         return None
-    talker._flush_deferred_cleanup()
     live = prepare_request(talker, infos[0], 0)
     if live is None:
         return None

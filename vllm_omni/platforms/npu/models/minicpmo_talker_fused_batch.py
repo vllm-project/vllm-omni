@@ -7,9 +7,9 @@ from vllm.logger import init_logger
 
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import HISTORY_WINDOW
 from vllm_omni.model_executor.models.output_templates import OmniOutput
-from vllm_omni.platforms.npu.worker.talker_batched_decode import CompactGraph
-from vllm_omni.platforms.npu.worker.talker_context import scheduled_length
-from vllm_omni.platforms.npu.worker.talker_fused_decode import (
+from vllm_omni.platforms.npu.models.minicpmo_talker_batched_decode import CompactGraph
+from vllm_omni.platforms.npu.models.minicpmo_talker_context import scheduled_length
+from vllm_omni.platforms.npu.models.minicpmo_talker_fused_decode import (
     CAPACITY,
     WIDTH,
     commit_request,
@@ -232,7 +232,6 @@ def run_fused_batch_step(runner, batch_desc, model_inputs, batch, run_model):
     ):
         return baseline()
     talker = getattr(runner.model, "talker", runner.model)
-    talker._flush_deferred_cleanup()
     requests = []
     for row, info in enumerate(infos):
         live = prepare_request(talker, info, row)
