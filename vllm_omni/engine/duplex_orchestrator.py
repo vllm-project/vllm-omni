@@ -891,9 +891,13 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                     # A previous close's release RPC timed out and is still in
                     # flight; the pin it recorded belongs to the closed session,
                     # so a same-id reopen must not attach its requests to that
-                    # replica (the background task drops the entries on
-                    # completion).
+                    # replica. The in-flight task likewise belongs to that
+                    # session's previous owner: unregister it so a later close
+                    # of the reopened session issues its own release against
+                    # the new owner's client instead of joining the stale one.
+                    # The old task keeps running and completes on its own.
                     owner = None
+                    self._window_releases.pop(context.session_id, None)
                 if owner is not None:
                     pinned_replica_id, client = owner
                     if pool.clients[pinned_replica_id] is not client or not pool.is_replica_available(
