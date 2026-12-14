@@ -58,6 +58,7 @@ class _RequestState:
     sentence_finished: bool = False
     quiet_audio_frames: int = 0
     last_voice_frame: int = 0
+    speech_started_frame: int | None = None
     silence_completed: bool = False
     function_response_generation: int = 0
     tool_pending: bool = False
@@ -179,6 +180,15 @@ def _observe_speech_audio(
         else:
             state.quiet_audio_frames = 0
             state.last_voice_frame = frame
+            if state.speech_started_frame is None:
+                state.speech_started_frame = frame
+
+
+def _rendered_speech_frames(state: _RequestState) -> int:
+    """Count codec frames from the first unsuppressed audible frame."""
+    if state.speech_started_frame is None:
+        return 0
+    return state.audio_frames - state.speech_started_frame + 1
 
 
 class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
@@ -347,7 +357,7 @@ class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
                         # A late native EOS must not finish the same speech
                         # twice or reopen it with the codec's idle frame.
                         state.suppressed_audio_frames.add(state.text_frames)
-                    elif state.audio_frames >= state.text_frames:
+                    elif _rendered_speech_frames(state) >= state.text_frames:
                         state.completed_through_frame = state.text_frames
                         self._finish_tool_reply(state, state.text_frames)
                         yield _speech_end_event(request_id)
@@ -436,7 +446,7 @@ class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
             if wants_audio and audio is not None
             else None
         )
-        end_of_turn = bool(state.pending_speech_end_frames) and state.audio_frames >= state.pending_speech_end_frames[0]
+        end_of_turn = bool(state.pending_speech_end_frames and _rendered_speech_frames(state) >= state.pending_speech_end_frames[0])
         if end_of_turn:
             state.completed_through_frame = state.pending_speech_end_frames.pop(0)
         elif (
