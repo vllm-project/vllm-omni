@@ -85,7 +85,8 @@ def test_dockerfile_locks_official_a3_and_checks_diffusion(builder):
         builder.validate_dockerfile(after_heredoc)
 
 
-def test_build_pulls_the_nju_mirror_and_skips_sglang_omni(builder, tmp_path, monkeypatch):
+@pytest.mark.parametrize("release_files_exist", [True, False])
+def test_build_pulls_the_nju_mirror_and_skips_sglang_omni(builder, tmp_path, monkeypatch, release_files_exist):
     monkeypatch.setenv("BUILDKITE_BUILD_ID", "build-id")
     monkeypatch.setenv("BACKEND_COMPARISON_COMMIT", RUNNER)
     monkeypatch.setattr(builder, "RESULTS", tmp_path / "results")
@@ -95,8 +96,26 @@ def test_build_pulls_the_nju_mirror_and_skips_sglang_omni(builder, tmp_path, mon
             return RUNNER
         raise AssertionError(args)
 
+    release_digest = "sha256:" + "c" * 64
+    builds = []
+
+    def lookup(args, **kwargs):
+        assert args[:2] == ["crane", "digest"]
+        assert args[2].startswith(f"{builder.IMAGE}:a3-diffusion-release-files-")
+        if release_files_exist:
+            return subprocess.CompletedProcess(args, 0, release_digest + "\n", "")
+        return subprocess.CompletedProcess(args, 1, "", "MANIFEST_UNKNOWN: manifest unknown")
+
     def run(*args):
         if args[0] == "buildctl":
+            builds.append(args)
+            metadata = Path(args[args.index("--metadata-file") + 1])
+            if "target=release-artifacts" in args:
+                assert not release_files_exist
+                assert f"type=image,name={builder.IMAGE}:a3-diffusion-release-files-" in " ".join(args)
+                metadata.write_text(json.dumps({"containerimage.digest": release_digest}))
+                return
+            assert f"build-arg:RELEASE_FILES_IMAGE={builder.IMAGE}@{release_digest}" in args
             mirror = builder.nju_sglang_pull(OFFICIAL)
             assert mirror == MIRROR
             assert f"build-arg:SGLANG_IMAGE={mirror}" in args
@@ -125,8 +144,12 @@ def test_build_pulls_the_nju_mirror_and_skips_sglang_omni(builder, tmp_path, mon
 
     monkeypatch.setattr(builder, "output", output)
     monkeypatch.setattr(builder, "run", run)
-    builder.main()
+    with monkeypatch.context() as registry:
+        registry.setattr(builder.subprocess, "run", lookup)
+        builder.main()
+    assert len(builds) == (1 if release_files_exist else 2)
     lock = json.loads((builder.RESULTS / builder.RESULT_NAME).read_text())
+    assert lock["release_files_image"] == f"{builder.IMAGE}@{release_digest}"
     assert lock["sglang_base_image"] == OFFICIAL
     assert lock["sglang_base_pull"] == MIRROR
     assert lock["image_reference"] == f"{builder.IMAGE}@{DIGEST}"

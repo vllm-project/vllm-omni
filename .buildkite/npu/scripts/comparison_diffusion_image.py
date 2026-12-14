@@ -10,9 +10,11 @@ sglang-omni and does not read the sglang-omni checkout.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -169,6 +171,13 @@ def validate_dockerfile(text: str) -> str:
     return pin
 
 
+def image_digest(value: str) -> str:
+    if not value.startswith("sha256:"):
+        raise ValueError("Missing image SHA-256 digest")
+    check_hex(value.removeprefix("sha256:"), 64)
+    return value
+
+
 def build_image(directory: Path, source: dict) -> str:
     recipe = directory / "recipe"
     recipe.mkdir()
@@ -182,7 +191,7 @@ def build_image(directory: Path, source: dict) -> str:
     mirror = nju_sglang_pull(source["sglang_base_image"])
     if mirror == source["sglang_base_image"] or "lmsysorg/sglang" in mirror:
         raise ValueError("A3 BuildKit must pull the NJU mirror, not Docker Hub")
-    run(
+    build = (
         "buildctl",
         "--addr=" + os.environ.get("BUILDKITD_ADDR", "tcp://buildkitd-service.buildkitd:1234"),
         f"--tlscacert={credentials}/ca.pem",
@@ -204,6 +213,33 @@ def build_image(directory: Path, source: dict) -> str:
         f"build-arg:SGLANG_IMAGE={mirror}",
         "--opt",
         f"build-arg:PIP_INDEX_URL={PYPI_INDEX_URL}",
+        "--progress=plain",
+    )
+    release_recipe = dockerfile.split("FROM ${RELEASE_FILES_IMAGE}", 1)[0]
+    recipe_key = hashlib.sha256(release_recipe.encode()).hexdigest()
+    release_tag = f"{IMAGE}:a3-diffusion-release-files-{recipe_key}"
+    lookup = subprocess.run(["crane", "digest", release_tag], text=True, capture_output=True)
+    if lookup.returncode == 0:
+        release_digest = image_digest(lookup.stdout.strip())
+    elif any(code in lookup.stderr for code in ("MANIFEST_UNKNOWN", "NAME_UNKNOWN")):
+        run(
+            *build,
+            "--opt",
+            "target=release-artifacts",
+            "--output",
+            f"type=image,name={release_tag},push=true",
+            "--metadata-file",
+            str(result),
+        )
+        release_digest = image_digest(json.loads(result.read_text())["containerimage.digest"])
+    else:
+        raise RuntimeError(f"Could not look up {release_tag}: {lookup.stderr.strip()}")
+
+    source["release_files_image"] = f"{IMAGE}@{release_digest}"
+    run(
+        *build,
+        "--opt",
+        f"build-arg:RELEASE_FILES_IMAGE={source['release_files_image']}",
         "--import-cache",
         f"type=registry,ref={IMAGE}:{CACHE_TAG}",
         "--export-cache",
@@ -212,13 +248,8 @@ def build_image(directory: Path, source: dict) -> str:
         f"type=image,name={source['image_tag']},push=true",
         "--metadata-file",
         str(result),
-        "--progress=plain",
     )
-    digest = json.loads(result.read_text())["containerimage.digest"]
-    if not digest.startswith("sha256:"):
-        raise ValueError("Missing BuildKit SHA-256 image digest")
-    check_hex(digest.removeprefix("sha256:"), 64)
-    return digest
+    return image_digest(json.loads(result.read_text())["containerimage.digest"])
 
 
 def main() -> None:

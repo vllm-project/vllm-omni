@@ -31,6 +31,19 @@ if ! command -v buildctl >/dev/null; then
   tar -xzf "${scratch}/buildkit.tar.gz" -C "${scratch}"
   export PATH="${scratch}/bin:${PATH}"
 fi
+if ! command -v crane >/dev/null; then
+  if [[ -z "${scratch}" ]]; then
+    scratch=$(mktemp -d)
+  fi
+  crane_dir="${scratch}/bin"
+  mkdir -p "${crane_dir}"
+  "${resume_download[@]}" \
+    --url https://github.com/google/go-containerregistry/releases/download/v0.20.6/go-containerregistry_Linux_arm64.tar.gz \
+    --output "${crane_dir}/crane.tar.gz"
+  tar -xzf "${crane_dir}/crane.tar.gz" -C "${crane_dir}" crane
+  export PATH="${crane_dir}:${PATH}"
+fi
+export DOCKER_CONFIG="${DOCKER_CONFIG:-/home/user/.docker}"
 python3 .buildkite/npu/scripts/comparison_diffusion_image.py
 if [[ "${image_only}" != 1 ]]; then
   exit 0
@@ -48,13 +61,4 @@ if [[ "${alias}" != "${commit_tag}" ]]; then
   echo "Diffusion commit tag does not match the image lock" >&2
   exit 1
 fi
-if ! command -v crane >/dev/null; then
-  crane_dir=$(mktemp -d)
-  "${resume_download[@]}" \
-    --url https://github.com/google/go-containerregistry/releases/download/v0.20.6/go-containerregistry_Linux_arm64.tar.gz \
-    --output "${crane_dir}/crane.tar.gz"
-  tar -xzf "${crane_dir}/crane.tar.gz" -C "${crane_dir}" crane
-  export PATH="${crane_dir}:${PATH}"
-fi
-export DOCKER_CONFIG="${DOCKER_CONFIG:-/home/user/.docker}"
 crane copy "${ref}" "${alias}"
