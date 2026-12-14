@@ -516,6 +516,11 @@ modes can resolve the same `None` value to different schedules.
   affected component until their runtime layouts are validated.
 - Resident leading layers require DiT `rank-local` transfer and a model
   `OffloadPlan` that declares eligible `resident_dit_paths`.
+- MiniMax-H3 multi-window `continuation_prompts` for T2VA and FL2VA is refused
+  while the text encoder uses DLO: consecutive text-only encode passes reuse the
+  encoder group's first block, which the backend has already served and
+  released, so the next pass would run on released placeholders. Send a single
+  prompt (one window), or keep the text encoder off the offload components.
 - DP concurrency requires an explicit, identical inference-step count.
 
 Sharing quantized or otherwise unvalidated transformed layouts through a

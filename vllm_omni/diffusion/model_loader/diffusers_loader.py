@@ -1074,17 +1074,23 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                             sources=ordinary_sources,
                             planned_weights=host_weight_plan.bindings,
                         )
-                        if quantized_encoders:
+                        quantized_ordinary = [
+                            name
+                            for name in dict.fromkeys(source.prefix.rstrip(".") for source in ordinary_sources)
+                            if (module := getattr(model, name, None)) is not None and self._has_online_quant(module)
+                        ]
+                        if quantized_ordinary:
                             # The plan-active path skips quantization
                             # finalization entirely, but an online-quantized
-                            # component the plan dropped (for example an FP8
-                            # text encoder beside a planned DiT) went through
-                            # the ordinary loader and still needs its quant
-                            # methods finalized. Scoped to the dropped
-                            # components: a model-wide pass would also drag the
-                            # mmap-planned components onto the target device.
+                            # component outside the plan went through the
+                            # ordinary loader (an FP8 encoder the plan dropped,
+                            # or a quantized DiT beside a planned encoder) and
+                            # still needs its quant methods finalized. Scoped
+                            # to those components: a model-wide pass would also
+                            # drag the mmap-planned components onto the target
+                            # device.
                             self._process_weights_after_loading(
-                                model, target_device, only_modules=frozenset(quantized_encoders)
+                                model, target_device, only_modules=frozenset(quantized_ordinary)
                             )
                     else:
                         skipped_pipeline_load = True
