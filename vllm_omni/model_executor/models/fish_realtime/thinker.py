@@ -56,13 +56,19 @@ from .processing import (
 
 
 def _maybe_install_flashinfer_gdn(model: nn.Module, vllm_config: VllmConfig) -> None:
-    """Install FlashInfer in-place GDN prefill on CUDA-alike GPUs when not using spec decode."""
+    """Install FlashInfer in-place GDN prefill on CUDA-alike GPUs when compatible.
+
+    Drama 3's in-place kernel tracks one state slot per request, so skip it when
+    speculative decoding (MTP) or prefix caching is enabled and use vLLM's native
+    Qwen3.5 GDN kernel instead.
+    """
     if not current_platform.is_cuda_alike():
         return
-    if vllm_config.speculative_config is None:
-        for module in model.modules():
-            if getattr(module, "enable_fused_gdn_decode", False):
-                module.enable_fused_gdn_decode = False
+    if vllm_config.speculative_config is not None or getattr(vllm_config.cache_config, "enable_prefix_caching", False):
+        return
+    for module in model.modules():
+        if getattr(module, "enable_fused_gdn_decode", False):
+            module.enable_fused_gdn_decode = False
     from vllm_omni.model_executor.models.fish_omni.gdn import install_drama3_gdn
 
     install_drama3_gdn(model)

@@ -73,7 +73,7 @@ from vllm_omni.engine.duplex.turn_controller import (
 )
 from vllm_omni.outputs.duplex import get_duplex_output_decision
 
-from ..audio_frontend import MelCalibration, StreamingLogMel
+from ..audio_frontend import CHUNK_OVERHANG_SAMPLES
 from ..decode_chain import DEFAULT_TURN_TOKEN_IDS
 from ..processing import encode_audio_stream_id
 from .output_router import FishRealtimeOutputRouter, RoutedThinkerDelta, TTSStreamMode
@@ -156,7 +156,6 @@ class FishRealtimeDuplexSession:
         self._generated_audio_ms: float = 0.0
         self._audio_turn_complete: bool = False
         self._has_floor_checkpoint: bool = False
-        self._has_turn_checkpoint: bool = False
         self._draft_counter: int = 0
 
     def _reset_playback_marks(self) -> None:
@@ -204,8 +203,12 @@ class FishRealtimeDuplexSession:
 
     def _drain_full_1s_blocks(self) -> list[FishRealtimeDuplexAction]:
         actions: list[FishRealtimeDuplexAction] = []
-        while self._user_pcm_buf.size >= self.block_samples:
-            block = self._user_pcm_buf[: self.block_samples].copy()
+        # Include the 240-sample (15 ms) non-centered STFT overhang from real
+        # subsequent audio so every intermediate 1.0 s block produces exactly
+        # 100 mel frames (13 tokens) seam-aligned with whole-clip STFT.
+        need = self.block_samples + CHUNK_OVERHANG_SAMPLES
+        while self._user_pcm_buf.size >= need:
+            block = self._user_pcm_buf[:need].copy()
             self._user_pcm_buf = self._user_pcm_buf[self.block_samples :]
             self._encoder_cursor += 13  # 100 mel frames -> 13 Thinker audio tokens
             self._has_floor_checkpoint = True
@@ -219,6 +222,7 @@ class FishRealtimeDuplexSession:
                         CHECKPOINT_SAVE_TAG_KEY: "floor",
                         CHECKPOINT_ENCODER_CURSOR_KEY: self._encoder_cursor,
                     },
+                    metadata={"is_streaming_block": True},
                 )
             )
         return actions
@@ -295,31 +299,26 @@ class FishRealtimeDuplexSession:
 
                 recovered = self.lookback.slice_lookback(out.onset_lookback_ms or 640)
 
+                # Restore played history immediately, but keep the onset on the
+                # same STFT clock as the following speech, not as a final clip.
+                self._user_pcm_buf = recovered.copy()
                 if is_barge_in:
-                    # Barge-in submits ``recovered`` immediately on the action; keep
-                    # ``_user_pcm_buf`` empty so the onset audio is never submitted twice.
-                    self._user_pcm_buf = np.zeros(0, dtype=np.float32)
                     y_played = played_text_on_barge_in if played_text_on_barge_in is not None else prev_spoken
                     barge_directives: dict[str, Any] = {
                         CHECKPOINT_PAUSE_AND_PARK_KEY: True,
                         CHECKPOINT_RESTORE_TAG_KEY: "turn",
                     }
-                    self._has_turn_checkpoint = False
                     self._has_floor_checkpoint = False
                     actions.append(
                         FishRealtimeDuplexAction(
                             kind="barge_in",
                             epoch=self.epoch,
-                            pcm=recovered,
-                            advance_encoder_cache=True,
                             checkpoint_directives=barge_directives,
                             history_text=self.output_router.format_clean_assistant_history_turn(y_played),
                             metadata={"onset_lookback_ms": out.onset_lookback_ms},
                         )
                     )
-                else:
-                    self._user_pcm_buf = recovered.copy()
-                    actions.extend(self._drain_full_1s_blocks())
+                actions.extend(self._drain_full_1s_blocks())
                 continue
 
             # 3. Eager turn end -> hold draft behind EagerDraftGate, DO NOT advance encoder cache on tail.
@@ -338,7 +337,6 @@ class FishRealtimeDuplexSession:
                     self._reset_playback_marks()
                     self.output_router.reset(starts_in_think=True)
                     self.turn_state = DuplexTurnState.EAGER_DRAFTING
-                    self._has_turn_checkpoint = True
                     tail_pcm = self._user_pcm_buf.copy()
                     actions.append(
                         FishRealtimeDuplexAction(
@@ -363,7 +361,6 @@ class FishRealtimeDuplexSession:
                     self._reset_playback_marks()
                     self.output_router.reset(starts_in_think=True)
                     self.turn_state = DuplexTurnState.USER_SPEAKING
-                    self._has_turn_checkpoint = False
                     rollback_directives: dict[str, Any] = {
                         CHECKPOINT_PAUSE_AND_PARK_KEY: True,
                         CHECKPOINT_ENCODER_CURSOR_KEY: self._encoder_cursor,
@@ -417,7 +414,6 @@ class FishRealtimeDuplexSession:
                     self._reset_playback_marks()
                     self.output_router.reset(starts_in_think=True)
                     self.turn_state = DuplexTurnState.ASSISTANT_GENERATING
-                    self._has_turn_checkpoint = True
                     tail_pcm = self._user_pcm_buf.copy()
                     self._user_pcm_buf = np.zeros(0, dtype=np.float32)
                     actions.append(
@@ -474,7 +470,6 @@ class FishRealtimeDuplexSession:
         # client audio playback can accurately truncate Y_played via playback.ack.
         self.assistant_playing = False
         self.turn_state = DuplexTurnState.IDLE
-        self._has_turn_checkpoint = False
         self._has_floor_checkpoint = False
         return FishRealtimeDuplexAction(
             kind="strip_think_history",
@@ -766,7 +761,6 @@ class FishRealtimeSessionState(DefaultDuplexModelSessionState):
         self._atd_reset_generation: int = 0
         self._atd_chunk_seq: int = 0
         self._atd_inflight: dict[str, deque[tuple[int, asyncio.Future[torch.Tensor]]]] = {}
-        self._atd_mel = StreamingLogMel(MelCalibration())
         self.coordinator = FishRealtimeDuplexSession(
             turn_controller=FishAtdTurnController(
                 scorer=self._score_atd_chunk_via_stage,
@@ -779,6 +773,7 @@ class FishRealtimeSessionState(DefaultDuplexModelSessionState):
         self._pending_post_turn_actions: list[FishRealtimeDuplexAction] = []
         self._system_prompt_sent: bool = False
         self._user_turn_open: bool = False
+        self._pending_encoder_reset = False
 
     def _cancel_inflight_atd(self, req_id: str | None) -> None:
         if not req_id:
@@ -798,7 +793,6 @@ class FishRealtimeSessionState(DefaultDuplexModelSessionState):
         self.turn_controller_submitted = False
         self._atd_reset_generation += 1
         self._cancel_inflight_atd(old_req_id)
-        self._atd_mel = StreamingLogMel(MelCalibration())
         stage_port = self._active_stage_port
         if was_submitted and old_req_id and stage_port is not None:
             await stage_port.close_turn_controller(old_req_id, abort=True)
@@ -1771,8 +1765,9 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
         mm_audio: list[tuple[np.ndarray, int]] = []
         mm_advance_flags: list[bool] = []
         mm_reset_flags: list[bool] = []
+        mm_streaming_block_flags: list[bool] = []
         ckpt_buf: dict[str, Any] = {}
-        pending_reset = False
+        pending_reset = state._pending_encoder_reset if state is not None else False
         has_actions_key = False
         is_generating = bool(final)
 
@@ -1847,6 +1842,7 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
                             mm_audio.append((action.pcm, 16000))
                             mm_advance_flags.append(bool(action.advance_encoder_cache))
                             mm_reset_flags.append(pending_reset)
+                            mm_streaming_block_flags.append(bool(action.metadata.get("is_streaming_block", False)))
                             pending_reset = False
                             prompt_text += "<|audio_start|><|audio_pad|><|audio_end|>"
                         if action.kind == "save_turn_boundary":
@@ -1862,6 +1858,7 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
                     mm_audio.append((pcm, 16000))
                     mm_advance_flags.append(True)
                     mm_reset_flags.append(pending_reset)
+                    mm_streaming_block_flags.append(False)
                     pending_reset = False
                     prompt_text += "<|audio_start|><|audio_pad|><|audio_end|>"
             if isinstance(payload.get("text"), str) and payload["text"]:
@@ -1911,7 +1908,14 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
                 "audio_stream_id": encode_audio_stream_id(fence.session_id),
                 "audio_advance_cache": mm_advance_flags if len(mm_advance_flags) > 1 else mm_advance_flags[0],
                 "audio_reset_cache": mm_reset_flags if len(mm_reset_flags) > 1 else mm_reset_flags[0],
+                "audio_is_streaming_block": (
+                    mm_streaming_block_flags if len(mm_streaming_block_flags) > 1 else mm_streaming_block_flags[0]
+                ),
             }
+        if state is not None:
+            # History restoration and the first audio of the next user turn
+            # can be separate appends, including after a barge-in.
+            state._pending_encoder_reset = pending_reset
         return DuplexAppendPlan(prompt=prompt, sampling_params=sp_override)
 
     def decide_output(

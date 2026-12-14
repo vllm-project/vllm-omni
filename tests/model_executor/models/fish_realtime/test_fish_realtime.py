@@ -249,6 +249,8 @@ def test_registry_and_deploy_yamls():
     assert thinker_deploy.pipeline == "fish_omni_thinker"
     thinker_stages = merge_pipeline_deploy(FISH_REALTIME_THINKER_PIPELINE, thinker_deploy)
     assert len(thinker_stages) == 1
+    assert thinker_stages[0].yaml_engine_args["limit_mm_per_prompt"]["audio"] == 256
+    assert thinker_stages[0].yaml_engine_args["max_model_len"] == 65536
     assert "mamba_cache_mode" not in thinker_stages[0].yaml_engine_args
     assert thinker_stages[0].yaml_engine_args["enable_prefix_caching"] is False
 
@@ -268,12 +270,25 @@ def test_registry_and_deploy_yamls():
     assert atd_deploy.stages[0].default_sampling_params["logprobs"] == 8
 
 
-def test_thinker_feature_extractor_and_streaming_mel():
+@pytest.mark.parametrize("samples,frames", [(0, 1), (240, 1), (640, 1), (641, 5), (16000, 97), (32000, 197)])
+def test_thinker_complete_clip_frame_count(samples, frames):
     extractor = FishAudioFeatureExtractor.from_frontend_dict(THINKER_FRONTEND)
-    mel = extractor.extract(np.zeros(16000, dtype=np.float32))
-    assert mel.shape == (128, 100)
-    assert extractor.num_audio_tokens(mel.shape[1]) == 13
+    mel = extractor.extract(np.zeros(samples, dtype=np.float32))
+    assert mel.shape == (128, frames)
+    assert torch.isfinite(mel).all()
 
+
+def test_thinker_streaming_mel_uses_real_lookahead():
+    extractor = FishAudioFeatureExtractor.from_frontend_dict(THINKER_FRONTEND)
+    wav = np.random.default_rng(7).normal(0, 0.2, 32000).astype(np.float32)
+    block = extractor.extract(wav[:16240], is_streaming_block=True)
+    tail = extractor.extract(wav[16000:])
+    assert block.shape == (128, 100)
+    assert tail.shape == (128, 97)
+    torch.testing.assert_close(torch.cat([block, tail], dim=1), extractor.extract(wav))
+
+
+def test_atd_streaming_mel():
     cal = MelCalibration()
     rng = np.random.default_rng(123)
     total_samples = chunk_available_at_samples(11)
@@ -558,3 +573,15 @@ def test_thinker_embed_multimodal_wires_streaming_encoder_cache():
         streamed = torch.cat([out0, out1, tail_commit], dim=0)
         assert streamed.shape == offline.shape
         assert torch.allclose(streamed, offline, atol=1e-4)
+
+
+def test_thinker_resamples_telephone_audio_with_pyav():
+    from vllm.multimodal.audio import resample_audio_pyav
+
+    from vllm_omni.model_executor.models.fish_realtime.processing import FishRealtimeThinkerProcessingInfo
+
+    info = FishRealtimeThinkerProcessingInfo(SimpleNamespace(get_hf_config=lambda _: _thinker_config()))
+    parser = info.get_data_parser()
+    samples = np.random.default_rng(8).normal(0, 0.1, 8000).astype(np.float32)
+    expected = resample_audio_pyav(samples, orig_sr=8000, target_sr=16000)
+    np.testing.assert_array_equal(parser.audio_resampler.resample(samples, orig_sr=8000), expected)

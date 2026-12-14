@@ -6,10 +6,9 @@ Both Realtime1-Mini-Thinker (``fish_audio_frontend``) and Realtime1-Mini-ATD
 (``audio_mel.py``) use a non-centered (``center=False``) 16 kHz STFT with a
 400-sample Hann window, 160-sample hop, and 128 Slaney-scale mel bins:
 
-- Thinker (clip/block frontend): right-pads the 16 kHz waveform to a multiple
-  of ``pad_multiple`` (640 samples) + STFT overhang so every 1 s block yields
-  100 mel frames (13 encoder tokens/s after 3x stride-2 Conv2d), and normalizes
-  via Whisper/Qwen3-Omni ``log10`` dynamic range (or an optional fixed floor).
+- Thinker: complete clips and final tails pad to 640 samples and drop the
+  last STFT frame. Intermediate blocks borrow 240 real samples from the next
+  block instead. Dynamic range normalization is local to the available audio.
 - ATD (streaming 320 ms frontend): maintains a continuous ``center=False`` STFT
   clock where chunk ``k`` covers frames ``[32*k, 32*(k+1))`` and becomes final
   at ``5120*(k+1) + 240`` samples, normalized with the checkpoint's fixed
@@ -398,29 +397,36 @@ class FishAudioFeatureExtractor:
     def _pad_waveform(self, wav: Tensor) -> Tensor:
         n = int(wav.numel())
         if n == 0:
-            target = max(self.win_length, self.pad_multiple)
+            target = max(self.n_fft, self.pad_multiple)
             return torch.zeros(target, dtype=torch.float32)
         if self.pad_multiple > 1:
             rem = n % self.pad_multiple
             if rem != 0:
                 n = n + (self.pad_multiple - rem)
-        # Ensure non-centered STFT covers the final padded hop cleanly without
-        # dropping the trailing frames (n / hop_length frames for 1 s -> 100 frames).
-        if not self.mel_center:
-            min_samples = n + (self.win_length - self.hop_length)
-            if min_samples < self.win_length:
-                min_samples = self.win_length
-            pad_len = min_samples - int(wav.numel())
-        else:
-            pad_len = max(0, n - int(wav.numel()))
+        # Training pads to ``pad_multiple`` only: the STFT has no overhang after the clip.
+        pad_len = max(n, self.n_fft) - int(wav.numel())
         if pad_len > 0:
             wav = torch.nn.functional.pad(wav, (0, pad_len))
         return wav
 
-    def extract(self, waveform: np.ndarray | Tensor) -> Tensor:
-        """Convert 1-D 16 kHz mono waveform to ``[n_mels, num_frames]`` float32 log-mel tensor."""
+    def extract(self, waveform: np.ndarray | Tensor, *, is_streaming_block: bool = False) -> Tensor:
+        """Convert 1-D 16 kHz mono waveform to ``[n_mels, num_frames]`` float32 log-mel tensor.
+
+        When ``is_streaming_block=True`` (intermediate 1.0 s duplex prefill block
+        carrying ``win_length - hop_length`` real lookahead samples, e.g. 16,240
+        samples), skip trailing zero-padding and final-frame dropping so the block
+        yields exactly 100 frames (13 tokens) seam-aligned with whole-clip STFT.
+        For whole clips and final streaming tails (``is_streaming_block=False``),
+        match training verbatim (pad to ``pad_multiple`` only and drop the final
+        frame, yielding 97 frames for a 1.0 s clip).
+        """
         wav = torch.as_tensor(np.asarray(waveform), dtype=torch.float32).reshape(-1)
-        wav = self._pad_waveform(wav)
+        if is_streaming_block:
+            expected = samples_needed(100, self.n_fft, self.hop_length)
+            if self.mel_center or wav.numel() != expected:
+                raise ValueError(f"Expected a non-centered 100-frame streaming block with {expected} real samples")
+        else:
+            wav = self._pad_waveform(wav)
         stft = torch.stft(
             wav,
             self.n_fft,
@@ -431,8 +437,9 @@ class FishAudioFeatureExtractor:
             return_complex=True,
         )
         magnitudes = stft.abs() ** 2
-        if self.mel_center and magnitudes.shape[-1] > 1:
-            # Whisper convention drops the final centered frame.
+        if not is_streaming_block and magnitudes.shape[-1] > 1:
+            # Whisper convention: the last frame is dropped, centered or not
+            # (97 frames for a 1 s clip in training).
             magnitudes = magnitudes[..., :-1]
         mel = self._fb.T @ magnitudes
         log_spec = torch.clamp(mel, min=1e-10).log10()

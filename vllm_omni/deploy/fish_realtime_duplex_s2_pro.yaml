@@ -45,9 +45,9 @@ stages:
     devices: "0"
     tensor_parallel_size: 1
     limit_mm_per_prompt:
-      audio: 64
+      audio: 256  # one clip per caller turn; a call of ten minutes has 40 and more
     max_num_seqs: 32
-    max_model_len: 32768
+    max_model_len: 65536
     max_num_batched_tokens: 8192
     gpu_memory_utilization: 0.88
     enforce_eager: false

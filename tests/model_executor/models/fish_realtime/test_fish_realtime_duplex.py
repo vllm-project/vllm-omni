@@ -236,7 +236,51 @@ async def test_duplex_session_eager_draft_rollback_promote_and_barge_in():
     assert acts7[0].checkpoint_directives[CHECKPOINT_PAUSE_AND_PARK_KEY] is True
     assert acts7[0].checkpoint_directives[CHECKPOINT_RESTORE_TAG_KEY] == "turn"
     assert acts7[0].history_text == "<|im_start|>assistant\nHello<|im_end|>\n"
-    assert acts7[0].pcm is not None and acts7[0].pcm.size == 10240
+    assert acts7[0].pcm is None
+    assert sess._user_pcm_buf.size == 10240
+
+
+@pytest.mark.asyncio
+async def test_barge_in_preserves_contiguous_mel_and_resets_cache_on_first_audio():
+    from vllm_omni.engine.duplex.contracts import DuplexFence, duplex_resource_request_id
+    from vllm_omni.model_executor.models.fish_realtime.audio_frontend import FishAudioFeatureExtractor
+    from vllm_omni.model_executor.models.fish_realtime.duplex.plugin import FishRealtimeDuplexPlugin
+
+    plugin = FishRealtimeDuplexPlugin(lambda *args: "")
+    state = plugin.create_session_state()
+    fence = DuplexFence(session_id="onset", epoch=0, turn_id=1)
+    rid = duplex_resource_request_id(fence, "stage0")
+    plugin._fish_data_plane.bind_session_state(fence.session_id, state)
+    sess = state.coordinator
+    events = (TurnControllerEvent.TAKEN, TurnControllerEvent.SPEAK, TurnControllerEvent.TURN_END)
+    sess.turn_controller = _ScriptedTurnController([[TurnControllerOutput(event)] for event in events])
+    sess.set_assistant_playing(True)
+    wav = np.random.default_rng(12).normal(0, 0.2, 32000).astype(np.float32)
+    sess.lookback.append(wav[:5120])
+    extractor = FishAudioFeatureExtractor()
+    chunks = []
+    for i, frame in enumerate((wav[5120:10240], wav[10240:16240], wav[16240:])):
+        _, actions = await sess.on_client_audio(frame, played_text_on_barge_in="已播放")
+        prompt = plugin.plan_append(
+            request_id=rid,
+            fence=fence,
+            session_config={},
+            runtime_config={},
+            seq=i,
+            turn_seq=i,
+            payload={"control_plane_actions": actions},
+            final=False,
+            sampling_params=None,
+        ).prompt
+        if i == 0:
+            assert "multi_modal_data" not in prompt
+            assert prompt["model_intermediate_buffer"][CHECKPOINT_RESTORE_TAG_KEY] == "turn"
+            continue
+        flags = prompt["mm_processor_kwargs"]
+        assert flags["audio_reset_cache"] == (i == 1)
+        pcm, _ = prompt["multi_modal_data"]["audio"][0]
+        chunks.append(extractor.extract(pcm, is_streaming_block=flags["audio_is_streaming_block"]))
+    torch.testing.assert_close(torch.cat(chunks, dim=1), extractor.extract(wav))
 
 
 @pytest.mark.asyncio
@@ -1231,13 +1275,18 @@ async def test_third_round_review_regressions_all_ten():
         ]
     )
     sess_res = FishRealtimeDuplexSession(tc_res, tts_mode="sentence")
-    committed_pcms: list[np.ndarray] = []
+    committed_pcms: list[tuple[str, np.ndarray]] = []
     for amp in (0.1, 0.2, 0.3, 0.4):
         _, acts = await sess_res.on_client_audio(np.full(5120, amp, dtype=np.float32))
         for a in acts:
             if a.kind in ("prefill_audio_block", "commit_user_turn") and a.pcm is not None and a.pcm.size > 0:
-                committed_pcms.append(a.pcm)
-    all_pcm = np.concatenate(committed_pcms)
+                committed_pcms.append((a.kind, a.pcm))
+    assert [k for k, _ in committed_pcms] == ["prefill_audio_block", "commit_user_turn"]
+    blk_pcm, tail_pcm = committed_pcms[0][1], committed_pcms[1][1]
+    # Intermediate 1.0 s block includes 240-sample real STFT overhang from the tail block.
+    assert blk_pcm.size == 16240
+    assert np.array_equal(blk_pcm[-240:], tail_pcm[:240])
+    all_pcm = np.concatenate([blk_pcm[:-240], tail_pcm])
     unique_amps = sorted({round(float(x), 1) for x in all_pcm})
     assert unique_amps == [0.1, 0.2, 0.3, 0.4]
     assert all_pcm.size == 4 * 5120
@@ -1606,7 +1655,7 @@ async def test_round4_regressions_multiturn_cursor_late_draft_barge_in_dedup_and
     assert list(plugin._fish_data_plane.project({"data_plane_outputs": [late_dac]}, context=dp_ctx)) == []
     assert state.coordinator.turn_state == DuplexTurnState.USER_SPEAKING
 
-    # 4. Barge-in onset PCM must NEVER be duplicated into the subsequent prefill_audio_block.
+    # 4. A barge-in must preserve the 640 ms onset exactly once on the next block's STFT clock.
     script_bi = [
         [TurnControllerOutput(TurnControllerEvent.TAKEN, chunk_index=0, onset_lookback_ms=640)],
         [TurnControllerOutput(TurnControllerEvent.SPEAK, chunk_index=1)],
@@ -1621,8 +1670,7 @@ async def test_round4_regressions_multiturn_cursor_late_draft_barge_in_dedup_and
     sess_bi.lookback.append(np.full(5120, 5.0, dtype=np.float32))
     _, acts_bi = await sess_bi.on_client_audio(np.full(5120, 6.0, dtype=np.float32), played_text_on_barge_in="前")
     assert len(acts_bi) == 1 and acts_bi[0].kind == "barge_in"
-    assert acts_bi[0].pcm is not None and np.allclose(acts_bi[0].pcm[:5120], 5.0)
-    assert np.allclose(acts_bi[0].pcm[5120:], 6.0)
+    assert acts_bi[0].pcm is None
     prefill_blocks: list[np.ndarray] = []
     for val in (7.0, 8.0, 9.0, 10.0):
         _, acts_next = await sess_bi.on_client_audio(np.full(5120, val, dtype=np.float32))
@@ -1630,9 +1678,9 @@ async def test_round4_regressions_multiturn_cursor_late_draft_barge_in_dedup_and
             if a.kind == "prefill_audio_block" and a.pcm is not None:
                 prefill_blocks.append(a.pcm)
     assert len(prefill_blocks) == 1
-    assert not np.any(np.isclose(prefill_blocks[0], 5.0))
-    assert not np.any(np.isclose(prefill_blocks[0], 6.0))
-    assert np.allclose(prefill_blocks[0][:5120], 7.0)
+    expected = np.repeat(np.arange(5, 11, dtype=np.float32), 5120)
+    np.testing.assert_array_equal(prefill_blocks[0], expected[:16240])
+    np.testing.assert_array_equal(sess_bi._user_pcm_buf, expected[16000:])
 
     # 5. Honest Playback ACK truncation: Thinker running ahead of TTS must NOT claim all 11 chars at 100ms.
     sess_pb = FishRealtimeDuplexSession(_ScriptedTurnController([]))

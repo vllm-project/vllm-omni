@@ -264,7 +264,12 @@ class FishRealtimeThinkerProcessingInfo(BaseProcessingInfo):
 
     def get_data_parser(self) -> MultiModalDataParser:
         extractor = self.get_feature_extractor()
-        return MultiModalDataParser(target_sr=extractor.sample_rate, target_channels=1)
+        # Use the same libswresample backend as the telephone audio training pipeline.
+        return MultiModalDataParser(
+            target_sr=extractor.sample_rate,
+            target_channels=1,
+            audio_resample_method="pyav",
+        )
 
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         return {"audio": None}
@@ -338,11 +343,18 @@ class FishRealtimeThinkerMultiModalProcessor(OmniMultiModalProcessor[FishRealtim
             return BatchFeature({"input_ids": torch.tensor([prompt_ids], dtype=torch.long)})
         audios: list[Any] = list(raw_audios) if isinstance(raw_audios, (list, tuple)) else [raw_audios]
         extractor = self.info.get_feature_extractor()
+        stream_block_raw = mm_kwargs.get("audio_is_streaming_block", False)
+        if isinstance(stream_block_raw, (list, tuple)):
+            stream_block_flags = [bool(v) for v in stream_block_raw]
+            if len(stream_block_flags) != len(audios):
+                raise ValueError("audio_is_streaming_block must have one entry per audio item")
+        else:
+            stream_block_flags = [bool(stream_block_raw)] * len(audios)
         audio_feats: list[torch.Tensor] = []
         audio_lengths: list[torch.Tensor] = []
-        for audio in audios:
+        for idx, audio in enumerate(audios):
             waveform = audio[0] if isinstance(audio, tuple) else audio
-            mel = extractor.extract(np.asarray(waveform))  # [n_mels, frames]
+            mel = extractor.extract(np.asarray(waveform), is_streaming_block=stream_block_flags[idx])
             audio_feats.append(mel.transpose(0, 1).contiguous())  # [frames, n_mels]
             audio_lengths.append(torch.tensor([int(mel.shape[1])], dtype=torch.long))
         batch: dict[str, Any] = {
