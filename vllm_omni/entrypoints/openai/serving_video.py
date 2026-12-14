@@ -13,7 +13,9 @@ from http import HTTPStatus
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
+import numpy as np
 import pybase64 as base64
+import torch
 from fastapi import HTTPException
 from PIL import Image
 from vllm.engine.protocol import EngineClient
@@ -716,7 +718,9 @@ class OmniOpenAIServingVideo:
         metadata = multimodal_output.get("metadata") if isinstance(multimodal_output, dict) else {}
         common_metadata = metadata.get("common") if isinstance(metadata, dict) else {}
         action_only = bool(isinstance(common_metadata, dict) and common_metadata.get("action_only_output"))
-        videos = [{"action_only_output": True}] if action_only else self._extract_video_outputs(result)
+        videos: list[DiffusionPayloadValue] = (
+            [{"action_only_output": True}] if action_only else self._extract_video_outputs(result)
+        )
         audios = self._extract_audio_outputs(result, expected_count=len(videos))
         actions = self._extract_action_outputs(result, expected_count=len(videos))
         audio_sample_rate = self._resolve_audio_sample_rate(result)
@@ -731,7 +735,7 @@ class OmniOpenAIServingVideo:
         lidar_metadata = metadata.get("lidar", {}) if isinstance(metadata, Mapping) else {}
         video_metadata = metadata.get("video") if isinstance(metadata, Mapping) else None
         frame_counts = video_metadata.get("frame_counts") if isinstance(video_metadata, Mapping) else None
-        if not valid_frame_counts(frame_counts, len(cast(list[DiffusionPayloadValue], videos))):
+        if not valid_frame_counts(frame_counts, len(videos)):
             frame_counts = None
         return VideoGenerationArtifacts(
             videos=videos,
@@ -917,7 +921,7 @@ class OmniOpenAIServingVideo:
                 detail=str(e),
             ) from e
 
-        if not lora_requests:
+        if not lora_requests or lora_scales is None:
             return
 
         gen_params.lora_request = lora_requests
@@ -982,7 +986,7 @@ class OmniOpenAIServingVideo:
     def _normalize_video_outputs(videos: DiffusionPayloadValue | None) -> list[DiffusionPayloadValue]:
         if videos is None:
             return []
-        if hasattr(videos, "ndim") and videos.ndim == 5:
+        if isinstance(videos, (torch.Tensor, np.ndarray)) and videos.ndim == 5:
             return [videos[i] for i in range(videos.shape[0])]
         if isinstance(videos, list):
             if not videos:
@@ -1141,6 +1145,8 @@ class OmniOpenAIServingVideo:
 
     @staticmethod
     def _index_action(action: DiffusionPayloadValue, index: int) -> DiffusionPayloadValue | None:
+        if not isinstance(action, (list, tuple, torch.Tensor, np.ndarray)):
+            return None
         try:
             return action[index]
         except (IndexError, KeyError, TypeError):
@@ -1148,17 +1154,16 @@ class OmniOpenAIServingVideo:
 
     @classmethod
     def _to_jsonable(cls, value: DiffusionPayloadValue) -> DiffusionPayloadValue:
-        if hasattr(value, "detach"):
-            value = value.detach()
-        if hasattr(value, "cpu"):
-            value = value.cpu()
-        if hasattr(value, "tolist"):
+        if isinstance(value, torch.Tensor):
+            return value.detach().cpu().tolist()
+        if isinstance(value, np.ndarray):
             return cls._to_jsonable(value.tolist())
         if isinstance(value, (list, tuple)):
             return [cls._to_jsonable(item) for item in value]
-        if hasattr(value, "item"):
+        item = getattr(value, "item", None)
+        if callable(item):
             try:
-                return value.item()
+                return item()
             except (TypeError, ValueError):
                 pass
         return value
@@ -1188,7 +1193,7 @@ class OmniOpenAIServingVideo:
             return None
         try:
             value = value.item() if hasattr(value, "item") else value
-            return int(value)
+            return int(value) if isinstance(value, (str, bytes, int, float)) else None
         except (TypeError, ValueError):
             return None
 

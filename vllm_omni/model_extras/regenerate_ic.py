@@ -6,11 +6,11 @@ import json
 from collections.abc import Mapping
 from pathlib import Path
 
+from vllm_omni.errors import OmniClientError
 from vllm_omni.model_extras.video_generation import VideoGenerationDefaults
 
 IC_MODEL_ID = "Efficient-Large-Model/Open-H3-Regenerate-2K-IC"
 IC_REVISION = "54a7104b204fb46486cf85c2f600942118186d57"
-
 
 IC_DEFAULT_OUTPUT_SIZE = (2560, 1440)
 _IC_OUTPUT_SIZES = {"1920x1080": (1920, 1080), "2560x1440": IC_DEFAULT_OUTPUT_SIZE, "3840x2160": (3840, 2160)}
@@ -18,12 +18,12 @@ _IC_OUTPUT_SIZES = {"1920x1080": (1920, 1080), "2560x1440": IC_DEFAULT_OUTPUT_SI
 
 def resolve_ic_output_size(extra: Mapping[str, object]) -> tuple[int, int]:
     if "latent_upscale" in extra:
-        raise ValueError("Set output_size to select the IC output dimensions.")
+        raise OmniClientError("Set output_size to select the IC output dimensions.")
     size = extra.get("output_size")
     if size is None:
         return IC_DEFAULT_OUTPUT_SIZE
     if not isinstance(size, str) or size not in _IC_OUTPUT_SIZES:
-        raise ValueError(f"IC output_size must be one of {', '.join(_IC_OUTPUT_SIZES)}.")
+        raise OmniClientError(f"IC output_size must be one of {', '.join(_IC_OUTPUT_SIZES)}.")
     return _IC_OUTPUT_SIZES[size]
 
 

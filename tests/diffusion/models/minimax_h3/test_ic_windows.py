@@ -8,13 +8,7 @@ import numpy as np
 import pytest
 import torch
 
-from vllm_omni.diffusion.models.regenerate_ic.windowed import (
-    WINDOW,
-    WindowJoiner,
-    copy_soundtrack,
-    output_frames,
-    window_starts,
-)
+from vllm_omni.diffusion.models.regenerate_ic import windowed
 from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
 from vllm_omni.errors import OmniClientError
 
@@ -23,16 +17,16 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
 @pytest.mark.parametrize("frames", [24, 120, 124, 125, 241, 242, 243, 360, 362])
 def test_join_preserves_frame_indices_across_chunk_boundaries(frames):
-    starts = window_starts(frames)
+    starts = windowed.window_starts(frames)
     if frames in (360, 362):
         assert starts == ([0, 118, 236] if frames == 360 else [0, 119, 238])
     chunks: list[torch.Tensor] = []
-    join = WindowJoiner(frames, starts, chunks.append)
+    join = windowed.WindowJoiner(frames, starts, chunks.append)
     for index, start in enumerate(starts):
         join.begin(index, start)
-        timestamps = torch.arange(start, start + WINDOW, dtype=torch.float32)
+        timestamps = torch.arange(start, start + windowed.WINDOW, dtype=torch.float32)
         window = torch.stack((timestamps, torch.full_like(timestamps, index)))
-        for chunk in window.reshape(1, 2, WINDOW, 1, 1).split(3, dim=2):
+        for chunk in window.reshape(1, 2, windowed.WINDOW, 1, 1).split(3, dim=2):
             join(chunk)
 
     timestamps, weights = torch.cat(chunks, dim=2)[0, :, :, 0, 0]
@@ -48,13 +42,13 @@ def test_join_preserves_frame_indices_across_chunk_boundaries(frames):
 
 def test_output_follows_source_unless_trimming_the_pika_grid():
     for default in (None, 1, 124):
-        assert output_frames(360, default, None) == 360
-        assert output_frames(362, default, None) == 362
-        assert output_frames(362, default, 15) == 360
-    assert output_frames(362, 360, None) == 360
+        assert windowed.output_frames(360, default, None) == 360
+        assert windowed.output_frames(362, default, None) == 362
+        assert windowed.output_frames(362, default, 15) == 360
+    assert windowed.output_frames(362, 360, None) == 360
     for args in [(360, 240, None), (362, 362, 15), (360, None, 16)]:
         with pytest.raises(OmniClientError):
-            output_frames(*args)
+            windowed.output_frames(*args)
 
 
 def _audio_packets(data):
@@ -72,14 +66,14 @@ def test_copy_soundtrack_preserves_aac_priming_and_silent_inputs(tmp_path):
 
     expected = _audio_packets(source.read_bytes())
     assert expected[0][0] < 0
-    result = copy_soundtrack(refined, source, 24)
+    result = windowed.copy_soundtrack(refined, source, 24)
     assert _audio_packets(result) == expected
     with av.open(io.BytesIO(result)) as container:
         assert container.streams.video[0].frames == 24
         assert next(container.decode(video=0)).to_ndarray(format="rgb24").mean() > 245
 
     source.write_bytes(mux_video_audio_bytes(frames, fps=24))
-    assert copy_soundtrack(refined, source, 24) == refined
+    assert windowed.copy_soundtrack(refined, source, 24) == refined
 
 
 def test_trimming_pika_alignment_ends_aac_at_exactly_fifteen_seconds(tmp_path):
@@ -89,7 +83,7 @@ def test_trimming_pika_alignment_ends_aac_at_exactly_fifteen_seconds(tmp_path):
     source.write_bytes(mux_video_audio_bytes(frames, audio, fps=24, audio_sample_rate=32000))
     refined = mux_video_audio_bytes(frames[:360], fps=24)
 
-    result = copy_soundtrack(refined, source, 360)
+    result = windowed.copy_soundtrack(refined, source, 360)
     assert _audio_packets(result) == [(pts, data) for pts, data in _audio_packets(source.read_bytes()) if pts < 15]
     with av.open(io.BytesIO(result)) as container:
         assert container.duration == 15 * av.time_base
@@ -101,7 +95,6 @@ def test_one_request_one_mp4_with_the_original_track(monkeypatch, tmp_path, coun
     from types import SimpleNamespace
 
     from vllm_omni.diffusion.models.regenerate_ic import pipeline as ic
-    from vllm_omni.diffusion.models.regenerate_ic import windowed
     from vllm_omni.diffusion.request import OmniDiffusionRequest
     from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -127,7 +120,7 @@ def test_one_request_one_mp4_with_the_original_track(monkeypatch, tmp_path, coun
     windows = []
 
     def prepare(raw, sampling, *, refine_source_video):
-        assert refine_source_video and sampling.num_frames == WINDOW
+        assert refine_source_video and sampling.num_frames == windowed.WINDOW
         assert "duration" not in sampling.extra_args
         prepared = prepare_encoder_inputs(raw, sampling, task="ref2va", refine_source_video=True)
         assert prepared.condition_labels == [("video", 1)]
@@ -149,7 +142,7 @@ def test_one_request_one_mp4_with_the_original_track(monkeypatch, tmp_path, coun
     assert params.num_frames == 124 and params.extra_args == {"output_size": "3840x2160"}
     assert prompt["multi_modal_data"] == {"source_video": str(source)}
     assert result.output.frame_counts == [count]
-    if count < WINDOW:
+    if count < windowed.WINDOW:
         assert torch.equal(windows[0][count:], windows[0][count - 1].expand_as(windows[0][count:]))
     else:
         overlap = 6 if count == 360 else 5
@@ -165,12 +158,10 @@ def test_one_request_one_mp4_with_the_original_track(monkeypatch, tmp_path, coun
 def test_invalid_packet_after_valid_mp4_header_is_a_client_error(tmp_path, monkeypatch):
     from unittest.mock import MagicMock
 
-    from vllm_omni.diffusion.models.regenerate_ic import windowed
-
     reader = MagicMock()
     reader.__next__.side_effect = av.InvalidDataError(1094995529, "invalid packet")
     container = MagicMock()
     container.__enter__.return_value.decode.return_value = reader
     monkeypatch.setattr(av, "open", lambda *args, **kwargs: container)
     with pytest.raises(OmniClientError, match="could not decode"):
-        next(windowed.source_windows(tmp_path / "clip.mp4", [0], WINDOW))
+        next(windowed.source_windows(tmp_path / "clip.mp4", [0], windowed.WINDOW))

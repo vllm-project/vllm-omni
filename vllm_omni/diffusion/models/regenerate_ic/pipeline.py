@@ -17,11 +17,7 @@ from vllm_omni.diffusion.utils.media_utils import normalize_preencode_batch_fram
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
-from vllm_omni.model_extras.regenerate_ic import (
-    IC_MODEL_ID,
-    IC_REVISION,
-    resolve_ic_output_size,
-)
+from vllm_omni.model_extras.regenerate_ic import IC_MODEL_ID, IC_REVISION, resolve_ic_output_size
 from vllm_omni.platforms import current_omni_platform
 
 from ..minimax_h3.pipeline_minimax_h3 import (
@@ -33,17 +29,8 @@ from ..minimax_h3.pipeline_minimax_h3 import (
     _resolve_minimax_h3_num_outputs,
     get_minimax_h3_post_process_func,
 )
+from . import adapter as ic
 from . import windowed
-from .adapter import (
-    IC_HYPERFLOW_FILE,
-    IC_LORA_FILE,
-    IC_SHARP_FILE,
-    IC_SILENCE_FILE,
-    IC_UPSCALER_FILE,
-    MiniMaxH3RegenerateICAdapter,
-    ic_initial_noise,
-    ic_shifted_sigmas,
-)
 
 IC_BASE_REVISION = "42ed227ee7df40d41602854ae760620d6eb651fe"
 
@@ -67,11 +54,11 @@ class RegenerateH3Pipeline(MiniMaxH3Pipeline):
                     cache_dir=None,
                     allow_patterns=[
                         "config.json",
-                        IC_LORA_FILE,
-                        IC_HYPERFLOW_FILE,
-                        IC_SHARP_FILE,
-                        IC_SILENCE_FILE,
-                        IC_UPSCALER_FILE,
+                        ic.IC_LORA_FILE,
+                        ic.IC_HYPERFLOW_FILE,
+                        ic.IC_SHARP_FILE,
+                        ic.IC_SILENCE_FILE,
+                        ic.IC_UPSCALER_FILE,
                         "lora/lora_config.json",
                         "LICENSE",
                         "NOTICE",
@@ -105,11 +92,8 @@ class RegenerateH3Pipeline(MiniMaxH3Pipeline):
         cache = od_config.cache_config
         cache = dict(cache) if isinstance(cache, dict) else asdict(cache)
         cache.update(cache.pop("_extra_params", {}))
-        od_config.cache_config = {
-            **cache,
-            "minimax_h3_adaln_cache": False,
-            "minimax_h3_adaln_offload": False,
-        }
+        cache.update(minimax_h3_adaln_cache=False, minimax_h3_adaln_offload=False)
+        od_config.cache_config = cache
         super().__init__(od_config=od_config, prefix=prefix)
         if not self.load_text_encoder or not self.load_vae_encoder or self._regenerate is None:
             raise ValueError("IC currently needs local text/vision and VAE encoding")
@@ -164,10 +148,7 @@ class RegenerateH3Pipeline(MiniMaxH3Pipeline):
         sampling.num_frames = windowed.WINDOW
         sampling.width, sampling.height = windowed.SOURCE_SIZE
         sampling.extra_args = {**extra, "preencode_mp4": True}
-        try:
-            width, height = resolve_ic_output_size(extra)
-        except ValueError as exc:
-            raise OmniClientError(str(exc)) from exc
+        width, height = resolve_ic_output_size(extra)
         starts = windowed.window_starts(frames)
         session = ChunkedVideoMP4Session(
             value_range=self.video_vae.chunk_value_range,
@@ -197,10 +178,9 @@ class RegenerateH3Pipeline(MiniMaxH3Pipeline):
             raise
         finally:
             self._release_stage_cache()
+        video = windowed.copy_soundtrack(video, source, frames)
         return DiffusionOutput(
-            output=_MiniMaxH3EncodedOutput(
-                video=windowed.copy_soundtrack(video, source, frames), frame_counts=[frames]
-            ),
+            output=_MiniMaxH3EncodedOutput(video=video, frame_counts=[frames]),
             post_process_func=get_minimax_h3_post_process_func(self.od_config),
             stage_durations=(self.stage_durations if hasattr(self, "_stage_durations") else {}),
             execution_facts=_minimax_h3_execution_facts(
@@ -239,10 +219,7 @@ class RegenerateH3Pipeline(MiniMaxH3Pipeline):
         if any(value is not None for key, value in media.items() if key != "source_video"):
             raise OmniClientError("IC accepts a scene prompt and one source_video")
         media["video"] = [media["source_video"]]
-        try:
-            output_size = resolve_ic_output_size(extra)
-        except ValueError as exc:
-            raise OmniClientError(str(exc)) from exc
+        output_size = resolve_ic_output_size(extra)
         sampling.extra_args = {**extra, "task": "ref2va"}
         num_steps = self._regenerate.check_request(sampling)
         conditioning, _ = self._prepare_local_conditioning(
@@ -252,7 +229,7 @@ class RegenerateH3Pipeline(MiniMaxH3Pipeline):
 
     def _load_refinement_adapter(self, od_config):
         arch = self.transformer.arch
-        adapter = MiniMaxH3RegenerateICAdapter.from_path(
+        adapter = ic.MiniMaxH3RegenerateICAdapter.from_path(
             self._ic_bundle,
             head_dim=arch.attention_head_dim,
             num_blocks=arch.num_layers,
@@ -266,9 +243,9 @@ class RegenerateH3Pipeline(MiniMaxH3Pipeline):
     def _refinement_noise(self, *, visual_condition, init_latents, locked_audio_rows, num_steps, rows, audio_t, seed):
         if visual_condition is None or init_latents is None or locked_audio_rows is None:
             raise OmniClientError("IC needs a source video, refinement latents and fixed silence")
-        anchor, video = ic_initial_noise(visual_condition, rows=rows, seed=seed, device=self.device)
+        anchor, video = ic.ic_initial_noise(visual_condition, rows=rows, seed=seed, device=self.device)
         audio = torch.zeros(2 * audio_t, 32, device=self.device, dtype=torch.float32)
-        return anchor, video, audio, ic_shifted_sigmas(num_steps)
+        return anchor, video, audio, ic.ic_shifted_sigmas(num_steps)
 
     def _unpack_denoised_rows(self, branch, video_rows, audio_rows, **kwargs):
         return super()._unpack_denoised_rows(
