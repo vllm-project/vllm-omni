@@ -1554,6 +1554,32 @@ steps:
             tests/e2e/offline_inference/test_qwen_image_autoround_w4a16_expansion.py::test_qwen_image_autoround_w4a16_generate
             -m 'slow and diffusion and rocm and MI325 and cards_1'
 
+      # CUDA WEEKLY "Diffusion · Kandinsky6 · H100 · Single-GPU" skips both cases
+      # because its agents have no local checkpoint. Download the gated 84 GiB
+      # checkpoint into the HF cache first; the agents' HF account must have
+      # accepted the repo's access gate.
+      - label: "Kandinsky6 offline and online · 1-GPU"
+        agent_pool: mi300_1
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: Blocking
+        timeout_in_minutes: 150
+        source_file_dependencies:
+          - diffusion_kandinsky6_weekly
+          - .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+        artifact_paths:
+          - artifacts/rocm-kandinsky6-weekly/**/*
+        commands:
+          - >-
+            export KANDINSKY6_MODEL="$$(python3 -c 'from huggingface_hub import snapshot_download;
+            print(snapshot_download("kandinskylab/Kandinsky-6.0-Pro-5s-Diffusers", max_workers=16))')"
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            1 2 60m rocm-kandinsky6-weekly
+            tests/e2e/offline_inference/test_kandinsky6.py
+            tests/e2e/online_serving/test_kandinsky6.py
+            -m 'slow and diffusion and rocm and MI325 and cards_1'
+
       # Exact MI325 owners for the CUDA weekly LongCat contracts, promoted
       # after these selectors passed on AMD hardware without skips or retries.
       - label: "LongCat online · 1-GPU"
