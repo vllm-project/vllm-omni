@@ -32,6 +32,17 @@ class _FakeCheckpointModel:
         self.parallel_tiling = True
         self.decoded_with = []
 
+    def _local_tile_indices(self, num_tiles, sp_rank, sp_size):
+        """Verbatim from the checkpoint's ``klvae.py``.
+
+        The guard calls this on the *installed* checkpoint, so what it protects
+        against is this body differing from the one here. A unit test cannot
+        reproduce that divergence except by substituting another body, which is
+        what ``test_short_grid_falls_back_when_the_checkpoint_reassigns_tiles``
+        does.
+        """
+        return list(range(sp_rank, num_tiles, sp_size))
+
     def split_tiles(self, input_len, is_decoder=False):
         """Same grid arithmetic as the checkpoint, on pixel dimensions."""
         tile = TILE_SIZE if is_decoder else ENCODER_TILE_SIZE
@@ -186,6 +197,9 @@ def test_decode_latent_never_leaves_a_rank_without_a_tile(parallel_size, h, w, r
     # only the rank-local guard clears ``parallel_tiling``, so it is the signal that it fired
     assert (seen["parallel_tiling"] is False) is rank_local
     assert seen["sp_size"] == sp_size
+    # rank 0 narrows to rank 0 under every mode, so the capture pins that the
+    # wrapped branch takes ``sp_rank % num_tiles`` rather than leaving it alone
+    assert seen["sp_rank"] == 0
 
 
 def _checkpoint_tile_shares(state_by_rank, num_tiles):
@@ -199,7 +213,7 @@ def _checkpoint_tile_shares(state_by_rank, num_tiles):
     if any(not share for share in shares):
         raise ValueError("Found empty tasks")
     sp_size = state_by_rank[0]["sp_size"]
-    results = [None] * num_tiles
+    results: list[int | None] = [None] * num_tiles
     for rank, share in enumerate(shares):
         for k, tile in enumerate(share):
             global_idx = k * sp_size + rank
@@ -249,6 +263,63 @@ def test_short_grid_keeps_the_rank_local_fallback_under_the_equal_shape_gather()
     vae, _, seen = _dispatch_vae(4)
     vae._checkpoint_tile_gather = lambda tasks, num_tiles: tasks
     vae._decoder_tile_grid_hw = lambda latent: None
+
+    MiniMaxH3VideoVAE.decode_latent(vae, _latent(24, 16))
+
+    assert seen["parallel_tiling"] is False and seen["sp_size"] == 1
+
+
+@pytest.mark.parametrize(("parallel_size", "num_tiles"), [(8, 6), (8, 2), (4, 3), (8, 7), (2, 1)])
+def test_ownership_guard_accepts_the_shipped_index_function(parallel_size, num_tiles):
+    """The contract the wrapped branch needs, read off the checkpoint itself."""
+    vae = _vae(parallel_size, {"sp_size": parallel_size, "sp_rank": 0})
+
+    assert vae._wrapped_tile_ownership_supported(num_tiles) is True
+
+
+@pytest.mark.parametrize(
+    "indices",
+    [
+        # stops narrowing and hands every rank the whole grid
+        lambda num_tiles, sp_rank, sp_size: list(range(num_tiles)),
+        # reversed order: one tile each, but not the one the gather rebuilds
+        lambda num_tiles, sp_rank, sp_size: [num_tiles - 1 - (sp_rank % num_tiles)],
+        # nothing to decode, which is the gather's empty-tasks raise and the hang
+        lambda num_tiles, sp_rank, sp_size: [],
+        # two tiles per rank, so ``k`` is no longer always zero in the gather
+        lambda num_tiles, sp_rank, sp_size: [sp_rank, (sp_rank + 1) % num_tiles],
+    ],
+)
+def test_ownership_guard_rejects_a_checkpoint_that_reassigns_tiles(indices):
+    vae = _vae(8, {"sp_size": 8, "sp_rank": 0})
+    vae.model._local_tile_indices = indices
+
+    assert vae._wrapped_tile_ownership_supported(6) is False
+
+
+def test_ownership_guard_rejects_a_checkpoint_without_the_index_function(monkeypatch):
+    """An older checkpoint that never had the function keeps the safe path."""
+    vae = _vae(8, {"sp_size": 8, "sp_rank": 0})
+    monkeypatch.delattr(_FakeCheckpointModel, "_local_tile_indices")
+
+    assert vae._wrapped_tile_ownership_supported(6) is False
+
+
+def test_ownership_guard_rejects_a_checkpoint_whose_index_function_raises():
+    vae = _vae(8, {"sp_size": 8, "sp_rank": 0})
+
+    def boom(num_tiles, sp_rank, sp_size):
+        raise AssertionError("sp_size must equal world_size")
+
+    vae.model._local_tile_indices = boom
+
+    assert vae._wrapped_tile_ownership_supported(6) is False
+
+
+def test_short_grid_falls_back_when_the_checkpoint_reassigns_tiles():
+    """A divergent checkpoint decodes rank-locally, not an incorrectly ordered grid."""
+    vae, _, seen = _dispatch_vae(4)
+    vae.model._local_tile_indices = lambda num_tiles, sp_rank, sp_size: list(range(num_tiles))
 
     MiniMaxH3VideoVAE.decode_latent(vae, _latent(24, 16))
 
