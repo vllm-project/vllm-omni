@@ -27,7 +27,10 @@ before(async () => {
   const html = fs.readFileSync(path.join(example, 'video-stream-view.html'), 'utf8');
   const script = fs.readFileSync(path.join(example, 'video-stream-view.js'), 'utf8');
   server = http.createServer((req, res) => {
-    if (req.url === '/player.js') {
+    if (['/live-avatar.html', '/video-stream-view.js', '/live-avatar.js', '/microphone.js'].includes(req.url)) {
+      res.setHeader('Content-Type', req.url.endsWith('.js') ? 'text/javascript' : 'text/html');
+      res.end(fs.readFileSync(path.join(example, req.url.slice(1))));
+    } else if (req.url === '/player.js') {
       res.setHeader('Content-Type', 'text/javascript');
       res.end(script);
     } else {
@@ -41,6 +44,10 @@ before(async () => {
     const messages = [];
     const peer = { messages, ws, send: data => ws.send(JSON.stringify(data)) };
     ws.on('message', e => {
+      if (Buffer.isBuffer(e.data)) {
+        messages.push(e.data);
+        return;
+      }
       const msg = JSON.parse(e.data);
       messages.push(msg);
       if (msg.type === 'session.start') peers.set(msg.prompt, peer);
@@ -51,7 +58,10 @@ before(async () => {
     server.listen(0, '127.0.0.1', resolve);
   });
   origin = 'http://127.0.0.1:' + server.address().port;
-  browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE_PATH || undefined });
+  browser = await chromium.launch({
+    executablePath: process.env.CHROMIUM_EXECUTABLE_PATH || undefined,
+    args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'],
+  });
 });
 
 after(async () => {
@@ -76,7 +86,7 @@ async function fixture(t) {
           const instance = Reflect.construct(target, args);
           seen.push(instance);
           if (name === 'WebSocket') instance.addEventListener('message', e => {
-            if (typeof e.data !== 'string') return;
+            if (typeof e.data !== 'string' || !e.data.includes('"video.start"')) return;
             const msg = JSON.parse(e.data);
             if (msg.type === 'video.start') window.seenVideoStarts.push(msg.request_id);
           });
@@ -350,6 +360,20 @@ test('a rejected outstanding neutral command stops the stream only while it is s
   assert.equal(await page.locator(panel).isVisible(), false);
 });
 
+test('a malformed control message leaves the shared player ready to restart', async t => {
+  const page = await fixture(t);
+  const peer = await connect(page, configuration(false));
+  await accept(page, peer);
+  assert.ok(await page.isDisabled('#streaming-video-start'));
+  peer.ws.send('invalid JSON');
+  await page.getByRole('button', { name: 'Restart' }).waitFor();
+  assert.ok(await page.isEnabled('#streaming-video-start'));
+  assert.equal(await page.textContent('#vllm-streaming-video-status'), 'Error');
+  const next = await connect(page, configuration(false));
+  await accept(page, next);
+  assert.equal(await page.textContent('#vllm-streaming-video-status'), 'Streaming...');
+});
+
 test('scheduled prompts at the same time send distinct IDs through the browser timers', async t => {
   const page = await fixture(t);
   const config = configuration();
@@ -361,4 +385,73 @@ test('scheduled prompts at the same time send distinct IDs through the browser t
   assert.deepEqual(updates.map(i => i.event.prompt), ['forest', 'river']);
   assert.ok(updates.every(i => typeof i.event_id === 'string' && i.event_id.length > 0));
   assert.notEqual(updates[0].event_id, updates[1].event_id);
+});
+
+test('live avatar streams microphone windows after acceptance and releases the device on stop and error', async t => {
+  const page = await fixture(t);
+  await page.goto(origin + '/live-avatar.html');
+  await page.evaluate(() => {
+    const devices = navigator.mediaDevices;
+    const capture = devices.getUserMedia.bind(devices);
+    devices.getUserMedia = async options => {
+      const stream = await capture(options);
+      window.micTrack = stream.getAudioTracks()[0];
+      return stream;
+    };
+  });
+  const image = await page.locator('header').screenshot();
+  await page.setInputFiles('#file', { name: 'portrait.png', mimeType: 'image/png', buffer: image });
+  await page.click('summary');
+  await page.fill('#url', configuration().url);
+  await page.selectOption('#duration', '10');
+  for (const prompt of ['cancel', 'error']) {
+    await page.fill('#prompt', prompt);
+    await page.click('#start');
+    await page.waitForFunction(n => window.seenWebSocket.length === n || !document.querySelector('#error').hidden,
+      prompt === 'cancel' ? 1 : 2);
+    assert.equal(await page.textContent('#error'), '');
+    await received(() => peers.has(prompt), 'microphone session');
+    const peer = peers.get(prompt);
+    peer.id = prompt;
+    const [start] = peer.messages;
+    assert.equal(start.num_frames, 241);
+    assert.equal(start.extra_params.live_pcm, true);
+    assert.match(start.image_reference.image_url, /^data:image\/png;base64,/);
+    assert.equal(peer.messages.length, 1);
+    await accept(page, peer);
+    await received(() => peer.messages.length >= 3, 'two audio windows');
+    assert.deepEqual(peer.messages.slice(1, 3).map(packet => packet.length), [48000, 48000]);
+    if (prompt === 'cancel') {
+      await page.click('#stop');
+      await received(() => peer.messages.some(msg => msg.type === 'session.stop'), 'stop message');
+    } else {
+      peer.send({ type: 'error', message: 'Invalid portrait' });
+      await page.getByText('Invalid portrait').waitFor();
+    }
+    await page.waitForFunction(() => window.micTrack.readyState === 'ended');
+    assert.ok(await page.isEnabled('#start'));
+  }
+});
+
+test('stopping during microphone permission closes a late track without opening a socket', async t => {
+  const page = await fixture(t);
+  await page.goto(origin + '/live-avatar.html');
+  await page.evaluate(() => {
+    const devices = navigator.mediaDevices;
+    const get = devices.getUserMedia.bind(devices);
+    devices.getUserMedia = async options => {
+      const stream = await get(options);
+      window.track = stream.getAudioTracks()[0];
+      await new Promise(resolve => { window.grant = resolve; });
+      return stream;
+    };
+  });
+  const buffer = await page.locator('header').screenshot();
+  await page.setInputFiles('#file', { name: 'photo.png', mimeType: 'image/png', buffer });
+  await page.click('#start');
+  await page.waitForFunction(() => window.grant);
+  await page.click('#stop');
+  await page.evaluate(() => window.grant());
+  await page.waitForFunction(() => window.track.readyState === 'ended');
+  assert.equal(await page.evaluate(() => window.seenWebSocket.length), 0);
 });

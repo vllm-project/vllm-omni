@@ -17,6 +17,7 @@
   let promptUpdateTimers = [];
   let detachCamera = null;
   let pendingCameraStop = null;
+  let onSessionEnd = null;
 
   function el(id) {
     return document.getElementById(id);
@@ -41,17 +42,12 @@
     btn.textContent = label;
   }
 
-  function chooseMime() {
-    const candidates = [
-      'video/mp4; codecs="avc1.42E01E"',
-      'video/mp4; codecs="avc1.4D401F"',
-      'video/mp4; codecs="avc1.64001F"',
-      "video/mp4"
-    ];
-    for (const mime of candidates) {
-      if (window.MediaSource && MediaSource.isTypeSupported(mime)) return mime;
-    }
-    return null;
+  function chooseMime(withAudio) {
+    const audio = withAudio ? ", mp4a.40.2" : "";
+    const candidates = ["avc1.42E01E", "avc1.4D401F", "avc1.64001F"]
+      .map(codec => 'video/mp4; codecs="' + codec + audio + '"');
+    if (!withAudio) candidates.push("video/mp4");
+    return candidates.find(mime => window.MediaSource?.isTypeSupported(mime));
   }
 
   function pump() {
@@ -59,12 +55,7 @@
     try {
       sourceBuffer.appendBuffer(queue.shift());
     } catch (err) {
-      done = true;
-      setStatus("SourceBuffer error");
-      setStartButton(false, "Restart");
-      log("SourceBuffer append error: " + err.message);
-      finishStream();
-      stopCurrent();
+      stopCurrent("SourceBuffer append error: " + err.message);
     }
   }
 
@@ -165,13 +156,16 @@
     };
   }
 
-  function stopInputs() {
+  function stopInputs(error) {
     pendingCameraStop = null;
     clearPromptUpdateTimers();
     if (detachCamera) {
       detachCamera();
       detachCamera = null;
     }
+    const notify = onSessionEnd;
+    onSessionEnd = null;
+    notify?.(error);
   }
 
   function schedulePromptUpdates(updates, socket) {
@@ -207,8 +201,15 @@
     }
   }
 
-  function stopCurrent() {
-    stopInputs();
+  function stopCurrent(error) {
+    if (error) {
+      done = true;
+      setStatus("Error");
+      setStartButton(false, "Restart");
+      log("ERROR: " + error);
+      finishStream();
+    }
+    stopInputs(error);
     if (ws && ws.readyState === WebSocket.OPEN) {
       try { ws.send(JSON.stringify({ type: "session.stop" })); } catch (_) { }
     }
@@ -221,8 +222,11 @@
     objectUrl = null;
   }
 
-  window.vllmStreamingVideoStart = function (configJson) {
+  window.vllmStreamingVideoStop = stopCurrent;
+
+  window.vllmStreamingVideoStart = function (configJson, callbacks = {}) {
     stopCurrent();
+    onSessionEnd = callbacks.onEnd;
     chunkCount = 0;
     totalBytes = 0;
     done = false;
@@ -237,19 +241,24 @@
       setStatus("Invalid request");
       setStartButton(false, "Restart");
       log("Invalid request config: " + err.message);
+      stopInputs(err.message);
       return configJson;
     }
 
-    const mime = chooseMime();
+    const mime = chooseMime(config.payload.extra_params?.live_pcm);
     if (!mime) {
       setStatus("MSE unsupported");
       setStartButton(false, "Restart");
       log("This browser does not support MP4 Media Source Extensions playback.");
+      stopInputs("Use a browser with H.264 and AAC Media Source Extensions playback.");
       return configJson;
     }
 
     const video = el(playerId);
-    if (!video) return configJson;
+    if (!video) {
+      stopCurrent("Video player not found.");
+      return configJson;
+    }
     const source = mediaSource = new MediaSource();
     objectUrl = URL.createObjectURL(mediaSource);
     video.src = objectUrl;
@@ -258,20 +267,28 @@
       if (source !== mediaSource) return;
       try {
         sourceBuffer = mediaSource.addSourceBuffer(mime);
+        sourceBuffer.addEventListener("error", () => {
+          if (source === mediaSource) stopCurrent("The browser could not decode the video stream.");
+        });
         sourceBuffer.mode = "segments";
         sourceBuffer.addEventListener("updateend", () => {
           if (source !== mediaSource) return;
+          callbacks.onBuffered?.(video.buffered);
           pump();
           if (done) finishStream();
         });
       } catch (err) {
-        setStatus("SourceBuffer error");
-        setStartButton(false, "Restart");
-        log("SourceBuffer error: " + err.message);
+        stopCurrent("SourceBuffer error: " + err.message);
         return;
       }
 
-      const socket = ws = new WebSocket(config.url);
+      try {
+        ws = new WebSocket(config.url);
+      } catch (err) {
+        stopCurrent(err.message);
+        return;
+      }
+      const socket = ws;
       ws.binaryType = "arraybuffer";
       ws.onopen = () => {
         if (socket !== ws) return;
@@ -279,13 +296,21 @@
         setStartButton(true, "Streaming...");
         log("Connected: " + config.url);
         ws.send(JSON.stringify(config.payload));
-        log("Sent session.start: " + JSON.stringify(config.payload));
+        log("Sent session.start");
       };
       ws.onmessage = (event) => {
         if (socket !== ws || done) return;
         if (typeof event.data === "string") {
-          const msg = JSON.parse(event.data);
+          let msg;
+          try {
+            msg = JSON.parse(event.data);
+            if (typeof msg?.type !== "string") throw new TypeError("Missing event type");
+          } catch {
+            stopCurrent("The server sent an invalid control message.");
+            return;
+          }
           if (msg.type === "video.start") {
+            callbacks.onStart?.(socket);
             log("Video session started: request_id=" + (msg.request_id || "") + " format=" + (msg.format || ""));
             if (config.camera_controls === "hy_nomas" && !detachCamera) {
               detachCamera = enableCamera(socket, msg.request_id);
@@ -309,12 +334,7 @@
               log("Interaction rejected: " + JSON.stringify(msg));
               return;
             }
-            done = true;
-            setStatus("Error");
-            setStartButton(false, "Restart");
-            log("ERROR: " + (msg.message || JSON.stringify(msg)));
-            finishStream();
-            stopCurrent();
+            stopCurrent(msg.message || JSON.stringify(msg));
           } else {
             log("Control message: " + JSON.stringify(msg));
           }
@@ -331,7 +351,7 @@
       ws.onerror = () => {
         if (socket !== ws) return;
         done = true;
-        stopInputs();
+        stopInputs("Connection failed. Check the video server address.");
         setStatus("Error");
         setStartButton(false, "Restart");
         log("ERROR: WebSocket error");
@@ -339,7 +359,7 @@
       };
       ws.onclose = () => {
         if (socket !== ws) return;
-        stopInputs();
+        stopInputs(done ? undefined : "The server closed the connection before generation finished.");
         if (!done) {
           done = true;
           setStatus("Closed");

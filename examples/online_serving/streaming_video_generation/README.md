@@ -14,6 +14,41 @@ This opts out of per-message deflate on **all WebSocket routes** served by that
 process, including every frontend with `--api-server-count`; it preserves the
 video codec compression. Without the flag, existing negotiation defaults apply.
 
+## Live Avatar with a microphone
+
+Use the [Vidu S3 checkpoint instructions](../../../recipes/GensPI/Vidu-S3-RTX-5090.md#prepare-the-checkpoint)
+to prepare Avatar Mini. From the repository root, start the model and the
+static page in separate terminals on the same Linux host.
+
+```bash
+vllm serve /path/to/Vidu-S3 --omni --host 127.0.0.1 --port 8000 \
+  --served-model-name vidu-s3-mini --disable-websocket-compression \
+  --deploy-config vllm_omni/deploy/vidu_s3_mini_realtime.yaml
+```
+
+```bash
+python -m http.server 7860 --bind 127.0.0.1 \
+  --directory examples/online_serving/streaming_video_generation
+```
+
+Open `http://localhost:7860/live-avatar.html` in a browser with AudioWorklet
+and H.264/AAC Media Source Extensions support. For a remote host, forward
+both ports over SSH. Microphone capture needs localhost or HTTPS. For HTTPS,
+configure a trusted `wss://` endpoint in **Server settings**.
+
+1. Choose a JPEG, PNG or WebP portrait up to 3 MB. Set a prompt, duration
+   (10, 30 or 60 seconds) and backbone resolution preset. The server's deploy
+   config selects Avatar Mini or Pro. The portrait determines the aspect ratio.
+2. Wear headphones, select **Start live session** and allow microphone access.
+   Speak when **Listening** appears. The microphone level and timer show input
+   progress. The model receives your portrait and audio. Playback starts after
+   a short buffer and may fall behind the microphone on slower deployments.
+3. **Stop session** releases the microphone and cancels generation. At the
+   selected duration capture ends automatically and the video finishes playing.
+
+The page uses the existing [streaming video endpoint](../../../docs/serving/streaming_video_output_api.md#microphone-input-for-vidu-s3-avatar).
+The model server and rank zero must share a Linux network namespace.
+
 ## Start The Server
 
 Start a diffusion video model with streaming output enabled:

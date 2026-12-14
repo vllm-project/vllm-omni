@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import queue
+import sys
 import threading
 from collections.abc import AsyncGenerator, Callable
 from http import HTTPStatus
@@ -23,6 +24,7 @@ from pytest_mock import MockerFixture
 from starlette.testclient import TestClient
 
 from tests.helpers.media import generate_synthetic_image
+from vllm_omni.diffusion.live_audio import PCM_BYTES, open_audio_receiver, receive_audio
 from vllm_omni.entrypoints.openai.protocol.videos import VideoGenerationRequest
 from vllm_omni.entrypoints.openai.serving_video_output_stream import OmniStreamingVideoOutputHandler
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -287,6 +289,106 @@ def _build_test_app(
         await handler.handle_session(websocket)
 
     return app, handler, engine_client
+
+
+def _avatar_stage():
+    return SimpleNamespace(
+        stage_type="diffusion",
+        final_output=True,
+        final_output_type="video",
+        engine_args={"model_class_name": "ViduS3Pipeline", "model_config": {"model_variant": "avatar-mini"}},
+    )
+
+
+@pytest.mark.parametrize(
+    ("variant", "extra", "fps", "reason"),
+    [
+        ("editing-mini", {"live_pcm": True}, 24, "Avatar deployment"),
+        ("avatar-mini", {"live_pcm": "user-supplied"}, 24, "must be true"),
+        ("avatar-mini", {"live_pcm": True, "audio_base64": "AA=="}, 24, "prerecorded"),
+        ("avatar-mini", {"live_pcm": True}, 30, "fps=24"),
+    ],
+)
+def test_invalid_microphone_session_rejected_before_start(mocker, variant, extra, fps, reason):
+    stage = _avatar_stage()
+    stage.engine_args["model_config"]["model_variant"] = variant
+    app, _, engine = _build_test_app(
+        mocker=mocker, streaming_chunks=[], mock_generate=mocker.MagicMock(), stage_configs=[stage]
+    )
+    with TestClient(app) as client, client.websocket_connect("/v1/realtime/video") as ws:
+        ws.send_json({"type": "session.start", "prompt": "speak", "fps": fps, "num_frames": 25, "extra_params": extra})
+        error = ws.receive_json()
+        assert error["type"] == "error" and reason in error["message"]
+        engine.generate.assert_not_called()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Local microphone IPC uses Linux abstract sockets")
+def test_live_pcm_interleaves_audio_and_video(mocker):
+    from vllm_omni.entrypoints.openai.stage_params import build_stage_sampling_params_list
+
+    received = []
+
+    async def generate(**kwargs):
+        channel = kwargs["sampling_params_list"][0].extra_args["live_pcm"]
+        with open_audio_receiver(channel) as receiver:
+            for i in range(2):
+                received.append(await asyncio.to_thread(receive_audio, receiver))
+                yield OmniRequestOutput.from_diffusion(
+                    request_id=kwargs["request_id"], images=[_fake_video_frames(1)], finished=i == 1
+                )
+
+    app, _, _ = _build_test_app(
+        mocker=mocker,
+        streaming_chunks=[(b"one", False), (b"two", True)],
+        mock_generate=generate,
+        stage_configs=[_avatar_stage()],
+    )
+    mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video_output_stream.build_stage_sampling_params_list",
+        side_effect=build_stage_sampling_params_list,
+    )
+    with TestClient(app) as client, client.websocket_connect("/v1/realtime/video") as ws:
+        ws.send_json(
+            {
+                "type": "session.start",
+                "prompt": "speak",
+                "fps": 24,
+                "num_frames": 25,
+                "extra_params": {"live_pcm": True},
+            }
+        )
+        assert ws.receive_json()["config"]["extra_params"] == {"live_pcm": True}
+        for audio, video in [(b"a", b"one"), (b"b", b"two")]:
+            ws.send_bytes(audio * PCM_BYTES)
+            assert ws.receive_json()["type"] == "video.chunk_metadata"
+            assert ws.receive_bytes() == video
+        assert ws.receive_json()["type"] == "session.done"
+    assert received == [b"a" * PCM_BYTES, b"b" * PCM_BYTES]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Local microphone IPC uses Linux abstract sockets")
+def test_live_pcm_rejects_partial_window(mocker):
+    async def generate(**kwargs):
+        await asyncio.Event().wait()
+        yield
+
+    app, _, _ = _build_test_app(
+        mocker=mocker, streaming_chunks=[], mock_generate=generate, stage_configs=[_avatar_stage()]
+    )
+    with TestClient(app) as client, client.websocket_connect("/v1/realtime/video") as ws:
+        ws.send_json(
+            {
+                "type": "session.start",
+                "prompt": "speak",
+                "fps": 24,
+                "num_frames": 25,
+                "extra_params": {"live_pcm": True},
+            }
+        )
+        assert ws.receive_json()["type"] == "video.start"
+        ws.send_bytes(b"short")
+        error = ws.receive_json()
+        assert error["type"] == "error" and "500 ms" in error["message"]
 
 
 def test_realtime_rejects_image_reference_list_before_decoding(mocker: MockerFixture):

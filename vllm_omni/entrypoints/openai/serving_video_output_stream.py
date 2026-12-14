@@ -44,15 +44,18 @@ from typing import Any, cast
 import anyio
 import numpy as np
 import torch
+import zmq
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect
 from PIL import Image
 from starlette.websockets import WebSocketState
 from vllm.logger import init_logger
 
+from vllm_omni.diffusion.live_audio import LIVE_PCM, LiveAudioInput
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.async_omni_base import ABORT_TIMEOUT_S
 from vllm_omni.entrypoints.openai.errors import InvalidInputReferenceError
 from vllm_omni.entrypoints.openai.protocol.videos import VideoGenerationRequest, VideoParams
+from vllm_omni.entrypoints.openai.serving_video import _config_value, _stage_diffusion_model_class_name
 from vllm_omni.entrypoints.openai.stage_params import (
     build_stage_sampling_params_list,
     get_default_sampling_params_list,
@@ -200,6 +203,7 @@ class OmniStreamingVideoOutputHandler:
         generation_done = False
         interaction_event_ids: set[str] = set()
         request: VideoGenerationRequest | None = None
+        microphone: LiveAudioInput | None = None
         # Single-slot stamp shared with the control loop: when session.stop was
         # received, so session.done can report the cancellation response latency.
         stop_received_at: list[float] = []
@@ -221,6 +225,15 @@ class OmniStreamingVideoOutputHandler:
                         await self._send_error(websocket, str(exc))
                         return
 
+            public_config = self._public_start_config(request)
+            if request.extra_params and LIVE_PCM in request.extra_params:
+                try:
+                    microphone = self._start_microphone(request)
+                except ValueError as exc:
+                    await self._send_error(websocket, str(exc))
+                    return
+                public_config.pop("image_reference", None)
+                request.extra_params[LIVE_PCM] = microphone.channel
             request_id = f"video_stream-{uuid.uuid4().hex}"
             progress = _SessionProgress()
             await asyncio.wait_for(
@@ -230,7 +243,7 @@ class OmniStreamingVideoOutputHandler:
                         "type": "video.start",
                         "request_id": request_id,
                         "format": output_format,
-                        "config": self._public_start_config(request),
+                        "config": public_config,
                     },
                     send_lock,
                 ),
@@ -266,6 +279,7 @@ class OmniStreamingVideoOutputHandler:
                     request.streaming_buffer_seconds is not None,
                     stop_received_at=stop_received_at,
                     response_queue=response_queue,
+                    microphone=microphone,
                 )
             )
             async for chunk, metadata in self._stream_video_bytes(
@@ -359,6 +373,8 @@ class OmniStreamingVideoOutputHandler:
                 if control_task is not None:
                     control_task.cancel()
                     await asyncio.gather(control_task, return_exceptions=True)
+                if microphone is not None:
+                    microphone.close()
                 if interaction_delivery_task is not None and request_id is not None:
                     interaction_delivery_task.cancel()
                     await asyncio.gather(interaction_delivery_task, return_exceptions=True)
@@ -508,6 +524,23 @@ class OmniStreamingVideoOutputHandler:
 
         return request, output_format
 
+    def _start_microphone(self, request: VideoGenerationRequest) -> LiveAudioInput:
+        extra = request.extra_params or {}
+        if extra.get(LIVE_PCM) is not True:
+            raise ValueError("live_pcm must be true")
+        if {"audio_path", "audio_base64"} & extra.keys():
+            raise ValueError("Live PCM cannot be combined with prerecorded audio")
+        params = request.resolve_video_params()
+        if params.fps != 24:
+            raise ValueError("Live PCM requires fps=24")
+        for stage in self._stage_configs or self._engine_client.stage_configs:
+            if _stage_diffusion_model_class_name(stage) == "ViduS3Pipeline":
+                config = _config_value(stage, "diffusion_config") or _config_value(stage, "engine_args")
+                variant = _config_value(_config_value(config, "model_config"), "model_variant", "avatar-pro")
+                if variant in {"avatar-mini", "avatar-pro"}:
+                    return LiveAudioInput(params.num_frames)
+        raise ValueError("Live PCM requires a Vidu S3 Avatar deployment")
+
     @staticmethod
     def _public_start_config(request: VideoGenerationRequest) -> dict[str, Any]:
         config = request.model_dump(exclude_none=True)
@@ -609,6 +642,7 @@ class OmniStreamingVideoOutputHandler:
         *,
         stop_received_at: list[float],
         response_queue: asyncio.Queue[dict[str, Any]],
+        microphone: LiveAudioInput | None = None,
     ) -> None:
         try:
             while not stop_event.is_set():
@@ -625,14 +659,30 @@ class OmniStreamingVideoOutputHandler:
 
                 poll_timeout = min(_CONTROL_POLL_INTERVAL, self._stall_timeout)
                 try:
-                    raw = await asyncio.wait_for(
-                        websocket.receive_text(),
-                        timeout=poll_timeout,
-                    )
+                    if microphone is None:
+                        raw = await asyncio.wait_for(websocket.receive_text(), timeout=poll_timeout)
+                    else:
+                        packet = await asyncio.wait_for(websocket.receive(), timeout=poll_timeout)
+                        if packet["type"] == "websocket.disconnect":
+                            raise WebSocketDisconnect()
+                        if packet.get("bytes") is not None:
+                            try:
+                                microphone.append(packet["bytes"])
+                            except (ValueError, zmq.ZMQError) as exc:
+                                await self._send_error(websocket, str(exc), send_lock=send_lock)
+                                stop_event.set()
+                                microphone.close()
+                                await self._abort_request(request_id)
+                                return
+                            progress.touch()
+                            continue
+                        raw = packet["text"]
                 except asyncio.TimeoutError:
                     continue
                 except WebSocketDisconnect:
                     stop_event.set()
+                    if microphone is not None:
+                        microphone.close()
                     await self._abort_request(request_id)
                     return
 
@@ -663,6 +713,9 @@ class OmniStreamingVideoOutputHandler:
                 if msg_type == "session.stop":
                     if not stop_received_at:
                         stop_received_at.append(time.monotonic())
+                    if microphone is not None:
+                        stop_event.set()
+                        microphone.close()
                     await self._abort_request(request_id)
                     stop_event.set()
                     return

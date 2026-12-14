@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -10,6 +11,7 @@ from PIL import Image
 
 from tests.diffusion.ar_diffusion.test_capability_runner import make_runner, scheduler_output
 from tests.diffusion.models.vidu_s3.test_pipeline import _batch, _config_for
+from vllm_omni.diffusion.live_audio import LiveAudioInput
 from vllm_omni.diffusion.models.vidu_s3 import pipeline_vidu_s3 as vidu
 from vllm_omni.diffusion.models.vidu_s3.interaction import ViduS3PromptInteractionHandler
 from vllm_omni.diffusion.models.vidu_s3.kv_history import BODY_AUDIO, BODY_FRAMES, HEAD_AUDIO, ViduS3PagedHistory
@@ -53,8 +55,19 @@ class _Codec:
         self.started = False
 
 
-@pytest.mark.parametrize(("task", "abort"), [("avatar", False), ("avatar", True), ("editing", False)])
-def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch, task, abort):
+@pytest.mark.parametrize(
+    ("task", "abort", "live"),
+    [
+        ("avatar", False, False),
+        ("avatar", True, False),
+        ("editing", False, False),
+        ("avatar", False, True),
+        ("avatar", True, True),
+    ],
+)
+def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch, task, abort, live, request):
+    if live and sys.platform != "linux":
+        pytest.skip("Local microphone IPC uses Linux abstract sockets")
     monkeypatch.setattr(vidu, "get_local_device", lambda: torch.device("cpu"))
     monkeypatch.setattr(vidu.current_omni_platform, "synchronize", lambda: None)
     config = _config_for(tmp_path, f"{task}-mini")
@@ -113,14 +126,24 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
 
     pipe.backbone = SimpleNamespace(infer=infer, reset=lambda: None)
     if task == "avatar":
-        monkeypatch.setattr(vidu, "build_avatar_audio", lambda *_args, **_kwargs: torch.zeros(1, 65, 58))
+        media = {"image": Image.new("RGB", (16, 16))}
+        extra = {"backbone_resolution": "384"}
+        if live:
+            microphone = LiveAudioInput(25)
+            request.addfinalizer(microphone.close)
+            extra["live_pcm"] = microphone.channel
+            microphone.append(b"\x00\x40" * 24_000)
+            pipe.audio_vae = SimpleNamespace(
+                downsampling_ratio=960, encode=lambda x: torch.zeros(1, 64, round(x.size(-1) / 960))
+            )
+            pipe.speech_encoder = lambda x: torch.zeros(1, round(x.size(-1) / 960), 768)
+        else:
+            monkeypatch.setattr(vidu, "build_avatar_audio", lambda *_args, **_kwargs: torch.zeros(1, 65, 58))
+            media["audio"] = (torch.ones(48_000), 48_000)
         state = StepRequestState(
             request_id="req-1",
-            prompt={
-                "prompt": "speak",
-                "multi_modal_data": {"image": Image.new("RGB", (16, 16)), "audio": (torch.ones(48_000), 48_000)},
-            },
-            sampling=OmniDiffusionSamplingParams(num_frames=25, extra_args={"backbone_resolution": "384"}),
+            prompt={"prompt": "speak", "multi_modal_data": media},
+            sampling=OmniDiffusionSamplingParams(num_frames=25, extra_args=extra),
         )
     else:
         req = _batch(
@@ -155,6 +178,9 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
         assert media["audio"].shape == (26_000, 1)
         assert not media["audio"][:2000].any()
         assert media["audio"][2000:].all()
+        if live:
+            assert (media["audio"][2000:] == 0.5).all()
+            assert chunks[0].audio_ref.shape[-1] == HEAD_AUDIO + BODY_AUDIO
         handler.enqueue(state, **event)
         handler.apply_at_chunk_boundary(state, boundary_at=2.0)
     else:
@@ -165,16 +191,46 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
     if abort:
         runner.release_step_requests([state.request_id])
     else:
+        if live:
+            microphone.append(b"\x00\xc0" * 24_000)
         last = runner.execute_stepwise(scheduler_output()).get_request_output(state.request_id).result
         assert last.finished
         payload = last.output["payload"]
         assert len(payload["video"]) == (12 if task == "avatar" else 2)
         if task == "avatar":
             assert len(payload["audio"]) == 24_000
+            if live:
+                assert (payload["audio"] == -0.5).all()
+                assert chunks[-1].speech_cond.shape == (1, 768, BODY_AUDIO)
             assert chunks[-1].prompt.size(-2) == 3
+    assert pipe._audio_receiver is None
     assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free_pages
     assert pipe._active_session is None
     assert not pipe.vae.started
+
+
+def test_live_avatar_audio_keeps_bounded_history_and_current_tokens():
+    from vllm_omni.diffusion.models.vidu_s3.conditioning import CHUNK_SAMPLES, LiveAvatarAudio
+
+    def dac(wave):
+        assert wave.shape[1] == 2
+        assert wave.size(-1) <= CHUNK_SAMPLES + 5 * 960
+        return wave[:, :1, : wave.size(-1) // 960 * 960 : 960].expand(-1, 64, -1)
+
+    def speech(wave):
+        assert wave.size(-1) <= 3 * CHUNK_SAMPLES
+        tokens = round(wave.size(-1) / 960)
+        return wave[:, :1, -1:].expand(-1, tokens, 768)
+
+    encoder = LiveAvatarAudio()
+    vae = SimpleNamespace(downsampling_ratio=960, encode=dac)
+    for i in range(120):
+        value = (i + 1) / 128
+        window = torch.full((1, 1, CHUNK_SAMPLES), value)
+        features = encoder.encode(window, vae, speech, torch.device("cpu"))
+        assert features.shape == (1, 832, BODY_AUDIO + (HEAD_AUDIO if i == 0 else 0))
+        assert (features[..., -BODY_AUDIO:] == value).all()
+        assert encoder.history.size(-1) <= 2 * CHUNK_SAMPLES
 
 
 def test_vidu_paged_avatar_keeps_sink_and_exact_audio_spans():
