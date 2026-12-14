@@ -1611,16 +1611,18 @@ async def test_pending_save_queue_is_bounded_with_explicit_overflow(monkeypatch,
         return real_save(*args, **kwargs)
 
     monkeypatch.setattr(patch, "_save_streamed_pcm_as_wav", slow_save)
-    big = _pcm_s16le_sine(0.5, 0.05)
+    oversized = _pcm_s16le_sine(0.5, 0.05)
+    small = _pcm_s16le_sine(0.5, 0.005)
     save_kwargs = dict(sample_rate=48000, channels=1, sample_width=2, prompt="bounded")
 
-    patch._schedule_streamed_pcm_save(str(tmp_path), big, request_tag="req-1", **save_kwargs)
-    assert patch._BENCH_AUDIO_PENDING_BYTES == len(big)
     with caplog.at_level("WARNING"):
-        patch._schedule_streamed_pcm_save(str(tmp_path), big, request_tag="req-2", **save_kwargs)
-    assert patch._BENCH_AUDIO_PENDING_BYTES == len(big)
+        patch._schedule_streamed_pcm_save(str(tmp_path), oversized, request_tag="req-1", **save_kwargs)
+    assert patch._BENCH_AUDIO_PENDING_BYTES == 0
+    assert len(patch._BENCH_AUDIO_SAVE_TASKS) == 0
+    assert "dropped" in caplog.text and "req-1" in caplog.text
+    patch._schedule_streamed_pcm_save(str(tmp_path), small, request_tag="req-2", **save_kwargs)
+    assert patch._BENCH_AUDIO_PENDING_BYTES == len(small)
     assert len(patch._BENCH_AUDIO_SAVE_TASKS) == 1
-    assert "dropped" in caplog.text
     await patch._await_pending_audio_saves()
     assert patch._BENCH_AUDIO_PENDING_BYTES == 0
     assert len(list(Path(tmp_path).glob("**/*.wav"))) == 1

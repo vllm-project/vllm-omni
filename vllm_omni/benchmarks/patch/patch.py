@@ -3109,12 +3109,12 @@ def _schedule_streamed_pcm_save(save_dir: str, pcm: bytes, **kwargs) -> None:
     awaiting) also means disk I/O holds no benchmark concurrency slot and
     does not extend the timed window. The timed run flushes the queue right
     after the request gather, so dumps always complete before the run ends.
-    Pending audio is bounded: once queued bytes reach the cap, further dumps
-    are dropped with a warning naming the request, so a disk that lags
+    Pending audio is bounded: a dump that would push queued bytes past the
+    cap is dropped with a warning naming the request, so a disk that lags
     synthesis cannot grow the benchmark's memory with the run.
     """
     global _BENCH_AUDIO_PENDING_BYTES
-    if _BENCH_AUDIO_PENDING_BYTES and _BENCH_AUDIO_PENDING_BYTES + len(pcm) > _BENCH_AUDIO_PENDING_BYTE_CAP:
+    if _BENCH_AUDIO_PENDING_BYTES + len(pcm) > _BENCH_AUDIO_PENDING_BYTE_CAP:
         logger.warning(
             "Streamed PCM dump dropped: %d bytes pending at the %d byte cap (disk I/O lagging synthesis); "
             "request %s audio is not exported",
@@ -3272,7 +3272,7 @@ def _finalize_riff_sizes(buf: bytes) -> bytes:
     data_offset, declared = extent
     data_size = min(declared, max(len(buf) - data_offset, 0))
     out = bytearray(buf)
-    out[4:8] = (len(out) - 8).to_bytes(4, "little")  # RIFF size = file size - 8
+    out[4:8] = (len(out) - 8).to_bytes(4, "little")
     out[data_offset - 4 : data_offset] = data_size.to_bytes(4, "little")
     return bytes(out)
 
