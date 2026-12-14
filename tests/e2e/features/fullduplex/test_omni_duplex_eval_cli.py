@@ -280,7 +280,7 @@ async def test_generate_rejects_unreadable_cached_mix(tmp_path, monkeypatch):
         pytest.fail("unreadable metadata must be rejected before preparation")
 
     monkeypatch.setattr(runner, "prepare_sample", unexpected_preparation)
-    with pytest.raises(ValueError, match="cannot read mix"):
+    with pytest.raises(ValueError, match="cannot read backend"):
         await runner.generate_sample(
             sample,
             url="ws://unused",
@@ -1303,6 +1303,8 @@ def _fake_generate(results: dict[str, GenerateSampleResult | None]):
         collect_stage_metrics: bool = False,
         instructions: str | None = None,
         turn_detection: str = "none",
+        backend: str = "openai-realtime-duplex",
+        voice: str | None = None,
     ) -> GenerateSampleResult:
         _ = (
             url,
@@ -1317,6 +1319,8 @@ def _fake_generate(results: dict[str, GenerateSampleResult | None]):
             collect_stage_metrics,
             instructions,
             turn_detection,
+            backend,
+            voice,
         )
         result = results[sample.id]
         if result is None:
