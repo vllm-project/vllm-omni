@@ -351,6 +351,44 @@ def test_resolve_prompt_seq_len_keeps_prefill_padding_after_batch_shrink():
 # ---------------------------------------------------------------------------
 
 
+def test_prompt_encoding_keeps_all_hidden_states_without_generation_cache():
+    pipeline = _toy_pipeline()
+    pipeline.device = torch.device("cpu")
+    pipeline.prompt_template_t2i = "{}"
+    pipeline._max_length = 128
+    pipeline._img_token_id = 99
+    pipeline._drop_idx = 1
+    ids = torch.tensor([[1, 2, 3, 4]])
+    mask = torch.ones_like(ids)
+    hidden = torch.arange(12, dtype=torch.float32).view(1, 4, 3)
+
+    class Processor:
+        def tokenizer(self, text, **kwargs):
+            return SimpleNamespace(attention_mask=mask)
+
+        def __call__(self, **kwargs):
+            return SimpleNamespace(to=lambda device: SimpleNamespace(input_ids=ids, attention_mask=mask))
+
+    class Encoder(nn.Module):
+        dtype = torch.float32
+
+        def __init__(self):
+            super().__init__()
+            self.model = SimpleNamespace(norm=nn.LayerNorm(3))
+
+        def forward(self, input_ids, attention_mask, output_hidden_states, logits_to_keep, use_cache):
+            assert output_hidden_states and logits_to_keep == 1 and not use_cache
+            return SimpleNamespace(hidden_states=(self.model.norm(hidden),))
+
+    pipeline.processor = Processor()
+    pipeline.text_encoder = Encoder()
+    embeddings, attention_mask, slots = pipeline._get_qwen_prompt_embeds("sample")
+    assert torch.equal(embeddings, hidden[:, 1:])
+    assert torch.equal(attention_mask, mask[:, 1:])
+    assert not slots.any()
+    assert not pipeline.text_encoder.model.norm._forward_hooks
+
+
 @pytest.fixture
 def postprocess(tmp_path):
     vae_dir = tmp_path / "vae"

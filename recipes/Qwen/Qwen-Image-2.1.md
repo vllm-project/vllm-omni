@@ -108,6 +108,14 @@ diagnosis; its GPU synchronization adds overhead to the end-to-end measurement.
 The profile retains the default regional compilation with dynamic shapes.
 Disabling decode CUDA Graph capture does not disable `torch.compile`.
 
+On SM90 with PyTorch 2.14 and Triton, compiled BF16 decode can normalize
+and rotate Q/K while appending the target K/V to the cached prefix. The
+kernel handles one unpadded sequence with 32 heads of width 128 and a shared
+two-dimensional frequency table. Prefill, per-request frequency tables,
+FP8 prefix caches and sequence-parallel decode retain their existing paths.
+For CUDA BF16 RGBA output, PIL conversion rounds the normalized pixels in
+FP32 on the GPU and transfers one byte per channel to the host.
+
 The decoder uses the existing `channels_last` VAE fast path; the encoder
 retains its default `lossless` fast path. Decoder convolution layout and
 fusion can change floating-point rounding, so compare image quality rather
@@ -159,10 +167,12 @@ retain the separate exchanges. Backend selection uses the common parallel
 configuration; it does not depend on a model name or a hardware-name heuristic.
 
 Shared kernels live under `vllm_omni/diffusion/layers/`: pointwise fusion
-preserves BF16 intermediate roundings. Both standalone RoPE and full head128
-Q/K norm/RoPE require SM103 with CUDA/PyTorch 2.13, where the reduction and
-complex FMA order were validated. Other architectures, including SM90, retain
-the reference normalization and complex RoPE arithmetic. The channel-first VAE norm
+preserves BF16 intermediate roundings. The eager Triton kernels for standalone
+RoPE and head128 Q/K norm/RoPE require SM103 with CUDA/PyTorch 2.13, where
+the reduction and complex FMA order were validated. Other CUDA devices retain
+the complex reference in eager mode. During compiled CUDA BF16 inference,
+RoPE uses real FP32 arithmetic so Inductor can fuse it with Q/K normalization.
+Floating-point contraction can vary across compilers and GPUs. The channel-first VAE norm
 helper and epilogue are shared with Wan; Wan's channels-last policy stays in
 its own adapter.
 
