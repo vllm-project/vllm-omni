@@ -261,6 +261,13 @@ async def test_talker_captions_do_not_consume_stage0_or_close_the_audio_response
         assert "response.done" not in types(first + second + audio)
         assert h.runner.plugin.project_intermediate_output(stage_id=0, output=None, context=None)
         assert not h.runner.plugin.project_intermediate_output(stage_id=1, output=None, context=None)
+        cancelled = await h.run(commands.CancelResponse())
+        final = find(cancelled, "response.output_audio_transcript.done")
+        deltas = [
+            e.delta for e in first + repeated + second + audio if e.type == "response.output_audio_transcript.delta"
+        ]
+        assert final.response_id == response_id
+        assert final.transcript == "".join(deltas) == " Hello world"
         h.runner.plugin.data_plane.close_session(SESSION_ID, active_request_id=request_id)
         assert not h.runner.plugin.data_plane._text_offsets
     finally:

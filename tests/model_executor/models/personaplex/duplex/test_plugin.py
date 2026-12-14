@@ -350,7 +350,11 @@ def test_runtime_config_update_treats_a_blank_voice_as_a_clear() -> None:
         assert excinfo.value.code == "voice_update_unsupported"
 
 
-def test_caption_tokenizer_preserves_spaces_and_cleans_up_only_the_owning_session(tmp_path) -> None:
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached_prefill", [False, True])
+async def test_caption_tokenizer_preserves_spaces_and_cleans_up_only_the_owning_session(
+    tmp_path, monkeypatch, cached_prefill
+) -> None:
     import sentencepiece
 
     model_prefix = str(tmp_path / "tokenizer_spm_32k_3")
@@ -366,8 +370,15 @@ def test_caption_tokenizer_preserves_spaces_and_cleans_up_only_the_owning_sessio
     )
     tokenizer = sentencepiece.SentencePieceProcessor(model_prefix + ".model")
     ids = tokenizer.encode("Hello world!")
-    plane = PersonaPlexDataPlaneSession(_encode_audio)
-    plane.load_tokenizer(str(tmp_path))
+    plugin = _plugin()
+    monkeypatch.setattr(stage0, "personaplex_prefill_slots", lambda *_: 42)
+    if cached_prefill:
+        plugin._prefill_slots[str(tmp_path), "NATF2.pt", DEFAULT_PERSONA] = 17
+    config = await plugin.prepare_runtime_config(
+        DuplexSessionConfig(), model_config=SimpleNamespace(model=str(tmp_path))
+    )
+    assert config["personaplex_prefill_slots"] == (17 if cached_prefill else 42)
+    plane = plugin.data_plane
 
     def project(request_id, tokens):
         completion = CompletionOutput(index=0, text="", token_ids=tokens[-1:], cumulative_logprob=None, logprobs=None)

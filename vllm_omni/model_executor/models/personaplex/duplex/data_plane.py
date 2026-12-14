@@ -26,8 +26,12 @@ class PersonaPlexDataPlaneSession(CumulativeAudioTextDataPlane):
         self._text_pieces: tuple[str, ...] | None = None
         self._text_offsets: dict[str, int] = {}
 
+    @property
+    def tokenizer_loaded(self) -> bool:
+        return self._text_pieces is not None
+
     def load_tokenizer(self, model_path: str) -> None:
-        if self._text_pieces is not None:
+        if self.tokenizer_loaded:
             return
         import sentencepiece
 
