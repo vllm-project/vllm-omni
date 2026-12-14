@@ -802,11 +802,6 @@ def _get_whisper_model(model_size: str) -> Any:
     return model
 
 
-# ``openai-whisper`` fetches its ``.pt`` checkpoints from the OpenAI CDN, which
-# an offline CI image cannot populate from its HF cache. Passing a HF repo id
-# (``org/name``) as ``model_size`` selects the transformers backend instead and
-# reuses the cached snapshot. HF's ``whisper-small`` is a conversion of the same
-# weights, so transcript similarity thresholds are unaffected.
 _HF_WHISPER_MODELS: dict[str, tuple[Any, Any]] = {}
 
 
@@ -888,27 +883,18 @@ def _whisper_transcribe_in_current_process(
     temperature_fallback: bool = False,
 ) -> tuple[str, str, float]:
     if _is_hf_whisper_model(model_size):
-        # transformers generate() has no openai-whisper temperature-fallback
-        # tuple, so temperature_fallback is intentionally ignored on this path.
         text = _hf_whisper_transcribe(output_path, model_size, language)
     else:
         model = _get_whisper_model(model_size)
         if temperature_fallback:
             import torch
 
-            # Seed only the isolated ASR worker. This keeps fallback sampling
-            # reproducible without modifying the model server or pytest RNG state.
-            # Load first: the first call constructs Whisper(dims) and draws from
-            # the CPU generator during nn init, so seeding before it would make
-            # the first fallback transcription differ from later cached ones.
             torch.manual_seed(WHISPER_TEMPERATURE_FALLBACK_SEED)
         text = model.transcribe(
             output_path,
             temperature=WHISPER_TEMPERATURE_FALLBACK if temperature_fallback else 0.0,
             word_timestamps=True,
             condition_on_previous_text=False,
-            # None keeps whisper's auto-detection. Do not default this to a
-            # language: callers include non-English audio tests.
             language=language,
         )["text"]
     device = _WHISPER_LOADED_DEVICE or "cpu"

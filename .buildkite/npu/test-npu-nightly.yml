@@ -278,8 +278,10 @@ steps:
           VLLM_WORKER_MULTIPROC_METHOD: spawn
           VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
           HF_TOKEN: "${HF_TOKEN}"
+          HF_HUB_OFFLINE: "1"
           VOXCPM2_TRANSCRIPT_MODEL: openai/whisper-small
         commands:
+          - python3 -c "from huggingface_hub import snapshot_download; print(snapshot_download('openai/whisper-small', local_files_only=True))"
           - pytest -s -v tests/e2e/online_serving/test_voxcpm2_tts.py -m 'slow and npu and A3 and tts' --run-level 'advanced_model'
 
       - label: ":full_moon: TTS · Perf Test"

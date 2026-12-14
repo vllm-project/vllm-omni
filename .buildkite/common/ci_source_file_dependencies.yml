@@ -1611,7 +1611,6 @@ source_file_dependencies:
     - tests/helpers/client.py
     - tests/helpers/stage_config.py
     - tests/helpers/media.py
-    # VoxCPM2 runs on Model Runner V2, so runner changes must run these jobs.
     - vllm_omni/platforms/npu/worker/npu_omni_v2_model_runner.py
     - vllm_omni/worker_v2/
 
