@@ -435,8 +435,8 @@ def test_talker_narrow_step_stays_within_short_bound_and_switches_past_512():
     positions = torch.arange(2 * frames)
     embeds = torch.zeros((2 * frames, 2), dtype=torch.float32)
 
-    def run_step(seq_lens: list[int], max_seq_len: int):
-        meta = FlashAttentionMetadata(
+    def make_meta(seq_lens: list[int], max_seq_len: int):
+        return FlashAttentionMetadata(
             num_actual_tokens=2 * frames,
             max_query_len=frames,
             query_start_loc=torch.tensor([0, frames, 2 * frames], dtype=torch.int32),
@@ -445,9 +445,13 @@ def test_talker_narrow_step_stays_within_short_bound_and_switches_past_512():
             block_table=torch.zeros((2, 32), dtype=torch.int32),
             slot_mapping=torch.arange(2 * frames),
         )
+
+    def run_step(seq_lens_a: list[int], max_a: int, seq_lens_b: list[int], max_b: int):
+        meta_a = make_meta(seq_lens_a, max_a)
+        meta_b = make_meta(seq_lens_b, max_b)
         context = SimpleNamespace(
-            attn_metadata={"a": meta},
-            slot_mapping={"a": meta.slot_mapping},
+            attn_metadata={"a": meta_a, "b": meta_b},
+            slot_mapping={"a": meta_a.slot_mapping, "b": meta_b.slot_mapping},
             cudagraph_runtime_mode=None,
         )
         step = begin_cuda_narrow_step(
@@ -462,15 +466,72 @@ def test_talker_narrow_step_stays_within_short_bound_and_switches_past_512():
         try:
             for frame in range(frames):
                 step.select(frame)
-                item = step.metadata["a"]
-                assert int(item.seq_lens.max()) <= item.max_seq_len
-                assert torch.equal(item.seq_lens, meta.seq_lens - (frames - 1) + frame)
+                for name, meta in (("a", meta_a), ("b", meta_b)):
+                    item = step.metadata[name]
+                    assert int(item.seq_lens.max()) <= item.max_seq_len
+                    assert torch.equal(item.seq_lens, meta.seq_lens - (frames - 1) + frame)
         finally:
             step.restore()
         return step
 
-    short_step = run_step([500, 512], 512)
+    short_step = run_step([500, 512], 512, [490, 512], 512)
     assert short_step.metadata["a"].max_seq_len == 512
-    long_step = run_step([512, 513], 513)
-    assert long_step is not short_step
+    assert short_step.metadata["b"].max_seq_len == 512
+    mixed_step = run_step([500, 512], 512, [500, 513], 513)
+    assert mixed_step is not short_step
+    assert mixed_step.metadata["a"].max_seq_len == 512
+    assert mixed_step.metadata["b"].max_seq_len == 4096
+    long_step = run_step([512, 513], 513, [512, 513], 513)
+    assert long_step is not mixed_step
     assert long_step.metadata["a"].max_seq_len == 4096
+    assert long_step.metadata["b"].max_seq_len == 4096
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("failure", ["warmup", "capture"])
+def test_framewise_first_frame_kv_rollback_recovers_exact_all_frame_writes(monkeypatch, failure):
+    frames = 4
+    state = _State()
+    narrow = _narrow(state, fake_cuda=True, frames=frames)
+    kv = torch.zeros((2, 1, 8, 1), dtype=torch.float32)
+    slots = torch.tensor([[0, 1, 2, 3], [8, 9, 10, 11]], dtype=torch.long)
+    tx = FlashAttentionKVTransaction({"layer": kv}, {"layer": slots})
+    cursor = torch.zeros((), dtype=torch.long)
+    attempted = False
+
+    def snapshot():
+        return state.snapshot(), tx.snapshot(first_frame_only=True), cursor.clone()
+
+    def restore(saved):
+        state.restore(saved[0])
+        tx.restore(saved[1])
+        cursor.copy_(saved[2])
+
+    def forward():
+        nonlocal attempted
+        step = int(cursor.item())
+        frame_slots = slots[:, step]
+        kv[frame_slots // 8, :, frame_slots % 8, :] += float(step + 1)
+        out = state.advance()
+        cursor.add_(1)
+        if not attempted and (
+            (failure == "warmup" and not cuda.in_capture) or (failure == "capture" and cuda.in_capture)
+        ):
+            attempted = True
+            raise RuntimeError(f"{failure} failed after frame-0 kv write")
+        return out
+
+    cuda = _FakeCUDA(monkeypatch, forward, failure)
+    narrow.run_fused(
+        forward,
+        state_key="framewise-kv",
+        snapshot=snapshot,
+        restore=restore,
+        framewise=True,
+    )
+    assert ("fused", "framewise-kv") in narrow.capture_failures
+    assert narrow.eager_calls == frames
+    assert int(cursor.item()) == frames
+    expected = torch.tensor([1.0, 2.0, 3.0, 4.0])
+    torch.testing.assert_close(kv[0, 0, :4, 0], expected)
+    torch.testing.assert_close(kv[1, 0, :4, 0], expected)

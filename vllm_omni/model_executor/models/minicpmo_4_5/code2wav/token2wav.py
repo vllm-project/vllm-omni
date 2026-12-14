@@ -200,8 +200,9 @@ def _cfm_pad_frames(
     RTF 1.317 -> 1.191 under otherwise identical conditions.
 
     The attention and CNN caches also advance by the padded width so their
-    shapes stay on the same grid. The streaming attention trim caps the
-    cache width at the prompt length plus the configured suffix.
+    shapes stay on the same grid; in practice that is bounded by the trim in
+    ``_decode_batch_once`` (the cache width saturates at ``prompt_len +
+    100``) rather than by the decoder's ``rand_noise`` capacity.
 
     Returns 0 when bucketing does not apply: the ragged valid-lengths path,
     graphs unavailable or already disabled by ``CFMGraphWrapper._disable``,
