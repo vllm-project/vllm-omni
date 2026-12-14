@@ -3449,7 +3449,7 @@ class TestBaseConfigInheritance:
         for path, expected in ((overlay, 0.7), (modified, 0.8)):
             deploy = _apply_platform_overrides(load_deploy_config(path), platform=platform)
             assert deploy.stages[0].gpu_memory_utilization == (0.6 if platform == "npu" else expected)
-            assert deploy.stages[0].engine_extras["enable_prefix_caching"] is (platform == "cuda")
+            assert deploy.stages[0].engine_extras["enable_prefix_caching"] is (platform in {"cuda", "npu"})
 
 
 class TestPlatformOverrides:
