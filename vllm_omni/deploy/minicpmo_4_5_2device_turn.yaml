@@ -1,0 +1,16 @@
+# MiniCPM-o 4.5 Turn on the two-device layout used by Ascend Nightly.
+base_config: minicpmo_4_5_2device.yaml
+session_mode: turn
+
+platforms:
+  npu:
+    stages:
+      - stage_id: 0
+        enable_prefix_caching: true
+        engine_extras:
+          additional_config:
+            enable_per_request_rope: false
+      - stage_id: 2
+        engine_extras:
+          additional_config:
+            code2wav_secondary_max_inflight: 12

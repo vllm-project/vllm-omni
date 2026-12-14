@@ -16,11 +16,15 @@ import hashlib
 import json
 import math
 import time
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
+import anyio
 import pybase64 as base64
 from vllm.logger import init_logger
 from websockets.exceptions import ConnectionClosed
@@ -41,7 +45,7 @@ from vllm_omni.benchmarks.duplex_session_inputs import (
 )
 
 if TYPE_CHECKING:
-    from vllm_omni.clients.realtime import RealtimeDuplexClient
+    from vllm_omni.clients.realtime import RealtimeDuplexClient, RealtimeEventCollector
 
 from .omni_duplex_eval_clock import extract_timed_chunks, extract_timed_sentences, has_response_chunks
 from .omni_duplex_eval_media import (
@@ -62,8 +66,19 @@ MIX_SOUNDTRACK = "soundtrack"
 MIX_MODES = (MIX_QUESTION, MIX_SOUNDTRACK)
 logger = init_logger(__name__)
 
+#: Session endpoints: ``/v1/realtime`` duplex, or OpenAI Live ``/v1/live/sessions``.
+BACKEND_REALTIME = "openai-realtime-duplex"
+BACKEND_LIVE = "openai-live"
+BACKENDS = (BACKEND_REALTIME, BACKEND_LIVE)
+
 _SERVER_TURN_SETTLE_S = 2.0
 _COMPLETION_SETTLE_S = 2.0
+# A Live session has no end-of-response event and MiniCPM-o emits nothing while
+# it listens, so output counts as drained after this much server silence.
+_LIVE_SETTLE_S = 5.0
+# One-shot capability probe: a hung server must not stall the run before its
+# per-request timeout applies.
+_LIVE_MODELS_TIMEOUT_S = 10.0
 #: Slack over the input duration when bounding a drain: the reply can
 #: legitimately outlast the clip (a 37 s soundtrack can answer for close to a minute).
 _DRAIN_SLACK_S = 120.0
@@ -73,6 +88,7 @@ _FINAL_ACK_TIMEOUT_S = 20.0
 # Same bound for the closing write path: the send itself has no deadline, so
 # this one has to cover the send too (see ``_close_duplex_session``).
 _FINAL_CLOSE_TIMEOUT_S = 20.0
+_ADMISSION_RETRY_WINDOW_S = 120.0
 # Optional session.stats fetch: the deadline covers the send as well as the reply.
 _SESSION_STATS_TIMEOUT_S = 5.0
 # How long a cancelled close may take to unwind before the transport goes down.
@@ -92,6 +108,7 @@ _INPUT_SLACK_S = 120.0
 _COMPLETION_ACTIVITY = frozenset(
     {
         "input_audio_buffer.committed",
+        "duplex.input.processed",
         "response.created",
         "response.done",
         "response.listen",
@@ -101,14 +118,11 @@ _COMPLETION_ACTIVITY = frozenset(
         "response.text.delta",
     }
 )
-# After the commit the client sends nothing but silence padding (the padded
-# path is only taken when the server does not drive turns), so a
-# `response.listen` from then on is the server acknowledging that padding
-# rather than the reply moving forward. Counting it lets every padded step
-# reset the quiet window and leaves each drain to end at its timeout
-# (measured against the real MiniCPM-o server: one listen per padded unit).
-# No runtime mode check is needed here: `responses_finished` is only reachable
-# through the padding path, which is selected when `server_turns` is false.
+# Padding produces one listen per unit, so counting every listen would keep
+# resetting the quiet window. A delayed listen may also belong to pre-commit
+# input: it cannot identify consumption of the committed unit. Servers that
+# advertise processing_required provide an item-correlated input.processed
+# event instead; that event does reset the quiet window.
 _DRAIN_ACTIVITY = _COMPLETION_ACTIVITY - {"response.listen"}
 
 
@@ -203,6 +217,23 @@ def _cached_response_mix(output: Path) -> str:
     return str(mix)
 
 
+def _cached_response_backend(output: Path) -> str:
+    """Return the backend recorded for an existing sample; missing metadata is Realtime."""
+    meta_path = output.with_name(output.stem + ".meta.json")
+    if not meta_path.exists():
+        return BACKEND_REALTIME
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"cannot read backend from {meta_path}: {exc}") from exc
+    if not isinstance(meta, dict):
+        raise ValueError(f"cannot read backend from {meta_path}: metadata must be a JSON object")
+    backend = meta.get("backend", BACKEND_REALTIME)
+    if backend not in BACKENDS:
+        raise ValueError(f"{meta_path} records unsupported backend={backend!r}")
+    return str(backend)
+
+
 def _cached_response_has_chunks(output: Path) -> bool:
     """Whether a cached response can be scored by chunk time.
 
@@ -224,7 +255,10 @@ def write_sample_result(result: GenerateSampleResult) -> None:
     meta_path = output.with_name(output.stem + ".meta.json")
     # Publish the judge-visible JSON last. A failed write cannot leave a partial
     # response that the evaluator would mistake for a complete sample.
-    meta_path.write_text(json.dumps(result.metadata, indent=2), encoding="utf-8")
+    metadata = dict(result.metadata)
+    if result.diagnostics:
+        metadata["diagnostics"] = result.diagnostics
+    meta_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     temporary = output.with_suffix(".json.part")
     try:
         response = {"sentences": result.timed_sentences, "chunks": result.timed_chunks}
@@ -342,6 +376,12 @@ def _session_stats_diagnostics(stats: object) -> dict[str, object]:
     return result
 
 
+def _event_error_code(event: dict[str, object]) -> str | None:
+    error = event.get("error")
+    code = error.get("code") if isinstance(error, dict) else event.get("code")
+    return code if isinstance(code, str) else None
+
+
 def _event_related_ids(event: dict[str, object]) -> tuple[str, ...]:
     ids: list[str] = []
     for key in ("related_event_id", "event_id"):
@@ -369,10 +409,15 @@ def _session_capabilities(client: RealtimeDuplexClient) -> dict[str, object]:
     return {}
 
 
-def _is_model_listen_decision(event: dict[str, object]) -> bool:
+def _response_metadata(event: dict[str, object]) -> dict[str, object]:
     response = event.get("response")
     metadata = response.get("metadata") if isinstance(response, dict) else event.get("metadata")
-    return isinstance(metadata, dict) and metadata.get("buffering") is not True and metadata.get("model_listen") is True
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def _is_model_listen_decision(event: dict[str, object]) -> bool:
+    metadata = _response_metadata(event)
+    return metadata.get("buffering") is not True and metadata.get("model_listen") is True
 
 
 def _event_response_id(event: dict[str, object]) -> str | None:
@@ -403,14 +448,15 @@ def _completion_activity(
     return sum(event.get("type") in activity_types for event in events[start:])
 
 
-def _completion_diagnostics(
-    events: list[dict[str, object]],
+def _completion_trace(
+    collector: RealtimeEventCollector,
     start: int,
     *,
-    response_ids: list[str],
-    stable_since: float,
+    server_turns: bool,
+    timeout_decisions: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Return a compact state trace for a drain timeout."""
+    events = collector.events
     committed_at = next(
         (index for index in range(start, len(events)) if events[index].get("type") == "input_audio_buffer.committed"),
         None,
@@ -440,50 +486,165 @@ def _completion_diagnostics(
             created_after.add(response_id)
         if index < start or not isinstance(event_type, str):
             continue
-        if event_type in _COMPLETION_ACTIVITY:
+        if (
+            event_type == "error"
+            or event_type in _COMPLETION_ACTIVITY
+            or (server_turns and event_type.startswith(("input_audio_buffer.", "response.")))
+        ):
             event_type_counts[event_type] = event_type_counts.get(event_type, 0) + 1
         if event_type not in {
+            "error",
+            "input_audio_buffer.speech_started",
+            "input_audio_buffer.speech_stopped",
             "input_audio_buffer.committed",
+            "duplex.input.processed",
             "response.created",
             "response.done",
             "response.listen",
         }:
             continue
         row: dict[str, object] = {"type": event_type}
+        if event_type == "error":
+            row["error_code"] = _event_error_code(event)
+        if event_type in {"input_audio_buffer.committed", "duplex.input.processed"}:
+            details = event.get("event")
+            if isinstance(details, dict):
+                for key in ("epoch", "item_id", "processing_required", "model_listen", "model_turn_id", "response_id"):
+                    if key in details:
+                        row[key] = details[key]
+        if (
+            event_type.startswith("input_audio_buffer.") or event_type == "duplex.input.processed"
+        ) and "item_id" in event:
+            row["item_id"] = event["item_id"]
         if response_id is not None:
             row["response_id"] = response_id
         status = _response_status(event)
         if status is not None:
             row["response_status"] = status
         if event_type == "response.listen":
-            response = event.get("response")
-            metadata = response.get("metadata") if isinstance(response, dict) else event.get("metadata")
-            if isinstance(metadata, dict):
+            metadata = _response_metadata(event)
+            if metadata:
                 row["model_listen"] = metadata.get("model_listen")
                 row["buffering"] = metadata.get("buffering")
         state_events.append(row)
-    known_response_ids = sorted(set(response_ids))
-    quiet_for_s = max(0.0, time.monotonic() - stable_since)
+    known_response_ids = sorted(set(collector.response_ids))
+    unfinished = sorted(set(known_response_ids) - finished)
+    if timeout_decisions is not None:
+        last_error = next((row["error_code"] for row in reversed(state_events) if row["type"] == "error"), None)
+        model_error_index = collector.last_unanswered_model_error
+        model_error = _event_error_code(events[model_error_index]) if model_error_index >= 0 else None
+        logger.warning(
+            "duplex drain timeout state: %s",
+            json.dumps(
+                {
+                    **timeout_decisions,
+                    "unfinished_response_count": len(unfinished),
+                    "unfinished_response_ids": [item[:48] for item in unfinished[:3]],
+                    "last_error_code": last_error[:80] if isinstance(last_error, str) else None,
+                    "last_unanswered_model_error_code": model_error[:80] if model_error else None,
+                    "recent_event_types": [row["type"] for row in state_events[-5:]],
+                }
+            ),
+        )
     return {
+        **(timeout_decisions or {}),
         "committed_observed": committed_at is not None,
         "open_response_ids_at_commit": sorted(created_before - finished_before),
         "created_response_ids_after_commit": sorted(created_after),
         "response_ids": known_response_ids,
-        "unfinished_response_ids": sorted(set(known_response_ids) - finished),
-        "quiet_for_s": quiet_for_s,
-        "settle_required_s": _COMPLETION_SETTLE_S,
-        "quiet_window_satisfied": quiet_for_s >= _COMPLETION_SETTLE_S,
-        "normal_terminal_decision": _residual_unit_decided(events, start),
-        "settled_silence_terminal_decision": _residual_unit_decided(events, start, settled_silence_is_terminal=True),
+        "unfinished_response_ids": unfinished,
         "completion_event_type_counts": event_type_counts,
         "completion_state_events": state_events,
     }
 
 
+def _processed_commit_finished(
+    events: list[dict[str, object]],
+    committed_at: int,
+    item_id: object,
+    epoch: object,
+    *,
+    last_unanswered_error: int,
+    settled_silence_is_terminal: bool,
+) -> bool:
+    """Wait for the committed unit and, if it spoke, its downstream response."""
+    if not isinstance(item_id, str) or not item_id:
+        raise ValueError("processing_required commit is missing its item_id")
+    created: dict[str, object] = {}
+    open_responses: set[str] = set()
+    created_after: set[str] = set()
+    processed = None
+    decision_from = committed_at
+    failed_response = False
+    reply_finished = False
+    for index, event in enumerate(events):
+        kind = event.get("type")
+        if kind == "response.created":
+            response_id = _event_response_id(event)
+            if response_id is not None:
+                open_responses.add(response_id)
+                native = _response_metadata(event).get("duplex_event")
+                if isinstance(native, dict) and native.get("epoch") == epoch:
+                    created[response_id] = native.get("model_turn_id")
+                if index > committed_at:
+                    created_after.add(response_id)
+        elif kind == "duplex.input.processed" and index > committed_at and processed is None:
+            details = event.get("event")
+            if isinstance(details, dict) and details.get("item_id") == item_id and details.get("epoch") == epoch:
+                processed = details
+                decision_from = index
+        elif kind == "response.listen" and processed is not None and processed.get("response_id") is None:
+            metadata = _response_metadata(event)
+            runtime = metadata.get("vllm_omni")
+            if (
+                metadata.get("reason") in ("model_turn_completed_without_output", "continuation_limit")
+                and _event_response_id(event) is None
+                and metadata.get("epoch") == epoch
+                and isinstance(runtime, dict)
+                and processed.get("model_turn_id") is not None
+                and runtime.get("model_turn_id") == processed["model_turn_id"]
+            ):
+                reply_finished = True
+        elif kind == "response.done":
+            response_id = _event_response_id(event)
+            status = _response_status(event)
+            if status == "failed" and index > committed_at:
+                failed_response = True
+            if response_id is None:
+                continue
+            open_responses.discard(response_id)
+            if processed is not None and status != "cancelled":
+                turn = processed.get("model_turn_id")
+                bound_id = processed.get("response_id")
+                if bound_id is not None:
+                    reply_finished |= response_id == bound_id
+                elif turn is not None:
+                    reply_finished |= created.get(response_id) == turn
+                else:
+                    # Older processing acknowledgements do not identify a model turn.
+                    reply_finished |= response_id in created_after
+    if open_responses:
+        return False
+    if settled_silence_is_terminal and last_unanswered_error > decision_from:
+        return True
+    if processed is None:
+        return settled_silence_is_terminal and failed_response
+    return processed.get("model_listen") is True or reply_finished
+
+
 def _residual_unit_decided(
-    events: list[dict[str, object]], start: int, *, settled_silence_is_terminal: bool = False
+    events: list[dict[str, object]],
+    start: int,
+    *,
+    settled_silence_is_terminal: bool = False,
+    last_unanswered_error: int = -1,
 ) -> bool:
     """Whether the unit flushed by the commit has decided.
+
+    A processing_required commit must receive an item- and epoch-matched
+    input.processed event. Earlier listens or replies can belong to queued
+    input, even when they reach the client after the commit acknowledgement.
+    Deferred commits and legacy servers use the event-order fallback below.
 
     A response created before ``input_audio_buffer.committed`` is the in-flight
     reply. Ending it normally promotes the residual unit, so that ``response.done``
@@ -502,6 +663,17 @@ def _residual_unit_decided(
     )
     if committed_at is None:
         return False
+    committed = events[committed_at]
+    commit_details = committed.get("event")
+    if isinstance(commit_details, dict) and commit_details.get("processing_required") is True:
+        return _processed_commit_finished(
+            events,
+            committed_at,
+            committed.get("item_id"),
+            commit_details.get("epoch"),
+            last_unanswered_error=last_unanswered_error,
+            settled_silence_is_terminal=settled_silence_is_terminal,
+        )
     created: set[str] = set()
     finished: set[str] = set()
     for event in events[:committed_at]:
@@ -551,6 +723,10 @@ def _residual_unit_decided(
         if event_type == "response.listen" and finished_open >= open_at_commit and _is_model_listen_decision(event):
             return True
     if settled_silence_is_terminal:
+        # A data-plane error has no input ID. A deferred or legacy commit can
+        # still produce a reply after another unit fails and the socket goes quiet.
+        if last_unanswered_error > committed_at:
+            return True
         if created_after and cancelled_after >= created_after:
             return True
         if bool(open_at_commit) and finished_open >= open_at_commit and not created_after:
@@ -563,22 +739,6 @@ def _residual_unit_decided(
         and not promotes_residual
         and not created_after
     )
-
-
-async def _wait_for_server_turns(client: RealtimeDuplexClient, *, timeout_s: float) -> None:
-    """Wait until no server-detected speech or response is open and turns are quiet."""
-    deadline = time.monotonic() + timeout_s
-    activity = turn_activity_count(client.events.events)
-    stable_since = time.monotonic()
-    while time.monotonic() < deadline:
-        client.raise_if_reader_stopped()
-        current = turn_activity_count(client.events.events)
-        if current != activity:
-            activity, stable_since = current, time.monotonic()
-        if not server_turns_pending(client.events.events) and time.monotonic() - stable_since >= _SERVER_TURN_SETTLE_S:
-            return
-        await asyncio.sleep(0.05)
-    raise TimeoutError("Timed out waiting for server-detected turns to finish")
 
 
 def _consume_task_exception(task: asyncio.Task) -> None:
@@ -725,6 +885,98 @@ async def _commit_clip_then_pad(client, period_ms: int, stop: asyncio.Event) -> 
     return asyncio.create_task(_pad_silence_until_stopped(client, period_ms, stop)), commit_timeout
 
 
+@dataclass
+class AdmissionMetrics:
+    retry_count: int = 0
+    wait_ms: float = 0.0
+
+
+@asynccontextmanager
+async def _admitted_session(
+    url: str,
+    model: str,
+    additional_headers: dict[str, str] | None,
+    *,
+    admission: AdmissionMetrics | None = None,
+    **session_options: Any,
+) -> AsyncIterator[RealtimeDuplexClient]:
+    """Wait for a released slot when the server explicitly rejects the open."""
+    from vllm_omni.clients.duplex import DuplexProtocolError
+    from vllm_omni.clients.realtime import RealtimeDuplexClient
+
+    async with AsyncExitStack() as session:
+        # Bound connect, configure and retry backoff together. Once admitted,
+        # streaming the clip has its own deadlines.
+        started = time.monotonic()
+        try:
+            with anyio.fail_after(_ADMISSION_RETRY_WINDOW_S):
+                while True:
+                    client = await session.enter_async_context(
+                        RealtimeDuplexClient(url, additional_headers=additional_headers)
+                    )
+                    try:
+                        await client.configure(model, **session_options)
+                    except (ConnectionError, DuplexProtocolError, TimeoutError):
+                        events = client.events.events
+                        capacity_rejected = any(
+                            event.get("type") == "error"
+                            and isinstance(error := event.get("error"), dict)
+                            and error.get("code") == "resource_exhausted"
+                            and error.get("retryable") is True
+                            for event in events
+                        )
+                        if not capacity_rejected or any(e.get("type") == "session.created" for e in events):
+                            raise
+                    else:
+                        break
+                    await session.aclose()
+                    await asyncio.sleep(1.0)
+                    logger.debug("DuplexEval session admission is at capacity; retrying before sending input")
+                    if admission is not None:
+                        admission.retry_count += 1
+        finally:
+            if admission is not None:
+                admission.wait_ms += (time.monotonic() - started) * 1000
+        yield client
+
+
+def _served_model_root(url: str, model: str, additional_headers: dict[str, str] | None) -> str | None:
+    """Resolve a served model id to the checkpoint path the server loaded.
+
+    ``/v1/models`` reports the client-facing ``--served-model-name`` as ``id``
+    and the loaded checkpoint as ``root`` (vLLM's ``BaseModelPath.model_path``),
+    so an alias such as ``voice`` does not hide the model family from the Live
+    capability checks. An empty ``model`` selects the server default, which is
+    the first card.
+    """
+    import urllib.request
+
+    parts = urlsplit(url)
+    scheme = {"ws": "http", "wss": "https"}.get(parts.scheme, parts.scheme)
+    if scheme not in {"http", "https"} or not parts.netloc:
+        raise ValueError(f"Unsupported server URL: {url!r}")
+    request = urllib.request.Request(
+        urlunsplit((scheme, parts.netloc, "/v1/models", "", "")),
+        headers=dict(additional_headers or {}),
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=_LIVE_MODELS_TIMEOUT_S) as response:
+            payload = json.load(response)
+    except (OSError, ValueError) as exc:
+        # The session connect below reports a dead or non-conforming server;
+        # the requested name remains the best available capability signal.
+        logger.warning("DuplexEval: could not resolve served model %r via /v1/models: %s", model, exc)
+        return None
+    cards = payload.get("data") if isinstance(payload, dict) else None
+    for card in cards or []:
+        if not isinstance(card, dict):
+            continue
+        if not model or card.get("id") == model:
+            root = card.get("root")
+            return str(root) if root else None
+    return None
+
+
 async def generate_sample(
     sample: DuplexSample,
     *,
@@ -745,6 +997,9 @@ async def generate_sample(
     extra_body: dict[str, object] | None = None,
     instructions: str | None = DEFAULT_INSTRUCTIONS,
     turn_detection: str = TURN_DETECTION_NONE,
+    admission: AdmissionMetrics | None = None,
+    backend: str = BACKEND_REALTIME,
+    voice: str | None = None,
 ) -> GenerateSampleResult:
     """Generate one sample's timed sentences and collect duplex session metrics.
 
@@ -753,15 +1008,16 @@ async def generate_sample(
     ``duplex_metrics.json``; they are not written into meta.
     ``server_vad`` uses one detector frame per append, overriding the native
     ``unit_ms`` setting while keeping the decoded video samples unchanged.
-    An existing sample is reused only when its metadata records the same ``mix``
-    and, for proactive-reminder samples, the response carries ``chunks``.
-    Metadata written before mix was recorded counts as ``question``. RTD only
-    reads sentences, so its bare sentence lists are still reused.
+    An existing sample is reused only when its metadata records the same
+    ``backend`` and ``mix`` and, for proactive-reminder samples, the response
+    carries ``chunks``. Metadata written before these fields were recorded
+    counts as Realtime and ``question``. RTD only reads sentences, so its bare
+    sentence lists are still reused.
     """
     # The CLI imports this module while composing the server. Load client
     # libraries only when a benchmark session actually runs.
     from vllm_omni.clients.duplex import PCM16_BYTES_PER_SAMPLE, PCM16_SAMPLE_RATE, wait_for_condition
-    from vllm_omni.clients.realtime import RealtimeDuplexClient, build_realtime_url
+    from vllm_omni.clients.realtime import build_realtime_url
 
     if pace not in {"realtime", "as-fast-as-possible"}:
         raise ValueError("pace must be realtime or as-fast-as-possible")
@@ -769,11 +1025,34 @@ async def generate_sample(
         raise ValueError(f"turn_detection must be one of {TURN_DETECTION_MODES}")
     if mix not in MIX_MODES:
         raise ValueError(f"mix must be one of {MIX_MODES}")
+    if backend not in BACKENDS:
+        raise ValueError(f"backend must be one of {BACKENDS}")
+    if backend == BACKEND_LIVE:
+        if turn_detection != TURN_DETECTION_NONE:
+            raise ValueError("Live sessions use the model's native turn-taking; turn_detection must be 'none'")
+        if ref_audio is not None or (prepared is not None and prepared.ref_audio is not None):
+            raise ValueError("Live sessions select a voice by name; ref_audio is not supported")
+        served_root = None
+        if "personaplex" not in model.lower():
+            served_root = await asyncio.to_thread(_served_model_root, url, model, additional_headers)
+        if any("personaplex" in identity.lower() for identity in (model, served_root or "")):
+            raise ValueError(
+                "PersonaPlex Live sessions return no output transcripts, so Omni-DuplexEval cannot score them; "
+                "use --backend openai-realtime-duplex for PersonaPlex quality evaluation"
+            )
+    elif voice is not None:
+        raise ValueError("voice is only supported by the Live backend")
     server_turns = turn_detection == TURN_DETECTION_SERVER_VAD
     if server_turns and pace != "realtime":
         raise ValueError("server_vad requires pace='realtime' to preserve turn and playback timing")
     output = Path(output_root) / sample.split / f"{sample.id}.json"
     if not defer_artifacts and output.exists() and not overwrite:
+        cached_backend = _cached_response_backend(output)
+        if cached_backend != backend:
+            raise ValueError(
+                f"existing response {output} was generated with backend={cached_backend!r}, not {backend!r}; "
+                "pass --overwrite or choose another response directory"
+            )
         cached_mix = _cached_response_mix(output)
         if cached_mix != mix:
             raise ValueError(
@@ -797,6 +1076,23 @@ async def generate_sample(
         )
     if not math.isfinite(prepared.duration) or prepared.duration < 0:
         raise ValueError("video duration must be finite and nonnegative")
+    if backend == BACKEND_LIVE:
+        return await _generate_live_sample(
+            sample,
+            output=output,
+            prepared=prepared,
+            url=url,
+            model=model,
+            voice=voice,
+            instructions=instructions,
+            fps=fps,
+            mix=mix,
+            pace=pace,
+            clock=clock,
+            unit_ms=unit_ms,
+            defer_artifacts=defer_artifacts,
+            additional_headers=additional_headers,
+        )
     # Short instruction audio must not cut off the clip's remaining frames.
     # Pad before adding VAD silence or reserving a residual unit for commit.
     video_bytes = math.ceil(prepared.duration * PCM16_SAMPLE_RATE) * PCM16_BYTES_PER_SAMPLE
@@ -805,9 +1101,6 @@ async def generate_sample(
         # No final commit: trailing silence lets the VAD close the last turn.
         pcm += bytes(round(SERVER_VAD_TAIL_S * PCM16_SAMPLE_RATE) * PCM16_BYTES_PER_SAMPLE)
     realtime = pace == "realtime"
-    client = RealtimeDuplexClient(
-        build_realtime_url(url, model, autostart=False), additional_headers=additional_headers
-    )
     response_done = False
     drain_timeout = None
     drain_timeout_state: dict[str, object] | None = None
@@ -822,19 +1115,24 @@ async def generate_sample(
     stats_event_id: str | None = None
     input_committed = False
     stream_start: float | None = None
+    input_duration_s: float | None = None
     if collect_stage_metrics:
         extra_body = {**(extra_body or {}), "return_stage_metrics": True}
-    async with client:
-        await client.configure(
-            model,
-            ref_audio=prepared.ref_audio,
-            instructions=instructions,
-            extra_body=extra_body,
-            auto_response=not server_turns,
-            turn_detection=session_turn_detection(turn_detection),
-            # Use the deployment default; a text-only deployment rejects audio.
-            modalities=None,
-        )
+    if admission is None:
+        admission = AdmissionMetrics()
+    async with _admitted_session(
+        build_realtime_url(url, model, autostart=False),
+        model,
+        additional_headers,
+        admission=admission,
+        ref_audio=prepared.ref_audio,
+        instructions=instructions,
+        extra_body=extra_body,
+        auto_response=not server_turns,
+        turn_detection=session_turn_detection(turn_detection),
+        # Use the deployment default; a text-only deployment rejects audio.
+        modalities=None,
+    ) as client:
         frame_transport = select_frame_transport(_session_capabilities(client))
         if not server_turns:
             from vllm_omni.clients.duplex import chunk_period_ms, has_residual_model_unit
@@ -856,6 +1154,8 @@ async def generate_sample(
             else None
         )
         ack_task = asyncio.create_task(_ack_playback(client))
+        if not realtime:
+            input_duration_s = len(pcm) / (PCM16_SAMPLE_RATE * PCM16_BYTES_PER_SAMPLE)
         try:
             stream_start = time.monotonic()
             # The input rides the session socket: bound it over the clip's own
@@ -878,71 +1178,80 @@ async def generate_sample(
                 logger.warning("DuplexEval: input stalled for sample %s: %s", sample.id, exc)
 
             commit_from = len(client.events.events)
-            seen_activity = 0
+            seen_activity = (0, -1)
             stable_since = time.monotonic()
+            settle_s = _SERVER_TURN_SETTLE_S if server_turns else _COMPLETION_SETTLE_S
+
+            def terminal_decision(*, settled_silence_is_terminal: bool = False) -> bool:
+                if server_turns:
+                    return not server_turns_pending(client.events.events)
+                return _residual_unit_decided(
+                    client.events.events,
+                    commit_from,
+                    last_unanswered_error=client.events.last_unanswered_model_error,
+                    settled_silence_is_terminal=settled_silence_is_terminal,
+                )
 
             def responses_finished(*, settled_silence_is_terminal: bool = False) -> bool:
-                # The residual unit decides after input_audio_buffer.committed.
-                # A reply that was already open only promotes that unit when it
-                # completes, and Stage1 can still open a response afterwards.
-                # Either ending waits until this activity has been quiet.
                 nonlocal seen_activity, stable_since
                 client.raise_if_reader_stopped()
                 events = client.events.events
-                # The drain wait runs after the commit, where 'none' mode only
-                # streams silence padding; the server's per-unit listens must
-                # not reset the quiet window (see _DRAIN_ACTIVITY).
-                activity = _completion_activity(events, commit_from, activity_types=_DRAIN_ACTIVITY)
+                activity = (
+                    turn_activity_count(events)
+                    if server_turns
+                    else _completion_activity(events, commit_from, activity_types=_DRAIN_ACTIVITY),
+                    client.events.last_unanswered_model_error,
+                )
                 if activity != seen_activity:
                     seen_activity, stable_since = activity, time.monotonic()
-                if not all(client.events.response_is_done(response_id) for response_id in client.events.response_ids):
+                if not server_turns and not client.events.all_responses_done:
                     return False
-                if time.monotonic() - stable_since < _COMPLETION_SETTLE_S:
+                if time.monotonic() - stable_since < settle_s:
                     return False
-                return _residual_unit_decided(
-                    events,
-                    commit_from,
-                    settled_silence_is_terminal=settled_silence_is_terminal,
-                )
+                return terminal_decision(settled_silence_is_terminal=settled_silence_is_terminal)
 
             silence_stop = asyncio.Event()
             silence_task: asyncio.Task[None] | None = None
 
             try:
-                if server_turns:
-                    await _wait_for_server_turns(client, timeout_s=_drain_timeout_s(prepared.duration))
-                    response_done = client.events.count("response.done") > 0
-                else:
+                if not server_turns:
                     silence_task, commit_timeout = await _commit_clip_then_pad(client, period_ms, silence_stop)
                     input_committed = commit_timeout is None
-                    await wait_for_condition(
-                        responses_finished,
-                        timeout_s=_drain_timeout_s(prepared.duration),
-                        label="response.done",
-                    )
-                    response_done = True
+                await wait_for_condition(
+                    responses_finished,
+                    timeout_s=_drain_timeout_s(prepared.duration),
+                    label="server-detected turns to finish" if server_turns else "response.done",
+                )
+                response_done = not server_turns or client.events.count("response.done") > 0
             except TimeoutError as exc:
                 # Finishing the in-flight reply can promote another response,
                 # so it cannot end the normal wait. Once the entire drain
                 # window has elapsed, accept settled terminal silence only when
                 # every created response is done and the usual quiet window
                 # still holds.
-                if not server_turns and responses_finished(settled_silence_is_terminal=True):
+                drain_finished = responses_finished(settled_silence_is_terminal=True)
+                if drain_finished and not server_turns:
                     response_done = True
                 else:
                     drain_timeout = str(exc)
-                    drain_timeout_state = _completion_diagnostics(
-                        client.events.events,
-                        commit_from,
-                        response_ids=client.events.response_ids,
-                        stable_since=stable_since,
+                    quiet_for_s = max(0.0, time.monotonic() - stable_since)
+                    drain_timeout_state = _completion_trace(
+                        client.events,
+                        0 if server_turns else commit_from,
+                        server_turns=server_turns,
+                        timeout_decisions={
+                            "sample_id": sample.id,
+                            "split": sample.split,
+                            "quiet_for_s": quiet_for_s,
+                            "settle_required_s": settle_s,
+                            "quiet_window_satisfied": quiet_for_s >= settle_s,
+                            "normal_terminal_decision": terminal_decision(),
+                            "settled_silence_terminal_decision": None
+                            if server_turns
+                            else terminal_decision(settled_silence_is_terminal=True),
+                        },
                     )
                     drain_timeout_event_count = len(client.events.events)
-                    # No artifacts survive a drain timeout, so the trace has to reach the log.
-                    logger.warning(
-                        "duplex drain timeout state: %s",
-                        json.dumps(drain_timeout_state, default=str)[:4000],
-                    )
             finally:
                 if silence_task is not None:
                     silence_stop.set()
@@ -958,6 +1267,12 @@ async def generate_sample(
                         # padding path and must surface instead of silently
                         # looking like a drain timeout.
                         pass
+            # After an unanswered error, only an observed decision can mark the
+            # input complete. Settled silence at the deadline just ends the wait.
+            if client.events.model_failed_without_response and (
+                server_turns or not _residual_unit_decided(client.events.events, commit_from)
+            ):
+                response_done = False
         finally:
             ack_task.cancel()
             await _bounded_ack_join(ack_task)
@@ -992,11 +1307,10 @@ async def generate_sample(
         events = list(client.events.events)
         collector = client.events
     if drain_timeout_state is not None:
-        drain_timeout_state["completion_state_events_after_timeout"] = _completion_diagnostics(
-            events,
+        drain_timeout_state["completion_state_events_after_timeout"] = _completion_trace(
+            collector,
             drain_timeout_event_count,
-            response_ids=client.events.response_ids,
-            stable_since=time.monotonic(),
+            server_turns=server_turns,
         )["completion_state_events"]
     timed = [sentence.as_dict() for sentence in extract_timed_sentences(events, clock=clock)]
     chunks = [chunk.as_dict() for chunk in extract_timed_chunks(events, clock=clock)]
@@ -1009,8 +1323,11 @@ async def generate_sample(
         "fps": fps,
         "unit_ms": unit_ms,
         "model": model,
+        "backend": BACKEND_REALTIME,
         "turn_detection": turn_detection,
         "frame_transport": frame_transport,
+        "admission_retry_count": admission.retry_count,
+        "admission_wait_ms": admission.wait_ms,
         "instructions": instructions,
         "response_done": response_done,
         "input_committed": input_committed,
@@ -1030,13 +1347,13 @@ async def generate_sample(
         stream_start=stream_start if stream_start is not None else 0.0,
         session_id=sample.id,
         session_stats=session_stats,
+        input_duration_s=input_duration_s,
     )
     errors = []
     # Server-side failures are recorded apart from the timeouts below, which are
     # folded into ``error``: a retry policy must tell a reported failure from a stall.
     for event in client.events.errors():
-        error = event.get("error")
-        code = error.get("code") if isinstance(error, dict) else event.get("code")
+        code = _event_error_code(event)
         if _correlates_to_request(event, stats_event_id):
             session_stats_errors.append(str(event))
             continue
@@ -1087,6 +1404,130 @@ async def generate_sample(
         output_tokens=bundle.output_tokens,
         audio_bytes=len(client.events.audio_bytes()),
         audio_sample_rate=client.events.output_sample_rate_hz,
+        error="; ".join(errors),
+    )
+    if not defer_artifacts:
+        write_sample_result(result)
+    return result
+
+
+def _pad_pcm16_to_whole_units(
+    pcm: bytes,
+    unit_ms: int,
+    *,
+    bytes_per_sample: int,
+    sample_rate_hz: int,
+) -> bytes:
+    """Zero-pad the final partial input unit so the server commits it."""
+    if unit_ms <= 0:
+        return pcm
+    unit_bytes = sample_rate_hz * bytes_per_sample * unit_ms // 1000
+    remainder = len(pcm) % unit_bytes
+    if not remainder:
+        return pcm
+    return pcm + b"\x00" * (unit_bytes - remainder)
+
+
+async def _generate_live_sample(
+    sample: DuplexSample,
+    *,
+    output: Path,
+    prepared: PreparedSample,
+    url: str,
+    model: str,
+    voice: str | None,
+    instructions: str | None,
+    fps: float,
+    mix: str,
+    pace: str,
+    clock: str,
+    unit_ms: int,
+    defer_artifacts: bool,
+    additional_headers: dict[str, str] | None,
+) -> GenerateSampleResult:
+    """One sample over ``/v1/live/sessions``: the clip's audio in, no commit, drain on silence.
+
+    Live is audio-only, so the clip's video frames are not sent.
+    """
+    from vllm_omni.benchmarks.duplex_session_metrics import collect_duplex_session_metrics
+    from vllm_omni.clients.duplex import PCM16_BYTES_PER_SAMPLE, PCM16_SAMPLE_RATE
+    from vllm_omni.clients.live import LiveClient
+
+    realtime = pace == "realtime"
+    pcm = prepared.pcm
+    input_duration_s = len(pcm) / (PCM16_SAMPLE_RATE * PCM16_BYTES_PER_SAMPLE)
+    # A Live session advances only on whole input units. A partial final unit
+    # would never reach the model before the session closes, so a short
+    # question clip would be scored as if the model heard nothing.
+    pcm = _pad_pcm16_to_whole_units(
+        pcm,
+        unit_ms,
+        bytes_per_sample=PCM16_BYTES_PER_SAMPLE,
+        sample_rate_hz=PCM16_SAMPLE_RATE,
+    )
+    client = LiveClient(url, sample_rate_hz=PCM16_SAMPLE_RATE, additional_headers=additional_headers)
+    drained = False
+    drain_timeout = None
+    close_timeout = None
+    stream_start: float | None = None
+    async with client:
+        await client.start(model, instructions=instructions, voice=voice)
+        stream_start = time.monotonic()
+        await client.stream_pcm16(pcm, chunk_ms=unit_ms, realtime=realtime)
+        try:
+            await client.wait_quiet(settle_s=_LIVE_SETTLE_S, timeout_s=max(20.0, prepared.duration + 20.0))
+            drained = not client.closed_by_server
+        except TimeoutError as exc:
+            drain_timeout = str(exc)
+        try:
+            await client.close(timeout_s=20.0)
+        except TimeoutError:
+            close_timeout = "Timed out waiting for session.closed"
+    events = list(client.events.events)
+    timed = [sentence.as_dict() for sentence in extract_timed_sentences(events, clock=clock)]
+    chunks = [chunk.as_dict() for chunk in extract_timed_chunks(events, clock=clock)]
+    meta = {
+        "id": sample.id,
+        "split": sample.split,
+        "clock": clock if realtime else "invalid",
+        "pace": pace,
+        "mix": mix,
+        "fps": fps,
+        "unit_ms": unit_ms,
+        "model": model,
+        "backend": BACKEND_LIVE,
+        "turn_detection": TURN_DETECTION_NONE,
+        "frame_transport": None,
+        "instructions": instructions,
+        "voice": voice,
+        "live_session_id": client.session_id,
+        "response_done": drained,
+        "drain_timeout": drain_timeout,
+        "close_timeout": close_timeout,
+        "close_code": client.close_code,
+        "ref_audio_sha256": None,
+    }
+    bundle = collect_duplex_session_metrics(
+        client.events,
+        stream_start=stream_start if stream_start is not None else 0.0,
+        session_id=sample.id,
+        stream_response_ids=[client.stream_id],
+        input_duration_s=None if realtime else input_duration_s,
+    )
+    errors = [str(event) for event in client.errors()]
+    if client.closed_by_server:
+        errors.append(f"Live session closed by the server (close code {client.close_code})")
+    errors.extend(str(error) for error in (drain_timeout, close_timeout) if error)
+    result = GenerateSampleResult(
+        output=output,
+        request_metrics=[_with_sample_identity(metric, sample) for metric in bundle.request_metrics],
+        session_metrics=_with_sample_identity(bundle.session_metrics, sample),
+        timed_sentences=timed,
+        timed_chunks=chunks,
+        metadata=meta,
+        output_tokens=bundle.output_tokens,
+        audio_bytes=len(client.audio_bytes()),
+        audio_sample_rate=client.sample_rate_hz,
         error="; ".join(errors),
     )
     if not defer_artifacts:

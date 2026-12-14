@@ -23,6 +23,7 @@ from tests.dfx.reliability.scenarios import (
 )
 from tests.dfx.reliability.test_minicpmo_4_5 import MiniCPMO45
 from tests.helpers.mark import hardware_marks
+from vllm_omni.platforms import current_omni_platform
 
 _DEPLOY_DIR = Path(__file__).resolve().parents[3] / "vllm_omni" / "deploy"
 _NATIVE_CHAT_TEMPLATE = (
@@ -84,11 +85,11 @@ def test_replica_crash_at_exit(omni_server_function, online_client_function) -> 
     ReplicaCrashAtExit().run(MODEL, omni_server_function, online_client_function)
 
 
-@launch_scenario_params(
-    MODEL,
-    ReplicaCrashAtLaunch,
-    skip_reason="Replica crash aborts startup: https://github.com/vllm-project/vllm-omni/issues/10378",
+@pytest.mark.skipif(
+    not current_omni_platform.is_cuda(),
+    reason="Startup replica fault validated on CUDA only: https://github.com/vllm-project/vllm-omni/issues/10378",
 )
+@launch_scenario_params(MODEL, ReplicaCrashAtLaunch)
 def test_replica_crash_at_launch(launch_params) -> None:
     """Kill a stage-1 replica before readiness; require the original instance to serve."""
     ReplicaCrashAtLaunch().run(MODEL, launch_params)
