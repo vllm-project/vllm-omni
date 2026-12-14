@@ -51,6 +51,7 @@ from .graphs import (
     _euler_timeline,
     _format_memory_delta,
     _materialize_att_rows,
+    _materialize_replay_rows,
     _memory_snapshot,
     _pack_att_cache,
     _packed_att_buffer,
@@ -2188,7 +2189,7 @@ class BatchedToken2Wav(nn.Module):
         assert discard_rows is not None
         segmented_input = att_rows is not None and any(isinstance(row, SegmentedAttCache) for row in att_rows)
         if att_rows is not None:
-            att_rows = [row.materialize() if isinstance(row, ResidentAttCache) else row for row in att_rows]
+            att_rows = _materialize_replay_rows(att_rows, keep_streaming=False)
         if row_offsets is not None:
             offset = max(row_offsets)
         if row_offsets is not None and len(set(row_offsets)) > 1 and not segmented_input:
