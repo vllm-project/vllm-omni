@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from typing import Any
+
 import pytest
 import torch
 import torch.nn as nn
@@ -430,18 +432,17 @@ def test_flashinfer_fa2_configs_fullgraph_eager_agreement(
 
 
 @pytest.mark.cpu
-@pytest.mark.parametrize(
-    ("options", "error"),
-    [
-        ({"flashinfer_backend": ""}, "nonempty"),
-        ({"flashinfer_backend": 42}, "nonempty"),
-        ({"flashinfer_backend": "fa2", "k_block_size": 4}, "block sizes"),
-    ],
-)
-def test_flashinfer_strategy_rejects_unsupported_options(options, error):
-    spec = AttentionSpec(backend="FLASHINFER_ATTN", quant=options)
-    with pytest.raises(ValueError, match=error):
-        flashinfer_attn.FlashInferAttentionBackend.validate_strategy_preset(spec)
+def test_flashinfer_strategy_preserves_provider_options():
+    from vllm_omni.diffusion.attention.contracts import validate_strategy_attention
+
+    options = {"flashinfer_backend": "provider-defined", "dtype_qk": "bfloat16", "k_block_size": 4}
+    default = AttentionSpec(backend="FLASHINFER_ATTN", quant=options)
+    config = AttentionConfig(presets={"candidate": default}, layout={"default": "candidate"})
+    operation = AttentionOperation("layer", 0, "self", None, component="transformer")
+    (selected,) = config.strategy.assignments(operation)
+    validate_strategy_attention(selected, flashinfer_attn.FlashInferAttentionBackend)
+    assert selected == default
+    assert selected.backend_kwargs() == default.backend_kwargs()
 
 
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
@@ -453,7 +454,9 @@ def test_flashinfer_strategy_switches_compiled_kernels(monkeypatch):
         pytest.skip("Requires Hopper or datacenter Blackwell")
     second = "fa3" if major == 9 else "cute-dsl"
     variants = ("fa2", second)
-    presets = {v: {"backend": "FLASHINFER_ATTN", "quant": {"flashinfer_backend": v}} for v in variants}
+    presets: dict[str, dict[str, Any]] = {
+        v: {"backend": "FLASHINFER_ATTN", "quant": {"flashinfer_backend": v}} for v in variants
+    }
     if second == "cute-dsl":
         presets[second]["quant"].update(dtype_qk="bfloat16", dtype_vo="fp8_e4m3")
     config = OmniDiffusionConfig(
