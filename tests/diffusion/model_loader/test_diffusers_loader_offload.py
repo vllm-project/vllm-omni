@@ -10,6 +10,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from vllm.config.load import LoadConfig
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 
+from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.model_loader.diffusers_loader import (
     DiffusersPipelineLoader,
     _is_offline_quantized_checkpoint,
@@ -100,20 +101,50 @@ def test_offload_model_initialization_device(monkeypatch, quant_spec, load_devic
         loader.load_model(load_device=load_device, device=torch.device("cuda"))
 
 
-def test_cpu_offload_restores_scales_created_on_accelerator():
-    layer = torch.nn.Module()
-    layer.weight = torch.nn.Parameter(torch.empty(8, dtype=torch.uint8), requires_grad=False)
-    method = Mock(spec=QuantizeMethodBase)
-    method.uses_meta_device = False
-    layer.quant_method = method
-
-    def process(module):
-        with FakeTensorMode():
-            module.register_buffer("weight_scale", torch.empty(1, device="cuda:0"))
-
-    method.process_weights_after_loading.side_effect = process
-    loader = DiffusersPipelineLoader(
-        LoadConfig(), od_config=SimpleNamespace(quantization_config=None, parallel_config=None)
+@pytest.mark.parametrize("algo", ["FP8", "NVFP4"])
+def test_cpu_offload_stages_one_layer_at_a_time_for_marlin(monkeypatch, algo):
+    config = OmniDiffusionConfig(
+        model="",
+        dtype=torch.float32,
+        quantization_config={"quant_method": "modelopt", "quant_algo": algo, "group_size": 16, "ignore": []},
+        enable_layerwise_offload=True,
     )
-    loader._process_weights_after_loading(layer, torch.device("cpu"))
-    assert layer.weight_scale.device == layer.weight.device == torch.device("cpu")
+    loader = DiffusersPipelineLoader(LoadConfig(), od_config=config)
+    device = torch.device("cuda:0")
+
+    class PackedLayer(torch.nn.Module):
+        weight_scale: torch.Tensor
+
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.empty(8, dtype=torch.uint8), requires_grad=False)
+
+        def to(self, device):
+            # Avoid swapping FakeTensor parameters in Module._apply.
+            self.weight = torch.nn.Parameter(self.weight.to(device), requires_grad=False)
+            if hasattr(self, "weight_scale"):
+                self.weight_scale = self.weight_scale.to(device)
+            return self
+
+    model = torch.nn.ModuleList([PackedLayer(), PackedLayer()])
+
+    def load_weights(module):
+        assert all(param.device.type == "cpu" for param in module.parameters())
+
+    def repack(layer):
+        assert layer.weight.device == device
+        assert all(other.weight.device.type == "cpu" for other in model if other is not layer)
+        layer.register_buffer("weight_scale", torch.empty(1, device=device))
+
+    for layer in model:
+        method = Mock(spec=QuantizeMethodBase)
+        method.uses_meta_device = False
+        method.process_weights_after_loading.side_effect = repack
+        layer.quant_method = method
+
+    monkeypatch.setattr(loader, "_init_from_load_format", lambda *args, **kwargs: model)
+    monkeypatch.setattr(loader, "load_weights", load_weights)
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        loader.load_model(load_device="cpu", device=device)
+    for layer in model:
+        assert layer.weight_scale.device == layer.weight.device == torch.device("cpu")

@@ -118,13 +118,18 @@ def _natural_sort_key(filepath: str) -> list:
 
 def _is_offline_quantized_checkpoint(quant_config: object) -> bool:
     """Return True when quantized weights are serialized in the checkpoint."""
+    return (
+        getattr(quant_config, "data_type", None) == "mx_fp"
+        or bool(getattr(quant_config, "is_checkpoint_quantized", False))
+        or _is_serialized_fp8_or_nvfp4(quant_config)
+    )
+
+
+def _is_serialized_fp8_or_nvfp4(quant_config: object) -> bool:
     checkpoint_markers = (
-        "is_checkpoint_quantized",
         "is_checkpoint_fp8_serialized",
         "is_checkpoint_nvfp4_serialized",
     )
-    if getattr(quant_config, "data_type", None) == "mx_fp":
-        return True
     if any(bool(getattr(quant_config, marker, False)) for marker in checkpoint_markers):
         return True
     layers = getattr(quant_config, "quantized_layers", None)
@@ -767,9 +772,13 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         # For online quantization, load on device so quantization can run on accelerator,
         # then move back to CPU afterward.
         offload_after_quant = False
+        post_load_device = None
         if load_device == "cpu" and self.quant_config is not None and device is not None:
             quant_cfg = self.quant_config
             if _is_offline_quantized_checkpoint(quant_cfg):
+                # Marlin repacking requires CUDA even when the checkpoint lives on CPU.
+                if _is_serialized_fp8_or_nvfp4(quant_cfg):
+                    post_load_device = device
                 logger.info("Offline-quantized model with CPU offload, loading weights directly on CPU")
             else:
                 pipeline_cls = None
@@ -826,8 +835,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 dit_uses_allgather = dit_distributed_offload and resolved_offload.uses_allgather(DIT_COMPONENT)
                 tensor_parallel_size = int(self.parallel_config.tensor_parallel_size)
                 use_hsdp = bool(self.parallel_config.use_hsdp)
-                data_parallel_size = int(self.parallel_config.data_parallel_size)
-                sequence_parallel_size = int(self.parallel_config.sequence_parallel_size)
+                data_parallel_size = int(cast(int, self.parallel_config.data_parallel_size))
+                sequence_parallel_size = int(cast(int, self.parallel_config.sequence_parallel_size))
                 dlo_group_size = data_parallel_size if data_parallel_size > 1 else sequence_parallel_size
                 modules = ModuleDiscovery.discover(model)
                 plan = get_offload_plan(model)
@@ -960,7 +969,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                         else:
                             self.load_weights(model)
                     self._maybe_fuse_distilled_lora(model)
-                    self._process_weights_after_loading(model, target_device)
+                    self._process_weights_after_loading(model, post_load_device or target_device)
 
                 # A warm final-layout hit has already completed all
                 # byte-changing work through the restorer.  Shared runtime
@@ -1242,7 +1251,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
                 quant_method.process_weights_after_loading(module)
 
-                if needs_device_move or (module_device is not None and module_device.type == "cpu"):
+                if needs_device_move:
                     module.to(module_device)
 
     def load_weights(
