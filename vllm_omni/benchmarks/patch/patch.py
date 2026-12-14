@@ -3096,6 +3096,11 @@ def _save_streamed_pcm_as_wav(
     return path
 
 
+_BENCH_AUDIO_PENDING_BYTE_CAP = 1 << 30
+_BENCH_AUDIO_PENDING_BYTES = 0
+_BENCH_AUDIO_SAVE_TASK_BYTES: dict[asyncio.Task, int] = {}
+
+
 def _schedule_streamed_pcm_save(save_dir: str, pcm: bytes, **kwargs) -> None:
     """Queue one WAV dump as a background task instead of awaiting it inline.
 
@@ -3104,14 +3109,31 @@ def _schedule_streamed_pcm_save(save_dir: str, pcm: bytes, **kwargs) -> None:
     awaiting) also means disk I/O holds no benchmark concurrency slot and
     does not extend the timed window. The timed run flushes the queue right
     after the request gather, so dumps always complete before the run ends.
+    Pending audio is bounded: once queued bytes reach the cap, further dumps
+    are dropped with a warning naming the request, so a disk that lags
+    synthesis cannot grow the benchmark's memory with the run.
     """
+    global _BENCH_AUDIO_PENDING_BYTES
+    if _BENCH_AUDIO_PENDING_BYTES and _BENCH_AUDIO_PENDING_BYTES + len(pcm) > _BENCH_AUDIO_PENDING_BYTE_CAP:
+        logger.warning(
+            "Streamed PCM dump dropped: %d bytes pending at the %d byte cap (disk I/O lagging synthesis); "
+            "request %s audio is not exported",
+            _BENCH_AUDIO_PENDING_BYTES,
+            _BENCH_AUDIO_PENDING_BYTE_CAP,
+            kwargs.get("request_tag"),
+        )
+        return
+    _BENCH_AUDIO_PENDING_BYTES += len(pcm)
     task = asyncio.get_running_loop().create_task(asyncio.to_thread(_save_streamed_pcm_as_wav, save_dir, pcm, **kwargs))
     _BENCH_AUDIO_SAVE_TASKS.add(task)
+    _BENCH_AUDIO_SAVE_TASK_BYTES[task] = len(pcm)
     task.add_done_callback(_bench_audio_save_done)
 
 
 def _bench_audio_save_done(task: asyncio.Task[None]) -> None:
+    global _BENCH_AUDIO_PENDING_BYTES
     _BENCH_AUDIO_SAVE_TASKS.discard(task)
+    _BENCH_AUDIO_PENDING_BYTES -= _BENCH_AUDIO_SAVE_TASK_BYTES.pop(task, 0)
     exc = task.exception()
     if exc is not None:
         logger.warning("Streamed PCM dump failed: %s", exc)

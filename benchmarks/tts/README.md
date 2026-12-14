@@ -210,7 +210,10 @@ QA can tell them from measured requests. Saved copies are loudness normalized
 (gain-up only, 0.95 peak clip) so a mixed set auditions consistently; saving
 is scheduled off the request path (it holds no benchmark concurrency slot)
 and the timed run flushes pending dumps right after the request gather,
-outside the measured window.
+outside the measured window. Pending audio is bounded at 1 GiB: once queued
+dumps would exceed it (disk I/O lagging synthesis), further dumps are dropped
+with a warning naming the request, so a slow disk cannot grow the benchmark's
+memory with the run.
 
 A metric definition this PR changes for every run (export on or off): WAV
 responses are accounted from their RIFF structure — frame counts, duration,
