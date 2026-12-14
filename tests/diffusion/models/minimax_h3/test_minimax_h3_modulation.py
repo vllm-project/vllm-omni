@@ -230,6 +230,7 @@ def test_indexed_gate_returns_mindiesd_output(mocker):
 
 
 @hardware_test(res={"npu": "A2"}, num_cards=1)
+@hardware_test(res={"npu": "A5"}, num_cards=1)
 @pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires Ascend NPU")
 def test_indexed_gate_rms_norm_scale_shift_dispatches_eagle(mocker):
     fused_ops = pytest.importorskip("mindiesd.fused_ops", exc_type=ImportError)
