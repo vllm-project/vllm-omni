@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 import torch
 import torch.nn as nn
@@ -93,6 +97,127 @@ def test_guard_is_idempotent_and_unknown_contract_is_untouched():
     install_compiled_rope_output_guard(nn.Module())
 
 
+@pytest.mark.cpu
+def test_nvfp4_replacement_decoder_installs_rope_guard_without_fused_ops(monkeypatch, tmp_path):
+    """Verify NVFP4 replacement decoders install the RoPE guard while skipping fused optimizations."""
+    from tests.diffusion.models.minimax_h3.test_fasth3_vae_nvfp4 import _checkpoint, _host
+    from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
+    from vllm_omni.diffusion.models.minimax_h3 import vae_nvfp4
+
+    buffer = torch.empty(4)
+
+    def compiled(value, rope):
+        """Overwrite a shared buffer on each call to model CUDA Graph output reuse."""
+        return buffer.copy_(value)
+
+    checkpoint_decoder, _ = _checkpoint_decoder(compiled)
+    host_model = _host()
+    attention = checkpoint_decoder.transformer_blocks[0].attn
+    attention.dim_head = 64
+    attention.to_qkv = nn.Linear(128, 384)
+    attention.to_out = nn.Linear(128, 128)
+    host_model.decoder.transformer_blocks[0].attn = attention
+    original_decoder = host_model.decoder
+    checkpoint_path = _checkpoint(tmp_path, host_model)
+
+    query, key = torch.arange(4.0), torch.arange(4.0) + 10
+    unguarded_q, _ = original_decoder.transformer_blocks[0].attn(query, key)
+    assert torch.equal(unguarded_q, key)
+
+    class Remote(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = host_model
+
+    guarded_decoders = []
+    optimize_calls = []
+
+    def spy_guard(decoder):
+        """Record the guarded decoder before running the real guard installer."""
+        guarded_decoders.append(decoder)
+        install_compiled_rope_output_guard(decoder)
+
+    monkeypatch.setattr(vae_module, "_load_component_config", lambda _: {})
+    monkeypatch.setattr(vae_module, "_check_trust_remote_code", lambda *args, **kwargs: None)
+    monkeypatch.setattr(vae_module, "_load_remote_component", lambda *args, **kwargs: Remote())
+    monkeypatch.setattr(vae_nvfp4, "resolve_video_decoder_checkpoint", lambda source, device: Path(source))
+    monkeypatch.setattr(vae_module, "install_compiled_rope_output_guard", spy_guard)
+    monkeypatch.setattr(vae_module, "install_h3_vae_optimizations", lambda *args, **kwargs: optimize_calls.append(args))
+    monkeypatch.setattr(vae_module, "install_temporal_stream_patches", lambda *args, **kwargs: None)
+    monkeypatch.setattr(vae_module.MiniMaxH3VideoVAE, "_build_residency_stagers", lambda *args, **kwargs: None)
+    monkeypatch.setattr(vae_module.MiniMaxH3VideoVAE, "_tile_gather_reuse_enabled", lambda self: False)
+
+    vae = vae_module.MiniMaxH3VideoVAE(
+        "unused",
+        device=torch.device("cuda"),
+        load_device=torch.device("cpu"),
+        decoder_source=str(checkpoint_path),
+    )
+
+    assert isinstance(vae.model.decoder, vae_nvfp4.FastH3NVFP4Decoder)
+    assert vae.model.decoder is not original_decoder
+    assert guarded_decoders == [vae.model.decoder]
+    assert optimize_calls == []
+
+    actual_q, actual_k = vae.model.decoder.transformer_blocks[0].attn(query, key)
+    compiled(key + 20, None)
+    assert torch.equal(actual_q, query)
+    assert torch.equal(actual_k, key)
+    assert actual_q.data_ptr() != actual_k.data_ptr()
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("lightvae_decoder_path", [None, "unused-lite"])
+def test_npu_litevae_exclusion_skips_rope_guard_and_fused_ops(monkeypatch, lightvae_decoder_path):
+    """Verify NPU LiteVAE skips both the RoPE guard and fused optimizations while native NPU keeps both."""
+    from vllm_omni.diffusion.models.minimax_h3 import lightvae
+    from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
+
+    class Remote(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = nn.Module()
+            self.model.decoder = nn.Module()
+
+    guard_calls = []
+    optimize_calls = []
+    device = Mock(spec=torch.device, type="npu")
+
+    monkeypatch.setattr(vae_module, "_load_component_config", lambda _: {})
+    monkeypatch.setattr(vae_module, "_check_trust_remote_code", lambda *args, **kwargs: None)
+    monkeypatch.setattr(vae_module, "_load_remote_component", lambda *args, **kwargs: Remote())
+    monkeypatch.setattr(vae_module, "install_compiled_rope_output_guard", guard_calls.append)
+    monkeypatch.setattr(
+        vae_module,
+        "install_h3_vae_optimizations",
+        lambda decoder, **kwargs: optimize_calls.append(decoder),
+    )
+    monkeypatch.setattr(vae_module, "install_temporal_stream_patches", lambda *args, **kwargs: None)
+    monkeypatch.setattr(vae_module.MiniMaxH3VideoVAE, "_build_residency_stagers", lambda *args, **kwargs: None)
+    monkeypatch.setattr(vae_module.MiniMaxH3VideoVAE, "_tile_gather_reuse_enabled", lambda self: False)
+    if lightvae_decoder_path is not None:
+        monkeypatch.setattr(
+            lightvae,
+            "read_h3_lite_decoder_checkpoint",
+            lambda _: SimpleNamespace(kept_layers=[0]),
+        )
+        monkeypatch.setattr(lightvae, "install_h3_lite_decoder", lambda *args, **kwargs: None)
+
+    vae = vae_module.MiniMaxH3VideoVAE(
+        "unused",
+        device=device,
+        load_device=torch.device("cpu"),
+        lightvae_decoder_path=lightvae_decoder_path,
+    )
+
+    if lightvae_decoder_path is None:
+        assert guard_calls == [vae.model.decoder]
+        assert optimize_calls == [vae.model.decoder]
+    else:
+        assert guard_calls == []
+        assert optimize_calls == []
+
+
 def _rope(value, rope):
     cos, sin = rope
     rotated, passed = value[..., : cos.shape[-1]], value[..., cos.shape[-1] :]
@@ -124,7 +249,7 @@ def _assert_unguarded_rope_overwrites(compiled, query, key, rope):
     pytest.fail("Unguarded RoPE did not overwrite Q; this run does not exercise the CUDA Graph regression")
 
 
-@hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=1)
+@hardware_test(res={"cuda": ["L4", "H100", "B200"]}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA Graph regression requires CUDA")
 def test_reduce_overhead_rope_outputs_survive_qk_and_later_calls():
     compiled = torch.compile(_rope, mode="reduce-overhead", fullgraph=True)
