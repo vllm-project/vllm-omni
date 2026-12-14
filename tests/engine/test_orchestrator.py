@@ -5319,7 +5319,7 @@ async def test_qwen3_omni_dflash_resumable_admission(
                 supports_native_mrv2_data_plane=runner in {"v2-native", "v2-mixed"},
                 async_chunk=async_chunk,
             ),
-            speculative_config=SimpleNamespace(use_dflash=lambda: method == "dflash") if method else None,
+            speculative_config=SimpleNamespace(method=method) if method else None,
         ),
     )
     downstream_config = (
@@ -5366,6 +5366,77 @@ async def test_qwen3_omni_dflash_resumable_admission(
         assert "streaming (resumable) input is not supported with Qwen3-Omni DFlash" in error.error
         assert "req" not in orchestrator.request_states
         assert pool.get_bound_replica_id("req") is None
+        assert not artifact_dir.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supports_duplex_mrv2", [True, False])
+async def test_resumable_admission_requires_native_streaming_receiver(
+    mocker, tmp_path, supports_duplex_mrv2: bool
+) -> None:
+    artifact_dir = tmp_path / "request-artifacts"
+    artifact_dir.mkdir()
+    entry_pool = StagePool(
+        0,
+        FakeStageClient(),
+        stage_vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type="minicpmo"),
+                use_v2_model_runner=True,
+                supports_native_mrv2_data_plane=True,
+                async_chunk=True,
+            ),
+            speculative_config=None,
+        ),
+    )
+    downstream_pool = StagePool(
+        1,
+        FakeStageClient(),
+        stage_vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type="minicpmo"),
+                use_v2_model_runner=True,
+                supports_native_mrv2_data_plane=True,
+                supports_duplex_mrv2=supports_duplex_mrv2,
+                async_chunk=True,
+            )
+        ),
+    )
+    output_queue: asyncio.Queue = asyncio.Queue()
+    orchestrator = Orchestrator(
+        request_async_queue=asyncio.Queue(),
+        output_async_queue=output_queue,
+        rpc_async_queue=asyncio.Queue(),
+        stage_pools=[entry_pool, downstream_pool],
+        stage_metadata=[],
+        async_chunk=True,
+    )
+    mocker.patch.object(orchestrator, "_prewarm_async_chunk_stages", new_callable=mocker.AsyncMock)
+    dispatch = mocker.patch.object(entry_pool, "submit_initial", new_callable=mocker.AsyncMock, return_value=0)
+    await orchestrator._handle_add_request(
+        StageSubmissionMessage(
+            type="add_request",
+            request_id="req",
+            prompt=SimpleNamespace(sampling_params=SamplingParams(), resumable=True),
+            original_prompt={},
+            output_prompt_text=None,
+            sampling_params_list=[SamplingParams(), SamplingParams()],
+            final_stage_id=1,
+            preprocess_ms=0,
+            request_timestamp=0,
+            enqueue_ts=0,
+            request_artifact_dirs=[str(artifact_dir)],
+        )
+    )
+    if supports_duplex_mrv2:
+        dispatch.assert_awaited_once()
+        assert artifact_dir.exists()
+    else:
+        dispatch.assert_not_awaited()
+        error = output_queue.get_nowait()
+        assert isinstance(error, ErrorMessage)
+        assert error.status_code == 400 and error.fatal is False
+        assert "supports turn-based requests only" in error.error
         assert not artifact_dir.exists()
 
 

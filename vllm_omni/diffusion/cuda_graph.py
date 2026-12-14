@@ -40,6 +40,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+import torch.nn as nn
 from vllm.logger import init_logger
 
 from vllm_omni.platforms import current_omni_platform
@@ -92,7 +93,11 @@ def clone_static(value: Any) -> Any:
     if isinstance(value, dict):
         return {key: clone_static(item) for key, item in value.items()}
     if isinstance(value, tuple):
-        return tuple(clone_static(item) for item in value)
+        items = tuple(clone_static(item) for item in value)
+        cls = type(value)
+        if isinstance(getattr(cls, "_fields", None), tuple) and hasattr(cls, "_make"):
+            return cls._make(items)
+        return items
     if isinstance(value, list):
         return [clone_static(item) for item in value]
     if isinstance(value, (*_PRIMITIVES, torch.device, torch.dtype, torch.Size)):
@@ -166,7 +171,7 @@ def _sync_debug_mode(mode: str) -> Iterator[None]:
 
 
 class GraphedForward:
-    """Capture-and-replay wrapper around a keyword-only forward callable.
+    """Capture-and-replay wrapper around a keyword-only callable or ``nn.Module`` forward.
 
     The device-specific steps are the hooks ``_graphs_supported``,
     ``_warmup_stream`` and ``_capture_graph`` (plus ``_sync_probe``); a
@@ -182,7 +187,7 @@ class GraphedForward:
 
     def __init__(
         self,
-        module: Callable[..., Any],
+        module: nn.Module | Callable[..., Any],
         *,
         device: torch.device,
         max_entries: int = 16,
@@ -373,7 +378,11 @@ def _clone_outputs(outputs: Any) -> Any:
     if isinstance(outputs, torch.Tensor):
         return outputs.clone()
     if isinstance(outputs, tuple):
-        return tuple(_clone_outputs(item) for item in outputs)
+        items = tuple(_clone_outputs(item) for item in outputs)
+        cls = type(outputs)
+        if isinstance(getattr(cls, "_fields", None), tuple) and hasattr(cls, "_make"):
+            return cls._make(items)
+        return items
     if isinstance(outputs, list):
         return [_clone_outputs(item) for item in outputs]
     if isinstance(outputs, dict):

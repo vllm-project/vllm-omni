@@ -259,6 +259,11 @@ class MiniMaxH3Attention(nn.Module):
         self._prefix = prefix
         from .attention.fastvideo_h3 import MiniMaxH3VSAImpl
 
+        if role == "self" and prefix.startswith("blocks."):
+            role = "minimax_h3.dit"
+            if role_category is None:
+                role_category = "self"
+
         self.attention = Attention(
             num_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,
@@ -273,6 +278,24 @@ class MiniMaxH3Attention(nn.Module):
             prefix=prefix,
             impl_overrides={"FASTVIDEO_VSA": MiniMaxH3VSAImpl},
         )
+        self.sla_module: nn.Module | None = None
+        if self.attention.attn_backend.get_name() == "SLA_ATTN":
+            from vllm_omni.diffusion.attention.backends.sla_attn import SLAAttentionImpl
+
+            impl = self.attention.attention
+            assert isinstance(impl, SLAAttentionImpl)
+            if self.attention.use_ring or self.attention.parallel_strategy.name not in ("none", "ulysses"):
+                raise ValueError("MiniMax-H3 SLA supports local attention or pure Ulysses only (ring_degree=1).")
+            self.sla_module = impl.sla_module
+            for parameter in self.sla_module.proj_l.parameters():
+                parameter.is_checkpoint_optional = impl.config.zero_init
+                parameter.is_checkpoint_required = not impl.config.zero_init
+        self.attention.add_schedule_candidate_check(self._sla_candidate_check)
+
+    def _sla_candidate_check(self, record: ScheduleCandidate) -> str | None:
+        if self.sla_module is not None or record.backend_cls.get_name() == "SLA_ATTN":
+            return "MiniMax-H3 SLA does not support attention schedules; select a fixed per-role backend."
+        return None
 
     def enable_vsa_gate(self) -> None:
         """Build the VSA compression gate this attention would otherwise lack.
@@ -398,6 +421,13 @@ class MiniMaxH3Attention(nn.Module):
         # the candidate the layer dispatches to, and the packed layout below
         # must match that backend rather than the baseline.
         backend = self.attention.effective_attention()[1]
+        if getattr(self, "sla_module", None) is not None and (
+            reference_kv_state is not None
+            or reference_kv_compact
+            or (reference_isolation is not None and reference_isolation.reference_rows > 0)
+            or vdn_window is not None
+        ):
+            raise ValueError("MiniMax-H3 SLA does not support reference-KV reuse, reference isolation or VDN windows.")
         if num_requests > 1:
             if not _attention_isolates_packed_requests(self.attention, backend):
                 backend_name = backend.get_name()
@@ -674,26 +704,31 @@ class MiniMaxH3AdalnProj(nn.Module):
             )
         self._adaln_cache = adaln_cache
         self._offload_weights = adaln_cache is not None and adaln_cache.offload_weights
+        self._online_checkpoint = adaln_cache is not None and adaln_cache.online_checkpoint
         self._weight_stager: PinnedModuleStager | None = None
         self._host_signature: tuple[Any, ...] | None = None
-        if self._offload_weights and quant_config is not None:
-            raise ValueError("MiniMax H3 AdaLN offload requires unquantized BF16 weights")
+        if (self._offload_weights or self._online_checkpoint) and quant_config is not None:
+            raise ValueError("MiniMax H3 AdaLN offload/online precomputation requires unquantized BF16 weights")
         self._cache_name = prefix + ".linear"
         self.expand_ratio = expand_ratio
         self.modality_num = modality_num
         self.hidden_size = arch.hidden_size
-        # Allocate host weights from the start: moving them after construction
-        # would still require enough VRAM for the complete resident model.
-        with torch.device("cpu") if self._offload_weights else nullcontext():
-            self.linear = ColumnParallelLinear(
-                arch.time_embed_dim,
-                out_features,
-                bias=True,
-                gather_output=True,
-                params_dtype=_BF16_DTYPE,
-                quant_config=quant_config,
-                prefix=f"{prefix}.linear",
-            )
+        if self._online_checkpoint:
+            # SGLang-style online AdaLN: do not retain the 24.2 GiB projection weights.
+            self.linear = None
+        else:
+            # Allocate host weights from the start: moving them after construction
+            # would still require enough VRAM for the complete resident model.
+            with torch.device("cpu") if self._offload_weights else nullcontext():
+                self.linear = ColumnParallelLinear(
+                    arch.time_embed_dim,
+                    out_features,
+                    bias=True,
+                    gather_output=True,
+                    params_dtype=_BF16_DTYPE,
+                    quant_config=quant_config,
+                    prefix=f"{prefix}.linear",
+                )
 
     def _apply(self, fn, recurse=True):
         self._weight_stager = None
@@ -759,9 +794,14 @@ class MiniMaxH3AdalnProj(nn.Module):
         )
 
     def _project(self, t_emb: torch.Tensor) -> torch.Tensor:
-        self._prepare_weight_stager(t_emb.device)
+        if self._online_checkpoint:
+            assert self._adaln_cache is not None
+            return self._adaln_cache.lookup_online(self._cache_name, t_emb)
+        if self._offload_weights and self._weight_stager is None:
+            self._prepare_weight_stager(t_emb.device)
 
         def project() -> torch.Tensor:
+            self._prepare_weight_stager(t_emb.device)
             return self._project_many((t_emb,))[0]
 
         return (
@@ -780,7 +820,7 @@ class MiniMaxH3AdalnProj(nn.Module):
     def forward(self, t_emb: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """t_emb: [M, t_dim] -> expand_ratio tensors of [M*modality_num, H]."""
         use_cache_boundary = self._adaln_cache is not None and (
-            self._adaln_cache.max_bytes > 0 or self._offload_weights
+            self._adaln_cache.max_bytes > 0 or self._offload_weights or self._online_checkpoint
         )
         x = self._project_cached(t_emb) if use_cache_boundary else self._project(t_emb)
         m = x.shape[0]

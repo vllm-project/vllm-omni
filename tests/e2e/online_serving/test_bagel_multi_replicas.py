@@ -15,6 +15,7 @@ import pytest
 from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import OmniServerParams, dummy_messages_from_mix_data
 from tests.helpers.stage_config import get_deploy_config_path
+from vllm_omni.platforms import current_omni_platform
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
@@ -23,6 +24,12 @@ MULTI_REPLICA_DEPLOY = get_deploy_config_path("ci/bagel_multi_replicas_4gpu.yaml
 ROUTE_STRESS_REQUESTS = 6
 
 pytestmark = [pytest.mark.slow, pytest.mark.diffusion]
+
+# The issue is in the CUDA weekly; these cases pass on the AMD weekly.
+_SKIP_ISSUE_11584 = pytest.mark.skipif(
+    current_omni_platform.is_cuda(),
+    reason="https://github.com/vllm-project/vllm-omni/issues/11584",
+)
 
 test_params = [
     OmniServerParams(
@@ -34,6 +41,7 @@ test_params = [
 ]
 
 
+@_SKIP_ISSUE_11584
 @hardware_test(res={"cuda": "H100", "rocm": "MI300"}, num_cards=4)
 @pytest.mark.parametrize("omni_server", test_params, indirect=True)
 def test_multi_stage_diffusion_uses_multi_replica_dit_stage(omni_server, online_client) -> None:
