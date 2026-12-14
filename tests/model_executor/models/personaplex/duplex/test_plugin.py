@@ -265,6 +265,17 @@ async def test_prepare_runtime_config_resolves_voice_and_prefill_slots_once(monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cached_prefill", [False, True])
+async def test_missing_caption_tokenizer_reports_its_own_error(tmp_path, cached_prefill) -> None:
+    plugin = _plugin()
+    if cached_prefill:
+        plugin._prefill_slots[str(tmp_path), "NATF2.pt", DEFAULT_PERSONA] = 17
+    with pytest.raises(DuplexRuntimeConfigError, match="caption tokenizer") as excinfo:
+        await plugin.prepare_runtime_config(DuplexSessionConfig(), model_config=SimpleNamespace(model=str(tmp_path)))
+    assert excinfo.value.code == "caption_tokenizer_unavailable"
+
+
+@pytest.mark.asyncio
 async def test_prepare_runtime_config_reports_prefill_failures_as_runtime_config_errors(monkeypatch) -> None:
     def failing_prefill_slots(model_path: str, voice: str, persona: str) -> int:
         raise FileNotFoundError("voices.tgz missing")

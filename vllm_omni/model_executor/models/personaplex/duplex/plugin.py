@@ -231,12 +231,18 @@ class PersonaPlexDuplexPlugin(DuplexModelPlugin):
         from vllm_omni.model_executor.models.personaplex.duplex.stage0 import personaplex_prefill_slots
 
         async with self._prefill_lock:
-            try:
-                if not self.data_plane.tokenizer_loaded:
+            if not self.data_plane.tokenizer_loaded:
+                try:
                     await asyncio.to_thread(self.data_plane.load_tokenizer, model_path)
-                cached = self._prefill_slots.get(key)
-                if cached is not None:
-                    return cached
+                except Exception as exc:
+                    raise DuplexRuntimeConfigError(
+                        f"PersonaPlex caption tokenizer could not be loaded: {exc}",
+                        code="caption_tokenizer_unavailable",
+                    ) from exc
+            cached = self._prefill_slots.get(key)
+            if cached is not None:
+                return cached
+            try:
                 slots = await asyncio.to_thread(personaplex_prefill_slots, model_path, voice, persona)
             except Exception as exc:
                 raise DuplexRuntimeConfigError(
