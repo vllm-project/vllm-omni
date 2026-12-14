@@ -549,6 +549,7 @@ class HunyuanVideo15I2VPipeline(
             do_classifier_free_guidance=do_cfg,
         )
 
+        # The negative branch requires embeddings as well as a guidance scale above one.
         do_true_cfg = do_cfg and negative_prompt_embeds is not None
         batch_size = prompt_embeds.shape[0]
 
@@ -575,6 +576,7 @@ class HunyuanVideo15I2VPipeline(
         timesteps = self.scheduler.timesteps
         self._num_timesteps = len(timesteps)
 
+        # Match the denoising branch once per request. Calling this inside the loop would reset cached residuals.
         set_separate_cfg(self.transformer, do_true_cfg)
 
         with self.progress_bar(total=len(timesteps)) as pbar:
