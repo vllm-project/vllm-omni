@@ -1166,12 +1166,12 @@ class MiniCPMO45SchedulerWindowPolicy:
         runtime_config = runtime_config if isinstance(runtime_config, dict) else {}
         window = runtime_config.get("duplex_window_config")
         mode = window.get("sliding_window_mode", "off") if isinstance(window, dict) else "off"
-        if not isinstance(window, dict) or (
-            mode not in {"basic", "context"}
-            and (
-                not runtime_config.get("duplex_boundary_token_ids")
-                or duplex.get("session_window_owned") is False
-                or duplex.get("session_window_replay") is False
+        if (
+            not isinstance(window, dict)
+            or duplex.get("session_window_replay") is False
+            or (
+                mode not in {"basic", "context"}
+                and (not runtime_config.get("duplex_boundary_token_ids") or duplex.get("session_window_owned") is False)
             )
         ):
             return False, None
@@ -1333,7 +1333,20 @@ class MiniCPMO45SchedulerWindowPolicy:
         replacement_len: int | None = None
         raw_computed = getattr(session, "num_computed_tokens", None)
         computed_enough = raw_computed is None or int(raw_computed) >= plan.cut_pos
-        if duplex_mgr is not None and single_manager and not rebuild_prefix and computed_enough:
+        can_truncate_in_place = (
+            duplex_mgr is not None
+            and single_manager
+            and not rebuild_prefix
+            and computed_enough
+            and plan.cut_pos > 0
+            and callable(getattr(duplex_mgr, "truncate_tail_blocks", None))
+            and getattr(duplex_mgr, "enable_caching", False) is not True
+            and (
+                not isinstance(getattr(duplex_mgr, "req_to_blocks", None), dict)
+                or (hasattr(duplex_mgr, "_remove_blocks_in_range") and hasattr(duplex_mgr, "_null_block"))
+            )
+        )
+        if can_truncate_in_place:
             duplex_mgr.truncate_tail_blocks(session.request_id, keep_tokens=plan.cut_pos)
             out_ids = getattr(session, "_output_token_ids", None)
             if out_ids is not None and hasattr(out_ids, "clear"):

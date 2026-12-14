@@ -365,6 +365,7 @@ class DuplexSessionRunner:
             schedule_silence_continuation=self._schedule_silence_continuation,
             silence_continuation_enabled=self._silence_continuation_enabled,
             abort_request=self._abort_request_background,
+            rearm_playback_deferred_silence=self._maybe_rearm_playback_deferred_silence,
         )
         self.control = SessionControl(
             self.ctx,
@@ -2723,7 +2724,7 @@ class DuplexSessionRunner:
         deferred = self._active_deferred_silence()
         if deferred is None or not deferred.playback_backpressured:
             return
-        if self.model.silence_continuation_playback_backpressured():
+        if self._real_input_waiting() or self.model.silence_continuation_playback_backpressured():
             return
         self.spawn(self._rearm_deferred_silence(), name="duplex-continue")
 

@@ -1843,3 +1843,82 @@ async def test_draining_earlier_turn_preserves_completed_audio_and_completes_on_
     assert snap_settled is not None
     assert snap_settled.active_turn == 1
     assert model.resolve_interruption_rollback_seq(snap_settled) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("h", [{"stages": 3}], indirect=True)
+async def test_stale_older_turn_outputs_do_not_consume_newer_turn_ledger_units(h):
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+    await h.deliver_and_settle(
+        tts_output(request_id, samples=4800, text="turn0", turn_end=True, tts_is_last_chunk=True, turn_id=0),
+        stage_id=2,
+    )
+    assert h.session.turn_id == 1
+
+    await h.run(append_audio())
+    unit2 = h.runner.run.submitted_unit_ledger[-1]
+    assert (unit2.seq, unit2.turn_id, unit2.stage0_decided) == (2, 1, None)
+
+    await h.deliver_and_settle(
+        _stage0(request_id, [LISTEN], "", stop=True), stage_id=0, segment_finished=True, model_turn_id=0
+    )
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+    assert unit2.stage0_decided is None
+
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=1)
+    assert unit2.stage0_decided == "speak"
+    assert unit2.audio_completed is False
+
+    await h.runner.model._send_one_model_output_event(
+        {
+            "stage_role": "tts",
+            "is_listen": False,
+            "data_plane_request_id": request_id,
+            "text": "",
+            "audio_data": "",
+            "abort_data_plane_request": True,
+            "end_of_turn": False,
+            "model_turn_id": 0,
+        },
+        expected_epoch=h.session.epoch,
+    )
+    assert unit2.audio_completed is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "h",
+    [{"stages": 3, "extra_body": {"silence_continuation": True, "silence_continuation_max_lead_units": 2}}],
+    indirect=True,
+)
+async def test_buffered_silence_unit_rearms_playback_backpressured_continuation(h, mocker):
+    mocker.patch(
+        "vllm_omni.engine.duplex.session.runner.compute_silence_continuation_deadline", return_value=(0.0, 0.0)
+    )
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+    await h.deliver_and_settle(
+        tts_output(request_id, samples=4800, text="one ", tts_is_last_chunk=True, turn_id=0),
+        stage_id=2,
+    )
+    assert len(h.port.submissions) == 2
+    assert h.runner.model.silence_continuation_playback_backpressured() is True
+
+    await h.runner.model.maybe_continue_response(
+        expected_epoch=h.session.epoch,
+        expected_response_id=h.session.active_response_id,
+    )
+    assert h.runner._deferred_silence is not None
+    assert h.runner._deferred_silence.playback_backpressured is True
+
+    await h.runner.model._send_one_model_output_event(
+        {"is_buffering": True, "prefill_success": False, "reason": "buffering"},
+        expected_epoch=h.session.epoch,
+    )
+    await h.settle()
+    assert len(h.port.submissions) == 3
+    assert [u.seq for u in h.runner.run.submitted_unit_ledger] == [1, 3]
+    assert h.runner.run.submitted_unit_ledger[-1].silence_continuation is True

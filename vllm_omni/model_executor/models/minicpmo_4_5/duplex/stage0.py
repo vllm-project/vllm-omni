@@ -1182,6 +1182,10 @@ class MiniCPMO45Stage0DuplexRuntime:
             self._end_carried_speech_with_listen(carried[-1])
         closed_units = [*carried, *state.window_units]
         kept_units = closed_units[:kept_count]
+        if len(kept_units) != kept_count:
+            raise _UnrecoverableWindowError(
+                f"MiniCPM-o tail rollback expected {kept_count} kept units, found {len(kept_units)}"
+            )
         rolled_units = closed_units[kept_count:]
         if state.pending_window_unit is not None:
             rolled_units.append(state.pending_window_unit)
@@ -1199,10 +1203,12 @@ class MiniCPMO45Stage0DuplexRuntime:
 
         reclose_ids = [self.turn_eos_token_id, self.listen_token_id, self.unit_end_token_id]
         reclose_embeds = []
-        if reclose_last_kept and kept_units:
+        if reclose_last_kept:
+            if not kept_units or len(kept_units[-1].token_ids) <= 2:
+                raise _UnrecoverableWindowError("MiniCPM-o tail rollback cannot reclose missing kept unit")
             reclose_embeds = [self._embed_token(tid) for tid in reclose_ids]
             last_kept = kept_units[-1]
-            base_len = max(0, len(last_kept.token_ids) - 2)
+            base_len = len(last_kept.token_ids) - 2
             kept_units[-1] = _MiniCPMO45WindowUnit(
                 embeds=[*self._slice_embed_list(last_kept.embeds, 0, base_len), *reclose_embeds],
                 token_ids=[*last_kept.token_ids[:base_len], *reclose_ids],

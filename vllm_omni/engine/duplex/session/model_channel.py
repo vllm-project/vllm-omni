@@ -260,6 +260,7 @@ class ModelChannel:
         schedule_silence_continuation: SilenceContinuationScheduler,
         silence_continuation_enabled: Callable[[], bool] = lambda: False,
         abort_request: Callable[..., Awaitable[None]],
+        rearm_playback_deferred_silence: Callable[[], None] = lambda: None,
     ) -> None:
         self._ctx = ctx
         self._out = out
@@ -267,6 +268,7 @@ class ModelChannel:
         self._schedule_silence_continuation = schedule_silence_continuation
         self._silence_continuation_enabled = silence_continuation_enabled
         self._abort_request = abort_request
+        self._rearm_playback_deferred_silence = rearm_playback_deferred_silence
         interruption_payload = getattr(ctx.plugin, "interruption_payload", None)
         self._tracks_unit_playback = interruption_payload is not None and interruption_payload() is not None
         self._pending_tts: deque[_PendingTTSSegment] = deque()
@@ -1299,6 +1301,7 @@ class ModelChannel:
             close_reason_for_result, did_emit = await self._send_one_model_output_event(
                 model_result,
                 expected_epoch=expected_epoch,
+                stage_turn_id=model_turn_id,
             )
             emitted_response = emitted_response or did_emit
             close_reason = close_reason or close_reason_for_result
@@ -1791,6 +1794,7 @@ class ModelChannel:
         *,
         expected_epoch: int | None = None,
         replaying_listen: bool = False,
+        stage_turn_id: int | None = None,
     ) -> tuple[str | None, bool]:
         session = self._ctx.session
         data_plane = self._ctx.plugin.data_plane
@@ -1884,7 +1888,9 @@ class ModelChannel:
             self._out.emit(payload)
             return close_reason, emitted_response
         if is_listen is True and not replaying_listen:
-            self._record_unit_listened(model_result, model_turn_id=model_turn_id)
+            self._record_unit_listened(
+                model_result, model_turn_id=stage_turn_id if model_turn_id is None else model_turn_id
+            )
         if is_listen is True and not draining:
             ended_turn_id = self._terminal_listen_turn_id(
                 model_result, model_turn_id=model_turn_id, data_plane_request_id=data_plane_request_id
@@ -2599,22 +2605,28 @@ class ModelChannel:
         if unit is None or unit.epoch != self._ctx.session.epoch:
             return
         ledger = self._ctx.run.submitted_unit_ledger
-        if unit in ledger:
+        removed = unit in ledger
+        if removed:
             ledger.remove(unit)
-        if not self._pending_tts or self._pending_tts[-1].through_seq != unit.seq:
-            return
-        undecided = (u for u in ledger if u.stage0_decided is None and u.seq < unit.seq)
-        candidate = next(undecided, None)
-        retained: deque[_PendingTTSSegment] = deque()
-        for segment in self._pending_tts:
-            if segment.through_seq == unit.seq:
-                if candidate is None or candidate.turn_id > segment.turn_id:
-                    continue
-                segment.through_seq = unit.seq - 1
-            retained.append(segment)
-            if candidate is not None and candidate.seq <= segment.through_seq and candidate.turn_id <= segment.turn_id:
-                candidate = next(undecided, None)
-        self._pending_tts = retained
+        if self._pending_tts and self._pending_tts[-1].through_seq == unit.seq:
+            undecided = (u for u in ledger if u.stage0_decided is None and u.seq < unit.seq)
+            candidate = next(undecided, None)
+            retained: deque[_PendingTTSSegment] = deque()
+            for segment in self._pending_tts:
+                if segment.through_seq == unit.seq:
+                    if candidate is None or candidate.turn_id > segment.turn_id:
+                        continue
+                    segment.through_seq = unit.seq - 1
+                retained.append(segment)
+                if (
+                    candidate is not None
+                    and candidate.seq <= segment.through_seq
+                    and candidate.turn_id <= segment.turn_id
+                ):
+                    candidate = next(undecided, None)
+            self._pending_tts = retained
+        if removed:
+            self._rearm_playback_deferred_silence()
 
     def prune_submitted_unit_ledger(self) -> None:
         """Compact settled entries, retaining rewind points for the latest playback owner."""
@@ -2669,13 +2681,14 @@ class ModelChannel:
         for unit in self._ctx.run.submitted_unit_ledger:
             if unit.epoch != epoch or unit.stage0_decided != decision or unit.audio_completed:
                 continue
+            if turn_id is not None and unit.turn_id > turn_id:
+                continue
             if turn_id is None or unit.turn_id == turn_id:
                 return unit
             if exact_turn:
                 continue
             if decision is None:
-                if unit.turn_id < turn_id:
-                    self._advance_queued_unit_turns(turn_id)
+                self._advance_queued_unit_turns(turn_id)
                 return unit
             if oldest is None:
                 oldest = unit

@@ -2231,3 +2231,107 @@ def test_disjoint_listen_ranges_reach_scheduler_and_worker(evicted_before_decisi
         advance([], gaps)
         advance(range(1, 522), [])
     assert list(session._minicpmo45_evicted_previous) == list(worker.evicted_sampling_history) == [1, 261, 521]
+
+
+@pytest.mark.parametrize("reason", ["replay_disabled", "chunk_manager", "caching_enabled", "no_remove", "zero_cut_pos"])
+def test_tail_rollback_respects_replay_opt_out_and_in_place_fallback_guards(reason, mocker, rollback_runtime):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import ChunkWindowManager
+
+    prefix_tokens = 0 if reason == "zero_cut_pos" else 20
+    session = _rollback_request(rollback_runtime, prefix_tokens, [[201, 202]], [301])
+    if reason == "zero_cut_pos":
+        session._minicpmo45_window_units = []
+        session._minicpmo45_window_open_start = 0
+        session.prompt_token_ids = [0] * 11
+        session._all_token_ids = [0] * 11 + [301, rollback_runtime.chunk_eos_token_id]
+        session.num_prompt_tokens = 11
+        session.num_computed_tokens = 12
+        session.num_tokens = 13
+        session.model_intermediate_buffer["duplex"]["seq"] = 1
+
+    runtime_cfg = {
+        "duplex_first_append_context_tokens": prefix_tokens,
+        "duplex_window_prefix_tokens": prefix_tokens,
+        "duplex_scheduler_token_id": 0,
+        "duplex_boundary_token_ids": {
+            "turn_eos_token_id": rollback_runtime.turn_eos_token_id,
+            "listen_token_id": rollback_runtime.listen_token_id,
+        },
+        "duplex_window_config": {
+            "sliding_window_mode": "basic",
+            "basic_window_high_tokens": 8000,
+            "basic_window_low_tokens": 6000,
+        },
+    }
+    update = _rollback_update(runtime_cfg)
+    if reason == "replay_disabled":
+        update.model_intermediate_buffer["duplex"]["session_window_replay"] = False
+    if reason == "zero_cut_pos":
+        update.model_intermediate_buffer["duplex"]["seq"] = 2
+        update.model_intermediate_buffer["duplex"]["payload"]["rollback_after_seq"] = 0
+
+    if reason == "chunk_manager":
+        mgr = ChunkWindowManager.__new__(ChunkWindowManager)
+    elif reason == "caching_enabled":
+        mgr = _make_duplex_mgr(session.request_id, [0, 1, 2, 3], block_pool=mocker.Mock())
+        mgr.enable_caching = True
+    elif reason == "no_remove":
+        mgr = _make_duplex_mgr(session.request_id, [0, 1, 2, 3], null_block=None)
+    else:
+        mgr = _make_duplex_mgr(session.request_id, [0, 1, 2, 3], block_pool=mocker.Mock())
+
+    policy = MiniCPMO45SchedulerWindowPolicy()
+    replacement_len = policy.prepare_append(
+        _rollback_scheduler(mgr),
+        session,
+        update,
+        segment_output_ids=[301],
+        completed_terminator=rollback_runtime.chunk_eos_token_id,
+    )
+    duplex = update.model_intermediate_buffer["duplex"]
+    if reason == "replay_disabled":
+        assert replacement_len is None
+        assert "tail_rollback" not in duplex.get("stage0_window", {})
+        return
+
+    assert replacement_len is not None
+    tail_rb = duplex["stage0_window"]["tail_rollback"]
+    assert tail_rb["in_place"] is False
+    assert update.model_intermediate_buffer["meta"]["replace_streaming_prompt"] is True
+
+
+@pytest.mark.parametrize("case", ["missing_kept", "short_reclose"])
+def test_tail_rollback_worker_fails_closed_on_missing_or_short_kept_unit(case, rollback_runtime):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _UnrecoverableWindowError
+
+    rt = rollback_runtime
+    kept_unit = _MiniCPMO45WindowUnit(
+        embeds=[torch.ones((2, 8))] if case == "short_reclose" else [torch.ones((14, 8))],
+        token_ids=[1, 2] if case == "short_reclose" else [1] * 14,
+        seq=1,
+        input_len=11,
+        history_before=[],
+    )
+    worker_state = _MiniCPMO45Stage0SessionState(
+        session_id="sess-kept-check",
+        window_enabled=True,
+        audio_chunk_idx=3,
+        context_embeds=[torch.ones((20, 8))],
+        context_token_ids=[1] * 20,
+        window_units=[kept_unit],
+        pending_window_unit=_rollback_worker_unit(rt, 3, torch.ones((11, 8)), [201]),
+        generated_tokens=[201, 301],
+    )
+    tail_rb = {
+        "mode": "basic",
+        "keep_seq": 2 if case == "missing_kept" else 1,
+        "cut_pos": 32,
+        "kept_unit_count": 2 if case == "missing_kept" else 1,
+        "reclose_last_kept": True,
+        "rolled_unit_inputs": [(3, 11)],
+        "replayed_has_speech_context": True,
+        "new_tail_len": 17,
+        "in_place": True,
+    }
+    with pytest.raises(_UnrecoverableWindowError):
+        rt._build_tail_rollback_prefill(worker_state, tail_rb, seq=4, append_identity=(0, 4), start_time=0.0)
