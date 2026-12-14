@@ -1,6 +1,6 @@
 # FLUX.3 online MXFP8 accuracy
 
-This test generates fresh BF16 and online MXFP8 FLUX.3 Image Klein outputs in separate processes with the same model snapshot and text-to-image request: 512 × 512, 16 steps, seed 42. It saves both RGB PNGs, subprocess logs and RGB SSIM/PSNR in a unique directory under `tests/e2e/accuracy/artifacts/flux3_mxfp8/`. The reference is vLLM-Omni with MXFP8 disabled; this does not establish parity with an independent implementation. Image-conditioned paths and other hardware are not covered.
+This test generates fresh BF16 and online MXFP8 FLUX.3 Image Klein outputs in separate processes with the same model snapshot and text-to-image request: 512 × 512, 16 steps, seed 42. It saves both RGB images in PNG format, subprocess logs and RGB SSIM/PSNR in a unique directory under `tests/e2e/accuracy/artifacts/flux3_mxfp8/`. The reference is vLLM-Omni with MXFP8 disabled; this does not establish parity with an independent implementation. Image-conditioned paths and other hardware are not covered.
 
 On an RTX 5090 with model access and the project's accuracy test dependencies installed:
 

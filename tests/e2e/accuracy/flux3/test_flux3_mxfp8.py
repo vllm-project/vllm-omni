@@ -57,8 +57,10 @@ def test_flux3_online_mxfp8_matches_bf16(accuracy_artifact_root: Path):
         pytest.skip(f"Calibration complete; thresholds not selected. Artifacts: {output_dir}")
     if any(value is None for value in thresholds.values()):
         raise ValueError("Both SSIM and PSNR bounds must be supplied together")
-    min_ssim = float(thresholds["ssim"])
-    min_psnr = float(thresholds["psnr"])
+    ssim_bound, psnr_bound = thresholds["ssim"], thresholds["psnr"]
+    assert ssim_bound is not None and psnr_bound is not None
+    min_ssim = float(ssim_bound)
+    min_psnr = float(psnr_bound)
     if not (math.isfinite(min_ssim) and 0 <= min_ssim <= 1 and math.isfinite(min_psnr) and min_psnr >= 0):
         raise ValueError("Invalid SSIM or PSNR bounds")
     assert_similarity_metrics(
