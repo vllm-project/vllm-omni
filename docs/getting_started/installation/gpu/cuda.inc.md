@@ -209,6 +209,9 @@ Use a commit-pinned tag when you need a reproducible nightly environment.
 Experimental Rubin builds use the CUDA 13.5 vLLM nightly base and retain its GPU runtime packages.
 The nightly pipeline publishes `vllm/vllm-omni:cu135-nightly` and
 `vllm/vllm-omni:cu135-nightly-<commit>` for AMD64 and ARM64.
+The nightly pipeline uses `publish-release-images.sh nightly cu135` to
+publish both tags into `vllm/vllm-omni`, rather than the single-architecture
+XPU repository. The `cu135` variant rejects release mode.
 Both architectures use the same base digest, resolved once per nightly build.
 Retries reuse that digest. The image tag identifies the Omni commit; use the
 published image digest to retain an exact image across rebuilds.

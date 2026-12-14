@@ -4,15 +4,6 @@
 #
 # Publish Docker images from ECR staging to DockerHub.
 #
-# Usage:
-#   publish-release-images.sh            # release mode (default)
-#   publish-release-images.sh release
-#   publish-release-images.sh nightly
-#   publish-release-images.sh {release|nightly} xpu   # vllm/vllm-omni-xpu, x86_64 only
-#
-# Release tags: latest, v<version>
-# Nightly tags: nightly, nightly-<commit>
-
 set -euo pipefail
 
 MODE="${1:-release}"
@@ -49,11 +40,10 @@ case "${MODE}" in
     EXTRA_MANIFEST_TAGS=("${NIGHTLY_TAG}-${COMMIT}")
     ;;
   *)
-    echo "Usage: $0 {release|nightly}"
+    echo "Usage: $0 {release|nightly} [xpu|cu135] (cu135 supports nightly only)"
     exit 2
     ;;
 esac
-
 
 echo "========================================"
 echo "Publishing ${MODE} images to ${DOCKERHUB_REPO}"
