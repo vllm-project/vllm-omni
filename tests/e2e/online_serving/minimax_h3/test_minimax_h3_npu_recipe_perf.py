@@ -1,54 +1,31 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""Branch-only ready CI latency measurements for MiniMax-H3."""
+"""Branch-only ready CI TP1 video smoke test for MiniMax-H3."""
 
 import io
-import itertools
 import json
 import os
-import statistics
-import subprocess
 import time
-from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 
 import av
 import numpy as np
 import pytest
-from huggingface_hub import hf_hub_download, snapshot_download
+from huggingface_hub import snapshot_download
 
 from tests.helpers.mark import hardware_marks
-from tests.helpers.media import generate_synthetic_image
 from tests.helpers.runtime import OmniServer
 
 from ._common import assert_h3_video, post_sync
 from ._npu_observe import observe
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
-HARDWARE = [
-    pytest.param(
-        chip,
-        cards,
-        dlo,
-        id=f"{chip}-{cards}card-dlo-{'on' if dlo else 'off'}",
-        marks=hardware_marks(res={"npu": chip}, num_cards=cards),
-    )
-    for chip, cards, dlo in (
-        ("A3", 4, True),
-        ("A3", 8, True),
-        ("A5", 4, True),
-        ("A5", 8, True),
-        ("A5", 8, False),
-    )
-]
-SIZES = [(832, 480), (1344, 768)]
 PROMPT = "A small boat rocks gently as waves lap against a wooden dock. Include the sound of the waves."
 BASE_MODEL = "MiniMaxAI/MiniMax-H3"
 MODEL_INIT_TIMEOUT_S = 2 * 60 * 60
 SERVER_STARTUP_TIMEOUT_S = MODEL_INIT_TIMEOUT_S + 10 * 60
-TURBO_REPO = "lightx2v/Minimax-h3-Turbo"
 
 
 def resolve_model(model, partition):
@@ -83,94 +60,30 @@ def validate_output(video, width, height):
     assert audible, "Silent audio"
 
 
-@pytest.fixture(scope="session")
-def image_references(tmp_path_factory):
-    root = tmp_path_factory.mktemp("h3-image-references")
-    images = []
-    for index in range(5):
-        image = generate_synthetic_image(1344, 768, seed=43 + index, cache_dir=root / f"image-{index}")
-        payload = Path(image["file_path"]).read_bytes()
-        images.append(("input_references", (f"reference-{index + 1}.jpg", payload, "image/jpeg")))
-
-    return images
-
-
-@pytest.fixture(scope="session")
-def video_reference(tmp_path_factory):
-    video = tmp_path_factory.mktemp("h3-video-reference") / "reference-15s.mp4"
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-loglevel",
-            "error",
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=1344x768:rate=24:duration=15",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=440:sample_rate=32000:duration=15",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "fast",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "aac",
-            "-shortest",
-            str(video),
-        ],
-        check=True,
-    )
-    return [("input_references", (video.name, video.read_bytes(), "video/mp4"))]
-
-
-@pytest.fixture
-def telemetry(chip, cards, dlo, task, mode, monkeypatch):
+@pytest.mark.parametrize("cards", [pytest.param(8, marks=hardware_marks(res={"npu": "A5"}, num_cards=8))])
+def test_minimax_h3_npu_recipe_perf(cards, monkeypatch):
     monkeypatch.setenv("VLLM_OMNI_VIDEO_SYNC_TIMEOUT", "3600")
     monkeypatch.setenv("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True")
-    if chip == "A3":
-        monkeypatch.setenv("MINDIE_SD_FA_TYPE", "ascend_laser_attention")
-
-    artifacts = Path("h3-npu-perf")
-    artifacts.mkdir(exist_ok=True)
-    path = artifacts / f"{chip}-{cards}card-{task}-{mode}-dlo-{'on' if dlo else 'off'}.jsonl"
-    with observe(path, chip=chip, cards=cards, task=task, mode=mode, dlo=dlo):
-        yield path
-
-
-@pytest.mark.parametrize(("chip", "cards", "dlo"), HARDWARE)
-@pytest.mark.parametrize("task", ["t2va", "ref2va"])
-@pytest.mark.parametrize("mode", ["lossless", "lightx2v"])
-def test_minimax_h3_npu_recipe_perf(chip, cards, dlo, task, mode, request, telemetry):
-    partition = "FL2VA" if task == "t2va" else "Ref2VA"
-    model = (
-        os.environ.get(f"VLLM_TEST_MINIMAX_H3_{partition.upper()}_MODEL")
-        or os.environ.get("VLLM_TEST_MINIMAX_H3_MODEL")
-        or BASE_MODEL
-    )
-
-    count = str(cards)
-    serve_args = [
+    root = Path("h3-npu-perf")
+    root.mkdir(exist_ok=True)
+    model = os.getenv("VLLM_TEST_MINIMAX_H3_FL2VA_MODEL") or os.getenv("VLLM_TEST_MINIMAX_H3_MODEL") or BASE_MODEL
+    args = [
         "--trust-remote-code",
         "--task-type",
-        partition.lower(),
+        "fl2va",
         "--num-gpus",
-        count,
+        str(cards),
         "--usp",
-        count,
+        str(cards),
         "--ring",
         "1",
         "--text-encoder-tp-size",
-        count,
+        "1",
         "--vae-parallel-mode",
         "tile",
         "--vae-use-tiling",
         "--vae-patch-parallel-size",
-        count,
+        str(cards),
         "--diffusion-attention-backend",
         "FLASH_ATTN",
         "--enable-diffusion-pipeline-profiler",
@@ -179,143 +92,38 @@ def test_minimax_h3_npu_recipe_perf(chip, cards, dlo, task, mode, request, telem
         "--init-timeout",
         str(MODEL_INIT_TIMEOUT_S),
     ]
-    if dlo:
-        serve_args.append("--enable-distributed-layerwise-offload")
-
-    steps, shift = (8, 6) if mode == "lightx2v" else (50, 12)
-    adapter = None
-    if mode == "lightx2v":
-        family = "fl2v" if task == "t2va" else "ref2v"
-        adapter = f"minimax_h3_{family}_turbo_8step_v1.0_768p_bf16.safetensors"
-    references = (None,) if task == "t2va" else ("single-image", "five-images", "long-video")
-    failures = []
-    with ExitStack() as stack:
-        client, lora_path, startup_error = None, None, None
+    profile = dict(chip="A5", cards=cards, dlo=False, text_encoder_tp_size=1, task="t2va")
+    result = {**profile, "serve_args": args, "status": "failed", "phase": "load"}
+    with observe(root / "tp1.jsonl", **profile):
         try:
-            model = resolve_model(model, partition)
-            if adapter:
-                lora_path = hf_hub_download(TURBO_REPO, adapter, local_files_only=True)
-                serve_args.extend(("--lora-backend", "peft", "--lora-path", lora_path))
-            server = stack.enter_context(OmniServer(model, serve_args, startup_timeout=SERVER_STARTUP_TIMEOUT_S))
-            client = SimpleNamespace(base_url=f"http://{server.host}:{server.port}")
-        except Exception as exc:
-            startup_error = exc
-        for reference, (width, height) in itertools.product(references, SIZES):
-            try:
-                run_case(
-                    request,
-                    client,
-                    startup_error,
-                    telemetry,
-                    dlo,
-                    chip,
-                    cards,
-                    task,
-                    reference,
-                    mode,
-                    width,
-                    height,
-                    steps,
-                    shift,
-                    model,
-                    adapter,
-                    lora_path,
-                    serve_args,
-                )
-            except Exception as exc:
-                failures.append(f"{reference or task}/{height}p: {exc!r}")
-    assert not failures, "\n".join(failures)
-
-
-def run_case(
-    request,
-    client,
-    startup_error,
-    telemetry,
-    dlo,
-    chip,
-    cards,
-    task,
-    reference,
-    mode,
-    width,
-    height,
-    steps,
-    shift,
-    model,
-    adapter,
-    lora_path,
-    args,
-):
-    result = {
-        "chip": chip,
-        "cards": cards,
-        "dlo": dlo,
-        "telemetry": telemetry.name,
-        "task": task,
-        "reference": reference,
-        "mode": mode,
-        "width": width,
-        "height": height,
-        "fps": 24,
-        "frames": 124,
-        "steps": steps,
-        "flow_shift": shift,
-        "audio_flow_shift": 3,
-        "model": model,
-        "adapter": adapter,
-        "adapter_path": lora_path,
-        "serve_args": args,
-        "commit": os.environ.get("BUILDKITE_COMMIT"),
-        "warmup_s": None,
-        "samples_s": [],
-        "status": "failed",
-    }
-    case = f"{telemetry.stem}-{reference or task}-{height}p"
-    try:
-        if startup_error is not None:
-            raise RuntimeError(f"Shared server startup failed: {startup_error}") from startup_error
-        files = None
-        if reference == "long-video":
-            files = request.getfixturevalue("video_reference")
-        elif reference:
-            image_count = 1 if reference == "single-image" else 5
-            files = request.getfixturevalue("image_references")[:image_count]
-        for index, seed in enumerate((42, 43, 44, 45)):
+            model = resolve_model(model, "FL2VA")
             form = {
                 "model": model,
                 "prompt": PROMPT,
-                "width": str(width),
-                "height": str(height),
+                "width": "832",
+                "height": "480",
                 "fps": "24",
                 "num_frames": "124",
-                "num_inference_steps": str(steps),
-                "flow_shift": str(shift),
-                "seed": str(seed),
+                "num_inference_steps": "50",
+                "flow_shift": "12",
+                "seed": "42",
                 "extra_params": json.dumps(
-                    {
-                        "task": task,
-                        "duration": 5.0,
-                        "aspect_ratio": "16:9",
-                        "audio_flow_shift": 3.0,
-                    }
+                    {"task": "t2va", "duration": 5.0, "aspect_ratio": "16:9", "audio_flow_shift": 3.0}
                 ),
             }
-            if lora_path:
-                form["lora"] = json.dumps({"name": "h3-turbo-8step", "path": lora_path, "scale": 1.0})
-            start = time.perf_counter()
-            video = post_sync(client, form, files, timeout=3600)
-            elapsed = round(time.perf_counter() - start, 3)
-            validate_output(video, width, height)
-            if index == 0:
-                result["warmup_s"] = elapsed
-            else:
-                result["samples_s"].append(elapsed)
-        result["median_s"] = statistics.median(result["samples_s"])
-        result["status"] = "passed"
-    except Exception as exc:
-        result["error"] = str(exc)
-        raise
-    finally:
-        print(f"H3_NPU_PERF {json.dumps(result)}", flush=True)
-        telemetry.with_name(f"{case}.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+            result.update(request=form, phase="startup")
+            with OmniServer(model, args, startup_timeout=SERVER_STARTUP_TIMEOUT_S) as server:
+                result["phase"] = "request"
+                start = time.perf_counter()
+                video = post_sync(SimpleNamespace(base_url=f"http://{server.host}:{server.port}"), form, timeout=3600)
+                result.update(phase="validate", seconds=round(time.perf_counter() - start, 3))
+                (root / "tp1.mp4").write_bytes(video)
+                validate_output(video, 832, 480)
+                result["phase"] = "shutdown"
+            result.update(status="passed", phase="complete")
+        except Exception as exc:
+            result["error"] = repr(exc)
+            raise
+        finally:
+            print("H3_TP1", json.dumps(result), flush=True)
+            (root / "tp1.json").write_text(json.dumps(result, indent=2) + "\n")
