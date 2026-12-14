@@ -67,6 +67,8 @@ class AttentionStrategy:
     def __init__(self, presets, layout, layouts, schedule, small_request=None):
         if not presets:
             raise ValueError("An attention strategy requires presets")
+        if any(spec.backend.upper() == "SLA_ATTN" for spec in presets.values()):
+            raise ValueError("SLA_ATTN does not support attention strategies; select a fixed per-role backend.")
         self.presets = deepcopy(dict(presets))
         if layout is not None:
             if layouts is not None or schedule is not None:
