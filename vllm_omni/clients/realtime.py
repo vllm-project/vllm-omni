@@ -19,6 +19,7 @@ from uuid import uuid4
 import pybase64 as base64
 
 from vllm_omni.clients.duplex import (
+    AUDIO_DELTA_TYPES,
     PCM16_BYTES_PER_SAMPLE,
     PCM16_SAMPLE_RATE,
     DuplexEvent,
@@ -155,7 +156,7 @@ class RealtimeDuplexClient:
                 event = json.loads(raw)
                 if isinstance(event, dict):
                     event.setdefault("_media_clock_ms", self._media_clock_ms)
-                    if event.get("type") in {"response.output_audio.delta", "response.audio.delta"}:
+                    if event.get("type") in AUDIO_DELTA_TYPES:
                         event["_client_packet_received_at_s"] = received_at_s
                     self.events.add(event)
         except ConnectionClosed:

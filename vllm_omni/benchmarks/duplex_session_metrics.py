@@ -216,18 +216,19 @@ def apply_session_stats_to_request_metrics(
 
 
 def _reply_audio_metrics(collector: EventCollector, *, stream_start: float) -> dict[str, dict[str, float | None]]:
-    """Collect the two client receive times and the PCM between those packet boundaries."""
-    chunks: dict[str, list[tuple[float, float]]] = {}
+    from vllm_omni.clients.duplex import AUDIO_DELTA_TYPES, PCM16_BYTES_PER_SAMPLE, AudioFormat
+
+    pcm = AudioFormat("pcm16", collector.output_sample_rate_hz)
+    chunks: dict[str, list[tuple[float, int]]] = {}
     for event, arrived in zip(collector.events, collector.event_received_at_s, strict=True):
-        duration = event.get("_client_pcm_duration_s")
-        if not isinstance(duration, float) or event.get("type") not in {
-            "response.output_audio.delta",
-            "response.audio.delta",
-        }:
+        if event.get("type") not in AUDIO_DELTA_TYPES:
+            continue
+        size = event.get("_client_pcm_bytes")
+        if not isinstance(size, int) or size <= 0 or size % PCM16_BYTES_PER_SAMPLE:
             continue
         received = event.get("_client_packet_received_at_s", arrived)
         if isinstance(received, float) and received >= stream_start and (response_id := collector.response_id(event)):
-            chunks.setdefault(response_id, []).append((received, duration))
+            chunks.setdefault(response_id, []).append((received, size))
 
     metrics: dict[str, dict[str, float | None]] = {}
     for response_id in collector.response_ids:
@@ -236,7 +237,7 @@ def _reply_audio_metrics(collector: EventCollector, *, stream_start: float) -> d
         if len(packets) < 2:
             continue
         first, last = packets[0][0], packets[-1][0]
-        streamed_s = sum(duration for _, duration in packets[:-1])
+        streamed_s = pcm.duration_ms(sum(size for _, size in packets[:-1])) / 1000
         metrics[response_id].update(
             {
                 "first_audio_from_stream_start_s": first - stream_start,
@@ -345,7 +346,7 @@ def collect_duplex_session_metrics(
             "replies": len(counts),
             "zero_pcm": counts.count(0),
             "one_packet": counts.count(1),
-            "measured": sum(count >= 2 for count in counts) if real_time_factor_success else 0,
+            "measured": len(_finite_nonnegative(request_metrics, "real_time_factor")),
             "excluded_failed_session": sum(count >= 2 for count in counts) if not real_time_factor_success else 0,
             "interrupted": sum(statuses.get(rid) == "cancelled" for rid in reply_audio),
             "unfinished": sum(rid not in statuses for rid in reply_audio),
@@ -401,7 +402,7 @@ def _finite_nonnegative(rows: Sequence[Mapping[str, object]], field: str) -> lis
 
 
 def duplex_response_latency_metrics(request_metrics: Sequence[Mapping[str, object]]) -> dict[str, object]:
-    """Aggregate per-response latency and turn-based audio delivery measurements."""
+    """Flatten per-response latencies into ``num_/mean_/median_/p99_<name>`` keys."""
     from vllm_omni.clients.duplex import distribution_summary
 
     result: dict[str, object] = {}
@@ -429,7 +430,6 @@ def duplex_response_latency_metrics(request_metrics: Sequence[Mapping[str, objec
 
 
 def _real_time_factor_coverage(session_metrics: Sequence[Mapping[str, object]]) -> dict[str, object]:
-    """Keep reply coverage alongside the pooled percentile, including failed sessions."""
     counts: dict[str, int] = {}
     for session in session_metrics:
         coverage = session.get("real_time_factor_coverage")

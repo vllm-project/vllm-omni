@@ -419,3 +419,27 @@ def test_server_vad_without_audio_preserves_legacy_turn_counts(silent_reply):
     assert report["real_time_factor_coverage"]["replies"] == int(silent_reply)
     assert report["real_time_factor"]["count"] == 0
     assert report["real_time_factor"]["p90"] is None
+
+
+@pytest.mark.parametrize("created", [0.5, 1.0])
+def test_rtf_counts_only_pooled_replies_and_uses_negotiated_rate(created):
+    collector = EventCollector()
+    collector.add({"type": "response.created", "response": {"id": "r"}}, received_at_s=created)
+    for i in range(2):
+        event = {
+            "type": "response.output_audio.delta",
+            "response_id": "r",
+            "delta": base64.b64encode(bytes(16000)).decode(),
+        }
+        if i:
+            event["sample_rate_hz"] = 16000
+        collector.add(event, received_at_s=2.0 + i * 0.25)
+    collector.add({"type": "response.done", "response": {"id": "r", "status": "cancelled"}}, received_at_s=3.0)
+    bundle = collect_duplex_session_metrics(collector, stream_start=1.0, session_id="s", measure_real_time_factor=True)
+    report = build_duplex_metrics_report(
+        request_metrics=bundle.request_metrics, session_metrics=[bundle.session_metrics]
+    )
+    coverage = report["real_time_factor_coverage"]
+    assert coverage["interrupted"] == 1
+    assert coverage["measured"] == report["real_time_factor"]["count"] == int(created >= 1.0)
+    assert report["real_time_factor"]["p90"] == (0.5 if created >= 1.0 else None)
