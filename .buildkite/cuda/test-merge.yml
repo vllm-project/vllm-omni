@@ -76,6 +76,15 @@ steps:
           - pytest -s -v tests/entrypoints/ -m "advanced_model and cuda and L4 and cards_2" --run-level "advanced_model"
         mirror_hardwares: l4_2
 
+  - label: "model_executor Test"
+    depends_on: upload-merge-pipeline
+    timeout_in_minutes: 25
+    automatic_shard: true
+    source_file_dependencies: engine_model_executor_worker_function
+    commands:
+      - pytest -sv tests/model_executor/ -m 'advanced_model and cuda and L4' --run-level 'advanced_model'
+    mirror_hardwares: l4_1
+
   - group: ":card_index_dividers: E2E Test"
     depends_on: upload-merge-pipeline
     steps:
