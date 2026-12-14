@@ -24,6 +24,8 @@ Nothing here needs an NPU, a Yuanrong runtime or a peer process:
   and its ``npu:<id>`` suffix follows the same id rules as ``device_name``;
 * ``rpc_port: "auto"`` becomes a port the peer can actually dial, and a
   configured port is advertised verbatim.
+* an unset environment variable in the device fields is a recipe typo, and it
+  fails at startup like the port fields already do.
 """
 
 from __future__ import annotations
@@ -265,8 +267,13 @@ def test_startup_rejects_a_device_name_the_engine_could_not_resolve(monkeypatch:
     assert _EngineStub.instances == 0
 
 
-def test_startup_rejects_a_memory_pool_on_another_platform(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A CPU pool fails while the connector starts, not inside the engine."""
+def test_startup_rejects_a_memory_pool_on_another_platform(local_rank: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A CPU pool fails while the connector starts, not inside the engine.
+
+    The rank is pinned on purpose: ``device_name`` stays on ``auto`` here, so
+    the device is resolved first, and an ambient ``LOCAL_RANK`` from the host
+    would otherwise decide which of the two rejections the case sees.
+    """
     monkeypatch.setattr(f"{_CONNECTOR_MODULE}.TransferEngine", _EngineStub)
     _EngineStub.instances = 0
     with pytest.raises(ValueError, match="requires an NPU device for memory_pool_device"):
@@ -281,4 +288,22 @@ def test_startup_rejects_a_masked_out_device_name(monkeypatch: pytest.MonkeyPatc
     _EngineStub.instances = 0
     with pytest.raises(ValueError, match="is out of range"):
         YuanrongTransferEngineConnector(_startup_config(device_name="npu:4"))
+    assert _EngineStub.instances == 0
+
+
+@pytest.mark.parametrize("field", ["device_name", "memory_pool_device"])
+def test_startup_rejects_an_unset_env_var(local_rank: int, monkeypatch: pytest.MonkeyPatch, field: str) -> None:
+    """An unset environment variable fails while the connector starts.
+
+    The constructor expands the whole configuration before it resolves the
+    fields, so this case goes through the constructor instead of through the
+    resolvers: it pins that the strict expansion still fires *after* that
+    pre-expansion, and that it fires before the engine is built.
+    """
+    monkeypatch.setattr(f"{_CONNECTOR_MODULE}.TransferEngine", _EngineStub)
+    monkeypatch.delenv("VLLM_OMNI_TEST_MISSING_STARTUP", raising=False)
+    _EngineStub.instances = 0
+    config = _startup_config(**{field: "${VLLM_OMNI_TEST_MISSING_STARTUP}"})
+    with pytest.raises(ValueError, match="unset environment variable"):
+        YuanrongTransferEngineConnector(config)
     assert _EngineStub.instances == 0
