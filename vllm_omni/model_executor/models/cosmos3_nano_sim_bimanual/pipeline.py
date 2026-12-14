@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Cosmos3-Nano-Sim-Bimanual single-stage autoregressive diffusion topology."""
 
 from vllm_omni.config.stage_config import (

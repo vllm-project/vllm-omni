@@ -3,6 +3,7 @@
 """Transfer request geometry, prompt, and sliding-history contracts."""
 
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -73,7 +74,7 @@ def test_named_prompt_hint_preprocesses_source_video(transfer_preprocess, source
     from vllm_omni.diffusion.request import OmniDiffusionRequest
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
-    prompt = {"prompt": "test", "multi_modal_data": {"video": [Image.new("RGB", (32, 32))]}}
+    prompt: dict[str, Any] = {"prompt": "test", "multi_modal_data": {"video": [Image.new("RGB", (32, 32))]}}
     (prompt if source == "prompt" else prompt.setdefault(source, {}))["edge"] = True
     sp = OmniDiffusionSamplingParams(height=None, width=None, num_frames=1)
     request = OmniDiffusionRequest(request_id="edge", prompt=prompt, sampling_params=sp)
@@ -226,7 +227,7 @@ def test_omitted_history_uses_checkpoint_defaults() -> None:
 @pytest.mark.parametrize("source", ["extra_args", "attribute", "prompt", "additional_information"])
 def test_explicit_null_selects_complete_rollout(frames: int, source: str) -> None:
     sp = params(frames)
-    prompt = {}
+    prompt: dict[str, Any] = {}
     if source == "extra_args":
         sp.extra_args["kv_cache_inference_size"] = None
         sp.kv_cache_inference_size = 7  # Lower-precedence values must not mask explicit null.
@@ -329,6 +330,7 @@ def test_rollout_history_matches_reference_visibility(window: int | None, sink: 
         prompt_data=None,
     )
     window = request.window_frames
+    assert window is not None
     conditioning = _TransferConditioning(request, torch.zeros(1, 48, total, 2, 2))
     state.fingerprint = SimpleNamespace(window_frames=window)
     text = [(torch.zeros(1, 1, 1), torch.zeros(1, 1, 1))]
@@ -463,7 +465,12 @@ def test_prompt_tokens_use_transfer_system_prompt_without_cache_cap() -> None:
 
     p = pipeline()
     calls = []
-    p._tokenize_prompt = lambda text, **kwargs: calls.append((text, kwargs)) or (torch.ones(1, 2), torch.ones(1, 2))
+
+    def tokenize_prompt(text, **kwargs):
+        calls.append((text, kwargs))
+        return torch.ones(1, 2), torch.ones(1, 2)
+
+    p._tokenize_prompt = tokenize_prompt
     request = p._validate_conditioning_request(params(121), None, prompt_data=None)
     geometry = Cosmos3NanoSimBimanualGeometry(height=480, width=832)
     p._build_prompt_tokens("A robot moves.", request, geometry=geometry, fps=30)

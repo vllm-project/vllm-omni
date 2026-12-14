@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Reference cache capacity, checkpoint defaults, and session separation."""
 
 from types import SimpleNamespace

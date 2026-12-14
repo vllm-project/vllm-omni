@@ -89,7 +89,9 @@ def pipeline_methods() -> type:
         "DiffusionOutput": SimpleNamespace,
     }
     tree = ast.parse((SOURCE / "pipeline_cosmos3_nano_sim_bimanual.py").read_text())
-    body = [node for node in tree.body if isinstance(node, ast.ImportFrom) and node.module == "__future__"]
+    body: list[ast.stmt] = [
+        node for node in tree.body if isinstance(node, ast.ImportFrom) and node.module == "__future__"
+    ]
     helpers = {
         "_first_not_none",
         "_admission_int",
@@ -122,7 +124,9 @@ def pipeline_methods() -> type:
         "_build_output",
         "_commit_clean_chunk",
     }
-    selected = [node for node in pipeline.body if isinstance(node, ast.FunctionDef) and node.name in methods]
+    selected: list[ast.stmt] = [
+        node for node in pipeline.body if isinstance(node, ast.FunctionDef) and node.name in methods
+    ]
     body.append(ast.ClassDef(name="Pipeline", bases=[], keywords=[], decorator_list=[], body=selected))
     utils = ast.parse((SOURCE / "utils.py").read_text())
     body += [
