@@ -164,25 +164,39 @@ def install_into_ascend_aclgraph() -> None:
     static-shape patch, and leaning on it would leave this change dependent on the
     patch it exists to replace.
     """
-    from vllm.forward_context import get_forward_context
+    from vllm.forward_context import get_forward_context, is_forward_context_available
     from vllm_ascend.compilation import acl_graph
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import talker_kstep_frames
+    from vllm_omni.platforms.npu.ascend_warmup_patch import _probe_soc_name
 
     wrapper_cls = acl_graph.ACLGraphWrapper
     if getattr(wrapper_cls, "_omni_static_shape_call", False):
         return
     original_call = wrapper_cls.__call__
 
+    def _skip_stock_capture(self) -> bool:
+        if not is_forward_context_available():
+            return False
+        context = get_forward_context()
+        if context.cudagraph_runtime_mode != self.runtime_mode:
+            return False
+        entry = self.concrete_aclgraph_entries.get(context.batch_descriptor)
+        if entry is not None and entry.aclgraph is not None:
+            return False
+
+        config = self.vllm_config
+        stage = getattr(config.model_config, "model_stage", None)
+        if not talker_kstep_frames(stage, config.speculative_config):
+            return False
+        soc = _probe_soc_name().strip().lower()
+        return not soc or soc.startswith("ascend910b")
+
     def _call(self, *args, **kwargs):
         capacity = current_capacity()
         if capacity is None:
-            # Runner-driven steps always carry a capacity; a None here means
-            # the runner took a non-static path for this step (seen when the
-            # KV pool is large enough to change the capacity-bucket table).
-            if _capture_bucket is None:
-                _fc = get_forward_context()
-                entry = self.concrete_aclgraph_entries.get(_fc.batch_descriptor)
-                if _fc.cudagraph_runtime_mode == self.runtime_mode and (entry is None or entry.aclgraph is None):
-                    return self.runnable(*args, **kwargs)
+            if _skip_stock_capture(self):
+                return self.runnable(*args, **kwargs)
             return original_call(self, *args, **kwargs)
         captured_here = _is_static_shape_graph_here(capacity)
         # A runtime step may miss the optimized static-shape capture while
