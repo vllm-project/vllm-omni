@@ -116,7 +116,11 @@ def _load_cosmos_worker(rank, rendezvous, checkpoint_dir, edge):
                 num_weight_load_threads=1,
                 hsdp_weight_load_strategy="full",
                 parallel_config=SimpleNamespace(
-                    use_hsdp=True, hsdp_replicate_size=1, hsdp_shard_size=2, tensor_parallel_size=1
+                    use_hsdp=True,
+                    hsdp_replicate_size=1,
+                    hsdp_shard_size=2,
+                    hsdp_shard_layers=-1,
+                    tensor_parallel_size=1,
                 ),
             )
 
@@ -197,7 +201,7 @@ def _load_cosmos_worker(rank, rendezvous, checkpoint_dir, edge):
 
 
 @pytest.mark.parametrize("edge", [False, True], ids=["cosmos3", "cosmos3_edge"])
-@hardware_test(res={"cuda": "L4"}, num_cards=2)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=2)
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.accelerator.device_count() < 2 or not dist.is_nccl_available(),
     reason="requires two CUDA GPUs and NCCL",

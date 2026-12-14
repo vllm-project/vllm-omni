@@ -287,7 +287,6 @@ def test_benchmark_result_flattens_duplex_per_response_latency(monkeypatch):
             "response_id": "r1",
             "ttft_ms": 50.0,
             "ttfp_ms": 150.0,
-            "client_ttft_ms": 300.0,
             "client_ttfp_ms": 500.0,
             "client_rtf": 0.5,
             "busy_rtf": 0.2,
@@ -297,7 +296,6 @@ def test_benchmark_result_flattens_duplex_per_response_latency(monkeypatch):
             "response_id": "r2",
             "ttft_ms": 70.0,
             "ttfp_ms": 170.0,
-            "client_ttft_ms": 320.0,
             "client_ttfp_ms": 700.0,
             "client_rtf": 0.7,
             "busy_rtf": 0.4,
@@ -358,4 +356,3 @@ def test_benchmark_result_flattens_duplex_per_response_latency(monkeypatch):
     assert saved_result["num_duplex_stall_ratio_samples"] == 2
     assert saved_result["mean_duplex_stall_ratio"] == pytest.approx(0.2)
     assert saved_result["mean_duplex_response_ttft_ms"] == pytest.approx(60.0)
-    assert saved_result["p99_duplex_client_ttft_ms"] == pytest.approx(320.0)

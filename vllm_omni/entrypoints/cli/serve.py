@@ -16,7 +16,6 @@ import math
 import os
 import signal
 from collections.abc import Mapping
-from contextlib import ExitStack
 from types import FrameType
 from typing import TYPE_CHECKING, Any, cast
 
@@ -946,6 +945,12 @@ class OmniServeCommand(CLISubcommand):
             help="Number of GPUs to shard weights across. -1 = auto (world_size / replicate_size).",
         )
         omni_config_group.add_argument(
+            "--hsdp-shard-layers",
+            type=int,
+            default=-1,
+            help=("Shard only the first N DiT blocks under HSDP and keep the rest resident. -1 = shard every block."),
+        )
+        omni_config_group.add_argument(
             "--hsdp-data-parallel",
             action="store_true",
             help=(
@@ -1043,6 +1048,11 @@ class OmniServeCommand(CLISubcommand):
             "--enable-cache-dit-summary",
             action="store_true",
             help="Enable cache-dit summary logging after diffusion forward passes.",
+        )
+        omni_config_group.add_argument(
+            "--enable-execution-summary",
+            action="store_true",
+            help="Log one [OmniExecution] JSON line per finished request with what it ran and the runtime.",
         )
         omni_config_group.add_argument(
             "--step-execution",
@@ -1606,16 +1616,7 @@ def run_multi_api_server_omni(args: TrackingNamespace) -> None:
     stage_runtime = None
     api_server_manager = None
     engine_launch = None
-    startup_environment = ExitStack()
     try:
-        deploy_config = getattr(args, "deploy_config", None)
-        if deploy_config:
-            from vllm_omni.platforms import current_omni_platform
-
-            if current_omni_platform.is_npu():
-                from vllm_omni.model_executor.models.minicpmo_4_5.config import npu_prefill_startup_environment
-
-                startup_environment.enter_context(npu_prefill_startup_environment(deploy_config))
         stage_runtime = _build_multi_api_stage_runtime(args, num_api_servers)
         with stage_runtime.launch_stage_engines(num_api_servers) as engine_launch:
             args._omni_stage_client_configs = engine_launch.client_configs
@@ -1645,7 +1646,6 @@ def run_multi_api_server_omni(args: TrackingNamespace) -> None:
             if stage_runtime is not None:
                 stage_runtime.shutdown()
         finally:
-            startup_environment.close()
             sock.close()
             remove_api_server_shared_dir(shared_dir)
         if shutdown_requested:
