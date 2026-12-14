@@ -33,7 +33,6 @@ test('PersonaPlex configures native duplex and sends exact float32 frames across
   const first = Buffer.from(events[0].audio, 'base64');
   assert.equal(first.readFloatLE(0), 0.5);
   assert.equal(first.readFloatLE(1000 * 4), -0.5);
-  // A reconnect must not send the remainder of the previous session.
   profile.initialMessages({}, 'New session.');
   assert.equal(profile.appendMessages(new Int16Array(1760)).length, 0);
   assert.equal(profile.appendMessages(new Int16Array(160)).length, 1);
@@ -44,7 +43,6 @@ test('PersonaPlex caption grouping uses audio time and resets at a new response'
   const profile = profiles['personaplex-native']();
   const text = (response_id, delta) => profile.mapEvent({ type: 'response.output_audio_transcript.delta', response_id, delta });
   assert.equal(text('r1', 'Hello').newTranscript, true);
-  // Without output audio advancing, a later websocket delivery stays in the same row.
   assert.equal(text('r1', ' there.').newTranscript, false);
   profile.mapEvent({ type: 'response.created', response: { id: 'r2' } });
   const next = text('r2', 'Hello');
@@ -700,15 +698,18 @@ test('PersonaPlex keeps input clocked while speaking and replaces muted capture 
   await app.ui.handleEvent({ type: 'response.created', response: { id: 'r1' } });
   assert.equal(app.ui.microphoneUploadEnabled(), true);
   const capture = app.nodes.find(node => node.name === 'fullduplex-pcm-capture');
-  const sendFrame = () => {
-    capture.port.onmessage({ data: new Int16Array(1920).fill(16384).buffer });
+  const sendFrame = (samples = 1920) => {
+    capture.port.onmessage({ data: new Int16Array(samples).fill(16384).buffer });
     app.ui.flushCapture();
     return Buffer.from(app.sockets[0].sent.at(-1).audio, 'base64');
   };
-  assert.equal(sendFrame().readFloatLE(0), 0.5);
+  const bufferedSpeechSamples = 480;
+  assert.equal(sendFrame(1920 + bufferedSpeechSamples).readFloatLE(0), 0.5);
+  const sent = app.sockets[0].sent.length;
   app.elements.get('muteButton').listeners.click();
   assert.equal(app.ui.microphoneUploadEnabled(), false);
-  assert.equal(sendFrame().every(byte => byte === 0), true);
+  assert.equal(sendFrame(1920 - bufferedSpeechSamples).every(byte => byte === 0), true);
+  assert.equal(app.sockets[0].sent.length, sent + 1);
   app.elements.get('muteButton').listeners.click();
   assert.equal(sendFrame().readFloatLE(0), 0.5);
   await app.ui.stopSession({ terminal: false });
@@ -729,7 +730,6 @@ test('PersonaPlex opens Assistant rows within one response without clearing play
   await text('Yes.');
   await audio(2400);
   await text('Yes.');
-  // The server's final transcript is cumulative across the whole session.
   await app.ui.handleEvent({ type: 'response.output_audio_transcript.done', response_id,
     transcript: 'First answer. More detail.Yes.Yes.' });
   const turns = app.elements.get('conversation').children;

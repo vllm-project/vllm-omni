@@ -3,15 +3,12 @@
   const profiles = root.OmniRealtimeProfiles;
   profiles['personaplex-native'] = () => {
     let pending = new Int16Array(0);
-    // The model keeps one response ID across speech and silence. This is a
-    // display heuristic, not a model turn boundary. Use output audio time so
-    // network stalls alone cannot split an answer.
     const CAPTION_PAUSE_MS = 2000;
     let audioMs = 0, lastTextMs = null, captionNumber = 0;
-    let textChars = 0, captionStart = 0;
+    let rawTranscriptLength = 0, captionStart = 0;
     function resetCaptions() {
       audioMs = 0; lastTextMs = null; captionNumber = 0;
-      textChars = 0; captionStart = 0;
+      rawTranscriptLength = 0; captionStart = 0;
     }
     return {
       title: 'PersonaPlex', eyebrow: 'Native full-duplex voice · English',
@@ -36,6 +33,9 @@
           input_audio_format: 'pcm_f32le', output_audio_format: 'pcm16', sample_rate_hz: 24000,
           voice: 'NATF2.pt', instructions, turn_detection: null, extra_body: { auto_response: true },
         } }];
+      },
+      onMute() {
+        pending.fill(0);
       },
       appendMessages(pcm) {
         const joined = new Int16Array(pending.length + pcm.length);
@@ -69,17 +69,13 @@
           action.newTranscript = lastTextMs === null || audioMs - lastTextMs >= CAPTION_PAUSE_MS;
           if (action.newTranscript) {
             captionNumber += 1;
-            captionStart = textChars;
+            captionStart = rawTranscriptLength;
           }
           lastTextMs = audioMs;
-          textChars += action.text.length;
+          rawTranscriptLength += action.text.length;
         }
         if (action.role === 'assistant' && captionNumber) {
-          // Only the caption key changes; audio keeps its original response ID.
           action.transcriptId = `${action.responseId}:caption-${captionNumber}`;
-          // Realtime builds the final transcript by concatenating the same
-          // projected deltas, without further SentencePiece normalization.
-          // Keep offsets in that raw stream; trimming happens only for display.
           if (action.kind === 'text-final') action.text = action.text.slice(captionStart);
         }
         return action;

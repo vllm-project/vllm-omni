@@ -252,8 +252,6 @@ async def test_talker_captions_do_not_consume_stage0_or_close_the_audio_response
         response_id = h.session.active_response_id
         assert response_id is not None
         assert find(first, "response.output_audio_transcript.delta").delta == " Hello"
-        # Cumulative output repeats old tokens, including padding. Neither
-        # duplicate captions nor artificial response boundaries should appear.
         repeated = await h.deliver_and_settle(talker_output([0, 1, 3]), stage_id=0)
         assert "response.output_audio_transcript.delta" not in types(repeated)
         second = await h.deliver_and_settle(talker_output([0, 1, 3, 2]), stage_id=0)

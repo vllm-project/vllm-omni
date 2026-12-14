@@ -32,12 +32,15 @@ class PersonaPlexDataPlaneSession(CumulativeAudioTextDataPlane):
         import sentencepiece
 
         tokenizer = sentencepiece.SentencePieceProcessor(str(Path(model_path) / "tokenizer_spm_32k_3.model"))
-        # Match the native PersonaPlex text stream, preserving word boundaries
-        # between individual tokens and omitting EPAD/PAD frames.
-        self._text_pieces = tuple(
-            "" if token_id in (0, ZERO_TEXT_TOKEN) else tokenizer.id_to_piece(token_id).replace("▁", " ")
-            for token_id in range(tokenizer.get_piece_size())
-        )
+
+        def caption_piece(token_id: int) -> str:
+            if token_id in (0, ZERO_TEXT_TOKEN):
+                return ""
+            if tokenizer.is_control(token_id) or tokenizer.is_unknown(token_id) or tokenizer.is_byte(token_id):
+                return ""
+            return tokenizer.id_to_piece(token_id).replace("▁", " ")
+
+        self._text_pieces = tuple(caption_piece(token_id) for token_id in range(tokenizer.get_piece_size()))
 
     def _project_output(self, output: object, *, context: DuplexDataPlaneContext) -> dict[str, object] | None:
         if getattr(output, "stage_id", None) != 0:
@@ -62,6 +65,10 @@ class PersonaPlexDataPlaneSession(CumulativeAudioTextDataPlane):
             "text": text,
             "audio_data": "",
             "end_of_turn": False,
+            "uses_model_runner_scheduler": self.uses_model_runner_scheduler,
+            "runner_kv_backed": self.runner_kv_backed,
+            "runtime_impl": self.runtime_impl,
+            "owned_runtime": self.owned_runtime,
         }
 
     def close_stream(self, request_id: str) -> None:

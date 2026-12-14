@@ -201,8 +201,6 @@ class PersonaPlexDuplexPlugin(DuplexModelPlugin):
         return PersonaPlexSessionState()
 
     def project_intermediate_output(self, *, stage_id: int, output: object, context: object) -> bool:
-        # The talker's text tokens belong to the assistant. Code2Wav only
-        # returns audio, so project Stage 0 while still forwarding it to Mimi.
         return stage_id == 0
 
     def capabilities(self, *, max_sessions: int) -> DuplexCapabilities:

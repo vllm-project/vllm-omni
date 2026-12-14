@@ -1298,6 +1298,7 @@
       sendCapturedAudio({ padToUnit: true });
     }
     muted = !muted;
+    if (muted) profile.onMute?.();
     pendingCapture = [];
     muteButton.textContent = muted ? 'Unmute' : 'Mute';
     muteButton.classList.toggle('is-active', muted);

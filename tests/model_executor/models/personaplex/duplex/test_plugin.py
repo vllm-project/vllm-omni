@@ -358,7 +358,8 @@ def test_caption_tokenizer_preserves_spaces_and_cleans_up_only_the_owning_sessio
         sentence_iterator=iter(["Hello world!"]),
         model_prefix=model_prefix,
         model_type="char",
-        vocab_size=32,
+        byte_fallback=True,
+        vocab_size=288,
         hard_vocab_limit=False,
         pad_id=3,
         minloglevel=2,
@@ -376,8 +377,12 @@ def test_caption_tokenizer_preserves_spaces_and_cleans_up_only_the_owning_sessio
 
     first_id = duplex_resource_request_id(DuplexFence("first"), "stage0")
     second_id = duplex_resource_request_id(DuplexFence("second"), "stage0")
-    assert project(first_id, [0, *ids, 3])[0]["text"] == " Hello world!"
-    assert project(first_id, [0, *ids, 3]) == []
+    tokens = [0, tokenizer.bos_id(), *ids, tokenizer.eos_id(), 3, tokenizer.piece_to_id("<0x0A>")]
+    caption = project(first_id, tokens)[0]
+    assert caption["text"] == " Hello world!"
+    assert caption["runtime_impl"] == plane.runtime_impl
+    assert "audio_duration_ms" not in caption
+    assert project(first_id, tokens) == []
     assert project(second_id, ids)[0]["text"] == " Hello world!"
     plane.close_session("first")
     assert project(second_id, ids) == []
@@ -385,7 +390,6 @@ def test_caption_tokenizer_preserves_spaces_and_cleans_up_only_the_owning_sessio
     plane.close_stream(first_id)
     assert project(first_id, ids)[0]["text"] == " Hello world!"
 
-    # Corrupt IDs must not crash caption projection or replay earlier text.
     invalid_id = duplex_resource_request_id(DuplexFence("invalid"), "stage0")
     malformed = [-1, tokenizer.get_piece_size(), *ids]
     assert project(invalid_id, malformed)[0]["text"] == " Hello world!"

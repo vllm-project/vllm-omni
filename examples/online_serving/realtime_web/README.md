@@ -27,7 +27,7 @@ Start the PersonaPlex backend, then the shared WebUI in a second terminal:
 
 ```bash
 vllm serve nvidia/personaplex-7b-v1 --omni --port 8091 \
-    --deploy-config vllm_omni/deploy/personaplex_duplex_mrv2.yaml
+    --deploy-config vllm_omni/deploy/personaplex.yaml
 
 python -m examples.online_serving.realtime_web --profile personaplex-native \
     --ws-backend ws://127.0.0.1:8091 --port 7862
@@ -35,8 +35,8 @@ python -m examples.online_serving.realtime_web --profile personaplex-native \
 
 Open `http://localhost:7862`, set the role prompt, and start a session. The
 profile uses the bundled `NATF2.pt` voice. Microphone upload continues while
-the assistant speaks; muting sends silence to keep the model's input clock
-running. The client sends 80 ms frames of 24 kHz float32 PCM and plays PCM16.
+the assistant speaks. Muting silences any buffered samples and keeps sending
+80 ms frames of 24 kHz float32 PCM on schedule. Playback uses PCM16.
 
 Assistant captions come from the model's native text tokens. User speech is
 not transcribed, and no separate ASR is added. The WebUI does not save audio.
