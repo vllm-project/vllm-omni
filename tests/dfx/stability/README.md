@@ -96,13 +96,15 @@ The existing CUDA case in `tests/test_lingbot_world.json` enables
 40-chunk sessions and eight-H800 topology. The NPU case is unchanged.
 The probes stop a paced session, close an active WebSocket, and abort an active
 transport. Each interruption must permit a complete, ordered fresh rollout with
-a distinct request ID on the same server. Per-device memory after each recovery
-must stay within `lifecycle_memory_growth_budget_bytes` (256 MiB) of the warmed
-server immediately before the probes. This bounds recovery growth within a batch;
-the existing resource monitor records the complete sustained-run memory timeline.
+a distinct request ID on the same server. Each probe samples device-wide memory
+immediately before interruption and after recovery. The report flags growth
+above `lifecycle_memory_growth_threshold_bytes` (256 MiB) for investigation.
+These samples include other processes and the threshold does not affect the
+verdict. The existing resource monitor records the sustained-run memory timeline.
 
-Each batch keeps a unique `lingbot-world-batch-*` directory under the runner's
-result directory, containing `benchmark.json`, the shared
+The runner keeps the latest 20 successful and latest 20 failed LingBot batch
+directories per run. Each `lingbot-world-batch-*` directory contains the command,
+`benchmark.json`, the shared
 `benchmark-serve-result.json` (including failed raw sessions), client stdout/stderr,
 and `lifecycle.json` when probes run. Lifecycle reports retain passed, failed and
 unstarted cases plus baseline/recovery memory values and the failure cause.

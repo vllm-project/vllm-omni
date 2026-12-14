@@ -42,7 +42,7 @@
                 "camera_pattern": "forward",
                 "flow_shift": 5.0,
                 "lifecycle_checks": true,
-                "lifecycle_memory_growth_budget_bytes": 268435456
+                "lifecycle_memory_growth_threshold_bytes": 268435456
             }
         ]
     },

@@ -20,10 +20,10 @@ class _Endpoint:
     model: str
 
 
-def run_lifecycle_checks(host: str, port: int, model: str, image: Path, output: Path, *, memory_budget: int) -> None:
-    """Require usable follow-up sessions and bounded live-server memory growth."""
-    if type(memory_budget) is not int or memory_budget < 0:
-        raise ValueError("Lifecycle memory budget must be a nonnegative integer")
+def run_lifecycle_checks(host: str, port: int, model: str, image: Path, output: Path, *, memory_threshold: int) -> None:
+    """Require usable follow-up sessions and record device-wide memory observations."""
+    if type(memory_threshold) is not int or memory_threshold < 0:
+        raise ValueError("Lifecycle memory threshold must be a nonnegative integer")
     if not image.is_file():
         raise ValueError("Lifecycle checks require a local image file")
     dies = platform.get_device_count()
@@ -44,7 +44,7 @@ def run_lifecycle_checks(host: str, port: int, model: str, image: Path, output: 
             lambda: lifecycle.test_lingbot_world_v2_stepwise_disconnect_releases_session(server, True),
         ),
     ]
-    report: dict[str, object] = {"passed": False, "memory_growth_budget_bytes": memory_budget}
+    report: dict[str, object] = {"passed": False, "device_memory_growth_threshold_bytes": memory_threshold}
     verdicts: dict[str, dict[str, object]] = {name: {"status": "not_run"} for name, _ in cases}
     report["cases"] = verdicts
 
@@ -57,18 +57,21 @@ def run_lifecycle_checks(host: str, port: int, model: str, image: Path, output: 
         return samples
 
     try:
-        baseline = memory_used()
-        report["baseline_bytes"] = baseline
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(lifecycle, "_IMAGE_PATH_OVERRIDE", str(image))
             for name, check in cases:
                 verdicts[name] = {"status": "failed"}
                 try:
+                    baseline = memory_used()
+                    verdicts[name]["baseline_bytes"] = baseline
                     check()
                     used = memory_used()
-                    verdicts[name]["used_bytes"] = used
-                    if any(after - before > memory_budget for before, after in zip(baseline, used)):
-                        raise AssertionError(f"Memory retained after {name} exceeds the lifecycle budget")
+                    growth = [after - before for before, after in zip(baseline, used)]
+                    verdicts[name].update(
+                        used_bytes=used,
+                        growth_bytes=growth,
+                        growth_above_threshold=any(delta > memory_threshold for delta in growth),
+                    )
                     verdicts[name]["status"] = "passed"
                 finally:
                     write_json(output, report)

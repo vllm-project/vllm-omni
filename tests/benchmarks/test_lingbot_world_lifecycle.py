@@ -18,7 +18,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
 
 @pytest.mark.parametrize("abrupt", [False, True])
-@pytest.mark.parametrize("followup", ["valid", "truncated", "reused_id", "reordered", "stopped"])
+@pytest.mark.parametrize("followup", ["valid", "truncated", "reused_id", "reordered", "stopped", "error"])
 def test_disconnect_probe_requires_complete_distinct_followup(tmp_path, monkeypatch, mocker, abrupt, followup):
     image = tmp_path / "image.jpg"
     image.write_bytes(b"scripted image")
@@ -29,6 +29,9 @@ def test_disconnect_probe_requires_complete_distinct_followup(tmp_path, monkeypa
     async def script(ws, payload):
         starts.append(payload)
         connection = len(starts)
+        if connection == 2 and followup == "error":
+            await ws.send(json.dumps({"type": "error", "message": "follow-up failed"}))
+            return
         request_id = "first" if connection == 1 or followup == "reused_id" else "fresh"
         await ws.send(json.dumps({"type": "video.start", "request_id": request_id}))
         indices = [0] if connection == 1 or followup == "truncated" else [0, 1, 2]
@@ -64,7 +67,8 @@ def test_disconnect_probe_requires_complete_distinct_followup(tmp_path, monkeypa
                 lifecycle.test_lingbot_world_v2_stepwise_disconnect_releases_session, server, abrupt
             )
 
-    with nullcontext() if followup == "valid" else pytest.raises(AssertionError):
+    expected_error = pytest.fail.Exception if followup == "error" else AssertionError
+    with nullcontext() if followup == "valid" else pytest.raises(expected_error):
         asyncio.run(asyncio.wait_for(scenario(), timeout=5))
     assert len(starts) == 2
     assert starts[0]["streaming_pacing"] == {"max_lead_ms": lifecycle._PACED_MAX_LEAD_MS}
@@ -101,9 +105,22 @@ def test_stability_probe_retains_memory_and_failure_verdicts(tmp_path, mocker, f
     original_image = lifecycle._IMAGE_PATH_OVERRIDE
     mocker.patch.object(probes.platform, "get_device_count", return_value=2)
     mocker.patch.object(probes.platform, "device", side_effect=lambda _: nullcontext())
-    samples: list[tuple[int, int] | OSError] = [(900, 1000)] * 8
+    samples: list[tuple[int, int] | OSError] = [
+        (900, 1000),
+        (900, 1000),
+        (850, 1000),
+        (900, 1000),
+        (850, 1000),
+        (900, 1000),
+        (750, 1000),
+        (900, 1000),
+        (750, 1000),
+        (900, 1000),
+        (800, 1000),
+        (900, 1000),
+    ]
     if failure == "growth":
-        samples[2] = (700, 1000)
+        samples[6] = (749, 1000)
     if failure == "device":
         samples[2] = OSError("device lost")
     mocker.patch.object(probes.platform, "get_device_memory", side_effect=samples)
@@ -121,17 +138,26 @@ def test_stability_probe_retains_memory_and_failure_verdicts(tmp_path, mocker, f
         ],
     )
     destination = tmp_path / "lifecycle.json"
-    with nullcontext() if failure is None else pytest.raises((AssertionError, OSError)):
-        probes.run_lifecycle_checks("localhost", 8000, "model", image, destination, memory_budget=100)
+    passed = failure in {None, "growth"}
+    with nullcontext() if passed else pytest.raises((AssertionError, OSError)):
+        probes.run_lifecycle_checks("localhost", 8000, "model", image, destination, memory_threshold=100)
     report = json.loads(destination.read_text())
-    assert report["passed"] is (failure is None)
-    assert report["baseline_bytes"] == [100, 100]
-    rows = [
-        report["cases"][name]["status"]
-        for name in ("stop_and_recover", "close_and_recover", "transport_loss_and_recover")
-    ]
-    if failure is None:
+    assert report["passed"] is passed
+    assert report["device_memory_growth_threshold_bytes"] == 100
+    stop = report["cases"]["stop_and_recover"]
+    close = report["cases"]["close_and_recover"]
+    abort = report["cases"]["transport_loss_and_recover"]
+    rows = [verdict["status"] for verdict in (stop, close, abort)]
+    assert stop["baseline_bytes"] == [100, 100]
+    if passed:
         assert rows == ["passed"] * 3
+        assert stop["growth_bytes"] == [50, 0]
+        assert close["baseline_bytes"] == [150, 100]
+        assert close["growth_bytes"] == [101 if failure == "growth" else 100, 0]
+        assert close["growth_above_threshold"] is (failure == "growth")
+        assert abort["baseline_bytes"] == [250, 100]
+        assert abort["growth_bytes"] == [-50, 0]
+        assert abort["growth_above_threshold"] is False
     else:
         index = rows.index("failed")
         assert rows[:index] == ["passed"] * index
@@ -140,17 +166,17 @@ def test_stability_probe_retains_memory_and_failure_verdicts(tmp_path, mocker, f
     assert lifecycle._IMAGE_PATH_OVERRIDE == original_image
 
 
-@pytest.mark.parametrize("budget", [-1, True, 1.5])
-def test_stability_probe_rejects_invalid_budget_before_serving(tmp_path, budget):
+@pytest.mark.parametrize("threshold", [-1, True, 1.5])
+def test_stability_probe_rejects_invalid_threshold_before_serving(tmp_path, threshold):
     from tests.dfx.stability.lingbot_world import run_lifecycle_checks
 
     with pytest.raises(ValueError, match="nonnegative integer"):
         run_lifecycle_checks(
-            "localhost", 1, "model", tmp_path / "missing.jpg", tmp_path / "report.json", memory_budget=budget
+            "localhost", 1, "model", tmp_path / "missing.jpg", tmp_path / "report.json", memory_threshold=threshold
         )
 
 
-@pytest.mark.parametrize("failure", [None, "process", "missing", "malformed", "empty", "lifecycle"])
+@pytest.mark.parametrize("failure", [None, "process", "missing", "malformed", "empty", "lifecycle", "pytest_fail"])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_shared_stability_batch_retains_raw_results_and_gates_recovery(tmp_path, mocker, monkeypatch, failure, enabled):
     import subprocess
@@ -166,7 +192,7 @@ def test_shared_stability_batch_retains_raw_results_and_gates_recovery(tmp_path,
     def run(command, **kwargs):
         assert kwargs["env"]["PYTHONPATH"] == os.pathsep.join((str(helpers.REPO_ROOT), "/inherited/compiler/modules"))
         assert "--lifecycle-checks" not in command
-        assert "--lifecycle-memory-growth-budget-bytes" not in command
+        assert "--lifecycle-memory-growth-threshold-bytes" not in command
         output = Path(command[command.index("--output-json") + 1])
         outputs.append(output)
         output.with_name("benchmark-serve-result.json").write_text('{"realtime_video": {"passed": false}}')
@@ -186,11 +212,14 @@ def test_shared_stability_batch_retains_raw_results_and_gates_recovery(tmp_path,
         )
 
     mocker.patch.object(helpers.subprocess, "run", side_effect=run)
-    check = mocker.patch.object(
-        probes,
-        "run_lifecycle_checks",
-        side_effect=AssertionError("recovery failed") if failure == "lifecycle" else None,
-    )
+
+    def run_probes(*args, **kwargs):
+        if failure == "lifecycle":
+            raise AssertionError("recovery failed")
+        if failure == "pytest_fail":
+            pytest.fail("server returned an error event")
+
+    check = mocker.patch.object(probes, "run_lifecycle_checks", side_effect=run_probes)
     result = helpers._run_one_lingbot_world_batch(
         "localhost",
         8000,
@@ -198,7 +227,7 @@ def test_shared_stability_batch_retains_raw_results_and_gates_recovery(tmp_path,
         {
             "image": str(image),
             "num_chunks": 40,
-            **({"lifecycle_checks": True, "lifecycle_memory_growth_budget_bytes": 100} if enabled else {}),
+            **({"lifecycle_checks": True, "lifecycle_memory_growth_threshold_bytes": 100} if enabled else {}),
         },
         1,
         None,
@@ -206,8 +235,10 @@ def test_shared_stability_batch_retains_raw_results_and_gates_recovery(tmp_path,
         str(tmp_path / "results"),
         0,
     )
-    bad = failure in {"process", "missing", "malformed", "empty"} or failure == "lifecycle" and enabled
+    bad = failure in {"process", "missing", "malformed", "empty"} or failure in {"lifecycle", "pytest_fail"} and enabled
     assert result["failed"] == int(bad)
+    if failure == "pytest_fail" and enabled:
+        assert result["errors"] == ["LingBot-World batch failed: Failed: server returned an error event"]
     assert result["completed"] == (0 if bad else 1)
     assert check.call_count == int(enabled and failure not in {"process", "missing", "malformed", "empty"})
     assert len(outputs) == 1
@@ -218,11 +249,51 @@ def test_shared_stability_batch_retains_raw_results_and_gates_recovery(tmp_path,
     assert output.exists() is (failure != "missing")
 
 
+def test_stability_loop_retains_latest_batches_per_outcome(tmp_path, mocker):
+    from tests.dfx.stability import helpers
+
+    mocker.patch.object(helpers, "_LINGBOT_BATCH_ARTIFACTS_PER_OUTCOME", 2)
+    mocker.patch.object(helpers.time, "perf_counter", side_effect=range(14))
+    unrelated = tmp_path / "lingbot-world-batch-existing"
+    unrelated.mkdir()
+
+    def run_batch(host, port, model, params, num_prompts, rate, concurrency, result_dir, index):
+        artifact_dir = Path(result_dir) / f"lingbot-world-batch-{index}"
+        artifact_dir.mkdir()
+        (artifact_dir / "command.json").write_text("[]", encoding="utf-8")
+        failed = index % 2
+        return {
+            "completed": 1 - failed,
+            "failed": failed,
+            "errors": ["probe failed"] if failed else [],
+            "artifact_dir": artifact_dir,
+        }
+
+    result = helpers.run_stability_benchmark_loop(
+        "localhost",
+        8000,
+        "model",
+        12,
+        {},
+        request_rate=None,
+        max_concurrency=1,
+        result_dir=str(tmp_path),
+        num_prompts_per_batch=1,
+        run_one_batch=run_batch,
+    )
+
+    assert result == {"completed": 3, "failed": 3, "duration": 13, "errors": ["probe failed"] * 3}
+    assert {path.name for path in tmp_path.iterdir()} == {
+        unrelated.name,
+        *(f"lingbot-world-batch-{index}" for index in range(2, 6)),
+    }
+
+
 def test_lifecycle_enabled_only_in_cuda_stability_profile():
     root = Path(__file__).resolve().parents[2]
     cases = json.loads((root / "tests/dfx/stability/tests/test_lingbot_world.json").read_text())
     assert cases[0]["benchmark_params"][0]["lifecycle_checks"] is True
-    assert cases[0]["benchmark_params"][0]["lifecycle_memory_growth_budget_bytes"] == 256 * 2**20
+    assert cases[0]["benchmark_params"][0]["lifecycle_memory_growth_threshold_bytes"] == 256 * 2**20
     assert "lifecycle_checks" not in cases[1]["benchmark_params"][0]
 
 

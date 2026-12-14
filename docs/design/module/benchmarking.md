@@ -149,9 +149,10 @@ runs are still needed to establish actual accuracy, performance and capacity.
 
 The shared DFX LingBot CUDA stability case additionally checks stop, orderly
 WebSocket close and abrupt transport loss after each rollout. Recovery requires
-complete ordered follow-up requests with distinct request IDs. Baseline and
-post-recovery device memory, per-case verdicts, original batch results and failed
-raw-session diagnostics remain under the stability result directory. The 256 MiB
-recovery growth budget applies within a batch; the existing resource monitor
-retains the sustained-run timeline. These instrumented probes do not contribute
+complete ordered follow-up requests with distinct request IDs. Each probe
+records device-wide memory before interruption and after recovery. Growth above
+256 MiB is flagged for investigation. The runner retains raw results and
+per-probe verdicts for the latest 20 successful and latest 20 failed batches per
+run. The existing resource monitor retains the sustained-run timeline. These
+instrumented probes do not contribute
 performance samples or establish GPU qualification through CPU testing.

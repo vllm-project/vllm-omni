@@ -10,20 +10,25 @@ import os
 import random
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from tests.dfx.conftest import run_benchmark
 
 STABILITY_DIR = Path(__file__).resolve().parent
 RESOURCE_MONITOR_SCRIPT = STABILITY_DIR / "scripts" / "resource_monitor.sh"
 REPO_ROOT = STABILITY_DIR.parent.parent.parent
+_LINGBOT_BATCH_ARTIFACTS_PER_OUTCOME = 20
 _BUCKET_KEY_PATTERN = re.compile(r"^\(\s*([^,]+)\s*,\s*([^,]+)\s*,\s*([^,]+)\s*\)$")
 
 RunOneBatchFn = Callable[
@@ -444,10 +449,18 @@ def _run_one_lingbot_world_batch(
     batch's rollout; the stability loop repeats single-session runs until the
     configured duration elapses.
     """
-    benchmark_script = Path(REPO_ROOT / "benchmarks" / "lingbot_world" / "benchmark_lingbot_world_realtime.py")
-    num_chunks = int(params.get("num_chunks", 16))
     Path(result_dir).mkdir(parents=True, exist_ok=True)
     artifact_dir = Path(tempfile.mkdtemp(prefix=f"lingbot-world-batch-{batch_index}-", dir=result_dir))
+    result = _run_lingbot_world_batch(host, port, model, params, artifact_dir, batch_index)
+    result["artifact_dir"] = artifact_dir
+    return result
+
+
+def _run_lingbot_world_batch(
+    host: str, port: int, model: str, params: dict[str, Any], artifact_dir: Path, batch_index: int
+) -> dict[str, Any]:
+    benchmark_script = REPO_ROOT / "benchmarks" / "lingbot_world" / "benchmark_lingbot_world_realtime.py"
+    num_chunks = int(params.get("num_chunks", 16))
     out_path = artifact_dir / "benchmark.json"
     try:
         cmd: list[str] = [
@@ -475,7 +488,7 @@ def _run_one_lingbot_world_batch(
             "num_prompts_per_batch",
             "sessions",
             "lifecycle_checks",
-            "lifecycle_memory_growth_budget_bytes",
+            "lifecycle_memory_growth_threshold_bytes",
         }
         for key, value in params.items():
             if key in skip_keys or value is None:
@@ -557,11 +570,11 @@ def _run_one_lingbot_world_batch(
                 model,
                 Path(image),
                 artifact_dir / "lifecycle.json",
-                memory_budget=params.get("lifecycle_memory_growth_budget_bytes", 256 * 2**20),
+                memory_threshold=params.get("lifecycle_memory_growth_threshold_bytes", 256 * 2**20),
             )
         duration = float((document.get("metrics") or {}).get("wall_seconds", 0.0) or 0.0)
         return {"completed": completed, "failed": 0, "duration": duration, "errors": []}
-    except (OSError, ValueError, AssertionError) as exc:
+    except (OSError, ValueError, AssertionError, pytest.fail.Exception) as exc:
         return {
             "completed": 0,
             "failed": 1,
@@ -619,6 +632,8 @@ def run_stability_benchmark_loop(
 
     start_time = time.perf_counter()
     batch_results: list[dict[str, Any]] = []
+    successful_artifacts: deque[Path] = deque()
+    failed_artifacts: deque[Path] = deque()
     batch_index = 0
 
     while True:
@@ -636,6 +651,11 @@ def run_stability_benchmark_loop(
             result_dir,
             batch_index,
         )
+        if artifact_dir := result.pop("artifact_dir", None):
+            retained = failed_artifacts if result["failed"] else successful_artifacts
+            retained.append(artifact_dir)
+            if len(retained) > _LINGBOT_BATCH_ARTIFACTS_PER_OUTCOME:
+                shutil.rmtree(retained.popleft())
         batch_results.append(result)
         batch_index += 1
         if (time.perf_counter() - start_time) >= duration_sec:
