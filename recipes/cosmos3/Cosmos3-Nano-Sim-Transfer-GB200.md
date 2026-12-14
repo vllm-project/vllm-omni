@@ -147,6 +147,16 @@ the video against the depth sequence. To compare runs, use the same checkpoint,
 input, seed, and sampling parameters. Set `output_type="latent"` and compare
 the tensors in `outputs[0].images[0]` before comparing decoded videos.
 
+## Inference throughput
+
+| GPU | 480p inference throughput (frames/s) |
+| --- | ---: |
+| GB200 | 24.5 |
+| H100 | 14.6 |
+| H200 | 14.9 |
+| H20 | 4 |
+| RTX Pro 6000 | 8.3 |
+
 ## Notes
 
 - Memory usage: not profiled yet. The dense K/V storage holds the text plus two
