@@ -179,6 +179,14 @@ quantizable layers are affected. Ordinary `torch.nn` encoder layers, VAEs,
 schedulers, and tokenizers are not rewritten automatically. A component map can
 select a narrower scope, but it cannot add quantization support to a layer.
 
+Wan 2.2 can opt into [BF16 V](../../user_guide/quantization/fp8.md#wan-22-self-attention-with-bf16-v-experimental)
+for selected self-attention blocks under online FP8. The original
+`attn1.to_qkv` prefix resolves the quantization policy. Each selected block
+loads Q and K through a `MergedColumnParallelLinear` and V through an
+unquantized `ColumnParallelLinear`. The loaders shard checkpoint rows and
+biases independently for tensor parallelism. Attention consumes the three
+local outputs directly. Unselected blocks retain the packed QKV layer.
+
 Hy-Nomas can select Tencent's serialized PixelUMM checkpoint through
 `custom_pipeline_args.pixelumm_fp8_checkpoint`. The decoder validates the file's
 layer manifest and constructs vLLM block-FP8 linear layers for its Q, O and MLP
