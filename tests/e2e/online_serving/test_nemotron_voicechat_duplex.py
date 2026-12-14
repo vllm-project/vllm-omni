@@ -298,7 +298,12 @@ def test_disconnect_expires_and_releases_session_slot(omni_server, tmp_path: Pat
         deadline = asyncio.get_running_loop().time() + 10.0
         while True:
             expired = await resume_expired(session_id, resume_token)
-            if expired.get("type") == "error" and expired["error"].get("code") == "session_resume_expired":
+            expired_error = expired.get("error")
+            if (
+                expired.get("type") == "error"
+                and isinstance(expired_error, dict)
+                and expired_error.get("code") == "session_resume_expired"
+            ):
                 break
             if asyncio.get_running_loop().time() >= deadline:
                 raise AssertionError(f"detached session did not expire in time: {expired}")
