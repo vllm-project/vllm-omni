@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""Branch-only ready CI TP1 video smoke test for MiniMax-H3."""
+"""Branch-only ready CI video smoke test for MiniMax-H3."""
 
 import io
 import json
@@ -60,8 +60,14 @@ def validate_output(video, width, height):
     assert audible, "Silent audio"
 
 
-@pytest.mark.parametrize("cards", [pytest.param(8, marks=hardware_marks(res={"npu": "A5"}, num_cards=8))])
-def test_minimax_h3_npu_recipe_perf(cards, monkeypatch):
+@pytest.mark.parametrize(
+    "cards,encoder_tp,dlo",
+    [
+        pytest.param(cards, tp, dlo, marks=hardware_marks(res={"npu": "A5"}, num_cards=cards))
+        for cards, tp, dlo in [(8, 1, False), (4, 4, True)]
+    ],
+)
+def test_minimax_h3_npu_recipe_perf(cards, encoder_tp, dlo, monkeypatch):
     monkeypatch.setenv("VLLM_OMNI_VIDEO_SYNC_TIMEOUT", "3600")
     monkeypatch.setenv("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True")
     root = Path("h3-npu-perf")
@@ -78,7 +84,7 @@ def test_minimax_h3_npu_recipe_perf(cards, monkeypatch):
         "--ring",
         "1",
         "--text-encoder-tp-size",
-        "1",
+        str(encoder_tp),
         "--vae-parallel-mode",
         "tile",
         "--vae-use-tiling",
@@ -92,9 +98,12 @@ def test_minimax_h3_npu_recipe_perf(cards, monkeypatch):
         "--init-timeout",
         str(MODEL_INIT_TIMEOUT_S),
     ]
-    profile = dict(chip="A5", cards=cards, dlo=False, text_encoder_tp_size=1, task="t2va")
+    if dlo:
+        args.append("--enable-distributed-layerwise-offload")
+    name = f"h3-{cards}-tp{encoder_tp}"
+    profile = dict(chip="A5", cards=cards, dlo=dlo, text_encoder_tp_size=encoder_tp, task="t2va")
     result = {**profile, "serve_args": args, "status": "failed", "phase": "load"}
-    with observe(root / "tp1.jsonl", **profile):
+    with observe(root / f"{name}.jsonl", **profile):
         try:
             model = resolve_model(model, "FL2VA")
             form = {
@@ -117,7 +126,7 @@ def test_minimax_h3_npu_recipe_perf(cards, monkeypatch):
                 start = time.perf_counter()
                 video = post_sync(SimpleNamespace(base_url=f"http://{server.host}:{server.port}"), form, timeout=3600)
                 result.update(phase="validate", seconds=round(time.perf_counter() - start, 3))
-                (root / "tp1.mp4").write_bytes(video)
+                (root / f"{name}.mp4").write_bytes(video)
                 validate_output(video, 832, 480)
                 result["phase"] = "shutdown"
             result.update(status="passed", phase="complete")
@@ -125,5 +134,5 @@ def test_minimax_h3_npu_recipe_perf(cards, monkeypatch):
             result["error"] = repr(exc)
             raise
         finally:
-            print("H3_TP1", json.dumps(result), flush=True)
-            (root / "tp1.json").write_text(json.dumps(result, indent=2) + "\n")
+            print("H3_CASE", json.dumps(result), flush=True)
+            (root / f"{name}.json").write_text(json.dumps(result, indent=2) + "\n")

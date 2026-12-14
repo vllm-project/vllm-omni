@@ -45,9 +45,10 @@ class _DummyInputBatch:
     logits_indices: torch.Tensor
     query_start_loc: torch.Tensor
 
-    def __init__(self, indices, *, num_computed_tokens_cpu=None):
+    def __init__(self, indices, *, num_computed_tokens_cpu=None, req_ids=None):
         self.idx_mapping_np = indices
         self.num_reqs = len(indices)
+        self.req_ids = list(req_ids) if req_ids is not None else [f"req{idx}" for idx in indices]
         self.logits_indices = torch.arange(self.num_reqs)
         self.num_scheduled_tokens = [1] * len(indices)
         self.query_start_loc_np = list(range(len(indices)))
@@ -504,13 +505,7 @@ def test_static_decode_embeddings_refresh_from_input_ids():
     assert OmniModelState._preprocess_result_needs_writeback(original, original.view_as(original)) is True
 
 
-@pytest.mark.parametrize(
-    "declared,mm_inputs,encoder_dim,reuses",
-    [(True, True, 4, True), (False, True, 4, False), (True, False, 4, False), (True, True, 6, False)],
-)
-def test_preprocess_model_reuses_encoder_buffer_only_when_declared(
-    monkeypatch, declared, mm_inputs, encoder_dim, reuses
-):
+def _make_encoder_state(monkeypatch, model, encoder_dim=4, mm_inputs=True):
     def default_init(self, vllm_config, model, encoder_cache, device):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
@@ -524,6 +519,18 @@ def test_preprocess_model_reuses_encoder_buffer_only_when_declared(
         if self.supports_mm_inputs:
             self.encoder_runner = SimpleNamespace(inputs_embeds=torch.zeros(8, encoder_dim))
 
+    monkeypatch.setattr(DefaultModelState, "__init__", default_init)
+    config = SimpleNamespace(model_config=SimpleNamespace(), scheduler_config=SimpleNamespace(max_num_seqs=2))
+    return OmniModelState(config, model, object() if mm_inputs else None, torch.device("cpu"))
+
+
+@pytest.mark.parametrize(
+    "declared,mm_inputs,encoder_dim,reuses",
+    [(True, True, 4, True), (False, True, 4, False), (True, False, 4, False), (True, True, 6, False)],
+)
+def test_preprocess_model_reuses_encoder_buffer_only_when_declared(
+    monkeypatch, declared, mm_inputs, encoder_dim, reuses
+):
     class Model(torch.nn.Module):
         has_preprocess = True
         preprocess_keeps_mm_inputs = declared
@@ -531,13 +538,63 @@ def test_preprocess_model_reuses_encoder_buffer_only_when_declared(
         def embed_input_ids(self, input_ids):
             return torch.zeros(input_ids.shape[0], 4)
 
-    monkeypatch.setattr(DefaultModelState, "__init__", default_init)
-    config = SimpleNamespace(model_config=SimpleNamespace(), scheduler_config=SimpleNamespace(max_num_seqs=2))
-    state = OmniModelState(config, Model(), object() if mm_inputs else None, torch.device("cpu"))
+    state = _make_encoder_state(monkeypatch, Model(), encoder_dim, mm_inputs)
     assert state.preprocess_keeps_mm_inputs is reuses
     assert state._static_inputs_embeds.shape == (8, 4)
     encoder_runner = getattr(state, "encoder_runner", None)
     assert (encoder_runner is not None and state._static_inputs_embeds is encoder_runner.inputs_embeds) is reuses
+
+
+def test_glm_tts_stage0_reuses_encoder_embeds(monkeypatch):
+    from vllm_omni.model_executor.models.glm_tts.glm_tts import GLMTTSForConditionalGeneration
+
+    class Backbone(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = torch.nn.Embedding(16, 4)
+
+    model = object.__new__(GLMTTSForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    model.model_stage = "glm_tts"
+    model.model = Backbone()
+    model.has_preprocess = True
+
+    assert GLMTTSForConditionalGeneration.preprocess_keeps_mm_inputs is True
+    state = _make_encoder_state(monkeypatch, model)
+
+    assert state.preprocess_keeps_mm_inputs is True
+    assert state._static_inputs_embeds is state.encoder_runner.inputs_embeds
+
+
+def test_run_preprocess_carries_each_requests_own_failure_reason() -> None:
+    from vllm_omni.model_executor.models.glm_tts.glm_tts import GLMTTSForConditionalGeneration
+
+    state = _make_state(max_num_reqs=2, has_preprocess=True)
+    model = object.__new__(GLMTTSForConditionalGeneration)
+    model._pad = 0
+    model._model_dtype = lambda: torch.float32
+    state.model.preprocess = model.preprocess
+    features = [SimpleNamespace(modality="audio", data=None)]
+    state.intermediate_buffer.add_request(1, SimpleNamespace(req_id="stripped", mm_features=features))
+    state.intermediate_buffer.add_request(0, SimpleNamespace(req_id="valid", mm_features=[]))
+    state.run_preprocess(
+        _DummyInputBatch([1, 0], num_computed_tokens_cpu=[0, 0], req_ids=["stripped", "valid"]),
+        {"input_ids": torch.tensor([1, 2]), "inputs_embeds": torch.zeros(2, 4)},
+    )
+
+    flags, reason = state.get_request_errors()
+    assert flags.tolist() == [True, False]
+    assert set(reason) == {"stripped"}
+    assert "GLM-TTS prefill lost its voice-clone conditioning" in reason["stripped"]
+
+    state.intermediate_buffer.add_request(1, SimpleNamespace(req_id="replacement", mm_features=[]))
+    state.run_preprocess(
+        _DummyInputBatch([1], num_computed_tokens_cpu=[0], req_ids=["replacement"]),
+        {"input_ids": torch.tensor([3]), "inputs_embeds": torch.zeros(1, 4)},
+    )
+    assert state.get_request_errors() is None
+    assert flags.tolist() == [True, False]
+    assert set(reason) == {"stripped"}
 
 
 def test_preprocess_on_encoder_embeddings_keeps_media_rows():

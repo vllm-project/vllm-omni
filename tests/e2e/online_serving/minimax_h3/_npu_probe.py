@@ -34,7 +34,7 @@ def headroom():
 def pin(world, report):
     blocks = []
     step = GIB // 4
-    for i in range(80 * GIB // (world * step)):
+    for i in range(192 * GIB // (world * step)):
         if i % 4 == 0:
             room = torch.tensor(headroom(), dtype=torch.long)
             dist.all_reduce(room, op=dist.ReduceOp.MIN)
@@ -71,7 +71,7 @@ def collective(kind, rank, world, report):
 
 def main(kind):
     rank, world = int(os.environ["LOCAL_RANK"]), int(os.environ["WORLD_SIZE"])
-    assert (kind == "pin" and world in (1, 4)) or (kind in ("broadcast", "all_reduce") and world == 8)
+    assert (kind == "pin" and world in (1, 4)) or (kind in ("broadcast", "all_reduce") and world in (2, 4, 8))
     root = Path("h3-npu-perf")
     root.mkdir(exist_ok=True)
     prefix = f"{kind}-{world}-rank{rank}"

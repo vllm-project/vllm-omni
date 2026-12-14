@@ -6,6 +6,7 @@ import os
 import platform
 import re
 import resource
+import shutil
 import subprocess
 import threading
 from contextlib import contextmanager
@@ -20,6 +21,9 @@ ENV_KEYS = (
     "BUILDKITE_JOB_ID",
     "HCCL_NPU_SOCKET_PORT_RANGE",
     "HCCL_CONNECT_TIMEOUT",
+    "HCCL_INTRA_ROCE_ENABLE",
+    "HCCL_OP_EXPANSION_MODE",
+    "HCCL_SOCKET_IFNAME",
     "ASCEND_RT_VISIBLE_DEVICES",
     "PYTORCH_NPU_ALLOC_CONF",
     "MINDIE_SD_FA_TYPE",
@@ -100,6 +104,9 @@ def _environment():
         "driver": driver[1] if driver else None,
         "cann": toolkit.resolve().name if toolkit.exists() else None,
         "npu_smi": version[1] if version else None,
+        "topology": [
+            line for line in _command("npu-smi", "info", "-t", "topo").splitlines() if re.match(r"^\s*NPU\s*\d+", line)
+        ],
         "sku": re.findall(r"(?m)^\|\s*\d+\s*\|?\s*((?:Ascend)?9\d\d[\w-]*)\s*\|", smi),
         "env": {key: os.getenv(key) for key in ENV_KEYS},
         "memlock_bytes": resource.getrlimit(resource.RLIMIT_MEMLOCK),
@@ -129,7 +136,12 @@ def observe(path: Path, **profile):
     stop = threading.Event()
 
     def sample(phase, **extra):
+        try:
+            shm = shutil.disk_usage("/dev/shm")._asdict()
+        except OSError:
+            shm = None
         row = {
+            "shm_bytes": shm,
             "utc": datetime.now(timezone.utc).isoformat(),
             "phase": phase,
             **profile,
@@ -137,7 +149,7 @@ def observe(path: Path, **profile):
             "groups": [{key: value for key in GROUP_KEYS if (value := _read(group / key))} for group in groups],
             "host": _fields("/proc/meminfo", {"MemTotal", "MemAvailable", "Mlocked", "Unevictable"}),
             "numa": {
-                p.parent.name: [line for line in _read(p).splitlines() if "MemFree" in line]
+                p.parent.name: [line for line in _read(p).splitlines() if "MemFree" in line or "HugePages_" in line]
                 for p in Path("/sys/devices/system/node").glob("node*/meminfo")
             },
             "workers": _workers(),
