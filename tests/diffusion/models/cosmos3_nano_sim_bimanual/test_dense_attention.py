@@ -151,7 +151,7 @@ def test_rope_staging_reuses_addresses_and_refreshes_values():
     assert len(cache._rope_buffers) == 1
 
 
-@hardware_test(res={"cuda": "L4"})
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_joint_buffer_preserves_attention_and_history_gpu():
     compare_joint_buffer(torch.device("cuda"), torch.bfloat16)

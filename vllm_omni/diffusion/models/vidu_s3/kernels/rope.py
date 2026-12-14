@@ -108,6 +108,7 @@ def _rotate(
     COS,
     SIN,
     OUTPUT,
+    BIAS,
     NUMEL: tl.constexpr,
     TOKENS: tl.constexpr,
     HEADS: tl.constexpr,
@@ -128,6 +129,7 @@ def _rotate(
     BROADCAST: tl.constexpr,
     FUSED: tl.constexpr,
     LOW_PRECISION: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
@@ -183,7 +185,10 @@ def _rotate(
         value = tl.fma(own, cosine, signed_other * sine)
     else:
         value = own * cosine + signed_other * sine
-    tl.store(OUTPUT + offsets, tl.where(rotating, value, own), valid)
+    result = tl.where(rotating, value, own).to(OUTPUT.dtype.element_ty)
+    if HAS_BIAS:
+        result = result + tl.load(BIAS + channel, valid, other=0).to(OUTPUT.dtype.element_ty)
+    tl.store(OUTPUT + offsets, result, valid)
 
 
 def video_rotary(
@@ -292,8 +297,17 @@ def apply_rotary(
     fused: bool = False,
     low_precision: bool = False,
     output_dtype: torch.dtype | None = None,
+    add_bias: Tensor | None = None,
+    out: Tensor | None = None,
 ) -> Tensor:
-    """Rotate [T,H,D] or [B,H,T,D], retaining arbitrary input strides and tail channels."""
+    """Rotate [T,H,D] or [B,H,T,D], retaining arbitrary input strides and tail channels.
+
+    When *add_bias* is supplied (1D ``[D]`` on the same device), it is added in the
+    output dtype after rotation. When *out* is supplied (contiguous buffer matching
+    shape, device, and output dtype), results are written into it; aliasing *x* is
+    executed directly in-place only when ``x`` is contiguous and each row fits within
+    one Triton block (``BLOCK % D == 0``), falling back to a temporary buffer otherwise.
+    """
     if (x.device.type != "npu" and not is_gpu_tensor(x)) or x.ndim not in (3, 4):
         raise ValueError("RoPE requires an accelerator tensor shaped [T,H,D] or [B,H,T,D]")
     tokens = x.shape[0] if x.ndim == 3 else x.shape[2]
@@ -308,13 +322,41 @@ def apply_rotary(
         raise ValueError("RoPE table shape does not match the token and head dimensions")
     if cosine.device != x.device or sine.device != x.device:
         raise ValueError("RoPE tables and input must share a device")
+    target_dtype = output_dtype or x.dtype
+    if add_bias is not None:
+        if add_bias.ndim != 1 or add_bias.shape[0] != x.shape[-1] or add_bias.device != x.device:
+            raise ValueError("add_bias must be a 1D tensor matching head_dim on the same device")
+        add_bias = add_bias.contiguous()
+    if out is not None:
+        if out.shape != x.shape or out.device != x.device or out.dtype != target_dtype or not out.is_contiguous():
+            raise ValueError("out must be a contiguous tensor matching x shape, device, and output dtype")
     if x.device.type == "npu":
         from vllm_omni.platforms.npu.models import vidu_s3
 
-        return vidu_s3.apply_grouped_rotary(
-            x, cosine, sine, widths, fused=fused, low_precision=low_precision, dtype=output_dtype or x.dtype
+        result = vidu_s3.apply_grouped_rotary(
+            x, cosine, sine, widths, fused=fused, low_precision=low_precision, dtype=target_dtype
         )
-    output = torch.empty(x.shape, device=x.device, dtype=output_dtype or x.dtype)
+        if add_bias is not None:
+            result = result + add_bias.to(target_dtype)
+        if out is not None:
+            out.copy_(result)
+            return out
+        return result
+    block_size = 256
+    aliases_input = out is not None and out.untyped_storage().data_ptr() == x.untyped_storage().data_ptr()
+    safe_inplace = (
+        aliases_input
+        and out.data_ptr() == x.data_ptr()
+        and x.element_size() == out.element_size()
+        and x.is_contiguous()
+        and x.shape[-1] > 0
+        and x.shape[-1] <= block_size
+        and block_size % x.shape[-1] == 0
+    )
+    if out is not None and (not aliases_input or safe_inplace):
+        output = out
+    else:
+        output = torch.empty(x.shape, device=x.device, dtype=target_dtype)
     if x.numel():
         xs = x.stride()
         cs = cosine.stride()
@@ -322,12 +364,14 @@ def apply_rotary(
         w0 = widths[0]
         w1 = widths[1] if len(widths) == 3 else 0
         w2 = widths[2] if len(widths) == 3 else 0
+        bias_ptr = add_bias if add_bias is not None else output
         with current_omni_platform.device(x.device):
-            _rotate[(triton.cdiv(x.numel(), 256),)](
+            _rotate[(triton.cdiv(x.numel(), block_size),)](
                 x,
                 cosine,
                 sine,
                 output,
+                bias_ptr,
                 x.numel(),
                 tokens,
                 x.shape[1],
@@ -348,10 +392,14 @@ def apply_rotary(
                 cosine.shape[0] == 1,
                 fused,
                 low_precision,
-                256,
+                add_bias is not None,
+                block_size,
                 num_warps=4,
                 enable_fp_fusion=False,
             )
+    if out is not None and output is not out:
+        out.copy_(output)
+        return out
     return output
 
 
