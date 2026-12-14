@@ -164,6 +164,7 @@ class GatedMLP(nn.Module):
                 output_dtype=x.dtype,
                 cast_intermediate=True,
                 use_sm90=self.linear_fc2._use_sm90_int8,
+                autotune=self.linear_fc2.autotune_int8,
             )
             if self.tp_group is not None:
                 import torch.distributed as dist
@@ -242,6 +243,7 @@ class Int8Linear(nn.Module):
         self.register_buffer("_fp8_weight_t", None, persistent=False)
         self.register_buffer("_fp8_weight_scale_t", None, persistent=False)
         self._use_sm90_int8 = False
+        self.autotune_int8 = False
 
     def enable_sm90_int8(self) -> None:
         """Enable the preloaded SM90 TMA+WGMMA INT8 GEMM path for this layer."""
@@ -291,7 +293,7 @@ class Int8Linear(nn.Module):
             out = native_int8_linear(x, self.weight.T, self._native_weight_scale, self.group_size)
         else:
             weight = self.weight if self._native_weight_scale is None else self.weight.contiguous()
-            out = int8_linear(x, weight, self.weight_scale, use_sm90=self._use_sm90_int8)
+            out = int8_linear(x, weight, self.weight_scale, use_sm90=self._use_sm90_int8, autotune=self.autotune_int8)
         return out if self.bias is None else out + self.bias
 
 

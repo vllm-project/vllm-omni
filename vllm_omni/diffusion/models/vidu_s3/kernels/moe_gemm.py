@@ -26,7 +26,7 @@ from vllm.triton_utils import tldevice as libdevice
 from vllm_omni.platforms import current_omni_platform
 
 from ..utils import is_gpu_tensor
-from .gemm import bench_tile
+from .gemm import bench_tile, cuda_capability
 
 
 class ExpertRouting(NamedTuple):
@@ -272,14 +272,34 @@ def _grouped_matmul(
         )
 
 
+# (BN, BK, warps, stages). Routing supplies BM independently.
+_GROUPED_TILES_BY_CAPABILITY = {
+    (8, 0): {(128, 128, 4, 3), (128, 64, 4, 4)},
+    (12, 0): {(64, 64, 4, 3), (128, 64, 4, 4)},
+}
+
+
 def _prune_grouped_tiles(configs, named_args, **kwargs):
     """Skip K tiles wider than the expert input and the Triton ``BLOCK_K == PADDED_K == 128`` bug."""
     padded_k = named_args["PADDED_K"]
+    x = named_args.get("QUANTIZED")
+    capability = cuda_capability(x.device) if x is not None else None
+    allowed = _GROUPED_TILES_BY_CAPABILITY.get(capability)
+    # On H800 the routing tile alone predicted all 66 Pro TP4 winners.
+    if capability == (9, 0) and (named_args["N"], padded_k) in ((512, 4096), (4096, 512)):
+        if named_args["BLOCK_M"] == 32:
+            allowed = {(128, 64, 4, 4)}
+        elif named_args["BLOCK_M"] == 64:
+            allowed = {(128, 128, 4, 3)}
     kept = []
     for config in configs:
         block_k = config.kwargs["BLOCK_K"]
         if block_k > padded_k or block_k == padded_k == 128:
             continue
+        if allowed is not None:
+            tile = (config.kwargs["BLOCK_N"], block_k, config.num_warps, config.num_stages)
+            if tile not in allowed:
+                continue
         kept.append(config)
     return kept
 
@@ -401,7 +421,8 @@ def grouped_w4a8_linear(
         row_bucket = triton.next_power_of_2(rows)
         with current_omni_platform.device(x.device):
             quantized, row_scale = _quantize_grouped_rows(x, inv_smooth, routing, padded_k, gather)
-            if x.device.type == "musa":
+            if not current_omni_platform.is_cuda():
+                is_musa = x.device.type == "musa"
                 col_tiles = triton.cdiv(n, 64)
                 if block_m == 64:
                     grid = (col_tiles, row_tiles)
@@ -423,10 +444,10 @@ def grouped_w4a8_linear(
                     experts.bit_length(),
                     block_m,
                     64,
-                    64,
-                    True,
+                    64 if is_musa else 128,
+                    is_musa,
                     num_warps=4,
-                    num_stages=1,
+                    num_stages=1 if is_musa else 3,
                     enable_fp_fusion=False,
                 )
             else:
@@ -541,7 +562,10 @@ def grouped_int8_weight_linear(
         return output
     block_m = expert_tile_rows(rows, experts, x.device)
     row_tiles = min(rows, triton.cdiv(rows, block_m) + experts - 1)
+    # Narrower columns won on different Pro TP4 FC2 routing tiles on A800 and H800.
     block_n = 128
+    if (n, padded_k) == (4096, 512) and (cuda_capability(x.device), block_m) in (((8, 0), 64), ((9, 0), 32)):
+        block_n = 64
     block_k = 64 if padded_k == 128 else 128
     col_tiles = triton.cdiv(n, block_n)
     grid = (col_tiles, row_tiles) if block_m == 64 else (row_tiles, col_tiles)

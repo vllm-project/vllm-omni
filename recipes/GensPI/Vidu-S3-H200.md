@@ -111,8 +111,9 @@ window. A new connection then completed a 37-frame session.
 | `model_config.fp8_linear` | `off` | Opt-in W8A8 FP8 linear conversion on NVIDIA SM89+ GPUs (`off`, `refiner`, or `all` for Mini). Converting `Int8Linear` weights to per-channel FP8 reduces latency at the cost of quantization drift vs INT8. |
 | `model_config.sm90_int8_kernel` | `false` | Opt-in SM90 TMA+WGMMA groupwise INT8 GEMM extension compiled or loaded from the user vLLM cache at model load time (falls back to Triton when unavailable). |
 
-Realtime Pro tunes packed W4A8 products at startup. Resident INT8 experts use
-a fixed tile. Keep Triton's disk cache (`~/.triton/cache` or `TRITON_CACHE_DIR`)
+On NVIDIA CUDA, realtime Pro tunes packed W4A8 products at startup.
+Pro also tunes eligible INT8 refiner products on first use outside Hopper.
+Mini and ROCm skip both searches. Resident INT8 experts use a fixed tile. Keep Triton's disk cache (`~/.triton/cache` or `TRITON_CACHE_DIR`)
 on persistent storage to reuse tuned tiles across launches. Cold starts can
 take several minutes. Allow extra time with `--stage-init-timeout 900` and
 `--init-timeout 1200`. New input shapes can still trigger tuning on first use.

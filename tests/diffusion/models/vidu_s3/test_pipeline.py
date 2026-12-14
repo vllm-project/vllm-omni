@@ -2019,6 +2019,41 @@ def test_refiner_graph_pipeline_flags_and_residency(tmp_path, monkeypatch):
     )
 
 
+@pytest.mark.parametrize(("variant", "cuda"), [("mini", True), ("pro", False), ("mini", False), ("pro", True)])
+def test_refiner_autotune_is_local_to_cuda_pro(tmp_path, monkeypatch, variant, cuda):
+    """ROCm also reports device.type == 'cuda'. Select by platform and pipeline variant."""
+    from vllm_omni.diffusion.models.vidu_s3 import dense_refiner, layers
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    refiner = dense_refiner.ViduS3DenseRefiner.__new__(dense_refiner.ViduS3DenseRefiner)
+    torch.nn.Module.__init__(refiner)
+    refiner.mlp = layers.GatedMLP(128, 128, quantized=True)
+    monkeypatch.setattr(dense_refiner, "ViduS3DenseRefiner", lambda **kwargs: refiner)
+    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", SimpleNamespace(is_cuda=lambda: cuda))
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: SimpleNamespace(device_group=None))
+    pipe = object.__new__(ViduS3Pipeline)
+    pipe.od_config = OmniDiffusionConfig(model=str(tmp_path))
+    pipe.variant = variant
+    pipe.task = "avatar"
+    pipe.device = torch.device("cuda")
+    pipe.checkpoint = SimpleNamespace(refiner="ref")
+    calls = []
+
+    def record(x, weight, scale, *, autotune, **kwargs):
+        calls.append(autotune)
+        return x.new_empty((len(x), weight.shape[0]))
+
+    monkeypatch.setattr(layers, "is_gpu_tensor", lambda x: True)
+    monkeypatch.setattr(gemm, "int8_linear", record)
+    monkeypatch.setattr(gemm, "swiglu_int8_linear", record)
+    x = torch.empty(128, 128)
+    pipe.load_refiner().mlp(x)
+    # A separate Mini MLP in the same process must still use fixed tiles.
+    layers.GatedMLP(128, 128, quantized=True)(x)
+    enabled = variant == "pro" and cuda
+    assert calls == [enabled, enabled, False, False]
+
+
 def test_int8_linear_enable_fp8_linear_and_validation():
     from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
 

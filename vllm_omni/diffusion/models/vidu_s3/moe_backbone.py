@@ -19,6 +19,7 @@ from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
 from vllm_omni.platforms import current_omni_platform
 
+from .kernels.gemm import dense_bucket_splits
 from .kernels.moe_gemm import ExpertRouting, dispatch, expert_tuning_rows
 from .kernels.rope import RotaryPhases, apply_rotary, temporal_rotary, video_rotary
 from .kernels.shuffle_weighted_sum import shuffle_weighted_sum
@@ -213,7 +214,7 @@ class ViduS3MoEBackbone(nn.Module):
     def warm_up_gemm_tiles(self, *, dense_rows: int, expert_tokens: int) -> None:
         """Autotune the W4A8 tiles before the first request instead of during it.
 
-        The tuned kernels key on the power-of-two bucket of their rows, so one
+        The tuned kernels key on a bucket of their rows, so one
         product per bucket tunes every layer of the same shape. ``dense_rows``
         bounds the dense products and ``expert_tokens`` the tokens routed to
         the experts; larger shapes still tune on first use.
@@ -235,8 +236,9 @@ class ViduS3MoEBackbone(nn.Module):
                     experts, out_features, _ = linear.weight.shape
                     grouped.setdefault((experts, out_features, linear.in_features), linear)
         for linear in dense.values():
-            bucket = 1
-            while bucket < 2 * dense_rows:
+            buckets = [1 << i for i in range((dense_rows - 1).bit_length() + 1)]
+            splits = dense_bucket_splits(linear.inv_smooth.shape[0], self.device)
+            for bucket in sorted(buckets + [s for s in splits if s < buckets[-1]]):
                 # The dense kernel takes the row count as a plain argument, and
                 # Triton compiles multiples of 16 apart from other counts. One
                 # row fewer stays in the bucket, so it compiles the tuned tile
@@ -247,7 +249,6 @@ class ViduS3MoEBackbone(nn.Module):
                     row_counts = (bucket,)
                 for rows in row_counts:
                     linear(torch.randn(rows, linear.in_features, device=self.device, dtype=self.dtype))
-                bucket *= 2
         for linear in grouped.values():
             experts = linear.weight.shape[0]
             for rows in expert_tuning_rows(expert_tokens * top_k, experts):

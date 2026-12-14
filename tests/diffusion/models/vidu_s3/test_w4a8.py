@@ -89,3 +89,123 @@ def test_expand_w4a8_weight_follows_the_packed_kernel_addressing() -> None:
             # Narrowing keeps the low byte, like the kernel's int32 -> int8 cast.
             expected[row, k] = (value + 128) % 256 - 128
     assert torch.equal(expand_w4a8_weight(weight, group_scale), expected)
+
+
+@pytest.mark.parametrize("capability", [(8, 0), (9, 0), (10, 0), (12, 0)])
+def test_editing_fc2_row_buckets(monkeypatch, capability):
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    platform = SimpleNamespace(is_cuda=lambda: True, get_device_capability=lambda index: capability)
+    monkeypatch.setattr(gemm, "current_omni_platform", platform)
+    device = torch.device("cuda:1")
+    rows = (516, 576, 768, 1024, 1032, 1152, 1536, 2048)
+    default = [1024] * 4 + [2048] * 4
+    split = [576, 576, 1024, 1024, 1152, 1152, 1536, 2048]
+    assert [gemm._dense_row_bucket(m, 24576, device) for m in rows] == (split if capability == (12, 0) else default)
+    assert [gemm._dense_row_bucket(m, 4096, device) for m in rows] == default
+    platform.is_cuda = lambda: False
+    assert [gemm._dense_row_bucket(m, 24576, device) for m in rows] == default
+
+
+@needs_triton
+def test_sm120_candidates_and_fallbacks(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    platform = SimpleNamespace(is_cuda=lambda: True, get_device_capability=lambda index: (12, 0) if index else (8, 6))
+    monkeypatch.setattr(gemm, "current_omni_platform", platform)
+    args = dict(QUANTIZED=SimpleNamespace(device=torch.device("cuda:1")), ROW_BUCKET=1024, PADDED_K=4096)
+    assert {_tile(c) for c in _prune_w4a8_tiles(W4A8_TILES, args)} == {
+        (16, 128, 128, 4, 4),
+        (64, 64, 64, 4, 3),
+        (128, 128, 128, 8, 3),
+        (128, 256, 64, 8, 3),
+    }
+    assert {_tile(c) for c in _prune_grouped_tiles(GROUPED_TILES, args)} == {(0, 64, 64, 4, 3), (0, 128, 64, 4, 4)}
+    configs = [*gemm.INT8_TILES, gemm._SM120_INT8_BASELINE]
+    tuned = gemm._prune_int8_tiles(configs, args)
+    assert len(tuned) == 4 and gemm._SM120_INT8_BASELINE in tuned
+    for rows in (1, 16, 32, 64, 128):
+        for k in (128, 512, 4096):
+            kept = _prune_w4a8_tiles(W4A8_TILES, dict(args, ROW_BUCKET=rows, PADDED_K=k))
+            assert kept and all(c.kwargs["BLOCK_K"] < k for c in kept)
+    args["QUANTIZED"] = SimpleNamespace(device=torch.device("cuda:0"))
+    assert _prune_w4a8_tiles(W4A8_TILES, args) == W4A8_TILES
+    assert _prune_grouped_tiles(GROUPED_TILES, args) == GROUPED_TILES
+    assert gemm._prune_int8_tiles(configs, args) == gemm.INT8_TILES
+
+
+@needs_triton
+def test_sm80_pro_tiles_and_editing_buckets(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    platform = SimpleNamespace(is_cuda=lambda: True, get_device_capability=lambda index: (8, 0))
+    monkeypatch.setattr(gemm, "current_omni_platform", platform)
+    device = torch.device("cuda:0")
+    args = dict(QUANTIZED=SimpleNamespace(device=device), ROW_BUCKET=512, PADDED_K=4096)
+    assert {_tile(c) for c in _prune_w4a8_tiles(W4A8_TILES, args)} == {
+        (16, 128, 128, 4, 4),
+        (32, 128, 128, 4, 3),
+        (64, 64, 64, 4, 3),
+        (64, 128, 128, 4, 4),
+        (64, 256, 128, 8, 3),
+        (128, 256, 64, 8, 3),
+    }
+    assert {_tile(c) for c in _prune_grouped_tiles(GROUPED_TILES, args)} == {(0, 128, 128, 4, 3), (0, 128, 64, 4, 4)}
+    configs = [*gemm.INT8_TILES, gemm._SM120_INT8_BASELINE]
+    tuned = gemm._prune_int8_tiles(configs, args)
+    assert {(c.kwargs["BLOCK_M"], c.kwargs["BLOCK_N"], c.num_warps, c.num_stages) for c in tuned} == {
+        (128, 64, 4, 3),
+        (64, 128, 4, 3),
+        (64, 64, 4, 4),
+    }
+    caption = dict(args, ROW_BUCKET=128, N=4096, PADDED_K=1024)
+    assert [_tile(c) for c in _prune_w4a8_tiles(W4A8_TILES, caption)] == [(64, 128, 128, 4, 4)]
+    rows = (256, 257, 320, 321, 384, 385, 512)
+    assert [gemm._dense_row_bucket(m, 24576, device) for m in rows] == [256, 320, 320, 384, 384, 512, 512]
+    assert gemm._dense_row_bucket(288, 4096, device) == 512
+    platform.is_cuda = lambda: False
+    assert gemm._dense_row_bucket(288, 24576, device) == 512
+    assert _prune_w4a8_tiles(W4A8_TILES, args) == W4A8_TILES
+    assert _prune_grouped_tiles(GROUPED_TILES, args) == GROUPED_TILES
+    assert gemm._prune_int8_tiles(configs, args) == gemm.INT8_TILES
+
+
+@needs_triton
+def test_hopper_pro_gemm_tiles(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    device = torch.device("cuda:0")
+    platform = SimpleNamespace(is_cuda=lambda: True, get_device_capability=lambda index: (9, 0))
+    monkeypatch.setattr(gemm, "current_omni_platform", platform)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
+    args = dict(QUANTIZED=SimpleNamespace(device=device), ROW_BUCKET=512, N=4096, PADDED_K=24576)
+    assert {_tile(c) for c in _prune_w4a8_tiles(W4A8_TILES, args)} == {
+        (16, 128, 128, 4, 4),
+        (64, 128, 128, 4, 4),
+        (128, 256, 64, 8, 3),
+    }
+    assert gemm._dense_row_bucket(448, 24576, device) == 448
+    assert gemm._dense_row_bucket(449, 24576, device) == 512
+    assert gemm._dense_row_bucket(448, 4096, device) == 512
+    for n, k in ((512, 4096), (4096, 512)):
+        for bm, expected in ((32, (0, 128, 64, 4, 4)), (64, (0, 128, 128, 4, 3))):
+            grouped = dict(args, N=n, PADDED_K=k, BLOCK_M=bm)
+            assert [_tile(c) for c in _prune_grouped_tiles(GROUPED_TILES, grouped)] == [expected]
+    assert _prune_grouped_tiles(GROUPED_TILES, dict(grouped, BLOCK_M=16)) == GROUPED_TILES
+    assert _prune_grouped_tiles(GROUPED_TILES, dict(grouped, N=1024)) == GROUPED_TILES
+
+    assert gemm._int8_tile(1032, 21760, 128, device) == (64, 128, 128, 4, 3)
+    assert gemm._int8_tile(1032, 21760, 128, device, 4096) == (64, 128, 128, 4, 3)
+    assert gemm._int8_tile(1032, 4096, 64, device, 10880) == (64, 64, 64, 4, 4)
+    assert gemm._int8_tile(2048, 4096, 64, device, 10880) == (128, 64, 64, 4, 3)
+    assert gemm._int8_tile(4128, 4096, 64, device, 10880) == (128, 64, 64, 4, 3)
+    assert gemm._int8_tile(1032, 4096, 64, device, 4096) == (64, 128, 64, 4, 3)
+    assert gemm._int8_tile(25, 21760, 128, device, 4096) == (16, 64, 128, 4, 3)

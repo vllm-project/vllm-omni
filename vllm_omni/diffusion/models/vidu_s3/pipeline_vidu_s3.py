@@ -585,6 +585,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             current_omni_platform.empty_cache()
         elif getattr(self, "sm90_int8_kernel", False):
             refiner.enable_sm90_int8()
+        elif self.variant == "pro" and current_omni_platform.is_cuda():
+            refiner.enable_int8_autotune()
         if getattr(self, "refiner_cuda_graph", False):
             if getattr(self, "stage_residency", "auto") == "cpu_offload":
                 raise ValueError(
@@ -610,7 +612,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 )
             self.vae = self.load_vae()
             self.backbone = self.load_backbone()
-            if self.variant == "pro":
+            if self.variant == "pro" and current_omni_platform.is_cuda():
                 # The first avatar chunk carries one latent frame more than the
                 # body chunks; editing chunks and conditions are smaller.
                 chunk_tokens = (BODY_FRAMES + 1) * self.ar_grid_tokens
