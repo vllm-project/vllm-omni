@@ -53,7 +53,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, TypeVar
 
 import numpy as np
 import pybase64
@@ -78,6 +78,7 @@ from vllm_omni.diffusion.models.interface import (
 )
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.utils.media_utils import ChunkedMP4Encoder, mux_video_audio_bytes
+from vllm_omni.diffusion.vae_fast_path import apply_vae_fast_paths
 from vllm_omni.diffusion.worker.input_batch import InputBatch
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.diffusion.worker.utils import StepRequestState
@@ -139,6 +140,8 @@ AR_KV_BRANCH = "vidu"
 # into a client error before the other ranks block waiting for the payload.
 INPUT_ERRORS = (OSError, subprocess.CalledProcessError)
 
+_T = TypeVar("_T")
+
 MODEL_VARIANTS = ("avatar-pro", "avatar-mini", "editing-pro", "editing-mini")
 
 
@@ -157,6 +160,10 @@ def vidu_s3_post_process(output: tuple[bytes, int | None] | dict, output_type: s
     if sample_rate is not None:
         result.update(audio=[None], audio_sample_rate=sample_rate)
     return result
+
+
+def _default_enable_vae_fast_path(variant: str, od_config: OmniDiffusionConfig) -> bool:
+    return variant == "mini" and not od_config.step_execution and od_config.parallel_config.world_size == 1
 
 
 def get_vidu_s3_post_process_func(od_config: OmniDiffusionConfig):
@@ -220,6 +227,12 @@ class ViduS3Pipeline(
             Capture and replay the refiner transformer blocks with
             GraphedForward; incompatible with stage_residency="cpu_offload"
             (default: False).
+        enable_vae_fast_path (bool):
+            Apply vLLM-Omni's ``vae_fast_path`` and ``vae_encode_fast_path``
+            hooks when loading the video VAE codec. Defaults to True for
+            single-GPU offline Mini and False for multi-GPU Mini, Pro, and
+            realtime (stepwise) execution, keeping unvalidated multi-rank and
+            streaming paths opt-in.
     """
 
     supports_request_batch: ClassVar[bool] = False
@@ -325,6 +338,21 @@ class ViduS3Pipeline(
         if not isinstance(sm90_int8_kernel, bool):
             raise ValueError("sm90_int8_kernel must be a boolean")
         self.sm90_int8_kernel = sm90_int8_kernel
+        enable_vae_fast_path = cfg.get(
+            "enable_vae_fast_path",
+            _default_enable_vae_fast_path(self.variant, od_config),
+        )
+        if type(enable_vae_fast_path) is not bool:
+            raise ValueError("model_config.enable_vae_fast_path must be a boolean")
+        self.enable_vae_fast_path = enable_vae_fast_path
+        if not enable_vae_fast_path and "channels_last" in (
+            od_config.vae_fast_path,
+            od_config.vae_encode_fast_path,
+        ):
+            logger.warning(
+                "Vidu S3 skips Wan VAE fast paths when model_config.enable_vae_fast_path is False; "
+                "set model_config={'enable_vae_fast_path': True} to opt in"
+            )
         self._offloaded_stage_bytes = 0
         self._audio_stage_lock = threading.Lock()
         self._active_session: str | None = None
@@ -477,12 +505,19 @@ class ViduS3Pipeline(
         return fits
 
     def load_vae(self) -> ViduS3VideoCodec:
-        return ViduS3VideoCodec(
+        """Construct the video VAE codec and apply configured Wan VAE fast paths when enabled."""
+        codec = ViduS3VideoCodec(
             self.wan_vae_path(),
             self.model_root / "lightvae" / "decoder.safetensors",
             group=get_world_group().device_group if self.variant == "pro" else None,
             device=self.device,
         )
+        enable_vae_fast_path = getattr(self, "enable_vae_fast_path", None)
+        if enable_vae_fast_path is None:
+            enable_vae_fast_path = _default_enable_vae_fast_path(self.variant, self.od_config)
+        if enable_vae_fast_path:
+            apply_vae_fast_paths(codec, self.od_config, platform=current_omni_platform)
+        return codec
 
     def load_backbone(self) -> nn.Module:
         if self.variant == "pro":
@@ -716,33 +751,45 @@ class ViduS3Pipeline(
         embeds, masks = self._encode_text([prompt], get_world_group())
         return embeds[0], masks[0]
 
-    @contextmanager
-    def audio_stage(self):
-        """Hold the audio encoders, with a CPU-resident DAC moved to the GPU for the duration."""
+    def run_audio_stage(self, encode: Callable[[], _T]) -> _T:
+        """Run ``encode`` under the audio lock, with a CPU-resident DAC on the GPU when it fits.
+
+        ``encode`` runs a second time, with the DAC back on the CPU, when the GPU
+        runs out of memory, so it must not change any state before it succeeds.
+        """
         with self._audio_stage_lock:
-            stage_on_gpu = (
-                self.audio_vae is not None and is_gpu_device(self.device) and not is_gpu_device(self.audio_vae.device)
-            )
+            dac = self.audio_vae
+            if dac is None or not is_gpu_device(self.device) or dac.device.type != "cpu":
+                return encode()
+
             try:
-                if stage_on_gpu:
-                    self.audio_vae.to(self.device)
-                    self.audio_vae.device = self.device
-                yield
+                free_bytes = current_omni_platform.get_free_memory(self.device)
+            except (RuntimeError, OSError):
+                logger.warning("Vidu S3 could not query memory on %s, keeping DAC on CPU", self.device, exc_info=True)
+                free_bytes = 0
+            dac_bytes = sum(t.nbytes for t in (*dac.parameters(), *dac.buffers()))
+            if free_bytes < dac_bytes + DAC_WORKING_BYTES:
+                return encode()
+
+            try:
+                dac.to(self.device)
+                dac.device = self.device
+                return encode()
+            except RuntimeError as exc:
+                if not out_of_memory(exc):
+                    raise
+                logger.warning("Vidu S3 ran out of memory on %s, retrying with DAC on CPU", self.device)
             finally:
-                if stage_on_gpu:
-                    cpu = torch.device("cpu")
-                    self.audio_vae.to(cpu)
-                    self.audio_vae.device = cpu
+                cpu = torch.device("cpu")
+                dac.to(cpu)
+                dac.device = cpu
+            return encode()
 
     def _encode_avatar_audio(self, wave: torch.Tensor, duration: float) -> torch.Tensor:
-        with self.audio_stage():
-            return build_avatar_audio(
-                wave,
-                duration,
-                self.audio_vae,
-                self.speech_encoder,
-                device=self.device,
-            ).cpu()
+        def encode() -> torch.Tensor:
+            return build_avatar_audio(wave, duration, self.audio_vae, self.speech_encoder, device=self.device).cpu()
+
+        return self.run_audio_stage(encode)
 
     def _prepare_rollout(self, payload: dict, group) -> ViduS3Rollout:
         task = payload["task"]
@@ -1206,6 +1253,7 @@ def validate_configuration(od_config: OmniDiffusionConfig) -> None:
 RESIDENT_WORKING_BYTES = 16 << 30
 AVATAR_GRAPH_POOL_BYTES = 12 << 30
 REFINER_GRAPH_POOL_BYTES = 4 << 30
+DAC_WORKING_BYTES = 1 << 30
 
 
 def out_of_memory(error: BaseException) -> bool:

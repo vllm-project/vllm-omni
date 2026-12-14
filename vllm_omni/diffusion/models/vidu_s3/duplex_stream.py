@@ -96,20 +96,24 @@ class StreamingAvatarAudioEncoder:
         """Encode one ``[1, C, 24000]`` chunk of 48 kHz speech.
 
         Returns ``(audio_ref[1,64,25], speech_cond[1,768,25], stereo_wave[2,24000])``.
+        The kept tails change only once the chunk is encoded, so a chunk that
+        runs out of memory can be encoded again.
         """
         chunk = fit_audio(wave, CHUNK_SAMPLES / AUDIO_SAMPLE_RATE)
         dropped = self._dac_tail.shape[-1] // self.audio_vae.downsampling_ratio
         latents = self.audio_vae.encode(torch.cat([self._dac_tail, chunk], dim=-1))
         latents = latents[..., dropped : dropped + CHUNK_TOKENS]
-        self._dac_tail = chunk[..., -self.overlap_samples :].clone()
 
         speech_in = torch.cat([self._w2v_tail, chunk], dim=-1)
         speech = self.wav2vec(speech_in).transpose(1, 2)[..., -CHUNK_TOKENS:]
-        self._w2v_tail = speech_in[..., -self.wav2vec_context_samples :].clone()
 
         if latents.shape[-1] != CHUNK_TOKENS or speech.shape[-1] != CHUNK_TOKENS:
             raise ValueError(f"chunk audio condition mismatch: latents={latents.shape[-1]} speech={speech.shape[-1]}")
-        return latents.to(device), speech.to(device), chunk[0].cpu()
+        latents = latents.to(device)
+        speech = speech.to(device)
+        self._dac_tail = chunk[..., -self.overlap_samples :].clone()
+        self._w2v_tail = speech_in[..., -self.wav2vec_context_samples :].clone()
+        return latents, speech, chunk[0].cpu()
 
 
 @dataclass
@@ -271,17 +275,19 @@ class ViduS3DuplexMixin:
         if wave.size(-1) != AVATAR_CHUNK_SAMPLES or not torch.isfinite(wave).all():
             raise OmniClientError(f"An Avatar unit carries {AVATAR_CHUNK_SAMPLES} finite samples")
 
+        def encode_on_stage():
+            head = None
+            if index == 0:
+                head = tuple(value.cpu() for value in duplex.audio_encoder.encode_head(self.device))
+            audio_ref, speech_cond, stereo = duplex.audio_encoder.encode_chunk(wave, self.device)
+            return audio_ref.cpu(), speech_cond.cpu(), stereo, head
+
         def encode():
             if duplex.audio_encoder is None:
                 if self.audio_vae is None or self.speech_encoder is None:
                     raise RuntimeError("Avatar audio encoders are not loaded")
                 duplex.audio_encoder = StreamingAvatarAudioEncoder(self.audio_vae, self.speech_encoder)
-            head = None
-            with self.audio_stage():
-                if index == 0:
-                    head = tuple(value.cpu() for value in duplex.audio_encoder.encode_head(self.device))
-                audio_ref, speech_cond, stereo = duplex.audio_encoder.encode_chunk(wave, self.device)
-                return audio_ref.cpu(), speech_cond.cpu(), stereo, head
+            return self.run_audio_stage(encode_on_stage)
 
         audio_ref, speech_cond, stereo, head = run_on_rank_zero(group, encode, client_error=OmniClientError)
         if index == 0:

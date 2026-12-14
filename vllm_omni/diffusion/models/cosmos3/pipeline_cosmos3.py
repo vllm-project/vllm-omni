@@ -51,6 +51,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.utils import AutoWeightsLoader, is_pp_missing_parameter
 from vllm.sequence import IntermediateTensors
 
+from vllm_omni.diffusion.attention.strategy import ForwardStrategyPlan
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
@@ -67,6 +68,7 @@ from vllm_omni.diffusion.distributed.pipeline_parallel import (
 )
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.forward_context import (
+    set_forward_context_attention_layout,
     set_forward_context_denoise_step_idx,
     set_forward_context_denoise_total_steps,
     set_forward_context_generation_tokens,
@@ -133,6 +135,7 @@ from .transfer import (
 )
 from .transformer_cosmos3 import (
     COSMOS3_MULTIVIEW_BACKBONE_TYPE,
+    Cosmos3NPUFusedGatedMLP,
     Cosmos3VFMTransformer,
     _tf_config_get,
     resolve_sound_gen,
@@ -292,6 +295,13 @@ def _cosmos3_gen_parallel_size(od_config: OmniDiffusionConfig) -> int:
 def _cosmos3_hsdp_active(od_config: OmniDiffusionConfig) -> bool:
     parallel_config = getattr(od_config, "parallel_config", None)
     return bool(getattr(parallel_config, "use_hsdp", False))
+
+
+def _cosmos3_transfer_schedule(od_config: OmniDiffusionConfig) -> ForwardStrategyPlan | None:
+    strategy = getattr(getattr(od_config, "diffusion_attention_config", None), "strategy", None)
+    if strategy is None or "transfer" not in strategy.additional_schedules:
+        return None
+    return ForwardStrategyPlan.from_strategy(strategy, schedule_name="transfer")
 
 
 def _cosmos3_batch_t2i_outputs_enabled(od_config: OmniDiffusionConfig) -> bool:
@@ -1245,6 +1255,7 @@ class Cosmos3OmniDiffusersPipeline(
 
     support_image_input: ClassVar[bool] = True
     color_format: ClassVar[str] = "RGB"
+    attention_schedule_modes: ClassVar[tuple[str, ...]] = ("transfer",)
     attention_strategy_components: ClassVar[tuple[str, ...]] = ("transformer",)
 
     _dit_modules: ClassVar[list[str]] = ["transformer.language_model", "transformer"]
@@ -1289,6 +1300,8 @@ class Cosmos3OmniDiffusersPipeline(
         keep = normalize_condition_video_keep(extra_args.get("condition_video_keep"))
         return ReferenceVideoDecodeSpec(max_frames=max_frames, keep=keep)
 
+    _transfer_schedule: ForwardStrategyPlan | None = None
+
     def __init__(
         self,
         *,
@@ -1297,6 +1310,7 @@ class Cosmos3OmniDiffusersPipeline(
     ) -> None:
         super().__init__()
         self.od_config = od_config
+        self._transfer_schedule = _cosmos3_transfer_schedule(od_config)
         _validate_cosmos3_pp_cache_backend(od_config)
         # Reject a non-bool batching switch at startup, not on the first request.
         _cosmos3_batch_t2i_outputs_enabled(od_config)
@@ -1504,6 +1518,10 @@ class Cosmos3OmniDiffusersPipeline(
 
         Returns the remapped name under ``transformer.``, or None to skip.
         """
+        # ModelOpt calibration state is not consumed by runtime linears;
+        # their exported input_scale/weight_scale tensors are loaded instead.
+        if ".input_quantizer." in key or ".weight_quantizer." in key:
+            return None
         k = key
         # Strip the weights_sources prefix
         if k.startswith("transformer."):
@@ -1583,10 +1601,12 @@ class Cosmos3OmniDiffusersPipeline(
             "post_attention_layernorm_moe_gen.": f"{gen_lp}.post_attention_layernorm.",
             # UND MLP
             "mlp.gate_proj.": f"{und_lp}.mlp.gate_proj.",
+            "mlp.gate_up_proj.": f"{und_lp}.mlp.gate_up_proj.",
             "mlp.up_proj.": f"{und_lp}.mlp.up_proj.",
             "mlp.down_proj.": f"{und_lp}.mlp.down_proj.",
             # GEN MLP
             "mlp_moe_gen.gate_proj.": f"{gen_lp}.mlp.gate_proj.",
+            "mlp_moe_gen.gate_up_proj.": f"{gen_lp}.mlp.gate_up_proj.",
             "mlp_moe_gen.up_proj.": f"{gen_lp}.mlp.up_proj.",
             "mlp_moe_gen.down_proj.": f"{gen_lp}.mlp.down_proj.",
         }
@@ -1610,23 +1630,37 @@ class Cosmos3OmniDiffusersPipeline(
         state = self.state_dict()
         allowed = set(state.keys())
         tp_aware = {n for n, p in self.named_parameters() if hasattr(p, "weight_loader")}
+        packed = {}
+        packed_targets = set()
+        for prefix, module in self.named_modules():
+            if isinstance(module, Cosmos3NPUFusedGatedMLP):
+                for target, part, shard in module.stacked_params_mapping:
+                    packed_targets.add(f"{prefix}.{target}.weight")
+                    packed[f"{prefix}.{part}.weight"] = (getattr(module, target), shard)
+        seen = set()
 
         def _remapped_weights() -> Iterable[tuple[str, torch.Tensor]]:
             total = kept = 0
             for name, tensor in weights:
                 total += 1
-                if name in allowed or name in tp_aware:
+                if name not in allowed and name not in tp_aware and name not in packed:
+                    remapped = self._remap_ckpt_key(name)
+                    if remapped is None or is_pp_missing_parameter(remapped, self.transformer):
+                        continue
+                    name = remapped
+                if name in packed_targets:
+                    raise ValueError(f"Unexpected packed FFN weight: {name}; expected separate gate_proj and up_proj")
+                if name in packed:
+                    if name in seen:
+                        raise ValueError(f"Duplicate FFN shard: {name}")
+                    linear, shard = packed[name]
+                    param = linear.weight
+                    param.weight_loader(param, tensor, shard)
+                    seen.add(name)
+                    kept += 1
+                elif name in allowed or name in tp_aware:
                     kept += 1
                     yield name, tensor
-                    continue
-                remapped = self._remap_ckpt_key(name)
-                if remapped is None:
-                    continue
-                if is_pp_missing_parameter(remapped, self.transformer):
-                    continue
-                if remapped in allowed or remapped in tp_aware:
-                    kept += 1
-                    yield remapped, tensor
             if _is_rank_zero():
                 logger.info(
                     "Cosmos3 weight remap: kept %d/%d tensors",
@@ -1636,6 +1670,9 @@ class Cosmos3OmniDiffusersPipeline(
 
         loader = AutoWeightsLoader(self)
         loaded = loader.load_weights(_remapped_weights())
+        if missing := packed.keys() - seen:
+            raise ValueError(f"Missing FFN shards: {sorted(missing)}")
+        loaded.update(packed_targets)
         self.transformer.post_load_weights()
         self.transformer.eval()
         self.transformer.validate_loaded_weights(loaded)
@@ -3930,6 +3967,9 @@ class Cosmos3OmniDiffusersPipeline(
         try:
             for step_index, t in enumerate(self.progress_bar(timesteps)):
                 self._set_denoise_step_metadata(step_index, timesteps, self.scheduler)
+                if self._transfer_schedule is not None:
+                    layout = self._transfer_schedule.layout_for_step(step_index, len(timesteps))
+                    set_forward_context_attention_layout(layout)
                 self._set_mixed_precision_step(step_index, len(timesteps))
                 timestep = t.unsqueeze(0)
                 step_guidance = guidance_scale if _active_at(t, guidance_interval) else 1.0
@@ -4061,6 +4101,8 @@ class Cosmos3OmniDiffusersPipeline(
                 latents = self._apply_transfer_condition(latents, velocity_mask, condition_latents, shared_kwargs)
                 _record_trajectory_step(trajectory_run, t, latents)
         finally:
+            if self._transfer_schedule is not None:
+                set_forward_context_attention_layout(None)
             # Transfer runs to completion here. The solver's previous samples
             # must not overlap VAE decoding (also release them on failure).
             if isinstance(self.scheduler, FlowUniPCMultistepScheduler):

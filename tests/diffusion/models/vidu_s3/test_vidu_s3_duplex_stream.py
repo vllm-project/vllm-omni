@@ -331,8 +331,15 @@ def test_unit_audio_runs_the_dac_on_the_pipeline_device(tmp_path, monkeypatch):
         def to(self, device):
             moves.append(device)
 
+        def parameters(self):
+            return [torch.zeros(4)]
+
+        def buffers(self):
+            return []
+
     pipe.audio_vae = Dac()
     monkeypatch.setattr(pipe, "device", gpu)
+    monkeypatch.setattr(vidu.current_omni_platform, "get_free_memory", lambda device: 1 << 40)
     seen = []
 
     def stop_after_encode(group, encode, *, client_error):
@@ -353,6 +360,29 @@ def test_unit_audio_runs_the_dac_on_the_pipeline_device(tmp_path, monkeypatch):
         pipe._encode_unit_audio(_speech_unit(), duplex, 0, None)
     assert seen == [(gpu, gpu)]
     assert moves == [gpu, cpu] and pipe.audio_vae.device == cpu
+
+
+def test_streaming_audio_encoder_keeps_its_tails_when_a_chunk_fails():
+    """A chunk that runs out of memory is encoded again from the same tails."""
+    fail = [False]
+
+    def encode(wave):
+        return wave[:, :1, ::960].expand(-1, 64, -1)[..., : round(wave.shape[-1] / 960)]
+
+    def speech(wave):
+        if fail[0]:
+            raise torch.OutOfMemoryError("wav2vec")
+        return torch.zeros(1, round(wave.shape[-1] / 960), 768)
+
+    cpu = torch.device("cpu")
+    encoder = duplex_stream.StreamingAvatarAudioEncoder(SimpleNamespace(downsampling_ratio=960, encode=encode), speech)
+    encoder.encode_head(cpu)
+    encoder.encode_chunk(torch.full((1, 1, 24000), 0.1), cpu)
+    dac_tail, w2v_tail = encoder._dac_tail, encoder._w2v_tail
+    fail[0] = True
+    with pytest.raises(torch.OutOfMemoryError):
+        encoder.encode_chunk(torch.full((1, 1, 24000), 0.2), cpu)
+    assert encoder._dac_tail is dac_tail and encoder._w2v_tail is w2v_tail
 
 
 def test_streaming_audio_encoder_keeps_the_token_grid_and_a_bounded_tail():
