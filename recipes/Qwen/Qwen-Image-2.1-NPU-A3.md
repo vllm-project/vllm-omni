@@ -99,15 +99,20 @@ the automation harness is not synced to the repository.
 ```bash
 pip install -U huggingface_hub
 
-hf download Qwen/Qwen-Image-2.1 --local-dir ./models/Qwen-Image-2.1
-hf download Qwen/Qwen-Image-2.1-Turbo --local-dir ./models/Qwen-Image-2.1-Turbo
+# Optional: pre-cache the pinned base revision in the standard HF cache.
+hf download Qwen/Qwen-Image-2.1 \
+  --revision b3179ad355be050328e483a9dfdd9e60cd62adfa
 
-# Optional: download to a custom directory.
-# hf download Qwen/Qwen-Image-2.1-Turbo --local-dir "${TURBO}"
+# Turbo comparison (optional):
+hf download Qwen/Qwen-Image-2.1-Turbo \
+  --revision fc13ba1986fcb905854dc8de2f52eee395f49b5b
 ```
 
-`vllm serve` accepts either a local checkpoint path or the public model ID
-and resolves the text encoder, DiT, and VAE automatically.
+These commands can run on the host before the container starts; the
+HF-cache mount below makes them visible to `vllm serve`.
+
+`vllm serve` resolves the public model ID from the standard HF cache or
+downloads it when online.
 
 ### Environment
 
@@ -121,8 +126,12 @@ docker run --rm --name vllm-omni-npu --shm-size=64g \
   -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
   -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
   -v /etc/ascend_install.info:/etc/ascend_install.info \
+  -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
   -v /data:/data -p 8091:8091 -it "$IMAGE" bash
 ```
+
+The HF-cache mount makes host downloads visible to `vllm serve`; add
+the selected `--device /dev/davinciN` entries for TP2/SP2/SP4.
 
 ### Start the server (TP1)
 
@@ -134,15 +143,17 @@ export ASCEND_RT_VISIBLE_DEVICES=0
 
 export PORT=8091
 
-vllm serve ./models/Qwen-Image-2.1-Turbo \
+vllm serve Qwen/Qwen-Image-2.1 \
+  --revision b3179ad355be050328e483a9dfdd9e60cd62adfa \
   --omni --host 0.0.0.0 --port "$PORT" \
-  --served-model-name Qwen/Qwen-Image-2.1-Turbo \
+  --served-model-name Qwen/Qwen-Image-2.1 \
   --num-gpus 1 --enforce-eager --trust-remote-code
 ```
 
-To serve the base checkpoint, replace `./models/Qwen-Image-2.1-Turbo` with
-`./models/Qwen-Image-2.1` and change `--served-model-name` to
-`Qwen/Qwen-Image-2.1`. Set 20 steps per request.
+This is the 20-step base model. For the Turbo comparison, replace the model
+with `Qwen/Qwen-Image-2.1-Turbo`, use revision
+`fc13ba1986fcb905854dc8de2f52eee395f49b5b`, update
+`--served-model-name`, and set 8 steps per request.
 
 ### Scale out
 
@@ -159,27 +170,37 @@ visible dies and add the matching `--device /dev/davinciN` flags.
 ## Verification
 
 ```bash
-# Wait for the server, then check the health endpoint
+set -euo pipefail
+
+# Wait for the server, then check the health endpoint.
 until curl -sf http://127.0.0.1:8091/health; do sleep 5; done
 
-curl -sS -X POST http://127.0.0.1:8091/v1/images/generations \
+resp=$(curl -fsS -X POST http://127.0.0.1:8091/v1/images/generations \
   -H 'Content-Type: application/json' \
-  -d '{"model":"Qwen/Qwen-Image-2.1-Turbo",
+  -d '{"model":"Qwen/Qwen-Image-2.1",
        "prompt":"A ceramic teapot on a wooden table",
-       "size":"1024x1024","seed":42,"true_cfg_scale":1.0}' \
-  | jq -r '.data[0].b64_json' | base64 -d > out.png
+       "size":"1024x1024","seed":42,"true_cfg_scale":1.0,
+       "num_inference_steps":20}')
+
+b64=$(printf '%s' "$resp" | jq -er '.data[0].b64_json')
+printf '%s' "$b64" | base64 -d > out.png
+test -s out.png
 
 # Multi-image edit
-curl -sS -X POST http://127.0.0.1:8091/v1/images/edits \
-  -F model=Qwen/Qwen-Image-2.1-Turbo \
+resp=$(curl -fsS -X POST http://127.0.0.1:8091/v1/images/edits \
+  -F model=Qwen/Qwen-Image-2.1 \
   -F 'prompt=Picture 1 is the subject, Picture 2 is the background. Combine them into one coherent image.' \
   -F image=@ref1.png -F image=@ref2.png -F seed=42 \
-  | jq -r '.data[0].b64_json' | base64 -d > edit.png
+  -F num_inference_steps=20)
+
+b64=$(printf '%s' "$resp" | jq -er '.data[0].b64_json')
+printf '%s' "$b64" | base64 -d > edit.png
+test -s edit.png
 ```
 
-Replace `ref1.png`/`ref2.png` with two local reference images. Expected
-results: `out.png` and `edit.png` are non-empty PNG files, and the API returns
-`200` with `data[0].b64_json`.
+Place `ref1.png`/`ref2.png` in the current directory (or adjust the paths).
+results: `out.png` and `edit.png` are non-empty PNG files; HTTP errors,
+a missing `data[0].b64_json`, or an empty output make the commands fail.
 
 ## Reproducibility
 
