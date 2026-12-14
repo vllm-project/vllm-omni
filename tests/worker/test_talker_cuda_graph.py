@@ -424,3 +424,53 @@ def test_talker_graph_context_bound_covers_every_scheduled_position(length, boun
     from vllm_omni.worker.talker_cuda_graph import _graph_seq_bound
 
     assert _graph_seq_bound(length) == bound
+
+
+@pytest.mark.cpu
+def test_talker_narrow_step_stays_within_short_bound_and_switches_past_512():
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
+
+    owner = SimpleNamespace()
+    frames = 26
+    positions = torch.arange(2 * frames)
+    embeds = torch.zeros((2 * frames, 2), dtype=torch.float32)
+
+    def run_step(seq_lens: list[int], max_seq_len: int):
+        meta = FlashAttentionMetadata(
+            num_actual_tokens=2 * frames,
+            max_query_len=frames,
+            query_start_loc=torch.tensor([0, frames, 2 * frames], dtype=torch.int32),
+            max_seq_len=max_seq_len,
+            seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
+            block_table=torch.zeros((2, 32), dtype=torch.int32),
+            slot_mapping=torch.arange(2 * frames),
+        )
+        context = SimpleNamespace(
+            attn_metadata={"a": meta},
+            slot_mapping={"a": meta.slot_mapping},
+            cudagraph_runtime_mode=None,
+        )
+        step = begin_cuda_narrow_step(
+            forward_context=context,
+            frames=frames,
+            positions=positions,
+            inputs_embeds=embeds,
+            spans=[(0, frames), (frames, 2 * frames)],
+            graph_owner=owner,
+        )
+        assert step is not None
+        try:
+            for frame in range(frames):
+                step.select(frame)
+                item = step.metadata["a"]
+                assert int(item.seq_lens.max()) <= item.max_seq_len
+                assert torch.equal(item.seq_lens, meta.seq_lens - (frames - 1) + frame)
+        finally:
+            step.restore()
+        return step
+
+    short_step = run_step([500, 512], 512)
+    assert short_step.metadata["a"].max_seq_len == 512
+    long_step = run_step([512, 513], 513)
+    assert long_step is not short_step
+    assert long_step.metadata["a"].max_seq_len == 4096

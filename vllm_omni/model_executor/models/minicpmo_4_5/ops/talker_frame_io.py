@@ -164,7 +164,6 @@ def collect_frame(
 def warmup_frame_io(
     device: torch.device, dtype: torch.dtype, frames: int, hidden_size: int, eos: int, fused: bool, max_rows: int
 ) -> None:
-    """Compile packet input, state advancement and output kernels on private buffers."""
     from vllm_omni.model_executor.models.minicpmo_4_5.talker_codec_sample import TalkerCudaKStepState
 
     cursor = torch.zeros((), dtype=torch.long, device=device)

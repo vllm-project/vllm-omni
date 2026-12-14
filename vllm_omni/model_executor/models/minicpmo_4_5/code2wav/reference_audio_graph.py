@@ -172,8 +172,6 @@ class S3CudaGraph:
 
 
 class NormalizedReferenceCudaGraph:
-    """Capture 24 kHz feature extraction, S3 and CAM++ for a fixed input duration."""
-
     def __init__(self, tokenizer: S3CudaGraph, speaker: SpeakerCudaGraph, samples: int, max_rows: int):
         self.tokenize = tokenizer.encode_tokens
         self.embed_speaker = speaker.encode_features

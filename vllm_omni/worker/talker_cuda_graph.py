@@ -51,7 +51,6 @@ _SEQ_BOUND_CEIL = 4096
 
 
 def _graph_seq_bound(value: int) -> int:
-    """Reuse one short-context graph for speech and the full bound for longer streams."""
     if value <= 512:
         return 512
     return max(1 << max(0, int(value) - 1).bit_length(), _SEQ_BOUND_CEIL)

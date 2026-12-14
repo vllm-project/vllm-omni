@@ -2941,3 +2941,32 @@ def test_conformer_continuation_retains_prompt_and_latest_history_at_both_rates(
             packed = state.flow_cache["conformer_att_cache"][:, 0, 0, :, 0]
             torch.testing.assert_close(packed[0], expected.repeat(2))
             torch.testing.assert_close(packed[1], expected.repeat_interleave(2))
+
+
+def test_trim_conformer_cache_handles_odd_prompt_and_wrapped_cache():
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import PromptBackedAttCache
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import _trim_streaming_cache
+
+    adapter = BatchedToken2Wav(_FakeToken2Wav(), connector_config={"flow_cache_suffix_frames": 4})
+    adapter.flow.encoder.encoders = (object(),)
+
+    low = torch.arange(7, dtype=torch.float32).reshape(1, 1, 1, 7, 1)
+    high = torch.arange(14, dtype=torch.float32).reshape(1, 1, 1, 14, 1)
+    packed = torch.cat((low.repeat(1, 1, 1, 2, 1), high), dim=0)
+
+    trimmed = adapter._trim_conformer_cache(packed, prompt_len=5)
+    assert trimmed.shape[-2] == 10
+    expected_low = torch.tensor([0.0, 1.0, 2.0, 5.0, 6.0])
+    expected_high = torch.tensor([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 10.0, 11.0, 12.0, 13.0])
+    torch.testing.assert_close(trimmed[0, 0, 0, :, 0], expected_low.repeat(2))
+    torch.testing.assert_close(trimmed[1, 0, 0, :, 0], expected_high)
+
+    odd_frames = torch.arange(2 * 13, dtype=torch.float32).reshape(2, 1, 1, 13, 1)
+    trimmed_odd = adapter._trim_conformer_cache(odd_frames, prompt_len=5)
+    torch.testing.assert_close(trimmed_odd, torch.cat((odd_frames[..., :6, :], odd_frames[..., -4:, :]), dim=-2))
+
+    prompt = torch.arange(6, dtype=torch.float32).reshape(1, 1, 1, 1, 1, 6, 1)
+    tail = torch.arange(6, 14, dtype=torch.float32).reshape(1, 1, 1, 1, 1, 8, 1)
+    wrapped = PromptBackedAttCache.prepend(prompt, tail)
+    trimmed_wrapped = adapter._trim_conformer_cache(wrapped, prompt_len=6)
+    torch.testing.assert_close(trimmed_wrapped, _trim_streaming_cache(wrapped, prompt_len=6, suffix=4))

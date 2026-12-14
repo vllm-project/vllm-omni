@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Relative self-attention for the FP16 CUDA CosyVoice2 flow encoder."""
 
 import math
 

@@ -690,7 +690,6 @@ class HiFTGenerator(nn.Module):
         self.f0_predictor = f0_predictor
 
     def enable_cuda_fp16_convolutions(self, *, channels_last_resblocks: bool = False) -> None:
-        """Convert decoder convolution weights once, before graph capture."""
         for block in (
             self.conv_pre,
             self.ups,

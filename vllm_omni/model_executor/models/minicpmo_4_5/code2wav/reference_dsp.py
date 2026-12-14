@@ -62,7 +62,6 @@ def reference_dsp_24k(waves, device):
 
 
 def reference_dsp_waveforms(wave):
-    """Extract equally long normalized reference features from a device batch."""
     device = wave.device
     kernel, width, mel_filter, window, povey, kaldi_filter = _reference_constants(device)
     rows, samples = wave.shape

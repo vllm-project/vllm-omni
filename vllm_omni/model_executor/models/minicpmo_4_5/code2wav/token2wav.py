@@ -934,7 +934,6 @@ class BatchedToken2Wav(nn.Module):
         return True
 
     def _reference_acoustic_window(self, tokens: torch.Tensor, mels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Choose each voice's contiguous interval with the most active acoustic frames."""
         width = getattr(self, "_acoustic_reference_frames", 0)
         if not width or tokens.shape[1] <= width:
             return tokens, mels
@@ -1020,7 +1019,6 @@ class BatchedToken2Wav(nn.Module):
 
     @torch.inference_mode()
     def warm_reference_tokenizer(self, *, samples: int, max_rows: int) -> None:
-        """Capture S3 on its persistent feature stream for normalized runtime references."""
         device = self.speech_window.device
         if device.type != "cuda" or torch.version.hip is not None or max_rows < 1 or not 1920 <= samples <= 30 * 24000:
             return
@@ -1207,20 +1205,27 @@ class BatchedToken2Wav(nn.Module):
         return max(1, int(stride)) if stride is not None else 2
 
     def _trim_conformer_cache(self, cache: torch.Tensor, prompt_len: int) -> torch.Tensor:
-        """Retain the reference and recent history at each Conformer layer's frame rate."""
         suffix = self._flow_cache_suffix
+        if isinstance(cache, (ResidentAttCache, PromptBackedAttCache, StreamingAttCache)):
+            return _trim_streaming_cache(cache, prompt_len, suffix)
         frames = cache.size(-2)
+        split = len(self.flow.encoder.encoders)
+        if split:
+            prompt_len += prompt_len & 1
+            suffix += suffix & 1
         keep = prompt_len + suffix
         if frames <= keep:
             return cache
-        split = len(self.flow.encoder.encoders)
         trimmed = cache.new_empty((*cache.shape[:-2], keep, cache.size(-1)))
         _copy_frame_segments(trimmed[split:], cache[split:], [(0, prompt_len), (frames - suffix, suffix)])
         if split:
-            half = frames // 2
-            low = cache[:split, ..., :half, :].unsqueeze(-3)
-            copies = trimmed[:split].unflatten(-2, (2, keep // 2))
-            _copy_frame_segments(copies, low, [(0, prompt_len // 2), (half - suffix // 2, suffix // 2)])
+            if frames % 2:
+                _copy_frame_segments(trimmed[:split], cache[:split], [(0, prompt_len), (frames - suffix, suffix)])
+            else:
+                half = frames // 2
+                low = cache[:split, ..., :half, :].unsqueeze(-3)
+                copies = trimmed[:split].unflatten(-2, (2, keep // 2))
+                _copy_frame_segments(copies, low, [(0, prompt_len // 2), (half - suffix // 2, suffix // 2)])
         return trimmed
 
     def _max_encode_token_frames(self, states: list[BatchedToken2WavState]) -> int:

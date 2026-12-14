@@ -75,7 +75,6 @@ def _draw_frame_noise(probabilities, noise, cursor, output, vocab: tl.constexpr,
 
 
 def draw_frame_noise(probabilities: torch.Tensor, noise: torch.Tensor, cursor: torch.Tensor) -> torch.Tensor:
-    """Draw from contiguous FP32 probabilities using the selected row of the packet's noise table."""
     rows, vocab = probabilities.shape
     output = torch.empty(rows, device=probabilities.device, dtype=torch.long)
     _draw_frame_noise[(rows,)](probabilities, noise, cursor, output, vocab, triton.next_power_of_2(vocab), num_warps=8)

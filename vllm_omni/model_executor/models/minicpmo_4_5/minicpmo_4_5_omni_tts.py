@@ -597,7 +597,6 @@ def _cuda_kstep_host_signature(model: Any, request_id: str, state: dict) -> tupl
 
 
 def _set_cuda_kstep_parameters(workspace: TalkerCudaKStepState, rows: list[tuple]) -> None:
-    """Update sampling parameters by column before graph replay."""
     previous = getattr(workspace, "_bound_parameters", ())
     if rows == previous:
         return
