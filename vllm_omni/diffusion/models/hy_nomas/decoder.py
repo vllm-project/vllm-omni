@@ -44,6 +44,7 @@ from vllm.platforms import current_platform
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.layers.activation import SiluAndMul
 from vllm_omni.diffusion.models.hy_nomas.decoder_attention import (
+    HaloExchange,
     choose_halo_grid,
     packed_local_attention,
     plan_halo_local_attention,
@@ -289,7 +290,7 @@ class PixelUMMAttention(nn.Module):
         )
 
     def forward(
-        self, hidden_states, cos, sin, neighborhoods=None, packed=None, *, halo_plan=None, halo_group=None
+        self, hidden_states, cos, sin, neighborhoods=None, packed=None, *, halo_plan=None, halo_exchange=None
     ) -> torch.Tensor:
         batch, count, _ = hidden_states.shape
         dim = self.arch.head_dim
@@ -310,7 +311,7 @@ class PixelUMMAttention(nn.Module):
         # Keep K/V compressed through neighborhood gathering. The shared backend
         # selects fused GQA where supported and owns the equal-head fallback.
         if halo_plan is not None:
-            output = halo_plan(self.attention, query, key, value, halo_group)
+            output = halo_plan(self.attention, query, key, value, halo_exchange)
         elif packed is not None:
             # One varlen call reads every tile's neighborhood (decoder_attention.py).
             output = packed(self.attention, query, key, value)
@@ -367,10 +368,10 @@ class PixelUMMBlock(nn.Module):
         packed=None,
         *,
         halo_plan=None,
-        halo_group=None,
+        halo_exchange=None,
     ) -> torch.Tensor:
         x = x + self.attn(
-            self.input_norm(x), cos, sin, neighborhoods, packed, halo_plan=halo_plan, halo_group=halo_group
+            self.input_norm(x), cos, sin, neighborhoods, packed, halo_plan=halo_plan, halo_exchange=halo_exchange
         )
         return x + self.mlp(self.post_attn_norm(x))
 
@@ -543,8 +544,8 @@ class PixelUMMDecoderModel(nn.Module):
         process_group: dist.ProcessGroup,
         output_rank: int = 0,
         all_ranks: bool = False,
-    ) -> tuple[tuple, dict[int, torch.Tensor]]:
-        """Build the halo plan and the gather buffers that ``forward_halo`` needs.
+    ) -> tuple[tuple, HaloExchange, dict[int, torch.Tensor]]:
+        """Prepare window-local K/V exchange and video gather buffers.
 
         Nothing here communicates. Run it under a synchronized guard, so a rank
         that cannot allocate fails before its peers enter the halo exchange.
@@ -567,47 +568,32 @@ class PixelUMMDecoderModel(nn.Module):
                     dtype=self.head.linear.weight.dtype,
                     device=latent.device,
                 )
-        return plan, recv_bufs
+        halo_attn = plan[-1]
+        exchange = halo_attn.prepare_exchange(
+            batch, self.layers[0].attn.num_kv_heads, self.arch.head_dim, latent.dtype, latent.device, process_group
+        )
+        return plan, exchange, recv_bufs
 
     def forward_halo(
         self,
         latent: torch.Tensor,
         xt: torch.Tensor,
         *,
-        prepared: tuple[tuple, dict[int, torch.Tensor]],
-        process_group: dist.ProcessGroup,
-        output_rank: int = 0,
-        all_ranks: bool = False,
-    ) -> torch.Tensor | None:
-        """Intra-window Spatial-Tile Halo-SP forward, using the result of ``prepare_halo``."""
-        if latent.ndim != 5 or latent.shape[1] != LATENT_CHANNELS:
-            raise ValueError(f"expected DCAE latent [B,{LATENT_CHANNELS},L,h,w], got {tuple(latent.shape)}")
+        plan: tuple,
+        exchange: HaloExchange,
+    ) -> torch.Tensor:
+        """Compute the local shard and finish all K/V exchanges before reporting a local failure."""
         batch, _, frames, height, width = latent.shape
         pixel_shape = (batch, 3, frames * TUBELET[0], height * 32, width * 32)
-        if tuple(xt.shape) != pixel_shape:
-            raise ValueError(f"xt {tuple(xt.shape)} != expected {pixel_shape}")
         dtype = latent.dtype
-        plan, recv_bufs = prepared
-        my_box, boxes, cos, sin, perm, inverse, halo_attn = plan
+        my_box, _, cos, sin, perm, inverse, halo_attn = plan
         lh0, lh1, lw0, lw1 = my_box.latent_h0, my_box.latent_h1, my_box.latent_w0, my_box.latent_w1
         local_h = lh1 - lh0
         local_w = lw1 - lw0
         local_grid = (frames, local_h * LATENT_TOKEN_GRID, local_w * LATENT_TOKEN_GRID)
-        # Every layer exchanges halo K/V with peers. A local failure must not
-        # skip those exchanges, or peers would wait on transfers that never
-        # come; finish the communication with placeholders, then raise.
-        launched = 0
-
-        def _mark_launched() -> None:
-            nonlocal launched
-            launched += 1
-
-        def _tracked_halo(attention, query, key, value, group):
-            return halo_attn(attention, query, key, value, group, on_launch=_mark_launched)
-
-        error: Exception | None = None
-        local_video: torch.Tensor | None = None
         try:
+            if latent.shape[1] != LATENT_CHANNELS or tuple(xt.shape) != pixel_shape:
+                raise ValueError(f"Invalid PixelUMM halo input shapes: {tuple(latent.shape)}, {tuple(xt.shape)}")
             latent_local = latent[:, :, :, lh0:lh1, lw0:lw1].contiguous()
             xt_local = xt[:, :, :, lh0 * 32 : lh1 * 32, lw0 * 32 : lw1 * 32].contiguous()
             if dtype in (torch.bfloat16, torch.float16):
@@ -624,24 +610,26 @@ class PixelUMMDecoderModel(nn.Module):
                 tokens = tokens + condition.to(tokens.device)
                 tokens = tokens[:, perm]
                 for layer in self.layers:
-                    tokens = layer(tokens, cos, sin, halo_plan=_tracked_halo, halo_group=process_group)
+                    tokens = layer(tokens, cos, sin, halo_plan=halo_attn, halo_exchange=exchange)
                 tokens = self.final_norm(tokens)
                 tokens = tokens[:, inverse]
-            local_video = unpatchify(self.head(tokens), local_grid).contiguous()
-        except Exception as exc:
-            error = exc
-            del exc
-            # K/V take the latent dtype: autocast for half precision, fp32 weights otherwise.
-            for _ in range(launched, len(self.layers)):
-                halo_attn.exchange_placeholder(
-                    batch, self.arch.num_kv_heads, self.arch.head_dim, dtype, latent.device, process_group
-                )
-            local_video = torch.zeros(
-                (batch, 3, frames * TUBELET[0], local_h * 32, local_w * 32),
-                dtype=self.head.linear.weight.dtype,
-                device=latent.device,
-            )
+            return unpatchify(self.head(tokens), local_grid).contiguous()
+        except Exception:
+            exchange.complete_remaining(len(self.layers))
+            raise
 
+    @staticmethod
+    def gather_halo(
+        local_video: torch.Tensor,
+        pixel_shape: tuple[int, ...],
+        plan: tuple,
+        recv_bufs: dict[int, torch.Tensor],
+        process_group: dist.ProcessGroup,
+        output_rank: int,
+        all_ranks: bool,
+    ) -> torch.Tensor | None:
+        my_box, boxes = plan[:2]
+        lh0, lh1, lw0, lw1 = my_box.latent_h0, my_box.latent_h1, my_box.latent_w0, my_box.latent_w1
         rank = dist.get_rank(process_group)
         receives = all_ranks or rank == output_rank
         ops: list[dist.P2POp] = []
@@ -657,8 +645,6 @@ class PixelUMMDecoderModel(nn.Module):
         if ops:
             for req in dist.batch_isend_irecv(ops):
                 req.wait()
-        if error is not None:
-            raise error
         if not receives:
             return None
         full_video = torch.empty(pixel_shape, dtype=local_video.dtype, device=local_video.device)
@@ -1292,34 +1278,39 @@ class PixelUMMDecoder(nn.Module):
                 return choose_halo_grid(tiles_h, tiles_w, size) is not None
 
             def _run_halo_tasks(start_idx: int, end_idx: int) -> None:
+                nonlocal merge_error
                 for task_index in range(start_idx, end_idx):
                     with self._decode_guard("halo window preparation"):
                         _raise_merge_error()
                         real, noise = _prepare_task_inputs(task_index)
-                        prepared = self.decoder.prepare_halo(
+                        plan, exchange, recv_bufs = self.decoder.prepare_halo(
                             real,
                             process_group=self._decode_group,
                             output_rank=self._decode_output_rank,
                             all_ranks=all_ranks,
                         )
-                    # forward_halo completes every halo exchange even when local
-                    # computation fails, so peers reach this guard together.
                     with self._decode_guard("halo window computation"):
-                        out = self.decoder.forward_halo(
-                            real,
-                            noise,
-                            prepared=prepared,
-                            process_group=self._decode_group,
-                            output_rank=self._decode_output_rank,
-                            all_ranks=all_ranks,
+                        local_video = self.decoder.forward_halo(real, noise, plan=plan, exchange=exchange)
+                    del exchange
+                    try:
+                        out = self.decoder.gather_halo(
+                            local_video,
+                            idle_shape,
+                            plan,
+                            recv_bufs,
+                            self._decode_group,
+                            self._decode_output_rank,
+                            all_ranks,
                         )
                         if receives:
                             if out is None or tuple(out.shape) != idle_shape or out.dtype != self.dtype:
                                 raise RuntimeError(
                                     "PixelUMM halo output does not match the distributed tensor contract"
                                 )
-                    del prepared
-                    _merge_round(task_index, [out] if receives else None)
+                            _merge_task_output(task_index, out)
+                    except Exception as exc:
+                        merge_error = exc
+                    del recv_bufs, local_video
 
             use_halo = self._decode_mode in ("halo", "hybrid") and _can_use_halo()
             if self._decode_mode == "halo" and use_halo:

@@ -12,7 +12,7 @@ others keep the per-tile path.
 """
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
@@ -169,6 +169,30 @@ class HaloPeerRecv:
     tokens_per_batch: int
 
 
+@dataclass
+class HaloExchange:
+    """Window-local P2P storage reused after each layer's sends and receives complete."""
+
+    sends: list[torch.Tensor]
+    recvs: list[torch.Tensor]
+    ops: list[dist.P2POp]
+    launched: int = 0
+
+    def launch(self) -> list[dist.Work]:
+        requests = dist.batch_isend_irecv(self.ops) if self.ops else []
+        self.launched += 1
+        return requests
+
+    def complete_remaining(self, layers: int) -> None:
+        if self.launched >= layers:
+            return
+        for buf in self.sends:
+            buf.zero_()
+        while self.launched < layers:
+            for request in self.launch():
+                request.wait()
+
+
 @dataclass(frozen=True)
 class HaloLocalAttentionPlan:
     """Per-layer exact 3x3 local attention with async K/V halo exchange and interior overlap."""
@@ -182,51 +206,7 @@ class HaloLocalAttentionPlan:
     interior_packed: PackedLocalAttention | None
     boundary_packed: PackedLocalAttention | None
 
-    def __call__(
-        self,
-        attention: torch.nn.Module,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        process_group: dist.ProcessGroup,
-        on_launch: Callable[[], None] | None = None,
-    ) -> torch.Tensor:
-        batch, count, heads, dim = query.shape
-        kv_heads = key.shape[2]
-        k_flat = key.reshape(batch * count, kv_heads, dim)
-        v_flat = value.reshape(batch * count, kv_heads, dim)
-
-        # 1. Launch async P2P K/V halo exchange for boundary tiles.
-        ops: list[dist.P2POp] = []
-        send_bufs: list[torch.Tensor] = []
-        recv_bufs: list[torch.Tensor] = []
-        for peer in self.send_peers:
-            send_kv = torch.stack(
-                (k_flat.index_select(0, peer.token_index), v_flat.index_select(0, peer.token_index)), dim=0
-            ).contiguous()
-            send_bufs.append(send_kv)
-            ops.append(
-                dist.P2POp(dist.isend, send_kv, dist.get_global_rank(process_group, peer.rank), group=process_group)
-            )
-        for peer in self.recv_peers:
-            recv_kv = torch.empty((2, batch * peer.tokens_per_batch, kv_heads, dim), dtype=key.dtype, device=key.device)
-            recv_bufs.append(recv_kv)
-            ops.append(
-                dist.P2POp(dist.irecv, recv_kv, dist.get_global_rank(process_group, peer.rank), group=process_group)
-            )
-        reqs = dist.batch_isend_irecv(ops) if ops else []
-        if on_launch is not None:
-            on_launch()
-        try:
-            return self._attend(attention, query, key, value, k_flat, v_flat, reqs, send_bufs, recv_bufs)
-        except BaseException:
-            # Complete this layer's exchange even when local attention fails,
-            # so peers do not wait on transfers that never finish.
-            for req in reqs:
-                req.wait()
-            raise
-
-    def exchange_placeholder(
+    def prepare_exchange(
         self,
         batch: int,
         kv_heads: int,
@@ -234,57 +214,54 @@ class HaloLocalAttentionPlan:
         dtype: torch.dtype,
         device: torch.device,
         process_group: dist.ProcessGroup,
-    ) -> None:
-        """Perform one layer's halo exchange with zero K/V after a local failure.
-
-        The sizes match ``__call__``; the received values are discarded.
-        """
-        ops: list[dist.P2POp] = []
+    ) -> HaloExchange:
+        exchange = HaloExchange([], [], [])
         for peer in self.send_peers:
-            send_kv = torch.zeros((2, peer.token_index.numel(), kv_heads, dim), dtype=dtype, device=device)
-            ops.append(
-                dist.P2POp(dist.isend, send_kv, dist.get_global_rank(process_group, peer.rank), group=process_group)
-            )
+            buf = torch.empty((2, peer.token_index.numel(), kv_heads, dim), dtype=dtype, device=device)
+            exchange.sends.append(buf)
+            rank = dist.get_global_rank(process_group, peer.rank)
+            exchange.ops.append(dist.P2POp(dist.isend, buf, rank, group=process_group))
         for peer in self.recv_peers:
-            recv_kv = torch.empty((2, batch * peer.tokens_per_batch, kv_heads, dim), dtype=dtype, device=device)
-            ops.append(
-                dist.P2POp(dist.irecv, recv_kv, dist.get_global_rank(process_group, peer.rank), group=process_group)
-            )
-        for req in dist.batch_isend_irecv(ops) if ops else []:
-            req.wait()
+            buf = torch.empty((2, batch * peer.tokens_per_batch, kv_heads, dim), dtype=dtype, device=device)
+            exchange.recvs.append(buf)
+            rank = dist.get_global_rank(process_group, peer.rank)
+            exchange.ops.append(dist.P2POp(dist.irecv, buf, rank, group=process_group))
+        return exchange
 
-    def _attend(
+    def __call__(
         self,
         attention: torch.nn.Module,
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        k_flat: torch.Tensor,
-        v_flat: torch.Tensor,
-        reqs: list,
-        send_bufs: list[torch.Tensor],
-        recv_bufs: list[torch.Tensor],
+        exchange: HaloExchange,
     ) -> torch.Tensor:
-        batch, _, _, dim = query.shape
+        batch, count, _, dim = query.shape
         kv_heads = key.shape[2]
-        # 2. Compute interior neighborhoods while halo K/V is in flight.
+        k_flat = key.reshape(batch * count, kv_heads, dim)
+        v_flat = value.reshape(batch * count, kv_heads, dim)
+        for peer, buf in zip(self.send_peers, exchange.sends):
+            torch.index_select(k_flat, 0, peer.token_index, out=buf[0])
+            torch.index_select(v_flat, 0, peer.token_index, out=buf[1])
+
+        reqs = exchange.launch()
         interior_out: torch.Tensor | None = None
-        if self.n_interior > 0:
-            if self.interior_packed is not None:
-                interior_out = self.interior_packed(attention, query[:, : self.n_interior].contiguous(), key, value)
-            else:
-                parts = []
-                for (start, end), neighbors in self.interior_neighborhoods:
-                    local_k = torch.cat([key[:, first:last] for first, last in neighbors], dim=1)
-                    local_v = torch.cat([value[:, first:last] for first, last in neighbors], dim=1)
-                    parts.append(attention(query[:, start:end].contiguous(), local_k, local_v))
-                interior_out = torch.cat(parts, dim=1)
+        try:
+            if self.n_interior > 0:
+                if self.interior_packed is not None:
+                    interior_out = self.interior_packed(attention, query[:, : self.n_interior].contiguous(), key, value)
+                else:
+                    parts = []
+                    for (start, end), neighbors in self.interior_neighborhoods:
+                        local_k = torch.cat([key[:, first:last] for first, last in neighbors], dim=1)
+                        local_v = torch.cat([value[:, first:last] for first, last in neighbors], dim=1)
+                        parts.append(attention(query[:, start:end].contiguous(), local_k, local_v))
+                    interior_out = torch.cat(parts, dim=1)
+        finally:
+            for req in reqs:
+                req.wait()
 
-        # 3. Wait for halo K/V and compute boundary neighborhoods.
-        for req in reqs:
-            req.wait()
-        del send_bufs
-
+        recv_bufs = exchange.recvs
         boundary_out: torch.Tensor | None = None
         if self.n_boundary > 0:
             if self.boundary_packed is not None:

@@ -13,7 +13,7 @@ from torch import nn
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.utils import default_unquantized_gemm
 
-from vllm_omni.diffusion.attention.backends.sdpa import SDPABackend
+from vllm_omni.diffusion.attention.backends.sdpa import SDPABackend, SDPAImpl
 from vllm_omni.diffusion.distributed.parallel_state import (
     destroy_model_parallel,
     init_distributed_environment,
@@ -253,6 +253,7 @@ def _window_worker(rank, world_size, rendezvous):
                     "vllm_omni.diffusion.attention.selector._cached_get_backend_cls",
                     lambda *_args, **_kwargs: SDPABackend,
                 )
+                patch.setattr(SDPAImpl, "forward", SDPAImpl.forward_oot)
                 init_distributed_environment(world_size=world_size, rank=rank, local_rank=rank, backend="gloo")
                 initialize_model_parallel(sequence_parallel_size=world_size, ulysses_degree=world_size, backend="gloo")
                 try:
@@ -436,6 +437,42 @@ def _make_local_attn_decoder(*, num_steps=1):
     return model
 
 
+def _check_halo_oom(parallel, latent, rank):
+    original_empty = torch.empty
+
+    def fail_kv(shape, *args, **kwargs):
+        if isinstance(shape, tuple) and len(shape) == 4 and shape[0] == 2:
+            raise torch.OutOfMemoryError("injected persistent halo KV OOM")
+        return original_empty(shape, *args, **kwargs)
+
+    def unexpected_transfer(*args, **kwargs):
+        raise AssertionError("started P2P despite halo preparation failure")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(dist, "batch_isend_irecv", unexpected_transfer)
+        if rank == 0:
+            patch.setattr(torch, "empty", fail_kv)
+        message = "injected persistent halo KV OOM" if rank == 0 else "another decode rank"
+        expect_collective_error(lambda: parallel.decode(latent), message)
+
+    with pytest.MonkeyPatch.context() as patch:
+
+        def failing_mlp(*args, **kwargs):
+            patch.setattr(torch, "empty", fail_kv)
+            patch.setattr(torch, "zeros", fail_allocation)
+            raise torch.OutOfMemoryError("injected first layer OOM")
+
+        def fail_allocation(*args, **kwargs):
+            raise torch.OutOfMemoryError("unexpected allocation during recovery")
+
+        if rank == dist.get_world_size() - 1:
+            patch.setattr(parallel.decoder.layers[0].mlp, "forward", failing_mlp)
+            message = "injected first layer OOM"
+        else:
+            message = "another decode rank"
+        expect_collective_error(lambda: parallel.decode(latent), message)
+
+
 def _halo_and_hybrid_worker(rank, world_size, rendezvous):
     dist.init_process_group(
         "gloo", init_method=rendezvous, rank=rank, world_size=world_size, timeout=timedelta(seconds=120)
@@ -452,6 +489,7 @@ def _halo_and_hybrid_worker(rank, world_size, rendezvous):
                 "vllm_omni.diffusion.attention.selector._cached_get_backend_cls",
                 lambda *_args, **_kwargs: SDPABackend,
             )
+            patch.setattr(SDPAImpl, "forward", SDPAImpl.forward_oot)
             init_distributed_environment(world_size=world_size, rank=rank, local_rank=rank, backend="gloo")
             initialize_model_parallel(sequence_parallel_size=world_size, ulysses_degree=world_size, backend="gloo")
             try:
@@ -489,20 +527,7 @@ def _halo_and_hybrid_worker(rank, world_size, rendezvous):
                             assert all(part.numel() == 0 for part in actual_stream)
                         assert halo_calls[mode] > 0
 
-                        # A rank-local failure inside a halo layer must surface on
-                        # every rank instead of leaving peers in a halo exchange.
-                        mlp = parallel.decoder.layers[1].mlp
-                        original_mlp = mlp.forward
-
-                        def failing_mlp(*args, **kwargs):
-                            raise RuntimeError("injected halo failure")
-
-                        if rank == world_size - 1:
-                            mlp.forward = failing_mlp
-                        expect_collective_error(
-                            lambda: parallel.decode(latent), "injected halo failure|another decode rank"
-                        )
-                        mlp.forward = original_mlp
+                        _check_halo_oom(parallel, latent[:, :, :4], rank)
 
                         # A rank-local failure while preparing window inputs must surface on every
                         # rank, whether the window runs as a halo task or a hybrid window round.
