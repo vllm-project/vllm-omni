@@ -15,6 +15,7 @@ from vllm_omni.diffusion.models.minimax_h3.denoise_loop import minimax_h3_denois
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import _minimax_h3_output_canvas
 from vllm_omni.diffusion.models.regenerate_ic import adapter as ic
 from vllm_omni.diffusion.models.regenerate_ic.pipeline import RegenerateH3Pipeline
+from vllm_omni.diffusion.registry import DiffusionModelRegistry
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_extras import get_video_generation_defaults
 from vllm_omni.model_extras.regenerate_ic import IC_DEFAULT_OUTPUT_SIZE, IC_MODEL_ID
@@ -100,8 +101,13 @@ def test_ic_release_grids(steps, expected):
     assert ic.ic_shifted_sigmas(steps) == pytest.approx(expected, abs=1e-6)
 
 
+def test_ic_model_id_loads_source_video_refiner():
+    model_class_name = resolve_model_class_name(IC_MODEL_ID)
+    assert model_class_name == "RegenerateH3Pipeline"
+    assert DiffusionModelRegistry._try_load_model_cls(model_class_name) is RegenerateH3Pipeline
+
+
 def test_ic_defaults_and_fixed_sampler(adapter):
-    assert resolve_model_class_name(IC_MODEL_ID) == "RegenerateH3Pipeline"
     defaults = get_video_generation_defaults("RegenerateH3Pipeline")
     assert (defaults.width, defaults.height, defaults.num_inference_steps) == (1344, 768, 3)
     assert adapter.check_request(_sampling()) == 3
