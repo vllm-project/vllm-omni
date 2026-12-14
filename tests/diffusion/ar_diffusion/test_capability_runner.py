@@ -755,7 +755,6 @@ def _use_main_runner_step_dispatch(runner: ARDiffusionModelRunner) -> None:
     runner.od_config.diffusion_kv_mode = DiffusionKVCacheMode.DENSE_LEGACY
     runner.od_config.cache_backend = None
     runner.od_config.streaming_output = False
-    runner.vllm_config = None
 
 
 @pytest.mark.parametrize("reason", ["interaction", "timeout"])
