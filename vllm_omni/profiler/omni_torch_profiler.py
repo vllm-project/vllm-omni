@@ -138,7 +138,7 @@ class OmniTorchProfilerWrapper(WorkerProfiler):
         return max(profiler_config.wait_iterations + profiler_config.warmup_iterations - 1, 0)
 
     @override
-    def _profiler_step(self) -> bool:
+    def _profiler_step(self) -> bool:  # type: ignore[misc]
         """Advance the schedule when one is configured.
 
         Warmup steps record nothing and do not count toward max_iterations,

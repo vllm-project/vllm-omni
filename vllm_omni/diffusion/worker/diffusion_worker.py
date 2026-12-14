@@ -632,7 +632,7 @@ class DiffusionWorker:
             sharing_budget = sharing[1] if sharing else None
             if sharing is not None:
                 # The diffusion loader consumes this rank-local configuration.
-                self.od_config.weight_sharing = sharing[0]
+                self.od_config.weight_sharing = sharing[0]  # type: ignore[attr-defined]
             if (
                 getattr(self.od_config, "diffusion_kv_mode", DiffusionKVCacheMode.DENSE_LEGACY)
                 is DiffusionKVCacheMode.PAGED_SCHEDULER
@@ -715,7 +715,8 @@ class DiffusionWorker:
         if not enabled:
             return nullcontext()
         cache_path = self.__dict__.get("_flashinfer_autotune_cache_file") or _flashinfer_autotune_cache_path(
-            od_config, self.rank
+            od_config,  # type: ignore[arg-type]
+            self.rank,
         )
         cache_path = self._load_flashinfer_autotune_cache(cache_path)
         seen: set[tuple[str, ...]] = self.__dict__.setdefault("_flashinfer_tuned_signatures", set())
