@@ -53,8 +53,8 @@ connectors:
       # Enable NPU cross-reference CFM batching for same-shape and ragged
       # requests, including different token/query, reference prompt and
       # conformer/CFM attention-history lengths and mixed final-chunk flags.
-      # Requires FP32 fused Whole-Euler, FP32 attention caches, no slot pool
-      # and code2wav_min_batch_size=1; otherwise warn and retain existing dispatch.
+      # Requires fused Whole-Euler with matching FP32 or FP16 attention caches,
+      # no slot pool and code2wav_min_batch_size=1.
       # Encoder/HiFT run in compatible subgroups; CFM uses per-request masks,
       # noise offsets and cache trimming. CNN/HiFT cache shapes, dtypes,
       # devices and the cache-epoch policy still constrain batching.
@@ -83,7 +83,6 @@ connectors:
       # startup instead of the first request. Overlays that still set
       # cfm_graph_precapture_after_load get a warning; it no longer has any effect.
       cfm_graph_precapture_at_init: true
-      # Non-CUDA retains FP32 Flow (required for NPU cross-reference CFM).
       # CUDA reference and flow tuning is scoped in platforms.cuda.connectors.
       token2wav_n_timesteps: 5
 
@@ -99,6 +98,9 @@ stages:
     tensor_parallel_size: 1
     max_num_batched_tokens: 16384
     devices: "0"
+    # vLLM 0.35 defaults to 4 renderer workers, so the pooled tokenizer holds 5
+    # copies and every HF processor build (warmup, first request) deep-copies them.
+    renderer_num_workers: 1
     # Required for MiniCPM interleaved image/audio Daily-Omni packs (~78% recipe).
     # Keep these in YAML so they are applied through --deploy-config.
     interleave_mm_strings: true
@@ -225,11 +227,10 @@ platforms:
         # Automatic KV sizing must not request generic prompt logprobs.
         max_logprobs: 0
         kv_cache_memory_bytes: 4294967296  # 4 GiB
-        # Fifteen continuation drafts reserve sixteen codec positions per step.
         # K-step requires synchronous scheduling and the control stop ID.
         speculative_config:
           method: ngram
-          num_speculative_tokens: 15
+          num_speculative_tokens: 24
           prompt_lookup_min: 1
           prompt_lookup_max: 1
         async_scheduling: false
@@ -246,6 +247,8 @@ platforms:
         additional_config:
           generation_min_batch_size: auto
           generation_max_wait_ms: 25
+          # Only stateless reference-audio requests are eligible. Sessions keep their worker.
+          replica_routing_policy: reference
 
   npu:
     stages:
@@ -362,6 +365,8 @@ platforms:
     connectors:
       connector_of_shared_memory:
         extra:
+          # Set to true to opt in to FP16 CFM.
+          cfm_npu_float16: false
           codec_chunk_frames: 32
           token2wav_spk_cpu_reference: true
           token2wav_runtime_prompt_cache_size: 64

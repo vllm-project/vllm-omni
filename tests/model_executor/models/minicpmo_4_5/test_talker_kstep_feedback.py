@@ -332,6 +332,9 @@ def _req(*, computed: int, prompt: int, spec: list[int], total: int | None = Non
         # predict how many rows this request will schedule this step.
         num_tokens=prompt if total is None else total,
         spec_token_ids=list(spec),
+        # Real disabled default of upstream Request.has_encoder_inputs
+        # (num_encoder_inputs == 0); these requests carry no encoder inputs.
+        has_encoder_inputs=False,
     )
 
 
@@ -1398,6 +1401,55 @@ def test_cuda_kstep_feedback_updates_the_latest_committed_code():
     _apply_cuda_kstep_host_frames(model, frames, 3, [state], ["a"], [None], [None], [None])
     assert model._request_codec_history["a"] == [11, 22]
     assert state == {"step": 3, "last_code": 22, "finished": True}
+
+
+@pytest.mark.parametrize("confirm_frames", [25, 103])
+def test_kstep_streaming_recompute_embeds_confirmed_frames(confirm_frames):
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
+        _apply_cuda_kstep_host_frames,
+    )
+
+    model = _make_talker(k_step_frames=8, scripted_samples=[])
+    model.emb_code = nn.ModuleList([nn.Embedding(_NUM_AUDIO_TOKENS, 4)])
+    with torch.no_grad():
+        model.emb_code[0].weight.copy_(
+            torch.arange(_NUM_AUDIO_TOKENS * 4, dtype=torch.float32).reshape(_NUM_AUDIO_TOKENS, 4)
+        )
+    previous_condition = torch.ones(2, 4)
+    current_condition = torch.full((2, 4), 2.0)
+    model._request_condition_states = {
+        "r1": {"condition_seq": 0, "condition": previous_condition, "base_recent_codes": ()}
+    }
+    state = {"step": 0, "codes": torch.empty(0, dtype=torch.long)}
+    model._request_audio_states["r1"] = state
+    confirmed = [500 + frame for frame in range(confirm_frames)]
+    _apply_cuda_kstep_host_frames(
+        model, [[[code, 1, 0]] for code in confirmed], confirm_frames, [state], ["r1"], [None], [None], [None]
+    )
+    assert model._request_codec_history["r1"] == confirmed
+    full_embeds = model._build_streaming_recompute_embeddings(
+        current_condition,
+        request_id="r1",
+        info_dict={"ids": {"streaming_prompt_previous_codes": [0] * confirm_frames}},
+        meta={"streaming_condition_seq": 1, "streaming_prompt_recompute": True},
+    )
+    assert torch.equal(
+        full_embeds,
+        torch.cat([previous_condition, model.emb_code[0](torch.tensor(confirmed)), current_condition], dim=0),
+    )
+
+
+@pytest.mark.parametrize("count, error", [(25, "missing confirmed codec frames"), (105, "too many codec ids")])
+def test_kstep_recompute_rejects_invalid_slice(count, error):
+    model = _make_talker(k_step_frames=8, scripted_samples=[])
+    model._request_condition_states = {"r1": {"condition_seq": 0, "condition": torch.ones(2, 4)}}
+    with pytest.raises(ValueError, match=error):
+        model._build_streaming_recompute_embeddings(
+            torch.ones(2, 4),
+            request_id="r1",
+            info_dict={"ids": {"streaming_prompt_previous_codes": [0] * count}},
+            meta={"streaming_condition_seq": 1, "streaming_prompt_recompute": True},
+        )
 
 
 @pytest.mark.parametrize("boundary", [None, "floor", "no_audio", "turn_end", "finished", "disabled"])

@@ -92,7 +92,10 @@ def _scheduler() -> OmniARScheduler:
     sched._hold_payloadless_outputs = False
     sched.vllm_config = SimpleNamespace(model_config=SimpleNamespace(stage_id=0, session_mode="duplex"))
     sched.num_waiting_for_streaming_input = 0
-    sched.log_stats = False
+    sched.collect_stats = False
+    sched.num_sampled_tokens_per_step = 1
+    sched.dropped_streaming_updates = []
+    sched.queued_workload_tally = None
     sched.max_model_len = 4096
     sched.hash_block_size = 16
     sched.chunk_transfer_adapter = None
@@ -1034,8 +1037,8 @@ def test_the_real_schedule_hands_the_window_and_sends_the_decision_with_the_step
     """Through OmniARScheduler.schedule() with the real KV allocator: the hand happens in the request's first
     scheduled step and the op travels in that step's output."""
     from vllm.config import CacheConfig, SchedulerConfig, VllmConfig
-    from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
     from vllm.v1.structured_output import StructuredOutputManager
 
     config = VllmConfig()
@@ -1056,15 +1059,12 @@ def test_the_real_schedule_hands_the_window_and_sends_the_decision_with_the_step
     )
     config.cache_config = CacheConfig(block_size=16, enable_prefix_caching=False)
     config.cache_config.num_gpu_blocks = 4
-    register_all_kvcache_specs(config)
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float16)
+    layer = FullAttentionManager.layer_config(spec)
     kv_config = KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[],
-        kv_cache_groups=[
-            KVCacheGroupSpec(
-                ["layer"], FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float16)
-            )
-        ],
+        kv_cache_groups=[KVCacheGroup.from_layers({"layer": layer})],
     )
     sched = OmniARScheduler(config, kv_config, MagicMock(spec=StructuredOutputManager), 16)
     _carry(sched).windows["s"] = {"units": [dict(unit) for unit in CARRIED], "previous": [], "time": time.monotonic()}
