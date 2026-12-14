@@ -76,13 +76,13 @@ def gather_camera_video(
     """Decode one camera per rank per round and stream results to rank zero's host buffer."""
     rank, size = group.rank_in_group, group.world_size
     batch, channels, frames, height, width = shape
-    video = received = None
+    video = None
     with agree_camera_vae_failure(group, "allocate decode buffers"):
         if rank == 0:
             video = torch.empty((batch, channels, num_cameras * frames, height, width), dtype=dtype, device="cpu")
-            if num_cameras > 1:
-                received = torch.empty(shape, dtype=dtype, device=group.device)
 
+    # Bound rank zero's gather buffers to about one camera, even for long rollouts.
+    chunk_frames = (frames + size - 1) // size
     for start in range(0, num_cameras, size):
         active = min(size, num_cameras - start)
         clip = None
@@ -90,28 +90,30 @@ def gather_camera_video(
             if rank < active:
                 clip = decode(start + rank)
                 _check_camera(clip, shape, dtype, group.device)
-                clip = clip.contiguous()
 
-        with agree_camera_vae_failure(group, "copy decoded cameras"):
-            if rank == 0:
-                assert video is not None and clip is not None
-                copy_error = None
-                for owner in range(active):
-                    source = clip
-                    if owner:
-                        assert received is not None
-                        dist.recv(received, src=group.ranks[owner], group=group.device_group)
-                        source = received
-                    if copy_error is None:
-                        try:
-                            video.narrow(2, (start + owner) * frames, frames).copy_(source)
-                        except Exception as exc:
-                            # Drain the remaining sends before reporting a host copy failure.
-                            copy_error = exc
-                if copy_error is not None:
-                    raise copy_error
-            elif rank < active:
-                assert clip is not None
-                group.send(clip, dst=0)
+        if active == 1:
+            with agree_camera_vae_failure(group, "copy decoded cameras"):
+                if rank == 0:
+                    assert video is not None and clip is not None
+                    video.narrow(2, start * frames, frames).copy_(clip)
+            continue
+
+        for offset in range(0, frames, chunk_frames):
+            length = min(chunk_frames, frames - offset)
+            with agree_camera_vae_failure(group, "prepare gather"):
+                if clip is None:
+                    part = torch.zeros((batch, channels, length, height, width), dtype=dtype, device=group.device)
+                else:
+                    part = clip.narrow(2, offset, length).contiguous()
+                received = [torch.empty_like(part) for _ in range(size)] if rank == 0 else None
+
+            with agree_camera_vae_failure(group, "copy decoded cameras"):
+                # All ranks enter the same transfer before any fallible host copies.
+                dist.gather(part, gather_list=received, dst=group.ranks[0], group=group.device_group)
+                if received is not None:
+                    assert video is not None
+                    for owner in range(active):
+                        video.narrow(2, (start + owner) * frames + offset, length).copy_(received[owner])
+            del part, received
         del clip
     return video

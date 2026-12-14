@@ -29,6 +29,7 @@ from vllm_omni.diffusion.models.cosmos3_nano_sim_auto.state_cosmos3_nano_sim_aut
 )
 from vllm_omni.diffusion.output_formatter import format_diffusion_outputs, normalize_diffusion_postprocess_output
 from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.diffusion.worker.request_batch import split_diffusion_output_by_request
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_extras.cosmos3 import COSMOS3_MADS_CAMERAS
 from vllm_omni.model_extras.cosmos3_lidar import validate_lidar_header
@@ -90,6 +91,46 @@ class _PipelineHost(SimpleNamespace):
         if name.startswith("__"):
             raise AttributeError(name)
         return functools.partial(getattr(pipeline.Cosmos3NanoSimAutoPipeline, name), self)
+
+
+@pytest.mark.parametrize("first_frame", [False, True])
+def test_distributed_camera_encode_contract(monkeypatch, first_frame: bool) -> None:
+    field = "vision" if first_frame else "control"
+    views = [{"camera_key": str(i), field: torch.full((3, 9, 32, 48), 255 * i, dtype=torch.uint8)} for i in range(2)]
+    group = SimpleNamespace(world_size=2)
+    frames = 1 if first_frame else 9
+
+    def encode(pixels):
+        assert pixels.shape == (1, 3, frames, 32, 48)
+        return pixels[0, 0, 0, 0, 0].float().expand(1, 4, 3, 2, 3)
+
+    def distribute(actual_group, count, shape, dtype, encode_local):
+        assert actual_group is group and count == 2
+        assert shape == (1, 4, 1 if first_frame else 3, 2, 3)
+        assert dtype == torch.float32
+        latents = [encode_local(range(rank, count, group.world_size))[0] for rank in range(count)]
+        assert all(latent.shape == shape and latent.dtype == dtype for latent in latents)
+        return torch.cat(latents, dim=2)
+
+    monkeypatch.setattr(pipeline, "distribute_camera_latents", distribute)
+    host = _PipelineHost(
+        _camera_vae_group=group,
+        _view_value=pipeline.Cosmos3NanoSimAutoPipeline._view_value,
+        _encode_video_tensor=encode,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        sampling_dtype=torch.float32,
+        transformer=SimpleNamespace(latent_channel_size=4),
+        vae_scale_factor_temporal=4,
+        vae_scale_factor_spatial=16,
+    )
+    if first_frame:
+        result = host._encode_first_frames(views, height=32, width=48)
+    else:
+        result = host._encode_camera_major(views, field="control", height=32, width=48, num_frames=frames)
+    assert result.shape == (1, 4, 2 if first_frame else 6, 2, 3)
+    left, right = result.chunk(2, dim=2)
+    assert torch.all(left == -1) and torch.all(right == 1)
 
 
 # -- Frame unit -------------------------------------------------------------------
@@ -322,6 +363,52 @@ def _sim_auto_admission_request(extra: dict, **sampling_params) -> pipeline.Diff
         sampling_params=OmniDiffusionSamplingParams(extra_args=extra_args, **sampling_params),
     )
     return pipeline.DiffusionRequestBatch(requests=[request])
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_distributed_camera_rollout_output(monkeypatch, admission_host, rank: int) -> None:
+    host = admission_host
+    group = SimpleNamespace(rank_in_group=rank, world_size=2)
+    host._camera_vae_group = group
+    host._plan_cache = {}
+    host.manifest.checkpoint_id = "test"
+    host.vae = SimpleNamespace(dtype=torch.bfloat16)
+    host.stage_durations = {"decode": 0.5}
+    request = _sim_auto_admission_request({"return_latents": True}, num_frames=9)
+    views = request.sampling_params.extra_args["multiview"]["views"]
+    views.append({**views[0], "camera_key": COSMOS3_MADS_CAMERAS[1]})
+
+    def prepare(state, *, cameras, num_frames, **kwargs):
+        state.cameras = tuple(cameras)
+        state.num_frames = num_frames
+        state.height, state.width = 32, 48
+        state.rgb_target_latents = torch.arange(6, dtype=torch.float32).reshape(1, 1, 6, 1, 1)
+
+    def decode(latents):
+        torch.testing.assert_close(latents.flatten(), torch.arange(3, dtype=torch.float32) + 3 * rank)
+        return torch.full((1, 3, 9, 32, 48), 2, dtype=torch.bfloat16)
+
+    def gather(actual_group, count, shape, dtype, decode_view):
+        assert actual_group is group and count == 2
+        clip = decode_view(rank)
+        assert shape == clip.shape and dtype == clip.dtype
+        assert torch.all(clip == 1)
+        return torch.cat([clip, -clip], dim=2) if rank == 0 else None
+
+    host._prepare_session = prepare
+    host._decode_latents = decode
+    monkeypatch.setattr(pipeline, "gather_camera_video", gather)
+    monkeypatch.setattr(pipeline, "agree_camera_vae_failure", lambda group, operation: nullcontext())
+    output = host.forward(request)
+    assert not host._states
+    [result] = split_diffusion_output_by_request(output, request, num_outputs_per_prompt=1)
+    assert result.stage_durations == host.stage_durations
+    if rank == 0:
+        assert result.output["metadata"]["multiview"]["cameras"] == [view["camera_key"] for view in views]
+        assert result.output["payload"]["video"].shape == (1, 3, 18, 32, 48)
+        assert "latents" in result.output["payload"]
+    else:
+        assert result.output is None
 
 
 @pytest.mark.parametrize(("session_id", "reset"), [("fresh", False), ("existing", True)])

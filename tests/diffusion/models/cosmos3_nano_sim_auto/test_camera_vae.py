@@ -15,11 +15,11 @@ from vllm_omni.diffusion.models.cosmos3_nano_sim_auto import camera_vae
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
-_SHAPE = (1, 3, 2, 2, 2)
+_SHAPE = (1, 3, 5, 2, 2)
 
 
 def _camera_tensor(camera: int) -> torch.Tensor:
-    return (torch.arange(24, dtype=torch.float32).reshape(_SHAPE) + camera * 100).transpose(-1, -2)
+    return (torch.arange(60, dtype=torch.float32).reshape(_SHAPE) + camera * 100).transpose(-1, -2)
 
 
 @torch.inference_mode()
@@ -40,7 +40,7 @@ def _worker(rank: int, rendezvous: str) -> None:
             calls.append(index)
             return _camera_tensor(index)
 
-        for count in (1, 3, 4, 7, 11):
+        for count in (1, 3, 4, 5, 7, 11):
             assigned = list(range(rank, count, size))
             expected = torch.cat([_camera_tensor(index) for index in range(count)], dim=2)
             calls.clear()
@@ -77,22 +77,45 @@ def _worker(rank: int, rendezvous: str) -> None:
         original_empty = torch.empty
 
         def fail_allocation(*args, **kwargs) -> torch.Tensor:
-            if rank == 0 and args and args[0] == _SHAPE:
-                raise torch.OutOfMemoryError("receive buffer")
+            if rank == 0 and args and isinstance(args[0], tuple) and len(args[0]) == 5:
+                raise torch.OutOfMemoryError("host video")
             return original_empty(*args, **kwargs)
 
         with pytest.MonkeyPatch.context() as monkeypatch:
             monkeypatch.setattr(torch, "empty", fail_allocation)
             calls.clear()
-            with pytest.raises(RuntimeError, match="allocate decode buffers failed on rank 0.*receive buffer"):
+            with pytest.raises(RuntimeError, match="allocate decode buffers failed on rank 0.*host video"):
                 camera_vae.gather_camera_video(group, 7, _SHAPE, torch.float32, camera)
             assert calls == []
 
-        # A rank-zero host copy failure must drain pending sends and leave the group usable.
+        original_empty_like = torch.empty_like
+
+        def fail_receive_buffer(tensor, *args, **kwargs):
+            if rank == 0 and tensor.ndim == 5:
+                raise torch.OutOfMemoryError("receive buffer")
+            return original_empty_like(tensor, *args, **kwargs)
+
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            monkeypatch.setattr(torch, "empty_like", fail_receive_buffer)
+            with pytest.raises(RuntimeError, match="prepare gather failed on rank 0.*receive buffer"):
+                camera_vae.gather_camera_video(group, 7, _SHAPE, torch.float32, _camera_tensor)
+
+        original_gather = dist.gather
+
+        def fail_gather(*args, **kwargs):
+            original_gather(*args, **kwargs)
+            if rank == 2:
+                raise OSError("transfer failed")
+
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            monkeypatch.setattr(dist, "gather", fail_gather)
+            with pytest.raises(RuntimeError, match="copy decoded cameras failed on rank 2.*transfer failed"):
+                camera_vae.gather_camera_video(group, 7, _SHAPE, torch.float32, _camera_tensor)
+
         original_copy = torch.Tensor.copy_
 
         def fail_copy(destination: torch.Tensor, *args, **kwargs) -> torch.Tensor:
-            if rank == 0 and tuple(destination.shape) == _SHAPE:
+            if rank == 0 and destination.ndim == 5 and not destination.is_contiguous():
                 raise OSError("host copy failed")
             return original_copy(destination, *args, **kwargs)
 
