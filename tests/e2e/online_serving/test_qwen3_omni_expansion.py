@@ -8,6 +8,7 @@ import os
 
 import pytest
 
+from tests.helpers.backend_logs import assert_mm_encoder_backend
 from tests.helpers.mark import hardware_test
 from tests.helpers.media import generate_synthetic_audio, generate_synthetic_image, generate_synthetic_video
 from tests.helpers.runtime import OmniServerParams, dummy_messages_from_mix_data
@@ -155,6 +156,11 @@ def test_text_to_text_audio_001(omni_server, online_client) -> None:
     }
 
     online_client.send_omni_request(request_config, request_num=get_max_batch_size())
+    if os.environ.get("QWEN3_OMNI_EXPECT_AITER_MM_ENCODER") == "1":
+        # Each parameter starts its own stage-CLI server. Check this instance's
+        # stage-0 selection before teardown truncates its logs for display.
+        thinker_log = omni_server.read_stage_logs().get(0, "")
+        assert_mm_encoder_backend(thinker_log, "ROCM_AITER_FA", ("thinker.audio_tower.", "thinker.visual."))
 
 
 @hardware_test(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=2)

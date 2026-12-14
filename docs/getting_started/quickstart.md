@@ -12,28 +12,24 @@ This guide will help you quickly get started with vLLM-Omni to perform:
 
 ## Installation
 
-For installation on GPU from source:
+Install the matching v0.34.0 packages in a fresh CUDA environment (Linux, CUDA 13.0):
 
 ```bash
 uv venv --python 3.12 --seed
 source .venv/bin/activate
-
-# On CUDA (Linux x86_64, CUDA 13.0)
 uv pip install vllm==0.34.0 --torch-backend=cu130
-
-git clone https://github.com/vllm-project/vllm-omni.git
-cd vllm-omni
-uv pip install -e .
+uv pip install vllm-omni==0.34.0
+uv pip check
 ```
 
-These commands install the official vLLM 0.34.0 release with PyTorch 2.14.0
-and CUDA 13.0, then install Omni from source. For published Omni wheels,
-other platforms and release qualification limits, see the
-[installation guide](installation/README.md).
+These commands install the latest published release pair. A source checkout of
+`main` targets the vLLM 0.35.0 release instead, which is installed from
+a commit-scoped CUDA 13.2 (`cu132`) wheel index with a separately selected
+PyTorch backend; follow the
+[CUDA build-from-source instructions](installation/gpu.md#build-wheel-from-source).
 
-For source development or Gradio demos, also follow the
-[source dependency instructions](installation/README.md#source-development-and-demo-dependencies)
-to install the temporary Gradio wheel together with the requested extras.
+For Docker, source builds, other platforms, or upgrades from older releases,
+see the [installation guide](installation/README.md).
 
 !!! note
     It is important to install the same major & minor version of vLLM and vLLM Omni, otherwise things may not work as expected. If the versions are misaligned, you will see a warning when you import vLLM Omni.

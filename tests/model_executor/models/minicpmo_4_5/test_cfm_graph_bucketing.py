@@ -15,6 +15,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import (
     CFMGraphWrapper,
@@ -22,6 +23,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import (
     _att_keep_ranges,
     _build_capture_mask,
     _capture_query_width,
+    _copy_attention_cache,
     _format_memory_delta,
     _memory_snapshot,
     _whole_euler_att_segments,
@@ -33,6 +35,27 @@ from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import (
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+def test_secondary_cfm_attention_copy_splits_strided_history_by_solver_step():
+    source = torch.arange(5 * 2 * 8 * 4, dtype=torch.float32).reshape(5, 2, 8, 4)[:, :, ::2, :]
+    arena = torch.full((5, 2, 7, 4), -1.0)
+    target = arena[:, :, 1:5, :]
+    step_bytes = source[0].numel() * source.element_size()
+    copied_steps = []
+
+    class RecordCopies(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func == torch.ops.aten.copy_.default:
+                copied_steps.append(args[1].shape[0])
+            return func(*args, **(kwargs or {}))
+
+    with RecordCopies():
+        _copy_attention_cache(target, source, max_copy_bytes=2 * step_bytes)
+
+    assert copied_steps == [2, 2, 1]
+    assert torch.equal(target, source)
+    assert torch.all(arena[:, :, :1] == -1) and torch.all(arena[:, :, 5:] == -1)
 
 
 @pytest.mark.parametrize(
@@ -263,7 +286,7 @@ def test_precapture_covers_final_chunk_without_displacing_steady_graphs(monkeypa
         _slot_graphs={},
         device=torch.device("cpu"),
         dtype=torch.float32,
-        _entry=entry,
+        _ensure_graph=entry,
         _precapture_fill=lambda statics: None,
         _stats=stats,
         arena=SimpleNamespace(att_bytes=lambda: 0),
@@ -349,6 +372,34 @@ def test_graph_memory_telemetry_uses_device_allocator(monkeypatch, mocker, devic
             getattr(api, name).assert_called_once_with(device)
 
 
+def test_aligned_reserve_does_not_retry_same_allocation(mocker):
+    arena = mocker.Mock()
+    arena.att_cache_fits.return_value = False
+    arena.att_cache_view.side_effect = torch.OutOfMemoryError("arena")
+    wrapper = SimpleNamespace(
+        device=SimpleNamespace(type="cuda"),
+        arena=arena,
+        _cache={("old",): object()},
+        _unsupported=set(),
+        _att_capacity=0,
+        _reserved_frames=0,
+        query_bucket_frames=0,
+        micro_batch_size=1,
+        att_slots=0,
+        _flush=mocker.Mock(),
+        _statics=mocker.Mock(),
+    )
+    key = ("new",)
+    assert (
+        WholeEulerCFMGraphWrapper._capture(
+            wrapper, key, graph_batch=1, channels=4, query_cap=6, spk_dim=4, offset=16, fill=None
+        )
+        is None
+    )
+    arena.att_cache_view.assert_called_once()
+    assert wrapper._unsupported == {key}
+
+
 def test_npu_precapture_stops_after_graph_exceeds_memory_budget(monkeypatch, mocker):
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import graphs as graph_module
 
@@ -380,7 +431,7 @@ def test_npu_precapture_stops_after_graph_exceeds_memory_budget(monkeypatch, moc
         wrapper._stats["captures"] += 1
         return ()
 
-    wrapper._entry = entry
+    wrapper._ensure_graph = entry
     assert wrapper.precapture(offsets=[50, 100, 150], steady=150, channels=4, spk_dim=4, max_graph_bytes=1024) == 1
     assert api.memory_reserved.call_count == 2
 

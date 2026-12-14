@@ -143,6 +143,9 @@ def _assert_valid_inference(client, server, module):
                 max_new_tokens=25,
             )
             response = client.send_audio_speech_http_request({"json": body, "timeout": 180})[0]
+        elif model_id == "fishaudio/drama-3":
+            # test_unsupported_tts_endpoints.py serves its default voice.
+            response = client.send_audio_speech_http_request({"json": body, "timeout": 180})[0]
         else:
             assert model_id == "Qwen/Qwen3-TTS-12Hz-0.6B-Base", f"Unexpected speech deployment: {model}"
             body.update(ref_audio=module.REF_AUDIO_URL, ref_text=module.REF_TEXT, voice="clone", language="English")
