@@ -1598,3 +1598,52 @@ def test_preempted_mixed_span_keeps_generated_rows_after_the_prompt(surplus):
     expected = [10, 11, 12, 13] + [99] * surplus + [14, 15, 16, 17]
     assert ids.tolist() == expected
     assert embeds[:, 0].tolist() == expected
+
+
+def test_uniform_admission_all_dropped_clears_close_before_text_before_sizing(mocker) -> None:
+    """All carried units dropped: the close token leaves the prompt sizing.
+
+    A mid-speech cancel leaves close_on_next_input; a text barge-in opens the
+    successor from text, so the admission plans a turn close before the new
+    text. When the uniform retention plan drops every carried unit there is
+    no survivor to close, and the close's +1 must leave the replacement
+    length the same step the last drop happens — the overflow check, the
+    replacement_prompt_len, and the pending-unit budget all consume that
+    length, so a stale +1 either rejects a fitting prompt at the cap or
+    pads a spurious </unit> row in the worker.
+    """
+    sched = _scheduler()
+    source = _stage0_id("all-drop", 0)
+    new = _new_request(_stage0_id("all-drop", 1))
+    first = _first_input(new, "uniform")
+    # No retained unit can survive: every stride candidate exceeds the
+    # retain budget, and the backstop unmarks whatever the plan kept.
+    first["runtime_config"]["duplex_window_config"]["uniform_retain_stride"] = 1
+    first["runtime_config"]["duplex_window_config"]["uniform_retain_max_tokens"] = 0
+    first["payload"] = {"text_token_ids": [20, 21]}
+    new.client_index = 3
+    units = [{"length": 10, "generated_token_ids": [41 + i]} for i in range(4)]
+    _kept(sched)["all-drop"] = {
+        "source": source,
+        "seq": 5,
+        "previous": [],
+        "units": units,
+        "close_on_next_input": True,
+    }
+    # 9 prompt tokens + 40 carried + 1 close = 50; the cap of 12 drops every
+    # unit, so the close has no survivor to land on.
+    sched.num_sampled_tokens_per_step = 1
+    sched.max_model_len = 13
+    admit = mocker.patch.object(Scheduler, "add_request")
+
+    sched.add_request(new)
+
+    admit.assert_called_once_with(new)
+    plan = first["stage0_window"]
+    assert plan["dropped_positions"] == [0, 1, 2, 3]
+    assert plan["close_before_text"] is False
+    # The close's +1 left the sizing with the close itself: the replacement
+    # is exactly the prompt tokens.
+    assert plan["replacement_prompt_len"] == new.num_prompt_tokens
+    assert new.num_prompt_tokens == 9
+    assert new._minicpmo45_window_units == []

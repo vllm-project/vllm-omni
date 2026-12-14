@@ -1054,6 +1054,16 @@ class MiniCPMO45SchedulerWindowPolicy:
                 length -= int(unit["length"])
                 dropped_positions.append(index)
                 dropped_set.add(index)
+            if close_before_text and len(dropped_set) == len(units):
+                # Every carried unit was dropped: there is no surviving unit
+                # to close, and the close token's +1 must leave the prompt
+                # sizing below (the overflow check, the replacement length,
+                # and the pending-unit budget all consume `length`) — the
+                # same recompute the prefix-drop branch performs per pop.
+                close_before_text = False
+                length = (
+                    request.num_prompt_tokens + carried + previous_len + int(close_before_text or close_on_next_input)
+                )
         else:
             while mode != "off" and units and (length > cap or len(units) > max_units):
                 unit = units.pop(0)
@@ -1078,16 +1088,14 @@ class MiniCPMO45SchedulerWindowPolicy:
         request.update_block_hashes()
         source_lengths = [unit["length"] for unit in units]
         if close_before_text:
-            survivors = [idx for idx in range(len(units)) if idx not in set(dropped_positions)]
             # The close token must land on a unit the worker keeps: the newest
             # carried unit can be dropped, and a +1 there is deleted before the
             # turn-close substitution is replayed, silently skipping the close.
-            if survivors:
-                last = survivors[-1]
-                units[last] = {**units[last], "length": units[last]["length"] + 1}
-                carried += 1
-            else:
-                close_before_text = False
+            # (All-carried-dropped already cleared close_before_text above.)
+            survivors = [idx for idx in range(len(units)) if idx not in set(dropped_positions)]
+            last = survivors[-1]
+            units[last] = {**units[last], "length": units[last]["length"] + 1}
+            carried += 1
         if dropped_positions:
             # The uniform plan drops a non-contiguous set: the worker prepends
             # the full carried list (carried_units below is the pre-drop count)
