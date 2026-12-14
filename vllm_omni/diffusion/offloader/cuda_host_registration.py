@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""CUDA implementation of read-only host-mapping registration."""
+"""CUDA implementation of host-mapping registration."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from .host_registration import (
     HostRegistrationError,
 )
 
+_CUDA_HOST_REGISTER_DEFAULT = 0x00
 _CUDA_HOST_REGISTER_READ_ONLY = 0x08
 _CUDA_DEVICE_ATTRIBUTE_HOST_REGISTER_READ_ONLY_SUPPORTED = 113
 
@@ -74,11 +75,15 @@ def _coalesce_ranges(
     return tuple(merged)
 
 
-def _mapped_regions(regions: Sequence[MappedHostRegion]) -> tuple[_AddressRange, ...]:
+def _mapped_regions(
+    regions: Sequence[MappedHostRegion],
+    *,
+    allow_writable: bool = False,
+) -> tuple[_AddressRange, ...]:
     """Resolve page spans without merging unrelated artifact files."""
     by_file: dict[str, list[tuple[int, int]]] = defaultdict(list)
     for region in regions:
-        if not region.read_only:
+        if not region.read_only and not allow_writable:
             raise HostRegistrationError(
                 f"CUDA direct H2D requires an immutable mapping, but {region.file_name!r} is writable"
             )
@@ -151,8 +156,19 @@ def _supports_read_only_host_registration(runtime: _CudaRuntime) -> bool:
     return bool(supported.value)
 
 
+def read_only_registration_supported() -> bool:
+    """Whether the current CUDA device can register a read-only host mapping."""
+    if not torch.cuda.is_available():
+        raise HostRegistrationError("CUDA is not available")
+    try:
+        runtime = torch.cuda.cudart()
+    except Exception as exc:
+        raise HostRegistrationError(f"cannot access the CUDA runtime: {exc}") from exc
+    return _supports_read_only_host_registration(runtime)
+
+
 class CudaHostRegistration:
-    """Own CUDA registrations for immutable file-backed CPU regions."""
+    """Own CUDA registrations for file-backed CPU regions."""
 
     def __init__(self, runtime: _CudaRuntime, regions: tuple[_AddressRange, ...]) -> None:
         self._runtime = runtime
@@ -164,8 +180,20 @@ class CudaHostRegistration:
         regions: Sequence[MappedHostRegion],
         *,
         max_bytes: int | None,
+        allow_writable: bool = False,
     ) -> CudaHostRegistration:
-        mapped = _mapped_regions(regions)
+        """Register ``regions``, which are immutable mappings unless ``allow_writable``.
+
+        A device without read-only registration can only page-lock a mapping
+        it may write to. A caller that shares such mappings between processes
+        passes them as writable regions with ``allow_writable``; they are
+        registered with the default flag, and nothing may write through them.
+        """
+        mapped = _mapped_regions(regions, allow_writable=allow_writable)
+        writable = {not region.read_only for region in regions}
+        if len(writable) > 1:
+            raise HostRegistrationError("read-only and writable mappings cannot be registered together")
+        read_only = True not in writable
         total_bytes = sum(region.size for region in mapped)
         if max_bytes is not None and total_bytes > max_bytes:
             raise HostRegistrationBudgetError(
@@ -180,18 +208,20 @@ class CudaHostRegistration:
             runtime = torch.cuda.cudart()
         except Exception as exc:
             raise HostRegistrationError(f"cannot access the CUDA runtime: {exc}") from exc
-        if not _supports_read_only_host_registration(runtime):
+        if read_only and not _supports_read_only_host_registration(runtime):
             raise HostRegistrationError(
                 "CUDA device does not support read-only host registration required by immutable HWR mappings"
             )
 
+        flags = _CUDA_HOST_REGISTER_READ_ONLY if read_only else _CUDA_HOST_REGISTER_DEFAULT
+        mode = "read-only" if read_only else "writable"
         registered: list[_AddressRange] = []
         try:
             for region in mapped:
-                error = runtime.cudaHostRegister(region.start, region.size, _CUDA_HOST_REGISTER_READ_ONLY)
+                error = runtime.cudaHostRegister(region.start, region.size, flags)
                 if int(error) != 0:
                     raise HostRegistrationError(
-                        "cudaHostRegister(read-only) failed for "
+                        f"cudaHostRegister({mode}) failed for "
                         f"[{region.start:#x}, {region.end:#x}): {_handled_error_message(runtime, error)}"
                     )
                 registered.append(region)
