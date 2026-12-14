@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import logging
+import subprocess
 import traceback
 from itertools import chain
 from typing import TYPE_CHECKING
@@ -18,13 +19,17 @@ logger = logging.getLogger(__name__)
 
 
 def sail_omni_platform_plugin() -> str | None:
-    """Use the PPU platform already selected by vLLM's SAIL plugin."""
-    from vllm.platforms import current_platform
+    """Check if SAIL PPU OmniPlatform should be activated."""
+    logger.debug("Checking if SAIL PPU OmniPlatform is available.")
+    try:
+        subprocess.run(["ppu-smi"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        qualname = "vllm_omni.platforms.sail.platform.PPUOmniPlatform"
+        resolve_obj_by_qualname(qualname)
+    except Exception as e:
+        logger.debug("SAIL PPU OmniPlatform is not available because: %s", e)
+        return None
 
-    is_ppu = getattr(current_platform, "is_ppu", None)
-    if callable(is_ppu) and is_ppu():
-        return "vllm_omni.platforms.sail.platform.PPUOmniPlatform"
-    return None
+    return qualname
 
 
 def cuda_omni_platform_plugin() -> str | None:
@@ -141,13 +146,16 @@ builtin_omni_platform_plugins = {
 
 def resolve_current_omni_platform_cls_qualname() -> str:
     """Resolve the current OmniPlatform class qualified name."""
-    platform_plugins = load_omni_plugins_by_group(OMNI_PLATFORM_PLUGINS_GROUP)
+    # SAIL's NVML compatibility layer also reports PPUs as CUDA devices.
     sail_platform = sail_omni_platform_plugin()
+    if sail_platform is not None:
+        return sail_platform
+
+    platform_plugins = load_omni_plugins_by_group(OMNI_PLATFORM_PLUGINS_GROUP)
 
     activated_plugins = []
 
-    # Skip built-in probes on SAIL, where the CUDA probe can also succeed.
-    for name, func in chain(() if sail_platform else builtin_omni_platform_plugins.items(), platform_plugins.items()):
+    for name, func in chain(builtin_omni_platform_plugins.items(), platform_plugins.items()):
         try:
             assert callable(func)
             platform_cls_qualname = func()
@@ -168,9 +176,6 @@ def resolve_current_omni_platform_cls_qualname() -> str:
     elif len(activated_oot_plugins) == 1:
         platform_cls_qualname = platform_plugins[activated_oot_plugins[0]]()
         logger.info("OmniPlatform plugin %s is activated", activated_oot_plugins[0])
-    elif sail_platform:
-        platform_cls_qualname = sail_platform
-        logger.info("Detected SAIL PPU through the vLLM platform plugin.")
     elif len(activated_builtin_plugins) >= 2:
         raise RuntimeError(f"Only one OmniPlatform plugin can be activated, but got: {activated_builtin_plugins}")
     elif len(activated_builtin_plugins) == 1:

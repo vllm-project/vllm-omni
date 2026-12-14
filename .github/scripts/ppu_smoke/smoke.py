@@ -12,7 +12,6 @@ def run(args: argparse.Namespace) -> None:
     import torch
     from packaging.requirements import Requirement
     from packaging.version import Version
-    from vllm.platforms import current_platform
 
     import vllm_omni
     from vllm_omni.diffusion.data import DiffusionParallelConfig
@@ -27,7 +26,7 @@ def run(args: argparse.Namespace) -> None:
     requirements = {req.name: req for req in map(Requirement, requires("vllm-omni") or [])}
     assert str(requirements["onnxruntime"].specifier) == ">=1.23.2"
     assert requirements["diffusers"].specifier.contains(version("diffusers"))
-    assert current_platform.is_ppu() and current_omni_platform.is_ppu()
+    assert current_omni_platform.is_ppu()
     assert type(current_omni_platform).__name__ == "PPUOmniPlatform"
     assert torch.accelerator.device_count() == args.ring_degree
     default_backend = current_omni_platform.get_diffusion_attn_backend_cls(None, 32)

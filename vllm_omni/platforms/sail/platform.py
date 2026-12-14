@@ -13,6 +13,10 @@ class PPUOmniPlatform(PPUPlatform, CudaOmniPlatform):
     """vLLM's PPU runtime with Omni's CUDA-compatible workers and stage defaults."""
 
     @classmethod
+    def is_ppu(cls) -> bool:
+        return True
+
+    @classmethod
     def supports_diffusion_dense_flash_attention(cls) -> bool:
         return cls.has_flash_attn_package()
 

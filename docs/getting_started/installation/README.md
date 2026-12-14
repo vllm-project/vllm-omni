@@ -28,8 +28,11 @@ PyTorch. Install Omni from this checkout in the image's Python environment:
 VLLM_OMNI_TARGET_DEVICE=sail python -m pip install --no-build-isolation .
 ```
 
-Omni selects `PPUOmniPlatform` when vLLM selects its PPU platform. The SAIL
-runtime uses the CUDA-compatible `torch.cuda` API and `CUDA_VISIBLE_DEVICES`.
+Omni detects SAIL PPU when `ppu-smi` runs successfully on `PATH` and the
+SAIL platform class can be imported. In that case Omni selects SAIL immediately,
+skipping CUDA and all other platform plugins, including external plugins.
+The SAIL runtime uses the CUDA-compatible
+`torch.cuda` API and `CUDA_VISIBLE_DEVICES`.
 Diffusion defaults to the SDK's FlashAttention 3 when available and Torch SDPA
 otherwise. If you set a `VLLM_PLUGINS` allowlist, include `ppu` and
 `vllm_omni_register_models`. To verify platform selection:

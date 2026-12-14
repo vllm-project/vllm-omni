@@ -14,38 +14,42 @@ from vllm_omni.diffusion.attention.parallel import ring
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-@pytest.mark.parametrize(
-    ("ppu_predicate", "uses_tuple_window"),
-    [(None, False), (True, False), (True, True)],
-)
-def test_fa3_interface_detection(monkeypatch, ppu_predicate, uses_tuple_window):
-    def tuple_window_forward(*args, window_size=(-1, -1)):
-        return None
+@pytest.mark.parametrize("error", [None, TypeError, ValueError])
+def test_sail_fa3_detection_handles_unusable_signatures(monkeypatch, error):
+    class Forward:
+        @property
+        def __signature__(self):
+            if error is not None:
+                raise error("cannot inspect SDK forward")
+            return None
 
-    fake_interface = SimpleNamespace(
-        _flash_attn_forward=tuple_window_forward if uses_tuple_window else lambda *args, **kwargs: None,
-        flash_attn_func=lambda *args, **kwargs: None,
-    )
-    is_ppu = None if ppu_predicate is None else lambda: ppu_predicate
+        def __call__(self, q, k, v, *, softmax_scale, causal, window_size, softcap, unknown_required_arg):
+            pytest.fail("Probing the ABI must not launch the kernel")
+
+    interface = SimpleNamespace(_flash_attn_forward=Forward(), flash_attn_func=lambda: None)
     try:
         with monkeypatch.context() as context:
-            context.setitem(sys.modules, "flash_attn_interface", fake_interface)
-            context.setattr("vllm.platforms.current_platform", SimpleNamespace(is_ppu=is_ppu))
+            context.setitem(sys.modules, "flash_attn_interface", interface)
+            context.setattr("vllm_omni.platforms._current_omni_platform", SimpleNamespace(is_ppu=lambda: True))
             reloaded = importlib.reload(ring_globals)
-            assert reloaded.HAS_FA3
-            assert reloaded.HAS_PPU_FA3 is bool(ppu_predicate)
-            assert reloaded.SAIL_FA3_USES_TUPLE_WINDOW is uses_tuple_window
-            assert reloaded.FA3_SUPPORTED_CUDA_MAJORS == (None if ppu_predicate else frozenset({9}))
+            assert reloaded.IS_PPU
+            assert not reloaded.HAS_PPU_FA3
+            assert not reloaded.HAS_FA3
+            assert reloaded.fa3_fwd_func is None
     finally:
         importlib.reload(ring_globals)
 
 
-@pytest.mark.parametrize(("has_ppu_fa3", "expected"), [(False, ring.AttnType.VLLM_FA), (True, ring.AttnType.FA3)])
-def test_ring_flash_attention_priority(monkeypatch, has_ppu_fa3, expected):
+@pytest.mark.parametrize(
+    ("is_ppu", "has_ppu_fa3", "expected"),
+    [(False, False, ring.AttnType.VLLM_FA), (True, True, ring.AttnType.FA3)],
+)
+def test_ring_flash_attention_priority(monkeypatch, is_ppu, has_ppu_fa3, expected):
     monkeypatch.setattr(ring, "_can_use_vllm_flash_attn", lambda _device: True)
     monkeypatch.setattr(ring, "_can_use_fa4", lambda _device: True)
-    monkeypatch.setattr(ring, "_can_use_fa3", lambda _device: True)
     monkeypatch.setattr(ring, "_can_use_fa2", lambda _device: True)
+    monkeypatch.setattr(ring, "IS_PPU", is_ppu)
+    monkeypatch.setattr(ring, "HAS_FA3", True)
     monkeypatch.setattr(ring, "HAS_PPU_FA3", has_ppu_fa3)
     monkeypatch.setitem(
         sys.modules,
@@ -58,6 +62,34 @@ def test_ring_flash_attention_priority(monkeypatch, has_ppu_fa3, expected):
     assert strategy.run_attention(query, query, query, None) is expected
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_sail_ring_without_compatible_fa3(monkeypatch, explicit):
+    def unexpected_probe(_device):
+        pytest.fail("SAIL must bypass NVIDIA Ring kernel probes")
+
+    monkeypatch.setattr(ring, "_can_use_vllm_flash_attn", unexpected_probe)
+    monkeypatch.setattr(ring, "_can_use_fa4", unexpected_probe)
+    monkeypatch.setattr(ring, "_can_use_fa2", unexpected_probe)
+    monkeypatch.setattr(ring, "IS_PPU", True)
+    monkeypatch.setattr(ring, "HAS_PPU_FA3", False)
+    monkeypatch.setattr(ring, "HAS_AITER", True)
+    sentinel = object()
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_omni.diffusion.attention.backends.ring_pytorch_attn",
+        SimpleNamespace(ring_pytorch_attn_func=lambda *args, **kwargs: sentinel),
+    )
+    query = SimpleNamespace(dtype=torch.bfloat16, shape=(1, 16, 4, 128), device=torch.device("cuda:0"))
+    strategy = ring.RingParallelAttention(
+        SimpleNamespace(ring_group=object()), attn_backend_pref="FLASH_ATTN", attn_backend_explicit=explicit
+    )
+    if explicit:
+        with pytest.raises(RuntimeError, match="no compatible ring kernel"):
+            strategy.run_attention(query, query, query, None)
+    else:
+        assert strategy.run_attention(query, query, query, None) is sentinel
+
+
 @pytest.mark.parametrize("uses_tuple_window", [False, True])
 @pytest.mark.parametrize("window", [None, (7, 2)])
 def test_fa3_forward_passes_window_and_returns_lse(monkeypatch, uses_tuple_window, window):
@@ -65,25 +97,24 @@ def test_fa3_forward_passes_window_and_returns_lse(monkeypatch, uses_tuple_windo
     output, lse = object(), object()
     left, right = window or (-1, -1)
 
-    def fake_forward(*args, **kwargs):
-        assert kwargs.pop("softmax_scale") == 0.125
-        assert kwargs.pop("causal") is True
-        assert kwargs.pop("softcap") == 0.0
-        if uses_tuple_window:
-            assert not args
-            assert kwargs.pop("q") is query
-            assert kwargs.pop("k") is key
-            assert kwargs.pop("v") is value
-            assert kwargs.pop("window_size") == (left, right)
-            assert len(kwargs) == 20
-            assert all(argument is None for argument in kwargs.values())
-        else:
-            assert args == (query, key, value)
-            assert kwargs == {"window_size_left": left, "window_size_right": right}
+    def check_forward(q, k, v, softmax_scale, causal, softcap):
+        assert (q, k, v) == (query, key, value)
+        assert softmax_scale == 0.125
+        assert causal is True
+        assert softcap == 0.0
         return output, lse, None, None
 
+    def tuple_forward(q, k, v, *, window_size, softmax_scale, causal, softcap, out_):
+        assert window_size == (left, right)
+        assert out_ is None
+        return check_forward(q, k, v, softmax_scale, causal, softcap)
+
+    def split_forward(q, k, v, *, window_size_left, window_size_right, softmax_scale, causal, softcap):
+        assert (window_size_left, window_size_right) == (left, right)
+        return check_forward(q, k, v, softmax_scale, causal, softcap)
+
+    forward = ring_globals._sail_fa3_forward(tuple_forward if uses_tuple_window else split_forward)
     monkeypatch.setattr(ring_kernels, "HAS_FA3", True)
-    monkeypatch.setattr(ring_kernels, "SAIL_FA3_USES_TUPLE_WINDOW", uses_tuple_window)
-    monkeypatch.setattr(ring_kernels, "fa3_fwd_func", fake_forward)
+    monkeypatch.setattr(ring_kernels, "fa3_fwd_func", forward)
 
     assert ring_kernels.fa3_forward(query, key, value, 0.0, 0.125, True, window, None, None, False) == (output, lse)
