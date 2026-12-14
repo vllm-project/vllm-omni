@@ -4,15 +4,16 @@
 # ruff: noqa: N803  # Triton kernel arguments keep the math names X, M, K, BLOCK_*
 """Device-side expert dispatch and grouped W4A8 GEMM.
 
-Blackwell (sm_120) note
------------------------
+Blackwell (sm_100+) note
+------------------------
 Triton 3.x (through at least 3.8) fails in ``TritonGPUReduceDataDuplication``
 when ``BLOCK_K == PADDED_K == 128`` and the K dimension is consumed in a single
 unrolled step under the specific nibble-addressing pattern used here.  The
 failure is a Triton compiler bug, not a logical defect.  The workaround is to
 set ``BLOCK_K = 64`` so the K loop runs two iterations; the kernel emits
 identical results and passes on all tested architectures.  Whenever the device
-capability is (12, x) we therefore override ``BLOCK_K`` to 64 at dispatch time.
+capability is (10, x) with ``PADDED_K == 128`` or (12, x) we override
+``BLOCK_K`` to 64 at dispatch time.
 """
 
 from __future__ import annotations
@@ -29,13 +30,13 @@ from vllm_omni.platforms import current_omni_platform
 from ..utils import is_gpu_tensor
 
 
-def _safe_block_k(device: torch.device) -> int:
-    """Return 64 on Blackwell (sm_120+) or MUSA (mp_31 SQMMA) for Triton compatibility."""
+def _safe_block_k(device: torch.device, padded_k: int = 128) -> int:
+    """Return 64 on Blackwell (sm_100+ at K=128, sm_120+) or MUSA (mp_31 SQMMA) for Triton compatibility."""
     if device.type == "musa":
         return 64
-    if device.type == "cuda":
+    if device.type == "cuda" and torch.version.hip is None:
         major, _ = torch.cuda.get_device_capability(device)
-        if major >= 12:
+        if major >= 12 or (major >= 10 and padded_k == 128):
             return 64
     return 128
 
@@ -355,7 +356,7 @@ def grouped_w4a8_linear(
         grid = (col_tiles, row_tiles) if block_m == 64 else (row_tiles, col_tiles)
         with current_omni_platform.device(x.device):
             quantized, row_scale = _quantize_grouped_rows(x, inv_smooth, routing, padded_k, gather)
-            block_k = _safe_block_k(x.device)
+            block_k = _safe_block_k(x.device, padded_k)
             _grouped_matmul[grid](
                 quantized,
                 row_scale,

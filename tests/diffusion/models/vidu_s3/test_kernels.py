@@ -194,7 +194,7 @@ def test_vidu_pro_w4a8_unpack_preserves_signed_byte_wrapping(device: torch.devic
 
 
 @pytest.mark.parametrize(("width", "columns"), [(128, 128), (153, 29)])
-@pytest.mark.parametrize("device", [_ASCEND], indirect=True)
+@pytest.mark.parametrize("device", [_ASCEND, _NVIDIA_CUDA], indirect=True)
 def test_vidu_pro_w4a8_linear(device: torch.device, width: int, columns: int) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import w4a8_linear
 
@@ -208,13 +208,14 @@ def test_vidu_pro_w4a8_linear(device: torch.device, width: int, columns: int) ->
     torch.testing.assert_close(actual.cpu(), expected, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.parametrize("device", [_ASCEND], indirect=True)
-def test_vidu_pro_routed_w4a8(device: torch.device) -> None:
+@pytest.mark.parametrize("width", [128, 135])
+@pytest.mark.parametrize("device", [_ASCEND, _NVIDIA_CUDA], indirect=True)
+def test_vidu_pro_routed_w4a8(device: torch.device, width: int) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import dispatch, grouped_w4a8_linear
     from vllm_omni.diffusion.models.vidu_s3.kernels.shuffle_weighted_sum import shuffle_weighted_sum
 
     generator = torch.Generator().manual_seed(17)
-    x = torch.randn(9, 135, generator=generator, dtype=torch.bfloat16)
+    x = torch.randn(9, width, generator=generator, dtype=torch.bfloat16)
     packed, groups, channel, smooth, expanded = (
         torch.stack(parts) for parts in zip(*[_pro_weights(128, x.shape[-1], generator) for _ in range(12)])
     )
