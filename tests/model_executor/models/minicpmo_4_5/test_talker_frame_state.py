@@ -98,15 +98,12 @@ def test_fused_advance_holds_every_stop_source():
         state.steps.copy_(torch.tensor([0, 0, 0, 1, 1, 0], dtype=torch.long, device="cuda"))
         state.max_tokens.copy_(torch.tensor([9, 9, 9, 2, 9, 1], dtype=torch.long, device="cuda"))
         state.finished.zero_()
-    # rows: EOS, masked stop id, ordinary, next step at the ceiling, ordinary,
-    # first step at the ceiling of 1.
     sampled = torch.tensor([EOS, STOP_IDS[1], 42, 42, 42, 42], dtype=torch.long, device="cuda")
     reference.advance(sampled, 0, EOS)
     fused.advance(sampled, 0, EOS)
     _same(fused, _snapshot(reference), "stop sources")
     assert fused.stops[0].tolist() == [True, True, False, True, False, True]
     assert fused.emits[0].tolist() == [False, False, True, False, True, False]
-    # A row that stopped only on its transition still records that step.
     assert fused.steps.tolist() == [1, 1, 1, 2, 2, 1]
 
 
@@ -144,8 +141,6 @@ def test_fused_advance_under_graph_capture():
     reference, fused = _pair(16, 4, 7)
     sampled = _sampled(16, 4, 0)
     push = torch.zeros_like(sampled)
-    # Capture runs the kernel once; restore the pre-capture state so the two
-    # replays below are exactly the two transitions the reference performs.
     before = fused.snapshot()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -175,7 +170,7 @@ def test_advance_supported_rejects_one_mismatched_field(field, value):
         pytest.skip("Triton is unavailable")
     assert talker_frame_state.warmup_frame_state(VOCAB_SIZE, torch.device("cuda"), EOS, torch.float32)
     state = _make_state(3, 2, 5)
-    assert talker_frame_state.advance_supported(state)  # the baseline layout is accepted
+    assert talker_frame_state.advance_supported(state)
     setattr(state, field, value.cuda())
     assert not talker_frame_state.advance_supported(state)
 

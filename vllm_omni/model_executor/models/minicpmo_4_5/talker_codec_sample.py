@@ -340,8 +340,6 @@ class TalkerCudaKStepState:
     stops: torch.Tensor
     row_ids: torch.Tensor
     prelude_scores: torch.Tensor
-    # Armed once the fused transition is warmed for this (vocab, device);
-    # off keeps the eager ``advance``.
     fused_advance: bool = False
 
     @classmethod
@@ -557,9 +555,6 @@ class TalkerCudaKStepState:
         return self.advance(torch.cat(sampled), frame, eos_token_id)
 
     def advance(self, sampled: torch.Tensor, frame: int, eos_token_id: int) -> torch.Tensor:
-        # Only an armed workspace with a covered frame and a same-device row
-        # vector takes the one-launch path; every other case runs the eager
-        # chain below, whose result the kernel reproduces bit for bit.
         if (
             self.fused_advance
             and 0 <= frame < int(self.tokens.shape[0])

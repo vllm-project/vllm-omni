@@ -18,11 +18,10 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 
 logger = init_logger(__name__)
 
-_WINDOW = 16  # repetition-window width the transition shifts
+_WINDOW = 16
 
 if HAS_TRITON:
-    # ``eos_id`` is un-specialized too: a variant EOS must not compile
-    # inside the graph that replays the transition.
+
     @triton.jit(do_not_specialize=["frame", "rows", "vocab", "eos_id"])
     def _advance_kernel(
         tokens_ptr,
@@ -48,10 +47,6 @@ if HAS_TRITON:
         step = tl.load(steps_ptr + row).to(tl.int64)
         next_step = step + 1
         ceiling = tl.load(max_tokens_ptr + row).to(tl.int64)
-        # The program row indexes ``stop_mask`` directly (``allocate`` fixes
-        # ``row_ids`` to ``arange(rows)``); a negative code wraps as eager
-        # advanced indexing does, and an id outside the vocab stays masked so
-        # no lane forms an out-of-range pointer.
         column = tl.where(sampled < 0, sampled + vocab, sampled)
         inside = (column >= 0) & (column < vocab)
         stop_hit = tl.load(stop_mask_ptr + row * vocab + column, mask=inside, other=0) != 0
@@ -80,11 +75,8 @@ if HAS_TRITON:
         tl.store(out_ptr + row * 2 + 1, tl.where(stop, 0.0, -float("inf")).to(out_ptr.dtype.element_ty))
 
 
-# None without Triton; every caller keeps the eager chain in that case. A failed
-# kernel only ever latches a key off in ``_STATE``, never the kernels themselves,
-# because the same JIT objects serve every armed workspace.
 _KERNELS = (_advance_kernel, _stop_row_kernel) if HAS_TRITON else None
-_STATE: dict[tuple, bool] = {}  # warmup key -> compiled; a failure is never retried
+_STATE: dict[tuple, bool] = {}
 
 
 def _flags(tensor: torch.Tensor) -> torch.Tensor:
@@ -182,12 +174,11 @@ def warmup_frame_state(vocab: int, device: torch.device, eos_token_id: int, dtyp
     if all(_STATE.get(key, False) for key in keys):
         return True
     if any(_STATE.get(key) is False for key in keys):
-        return False  # a failed warmup is final for these keys
+        return False
     if not _KERNELS:
         _STATE.update(dict.fromkeys(keys, False))
         return False
     if torch.cuda.is_current_stream_capturing():
-        # A compile here would be recorded into the capture and could poison it.
         logger.warning("Talker fused codec-frame state warmed inside capture; using eager")
         return False
 
@@ -210,7 +201,7 @@ def warmup_frame_state(vocab: int, device: torch.device, eos_token_id: int, dtyp
         advance_frame(probe, zeros(rows), 0, eos_token_id)
         _KERNELS[1][(rows,)](zeros(rows, 2, dtype=dtype), _flags(probe.stops), 0, rows, num_warps=1)
         torch.cuda.current_stream(device).synchronize()
-    except Exception as exc:  # a failure here must fall back to eager, not abort startup
+    except Exception as exc:
         logger.warning("Talker fused codec-frame state disabled after a kernel failure: %s", exc)
         _STATE.update(dict.fromkeys(keys, False))
         return False

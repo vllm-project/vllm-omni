@@ -61,7 +61,15 @@ ordinary TF32 for CFM DiT GEMMs within Code2Wav forward/capture only
 (`torch.backends.cuda.matmul.allow_tf32` on dense QKV/MLP, Triton
 `input_precision="tf32"` on tiled attention). This is not compensated TF32x3.
 The previous process matmul policy is restored afterwards. cuDNN's TF32 policy
-is independent. HiFT stays IEEE FP32. TF32 changes rounding.
+is independent. TF32 changes rounding.
+
+With HiFT graphs and `token2wav_float16` enabled, the CUDA profiles run
+folded, non-causal HiFT convolutions in FP16 on NVIDIA GPUs. Residual
+convolutions use channels-last storage. Snake coefficients and reciprocals
+stay in FP32 to avoid overflow, and the last convolution returns FP32 before
+spectrogram reconstruction. Rounding can change the waveform. Disabling
+`token2wav_float16` keeps the original HiFT stack even with `cfm_float16` on.
+
 The CUDA duplex profile uses MRv2 on all three stages.
 The H200 profile inherits matching FP16 Flow and attention caches. Forcing
 BF16 storage caches disables fused CFM and its dependent slot pool.
@@ -291,6 +299,13 @@ per scheduler step. The draft guard and
 waiting-queue isolation share that decision, including when the maximum wait
 deadline passes during scheduling. Deferring a fresh prefill preserves K-step
 drafts only while the running requests still have uniform decode spans.
+
+In CUDA turn mode the Talker can defer new prefills when at least 32 requests
+are running (`ar_prefill_admission_min_running`). It stops deferring once 12
+requests are waiting (`ar_prefill_admission_min_batch`) or the oldest reaches
+150 ms since arrival (`ar_prefill_admission_max_wait_ms`). This trades some
+arrivals' first-audio latency for larger batches under load. The threshold is
+checked at scheduling boundaries and does not guarantee a latency bound.
 
 The profile enables CUDA MPS for the colocated stages. CUDA Graphs are captured
 on demand for the batch sizes seen by the Talker. To prewarm a newly started
@@ -614,8 +629,9 @@ generators; seeded requests still require an admitted request id.
 ## Reference reuse across concurrent bursts
 
 The Code2Wav backend keeps a runtime reference cache of 4 unless a deployment
-sets `token2wav_runtime_prompt_cache_size`. The CUDA deployment raises that
-target to 16. Each retained entry keeps its
+sets `token2wav_runtime_prompt_cache_size`. The shared CUDA duplex deployment
+raises that target to 16 and the CUDA turn deployment to 768 per replica.
+Each retained entry keeps its
 temporary reference WAV and cached speech tokens, speaker embedding and mel
 features. Unowned, unpinned entries are evicted when the total exceeds the
 target. Active requests and prefetch pins keep their existing ownership rules
@@ -626,8 +642,8 @@ English SeedTTS requests use nine different references, so a capacity of four
 cannot retain the full warmed set. Fresh references still require extraction;
 a warm-reference speedup does not establish cold-reference performance.
 Override `token2wav_runtime_prompt_cache_size` in connector `extra` to trade
-retention memory and temporary-file space for reuse. The backend default remains
-four; the CUDA deployment sets it to 16 in connector `extra`.
+retention memory and temporary-file space for reuse. Lower this value for
+workloads with little reuse or limited temporary storage.
 
 On CUDA, the reference encoder can replay a startup graph when the prompt
 width, device, precision and position tables match. A partial batch occupies
@@ -658,7 +674,7 @@ The sampler uses the existing per-request random draws.
 
 Compared `4dc28a45f8` with only `token2wav_runtime_prompt_cache_size` changed
 from 4 to 16. Same reserved NVIDIA L20X GPU 1, vLLM 0.32.0, Torch 2.13.0+cu130,
-MPS and Torch speaker backend; all three stages stay on MRv2. This historical measurement used an overlay; the CUDA deployment now sets 16.
+MPS and Torch speaker backend; all three stages stay on MRv2. This historical measurement used an overlay; CUDA duplex now sets 16 and CUDA turn sets 768.
 
 Fixed English SeedTTS order, C16/N16, 16 warmup requests per startup, five
 measured rounds per startup, two independent starts per configuration.
@@ -735,8 +751,10 @@ Speaker replay also checks the selected backend, so CPU ONNX Runtime and
 TensorRT overrides remain usable. The development runs used private CUDA MPS
 on one L20X; the CUDA tuning is not qualified for other platforms.
 
-CUDA stages admit up to 64 sequences each. Talker admits fresh prefills in
-groups of four, waiting at most 100 ms while another request is running.
+CUDA stages admit up to 64 sequences each. The shared CUDA duplex profile
+targets four fresh Talker prefills with a 100 ms age threshold while another
+request is running. The CUDA turn profile instead uses the 12-request target
+and 150 ms threshold above when at least 32 requests are running.
 Code2Wav waits up to 25 ms for four ready requests without an additional
 regular-batch cap; sequence and token budgets still apply.
 Refill coalescing keeps its disabled backend default. These existing controls
@@ -748,9 +766,9 @@ latency/throughput tradeoff, rather than a universally optimal scheduler setting
 Refill coalescing only considers near-full K-step batches with one or two free
 slots and at least eight running requests. C16 cannot exercise this guard with
 a 64-request Talker capacity; a capacity-16 comparison must confirm that it fires.
-Each replica retains up to 16 idle reference features; CPU background reference
-extraction remains off. These settings are shared by
-automatic deployment selection and the turn YAML, without a tuning overlay.
+Each Code2Wav replica targets 16 idle reference entries in the shared CUDA
+duplex profile and 768 in CUDA turn. CPU background reference extraction
+remains off in both profiles.
 The realtime session admission limit remains 16, independently of the HTTP
 stage queues. HTTP Seed-TTS RTF and realtime duplex busy RTF measure different
 workloads and must be validated separately.
@@ -785,7 +803,7 @@ The runtime bundle includes:
   path uses upstream batched exponential noise and returns before this helper.
   Default-deployment throughput measurements therefore do not isolate or
   establish a benefit from the single-row helper.
-- `ref_setup_batch_size` (backend default 1; deployment default 4): group equal-shaped reference features for
+- `ref_setup_batch_size` (backend default 1, CUDA duplex 4, CUDA turn 16): group equal-shaped reference features for
   encoder/CFM setup, preserve voice order, separate output state ownership and
   bounded setup-cache retention.
 - `token2wav_ref_cpu_prefetch_workers` (default 0): experimental CPU-only

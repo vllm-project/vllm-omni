@@ -26,7 +26,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import hift_cuda
 pytestmark = pytest.mark.core_model
 
 _MEL = 8
-_SAMPLES = 8 * 8 * 4  # 8x8 upsample at hop 4: one mel frame is 256 samples
+_SAMPLES = 8 * 8 * 4
 _STACK = dict(
     in_channels=_MEL,
     base_channels=16,
@@ -78,13 +78,11 @@ def test_only_a_folded_inference_generator_switches_path():
     baseline = (HiFTGenerator.forward, HiFTGenerator.decode, HiFTGenerator._decode_pre_istft, ResBlock.forward)
     generator = HiFTGenerator(**_STACK).eval()
     first = generator.resblocks[0].convs1[0]
-    assert hift_cuda.enable(generator) is False  # CPU: declined
+    assert hift_cuda.enable(generator) is False
     assert hift_cuda.enable(HiFTGenerator(**_STACK).train()) is False
     assert hift_cuda.enable(CausalHiFTGenerator(**_STACK).eval()) is False
-    # The declined generator keeps its own layers, still weight-normalized.
     assert generator.resblocks[0].convs1[0] is first
     assert generator.resblocks[0].activations1[0].alpha.dtype == torch.float32
-    # No method rewritten, no hook installed, no shared module mutated.
     assert (HiFTGenerator.forward, HiFTGenerator.decode, HiFTGenerator._decode_pre_istft, ResBlock.forward) == baseline
     assert not generator._forward_pre_hooks and not generator._forward_hooks
 
@@ -100,11 +98,10 @@ def test_conv_layout_is_channels_last_and_keeps_the_residual_layout():
     with torch.no_grad():
         expected = torch.nn.functional.conv1d(x, conv.weight, conv.bias, padding=1)
         actual = fast(_dense(x))
-        assert torch.equal(actual, fast(x))  # a non-contiguous input is accepted
+        assert torch.equal(actual, fast(x))
         tail = hift_cuda._Conv(conv, out_dtype=torch.float32)(_dense(x))
     assert hift_cuda._channel_inner(actual)
     assert torch.allclose(actual.float(), expected.half().float(), atol=2e-2, rtol=1e-2)
-    # conv_post hands row-major checkpoint dtype back to exp/sin and the ISTFT.
     assert tail.dtype == torch.float32 and tail.is_contiguous()
 
 
@@ -137,10 +134,7 @@ def test_triton_kernel_matches_eager_on_a_channel_inner_buffer(monkeypatch):
     if not HAS_TRITON:
         pytest.skip("Triton is unavailable")
     kernel = hift_cuda._KERNEL
-    # A GPU host with Triton whose kernel does not build is a failure, not a skip.
     assert kernel is not None, "Triton is importable but the Snake kernel did not build"
-    # The proxy records every dispatch, so a launch that fell back to eager
-    # leaves ``grids`` empty instead of passing quietly.
     launches = _Launches(kernel)
     monkeypatch.setattr(hift_cuda, "_KERNEL", launches)
     snake = Snake(64, alpha_logscale=False).eval()
@@ -152,12 +146,10 @@ def test_triton_kernel_matches_eager_on_a_channel_inner_buffer(monkeypatch):
         expected = dense + expected.to(dense.dtype)
         actual = fast(dense)
     assert hift_cuda._KERNEL is launches, "the kernel errored and silently fell back to eager"
-    # 192 rows in 64-row tiles is 3 programs, and the grid must be a tuple.
     assert launches.grids == [(3,)]
     assert hift_cuda._channel_inner(actual) and actual.stride() == dense.stride()
     assert actual.dtype == dense.dtype
     assert torch.allclose(actual.float(), expected.float(), atol=2e-3, rtol=2e-3)
-    # A latched-off kernel falls back to eager instead of failing.
     monkeypatch.setattr(hift_cuda, "_KERNEL", None)
     assert torch.allclose(fast(dense).float(), expected.float(), atol=2e-3, rtol=2e-3)
 
@@ -181,7 +173,7 @@ def test_real_generator_switches_and_repeats_the_same_waveform():
     with torch.no_grad():
         expected = generator.decode(x, s)
     assert hift_cuda.enable(generator) is True
-    assert hift_cuda.enable(generator) is False  # already switched; never re-applied
+    assert hift_cuda.enable(generator) is False
     assert not generator.training and not any(p.requires_grad for p in generator.parameters())
     assert generator.conv_pre.weight.dtype == torch.float16
     assert generator.conv_pre.weight.is_contiguous(memory_format=torch.channels_last)
@@ -190,7 +182,7 @@ def test_real_generator_switches_and_repeats_the_same_waveform():
         again = generator.decode(x, s)
     assert actual.dtype == torch.float32 and actual.is_contiguous()
     assert torch.isfinite(actual).all()
-    torch.testing.assert_close(again, actual, rtol=0, atol=0)  # a repeated call is bit-stable
+    torch.testing.assert_close(again, actual, rtol=0, atol=0)
     torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
 
 
@@ -205,7 +197,7 @@ def test_a_disabled_generator_on_cuda_keeps_its_layers():
     first = generator.resblocks[0].convs1[0]
     assert hift_cuda.enable(generator.train()) is False
     assert hift_cuda.enable(CausalHiFTGenerator(**_STACK).cuda().eval()) is False
-    weight_normed = HiFTGenerator(**_STACK).cuda().eval()  # weight norm not folded yet
+    weight_normed = HiFTGenerator(**_STACK).cuda().eval()
     assert hift_cuda.enable(weight_normed) is False
     assert generator.resblocks[0].convs1[0] is first and not getattr(weight_normed, "_hift_cuda", False)
     assert generator.conv_pre.weight.dtype == torch.float32

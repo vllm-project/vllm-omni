@@ -20,7 +20,7 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm_omni.model_executor.models.cosyvoice3.code2wav_core.hifigan import HiFTGenerator
 
 logger = init_logger(__name__)
-_MAX_BLOCK = 4096  # elements per program; the row tile shrinks with the width
+_MAX_BLOCK = 4096
 
 if HAS_TRITON:
 
@@ -38,7 +38,6 @@ if HAS_TRITON:
         tl.store(out_ptr + offset, x + (ib[None, :] * sine * sine).to(x.dtype), mask=valid)
 
 
-# None on a host without Triton; a failed launch latches it back to None.
 _KERNEL = _snake_kernel if HAS_TRITON else None
 
 
@@ -101,7 +100,7 @@ class _Conv(nn.Module):
 
     def __init__(self, conv: nn.Conv1d, out_dtype: torch.dtype | None = None):
         super().__init__()
-        self.in_channels, self.out_channels = conv.in_channels, conv.out_channels  # graphs.py reads these
+        self.in_channels, self.out_channels = conv.in_channels, conv.out_channels
         self.stride, self.padding, self.dilation = conv.stride[0], conv.padding[0], conv.dilation[0]
         self.groups = conv.groups
         weight = conv.weight.detach().unsqueeze(2).contiguous(memory_format=torch.channels_last)
@@ -167,7 +166,7 @@ def _eligible(hift) -> bool:
         type(conv) in (nn.Conv1d, nn.ConvTranspose1d)
         and not parametrize.is_parametrized(conv, "weight")
         and not any(isinstance(hook, WeightNorm) for hook in conv._forward_pre_hooks.values())
-        and isinstance(conv.padding, tuple)  # ``padding="same"`` is not the folded form
+        and isinstance(conv.padding, tuple)
         and conv.padding_mode == "zeros"
         for conv in convs
     )
@@ -188,8 +187,6 @@ def _apply(hift) -> None:
                     snakes[index] = _Snake(snake)
         hift.conv_pre = _Conv(hift.conv_pre)
         hift.conv_post = _Conv(hift.conv_post, out_dtype=torch.float32)
-    # Freshly built submodules start in training mode with grad-tracking
-    # parameters; this path is inference-only, so both are turned off.
     hift.eval()
     for parameter in hift.parameters():
         parameter.requires_grad_(False)
