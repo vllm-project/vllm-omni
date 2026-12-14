@@ -7,8 +7,15 @@ import torch.nn as nn
 import vllm_omni.diffusion.compile as compile_module
 from vllm_omni.diffusion.compile import regionally_compile
 from vllm_omni.diffusion.hooks import HookRegistry, ModelHook
+from vllm_omni.diffusion.hooks.base import _WrappedForward
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
+
+
+def test_wrapped_forward_is_excluded_from_dynamo():
+    """MixFusion wraps child modules (e.g. img_mod); Dynamo must not guard on
+    each wrapper's object id or regional compile burns recompile_limit."""
+    assert getattr(_WrappedForward.__call__, "_torchdynamo_disable", False) is True
 
 
 class _WrappedBlock(nn.Module):
@@ -33,6 +40,27 @@ class _ModelWithWrappedRepeatedBlocks(nn.Module):
         super().__init__()
         self.transformer_blocks = nn.ModuleList([_WrappedBlock(), _WrappedBlock()])
         self.other_blocks = nn.ModuleList([_WrappedBlock()])
+
+
+def test_regionally_compile_raises_dynamo_limits_for_many_blocks(monkeypatch):
+    model = _ModelWithWrappedRepeatedBlocks()
+    # Expand to > default Dynamo limit (8).
+    model.transformer_blocks = nn.ModuleList([_WrappedBlock() for _ in range(12)])
+    monkeypatch.setattr(compile_module.torch, "compile", lambda fn, *a, **k: fn)
+
+    import torch._dynamo.config as dynamo_config
+
+    prev_recompile = dynamo_config.recompile_limit
+    prev_cache = dynamo_config.cache_size_limit
+    dynamo_config.recompile_limit = 8
+    dynamo_config.cache_size_limit = 8
+    try:
+        regionally_compile(model)
+        assert dynamo_config.recompile_limit >= 12 + 16
+        assert dynamo_config.cache_size_limit >= 12 + 16
+    finally:
+        dynamo_config.recompile_limit = prev_recompile
+        dynamo_config.cache_size_limit = prev_cache
 
 
 def test_regionally_compile_matches_wrapped_blocks_by_declared_container_attr(monkeypatch):
