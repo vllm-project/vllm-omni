@@ -86,10 +86,11 @@ cd vllm-omni
 VLLM_OMNI_TARGET_DEVICE=npu python -m pip install -e . --no-build-isolation
 ```
 
-> The [NPU installation guide](../../docs/getting_started/installation/npu.md)
-> currently selects the v0.34.0 A2 image. This recipe has **not** been verified
-> on the v0.34.0 stack; treat the commands and numbers here as unverified there
-> until an offline request is validated on it.
+> These commands and numbers are verified **only** on the v0.30.0 stack pinned
+> above. They have **not** been verified on v0.34.0 or on any newer vLLM-Omni /
+> vLLM-Ascend release line; treat them as unverified on those stacks until an
+> offline request is validated there. This stays true regardless of which release
+> line the NPU installation guide currently points at.
 
 Notes for a source install on NPU:
 
@@ -160,6 +161,11 @@ have MAE 0.47/255 and a full-image correlation of 0.9999.
 
 Generation-only timings (denoise loop), batch size 1; model load is ~27.5 GiB
 and ~16 s. Single-stage topology, BF16, verified on the 0.30.0 pins above.
+Timings are the denoise-loop wall time reported by the offline example; peak HBM
+is the maximum device memory reported by `npu-smi info` sampled during the run.
+The `—` entry (I2I peak HBM) was not measured. The runs can be reproduced with
+the commands and `--seed` above; raw logs and output PNGs are kept alongside the
+offline example outputs rather than committed to this docs PR.
 
 | Task | Resolution | Steps | Backend | Generation time | s/step | Peak HBM |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -174,7 +180,8 @@ and ~16 s. Single-stage topology, BF16, verified on the 0.30.0 pins above.
 - Weight loading keeps 1467/1467 tensors (no shape mismatch).
 - Two runs with the same `--seed` produce byte-identical images (sha256 match).
 - `TORCH_SDPA` and `FLASH_ATTN` outputs match within attention-kernel noise
-  (MAE 0.47/255, correlation 0.9999).
+  (MAE 0.47/255, correlation 0.9999, computed by a pixel-wise comparison of the
+  two output PNGs generated with the same seed).
 - Generated images contain no NaN/Inf and have expected size and value range.
 
 ## Known limitations
@@ -190,7 +197,8 @@ and ~16 s. Single-stage topology, BF16, verified on the 0.30.0 pins above.
   run-to-run determinism and cross-backend agreement rather than a reference
   image comparison.
 - **Unverified in this recipe:** online NPU serving, text-to-text / image-to-text,
-  the two-stage `bagel.yaml` topology, and the v0.34.0 stack.
+  the two-stage `bagel.yaml` topology, and any stack other than the verified
+  v0.30.0 pins above (including v0.34.0 and newer).
 
 ## Additional resources
 
