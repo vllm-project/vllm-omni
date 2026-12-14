@@ -1,8 +1,8 @@
-# LongCat-AudioDiT2-AR-2.5B on Ascend A3
+# LongCat-AudioDiT2-AR-2.5B on A3
 
 ## Summary
 
-Deploy either the DMDR or NFT checkpoint on one Ascend 910C Die (64 GiB) in eager FP32. LongCat-AudioDiT2 uses a block-autoregressive sampler to generate 24 kHz mono speech. [Model](https://huggingface.co/meituan-longcat/LongCat-AudioDiT2-AR-2.5B)
+Deploy either the DMDR or NFT checkpoint on A3 in eager FP32. LongCat-AudioDiT2 uses a block-autoregressive sampler to generate 24 kHz mono speech. [Model](https://huggingface.co/meituan-longcat/LongCat-AudioDiT2-AR-2.5B)
 
 ## Supported model contract
 
@@ -67,6 +67,6 @@ LONGCAT_MODEL_ROOT="$PWD/longcat-audiodit2" \
 | Feature | A3 deployment |
 | --- | --- |
 | Precision and execution | FP32, eager execution |
-| Device topology and scheduling | One Die, one sequence per batch |
+| Device topology and scheduling | One device, one sequence per batch |
 | Audio response | Non-streaming WAV with synthesis and reference cloning |
 | Diffusion accelerators | See the [AudioGen support table](../../docs/user_guide/diffusion_features.md#audiogen) |
