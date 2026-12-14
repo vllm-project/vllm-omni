@@ -96,7 +96,8 @@ decodes on each rank by default; its optional distributed modes share decode wor
 across the Ulysses group while retaining a decoder on each rank. See
 [PixelUMM distributed decoding](#pixelumm-distributed-decoding). The degree must
 divide the DiT's 16 attention heads and the spatial token count per latent frame.
-Real-model validation covers degrees one and two. Memory and latency depend on
+H200 qualification covers degrees one and two; distributed decoding has
+additional A800 SP4 and RTX PRO 6000 SP2 measurements. Memory and latency depend on
 the workload; see [Verification](#verification) for the measured configurations
 and revisions.
 CPU offload requires sufficient GPU memory for initial component loading and host
@@ -349,7 +350,7 @@ following modes to a multi-rank Ulysses deployment:
 | Mode | Work distribution | When to use it | Numerical contract |
 | --- | --- | --- | --- |
 | `none` | Every rank decodes the complete input independently. | Default; single GPU, or when decoder distribution is unnecessary. | Existing behavior. |
-| `window` | Each rank decodes whole temporal-window/spatial-tile tasks. Output transfer of one round can overlap the next round's compute. | Enough independent tasks to keep the ranks occupied. | Bit-exact in the CPU distributed tests; real-model parity is not yet qualified. |
+| `window` | Each rank decodes whole temporal-window/spatial-tile tasks. Output transfer of one round can overlap the next round's compute. | Enough independent tasks to keep the ranks occupied. | Bit-exact in the CPU distributed tests; byte-identical MP4 output in the A800 SP4 streaming measurement below; not qualified on H200. |
 | `halo` | All ranks spatially shard each window. Every transformer layer exchanges boundary K/V asynchronously while interior tiles compute. | Few tasks per decode round, such as a short realtime push on SP4, where whole-window assignment would leave ranks idle. | Not bit-exact; compare output quality against `none` on the target workload. |
 | `hybrid` | Complete rounds use `window`; only the remaining tasks use `halo`. | A mix of full rounds and a partial tail round. | Complete window rounds retain the window contract; the halo tail is not bit-exact. |
 
@@ -377,10 +378,20 @@ vllm serve ./Hy-Nomas-Diffusers --omni --port 8098 \
   --custom-pipeline-args '{"decoder_parallel_mode":"hybrid"}'
 ```
 
-Replace `hybrid` with `window` or `halo` to select another mode. This SP4 command
-and all three distributed decoder modes are configuration-only here: the
-repository contains CPU/Gloo tests for halo and hybrid on SP2/SP4, but H200
-real-model correctness, quality, memory, and performance have not been qualified.
+Replace `hybrid` with `window` or `halo` to select another mode. The repository
+contains CPU/Gloo tests for window, halo, and hybrid on SP2/SP4. The distributed
+decoder modes have not been qualified on H200. The
+[pull request that added halo and hybrid](https://github.com/vllm-project/vllm-omni/pull/11722)
+records realtime streaming measurements at 704×1280 with
+`ar_max_latent_frames=64` and `ar_max_segments=4`:
+
+- On four A800 GPUs (NVLink, SP4), `window` and `hybrid` with NCCL or the copy
+  engine produced MP4 files byte-identical to `none`. `hybrid` lowered
+  end-to-end latency by about 10% relative to `window`.
+- On two RTX PRO 6000 GPUs (PCIe, SP2), the halo tail is not bit-exact:
+  `hybrid` reached 35.5–42.7 dB PSNR against `none`.
+
+Offload, sustained workloads, and SP8/SP16 remain unqualified.
 Error synchronization covers model request preparation and guarded decode stages.
 A rank-local failure before all ranks enter model preparation, or during
 subsequent chunk preparation, may still leave peers waiting for a collective.
@@ -392,7 +403,10 @@ Hy-Nomas uses NCCL for DiT Ulysses exchanges by default: the shared default
 `--ulysses-a2a-backend copy_engine` to opt in to the copy-engine exchange. It
 moves the same bytes, so output is unchanged. The shared transport checks
 apply: the group must be on one node with P2P access and symmetric memory, and
-groups of more than two GPUs need full NVLink; otherwise startup fails. On two
+groups of more than two GPUs need full NVLink. These checks run on the first DiT
+forward, not at startup, because Hy-Nomas has no startup warmup: on an
+unsupported group the server starts, but requests fail with a `ValueError` that
+names the reason. On two
 RTX PRO 6000 GPUs (PCIe, no NVLink) the SP2 streaming recipe produced
 byte-identical MP4 files and 5–6% lower end-to-end latency; measure it on other
 topologies. Keep
@@ -529,7 +543,7 @@ MP4 incrementally instead of retaining all decoded frames in host memory.
 | --- | --- |
 | [Sequence parallelism](../../docs/user_guide/diffusion/parallelism/sequence_parallel.md) | Strict Ulysses with the existing worker group; `auto` resolves to `nccl` and `copy_engine` is opt-in. Ring, AllGather-KV, UAA, and Ulysses overlap chunks are unsupported. |
 | [CPU offload](../../docs/user_guide/diffusion/cpu_offload.md) | Module offload, including with SP; layerwise and distributed layerwise offload are unsupported. |
-| [Other parallelism](../../docs/user_guide/diffusion/parallelism/overview.md) | Experimental PixelUMM `window`, `halo`, and `hybrid` decoding uses the Ulysses group; real-model qualification is pending. TP, PP, DP, CFG, HSDP, text encoder sharding, and VAE patch parallelism are unsupported. |
+| [Other parallelism](../../docs/user_guide/diffusion/parallelism/overview.md) | Experimental PixelUMM `window`, `halo`, and `hybrid` decoding uses the Ulysses group; H200 qualification is pending. TP, PP, DP, CFG, HSDP, text encoder sharding, and VAE patch parallelism are unsupported. |
 | [Other acceleration](../../docs/user_guide/diffusion_features.md) | PixelUMM supports the official block-FP8 checkpoint. DiT quantization, LoRA, and Cache-DiT are unsupported. Use eager execution; full-transformer compilation is rejected and generic regional compilation leaves the cached reference forward unchanged. FlexAttention retains its own kernel compilation. |
 
 ## Verification
