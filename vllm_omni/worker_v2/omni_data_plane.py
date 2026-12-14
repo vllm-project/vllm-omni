@@ -112,6 +112,7 @@ class _NativeRequestState:
 
 @dataclass(frozen=True)
 class _NativeOutputBatch:
+    request_states: dict[str, _NativeRequestState]
     req_ids: list[str]
     inter_stage_outputs: list[Any | None] | None
     sampled_token_ids: list[list[int]] | None
@@ -223,6 +224,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                     continue
                 assert isinstance(batch, _NativeOutputBatch)
                 self.complete_outputs(
+                    request_states=batch.request_states,
                     req_ids=batch.req_ids,
                     inter_stage_outputs=batch.inter_stage_outputs,
                     sampled_token_ids=batch.sampled_token_ids,
@@ -294,7 +296,12 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
             raise RuntimeError("native output worker is closed")
         if not req_ids:
             return
+        with self._native_output_lock:
+            request_states = {
+                req_id: self._native_requests[req_id] for req_id in req_ids if req_id in self._native_requests
+            }
         batch = _NativeOutputBatch(
+            request_states=request_states,
             req_ids=req_ids,
             inter_stage_outputs=inter_stage_outputs,
             sampled_token_ids=sampled_token_ids,
@@ -369,23 +376,23 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         req_id = str(request_data.req_id)
         external_req_id = str(getattr(request_data, "external_req_id", None) or req_id)
         with self._native_output_lock:
+            # The scheduler owns resident Thinker KV. Each turn has its own
+            # downstream terminal and uses ordinary output publication.
+            resumable = bool(getattr(request_data, "resumable", False)) and not bool(
+                getattr(request_data, "resume_from_full_prompt", False)
+            )
             segment_generation = getattr(request_data, "segment_generation", None)
             previous = self._native_requests.get(req_id)
             # Computed tokens may be nonzero for both an append and preemption.
             # Only a new segment identity replaces the prompt/metadata ledger.
-            if previous is not None and (
-                not bool(getattr(request_data, "resumable", False)) or segment_generation == previous.segment_generation
-            ):
+            if previous is not None and (not resumable or segment_generation == previous.segment_generation):
                 if previous.resumable and int(getattr(request_data, "num_computed_tokens", 0) or 0) == 0:
                     # Same-generation preemption replays the prompt from zero.
                     # Rebuild only unpublished prefill rows; keep token history,
                     # output reservations and queued scheduler commits intact.
                     self._pending_streaming_prefills.pop(previous.external_req_id, None)
                 return
-            if (
-                self._uses_resumable_commits(bool(getattr(request_data, "resumable", False)))
-                and self.is_data_transfer_rank()
-            ):
+            if self._uses_resumable_commits(resumable) and self.is_data_transfer_rank():
                 # Only the connector sender can commit materialized outputs.
                 self._uncommitted_payloads.setdefault(req_id, deque())
             if req_id not in self._uncommitted_payloads:
@@ -399,7 +406,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 model_intermediate_buffer=getattr(request_data, "model_intermediate_buffer", None),
                 sampling_params=getattr(request_data, "sampling_params", None),
                 num_computed_tokens=int(getattr(request_data, "num_computed_tokens", 0) or 0),
-                resumable=bool(getattr(request_data, "resumable", False)),
+                resumable=resumable,
                 segment_generation=segment_generation,
             )
 
@@ -531,10 +538,27 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         perf_chunks: dict[str, tuple[int, int]] | None = None,
         full_payload_token_ranges: dict[str, tuple[int, int]] | None = None,
         full_payload_prefix_cache_keys: dict[str, frozenset[str]] | None = None,
+        request_states: dict[str, _NativeRequestState] | None = None,
     ) -> int:
         """Commit one deferred output batch, then release its lifecycle holds."""
         send_lock_held = False
         with self._native_output_lock:
+            if request_states is None:
+                request_states = {
+                    req_id: self._native_requests[req_id] for req_id in req_ids if req_id in self._native_requests
+                }
+            # A queued old-turn batch must not attach to a newly registered
+            # request with the same ID, or consume that turn's reservations.
+            rows = [
+                i
+                for i, req_id in enumerate(req_ids)
+                if req_id in request_states and self._native_requests.get(req_id) is request_states[req_id]
+            ]
+            req_ids = [req_ids[i] for i in rows]
+            if inter_stage_outputs is not None:
+                inter_stage_outputs = [inter_stage_outputs[i] if i < len(inter_stage_outputs) else None for i in rows]
+            if sampled_token_ids is not None:
+                sampled_token_ids = [sampled_token_ids[i] if i < len(sampled_token_ids) else [] for i in rows]
             entries, finished_req_ids = self._build_chunk_entries(
                 req_ids=req_ids,
                 inter_stage_outputs=inter_stage_outputs,
@@ -561,6 +585,8 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         with self._native_output_lock:
             self._cleanup_finished_entries(finished_req_ids)
             for req_id in dict.fromkeys(req_ids):
+                if self._native_requests.get(req_id) is not request_states.get(req_id):
+                    continue
                 self._release_output_reservation(req_id)
             return emitted + self._emit_ready_terminals()
 
@@ -830,6 +856,21 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         if not isinstance(connector, SharedMemoryConnector):
             return 0
         return connector.cleanup_prefix(f"{external_req_id}_{self._stage_id}_")
+
+    def finish_turn(self, request_id: str) -> None:
+        """Fence old publications and reclaim unread chunks before ID reuse.
+
+        Scheduler KV and worker model state have independent owners. Retiring
+        only the transport also rejects queued batches through their captured
+        request-state identity, including results from async lookahead.
+        """
+        with self._native_output_lock:
+            state = self._native_requests.get(request_id)
+            external_req_id = (
+                state.external_req_id if state is not None else self._request_ids_mapping.get(request_id, request_id)
+            )
+            self.abort_requests({request_id})
+            self.release_shm_resources([external_req_id])
 
     def release_shm_resources(self, request_ids: list[str]) -> int:
         """Unlink segments these requests left unconsumed; return the count.
