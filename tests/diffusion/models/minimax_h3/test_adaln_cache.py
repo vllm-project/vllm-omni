@@ -207,7 +207,7 @@ def test_native_constructor_enables_cache_by_default(monkeypatch, tp_size):
         monkeypatch.setattr(h3, name, _FakeLinear)
     for name in ("ColumnParallelLinear", "RowParallelLinear", "MergedColumnParallelLinear", "QKVParallelLinear"):
         monkeypatch.setattr(blocks, name, _FakeLinear)
-    monkeypatch.setattr(blocks, "Attention", _FakeAttention)
+    monkeypatch.setattr(blocks, "build_attention", _FakeAttention)
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: tp_size)
     config = _small_od_config()
     model = h3.MiniMaxH3DiTModel(config, diffusers_weights=False)
@@ -232,7 +232,7 @@ def offload_model_config(monkeypatch):
         monkeypatch.setattr(h3, name, _FakeLinear)
     for name in ("ColumnParallelLinear", "RowParallelLinear", "MergedColumnParallelLinear", "QKVParallelLinear"):
         monkeypatch.setattr(blocks, name, _FakeLinear)
-    monkeypatch.setattr(blocks, "Attention", _FakeAttention)
+    monkeypatch.setattr(blocks, "build_attention", _FakeAttention)
     # These constructor-only placement tests do not need vendor activation kernels.
     monkeypatch.setattr(blocks, "SiluAndMul", torch.nn.Identity)
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
