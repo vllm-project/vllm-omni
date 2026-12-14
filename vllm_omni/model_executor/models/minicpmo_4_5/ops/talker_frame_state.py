@@ -33,25 +33,26 @@ def stop_rows_supported(hidden: torch.Tensor, stops: torch.Tensor, frame: int) -
     return True
 
 
-def _launch(hidden: torch.Tensor, stops: torch.Tensor, frame: int) -> torch.Tensor:
-    rows = int(hidden.shape[0])
-    out = hidden.new_empty((rows, 2))
+def _launch(out: torch.Tensor, stops: torch.Tensor, frame: int) -> torch.Tensor:
+    rows = out.shape[0]
     _stop_row_kernel[(rows,)](out, stops.view(torch.uint8), int(frame), rows, num_warps=1)
     return out
 
 
-def warmup_stop_rows(hidden: torch.Tensor) -> bool:
-    if not HAS_TRITON or not hidden.is_cuda or torch.version.hip is not None or not hidden.is_floating_point():
+def warmup_stop_rows(device: torch.device, dtype: torch.dtype) -> bool:
+    if not HAS_TRITON or device.type != "cuda" or torch.version.hip is not None or not dtype.is_floating_point:
         return False
-    key = (hidden.device, hidden.dtype)
+    if device.index is None:
+        device = torch.device(device.type, torch.accelerator.current_device_index())
+    key = (device, dtype)
     if key in _STATE:
         return _STATE[key]
     if torch.cuda.is_current_stream_capturing():
         return False
     try:
-        stops = torch.zeros((1, 2), dtype=torch.bool, device=hidden.device)
-        _launch(hidden.new_empty((2, 2)), stops, 0)
-        torch.cuda.current_stream(hidden.device).synchronize()
+        stops = torch.zeros((1, 2), dtype=torch.bool, device=device)
+        _launch(torch.empty((2, 2), device=device, dtype=dtype), stops, 0)
+        torch.cuda.current_stream(device).synchronize()
     except Exception as exc:
         logger.warning("Talker fused stop rows disabled after a kernel failure: %s", exc)
         _STATE[key] = False
@@ -63,7 +64,7 @@ def warmup_stop_rows(hidden: torch.Tensor) -> bool:
 def build_stop_rows(hidden: torch.Tensor, stops: torch.Tensor, frame: int) -> torch.Tensor:
     if stop_rows_supported(hidden, stops, frame):
         try:
-            return _launch(hidden, stops, frame)
+            return _launch(hidden.new_empty((hidden.shape[0], 2)), stops, frame)
         except Exception as exc:
             _STATE[hidden.device, hidden.dtype] = False
             logger.warning("Talker stop-row launch failed, reverting to eager: %s", exc)

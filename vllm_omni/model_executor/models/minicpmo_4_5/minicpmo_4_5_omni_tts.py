@@ -2407,9 +2407,9 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 cache[key] = workspace
             workspace.warmup_native_prelude(self._codec_eos_id, enabled=self._codec_fused_prelude)
         if target.type == "cuda" and torch.version.hip is None:
-            warmup_stop_rows(torch.empty((2, 2), device=target, dtype=dtype))
             from .ops.talker_frame_io import warmup_frame_io
 
+            warmup_stop_rows(target, dtype)
             warmup_frame_io(
                 target, dtype, frames, self._hidden_size, self._codec_eos_id, self._codec_fused_prelude, max_rows
             )
