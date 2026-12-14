@@ -312,9 +312,9 @@ next step's `preempted_req_ids`: the runner frees the row before its next add,
 the scheduler keeps the KV blocks, and the next input re-adds the request
 through `scheduled_new_reqs` as a resumed one. That `schedule()` call admits
 while fewer than `max_num_seqs` requests are running — the parked count is
-headroom, running requests still fill the cap, and the cap is restored after
-the call — so a joining wave is bounded by the session capacity, not
-`max_num_seqs`.
+folded once into the base cap before seeded-isolation clamping, running
+requests still fill the cap, and the cap is restored after the call — so a
+joining wave is bounded by the session capacity, not `max_num_seqs`.
 
 ## Log-probability measure
 

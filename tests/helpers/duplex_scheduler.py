@@ -103,13 +103,20 @@ def make_engine_duplex_scheduler(
     )
 
 
-def duplex_append(request_id: str, num_tokens: int) -> Request:
+def duplex_append(
+    request_id: str,
+    num_tokens: int,
+    *,
+    seed: int | None = None,
+    seeded_isolation: bool = False,
+) -> Request:
     """One PersonaPlex append: ``num_tokens`` placeholder slots (the join also
     carries the persona prefill) and one greedy token per frame."""
+    extra_args = {"omni_user_seed": True} if seeded_isolation else None
     return Request(
         request_id=request_id,
         prompt_token_ids=[0] * num_tokens,
-        sampling_params=SamplingParams(max_tokens=1, temperature=0.0),
+        sampling_params=SamplingParams(max_tokens=1, temperature=0.0, seed=seed, extra_args=extra_args),
         pooling_params=None,
         arrival_time=0.0,
         block_hasher=None,

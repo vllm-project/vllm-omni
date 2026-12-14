@@ -7,6 +7,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from vllm.v1.core.sched.scheduler import Scheduler as VLLMScheduler
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
@@ -121,6 +122,88 @@ def test_runner_table_of_max_num_seqs_holds_a_larger_joining_wave(tmp_path: Path
     assert reversed_order_overflows
     assert sampled == {f"s{index}" for index in range(64)}
     assert len(table) == 16
+
+
+def _record_active_caps(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Capture ``max_num_active_reqs`` seen by upstream ``Scheduler.schedule``."""
+    caps: list[int] = []
+    original_schedule = VLLMScheduler.schedule
+
+    def wrapped(self: VLLMScheduler, throttle_prefills: bool = False):
+        caps.append(self.max_num_active_reqs)
+        return original_schedule(self, throttle_prefills)
+
+    monkeypatch.setattr(VLLMScheduler, "schedule", wrapped)
+    return caps
+
+
+def _park_sessions(sched, count: int) -> set[str]:
+    """Run ``count`` single-unit sessions until all are parked on stage 0."""
+    parked = {f"parked-{index}" for index in range(count)}
+    for req_id in sorted(parked):
+        sched.add_request(duplex_append(req_id, 4))
+    pending = set(parked)
+    for _ in range(8):
+        if not pending:
+            break
+        sampled, _outputs = engine_step(sched)
+        pending -= set(sampled)
+    assert not pending
+    return parked
+
+
+def test_seeded_solo_step_does_not_stack_parked_headroom(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Seeded-solo step on duplex stage 0 counts parked sessions once; zero parked is unchanged."""
+    caps = _record_active_caps(monkeypatch)
+
+    sched_empty = make_engine_duplex_scheduler(tmp_path / "empty", max_model_len=64)
+    sched_empty.add_request(duplex_append("seeded", 4, seed=42, seeded_isolation=True))
+    sched_empty.add_request(duplex_append("plain", 4))
+    scheduled_empty = sched_empty.schedule()
+    assert caps[-1] == 1
+    assert set(scheduled_empty.num_scheduled_tokens) == {"seeded"}
+    assert sched_empty.max_num_active_reqs == 4
+
+    sched = make_engine_duplex_scheduler(tmp_path / "parked", max_model_len=64)
+    parked = _park_sessions(sched, 2)
+    assert sched.num_waiting_for_streaming_input == 2
+
+    sched.add_request(duplex_append("seeded", 4, seed=42, seeded_isolation=True))
+    sched.add_request(duplex_append("plain", 4))
+    scheduled = sched.schedule()
+    assert caps[-1] == 3
+    assert caps[-1] - sched.num_waiting_for_streaming_input == 1
+    assert set(scheduled.num_scheduled_tokens) == {"seeded"}
+    assert scheduled.preempted_req_ids == parked
+    assert sched.max_num_active_reqs == 4
+
+
+def test_seeded_solo_step_admits_at_full_parked_capacity_with_single_headroom(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Four parked sessions against ``max_num_seqs`` 4 leave one solo slot and keep the runner inside 4."""
+    sched = make_engine_duplex_scheduler(tmp_path, max_model_len=64)
+    parked = _park_sessions(sched, 4)
+    assert sched.num_waiting_for_streaming_input == 4
+
+    caps = _record_active_caps(monkeypatch)
+    sched.add_request(duplex_append("seeded", 4, seed=42, seeded_isolation=True))
+    sched.add_request(duplex_append("plain", 4))
+    scheduled = sched.schedule()
+    assert caps[-1] == 5
+    assert caps[-1] - sched.num_waiting_for_streaming_input == 1
+    assert set(scheduled.num_scheduled_tokens) == {"seeded"}
+    assert scheduled.preempted_req_ids == parked
+    assert sched.max_num_active_reqs == 4
+
+    table = _RunnerTable(4)
+    for req_id in parked:
+        table.add(req_id)
+    for req_id in scheduled.preempted_req_ids:
+        table.finish(req_id)
+    for new_req in scheduled.scheduled_new_reqs:
+        table.add(new_req.req_id)
+    assert len(table) == 1
 
 
 class _RunnerTable:
