@@ -46,10 +46,8 @@
           const raw = new ArrayBuffer(1920 * 4);
           const view = new DataView(raw);
           for (let i = 0; i < 1920; i += 1) view.setFloat32(i * 4, joined[offset + i] / 32768, true);
-          let binary = '';
-          for (const byte of new Uint8Array(raw)) binary += String.fromCharCode(byte);
           events.push({ type: 'input_audio_buffer.append',
-            audio: btoa(binary), format: 'pcm_f32le', sample_rate_hz: 24000 });
+            audio: profiles.bytesToBase64(new Uint8Array(raw)), format: 'pcm_f32le', sample_rate_hz: 24000 });
           offset += 1920;
         }
         pending = joined.slice(offset);

@@ -422,17 +422,8 @@
     else liveAssistantTurn = null;
   }
 
-  function bytesToBase64(bytes) {
-    let binary = '';
-    const chunkSize = 0x8000;
-    for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-      binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
-    }
-    return btoa(binary);
-  }
-
   function int16ToBase64(pcm) {
-    return bytesToBase64(new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength));
+    return window.OmniRealtimeProfiles.bytesToBase64(new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength));
   }
 
   function base64ToBytes(encoded) {
@@ -598,6 +589,7 @@
       pcm = padded;
     }
     if (!pcm.length) return;
+    inputSamplesSent += pcm.length;
     if (profile.appendMessages) {
       for (const event of profile.appendMessages(pcm)) socket.send(JSON.stringify(event));
       return;
@@ -608,7 +600,6 @@
       ? profile.append(int16ToBase64(pcm), frame, { isSpeech: true })
       : profile.append(int16ToBase64(pcm), frame);
     socket.send(JSON.stringify(appendEvent));
-    inputSamplesSent += pcm.length;
     if (profile.pushToTalk) pttUploadedInput = true;
   }
 
