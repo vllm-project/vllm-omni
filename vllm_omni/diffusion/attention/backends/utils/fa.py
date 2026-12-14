@@ -141,8 +141,8 @@ elif current_omni_platform.is_ppu():
 
         flash_attn_func = _fa_func
         flash_attn_varlen_func = _fa_varlen
-    except (ImportError, ModuleNotFoundError):
-        pass
+    except (ImportError, OSError, RuntimeError) as exc:
+        logger.warning("SAIL FA3 is unavailable. Check the SDK's flash-attn-3 package: %s", exc)
 else:
     # CUDA implementation candidates, ordered by preference.
     # Candidate 1: CuTe-based FA4. This matters on Blackwell, where an

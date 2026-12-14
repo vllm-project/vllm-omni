@@ -128,13 +128,16 @@ except Exception:
 try:
     from flash_attn_interface import _flash_attn_forward as _fa3_fwd_func
     from flash_attn_interface import flash_attn_func as _fa3_attn_func
-except (ImportError, ModuleNotFoundError):
-    pass
+except (ImportError, OSError, RuntimeError) as exc:
+    if IS_PPU:
+        logger.warning("SAIL Ring FA3 is unavailable. Check the SDK's flash-attn-3 package: %s", exc)
+    elif not isinstance(exc, ImportError):
+        raise
 else:
     if IS_PPU:
         try:
             fa3_fwd_func = _sail_fa3_forward(_fa3_fwd_func)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, RuntimeError) as exc:
             logger.warning("SAIL Ring FA3 has an unsupported forward signature: %s", exc)
         else:
             HAS_PPU_FA3 = True

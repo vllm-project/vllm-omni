@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import importlib
+import runpy
 import sys
 from types import SimpleNamespace
 
@@ -9,12 +9,30 @@ import pytest
 import torch
 
 from vllm_omni.diffusion.attention.backends.ring import ring_globals, ring_kernels
+from vllm_omni.diffusion.attention.backends.utils import fa
 from vllm_omni.diffusion.attention.parallel import ring
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-@pytest.mark.parametrize("error", [None, TypeError, ValueError])
+@pytest.mark.parametrize("error", [ImportError, OSError, RuntimeError])
+def test_sail_fa3_import_failure_disables_dense_and_ring(monkeypatch, error):
+    class BrokenSDK:
+        def __getattr__(self, name):
+            raise error("cannot load SDK extension")
+
+    platform = SimpleNamespace(is_ppu=lambda: True, is_rocm=lambda: False, is_xpu=lambda: False, is_musa=lambda: False)
+    monkeypatch.setattr("vllm_omni.platforms._current_omni_platform", platform)
+    monkeypatch.setitem(sys.modules, "flash_attn_interface", BrokenSDK())
+    # Execute the probes in isolation so other tests keep their original backend bindings.
+    assert not runpy.run_path(fa.__file__)["HAS_FLASH_ATTN"]
+    result = runpy.run_path(ring_globals.__file__)
+    assert not result["HAS_PPU_FA3"]
+    assert not result["HAS_FA3"]
+    assert result["fa3_fwd_func"] is None
+
+
+@pytest.mark.parametrize("error", [None, TypeError, ValueError, RuntimeError])
 def test_sail_fa3_detection_handles_unusable_signatures(monkeypatch, error):
     class Forward:
         @property
@@ -27,17 +45,13 @@ def test_sail_fa3_detection_handles_unusable_signatures(monkeypatch, error):
             pytest.fail("Probing the ABI must not launch the kernel")
 
     interface = SimpleNamespace(_flash_attn_forward=Forward(), flash_attn_func=lambda: None)
-    try:
-        with monkeypatch.context() as context:
-            context.setitem(sys.modules, "flash_attn_interface", interface)
-            context.setattr("vllm_omni.platforms._current_omni_platform", SimpleNamespace(is_ppu=lambda: True))
-            reloaded = importlib.reload(ring_globals)
-            assert reloaded.IS_PPU
-            assert not reloaded.HAS_PPU_FA3
-            assert not reloaded.HAS_FA3
-            assert reloaded.fa3_fwd_func is None
-    finally:
-        importlib.reload(ring_globals)
+    monkeypatch.setitem(sys.modules, "flash_attn_interface", interface)
+    monkeypatch.setattr("vllm_omni.platforms._current_omni_platform", SimpleNamespace(is_ppu=lambda: True))
+    result = runpy.run_path(ring_globals.__file__)
+    assert result["IS_PPU"]
+    assert not result["HAS_PPU_FA3"]
+    assert not result["HAS_FA3"]
+    assert result["fa3_fwd_func"] is None
 
 
 @pytest.mark.parametrize(

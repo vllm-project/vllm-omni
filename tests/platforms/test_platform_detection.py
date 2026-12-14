@@ -66,6 +66,8 @@ def test_sail_returns_before_other_platform_probes(monkeypatch):
     [FileNotFoundError(), subprocess.CalledProcessError(1, "ppu-smi"), subprocess.TimeoutExpired("ppu-smi", 5), None],
 )
 def test_cuda_detection_when_sail_unavailable(monkeypatch, error):
+    warning = Mock()
+    monkeypatch.setattr(platforms.logger, "warning", warning)
     monkeypatch.setattr(subprocess, "run", Mock(side_effect=error))
     monkeypatch.setattr(platforms, "resolve_obj_by_qualname", Mock(side_effect=ModuleNotFoundError("vllm_sail")))
     monkeypatch.setattr(platforms, "builtin_omni_platform_plugins", {"cuda": platforms.cuda_omni_platform_plugin})
@@ -76,6 +78,11 @@ def test_cuda_detection_when_sail_unavailable(monkeypatch, error):
 
     expected = "vllm_omni.platforms.cuda.platform.CudaOmniPlatform"
     assert platforms.resolve_current_omni_platform_cls_qualname() == expected
+    if error is None:
+        warning.assert_called_once()
+        assert "vllm-sail" in warning.call_args.args[0]
+    else:
+        warning.assert_not_called()
 
 
 def test_oot_still_overrides_cuda_without_sail(monkeypatch):

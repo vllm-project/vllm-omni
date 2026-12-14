@@ -23,10 +23,19 @@ def sail_omni_platform_plugin() -> str | None:
     logger.debug("Checking if SAIL PPU OmniPlatform is available.")
     try:
         subprocess.run(["ppu-smi"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-        qualname = "vllm_omni.platforms.sail.platform.PPUOmniPlatform"
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("SAIL PPU OmniPlatform is not available because: %s", exc)
+        return None
+
+    qualname = "vllm_omni.platforms.sail.platform.PPUOmniPlatform"
+    try:
         resolve_obj_by_qualname(qualname)
-    except Exception as e:
-        logger.debug("SAIL PPU OmniPlatform is not available because: %s", e)
+    except Exception as exc:
+        logger.warning(
+            "ppu-smi succeeded but the SAIL platform could not load. "
+            "Check vllm-sail and the SAIL SDK. Continuing platform detection: %s",
+            exc,
+        )
         return None
 
     return qualname
