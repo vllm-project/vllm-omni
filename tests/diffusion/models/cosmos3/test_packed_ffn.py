@@ -126,9 +126,17 @@ def test_load_packed_ffn_rejects_missing_shard(packed_pipeline, part, other):
     packed_pipeline.transformer.post_load_weights.assert_not_called()
 
 
-@pytest.mark.parametrize("prefix", ["transformer.gen_layers.0.mlp", "transformer.model.layers.0.mlp_moe_gen"])
+@pytest.mark.parametrize(
+    "prefix",
+    ["transformer.gen_layers.0.mlp", "transformer.model.layers.0.mlp_moe_gen", "transformer.model.layers.0.mlp"],
+)
 @pytest.mark.parametrize("position", [None, 0, 1, 2], ids=["alone", "first", "middle", "last"])
 def test_load_packed_ffn_rejects_direct_target(packed_pipeline, prefix, position):
+    if prefix == "transformer.model.layers.0.mlp":
+        transformer = packed_pipeline.transformer
+        transformer.language_model = nn.Module()
+        transformer.language_model.layers = transformer.gen_layers
+        del transformer.gen_layers
     shards = []
     if position is not None:
         shards = [(f"{prefix}.{part}_proj.weight", torch.ones(3, 2)) for part in ("gate", "up")]

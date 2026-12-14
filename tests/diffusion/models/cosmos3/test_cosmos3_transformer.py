@@ -1768,6 +1768,7 @@ def test_qwen_gen_mlp_remains_gated(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import Cosmos3GatedMLP, Cosmos3VFMTransformer
 
     monkeypatch.setattr(tr.current_omni_platform, "is_npu", lambda: False)
+    monkeypatch.setattr(tr, "build_attention", nn.Identity)
     model = Cosmos3VFMTransformer(
         SimpleNamespace(tf_model_config=_tiny_cosmos3_config(num_hidden_layers=1), dtype=torch.float32)
     )

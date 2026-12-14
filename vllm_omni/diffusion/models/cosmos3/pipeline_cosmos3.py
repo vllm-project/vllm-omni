@@ -1631,7 +1631,6 @@ class Cosmos3OmniDiffusersPipeline(
                     if remapped is None or is_pp_missing_parameter(remapped, self.transformer):
                         continue
                     name = remapped
-                # Only separate gate/up shards may populate a fused projection.
                 if name in packed_targets:
                     raise ValueError(f"Unexpected packed FFN weight: {name}; expected separate gate_proj and up_proj")
                 if name in packed:
