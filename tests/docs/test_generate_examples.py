@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -163,3 +164,42 @@ def test_doc_scope_readmes_and_ci_dependencies():
         paths = mapping[job["source_file_dependencies"]]
         assert "tests/examples/helpers.py" in paths
         assert "tests/examples/conftest.py" in paths
+
+
+def test_the_nav_rewrite_leaves_the_sections_it_does_not_own_alone():
+    # yaml.dump over the whole document dropped a contributor's comment and reformatted
+    # every other section, which is what turned an unrelated nav edit into a conflict
+    # when pre-commit restored the stash it took before the hook ran. Only the Examples
+    # entry is replaced now, so the bytes around it have to survive.
+    text = (
+        "# a note the contributor left in the nav\n"
+        "nav:\n"
+        "- Home: README.md\n"
+        "- User Guide:\n"
+        "  - Getting Started:\n"
+        "    - getting_started/quickstart.md\n"
+        "  - Examples:\n"
+        "    - examples/README.md\n"
+        "    - Offline Inference:\n"
+        "      - Text To Image: user_guide/examples/t2i.md\n"
+        "- API Reference:\n"
+        "  - api/README.md\n"
+    )
+    block = yaml.dump(
+        [{"Examples": ["examples/README.md", {"Offline Inference": ["user_guide/examples/other.md"]}]}],
+        default_flow_style=False,
+        sort_keys=False,
+        allow_unicode=True,
+    )
+
+    updated = generate_examples.replace_examples_block(text, block)
+
+    assert updated is not None
+    assert updated.startswith("# a note the contributor left in the nav\n")
+    assert "      - Text To Image: user_guide/examples/t2i.md" not in updated
+    assert "      - user_guide/examples/other.md" in updated
+    assert updated.endswith("- API Reference:\n  - api/README.md\n")
+    # what a reader of the docs sees is still the nav they had, plus the new entry
+    parsed = yaml.safe_load(updated)
+    assert parsed["nav"][2] == {"API Reference": ["api/README.md"]}
+    assert parsed["nav"][1]["User Guide"][1]["Examples"][0] == "examples/README.md"
