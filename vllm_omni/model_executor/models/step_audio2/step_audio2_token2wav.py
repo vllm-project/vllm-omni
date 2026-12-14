@@ -416,7 +416,7 @@ class StepAudio2Token2WavCore(nn.Module):
             torch.load(f"{self.model_path}/flow.pt", map_location="cpu", weights_only=True), strict=True
         )
         self._flow.to(self.device).eval()
-        if self._trt_dit_config is not None:
+        if getattr(self, "_trt_dit_config", None) is not None:
             self._install_trt_dit_adapter()
         self._hift = _build_hift()
 
