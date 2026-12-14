@@ -91,6 +91,12 @@ def _render(changed_files: list[str]) -> str:
         ),
         (
             CUDA_BOOTSTRAP_STEPS,
+            "/ci-cuda 🔈 SGLang-Omni · Qwen3-Omni audiovisual DuplexEval · 3 H100 · C1",
+            "perf-sglang-qwen3-omni-duplex-eval-c1",
+            "image-build-sglang-omni",
+        ),
+        (
+            CUDA_BOOTSTRAP_STEPS,
             "/ci-cuda perf-sglang-qwen-image-21-turbo-t2i",
             "perf-sglang-qwen-image-21-turbo-t2i",
             "image-build-sglang-diffusion",

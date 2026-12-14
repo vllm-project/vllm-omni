@@ -1035,7 +1035,13 @@ def _sglang_comment_matches(platform: str, selector: str) -> tuple[dict, list[di
         for step in doc["steps"]
         if isinstance(step, dict)
         and (platform == "cuda" or _comparison_step_platform(step) == platform)
-        and selector in (step.get("key"), step.get("label"))
+        and selector in (
+            step.get("key"),
+            step.get("label"),
+            (step.get("label") or "").replace(":speaker: ", "🔈 ", 1)
+            if (step.get("label") or "").startswith(":speaker: ")
+            else None,
+        )
     ]
     return doc, matches
 
