@@ -142,10 +142,32 @@ def check_shadow(talker, reference, samples, graph, slots, optimized_kv):
         cache.index_select(0, slots).eq(value).all() for cache, value in zip(graph.kv, optimized_kv, strict=True)
     ]
     kv_ok = bool(torch.stack(kv_matches).all().item())
+    checks = {"codec": codes_ok, "stops": stops_ok, "kv": kv_ok}
+    failed = [name for name, matched in checks.items() if not matched]
+    if failed:
+        logger.warning(
+            "[talker-fused-batch] qualification failed rows=%d mismatch=%s; disabling fused replay for this batch size",
+            graph.rows,
+            ",".join(failed),
+        )
+        return False
     logger.info(
         "[talker-fused-batch] qualification rows=%d codec=%s stops=%s kv=%s", graph.rows, codes_ok, stops_ok, kv_ok
     )
-    return codes_ok and stops_ok and kv_ok
+    return True
+
+
+def _log_graph_memory(graphs):
+    try:
+        stats = torch.npu.memory_stats()
+        logger.info(
+            "[talker-fused-batch] qualified_rows=%s worker_peak_allocated_bytes=%d worker_peak_reserved_bytes=%d",
+            sorted(rows for rows, graph in graphs.items() if graph is not None and graph.qualified),
+            stats["allocated_bytes.all.peak"],
+            stats["reserved_bytes.all.peak"],
+        )
+    except (AttributeError, KeyError, RuntimeError):
+        logger.warning_once("[talker-fused-batch] NPU allocator peak memory statistics unavailable")
 
 
 def run_fused_batch_step(runner, batch_desc, model_inputs, batch, run_model):
@@ -265,6 +287,7 @@ def run_fused_batch_step(runner, batch_desc, model_inputs, batch, run_model):
         result = baseline()
         if check_shadow(talker, result, samples, graph, slots, optimized_kv):
             graph.qualified = True
+            _log_graph_memory(graphs)
         else:
             graphs[rows] = None
         return result

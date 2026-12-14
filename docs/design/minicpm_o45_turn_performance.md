@@ -481,6 +481,17 @@ sampling and feedback on the device and reads back the packed result after
 replay. Each batch size first compares codec output, stop rows, and committed
 KV against the reference path. Unsupported steps, graph failures, and
 numerically ambiguous samples fall back to the existing frame loop.
+A qualification mismatch logs a warning with the batch size and mismatched
+components and disables fused replay for that size for the worker's lifetime.
+
+Each worker retains at most one fused graph per batch size (seven graphs
+for sizes 2 through 8). The graphs share a capture pool and keep separate
+input and output buffers outside the fixed KV cache budget. After each
+successful qualification, the log lists the qualified sizes and the Talker
+worker's peak allocated and reserved bytes since the last allocator reset.
+For a full-coverage measurement, check for `qualified_rows=[2, 3, 4, 5, 6, 7, 8]`
+and sample device HBM during replay. Compare against the same workload
+with `fused_batch_decode: false` to account for the other colocated stages.
 
 Stage 1 can request `FULL_AND_PIECEWISE` through the NPU stage override's
 `compilation_config.cudagraph_mode`. This requests full decode graphs and

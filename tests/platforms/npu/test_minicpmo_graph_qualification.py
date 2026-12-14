@@ -190,7 +190,8 @@ def test_fused_decode_checks_shadow_before_commit(monkeypatch, matches):
     assert graph.run.call_count == (2 if matches else 1)
 
 
-def test_fused_batch_restores_kv_before_qualification(monkeypatch):
+@pytest.mark.parametrize("mismatch", ["", "codec", "stops", "kv", "codec,stops,kv"])
+def test_fused_batch_restores_kv_before_qualification(monkeypatch, mismatch):
     rows, width = 2, talker_fused_batch.WIDTH
     size = rows * width
     slots = torch.arange(size)
@@ -221,10 +222,15 @@ def test_fused_batch_restores_kv_before_qualification(monkeypatch):
 
     def baseline(*args, **kwargs):
         cache.add_(1)
+        codes = cache.view(rows, width).clone()
+        if "codec" in mismatch:
+            codes[0, 0] += 1
+        if "kv" in mismatch:
+            cache[-1] += 1
         return Mock(
             multimodal_outputs={
-                "codes": {"audio": cache.view(rows, width).unbind(0)},
-                "meta": {"finished": [torch.tensor(False)] * rows},
+                "codes": {"audio": codes.unbind(0)},
+                "meta": {"finished": [torch.tensor("stops" in mismatch)] * rows},
             }
         )
 
@@ -250,13 +256,48 @@ def test_fused_batch_restores_kv_before_qualification(monkeypatch):
         "inputs_embeds": torch.zeros(size, 2, dtype=torch.bfloat16),
         "positions": slots,
     }
-    talker_fused_batch.run_fused_batch_step(runner, Mock(num_reqs=rows, num_tokens=size), inputs, batch, None)
+    descriptor = Mock(num_reqs=rows, num_tokens=size)
+    logger = Mock()
+    monkeypatch.setattr(talker_fused_batch, "logger", logger)
+    stats = Mock(return_value={"allocated_bytes.all.peak": 100, "reserved_bytes.all.peak": 200})
+    monkeypatch.setattr(torch.npu, "memory_stats", stats)
+    talker_fused_batch.run_fused_batch_step(runner, descriptor, inputs, batch, None)
 
     assert [name for name, _, _ in capture_calls.mock_calls[:3]] == ["restore_kv", "wait_stream", "record_graph"]
     capture_calls.wait_stream.assert_called_once_with(current)
+    if mismatch:
+        assert not graph.qualified
+        assert runner._talker_fused_batch_graphs[rows] is None
+        talker_fused_batch.run_fused_batch_step(runner, descriptor, inputs, batch, None)
+        assert runner._run_kstep_frames.call_count == 2
+        logger.warning.assert_called_once()
+        message, *args = logger.warning.call_args.args
+        assert f"rows={rows} mismatch={mismatch}" in message % tuple(args)
+        stats.assert_not_called()
+    else:
+        assert graph.qualified
+        assert torch.equal(cache, slots + 1)
+        logger.warning.assert_not_called()
+        stats.assert_called_once_with()
+        assert logger.info.call_args.args[1:] == ([rows], 100, 200)
     replay.assert_called_once_with()
-    assert graph.qualified
-    assert torch.equal(cache, slots + 1)
+
+
+def test_fused_batch_reports_only_qualified_graphs(monkeypatch):
+    graphs: dict[int, Mock | None] = {rows: Mock(qualified=True) for rows in range(2, 9)}
+    logger = Mock()
+    monkeypatch.setattr(talker_fused_batch, "logger", logger)
+    stats = Mock(return_value={"allocated_bytes.all.peak": 100, "reserved_bytes.all.peak": 200})
+    monkeypatch.setattr(torch.npu, "memory_stats", stats)
+    talker_fused_batch._log_graph_memory(graphs)
+    assert logger.info.call_args.args[1:] == (list(range(2, 9)), 100, 200)
+    graphs[3] = None
+    graphs[5] = Mock(qualified=False)
+    talker_fused_batch._log_graph_memory(graphs)
+    assert logger.info.call_args.args[1:] == ([2, 4, 6, 7, 8], 100, 200)
+    stats.side_effect = RuntimeError("allocator statistics unavailable")
+    talker_fused_batch._log_graph_memory(graphs)
+    logger.warning_once.assert_called_once()
 
 
 def test_fused_batch_commits_per_request_eos_and_rng():
