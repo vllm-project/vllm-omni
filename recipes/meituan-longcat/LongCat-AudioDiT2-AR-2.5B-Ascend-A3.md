@@ -22,14 +22,13 @@ The A3 tests used the `quay.nju.edu.cn/atlas-ci/vllm-ascend:v0.35.0-a3` base ima
 
 ## Install the inference runtime
 
-Start from the matching vLLM-Ascend and vLLM-Omni NPU environment. The pinned Meituan source declares Transformers 4. The `--no-deps` flag keeps the Ascend PyTorch and Transformers 5 versions supplied by vLLM-Omni. The vLLM-Omni loader maps the tied text embeddings and rebuilds the non-persistent RoPE buffers after Transformers 5 materializes the checkpoint. It scopes the NPU random number generator to each synthesis request. [Reference source](https://github.com/meituan-longcat/LongCat-AudioDiT2/tree/e806e7335794c295a3a88b4049ea09a881dc5638)
+Install the [LongCat runtime](https://github.com/meituan-longcat/LongCat-AudioDiT2) with `--no-deps` to preserve the PyTorch and Transformers packages in the vLLM-Omni NPU environment. The vLLM-Omni loader restores tied text embeddings and rebuilds the non-persistent RoPE buffers after loading the checkpoint.
 
 The vLLM-Omni NPU requirements include `torchaudio`. Keep it compatible with the installed PyTorch version. The pipeline imports it at startup and uses it to resample reference audio to 24 kHz.
 
 ```bash
-python -m pip install torchdiffeq==0.2.5 sentencepiece
-python -m pip install --no-deps \
-  "longcat-audiodit @ git+https://github.com/meituan-longcat/LongCat-AudioDiT2.git@e806e7335794c295a3a88b4049ea09a881dc5638"
+python -m pip install torchdiffeq sentencepiece
+python -m pip install --no-deps git+https://github.com/meituan-longcat/LongCat-AudioDiT2.git
 ```
 
 ## Download weights and serve
@@ -38,7 +37,6 @@ Point the model argument at the downloaded `dmdr/` or `nft/` directory. The buil
 
 ```bash
 hf download meituan-longcat/LongCat-AudioDiT2-AR-2.5B \
-  --revision 7bf00c25a1e2904e8ab36a2f0d768a0dc0d702e1 \
   --local-dir ./longcat-audiodit2 \
   --include 'dmdr/*' --include 'nft/*' --include 'assets/prompt.wav'
 
@@ -91,7 +89,7 @@ python -m pytest -q tests/entrypoints/openai_api/test_longcat_audiodit2_adapter.
   tests/diffusion/models/test_longcat_audiodit2.py -m cpu --run-level core_model
 ```
 
-For the A3 tests, install the pinned runtime above, stop any manual server on the test device, and set `LONGCAT_MODEL_ROOT` to the directory containing `dmdr/`, `nft/`, and `assets/`.
+For the A3 tests, install the LongCat runtime above, stop any manual server on the test device, and set `LONGCAT_MODEL_ROOT` to the directory containing `dmdr/`, `nft/`, and `assets/`.
 The suite starts its own server for each checkpoint. It checks weight tying, RoPE, bilingual synthesis, concurrent requests against serial outputs, and cloning with native and 16 kHz references.
 
 ```bash

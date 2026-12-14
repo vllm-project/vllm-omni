@@ -36,7 +36,7 @@ def load_longcat_checkpoint(
     except ModuleNotFoundError as exc:
         if exc.name != "longcat_audiodit":
             raise
-        raise ImportError("Install the pinned LongCat runtime using the A3 deployment recipe.") from exc
+        raise ImportError("Install the LongCat runtime using the A3 deployment recipe.") from exc
 
     class LongCatTransformers5(LongCatAudioDiT):
         _tied_weights_keys = {

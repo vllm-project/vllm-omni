@@ -22,7 +22,6 @@ from tests.helpers.runtime import OmniServer
 pytestmark = [pytest.mark.full_model, pytest.mark.slow, pytest.mark.tts]
 
 MODEL = "meituan-longcat/LongCat-AudioDiT2-AR-2.5B"
-REVISION = "7bf00c25a1e2904e8ab36a2f0d768a0dc0d702e1"
 SERVED_MODEL = "longcat-audiodit2-ar-2.5b"
 CHINESE = "雨停以后，我们沿着河边散步。"
 REF_TEXT = "小偷却一点也不气馁，继续在抽屉里翻找。"
@@ -32,10 +31,9 @@ REF_TEXT = "小偷却一点也不气馁，继续在抽屉里翻找。"
 def checkpoint(request: pytest.FixtureRequest) -> Path:
     root = os.environ.get("LONGCAT_MODEL_ROOT")
     if root is None:
-        pytest.importorskip("longcat_audiodit", reason="Install the pinned LongCat runtime from the A3 recipe")
+        pytest.importorskip("longcat_audiodit", reason="Install the LongCat runtime from the A3 recipe")
         root = snapshot_download(
             MODEL,
-            revision=REVISION,
             allow_patterns=[f"{request.param}/*", "assets/prompt.wav"],
         )
     checkpoint = Path(root) / request.param
