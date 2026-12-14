@@ -152,6 +152,8 @@ from .continuation import (
     later_windows_drop_text_images,
     plan_continuation_windows,
     resolve_continuation,
+    resolve_continuation_pin,
+    resolve_continue_return_overlap,
     window_args,
 )
 from .controlnet import MINIMAX_H3_CONTROL_MEDIA_KEY, build_control_rows, load_control_pixels, parse_control
@@ -548,9 +550,9 @@ def _device_prefix(continuation: LatentContinuation, device: torch.device) -> La
     return replace(prefix, video=prefix.video.to(device=device), audio=prefix.audio.to(device=device))
 
 
-def _continuation_trim(continuation: LatentContinuation | None) -> dict[str, Any] | None:
+def _continuation_trim(continuation: LatentContinuation | None, return_overlap: bool = False) -> dict[str, Any] | None:
     """How much of the decoded window is a continuation's hidden overlap."""
-    if continuation is None:
+    if continuation is None or return_overlap:
         return None
     return {
         "frames": continuation.prefix.overlap_frames,
@@ -4312,6 +4314,8 @@ class MiniMaxH3Pipeline(
         continuation = resolve_continuation(
             extra, task=conditioning.task, step_execution=bool(self.od_config.step_execution)
         )
+        continuation_pin = resolve_continuation_pin(extra, continuation=continuation)
+        continue_return_overlap = resolve_continue_return_overlap(extra)
         validate_encoded_frame_limit(extra, conditioning.task, conditioning.num_frames)
         if continuation is not None and (
             conditioning.video_edit_clean_rows is not None or conditioning.audio_edit_clean_rows is not None
@@ -4319,6 +4323,11 @@ class MiniMaxH3Pipeline(
             raise OmniClientError(
                 "MiniMax H3 continuation does not support latent-mask editing; use long_video_mode=full"
             )
+        if continuation_pin != "none":
+            if conditioning.video_edit_clean_rows is not None or conditioning.audio_edit_clean_rows is not None:
+                raise OmniClientError("MiniMax H3 continuation_pin cannot be combined with latent-mask editing")
+            if reference_isolation_enabled(self.od_config):
+                raise OmniClientError("MiniMax H3 continuation_pin does not support --kv-isolate")
         if continuation is not None:
             check_continuation_conditions(conditioning.task, conditioning.keyframe_frame_indices)
         if extra.get("audio_mode") == "lock_source" and conditioning.audio_edit_clean_rows is not None:
@@ -4715,6 +4724,8 @@ class MiniMaxH3Pipeline(
         self._bind_adapter_heads(turbo_spec)
         return {
             "continuation": continuation,
+            "continuation_pin": continuation_pin,
+            "continue_return_overlap": continue_return_overlap,
             "latent_continuation": latent_continuation,
             "latent_cache_key": cache_key if isinstance(cache_key, str) else None,
             "task": task,
@@ -5153,7 +5164,7 @@ class MiniMaxH3Pipeline(
         crop_top = context.get("crop_top", 0)
         latent_continuation = context.get("latent_continuation")
         prefix = None if latent_continuation is None else _device_prefix(latent_continuation, self.device)
-        trim = _continuation_trim(latent_continuation)
+        trim = _continuation_trim(latent_continuation, context.get("continue_return_overlap", False))
         videos = []
         audios = []
         # Each seed appends one count on the output owner and none on peers;
@@ -5191,6 +5202,7 @@ class MiniMaxH3Pipeline(
                     prefix=prefix,
                     # Ref2VA appends each tail as a latent_guide reference.
                     timeline_guides=continuation_uses_timeline_guides(context["task"]),
+                    pin=context.get("continuation_pin", "none"),
                 )
             check_request_cancellation()
             # Continuations stay on the base canvas, so an upscaled clip is cached
@@ -5417,6 +5429,7 @@ class MiniMaxH3Pipeline(
                 audio_tail=prefix.audio,
                 timeline_guide=True,
                 audio_origin=_audio_t(prefix.start_frame),
+                pin=context.get("continuation_pin", "none"),
             )
         inputs = self._build_denoise_inputs(
             **denoise_kwargs,
@@ -5482,6 +5495,8 @@ class MiniMaxH3Pipeline(
                     "video_codec_options": context.get("video_codec_options"),
                     "latent_upscale": context.get("latent_upscale"),
                     "latent_continuation": context.get("latent_continuation"),
+                    "continuation_pin": context.get("continuation_pin", "none"),
+                    "continue_return_overlap": context.get("continue_return_overlap", False),
                     "latent_cache_key": context.get("latent_cache_key"),
                     "num_frames": context["num_frames"],
                     "video_shift": context.get("video_shift"),
@@ -5582,11 +5597,16 @@ class MiniMaxH3Pipeline(
         prefix = None if continuation is None else _device_prefix(continuation, self.device)
         if prefix is not None:
             # Keep the real tail in front of the new frames, as in-request continuation does.
+            kept = prefix.audio.shape[-1]
+            if shape.get("continuation_pin") == "all":
+                kept = ContinuationWindow(
+                    prefix.start_frame, prefix.start_frame + shape["num_frames"], prefix.overlap_frames
+                ).pinned_audio_t
             video_latent = torch.cat((prefix.video, video_latent[:, :, prefix.video.shape[2] :]), dim=2)
-            audio_latent = torch.cat((prefix.audio, audio_latent[..., prefix.audio.shape[-1] :]), dim=-1)
+            audio_latent = torch.cat((prefix.audio[..., :kept], audio_latent[..., kept:]), dim=-1)
         if shape.get("latent_cache_key") is not None:
             self._cache_clip_latents(shape, video_latent, audio_latent)
-        trim = _continuation_trim(continuation)
+        trim = _continuation_trim(continuation, shape.get("continue_return_overlap", False))
         upscale_target = shape.get("latent_upscale")
         if upscale_target is not None:
             video_latent = self._upscaled_latent(video_latent, upscale_target)
