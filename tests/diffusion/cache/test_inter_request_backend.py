@@ -15,12 +15,15 @@ import pytest
 import torch
 
 from vllm_omni.diffusion.cache.inter_request.backend import InterRequestCacheBackend
-from vllm_omni.diffusion.data import DiffusionCacheConfig, DiffusionOutput
+from vllm_omni.diffusion.data import DiffusionCacheConfig, DiffusionOutput, OmniDiffusionConfig
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 class FakePipeline:
+    od_config: OmniDiffusionConfig
+    diffusion_lora_fixed_adapter: bool = False
+
     def supports_cached_step_resume(self, req):
         return True
 
@@ -67,6 +70,27 @@ def store_one(backend, req, tensor=None):
 
 
 class TestShortCircuit:
+    @pytest.mark.parametrize("scales", [0.8, [0.8, 0.4]])
+    def test_stacked_loras_bypass_exact_and_semantic_reuse(self, backend, monkeypatch, scales):
+        from vllm_omni.lora.request import LoRARequest
+
+        a, b, c = (LoRARequest(name, i, f"adapter-{name}") for i, name in enumerate("abc", 1))
+        backend._clip_model = object()
+        monkeypatch.setattr(backend, "encode_prompt", lambda prompt: torch.ones(2))
+        single = make_req(lora_request=a, lora_scale=0.8)
+        result = torch.ones(1)
+        assert backend.store(single, result) is not None
+        assert torch.equal(backend.lookup(single), result)
+        assert backend.semantic_lookup(single)[3] == single.prompt
+
+        for adapters in ([a, b], [a, c], [b, a]):
+            req = make_req(lora_request=adapters, lora_scale=scales)
+            assert backend.store(req, result) is None
+            assert backend.lookup(req) is None
+            assert backend.semantic_lookup(req)[0] is None
+            assert backend.short_circuit_requests([req], target_device=None) == ([], [req])
+        assert backend.cache_store.size == 1
+
     def test_exact_hit_skips_forward(self, backend):
         req = make_req()
         store_one(backend, req)
@@ -243,7 +267,7 @@ class TestEnableGuards:
 
     @pytest.fixture
     def tiled_pipeline(self):
-        from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+        from vllm_omni.diffusion.data import DiffusionParallelConfig
 
         pipeline = FakePipeline()
         pipeline.od_config = OmniDiffusionConfig(

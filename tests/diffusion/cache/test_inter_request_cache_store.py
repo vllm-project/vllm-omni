@@ -80,6 +80,11 @@ class FakePipeline:
 
 
 class TestBuildCacheKey:
+    def test_transported_generator_without_request_seed_flag_bypasses_cache(self):
+        req = make_req(seed=42)
+        req.sampling_params.generator_provided = True
+        assert build_cache_key_from_request(req, FakePipeline()) is None
+
     def test_str_prompt_with_seed(self):
         key = build_cache_key_from_request(make_req(), FakePipeline())
         assert key is not None
@@ -333,7 +338,7 @@ class TestRequestTrajectoryIdentity:
 
 
 class TestModelStorageIdentity:
-    def _open(self, directory, monkeypatch, *, composite=False, threshold=0.24, **model_config):
+    def _open(self, directory, monkeypatch, *, composite=False, threshold=0.24, fixed=False, **model_config):
         from tests.diffusion.cache.test_inter_request_backend import FakePipeline
         from vllm_omni.diffusion.cache.composite_backend import CompositeCacheBackend
         from vllm_omni.diffusion.cache.inter_request.backend import InterRequestCacheBackend
@@ -345,6 +350,7 @@ class TestModelStorageIdentity:
             inter_request_persistent_cache_dir=str(directory / "cache"), residual_diff_threshold=threshold
         )
         pipeline = FakePipeline()
+        pipeline.diffusion_lora_fixed_adapter = fixed
         pipeline.od_config = OmniDiffusionConfig(model=str(checkpoint), **model_config)
         if composite:
             backend = CompositeCacheBackend(config)
@@ -366,8 +372,31 @@ class TestModelStorageIdentity:
             ),
             ({}, {"composite": True}),
             ({"composite": True, "threshold": 0.1}, {"composite": True, "threshold": 0.5}),
+            ({"fixed": True, "lora_path": "a"}, {"fixed": True, "lora_path": "b"}),
+            ({"lora_backend": "distill", "lora_path": "a"}, {"lora_backend": "distill", "lora_path": "b"}),
+            ({"lora_application": "merged", "lora_path": "a"}, {"lora_application": "merged", "lora_path": "b"}),
+            ({"fixed": True, "lora_path": "a"}, {"fixed": True, "lora_path": "a", "lora_scale": 0.5}),
+            ({"lora_backend": "distill", "lora_path": "a"}, {"lora_path": "a"}),
+            ({"lora_application": "merged", "lora_path": "a"}, {"lora_path": "a"}),
+            ({"fixed": True, "lora_path": "a"}, {"lora_path": "a"}),
+            ({"fixed": True, "lora_path": "a"}, {}),
         ],
-        ids=["dtype", "revision", "quantization", "quantization-options", "backend", "cache-dit-options"],
+        ids=[
+            "dtype",
+            "revision",
+            "quantization",
+            "quantization-options",
+            "backend",
+            "cache-dit-options",
+            "lora-fixed",
+            "lora-distill",
+            "lora-merged",
+            "lora-scale",
+            "lora-backend",
+            "lora-application",
+            "lora-unpinned",
+            "lora-removed",
+        ],
     )
     def test_reopen_same_directory(self, tmp_path, monkeypatch, original, other):
         request, result = _request(), torch.tensor([4.0])
@@ -605,26 +634,19 @@ class TestMatrixGrowthAlignment:
 
 
 class TestKeyIdentity:
-    def _req(self, **over):
-        return make_req(**over)
-
     def test_lora_digest_separates_keys(self):
-        from types import SimpleNamespace
+        from vllm_omni.lora.request import LoRARequest
 
-        lora = SimpleNamespace(lora_name="style", lora_int_id=7)
-        k_plain = build_cache_key_from_request(self._req(), FakePipeline())
-        k_lora = build_cache_key_from_request(
-            self._req(),
-            FakePipeline(),
-        )
-        # same request → same key
-        assert k_plain.to_hash() == k_lora.to_hash()
-        req = make_req()
-        req.sampling_params.lora_request = lora
-        req.sampling_params.lora_scale = 0.8
-        k_with = build_cache_key_from_request(req, FakePipeline())
-        assert k_with.lora_digest == "style:7:0.8"
-        assert k_with.to_hash() != k_plain.to_hash()
+        def key(path="adapter-a", scale=0.8):
+            adapter = LoRARequest("style", 7, path) if path else None
+            req = _request(lora_request=adapter, lora_scale=scale)
+            return build_cache_key_from_request(req, FakePipeline()).to_hash()
+
+        first = key()
+        assert first == key()
+        assert len({first, key(path=None), key(path="adapter-b"), key(scale=0.5)}) == 4
+        listed = _request(lora_request=[LoRARequest("style", 7, "adapter-a")])
+        assert build_cache_key_from_request(listed, FakePipeline()) is None
 
     def test_output_type_separates_keys(self):
         req_img = make_req()

@@ -275,6 +275,16 @@ class InterRequestCacheBackend(CacheBackend):
         od_config = getattr(pipeline, "od_config", None)
         names = (getattr(pipeline, attr, None) for attr in ("name_or_path", "model_name", "_name_or_path"))
         parallel = getattr(od_config, "parallel_config", None)
+        lora_path = getattr(od_config, "lora_path", None)
+        startup_lora = None
+        if lora_path:
+            startup_lora = {
+                "path": lora_path,
+                "scale": getattr(od_config, "lora_scale", 1.0),
+                "backend": getattr(od_config, "lora_backend", "peft"),
+                "application": getattr(od_config, "lora_application", "runtime"),
+                "fixed": getattr(pipeline, "diffusion_lora_fixed_adapter", False) is True,
+            }
         identity = {
             "pipeline": f"{type(pipeline).__module__}.{type(pipeline).__qualname__}",
             "name": next((name for name in names if isinstance(name, str) and name), None),
@@ -286,6 +296,8 @@ class InterRequestCacheBackend(CacheBackend):
             "topology": vars(parallel) if parallel is not None and not is_dataclass(parallel) else parallel,
             "world_size": torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1,
             "cache_dit": self._denoiser_cache_config(),
+            # Old snapshots may contain fixed or fused weights even for a request without an adapter.
+            "startup_lora": startup_lora,
         }
         try:
             payload = json.dumps(identity, sort_keys=True, allow_nan=False, default=_fingerprint_config_value)

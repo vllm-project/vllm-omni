@@ -4,12 +4,73 @@
 import runpy
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 _EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
+
+
+@pytest.mark.parametrize("example", ["text_to_image", "text_to_video"])
+@pytest.mark.parametrize(
+    ("backend", "lora_backend"),
+    [
+        (None, None),
+        ("cache_dit", None),
+        ("inter_request", None),
+        ("inter_request+cache_dit", None),
+        ("inter_request", "peft"),
+        ("inter_request", "distill"),
+    ],
+)
+def test_offline_cache_seed(example, backend, lora_backend, tmp_path, monkeypatch):
+    from vllm_omni.diffusion.cache.inter_request.cache_store import build_cache_key_from_request
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+
+    class ReachedGenerateError(Exception):
+        pass
+
+    script = _EXAMPLES / "offline_inference" / example / f"{example}.py"
+    argv = [str(script), "--model", str(tmp_path), "--seed", "0"]
+    if backend:
+        argv += ["--cache-backend", backend]
+    if lora_backend:
+        argv += ["--lora-backend", lora_backend, "--lora-path", "adapter", "--lora-scale", "0.5"]
+    main = runpy.run_path(str(script))["main"]
+    if example == "text_to_image":
+        monkeypatch.setitem(main.__globals__, "is_nextstep_model", lambda name: False)
+    else:
+        argv += ["--model-class-name", "WanPipeline"]
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(main.__globals__["current_omni_platform"], "device_type", "cpu")
+    omni = Mock(engine=None, default_sampling_params_list=[])
+    omni.generate.side_effect = ReachedGenerateError
+    factory = Mock(return_value=omni)
+    monkeypatch.setitem(main.__globals__, "Omni", factory)
+    with pytest.raises(ReachedGenerateError):
+        main()
+
+    args, kwargs = omni.generate.call_args
+    params = kwargs["sampling_params_list"][0] if example == "text_to_image" else args[1]
+    if lora_backend == "peft":
+        assert params.lora_request.lora_path == "adapter"
+        assert params.lora_scale == 0.5
+        assert "lora_request" not in params.extra_args
+    if lora_backend:
+        assert factory.call_args.kwargs["lora_scale"] == 0.5
+    if backend in ("inter_request", "inter_request+cache_dit"):
+        assert params.seed == 0
+        assert params.generator is None
+        request = OmniDiffusionRequest(prompt=args[0], sampling_params=params, request_id="offline")
+        key = build_cache_key_from_request(request, pipeline=None)
+        assert key is not None and key.seed == 0
+        assert bool(key.lora_digest) == (lora_backend == "peft")
+    else:
+        assert params.seed == (0 if example == "text_to_image" else None)
+        assert params.generator.initial_seed() == 0
+        assert params.generator.device.type == "cpu"
 
 
 @pytest.mark.parametrize(
@@ -66,7 +127,7 @@ def test_cache_cli_config(script, explicit, tmp_path, monkeypatch):
         if "text_to_image" in script:
             monkeypatch.setitem(main.__globals__, "is_nextstep_model", lambda name: False)
         else:
-            argv += ["--model-class-name", "Wan22Pipeline"]
+            argv += ["--model-class-name", "WanPipeline"]
     with pytest.raises(EngineConfiguredError):
         main()
     config = DiffusionCacheConfig.from_dict(captured["cache_config"])

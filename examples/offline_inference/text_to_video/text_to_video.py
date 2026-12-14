@@ -569,7 +569,11 @@ def main():
             setattr(args, key.replace("-", "_"), default_val)
     model_class_name = args.model_class_name
 
-    generator = torch.Generator(device=current_omni_platform.device_type).manual_seed(args.seed)
+    use_inter_request = args.cache_backend in ("inter_request", "inter_request+cache_dit")
+    generator = None
+    if not use_inter_request:
+        generator = torch.Generator(device=current_omni_platform.device_type).manual_seed(args.seed)
+
     # Cache config (Wan2.2)
     cache_config = None
     if args.cache_backend == "cache_dit":
@@ -585,7 +589,7 @@ def main():
             "scm_steps_mask_policy": None,
             "scm_steps_policy": "dynamic",
         }
-    elif args.cache_backend and "inter_request" in args.cache_backend:
+    elif use_inter_request:
         cache_config = {
             "inter_request_max_entries": args.max_entries,
             "inter_request_max_memory_gb": args.max_memory_gb,
@@ -665,6 +669,7 @@ def main():
             lora_path = lora_path[0]
         omni_kwargs["lora_path"] = lora_path
         omni_kwargs["lora_backend"] = args.lora_backend
+        omni_kwargs["lora_scale"] = args.lora_scale
     if args.use_hsdp:
         omni_kwargs["use_hsdp"] = args.use_hsdp
         omni_kwargs["hsdp_shard_size"] = args.hsdp_shard_size
@@ -720,19 +725,16 @@ def main():
         negative_prompt = ""
     prompt_dict = build_text_to_video_prompt(args.prompt, negative_prompt)
 
-    extra_args = {}
-    if lora_request:
-        extra_args["lora_request"] = lora_request
-        extra_args["lora_scale"] = args.lora_scale
-
     sampling_kwargs = dict(
         height=args.height,
         width=args.width,
+        seed=args.seed if use_inter_request else None,
         generator=generator,
         guidance_scale=args.guidance_scale,
         num_inference_steps=args.num_inference_steps,
         num_frames=args.num_frames,
-        extra_args=extra_args,
+        lora_request=lora_request,
+        lora_scale=args.lora_scale,
     )
     if video_defaults is not None:
         sampling_kwargs["fps"] = args.fps

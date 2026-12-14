@@ -603,11 +603,14 @@ def _apply_ar_stage_inputs(
 
 def main():
     args = parse_args()
-    generator = torch.Generator(device=current_omni_platform.device_type).manual_seed(args.seed)
+    cache_backend = args.cache_backend
+    use_inter_request = cache_backend in ("inter_request", "inter_request+cache_dit")
+    generator = None
+    if not use_inter_request:
+        generator = torch.Generator(device=current_omni_platform.device_type).manual_seed(args.seed)
     use_nextstep = is_nextstep_model(args.model)
 
     cache_config = None
-    cache_backend = args.cache_backend
 
     if cache_backend == "cache_dit":
         # cache-dit configuration: Hybrid DBCache + SCM + TaylorSeer
@@ -629,7 +632,7 @@ def main():
     elif cache_backend == "tea_cache":
         # Let TeaCache select the model-specific threshold and coefficients.
         cache_config = {}
-    elif cache_backend and "inter_request" in cache_backend:
+    elif use_inter_request:
         # Inter-request DiT cache reuse configuration
         cache_config = {
             "inter_request_max_entries": args.max_entries,
@@ -669,6 +672,7 @@ def main():
             lora_path = lora_path[0]
         lora_args["lora_path"] = lora_path
         lora_args["lora_backend"] = args.lora_backend
+        lora_args["lora_scale"] = args.lora_scale
         print(f"Using LoRA from: {lora_path} with backend: {args.lora_backend}")
 
     # Build quantization kwargs: use quantization_config dict when

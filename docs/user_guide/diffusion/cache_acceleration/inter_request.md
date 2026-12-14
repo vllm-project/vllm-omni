@@ -29,10 +29,10 @@ redundant computation and providing significant end-to-end speedup.
 | **Semantic hit** | Compatible sampling settings and sufficient CLIP similarity | Resume from a cached step | Output can change |
 | **Miss** | No match | No speedup (compute & cache) | Normal |
 
-Only **text-prompt** requests with an **explicit seed** and worker-created RNG are cached.
-Caller-supplied generators, image-conditioned requests (edit / i2v), embedding
-or token prompts, and seedless requests bypass the cache — see *Cache Safety*
-below.
+Only **text-prompt** requests with an **explicit seed** and a worker-created
+random number generator are eligible. The offline image and video examples
+pass the seed alone for `inter_request` and `inter_request+cache_dit`.
+See [Cache safety](#cache-safety) for exclusions.
 
 Cross-request reuse currently applies to full, non-streaming pipeline requests.
 Waves with cross-stage payloads, scheduler-managed KV metadata or an attention
@@ -202,9 +202,15 @@ At clean shutdown, `inter_request_persistent_cache_dir` saves resident entries
 as atomic snapshots containing the final output, available step latents,
 embeddings and cache key. Startup loads complete snapshots under
 `<dir>/<model-config-digest>/rank-<rank>/`. The digest covers the pipeline,
-checkpoint, revision, dtype, quantization, parallel topology, and Cache-DiT
-settings when using the composite backend. If a quantization plugin has
-settings that cannot be fingerprinted, the backend uses memory only.
+checkpoint, revision, dtype, quantization, parallel topology, startup LoRA
+configuration and, for the composite backend, Cache-DiT settings.
+If a quantization plugin has settings that cannot be fingerprinted, the
+backend uses memory only.
+
+Startup LoRA paths, scales, backend, application mode and fixed-adapter
+status separate disk caches. Use a new path or cache directory if you
+replace weights in place. Snapshots created before startup LoRA became part
+of the digest are ignored, even when the service starts without an adapter.
 
 ## LMCache CPU→Disk Tiering (optional)
 
@@ -231,8 +237,14 @@ The inter-request cache deliberately **refuses** to serve or store:
   key, so reuse could return an edit of the wrong source image.
 - **Non-text prompts** (token / embedding / custom prompt objects) — no
   stable text identity.
-- **Seedless requests** — a random sample must stay random; caching would
-  silently make identical prompts deterministic.
+- **Seedless requests**. Caching could silently make random samples deterministic.
+- **Caller-provided generators**, including lists and requests that also
+  specify a seed. An initial seed cannot identify the current generator state.
+  This exclusion survives transfer to a separate worker process.
+- **LoRA stacks**. Both lookup and storage are disabled when the normalized
+  request still contains a list of adapters. The HTTP API normalizes a
+  one-element array to a single adapter, which can use the cache. Its
+  identity includes the adapter name, ID, path and scale.
 
 ---
 

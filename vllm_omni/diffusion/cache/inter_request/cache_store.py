@@ -1029,6 +1029,7 @@ def build_cache_key_from_request(
     - image-conditioned requests (``multi_modal_data`` in the prompt dict,
       e.g. Qwen-Image-Edit / Wan2.2-i2v) are not keyed on the conditioning
       image, so reuse could return an edit of the wrong source image;
+    - a list of LoRA adapters has no single adapter identity or scale;
     - unseeded requests and requests with caller-supplied generators do not
       have a seed that uniquely identifies their starting RNG state.
 
@@ -1075,6 +1076,9 @@ def build_cache_key_from_request(
             return None
 
         sampling = req.sampling_params
+        lora_request = getattr(sampling, "lora_request", None)
+        if isinstance(lora_request, (list, tuple)):
+            return None
 
         # Preserve omission: the pipelines own their defaults. In particular,
         # OmniDiffusionRequest populates both CFG fields even when omitted.
@@ -1094,7 +1098,10 @@ def build_cache_key_from_request(
         if boundary_ratio is None:
             boundary_ratio = getattr(sampling, "boundary_ratio", None)
         seed = sampling.seed
-        if seed is None or not getattr(req, "uses_request_seed", sampling.generator is None):
+        uses_request_seed = getattr(
+            req, "uses_request_seed", sampling.generator is None and not getattr(sampling, "generator_provided", False)
+        )
+        if seed is None or not uses_request_seed:
             # initial_seed() cannot identify a stateful generator. A caller can
             # advance it, supply a list, or override the seed with another RNG.
             return None
@@ -1107,13 +1114,10 @@ def build_cache_key_from_request(
 
         # Active LoRA adapter identity + scale (requests differing only in the
         # adapter run different adapted weights and must not share entries).
-        lora_request = getattr(sampling, "lora_request", None)
         lora_digest = ""
         if lora_request is not None:
-            lora_name = getattr(lora_request, "lora_name", "") or ""
-            lora_id = getattr(lora_request, "lora_int_id", None)
-            lora_scale = getattr(sampling, "lora_scale", None)
-            lora_digest = f"{lora_name}:{lora_id}:{lora_scale}"
+            adapter = (lora_request.lora_name, lora_request.lora_int_id, lora_request.lora_path, sampling.lora_scale)
+            lora_digest = hashlib.sha256(json.dumps(adapter, allow_nan=False).encode()).hexdigest()
         output_type = getattr(sampling, "output_type", None) or "default"
 
         return CacheKey(
