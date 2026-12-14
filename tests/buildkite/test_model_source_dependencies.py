@@ -8,7 +8,6 @@ import json
 from pathlib import Path
 
 import pytest
-import yaml
 
 from tests.buildkite.source_dependency_helpers import (
     PIPELINES,
@@ -42,11 +41,16 @@ def nightly(nightly_pipeline):
         "diffusion_hunyuan_image3_",
         "diffusion_wan22_",
         "diffusion_minimax_h3_",
-        "diffusion_hunyuan_video_",
+        "lingbot_world_",
     ):
         assert any(key.startswith(prefix) for key in families), (platform, prefix)
-    assert bool(families.get("omni_duplex_eval_ci")) == (platform != "npu")
+    assert families.get("omni_duplex_eval_ci")
     return platform, path, doc, families
+
+
+def _uses_omni_worker(key):
+    # HunyuanImage3 shares a performance key across AR + DiT and DiT-only runs.
+    return key.startswith(("omni_", "tts_", "diffusion_hunyuan_image3_perf_"))
 
 
 def _labels(families, predicate=lambda key: True):
@@ -58,6 +62,7 @@ def _labels(families, predicate=lambda key: True):
     [
         "vllm_omni/engine/orchestrator.py",
         "vllm_omni/engine/stage_pool.py",
+        "vllm_omni/metrics/utils.py",
         "vllm_omni/config/resolver.py",
         "vllm_omni/outputs/multimodal_accumulation.py",
         "vllm_omni/entrypoints/openai/api_server.py",
@@ -85,7 +90,7 @@ def test_shared_runtime_and_infrastructure_keep_evaluations(nightly, changed_fil
 )
 def test_omni_runtime_keeps_speech_evaluations(nightly, changed_file):
     _, path, doc, families = nightly
-    expected = _labels(families, lambda key: not key.startswith("diffusion_"))
+    expected = _labels(families, _uses_omni_worker)
     assert expected <= _selected(path, doc, [changed_file, QWEN])
 
 
@@ -117,7 +122,7 @@ def test_minicpm_evaluations_follow_their_duplex_deployment(nightly, changed_fil
 )
 def test_diffusion_runtime_keeps_diffusion_evaluations(nightly, changed_file):
     _, path, doc, families = nightly
-    expected = _labels(families, lambda key: key.startswith("diffusion_"))
+    expected = _labels(families, lambda key: key.startswith(("diffusion_", "lingbot_world_")))
     assert expected <= _selected(path, doc, [changed_file, QWEN])
 
 
@@ -151,19 +156,21 @@ def test_serving_benchmark_changes_keep_consumers(nightly, changed_file):
 def test_accuracy_helpers_select_accuracy_consumers(nightly, changed_file):
     _, path, doc, families = nightly
     expected = _labels(families, lambda key: key.endswith("_accuracy"))
+    if changed_file.endswith("/helpers.py"):
+        expected |= families.get("omni_minicpmo_4_5_perf", set())
     assert _selected(path, doc, [changed_file, QWEN]) & _labels(families) == expected
 
 
 def test_diffusion_benchmark_client_selects_its_own_jobs(nightly):
     _, path, doc, families = nightly
-    expected = families.get("diffusion_hunyuan_image3_perf", set())
+    expected = _labels(families, lambda key: key.startswith("diffusion_hunyuan_image3_perf_"))
     selected = _selected(path, doc, ["benchmarks/diffusion/diffusion_benchmark_serving.py", QWEN])
     assert selected & _labels(families) == expected
 
 
 def test_tts_adapters_keep_model_isolation(nightly):
     _, path, doc, families = nightly
-    speech = _labels(families, lambda key: not key.startswith("diffusion_"))
+    speech = _labels(families, _uses_omni_worker)
     expected = _labels(families, lambda key: key.startswith("tts_qwen3_tts_"))
     selected = _selected(path, doc, ["vllm_omni/entrypoints/openai/tts_adapters/qwen3_tts.py", WAN])
     assert selected & speech == expected
@@ -176,18 +183,15 @@ def test_tts_adapters_keep_model_isolation(nightly):
         ("docker/Dockerfile.ci", {"cuda"}),
         ("requirements/cuda.txt", {"cuda"}),
         (".buildkite/cuda/scripts/build-ci-image.sh", {"cuda"}),
-        (".buildkite/cuda/test-nightly.yml", {"cuda"}),
         ("vllm_omni/platforms/npu/attention/static_shape_decode.py", {"npu"}),
         ("vllm_omni/platforms/npu/platform.py", {"npu"}),
         ("docker/Dockerfile.npu.ci", {"npu"}),
         ("requirements/npu.txt", {"npu"}),
         (".buildkite/npu/scripts/build-npu-image.sh", {"npu"}),
-        (".buildkite/npu/test-npu-nightly.yml", {"npu"}),
         ("vllm_omni/platforms/rocm/platform.py", {"rocm"}),
         ("docker/Dockerfile.rocm", {"rocm"}),
         ("requirements/rocm.txt", {"rocm"}),
         (".buildkite/amd/scripts/build-ci-image.sh", {"rocm"}),
-        (".buildkite/amd/test-amd-nightly.yml", {"rocm"}),
         (".buildkite/amd/test-template-amd-omni.j2", {"rocm"}),
     ],
 )
@@ -218,53 +222,29 @@ def test_duplex_directories_match_real_files(nightly, changed_file):
 
 @pytest.mark.parametrize(
     "changed_file",
-    ["vllm_omni/worker_v2/omni_model_runner.py", "vllm_omni/worker_v2/mooncake_capture.py"],
+    [
+        "vllm_omni/worker_v2/omni_model_runner.py",
+        "vllm_omni/worker_v2/mooncake_capture.py",
+        "vllm_omni/worker/talker_multiframe.py",
+    ],
 )
-def test_v2_runtime_follows_deployment_profiles(nightly, changed_file):
-    platform, path, doc, families = nightly
-    speech = _labels(families, lambda key: not key.startswith("diffusion_"))
-    expected = set()
-    if platform == "cuda":
-        expected = speech
-    elif platform == "npu":
-        expected = _labels(families, lambda key: key.startswith(("omni_minicpmo_4_5_", "tts_qwen3_tts_")))
-    selected = _selected(path, doc, [changed_file, WAN])
-    assert selected & speech == expected
-
-
-@pytest.mark.parametrize(
-    "changed_file",
-    ["vllm_omni/platforms/npu/worker/npu_omni_v2_model_runner.py", "vllm_omni/worker_v2/ngram_adapter.py"],
-)
-def test_npu_v2_adapter_selects_only_its_consumers(nightly, changed_file):
-    platform, path, doc, families = nightly
-    speech = _labels(families, lambda key: not key.startswith("diffusion_"))
-    expected = (
-        _labels(families, lambda key: key.startswith(("omni_minicpmo_4_5_", "tts_qwen3_tts_")))
-        if platform == "npu"
-        else set()
-    )
-    selected = _selected(path, doc, [changed_file, WAN])
-    assert selected & speech == expected
-    qwen = {
-        step["label"]
-        for step in _leaves(doc)
-        if any(key.startswith("omni_qwen3_omni_") and key.endswith(("_accuracy", "_perf")) for key in _keys(step))
-    }
-    assert not selected & qwen
+def test_shared_runner_selects_omni_consumers(nightly_pipeline, changed_file):
+    _, path, doc = nightly_pipeline
+    families = evaluation_families(doc)
+    assert (ROOT / changed_file).is_file()
+    assert _selected(path, doc, [changed_file]) & _labels(families) == _labels(families, _uses_omni_worker)
 
 
 @pytest.mark.parametrize(
     "changed_file",
     [
+        "vllm_omni/platforms/npu/worker/npu_omni_model_runner.py",
+        "vllm_omni/worker_v2/ngram_adapter.py",
         "vllm_omni/platforms/npu/worker/base.py",
-        "vllm_omni/platforms/npu/worker/npu_ar_model_runner.py",
         "vllm_omni/platforms/npu/worker/npu_ar_worker.py",
         "vllm_omni/platforms/npu/worker/npu_generation_model_runner.py",
         "vllm_omni/platforms/npu/worker/npu_generation_worker.py",
-        "vllm_omni/platforms/npu/worker/npu_model_runner.py",
         "vllm_omni/platforms/npu/worker/talker_narrow_replay.py",
-        "vllm_omni/worker/talker_multiframe.py",
     ],
 )
 def test_npu_speech_worker_changes_keep_consumers(nightly_pipeline, changed_file):
@@ -273,7 +253,7 @@ def test_npu_speech_worker_changes_keep_consumers(nightly_pipeline, changed_file
     assert (ROOT / changed_file).is_file()
     families = evaluation_families(doc)
     labels = _labels(families)
-    expected = _labels(families, lambda key: not key.startswith("diffusion_")) if platform == "npu" else set()
+    expected = _labels(families, _uses_omni_worker) if platform == "npu" else set()
     # The Wan edit disables fallback without selecting any speech job.
     selected = _selected(path, doc, [changed_file, WAN]) & labels
     wan = _labels(families, lambda key: key.startswith("diffusion_wan22_"))
@@ -289,41 +269,60 @@ def test_npu_speech_worker_changes_keep_consumers(nightly_pipeline, changed_file
         "vllm_omni/core/prefix_cache/manager.py",
     ],
 )
-def test_weekly_qwen3_tts_dependencies_follow_runner_profile(platform, changed_file):
-    """Keep MRv2 consumers and isolate jobs retaining the default V1 deployment."""
+def test_weekly_qwen3_tts_dependencies_include_shared_runner(platform, changed_file):
+    """Both CUDA and ROCm use the shared runner."""
     filename = "test-weekly.yml" if platform == "cuda" else "test-amd-weekly.yml"
     path = Path(".buildkite") / platform / filename
     doc = load_pipeline(path)
     consumers = [step for step in _leaves(doc) if "tts_qwen3_tts_function" in _keys(step)]
     assert consumers
-    deploy = yaml.safe_load((ROOT / "vllm_omni/deploy/qwen3_tts.yaml").read_text(encoding="utf-8"))
-    deploy_platform = "rocm" if platform == "amd" else platform
-    runner = deploy.get("platforms", {}).get(deploy_platform, {}).get("model_runner", deploy["model_runner"])
-    expected = {
-        step["label"] for step in consumers if step.get("env", {}).get("VLLM_OMNI_CI_MODEL_RUNNER", runner) == "v2"
-    }
+    expected = {step["label"] for step in consumers}
     # AMD bootstrap preserves weekly groups instead of source-filtering them.
     # Check these jobs' declarations without interpreting unrelated weekly metadata.
     probe = {"steps": consumers} if platform == "amd" else doc
     assert _selected(path, probe, [changed_file, WAN]) & {step["label"] for step in consumers} == expected
 
 
-@pytest.mark.parametrize("level", ["ready", "merge"])
-def test_lingbot_offload_test_keeps_its_model_consumers(level):
+@pytest.mark.parametrize("path", [PIPELINES["cuda"], PIPELINES["rocm"]])
+def test_lingbot_offload_test_keeps_its_model_consumers(path):
     """Retain main's offload test path when composing shared diffusion dependencies."""
-    path = Path(f".buildkite/cuda/test-{level}.yml")
     doc = load_pipeline(path)
     expected = {step["label"] for step in _leaves(doc) if "diffusion_lingbot_function" in _keys(step)}
     assert expected
     assert expected <= _selected(path, doc, ["tests/e2e/online_serving/test_lingbot_video_offload.py", QWEN])
 
 
-def test_gpu_v1_workers_do_not_select_diffusion_or_npu_jobs(nightly):
+def test_gpu_workers_select_only_gpu_consumers(nightly):
     platform, path, doc, families = nightly
     labels = _labels(families)
-    expected = _labels(families, lambda key: not key.startswith("diffusion_")) if platform != "npu" else set()
-    selected = _selected(path, doc, ["vllm_omni/worker/gpu_ar_model_runner.py", QWEN])
+    expected = _labels(families, _uses_omni_worker) if platform != "npu" else set()
+    selected = _selected(path, doc, ["vllm_omni/worker/gpu_ar_worker.py", QWEN])
     assert selected & labels == expected
+
+
+def test_npu_ready_keeps_worker_dependencies():
+    path = Path(".buildkite/npu/test-npu-ready.yml")
+    doc = load_pipeline(path)
+    expected = {
+        step["label"]
+        for step in _leaves(doc)
+        if "ci_npu" in _keys(step) and any(key.startswith(("omni_", "tts_")) for key in _keys(step))
+    }
+    assert expected
+    assert expected <= _selected(path, doc, ["vllm_omni/platforms/npu/worker/npu_omni_model_runner.py", WAN])
+
+
+def test_minicpm_model_selects_its_evaluations(nightly_pipeline):
+    _, path, doc = nightly_pipeline
+    families = evaluation_families(doc)
+    expected = _labels(families, lambda key: key.startswith("omni_minicpmo_") or key == "omni_duplex_eval_ci")
+    assert _selected(path, doc, [MINICPM]) & _labels(families) == expected
+
+
+def test_metrics_utils_keeps_all_evaluations(nightly_pipeline):
+    _, path, doc = nightly_pipeline
+    expected = _labels(evaluation_families(doc))
+    assert expected <= _selected(path, doc, ["vllm_omni/metrics/utils.py"])
 
 
 def test_unrelated_model_changes_do_not_select_evaluations(nightly):
@@ -366,7 +365,6 @@ def test_routing_metadata_does_not_expand_model_evaluations(nightly_pipeline, ro
         "tts_qwen3_tts_function",
         "tts_qwen3_tts_perf",
         "tts_qwen3_tts_cov",
-        "tts_voxtral_tts_perf",
         "reliability_invalid_param_l4",
     ],
 )
@@ -415,7 +413,7 @@ def test_package_entries_keep_tts_consumers(tts_consumers, changed_file):
         "vllm_omni/engine/stage_pool.py",
         "vllm_omni/worker/sampling_utils.py",
         "vllm_omni/worker_v2/omni_model_runner.py",
-        "vllm_omni/worker/gpu_ar_model_runner.py",
+        "vllm_omni/worker/gpu_ar_worker.py",
         "vllm_omni/core/prefix_cache/manager.py",
         "vllm_omni/diffusion/worker/diffusion_model_runner.py",
         "vllm_omni/entrypoints/openai/tts_adapters/higgs_audio_v3.py",
@@ -437,7 +435,7 @@ def test_weekly_l4_keeps_execution_dependencies(changed_file):
     "changed_file",
     [
         "vllm_omni/engine/orchestrator.py",
-        "vllm_omni/worker/gpu_ar_model_runner.py",
+        "vllm_omni/worker/gpu_ar_worker.py",
         "vllm_omni/worker_v2/omni_model_runner.py",
         "vllm_omni/benchmarks/serve.py",
         "requirements/cuda.txt",
@@ -459,8 +457,7 @@ def test_cuda_shared_diffusion_runner_keeps_model_e2e(level):
         key: {step["label"] for step in _leaves(doc) if key in _keys(step)}
         for key in (
             "diffusion_wan22_function",
-            "diffusion_hunyuan_video_function",
-            "diffusion_lingbot_function",
+            "diffusion_minimax_h3_image_function",
             "diffusion_minimax_h3_function",
         )
     }

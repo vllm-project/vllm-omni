@@ -45,7 +45,7 @@ def evaluation_families(doc):
     families: dict[str, set[str]] = {}
     for step in leaf_steps(doc):
         for key in dependency_keys(step):
-            if key.endswith(("_accuracy", "_perf")) or key == "omni_duplex_eval_ci":
+            if key.endswith(("_accuracy", "_perf", "_perf_cuda", "_perf_npu")) or key == "omni_duplex_eval_ci":
                 families.setdefault(key, set()).add(step["label"])
     return families
 

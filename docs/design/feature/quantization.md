@@ -117,6 +117,16 @@ integrations must verify the actual runtime prefixes, especially when a
 a layer to the default configuration, so component-routing tests should cover
 both positive matches and fall-through behavior.
 
+MiniMax H3 uses an explicit `video_vae` component for its native Ascend A5
+decoder. It eagerly quantizes the decoder block projections from a floating
+checkpoint before offload snapshots and uses the same component selection for
+eligible MXFP8 attention. The global configuration and component default do not
+activate this path. An explicit non-null component configuration must select
+Omni online MXFP8. The native decoder rejects non-null `video_vae.*` entries
+and also rejects `null` child entries when this path is enabled. See the
+[MXFP8 guide](../../user_guide/quantization/mxfp8.md) for supported checkpoints
+and residency modes.
+
 ## Online and pre-quantized checkpoints
 
 The same method name can represent two different loading paths:
@@ -137,6 +147,9 @@ with each transformer's checkpoint metadata. Its invariants are:
 - If no active configuration exists, valid checkpoint metadata can be used for
   auto-detection.
 - A method mismatch is an error rather than an implicit conversion.
+- An active MXFP4 recipe survives storage-policy rebuilds. An explicitly
+  different checkpoint recipe is rejected; omitted recipe metadata preserves
+  the active recipe, while disk auto-detection still uses the disk recipe.
 - Serialized-checkpoint flags rebuild an online configuration into the
   matching offline configuration.
 - Checkpoint-specific `ignored_layers` are preserved by rebuilding the active
@@ -166,18 +179,74 @@ quantizable layers are affected. Ordinary `torch.nn` encoder layers, VAEs,
 schedulers, and tokenizers are not rewritten automatically. A component map can
 select a narrower scope, but it cannot add quantization support to a layer.
 
+Hy-Nomas can select Tencent's serialized PixelUMM checkpoint through
+`custom_pipeline_args.pixelumm_fp8_checkpoint`. The decoder validates the file's
+layer manifest and constructs vLLM block-FP8 linear layers for its Q, O and MLP
+projections. The weight source filters out the encoder before tensor
+materialization and loads the original BF16 K/V shards into a separate projection.
+The Diffusers configuration continues to provide the decoder architecture.
+See the [Hy-Nomas recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Tencent/Hy-Nomas.md).
+
+For checkpoints using `modelopt_fp4`, a transformer module may intentionally
+keep a full-precision parameter even when the checkpoint stores a packed
+`uint8` weight of shape `[N, K/2]`. The checkpoint adapter dequantizes matching
+weights at load time using a per-16-element `weight_scale` and scalar
+`weight_scale_2`; both scales are required and may arrive in any order. Block
+scales must be `float8_e4m3fn` values or their raw `uint8` byte representation;
+other dtypes are rejected. A replicated target has shape `[N, K]`. A
+column-parallel target already holds one rank's `[N/tp, K]` shard; the adapter
+still dequantizes the global packed tensor, and the existing weight loader
+shards the rows. This conversion does not cover `modelopt_mixed` checkpoints,
+row-parallel shards, or fused full-precision targets whose checkpoint tensors
+do not match one parameter. Quantized targets retain their packed weights and
+scale tensors.
+
 Weight quantization and quantized KV cache are separate paths. The former is
 resolved through `quantization_config`; runtime attention/KV-cache quantization
 is configured by the diffusion attention configuration and must be validated
 independently.
 
+MiniMax-H3's initial serialized MXFP4 integration consumes native H3 tensor
+names with the shared single-scale or DualScale storage layouts. It resolves
+the transformer's disk metadata before construction, preserves fine/coarse
+scale alignment through QKV permutation and gate/up sharding, and rejects
+missing required tensors. Runtime LoRA and Diffusers-named serialized MX
+artifacts are rejected by this initial path. Floating SLA projections remain
+model-owned parameters; four-step schedule metadata remains release-owned.
+See the [H3 QAT/SLA design](minimax_h3_qat_sla.md) for composition and validation.
+
+The explicit NPU `mxfp4` recipe `mxfp4_c7` encodes floating weights and
+activations into native E2M1/E8M0 operands. It preserves C7 input-dtype
+arithmetic, requires local K divisible by 64, and currently requires DLO to
+be disabled. Default OCP/UOS behavior is unchanged.
+
+The opt-in `mxfp4_fake` method provides explicit E2M1-reference and supplied C7 QDQ recipes through
+ordinary floating weight storage and GEMM. It reuses vLLM linear weight loading,
+applies weight fake quantization after loading and activation fake quantization
+on each call. It requires no serialized scales and is not native W4A4 execution
+or full training/runtime C7 parity. H3 requires adapters to be merged first and keeps SLA
+projections outside this route. See the
+[reference configuration](../../user_guide/quantization/mxfp4.md#explicit-fake-quantization-reference).
+
 ## Platform and parallelism boundaries
 
 Platform checks belong in the method implementation rather than in the common
-factory. This keeps configuration parsing portable while allowing CUDA, NPU,
+factory. This keeps configuration parsing portable while allowing CUDA, ROCm, NPU,
 and XPU methods to select different kernels or reject unsupported execution at
 model construction time. The user guide is the source of truth for the current
 hardware support matrix.
+
+ROCm online FP8 requires each linear layer's local contracted and output
+dimensions to be divisible by 16. When tensor-parallel sharding leaves either
+local dimension non-aligned, that layer remains in its original precision and
+emits an explicit warning; aligned layers in the same model remain quantized.
+CUDA and pre-quantized FP8 paths retain their existing behavior.
+
+Diffusion INT8 routes CUDA and ROCm to the shared vLLM linear methods for both
+online and serialized weights. Omni adapts batched activations to a matrix at
+the kernel boundary and restores the leading dimensions; kernel selection and
+matrix multiplication remain upstream-owned. This backend enablement does not
+change weight quantization or synchronize tensor-parallel weight scales.
 
 Online CUDA MXFP8 reuses vLLM's online linear method for weight loading,
 quantization, scale layout and kernel selection. Omni supplies the diffusion

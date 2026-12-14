@@ -554,22 +554,43 @@ def test_ltx_quality_gate_uses_official_eager_defaults(monkeypatch):
     assert captured.sampling.guidance_scale is None
 
 
-_marks = hardware_marks(res={"cuda": ["H100", "B200"]})
+_marks = hardware_marks(res={"cuda": ["H100", "B200"], "rocm": "MI325"})
 _OUTPUT_DIR = Path(os.environ["VLLM_OMNI_QUALITY_OUTPUT_DIR"]) if "VLLM_OMNI_QUALITY_OUTPUT_DIR" in os.environ else None
+
+
+_LOCAL_MODEL_QUALITY_IDS = frozenset(
+    {
+        "fp8_z_image",
+        "fp8_flux",
+        "fp8_flux2_dev_text_encoder",
+        "fp8_ltx2",
+    }
+)
 
 
 def _quality_param(c: QualityTestConfig):
     marks = list(_marks)
     if c.id == "fp8_sensenova_u1":
         marks = hardware_marks(res={"cuda": "H200"})
+    if c.id == "fp8_flux2_dev_text_encoder":
+        # On MI300 CI the pod stops responding while the FP8 arm loads the
+        # 24B text encoder with CPU offload (AMD builds 17607, 17617).
+        marks = list(hardware_marks(res={"cuda": ["H100", "B200"]}))
     if c.id == "fp8_qwen_image":
+        # Disabled everywhere; keep it out of the ROCm selection rather than skipped there.
+        marks = list(hardware_marks(res={"cuda": ["H100", "B200"]}))
         marks.append(
             pytest.mark.skip(reason="Qwen-Image FP8 quality gate temporarily disabled (see CI / issue tracker).")
         )
+    if c.id in _LOCAL_MODEL_QUALITY_IDS:
+        marks.append(pytest.mark.local_model)
+    elif c.id == "fp8_qwen_image":
+        marks.append(pytest.mark.slow)
+    else:
+        marks.append(pytest.mark.full_model)
     return pytest.param(c, id=c.id, marks=marks)
 
 
-@pytest.mark.full_model
 @pytest.mark.diffusion
 @pytest.mark.parametrize(
     "config",

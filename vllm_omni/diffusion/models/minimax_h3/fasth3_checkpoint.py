@@ -19,7 +19,8 @@ from vllm_omni.diffusion.sched.sigma_schedule import DMD2SigmaSchedule
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 
-from .fasth3 import FASTH3_BASE_MODEL
+from .fasth3 import FASTH3_BASE_MODEL, _resolve_dit_attention_backend, _resolve_dit_attention_spec
+from .variant import FASTH3_OMNI, FASTH3_V2, H3Variant
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.data import AttentionSpec, OmniDiffusionConfig
@@ -43,7 +44,7 @@ def _scheduled_vsa_specs(od_config: OmniDiffusionConfig) -> list[tuple[str, Atte
         return []
     specs = []
     for name, profile in schedule.profiles.items():
-        spec, _ = profile.resolve_with_source("self")
+        spec, _ = profile.resolve_with_source("minimax_h3.dit", "self")
         if spec is not None and spec.backend.upper() == "FASTVIDEO_VSA":
             specs.append((name, spec))
     return specs
@@ -100,12 +101,15 @@ class FastH3CheckpointSpec:
     """
 
     name: ClassVar[str] = "FastH3 V2"
+    variant: ClassVar[H3Variant] = FASTH3_V2
     partition: ClassVar[str] = "fl2va"
     transformer_component: ClassVar[str] = "transformer"
     video_shift: ClassVar[float] = 10.0
     vsa_tile_size: ClassVar[int] = 64
     vsa_ref_policy: ClassVar[str | None] = None
     vsa_ref_keep_rate: ClassVar[float | None] = None
+    # The V2 student's VSA gates were trained without adapters; Omni takes ordinary ones.
+    accepts_request_lora: ClassVar[bool] = False
     vsa_sparsity: float = 0.8
 
     @classmethod
@@ -172,17 +176,17 @@ class FastH3CheckpointSpec:
     def check_serving_contract(self, *, partition: str, od_config: OmniDiffusionConfig) -> None:
         if partition != self.partition:
             raise ValueError(f"{self.name} requires --task-type {self.partition}")
-        if od_config.lora_path:
+        if getattr(od_config, "lora_path", None):
             raise ValueError(f"{self.name} is a full checkpoint; additional LoRA adapters are unsupported")
-        attention, _ = od_config.diffusion_attention_config.resolve_with_source("self")
-        if attention is None or attention.backend.upper() != "FASTVIDEO_VSA":
+        attention = _resolve_dit_attention_spec(od_config)
+        if _resolve_dit_attention_backend(od_config) != "FASTVIDEO_VSA":
             raise ValueError(f"{self.name} requires --diffusion-attention-backend FASTVIDEO_VSA")
-        if attention.fastvideo_vsa_topk is not None:
+        if getattr(attention, "fastvideo_vsa_topk", None) is not None:
             raise ValueError(
                 f"{self.name} pins VSA sparsity={self.vsa_sparsity}; remove the fixed fastvideo_vsa_topk override"
             )
-        parallel = od_config.parallel_config
-        if parallel.ring_degree != 1 or parallel.allgather_degree != 1:
+        parallel = getattr(od_config, "parallel_config", None)
+        if any(int(getattr(parallel, key, 1) or 1) != 1 for key in ("ring_degree", "allgather_degree")):
             raise ValueError(f"{self.name} supports local attention or pure Ulysses sequence parallelism")
         check_base_vsa_provider(attention, name=self.name, tile_size=self.vsa_tile_size)
         for name, spec in _scheduled_vsa_specs(od_config):
@@ -204,7 +208,7 @@ class FastH3CheckpointSpec:
                 raise OmniClientError(f"{self.name} step execution does not support custom timesteps or sigmas")
         if sampling.timesteps is not None or sampling.sigmas is not None:
             raise OmniClientError(f"{self.name} does not support custom timesteps or sigmas")
-        if sampling.lora_request is not None and not isinstance(self, FastH3OmniCheckpointSpec):
+        if sampling.lora_request is not None and not self.accepts_request_lora:
             raise OmniClientError(f"{self.name} does not support per-request LoRA adapters")
         steps = sampling.num_inference_steps
         if steps is not None and steps != FASTH3_V2_BASE_SCHEDULE.num_inference_steps:
@@ -226,12 +230,14 @@ class FastH3OmniCheckpointSpec(FastH3CheckpointSpec):
     """Ref2VA PDD release, with frozen components from a pinned native base."""
 
     name: ClassVar[str] = "FastH3 Omni"
+    variant: ClassVar[H3Variant] = FASTH3_OMNI
     partition: ClassVar[str] = "ref2va"
     transformer_component: ClassVar[str] = "transformer_ref"
     video_shift: ClassVar[float] = 12.0
     vsa_tile_size: ClassVar[int] = 128
     vsa_ref_policy: ClassVar[str] = "p2_multi_region"
     vsa_ref_keep_rate: ClassVar[float] = 0.1
+    accepts_request_lora: ClassVar[bool] = True
     vsa_sparsity: float = 0.9
     base_revision: str = ""
 

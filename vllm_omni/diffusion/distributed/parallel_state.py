@@ -610,12 +610,40 @@ def build_ulysses_allgather_rank_groups(
     return ulysses_groups, allgather_groups
 
 
+def validate_hccl_overlap_config(mode: int | None, chunks: int, device: torch.device) -> None:
+    """Reject the A5 AIV/chunking combination before creating communicators."""
+    if type(mode) is not int or mode != 3 or chunks <= 0 or not current_omni_platform.is_npu():
+        return
+    from vllm_omni.platforms.npu import is_a5
+
+    if is_a5(device):
+        raise ValueError(
+            "A5 hccl_expansion_mode=3 (AIV) is not performance-qualified with ulysses_overlap_chunks>0; "
+            "use mode 2 or disable native Ulysses chunking"
+        )
+
+
+def _new_sequence_parallel_group(ranks: list[int], kind: str, mode: int | None):
+    """Apply the selected HCCL engine to both Ulysses and AllGather-KV."""
+    if mode is None:
+        return torch.distributed.new_group(ranks)
+    if type(mode) is not int or mode not in (2, 3) or not current_omni_platform.is_npu():
+        raise ValueError("hccl_expansion_mode requires NPU and mode 2 (AICPU) or 3 (AIV)")
+    import torch_npu
+
+    options = torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options()
+    options.hccl_config = {"hccl_op_expansion_mode": mode}
+    logger.debug("Creating %s HCCL group ranks=%s expansion_mode=%d", kind, ranks, mode)
+    return torch.distributed.new_group(ranks, backend="hccl", pg_options=options)
+
+
 def _set_ulysses_allgather_pg(
     sp_ulysses_degree: int,
     sp_allgather_degree: int,
     rank: int,
     world_size: int,
     sp_group_ranks: list[list[int]] | None,
+    hccl_expansion_mode: int | None = None,
 ) -> tuple[torch.distributed.ProcessGroup, torch.distributed.ProcessGroup, torch.distributed.ProcessGroup]:
     """Build the orthogonal process groups of the Ulysses x AllGather-KV topology.
 
@@ -635,11 +663,11 @@ def _set_ulysses_allgather_pg(
         sp_allgather_degree,
     )
     for ranks in ulysses_groups:
-        group = torch.distributed.new_group(ranks)
+        group = _new_sequence_parallel_group(ranks, "Ulysses", hccl_expansion_mode)
         if rank in ranks:
             ulysses_pg = group
     for ranks in allgather_groups:
-        group = torch.distributed.new_group(ranks)
+        group = _new_sequence_parallel_group(ranks, "AllGather-KV", hccl_expansion_mode)
         if rank in ranks:
             allgather_pg = group
     for singleton_rank in range(world_size):
@@ -659,6 +687,7 @@ def set_seq_parallel_pg(
     use_ulysses_low: bool = True,
     sp_group_ranks: list[list[int]] | None = None,
     sp_allgather_degree: int = 1,
+    hccl_expansion_mode: int | None = None,
 ) -> tuple[torch.distributed.ProcessGroup, torch.distributed.ProcessGroup, torch.distributed.ProcessGroup]:
     """
     Initialize Ulysses, Ring, and AllGather-KV process groups.
@@ -718,6 +747,7 @@ def set_seq_parallel_pg(
                 rank=rank,
                 world_size=world_size,
                 sp_group_ranks=sp_group_ranks,
+                hccl_expansion_mode=hccl_expansion_mode,
             )
 
         sp_size = sp_allgather_degree
@@ -728,7 +758,7 @@ def set_seq_parallel_pg(
 
         ulysses_pg = ring_pg = allgather_pg = None
         for group_ranks in sp_group_ranks:
-            group = torch.distributed.new_group(group_ranks)
+            group = _new_sequence_parallel_group(group_ranks, "AllGather-KV", hccl_expansion_mode)
             if rank in group_ranks:
                 allgather_pg = group
         for singleton_rank in range(world_size):
@@ -773,7 +803,7 @@ def set_seq_parallel_pg(
                 # Ulysses groups are contiguous chunks; Ring groups are strided.
                 for i in range(num_ulysses_pgs):
                     ulysses_ranks = group_ranks[i * sp_ulysses_degree : (i + 1) * sp_ulysses_degree]
-                    group = torch.distributed.new_group(ulysses_ranks)
+                    group = _new_sequence_parallel_group(ulysses_ranks, "Ulysses", hccl_expansion_mode)
                     if rank in ulysses_ranks:
                         ulysses_pg = group
                         local_ulysses = list(ulysses_ranks)
@@ -793,7 +823,7 @@ def set_seq_parallel_pg(
                         local_ring = list(ring_ranks)
                 for i in range(num_ulysses_pgs):
                     ulysses_ranks = group_ranks[i::num_ulysses_pgs]
-                    group = torch.distributed.new_group(ulysses_ranks)
+                    group = _new_sequence_parallel_group(ulysses_ranks, "Ulysses", hccl_expansion_mode)
                     if rank in ulysses_ranks:
                         ulysses_pg = group
                         local_ulysses = list(ulysses_ranks)
@@ -816,7 +846,7 @@ def set_seq_parallel_pg(
                             (i + 1) * sp_ulysses_degree + offset,
                         )
                     )
-                    group = torch.distributed.new_group(ulysses_ranks)
+                    group = _new_sequence_parallel_group(ulysses_ranks, "Ulysses", hccl_expansion_mode)
                     if rank in ulysses_ranks:
                         ulysses_pg = group
 
@@ -837,7 +867,7 @@ def set_seq_parallel_pg(
 
                 for i in range(num_ulysses_pgs):
                     ulysses_ranks = list(range(i + offset, sp_size + offset, num_ulysses_pgs))
-                    group = torch.distributed.new_group(ulysses_ranks)
+                    group = _new_sequence_parallel_group(ulysses_ranks, "Ulysses", hccl_expansion_mode)
                     if rank in ulysses_ranks:
                         ulysses_pg = group
 
@@ -862,7 +892,9 @@ def _initialize_model_parallel(
     fully_shard_degree: int = 1,
     enable_expert_parallel: bool = False,
     use_hsdp: bool = False,
+    hsdp_data_parallel: bool = False,
     backend: str | None = None,
+    hccl_expansion_mode: int | None = None,
 ) -> None:
     global _FS, _HSDP_REPLICATE
 
@@ -944,18 +976,33 @@ def _initialize_model_parallel(
     non_dp_size = cfg_parallel_size * sequence_parallel_size * pipeline_parallel_size * tensor_parallel_size
     if world_size % non_dp_size != 0:
         raise ValueError(f"WORLD size ({world_size}) must be divisible by non-DP parallel size ({non_dp_size})")
+    if hsdp_data_parallel and not use_hsdp:
+        raise ValueError("hsdp_data_parallel requires use_hsdp=True")
     if use_hsdp:
-        if data_parallel_size not in (None, 1):
-            raise ValueError("HSDP (FSDP2) requires data_parallel_size to be 1")
-        if non_dp_size not in (1, world_size):
-            raise ValueError(f"HSDP non-DP parallel size must be 1 or WORLD size ({world_size}), but got {non_dp_size}")
+        if hsdp_data_parallel:
+            if non_dp_size != 1:
+                raise ValueError(
+                    "HSDP data-parallel requests require tensor, sequence, pipeline, and CFG parallel sizes to all be 1"
+                )
+            if data_parallel_size not in (None, 1, world_size):
+                raise ValueError(
+                    f"HSDP data-parallel request size must be WORLD size ({world_size}), but got {data_parallel_size}"
+                )
+            data_parallel_size = world_size
+        else:
+            if data_parallel_size not in (None, 1):
+                raise ValueError("HSDP (FSDP2) requires data_parallel_size to be 1")
+            if non_dp_size not in (1, world_size):
+                raise ValueError(
+                    f"HSDP non-DP parallel size must be 1 or WORLD size ({world_size}), but got {non_dp_size}"
+                )
+            data_parallel_size = 1
         if fully_shard_degree <= 0:
             raise ValueError(f"fully_shard_degree must be positive, got {fully_shard_degree}")
         if world_size % fully_shard_degree != 0:
             raise ValueError(
                 f"WORLD size ({world_size}) must be divisible by fully_shard_degree ({fully_shard_degree})"
             )
-        data_parallel_size = 1
     else:
         inferred_data_parallel_size = world_size // non_dp_size
         if data_parallel_size is not None and data_parallel_size != inferred_data_parallel_size:
@@ -975,7 +1022,7 @@ def _initialize_model_parallel(
     )
 
     def get_rank_groups(token: str) -> list[list[int]]:
-        if use_hsdp and non_dp_size == 1:
+        if use_hsdp and not hsdp_data_parallel and non_dp_size == 1:
             return [[rank] for rank in range(world_size)]
         return rank_generator.get_ranks(token)
 
@@ -995,7 +1042,23 @@ def _initialize_model_parallel(
         backend=backend,
         parallel_mode="data",
     )
-    vllm_parallel_state._DP = _DP
+    if hsdp_data_parallel:
+        # Omni uses the all-rank DP group above to select a different request
+        # on each HSDP rank. vLLM model layers must see singleton DP groups so
+        # they construct full, unpartitioned parameters for HSDP to shard.
+        vllm_parallel_state._DP = init_model_parallel_group(
+            group_ranks=[[rank] for rank in range(world_size)],
+            local_rank=get_world_group().local_rank,
+            backend=backend,
+            parallel_mode="data",
+        )
+        if get_world_group().rank_in_group == 0:
+            logger.info(
+                "HSDP rank-local requests: Omni request DP size=%d, vLLM model-layout DP size=1",
+                world_size,
+            )
+    else:
+        vllm_parallel_state._DP = _DP
 
     global _CFG
     assert _CFG is None, "classifier_free_guidance group is already initialized"
@@ -1024,6 +1087,7 @@ def _initialize_model_parallel(
         rank=get_world_group().rank_in_group,
         world_size=world_size,
         sp_group_ranks=sp_group_ranks,
+        hccl_expansion_mode=hccl_expansion_mode,
     )
     _SP = init_model_parallel_group(  # type: ignore[assignment]
         group_ranks=sp_group_ranks,
@@ -1123,7 +1187,9 @@ def initialize_model_parallel(
     fully_shard_degree: int = 1,
     enable_expert_parallel: bool = False,
     use_hsdp: bool = False,
+    hsdp_data_parallel: bool = False,
     backend: str | None = None,
+    hccl_expansion_mode: int | None = None,
 ) -> None:
     """Atomically initialize diffusion parallel groups.
 
@@ -1161,7 +1227,9 @@ def initialize_model_parallel(
             fully_shard_degree=fully_shard_degree,
             enable_expert_parallel=enable_expert_parallel,
             use_hsdp=use_hsdp,
+            hsdp_data_parallel=hsdp_data_parallel,
             backend=backend,
+            hccl_expansion_mode=hccl_expansion_mode,
         )
     except BaseException:
         destroy_model_parallel()

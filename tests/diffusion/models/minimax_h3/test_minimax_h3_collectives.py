@@ -1,22 +1,43 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import ast
+import inspect
 import os
 import time
+from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from PIL import Image
 
 from tests.helpers.mark import hardware_test
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
+_OBJECT_COLLECTIVE_NAMES = frozenset(
+    {
+        "all_gather_object",
+        "broadcast_object_list",
+        "gather_object",
+        "recv_object_list",
+        "scatter_object_list",
+        "send_object_list",
+    }
+)
+
 
 def _collective_worker(rank, rendezvous, backend):
+    from vllm_omni.diffusion.cache.prompt_embed_cache import (
+        install_prompt_embed_cache,
+        new_prompt_embed_cache_stats,
+        track_prompt_embed_cache_stats,
+    )
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as module
     from vllm_omni.errors import OmniClientError
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -32,6 +53,7 @@ def _collective_worker(rank, rendezvous, backend):
     )
     try:
         module._dit_rank_world = lambda: (dist.group.WORLD, rank, 2)
+        module._dit_cpu_rank_world = lambda: (dist.group.WORLD, rank, 2)
 
         class VisualCodec:
             fail = False
@@ -66,7 +88,7 @@ def _collective_worker(rank, rendezvous, backend):
         model = object.__new__(module.MiniMaxH3Pipeline)
         torch.nn.Module.__init__(model)
         model.device = device
-        model.od_config = SimpleNamespace(enable_layerwise_offload=False)
+        model.od_config = SimpleNamespace(diffusion_offload_config=None, enable_layerwise_offload=False)
         model.video_vae = VisualCodec()
         model.audio_vae = AudioCodec()
         model.partition = "combined"
@@ -78,7 +100,11 @@ def _collective_worker(rank, rendezvous, backend):
         model.processor = SimpleNamespace(image_processor=SimpleNamespace(merge_size=2))
         model.tokenizer = lambda text, **kwargs: {"input_ids": [1, 2, 3]}
 
+        encoder_calls = 0
+
         def encode_text(ids, kwargs):
+            nonlocal encoder_calls
+            encoder_calls += 1
             assert ids.tolist() == [1, 2, 3]
             assert not kwargs
             hidden = torch.ones(3, 5120, device=device, dtype=torch.bfloat16)
@@ -89,10 +115,32 @@ def _collective_worker(rank, rendezvous, backend):
         sampling = OmniDiffusionSamplingParams(
             height=32, width=32, num_frames=96, extra_args={"task": "t2va", "aspect_ratio": "1:1"}
         )
-        text_conditioning, window_text = model._prepare_local_conditioning({"prompt": "test"}, sampling)
-        assert window_text is None
-        torch.testing.assert_close(text_conditioning.hidden_states, torch.full_like(text_conditioning.hidden_states, 2))
-        assert text_conditioning.visual_condition is None
+        cache = install_prompt_embed_cache(model)
+        assert cache is not None
+        bypass_cache = False
+        model._text_encoder_uses_distributed_layerwise_offload = lambda: bypass_cache
+        for expected in ("misses", "hits", "hits", "bypassed"):
+            bypass_cache = expected == "bypassed"
+            stats = new_prompt_embed_cache_stats()
+            with track_prompt_embed_cache_stats(stats):
+                text_conditioning, window_text = model._prepare_local_conditioning({"prompt": "test"}, sampling)
+            assert window_text is None
+            torch.testing.assert_close(
+                text_conditioning.hidden_states, torch.full_like(text_conditioning.hidden_states, 2)
+            )
+            assert text_conditioning.visual_condition is None
+            assert stats == {name: int(rank == 0 and name == expected) for name in stats}
+        assert encoder_calls == 2
+        assert cache.stats()["size"] == int(rank == 0)
+
+        def fail_tokenizer(*args, **kwargs):
+            raise OmniClientError("tokenizer failed on rank 0")
+
+        bypass_cache = False
+        model.tokenizer = fail_tokenizer
+        with pytest.raises(OmniClientError, match="tokenizer failed on rank 0"):
+            model._prepare_local_conditioning({"prompt": "new prompt"}, sampling)
+        assert encoder_calls == 2
 
         media = (
             MiniMaxH3EncoderMediaInput(
@@ -146,6 +194,209 @@ def _run_collectives(tmp_path, backend):
 @pytest.mark.cpu
 def test_two_rank_conditioning_and_errors_gloo(tmp_path):
     _run_collectives(tmp_path, "gloo")
+
+
+@pytest.mark.cpu
+def test_prompt_embed_cache_key_covers_reference_contents():
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as module
+
+    image = Image.new("RGB", (32, 32), "red")
+    frames = np.zeros((4, 32, 32, 3), dtype=np.uint8)
+    media = module.MiniMaxH3EncoderMediaInput(
+        task="ref2va", height=32, width=32, num_frames=107, latent_t=32, audio_t=178
+    )
+    prepared = module.PreparedEncoderInputs(
+        prompt="test",
+        media=media,
+        images=[image],
+        qwen_videos=[(frames, {})],
+        video_timestamps=[[1.0]],
+        condition_labels=[("image", 1), ("video", 1)],
+    )
+    key = module.MiniMaxH3Pipeline._prompt_embed_cache_key
+    assert key(prepared) == key(replace(prepared, images=[image.copy()], qwen_videos=[(frames.copy(), {})]))
+    assert key(prepared) != key(replace(prepared, prompt="other"))
+    assert key(prepared) != key(replace(prepared, media=replace(media, task="fl2va")))
+    assert key(prepared) != key(replace(prepared, images=[Image.new("RGB", image.size, "blue")]))
+    assert key(prepared) != key(replace(prepared, qwen_videos=[(np.ones_like(frames), {})]))
+    assert key(prepared) != key(replace(prepared, video_timestamps=[[1.5]]))
+    assert key(prepared) != key(replace(prepared, condition_labels=list(reversed(prepared.condition_labels))))
+
+
+@pytest.mark.cpu
+def test_object_collectives_use_the_cpu_group_and_tensor_collectives_keep_the_device_group(monkeypatch):
+    """Object collectives must not run on the device (HCCL) group.
+
+    ``broadcast_object_list`` and ``all_gather_object`` serialize the payload
+    and run collectives over Python objects. On a device group they allocate
+    device buffers and drive the device backend, which is what fails with
+    ``EI0006 Communication_Error_Get_Socket`` on ``HcclBroadcast`` when the
+    device backend has to cross an interconnect domain (issue #10645). The
+    payload has to travel host-side over the gloo group instead.
+
+    The tensor broadcasts are the opposite case: they move device tensors and
+    have to stay on the device group. Both directions are pinned here, so a
+    later change cannot swap them.
+
+    Every object-collective site of the pipeline is driven, so a later partial
+    revert of one of them is caught: the rank-0 failure broadcast, the media
+    input distribution, the media conditioning broadcast, the local-media
+    error-status gather and the local-conditioning header broadcast.
+    """
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as module
+
+    device_group = object()
+    cpu_group = object()
+    world = SimpleNamespace(device_group=device_group, cpu_group=cpu_group)
+    monkeypatch.setattr(module, "get_world_group", lambda: world)
+
+    object_groups: list[object] = []
+    tensor_groups: list[object] = []
+    rank = 0
+
+    class _StopAtObjectCollectiveError(Exception):
+        """Stops a driven method right after its object collective."""
+
+    def fake_broadcast_object_list(obj_list, src=0, group=None, **kwargs):
+        object_groups.append(group)
+        raise _StopAtObjectCollectiveError
+
+    def fake_all_gather_object(output_list, obj, group=None, **kwargs):
+        object_groups.append(group)
+        raise _StopAtObjectCollectiveError
+
+    def fake_broadcast(tensor, src=0, group=None, **kwargs):
+        tensor_groups.append(group)
+
+    monkeypatch.setattr(module.dist, "broadcast_object_list", fake_broadcast_object_list)
+    monkeypatch.setattr(module.dist, "all_gather_object", fake_all_gather_object)
+    monkeypatch.setattr(module.dist, "broadcast", fake_broadcast)
+    monkeypatch.setattr(module.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(module.dist, "get_rank", lambda group: rank)
+    monkeypatch.setattr(module.dist, "get_world_size", lambda group: 2)
+
+    model = object.__new__(module.MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(model)
+    model.device = torch.device("cpu")
+    model.video_vae = SimpleNamespace(is_distributed_enabled=lambda: False)
+    model.audio_vae = SimpleNamespace()
+    model._broadcast_media_conditioning = lambda conditioning: conditioning
+    monkeypatch.setattr(module, "encode_media", lambda media, **kwargs: SimpleNamespace())
+
+    def drive(call):
+        with pytest.raises(_StopAtObjectCollectiveError):
+            call()
+
+    drive(lambda: module._broadcast_rank0_result(None, None))
+    # The media input distribution.
+    media = SimpleNamespace(to_mm_tensors=lambda: [], to_metadata=lambda: {})
+    drive(lambda: model._distribute_media_inputs(media))
+    # The media conditioning broadcast.
+    conditioning = module.MiniMaxH3EncoderMediaConditioning(
+        task="t2va", height=1, width=1, num_frames=1, latent_t=1, audio_t=1
+    )
+    drive(lambda: module.MiniMaxH3Pipeline._broadcast_media_conditioning(model, conditioning))
+    # The local-media error-status gather.
+    drive(lambda: model._encode_local_media(object()))
+    rank = 1
+    sampling = SimpleNamespace(extra_args={})
+    drive(lambda: model._prepare_local_conditioning(None, sampling))
+    rank = 0
+
+    # The tensor broadcasts move device tensors and stay on the device group.
+    module._broadcast_tensor(torch.ones(2, 3), dtype=torch.float32, device=torch.device("cpu"))
+
+    assert object_groups == [cpu_group] * 5
+    assert tensor_groups == [device_group, device_group]
+    assert device_group not in object_groups
+    assert cpu_group not in tensor_groups
+
+
+def _is_object_collective(node: ast.Call) -> bool:
+    """Whether ``node`` calls a ``torch.distributed`` object collective."""
+    func = node.func
+    if not isinstance(func, ast.Attribute) or func.attr not in _OBJECT_COLLECTIVE_NAMES:
+        return False
+    owner = func.value
+    if isinstance(owner, ast.Name):
+        return owner.id == "dist"
+    return (
+        isinstance(owner, ast.Attribute)
+        and owner.attr == "distributed"
+        and isinstance(owner.value, ast.Name)
+        and owner.value.id == "torch"
+    )
+
+
+def _object_collective_calls(source: str) -> list[tuple[ast.AST, ast.Call]]:
+    """Pair every object-collective call of ``source`` with its enclosing scope."""
+    calls: list[tuple[ast.AST, ast.Call]] = []
+    scope: list[ast.AST] = []
+
+    class _Visitor(ast.NodeVisitor):
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            scope.append(node)
+            self.generic_visit(node)
+            scope.pop()
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            scope.append(node)
+            self.generic_visit(node)
+            scope.pop()
+
+        def visit_Call(self, node: ast.Call) -> None:
+            if _is_object_collective(node):
+                calls.append((scope[-1] if scope else node, node))
+            self.generic_visit(node)
+
+    _Visitor().visit(ast.parse(source))
+    return calls
+
+
+def _group_names_bound_by(function: ast.AST, helper: str) -> set[str]:
+    """Return the names that ``function`` binds from the ``helper`` group view."""
+    names: set[str] = set()
+    for node in ast.walk(function):
+        if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Call):
+            continue
+        value = node.value
+        if not (isinstance(value.func, ast.Name) and value.func.id == helper):
+            continue
+        for target in node.targets:
+            elements = target.elts if isinstance(target, ast.Tuple) else [target]
+            for element in elements:
+                if isinstance(element, ast.Name):
+                    names.add(element.id)
+    return names
+
+
+@pytest.mark.cpu
+def test_every_object_collective_of_the_pipeline_takes_the_cpu_group():
+    """No object collective of the pipeline may run on the device group.
+
+    The behavioural case above drives the five object collectives that exist
+    today, so a later partial revert of one of them is caught. It cannot
+    catch a *new* object collective, because a new site is not driven by that
+    case. This case reads the module source instead: every object-collective
+    call has to take its group from ``_dit_cpu_rank_world()``, so a new site
+    on the device group fails the case until it is routed host-side. Both
+    spellings of the call are covered: ``dist.<name>`` and
+    ``torch.distributed.<name>``.
+    """
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as module
+
+    calls = _object_collective_calls(inspect.getsource(module))
+    assert calls, "the pipeline has no object collective to check"
+    for scope, call in calls:
+        name = getattr(scope, "name", "<module>")
+        group = next((keyword.value for keyword in call.keywords if keyword.arg == "group"), None)
+        assert isinstance(group, ast.Name), (
+            f"{name}: the object collective has to pass a group name that is bound in this scope"
+        )
+        cpu_names = _group_names_bound_by(scope, "_dit_cpu_rank_world")
+        device_names = _group_names_bound_by(scope, "_dit_rank_world")
+        assert group.id in cpu_names, f"{name}: {group.id} does not come from the CPU group view"
+        assert group.id not in device_names, f"{name}: {group.id} also comes from the device group view"
 
 
 @hardware_test(res={"cuda": "L4"}, num_cards=2)

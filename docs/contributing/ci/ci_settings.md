@@ -4,6 +4,52 @@ This document describes **where** Buildkite YAML lives in the repo, **how each p
 
 For CI levels (L1–L5) and triggers, see [Test System Overview](./test_system_overview.md). For test authoring, see [Test Writing Guide](./test_writing_guide.md). For running tests locally or replaying CI jobs, see [Test Execution Guide](./test_execution_guide.md).
 
+## Run one CUDA or NPU job from a PR comment
+
+In the PR conversation, a commenter trusted by Buildkite can post
+`/ci-cuda Simple Test` or `/ci-npu ready-platforms-test`. Use the exact YAML
+`key` or `label` of a command step in CUDA ready, merge, nightly, or weekly,
+or in NPU ready or nightly. Use one command on one line. Matching is
+case-sensitive. If a label is shared across tiers, prefix it with the tier,
+as in `/ci-cuda ready/Omni · Qwen3-Omni Test`. Scheduled-only steps and steps
+that require other test jobs are rejected.
+
+The comment build runs the selected step for the PR commit, including its CI
+image prerequisite. The uploader skips the label and changed-file filters for
+this build and uploads one test step. If that step uses automatic sharding,
+the same shard planner determines how many parallel jobs to run. Each shard
+keeps the step's timeout and hardware configuration. NPU builds only the image
+used by the selected job. Both pipelines continue to handle their regular triggers.
+
+In each existing pipeline's GitHub settings, use Code trigger mode and enable
+**Build on new pull request comment** with **contains** matching. Set the CUDA
+command word to `/ci-cuda` and the NPU command word to `/ci-npu` so a comment
+selects one platform.
+Enable **Issue comments** and **Pull requests** on the GitHub webhook. To allow
+multiple targeted runs on one PR head, disable **Skip when pull request has
+existing build for commit and branch**. The existing bootstrap reads the
+original webhook body from Buildkite build metadata for `issue_comment` events.
+
+Before enabling the comment trigger, switch off **Update commit statuses** for
+each pipeline and add a top-level `notify` block to its existing Buildkite
+Steps editor. Keep the existing upload step and the current status context for
+regular runs. For NPU, use its existing context and append `-comment` for the
+comment context. For CUDA, use the following configuration.
+
+```yaml
+notify:
+  - github_commit_status:
+      context: buildkite/vllm-omni
+    if: build.source_event != "issue_comment"
+  - github_commit_status:
+      context: buildkite/vllm-omni-comment
+    if: build.source_event == "issue_comment"
+```
+
+[Buildkite GitHub settings](https://buildkite.com/docs/pipelines/source-control/github#running-builds-on-additional-github-events)
+· [Buildkite webhook metadata](https://buildkite.com/docs/pipelines/configure/build-meta-data#buildkitewebhook)
+· [GitHub commit status settings](https://buildkite.com/docs/pipelines/source-control/github#customizing-commit-statuses)
+
 ## Directory layout
 
 Canonical layout (prefer these paths for new changes):
@@ -153,7 +199,7 @@ Canonical layout (prefer these paths for new changes):
     - A5: `a5_npu_2`, `a5_npu_4`, `a5_npu_8`, `a5_npu_16`
     - 310P: `310p_npu_1`, `310p_npu_2`, `310p_npu_4`
 
-    **Path filter in YAML:** same `source_file_dependencies` presets as CUDA, on **L4** leaf jobs in `test-npu-nightly.yml`. Filtering applies on the PR `nightly-test` label; a release line (`main` or `release/vX.Y.Z`) + `NIGHTLY=1` keeps every job. If no job-key prefix matches, a change to the pipeline YAML being uploaded, or to any path under `source_filter_fallback`, keeps every job in that upload. See [Step filtering](#step-filtering).
+    **Path filter in YAML:** NPU reuses the shared `source_file_dependencies` presets and composes `ci_npu`. Files that exist only on NPU go in an NPU key that aliases the shared preset with a YAML anchor. The NPU step lists that key and `ci_npu`. CUDA jobs keep the shared preset, so those files do not select them. Filtering applies to **L2 E2E Test** jobs in `test-npu-ready.yml` on PRs labeled `ready` and `npu-test`, and to **L4** leaf jobs in `test-npu-nightly.yml` on PRs labeled `nightly-test`. A release line (`main` or `release/vX.Y.Z`) with `NIGHTLY=1` keeps every nightly job. If no job-key prefix matches, a change to the pipeline YAML being uploaded or to any path under `source_filter_fallback` keeps every job in that upload. See [Step filtering](#step-filtering).
 
     **Conventions**
 
@@ -164,7 +210,7 @@ Canonical layout (prefer these paths for new changes):
 
     1. Edit `test-npu-ready.yml` (L2) or `test-npu-nightly.yml` (L4).
     2. Add a step with `mirror_hardwares` (add a new preset in `ci_mirror_hardwares.yml` first if needed).
-    3. Set `commands` to your pytest file and markers. For L4, set `source_file_dependencies` to a job key from `ci_source_file_dependencies.yml` that aliases the model anchor and lists that pytest file.
+    3. Set `commands` to your pytest file and markers. For L2 E2E Test and L4 jobs, set `source_file_dependencies` to a job key from `ci_source_file_dependencies.yml` that aliases the model anchor and lists that pytest file. Put NPU-only paths in an NPU key that aliases the shared preset, then list that NPU key and `ci_npu` on the NPU step.
     4. Dry-run:
 
     ```bash
@@ -247,7 +293,7 @@ Canonical layout (prefer these paths for new changes):
 
     **Upload:** `buildkite-agent pipeline upload` (no `upload_pipeline.py` mirror expansion).
 
-    **Hardware in YAML:** inline `agents.queue` (for example `intel-gpu-omni`) on each step.
+    **Hardware in YAML:** inline `agents.queue` (for example `intel-gpu-omni`) on each step; the pr steps also pin `agents.cards` (`"1"` or `"2"`, matching the agents' `cards=N` tag).
 
     **Adding a job**
 
@@ -624,71 +670,35 @@ E2E model jobs stay one job. A hung command is bounded only by `timeout_in_minut
 ### Policy
 
 - **Always uploaded** (no key): L2 **Simple Test** except **Simple · ROCm R2-01 Collection Count**, plus L2/L3 groups outside **E2E Test** (Diffusion unit tests, Engine/Model Executor, Distributed, Custom Pipeline, Entrypoints on L2, LoRA / Entrypoints on L3).
-- **Diff-gated**: every **E2E Test** leaf job in L2/L3, the L2 **Simple · ROCm R2-01 Collection Count** check (it runs the exact collection guard of the non-blocking AMD READY R2-01 job), L4 nightly leaf jobs (CUDA and NPU), and L5 weekly jobs whose `if` includes the `weekly-test` label (Reliability / Perf). Jobs gated only by `WEEKLY=1`, `NON_CRITICAL=1`, or the nightly **Simple · CPU Coverage Test** (`NIGHTLY=1`) have no `source_file_dependencies`. Registry layout: YAML anchors group model code and shared runtime dependencies. Job keys alias the relevant anchors and **also** list the scripts that job runs (pytest files, `run_cov_split.sh --offline` / `--online` targets, example README runners). Feature keys stay cross-cutting. A **group** may define the key instead; the whole group drops if no prefix matches.
+- **Diff-gated**: every **E2E Test** leaf job in L2/L3, the L2 **Simple · ROCm R2-01 Collection Count** check (it runs the exact collection guard of the AMD READY R2-01 job), L4 nightly leaf jobs (CUDA and NPU), and L5 weekly jobs whose `if` includes the `weekly-test` label (Reliability / Perf). Jobs gated only by `WEEKLY=1`, `NON_CRITICAL=1`, or the nightly **Simple · CPU Coverage Test** (`NIGHTLY=1`) have no `source_file_dependencies`. Registry layout: YAML anchors group model code and shared runtime dependencies. Job keys alias the relevant anchors and **also** list the scripts that job runs (pytest files, `run_cov_split.sh --offline` / `--online` targets, example README runners). Feature keys stay cross-cutting. A **group** may define the key instead; the whole group drops if no prefix matches.
 
-Model accuracy and performance jobs compose dependencies by responsibility:
+Nightly model evaluations combine the model's own files with shared execution,
+test infrastructure and platform dependencies. For example, a change to
+`vllm_omni/metrics/utils.py` affects output handling in the stage pool. Even
+when the same PR changes Qwen3-Omni model code, the other evaluations remain
+selected through `runtime_common`. A change confined to Qwen3-Omni model code
+does not select unrelated model evaluations.
 
-| Layer | Registry definitions | Selection responsibility |
-| --- | --- | --- |
-| Model | Model anchors and each job's scripts | Model code, deployment profiles, datasets, and the test or benchmark entrypoint. |
-| Shared runtime | `runtime_common`, `omni_runtime`, `diffusion_runtime` anchors | Stage lifecycle, serving and data contracts; AR scheduling and runners; or shared diffusion execution. Include package entrypoints and their eager imports when replacing directory prefixes. Shared diffusion prefixes exclude `diffusion/models/` so editing one model does not select every model. |
-| Measurement | `serving_benchmark`, `accuracy_tests`, `perf_tests`, and speech data anchors | Select the jobs that consume the changed benchmark client, evaluator, or dataset. HunyuanImage3 performance uses the separate `benchmarks/diffusion/` client. |
-| Test infrastructure | `test_infrastructure` anchor | Shared fixtures, hardware marks, runtime helpers, and test configuration. |
-| Platform environment | `ci_cuda`, `ci_npu`, `ci_rocm` keys, each including `ci_common` | Build inputs, platform dispatch, CI images, requirements, and the corresponding nightly YAML. |
-| Runner capability | `omni_gpu_v1_runtime`, `omni_npu_workers`, `omni_v2_runtime`, `npu_omni_v2_worker` keys | Select only the jobs that use those workers. A platform environment does not imply AR V1 or V2 execution. |
+| Dependency group | Consumers |
+| --- | --- |
+| `runtime_common` | Shared engine, stage lifecycle, output handling, configuration and serving |
+| `omni_runtime` | AR and generation jobs on CUDA, ROCm and NPU, including shared MRv2 workers and prefix cache |
+| `diffusion_runtime` | Diffusion execution across model families |
+| `omni_gpu_workers`, `omni_npu_workers` | GPU worker entrypoints or Ascend workers and the NPU n-gram adapter |
+| `ci_cuda`, `ci_npu`, `ci_rocm` | Platform builds, requirements and platform code |
+| `test_infrastructure`, `accuracy_tests`, `perf_tests`, `serving_benchmark` | Fixtures, evaluation helpers and benchmark clients |
 
-The three nightly files compose their model evaluation keys with their platform
-environment. Speech jobs also compose their worker dependencies. CUDA Qwen3-Omni,
-Qwen3-TTS, and MiniCPM evaluations include the shared V2/prefix-cache key.
-MiniCPM's CUDA deployment also has a V1 Talker. MiniCPM NPU evaluations,
-including the A3 two-card job, compose the shared V2 key and Ascend V2 adapter.
-Qwen3-TTS's default NPU deployment also uses MRv2 and composes both keys;
-Qwen3-Omni NPU and ROCm nightly speech evaluations retain V1. NPU worker
-capabilities include the shared `worker/talker_multiframe.py` and NPU-specific
-`talker_narrow_replay.py` paths. Diffusion jobs do not inherit AR workers.
-Eager imports follow the same ownership: `worker_v2/mooncake_capture.py` belongs
-to shared V2 execution, while `worker_v2/ngram_adapter.py` belongs to the NPU V2
-adapter that imports it.
-The same shared runtime anchors protect the existing CUDA model E2E jobs on
-READY/MERGE without adding accuracy or performance tooling to those jobs.
-The CUDA weekly L4 invalid-parameter suite composes both runtime anchors,
-test infrastructure and the worker capabilities used by its deployments:
-Qwen3-TTS uses MRv2, Higgs Audio V3 and Audex TTA use V1, and Stable Audio uses
-diffusion. Its model-specific speech adapters remain direct dependencies.
-The CUDA weekly Qwen3-TTS group explicitly composes the V2 capability selected
-by its CI runner override. AMD's word-timestamp job retains the default ROCm V1
-profile unless an explicit override selects V2. AMD bootstrap source-filters
-only the nightly group in combined uploads and preserves weekly groups intact;
-the weekly metadata probes do not change that admission policy.
+HunyuanImage3 performance jobs share a key for AR + DiT and DiT-only cases,
+so the key includes both execution paths. Keep model directories out of
+shared runtime groups. Directory entries use path prefixes such as
+`vllm_omni/benchmarks/duplex/`. The filter does not expand shell globs.
 
-CI routing metadata (`ci_source_file_dependencies.yml`, `upload_pipeline.py`,
-and `ci_conditions.py`) is validated by CPU routing tests and is excluded from
-`ci_common`. A registry edit accompanying model code retains that model's
-evaluation selection instead of selecting every platform's model evaluations.
-AMD's existing routing-only fallback still keeps the full admitted nightly for
-registry-only or uploader-only changes; a matching model change disables that
-fallback and narrows selection to the model's consumers.
+The uploaded pipeline file participates in fallback. A matching model change
+can disable fallback, so include a second model path when testing direct
+dependencies. Scheduled full uploads retain all jobs. In combined AMD uploads
+only the nightly group is source-filtered. Selecting a job does not change its
+commands or add workloads.
 
-These are direct dependencies. For example, a diff containing both
-`tests/helpers/runtime.py` and Qwen3 model code retains the other models'
-evaluation jobs even when the Qwen3 match disables fallback. Common runtime
-changes also retain the existing CUDA Qwen3 duplex evaluations. Relevant labeled
-PRs can therefore run more jobs and consume more CI time. Job commands, resource
-requirements, workloads, and numerical baselines remain unchanged; selecting a
-job does not add a cache-hit workload or exercise every deployment override.
-Scheduled full uploads still keep every job.
-
-Dependency values are exact files or directory prefixes, not glob patterns.
-Use `vllm_omni/benchmarks/duplex/`, not a suffix such as `duplex/**`.
-Routing regressions in `tests/buildkite/test_model_source_dependencies.py` and
-`test_qwen3_omni_source_dependencies.py` discover families from the live pipelines,
-cover mixed-model diffs, and check platform/runner isolation without pinning job
-counts. `tests/buildkite/conftest.py` owns their CPU-only platform fixture;
-`source_dependency_helpers.py` loads pipelines and applies production platform
-filters, including the AMD wrapper. Run isolated CPU checks with
-`pytest --confcutdir=tests/buildkite tests/buildkite/` to exclude model fixtures.
-Package-entry regressions exercise function, performance, coverage and weekly
-consumers affected by shared dependency extraction.
 
 ### YAML examples
 

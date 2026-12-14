@@ -16,12 +16,17 @@ from vllm_omni.config import OmniModelConfig
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
 from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
 from vllm.sampling_params import SamplingParams
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
 from vllm.v1.engine import EngineCoreOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, SlidingWindowSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
+
+# Upstream #61452 moved the allocation policy out of KVCacheSpecs: the group
+# now carries the manager explicitly (the window reach lives in
+# ``SlidingWindowManager.Params``), and ``Scheduler.__init__`` reads
+# ``group.prefix_replay_tokens`` off every group.
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
 # isort: on
 
@@ -69,28 +74,31 @@ def make_engine_duplex_scheduler(
     )
     num_blocks = DUPLEX_MAX_NUM_SEQS * (max_model_len // DUPLEX_BLOCK_SIZE + 2)
     vllm_config.cache_config.num_gpu_blocks = num_blocks
-    spec = SlidingWindowSpec(
+    spec = AttentionSpec(
         block_size=DUPLEX_BLOCK_SIZE,
         num_kv_heads=2,
         head_size=32,
         dtype=torch.float16,
-        sliding_window=sliding_window,
     )
+    layer = SlidingWindowManager.layer_config(spec, sliding_window=sliding_window)
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(["layers.0.attn"], spec)],
+        kv_cache_groups=[
+            KVCacheGroup(
+                dict.fromkeys(["layers.0.attn"], layer.spec),
+                layer.manager_config,
+                layer.spec.block_size,
+                layer.spec.dcp_sharded,
+            )
+        ],
     )
-    # vLLM fills in its built-in KV managers only while the spec registry is
-    # empty, and a test module may already have imported a model package that
-    # registers its own spec. Registering the built-ins again is idempotent.
-    register_all_kvcache_specs(vllm_config)
     return OmniARScheduler(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=DUPLEX_BLOCK_SIZE,
-        log_stats=False,
+        collect_stats=False,
     )
 
 
@@ -134,7 +142,6 @@ def engine_step(sched: OmniARScheduler) -> tuple[dict[str, int], dict[str, Engin
         sampled_token_ids.append([3])
     model_runner_output = ModelRunnerOutput(
         req_ids=req_ids,
-        req_id_to_index={req_id: index for index, req_id in enumerate(req_ids)},
         sampled_token_ids=sampled_token_ids,
         logprobs=None,
         prompt_logprobs_dict={},

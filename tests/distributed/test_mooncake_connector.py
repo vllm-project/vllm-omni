@@ -10,19 +10,21 @@ from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 import transformers.configuration_utils
 from transformers import Qwen3OmniMoeConfig
 from vllm import SamplingParams
 from vllm.config import CacheConfig, DeviceConfig, KVTransferConfig, SchedulerConfig, VllmConfig
+from vllm.config.multimodal import MultiModalConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorRole,
     KVConnectorTransferResults,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.connector import MooncakeStoreConnector
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.connector import MooncakeStoreConnector
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
     BlobBlockHashes,
     LoadSpec,
     MooncakeLookupResult,
@@ -30,15 +32,24 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (
     ReqMeta,
     TailKeyBoundary,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.scheduler import MooncakeStoreScheduler
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.worker import (
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.metrics import MooncakeStoreConnectorStats
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import MooncakeStoreScheduler
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (
     KVCacheStoreSendingThread,
     LookupKeyClient,
     MooncakeStoreWorker,
 )
+from vllm.multimodal.parse import AudioProcessorItems, MultiModalDataItems
+from vllm.renderers.base import BaseRenderer
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
-from vllm.v1.kv_cache_interface import CrossAttentionSpec, FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+
+# Upstream #61452 retired the spec classes and the flat KVCacheGroupSpec:
+# ordinary full attention is the pin's AttentionSpec allocated by
+# FullAttentionManager; a sliding-window group stands in for the retired
+# CrossAttentionSpec in the rejection case (any other manager is rejected
+# by the connector's startup guard).
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
@@ -103,6 +114,19 @@ class TokenDatabase:
 class WorkerSeam:
     store: MemoryStore
     token_dbs: list[TokenDatabase] = field(default_factory=lambda: [TokenDatabase()])
+    kv_connector_stats: MooncakeStoreConnectorStats = field(default_factory=MooncakeStoreConnectorStats)
+
+    def _record_kv_connector_operation(self, operation, duration_seconds, num_keys, **fields):
+        # The pinned stats class checks the adapter's argument names.
+        self.kv_connector_stats.record_operation(operation, duration_seconds, num_keys, **fields)
+
+
+def recorded(owner, operation):
+    """One operation's telemetry records, without their wall-clock durations."""
+    return [
+        (record["num_keys"], record["num_bytes"], record["status"], record["num_failed_keys"])
+        for record in owner.kv_connector_stats.data.get(operation, [])
+    ]
 
 
 @dataclass
@@ -117,6 +141,22 @@ class LookupClientSeam:
 class SchedulerSeam:
     load_specs: dict[str, LoadSpec] = field(default_factory=dict)
     client: LookupClientSeam = field(default_factory=LookupClientSeam)
+
+
+@dataclass
+class ClockSeam:
+    """Stands in for the connector module's `time`; sleeping advances the clock."""
+
+    now: float = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def perf_counter(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
 
 
 @dataclass
@@ -141,6 +181,7 @@ class ModelConfigSeam:
     hf_text_config: object | None = None
     dtype: torch.dtype = torch.bfloat16
     quantization: str | None = None
+    multimodal_config: MultiModalConfig = field(default_factory=MultiModalConfig)
 
 
 @dataclass
@@ -161,7 +202,6 @@ class CacheConfigSeam:
 @dataclass
 class ServingConfigSeam:
     kv_transfer_config: KVTransferConfig
-    use_v2_model_runner: bool = True
     model_config: ModelConfigSeam = field(default_factory=ModelConfigSeam)
     parallel_config: ParallelConfigSeam = field(default_factory=ParallelConfigSeam)
     cache_config: CacheConfigSeam = field(default_factory=CacheConfigSeam)
@@ -211,6 +251,7 @@ def connector(monkeypatch):
     connector._reserved_bytes = 0
     connector._scheduler_attempts = {}
     connector._lookup_started = {}
+    connector._lookup_stats = MooncakeStoreConnectorStats()
     connector._lookup_probe = None
     connector._bypass = set()
     connector._retired = set()
@@ -303,10 +344,17 @@ def capture_meta(attempt):
     )
 
 
-def test_lookup_stops_at_missing_hs_pair_and_clamps_native_boundary(monkeypatch):
+def joint_worker(max_hs_tokens):
     worker = JointStoreWorker.__new__(JointStoreWorker)
-    worker.hs_namespace, worker.block_size, worker.max_hs_tokens = "ns", 4, 20
+    worker.hs_namespace, worker.block_size, worker.max_hs_tokens = "ns", 4, max_hs_tokens
     worker.store = MemoryStore()
+    worker._kv_connector_stats_lock = threading.Lock()
+    worker.kv_connector_stats = MooncakeStoreConnectorStats()
+    return worker
+
+
+def test_lookup_stops_at_missing_hs_pair_and_clamps_native_boundary(monkeypatch):
+    worker = joint_worker(max_hs_tokens=20)
     hashes = [b"a", b"b", b"c"]
     for block_hash in hashes:
         worker.store.objects[hs_key("ns", block_hash)] = b"hs"
@@ -319,9 +367,7 @@ def test_lookup_stops_at_missing_hs_pair_and_clamps_native_boundary(monkeypatch)
 
 
 def test_lookup_caps_read_memory_at_complete_block(monkeypatch):
-    worker = JointStoreWorker.__new__(JointStoreWorker)
-    worker.hs_namespace, worker.block_size, worker.max_hs_tokens = "ns", 4, 7
-    worker.store = MemoryStore()
+    worker = joint_worker(max_hs_tokens=7)
     for block_hash in (b"a", b"b"):
         worker.store.objects[hs_key("ns", block_hash)] = b"hs"
         worker.store.objects[hs_key("ns", block_hash) + ":ready"] = b"ready"
@@ -330,9 +376,7 @@ def test_lookup_caps_read_memory_at_complete_block(monkeypatch):
 
 
 def test_lookup_rpc_hash_views_match_scheduler_byte_keys(monkeypatch):
-    worker = JointStoreWorker.__new__(JointStoreWorker)
-    worker.hs_namespace, worker.block_size, worker.max_hs_tokens = "ns", 4, 8
-    worker.store = MemoryStore()
+    worker = joint_worker(max_hs_tokens=8)
     for block_hash in (b"aaaa", b"bbbb"):
         worker.store.objects[hs_key("ns", block_hash)] = b"hs"
         worker.store.objects[hs_key("ns", block_hash) + ":ready"] = b"ready"
@@ -621,27 +665,22 @@ def test_slow_hs_write_preserves_kv_readiness_budget(connector, monkeypatch, kv_
     key = hs_key(connector.namespace, attempt.hashes[0])
     if kv_ready:
         store.objects["kv:" + attempt.hashes[0].hex()] = b"kv"
-    now = 0.0
+    clock = ClockSeam()
     put = store.put
 
     def slow_put(name, payload):
-        nonlocal now
         if name == key:
-            now += 2
+            clock.now += 2
         return put(name, payload)
 
-    def sleep(seconds):
-        nonlocal now
-        now += seconds
-
     monkeypatch.setattr(store, "put", slow_put)
-    monkeypatch.setattr(connector_module, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(connector_module, "time", clock)
     monkeypatch.setattr(connector_module, "_KV_POLL_SECONDS", 1)
     saved = connector._save_hs(PendingSave(attempt, [(0, 4, captures(0, 4))], 0))
 
     assert saved is kv_ready
     assert (key + ":ready" in store.objects) is kv_ready
-    assert now == (2 if kv_ready else 3)
+    assert clock.now == (2 if kv_ready else 3)
 
 
 def test_failed_save_cannot_publish_completion(connector):
@@ -933,6 +972,11 @@ def test_native_save_job_retirement_preserves_only_normal_finish(connector, reas
         )
     )
     connector.get_transfer_results(set())
+    # The pin moved preempted-ledger invalidation out of
+    # _close_ended_store_requests into wait_for_save; run both halves of the
+    # worker's per-step sequence the connector relies on.
+    for req_id in connector.meta.preempted_req_ids:
+        send.delete_finished_stored_request(req_id)
     worker._close_ended_store_requests(connector.native_retired, connector.meta)
     assert send.is_live_store_job(job) == (reason == "finished")
     if reason == "finished":
@@ -945,6 +989,24 @@ def test_native_save_job_retirement_preserves_only_normal_finish(connector, reas
     assert send.take_completed_saves() == {17: 1}
 
 
+def _full_attention_group(layer: str, spec: AttentionSpec) -> KVCacheGroup:
+    """A pin-shaped group the mooncake connector's startup guard accepts.
+
+    Upstream #61452 carries the allocation policy on the group: an ordinary
+    full-attention layer is the pin's ``AttentionSpec`` allocated by
+    ``FullAttentionManager``. The group takes the layer config's inner
+    ``ManagerConfig`` (with ``manager_cls``/``params``), not the
+    ``KVCacheLayerConfig`` wrapper itself.
+    """
+    layer_config = FullAttentionManager.layer_config(spec)
+    return KVCacheGroup(
+        dict.fromkeys([layer], layer_config.spec),
+        layer_config.manager_config,
+        layer_config.spec.block_size,
+        layer_config.spec.dcp_sharded,
+    )
+
+
 @pytest.fixture
 def supported_config(monkeypatch):
     monkeypatch.setattr(
@@ -955,9 +1017,12 @@ def supported_config(monkeypatch):
             kv_connector="OmniMooncakeStoreConnector", kv_load_failure_policy="recompute", kv_role="kv_both"
         )
     )
-    spec = FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=3, dtype=torch.float32)
+    spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=3, dtype=torch.float32)
     return config, KVCacheConfig(
-        num_blocks=16, kv_cache_tensors=[], kv_cache_groups=[KVCacheGroupSpec(["layer"], spec)], kv_cache_layout="LBHNC"
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[_full_attention_group("layer", spec)],
+        kv_cache_layout="LBHNC",
     )
 
 
@@ -985,17 +1050,23 @@ def test_quantization_rejected_for_an_otherwise_identical_checkpoint(supported_c
         OmniMooncakeStoreConnector._validate_supported(config, kv_config)
 
 
+def test_duplex_sessions_pass_startup_guard(supported_config):
+    # Qwen3-Omni duplex commits each utterance as an ordinary Thinker request.
+    config, kv_config = supported_config
+    config.model_config.session_mode = "duplex"
+    OmniMooncakeStoreConnector._validate_supported(config, kv_config)
+
+
 @pytest.mark.parametrize(
     ("owner", "field", "value", "message"),
     [
-        (None, "use_v2_model_runner", False, "Model Runner V2"),
         ("parallel_config", "tensor_parallel_size", 2, "single TP=1"),
         ("parallel_config", "pipeline_parallel_size", 2, "single TP=1"),
         ("parallel_config", "data_parallel_size", 2, "single TP=1"),
         ("parallel_config", "decode_context_parallel_size", 2, "single TP=1"),
         ("parallel_config", "prefill_context_parallel_size", 2, "single TP=1"),
         ("model_config", "model_stage", "talker", "Thinker only"),
-        ("model_config", "session_mode", "duplex", "duplex"),
+        ("model_config", "multimodal_config", MultiModalConfig(mm_processor_cache_gb=0), "content-hashed"),
         ("model_config", "engine_output_type", "text", "capture outputs"),
         ("cache_config", "enable_prefix_caching", True, "local prefix caching"),
         (None, "speculative_config", object(), "speculation"),
@@ -1025,8 +1096,13 @@ def test_non_cuda_platform_fails_at_startup(supported_config, monkeypatch):
     [
         [],
         [
-            KVCacheGroupSpec(
-                ["layer"], CrossAttentionSpec(block_size=4, num_kv_heads=1, head_size=3, dtype=torch.float32)
+            KVCacheGroup.from_layers(
+                {
+                    "layer": SlidingWindowManager.layer_config(
+                        AttentionSpec(block_size=4, num_kv_heads=1, head_size=3, dtype=torch.float32),
+                        sliding_window=8,
+                    )
+                }
             )
         ],
     ],
@@ -1163,7 +1239,7 @@ def test_online_connector_reset_is_rejected(connector):
 def namespace_for(monkeypatch, config, *, version="5.19.0", revision="pinned-model-revision"):
     monkeypatch.setattr(transformers.configuration_utils, "__version__", version)
     settings = MooncakeConfig(config_file="unused.json", namespace="qwen-test", model_revision=revision)
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=4, head_size=128, dtype=torch.bfloat16)
+    spec = AttentionSpec(block_size=16, num_kv_heads=4, head_size=128, dtype=torch.bfloat16)
     return cache_namespace(settings, config, config.talker_config.accept_hidden_layer, torch.bfloat16, spec, "LBHNC")
 
 
@@ -1192,7 +1268,7 @@ BLOCK16_KV_CONFIG = KVCacheConfig(
     kv_cache_tensors=[],
     kv_cache_layout="LBHNC",
     kv_cache_groups=[
-        KVCacheGroupSpec(["layer"], FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float16))
+        _full_attention_group("layer", AttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float16))
     ],
 )
 
@@ -1205,7 +1281,7 @@ class LookupRpcGate:
         self.rpcs: list[int] = []
         self.result = MooncakeLookupResult(0)
 
-    def __call__(self, num_tokens, block_hashes):
+    def __call__(self, num_tokens, block_hashes, deadline):
         self.rpcs.append(num_tokens)
         # Bounded so that a failing test cannot leave the client's worker blocked.
         self.release.wait(timeout=10)
@@ -1221,9 +1297,10 @@ def lookup_scheduler(vllm_config, kv_cache_config):
     scheduler.lookup_async = options.get("lookup_async", False)
     scheduler.load_async = options.get("load_async", True)
     scheduler.enable_partial_hash_hits = False
-    scheduler._block_size = kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size
+    scheduler._block_size = next(iter(kv_cache_config.kv_cache_groups[0].kv_cache_specs.values())).block_size
     scheduler._hash_block_size = scheduler._block_size
     scheduler.client = LookupKeyClient(vllm_config)
+    scheduler._load_failed_req_ids = set()
     scheduler.load_specs = {}
     return scheduler
 
@@ -1377,7 +1454,7 @@ def test_lookup_timeout_is_a_miss_until_the_lookup_queue_drains(lookup_connector
     assert connector.get_num_new_matched_tokens(slow, 0) == (0, False)
     # A lookup queued behind the stalled reply is cancelled, not waited for.
     assert connector.get_num_new_matched_tokens(queued, 0) == (0, False)
-    assert connector.connector_scheduler.client.futures == {}
+    assert connector.connector_scheduler.client._lookups == {}
     assert gate.rpcs == [32]
     gate.release.set()
     connector._lookup_probe.result(timeout=5)
@@ -1407,7 +1484,6 @@ def ar_scheduler(connector):
     )
     config.cache_config = CacheConfig(block_size=16, enable_prefix_caching=False)
     config.cache_config.num_gpu_blocks = 16
-    register_all_kvcache_specs(config)
     scheduler = OmniARScheduler(config, BLOCK16_KV_CONFIG, Mock(spec=StructuredOutputManager), 16)
     native = Mock(spec=KVConnectorBase_V1)
     native.requires_kv_delivery = False
@@ -1426,7 +1502,6 @@ def sampled(*requests):
     ids = [request.request_id for request in requests]
     return ModelRunnerOutput(
         req_ids=ids,
-        req_id_to_index={req_id: index for index, req_id in enumerate(ids)},
         sampled_token_ids=[[1] for _ in ids],
         logprobs=None,
         prompt_logprobs_dict={},
@@ -1473,3 +1548,143 @@ def test_rejected_connector_reset_fails_the_scheduler_reset(lookup_connector):
     # failure, which AsyncOmni and the HTTP endpoint report unchanged.
     assert scheduler.reset_prefix_cache() is True
     assert scheduler.reset_prefix_cache(reset_connector=True) is False
+
+
+@dataclass
+class RendererSeam:
+    """The renderer state that BaseRenderer._process_mm_uuids reads."""
+
+    model_config: ModelConfigSeam
+    config: ServingConfigSeam
+
+    def _validate_mm_uuids(self, *_args: object) -> None:
+        """These tests check only the generated names."""
+
+
+def media_names(*, mm_processor_cache_gb):
+    """Names the pinned renderer gives one audio clip that has no explicit UUID."""
+    model_config = ModelConfigSeam(multimodal_config=MultiModalConfig(mm_processor_cache_gb=mm_processor_cache_gb))
+    renderer = RendererSeam(model_config, ServingConfigSeam(KVTransferConfig(), model_config=model_config))
+    audio = [np.zeros(16000, dtype=np.float32)]
+    items = MultiModalDataItems({"audio": AudioProcessorItems(audio)})
+    return BaseRenderer._process_mm_uuids(renderer, {"audio": audio}, items, {}, "renderer0-mm-1").get("audio")
+
+
+def test_pinned_renderer_names_media_per_request_only_without_its_processor_cache():
+    # The premise of the startup guard. Unnamed media are hashed by content
+    # later, in the multimodal processor.
+    assert media_names(mm_processor_cache_gb=4) is None
+    # With local prefix caching off as well, the name is a process-local
+    # counter. A restarted server issues it again for different media, so a
+    # stored prefix must never be keyed by it.
+    assert media_names(mm_processor_cache_gb=0) == ["renderer0-mm-1-audio-0"]
+
+
+def test_lookup_reports_blocks_with_kv_and_those_without_hs(monkeypatch):
+    worker = joint_worker(max_hs_tokens=20)
+    hashes = [b"a", b"b", b"c"]
+    for block_hash in hashes[:2]:
+        worker.store.objects[hs_key("ns", block_hash)] = b"hs"
+        worker.store.objects[hs_key("ns", block_hash) + ":ready"] = b"ready"
+    native = [MooncakeLookupResult(12, (TailKeyBoundary(0, 12),)), MooncakeLookupResult(0), MooncakeLookupResult(12)]
+    monkeypatch.setattr(MooncakeStoreWorker, "lookup", lambda *_: native.pop(0))
+    assert worker.lookup(12, hashes).hit_length == 8
+    assert worker.lookup(12, hashes).hit_length == 0
+    worker.store.batch_is_exist = Mock(side_effect=RuntimeError("store unavailable"))
+    assert worker.lookup(12, hashes).hit_length == 0
+    # Three blocks had KV and one of them no HS; a miss; a failed HS query.
+    assert recorded(worker, "joint_lookup") == [(3, 0, "partial_failure", 1), (0, 0, "ok", 0), (3, 0, "error", 3)]
+
+
+@pytest.mark.parametrize("outcome", ["ok", "hs_error", "kv_error", "timeout", "rejected", "cancelled"])
+def test_load_outcome_is_reported_once_with_its_reason(connector, monkeypatch, outcome):
+    attempt = install_attempt(connector)
+    save_prefix(connector, attempt, 2)
+    if outcome == "hs_error":
+        del connector.connector_worker.store.objects[hs_key(connector.namespace, attempt.hashes[0])]
+    elif outcome == "rejected":
+        connector.settings = replace(connector.settings, max_hs_bytes=1)
+    pending = begin_read(connector, attempt)
+    if outcome == "timeout":
+        pending.deadline = time.monotonic() - 1
+    elif outcome == "kv_error":
+        monkeypatch.setattr(MooncakeStoreConnector, "get_block_ids_with_load_errors", lambda _self: {11})
+    elif outcome == "cancelled":
+        connector.bind_connector_metadata(
+            joint_metadata(
+                omni_retired={attempt.req_id},
+                omni_cancelled={attempt.req_id},
+                omni_finished={attempt.req_id},
+                omni_attempts={},
+                requests=[],
+            )
+        )
+    if pending.future is not None:
+        connector._read_executor.run()
+    connector.native_result = KVConnectorTransferResults(finished_recving={attempt.token})
+    connector.get_transfer_results(set())
+    # A later poll must not report the same attempt again.
+    connector.get_transfer_results(set())
+    assert not connector._reads
+    # Two blocks of four rows, 24 bytes per row. Only a completed load restores
+    # them, and only a failed load leaves them to be recomputed.
+    restored = 192 if outcome == "ok" else 0
+    recomputed = 0 if outcome in ("ok", "cancelled") else 2
+    assert recorded(connector.connector_worker, "joint_load") == [(2, restored, outcome, recomputed)]
+    # The read itself is reported separately: a load can fail after a good read.
+    reads = {"rejected": [], "hs_error": [(4, 0, "error", 4)], "cancelled": [(4, 0, "cancelled", 0)]}
+    assert recorded(connector.connector_worker, "hs_get") == reads.get(outcome, [(4, 192, "ok", 0)])
+
+
+def test_save_reports_writes_and_blocks_left_without_completion_records(connector):
+    attempt = install_attempt(connector)
+    connector.settings = replace(connector.settings, load_timeout_seconds=0.05)
+    worker = connector.connector_worker
+    # Only the first block's KV object ever appears.
+    worker.store.objects["kv:" + attempt.hashes[0].hex()] = b"kv"
+    connector._save_hs(PendingSave(attempt, [(0, 4, captures(0, 4)), (4, 8, captures(4, 8))], 0))
+    assert recorded(worker, "hs_put") == [(2, 192, "ok", 0)]
+    assert recorded(worker, "hs_commit") == [(2, 0, "partial_failure", 1)]
+    assert hs_key(connector.namespace, attempt.hashes[1]) + ":ready" not in worker.store.objects
+
+
+def test_failed_and_dropped_saves_are_reported(connector):
+    attempt = install_attempt(connector, prompt_len=13)
+    worker = connector.connector_worker
+    worker.store.fail_put.add(hs_key(connector.namespace, attempt.hashes[0]))
+    for start in (0, 4):
+        connector.capture_step(attempt.req_id, attempt.token, start, 13, captures(start, start + 4))
+    assert connector._save_executor.run(0).result() is False
+    # The failed save wrote nothing, so it has no completion records to wait
+    # for, and its queued successor never runs.
+    assert recorded(worker, "hs_put") == [(1, 0, "partial_failure", 1), (1, 0, "skipped", 1)]
+    assert recorded(worker, "hs_commit") == []
+    connector.get_transfer_results(set())
+    # A full save queue skips another request's blocks before they are queued.
+    other = install_attempt(connector, req_id="other", token="other")
+    connector.settings = replace(connector.settings, max_pending_transfers=1)
+    connector._saves[Future()] = PendingSave(attempt, [], 0)
+    connector.capture_step(other.req_id, other.token, 0, 9, captures(0, 4))
+    assert recorded(worker, "hs_put")[2:] == [(1, 0, "skipped", 1)]
+
+
+def test_scheduler_reports_how_long_requests_waited_for_lookup(lookup_connector):
+    connector, gate = lookup_connector
+    slow = Request("slow", list(range(32)), SamplingParams(max_tokens=1), None)
+    arriving = Request("arriving", list(range(32)), SamplingParams(max_tokens=1), None)
+    answered = Request("answered", list(range(32)), SamplingParams(max_tokens=1), None)
+    assert connector.get_num_new_matched_tokens(slow, 0) == (None, False)
+    assert connector.get_kv_connector_stats() is None
+    connector._lookup_started[slow.request_id] -= connector.settings.load_timeout_seconds
+    assert connector.get_num_new_matched_tokens(slow, 0) == (0, False)
+    # A request that arrives during the stall is a miss without a lookup.
+    assert connector.get_num_new_matched_tokens(arriving, 0) == (0, False)
+    gate.release.set()
+    connector._lookup_probe.result(timeout=5)
+    assert wait_for_lookup(connector, answered) == (0, False)
+    stats = connector.get_kv_connector_stats()
+    waits = stats.data["lookup_wait"]
+    assert [(wait["status"], wait["num_failed_keys"]) for wait in waits] == [("timeout", 1), ("skipped", 1), ("ok", 0)]
+    assert waits[0]["duration_seconds"] >= connector.settings.load_timeout_seconds
+    # Handing the records over leaves nothing to report twice.
+    assert connector.get_kv_connector_stats() is None

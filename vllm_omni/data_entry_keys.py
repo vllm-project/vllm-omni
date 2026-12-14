@@ -33,6 +33,45 @@ TRANSFORM_OWNED_META_KEYS = frozenset({"minimax_h3_prepared_reference_videos"})
 # scalars (a dict holding a tensor would come back as a list); the receiving
 # scheduler pops these keys before the request reaches the model.
 ASYNC_CHUNK_PREWARM_NS = "_async_chunk_prewarm"
+# Last-sentence Talker unpark: the next 2150 is Code2Wav's request terminal.
+# Duplex sentence TTS stamps this; independent Qwen3-TTS never does.
+JOYAI_FINISH_ON_NEXT_STOP_KEY = "joyai_finish_on_next_stop"
+
+
+def payload_flag_is_set(info: object, key: str) -> bool:
+    """True when ``key`` is set on nested ``meta``, dotted ``meta.key``, or top-level.
+
+    EngineCore may keep a plain dict or an ``AdditionalInformationPayload`` after
+    serialize_payload / to_struct.
+    """
+    dotted = f"meta.{key}"
+
+    def _truthy(value: object) -> bool:
+        return value is True or value == 1
+
+    if isinstance(info, dict):
+        meta = info.get("meta")
+        if isinstance(meta, dict) and _truthy(meta.get(key)):
+            return True
+        return _truthy(info.get(key)) or _truthy(info.get(dotted))
+    entries = getattr(info, "entries", None)
+    if not isinstance(entries, dict):
+        return False
+    for lookup in (dotted, key):
+        entry = entries.get(lookup)
+        if entry is not None and _truthy(getattr(entry, "scalar_data", None)):
+            return True
+    return False
+
+
+def request_flag_is_set(request: object, key: str) -> bool:
+    """True when ``_{key}`` is on the request or ``key`` is in its serialized info."""
+    if bool(getattr(request, f"_{key}", False)):
+        return True
+    return payload_flag_is_set(getattr(request, "additional_information", None), key) or payload_flag_is_set(
+        getattr(request, "model_intermediate_buffer", None), key
+    )
+
 
 if TYPE_CHECKING:
     from vllm_omni.engine import AdditionalInformationEntry, AdditionalInformationPayload
@@ -46,6 +85,8 @@ class HiddenStates(TypedDict, total=False):
 
 
 class Embeddings(TypedDict, total=False):
+    decode_projection_keys: list[str] | None
+    pending_projection_keys: list[str | None] | None
     prepared_prefill: torch.Tensor
     prefill: torch.Tensor
     decode: torch.Tensor
@@ -88,6 +129,7 @@ class OmniPayloadMeta(TypedDict, total=False):
     stream_finished: torch.Tensor
     request_id: str
     chunk_seq: int
+    is_segment_start: bool
     cache_epoch: int
     codec_chunk_frames: int
     codec_left_context_frames: int
@@ -123,6 +165,8 @@ class OmniPayloadMeta(TypedDict, total=False):
     ref_context_request_id: str
     ref_context_included: bool
     talker_prefill_offset: int
+    # JoyAI last-sentence Talker unpark: this 2150 is Code2Wav's request terminal.
+    joyai_finish_on_next_stop: bool
     # embed.prefill also holds the accept-layer hidden state at multimodal
     # placeholder rows, so no hidden_states.output is sent (Qwen3-Omni chunk 0).
     prefill_holds_accept_hidden: bool
@@ -135,8 +179,6 @@ class OmniPayloadMeta(TypedDict, total=False):
     token_role_ids: torch.Tensor
     minimax_h3_prepared_reference_videos: str
     decode_span: bool
-    # Talker runtime state only: MRv1's indexed cache has become a pending queue.
-    decode_span_queue_started: bool
     committed_token_count: int
     consumed_input_span: bool
 
@@ -175,6 +217,7 @@ class HiddenStatesStruct(_StructBase):
 
 
 class EmbeddingsStruct(_StructBase):
+    decode_projection_keys: list[str] | None = None
     prefill: torch.Tensor | None = None
     prefill_shape: list[int] | None = None
     decode: torch.Tensor | None = None
@@ -215,6 +258,7 @@ class MetaStruct(_StructBase):
     stream_finished: torch.Tensor | None = None
     request_id: str | None = None
     chunk_seq: int | None = None
+    is_segment_start: bool | None = None
     cache_epoch: int | None = None
     last_chunk: bool | None = None
     req_id: list[str] | None = None
@@ -254,6 +298,8 @@ class MetaStruct(_StructBase):
     ref_context_request_id: str | None = None
     ref_context_included: bool | None = None
     talker_prefill_offset: int | None = None
+    # Last JoyAI spoken sentence: Talker's coming 2150 finishes Code2Wav.
+    joyai_finish_on_next_stop: bool | None = None
     prefill_holds_accept_hidden: bool | None = None
     codec_chunk_frames: int | None = None
     codec_left_context_frames: int | None = None
@@ -262,6 +308,7 @@ class MetaStruct(_StructBase):
     audio_seed: int | None = None
     token_role_ids: torch.Tensor | None = None
     minimax_h3_prepared_reference_videos: str | None = None
+    ace_condition_json: str | None = None
     # Assistant text-token count the request's prompt has reached when this
     # payload was produced: a running count over the request's text ids, which
     # covers every segment a resumable request has been fed so far.  A consumer

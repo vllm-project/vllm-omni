@@ -17,6 +17,7 @@ from torch import nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from vllm.config import LoadConfig
 
+from tests.diffusion.models.hy_nomas import conftest as hy_nomas_conftest
 from tests.diffusion.models.hy_nomas.test_native_runtime import _small_transformer
 from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig, resolve_model_class_name
 from vllm_omni.diffusion.executor.uniproc_executor import UniProcDiffusionExecutor
@@ -43,6 +44,51 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_extras import get_extra_body_params, get_video_generation_defaults
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
+
+
+def test_single_rank_parallel_uses_file_rendezvous(monkeypatch, mocker):
+    get_file_store_init_method = mocker.patch.object(
+        hy_nomas_conftest,
+        "get_file_store_init_method",
+        return_value="file:///tmp/hy-nomas-rendezvous",
+    )
+    init_distributed_environment = mocker.patch.object(hy_nomas_conftest, "init_distributed_environment")
+    initialize_model_parallel = mocker.patch.object(hy_nomas_conftest, "initialize_model_parallel")
+    cleanup_dist_env_and_memory = mocker.patch.object(hy_nomas_conftest, "cleanup_dist_env_and_memory")
+
+    fixture = hy_nomas_conftest.single_rank_parallel.__wrapped__(monkeypatch)
+    next(fixture)
+    try:
+        get_file_store_init_method.assert_called_once_with()
+        init_distributed_environment.assert_called_once_with(
+            world_size=1,
+            rank=0,
+            local_rank=0,
+            distributed_init_method="file:///tmp/hy-nomas-rendezvous",
+            backend="gloo",
+        )
+        initialize_model_parallel.assert_called_once_with(backend="gloo")
+    finally:
+        fixture.close()
+    cleanup_dist_env_and_memory.assert_called_once_with()
+
+
+def test_single_rank_parallel_cleans_up_after_initialization_failure(monkeypatch, mocker):
+    mocker.patch.object(hy_nomas_conftest, "get_file_store_init_method", return_value="file:///tmp/hy-nomas-failure")
+    mocker.patch.object(hy_nomas_conftest, "init_distributed_environment")
+    initialize_model_parallel = mocker.patch.object(
+        hy_nomas_conftest,
+        "initialize_model_parallel",
+        side_effect=RuntimeError("injected initialization failure"),
+    )
+    cleanup_dist_env_and_memory = mocker.patch.object(hy_nomas_conftest, "cleanup_dist_env_and_memory")
+
+    fixture = hy_nomas_conftest.single_rank_parallel.__wrapped__(monkeypatch)
+    with pytest.raises(RuntimeError, match="injected initialization failure"):
+        next(fixture)
+
+    initialize_model_parallel.assert_called_once_with(backend="gloo")
+    cleanup_dist_env_and_memory.assert_called_once_with()
 
 
 TRANSFORMER_CONFIG = {
@@ -173,11 +219,11 @@ def test_public_defaults(architecture):
 
 @pytest.mark.parametrize("text_encoder_override", [None, "local-text-encoder"])
 @pytest.mark.parametrize(
-    ("decoder_parallel_mode", "sp_size"),
-    [("none", 1), ("window", 2)],
+    ("decoder_parallel_mode", "sp_size", "fp8"),
+    [("none", 1, False), ("window", 2, False), ("none", 1, True)],
 )
 def test_pipeline_loads_diffusers_components(
-    checkpoint, monkeypatch, mocker, text_encoder_override, decoder_parallel_mode, sp_size
+    checkpoint, monkeypatch, mocker, text_encoder_override, decoder_parallel_mode, sp_size, fp8
 ):
     download = Mock(return_value=str(checkpoint))
     transformer = nn.Linear(2, 2, bias=False)
@@ -222,6 +268,13 @@ def test_pipeline_loads_diffusers_components(
         ),
     )
     monkeypatch.setattr("huggingface_hub.constants.HF_HUB_OFFLINE", False)
+    fp8_path = checkpoint / "weights[1]" / "external.safetensors"
+    if fp8:
+        fp8_path.parent.mkdir()
+        save_file({"decoder.example": torch.zeros(1), "encoder.example": torch.ones(1)}, str(fp8_path))
+        sibling = checkpoint / "weights1" / fp8_path.name
+        sibling.parent.mkdir()
+        save_file({"decoder.example": torch.ones(1)}, str(sibling))
     config = OmniDiffusionConfig(
         model=MODEL_ID,
         revision="test-revision",
@@ -230,6 +283,7 @@ def test_pipeline_loads_diffusers_components(
         parallel_config=DiffusionParallelConfig(ulysses_degree=sp_size),
         custom_pipeline_args={
             "decoder_parallel_mode": decoder_parallel_mode,
+            **({"pixelumm_fp8_checkpoint": str(fp8_path)} if fp8 else {}),
             **({} if text_encoder_override is None else {"text_encoder": text_encoder_override}),
         },
     )
@@ -240,14 +294,21 @@ def test_pipeline_loads_diffusers_components(
         vae.configure_distributed_decode.assert_called_once_with(group, output_rank=0)
     else:
         vae.configure_distributed_decode.assert_not_called()
-    assert [(source.subfolder, source.prefix) for source in pipeline.weights_sources] == [
-        ("transformer", "transformer."),
-        ("decoder", "vae."),
-    ]
-    assert all(
-        source.model_or_path == MODEL_ID and source.revision == "test-revision" for source in pipeline.weights_sources
-    )
-    assert all(source.allow_patterns_overrides is None for source in pipeline.weights_sources)
+    transformer_source, decoder_source = pipeline.weights_sources
+    assert (transformer_source.subfolder, transformer_source.prefix) == ("transformer", "transformer.")
+    assert (transformer_source.model_or_path, transformer_source.revision) == (MODEL_ID, "test-revision")
+    assert decoder_source.prefix == "vae."
+    if fp8:
+        assert decoder_source.subfolder is None and decoder_source.revision is None
+        assert decoder_source.model_or_path == str(fp8_path.parent)
+        loader = DiffusersPipelineLoader(LoadConfig(), config)
+        entries = list(loader._get_weights_iterator(decoder_source))
+        [(key, tensor)] = entries
+        assert key == "vae.decoder.example" and torch.equal(tensor, torch.zeros(1))
+    else:
+        assert (decoder_source.model_or_path, decoder_source.revision) == (MODEL_ID, "test-revision")
+        assert decoder_source.subfolder == "decoder" and decoder_source.allow_patterns_overrides is None
+    assert pipeline_hy_nomas.build_decoder.call_args.kwargs["fp8_checkpoint"] == (fp8_path if fp8 else None)
     assert load_text.call_args.kwargs["text_encoder_path"] == (
         text_encoder_override or str(checkpoint / "text_encoder")
     )
@@ -609,13 +670,14 @@ def test_module_offload_rejects_unsupported_components(components, mocker):
         ({"parallel_config": DiffusionParallelConfig(allgather_degree=2)}, "only supports Ulysses"),
         ({"parallel_config": DiffusionParallelConfig(ulysses_degree=3)}, "16 attention heads"),
         ({"parallel_config": DiffusionParallelConfig(ulysses_mode="advanced_uaa")}, "strict Ulysses"),
-        ({"parallel_config": DiffusionParallelConfig(ulysses_a2a_permute=True)}, "strict Ulysses"),
+        ({"parallel_config": DiffusionParallelConfig(ulysses_a2a_backend="copy_engine")}, "ulysses_a2a_backend='nccl'"),
         ({"parallel_config": DiffusionParallelConfig(vae_patch_parallel_size=2)}, "VAE"),
         ({"dtype": torch.float32}, "bfloat16"),
         ({"cache_backend": "cache_dit"}, "cache backend"),
         ({"quantization_config": "int8"}, "unquantized"),
         ({"lora_path": "adapter"}, "LoRA"),
         ({"custom_pipeline_args": {"arbitrary": True}}, "custom_pipeline_args"),
+        ({"custom_pipeline_args": {"pixelumm_fp8_checkpoint": False}}, "pixelumm_fp8_checkpoint"),
         ({"custom_pipeline_args": {"decoder_parallel_mode": "unknown"}}, "decoder_parallel_mode"),
         ({"custom_pipeline_args": {"decoder_parallel_mode": "window"}}, "requires more than one Ulysses rank"),
         ({"custom_pipeline_args": {"decoder_backend": "reference"}}, "Unsupported Hy-Nomas custom_pipeline_args"),
@@ -650,13 +712,14 @@ def test_unsupported_engine_features(overrides, match):
 
 @pytest.mark.parametrize("sp_size", [1, 2, 4, 8, 16])
 def test_supported_ulysses_config(sp_size):
-    validate_config(
-        OmniDiffusionConfig(
-            distributed_executor_backend="mp",
-            parallel_config=DiffusionParallelConfig(ulysses_degree=sp_size),
-            dtype=torch.bfloat16,
-        )
+    config = OmniDiffusionConfig(
+        distributed_executor_backend="mp",
+        parallel_config=DiffusionParallelConfig(ulysses_degree=sp_size),
+        dtype=torch.bfloat16,
     )
+    validate_config(config)
+    # The default "auto" transport is pinned to NCCL before any Attention layer is built.
+    assert config.parallel_config.ulysses_a2a_backend == "nccl"
 
 
 @pytest.mark.parametrize("sp_size", [2, 4, 8, 16])
