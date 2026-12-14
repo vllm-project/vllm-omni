@@ -779,26 +779,36 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         return embeds[0], masks[0]
 
     def _encode_avatar_audio(self, wave: torch.Tensor, duration: float) -> torch.Tensor:
+        def encode() -> torch.Tensor:
+            return build_avatar_audio(wave, duration, self.audio_vae, self.speech_encoder, device=self.device).cpu()
+
         with self._audio_stage_lock:
-            stage_on_gpu = (
-                self.audio_vae is not None and is_gpu_device(self.device) and not is_gpu_device(self.audio_vae.device)
-            )
+            dac = self.audio_vae
+            if dac is None or dac.device.type != "cpu" or not is_gpu_device(self.device):
+                return encode()
+
             try:
-                if stage_on_gpu:
-                    self.audio_vae.to(self.device)
-                    self.audio_vae.device = self.device
-                return build_avatar_audio(
-                    wave,
-                    duration,
-                    self.audio_vae,
-                    self.speech_encoder,
-                    device=self.device,
-                ).cpu()
+                free_bytes = current_omni_platform.get_free_memory(self.device)
+            except (RuntimeError, OSError):
+                logger.warning("Vidu S3 could not query memory on %s, keeping DAC on CPU", self.device, exc_info=True)
+                free_bytes = 0
+            dac_bytes = sum(t.nbytes for t in (*dac.parameters(), *dac.buffers()))
+            if free_bytes < dac_bytes + DAC_WORKING_BYTES:
+                return encode()
+
+            try:
+                dac.to(self.device)
+                dac.device = self.device
+                return encode()
+            except RuntimeError as exc:
+                if not out_of_memory(exc):
+                    raise
+                logger.warning("Vidu S3 ran out of memory on %s, retrying with DAC on CPU", self.device)
             finally:
-                if stage_on_gpu:
-                    cpu = torch.device("cpu")
-                    self.audio_vae.to(cpu)
-                    self.audio_vae.device = cpu
+                cpu = torch.device("cpu")
+                dac.to(cpu)
+                dac.device = cpu
+            return encode()
 
     def _prepare_rollout(self, payload: dict, group) -> _ViduS3Rollout:
         task = payload["task"]
@@ -1206,6 +1216,7 @@ def validate_configuration(od_config: OmniDiffusionConfig) -> None:
 RESIDENT_WORKING_BYTES = 16 << 30
 AVATAR_GRAPH_POOL_BYTES = 12 << 30
 REFINER_GRAPH_POOL_BYTES = 4 << 30
+DAC_WORKING_BYTES = 1 << 30
 
 
 def out_of_memory(error: BaseException) -> bool:
