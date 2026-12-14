@@ -3,6 +3,7 @@
 """Physical GPU pairing with different process-local CUDA ordinals."""
 
 import importlib
+import os
 
 import pytest
 import torch
@@ -12,7 +13,7 @@ from tests.distributed.weight_sharing.helpers import load_weight_sharing
 from tests.helpers.mark import hardware_marks
 
 require_cuda()
-pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4"}, num_cards=2)]
+pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=2)]
 
 
 @pytest.fixture
@@ -80,13 +81,24 @@ def _consumer(rank, mismatch, control):
         control.send(result.receipt)
 
 
+def _visible_devices(gpu_uuids, reverse=False):
+    order = (1, 0) if reverse else (0, 1)
+    if torch.version.hip is None:
+        return {"CUDA_VISIBLE_DEVICES": ",".join(gpu_uuids[i] for i in order)}
+    # HIP does not take UUIDs here; reorder the parent's ordinals instead.
+    # vLLM rejects HIP and CUDA visibility lists that disagree.
+    parent = os.environ.get("HIP_VISIBLE_DEVICES") or os.environ.get("CUDA_VISIBLE_DEVICES") or "0,1"
+    value = ",".join(parent.split(",")[i] for i in order)
+    return {"HIP_VISIBLE_DEVICES": value, "CUDA_VISIBLE_DEVICES": value}
+
+
 def _check_pairs(gpu_uuids, ranks, mismatch=None):
     workers = []
     for rank in ranks:
         workers.extend(
             [
-                (_provider, (rank,), {"CUDA_VISIBLE_DEVICES": ",".join(gpu_uuids)}),
-                (_consumer, (rank, mismatch), {"CUDA_VISIBLE_DEVICES": ",".join(reversed(gpu_uuids))}),
+                (_provider, (rank,), _visible_devices(gpu_uuids)),
+                (_consumer, (rank, mismatch), _visible_devices(gpu_uuids, reverse=True)),
             ]
         )
     with spawn_workers(*workers) as started:
