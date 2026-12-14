@@ -622,7 +622,10 @@
       : profile.append(int16ToBase64(pcm), frame);
     socket.send(JSON.stringify(appendEvent));
     if (profile.pushToTalk) pttUploadedInput = true;
-    if (frame && profile.visionFollowWhileSpeaking) speechCameraGeneration ??= cameraRequest;
+    // AURA replaces the buffered frame batch when an append carries new frames.
+    if (appendEvent.video_frames?.length && profile.visionFollowWhileSpeaking) {
+      speechCameraGeneration = cameraRequest;
+    }
   }
 
   function submitObservation(frame) {
@@ -1394,6 +1397,14 @@
     if (clockTimer !== null) clearInterval(clockTimer);
     sendTimer = null;
     clockTimer = null;
+    // Release local capture before the page can freeze during the close handshake.
+    if (mediaStream) {
+      for (const track of mediaStream.getTracks()) track.stop();
+    }
+    mediaStream = null;
+    stopCamera();
+    cameraFacing = 'user';
+    cameraButton.disabled = true;
     if (socket) {
       closingSocket = socket;
       socket = null;
@@ -1409,13 +1420,6 @@
       closingSocket = null;
     }
     if (playbackNode) playbackNode.port.postMessage({ type: 'clear' });
-    if (mediaStream) {
-      for (const track of mediaStream.getTracks()) track.stop();
-    }
-    mediaStream = null;
-    stopCamera();
-    cameraFacing = 'user';
-    cameraButton.disabled = true;
     if (captureContext) await captureContext.close().catch(() => {});
     if (playbackContext) await playbackContext.close().catch(() => {});
     captureContext = null;

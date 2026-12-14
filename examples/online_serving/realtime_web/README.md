@@ -111,6 +111,12 @@ just-committed speech turn on Stage0/1 (`max_num_seqs=1`). Audio still playing
 does not hold the next vision turn once text is done.
 MiniCPM uses model-controlled turn taking. Qwen uses its selected turn mode.
 
+Camera grounding overlays with a separate `--ws-backend` require a backend
+that echoes the commit's `event_id` as `event.realtime_event_id` in
+`input_audio_buffer.committed`. The UI uses that ID to match the reply to the
+camera that supplied its frames. With an older backend that omits the ID,
+the transcript still appears and the UI hides the boxes.
+
 ## JoyAI: camera observations and spoken replies
 
 Start the [JoyAI unified Realtime deployment](../../../recipes/JD/JoyAI-VL-Interaction.md#unified-realtime-session-textvideo), then:
