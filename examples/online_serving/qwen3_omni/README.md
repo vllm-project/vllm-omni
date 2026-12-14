@@ -50,6 +50,65 @@ vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091 \
 Captioner / Thinking checkpoints (`enable_audio_output=false`) still auto-select
 the same single-stage pipeline without `--deploy-config`.
 
+### High-concurrency speech on two large GPUs
+
+For two H100 80 GB GPUs, use the default launch above. The Thinker runs on
+GPU 0 with a 0.92 memory fraction. The Talker and Code2Wav share GPU 1.
+The single-H200 profile is independent of this two-GPU example.
+
+For 64 concurrent speech requests on two GPUs with at least 140 GiB each,
+the following example gives the Talker its own GPU. Code2Wav shares GPU 0
+with the Thinker, whose memory fraction drops to 0.82. The example expands
+prefill CUDA graph coverage, keeps 64 decoder states and enables batched
+Talker frame handling, atomic shared memory transfers and inline rendering
+of short text. Both layouts send four frames first, then 25 per packet.
+
+Run from the repository root with NVIDIA MPS available. All stages must
+share a Linux `/dev/shm` tmpfs with `O_TMPFILE` support and access to
+`/proc/self/fd`. Check both GPUs before launching. This example assumes
+the tested memory capacity and does not probe the hardware.
+
+```bash
+(
+  set -eu
+  config=$(mktemp --suffix=.yaml)
+  trap 'rm -f "$config"' EXIT
+  cat > "$config" <<EOF
+base_config: "$PWD/vllm_omni/deploy/qwen3_omni_moe.yaml"
+platforms:
+  cuda:
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          codec_state_slots: 64
+          atomic_chunk_shm: true
+          talker_compact_frames: true
+          inline_short_text: true
+    stages:
+      - stage_id: 0
+        gpu_memory_utilization: 0.82
+        compilation_config:
+          custom_ops: ["+rotary_embedding"]
+          prefill_cudagraph_capture_token_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 144, 160, 176, 192, 224, 256, 288, 320, 384, 448, 512, 640, 768, 896, 1024]
+      - stage_id: 1
+        compilation_config:
+          prefill_cudagraph_capture_token_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 144, 160, 176, 192, 208, 224]
+      - stage_id: 2
+        devices: "0"
+EOF
+  vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091 \
+      --deploy-config "$config"
+)
+```
+
+On [two L20X GPUs with Seed-TTS English at concurrency 64](https://github.com/psv666/vllm-omni/tree/70b5b4461e11b7763332033035bf8507935a33c8),
+this layout averaged 58.63 requests/s versus 42.91 for the default.
+Mean audio inter-chunk latency fell from 517 to 343 ms. Mean text
+time to first token rose from 103 to 137 ms. If throughput takes priority
+over keeping all 64 decoder states, also benchmark `codec_state_slots: 32`.
+It was 4.1% faster in the separate ablation block. Streams without a slot
+use [windowed decoding](../../../docs/design/qwen3_omni_streaming_performance.md).
+
 ### Thinking checkpoint chat template
 
 Serving `Qwen/Qwen3-Omni-30B-A3B-Thinking` with function tools through

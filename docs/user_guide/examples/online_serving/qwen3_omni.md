@@ -14,16 +14,10 @@ Please refer to [README.md](https://github.com/vllm-project/vllm-omni/tree/main/
 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091
 ```
 
-On two H100 80 GB GPUs this command keeps the standard Thinker budget
-(0.92) and Code2Wav on GPU 1 alongside the Talker. When the first two
-visible GPUs have at least 140 GiB each (all GPUs when visibility is
-unset or numeric), the bundled CUDA
-default [moves Code2Wav to GPU 0](../../../design/qwen3_omni_streaming_performance.md#large-memory-cuda-turn-serving)
-and reserves 64 codec slots. This layout requires Linux tmpfs at
-`/dev/shm` with `O_TMPFILE` support, a shared IPC namespace and
-`/proc/self/fd`. If the memory check fails, the standard layout applies.
-To keep the standard layout on larger GPUs, pass an external copy of
-`qwen3_omni_moe.yaml` using `--deploy-config`.
+For two H100 80 GB GPUs, use the default command above. For high concurrency
+on two GPUs with at least 140 GiB each, see the
+[optional two-GPU example](https://github.com/vllm-project/vllm-omni/blob/main/examples/online_serving/qwen3_omni/README.md#high-concurrency-speech-on-two-large-gpus).
+The default placement stays the same on larger GPUs.
 
 For a local deployment with multiple API frontend processes sharing one set
 of stage engines, add `--api-server-count`:

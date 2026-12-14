@@ -1875,86 +1875,6 @@ stages:
         assert deploy.custom_voice_dir == str(custom_voice_dir)
         assert {s.yaml_engine_args.get("custom_voice_dir") for s in stages} == {str(custom_voice_dir)}
 
-    @pytest.mark.parametrize(
-        ("visible", "memory_mib", "tuned"),
-        [
-            ("0,1", (81559, 81559), False),
-            ("1,0", (143771, 81559), False),
-            ("0,1", (143771, 143359), False),
-            ("0,1", (143360, 143360), True),
-            (None, (143771, 143771, 81559), False),
-            ("0,1", (143771, 143771, 81559), False),
-            (None, (143771, 143771), True),
-            ("GPU-b,GPU-a", (143771, 143771, 81559), True),
-            ("GPU-a,GPU-c", (143771, 143771, 81559), False),
-            ("0", (143771,), False),
-            ("", (), False),
-            ("0,0", (143771,), False),
-        ],
-    )
-    def test_qwen3_omni_cuda_capacity(self, monkeypatch, visible, memory_mib, tuned):
-        from types import SimpleNamespace
-
-        from vllm.third_party import pynvml
-
-        if visible is None:
-            monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-        else:
-            monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
-        monkeypatch.setattr(pynvml, "nvmlDeviceGetCount", lambda: len(memory_mib))
-        monkeypatch.setattr(pynvml, "nvmlInit", lambda: None)
-        monkeypatch.setattr(pynvml, "nvmlShutdown", lambda: None)
-        monkeypatch.setattr(
-            "vllm_omni.worker.gpu_memory_utils.get_device_handle",
-            lambda device: {"GPU-a": 0, "GPU-b": 1, "GPU-c": 2}.get(device, device),
-        )
-        monkeypatch.setattr(pynvml, "nvmlDeviceGetMemoryInfo", lambda i: SimpleNamespace(total=memory_mib[i] * 1024**2))
-        deploy = _apply_platform_overrides(load_deploy_config(_DEPLOY_DIR / "qwen3_omni_moe.yaml"), "cuda")
-        assert [s.devices for s in deploy.stages] == ["0", "1", "0" if tuned else "1"]
-        assert deploy.cuda_mps and deploy.async_chunk
-        assert deploy.stages[0].gpu_memory_utilization == (0.82 if tuned else 0.92)
-        assert deploy.stages[0].compilation_config["custom_ops"] == ["+rotary_embedding"]
-        for stage, cap in zip(deploy.stages[:2], (1024, 224), strict=True):
-            sizes = (stage.compilation_config or {}).get("prefill_cudagraph_capture_token_sizes", [])
-            assert max(sizes, default=0) == (cap if tuned else 0)
-        extra = deploy.connectors["connector_of_shared_memory"]["extra"]
-        assert extra["codec_state_slots"] == (64 if tuned else 32)
-        assert (extra["initial_codec_chunk_frames"], extra["codec_chunk_frames"]) == (4, 25)
-        assert not extra["codec_chunk_ramp"] and not extra["talker_first_audio"]
-        for opt in ("atomic_chunk_shm", "talker_compact_frames", "inline_short_text"):
-            assert extra.get(opt, False) is tuned
-
-    def test_qwen3_omni_cuda_unknown_capacity(self, monkeypatch):
-        from vllm.third_party import pynvml
-
-        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-        with patch.object(pynvml, "nvmlInit", side_effect=pynvml.NVMLError(9)) as init:
-            deploy = _apply_platform_overrides(load_deploy_config(_DEPLOY_DIR / "qwen3_omni_moe.yaml"), "cuda")
-        init.assert_called_once()
-        assert deploy.stages[0].gpu_memory_utilization == 0.92
-        assert deploy.stages[2].devices == "1"
-
-    def test_qwen3_omni_cuda_explicit_layouts(self, tmp_path):
-        path = _DEPLOY_DIR / "qwen3_omni_moe.yaml"
-        custom = tmp_path / "custom.yaml"
-        custom.write_text(path.read_text().replace("cuda: 0.92", "cuda: 0.8"))
-        overlay = tmp_path / "overlay.yaml"
-        overlay.write_text(f"base_config: {path.as_posix()}\nstages:\n  - stage_id: 2\n    devices: '2'\n")
-        with patch("vllm_omni.config.stage_config._cuda_memory_sufficient", return_value=True) as probe:
-            for config in (
-                custom,
-                overlay,
-                _DEPLOY_DIR / "qwen3_omni_duplex.yaml",
-                _DEPLOY_DIR / "qwen3_omni_moe_h200.yaml",
-            ):
-                deploy = _apply_platform_overrides(load_deploy_config(config), "cuda")
-                assert "atomic_chunk_shm" not in deploy.connectors["connector_of_shared_memory"]["extra"]
-                if config == overlay:
-                    assert deploy.stages[2].devices == "2"
-                if config == custom:
-                    assert deploy.stages[0].gpu_memory_utilization == 0.8
-            probe.assert_not_called()
-
     def test_load_qwen3_omni_moe_deploy_config(self):
         deploy_path = Path(get_deploy_config_path("qwen3_omni_moe.yaml"))
         deploy = load_deploy_config(deploy_path)
@@ -3545,8 +3465,7 @@ class TestPlatformOverrides:
             ("ci/qwen3_omni_moe_multi_replicas_4gpu.yaml", "rocm", 0.86),
         ],
     )
-    def test_qwen3_omni_thinker_memory_budgets(self, profile, platform, expected, monkeypatch):
-        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    def test_qwen3_omni_thinker_memory_budgets(self, profile, platform, expected):
         deploy = _apply_platform_overrides(load_deploy_config(get_deploy_config_path(profile)), platform=platform)
         assert deploy.stages[0].gpu_memory_utilization == expected
         if platform == "cuda":

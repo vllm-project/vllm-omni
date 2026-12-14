@@ -4,24 +4,12 @@
 
 `vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni` selects
 `qwen3_omni_moe.yaml`. On CUDA, the Thinker runs on GPU 0 with 16-token KV
-blocks for shared prompts. The Talker runs on GPU 1. The two stages sharing a GPU use MPS.
+blocks for shared prompts. The Talker and Code2Wav share GPU 1 through MPS.
 The Talker caches static text projections and fuses seeded residual-codebook
 draws. Audio starts with four codec frames and continues in 25-frame chunks.
-The bundled default uses NVML to check GPU UUIDs. If visibility is unset
-or numeric, CUDA and NVML can order GPUs differently. In that case every
-GPU on the host must meet the threshold.
+The CUDA Thinker uses a 0.92 memory fraction to leave room for a full-context KV cache on H100 80 GB.
 
-| Visible device capacity | Code2Wav | Thinker budget | Codec slots | Prefill graph sizes |
-| --- | --- | ---: | ---: | --- |
-| H100 80 GB, either GPU below 140 GiB, or unknown | GPU 1 | 0.92 | 32 | vLLM defaults |
-| Both GPUs at least 140 GiB | GPU 0 | 0.82 | 64 | Thinker through 1024, Talker through 224 |
-
-The threshold is conservative and based on the tested two-GPU configuration.
-The smaller layout keeps the Thinker alone on GPU 0 to preserve KV space
-for its 65,536-token context. Capacity refers to total device memory.
-The server still needs enough free memory at launch.
-
-Code2Wav retains transformer and convolution history in request-owned slots.
+Code2Wav retains transformer and convolution history in 32 request-owned slots.
 A request that misses slot admission uses the windowed decoder throughout
 its stream. A sequence gap also switches the request to that decoder, which
 reconstructs history from the transmitted left-context frames. Deployments
@@ -56,14 +44,13 @@ from 34.34 to 43.95 requests/s. Mean client text TTFT rose from 75.18 to
 
 ## Large-memory CUDA turn serving
 
-The bundled default applies the `platforms.cuda.high_memory` settings as a
-unit when both devices qualify. A deployment derived with `base_config`
-or copied outside the bundled deploy directory keeps the standard CUDA
-layout, so existing custom device assignments and budgets take precedence.
-Use such a copy to disable automatic tuning. The additional graph and
-codec memory goes to mixed prefill batches and concurrent audio streams.
-Both layouts keep the four-frame first packet, 25-frame continuation
-and 25-frame left context.
+The [two-GPU serving example](https://github.com/vllm-project/vllm-omni/blob/main/examples/online_serving/qwen3_omni/README.md#high-concurrency-speech-on-two-large-gpus)
+uses a `base_config` overlay for two GPUs with at least 140 GiB each.
+It places Code2Wav on GPU 0 with the Thinker, reduces the Thinker memory
+fraction to 0.82 and leaves GPU 1 to the Talker. It raises codec state
+capacity to 64 streams and captures prefill graphs through 1,024 tokens
+for the Thinker and 224 for the Talker. Packet sizes and left context
+stay unchanged. Omit the overlay to return to the default placement.
 
 Once a non-resumable stream has finished, emitted EOS and drained its text
 queue, the Talker reuses the pad embedding. The Talker selects the final
