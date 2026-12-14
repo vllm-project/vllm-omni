@@ -33,6 +33,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 SECONDS = 1.0
 NATIVE_RATE_HZ = 8_000
 DECLARED_RATE_HZ = 16_000
+FOREIGN_RATE_HZ = 24_000
 TARGET_RATE_HZ = 16_000
 TONE_HZ = 440.0
 
@@ -223,3 +224,29 @@ def test_repeated_same_format_update_keeps_the_accepted_rate(event_format, _sess
 
     assert defaults.input_sample_rate_hz == DECLARED_RATE_HZ
     _assert_16khz_tone(decode_audio_append(_append_event(encode, DECLARED_RATE_HZ), defaults=defaults))
+
+
+@pytest.mark.parametrize(("event_format", "_session_format", "encode"), _CODECS)
+def test_append_format_override_does_not_inherit_a_foreign_session_rate(event_format, _session_format, encode):
+    # A pcm16@24000 session says nothing about the rate of a G.711 append that
+    # overrides the format. The codec's native 8 kHz must win over the session rate.
+    defaults = apply_realtime_session_defaults(
+        RealtimeInputDefaults(),
+        {"input_audio_format": "pcm16", "sample_rate_hz": FOREIGN_RATE_HZ},
+    )
+
+    decoded = decode_audio_append({**_append_event(encode, NATIVE_RATE_HZ), "format": event_format}, defaults=defaults)
+
+    _assert_16khz_tone(decoded)
+
+
+@pytest.mark.parametrize(("event_format", "_session_format", "encode"), _CODECS)
+def test_same_encoding_still_inherits_the_declared_rate(event_format, _session_format, encode):
+    defaults = apply_realtime_session_defaults(
+        RealtimeInputDefaults(),
+        {"input_audio_format": event_format, "sample_rate_hz": FOREIGN_RATE_HZ},
+    )
+
+    decoded = decode_audio_append({**_append_event(encode, FOREIGN_RATE_HZ), "format": event_format}, defaults=defaults)
+
+    _assert_16khz_tone(decoded)

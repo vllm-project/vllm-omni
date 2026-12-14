@@ -34,6 +34,7 @@ from vllm_omni.protocol.realtime.errors import RealtimeProtocolError
 from vllm_omni.protocol.realtime.formats import (
     REALTIME_INPUT_AUDIO_FORMATS,
     REALTIME_OUTPUT_AUDIO_FORMATS,
+    native_input_sample_rate,
     parse_realtime_audio_format,
     realtime_output_format,
 )
@@ -79,7 +80,7 @@ def resolve_g711_switch(previous: object, current: str, rate: int | None) -> tup
 
 def _native_input_rate(input_format: str) -> int:
     """Sample rate an input encoding uses when the session does not declare one."""
-    return 8_000 if input_format.lower().startswith("g711") else 16_000
+    return native_input_sample_rate(input_format)
 
 
 def apply_realtime_session_defaults(
