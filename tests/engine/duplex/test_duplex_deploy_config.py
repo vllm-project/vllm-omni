@@ -68,6 +68,28 @@ def test_qwen_duplex_defaults_to_high_eagerness_semantic_vad() -> None:
     assert deploy.duplex_session.default_turn_detection == {"type": "semantic_vad", "eagerness": "high"}
 
 
+@pytest.mark.parametrize(
+    ("override", "expected"),
+    [
+        ("", {"type": "semantic_vad", "eagerness": "high"}),
+        ("default_turn_detection: null", None),
+        ("default_turn_detection: {type: server_vad}", {"type": "server_vad"}),
+    ],
+)
+def test_qwen_vad_overlay(tmp_path, override, expected) -> None:
+    base = Path(__file__).parents[3] / "vllm_omni/deploy/qwen3_omni_duplex.yaml"
+    overlay = tmp_path / "local.yaml"
+    overlay.write_text(
+        f"base_config: {base.as_posix()}\nduplex_session:\n"
+        "  server_vad_model_path: /silero.onnx\n  semantic_vad_model_path: /smart-turn.onnx\n"
+        f"  {override}\n",
+        encoding="utf-8",
+    )
+    session = load_deploy_config(overlay).duplex_session
+    assert session.server_vad_model_path == "/silero.onnx"
+    assert session.default_turn_detection == expected
+
+
 @pytest.mark.parametrize("value", [[], "semantic_vad", True])
 def test_default_turn_detection_requires_an_object(value: object) -> None:
     with pytest.raises(ValueError, match="default_turn_detection"):

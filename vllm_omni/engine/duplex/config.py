@@ -568,25 +568,26 @@ class DuplexSessionConfig:
         """Apply the clamps / defaults ``from_event`` applies to a wire object (typed configs skip them)."""
         return DuplexSessionConfig.from_event({"session": self.as_dict()})
 
-    def with_turn_detection_defaults(self, defaults: Mapping[str, object] | None) -> DuplexSessionConfig:
+    def with_turn_detection_defaults(
+        self, defaults: Mapping[str, object] | None, *, auto_responds: bool
+    ) -> DuplexSessionConfig:
         """Apply deployment defaults only when the client omitted turn detection."""
         if defaults is None or "realtime_turn_detection" in self.extra_body:
             return self
+        if defaults.get("type") == "semantic_vad" and auto_responds:
+            raise DuplexConfigError(
+                "turn_detection.type='semantic_vad' requires a turn-based (committing) session",
+                code="unsupported_turn_detection",
+            )
         from vllm_omni.engine.duplex.turn_detection import normalize_turn_detection_session_payload
 
-        source = self.extra_body.get("realtime_session_payload")
-        payload = dict(source) if isinstance(source, Mapping) else {}
-        payload["turn_detection"] = dict(defaults)
+        payload: dict[str, object] = {"turn_detection": dict(defaults)}
         _, config = normalize_turn_detection_session_payload(payload)
         assert config is not None
         return replace(
             self,
             overlap_policy=config.overlap_policy,
-            extra_body={
-                **self.extra_body,
-                "realtime_session_payload": payload,
-                "realtime_turn_detection": payload["turn_detection"],
-            },
+            extra_body={**self.extra_body, "realtime_turn_detection": payload["turn_detection"]},
         )
 
     @property

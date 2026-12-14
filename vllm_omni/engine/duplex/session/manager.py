@@ -71,6 +71,7 @@ from vllm_omni.engine.duplex.plugin import (
     validate_session_tools,
 )
 from vllm_omni.engine.duplex.session.action_ledger import SessionActionLedger
+from vllm_omni.engine.duplex.session.emitter import session_auto_responds
 from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession, DuplexFenceMismatchError
 from vllm_omni.engine.duplex.session.input_clock import check_input_clock_supported
 from vllm_omni.engine.duplex.session.lease import DuplexLeaseActivity, DuplexLeaseConfig, DuplexLeaseState
@@ -771,7 +772,8 @@ class DuplexSessionManager:
                 input_modalities=self.plugin.input_clock_input_modalities,
             )
             config = message.session_config.with_turn_detection_defaults(
-                self.runtime_config.default_turn_detection
+                self.runtime_config.default_turn_detection,
+                auto_responds=session_auto_responds(capabilities, message.session_config.extra_body),
             ).with_output_capabilities(capabilities)
             if config.action_capture and not capabilities.supports_action_capture:
                 raise DuplexRuntimeConfigError(

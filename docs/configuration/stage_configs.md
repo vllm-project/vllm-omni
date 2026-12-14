@@ -138,6 +138,12 @@ The following fields belong under `duplex_session` and apply when
 | `max_sessions_per_replica` | int \| null | `null` | Required and at least `1` for `least_sessions`. Bounds reserved sessions and model-owned session resources on each replica of every stage. |
 | `replica_groups` | list of stage-to-replica maps \| null | `null` | Omitted or `null` allows every combination of one replica per stage (a Cartesian product / SQL `CROSS JOIN`), selected lazily without expanding the product. Explicit maps restrict the allowed paths. Stage and replica IDs must be nonnegative integers. |
 
+A `base_config` overlay that sets local VAD model paths or other session
+options inherits the base detector when omitted. A new `default_turn_detection`
+object replaces the entire detector, and `null` disables it. A semantic VAD
+default requires a session that supports commits. An auto-responding session
+must override that default with `null` or `server_vad` at open.
+
 The `qwen3_omni_duplex.yaml` profile sets `default_turn_detection` to
 `{type: semantic_vad, eagerness: high}`. Prepare the pinned Silero and Smart Turn
 model files and ONNX Runtime before using automatic turns. The models load on
