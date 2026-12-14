@@ -558,7 +558,7 @@ Add the following option to the FL2VA server command. Use the path visible to th
 --additional-config '{"minimax_h3_comfy_fp8_path":"weights/comfy/diffusion_models/minimax_h3_fl2va_pruned_fp8_scaled.safetensors"}'
 ```
 
-For multiple A5 devices, use Ulysses sequence parallelism. Set `--usp` to the device count and keep DiT tensor parallelism at 1 with HSDP disabled. Each rank needs access to the same checkpoint. For example, replace the single-device parallel options with one of these sets.
+Use the parallel settings supported by the native H3 pipeline and your backend. Each rank needs access to the same checkpoint. The following examples use Ulysses sequence parallelism.
 
 | A5 devices | Server options |
 | --- | --- |

@@ -78,8 +78,22 @@ def test_reject_wrong_projection_dtype(checkpoint: Path) -> None:
         dict(source.adapt([("blocks.0.mlp.fc1.weight", torch.ones(1))]))
 
 
-@pytest.mark.parametrize("devices", [1, 4, 8])
-def test_comfy_ulysses_reaches_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, devices: int) -> None:
+@pytest.mark.parametrize(
+    "parallel",
+    [
+        pytest.param({}, id="single"),
+        pytest.param({"ulysses_degree": 4, "text_encoder_tp_size": 4}, id="sp4"),
+        pytest.param({"ulysses_degree": 8, "text_encoder_tp_size": 8}, id="sp8"),
+        pytest.param({"tensor_parallel_size": 2}, id="tp"),
+        pytest.param({"data_parallel_size": 2}, id="dp"),
+        pytest.param({"pipeline_parallel_size": 2}, id="pp"),
+        pytest.param({"ring_degree": 2}, id="ring"),
+        pytest.param({"allgather_degree": 2}, id="allgather"),
+        pytest.param({"use_hsdp": True, "hsdp_shard_size": 2}, id="hsdp"),
+        pytest.param({"tensor_parallel_size": 2, "ulysses_degree": 2}, id="tp-sp"),
+    ],
+)
+def test_comfy_parallel_config_reaches_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parallel) -> None:
     from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline
 
@@ -91,8 +105,7 @@ def test_comfy_ulysses_reaches_checkpoint(tmp_path: Path, monkeypatch: pytest.Mo
     config = OmniDiffusionConfig(
         model=str(model),
         task_type="fl2va",
-        num_gpus=devices,
-        parallel_config=DiffusionParallelConfig(ulysses_degree=devices, text_encoder_tp_size=devices),
+        parallel_config=DiffusionParallelConfig(**parallel),
         additional_config={"minimax_h3_comfy_fp8_path": str(tmp_path / "missing.safetensors")},
     )
     with pytest.raises(ValueError, match="must point to a local"):

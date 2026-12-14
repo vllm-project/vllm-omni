@@ -360,6 +360,7 @@ def test_comfy_fp8_projection_scope(monkeypatch: pytest.MonkeyPatch) -> None:
     model.requires_grad_(False)
     model.enable_comfy_fp8()
 
+    assert model._hsdp_preserve_parameter_dtypes
     assert isinstance(model.time_embedder, ComfyTimeTable)
     block = model.blocks[0]
     for linear in (block.attn.qkv_proj, block.attn.out_proj, block.mlp.fc1):

@@ -1447,8 +1447,6 @@ class MiniMaxH3Pipeline(
                 raise ValueError("minimax_h3_comfy_fp8_path must be a local file path")
             if not is_a5(self.device):
                 raise ValueError("Comfy FP8 requires Ascend A5")
-            if self.parallel_config.use_hsdp or od_config.num_gpus != self.parallel_config.ulysses_degree:
-                raise ValueError("Comfy FP8 requires --usp equal to --num-gpus and HSDP disabled")
             if (
                 modular
                 or self.partition != "fl2va"

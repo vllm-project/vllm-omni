@@ -1127,6 +1127,8 @@ class MiniMaxH3DiTModel(nn.Module):
     def enable_comfy_fp8(self) -> None:
         if self.adaln_cache.offload_weights or self.adaln_cache.online_checkpoint:
             raise ValueError("Comfy FP8 requires resident AdaLN projections")
+        # Packed FP8 lives in uint8, so HSDP cannot infer that scales and AdaLN must stay FP32.
+        self._hsdp_preserve_parameter_dtypes = True
         self.time_embedder = ComfyTimeTable()
         for layer in (*self.blocks, self.final_layer):
             projection = layer.adaln_proj
