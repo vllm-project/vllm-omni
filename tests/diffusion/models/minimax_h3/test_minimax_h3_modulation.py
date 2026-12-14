@@ -101,6 +101,7 @@ def test_rms_norm_empty_input_skips_mindiesd(monkeypatch, fused_gate):
     weight = x.new_empty((x.shape[1],))
     indices = x.new_empty((0,), dtype=torch.int64)
 
+    outputs: tuple[torch.Tensor, ...]
     if fused_gate:
         sdk = Mock(return_value=(x, x))
         monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", SimpleNamespace(eagle_indexed_gate_norm_modulate=sdk))
