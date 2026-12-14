@@ -3,6 +3,7 @@
 # Copyright 2025 The Qwen team.
 """Stage input processor for Qwen3 Omni MoE: Thinker → Talker transition."""
 
+import hashlib
 import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -68,11 +69,17 @@ def _get_embedding_layer_index() -> int:
 
 
 def _get_hf_config(transfer_manager: Any) -> PretrainedConfig:
-    if hasattr(transfer_manager, "_get_model_config"):
-        mc = transfer_manager._get_model_config()
-    else:
+    get_model_config = getattr(transfer_manager, "_get_model_config", None)
+    mc = get_model_config() if callable(get_model_config) else None
+    if mc is None:
         mc = getattr(transfer_manager, "config", None)
-    return mc.hf_config
+    for name in ("hf_config", "_qwen3_omni_handoff_config"):
+        config = getattr(mc, name, None)
+        talker = getattr(config, "talker_config", None)
+        accept_layer = getattr(talker, "accept_hidden_layer", None)
+        if isinstance(accept_layer, int) and not isinstance(accept_layer, bool):
+            return config
+    raise ValueError("Qwen3-Omni Talker handoff config is missing talker_config with an integer accept_hidden_layer")
 
 
 def _get_accept_hidden_layer_index(transfer_manager: Any) -> int:
@@ -620,7 +627,8 @@ def thinker2talker_async_chunk(
             )
 
     embedding_idx = _get_embedding_layer_index()
-    accept_hidden_idx = _get_accept_hidden_layer_index(transfer_manager)
+    hf_config = _get_hf_config(transfer_manager)
+    accept_hidden_idx = int(hf_config.talker_config.accept_hidden_layer)
 
     # Remap numeric layer indices to semantic keys; use explicit None checks
     # because multi-element tensors raise on boolean evaluation.
@@ -828,7 +836,7 @@ def thinker2talker_async_chunk(
                 payload.embed.prefill,
                 payload.hidden_states.output,
                 prompt_token_ids,
-                _get_hf_config(transfer_manager),
+                hf_config,
             )
             payload.hidden_states = None
             payload.meta.prefill_holds_accept_hidden = True
@@ -878,9 +886,29 @@ def thinker2talker_async_chunk(
             )
             return None
         meta = MetaStruct(finished=torch.tensor(is_finished, dtype=torch.bool))
+        # Only the explicitly published sample is a static text embedding
+        # for the ID sampled on this step. Layer captures can refer to the
+        # preceding token, prompt data, or a speculative span.
+        decode = thinker_emb.detach().cpu()
+        cache_keys = None
+        producer_config = getattr(transfer_manager, "vllm_config", None)
+        if (
+            sampled_stream
+            and producer_config is not None
+            and producer_config.weight_transfer_config is None
+            and producer_config.lora_config is None
+        ):
+            connector_cfg = getattr(getattr(transfer_manager, "connector", None), "config", {}) or {}
+            extra = connector_cfg.get("extra", connector_cfg) if isinstance(connector_cfg, dict) else {}
+            sample_ids = getattr(request, "sampled_token_ids", None)
+            if extra.get("talker_text_projection_cache") is True and isinstance(sample_ids, list):
+                if len(sample_ids) == 1 and sample_ids[0] == getattr(request, "last_output_token_id", None):
+                    # A stage-local reload can change this row without notifying the Talker.
+                    raw = decode.contiguous().view(torch.uint8).numpy()
+                    cache_keys = [f"{decode.dtype}:{hashlib.sha256(raw).hexdigest()}"]
         payload = OmniPayloadStruct(
             meta=meta,
-            embed=EmbeddingsStruct(decode=thinker_emb.detach().cpu()),
+            embed=EmbeddingsStruct(decode=decode, decode_projection_keys=cache_keys),
             speaker=speaker,
             language=language,
         )
@@ -1144,6 +1172,7 @@ def talker2code2wav_async_chunk(
             codes=CodesStruct(audio=codes),
             meta=MetaStruct(
                 first_audio=torch.tensor(first_audio and chunk_id == 0),
+                chunk_seq=chunk_id if cfg.get("codec_state_slots") else None,
                 left_context_size=left_context_size,
                 finished=torch.tensor(is_finished, dtype=torch.bool),
             ),
@@ -1183,6 +1212,8 @@ def talker2code2wav_async_chunk(
         codes=CodesStruct(audio=codes),
         meta=MetaStruct(
             first_audio=torch.tensor(first_audio and chunk_id == 0),
+            chunk_seq=chunk_id if cfg.get("codec_state_slots") else None,
+            is_segment_start=segment_chunk_id == 0 if cfg.get("codec_state_slots") else None,
             left_context_size=left_context_size,
             finished=torch.tensor(is_finished, dtype=torch.bool),
         ),
