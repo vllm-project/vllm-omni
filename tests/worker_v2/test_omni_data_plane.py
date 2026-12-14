@@ -116,7 +116,6 @@ def test_deferred_frame_keeps_other_requests_and_terminal_flush(plane):
     assert deferred == ["external"]
     [(snapshot, _)] = plane.record.batches[0]
     assert snapshot.external_req_id == "other"
-    # Sampling EOS stops tokens. The scheduler sends the terminal marker separately.
     assert _complete(plane, [{"codes.audio": [3]}], token=2150) == 0
     assert plane.request_terminal({"internal"}) == 1
     [(snapshot, payload)] = plane.record.batches[1]

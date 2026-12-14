@@ -1321,6 +1321,9 @@ def resolve_deploy_yaml(path: str | Path) -> dict[str, Any]:
     """Load a deploy YAML with optional ``base_config`` inheritance."""
     raw_dict = to_dict(load_yaml_config(path))
 
+    cuda = (raw_dict.get("platforms") or {}).get("cuda")
+    if cuda and "high_memory" in cuda and Path(path).resolve().parent != _DEPLOY_DIR:
+        cuda.pop("high_memory")
     base_path = raw_dict.pop("base_config", None)
     if base_path is None:
         return raw_dict
@@ -1328,6 +1331,9 @@ def resolve_deploy_yaml(path: str | Path) -> dict[str, Any]:
     # Resolve relative to the overlay file's directory
     base_path = Path(path).parent / base_path
     base_dict = resolve_deploy_yaml(base_path)
+    base_cuda = (base_dict.get("platforms") or {}).get("cuda")
+    if base_cuda:
+        base_cuda.pop("high_memory", None)
 
     # Merge top-level scalars: overlay wins. Structured sections are merged
     # below so a thin overlay does not discard inherited runtime contracts.
@@ -1507,6 +1513,47 @@ def _resolve_platform_engine_defaults(shared: dict, overrides: dict) -> dict:
     return resolved
 
 
+def _cuda_memory_sufficient(min_gib: list[int]) -> bool:
+    """Check visible GPU capacities without creating a CUDA context in the parent."""
+    import os
+
+    from vllm.third_party import pynvml
+
+    from vllm_omni.worker.gpu_memory_utils import get_device_handle, parse_cuda_visible_devices
+
+    if not isinstance(min_gib, list) or not min_gib or any(type(n) is not int or n <= 0 for n in min_gib):
+        raise ValueError("min_device_memory_gib must list positive integer GiB budgets")
+    devices: list[int | str] = (
+        parse_cuda_visible_devices() if "CUDA_VISIBLE_DEVICES" in os.environ else list(range(len(min_gib)))
+    )
+    if len(devices) < len(min_gib) or len(set(devices[: len(min_gib)])) != len(min_gib):
+        return False
+    try:
+        pynvml.nvmlInit()
+        try:
+            return all(
+                pynvml.nvmlDeviceGetMemoryInfo(get_device_handle(devices[i])).total >= gib * 1024**3
+                for i, gib in enumerate(min_gib)
+            )
+        finally:
+            pynvml.nvmlShutdown()
+    except pynvml.NVMLError as exc:
+        logger.warning("Cannot determine CUDA memory, keeping the standard deployment: %s", exc)
+        return False
+
+
+def resolve_platform_section(platforms: dict[str, Any] | None, platform: str | None) -> dict[str, Any]:
+    """Resolve one platform for both stage placement and runtime connector setup."""
+    section = (platforms or {}).get(platform or "") or {}
+    large = section.get("high_memory") if platform == "cuda" else None
+    if not large or not _cuda_memory_sufficient(large["min_device_memory_gib"]):
+        return section
+    logger.info("Applying high-memory CUDA deployment for %s GiB", large["min_device_memory_gib"])
+    merged = _merge_platforms({"cuda": section}, {"cuda": large})
+    assert merged is not None
+    return merged["cuda"]
+
+
 def _apply_platform_overrides(
     deploy: DeployConfig,
     platform: str | None = None,
@@ -1517,7 +1564,7 @@ def _apply_platform_overrides(
 
         device_name = current_omni_platform.device_name
         platform = device_name.lower() if device_name is not None else None
-    platform_section = (deploy.platforms or {}).get(platform) if platform is not None else None
+    platform_section = resolve_platform_section(deploy.platforms, platform)
     platform_connectors = platform_section.get("connectors") if platform_section else None
     if platform_connectors is not None:
         if not isinstance(platform_connectors, dict):

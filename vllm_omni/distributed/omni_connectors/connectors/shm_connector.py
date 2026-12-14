@@ -309,29 +309,27 @@ class SharedMemoryConnector(OmniConnectorBase):
 
     def _publish_atomic(self, name: str, payload: memoryview) -> None:
         path = f"{self.shm_directory}/{name}"
-        temp = f"{path}.{uuid.uuid4().hex}"
-        try:
-            fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileNotFoundError:
-            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-            fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        fd = os.open(self.shm_directory, os.O_TMPFILE | os.O_WRONLY, 0o600)
         try:
             while payload:
                 n = os.write(fd, payload)
                 if not n:
                     raise OSError("Short write to shared memory")
                 payload = payload[n:]
-            os.link(temp, path)
+            source = f"/proc/self/fd/{fd}"
+            try:
+                os.link(source, path, src_dir_fd=fd, follow_symlinks=True)
+            except FileNotFoundError:
+                os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+                os.link(source, path, src_dir_fd=fd, follow_symlinks=True)
         finally:
             os.close(fd)
-            os.unlink(temp)
 
     def _consume_atomic(self, key: str) -> tuple[Any, int] | None:
         path = f"{self.shm_directory}/{self._shm_name(key)}"
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
             try:
-                # Only the unlink winner owns this chunk. A cancellation can win too.
                 os.unlink(path)
                 with self._pending_keys_lock:
                     self._pending_keys.pop(key, None)

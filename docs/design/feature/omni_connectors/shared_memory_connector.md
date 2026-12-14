@@ -20,8 +20,11 @@ connectors:
 
 The optional `extra.atomic_chunk_shm` setting uses a private, deployment-scoped
 directory under `/dev/shm` on Linux. Both ends must use the same option and
-scope. A sender writes the serialized bytes before creating a hard link at
-the hashed chunk key. The reader that unlinks the key consumes the open
+scope. The sender writes an anonymous tmpfs file with `O_TMPFILE`, then
+uses `/proc/self/fd` to link it at the hashed chunk key. If the sender
+dies before publication, the kernel reclaims the file when the last
+descriptor closes. After publication the key is the only name. The
+reader that unlinks the key consumes the open
 file. Use this mode only for unique, single-consumer chunk keys. Cleanup
 remains keyed by the original request and chunk IDs. Cancellation and reads
 compete to unlink the same key. A failed decode is logged and returns

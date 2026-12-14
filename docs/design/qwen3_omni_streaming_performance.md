@@ -4,12 +4,22 @@
 
 `vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni` selects
 `qwen3_omni_moe.yaml`. On CUDA, the Thinker runs on GPU 0 with 16-token KV
-blocks for shared prompts. The Talker and Code2Wav share GPU 1 through MPS.
+blocks for shared prompts. The Talker runs on GPU 1. The two stages sharing a GPU use MPS.
 The Talker caches static text projections and fuses seeded residual-codebook
 draws. Audio starts with four codec frames and continues in 25-frame chunks.
-The default Thinker retains its 0.90 GPU memory utilization target. Earlier throughput comparisons used 0.78.
+The bundled default checks the first two visible CUDA devices with NVML.
 
-Code2Wav retains transformer and convolution history in 32 request-owned slots.
+| Visible device capacity | Code2Wav | Thinker budget | Codec slots | Prefill graph sizes |
+| --- | --- | ---: | ---: | --- |
+| H100 80 GB, either GPU below 140 GiB, or unknown | GPU 1 | 0.92 | 32 | vLLM defaults |
+| Both GPUs at least 140 GiB | GPU 0 | 0.82 | 64 | Thinker through 1024, Talker through 224 |
+
+The threshold is conservative and based on the tested two-GPU configuration.
+The smaller layout keeps the Thinker alone on GPU 0 to preserve KV space
+for its 65,536-token context. Capacity refers to total device memory.
+The server still needs enough free memory at launch.
+
+Code2Wav retains transformer and convolution history in request-owned slots.
 A request that misses slot admission uses the windowed decoder throughout
 its stream. A sequence gap also switches the request to that decoder, which
 reconstructs history from the transmitted left-context frames. Deployments
@@ -42,14 +52,16 @@ from 34.34 to 43.95 requests/s. Mean client text TTFT rose from 75.18 to
 108.87 ms. Each setting completed 1,088 requests after 64 warmups.
 [Timings and paired outputs](https://github.com/psv666/vllm-omni/tree/975637d165354859ca69ba8b1396eb17430ff04a/review-3502835/seedtts)
 
-## High-throughput CUDA turn serving
+## Large-memory CUDA turn serving
 
-The optional `qwen3_omni_moe_high_throughput.yaml` profile gives the Talker
-GPU 1 and puts Code2Wav on GPU 0 with the Thinker. The Thinker memory
-fraction is 0.82. Code2Wav retains 64 request slots. The profile keeps the
-four-frame first packet, 25-frame continuation and 25-frame left context.
-Larger mixed prefill graphs cover up to 1024 Thinker and 224 Talker tokens.
-These settings need additional graph and codec state memory.
+The bundled default applies the `platforms.cuda.high_memory` settings as a
+unit when both devices qualify. A deployment derived with `base_config`
+or copied outside the bundled deploy directory keeps the standard CUDA
+layout, so existing custom device assignments and budgets take precedence.
+Use such a copy to disable automatic tuning. The additional graph and
+codec memory goes to mixed prefill batches and concurrent audio streams.
+Both layouts keep the four-frame first packet, 25-frame continuation
+and 25-frame left context.
 
 Once a non-resumable stream has finished, emitted EOS and drained its text
 queue, the Talker reuses the pad embedding. The Talker selects the final
@@ -59,12 +71,12 @@ the final flush.
 
 The stages publish complete packets using the [single-consumer shared memory path](feature/omni_connectors/shared_memory_connector.md). They must share the same Linux `/dev/shm` namespace.
 
-The profile sets `inline_short_text` for at most three user or system messages
+The large-memory layout sets `inline_short_text` for at most three user or system messages
 of up to 2,048 characters each. Each message must be a string or one text
 part. Tools, documents, request templates and deferred multimodal inputs
 use the asynchronous path. Inline rendering preserves the cache salt and
 trades event-loop time for fewer dispatches. Check first
-audio and tail latency as well as throughput before adopting the profile.
+audio and tail latency as well as throughput for your workload.
 
 ## Ramped streaming profiles
 

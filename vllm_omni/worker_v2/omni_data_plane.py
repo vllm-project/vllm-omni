@@ -775,8 +775,6 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 self._drop_full_payload_token_end(req_id)
                 payload = self._materialize_full_payload_entry(accumulated)[0] if accumulated is not None else None
             if self._async_chunk and isinstance(payload, dict):
-                # A chunk builder may take ownership of an interior frame under
-                # the output lock. Boundaries and final flushes must still enqueue.
                 if (
                     defer is not None
                     and not state.finished

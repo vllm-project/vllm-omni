@@ -74,6 +74,18 @@ def _make_request(modalities):
         (None, ["text"]),
     ],
 )
+async def test_preprocess_chat_owns_output_modalities_template_kwarg(
+    mocker,
+    request_modalities,
+    client_template_modalities,
+):
+    """The public modalities field, not template kwargs, selects the model task."""
+    renderer = await _preprocess_chat(mocker, request_modalities, client_template_modalities)
+    rendered_chat_params = renderer.render_chat_async.call_args.args[1]
+    assert rendered_chat_params.chat_template_kwargs["vllm_omni_output_modalities"] == request_modalities
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("inline", "content", "use_sync"),
     [
@@ -84,15 +96,15 @@ def _make_request(modalities):
         (True, [{"type": "image_url", "image_url": {"url": "example"}}], False),
     ],
 )
-async def test_preprocess_chat_owns_output_modalities_template_kwarg(
-    mocker,
-    inline,
-    content,
-    use_sync,
-    request_modalities,
-    client_template_modalities,
-):
-    """The public modalities field, not template kwargs, selects the model task."""
+async def test_preprocess_chat_inline_short_text(mocker, inline, content, use_sync):
+    renderer = await _preprocess_chat(mocker, ["text"], None, inline=inline, content=content)
+    selected = renderer.render_chat if use_sync else renderer.render_chat_async
+    assert renderer.render_chat_async.await_count == int(not use_sync)
+    assert renderer.render_chat.call_count == int(use_sync)
+    assert selected.call_args.kwargs["prompt_extras"]["cache_salt"] == "isolated"
+
+
+async def _preprocess_chat(mocker, request_modalities, client_template_modalities, *, inline=False, content="hello"):
     from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
 
     serving = object.__new__(OmniOpenAIServingChat)
@@ -135,13 +147,7 @@ async def test_preprocess_chat_owns_output_modalities_template_kwarg(
         default_template_kwargs={"vllm_omni_output_modalities": client_template_modalities},
         renderer=renderer,
     )
-
-    selected = renderer.render_chat if use_sync else renderer.render_chat_async
-    assert renderer.render_chat_async.await_count == int(not use_sync)
-    assert renderer.render_chat.call_count == int(use_sync)
-    assert selected.call_args.kwargs["prompt_extras"]["cache_salt"] == "isolated"
-    rendered_chat_params = selected.call_args.args[1]
-    assert rendered_chat_params.chat_template_kwargs["vllm_omni_output_modalities"] == request_modalities
+    return renderer
 
 
 @pytest.mark.asyncio

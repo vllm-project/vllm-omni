@@ -78,6 +78,14 @@ can provide a scalar budget. The platform pass applies explicit platform
 overrides and resolves any remaining mapping to a scalar or an unset value
 before either config representation projects engine arguments.
 
+A bundled deployment can declare a `platforms.cuda.high_memory` block.
+`min_device_memory_gib` lists the minimum total GiB per visible device in
+ordinal order. The platform pass uses NVML before projecting either config
+representation. It merges the block by stage ID and connector name only
+when every required device qualifies. Missing devices or unavailable NVML
+keep the ordinary CUDA settings. External files and `base_config` children
+do not inherit automatic placement.
+
 Ownership exclusions remain deliberate. Stage topology owns `scheduler_cls`,
 cache owns `disable_hybrid_kv_cache_manager`, and Omni runtime owns
 `distributed_executor_backend` and `worker_cls`; vLLM's private API-process

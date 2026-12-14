@@ -850,10 +850,20 @@ def _consume_chunk(config, key, expected_size):
         reader.close()
 
 
-def test_atomic_chunks_are_scoped_and_single_use(tmp_path, monkeypatch):
+@pytest.fixture
+def atomic_directory(monkeypatch):
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory(dir="/dev/shm") as root:
+        monkeypatch.setattr(SharedMemoryConnector, "shm_directory", root)
+        yield
+        assert not list(Path(root).glob("*_chunks"))
+
+
+def test_atomic_chunks_are_scoped_and_single_use(atomic_directory):
     import multiprocessing
 
-    monkeypatch.setattr(SharedMemoryConnector, "shm_directory", str(tmp_path))
     config = {"atomic_chunk_shm": True, "wakeup_scope": "first"}
     producer = SharedMemoryConnector({**config, "stage_id": 0})
     reader = SharedMemoryConnector({**config, "stage_id": 1})
@@ -880,18 +890,70 @@ def test_atomic_chunks_are_scoped_and_single_use(tmp_path, monkeypatch):
         reader.close()
         producer.close()
         other.close()
-    assert not list(tmp_path.rglob("*_chunks"))
 
 
 @pytest.fixture
-def atomic_connector(tmp_path, monkeypatch):
-    monkeypatch.setattr(SharedMemoryConnector, "shm_directory", str(tmp_path))
+def atomic_connector(atomic_directory):
     c = SharedMemoryConnector({"atomic_chunk_shm": True})
     try:
         yield c
     finally:
         c.close()
-    assert not list(tmp_path.glob("*_chunks"))
+
+
+def test_atomic_peer_closes_before_publication(atomic_connector, monkeypatch):
+    peer = SharedMemoryConnector(atomic_connector.config)
+    link = os.link
+
+    def close_peer(*args, **kwargs):
+        monkeypatch.setattr(os, "link", link)
+        peer.close()
+        return link(*args, **kwargs)
+
+    monkeypatch.setattr(os, "link", close_peer)
+    assert atomic_connector.put("0", "1", "live", [42])[0]
+    assert atomic_connector.get("0", "1", "live")[0] == [42]
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_atomic_writer_killed_at_publication(atomic_connector, monkeypatch, published):
+    import multiprocessing
+    import signal
+
+    ctx = multiprocessing.get_context("fork")
+    reached = ctx.Event()
+    link = os.link
+
+    def write():
+        def pause_at_link(*args, **kwargs):
+            if published:
+                link(*args, **kwargs)
+            reached.set()
+            signal.pause()
+
+        monkeypatch.setattr(os, "link", pause_at_link)
+        atomic_connector.put("0", "1", "interrupted", [42])
+
+    assert atomic_connector.put("0", "1", "live", [1])[0]
+    writer = ctx.Process(target=write)
+    writer.start()
+    try:
+        assert reached.wait(5)
+    finally:
+        writer.kill()
+        writer.join(5)
+    assert writer.exitcode == -signal.SIGKILL
+    restarted = SharedMemoryConnector(atomic_connector.config)
+    try:
+        result = restarted.get("0", "1", "interrupted")
+        if published:
+            assert result[0] == [42]
+        else:
+            assert result is None
+        assert restarted.get("0", "1", "live")[0] == [1]
+        assert not os.listdir(restarted._atomic_dir)
+    finally:
+        restarted.close()
 
 
 @pytest.mark.parametrize("failure", ["write", "link"])
@@ -900,7 +962,7 @@ def test_atomic_publish_failure_leaves_no_files(atomic_connector, monkeypatch, f
     write = os.write
     partial = True
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         nonlocal partial
         if failure == "write" and partial:
             partial = False
@@ -937,7 +999,6 @@ def test_atomic_only_one_claim_after_open(atomic_connector, monkeypatch, cancel)
     unlink = os.unlink
 
     def race(path):
-        # Force both readers (or a reader and cancellation) to reach the claim together.
         barrier.wait()
         unlink(path)
 
