@@ -105,11 +105,16 @@ window. A new connection then completed a 37-frame session.
 | `backbone_resolution` | `512` | Sets the input canvas area. The refiner doubles both axes. Presets above `512` (`480p` = 1600, `540p` = 2025, `768` = 2304, `720p` = 3600 grid tokens) require raising `ar_diffusion_max_grid_tokens` accordingly. |
 | `model_config.ar_diffusion_max_grid_tokens` | `1152` | Bounds the canvas at one token per 16 × 16 pixels (covers up to `backbone_resolution: "512"` after 16-pixel rounding). Increasing it reserves more GPU memory before serving. |
 | `model_config.stage_residency` | `auto` | Keeps both stages resident on GPUs with at least 64 GiB. `cpu_offload` moves the backbone and refiner between CPU and GPU and requires room for the active stage and AR KV together. |
-| `model_config.expert_int8_weights` | `true` | Pro on CUDA with resident stages: holds the expert weights as INT8 for faster products with the same output, using about 12 GB more memory per GPU. Set it to `false` to keep the packed W4 weights. Ignored with `cpu_offload`. |
+| `model_config.expert_int8_weights` | `true` | On NVIDIA CUDA, expand Pro MoE expert weights to INT8 with resident stages (about 12 GiB extra per GPU). Set to `false` to keep the **experts** in packed W4. The video projections `x_qkv` and `x_proj` still use INT8. |
 | `model_config.avatar_cuda_graph` | `false` | Enables reusable static KV buffers and `GraphedForward` capture for `avatar-mini` backbone conditioning and denoising steps (requires resident stages). |
 | `model_config.refiner_cuda_graph` | `false` | Captures and replays the refiner transformer blocks with `GraphedForward` (requires resident stages; works with realtime serving and resident offline reuse). |
 | `model_config.fp8_linear` | `off` | Opt-in W8A8 FP8 linear conversion on NVIDIA SM89+ GPUs (`off`, `refiner`, or `all` for Mini). Converting `Int8Linear` weights to per-channel FP8 reduces latency at the cost of quantization drift vs INT8. |
 | `model_config.sm90_int8_kernel` | `false` | Opt-in SM90 TMA+WGMMA groupwise INT8 GEMM extension compiled or loaded from the user vLLM cache at model load time (falls back to Triton when unavailable). |
+
+Realtime resolves `stage_residency=auto` before loading the backbone. With
+`cpu_offload`, experts stay packed. Offline loading leaves `auto` unresolved,
+so expert expansion requires an explicit `stage_residency=resident` even when
+`keep_models_resident=true`.
 
 On NVIDIA CUDA, realtime Pro tunes packed W4A8 products at startup.
 Pro also tunes eligible INT8 refiner products on first use outside Hopper.

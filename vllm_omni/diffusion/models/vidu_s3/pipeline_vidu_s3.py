@@ -248,12 +248,14 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             keeps none. Under tensor parallelism the text encoder runs on every
             rank and is not cached, so on Pro the option covers media only.
         expert_int8_weights (bool):
-            Pro on CUDA with resident stages: hold the expert matrices
-            expanded from W4 to INT8 so the grouped products skip the nibble
-            decode. The output keeps the same bits; each rank holds about
-            12 GB more. Ignored when stage_residency resolves to
-            "cpu_offload", where the larger weights would cost more to move
-            each chunk (default: True).
+            On NVIDIA CUDA, expand Pro MoE expert weights from packed W4 to
+            INT8 when stage_residency is "resident" (default: True). This
+            skips per-product unpacking and costs about 12 GiB per rank.
+            Realtime resolves "auto" before loading the backbone. Offline
+            leaves "auto" unresolved, so experts stay packed unless you set
+            stage_residency="resident" explicitly. "cpu_offload" always
+            keeps experts packed. This flag does not control the separate
+            INT8 expansion of the video projections x_qkv and x_proj.
         refiner_cuda_graph (bool):
             Capture and replay the refiner transformer blocks with
             GraphedForward; incompatible with stage_residency="cpu_offload"

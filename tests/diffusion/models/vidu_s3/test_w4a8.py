@@ -209,3 +209,97 @@ def test_hopper_pro_gemm_tiles(monkeypatch):
     assert gemm._int8_tile(4128, 4096, 64, device, 10880) == (128, 64, 64, 4, 3)
     assert gemm._int8_tile(1032, 4096, 64, device, 4096) == (64, 128, 64, 4, 3)
     assert gemm._int8_tile(25, 21760, 128, device, 4096) == (16, 64, 128, 4, 3)
+
+
+def test_warm_up_gemm_tiles_visits_packed_shapes_once(monkeypatch):
+    """Exercise the real warm-up loop with shape-only activations and CPU weights."""
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.vidu_s3 import moe_backbone
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+    from vllm_omni.diffusion.models.vidu_s3.layers import GroupedW4A8Linear, W4A8Linear
+
+    model = moe_backbone.ViduS3MoEBackbone.__new__(moe_backbone.ViduS3MoEBackbone)
+    torch.nn.Module.__init__(model)
+    model.device, model.dtype = torch.device("cuda"), torch.bfloat16
+    model.add_module("fc2", W4A8Linear(24576, 16))
+    model.add_module("duplicate", W4A8Linear(24576, 16))
+    projection = W4A8Linear(128, 16)
+    projection.use_int8_weight()
+    model.add_module("projection", projection)
+    moe = moe_backbone.MoE(hidden=128, experts=4, expert_hidden=256, top_k=2)
+    model.add_module("moe", moe)
+    platform = SimpleNamespace(is_cuda=lambda: True, get_device_capability=lambda index: (9, 0))
+    monkeypatch.setattr(gemm, "current_omni_platform", platform)
+    tensors = SimpleNamespace(
+        uint8=torch.uint8,
+        int32=torch.int32,
+        randn=lambda *shape, **kwargs: torch.empty(shape, device="meta", dtype=kwargs["dtype"]),
+        randint=lambda high, shape, **kwargs: torch.empty(shape, device="meta", dtype=kwargs["dtype"]),
+    )
+    monkeypatch.setattr(moe_backbone, "torch", tensors)
+    monkeypatch.setattr(moe_backbone, "dispatch", lambda indices, experts: (indices.shape, experts))
+    dense_rows: list[int] = []
+    grouped: list[tuple[int, int]] = []
+
+    def dense_forward(layer, x):
+        assert layer.weight.dtype == torch.uint8 and x.shape[1] == 24576
+        dense_rows.append(len(x))
+
+    def grouped_forward(layer, x, routing):
+        assert routing == ((len(x), 1), 4)
+        grouped.append((layer.in_features, len(x)))
+
+    monkeypatch.setattr(W4A8Linear, "forward", dense_forward)
+    monkeypatch.setattr(GroupedW4A8Linear, "forward", grouped_forward)
+    model.warm_up_gemm_tiles(dense_rows=512, expert_tokens=128)
+    expected = [1, 2, 4, 8]
+    for bucket in (16, 32, 64, 128, 256, 448, 512):
+        expected.extend((bucket, bucket - 1))
+    assert dense_rows == expected
+    assert grouped == [(k, rows) for k in (128, 256) for rows in expert_tuning_rows(256, 4)]
+
+    model.use_int8_expert_weights()
+    grouped.clear()
+    model.warm_up_gemm_tiles(dense_rows=512, expert_tokens=128)
+    assert not grouped
+    assert dense_rows == expected * 2
+
+
+def test_ascend_g16_cache_loads_column_sharded_tp4_x_qkv(tmp_path, monkeypatch):
+    """Read a legacy rank-major G16 cache using the current Pro attention layout."""
+    import hashlib
+    import json
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.vidu_s3 import moe_backbone
+    from vllm_omni.platforms.npu.models.vidu_s3 import load_native_w4_cache
+
+    monkeypatch.setattr(moe_backbone, "current_omni_platform", SimpleNamespace(is_npu=lambda: True))
+    monkeypatch.setattr(moe_backbone.dist, "get_world_size", lambda group: 4)
+    monkeypatch.setattr(moe_backbone.dist, "get_rank", lambda group: 2)
+    attention = moe_backbone.MoEAttention(128, 4, 1, avatar=True, last=False, tp_group=object())
+    assert attention.x_qkv.tp_partition == "column"
+    assert attention.x_qkv.weight.shape == (96, 64)
+
+    index = tmp_path / "model.safetensors.index.json"
+    index.write_text("{}")
+    cache = tmp_path / "ascend_g16"
+    cache.mkdir()
+    packed = torch.arange(4 * 128 * 12, dtype=torch.int32).view(4, 128, 12)
+    packed.numpy().tofile(cache / "x_qkv.weight.i32")
+    entry = {
+        "checkpoint_shape": [4, 96, 64],
+        "vendor_shape": [4, 128, 12],
+        "filename": "x_qkv.weight.i32",
+        "max_group_scale": 15,
+    }
+    manifest = {
+        "schema": 1,
+        "source_index_sha256": hashlib.sha256(index.read_bytes()).hexdigest(),
+        "weights": {"x_qkv.weight": entry},
+    }
+    (cache / "manifest.json").write_text(json.dumps(manifest))
+    load_native_w4_cache(attention, index, tp_rank=2, tp_size=4)
+    assert attention.x_qkv.weight.dtype == torch.int32
+    assert torch.equal(attention.x_qkv.weight, packed[2:3])

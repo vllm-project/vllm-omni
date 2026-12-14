@@ -2019,6 +2019,88 @@ def test_refiner_graph_pipeline_flags_and_residency(tmp_path, monkeypatch):
     )
 
 
+@pytest.mark.parametrize(
+    ("variant", "cuda", "gib", "residency", "expand", "expected_residency", "expected_events"),
+    [
+        ("pro", True, 64, "auto", True, "resident", ["expand", "warm"]),
+        ("pro", True, 63, "auto", True, "cpu_offload", ["warm"]),
+        ("pro", True, 80, "cpu_offload", True, "cpu_offload", ["warm"]),
+        ("pro", True, 80, "resident", False, "resident", ["warm"]),
+        ("pro", False, 80, "resident", True, "resident", []),
+        ("mini", True, 80, "resident", True, "resident", []),
+    ],
+)
+def test_realtime_backbone_gemm_policy(
+    tmp_path, monkeypatch, variant, cuda, gib, residency, expand, expected_residency, expected_events
+):
+    """Resolve residency before constructing the backbone and warm only CUDA Pro."""
+    from vllm_omni.diffusion.models.vidu_s3 import dense_backbone, moe_backbone
+
+    parallel = DiffusionParallelConfig(tensor_parallel_size=4 if variant == "pro" else 1)
+    config = _config_for(tmp_path, f"avatar-{variant}", parallel)
+    config.step_execution = config.streaming_output = True
+    config.engine_backend = pipeline_vidu_s3.AR_ENGINE
+    config.model_config.update(stage_residency=residency, ar_diffusion_max_grid_tokens=768)
+    if not expand:
+        config.model_config["expert_int8_weights"] = False
+    monkeypatch.setattr(pipeline_vidu_s3, "get_local_device", lambda: torch.device("cuda"))
+    pipe = ViduS3Pipeline(od_config=config)
+    events: list[str] = []
+
+    class Backbone(torch.nn.Module):
+        def __init__(self, **kwargs):
+            super().__init__()
+            assert pipe.stage_residency == expected_residency
+
+        def use_int8_expert_weights(self):
+            events.append("expand")
+
+        def warm_up_gemm_tiles(self, *, dense_rows, expert_tokens):
+            assert (dense_rows, expert_tokens) == (4096, 3072)
+            events.append("warm")
+
+    platform = SimpleNamespace(
+        is_cuda=lambda: cuda, get_device_memory=lambda device: (0, gib << 30), empty_cache=lambda: None
+    )
+    group = SimpleNamespace(device_group=None, world_size=1)
+    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", platform)
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: group)
+    monkeypatch.setattr(pipeline_vidu_s3, "get_sp_group", lambda: group)
+    monkeypatch.setattr(moe_backbone, "ViduS3MoEBackbone", Backbone)
+    monkeypatch.setattr(dense_backbone, "ViduS3DenseBackbone", Backbone)
+    monkeypatch.setattr(pipe, "ensure_loaded", lambda: None)
+    monkeypatch.setattr(pipe, "load_vae", torch.nn.Identity)
+    monkeypatch.setattr(pipe, "load_refiner", torch.nn.Identity)
+    monkeypatch.setattr(pipe, "release", lambda: None)
+    pipe.load_weights([])
+    assert isinstance(pipe.backbone, Backbone)
+    assert events == expected_events
+
+
+@pytest.mark.parametrize("residency", ["auto", "resident"])
+def test_offline_expert_expansion_requires_explicit_residency(tmp_path, monkeypatch, residency):
+    from vllm_omni.diffusion.models.vidu_s3 import moe_backbone
+
+    config = _config_for(tmp_path, "avatar-pro", DiffusionParallelConfig(tensor_parallel_size=4))
+    config.model_config.update(stage_residency=residency, keep_models_resident=True)
+    pipe = ViduS3Pipeline(od_config=config)
+    platform = SimpleNamespace(is_cuda=lambda: True, empty_cache=lambda: None)
+    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", platform)
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: SimpleNamespace(device_group=None))
+    monkeypatch.setattr(pipe, "ensure_loaded", lambda: None)
+    backbone = moe_backbone.ViduS3MoEBackbone.__new__(moe_backbone.ViduS3MoEBackbone)
+    torch.nn.Module.__init__(backbone)
+    moe = moe_backbone.MoE(hidden=128, experts=2, expert_hidden=128, top_k=1)
+    backbone.add_module("moe", moe)
+    monkeypatch.setattr(moe_backbone, "ViduS3MoEBackbone", lambda **kwargs: backbone)
+    pipe.load_weights([])
+    assert pipe.stage_model("backbone") is backbone
+    assert pipe.stage_residency == residency
+    for linear in (moe.experts.linear_fc1, moe.experts.linear_fc2):
+        assert linear.weight.dtype == (torch.int8 if residency == "resident" else torch.uint8)
+        assert (linear.group_scale is None) == (residency == "resident")
+
+
 @pytest.mark.parametrize(("variant", "cuda"), [("mini", True), ("pro", False), ("mini", False), ("pro", True)])
 def test_refiner_autotune_is_local_to_cuda_pro(tmp_path, monkeypatch, variant, cuda):
     """ROCm also reports device.type == 'cuda'. Select by platform and pipeline variant."""
