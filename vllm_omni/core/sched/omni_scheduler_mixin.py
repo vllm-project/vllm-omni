@@ -213,6 +213,10 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
     _pending_input_timeout_outputs: dict[str, tuple[int, OmniEngineCoreOutput]]
     _outputs_awaiting_stage_payload: dict[str, tuple[int, OmniEngineCoreOutput]]
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._last_stats_time: float = 0.0
+
     def _init_omni_connector_output_inbox(self) -> None:
         self._omni_connector_output_inbox: queue.SimpleQueue[OmniConnectorOutput] = queue.SimpleQueue()
         self._omni_connector_inbox_lock = threading.Lock()
@@ -1881,7 +1885,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         # False this may be the stage's last report until new work arrives, so it
         # must not be throttled, or the running / waiting / KV-usage gauges keep
         # their last busy values. Callers must invoke this after the step's frees.
-        if now - getattr(self, "_last_stats_time", 0.0) < _STATS_INTERVAL_S and self.has_requests():
+        if now - self._last_stats_time < _STATS_INTERVAL_S and self.has_requests():
             return None
         self._last_stats_time = now
         return super().make_stats(*args, **kwargs)

@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 
 import janus
 import pytest
+from prometheus_client import REGISTRY
 from vllm.engine.protocol import StreamingInput
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
@@ -141,6 +142,7 @@ class FakeAsyncOmniEngine:
         self.on_add_request = on_add_request
         self.shutdown_called = False
         self._alive = True
+        self.init_kwargs: dict[str, Any] = {}
 
     def add_request(
         self,
@@ -201,8 +203,12 @@ class FakeAsyncOmniEngine:
 
 
 def _patch_engine(monkeypatch: pytest.MonkeyPatch, engine: FakeAsyncOmniEngine) -> None:
-    monkeypatch.setattr("vllm_omni.entrypoints.omni.AsyncOmniEngine", lambda *args, **kwargs: engine)
-    monkeypatch.setattr("vllm_omni.entrypoints.async_omni.AsyncOmniEngine", lambda *args, **kwargs: engine)
+    def _create_engine(*args: Any, **kwargs: Any) -> FakeAsyncOmniEngine:
+        engine.init_kwargs = kwargs
+        return engine
+
+    monkeypatch.setattr("vllm_omni.entrypoints.omni.AsyncOmniEngine", _create_engine)
+    monkeypatch.setattr("vllm_omni.entrypoints.async_omni.AsyncOmniEngine", _create_engine)
     monkeypatch.setattr("vllm_omni.entrypoints.omni_base.omni_snapshot_download", lambda model, *, revision=None: model)
     # Don't add random UUIDs to requests calling .generate since we usually
     # just want to check for present requests anyway, and would need to just
@@ -2145,3 +2151,69 @@ async def test_executor_shutdown_with_full_downstream_stage_queue(monkeypatch: p
         await requests.aclose()
         await asyncio.gather(stage, return_exceptions=True)
         app.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("served_model_name", "expected", "expected_engine_served_name"),
+    [
+        ("test-served-model", "test-served-model", "test-served-model"),
+        (["test-served-model", "test-served-alias"], "test-served-model", ["test-served-model", "test-served-alias"]),
+        (None, "org/test-omni-model", "org/test-omni-model"),
+        ([], "org/test-omni-model", "org/test-omni-model"),
+    ],
+)
+def test_omni_metrics_use_served_model_name(
+    monkeypatch: pytest.MonkeyPatch,
+    served_model_name: str | list[str] | None,
+    expected: str,
+    expected_engine_served_name: str | list[str],
+) -> None:
+    model_id = "org/test-omni-model"
+    engine = FakeAsyncOmniEngine(
+        model=model_id,
+        stage_metadata=[_stage_meta(stage_type="llm", final_output=True, final_output_type="audio")],
+    )
+    _patch_engine(monkeypatch, engine)
+    kwargs: dict[str, Any] = {} if served_model_name is None else {"served_model_name": served_model_name}
+
+    omni = Omni(model=model_id, log_stats=True, **kwargs)
+    try:
+        assert omni.metrics_model_name == expected
+        assert omni.prom_metrics._model_name == expected
+        assert omni.mod_metrics._model_name == expected
+        assert omni.transfer_metrics._model_name == expected
+        # Weights still load from the model id, and stage engines receive the
+        # served name (defaulting to the pipeline root) so stages using model_subdir
+        # resolve the same vllm:* label instead of their subdir path.
+        assert omni.model == model_id
+        assert engine.init_kwargs.get("served_model_name") == expected_engine_served_name
+    finally:
+        omni.shutdown()
+
+
+def test_omni_samples_are_labelled_with_served_model_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Unique names: label children live in the process-wide REGISTRY.
+    model_id = "org/test-omni-model-label"
+    served = "test-omni-served-label"
+    engine = FakeAsyncOmniEngine(
+        model=model_id,
+        stage_metadata=[_stage_meta(stage_type="llm", final_output=True, final_output_type="audio")],
+    )
+    _patch_engine(monkeypatch, engine)
+
+    omni = Omni(model=model_id, log_stats=True, served_model_name=served)
+    try:
+        omni.prom_metrics.set_running(3)
+        omni.mod_metrics.observe_audio_duration("0", "0", 1.5)
+
+        assert REGISTRY.get_sample_value("vllm_omni:num_requests_running", {"model_name": served}) == 3.0
+        assert (
+            REGISTRY.get_sample_value(
+                "vllm_omni:audio_duration_s_count",
+                {"model_name": served, "stage": "0", "replica": "0"},
+            )
+            == 1.0
+        )
+        assert REGISTRY.get_sample_value("vllm_omni:num_requests_running", {"model_name": model_id}) is None
+    finally:
+        omni.shutdown()
