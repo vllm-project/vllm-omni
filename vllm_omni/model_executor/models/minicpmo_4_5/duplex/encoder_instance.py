@@ -301,8 +301,6 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
                     logger.info_once("MiniCPM-o encoder sending vision patches via CUDA IPC")
             _send(self._channel, (operation, payload))
             result = self._reply()
-            if operation == "release":
-                return None
             return _consume(self._consumer, self._directory, result, self._ipc_buffer)
 
     def build_audio_cuda_graph(self):
@@ -336,7 +334,13 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
         return self._call("multimodal", inputs)
 
     def release_encoder_state(self, session_id):
-        self._call("release", session_id)
+        with self._lock:
+            if self._channel.closed:
+                return
+            try:
+                _send(self._channel, ("release", session_id))
+            except OSError:
+                logger.warning("Failed to release MiniCPM-o encoder state for session %s", session_id, exc_info=True)
 
 
 class _ProducerRuntime(MiniCPMO45Stage0DuplexRuntime):
@@ -345,6 +349,14 @@ class _ProducerRuntime(MiniCPMO45Stage0DuplexRuntime):
 
     def dispatch(self, operation, payload):
         if operation == "audio":
+            created = set()
+            for session_id, idx, _ in payload:
+                if session_id is None:
+                    continue
+                if idx == 0:
+                    created.add(session_id)
+                elif session_id not in self.sessions and session_id not in created:
+                    raise KeyError(session_id)
             requests = []
             for session_id, idx, features in payload:
                 state = None
@@ -433,6 +445,10 @@ def _serve(channel, *, device=None):
         else None
     )
     _send(channel, (True, (runtime.batches_audio_encoder(), graph, gpu)))
+    _serve_loop(channel, runtime, connector, device)
+
+
+def _serve_loop(channel, runtime, connector, device):
     with ExitStack() as resources:
         ipc_buffer = None
         seen = set()
@@ -443,7 +459,7 @@ def _serve(channel, *, device=None):
                 result = ipc_buffer is not None
             elif operation == "release":
                 runtime.sessions.pop(payload, None)
-                result = None
+                continue
             else:
                 if operation not in seen:
                     logger.info("MiniCPM-o EC producer pid=%d serving %s", os.getpid(), operation)
@@ -451,7 +467,14 @@ def _serve(channel, *, device=None):
                 uses_input_slot = operation == "vision_ipc"
                 if uses_input_slot:
                     operation, payload = "vision", _mapped_vision_inputs(payload, ipc_buffer)
-                result = _publish(connector, runtime.dispatch(operation, payload), ipc_buffer)
+                try:
+                    output = runtime.dispatch(operation, payload)
+                except (KeyError, ValueError):
+                    if uses_input_slot:
+                        torch.accelerator.current_stream(ipc_buffer.device).synchronize()
+                    _send(channel, (False, traceback.format_exc()))
+                    continue
+                result = _publish(connector, output, ipc_buffer)
                 if uses_input_slot and not isinstance(result[0], dict):
                     # Empty and EC replies must also finish reading the input slot before reuse.
                     torch.accelerator.current_stream(ipc_buffer.device).synchronize()

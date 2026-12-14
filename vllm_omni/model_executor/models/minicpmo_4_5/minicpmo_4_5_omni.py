@@ -1386,9 +1386,6 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                     finished_sessions.add(session_key)
                     if isinstance(sessions, dict):
                         sessions.pop(session_key, None)
-                    release_encoder = getattr(helper, "release_encoder_state", None)
-                    if release_encoder is not None:
-                        release_encoder(session_key)
                 if forget_handed is not None and (stage0_session := duplex_stage0_session_id(request_id)) is not None:
                     forget_handed(stage0_session, request_id)
         producer = getattr(self, "_action_capture_producer", None)
@@ -1408,6 +1405,17 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 live_states.pop(str(request_id), None)
         if hasattr(self.model, "on_requests_finished"):
             self.model.on_requests_finished(finished_req_ids)
+        release_encoder = getattr(helper, "release_encoder_state", None)
+        if release_encoder is not None and finished_sessions:
+            for session_key in finished_sessions:
+                try:
+                    release_encoder(session_key)
+                except Exception:
+                    logger.warning(
+                        "Failed to release MiniCPM-o encoder state for session %s",
+                        session_key,
+                        exc_info=True,
+                    )
 
     def sample(
         self,
