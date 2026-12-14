@@ -8,7 +8,7 @@ from vllm.tracing import instrument
 from vllm.v1.worker.gpu_worker import CompilationTimes
 from vllm.v1.worker.xpu_worker import XPUWorker
 
-from vllm_omni.platforms.xpu.worker.xpu_omni_v2_model_runner import XPUOmniGenerationModelRunner
+from vllm_omni.platforms.xpu.worker.xpu_omni_model_runner import XPUOmniGenerationModelRunner
 from vllm_omni.worker.base import OmniGPUWorkerBase
 from vllm_omni.worker.mixins import OmniWorkerMixin
 
