@@ -110,7 +110,7 @@ class StreamingVideoDecoder:
         autocast = current_omni_platform.create_autocast_context(
             device_type=self.device.type,
             dtype=torch.float16,
-            enabled=self.device.type == "cuda",
+            enabled=self.device.type in ("cuda", "npu"),
         )
         with torch.inference_mode(), autocast:
             while _TOKENS_PER_WINDOW * self.next_window + _WINDOW_TOKENS <= self.total:

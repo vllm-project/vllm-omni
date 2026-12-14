@@ -133,6 +133,7 @@ from .transfer import (
 )
 from .transformer_cosmos3 import (
     COSMOS3_MULTIVIEW_BACKBONE_TYPE,
+    Cosmos3NPUFusedGatedMLP,
     Cosmos3VFMTransformer,
     _tf_config_get,
     resolve_sound_gen,
@@ -1620,10 +1621,12 @@ class Cosmos3OmniDiffusersPipeline(
             "post_attention_layernorm_moe_gen.": f"{gen_lp}.post_attention_layernorm.",
             # UND MLP
             "mlp.gate_proj.": f"{und_lp}.mlp.gate_proj.",
+            "mlp.gate_up_proj.": f"{und_lp}.mlp.gate_up_proj.",
             "mlp.up_proj.": f"{und_lp}.mlp.up_proj.",
             "mlp.down_proj.": f"{und_lp}.mlp.down_proj.",
             # GEN MLP
             "mlp_moe_gen.gate_proj.": f"{gen_lp}.mlp.gate_proj.",
+            "mlp_moe_gen.gate_up_proj.": f"{gen_lp}.mlp.gate_up_proj.",
             "mlp_moe_gen.up_proj.": f"{gen_lp}.mlp.up_proj.",
             "mlp_moe_gen.down_proj.": f"{gen_lp}.mlp.down_proj.",
         }
@@ -1647,23 +1650,37 @@ class Cosmos3OmniDiffusersPipeline(
         state = self.state_dict()
         allowed = set(state.keys())
         tp_aware = {n for n, p in self.named_parameters() if hasattr(p, "weight_loader")}
+        packed = {}
+        packed_targets = set()
+        for prefix, module in self.named_modules():
+            if isinstance(module, Cosmos3NPUFusedGatedMLP):
+                for target, part, shard in module.stacked_params_mapping:
+                    packed_targets.add(f"{prefix}.{target}.weight")
+                    packed[f"{prefix}.{part}.weight"] = (getattr(module, target), shard)
+        seen = set()
 
         def _remapped_weights() -> Iterable[tuple[str, torch.Tensor]]:
             total = kept = 0
             for name, tensor in weights:
                 total += 1
-                if name in allowed or name in tp_aware:
+                if name not in allowed and name not in tp_aware and name not in packed:
+                    remapped = self._remap_ckpt_key(name)
+                    if remapped is None or is_pp_missing_parameter(remapped, self.transformer):
+                        continue
+                    name = remapped
+                if name in packed_targets:
+                    raise ValueError(f"Unexpected packed FFN weight: {name}; expected separate gate_proj and up_proj")
+                if name in packed:
+                    if name in seen:
+                        raise ValueError(f"Duplicate FFN shard: {name}")
+                    linear, shard = packed[name]
+                    param = linear.weight
+                    param.weight_loader(param, tensor, shard)
+                    seen.add(name)
+                    kept += 1
+                elif name in allowed or name in tp_aware:
                     kept += 1
                     yield name, tensor
-                    continue
-                remapped = self._remap_ckpt_key(name)
-                if remapped is None:
-                    continue
-                if is_pp_missing_parameter(remapped, self.transformer):
-                    continue
-                if remapped in allowed or remapped in tp_aware:
-                    kept += 1
-                    yield remapped, tensor
             if _is_rank_zero():
                 logger.info(
                     "Cosmos3 weight remap: kept %d/%d tensors",
@@ -1673,6 +1690,9 @@ class Cosmos3OmniDiffusersPipeline(
 
         loader = AutoWeightsLoader(self)
         loaded = loader.load_weights(_remapped_weights())
+        if missing := packed.keys() - seen:
+            raise ValueError(f"Missing FFN shards: {sorted(missing)}")
+        loaded.update(packed_targets)
         self.transformer.post_load_weights()
         self.transformer.eval()
         self.transformer.validate_loaded_weights(loaded)

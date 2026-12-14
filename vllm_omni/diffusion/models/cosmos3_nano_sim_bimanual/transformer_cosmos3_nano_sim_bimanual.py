@@ -190,6 +190,7 @@ class Cosmos3NanoSimBimanualTransformer(Cosmos3VFMTransformer):
 
     _hsdp_forward_methods = ("encode_und_kv",)
     _inductor_cudagraphs = False
+    _supports_packed_ffn = False
     _gen_layer_cls = Cosmos3NanoSimBimanualGenDecoderLayer
     _cross_attention_cls = Cosmos3NanoSimBimanualJointAttention
     _repeated_blocks = ["Cosmos3NanoSimBimanualGenDecoderLayer"]
