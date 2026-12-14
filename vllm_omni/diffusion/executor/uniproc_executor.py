@@ -263,5 +263,13 @@ class UniProcDiffusionExecutor(DiffusionExecutor):
         try:
             if current_omni_platform.is_available():
                 current_omni_platform.empty_cache()
+                # CPU offload keeps the weights in pinned host memory. Freed pinned
+                # blocks stay in torch's host allocator cache, so the next engine in
+                # this process would load on top of the whole previous model.
+                empty_host_cache = getattr(torch.accelerator, "empty_host_cache", None) or getattr(
+                    torch._C, "_host_emptyCache", None
+                )
+                if callable(empty_host_cache):
+                    empty_host_cache()
         except Exception as exc:
             logger.warning("Failed to release accelerator cache during diffusion worker shutdown: %s", exc)
