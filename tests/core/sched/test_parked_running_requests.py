@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections import deque
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -60,6 +61,14 @@ def test_shared_helper_prefers_the_public_method() -> None:
 def test_shared_helper_falls_back_to_private_deques() -> None:
     parked = SimpleNamespace(request_id="parked")
     owner = SimpleNamespace(_held_non_active=[parked])
+
+    assert parked_running_requests(owner, "_held_non_active") == (parked,)
+
+
+def test_shared_helper_falls_back_past_a_magicmock_callable() -> None:
+    parked = SimpleNamespace(request_id="parked")
+    owner = MagicMock()
+    owner._held_non_active = [parked]
 
     assert parked_running_requests(owner, "_held_non_active") == (parked,)
 

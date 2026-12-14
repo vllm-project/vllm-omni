@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Shared utilities for omni schedulers."""
 
+import inspect
+
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.request import Request
 
@@ -54,10 +56,20 @@ def parked_running_requests(owner: object, *legacy_attrs: str) -> tuple[object, 
     Both owners expose ``parked_running_requests()``; the private deque names
     are kept as a fallback for test doubles and older adapters so the contract
     can be adopted without breaking their fakes.
+
+    Presence of the public method is checked with ``inspect.getattr_static``
+    before a normal ``getattr`` binds it. A bare ``getattr`` on
+    ``unittest.mock.MagicMock`` manufactures a callable child mock, which would
+    hide a populated legacy deque and reserve zero admission slots.
     """
-    getter = getattr(owner, "parked_running_requests", None)
-    if callable(getter):
-        return tuple(getter())
+    try:
+        inspect.getattr_static(owner, "parked_running_requests")
+    except AttributeError:
+        pass
+    else:
+        getter = getattr(owner, "parked_running_requests", None)
+        if callable(getter):
+            return tuple(getter())
     parked: tuple[object, ...] = ()
     for attr in legacy_attrs:
         parked += tuple(getattr(owner, attr, ()))
