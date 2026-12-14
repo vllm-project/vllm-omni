@@ -120,9 +120,7 @@ def _sampling_shift(extra_args: dict[str, Any]) -> float | None:
 
 
 def _resolve_guidance_scale(sampling: OmniDiffusionSamplingParams) -> float:
-    # OmniDiffusionRequest.__post_init__ replaces an omitted guidance_scale with 1.0
-    # and keeps guidance_scale_provided=False; honor the flag so omitted requests use
-    # MOSS-Image's default CFG instead of silently disabling it.
+    """Resolve and validate MOSS-Image's effective guidance_scale."""
     guidance_scale = (
         sampling.guidance_scale
         if sampling.guidance_scale_provided and sampling.guidance_scale is not None

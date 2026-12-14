@@ -112,7 +112,7 @@ def run_stepwise(model, params, prompt="positive"):
     return state, model.post_decode(state).output
 
 
-@pytest.mark.parametrize("cfg", [1.0, 4.0])
+@pytest.mark.parametrize("cfg", [0.0, 1.0, 4.0])
 @pytest.mark.parametrize("rescale", [0.0, 0.7])
 @pytest.mark.parametrize("outputs", [1, 2])
 @pytest.mark.parametrize("mode", ["cond", "uncond", "both"])
@@ -347,11 +347,9 @@ def test_omitted_guidance_scale_uses_default_cfg_and_honors_explicit_values(step
     assert not torch.equal(omitted_out, omitted_no_neg_out)
     assert not torch.equal(omitted_out, explicit_one_out)
 
-    # Explicit 1.0 disables CFG; negative_prompt is not evaluated.
     assert one_calls == 4
     torch.testing.assert_close(explicit_one_out, explicit_one_no_neg_out, atol=0, rtol=0)
 
-    # Explicit 0.0 is preserved rather than treated as omitted.
     assert zero_calls == 8
     assert not torch.equal(explicit_zero_out, omitted_out)
 
