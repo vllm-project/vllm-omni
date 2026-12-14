@@ -68,6 +68,11 @@ def _render(changed_files: list[str]) -> str:
             "image-build",
         ),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda unknown-job", None, None),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda image-build-sglang-omni", None, None),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda :docker: Build SGLang-Omni comparison image", None, None),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda image-build-sglang-diffusion", None, None),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda image-build-sglang-omni-npu", None, None),
+        (NPU_BOOTSTRAP_STEPS, "/ci-npu image-build-sglang-diffusion-npu", None, None),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Omni · Qwen3-Omni Test", None, None),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda ready/Omni · Qwen3-Omni Test", "Omni · Qwen3-Omni Test", "image-build"),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple Test\n/ci-npu ready-platforms-test", None, None),
@@ -193,6 +198,15 @@ def test_comment_job_upload(monkeypatch, capsys, bootstrap, body, expected, imag
     assert len(uploads) == 1
     assert artifact_uploads == [0]
     uploaded = yaml.safe_load(uploads[0])
+    if image_key == "image-build-sglang-omni":
+        (image,) = uploaded["steps"]
+        assert image["key"] == image_key
+        assert "if" not in image
+        assert uploaded["env"]["BACKEND_COMPARISON_COMMIT"] == "${BUILDKITE_COMMIT}"
+        assert image["command"].endswith(
+            "build_weekly_comparison.py --only-models " + expected.removeprefix("perf-sglang-")
+        )
+        return
     image, job = uploaded["steps"]
     assert expected in (job.get("key"), job["label"].removesuffix(" · Shard %N/%t"))
     assert image["key"] == job["depends_on"] == image_key
@@ -435,10 +449,8 @@ def test_backend_comparison_pipeline_has_only_required_jobs() -> None:
     assert "${BUILDKITE_COMMIT}-sglang-diffusion" in diffusion_command
     assert "sglang-omni" not in diffusion_command
     omni_command = "\n".join(build["commands"])
-    assert "sha256:5fc09edb6a0bb1d5b6992b543723c66d08f86d7a507e951e87e0d05db4ac766e" in omni_command
-    assert "Dockerfile.other" in omni_command
-    assert "docker buildx build" in omni_command
-    assert "--cache-from" in omni_command and "--cache-to" in omni_command
+    assert "build_weekly_comparison.py" in omni_command
+    assert "docker buildx build" not in omni_command
     assert "nightly-sglang-omni-qwen3-omni" not in by_key
     assert "nightly-sglang-omni-qwen3-tts" not in by_key
     for key, (adapter, preset) in expected.items():

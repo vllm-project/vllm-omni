@@ -228,17 +228,8 @@ def comparison_pipeline(
     by_key = {step["key"]: step for step in rendered["steps"]}
     image = copy.deepcopy(by_key["image-build-sglang-omni"])
     if weekly and environment is None:
-        commands = [
-            'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"',
-            "aws ecr-public get-login-password --region us-east-1 | "
-            "docker login --username AWS --password-stdin public.ecr.aws/q9t5s3a7",
-            "python3 -c 'import importlib.util, sys; "
-            """sys.exit(not (importlib.util.find_spec("tomllib") or importlib.util.find_spec("tomli")))' """
-            "|| python3 -m pip install tomli==2.4.1",
-            "python3 .buildkite/cuda/scripts/build_weekly_comparison.py",
-        ]
         if only_models is not None:
-            commands[-1] += " --only-models " + shlex.quote(",".join(only_models))
+            image["command"] += " --only-models " + shlex.quote(",".join(only_models))
         part = comparison_part()
         if part == "diffusion":
             if only_models is not None:
@@ -252,7 +243,6 @@ def comparison_pipeline(
                     *weekly_npu_diffusion_steps(rendered),
                 ],
             }
-        image["command"] = "\n".join(commands)
         steps = [image]
         # The schedule sets only BACKEND_COMPARISON_ONLY=1. Refresh still asks
         # for a CUDA model list and stays on the SGLang-Omni image.

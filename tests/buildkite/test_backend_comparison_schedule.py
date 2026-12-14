@@ -293,9 +293,7 @@ def test_schedule_first_uploads_cuda_image_and_npu_cases(comparison_runner, tmp_
     assert "if" not in diffusion
     assert "docker/Dockerfile.sglang-diffusion" in diffusion["command"]
     assert "sha256:e48aa4d5616bcd0c6e817a91625b0664148b389be8d542fc987021ac8a0a2475" in diffusion["command"]
-    omni_recipe = (ROOT / ".buildkite/cuda/test-sglang-omni.yml").read_text()
-    assert "sha256:5fc09edb6a0bb1d5b6992b543723c66d08f86d7a507e951e87e0d05db4ac766e" in omni_recipe
-    assert "docker/Dockerfile.other" in omni_recipe
+    assert "build_weekly_comparison.py" in by_key["image-build-sglang-omni"]["command"]
     diffusion_cases = [step for step in steps if step.get("depends_on") == "image-build-sglang-diffusion"]
     assert [step["key"] for step in diffusion_cases] == [
         "perf-sglang-qwen-image-21-turbo-t2i",

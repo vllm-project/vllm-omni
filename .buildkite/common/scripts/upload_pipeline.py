@@ -1034,8 +1034,10 @@ def _sglang_comment_matches(platform: str, selector: str) -> tuple[dict, list[di
         step
         for step in doc["steps"]
         if isinstance(step, dict)
+        and step.get("key") not in SGLANG_IMAGE_KEYS
         and (platform == "cuda" or _comparison_step_platform(step) == platform)
-        and selector in (
+        and selector
+        in (
             step.get("key"),
             step.get("label"),
             (step.get("label") or "").replace(":speaker: ", "🔈 ", 1)
@@ -1093,34 +1095,35 @@ def _render_sglang_comment_job(selector: str, doc: dict, step: dict) -> str:
         sys.path.insert(0, str(scripts))
     import comparison_smoke_pipeline as comparison
 
-    def prepare_image(image_step: dict) -> dict:
-        image = copy.deepcopy(image_step)
-        image.pop("if", None)
-        comparison._normalize_step(image)
-        return image
-
     dependency = step.get("depends_on")
-    if step.get("key") in SGLANG_IMAGE_KEYS:
-        if dependency is not None:
-            raise ValueError(f"comparison image step {selector!r} must not depend on another step")
-        selected: dict[str, Any] = {"steps": [prepare_image(step)]}
+    images = [item for item in doc["steps"] if isinstance(item, dict) and item.get("key") == dependency]
+    if len(images) != 1 or dependency not in SGLANG_IMAGE_KEYS:
+        raise ValueError(f"step {selector!r} does not depend on a comparison image build")
+    image = copy.deepcopy(images[0])
+    image.pop("if", None)
+    comparison._normalize_step(image)
+    preset = step.get("mirror_hardwares")
+    if not isinstance(preset, str):
+        raise ValueError(f"step {selector!r} has no hardware preset")
+    expanded = _expand_mirror_hardwares(copy.deepcopy(step))
+    if expanded is None:
+        raise ValueError(f"step {selector!r} is unavailable with the configured CUDA hardware selector")
+    if dependency == "image-build-sglang-omni":
+        model_key = next(
+            name
+            for name, key in (comparison.WEEKLY_MODEL_KEYS | comparison.OPT_IN_MODEL_KEYS).items()
+            if key == step["key"]
+        )
+        image["command"] += f" --only-models {model_key}"
+        selected = {"steps": [image]}
     else:
-        images = [item for item in doc["steps"] if isinstance(item, dict) and item.get("key") == dependency]
-        if len(images) != 1 or dependency not in SGLANG_IMAGE_KEYS:
-            raise ValueError(f"step {selector!r} does not depend on a comparison image build")
-        preset = step.get("mirror_hardwares")
-        if not isinstance(preset, str):
-            raise ValueError(f"step {selector!r} has no hardware preset")
-        expanded = _expand_mirror_hardwares(copy.deepcopy(step))
-        if expanded is None:
-            raise ValueError(f"step {selector!r} is unavailable with the configured CUDA hardware selector")
         comparison._retarget_comparison_image(expanded, preset)
         if preset.startswith("h100_"):
             comparison._use_benchmark_client_check(expanded)
         expanded.pop("if", None)
         expanded["depends_on"] = dependency
         comparison._normalize_step(expanded)
-        selected = {"steps": [prepare_image(images[0]), expanded]}
+        selected = {"steps": [image, expanded]}
     if isinstance(doc.get("env"), dict):
         selected["env"] = copy.deepcopy(doc["env"])
     return yaml.safe_dump(selected, sort_keys=False, width=4096)

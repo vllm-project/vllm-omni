@@ -85,7 +85,7 @@ def test_missing_metadata_is_distinct_from_agent_failure(producer, monkeypatch):
         producer.metadata("key")
 
 
-@pytest.mark.parametrize("only_models", [None, "wan22-i2v"])
+@pytest.mark.parametrize("only_models", [None, "qwen3-omni-duplex-eval-c1"])
 def test_retry_reuses_source_and_completed_image_before_uploading_jobs(producer, monkeypatch, tmp_path, only_models):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("BUILDKITE_BUILD_ID", "build-id")
@@ -395,4 +395,4 @@ def test_weekly_pins_are_declared_at_first_use():
     assert '"${VLLM_OMNI_VENV}/bin/python"' in diffusion_body[client_check][1]
     npu = (ROOT / "docker/Dockerfile.comparison-npu").read_text()
     assert "\nARG " not in "\n" + npu and "SGLANG_OMNI_COMMIT" not in npu
-    assert "137eaa97b7ba426b13aa8837d37c5ba4e0a0daba" in (ROOT / ".buildkite/cuda/test-sglang-omni.yml").read_text()
+    assert "build_weekly_comparison.py" in (ROOT / ".buildkite/cuda/test-sglang-omni.yml").read_text()

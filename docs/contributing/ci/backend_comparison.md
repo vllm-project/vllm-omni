@@ -124,8 +124,7 @@ expected/completed units and require zero retries for the paired measurement.
 Busy RTF remains a vLLM-Omni diagnostic based on server stage spans.
 
 These adapters are manual candidates. The transport was exercised with weekly
-SGLang revision `de9722c40626` on H800. The historical manual image pin
-`137eaa97` still needs a run. The issue 192 DuplexEval jobs on the weekly
+SGLang revision `de9722c40626` on H800. The issue 192 DuplexEval jobs on the weekly
 SGLang comparison schedule are MiniCPM and Qwen3-Omni on H100 at C1 and C8,
 and MiniCPM on A3 at C1 and C8. Qwen3-Omni on A3 is not a SGLang comparison
 job. The MiniCPM A3 C1 job
@@ -382,12 +381,11 @@ MiniMax-H3 AdaLN collective uses the model's NPU device, and MiniMax-H3
 uses the unfused gated residual and RMSNorm path on NPU. The A3 adapter
 enables expandable allocator segments for the server.
 
-Manual diagnostic selections retain explicit historical inputs for replay
-(SGLang-Omni `137eaa97b`, SGLang `0.5.22`, or the previously validated native
-image digest). These fixed diagnostics do not control the weekly image.
-Using `HEAD` in the schedule follows PR #1994's runner; the weekly resolver
-independently refreshes SGLang-Omni main. Changes to workloads, compatibility
-patches or the runner baseline still require code review.
+Manual CUDA SGLang-Omni selections and weekly builds use the same image
+builder, upstream snapshot resolution, registry cache, and environment lock.
+A manual comment must select one benchmark step. Image build steps are
+prerequisites of benchmark jobs. The builder uploads the selected benchmark
+with the frozen image digest once the image is available.
 
 For vLLM-Omni, select the existing
 `nightly-omni-performance-async-chunk` H100 job's **audio** result from

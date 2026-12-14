@@ -280,5 +280,5 @@ def main(only_models: str | None = None) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--only-models", help="Validated weekly model subset from the upload step")
+    parser.add_argument("--only-models", help="Validated comparison model subset from the upload step")
     main(parser.parse_args().only_models)
