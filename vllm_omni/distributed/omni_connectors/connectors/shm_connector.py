@@ -330,21 +330,21 @@ class SharedMemoryConnector(OmniConnectorBase):
         path = f"{self.shm_directory}/{self._shm_name(key)}"
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                # Only the unlink winner owns this chunk. A cancellation can win too.
+                os.unlink(path)
+                with self._pending_keys_lock:
+                    self._pending_keys.pop(key, None)
+                with os.fdopen(fd, "rb", closefd=False) as src:
+                    raw = src.read()
+            finally:
+                os.close(fd)
+            return self._serde.deserialize(raw), len(raw)
         except FileNotFoundError:
             return None
-        try:
-            try:
-                os.unlink(path)
-            except FileNotFoundError:
-                return None
-            with os.fdopen(fd, "rb", closefd=False) as src:
-                raw = src.read()
-        finally:
-            os.close(fd)
-        with self._pending_keys_lock:
-            self._pending_keys.pop(key, None)
-        self._metrics["gets"] += 1
-        return self._serde.deserialize(raw), len(raw)
+        except Exception as exc:
+            logger.error("SharedMemoryConnector atomic get failed for %s: %s", key, exc)
+            return None
 
     def put(
         self,
@@ -436,8 +436,8 @@ class SharedMemoryConnector(OmniConnectorBase):
         metadata=None,
     ) -> tuple[Any, int] | None:
         if self._atomic_dir:
-            return self._consume_atomic(get_key)
-        if metadata is not None:
+            result = self._consume_atomic(get_key)
+        elif metadata is not None:
             if isinstance(metadata, dict) and get_key in metadata:
                 metadata = metadata.get(get_key)
 

@@ -731,6 +731,9 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         }
         entries: list[tuple[Any, Any | None]] = []
         finished_req_ids: list[str] = []
+        builder = getattr(self, "_custom_process_func", None)
+        token_only_producer = bool(getattr(builder, "_requires_full_token_history", False))
+        defer = getattr(builder, "_defer_frame", None)
         for req_id in dict.fromkeys([*req_ids, *sorted(terminal_req_ids)]):
             state = self._native_requests.get(req_id)
             if state is None:
@@ -772,7 +775,8 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 self._drop_full_payload_token_end(req_id)
                 payload = self._materialize_full_payload_entry(accumulated)[0] if accumulated is not None else None
             if self._async_chunk and isinstance(payload, dict):
-                defer = getattr(getattr(self, "_custom_process_func", None), "_defer_frame", None)
+                # A chunk builder may take ownership of an interior frame under
+                # the output lock. Boundaries and final flushes must still enqueue.
                 if (
                     defer is not None
                     and not state.finished
@@ -783,9 +787,6 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 ):
                     continue
                 payload = unflatten_payload(payload)
-            token_only_producer = bool(
-                getattr(getattr(self, "_custom_process_func", None), "_requires_full_token_history", False)
-            )
             if payload is None and not state.finished and not token_only_producer:
                 continue
             include_token_history = bool(

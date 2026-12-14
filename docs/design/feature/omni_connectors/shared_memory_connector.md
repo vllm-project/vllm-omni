@@ -23,7 +23,9 @@ directory under `/dev/shm` on Linux. Both ends must use the same option and
 scope. A sender writes the serialized bytes before creating a hard link at
 the hashed chunk key. The reader that unlinks the key consumes the open
 file. Use this mode only for unique, single-consumer chunk keys. Cleanup
-remains keyed by the original request and chunk IDs.
+remains keyed by the original request and chunk IDs. Cancellation and reads
+compete to unlink the same key. A failed decode is logged and returns
+`None` without counting a successful read. The claimed chunk cannot be retried.
 
 ## Notes
 

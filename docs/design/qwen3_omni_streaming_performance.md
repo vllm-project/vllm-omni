@@ -59,8 +59,11 @@ the final flush.
 
 The stages publish complete packets using the [single-consumer shared memory path](feature/omni_connectors/shared_memory_connector.md). They must share the same Linux `/dev/shm` namespace.
 
-Short text-only chat requests can render inline with the same template and
-cache salt. This trades event-loop time for fewer dispatches. Check first
+The profile sets `inline_short_text` for at most three user or system messages
+of up to 2,048 characters each. Each message must be a string or one text
+part. Tools, documents, request templates and deferred multimodal inputs
+use the asynchronous path. Inline rendering preserves the cache salt and
+trades event-loop time for fewer dispatches. Check first
 audio and tail latency as well as throughput before adopting the profile.
 
 ## Ramped streaming profiles

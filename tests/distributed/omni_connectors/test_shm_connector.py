@@ -2,10 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Unit tests for SharedMemoryConnector focusing on TP / CFG / metadata fallback."""
 
+import errno
 import fcntl
 import os
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 import torch
@@ -878,3 +881,71 @@ def test_atomic_chunks_are_scoped_and_single_use(tmp_path, monkeypatch):
         producer.close()
         other.close()
     assert not list(tmp_path.rglob("*_chunks"))
+
+
+@pytest.fixture
+def atomic_connector(tmp_path, monkeypatch):
+    monkeypatch.setattr(SharedMemoryConnector, "shm_directory", str(tmp_path))
+    c = SharedMemoryConnector({"atomic_chunk_shm": True})
+    try:
+        yield c
+    finally:
+        c.close()
+    assert not list(tmp_path.glob("*_chunks"))
+
+
+@pytest.mark.parametrize("failure", ["write", "link"])
+def test_atomic_publish_failure_leaves_no_files(atomic_connector, monkeypatch, failure):
+    c = atomic_connector
+    write = os.write
+    partial = True
+
+    def fail(*args):
+        nonlocal partial
+        if failure == "write" and partial:
+            partial = False
+            return write(args[0], args[1][:1])
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with monkeypatch.context() as m:
+        m.setattr(os, failure, fail)
+        assert c.put("0", "1", "r_0", [1, 2]) == (False, 0, None)
+    assert not os.listdir(c._atomic_dir)
+    assert not c._pending_keys
+    assert c.put("0", "1", "r_0", [1, 2])[0]
+
+
+def test_atomic_invalid_payload_does_not_count_as_a_get(atomic_connector):
+    c = atomic_connector
+    assert c.put("0", "1", "bad", [1])[0]
+    with open(os.path.join(c.shm_directory, c._shm_name("bad")), "wb") as stream:
+        stream.write(b"")
+    assert c.get("0", "1", "bad") is None
+    assert c.health()["gets"] == 0
+    assert not c._pending_keys
+    assert c.put("0", "1", "good", [2])[0]
+    assert c.get("0", "1", "good")[0] == [2]
+    assert c.health()["gets"] == 1
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_atomic_only_one_claim_after_open(atomic_connector, monkeypatch, cancel):
+    c = atomic_connector
+    ok, size, _ = c.put("0", "1", "r_0", [1])
+    assert ok
+    barrier = Barrier(2, timeout=5)
+    unlink = os.unlink
+
+    def race(path):
+        # Force both readers (or a reader and cancellation) to reach the claim together.
+        barrier.wait()
+        unlink(path)
+
+    with monkeypatch.context() as m, ThreadPoolExecutor(max_workers=2) as pool:
+        m.setattr(os, "unlink", race)
+        first = pool.submit(c.get, "0", "1", "r_0")
+        second = pool.submit(c.cleanup, "r_0") if cancel else pool.submit(c.get, "0", "1", "r_0")
+        a, b = first.result(), second.result()
+    assert (a, b) in [(([1], size), False if cancel else None), (None, True if cancel else ([1], size))]
+    assert not c._pending_keys
+    assert not os.listdir(c._atomic_dir)

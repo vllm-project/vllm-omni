@@ -10,7 +10,6 @@ import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from functools import partial
 from io import BytesIO
 from typing import Any, Final, cast
 
@@ -180,6 +179,23 @@ logger = init_logger(__name__)
 
 async def _identity_async(value: Any) -> Any:
     return value
+
+
+def _is_short_text_chat(messages: list[ChatCompletionMessageParam]) -> bool:
+    """Bound synchronous rendering on the event loop to small text-only turns."""
+    if not 0 < len(messages) <= 3:
+        return False
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") not in ("user", "system"):
+            return False
+        content = message.get("content")
+        if isinstance(content, list):
+            if len(content) != 1 or not isinstance(content[0], dict) or content[0].get("type") != "text":
+                return False
+            content = content[0].get("text")
+        if not isinstance(content, str) or len(content) > 2048:
+            return False
+    return True
 
 
 class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
@@ -1178,48 +1194,35 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 request,
             )
 
-        render_chat = partial(self._render_chat_deferred, renderer) if entry_stage_id else renderer.render_chat_async
-        render_kwargs = dict(
+        render_kwargs: dict[str, Any] = dict(
             prompt_extras={
                 k: v for k in ("mm_processor_kwargs", "cache_salt") if (v := getattr(request, k, None)) is not None
             },
             skip_mm_cache=skip_mm_cache,
         )
 
-        def short_text(content: object) -> bool:
-            if isinstance(content, str):
-                return len(content) <= 2048
-            return (
-                isinstance(content, list)
-                and len(content) == 1
-                and (
-                    isinstance(content[0], dict)
-                    and content[0].get("type") == "text"
-                    and isinstance(content[0].get("text"), str)
-                    and len(content[0]["text"]) <= 2048
-                )
+        connector = getattr(self.model_config, "stage_connector_config", None) or {}
+        if entry_stage_id:
+            (conversation,), (engine_prompt,) = await self._render_chat_deferred(
+                renderer, [messages], chat_params, tok_params, **render_kwargs
             )
-
-        connector = getattr(getattr(self, "model_config", None), "stage_connector_config", None) or {}
-        if (
-            not entry_stage_id
+        elif (
+            (connector.get("extra") or {}).get("inline_short_text") is True
             and not tool_dicts
             and not documents
-            and (connector.get("extra") or {}).get("inline_short_text") is True
-            and getattr(self.model_config.hf_config, "model_type", "") in ("qwen3_omni_moe", "qwen3_omni_moe_thinker")
-            and 0 < len(messages) <= 3
+            and not deferred_multi_modal_data
             and not getattr(request, "chat_template", None)
-            and all(
-                isinstance(m, dict) and m.get("role") in ("user", "system") and short_text(m.get("content"))
-                for m in messages
-            )
+            and not getattr(request, "chat_template_kwargs", None)
+            and _is_short_text_chat(messages)
         ):
-            logger.info_once("Using inline Qwen3-Omni text rendering")
+            logger.info_once("Using inline short text rendering")
             (conversation,), (engine_prompt,) = renderer.render_chat(
                 [messages], chat_params, tok_params, **render_kwargs
             )
         else:
-            (conversation,), (engine_prompt,) = await render_chat([messages], chat_params, tok_params, **render_kwargs)
+            (conversation,), (engine_prompt,) = await renderer.render_chat_async(
+                [messages], chat_params, tok_params, **render_kwargs
+            )
 
         tokenizer = renderer.get_tokenizer()
 
