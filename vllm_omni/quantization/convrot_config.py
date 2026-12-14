@@ -210,8 +210,6 @@ class DiffusionConvRotConfig(QuantizationConfig):
         if self._matches(prefix, self.ignored_layers):
             return UnquantizedLinearMethod()
         if self.weight_bits == 8 or self._matches(prefix, self.int8_layers):
-            # Rotated INT8 reuses the shared INT8 kernels, so each platform keeps the
-            # method that binds the rotation to its own kernel implementation.
             if current_omni_platform.is_cuda():
                 return ConvRotInt8OnlineLinearMethod(self)
             if current_omni_platform.is_npu():
@@ -238,10 +236,12 @@ class DiffusionConvRotInt4Config(DiffusionConvRotConfig):
         return "convrot_int4"  # type: ignore[return-value]
 
 
-class _ConvRotInt8Mixin:
+class _ConvRotInt8Mixin(BaseInt8LinearMethod):
     """Rotation half of rotated W8A8; the base class supplies the INT8 kernels."""
 
-    rotation_group_size: int
+    def __init__(self, quant_config: DiffusionConvRotConfig):
+        super().__init__(quant_config._int8)
+        self.rotation_group_size = quant_config.rotation_group_size
 
     def process_weights_after_loading(self, layer: Module) -> None:
         if getattr(layer, "_already_called_process_weights_after_loading", False):
@@ -258,17 +258,9 @@ class _ConvRotInt8Mixin:
 class ConvRotInt8OnlineLinearMethod(_ConvRotInt8Mixin, Int8OnlineLinearMethod):
     """Rotated W8A8: per-output-channel INT8 weights and dynamic per-token INT8 activations."""
 
-    def __init__(self, quant_config: DiffusionConvRotConfig):
-        super().__init__(quant_config._int8)
-        self.rotation_group_size = quant_config.rotation_group_size
-
 
 class NPUConvRotInt8OnlineLinearMethod(_ConvRotInt8Mixin, NPUInt8OnlineLinearMethod):
     """Rotated W8A8 on Ascend NPU; identical math, NPU INT8 kernels behind the base class."""
-
-    def __init__(self, quant_config: DiffusionConvRotConfig):
-        super().__init__(quant_config._int8)
-        self.rotation_group_size = quant_config.rotation_group_size
 
 
 class ConvRotInt4OnlineLinearMethod(LazyWeightMixin, BaseInt8LinearMethod):
