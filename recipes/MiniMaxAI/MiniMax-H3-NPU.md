@@ -665,6 +665,41 @@ Warm up each configuration before comparing timings and inspect per-request
 reference row counts, refresh counts, and effective host quantization in worker
 logs. A successful HTTP response alone does not prove the cache was used.
 
+## Experimental reference-video tile input
+
+Set `VLLM_OMNI_H3_VAE_STREAM_TILE=1` to upload only each rank's spatial tiles
+for the native FP32 CNN reference-video encoder. This opt-in path preserves
+per-clip tile assignment, gather/blend order, temporal padding and one posterior
+sample. The flag follows the legacy preparation flag syntax. It defaults to
+`0`, ignores case and surrounding whitespace, and is disabled by an empty
+value, `0`, `false`, or `off`. Other values, including `1`, `true`, and `on`,
+enable it on CPU and Ascend NPUs. CUDA, ROCm, XPU, and other devices use
+ordinary preparation, as do unsupported checkpoint configurations.
+The streamed path uses the callable `DiagonalGaussianDistribution` from the
+checkpoint's `encode_base` module. If that name is unavailable, encoding uses
+ordinary preparation.
+`VLLM_OMNI_VAE_ENCODE_LEGACY_PREP=1` takes precedence. Workers log the reason
+when they skip the streamed path or fall back after a local encoding failure.
+
+The streamed path also falls back when a tile crosses the aligned crop or
+when the checkpoint trim disagrees with its declared temporal overlap.
+All participating ranks agree before entering the next gather and after
+sampling. On fallback, the ordinary path samples from the original seeded
+state. Collective communication errors propagate.
+
+On one Ascend 950DT, reference encoding for 124 frames at 1344×768 used
+4.99 GiB peak allocated with ordinary preparation and 3.40 GiB with tile
+streaming. Both runs peaked at 5.16 GiB reserved. Across four measured
+encodes per arm, average latency was 24.137 s and 24.298 s, respectively.
+Encoder rows matched bit for bit. A 37-frame, two-rank center-crop comparison
+also produced identical rows and lowered peak allocation by 125.35 MiB per
+rank. The 124-frame multi-rank case remains unverified.
+
+The [validation archive](https://github.com/cflin27/ai-infra-skills/tree/d3024fd6f2473458a06715c9d4b6a60f76c9cd30/materials/prs/vllm-omni-11003-h3-stream-tile/review-2026-12-08-de416328)
+records both comparisons at tested revision `de416328` and includes the
+byte-identical output MP4s from one matched single-card Ref2VA request per
+arm at 1 NFE.
+
 ## Known limitations
 
 - Task serving is partitioned by `--task-type`: T2VA/FL2VA and Ref2VA load
