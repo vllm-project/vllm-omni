@@ -367,6 +367,59 @@ def test_image_adaln_prefill_stages_only_missing_projections_once(mocker):
         assert cache._bytes == cache.max_bytes
 
 
+def test_tp2_adaln_load_error_syncs_before_allgather(mocker, monkeypatch):
+    import vllm.distributed
+    from vllm.distributed import parallel_state
+    from vllm_omni.diffusion.distributed import utils as dist_utils
+
+    class Linear(torch.nn.Linear):
+        def forward(self, x):
+            return super().forward(x), None
+
+    cache = MiniMaxH3RuntimeAdalnCache(max_bytes=4 * 144 * torch.bfloat16.itemsize, offload_weights=True)
+    arch = h3.MiniMaxH3DiTArchConfig(hidden_size=8, time_embed_dim=4)
+    mocker.patch.object(blocks, "ColumnParallelLinear", return_value=Linear(4, 144, dtype=torch.bfloat16))
+    projection = h3.MiniMaxH3AdalnProj(
+        arch, 144, None, expand_ratio=6, modality_num=3, prefix="blocks.0.adaln_proj", adaln_cache=cache
+    )
+    linear_spy = mocker.spy(projection.linear, "forward")
+
+    embedding = torch.arange(4.0).reshape(1, 4)
+    stager = SimpleNamespace(device=embedding.device, load=mocker.Mock(), offload=mocker.Mock())
+    projection._weight_stager = stager
+    mocker.patch.object(projection, "_prepare_weight_stager")
+
+    events = []
+    cpu_group = object()
+    monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: True)
+
+    def fake_vote(tensor):
+        events.append(("vote", int(tensor.item())))
+        return tensor.fill_(0)
+
+    tp_group = SimpleNamespace(world_size=2, cpu_group=cpu_group, all_reduce=fake_vote)
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp_group)
+    monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: tp_group)
+
+    def fake_cpu_all_reduce(tensor, op=None, group=None):
+        assert group is cpu_group
+        events.append(("cpu_sync", int(tensor.item())))
+        tensor.fill_(1)
+
+    monkeypatch.setattr(dist_utils.dist, "all_reduce", fake_cpu_all_reduce)
+
+    with torch.no_grad():
+        cache.prepare(embedding)
+        with pytest.raises(torch.OutOfMemoryError, match="another rank ran out of memory"):
+            projection._project(embedding)
+
+    assert events == [("vote", 0), ("cpu_sync", 0)]
+    assert linear_spy.call_count == 0
+    assert stager.load.call_count == 1
+    assert stager.offload.call_count == 1
+
+
 @torch.no_grad()
 def test_image_adaln_reuses_prepared_embeddings_and_exact_digests(mocker):
     model = h3.MiniMaxH3DiTModel.__new__(h3.MiniMaxH3DiTModel)
