@@ -224,6 +224,26 @@ steps:
       tests/model_executor/models/chatterbox/test_chatterbox_gpu.py
       -m 'advanced_model and rocm and MI325 and cards_1 and not nvidia_only'
 
+# CUDA READY "TTS · CosyVoice3 DSpark Test". SDPA keeps a cold AITER MHA
+# build out of this bounded lane, as for the CosyVoice3 smoke.
+- label: "ROCm · TTS CosyVoice3 DSpark GPU Test"
+  agent_pool: mi300_1
+  depends_on: amd-build
+  mirror_hardwares: [amdproduction]
+  grade: Blocking
+  timeout_in_minutes: 40
+  env:
+    ROCM_DIFFUSION_RUN_LEVEL: advanced_model
+    DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
+  artifact_paths:
+    - "artifacts/rocm-tts-cosyvoice3-dspark/**/*"
+  commands:
+    - >-
+      bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+      1 1 30m rocm-tts-cosyvoice3-dspark
+      tests/e2e/online_serving/test_cosyvoice3_dspark.py
+      -m 'advanced_model and rocm and MI325 and cards_1 and not nvidia_only'
+
 - label: "Voxtral TTS CUDA Unit Test"
   agent_pool: mi300_1
   depends_on: amd-build
@@ -539,7 +559,7 @@ steps:
         # H3 VAE ops run on ROCm except the CUDA operator-set cases (nvidia_only).
         # MAGI-2 NPU modules import torch_npu before marker selection.
         - >-
-          bash .buildkite/amd/scripts/assert-pytest-collection.sh 247
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 252
           tests/diffusion/models/
           --ignore=tests/diffusion/models/auk/test_auk_vae_fastpath.py
           --ignore=tests/diffusion/models/flux3/test_flux3_transformer.py
@@ -1096,7 +1116,7 @@ steps:
   commands:
     - >-
       bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-      2 7 30m rocm-diffusion-distributed-2gpu
+      2 11 30m rocm-diffusion-distributed-2gpu
       tests/diffusion/ar_diffusion/test_noisy_kv_transport_cuda.py
       tests/diffusion/attention/test_attention_sp.py::test_packed_allgather_matches_unsplit_flash_varlen
       tests/diffusion/distributed/test_boogu_image_sp.py

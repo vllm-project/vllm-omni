@@ -801,8 +801,8 @@ def test_multiview_preprocess_checks_shared_prompt_and_camera_captions(fake_cosm
         get_cosmos3_multiview_pre_process_func,
     )
 
-    initialized = []
-    checked = []
+    initialized: list[SimpleNamespace] = []
+    checked: list[str] = []
     fake_cosmos3_guardrails.is_guardrails_enabled = _server_and_request_guardrail_gate
     fake_cosmos3_guardrails.ensure_initialized = initialized.append
     fake_cosmos3_guardrails.check_text_safety = checked.append
@@ -911,7 +911,7 @@ def test_multiview_postprocess_preserves_camera_order_lidar_and_metadata(output_
 def test_multiview_postprocess_releases_converted_view_before_next_camera(monkeypatch, output_type: str) -> None:
     from vllm_omni.diffusion.models.cosmos3 import pipeline_cosmos3_multiview as pipeline_module
 
-    converted_views = []
+    converted_views: list[weakref.ReferenceType[np.ndarray | torch.Tensor]] = []
 
     class TrackingVideoProcessor(pipeline_module.VideoProcessor):
         def postprocess_video(self, video, output_type="np"):
@@ -2986,6 +2986,14 @@ def test_checkpoint_key_remap() -> None:
         ),
     }
     assert {key: Cosmos3OmniDiffusersPipeline._remap_ckpt_key(key) for key in remaps} == remaps
+    for prefix in ("", "transformer.", "transformer.model."):
+        checkpoint_name = f"{prefix}layers.3.self_attn.add_k_proj"
+        for suffix in ("input_quantizer._amax", "weight_quantizer._amax", "weight_quantizer._scale"):
+            assert Cosmos3OmniDiffusersPipeline.remap_checkpoint_key(f"{checkpoint_name}.{suffix}") is None
+        for suffix in ("weight", "input_scale", "weight_scale"):
+            assert Cosmos3OmniDiffusersPipeline.remap_checkpoint_key(f"{checkpoint_name}.{suffix}") == (
+                f"transformer.gen_layers.3.cross_attention.to_k.{suffix}"
+            )
 
 
 def test_prepare_latents_for_video_image_sound_and_action(make_cosmos3_pipeline) -> None:
