@@ -1027,7 +1027,11 @@ def test_gen_sp_prepare_resets_branch_local_padding_metadata() -> None:
     ("ulysses", "ring", "allgather", "padding", "suffix"),
     [(2, 1, 1, 1, 1), (2, 1, 1, 0, 0), (2, 2, 1, 1, 0), (2, 1, 2, 1, 0)],
 )
-def test_sp_attention_padding_metadata(ulysses: int, ring: int, allgather: int, padding: int, suffix: int) -> None:
+@pytest.mark.parametrize("sparse", [False, True])
+def test_sp_attention_padding_metadata(
+    ulysses: int, ring: int, allgather: int, padding: int, suffix: int, sparse: bool
+) -> None:
+    from vllm_omni.diffusion.data import BlockSparseAttentionSpec
     from vllm_omni.diffusion.forward_context import ForwardContext, override_forward_context
     from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import Cosmos3CrossAttention
 
@@ -1050,6 +1054,8 @@ def test_sp_attention_padding_metadata(ulysses: int, ring: int, allgather: int, 
     module.num_heads_local = 2
     module.head_dim = 4
     recording_attention = RecordingAttention()
+    if sparse:
+        recording_attention.attn_spec = BlockSparseAttentionSpec(name="block_sparse")
     module.attn = recording_attention
 
     q = torch.zeros(1, 2, 2, 4)
@@ -1070,8 +1076,10 @@ def test_sp_attention_padding_metadata(ulysses: int, ring: int, allgather: int, 
 
     assert output.shape == (1, 2, 8)
     metadata = recording_attention.metadata
-    assert metadata.ulysses_suffix_padding == suffix
-    if padding and not suffix:
+    assert metadata is not None
+    assert metadata.ulysses_suffix_padding == (0 if sparse else suffix)
+    assert metadata.extra == {"protected_kv_prefix": 3, "ulysses_sp_padding": padding if sparse else 0}
+    if padding and not suffix and not sparse:
         assert metadata.attn_mask.tolist() == [[True, True, True, False]]
         assert metadata.joint_attn_mask.tolist() == [[True, True, True]]
     else:
