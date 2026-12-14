@@ -732,7 +732,9 @@ class DuplexClientBase(ABC):
                 ("session.created",),
                 timeout_s=self._handshake_timeout_s,
             )
-        except BaseException:
+        except BaseException as exc:
+            if isinstance(exc, (asyncio.CancelledError, TimeoutError)):
+                self._abort_transport()
             await self._teardown_quietly()
             raise
         finally:

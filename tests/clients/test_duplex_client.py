@@ -894,6 +894,37 @@ async def test_aexit_sends_session_close_on_error_path():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("expires_first", ["handshake", "request"])
+async def test_handshake_deadline_aborts_before_transport_close(monkeypatch, expires_first):
+    from types import SimpleNamespace
+
+    sock = FakeSocket()
+    client, _ = make_client(sock, handshake_timeout_s=0.05 if expires_first == "handshake" else 5)
+    aborted = asyncio.Event()
+    closing = asyncio.Event()
+    release = asyncio.Event()
+    monkeypatch.setattr(sock, "transport", SimpleNamespace(abort=aborted.set), raising=False)
+
+    async def close():
+        closing.set()
+        if not aborted.is_set():
+            await release.wait()
+
+    monkeypatch.setattr(sock, "close", close)
+    timeout = 0.05 if expires_first == "request" else 5
+    task = asyncio.create_task(asyncio.wait_for(client.__aenter__(), timeout))
+    try:
+        await asyncio.wait_for(closing.wait(), timeout=2)
+        assert aborted.is_set()
+        with pytest.raises(TimeoutError):
+            await task
+        assert sock.sent_types() == ["session.update"]
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_cancel_during_graceful_close_aborts_websocket(monkeypatch):
     from types import SimpleNamespace
 
