@@ -170,7 +170,7 @@ def _kv_rows(kv, indices):
 
 def _talker_bucket_fits_kv(metadata, layers, size, bucket):
     for name, layer_metadata in metadata.items():
-        if layer_metadata.seq_lens_list != [size]:
+        if getattr(layer_metadata, "seq_lens_list", None) != [size]:
             return False
         impl = getattr(layers.get(name), "impl", None)
         if (
@@ -190,6 +190,22 @@ def talker_prefill_bucket(size: int) -> int | None:
     if 7 <= size <= TALKER_MAX_PREFILL_TOKENS:
         return ((size + 31) // 32) * 32
     return None
+
+
+def _supports_prefill_graph(metadata, size):
+    # FA3 uses per-request page tables and scheduler tensors that bind() does
+    # not refresh. Require explicit no-cache metadata before capturing or replaying.
+    first = next(iter(metadata.values()))
+    return all(
+        getattr(m, "attn_state", None) == AscendAttentionState.PrefillNoCache
+        and m.causal
+        and getattr(m, "actual_seq_lengths_q", None) == [size]
+        and m.num_actual_tokens == size
+        and m.slot_mapping.shape == (size,)
+        and hasattr(m, "attn_mask")
+        and m.attn_mask is first.attn_mask
+        for m in metadata.values()
+    )
 
 
 def run_prefill(runner, model_inputs, batch, desc, *, thinker=False):
@@ -229,20 +245,7 @@ def run_prefill(runner, model_inputs, batch, desc, *, thinker=False):
         if not target_layers or not target_layers.issubset(metadata):
             return None
         metadata = {name: layer for name, layer in metadata.items() if name in target_layers}
-    first = next(iter(metadata.values()))
-    if (
-        batch.num_tokens_after_padding != size
-        or first.slot_mapping.shape != (size,)
-        or not all(
-            m.attn_state == AscendAttentionState.PrefillNoCache
-            and m.causal
-            and m.actual_seq_lengths_q == [size]
-            and m.num_actual_tokens == size
-            and m.slot_mapping.shape == (size,)
-            and m.attn_mask is first.attn_mask
-            for m in metadata.values()
-        )
-    ):
+    if batch.num_tokens_after_padding != size or not _supports_prefill_graph(metadata, size):
         return None
     infos = model_inputs["model_intermediate_buffer"]
     if len(infos) != 1 or not isinstance(infos[0], dict) or infos[0].get("native_duplex"):

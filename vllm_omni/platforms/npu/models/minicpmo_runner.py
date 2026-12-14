@@ -335,6 +335,11 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
         from vllm.v1.worker.gpu.cudagraph_utils import ModelCudaGraphManager
         from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 
+        # FULL replay skips Talker.forward, including its per-request cleanup.
+        talker = getattr(self.model, "talker", self.model)
+        if talker is not None and getattr(talker, "_deferred_cleanup_ids", None):
+            talker._flush_deferred_cleanup()
+
         manager = self.cudagraph_manager
         graph = manager.graphs.get(batch_desc)
         static_replay = (

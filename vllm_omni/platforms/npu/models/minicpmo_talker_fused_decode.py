@@ -66,7 +66,6 @@ def prepare_step(runner, talker, batch_desc, model_inputs, batch):
     if info.get("native_duplex") or info.get("_omni_is_prefill"):
         return None
     request_id = _request_key(info, 0)
-    talker._flush_deferred_cleanup()
     state = talker._request_audio_states.get(request_id)
     sampler = getattr(talker, "_request_host_codec_states", {}).get(request_id)
     if not state or not sampler or not sampler.get("history"):

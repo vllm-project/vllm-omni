@@ -3,6 +3,7 @@
 """Prefill and decode graphs must qualify against the reference path."""
 
 from contextlib import nullcontext
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
@@ -23,6 +24,18 @@ from vllm_omni.platforms.npu.models import (
 from vllm_omni.platforms.npu.worker import prefill_graph
 
 pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"npu": "A3"}, num_cards=1)]
+
+
+def test_prefill_rejects_flash_attention_v3_metadata():
+    # FA3 can have the same single-request shape without guaranteeing a fresh KV cache.
+    metadata = SimpleNamespace(
+        num_actual_tokens=128,
+        max_query_len=128,
+        causal=True,
+        slot_mapping=torch.arange(128),
+        scheduler_metadata={},
+    )
+    assert not prefill_graph._supports_prefill_graph({"layer": metadata}, 128)
 
 
 @pytest.mark.parametrize("mismatch", [None, "hidden", "kv"])
