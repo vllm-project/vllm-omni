@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from multiprocessing import Pipe
-from threading import RLock
+from threading import RLock, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -18,6 +18,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_instance import
     _publish,
     _receive,
     _send,
+    _serve_loop,
     _stage_vision_inputs,
 )
 
@@ -107,6 +108,9 @@ def test_encoder_tracks_streaming_history_per_session():
     assert encoder.dispatch("audio", [("a", 0, {"tag": 5})]) == [[5]]
     with pytest.raises(KeyError):
         encoder.dispatch("audio", [("unknown", 1, {"tag": 6})])
+    with pytest.raises(KeyError):
+        encoder.dispatch("audio", [("c", 0, {"tag": 7}), ("unknown", 1, {"tag": 8})])
+    assert "c" not in encoder.sessions
 
 
 def test_failed_cuda_ipc_export_releases_slot_and_clears_error(monkeypatch):
@@ -147,3 +151,127 @@ def test_vision_call_after_close_never_writes_the_ipc_slot(monkeypatch):
         with pytest.raises(OSError, match="closed"):
             runtime._call("vision", [])
     stage.assert_not_called()
+
+
+def test_serve_loop_survives_unknown_session_and_one_way_release(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "vllm.platforms.current_platform", SimpleNamespace(device_type="cpu", is_cuda_alike=lambda: False)
+    )
+    producer = _connector(str(tmp_path), "ec_producer")
+    consumer = _connector(str(tmp_path), "ec_consumer")
+    encoder = object.__new__(_ProducerRuntime)
+    encoder.sessions = {}
+
+    def encode(requests):
+        outputs = []
+        for request in requests:
+            count = (request.state.audio_past_key_values or 0) + 1
+            request.state.audio_past_key_values = count
+            outputs.append(torch.full((1, 2), float(count), dtype=torch.float32))
+        return outputs
+
+    encoder._stage_audio_embeddings_batch = encode
+    parent, child = Pipe()
+
+    def run_server():
+        with child:
+            try:
+                _serve_loop(child, encoder, producer, "cpu")
+            except EOFError:
+                pass
+
+    thread = Thread(target=run_server, daemon=True)
+    thread.start()
+    try:
+        with parent:
+            _send(parent, ("audio", [("a", 0, {})]))
+            ok, desc = _receive(parent)
+            assert ok is True
+            torch.testing.assert_close(_consume(consumer, tmp_path, desc)[0], torch.full((1, 2), 1.0))
+
+            _send(parent, ("audio", [("unknown", 1, {})]))
+            ok, err = _receive(parent)
+            assert ok is False and "KeyError" in err
+
+            _send(parent, ("bogus", None))
+            ok, err = _receive(parent)
+            assert ok is False and "ValueError" in err
+
+            _send(parent, ("audio", [("a", 1, {})]))
+            ok, desc = _receive(parent)
+            assert ok is True
+            torch.testing.assert_close(_consume(consumer, tmp_path, desc)[0], torch.full((1, 2), 2.0))
+
+            _send(parent, ("release", "a"))
+            _send(parent, ("audio", [("a", 1, {})]))
+            ok, err = _receive(parent)
+            assert ok is False and "KeyError" in err
+
+            _send(parent, ("audio", [("b", 0, {})]))
+            ok, desc = _receive(parent)
+            assert ok is True
+            torch.testing.assert_close(_consume(consumer, tmp_path, desc)[0], torch.full((1, 2), 1.0))
+    finally:
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+
+
+def test_release_encoder_state_is_one_way_and_best_effort():
+    runtime = object.__new__(EncoderConsumerRuntime)
+    runtime._lock = RLock()
+    peer, channel = Pipe()
+    with peer, channel:
+        runtime._channel = channel
+        runtime.release_encoder_state("sess-1")
+        assert _receive(peer) == ["release", "sess-1"]
+        assert not channel.poll(0)
+        peer.close()
+        runtime.release_encoder_state("sess-2")
+        channel.close()
+        runtime.release_encoder_state("sess-3")
+
+
+def test_on_requests_finished_completes_local_cleanup_when_encoder_release_fails():
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
+
+    model = object.__new__(MiniCPMO45OmniForConditionalGeneration)
+    released = []
+
+    def failing_release(session_id):
+        released.append(session_id)
+        raise OSError("broken pipe")
+
+    forget_handed = Mock()
+    helper = SimpleNamespace(
+        sessions={"s1": object(), "s2": object()},
+        forget_handed_window_units=forget_handed,
+        release_encoder_state=failing_release,
+    )
+    model._minicpmo45_duplex_data_plane_helper = helper
+    model._minicpmo45_duplex_request_sessions = {"req-1": "s1", "req-2": "s2"}
+    model._action_capture_producer = Mock()
+    model._minicpmo45_force_listen_applied_segments = {("req-1", 0), ("req-keep", 0)}
+    model._mrv2_duplex_sampler = Mock()
+    model.model = Mock()
+
+    model.on_requests_finished(["req-1", "req-2"])
+
+    assert model._minicpmo45_duplex_request_sessions == {}
+    assert helper.sessions == {}
+    model._action_capture_producer.forget_sessions.assert_called_once_with({"s1", "s2"})
+    assert model._minicpmo45_force_listen_applied_segments == {("req-keep", 0)}
+    model._mrv2_duplex_sampler.forget_requests.assert_called_once_with(["req-1", "req-2"])
+    model.model.on_requests_finished.assert_called_once_with(["req-1", "req-2"])
+    assert set(released) == {"s1", "s2"}
+
+
+def test_reply_timeout_closes_runtime():
+    runtime = object.__new__(EncoderConsumerRuntime)
+    runtime._lock = RLock()
+    runtime._finalize = Mock()
+    channel = Mock()
+    channel.poll.return_value = False
+    runtime._channel = channel
+    with pytest.raises(TimeoutError, match="timed out"):
+        runtime._reply()
+    runtime._finalize.assert_called_once_with()
