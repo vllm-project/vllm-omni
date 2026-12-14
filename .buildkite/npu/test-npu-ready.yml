@@ -10,6 +10,7 @@ steps:
             pytest -s -v
             tests/platforms/npu/test_minicpmo_code2wav_npugraph.py
             tests/platforms/npu/test_minicpmo_cross_reference_npugraph.py
+            tests/platforms/npu/test_minicpmo_cross_reference_cfm_checkpoint.py
             tests/platforms/npu/test_contiguous_kv_cache.py
             tests/platforms/npu/test_v2_kv_transfer.py
             tests/platforms/npu/test_minicpmo_shared_kv.py

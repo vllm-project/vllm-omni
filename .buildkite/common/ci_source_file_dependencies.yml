@@ -10,9 +10,6 @@
 #
 # YAML anchors are nested lists; the loader flattens them.
 
-# Shared dependencies are grouped by consumer responsibility, not by model.
-
-# Configuration, stage lifecycle, serving, data contracts, and SHM transport.
 x-runtime-common: &runtime_common
   - vllm_omni/engine/async_engine_utils.py
   - vllm_omni/engine/errors.py
@@ -102,30 +99,11 @@ x-runtime-common: &runtime_common
   - vllm_omni/entrypoints/omni.py
   - vllm_omni/entrypoints/openai/serving_chat.py
 
-# The shared AR scheduler imports ngram_adapter.py on every platform.
 x-omni-workers: &omni_workers
   - vllm_omni/core/prefix_cache/
   - vllm_omni/worker/talker_multiframe.py
-  - vllm_omni/worker_v2/__init__.py
-  - vllm_omni/worker_v2/delivery.py
-  - vllm_omni/worker_v2/first_audio_sender.py
-  - vllm_omni/worker_v2/mm_request_rng.py
-  - vllm_omni/worker_v2/mooncake_capture.py
-  - vllm_omni/worker_v2/native_output_worker.py
-  - vllm_omni/worker_v2/ngram_adapter.py
-  - vllm_omni/worker_v2/omni_ar_model_runner.py
-  - vllm_omni/worker_v2/omni_data_plane.py
-  - vllm_omni/worker_v2/omni_generation_model_runner.py
-  - vllm_omni/worker_v2/omni_model_runner.py
-  - vllm_omni/worker_v2/omni_sampler.py
-  - vllm_omni/worker_v2/output_snapshot.py
-  - vllm_omni/worker_v2/prefix_cache.py
-  - vllm_omni/worker_v2/staged_writes.py
-  - vllm_omni/worker_v2/streaming_audio.py
-  - vllm_omni/worker_v2/warmup.py
-  - vllm_omni/worker_v2/model_states/
+  - vllm_omni/worker_v2/
 
-# AR/generation scheduling and shared runner contracts; platform workers are composed separately.
 x-omni-runtime: &omni_runtime
   - *omni_workers
   - *runtime_common
@@ -165,7 +143,6 @@ x-omni-runtime: &omni_runtime
   - vllm_omni/entrypoints/openai/tts_adapters/capabilities.py
   - vllm_omni/engine/cuda_mps.py
 
-# Shared diffusion execution only. Keep model trees out to preserve model isolation.
 x-diffusion-runtime: &diffusion_runtime
   - *runtime_common
   - vllm_omni/lora/
@@ -212,7 +189,6 @@ x-diffusion-runtime: &diffusion_runtime
   - vllm_omni/diffusion/worker/
   - vllm_omni/diffusion/xpu_graph.py
 
-# The vllm bench serve stack used by speech accuracy and generation performance.
 x-serving-benchmark: &serving_benchmark
   - vllm_omni/benchmarks/serve.py
   - vllm_omni/benchmarks/patch/
@@ -223,7 +199,6 @@ x-serving-benchmark: &serving_benchmark
   - vllm_omni/entrypoints/cli/benchmark/main.py
   - vllm_omni/entrypoints/cli/benchmark/serve.py
 
-# Direct fixture dependencies remain selected in mixed-model diffs.
 x-test-infrastructure: &test_infrastructure
   - tests/conftest.py
   - tests/helpers/fixtures/
@@ -250,8 +225,6 @@ x-speech-benchmark-data: &speech_benchmark_data
   - vllm_omni/benchmarks/data_modules/seed_tts_dataset.py
   - vllm_omni/benchmarks/data_modules/ttsd_dataset.py
 
-# Build inputs common to the three platform environments.
-# Routing metadata is validated by CPU tests, not a dependency of every model.
 x-ci-common: &ci_common
   - pyproject.toml
   - setup.py
@@ -378,6 +351,29 @@ x-minicpmo-4-5-functional-runtime: &minicpmo_4_5_functional_runtime
   - vllm_omni/worker_v2/
   - vllm_omni/platforms/npu/worker/
   - vllm_omni/model_executor/models/common/
+
+x-minicpmo-4-5-perf: &minicpmo_perf
+  - *test_infrastructure
+  - *omni_runtime
+  - *perf_tests
+  - *serving_benchmark
+  - *minicpmo_4_5
+  - tests/dfx/perf/scripts/run_benchmark.py
+  - tests/e2e/accuracy/helpers.py
+  - vllm_omni/benchmarks/data_modules/daily_omni_dataset.py
+  - vllm_omni/benchmarks/data_modules/daily_omni_eval.py
+  - vllm_omni/benchmarks/data_modules/seed_tts_dataset.py
+  - vllm_omni/benchmarks/data_modules/seed_tts_eval.py
+
+x-minicpmo-4-5-ascend: &minicpmo_4_5_ascend
+  - vllm_omni/platforms/npu/minicpmo_shared_kv.py
+  - vllm_omni/platforms/npu/models/minicpmo_dspark_sampler.py
+  - vllm_omni/platforms/npu/models/minicpmo_worker.py
+  - vllm_omni/platforms/npu/models/minicpmo_runner.py
+  - vllm_omni/platforms/npu/models/minicpmo_talker_context.py
+  - vllm_omni/platforms/npu/models/minicpmo_talker_batched_decode.py
+  - vllm_omni/platforms/npu/models/minicpmo_talker_fused_decode.py
+  - vllm_omni/platforms/npu/models/minicpmo_visual_precision.py
 
 # Shared duplex paths used by both MiniCPM-o and Qwen3-Omni jobs.
 x-duplex: &duplex
@@ -1113,6 +1109,7 @@ source_file_dependencies:
   # Alias the shared list. A bare key name here would be a path prefix.
   omni_minicpmo_4_5_npu_function:
     - *omni_minicpmo_4_5_function
+    - *minicpmo_4_5_ascend
     - vllm_omni/platforms/npu/models/minicpmo_4_5_code2wav.py
 
   omni_minicpmo_4_5_reliability:
@@ -1162,24 +1159,24 @@ source_file_dependencies:
     - vllm_omni/benchmarks/patch/
     - vllm_omni/entrypoints/cli/benchmark/
 
-  omni_minicpmo_4_5_perf: &omni_minicpmo_4_5_perf
-    - *test_infrastructure
-    - *omni_runtime
-    - *perf_tests
-    - *serving_benchmark
-    - *minicpmo_4_5_duplex
-    - tests/dfx/perf/scripts/run_benchmark.py
-    - tests/e2e/accuracy/helpers.py
-    - tests/dfx/perf/tests/test_minicpmo_4_5_ready.json
+  omni_minicpmo_4_5_turn_perf:
+    - *minicpmo_perf
     - tests/dfx/perf/tests/test_minicpmo_4_5.json
-    - vllm_omni/benchmarks/data_modules/daily_omni_dataset.py
-    - vllm_omni/benchmarks/data_modules/daily_omni_eval.py
-    - vllm_omni/benchmarks/data_modules/seed_tts_dataset.py
-    - vllm_omni/benchmarks/data_modules/seed_tts_eval.py
     - vllm_omni/deploy/minicpmo_4_5_turn.yaml
 
+  omni_minicpmo_4_5_duplex_perf:
+    - *minicpmo_perf
+    - *minicpmo_4_5_duplex
+    - tests/dfx/perf/tests/test_minicpmo_4_5.json
+
+  omni_minicpmo_4_5_perf: &minicpmo_ready_perf
+    - *minicpmo_perf
+    - *minicpmo_4_5_duplex
+    - tests/dfx/perf/tests/test_minicpmo_4_5_ready.json
+
   omni_minicpmo_4_5_npu_perf:
-    - *omni_minicpmo_4_5_perf
+    - *minicpmo_ready_perf
+    - *minicpmo_4_5_ascend
     - vllm_omni/platforms/npu/models/minicpmo_4_5_code2wav.py
 
   omni_minicpmo_4_5_a3_2card_perf:
@@ -1187,7 +1184,8 @@ source_file_dependencies:
     - *omni_runtime
     - *perf_tests
     - *serving_benchmark
-    - *minicpmo_4_5_duplex
+    - *minicpmo_4_5
+    - *minicpmo_4_5_ascend
     - tests/dfx/perf/scripts/run_benchmark.py
     - tests/dfx/perf/tests/test_minicpmo_4_5_a3_2card.json
     - vllm_omni/deploy/minicpmo_4_5_2device.yaml
@@ -1197,6 +1195,8 @@ source_file_dependencies:
     - vllm_omni/patch.py
     - vllm_omni/platforms/npu/worker/npu_omni_model_runner.py
     - vllm_omni/platforms/npu/worker/talker_batched_decode.py
+
+  omni_minicpmo_4_5_ascend: *minicpmo_4_5_ascend
 
   omni_minicpmo_4_5_doc:
     - *minicpmo_4_5
@@ -1237,6 +1237,7 @@ source_file_dependencies:
 
   omni_minicpmo_4_5_duplex_npu_function:
     - *omni_minicpmo_4_5_duplex_function
+    - *minicpmo_4_5_ascend
     - vllm_omni/platforms/npu/models/minicpmo_4_5_code2wav.py
 
   omni_minicpmo_4_5_live_function:
@@ -1256,7 +1257,6 @@ source_file_dependencies:
     - tests/e2e/online_serving/test_personaplex_live.py
     - tests/assets/minicpmo_4_5/
 
-  # Additional concurrency test dependencies for CUDA ready.
   omni_minicpmo_4_5_duplex_concurrency:
     - vllm_omni/worker_v2/
     - vllm_omni/outputs/
@@ -2409,7 +2409,6 @@ source_file_dependencies:
     - tests/dfx/perf/scripts/run_benchmark.py
     - tests/dfx/conftest.py
 
-  # Invalid-parameter reliability jobs.
   reliability_invalid_param_h100:
     - *qwen3_omni
     - *minicpmo_4_5

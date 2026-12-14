@@ -48,7 +48,7 @@ steps:
           - pytest -s -v tests/examples/online_serving/test_qwen3_omni.py -m "full_model and omni and H100 and B200 and cards_2" --run-level "full_model"
 
       - label: ":full_moon: Omni · MiniCPM-o 4.5 · Async Prefix Daily-Omni Accuracy and Perf Test"
-        source_file_dependencies: [omni_minicpmo_4_5_perf, ci_cuda, omni_gpu_workers]
+        source_file_dependencies: [omni_minicpmo_4_5_turn_perf, ci_cuda, omni_gpu_workers]
         key: nightly-omni-minicpmo-4-5-async-prefix-daily-omni
         timeout_in_minutes: 240
         artifact_paths:
@@ -60,7 +60,7 @@ steps:
           - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_minicpmo_4_5.json -k test_minicpmo_4_5_async_prefix_daily_omni -m "full_model and H100 and B200 and cuda and omni and cards_2" --run-level full_model
 
       - label: ":full_moon: Omni · MiniCPM-o 4.5 · Async Seed-TTS Accuracy and Perf Test"
-        source_file_dependencies: [omni_minicpmo_4_5_perf, ci_cuda, omni_gpu_workers]
+        source_file_dependencies: [omni_minicpmo_4_5_duplex_perf, ci_cuda, omni_gpu_workers]
         key: nightly-omni-minicpmo-4-5-async-seed-tts
         timeout_in_minutes: 480
         artifact_paths:
@@ -77,7 +77,7 @@ steps:
           - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_minicpmo_4_5.json -k test_minicpmo_4_5_cuda_async_seed_tts -m "full_model and H100 and B200 and cuda and omni and cards_2" --run-level full_model
 
       - label: ":full_moon: Omni · MiniCPM-o 4.5 · Turn Seed-TTS Accuracy and Perf Test"
-        source_file_dependencies: [omni_minicpmo_4_5_perf, ci_cuda, omni_gpu_workers]
+        source_file_dependencies: [omni_minicpmo_4_5_turn_perf, ci_cuda, omni_gpu_workers]
         key: nightly-omni-minicpmo-4-5-turn-seed-tts
         timeout_in_minutes: 480
         artifact_paths:

@@ -94,7 +94,7 @@ steps:
             --test-config-file tests/dfx/perf/tests/test_qwen3_omni_duplex_omni_duplex_eval.json
             -m "full_model and npu and A3 and omni and cards_4" --run-level full_model
       - label: ":full_moon: Omni · MiniCPM-o 4.5 Test"
-        source_file_dependencies: omni_minicpmo_4_5_function
+        source_file_dependencies: [omni_minicpmo_4_5_function, omni_minicpmo_4_5_ascend]
         depends_on: image-build-a3
         mirror_hardwares: a3_npu_2
         env:
@@ -104,7 +104,7 @@ steps:
         commands:
           - pytest -s -v tests/e2e/offline_inference/test_minicpmo_4_5.py tests/e2e/online_serving/test_minicpmo_4_5.py tests/e2e/online_serving/test_minicpmo_4_5_expansion.py -m 'full_model' --run-level 'full_model'
       - label: ":full_moon: Omni · MiniCPM-o 4.5 · Duplex Test"
-        source_file_dependencies: [omni_minicpmo_4_5_duplex_function, ci_npu, omni_npu_workers]
+        source_file_dependencies: [omni_minicpmo_4_5_duplex_function, omni_minicpmo_4_5_ascend, ci_npu, omni_npu_workers]
         timeout_in_minutes: 180
         depends_on: image-build-a3
         mirror_hardwares: a3_npu_2
@@ -125,7 +125,7 @@ steps:
             -m "full_model and npu and A3 and omni"
             --run-level full_model
       - label: ":full_moon: Omni · MiniCPM-o 4.5 · Accuracy Test"
-        source_file_dependencies: [omni_minicpmo_4_5_accuracy, ci_npu, omni_npu_workers]
+        source_file_dependencies: [omni_minicpmo_4_5_accuracy, omni_minicpmo_4_5_ascend, ci_npu, omni_npu_workers]
         timeout_in_minutes: 180
         depends_on: image-build-a3
         mirror_hardwares: a3_npu_2
@@ -176,7 +176,7 @@ steps:
           # MOS floor on NPU. Re-enable both once the asset is cached.
           - pytest -s -v tests/e2e/accuracy/qwen3_omni/test_qwen3_omni.py -m "full_model and npu and A3" --run-level full_model
       - label: ":full_moon: Omni · MiniCPM-o 4.5 · Async Duplex Omni-DuplexEval Accuracy and Perf Test"
-        source_file_dependencies: [omni_duplex_eval_ci, ci_npu, omni_npu_workers]
+        source_file_dependencies: [omni_duplex_eval_ci, omni_minicpmo_4_5_ascend, ci_npu, omni_npu_workers]
         key: nightly-omni-minicpmo-4-5-npu-async-duplex-eval
         timeout_in_minutes: 240
         depends_on: image-build-a3
@@ -200,7 +200,7 @@ steps:
             buildkite-agent artifact upload "tests/dfx/perf/results/*.json"
             exit $$EXIT
       - label: ":full_moon: Omni · MiniCPM-o 4.5 · Async Prefix Seed-TTS Accuracy and Perf Test"
-        source_file_dependencies: [omni_minicpmo_4_5_perf, ci_npu, omni_npu_workers]
+        source_file_dependencies: [omni_minicpmo_4_5_turn_perf, omni_minicpmo_4_5_ascend, ci_npu, omni_npu_workers]
         key: nightly-omni-minicpmo-4-5-npu-async-prefix
         timeout_in_minutes: 360
         depends_on: image-build-a3
