@@ -17,6 +17,7 @@ from vllm_omni.engine.duplex.turn_controller import (
 
 from ..audio_frontend import (
     CHUNK_FRAMES,
+    CHUNK_SAMPLES,
     MelCalibration,
     StreamingLogMel,
     chunk_available_at_samples,
@@ -66,7 +67,7 @@ class FishAtdTurnController(TurnController):
         *,
         calibration: MelCalibration = MelCalibration(),
         aggregator_params: AggregatorParams = AggregatorParams(),
-        k_confirm: int = 3,
+        k_confirm: int = 2,
         max_silent_chunks: int = 6,
         confirm_extra_chunks: int = 1,
         soft_reset_chunks: int = 906,
@@ -74,15 +75,19 @@ class FishAtdTurnController(TurnController):
         reset_quiet_chunks: int = 6,
         enc_frames: int = 300,
         onset_lookback_ms: int = 640,
+        preroll_chunks: int = 4,
         on_context_reset: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self._scorer = scorer
         self._calibration = calibration
         self._enc_frames = int(enc_frames)
         self._onset_lookback_ms = int(onset_lookback_ms)
+        self._preroll_chunks = max(0, int(preroll_chunks))
         self._on_context_reset = on_context_reset
 
         self._mel = StreamingLogMel(calibration, device="cpu")
+        if self._preroll_chunks > 0:
+            self._mel.append(np.zeros(self._preroll_chunks * CHUNK_SAMPLES, dtype=np.float32))
         self._aggregator = TwoChunkAggregator(TURN_TOKEN_ORDER, aggregator_params)
         self._state_machine = TurnStateMachine(
             k_confirm=k_confirm,
@@ -97,6 +102,7 @@ class FishAtdTurnController(TurnController):
         self._next_chunk = 0
         self._mel_start_frame = 0
         self._ctx_chunk = 0
+        self._preroll_remaining = self._preroll_chunks
 
     @property
     def next_chunk(self) -> int:
@@ -108,17 +114,21 @@ class FishAtdTurnController(TurnController):
 
     @property
     def samples_to_decision(self) -> int:
-        """Remaining PCM to finalize the next ATD window, including lookahead."""
-        return chunk_available_at_samples(self._next_chunk) - self._mel.samples_seen
+        """Remaining caller PCM to finalize the next ATD decision, including lookahead."""
+        target_chunk = max(self._next_chunk, self._preroll_chunks)
+        return chunk_available_at_samples(target_chunk) - self._mel.samples_seen
 
     async def reset(self) -> None:
         self._mel = StreamingLogMel(self._calibration, device="cpu")
+        if self._preroll_chunks > 0:
+            self._mel.append(np.zeros(self._preroll_chunks * CHUNK_SAMPLES, dtype=np.float32))
         self._aggregator.reset()
         self._state_machine.reset()
         self._reset_policy.reset()
         self._next_chunk = 0
         self._mel_start_frame = 0
         self._ctx_chunk = 0
+        self._preroll_remaining = self._preroll_chunks
         if self._on_context_reset is not None:
             await self._on_context_reset("explicit_reset")
 
@@ -141,6 +151,16 @@ class FishAtdTurnController(TurnController):
             )
             if window is None:
                 break
+
+            if self._preroll_remaining > 0:
+                # Match Fish ATD's 4-chunk digital silence preroll: warm the sidecar KV/GDN
+                # context before caller chunk 0 without emitting turn decisions.
+                await self._scorer(window, False, self._ctx_chunk)
+                self._next_chunk += 1
+                self._ctx_chunk += 1
+                self._preroll_remaining -= 1
+                self._reset_policy.ctx_chunks = self._ctx_chunk
+                continue
 
             logits = await self._scorer(window, bool(assistant_playing), self._ctx_chunk)
             probs_t = torch.softmax(torch.as_tensor(logits, dtype=torch.float32).reshape(-1), dim=-1)
@@ -168,10 +188,11 @@ class FishAtdTurnController(TurnController):
                     await self._on_context_reset(due.reason)
 
             ev = _ATD_TOKEN_TO_EVENT[decoded_tok]
+            caller_chunk_idx = chunk_idx - self._preroll_chunks
             outputs.append(
                 TurnControllerOutput(
                     event=ev,
-                    chunk_index=chunk_idx,
+                    chunk_index=caller_chunk_idx,
                     probabilities={tok: float(p) for tok, p in zip(TURN_TOKEN_ORDER, probs, strict=True)},
                     onset_lookback_ms=self._onset_lookback_ms if ev == TurnControllerEvent.TAKEN else 0,
                     reset_reason=reset_reason,

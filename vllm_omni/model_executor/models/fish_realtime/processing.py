@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Mapping, Sequence
+from functools import cached_property
 from typing import Any
 
 import numpy as np
@@ -257,10 +258,16 @@ class FishRealtimeThinkerProcessingInfo(BaseProcessingInfo):
         del kwargs
         return None
 
-    def get_feature_extractor(self, **kwargs: object) -> FishAudioFeatureExtractor:
-        del kwargs
+    @cached_property
+    def _feature_extractor(self) -> FishAudioFeatureExtractor:
+        # Only the filterbank and Hann window persist. PCM, per-clip peaks
+        # and encoder state must never be cached on the shared processor.
         config = self.get_hf_config()
         return FishAudioFeatureExtractor.from_frontend_dict(config.fish_audio_frontend)
+
+    def get_feature_extractor(self, **kwargs: object) -> FishAudioFeatureExtractor:
+        del kwargs
+        return self._feature_extractor
 
     def get_data_parser(self) -> MultiModalDataParser:
         extractor = self.get_feature_extractor()

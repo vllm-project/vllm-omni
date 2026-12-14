@@ -581,6 +581,12 @@ def test_thinker_resamples_telephone_audio_with_pyav():
     from vllm_omni.model_executor.models.fish_realtime.processing import FishRealtimeThinkerProcessingInfo
 
     info = FishRealtimeThinkerProcessingInfo(SimpleNamespace(get_hf_config=lambda _: _thinker_config()))
+    extractor = info.get_feature_extractor()
+    assert info.get_feature_extractor() is extractor
+    silence = np.zeros(16000, dtype=np.float32)
+    before = extractor.extract(silence)
+    extractor.extract(np.ones(16000, dtype=np.float32))
+    torch.testing.assert_close(extractor.extract(silence), before)
     parser = info.get_data_parser()
     samples = np.random.default_rng(8).normal(0, 0.1, 8000).astype(np.float32)
     expected = resample_audio_pyav(samples, orig_sr=8000, target_sr=16000)

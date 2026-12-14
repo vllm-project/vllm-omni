@@ -333,6 +333,30 @@ async def test_short_barge_in_eager_resume_keeps_one_user_header_and_resets_once
 
 
 @pytest.mark.asyncio
+async def test_atd_speech_on_last_confirmation_tick_cancels_the_draft():
+    from vllm_omni.model_executor.models.fish_realtime.decode_chain import BG_SPEAK
+
+    tokens = [EV_TAKEN, EV_EAGER, BG_SILENT, BG_SILENT, BG_SPEAK]
+
+    async def score(window, playing, index):
+        logits = torch.full((8,), -100.0)
+        logits[TURN_TOKEN_ORDER.index(tokens[index])] = 100
+        return logits
+
+    session = FishRealtimeDuplexSession(FishAtdTurnController(score, preroll_chunks=0))
+    samples = np.zeros(chunk_available_at_samples(4), dtype=np.float32)
+    boundary = chunk_available_at_samples(3)
+    await session.on_client_audio(samples[:boundary])
+    assert session.eager_gate.is_holding
+    assert session.on_tts_audio_chunk(b"pending", sample_rate_hz=44100)
+    decisions, actions = await session.on_client_audio(samples[boundary:])
+    assert decisions[-1].event == TurnControllerEvent.RESUMED
+    assert actions[0].kind == "rollback_eager_draft"
+    assert not session.eager_gate.is_holding
+    assert session.turn_state == DuplexTurnState.USER_SPEAKING
+
+
+@pytest.mark.asyncio
 async def test_fish_atd_turn_controller_streaming_and_duplex_pipeline_yamls():
     # Mock ATD scorer returning sharp one-hot logits for TAKEN -> EAGER -> SILENT x 3 (TURN_END).
     seq = [EV_TAKEN, EV_EAGER, BG_SILENT, BG_SILENT, BG_SILENT, BG_SILENT]
@@ -346,14 +370,17 @@ async def test_fish_atd_turn_controller_streaming_and_duplex_pipeline_yamls():
         logits[TURN_TOKEN_ORDER.index(tok)] = 10.0
         return logits
 
-    ctrl = FishAtdTurnController(fake_scorer, k_confirm=2, confirm_extra_chunks=1)
+    # Exercise the deployed confirmation defaults (two confirmations plus one extra
+    # chunk) without preroll so synthetic token fixtures map 1:1 to chunk indices.
+    ctrl = FishAtdTurnController(fake_scorer, preroll_chunks=0)
     pcm = np.zeros(chunk_available_at_samples(4), dtype=np.float32)
     outs = await ctrl.step(pcm, assistant_playing=False)
     events = [o.event for o in outs]
     assert events[0] == TurnControllerEvent.TAKEN
     assert outs[0].onset_lookback_ms == 640
-    assert TurnControllerEvent.EAGER_END in events
-    assert events[-1] == TurnControllerEvent.TURN_END
+    assert events[1] == TurnControllerEvent.EAGER_END
+    assert events[2:4] == [TurnControllerEvent.SILENT] * 2
+    assert events[4] == TurnControllerEvent.TURN_END
     assert len(seen_playing) == 5
 
     # Verify duplex pipeline topologies + both production 4-stage deploy YAMLs merge cleanly.
@@ -395,11 +422,19 @@ async def test_fish_atd_turn_controller_streaming_and_duplex_pipeline_yamls():
     s2_stages = merge_pipeline_deploy(FISH_REALTIME_DUPLEX_S2_PRO_PIPELINE, s2_deploy)
     assert len(s2_stages) == 4
     assert s2_stages[0].yaml_engine_args["enable_prefix_caching"] is False
+    assert s2_stages[0].yaml_engine_args["speculative_config"] == {
+        "method": "mtp",
+        "num_speculative_tokens": 1,
+    }
     assert s2_stages[1].yaml_engine_args["enable_prefix_caching"] is False
     assert s2_stages[1].yaml_engine_args["max_num_batched_tokens"] == 1024
     assert s2_stages[2].yaml_engine_args["enable_chunked_prefill"] is False
     assert s2_stages[2].yaml_engine_args["async_scheduling"] is False
     assert s2_stages[2].yaml_engine_args["max_num_batched_tokens"] == 16384
+    assert s2_stages[3].yaml_engine_args["async_scheduling"] is True
+    s2_conn_extra = s2_deploy.connectors["connector_of_shared_memory"]["extra"]
+    assert s2_conn_extra["fish_speech_dac_cuda_graphs"] is True
+    assert s2_conn_extra["fish_speech_dac_stateful"] is True
 
     qwen_deploy = load_deploy_config(get_deploy_config_path("fish_realtime_duplex_qwen3_tts.yaml"))
     qwen_stages = merge_pipeline_deploy(FISH_REALTIME_DUPLEX_QWEN3_TTS_PIPELINE, qwen_deploy)
@@ -763,7 +798,7 @@ async def test_atd_onset_and_end_are_invariant_to_client_packet_size():
     async def replay(packets):
         plugin = FishRealtimeDuplexPlugin(lambda *args: "")
         state = plugin.create_session_state()
-        state.coordinator.turn_controller = FishAtdTurnController(score)
+        state.coordinator.turn_controller = FishAtdTurnController(score, preroll_chunks=0)
         session = SimpleNamespace(session_id="burst", active_request_id=None)
         actions = []
         for i, packet in enumerate(packets):
@@ -798,7 +833,7 @@ async def test_same_packet_atd_transitions_never_replay_audio_or_unsubmitted_dra
         logits[TURN_TOKEN_ORDER.index(tokens[index])] = 100
         return logits
 
-    session = FishRealtimeDuplexSession(FishAtdTurnController(score))
+    session = FishRealtimeDuplexSession(FishAtdTurnController(score, preroll_chunks=0))
     pcm = np.arange(chunk_available_at_samples(len(tokens) - 1), dtype=np.float32)
     _, actions = await session.on_client_audio(pcm)
     assert not any(a.kind in ("start_eager_draft", "rollback_eager_draft") for a in actions)
@@ -820,11 +855,35 @@ async def test_atd_preserves_rolling_history_without_retaining_the_call():
         seen.append(index)
         return torch.zeros(8)
 
-    controller = FishAtdTurnController(score)
+    controller = FishAtdTurnController(score, preroll_chunks=0)
     for batch in np.array_split(wav, 17):
         await controller.step(batch, assistant_playing=False)
         assert sum(t.size(1) for t in controller._mel._frames) <= 300
     assert seen == list(range(50))
+
+
+@pytest.mark.asyncio
+async def test_atd_default_preroll_warms_4_silent_chunks_before_caller_chunk_0():
+    """Default preroll_chunks=4 warms ATD with 4 silent chunks before caller chunk 0."""
+    scored_indices: list[tuple[int, bool]] = []
+
+    async def score(window, playing, index):
+        scored_indices.append((index, playing))
+        logits = torch.full((8,), -100.0)
+        tok = EV_TAKEN if index == 4 else BG_SILENT
+        logits[TURN_TOKEN_ORDER.index(tok)] = 100.0
+        return logits
+
+    ctrl = FishAtdTurnController(score)
+    # Caller chunk 0 still requires exactly 5360 samples (chunk_available_at_samples(0)).
+    assert ctrl.samples_to_decision == chunk_available_at_samples(0)
+    outs = await ctrl.step(np.zeros(chunk_available_at_samples(0), dtype=np.float32), assistant_playing=True)
+    # 4 silent preroll chunks scored with playing=False, then caller chunk 0 with playing=True.
+    assert scored_indices == [(0, False), (1, False), (2, False), (3, False), (4, True)]
+    assert len(outs) == 1
+    assert outs[0].chunk_index == 0
+    assert outs[0].event == TurnControllerEvent.TAKEN
+    assert ctrl.samples_to_decision == 5120
 
 
 @pytest.mark.asyncio

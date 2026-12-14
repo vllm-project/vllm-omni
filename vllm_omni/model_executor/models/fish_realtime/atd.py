@@ -195,6 +195,28 @@ class FishAtdForConditionalGeneration(
         encoded = self.audio_encoder.forward_fixed_windows(mel_windows)
         return encoded[:, self.chunk_frame_lo : self.chunk_frame_hi, :]
 
+    @torch.inference_mode()
+    def capture_auxiliary_graphs(self) -> None:
+        """Warm the interactive B=1 encoder graph and top-k logprobs Triton kernel before readiness."""
+        if not current_omni_platform.is_cuda():
+            return
+        weight = self.audio_encoder.conv2d1.weight
+        if not self._enforce_eager and 1 not in self._encoder_graphs:
+            window = weight.new_zeros((1, self.audio_encoder.num_mel_bins, self.chunk_frames))
+            self.encode_chunk_window_graphed(window)
+        # Pre-compile vLLM's top-k logprobs Triton kernels (_topk_log_softmax_kernel /
+        # _ranks_kernel) for ATD's 8-way logprobs step so chunk 0 never stalls >0.5s.
+        try:
+            from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
+
+            text_cfg: Any = self.config.text_config
+            vocab_size = int(text_cfg["vocab_size"] if isinstance(text_cfg, dict) else text_cfg.vocab_size)
+            dummy_logits = torch.zeros((1, vocab_size), dtype=torch.float32, device=weight.device)
+            dummy_ids = torch.zeros((1,), dtype=torch.int64, device=weight.device)
+            compute_topk_scores(dummy_logits, len(self.turn_token_ids), dummy_ids)
+        except Exception:
+            pass
+
     def encode_chunk_window_graphed(
         self,
         mel_windows: torch.Tensor,
