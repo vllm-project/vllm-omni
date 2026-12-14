@@ -162,7 +162,7 @@ class DistributedVaeExecutor:
             tid_coord_map = {task.tile_id: task.grid_coord for task in tiletask_list}
             assigned = self._balance_tasks(tiletask_list, pp_size)
             local_tasks = assigned[self.rank] if self.rank < pp_size else []
-            exec_many = operator.exec_many
+            exec_many = getattr(operator, "exec_many", None)
             local_results = (
                 exec_many(local_tasks)
                 if exec_many is not None

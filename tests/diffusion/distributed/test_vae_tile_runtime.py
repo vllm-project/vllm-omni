@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
@@ -442,3 +443,76 @@ def test_failed_invalidation_permanently_rejects_stale_work(monkeypatch, method)
     assert runner.generation == runtime.generation
     with pytest.raises(RuntimeError, match="unavailable"):
         runner.run(_tiles(1))
+
+
+@pytest.mark.parametrize("close_all", [False, True])
+def test_retirement_drains_decode_and_prevents_new_submissions(close_all):
+    runtime = VaeTileRuntime()
+    started = threading.Event()
+    finish = threading.Event()
+
+    def decode(x):
+        started.set()
+        assert finish.wait(5)
+        return x
+
+    runner = _runner(ControlledBackend(), decode_fn=decode)
+    runtime.register(runner, lambda: [_tiles(1)])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        active = pool.submit(runner.run, _tiles(1))
+        try:
+            assert started.wait(5)
+            retire = pool.submit(runtime.close) if close_all else pool.submit(runtime.unregister, "rt")
+            assert _wait_until(lambda: runtime.gate.closed_reason is not None)
+            assert runtime.has_runners
+            assert not retire.done()
+            with pytest.raises(VaeTileGateClosedError):
+                runner.run(_tiles(1))
+        finally:
+            finish.set()
+        assert len(active.result(timeout=5)) == 1
+        retire.result(timeout=5)
+    assert not runtime.has_runners
+    assert runtime.gate.closed_reason is None
+    with pytest.raises(RuntimeError, match="closed"):
+        runner.run(_tiles(1))
+
+
+@pytest.mark.parametrize("close_all", [False, True])
+def test_failed_retirement_preserves_reservation_and_allows_retry(monkeypatch, close_all):
+    runtime = VaeTileRuntime(margin_ratio=0.0, margin_bytes=0)
+    backend = ControlledBackend()
+    failed = _runner(backend, identity="failed")
+    other = _runner(ControlledBackend(), identity="other")
+    for runner in (failed, other):
+        runtime.register(runner, lambda: [_tiles(1)])
+    runtime.set_budget(VaeTileBudget(1000))
+    runtime.prepare()
+    reservation = failed.prepared_report
+    assert reservation is not None
+
+    def fail_release(reason):
+        raise RuntimeError("cleanup failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backend, "release", fail_release)
+        with pytest.raises(RuntimeError, match="cleanup failed"):
+            if close_all:
+                runtime.close()
+            else:
+                runtime.unregister("failed")
+
+    assert runtime.has_runners
+    assert failed.prepared_report is reservation
+    assert runtime.gate.closed_reason is None
+    with pytest.raises(RuntimeError, match="unavailable"):
+        failed.run(_tiles(1))
+    if close_all:
+        with pytest.raises(RuntimeError, match="closed"):
+            other.run(_tiles(1))
+    else:
+        assert len(other.run(_tiles(1))) == 1
+        runtime.unregister("other")
+    runtime.unregister("failed")
+    assert backend.releases[-1] == "close"
+    assert not runtime.has_runners
