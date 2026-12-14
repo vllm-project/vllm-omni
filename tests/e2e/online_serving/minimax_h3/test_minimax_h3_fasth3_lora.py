@@ -13,7 +13,6 @@ from vllm_omni.platforms import current_omni_platform
 
 from ._common import (
     FASTH3_HEIGHT,
-    FASTH3_LORA,
     FASTH3_SUPPORTED,
     FASTH3_WIDTH,
     assert_h3_video,
@@ -26,16 +25,29 @@ pytestmark = [pytest.mark.slow, pytest.mark.diffusion]
 H100_TWO_CARD_MARKS = hardware_marks(res={"cuda": "H100"}, num_cards=2)
 
 
+@pytest.fixture(scope="module")
+def omni_server(request: pytest.FixtureRequest, run_level: str):
+    from tests.helpers.fixtures.runtime import omni_fixture_lock
+    from tests.helpers.runtime import iter_omni_server
+
+    from ._common import download_fasth3_lora
+
+    path = download_fasth3_lora()
+    params = request.param
+    server_args = list(params.server_args or [])
+    server_args[server_args.index("--lora-path") + 1] = path
+    request.param = params._replace(server_args=server_args)
+    yield from iter_omni_server(request, run_level, omni_fixture_lock)
+
+
+
+
 @pytest.mark.skipif(not FASTH3_SUPPORTED, reason="requires FastH3 support from MiniMax-H3 PR #6714")
-@pytest.mark.skipif(
-    FASTH3_LORA is None,
-    reason="set VLLM_TEST_MINIMAX_H3_FASTH3_LORA or populate the local HF cache",
-)
 @pytest.mark.parametrize(
     "omni_server",
     [
         pytest.param(
-            fasth3_params(FASTH3_LORA),
+            fasth3_params(None),
             id="minimax_h3_fasth3_lora_hsdp2_usp2_vpp2",
             marks=[
                 *H100_TWO_CARD_MARKS,
@@ -43,7 +55,7 @@ H100_TWO_CARD_MARKS = hardware_marks(res={"cuda": "H100"}, num_cards=2)
             ],
         ),
         pytest.param(
-            fasth3_params(FASTH3_LORA, num_cards=4),
+            fasth3_params(None, num_cards=4),
             id="minimax_h3_fasth3_lora_hsdp4_usp4_vpp4",
             marks=[
                 *hardware_marks(res={"npu": "A3"}, num_cards=4),

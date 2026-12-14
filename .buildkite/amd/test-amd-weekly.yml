@@ -2842,10 +2842,5 @@ steps:
         source_file_dependencies: diffusion_minimax_h3_function
         commands:
           - |
-            set -eu
             export VLLM_IMAGE_FETCH_TIMEOUT=60
-            if [ -f vllm_omni/diffusion/models/minimax_h3/lora.py ]; then
-              export VLLM_TEST_MINIMAX_H3_TURBO_LORA=$(python3 -c 'from huggingface_hub import hf_hub_download; print(hf_hub_download(repo_id="lightx2v/Minimax-h3-Turbo", filename="minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors"))')
-            fi
-            export VLLM_TEST_MINIMAX_H3_LATENT_UPSCALER=$(python3 -c 'from huggingface_hub import hf_hub_download; print(hf_hub_download(repo_id="LBH-123-AI/Minimax_h3_latent_Upscaler", filename="minimax_h3_latent_upscaler_3d_conv_v1/minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"))')
             pytest -s -v tests/e2e/online_serving/minimax_h3/ -m "slow and diffusion and rocm and MI325 and cards_2" --run-level full_model

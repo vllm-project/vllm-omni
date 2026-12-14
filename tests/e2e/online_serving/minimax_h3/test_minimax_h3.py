@@ -23,8 +23,28 @@ MODEL = os.environ.get("VLLM_TEST_MINIMAX_H3_MODEL", "MiniMaxAI/MiniMax-H3")
 UPSCALER = os.environ.get("VLLM_TEST_MINIMAX_H3_LATENT_UPSCALER")
 pytestmark = [pytest.mark.slow, pytest.mark.diffusion]
 
+@pytest.fixture(scope="module")
+def omni_server(request: pytest.FixtureRequest, run_level: str):
+    import json
 
-@pytest.mark.skipif(not UPSCALER, reason="set VLLM_TEST_MINIMAX_H3_LATENT_UPSCALER to the real upscaler checkpoint")
+    from tests.helpers.fixtures.runtime import omni_fixture_lock
+    from tests.helpers.runtime import iter_omni_server
+
+    from ._common import download_latent_upscaler
+
+    path = download_latent_upscaler()
+    params = request.param
+    server_args = list(params.server_args or [])
+    index = server_args.index("--additional-config")
+    config = json.loads(server_args[index + 1])
+    config["latent_upscaler_path"] = path
+    server_args[index + 1] = json.dumps(config)
+    request.param = params._replace(server_args=server_args)
+    yield from iter_omni_server(request, run_level, omni_fixture_lock)
+
+
+
+
 @pytest.mark.parametrize(
     "omni_server",
     [
