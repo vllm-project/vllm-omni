@@ -29,7 +29,6 @@ def supports_avatar_acceleration(device: torch.device, *, variant: str) -> bool:
     import torch_npu
 
     name = torch_npu.npu.get_device_name(device)
-    # Keep Pro on its existing W4A8 path on A3.
     return name.startswith("Ascend910B4") or (name == "Ascend910_9382" and variant == "mini")
 
 
