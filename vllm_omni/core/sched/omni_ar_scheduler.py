@@ -370,7 +370,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if ckpt_coord is not None and request.request_id in self.requests:
             existing = self.requests[request.request_id]
             req_buf = getattr(request, "model_intermediate_buffer", None)
-            is_incoming_interruption = isinstance(req_buf, dict) and req_buf.get("fish_resident_interruption") is True
+            from vllm_omni.core.sched.hybrid_checkpoint import ORDERED_CONTROL_BARRIER_KEY
+
+            is_incoming_interruption = isinstance(req_buf, dict) and req_buf.get(ORDERED_CONTROL_BARRIER_KEY) is True
             if is_incoming_interruption:
                 existing._queued_interruption_barriers = (
                     int(getattr(existing, "_queued_interruption_barriers", 0) or 0) + 1
@@ -2646,7 +2648,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             getattr(update, "additional_information", None),
         )
         upd_buf = update_infos[0]
-        is_upd_interruption = bool(isinstance(upd_buf, dict) and upd_buf.get("fish_resident_interruption") is True)
+        from vllm_omni.core.sched.hybrid_checkpoint import ORDERED_CONTROL_BARRIER_KEY
+
+        is_upd_interruption = bool(isinstance(upd_buf, dict) and upd_buf.get(ORDERED_CONTROL_BARRIER_KEY) is True)
         session._is_interruption_barrier = is_upd_interruption
         if is_upd_interruption:
             queued_barriers = int(getattr(session, "_queued_interruption_barriers", 0) or 0)

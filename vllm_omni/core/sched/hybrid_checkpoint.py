@@ -39,6 +39,7 @@ CHECKPOINT_RESTORE_TAG_KEY = "hybrid_checkpoint_restore_tag"
 CHECKPOINT_GENERATION_KEY = "hybrid_checkpoint_generation"
 CHECKPOINT_ENCODER_CURSOR_KEY = "hybrid_checkpoint_encoder_cursor"
 CHECKPOINT_PAUSE_AND_PARK_KEY = "hybrid_checkpoint_pause_and_park"
+ORDERED_CONTROL_BARRIER_KEY = "ordered_control_barrier"
 
 
 @dataclass
@@ -672,6 +673,7 @@ __all__ = [
     "HybridCheckpointRecord",
     "HybridCheckpointSlotAllocator",
     "HybridCheckpointTag",
+    "ORDERED_CONTROL_BARRIER_KEY",
     "extract_checkpoint_directive",
     "truncate_hybrid_kv_blocks",
 ]

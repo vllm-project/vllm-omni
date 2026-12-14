@@ -111,7 +111,6 @@ class FishRealtimeOutputRouter:
         text_delta: str,
         *,
         is_final: bool = False,
-        fallback_unclosed_think: bool = False,
     ) -> RoutedThinkerDelta:
         """Consume one incremental Thinker delta and return routed outputs."""
         buf = self._pending + text_delta
@@ -186,26 +185,6 @@ class FishRealtimeOutputRouter:
             spoken_delta = spoken_delta.lstrip("\n")
         self.reasoning_full += reasoning_delta
         self.spoken_full += spoken_delta
-
-        # Some short direct replies from Qwen3.5 / Fish Thinker emit `<|im_end|>`
-        # cleanly (`finish_reason == "stop"`) without ever emitting `</think>`.
-        # Only on a clean stop with zero spoken/tool output do we promote the
-        # buffered text so direct answers are spoken rather than silently dropped;
-        # length-truncated thinking (`fallback_unclosed_think=False`) never leaks.
-        if (
-            is_final
-            and fallback_unclosed_think
-            and self._in_think
-            and not self.spoken_full
-            and not self.tool_calls_full
-        ):
-            promoted = self.reasoning_full.replace(_THINK_OPEN, "").replace(_THINK_CLOSE, "").strip()
-            if promoted:
-                self._in_think = False
-                self.reasoning_full = ""
-                spoken_delta = promoted
-                self.spoken_full = promoted
-                thinking_finished = True
 
         tts_chunks = tuple(self._drain_clauses(spoken_delta, flush=is_final))
 

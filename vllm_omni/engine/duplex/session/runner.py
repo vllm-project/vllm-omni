@@ -3160,6 +3160,7 @@ class DuplexSessionRunner:
             # reply only owes the client its acknowledgement.
             self._emit_events([OutputAudioCleared(response_id=session.last_response_id)])
             return True
+        active_req_id = self.run.stream_request_id or session.active_request_id
         self.run.pending_interruptions += 1
         self.model_state.clear_continuation()
         self._deferred_silence = None
@@ -3167,6 +3168,16 @@ class DuplexSessionRunner:
         cancelled = await self._cancel_active_response(
             self.tasks.active_response_task, reason=reason, preserve_request=True
         )
+        # Abort any turn-scoped downstream stages (e.g. Talker / DAC) declared by
+        # the plugin so late audio from the cancelled turn cannot stream under a
+        # newly minted response ID after the resident Stage 0 barrier completes.
+        declare_draining = getattr(self.plugin, "draining_stage_ids", None)
+        abort_downstream = getattr(self.stage_port, "abort_downstream_stages", None)
+        if active_req_id and callable(declare_draining) and callable(abort_downstream):
+            stage_count = int(getattr(self.stage_port, "stage_count", 0) or 0)
+            draining = declare_draining(stage_count=stage_count)
+            if draining:
+                await abort_downstream(active_req_id, from_stage_id=min(draining))
         if not cancelled and reason == "output_audio_buffer_clear":
             # Input can still be in flight after the failed response released its binding.
             self._emit_events([OutputAudioCleared(response_id=session.last_response_id)])

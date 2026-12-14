@@ -23,6 +23,7 @@ stages:
     async_scheduling: true
     enable_prefix_caching: false
     enable_chunked_prefill: true
+    mm_processor_cache_gb: 0
     # AudioEncoder captures static-shape FULL CUDA graphs per batch bucket inside
     # embed_multimodal(), while the 32L Qwen3.5 hybrid backbone uses PIECEWISE
     # CUDA graphs with FlashInfer paged varlen attention across growing 0->2000 chunks.

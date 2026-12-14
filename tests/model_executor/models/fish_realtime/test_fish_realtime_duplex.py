@@ -1661,7 +1661,7 @@ async def test_round4_regressions_multiturn_cursor_late_draft_barge_in_dedup_and
         final=False,
         sampling_params=None,
     )
-    assert plan_inter.prompt["additional_information"]["fish_resident_interruption"] is True
+    assert plan_inter.prompt["additional_information"]["ordered_control_barrier"] is True
     assert CHECKPOINT_PAUSE_AND_PARK_KEY not in plan_inter.prompt["additional_information"]
     raw_inter = SimpleNamespace(request_id=rid, stage_id=0, finished=False, outputs=[SimpleNamespace(text="x")])
     dec_inter = plugin.decide_output(
@@ -1741,15 +1741,13 @@ async def test_round4_regressions_multiturn_cursor_late_draft_barge_in_dedup_and
     assert state_post._pending_post_turn_actions == []
     assert post_acts[0].history_text == "<|im_start|>assistant\n一二三四五<|im_end|>\n"
 
-    # 9. Clean EOS without </think> promotes direct answer; length-truncated think never leaks.
-    r_direct = FishRealtimeOutputRouter(starts_in_think=True, tts_mode="sentence")
-    d1 = r_direct.feed("7乘以8", is_final=False)
+    # 9. Unclosed <think> NEVER leaks even on is_final=True (no heuristic promotion).
+    r_unclosed = FishRealtimeOutputRouter(starts_in_think=True, tts_mode="sentence")
+    d1 = r_unclosed.feed("<think>PRIVATE_DRAFT_123", is_final=False)
     assert d1.spoken_delta == "" and d1.tts_chunks == ()
-    d2 = r_direct.feed("等于56。", is_final=True, fallback_unclosed_think=True)
-    assert d2.spoken_delta == "7乘以8等于56。" and d2.tts_chunks == ("7乘以8等于56。",)
-    r_trunc = FishRealtimeOutputRouter(starts_in_think=True, tts_mode="sentence")
-    t_trunc = r_trunc.feed("仍在内部思考中", is_final=True, fallback_unclosed_think=False)
-    assert t_trunc.spoken_delta == "" and t_trunc.tts_chunks == ()
+    d2 = r_unclosed.feed(" still reasoning", is_final=True)
+    assert d2.spoken_delta == "" and d2.tts_chunks == ()
+    assert r_unclosed.spoken_full == ""
 
     # 10. DuplexOrchestrator.abort_downstream_stages clears finished Stage 2/3 pools & OutputProcessor
     #     so Turn 2+ DAC waveforms never accumulate and replay prior turns' audio.
@@ -1794,3 +1792,297 @@ async def test_round4_regressions_multiturn_cursor_late_draft_barge_in_dedup_and
     assert cleared_ops == [2, 3]
     assert fake_req_state.stage_submit_ts == {0: 1.0}
     assert fake_req_state.finished_stage_ids == set()
+
+
+@pytest.mark.asyncio
+async def test_round5_cancel_dual_ckpt_partial_reset_defer_and_atd_timeout():
+    """Regression suite for all Round 5 findings (#1-#8)."""
+    import asyncio
+
+    from vllm_omni.core.sched.hybrid_checkpoint import (
+        CHECKPOINT_RESTORE_TAG_KEY,
+        CHECKPOINT_SAVE_TAG_KEY,
+        ORDERED_CONTROL_BARRIER_KEY,
+    )
+    from vllm_omni.engine.duplex.contracts import DuplexFence
+    from vllm_omni.engine.duplex.session.runner import DuplexSessionRunner
+    from vllm_omni.model_executor.models.fish_realtime.duplex.plugin import (
+        FishRealtimeDuplexAction,
+        FishRealtimeDuplexPlugin,
+        FishRealtimePcmBuffer,
+        FishRealtimeSessionState,
+    )
+    from vllm_omni.outputs import OmniRequestOutput
+
+    plugin = FishRealtimeDuplexPlugin(lambda audio, sr, fmt, speed: "B64")
+
+    # #1: Explicit response.cancel via DuplexSessionRunner._interrupt_resident_response()
+    #     aborts downstream draining stages AND suppresses late Stage 3 DAC audio.
+    aborted_calls: list[tuple[str, int]] = []
+    started_payloads: list[dict[str, object]] = []
+
+    async def _fake_abort_downstream(req_id: str, *, from_stage_id: int) -> None:
+        aborted_calls.append((req_id, from_stage_id))
+
+    async def _fake_cancel_active(*args: Any, **kwargs: Any) -> bool:
+        del args, kwargs
+        return True
+
+    async def _fake_start_append(payload: dict[str, object], *, final: bool = False) -> asyncio.Task[bool]:
+        del final
+        started_payloads.append(dict(payload))
+        fut: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        fut.set_result(True)
+        return asyncio.ensure_future(fut)
+
+    runner = DuplexSessionRunner.__new__(DuplexSessionRunner)
+    runner.plugin = plugin
+    runner.out = SimpleNamespace(auto_responds=lambda: True)
+    runner.session = SimpleNamespace(
+        capabilities=SimpleNamespace(supports_core_resumable_request=True),
+        active_request_id="duplex-s-r5-e0-t1",
+        epoch=0,
+        last_response_id="resp-1",
+    )
+    runner.run = SimpleNamespace(stream_request_id="duplex-s-r5-e0-t1", pending_interruptions=0)
+    runner.model_state = SimpleNamespace(clear_continuation=lambda: None)
+    runner._deferred_silence = None
+    runner.memory = SimpleNamespace(cancel_interaction=lambda: None)
+    runner.tasks = SimpleNamespace(active_response_task=None)
+    runner.stage_port = SimpleNamespace(stage_count=4, abort_downstream_stages=_fake_abort_downstream)
+    runner._mailbox = SimpleNamespace(put_nowait=lambda _x: None)
+    runner._cancel_active_response = _fake_cancel_active  # type: ignore[method-assign]
+    runner._start_append = _fake_start_append  # type: ignore[method-assign]
+    assert await DuplexSessionRunner._interrupt_resident_response(runner, reason="response_cancel") is True
+    assert aborted_calls == [("duplex-s-r5-e0-t1", 2)]
+    assert started_payloads and started_payloads[0].get("resident_interruption") is True
+
+    # Planning resident_interruption suppresses any late Stage 3 DAC audio from creating a phantom response.
+    rid_cancel = "duplex-s-r5-e0-t1"
+    state_cancel = FishRealtimeSessionState(tts_mode="sentence")
+    plugin._fish_data_plane.bind_session_state("s-r5", state_cancel)
+    plugin._fish_data_plane.begin_request(rid_cancel)
+    inter_plan = plugin.plan_append(
+        request_id=rid_cancel,
+        fence=DuplexFence(session_id="s-r5", epoch=0, turn_id=1),
+        session_config={},
+        runtime_config={},
+        seq=3,
+        turn_seq=1,
+        payload=started_payloads[0],
+        final=False,
+        sampling_params=None,
+    )
+    assert inter_plan.prompt["additional_information"][ORDERED_CONTROL_BARRIER_KEY] is True
+    assert inter_plan.prompt["model_intermediate_buffer"][ORDERED_CONTROL_BARRIER_KEY] is True
+    late_dac = OmniRequestOutput.from_stage_output(
+        SimpleNamespace(
+            request_id=rid_cancel,
+            stage_id=3,
+            finished=True,
+            outputs=[],
+            multimodal_output={"audio": np.ones(4410, dtype=np.float32) * 0.2, "sr": 44100},
+        ),
+        request_id=rid_cancel,
+        stage_id=3,
+        final_output_type="audio",
+    )
+    late_events = list(
+        plugin._fish_data_plane.project(
+            {"data_plane_outputs": [late_dac]},
+            context=SimpleNamespace(response_format="pcm", speed=None, modalities=("text", "audio"), model_turn_id=2),
+        )
+    )
+    assert late_events == []
+
+    # #2 + #4: Same-chunk prefill_audio_block (SAVE floor) + start_eager_draft (SAVE turn)
+    #          splits cleanly into 3 ordered units: SAVE floor -> SAVE turn (<|im_end|>\n) -> generate (<|im_start|>assistant\n<think>\n).
+    buf = FishRealtimePcmBuffer()
+    act_floor = FishRealtimeDuplexAction(
+        kind="prefill_audio_block",
+        epoch=0,
+        pcm=np.ones(16000, dtype=np.float32) * 0.1,
+        advance_encoder_cache=True,
+        checkpoint_directives={CHECKPOINT_SAVE_TAG_KEY: "floor", "hybrid_checkpoint_encoder_cursor": 13},
+    )
+    act_eager = FishRealtimeDuplexAction(
+        kind="start_eager_draft",
+        epoch=0,
+        pcm=np.ones(4480, dtype=np.float32) * 0.2,
+        advance_encoder_cache=False,
+        checkpoint_directives={CHECKPOINT_SAVE_TAG_KEY: "turn"},
+    )
+    r0 = buf.prepare_append(
+        {"control_plane_actions": [act_floor, act_eager]},
+        operation_id="op-0",
+        chunk_period_ms=320,
+        allow_emit=True,
+    )
+    assert r0 is not None and r0.payload is not None
+    r1 = buf.prepare_backlog(operation_id="op-1", chunk_period_ms=320)
+    r2 = buf.prepare_backlog(operation_id="op-2", chunk_period_ms=320)
+    r3 = buf.prepare_backlog(operation_id="op-3", chunk_period_ms=320)
+    assert r1 is not None and r1.payload is not None
+    assert r2 is not None and r2.payload is not None
+    assert r3 is None
+
+    state_split = FishRealtimeSessionState(tts_mode="sentence")
+    plugin._fish_data_plane.bind_session_state("s-split", state_split)
+    rid_split = "duplex-s-split-e0-t0"
+    p0 = plugin.plan_append(
+        request_id=rid_split,
+        fence=DuplexFence(session_id="s-split", epoch=0, turn_id=0),
+        session_config={},
+        runtime_config={},
+        seq=0,
+        turn_seq=0,
+        payload=r0.payload,
+        final=False,
+        sampling_params=None,
+    )
+    p1 = plugin.plan_append(
+        request_id=rid_split,
+        fence=DuplexFence(session_id="s-split", epoch=0, turn_id=0),
+        session_config={},
+        runtime_config={},
+        seq=1,
+        turn_seq=0,
+        payload=r1.payload,
+        final=False,
+        sampling_params=None,
+    )
+    p2 = plugin.plan_append(
+        request_id=rid_split,
+        fence=DuplexFence(session_id="s-split", epoch=0, turn_id=0),
+        session_config={},
+        runtime_config={},
+        seq=2,
+        turn_seq=0,
+        payload=r2.payload,
+        final=False,
+        sampling_params=None,
+    )
+    # Unit 0 saves floor; Unit 1 saves turn at exact <|im_end|>\n boundary; Unit 2 generates <|im_start|>assistant\n<think>\n.
+    assert p0.prompt["model_intermediate_buffer"][CHECKPOINT_SAVE_TAG_KEY] == "floor"
+    assert p0.prompt["mm_processor_kwargs"]["audio_advance_cache"] is True
+    assert p1.prompt["model_intermediate_buffer"][CHECKPOINT_SAVE_TAG_KEY] == "turn"
+    assert p1.prompt["mm_processor_kwargs"]["audio_advance_cache"] is False
+    assert str(p1.prompt["prompt"]).endswith("<|im_end|>\n")
+    assert p1.prompt["additional_information"]["fish_prefill_only"] is True
+    assert CHECKPOINT_SAVE_TAG_KEY not in p2.prompt.get("model_intermediate_buffer", {})
+    assert p2.prompt["prompt"] == "<|im_start|>assistant\n<think>\n"
+    assert "fish_prefill_only" not in p2.prompt["additional_information"]
+
+    # Clean history strip restores C_turn verbatim matching chat_template.jinja:103 (no </think>\n hack).
+    p_strip = plugin.plan_append(
+        request_id=rid_split,
+        fence=DuplexFence(session_id="s-split", epoch=0, turn_id=0),
+        session_config={},
+        runtime_config={},
+        seq=3,
+        turn_seq=0,
+        payload={
+            "control_plane_actions": [
+                FishRealtimeDuplexAction(
+                    kind="strip_think_history",
+                    epoch=0,
+                    checkpoint_directives={CHECKPOINT_RESTORE_TAG_KEY: "turn"},
+                    history_text="<|im_start|>assistant\n北京。<|im_end|>\n",
+                )
+            ]
+        },
+        final=False,
+        sampling_params=None,
+    )
+    assert p_strip.prompt["prompt"] == "<|im_start|>assistant\n北京。<|im_end|>\n"
+
+    # #3: RESUMED resets _partial_routers (_clause_buf, _pending, _in_think, _partial_emits)
+    #     while preserving cumulative _partial_seen_raw_len so stale draft fragments never leak.
+    rid_part = "duplex-s-part-e0-t0"
+    req_state_part = SimpleNamespace(request_id=rid_part, streaming=None, skip_legacy_stage_forward=False)
+    # First draft leaves "旧草稿" buffered in _partial_routers._clause_buf (no punctuation yet).
+    out_d1 = SimpleNamespace(finished=False, outputs=[SimpleNamespace(text="R1</think>旧草稿", finish_reason=None)])
+    assert plugin.plan_partial_stage_output(None, 0, 0, out_d1, req_state_part) is None
+    assert plugin._fish_data_plane._partial_seen_raw_len[rid_part] == len("R1</think>旧草稿")
+    # RESUMED resets parsers while keeping cumulative raw length.
+    plugin._fish_data_plane.reset_turn_parsers(rid_part)
+    # Next turn appends "DRAFT_B</think>新答案。" onto cumulative text: must emit ONLY "新答案。".
+    out_d2 = SimpleNamespace(
+        finished=True,
+        outputs=[SimpleNamespace(text="R1</think>旧草稿DRAFT_B</think>新答案。", finish_reason="stop")],
+    )
+    fwd = plugin.plan_partial_stage_output(None, 0, 0, out_d2, req_state_part)
+    assert fwd is not None
+    assert fwd.output.outputs[0].text == "新答案。"
+
+    # #5: promote_eager_draft(is_complete=True) keeps strip_think_history deferred on the promote tick
+    #     even when assistant_playing is still False.
+    tc_defer = _ScriptedTurnController(
+        [
+            [TurnControllerOutput(TurnControllerEvent.TAKEN, chunk_index=0)],
+            [TurnControllerOutput(TurnControllerEvent.EAGER_END, chunk_index=1)],
+            [TurnControllerOutput(TurnControllerEvent.TURN_END, chunk_index=2)],
+        ]
+    )
+    state_defer = FishRealtimeSessionState(tts_mode="sentence")
+    state_defer.coordinator = FishRealtimeDuplexSession(tc_defer, tts_mode="sentence")
+    fake_defer_sess = SimpleNamespace(
+        session_id="s-defer",
+        active_response_id=None,
+        last_response_id=None,
+        active_request_id="duplex-s-defer-e0-t0",
+        turn_id=1,
+        config=SimpleNamespace(response_format="pcm", speed=None, modalities=("text", "audio")),
+    )
+    fake_port = SimpleNamespace(turn_controller_stage_id=lambda: None)
+    await plugin.step_control_plane_audio(
+        state_defer,
+        fake_port,  # type: ignore[arg-type]
+        {"audio": np.ones(5120, dtype=np.float32) * 0.1, "format": "pcm_f32le"},
+        assistant_playing=False,
+        session=fake_defer_sess,
+    )
+    await plugin.step_control_plane_audio(
+        state_defer,
+        fake_port,  # type: ignore[arg-type]
+        {"audio": np.ones(5120, dtype=np.float32) * 0.1, "format": "pcm_f32le"},
+        assistant_playing=False,
+        session=fake_defer_sess,
+    )
+    # Eager draft finishes BEFORE TURN_END while holding behind EagerDraftGate.
+    state_defer.coordinator.on_thinker_delta("</think>你好。", is_final=True)
+    state_defer.coordinator.on_tts_audio_chunk(b"\x00\x00" * 4410, sample_rate_hz=44100)
+    state_defer.coordinator.eager_gate.mark_complete()
+    cp_promote = await plugin.step_control_plane_audio(
+        state_defer,
+        fake_port,  # type: ignore[arg-type]
+        {"audio": np.zeros(5120, dtype=np.float32), "format": "pcm_f32le"},
+        assistant_playing=False,
+        session=fake_defer_sess,
+    )
+    promoted_kinds = [a.kind for a in cp_promote["control_plane_payload"]["control_plane_actions"]]
+    assert promoted_kinds == ["promote_eager_draft"]
+    assert len(state_defer._pending_post_turn_actions) == 1
+    assert state_defer._pending_post_turn_actions[0].kind == "strip_think_history"
+
+    # #7a: Hanging submit_turn_controller() is bounded by atd_timeout_s and rotates sidecar generation.
+    state_hang = FishRealtimeSessionState(tts_mode="sentence", atd_timeout_s=0.05)
+
+    async def _hanging_submit(*args: Any, **kwargs: Any) -> None:
+        del args, kwargs
+        await asyncio.sleep(5.0)
+
+    state_hang._active_session = SimpleNamespace(session_id="s-hang")
+    state_hang._active_stage_port = SimpleNamespace(
+        turn_controller_stage_id=lambda: 1,
+        sampling_defaults=lambda: (),
+        submit_turn_controller=_hanging_submit,
+        close_turn_controller=lambda *_a, **_kw: asyncio.sleep(0),
+    )
+    logits = await state_hang._score_atd_chunk_via_stage(np.zeros((128, 300), dtype=np.float32), False, 0)
+    assert logits.shape[0] == 8
+    assert state_hang._atd_reset_generation == 1
+    assert state_hang.turn_controller_request_id is None
+
+    # #8: Dead mark_clause_audio_boundary removed.
+    assert not hasattr(state_defer.coordinator, "mark_clause_audio_boundary")

@@ -49,6 +49,7 @@ stages:
     async_scheduling: true
     enable_prefix_caching: false
     enable_chunked_prefill: true
+    mm_processor_cache_gb: 0
     # Halves GDN recurrent state traffic and HybridCheckpointPool memory (~30.9 MiB/slot).
     mamba_ssm_cache_dtype: bfloat16
     compilation_config:
@@ -77,6 +78,7 @@ stages:
     async_scheduling: true
     enable_prefix_caching: false
     enable_chunked_prefill: true
+    mm_processor_cache_gb: 0
     mamba_ssm_cache_dtype: bfloat16
     compilation_config:
       cudagraph_mode: PIECEWISE
