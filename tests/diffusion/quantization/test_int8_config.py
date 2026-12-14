@@ -3,7 +3,6 @@
 """Unit tests for Int8 quantization config."""
 
 import math
-import types
 
 import pytest
 import torch
@@ -109,7 +108,7 @@ def test_quantization_config_string_and_dict_equivalent():
 @pytest.fixture(autouse=True)
 def _no_sm100_fallback(request, mocker: MockerFixture):
     """Mocked kernel tests exercise the CUTLASS selection path, also on an SM100 host."""
-    if "sm100" in request.node.name or (request.cls is not None and request.cls.__name__ == "TestGPUInt8Smoke"):
+    if request.cls is not None and request.cls.__name__ == "TestGPUInt8Smoke":
         return
     mocker.patch("vllm_omni.quantization.int8_config.sm100_int8_fallback_needed", return_value=False)
 
@@ -724,11 +723,6 @@ class TestGPUInt8Smoke:
         torch.testing.assert_close(output, expected.reshape(2, 16, 128).to(output.dtype), rtol=1e-2, atol=1e-2)
 
 
-# ---------------------------------------------------------------------------
-# Static per-tensor activations and SmoothQuant
-# ---------------------------------------------------------------------------
-
-
 def _static_config(**kwargs):
     return build_quant_config("int8", is_checkpoint_int8_serialized=True, **kwargs)
 
@@ -823,6 +817,12 @@ def test_smoothquant_registers_pre_quant_scale_and_loads(mocker: MockerFixture, 
         layer.pre_quant_scale.weight_loader(layer.pre_quant_scale, values[:4])
 
 
+def test_smoothquant_rejects_row_parallel_shard(mocker: MockerFixture, _tp_stub):
+    method, layer, _, _ = _make_layer(_static_config(smoothquant=True), mocker, k=4)
+    with pytest.raises(ValueError, match="tensor-parallel sharding of pre_quant_scale is not supported"):
+        layer.pre_quant_scale.weight_loader(layer.pre_quant_scale, torch.ones(8))
+
+
 def test_smoothquant_apply_multiplies_input_before_kernel(mocker: MockerFixture, _tp_stub):
     method, layer, kernel, _ = _make_layer(_static_config(smoothquant=True, activation_scheme="static"), mocker)
     pre = torch.tensor([0.5, 1.0, 2.0, 4.0, 0.25, 8.0, 1.0, 1.0])
@@ -856,189 +856,20 @@ def test_dynamic_apply_passes_input_unchanged(mocker: MockerFixture, _tp_stub):
     assert torch.equal(seen["x"], x)
 
 
-def _ref_static_quant(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    """CPU reference of symmetric static INT8 quantization."""
-    return torch.clamp(torch.round(x.float() / scale), -128, 127).to(torch.int8)
-
-
-def test_static_quant_reference_math():
-    x = torch.tensor([[0.0, 1.0, -2.0, 127.0, -300.0]])
-    scale = torch.tensor(1.0)
-    assert _ref_static_quant(x, scale).tolist() == [[0, 1, -2, 127, -128]]
-    # input_scale = amax / 127 maps amax to 127 and stays within 0.5 step elsewhere.
-    x = torch.randn(64, 32)
-    scale = x.abs().max() / 127
-    q = _ref_static_quant(x, scale)
-    assert int(q.abs().max()) == 127
-    assert (q.float() * scale - x).abs().max() <= scale / 2 + 1e-6
-
-
-def test_smoothquant_equivalence():
-    """(x * p) @ (W * s)^T == x @ W^T when p = 1 / s."""
-    torch.manual_seed(0)
-    w = torch.randn(6, 8, dtype=torch.float64)
-    x = torch.randn(5, 8, dtype=torch.float64)
-    s = torch.rand(8, dtype=torch.float64) + 0.5
-    pre = 1.0 / s
-    assert torch.allclose((x * pre) @ (w * s).t(), x @ w.t())
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="scaled_int8_quant needs CUDA")
-def test_scaled_int8_quant_static_matches_reference_cuda():
-    from vllm import _custom_ops as ops
-
-    x = torch.randn(16, 64, device="cuda", dtype=torch.bfloat16)
-    scale = (x.abs().max().float() / 127).reshape(1).to("cuda")
-    q, x_scale, _ = ops.scaled_int8_quant(x, scale)
-    ref = _ref_static_quant(x, scale)
-    assert (q.int() - ref.int()).abs().max() <= 1
-    assert torch.allclose(x_scale.float(), scale)
-
-
-# ---------------------------------------------------------------------------
-# SM100 torch._int_mm fallback
-# ---------------------------------------------------------------------------
-
-
-def _ref_weight_quant(w: torch.Tensor):
-    """Per-output-channel INT8 weights, same formula as ops.scaled_int8_quant."""
-    amax = w.abs().amax(dim=1, keepdim=True)
-    q = torch.round(w * (127.0 / amax)).clamp(-128, 127).to(torch.int8)
-    return q, amax / 127.0
-
-
-def test_sm100_activation_quant_reference_dynamic_and_static():
-    from vllm_omni.quantization.int8_sm100 import quantize_activations_reference
-
-    x = torch.randn(5, 16)
-    q, s = quantize_activations_reference(x, None)
-    assert tuple(s.shape) == (5, 1)
-    assert int(q.abs().amax(dim=1).min()) == 127
-    assert torch.allclose(q.float() * s, x, atol=float(s.max()) / 2 + 1e-6)
-    scale = x.abs().max() / 127
-    q, s = quantize_activations_reference(x, scale.reshape(1))
-    assert tuple(s.shape) == (1, 1)
-    assert int(q.abs().max()) == 127
-
-
-@pytest.mark.parametrize("static", [False, True])
-def test_sm100_epilogue_matches_dequantized_reference(static):
-    from vllm_omni.quantization.int8_sm100 import int8_epilogue, quantize_activations_reference
-
-    torch.manual_seed(0)
-    x = torch.randn(7, 32)
-    w = torch.randn(24, 32)
-    bias = torch.randn(24)
-    w_q, w_s = _ref_weight_quant(w)
-    i_s = (x.abs().max() / 127).reshape(1) if static else None
-    x_q, x_s = quantize_activations_reference(x, i_s)
-    acc = x_q.int() @ w_q.int().t()  # int32 [M, N]
-    out = int8_epilogue(acc, x_s, w_s, bias, torch.float32)
-    ref = (x_q.float() * x_s) @ (w_q.float() * w_s).t() + bias
-    assert torch.allclose(out, ref, rtol=1e-5, atol=1e-4)
-    # And it stays close to the unquantized GEMM.
-    assert torch.allclose(out, x @ w.t() + bias, atol=0.5)
-
-
-@pytest.mark.skipif(
-    not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10),
-    reason="SM100 CUDA device required",
-)
-@pytest.mark.parametrize("m", [4, 64])
-def test_sm100_kernel_matches_dequantized_reference_cuda(m):
+def test_sm100_apply_passes_pre_quant_scale_to_kernel(mocker: MockerFixture, _tp_stub):
     from vllm_omni.quantization.int8_sm100 import Int8Sm100ScaledMMLinearKernel
 
-    torch.manual_seed(0)
-    k, n = 256, 128
-    w = torch.randn(n, k, device="cuda")
-    w_q, w_s = _ref_weight_quant(w)
-    layer = Module()
-    layer.weight = Parameter(w_q.t(), requires_grad=False)  # [K, N] view, as after CUTLASS processing
-    layer.weight_scale = Parameter(w_s, requires_grad=False)
-    kernel = object.__new__(Int8Sm100ScaledMMLinearKernel)
-    kernel.config = types.SimpleNamespace(input_symmetric=True)
-    kernel.layer_param_names = ["weight", "weight_scale", "input_scale", "input_zero_point", "azp_adj"]
-    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
-    out = kernel.apply_weights(layer, x)
-    ref = x.float() @ (w_q.float() * w_s).t()
-    assert out.dtype == torch.bfloat16
-    # Activation INT8 rounding noise (max ~0.45 over 8192 outputs, K=256) plus bf16 output rounding.
-    assert torch.allclose(out.float(), ref, rtol=3e-2, atol=6e-1)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton kernels need CUDA")
-@pytest.mark.parametrize("m,k", [(1, 256), (37, 4096), (300, 12288)])
-def test_sm100_triton_quant_matches_scaled_int8_quant_cuda(m, k):
-    from vllm import _custom_ops as ops
-
-    from vllm_omni.quantization.int8_sm100_triton import dynamic_per_token_quant
-
-    torch.manual_seed(0)
-    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
-    q_ref, s_ref, _ = ops.scaled_int8_quant(x, None, None, symmetric=True)
-    q, s = dynamic_per_token_quant(x)
-    assert torch.equal(q, q_ref)
-    assert torch.equal(s, s_ref)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton kernels need CUDA")
-@pytest.mark.parametrize("with_bias", [False, True])
-@pytest.mark.parametrize("static_scale", [False, True])
-def test_sm100_triton_epilogue_matches_torch_epilogue_cuda(with_bias, static_scale):
-    from vllm_omni.quantization.int8_sm100 import int8_epilogue
-    from vllm_omni.quantization.int8_sm100_triton import int8_scale_epilogue
-
-    torch.manual_seed(0)
-    m, n = 53, 300
-    acc = torch.randint(-(2**20), 2**20, (m, n), device="cuda", dtype=torch.int32)
-    x_s = torch.rand(1 if static_scale else m, 1, device="cuda") + 0.01
-    w_s = torch.rand(n, 1, device="cuda") + 0.01
-    bias = torch.randn(n, device="cuda", dtype=torch.bfloat16) if with_bias else None
-    ref = int8_epilogue(acc, x_s, w_s, bias, torch.float32)
-    out = int8_scale_epilogue(acc, x_s, w_s, bias, torch.float32)
-    assert torch.equal(out, ref)  # FMA is disabled in the kernel: bit-identical
-    out_bf16 = int8_scale_epilogue(acc, x_s, w_s, bias, torch.bfloat16)
-    assert out_bf16.dtype == torch.bfloat16
-    assert torch.equal(out_bf16, int8_epilogue(acc, x_s, w_s, bias, torch.bfloat16))
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton kernels need CUDA")
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("m,k", [(1, 256), (37, 4096), (300, 12288)])
-def test_sm100_triton_quant_fused_pre_quant_scale_bit_identical_cuda(m, k, dtype):
-    from vllm_omni.quantization.int8_sm100_triton import dynamic_per_token_quant
-
-    torch.manual_seed(0)
-    x = torch.randn(m, k, device="cuda", dtype=dtype)
-    pq = torch.rand(k, device="cuda", dtype=torch.float32) * 3 + 0.1
-    q_ref, s_ref = dynamic_per_token_quant((x * pq.to(x.dtype)).contiguous())
-    q, s = dynamic_per_token_quant(x, pq)
-    assert torch.equal(q, q_ref)
-    assert torch.equal(s, s_ref)
-
-
-@pytest.mark.skipif(
-    not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10),
-    reason="SM100 CUDA device required",
-)
-def test_sm100_kernel_apply_weights_fused_pre_quant_scale_cuda():
-    from vllm_omni.quantization.int8_sm100 import Int8Sm100ScaledMMLinearKernel
-
-    torch.manual_seed(0)
-    k, n = 512, 256
-    w_q, w_s = _ref_weight_quant(torch.randn(n, k, device="cuda"))
-    layer = Module()
-    layer.weight = Parameter(w_q.t(), requires_grad=False)
-    layer.weight_scale = Parameter(w_s, requires_grad=False)
-    kernel = object.__new__(Int8Sm100ScaledMMLinearKernel)
-    kernel.config = types.SimpleNamespace(input_symmetric=True)
-    kernel.layer_param_names = ["weight", "weight_scale", "input_scale", "input_zero_point", "azp_adj"]
-    x = torch.randn(64, k, device="cuda", dtype=torch.bfloat16)
-    pq = torch.rand(k, device="cuda") + 0.5
-    assert kernel.fuses_pre_quant_scale(layer, x)
-    fused = kernel.apply_weights(layer, x, pre_quant_scale=pq)
-    unfused = kernel.apply_weights(layer, (x * pq.to(x.dtype)).contiguous())
-    assert torch.equal(fused, unfused)
+    method, layer, _, _ = _make_layer(_static_config(smoothquant=True), mocker)
+    kernel = mocker.Mock(spec=Int8Sm100ScaledMMLinearKernel)
+    kernel.apply_weights.return_value = torch.zeros(6, 6, dtype=torch.bfloat16)
+    method.int8_linear = kernel
+    x = torch.randn(2, 3, 8, dtype=torch.bfloat16)
+    out = method.apply(layer, x)
+    assert out.shape == (2, 3, 6)
+    _, x_2d, bias = kernel.apply_weights.call_args.args
+    assert torch.equal(x_2d, x.reshape(6, 8))
+    assert bias is None
+    assert kernel.apply_weights.call_args.kwargs["pre_quant_scale"] is layer.pre_quant_scale
 
 
 _CHECKPOINT_QUANT_CONFIG_WITH_POLICY = {

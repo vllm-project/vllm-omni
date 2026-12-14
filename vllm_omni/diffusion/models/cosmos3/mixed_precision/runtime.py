@@ -134,7 +134,8 @@ class Cosmos3MixedPrecisionRuntime:
 
         if not wrapped_counts and not self.routed_experts:
             raise ValueError(
-                "Cosmos3 mixed precision found no compatible FP8 or NVFP4 ModelOpt linears or FP8 routed experts"
+                "Cosmos3 mixed precision found no compatible FP8 or NVFP4 ModelOpt linears, serialized INT8 linears, "
+                "or FP8 routed experts"
             )
 
         logger.info(

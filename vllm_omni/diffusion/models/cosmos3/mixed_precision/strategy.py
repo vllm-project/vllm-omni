@@ -190,7 +190,6 @@ class Int8W8A8W8A16Strategy(Cosmos3PrecisionStrategy):
             CutlassInt8ScaledMMLinearKernel,
         )
 
-        # Cutlass and its Triton subclass store the weight as [K, N].
         kernel = getattr(getattr(method, "int8_linear", None), "__class__", None)
         if kernel is None or not issubclass(kernel, CutlassInt8ScaledMMLinearKernel):
             name = kernel.__name__ if kernel is not None else "none"
@@ -232,11 +231,10 @@ class Int8W8A8W8A16Strategy(Cosmos3PrecisionStrategy):
         output_size = int(layer.output_size_per_partition)
         pre_quant_scale = getattr(layer, "pre_quant_scale", None)
         if layer.weight.is_cuda:
-            # One fused pass, bit-identical to the torch reference below.
             from vllm_omni.quantization.int8_sm100_triton import dequant_weight_bf16
 
             return dequant_weight_bf16(layer.weight[:input_size, :output_size], layer.weight_scale, pre_quant_scale)
-        weight = layer.weight[:input_size, :output_size].to(torch.float32)  # [K, N]
+        weight = layer.weight[:input_size, :output_size].to(torch.float32)
         scale = layer.weight_scale.reshape(1, -1).to(device=weight.device, dtype=torch.float32)
         weight = weight * scale
         if pre_quant_scale is not None:

@@ -63,9 +63,6 @@ else:
 if TYPE_CHECKING:
     from vllm.model_executor.models.utils import WeightsMapper
 
-# "dynamic": per-token activation scales computed at run time.
-# "static": one per-tensor FP32 ``input_scale`` per layer, read from the
-# serialized checkpoint (symmetric INT8).
 ACTIVATION_SCHEMES = ["dynamic", "static"]
 
 # Ascend's npu_quant_matmul (QuantBatchMatmulV3) refuses a weight whose last
@@ -193,9 +190,6 @@ class DiffusionInt8Config(QuantizationConfig):
         super().__init__()
 
         self.is_checkpoint_int8_serialized = is_checkpoint_int8_serialized
-        # Model runtime metadata, for example the Cosmos3 MAPS
-        # ``diffusion_step_policy``. The model reads it from the checkpoint
-        # config. The linear method does not use it.
         if runtime is not None and not isinstance(runtime, dict):
             raise ValueError(f"runtime must be a dict, got {runtime!r}")
         self.runtime = runtime or {}
@@ -205,9 +199,6 @@ class DiffusionInt8Config(QuantizationConfig):
             raise ValueError(f"Unsupported activation scheme {activation_scheme}")
         self.activation_scheme = activation_scheme
         self.ignored_layers = ignored_layers or []
-        # SmoothQuant: the checkpoint holds ``pre_quant_scale`` (FP32 [K]) per
-        # layer, and the runtime computes ``x * pre_quant_scale`` before the
-        # INT8 quantization. A dict value (e.g. {"alpha": 0.5}) is metadata.
         if smoothquant is not None and not isinstance(smoothquant, (bool, dict)):
             raise ValueError(f"smoothquant must be a bool or a dict, got {smoothquant!r}")
         self.smoothquant = bool(smoothquant) if smoothquant is not None else False
@@ -354,8 +345,6 @@ class BaseInt8LinearMethod(LinearMethodBase):
             layer.register_parameter("weight_scale", scale)
 
             if self.quant_config.activation_scheme == "static":
-                # One scale per logical shard (fused q/k/v, gate/up). The
-                # kernel reduces them to one per-tensor scale after loading.
                 input_scale = PerTensorScaleParameter(
                     data=torch.empty(len(output_partition_sizes), dtype=torch.float32),
                     weight_loader=weight_loader,
@@ -367,7 +356,6 @@ class BaseInt8LinearMethod(LinearMethodBase):
                     torch.empty(input_size_per_partition, dtype=torch.float32),
                     requires_grad=False,
                 )
-                # Fused shards share one input, so every shard writes the same values.
                 pre_quant_scale.weight_loader = _load_pre_quant_scale
                 layer.register_parameter("pre_quant_scale", pre_quant_scale)
 
@@ -548,7 +536,6 @@ class Int8LinearMethod(BaseInt8LinearMethod):
         super().__init__(quant_config)
 
         if current_omni_platform.is_cuda() and sm100_int8_fallback_needed():
-            # vLLM CUTLASS INT8 refuses SM100; use torch._int_mm instead.
             self.int8_linear = Int8Sm100ScaledMMLinearKernel(
                 Int8ScaledMMLinearLayerConfig(
                     is_channelwise=False,
@@ -575,17 +562,11 @@ class Int8LinearMethod(BaseInt8LinearMethod):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         pre_quant_scale = getattr(layer, "pre_quant_scale", None)
-        x2d = x.reshape(-1, x.shape[-1])
-        if (
-            pre_quant_scale is not None
-            and isinstance(self.int8_linear, Int8Sm100ScaledMMLinearKernel)
-            and self.int8_linear.fuses_pre_quant_scale(layer, x2d)
-        ):
-            # SM100 dynamic path: the multiply runs inside the quantization kernel.
-            output = self.int8_linear.apply_weights(layer, x2d.contiguous(), bias, pre_quant_scale=pre_quant_scale)
+        if isinstance(self.int8_linear, Int8Sm100ScaledMMLinearKernel):
+            x_2d = x.reshape(-1, x.shape[-1])
+            output = self.int8_linear.apply_weights(layer, x_2d, bias, pre_quant_scale=pre_quant_scale)
             return output.reshape(*x.shape[:-1], output.shape[-1])
         if pre_quant_scale is not None:
-            # Naive SmoothQuant: not fused into the previous norm.
             x = x * pre_quant_scale.to(x.dtype)
         # ROCm INT8 kernels accept matrices; diffusion also passes batched states.
         output = self.int8_linear.apply_weights(layer, x.reshape(-1, x.shape[-1]).contiguous(), bias)
