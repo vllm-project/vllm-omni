@@ -143,13 +143,23 @@ def _validate_smooth_scale(scale: torch.Tensor) -> None:
 
 
 class DiffusionMXFP4Config(QuantizationConfig):
-    """W4A4 MXFP4 quantization config for diffusion transformers.
+    """W4A4 / W4A8 MXFP4 quantization config for diffusion transformers.
 
     Supports both online (BF16 checkpoint → quantize at load time) and offline
     (pre-quantized MXFP4 checkpoint) modes, mirroring DiffusionMXFP8Config.
 
     MX (microscaling) format: groups of 32 K-dimension elements share one
     float8_e8m0fnu exponent scale. Weight and activation are float4_e2m1fn_x2.
+
+    ``act_quant="fp8"`` selects the W4A8 preset: MXFP4 weights (identical
+    storage) with FP8 activations on every step — the GEMM the W4A4 method
+    only uses for its step/layer fallback. ``attention_kv_int8`` additionally
+    feeds INT8 k/v into the fused NPU attention op (models that wire it,
+    e.g. MAGI-2, read it via getattr). Hardware status (validated
+    2026-12-03, 950PR / CANN 9.2.1): the fused op enforces EZ0009 — INT8
+    k/v pseudo-quant requires query S <= 16 — which diffusion-scale packed
+    sequences can never satisfy, so ``attention_kv_int8`` must stay False
+    for serving; the flag documents the C8 semantics for future runtimes.
     """
 
     def __init__(
@@ -161,6 +171,8 @@ class DiffusionMXFP4Config(QuantizationConfig):
         w4a8_fallback_layers: list[str] | None = None,
         mxfp4_scale_alg: int = 0,
         mxfp4_recipe: str = "default",
+        act_quant: str = "fp4",
+        attention_kv_int8: bool = False,
     ) -> None:
         super().__init__()
         self.is_checkpoint_mxfp4_serialized = is_checkpoint_mxfp4_serialized
@@ -184,7 +196,20 @@ class DiffusionMXFP4Config(QuantizationConfig):
             or self.w4a8_fallback_layers
         ):
             raise ValueError("native C7 requires floating weights, no scale-alg override and no W4A8 fallback")
+        if mxfp4_recipe == "mxfp4_c7" and act_quant == "fp8":
+            raise ValueError("native C7 is a W4A4 recipe and cannot be combined with act_quant='fp8'")
         self.mxfp4_recipe = mxfp4_recipe
+        if act_quant not in ("fp4", "fp8"):
+            raise ValueError(f'act_quant must be "fp4" (W4A4) or "fp8" (W4A8), got {act_quant!r}.')
+        if act_quant == "fp8" and (self.w4a8_fallback_steps or self.w4a8_fallback_layers):
+            raise ValueError(
+                "act_quant='fp8' runs W4A8 on every step and cannot be combined with "
+                "w4a8_fallback_steps/w4a8_fallback_layers (W4A4-only escape hatches)."
+            )
+        if not isinstance(attention_kv_int8, bool):
+            raise ValueError("attention_kv_int8 must be a boolean")
+        self.act_quant = act_quant
+        self.attention_kv_int8 = attention_kv_int8
 
     @classmethod
     def get_name(cls) -> QuantizationMethods:
@@ -220,6 +245,8 @@ class DiffusionMXFP4Config(QuantizationConfig):
             require_smooth_scale=config.get("require_smooth_scale", False),
             mxfp4_scale_alg=config.get("mxfp4_scale_alg", 0),
             mxfp4_recipe=config.get("mxfp4_recipe", "default"),
+            act_quant=config.get("act_quant", "fp4"),
+            attention_kv_int8=config.get("attention_kv_int8", False),
         )
 
     _XPU_OFFLINE_UNSUPPORTED = (
@@ -233,7 +260,13 @@ class DiffusionMXFP4Config(QuantizationConfig):
         layer: torch.nn.Module,
         prefix: str,
     ) -> QuantizeMethodBase | None:
-        if isinstance(layer, LinearBase):
+        # Duck-typed extension point: model-owned linear layers that are not
+        # vLLM ``LinearBase`` subclasses (e.g. MAGI-2's Magi2GroupedLinear)
+        # opt in through this class attribute. They must carry a 2-D
+        # ``(N, K)`` weight and reuse the NPU MXFP4 online method contract
+        # directly — and require the W4A8 preset (act_quant='fp8'): W4A4 is
+        # wired for vLLM LinearBase layers only.
+        if isinstance(layer, LinearBase) or getattr(layer, "accepts_diffusion_mx_quant", False):
             if is_layer_skipped(
                 prefix=prefix,
                 ignored_layers=self.ignored_layers,
@@ -242,11 +275,39 @@ class DiffusionMXFP4Config(QuantizationConfig):
                 return UnquantizedLinearMethod()
             if self.mxfp4_recipe == "mxfp4_c7" and not current_omni_platform.is_npu():
                 raise NotImplementedError("native C7 execution requires Ascend NPU")
+            duck_typed = not isinstance(layer, LinearBase)
+            if duck_typed and self.mxfp4_recipe == "mxfp4_c7":
+                raise NotImplementedError(
+                    "Model-owned grouped MXFP4 layers (e.g. MAGI-2) do not support the "
+                    "native C7 recipe; use the default recipe."
+                )
             if current_omni_platform.is_npu():
+                if duck_typed:
+                    if self.is_checkpoint_mxfp4_serialized:
+                        if self.act_quant != "fp8":
+                            raise NotImplementedError(
+                                "Model-owned grouped MXFP4 layers (e.g. MAGI-2) require the W4A8 "
+                                "preset (act_quant='fp8'); serialized W4A4 is not wired up."
+                            )
+                        return NPUMxfp4W4A8GroupedOfflineLinearMethod(self, prefix=prefix)
+                    if self.act_quant != "fp8":
+                        raise NotImplementedError(
+                            "Model-owned grouped MXFP4 layers (e.g. MAGI-2) require the W4A8 "
+                            "preset (act_quant='fp8'); W4A4 is wired for vLLM LinearBase layers only."
+                        )
+                    return NPUMxfp4W4A8OnlineLinearMethod(self, prefix=prefix)
+                if self.act_quant == "fp8":
+                    if self.is_checkpoint_mxfp4_serialized:
+                        return NPUMxfp4W4A8LinearMethod(self, prefix=prefix)
+                    return NPUMxfp4W4A8OnlineLinearMethod(self, prefix=prefix)
                 if self.is_checkpoint_mxfp4_serialized:
                     return NPUMxfp4LinearMethod(self, prefix=prefix)
                 return NPUMxfp4OnlineLinearMethod(self, prefix=prefix)
             if current_omni_platform.is_rocm():
+                if self.act_quant == "fp8":
+                    raise NotImplementedError(
+                        "MXFP4 W4A8 (act_quant='fp8') is currently only supported on NPU (Ascend)."
+                    )
                 if self.mxfp4_scale_alg != 0:
                     raise NotImplementedError("MXFP4 UOS quantization is currently only supported on NPU (Ascend).")
                 if self.w4a8_fallback_steps or self.w4a8_fallback_layers:
@@ -260,6 +321,10 @@ class DiffusionMXFP4Config(QuantizationConfig):
                     raise NotImplementedError("Pre-quantized MXFP4 checkpoints are not yet supported on ROCm.")
                 return ROCmMxfp4OnlineLinearMethod(self)
             if current_omni_platform.is_xpu():
+                if self.act_quant == "fp8":
+                    raise NotImplementedError(
+                        "MXFP4 W4A8 (act_quant='fp8') is currently only supported on NPU (Ascend)."
+                    )
                 if self.mxfp4_scale_alg != 0:
                     raise NotImplementedError("MXFP4 UOS quantization is currently only supported on NPU (Ascend).")
                 if self.w4a8_fallback_steps or self.w4a8_fallback_layers:
@@ -270,7 +335,7 @@ class DiffusionMXFP4Config(QuantizationConfig):
                     raise NotImplementedError(self._XPU_OFFLINE_UNSUPPORTED)
                 return VllmMxfp4OnlineLinearMethod()
             raise NotImplementedError(
-                "DiffusionMXFP4Config (W4A4 MXFP4) is currently only supported "
+                "DiffusionMXFP4Config (W4A4/W4A8 MXFP4) is currently only supported "
                 "on NPU (Ascend), ROCm (AMD, gfx950) and XPU (Intel) platforms."
             )
         return None
@@ -312,29 +377,19 @@ def _npu_w4a8_matmul(
     bias: torch.Tensor | None,
     output_dtype: torch.dtype,
 ) -> torch.Tensor:
-    """MXFP8 activations with prepared single-scale MXFP4 weights (N, K)."""
-    import torch_npu
+    """MXFP8 activations with prepared single-scale MXFP4 weights (N, K).
 
-    x_q, x_scale = torch_npu.npu_dynamic_mx_quant(
-        x, dst_type=torch_npu.float8_e4m3fn, axis=-1, block_size=32, round_mode="rint", scale_alg=0
-    )
-    # Use the BF16 output/bias pair supported by the mixed FP8/FP4 kernel
-    # in the target A5 runtime. Restore the caller's dtype afterwards.
-    if bias is not None:
-        bias = bias.to(torch.bfloat16).reshape(1, -1)
-    output = torch_npu.npu_quant_matmul(
-        x_q,
-        weight.transpose(0, 1),
-        weight_scale.transpose(0, 1),
-        scale_dtype=torch_npu.float8_e8m0fnu,
-        x2_dtype=torch_npu.float4_e2m1fn_x2,
-        pertoken_scale=x_scale,
-        pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
-        bias=bias,
-        output_dtype=torch.bfloat16,
-        group_sizes=[0, 0, 32],
-    )
-    return output.to(output_dtype)
+    Thin composition of the shared ``mx_ops`` W4A8 pair so the linear
+    methods and the MAGI-2 grouped-linear / MoE paths run the exact same
+    operator calls.
+    """
+    from .mx_ops import npu_w4a8_quant_matmul, npu_w4a8_quantize
+
+    x_q, x_scale = npu_w4a8_quantize(x)
+    # The mixed FP8/FP4 kernel only supports the BF16 output/bias pair in
+    # the target A5 runtime; npu_w4a8_quant_matmul restores the caller's
+    # dtype afterwards.
+    return npu_w4a8_quant_matmul(x_q, x_scale, weight, weight_scale, output_dtype=output_dtype, bias=bias)
 
 
 class NPUMxfp4LinearMethod(MXFPLinearMethodBase):
@@ -581,6 +636,122 @@ class NPUMxfp4OnlineLinearMethod(_LazyWeightMixin, NPUMxfp4LinearMethod):
         replace_parameter(layer, "weight", weight_fp4)
         replace_parameter(layer, "weight_scale", weight_scale)
         layer._already_called_process_weights_after_loading = True
+
+
+# ---------------------------------------------------------------------------
+# NPU MXFP4 W4A8 methods (FP8 activations on every step)
+# ---------------------------------------------------------------------------
+
+
+class _W4A8EveryStepApplyMixin:
+    """Shared W4A8 inner GEMM: FP8 (MX) activations against MXFP4 weights.
+
+    Both W4A8 variants run ``_npu_w4a8_matmul`` unconditionally — the
+    step/layer fallback knobs are the W4A4 method's escape hatch toward this
+    very GEMM and are rejected by the config when ``act_quant="fp8"``.
+    """
+
+    def _apply_inner(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None,
+        ori_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        # Offline weights carry a calibrated Smooth pre-scale that must
+        # precede activation quantization (same rule as the W4A4 path);
+        # online weights have none.
+        if (mul_scale := getattr(layer, "mul_scale", None)) is not None:
+            x = x * mul_scale.to(x.dtype)
+        return _npu_w4a8_matmul(
+            x, cast(torch.Tensor, layer.weight), cast(torch.Tensor, layer.weight_scale), bias, ori_dtype
+        )
+
+
+class NPUMxfp4W4A8LinearMethod(_W4A8EveryStepApplyMixin, NPUMxfp4LinearMethod):
+    """NPU W4A8 MXFP4 offline linear method for pre-quantized checkpoints.
+
+    Weight layout is identical to ``NPUMxfp4LinearMethod`` — (N, K)
+    float4_e2m1fn_x2 + (N, S/2, 2) float8_e8m0fnu, both N-major; only the
+    activation side differs (MX FP8 instead of FP4).
+    """
+
+
+class NPUMxfp4W4A8OnlineLinearMethod(_W4A8EveryStepApplyMixin, NPUMxfp4OnlineLinearMethod):
+    """NPU W4A8 MXFP4 online linear method (BF16 checkpoint → FP4 at load).
+
+    Weight preparation is inherited from the W4A4 online recipe
+    (``_LazyWeightMixin`` meta-device loading + FP4/E8M0 quantization);
+    every forward quantizes activations to MX FP8 and runs the mixed W4A8
+    GEMM. This is the method MAGI-2's grouped linears resolve to under the
+    ``w4a8_mxfp4`` preset.
+    """
+
+
+class NPUMxfp4W4A8GroupedOfflineLinearMethod(_W4A8EveryStepApplyMixin, MXFPLinearMethodBase):
+    """NPU W4A8 MXFP4 offline method for model-owned (duck-typed) grouped layers.
+
+    MAGI-2's ``Magi2GroupedLinear`` owns its checkpoint parameters and, for a
+    serialized MXFP4 checkpoint, creates them already packed at construction:
+    uint8 ``(E*N, K/2)`` FP4 pairs plus uint8 ``(E*N, K/32)`` E8M0 group
+    scales. Weight preparation is therefore a pure relayout — the scales
+    reshape to the ``(N, K/64, 2)`` blocks ``npu_w4a8_quant_matmul`` consumes;
+    the packed weight is byte-identical to the runtime storage (one byte per
+    FP4 pair; the GEMM selects FP4 semantics via ``x2_dtype``). ``apply`` is
+    the shared every-step W4A8 GEMM (MX FP8 activations against MXFP4
+    weights). Byte-for-byte, the packed tensors equal what
+    ``npu_w4a8_pack_weight`` produces online, so an offline checkpoint
+    exported from the online path (tools/export_magi2_mxfp4_offline.py)
+    reproduces the online weights exactly.
+    """
+
+    def __init__(self, quant_config: DiffusionMXFP4Config, *, prefix: str = "") -> None:
+        self.quant_config = quant_config
+        self.out_dtype = torch.get_default_dtype()
+
+    def create_weights(self, layer: Module, *args: Any, **kwargs: Any) -> None:
+        """No-op: the duck-typed grouped layer creates its own parameters."""
+
+    def process_weights_after_loading(self, layer: Module) -> None:
+        if getattr(layer, "_already_called_process_weights_after_loading", False):
+            return
+        weight = cast(torch.Tensor, layer.weight)
+        if weight.dtype is not torch.uint8 or weight.dim() != 2:
+            raise ValueError(
+                "Serialized MAGI-2 grouped-linear weight must be uint8 (N, K/2) FP4 pairs, "
+                f"got shape {tuple(weight.shape)} dtype {weight.dtype}."
+            )
+        scale = cast(torch.Tensor, layer.weight_scale)
+        if scale.dtype is not torch.uint8 or tuple(scale.shape[:1]) != tuple(weight.shape[:1]):
+            raise ValueError(
+                "Serialized MAGI-2 grouped-linear weight_scale must be uint8 (N, K/32) E8M0 "
+                f"groups matching the weight rows, got shape {tuple(scale.shape)} dtype {scale.dtype}."
+            )
+        replace_parameter(
+            layer,
+            "weight_scale",
+            torch.nn.Parameter(scale.reshape(scale.shape[0], -1, 2), requires_grad=False),
+        )
+        layer._already_called_process_weights_after_loading = True
+
+    def _quantize_activation(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        from .mx_ops import npu_w4a8_quantize
+
+        return npu_w4a8_quantize(x)
+
+    def _quant_matmul(
+        self,
+        x_q: torch.Tensor,
+        x_scale: torch.Tensor,
+        layer: torch.nn.Module,
+        bias: torch.Tensor | None,
+        ori_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        # Unreachable in practice: _W4A8EveryStepApplyMixin._apply_inner routes
+        # every call through _npu_w4a8_matmul. Kept for the base-class contract.
+        return _npu_w4a8_matmul(
+            x_q, cast(torch.Tensor, layer.weight), cast(torch.Tensor, layer.weight_scale), bias, ori_dtype
+        )
 
 
 # ---------------------------------------------------------------------------

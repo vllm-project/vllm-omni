@@ -44,9 +44,17 @@ def varlen_attention_with_sink(
     max_seqlen_k: int | None = None,
     softcap: float = -1.0,
     sink: torch.Tensor | None = None,
+    fp8: bool = False,
+    kv_int8: bool = False,
+    kv_dtype: str | None = None,
 ) -> torch.Tensor:
     """Preserve the CUDA FlashAttention/LSE contract; fall back for host inputs."""
 
+    if fp8 or kv_int8 or kv_dtype is not None:
+        raise RuntimeError(
+            "MAGI-2 quantized attention (FP8 / INT8 k/v / diffusion_kv_cache_dtype) "
+            "requires the Ascend NPU fused operator"
+        )
     if not q.is_cuda or not current_omni_platform.is_cuda():
         return torch_varlen_attention_with_sink(
             q,

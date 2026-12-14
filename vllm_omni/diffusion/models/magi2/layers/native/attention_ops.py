@@ -108,9 +108,14 @@ def varlen_attention_with_sink(
     max_seqlen_k: int | None = None,
     softcap: float = -1.0,
     sink: torch.Tensor | None = None,
+    fp8: bool = False,
+    kv_int8: bool = False,
+    kv_dtype: str | None = None,
 ) -> torch.Tensor:
     """Platform-neutral reference fallback with host sequence bounds."""
 
+    if fp8 or kv_int8 or kv_dtype is not None:
+        raise RuntimeError("MAGI-2 quantized attention requires the Ascend NPU fused operator")
     del max_seqlen_q, max_seqlen_k
     return torch_varlen_attention_with_sink(
         q,
@@ -123,4 +128,8 @@ def varlen_attention_with_sink(
     )
 
 
-__all__ = ["correct_out_lse_with_sink", "torch_varlen_attention_with_sink", "varlen_attention_with_sink"]
+__all__ = [
+    "correct_out_lse_with_sink",
+    "torch_varlen_attention_with_sink",
+    "varlen_attention_with_sink",
+]
