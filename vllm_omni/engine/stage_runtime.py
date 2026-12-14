@@ -655,7 +655,7 @@ class StageRuntime:
     def _mps_environment(self, devices: str | None, runtime_cfg: Any) -> dict[str, str]:
         if not self._mps_enabled(runtime_cfg):
             return {}
-        if getattr(current_omni_platform, "is_ppu", lambda: False)():
+        if current_omni_platform.is_ppu():
             logger.warning("cuda_mps disabled: NVIDIA CUDA MPS is unavailable on SAIL PPU")
             self._disable_cuda_mps(runtime_cfg)
             return {}

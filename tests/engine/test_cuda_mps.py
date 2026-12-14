@@ -188,7 +188,9 @@ def test_runtime_opt_in_and_shared_gpu_ownership(monkeypatch):
     )
     monkeypatch.setattr(stage_runtime, "CudaMPSServer", create)
     monkeypatch.setattr(stage_runtime, "physical_gpu_uuid", lambda device: "GPU-example")
-    monkeypatch.setattr(stage_runtime, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True))
+    monkeypatch.setattr(
+        stage_runtime, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True, is_ppu=lambda: False)
+    )
     assert runtime._mps_environment("0", {}) == {}
     assert create.call_count == 0
     for _ in range(2):
@@ -204,7 +206,9 @@ def test_runtime_skips_ambiguous_placement(devices, monkeypatch):
     from vllm_omni.engine import stage_runtime
 
     runtime = StageRuntime.__new__(StageRuntime)
-    monkeypatch.setattr(stage_runtime, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True))
+    monkeypatch.setattr(
+        stage_runtime, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True, is_ppu=lambda: False)
+    )
     config = {"cuda_mps": True}
     assert runtime._mps_environment(devices, config) == {}
     assert config["cuda_mps"] is False
