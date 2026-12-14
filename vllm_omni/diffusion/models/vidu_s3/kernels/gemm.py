@@ -12,6 +12,7 @@ from vllm.triton_utils import tldevice as libdevice
 from vllm_omni.platforms import current_omni_platform
 
 from ..utils import is_gpu_tensor
+from .moe_gemm import _safe_block_k
 
 
 @triton.jit
@@ -234,8 +235,8 @@ def _int8_tile(m: int, n: int, group_size: int, device: torch.device) -> tuple[i
         if m >= 512 and n >= 256 and group_size % 32 == 0:
             return (128, 256, 32, 16, 1) if m >= 4096 else (64, 256, 32, 8, 1)
         return 16, 128 if n >= 128 else 64, 64, 4, 1
-    block_k = max(32, triton.next_power_of_2(group_size))
-    hopper = device.type == "cuda" and torch.cuda.get_device_capability(device) == (9, 0)
+    block_k = max(32, 1 << (group_size - 1).bit_length())
+    hopper = device.type == "cuda" and torch.version.hip is None and torch.cuda.get_device_capability(device) == (9, 0)
     stages = 3 if hopper else 2
     if min(m, n) < 128 or block_k > 128:
         return 16, 64, block_k, 4, stages
@@ -599,7 +600,9 @@ def _packed_matmul_into(
     output: Tensor,
 ) -> None:
     m, n = output.shape
+    padded_k = quantized.shape[1]
     is_musa = quantized.device.type == "musa"
+    block_k = _safe_block_k(quantized.device, padded_k)
     _packed_matmul[(triton.cdiv(m, 16), triton.cdiv(n, 64))](
         quantized,
         row_scale,
@@ -609,10 +612,10 @@ def _packed_matmul_into(
         output,
         m,
         n,
-        quantized.shape[1],
+        padded_k,
         16,
         64,
-        64 if is_musa else 128,
+        block_k,
         is_musa,
         num_warps=4,
         num_stages=1 if is_musa else 3,
