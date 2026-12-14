@@ -126,6 +126,18 @@ def test_load_packed_ffn_rejects_missing_shard(packed_pipeline, part, other):
     packed_pipeline.transformer.post_load_weights.assert_not_called()
 
 
+@pytest.mark.parametrize("prefix", ["transformer.gen_layers.0.mlp", "transformer.model.layers.0.mlp_moe_gen"])
+@pytest.mark.parametrize("position", [None, 0, 1, 2], ids=["alone", "first", "middle", "last"])
+def test_load_packed_ffn_rejects_direct_target(packed_pipeline, prefix, position):
+    shards = []
+    if position is not None:
+        shards = [(f"{prefix}.{part}_proj.weight", torch.ones(3, 2)) for part in ("gate", "up")]
+    shards.insert(position or 0, (f"{prefix}.gate_up_proj.weight", torch.zeros(6, 2)))
+    with pytest.raises(ValueError, match=r"Unexpected packed FFN weight:.*gate_up_proj"):
+        packed_pipeline.load_weights(iter(shards))
+    packed_pipeline.transformer.post_load_weights.assert_not_called()
+
+
 @pytest.mark.parametrize("part", ["gate_proj", "up_proj"])
 def test_load_packed_ffn_rejects_duplicate_shard_across_namespaces(packed_pipeline, part):
     weight = torch.ones(3, 2)

@@ -1763,9 +1763,11 @@ def test_edge_ffn_loader_contract(dit_dlo, npu_ffn_platform, monkeypatch):
     assert type(dit.gen_layers[0].mlp) is type(dit.language_model.layers[0].mlp) is edge.Cosmos3Relu2MLP
 
 
-def test_qwen_gen_mlp_remains_gated() -> None:
+def test_qwen_gen_mlp_remains_gated(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3 as tr
     from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import Cosmos3GatedMLP, Cosmos3VFMTransformer
 
+    monkeypatch.setattr(tr.current_omni_platform, "is_npu", lambda: False)
     model = Cosmos3VFMTransformer(
         SimpleNamespace(tf_model_config=_tiny_cosmos3_config(num_hidden_layers=1), dtype=torch.float32)
     )
