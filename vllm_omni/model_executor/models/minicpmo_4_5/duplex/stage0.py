@@ -1172,7 +1172,8 @@ class MiniCPMO45Stage0DuplexRuntime:
         drop_units = max(0, int(raw_drop_units)) if isinstance(raw_drop_units, int) else 0
         in_place = tail_rb.get("in_place") is True
 
-        carried = list(state.carried_window_units)
+        mode = tail_rb.get("mode")
+        carried = list(state.carried_window_units) if mode in {None, "basic", "context"} else []
         lengths = tail_rb.get("carried_unit_lengths", [])
         if [len(unit.token_ids) for unit in carried] != lengths:
             raise _UnrecoverableWindowError("MiniCPM-o tail rollback has inconsistent carried units")

@@ -602,13 +602,18 @@ class DuplexSessionRunner:
                 self._resident_tts_drained_at_turn = (
                     None if context.model_turn_id is None else context.model_turn_id + 1
                 )
-                if not self.run.closing and self.session.state != DuplexSessionState.CLOSED:
+                if (
+                    not self.run.closing
+                    and not self.run.interruption_pending
+                    and self.session.state != DuplexSessionState.CLOSED
+                ):
                     self._mailbox.put_nowait(
                         _Internal(
                             "stage0_unit_forwarded",
                             {
                                 "epoch": context.identity.fence.epoch,
                                 "model_turn_id": context.model_turn_id,
+                                "ledger_generation": self.run.submitted_unit_ledger_generation,
                             },
                         )
                     )
@@ -1218,10 +1223,12 @@ class DuplexSessionRunner:
         if item.kind == "stage0_unit_forwarded":
             epoch = item.payload.get("epoch")
             model_turn_id = item.payload.get("model_turn_id")
+            ledger_generation = item.payload.get("ledger_generation")
             if isinstance(epoch, int) and epoch == self.session.epoch:
                 self.model.record_unit_stage0_forwarded(
                     epoch=epoch,
                     model_turn_id=model_turn_id if isinstance(model_turn_id, int) else None,
+                    ledger_generation=ledger_generation if isinstance(ledger_generation, int) else None,
                 )
                 self._maybe_rearm_playback_deferred_silence()
             return

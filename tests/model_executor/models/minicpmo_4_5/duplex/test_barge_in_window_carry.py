@@ -1875,3 +1875,86 @@ def test_tail_rollback_max_model_len_overflow_finishes_request_without_mutating_
         assert control["stage0_window"]["tail_rollback"]["in_place"] is False
         assert len(update.prompt_token_ids) == 12
         assert len(session.prompt_token_ids) == 12
+
+
+@pytest.mark.parametrize("in_place", [False, True])
+def test_mode_off_tail_rollback_drops_handed_carried_window(in_place: bool) -> None:
+    sched = _scheduler()
+    old = _new_request(_stage0_id("s-off", 0))
+    old._minicpmo45_window_units = [dict(unit) for unit in CARRIED]
+    sched.requests[old.request_id] = old
+    new = _new_request(_stage0_id("s-off", 1))
+    first = _first_input(new, "off")
+    first["payload"] = {"type": "audio", "is_speech": True}
+    _finish(sched, [old.request_id])
+    _start(sched, new)
+
+    if in_place:
+        duplex_mgr = MiniCPMO45DuplexWindowManager.__new__(MiniCPMO45DuplexWindowManager)
+        duplex_mgr.enable_caching = False
+        duplex_mgr.block_size = 16
+        duplex_mgr._null_block = -1
+        duplex_mgr.req_to_blocks = {new.request_id: [0, 1]}
+        duplex_mgr.num_cached_block = {new.request_id: 1}
+        duplex_mgr._remove_blocks_in_range = lambda req_id, start, end: duplex_mgr.req_to_blocks[req_id].__setitem__(
+            slice(start, end), [-1] * (end - start)
+        )
+        sched.kv_cache_manager = SimpleNamespace(coordinator=SimpleNamespace(single_type_managers=[duplex_mgr]))
+
+    update = _second_append("off")
+    update.prompt_token_ids = [0] * 4
+    control = update.model_intermediate_buffer["duplex"]
+    control["runtime_config"]["duplex_boundary_token_ids"] = {
+        "listen_token_id": LISTEN,
+        "turn_eos_token_id": TURN_EOS,
+        "chunk_eos_token_id": CHUNK_EOS,
+        "chunk_tts_eos_token_id": CHUNK_TTS_EOS,
+        "unit_end_token_id": UNIT_END,
+    }
+    control["payload"] = {
+        "type": "text",
+        "force_listen": True,
+        "duplex_interruption": True,
+        "rollback_after_seq": 0,
+    }
+    assert sched._update_request_as_session(new, update)
+    rb = control["stage0_window"]["tail_rollback"]
+    assert rb["mode"] == "off"
+    assert rb["in_place"] is in_place
+    assert "carried_unit_lengths" not in rb
+    assert new._minicpmo45_carried_window is None
+
+    helper = _worker()
+    helper.unit_token_id = 1
+    helper.unit_end_token_id, helper.turn_eos_token_id = UNIT_END, TURN_EOS
+    helper.chunk_eos_token_id, helper.chunk_tts_eos_token_id = CHUNK_EOS, CHUNK_TTS_EOS
+    helper._special_token_ids = lambda: {}
+    _keep(
+        helper,
+        "s-off",
+        _state(
+            window_units=[
+                _unit_of([10, 11, 41, CHUNK_EOS, UNIT_END]),
+                _unit_of([20, 21, 22, 23, CHUNK_EOS, UNIT_END]),
+            ]
+        ),
+    )
+    pending = _unit(30, 6)
+    pending.seq = 1
+    pending.history_before = [71]
+    state = _state(
+        context_embeds=_unit_of([1, 2, 3]).embeds,
+        context_token_ids=[1, 2, 3],
+        pending_window_unit=pending,
+        generated_tokens=[71, 40],
+    )
+    _hand(helper, "s-off", state)
+    assert len(state.carried_window_units) == 2
+
+    result = helper._build_tail_rollback_prefill(state, rb, seq=2, append_identity=(1, 2), start_time=0.0)
+    assert result["success"] is True
+    assert state.carried_window_units == []
+    expected_tail = [*range(30, 36), LISTEN, UNIT_END, 1]
+    expected = expected_tail if in_place else [1, 2, 3, *expected_tail]
+    assert result["input_token_ids"] == expected
+    assert state.generated_tokens == [71]

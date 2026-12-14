@@ -774,6 +774,7 @@ class ModelChannel:
                 self._ctx.plugin.commit_append_plan(request_id)
                 if interruption:
                     self._ctx.run.submitted_unit_ledger.clear()
+                    self._ctx.run.submitted_unit_ledger_generation += 1
                     self._playback_boundaries.clear()
                     self._pending_tts.clear()
                 else:
@@ -2582,6 +2583,7 @@ class ModelChannel:
             self._reported_compacted_seq = 0
             self._ledger_epoch = epoch
             ledger.clear()
+            run.submitted_unit_ledger_generation += 1
             self._playback_boundaries.clear()
             self._pending_tts.clear()
         interrupted = run.interrupted_through_turn
@@ -2677,12 +2679,20 @@ class ModelChannel:
             oldest.turn_id = max(oldest.turn_id, turn_id)
         return oldest
 
-    def record_unit_stage0_forwarded(self, *, epoch: int, model_turn_id: int | None = None) -> None:
+    def record_unit_stage0_forwarded(
+        self,
+        *,
+        epoch: int,
+        model_turn_id: int | None = None,
+        ledger_generation: int | None = None,
+    ) -> None:
         """Mark the oldest undecided Stage-0 unit as forwarded to TTS (speaking)."""
         if epoch != self._ctx.session.epoch:
             return
         run = self._ctx.run
         if run.interruption_pending:
+            return
+        if ledger_generation is not None and ledger_generation != run.submitted_unit_ledger_generation:
             return
         interrupted = run.interrupted_through_turn
         if (
@@ -2821,18 +2831,22 @@ class ModelChannel:
             and u.audio_start_ms is None
         )
         if self._pending_tts:
-            undecided = (
+            undecided = iter(
                 u for u in self._ctx.run.submitted_unit_ledger if u.epoch == session.epoch and u.stage0_decided is None
             )
-            for unit, segment in zip(undecided, self._pending_tts):
-                if unit.seq != segment.through_seq:
+            unit = next(undecided, None)
+            for segment in self._pending_tts:
+                if unit is None:
                     break
+                if unit.seq > segment.through_seq or unit.turn_id > segment.turn_id:
+                    continue
                 if (
                     unit.silence_continuation
                     and unit.turn_id >= active_turn
                     and (segment.audio_completed or segment.audio_start_ms is not None)
                 ):
                     unvoiced_units -= 1
+                unit = next(undecided, None)
         if max(0, audio_ms - acked_ms) + unvoiced_units * chunk_period_ms >= effective_max_lead * chunk_period_ms:
             return True
         voiced_units = sum(

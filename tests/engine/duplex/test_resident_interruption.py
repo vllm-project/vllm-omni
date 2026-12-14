@@ -1693,3 +1693,88 @@ async def test_later_turn_rollback_preserves_completed_earlier_turn_and_uses_own
         h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]["rollback_after_seq"]
         == expected_keep
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "h",
+    [{"stages": 3, "extra_body": {"silence_continuation": True, "silence_continuation_max_lead_units": 2}}],
+    indirect=True,
+)
+async def test_early_tts_with_multiple_undecided_units_does_not_double_count_backpressure(h, mocker):
+    mocker.patch(
+        "vllm_omni.engine.duplex.session.runner.compute_silence_continuation_deadline", return_value=(0.0, 0.0)
+    )
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+    events = await h.deliver_and_settle(
+        tts_output(request_id, samples=5760, text="one ", tts_is_last_chunk=True, turn_id=0), stage_id=2
+    )
+    response_id = find(events, "response.created").response_id
+    await h.run(commands.AckPlayback(response_id=response_id, played_ms=240))
+
+    # Finishing seq=1's TTS already queued synthetic silence continuation seq=2.
+    # Submit real input seq=3 so two undecided units exist when early TTS for seq=2
+    # arrives ahead of stage0_unit_forwarded (recording through_seq=3).
+    assert len(h.port.submissions) == 2
+    assert h.runner.run.submitted_unit_ledger[-1].silence_continuation is True
+    await h.run(append_audio())
+    assert len(h.port.submissions) == 3
+
+    model = h.runner.model
+    await h.deliver_and_settle(
+        tts_output(request_id, samples=5760 * 2, text="two ", tts_is_last_chunk=True, turn_id=0), stage_id=2
+    )
+    assert [seg.through_seq for seg in model._pending_tts] == [3]
+    # Because seq=2's early TTS is not double-counted as both voiced and unvoiced,
+    # the 2-unit lead cap allowed seq=4 (synthetic silence) to be submitted immediately.
+    assert len(h.port.submissions) == 4
+    assert h.runner.run.submitted_unit_ledger[-1].silence_continuation is True
+    # Once seq=4 (unvoiced synthetic silence) is queued, voiced(seq=2) + unvoiced(seq=4) reaches 2.
+    assert model.silence_continuation_playback_backpressured() is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("h", [{"stages": 3}], indirect=True)
+async def test_stale_turnless_stage0_forwarded_after_interruption_does_not_mark_new_unit(h):
+    from vllm_omni.engine.duplex.session.runner import _Internal
+
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    stale_generation = h.runner.run.submitted_unit_ledger_generation
+
+    await h.run(commands.BargeIn())
+    assert h.runner.run.interruption_pending
+    await h.deliver_and_settle(_control(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+    assert not h.runner.run.interruption_pending
+
+    await h.run(append_audio())
+    assert len(h.runner.run.submitted_unit_ledger) == 1
+    assert h.runner.run.submitted_unit_ledger[0].stage0_decided is None
+
+    # A late turnless stage0_unit_forwarded from before the interruption must be ignored.
+    await h.runner._on_internal(
+        _Internal(
+            "stage0_unit_forwarded",
+            {
+                "epoch": h.session.epoch,
+                "model_turn_id": None,
+                "ledger_generation": stale_generation,
+            },
+        )
+    )
+    assert h.runner.run.submitted_unit_ledger[0].stage0_decided is None
+
+    # A current-generation notification still marks the post-interruption unit as speaking.
+    await h.runner._on_internal(
+        _Internal(
+            "stage0_unit_forwarded",
+            {
+                "epoch": h.session.epoch,
+                "model_turn_id": None,
+                "ledger_generation": h.runner.run.submitted_unit_ledger_generation,
+            },
+        )
+    )
+    assert h.runner.run.submitted_unit_ledger[0].stage0_decided == "speak"

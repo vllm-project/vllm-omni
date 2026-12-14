@@ -289,6 +289,7 @@ def closed_unit_record(
             or (bool(prev_payload.get("video_frames")) and not has_audio)
             or bool(prev_payload.get("text"))
             or bool(prev_payload.get("text_token_ids"))
+            or bool(prev_payload.get("prepend_text_token_ids"))
             or bool(prev_cfg.get("duplex_append_text_token_ids"))
         )
     )

@@ -1274,7 +1274,7 @@ class MiniCPMO45SchedulerWindowPolicy:
             or (
                 mode == "context"
                 and evicted_seq is not None
-                and previous_ids != session._minicpmo45_window_previous_token_ids
+                and previous_ids != getattr(session, "_minicpmo45_window_previous_token_ids", ())
             )
         )
         if rebuild_prefix:
@@ -1321,6 +1321,7 @@ class MiniCPMO45SchedulerWindowPolicy:
 
         tail_rollback_spec: dict[str, object] = {
             "rollback_id": rollback_id,
+            "mode": mode,
             "keep_seq": plan.keep_seq,
             "cut_pos": plan.cut_pos,
             "kept_unit_count": plan.kept_unit_count,
@@ -1372,7 +1373,6 @@ class MiniCPMO45SchedulerWindowPolicy:
             tail_rollback_spec["in_place"] = False
             tail_rollback_spec["drop_units"] = drop_units
             tail_rollback_spec["replacement_prompt_len"] = replacement_len
-            tail_rollback_spec["mode"] = mode
             tail_rollback_spec["previous_token_ids"] = previous_ids
             tail_rollback_spec["previous_marker_token_ids"] = marker_ids
 
