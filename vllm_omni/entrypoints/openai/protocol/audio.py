@@ -26,6 +26,12 @@ _MAX_EMBEDDING_DIM = 8192
 # the adapter checks the deployed model's exact codebook count and lengths.
 _MAX_REF_AUDIO_CODEBOOKS = 64
 _MAX_REF_AUDIO_CODE_FRAMES = 1 << 16
+# The speech request and the WebSocket session config share the Qwen3-TTS text_lead field.
+_TEXT_LEAD_DESCRIPTION = (
+    "Qwen3-TTS CustomVoice with non_streaming_mode=false only: place the first k text "
+    "tokens before codec BOS, the prompt layout of checkpoints trained with a text lead. "
+    "At most the text's token count plus one. 0 or null keeps the stock streaming layout."
+)
 
 SUPPORTED_AUDIO_FORMATS: frozenset[str] = frozenset({"wav", "pcm", "flac", "mp3", "opus"})
 SUPPORTED_CHAT_AUDIO_FORMATS: frozenset[str] = SUPPORTED_AUDIO_FORMATS | {"pcm16"}
@@ -258,6 +264,12 @@ class OpenAICreateSpeechRequest(BaseModel):
             "control HTTP response streaming or async-chunk pipelining. "
             "When null, use model defaults: Base=False, CustomVoice/VoiceDesign=True."
         ),
+    )
+    text_lead: StrictInt | None = Field(
+        default=None,
+        ge=0,
+        le=_INT64_MAX,
+        description=_TEXT_LEAD_DESCRIPTION,
     )
     extra_params: dict[str, Any] | None = Field(
         default=None,
@@ -754,6 +766,12 @@ class StreamingSpeechSessionConfig(BaseModel):
             "control WebSocket audio streaming or async-chunk pipelining. "
             "When null, use model defaults: Base=False, CustomVoice/VoiceDesign=True."
         ),
+    )
+    text_lead: StrictInt | None = Field(
+        default=None,
+        ge=0,
+        le=_INT64_MAX,
+        description=_TEXT_LEAD_DESCRIPTION,
     )
     ref_audio: str | None = None
     ref_text: str | None = None
