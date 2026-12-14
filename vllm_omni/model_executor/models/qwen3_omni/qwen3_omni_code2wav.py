@@ -170,6 +170,11 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
         cudnn_fp32_fallback = kernel_options["codec_cudnn_fp32_fallback"]
         if not isinstance(cudnn_fp32_fallback, bool):
             raise ValueError("codec_cudnn_fp32_fallback must be a boolean")
+        time_major_conv = kernel_options["codec_time_major_conv"]
+        if not isinstance(time_major_conv, bool):
+            raise ValueError("codec_time_major_conv must be a boolean")
+        if time_major_conv and not kernel_options["codec_fused_snake"]:
+            raise ValueError("codec_time_major_conv requires codec_fused_snake")
 
         # Calculate total upsampling factor
         self.total_upsample = np.prod(self.config.upsample_rates + self.config.upsampling_ratios)
@@ -219,12 +224,16 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
         ]
         self.decoder = nn.ModuleList(decoder)
         # Keep existing V1 and non-CUDA decoder blocks unchanged.
-        if (
+        fused_snake = (
             kernel_options["codec_fused_snake"]
             and current_omni_platform.is_cuda()
             and torch.device(vllm_config.device_config.device).type == "cuda"
-        ):
+        )
+        if fused_snake:
             use_fused_snake(self.decoder)
+        self._time_major_conv = time_major_conv and fused_snake
+        if time_major_conv and not fused_snake:
+            logger.warning("codec_time_major_conv is CUDA-only; keeping the reference Code2Wav decoder")
 
         if cudnn_fp32_fallback:
             self._apply_cudnn_dtype_workaround(vllm_config)
@@ -280,6 +289,34 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
                 count += 1
         if count > 0:
             logger.info("Precomputed exp caches for %d SnakeBeta activations", count)
+
+    _time_major_stack = None
+
+    def disable_time_major_conv(self) -> None:
+        """Drop the time-major stack and its GEMM-layout weight copies."""
+        self._time_major_stack = None
+
+    def enable_time_major_conv(self) -> None:
+        """Run the upsample + decoder convs time-major: one tensor-core GEMM per conv.
+
+        No-op unless ``codec_time_major_conv`` is set. Call after
+        precompute_snake_caches() and before CUDA graph capture. The stack keeps
+        GEMM-layout weight copies, so call it again after every weight reload.
+        """
+        self._time_major_stack = None
+        if not self._time_major_conv:
+            return
+        from vllm.triton_utils import HAS_TRITON
+
+        if not HAS_TRITON and next(self.parameters()).is_cuda:
+            logger.warning("codec_time_major_conv requires Triton on CUDA; keeping the reference Code2Wav decoder")
+            return
+        from vllm_omni.model_executor.models.qwen3_tts.tokenizer_12hz.time_major_stack import (
+            TimeMajorConvStack,
+        )
+
+        self._time_major_stack = TimeMajorConvStack(self)
+        logger.info("Qwen3-Omni Code2Wav: time-major (GEMM) conv stack enabled")
 
     def release_cudagraph(self) -> None:
         self._cudagraph_enabled = False
@@ -446,6 +483,7 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
             )
             if (
                 self._cudnn_benchmark
+                and self._time_major_stack is None
                 and hidden.is_cuda
                 and torch.version.hip is None
                 and not torch.cuda.is_current_stream_capturing()
@@ -456,6 +494,8 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
             return self._decode_waveform(hidden)
 
     def _decode_waveform(self, hidden: torch.Tensor) -> torch.Tensor:
+        if self._time_major_stack is not None:
+            return self._time_major_stack(hidden).clamp(min=-1.0, max=1.0)
         # Stage 3: Upsampling
         hidden = hidden.permute(0, 2, 1)  # [batch, hidden_size, seq_len]
         for blocks in self.upsample:

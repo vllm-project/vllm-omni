@@ -82,6 +82,58 @@ curl http://localhost:8091/v1/images/generations \
   }'
 ```
 
+### Single-H100 Turbo performance profile
+
+The CUDA Turbo performance case measures 1024x1024 text-to-image and
+single-image editing at client concurrency 1 and 8. Start the corresponding
+single-slot BF16 server on Hopper with:
+
+```bash
+vllm serve Qwen/Qwen-Image-2.1-Turbo --omni \
+  --max-num-seqs 1 --no-enable-cuda-graph-decode \
+  --vae-fast-path channels_last \
+  --diffusion-attention-backend FLASH_ATTN --port 8091
+```
+
+This profile leaves VAE tiling and the diffusion pipeline profiler disabled,
+using their framework defaults. Whole-image VAE encoding and decoding avoid
+overlapping tile computation, but require more peak memory. Tiled and
+whole-image outputs are not pixel-identical: tile boundaries, attention
+context, and overlap blending change the computation. Validate editing quality
+and memory for your workload before adopting the profile on smaller GPUs or
+at higher resolutions. Add `--vae-use-tiling` when memory requires it.
+
+Add `--enable-diffusion-pipeline-profiler` to collect per-stage timings during
+diagnosis; its GPU synchronization adds overhead to the end-to-end measurement.
+The profile retains the default regional compilation with dynamic shapes.
+Disabling decode CUDA Graph capture does not disable `torch.compile`.
+
+The decoder uses the existing `channels_last` VAE fast path; the encoder
+retains its default `lossless` fast path. Decoder convolution layout and
+fusion can change floating-point rounding, so compare image quality rather
+than requiring pixel equality with the `lossless` decoder. To retain the
+reference decoder rounding, use `--vae-fast-path lossless`.
+
+The CUDA CI image already installs `fa3-fwd==0.0.3` through the `[dev]` extra.
+For a local Hopper installation, install that same optional dependency:
+
+```bash
+uv pip install --no-deps 'fa3-fwd==0.0.3'
+```
+
+With compatible Hopper BF16 inputs, the existing `FLASH_ATTN` implementation
+prefers this package for unmasked dense attention. Masked, packed, and FP16
+paths retain their existing dispatch. Without the optional package, Hopper
+can still use FA3 through vLLM's dispatcher; pinning `FLASH_ATTN` alone does
+not prove which dense implementation ran. Keep the dependency environment
+identical in before/after comparisons. This profile does not introduce a new
+attention implementation or change the framework-wide backend defaults.
+
+The workload and existing H100 regression thresholds are in
+[`test_qwen_image_21_turbo_vllm_omni.json`](../../tests/dfx/perf/tests/test_qwen_image_21_turbo_vllm_omni.json).
+These settings apply to its single-H100 Turbo case; the base checkpoint and
+Ascend performance cases have separate configurations.
+
 ### Four-GPU BF16 eager inference
 
 Start a four-GPU server with the checkpoint's native eight-step schedule:
@@ -274,8 +326,8 @@ Each captured graph owns its private memory pool, so dropping idle entries
 cannot leave later captures reusing a pool whose last graph was destroyed.
 Capture failures restore the caller's CUDA stream before falling back to
 eager decode, preserving output ordering across consecutive requests.
-By default, idle graph entries are dropped once their request finishes (the
-#8831 reclaim), so each request recaptures its key. Opt-in retention (#8586
+By default, idle graph entries are dropped once their request finishes (the #8831
+reclaim), so each request recaptures its key. Opt-in retention (#8586
 A2) keeps a finished request's graph and static buffers so the next request
 with a matching key re-adopts them and replays without paying a recapture:
 
