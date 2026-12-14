@@ -1911,8 +1911,8 @@ def _fail_first_staging_clone(monkeypatch, arena, failures):
         failures.append("clone")
         raise torch.OutOfMemoryError("simulated input clone OOM")
 
-    def stage(*args):
-        x = get_x(*args)
+    def stage(*args, **kwargs):
+        x = get_x(*args, **kwargs)
         if not failures:
             x.clone = fail
         return x
