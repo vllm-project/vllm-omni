@@ -354,7 +354,7 @@ def test_request_encodes_only_window_prompts_and_prepares_references_once(monkey
         encoded.append(prepared)
         return torch.full((3, 5120), len(encoded), dtype=torch.bfloat16), torch.zeros(3, dtype=torch.long)
 
-    def encode_media(media):
+    def encode_media(media, reference_audio=None):
         encoded_media.append(media)
         return MiniMaxH3EncoderMediaConditioning(
             task=media.task,
@@ -489,7 +489,7 @@ def _local_pipeline(monkeypatch, task, *, load_text_encoder=True):
         encoded.append(prepared)
         return torch.full((3, 5120), len(encoded), dtype=torch.bfloat16), torch.zeros(3, dtype=torch.long)
 
-    def encode_media(media):
+    def encode_media(media, reference_audio=None):
         encoded_media.append(media)
         return MiniMaxH3EncoderMediaConditioning(
             task=media.task,
@@ -520,7 +520,7 @@ def _local_request(task, *, images=1, **extra):
     if not images:
         extra["aspect_ratio"] = "1:1"
     sampling = OmniDiffusionSamplingParams(width=64, height=64, fps=24, extra_args=extra)
-    request = {"prompt": "main prompt"}
+    request: dict[str, object] = {"prompt": "main prompt"}
     if images:
         request["multi_modal_data"] = {"image": [Image.new("RGB", (256, 256)) for _ in range(images)]}
     return request, sampling

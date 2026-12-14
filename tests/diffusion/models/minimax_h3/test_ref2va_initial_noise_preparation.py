@@ -171,7 +171,7 @@ def test_encoder_failure_cancels_pending_noise_and_joins_worker(pipeline, monkey
             raise RuntimeError("text encoder failed")
         return torch.zeros(2, 4), torch.ones(2, dtype=torch.long)
 
-    def fail_media(media):
+    def fail_media(media, reference_audio=None):
         raise RuntimeError("media encoder failed")
 
     pipeline._fasth3 = None
