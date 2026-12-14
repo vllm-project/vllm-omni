@@ -8,6 +8,8 @@ block through ``_python_free_callback``. Blocks already swept by
 C extension can release, instead of raising and poisoning later frees.
 """
 
+import inspect
+
 import pytest
 from vllm.device_allocator import AllocationData
 from vllm.device_allocator import cumem as cumem_module
@@ -49,6 +51,8 @@ def allocator(request, monkeypatch, allocator_api):
     monkeypatch.setattr(cumem_module, "python_unmap_and_release", lambda *h: calls.append(("unmap", h)))
     monkeypatch.setattr(cumem_module, "python_create_and_map", lambda *h: calls.append(("map", h)))
     owner, prefix = allocator_api
+    unmap_name = prefix + "unmap_and_release"
+    monkeypatch.setattr(owner, unmap_name, inspect.getattr_static(owner, unmap_name))
 
     def release_backup(backup):
         calls.append(("release_backup", backup))
