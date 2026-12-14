@@ -94,6 +94,7 @@ PRIVATE_RUNTIME_CONFIG_KEYS = frozenset(
         "nvc_tool_ack_tokens",
         "nvc_tool_ack_generation",
         "nvc_tool_ack_batch",
+        "nvc_tool_ack_batches",
     }
 )
 
@@ -664,12 +665,16 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
             return None
         updated = dict(runtime_config)
         generation = int(updated.get("nvc_tool_ack_generation", 0)) + 1
-        updated["nvc_tool_ack_generation"] = generation
-        updated["nvc_tool_ack_batch"] = {
+        prior = updated.get("nvc_tool_ack_batches")
+        batches = [batch for batch in prior if isinstance(batch, dict)] if isinstance(prior, list) else []
+        batch = {
             "generation": generation,
             "name": name,
             "tokens": [int(token_id) for token_id in selected],
         }
+        updated["nvc_tool_ack_generation"] = generation
+        updated["nvc_tool_ack_batches"] = [*batches, batch]
+        updated["nvc_tool_ack_batch"] = batch
         return updated
 
     def runtime_config_for_function_output(
@@ -722,6 +727,7 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         # result is queued, keeping the batch risks a later epoch adopting it
         # again and replaying the wait phrase over the completed tool call.
         runtime.pop("nvc_tool_ack_batch", None)
+        runtime.pop("nvc_tool_ack_batches", None)
         generation = int(runtime.get("nvc_function_response_generation", 0)) + 1
         token_ids = [int(token_id) for token_id in response_token_ids]
         batches = runtime.get("nvc_function_response_batches")
@@ -836,15 +842,17 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
             # A pending on-hold batch must still be dropped: the next epoch's
             # worker session has no ack watermark, so it would adopt the old
             # batch and replay the phrase over the new turn.
-            if "nvc_tool_ack_batch" in current:
+            if "nvc_tool_ack_batch" in current or "nvc_tool_ack_batches" in current:
                 runtime = deepcopy(dict(current))
                 runtime.pop("nvc_tool_ack_batch", None)
+                runtime.pop("nvc_tool_ack_batches", None)
                 return runtime
             return None
         runtime = deepcopy(dict(current))
         runtime["nvc_function_response_batches"] = []
         runtime["nvc_function_response_floor_generation"] = max(floor, generation)
         runtime.pop("nvc_tool_ack_batch", None)
+        runtime.pop("nvc_tool_ack_batches", None)
         return runtime
 
     def data_plane_context(

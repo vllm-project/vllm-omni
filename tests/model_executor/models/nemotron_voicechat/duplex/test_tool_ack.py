@@ -5,8 +5,12 @@
 
 from __future__ import annotations
 
+import asyncio
+from types import SimpleNamespace
+
 import pytest
 
+from vllm_omni.engine.duplex.config import DuplexSessionConfig
 from vllm_omni.model_executor.models.nemotron_voicechat.duplex.plugin import (
     _MIN_ACK_PAD_TOKENS,
     NemotronVoiceChatDuplexPlugin,
@@ -72,8 +76,30 @@ def test_publishing_a_call_queues_that_tools_phrase() -> None:
     assert batch["generation"] == 1
     assert batch["name"] == "generate_random_number"
     assert batch["tokens"] in ([1, 100, 12, 2], [1, 101, 12, 2])
+    assert updated["nvc_tool_ack_batches"] == [batch]
     # The tokens stay in the runtime: the next call picks from the same table.
     assert updated["nvc_tool_ack_tokens"] == runtime["nvc_tool_ack_tokens"]
+
+
+def test_publishing_two_calls_before_adoption_preserves_both_ack_phrases() -> None:
+    runtime = {
+        "nvc_tool_ack_tokens": {
+            "first_tool": [[1, 100, 12, 2]],
+            "second_tool": [[1, 101, 12, 2]],
+        }
+    }
+    plugin = _plugin()
+    first = plugin.note_published_function_call(runtime, call_id="call_1", history_len=3, name="first_tool")
+    assert first is not None
+    second = plugin.note_published_function_call(first, call_id="call_2", history_len=4, name="second_tool")
+    assert second is not None
+    assert second["nvc_tool_ack_generation"] == 2
+    assert [batch["name"] for batch in second["nvc_tool_ack_batches"]] == ["first_tool", "second_tool"]
+
+    session: dict[str, object] = {}
+    NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, second)
+    assert session["nvc_tool_ack_generation"] == 2
+    assert session["nvc_tool_ack_pending"] == [1, 100, 12, 2, 1, 101, 12, 2]
 
 
 def test_publishing_an_unknown_tool_queues_nothing() -> None:
@@ -106,6 +132,26 @@ def test_sync_rejects_malformed_batches() -> None:
     for bad in ({}, {"generation": 1}, {"generation": 1, "tokens": []}, {"generation": "x", "tokens": [1]}):
         NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, {"nvc_tool_ack_batch": bad})
     assert "nvc_tool_ack_pending" not in session
+
+
+def test_sync_adopts_new_batches_without_replaying_adopted_ones() -> None:
+    session: dict[str, object] = {}
+    first = {"generation": 1, "tokens": [7, 8]}
+    second = {"generation": 2, "tokens": [9, 10]}
+
+    NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, {"nvc_tool_ack_batches": [first, second]})
+    assert session["nvc_tool_ack_generation"] == 2
+    assert session["nvc_tool_ack_pending"] == [7, 8, 9, 10]
+
+    NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, {"nvc_tool_ack_batches": [first, second]})
+    assert session["nvc_tool_ack_pending"] == [7, 8, 9, 10]
+
+    third = {"generation": 3, "tokens": [11]}
+    NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(
+        session, {"nvc_tool_ack_batches": [first, second, third]}
+    )
+    assert session["nvc_tool_ack_generation"] == 3
+    assert session["nvc_tool_ack_pending"] == [7, 8, 9, 10, 11]
 
 
 def _sampler_model(session: dict[str, object]):
@@ -236,3 +282,40 @@ def test_sampler_speaks_the_ack_token_in_place_of_pad() -> None:
     out = model.sample(logits, None)
     # Queue drained: the call is active, so PAD silence returns.
     assert int(out.sampled_token_ids[0, 0].item()) == 12
+
+
+def test_prepare_runtime_config_tokenizes_ack_messages() -> None:
+    plugin = _plugin()
+    plugin.data_plane = SimpleNamespace(configure_runtime=lambda *_args, **_kwargs: None)
+    tokenizer = _Tokenizer()
+    special = {
+        "nvc_text_bos_id": 1,
+        "nvc_text_eos_id": 2,
+        "nvc_text_pad_id": 12,
+    }
+
+    async def tokenizer_runtime(_model_config):
+        return special, tokenizer
+
+    plugin._tokenizer_runtime = tokenizer_runtime
+    config = DuplexSessionConfig(
+        extra_body={
+            "auto_response": True,
+            "realtime_tools": [
+                {
+                    "type": "function",
+                    "name": "generate_random_number",
+                    "ack_messages": ["One moment."],
+                }
+            ],
+        }
+    )
+    runtime = asyncio.run(plugin.prepare_runtime_config(config, model_config=SimpleNamespace(max_model_len=4096)))
+    sequences = runtime["nvc_tool_ack_tokens"]["generate_random_number"]
+    assert len(sequences) == 1
+    tokens = sequences[0]
+    body = tokenizer.encode("One moment.")
+    assert tokens[0] == 1
+    assert tokens[1 : 1 + len(body)] == body
+    assert tokens[-1] == 2
+    assert tokens[1 + len(body) : -1] == [12] * _MIN_ACK_PAD_TOKENS
