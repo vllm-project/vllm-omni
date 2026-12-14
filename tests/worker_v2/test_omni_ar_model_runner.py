@@ -1057,7 +1057,7 @@ def test_async_output_preserves_declared_client_side_channel(monkeypatch):
             "codes": {"audio": torch.arange(4).reshape(4, 1)},
         },
         async_chunk=True,
-        client_multimodal_output_keys=(
+        client_output_keys=(
             "nvc_function_token",
             "nvc_function_response_consumed_generation",
             "nvc_function_fast_path",

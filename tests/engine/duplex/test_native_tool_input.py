@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 
 import pytest
 
+from tests.engine.duplex.test_session_manager import FakeClock
 from tests.engine.duplex.test_session_runner import append_audio, tts_output
 from tests.engine.duplex.test_session_runner_nemotron_voicechat import (
     answer,
@@ -19,6 +20,7 @@ from tests.engine.duplex.test_session_runner_nemotron_voicechat import (
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.engine.duplex import commands
 from vllm_omni.engine.duplex.contracts import ToolCallAbandonReason
+from vllm_omni.engine.duplex.realtime_commands import translate_realtime_command
 from vllm_omni.engine.duplex.session.tool_input import NativeToolInput
 from vllm_omni.model_executor.models.nemotron_voicechat.duplex.input import decode_pcm_f32le
 
@@ -264,3 +266,80 @@ async def test_abandonment_is_applied_before_microphone_can_resume(monkeypatch, 
         else:
             assert h.session.pending_input_bytes == 0
             assert [decode_pcm_f32le(p) for p in submitted_payloads(h)].count(later.audio) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_type", ["input.text.append", "input_text.append", "push_text"])
+async def test_pending_native_tool_rejects_text_at_admission(monkeypatch, event_type):
+    async with buffered(monkeypatch) as h:
+        await h.run(append_audio(samples=1280))
+        call_id, _ = await expose_function_call(h)
+        await h.run(append_audio(samples=1280))
+        submitted = len(h.port.submissions)
+        charged = h.session.pending_input_bytes
+        events = await h.run(translate_realtime_command({"type": event_type, "text": "A later question"}))
+        assert any(getattr(event, "code", None) == "native_text_append_unsupported" for event in events)
+        assert len(h.port.submissions) == submitted
+        assert h.session.pending_input_bytes == charged
+        assert h.runner.tool_calls.record(call_id).is_pending
+        assert not h.session.capabilities.accepts_input_modality("text")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_metadata", [False, True], ids=["no-output", "missing-function-token"])
+async def test_unacknowledged_native_frame_times_out_and_releases_input(monkeypatch, missing_metadata):
+    clock = FakeClock(100.0)
+    async with buffered(monkeypatch, clock=clock) as h:
+        await h.run(append_audio(samples=1280))
+        await h.run(append_audio(samples=1280))
+        if missing_metadata:
+            await deliver(h)
+        assert h.runner.tool_input.inflight
+        assert h.session.pending_input_bytes == 5120
+        clock.advance(59.0)
+        await tick(h)
+        assert not h.runner.closing
+        clock.advance(1.0)
+        await tick(h)
+        assert h.runner.closing
+        assert h.session.pending_input_bytes == 0
+        assert not h.runner.tool_input.commands
+        assert any(getattr(event, "code", None) == "tool_reply_stalled" for event in h.events)
+
+
+@pytest.mark.asyncio
+async def test_completed_frame_gives_the_next_frame_its_own_deadline(monkeypatch):
+    clock = FakeClock(100.0)
+    async with buffered(monkeypatch, clock=clock) as h:
+        await h.run(append_audio(samples=1280))
+        await h.run(append_audio(samples=1280))
+        clock.advance(59.0)
+        await deliver(h, nvc_function_token=[12])
+        await tick(h)
+        assert len(h.port.submissions) == 2
+        clock.advance(1.0)
+        await tick(h)
+        assert not h.runner.closing
+        clock.advance(59.0)
+        await tick(h)
+        assert h.runner.closing
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("override", [None, 0, -1, 7])
+async def test_idle_drain_uses_the_shared_continuation_limit(monkeypatch, override):
+    async with buffered(monkeypatch) as h:
+        await h.run(append_audio(samples=1280))
+        await deliver(h, nvc_function_token=[12])
+        monkeypatch.setattr(h.runner.plugin, "auto_response_max_continuation_units", override)
+        monkeypatch.setattr(h.runner.model, "_AUTO_RESPONSE_MAX_CONTINUATION_UNITS", 3)
+        h.runner.tool_input.last_input_at = 0
+        h.runner.tool_input.deadline = 0
+        if override is not None and override <= 0:
+            with pytest.raises(ValueError, match="must be positive"):
+                await h.runner.tool_input.tick(h.runner.tool_input.generation)
+        else:
+            h.runner.tool_input.idle_units = 3 if override is None else override
+            submitted = len(h.port.submissions)
+            await tick(h)
+            assert len(h.port.submissions) == submitted

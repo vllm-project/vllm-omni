@@ -2376,6 +2376,12 @@ client-clocked scheduling; this queue does not override that clock contract.
 existing admission charges. A model-owned mode selects ordinary input,
 back-to-back silent call generation, a frozen timeline awaiting a result, or
 80 ms silent reply draining. Only one eligible Stage-0 frame is in flight.
+If that frame produces no eligible completion metadata within 60 seconds, the
+session closes with `tool_reply_stalled` and releases retained admission charges.
+This frame deadline does not run while the native timeline is frozen awaiting
+an external tool result. Nemotron does not advertise text input: text appends,
+including the Realtime text-append aliases, are rejected at admission with
+`native_text_append_unsupported` before reaching this queue.
 Tool results and control commands bypass the retained audio queue. EOTR alone
 does not release it: a speech boundary must cover content produced after that
 result, so an older acknowledgement finishing in the codec cannot release
