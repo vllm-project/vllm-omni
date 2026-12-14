@@ -101,8 +101,9 @@ BASE_SHA=$(git merge-base "$TARGET_SHA" "$HEAD_SHA") &&
 git diff --name-only "${BASE_SHA}...${HEAD_SHA}"
 ```
 
-Deepen a shallow checkout if needed to resolve the merge base. Use the
-selected revision for every check, including file reads and test evidence.
+Deepen a shallow checkout if needed to resolve the merge base. Carry these
+SHAs into every check and referenced skill, including steps that assume
+`HEAD` or `origin/main`. Only use test evidence for the selected revision.
 When the heads differ, label both SHAs and keep local-only changes separate.
 Read files with `git show "$HEAD_SHA:<path>"` or use a clean matching checkout.
 Recheck the target and published head before recommending review. If either
