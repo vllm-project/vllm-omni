@@ -65,8 +65,10 @@ def _exclude_talker_static_kernel_op(excluded_op: str) -> None:
 
     legacy_setter = getattr(compiler_interface, "_set_static_kernel_blacklist", None)
     if legacy_setter is None:
-        logger.warning("vLLM-Ascend has no static-kernel blacklist hook for the Talker exclusion %s", excluded_op)
-        return
+        raise RuntimeError(
+            f"Cannot apply MINICPMO_TALKER_STATIC_EXCLUDED_OP={excluded_op}: vLLM-Ascend exposes neither "
+            "static_kernel.STATIC_KERNEL_BLACKLIST nor compiler_interface._set_static_kernel_blacklist"
+        )
 
     def apply_legacy_talker_exclusion(blacklist: list[str]) -> None:
         legacy_setter(list(_talker_blacklist(blacklist, excluded_op)))

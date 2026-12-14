@@ -4,7 +4,7 @@
 
 import asyncio
 from contextlib import nullcontext
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
@@ -127,6 +127,35 @@ def test_thinker_prefill_shapes_share_the_worker_pool(monkeypatch):
 
     pool_handle.assert_called_once_with()
     assert [call.kwargs for call in capture.call_args_list] == [{"pool": pool, "stream": warmup}] * 2
+
+
+@pytest.mark.asyncio
+async def test_talker_prefill_cold_pair_and_timeout_cleanup(tmp_path, monkeypatch):
+    marker = tmp_path / "talker"
+    engine = Mock()
+    engine.model_config.hf_config.tts_config = {"llm_dim": 4}
+    engine.get_tokenizer = AsyncMock(return_value=Mock(encode=Mock(return_value=[1, 2])))
+    engine.default_sampling_params_list = [None, None]
+    limits = []
+
+    async def wait_for(drain, timeout):
+        drain.close()
+        limits.append(timeout)
+        if len(limits) == 3:
+            raise asyncio.TimeoutError
+
+    error = Mock()
+    monkeypatch.setattr(prefill_startup, "asyncio", Mock(wait_for=wait_for, TimeoutError=asyncio.TimeoutError))
+    monkeypatch.setattr(prefill_startup.logger, "error", error)
+    with pytest.raises(asyncio.TimeoutError):
+        await prefill_startup._precapture_talker_prefill(engine, marker)
+
+    assert limits == [180, 180, 30]
+    assert not marker.exists()
+    error.assert_called_once()
+    _, request_id, elapsed, limit = error.call_args.args
+    assert request_id == f"{prefill_graph.TALKER_STARTUP_PREFIX}1-0"
+    assert elapsed >= 0 and limit == 30
 
 
 @pytest.mark.asyncio

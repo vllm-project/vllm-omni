@@ -118,7 +118,16 @@ async def _precapture_talker_prefill(engine, marker):
                     entry_stage_id=1,
                 )
                 started = time.monotonic()
-                await asyncio.wait_for(_drain_prefill(stream), timeout=timeout)
+                try:
+                    await asyncio.wait_for(_drain_prefill(stream), timeout=timeout)
+                except asyncio.TimeoutError:
+                    logger.error(
+                        "[talker-prefill-startup] %s timed out after %.2fs (limit %ds)",
+                        request_id,
+                        time.monotonic() - started,
+                        timeout,
+                    )
+                    raise
                 if index == 0:
                     logger.info("[talker-prefill-startup] %s finished in %.2fs", request_id, time.monotonic() - started)
     finally:

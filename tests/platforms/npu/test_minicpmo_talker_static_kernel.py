@@ -59,11 +59,21 @@ def test_talker_exclusion_uses_ascend_static_kernel_blacklist(monkeypatch, conta
     assert static_kernel.STATIC_KERNEL_BLACKLIST == container(["TopKV2", "ScatterPaKvCache"])
 
 
-def test_talker_exclusion_keeps_legacy_ascend_blacklist_hook(monkeypatch):
+@pytest.fixture
+def legacy_ascend(monkeypatch):
     def legacy_find_spec(name):
         return None if name == "vllm_ascend.compilation.static_kernel" else find_spec(name)
 
     monkeypatch.setattr("importlib.util.find_spec", legacy_find_spec)
+    monkeypatch.delattr(compiler_interface, "_set_static_kernel_blacklist", raising=False)
+
+
+def test_talker_exclusion_requires_a_blacklist_hook(legacy_ascend):
+    with pytest.raises(RuntimeError, match="ScatterPaKvCache.*STATIC_KERNEL_BLACKLIST.*_set_static_kernel_blacklist"):
+        runner_module._exclude_talker_static_kernel_op("ScatterPaKvCache")
+
+
+def test_talker_exclusion_keeps_legacy_ascend_blacklist_hook(monkeypatch, legacy_ascend):
     received: list[list[str]] = []
     monkeypatch.setattr(compiler_interface, "_set_static_kernel_blacklist", received.append, raising=False)
 
