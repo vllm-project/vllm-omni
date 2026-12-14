@@ -65,6 +65,21 @@ COSYVOICE3_PIPELINE = PipelineConfig(
 )
 
 
+COSYVOICE3_AR_ONLY_PIPELINE = replace(
+    COSYVOICE3_PIPELINE,
+    default_deploy_config_name="cosyvoice3_ar_only.yaml",
+    stages=(
+        replace(
+            COSYVOICE3_PIPELINE.stages[0],
+            final_output=True,
+            final_output_type="token",
+            async_chunk_process_next_stage_input_func=None,
+            custom_process_next_stage_input_func=None,
+        ),
+    ),
+)
+
+
 def resolve_cosyvoice3_pipeline(hf_config: PretrainedConfig | None = None) -> PipelineConfig | None:
     """Select a streaming default compatible with the device and runtime.
 

@@ -113,6 +113,7 @@ class OpenAICreateSpeechRequest(BaseModel):
         default=None,
         description="Instructions for voice style/emotion (maps to 'instruct' for Qwen3-TTS)",
     )
+    response_mode: Literal["audio", "token"] = "audio"
     response_format: Literal["wav", "pcm", "flac", "mp3", "opus"] = DEFAULT_AUDIO_FORMAT
     sample_rate: SpeechSampleRate | None = Field(
         default=None,

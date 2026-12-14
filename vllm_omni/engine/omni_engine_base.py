@@ -103,6 +103,9 @@ def _derive_supported_tasks(stage_configs: Sequence[StageConfigType]) -> tuple[s
 
         if "audio" in output_types:
             tasks.add(audio_task)
+        # Speech's token response mode accepts single-stage token pipelines.
+        if len(stage_configs) == 1 and stage.final_output_type == "token":
+            tasks.add("speech")
         if "image" in output_types:
             tasks.add("x2i")
         if "video" in output_types:

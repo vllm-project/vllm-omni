@@ -976,6 +976,13 @@ class CosyVoice3Model(
         # MRv2 separates drafter target layers from Omni-owned auxiliary outputs.
         self.talker.llm.model._set_aux_hidden_state_layers(layers)
 
+    def create_omni_model_state(self, vllm_config, encoder_cache, device):
+        from vllm_omni.model_executor.models.cosyvoice3.model_state import CosyVoice3TalkerModelState
+        from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+
+        state_cls = CosyVoice3TalkerModelState if self.model_stage == "cosyvoice3_talker" else OmniModelState
+        return state_cls(vllm_config, self, encoder_cache, device)
+
     def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
         return (2, 12, 21)
 
