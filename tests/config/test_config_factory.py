@@ -1793,7 +1793,7 @@ class TestDeployConfigLoading:
         )
         extra = deploy.connectors["connector_of_shared_memory"]["extra"]
         assert extra["token2wav_float16"] is True
-        assert extra["micro_batch_size"] == (8 if mode == "turn" else 4)
+        assert extra["micro_batch_size"] == 8
         assert not extra.get("code2wav_bfloat16_attention_cache", False)
         assert config.stage_by_id(2).runtime_config.num_replicas == replicas
         assert [stage.session_mode for stage in stages] == [mode] * 3
@@ -1810,7 +1810,7 @@ class TestDeployConfigLoading:
         }
         assert stages[2].yaml_engine_args["additional_config"] == {
             "generation_min_batch_size": "auto",
-            "generation_max_wait_ms": 25,
+            "generation_max_wait_ms": 12,
             "replica_routing_policy": "reference",
         }
 
@@ -1882,7 +1882,11 @@ stages:
             ("1,0", (143771, 81559), False),
             ("0,1", (143771, 143359), False),
             ("0,1", (143360, 143360), True),
-            ("GPU-b,GPU-a", (143771, 143771), True),
+            (None, (143771, 143771, 81559), False),
+            ("0,1", (143771, 143771, 81559), False),
+            (None, (143771, 143771), True),
+            ("GPU-b,GPU-a", (143771, 143771, 81559), True),
+            ("GPU-a,GPU-c", (143771, 143771, 81559), False),
             ("0", (143771,), False),
             ("", (), False),
             ("0,0", (143771,), False),
@@ -1893,12 +1897,16 @@ stages:
 
         from vllm.third_party import pynvml
 
-        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
+        if visible is None:
+            monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        else:
+            monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
+        monkeypatch.setattr(pynvml, "nvmlDeviceGetCount", lambda: len(memory_mib))
         monkeypatch.setattr(pynvml, "nvmlInit", lambda: None)
         monkeypatch.setattr(pynvml, "nvmlShutdown", lambda: None)
         monkeypatch.setattr(
             "vllm_omni.worker.gpu_memory_utils.get_device_handle",
-            lambda device: {"GPU-a": 0, "GPU-b": 1}.get(device, device),
+            lambda device: {"GPU-a": 0, "GPU-b": 1, "GPU-c": 2}.get(device, device),
         )
         monkeypatch.setattr(pynvml, "nvmlDeviceGetMemoryInfo", lambda i: SimpleNamespace(total=memory_mib[i] * 1024**2))
         deploy = _apply_platform_overrides(load_deploy_config(_DEPLOY_DIR / "qwen3_omni_moe.yaml"), "cuda")

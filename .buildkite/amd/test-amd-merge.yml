@@ -846,8 +846,7 @@ steps:
           -m 'advanced_model and rocm and MI325 and not nvidia_only'
           --run-level 'advanced_model'
 
-    # CUDA MERGE "Omni · Qwen3-Omni Test" Thinking cases. Long-audio analysis
-    # returns no text on MI300 and stays CUDA-only for now.
+    # CUDA MERGE "Omni · Qwen3-Omni Test" Thinking cases.
     - label: "MERGE · Qwen3-Omni Thinking · 2-GPU"
       agent_pool: mi300_2
       depends_on: amd-build
@@ -862,7 +861,7 @@ steps:
       commands:
         - >-
           bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-          2 4 60m rocm-qwen3-omni-thinking-merge
+          2 5 60m rocm-qwen3-omni-thinking-merge
           tests/e2e/online_serving/test_qwen3_omni_thinking.py
           -m 'advanced_model and rocm and MI325 and cards_2 and not nvidia_only'
 
@@ -1265,8 +1264,8 @@ steps:
 
 - group: ":test_tube: ROCm minicpmo-duplex-parity MERGE"
   steps:
-    # CUDA MERGE runs these MiniCPM-o 4.5 duplex, window and reference-audio
-    # cases on H100. The other MERGE MiniCPM-o steps own the remaining nodes.
+    # CUDA MERGE runs these MiniCPM-o 4.5 duplex, window, reference-audio and
+    # Talker DSpark cases on H100. The other MERGE MiniCPM-o steps own the remaining nodes.
     - label: "MERGE · MiniCPM-o 4.5 Duplex Parity"
       agent_pool: mi300_1
       depends_on: amd-build
@@ -1280,7 +1279,7 @@ steps:
       commands:
         - >-
           bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-          1 28 75m rocm-merge-minicpmo-duplex-parity
+          1 29 75m rocm-merge-minicpmo-duplex-parity
           tests/e2e/online_serving/test_minicpmo_4_5.py
           tests/e2e/online_serving/test_minicpmo_4_5_duplex.py
           tests/e2e/online_serving/test_minicpmo_4_5_duplex_concurrency.py
@@ -1291,7 +1290,8 @@ steps:
           or text_only_response_create or video_only_units or thinker_only_recall
           or window_buffered_flush or with_default_reference or with_reference_audio
           or immediate_recall_after_interrupt or overlapping_turns
-          or new_session_during_long_response or answers_image_chat_from_the_image'
+          or new_session_during_long_response or answers_image_chat_from_the_image
+          or talker_dspark'
 
 - group: ":test_tube: ROCm minicpmo-duplex-window MERGE"
   steps:
