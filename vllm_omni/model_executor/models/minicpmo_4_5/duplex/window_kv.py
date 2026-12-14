@@ -705,6 +705,7 @@ def _aligned_span_gaps(
     computed: int,
     projected: int,
     low: int,
+    high: int,
     block_size: int,
 ) -> list[tuple[int, int]]:
     """Keep the dual span selection, but start the recent tail on a whole unit.
@@ -764,7 +765,11 @@ def _aligned_span_gaps(
         head = (prefix, starts[1])
         tail = end
     kept = _fit_spans(spans, BUDGET, head)
-    return _gaps_from_kept(kept, int(prefix), tail)
+    aligned = _gaps_from_kept(kept, int(prefix), tail)
+    # Earlier runs can consume more than the slack between the watermarks.
+    if projected - sum(b - a for a, b in aligned) > high:
+        return dual
+    return aligned
 
 
 class MiniCPMO45DuplexWindowPolicy:
@@ -952,6 +957,7 @@ class MiniCPMO45SchedulerWindowPolicy:
                     computed=session.num_computed_tokens,
                     projected=projected,
                     low=window["basic_window_low_tokens"],
+                    high=window["basic_window_high_tokens"],
                     block_size=block_size,
                 )
                 if not gaps:

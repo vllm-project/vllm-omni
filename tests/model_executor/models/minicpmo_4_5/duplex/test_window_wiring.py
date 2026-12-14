@@ -1687,7 +1687,7 @@ def test_dual_span_extends_opening_only_before_any_units_are_removed(monkeypatch
             unit["input_seq"] += 10
     # Two 400-token runs. Extending the first makes the second exceed the budget.
     monkeypatch.setattr(dual_span, "choose_gaps", lambda *args: [(0, 100), (500, 900), (1300, 2900)])
-    gaps = _aligned_span_gaps(None, units, prefix=0, computed=8000, projected=8100, low=6000, block_size=1)
+    gaps = _aligned_span_gaps(None, units, prefix=0, computed=8000, projected=8100, low=6000, high=8000, block_size=1)
     expected = [(500, 2900)] if first_trim else [(0, 100), (500, 900), (1300, 2100)]
     assert gaps == expected
 
@@ -1711,3 +1711,17 @@ def test_span_observation_preserves_the_other_modality_on_decode_failure():
     observed, energy = _span_observation({**payload, "video_frames": [frame], "audio": "!"})
     assert observed == bytes([255, 0, 0]) * 256
     assert energy == 0.0
+
+
+def test_dual_span_falls_back_when_aligned_tail_exceeds_high_watermark():
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import _aligned_span_gaps
+
+    units = [{"length": 128, "input_seq": i + 2, "score": float(1 <= i <= 3)} for i in range(64)]
+    units[0]["input_seq"] = 1  # Unit 2 was evicted on a previous trim.
+    basic = PositionReanchor(delta=384, moved_from=400, sink_blocks=1)
+    gaps = _aligned_span_gaps(
+        basic, units, prefix=16, computed=8208, projected=8336, low=8000, high=8100, block_size=16
+    )
+    # Aligning at 400 drops only [16, 144), leaving 8208 tokens.
+    assert gaps == [(16, 144), (528, 784)]
+    assert 8336 - sum(b - a for a, b in gaps) <= 8100
