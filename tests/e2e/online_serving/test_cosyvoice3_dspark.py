@@ -20,7 +20,7 @@ from tests.helpers.stage_config import get_deploy_config_path, modify_stage_conf
 from vllm_omni.transformers_utils.repo_utils import hf_api
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
-pytestmark = [pytest.mark.slow, pytest.mark.tts]
+pytestmark = [pytest.mark.advanced_model, pytest.mark.tts, pytest.mark.slow]
 
 _MODEL = "FunAudioLLM/Fun-CosyVoice3-0.5B-2512"
 _DRAFT = "yuekai/cosyvoice3_llm_dspark"

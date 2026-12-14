@@ -21,7 +21,7 @@ from vllm_omni.platforms import current_omni_platform
 
 MODEL = os.environ.get("VLLM_TEST_MINIMAX_H3_MODEL", "MiniMaxAI/MiniMax-H3")
 UPSCALER = os.environ.get("VLLM_TEST_MINIMAX_H3_LATENT_UPSCALER")
-pytestmark = [pytest.mark.slow, pytest.mark.diffusion]
+pytestmark = [pytest.mark.advanced_model, pytest.mark.slow, pytest.mark.diffusion]
 
 @pytest.fixture(scope="module")
 def omni_server(request: pytest.FixtureRequest, run_level: str):

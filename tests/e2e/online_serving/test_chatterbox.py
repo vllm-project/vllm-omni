@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Chatterbox speech serving through the shared TTS test client.
 
-Real-weight cases, including the built-in voice smoke, are ``slow`` and
-run from CUDA weekly E2E.
+Ready keeps ``test_text_to_audio_001`` on ``core_model``. The real-weight
+cases are ``slow`` and run from CUDA weekly E2E.
 """
 
 import json
@@ -32,6 +32,7 @@ SERVERS = [
 ]
 
 
+@pytest.mark.core_model
 @pytest.mark.slow
 @pytest.mark.tts
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)

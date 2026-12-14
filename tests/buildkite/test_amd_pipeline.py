@@ -297,51 +297,89 @@ def test_qwen_image_21_docs_run_the_three_one_card_examples() -> None:
 
 
 def test_qwen_image_merge_smoke_is_one_blocking_sdpa_job() -> None:
-    """Original Qwen-Image leaves Merge. Weekly loads it with SDPA at full_model."""
-    assert _steps_selecting_node(AMD_MERGE_PIPELINE, QWEN_IMAGE_SMOKE_NODE) == []
-    weekly = [
-        step
-        for step in _walk_steps(_load_yaml(AMD_WEEKLY_PIPELINE)["steps"])
-        if any(
-            "test_qwen_image.py::test_text_to_image_001[default]" in command
-            and "full_model" in command
-            for command in step.get("commands", [])
-        )
-    ]
-    assert len(weekly) == 1
-    step = weekly[0]
+    """MERGE runs the default node with SDPA. Nightly keeps the AITER smoke."""
+    step = _find_step("MERGE · Qwen-Image Online Smoke", AMD_MERGE_PIPELINE)
     command = "\n".join(step["commands"])
-    assert step["grade"] == "Blocking"
+
     assert step["agent_pool"] == "mi300_1"
-    assert "DIFFUSION_ATTENTION_BACKEND" in step.get("env", {})
-    assert step["env"]["DIFFUSION_ATTENTION_BACKEND"] == "TORCH_SDPA"
-    assert "VLLM_ROCM_USE_AITER" not in command
+    assert step["mirror_hardwares"] == ["amdproduction"]
+    assert step["grade"] == "Blocking"
+    assert step["timeout_in_minutes"] == 60
+    assert step["artifact_paths"] == ["artifacts/rocm-qwen-image-merge/**/*"]
+    assert "source_file_dependencies" not in step
+    assert "export DIFFUSION_ATTENTION_BACKEND=TORCH_SDPA" in step["commands"]
+    assert "VLLM_ROCM_USE_AITER=1" not in command
+    assert "AITER_JIT_DIR" not in command
+    assert QWEN_IMAGE_SMOKE_NODE in command
     assert "slow and diffusion and rocm and MI325 and cards_1" in command
-    assert "advanced_model" not in command
-    assert "core_model" not in command
+    assert "--run-level advanced_model" in command
+    assert "full_model" not in command
+    assert "Expected exactly one executed Qwen-Image MERGE test" in command
+    assert "timeout --signal=TERM --kill-after=2m 45m" in command
 
 
 QWEN_IMAGE_BATCH_NODE = "tests/e2e/online_serving/test_qwen_image.py::test_batch_001[default]"
+_QWEN_IMAGE_BATCH_READY_MARKER = "slow and diffusion and rocm and MI325 and cards_1"
+_QWEN_IMAGE_BATCH_MERGE_MARKER = "slow and diffusion and rocm and MI325 and cards_1"
 
 
 def test_qwen_image_batch_is_core_on_ready_and_advanced_on_merge() -> None:
-    """The batch node is slow and is no longer selected by Ready or Merge."""
-    assert _steps_selecting_node(AMD_READY_PIPELINE, QWEN_IMAGE_BATCH_NODE) == []
-    assert _steps_selecting_node(AMD_MERGE_PIPELINE, QWEN_IMAGE_BATCH_NODE) == []
+    """READY runs the batch node at core_model depth. MERGE runs it at advanced_model depth.
+
+    Both jobs select the same ``slow`` mark. The single-request MERGE smoke stays.
+    Nightly does not gain this node. Step and command timeouts are copied from that
+    smoke, not measured here.
+    """
+    ready = _find_step("READY · Qwen-Image Batch", AMD_READY_PIPELINE)
+    merge = _find_step("MERGE · Qwen-Image Batch", AMD_MERGE_PIPELINE)
+    smoke = _find_step("MERGE · Qwen-Image Online Smoke", AMD_MERGE_PIPELINE)
+    ready_command = "\n".join(ready["commands"])
+    merge_command = "\n".join(merge["commands"])
     source = Path("tests/e2e/online_serving/test_qwen_image.py").read_text(encoding="utf-8")
     batch_head = source.split("def test_batch_001", 1)[0].rsplit("@pytest.mark.slow", 1)[1]
-    assert "pytest.mark.core_model" not in batch_head
-    assert "pytest.mark.advanced_model" not in batch_head
-    weekly = [
-        step
-        for step in _walk_steps(_load_yaml(AMD_WEEKLY_PIPELINE)["steps"])
-        if any("test_qwen_image.py::test_batch_001[default]" in command for command in step.get("commands", []))
-    ]
-    assert weekly
-    assert any("full_model" in "\n".join(step["commands"]) for step in weekly)
+
+    for step, command, marker, artifact, message in (
+        (
+            ready,
+            ready_command,
+            _QWEN_IMAGE_BATCH_READY_MARKER,
+            "artifacts/rocm-qwen-image-batch-ready/**/*",
+            "Expected exactly one executed Qwen-Image READY batch test",
+        ),
+        (
+            merge,
+            merge_command,
+            _QWEN_IMAGE_BATCH_MERGE_MARKER,
+            "artifacts/rocm-qwen-image-batch-merge/**/*",
+            "Expected exactly one executed Qwen-Image MERGE batch test",
+        ),
+    ):
+        assert step["agent_pool"] == "mi300_1"
+        assert step["mirror_hardwares"] == ["amdproduction"]
+        assert step["depends_on"] == "amd-build"
+        assert step["grade"] == "Blocking"
+        assert step["timeout_in_minutes"] == 60
+        assert "retry" not in step
+        assert step["artifact_paths"] == [artifact]
+        assert "source_file_dependencies" not in step
+        assert "export DIFFUSION_ATTENTION_BACKEND=TORCH_SDPA" in step["commands"]
+        assert "VLLM_ROCM_USE_AITER=1" not in command
+        assert "AITER_JIT_DIR" not in command
+        assert command.count(QWEN_IMAGE_BATCH_NODE) == 2
+        assert QWEN_IMAGE_SMOKE_NODE not in command
+        assert _marker_expressions(step) == [marker, marker]
+        assert "full_model" not in command
+        assert message in command
+        assert "timeout --signal=TERM --kill-after=2m 45m" in command
+
+    assert "--run-level core_model" in ready_command
+    assert "--run-level advanced_model" not in ready_command
+    assert "--run-level advanced_model" in merge_command
+    assert "--run-level core_model" not in merge_command
     assert "@pytest.mark.core_model" not in source
     assert "@pytest.mark.advanced_model" not in source
     assert "@pytest.mark.full_model" not in source
+    assert QWEN_IMAGE_BATCH_NODE not in "\n".join(smoke["commands"])
     assert _steps_selecting_node(AMD_NIGHTLY_PIPELINE, QWEN_IMAGE_BATCH_NODE) == []
     assert "SINGLE_CARD_FEATURE_MARKS" in batch_head
     assert "DEFAULT_SMOKE_MARKS" not in batch_head
@@ -848,6 +886,20 @@ _ROCM_MIGRATED_AMD_GPU_JOBS = (
         "advanced_model and rocm and MI325 and cards_1 and not nvidia_only",
     ),
     (
+        "Diffusion · Wan22 Offline Test",
+        AMD_MERGE_PIPELINE,
+        "Blocking",
+        2,
+        "advanced_model and rocm and MI325 and cards_1 and diffusion and not nvidia_only",
+    ),
+    (
+        "Diffusion · Wan22 Online Test",
+        AMD_MERGE_PIPELINE,
+        "Blocking",
+        1,
+        "advanced_model and rocm and MI325 and cards_1 and diffusion and not nvidia_only",
+    ),
+    (
         "Omni Model Test Qwen3-Omni",
         AMD_MERGE_PIPELINE,
         "Blocking",
@@ -1202,7 +1254,7 @@ def test_qwen3_tts_base_preserves_advanced_model_arguments() -> None:
 @pytest.mark.parametrize(
     ("label", "pipeline_path", "timeout_minutes"),
     [
-        ("Qwen3-TTS Eager Decoder Warmup", AMD_READY_PIPELINE, None),
+        ("Qwen3-TTS E2E Test", AMD_READY_PIPELINE, None),
         ("Qwen3-TTS Base E2E Test", AMD_MERGE_PIPELINE, 60),
     ],
     ids=["ready", "merge"],
@@ -1441,26 +1493,14 @@ def test_stable_audio_layerwise_merge_owner_is_removed() -> None:
 
 
 def test_cosyvoice_ready_smoke_uses_sdpa() -> None:
-    ready_text = AMD_READY_PIPELINE.read_text(encoding="utf-8")
-    assert "test_voice_clone_zh_002" not in ready_text
-    assert "test_cosyvoice3_dspark.py" not in ready_text
-    weekly = [
-        step
-        for step in _walk_steps(_load_yaml(AMD_WEEKLY_PIPELINE)["steps"])
-        if any("test_cosyvoice3_tts_expansion.py" in command for command in step.get("commands", []))
-    ]
-    assert weekly
-    assert any("slow" in "\n".join(step["commands"]) for step in weekly)
-    dspark = [
-        step
-        for step in _walk_steps(_load_yaml(AMD_WEEKLY_PIPELINE)["steps"])
-        if any("test_cosyvoice3_dspark.py" in command for command in step.get("commands", []))
-    ]
-    assert len(dspark) == 1
-    dspark_command = "\n".join(dspark[0]["commands"])
-    assert "test_cosyvoice3_tts_expansion.py" in dspark_command
-    assert "slow" in dspark_command
-    assert "full_model" in dspark_command
+    step = _find_step("CosyVoice3-TTS E2E Smoke (SDPA)", AMD_READY_PIPELINE)
+
+    assert step["grade"] == "Blocking"
+    assert step["retry"] == {"automatic": [{"exit_status": 134, "limit": 1}]}
+    assert "export DIFFUSION_ATTENTION_BACKEND=TORCH_SDPA" in step["commands"]
+
+    pytest_command = next(command for command in step["commands"] if "pytest" in command)
+    assert "tests/e2e/online_serving/test_cosyvoice3_tts_expansion.py::test_voice_clone_zh_002" in pytest_command
 
 
 def test_cosyvoice_full_default_backend_suite_runs_nightly() -> None:
@@ -2633,7 +2673,7 @@ _QWEN_IMAGE_WEEKLY_JOBS = (
         "1",
         "1",
         "105m",
-        240,
+        120,
         "rocm-qwen-image-merged-lora-weekly",
         "slow and diffusion and rocm and MI325 and cards_1",
         "core_model",
@@ -2694,7 +2734,7 @@ def test_qwen_image_weekly_jobs_are_exact_blocking_owners() -> None:
         assert step["env"]["VLLM_ROCM_USE_AITER"] == "0"
         assert step["env"]["DIFFUSION_ATTENTION_BACKEND"] == "TORCH_SDPA"
         assert step["env"].get("ROCM_DIFFUSION_RUN_LEVEL", "full_model") == run_level
-        assert step["artifact_paths"][0] == f"artifacts/{artifact_name}/**/*"
+        assert step["artifact_paths"] == [f"artifacts/{artifact_name}/**/*"]
         assert "retry" not in step
 
         command = next(command for command in step["commands"] if runner in command)
@@ -3733,7 +3773,7 @@ _WAN21_VACE_WEEKLY_JOBS = (
         "1",
         "2",
         "105m",
-        360,
+        120,
         "rocm-wan-vace-weekly-1gpu",
         (
             "tests/e2e/online_serving/test_wan_2_1_vace_expansion.py::test_wan_2_1_vace[single_card_cpu_offload]",
@@ -3856,23 +3896,12 @@ def test_wan21_vace_weekly_has_two_exact_blocking_rocm_jobs() -> None:
         assert step["depends_on"] == "amd-build"
         assert step["mirror_hardwares"] == ["amdproduction"]
         assert step["timeout_in_minutes"] == step_timeout
+        assert step["source_file_dependencies"] == "diffusion_wan2_1_vace_weekly"
+        assert step["artifact_paths"] == [f"artifacts/{artifact_name}/**/*"]
         assert "retry" not in step
-        if label == "Wan2.1 VACE · 1-GPU":
-            assert step["source_file_dependencies"] == [
-                "diffusion_wan2_1_vace_weekly",
-                "diffusion_wan22_function",
-            ]
-            assert step["artifact_paths"][0] == f"artifacts/{artifact_name}/**/*"
-            wan22 = next(command for command in step["commands"] if "test_wan22_t2v.py" in command)
-            assert "1 3 220m rocm-wan22-t2v-weekly-1gpu" in wan22
-            assert "ROCM_DIFFUSION_RUN_LEVEL=full_model" in wan22
-            assert "slow and diffusion and rocm and MI325 and cards_1" in wan22
-            command = next(command for command in step["commands"] if "test_wan_2_1_vace" in command)
-        else:
-            assert step["source_file_dependencies"] == "diffusion_wan2_1_vace_weekly"
-            assert step["artifact_paths"] == [f"artifacts/{artifact_name}/**/*"]
-            assert len(step["commands"]) == 1
-            command = step["commands"][0]
+
+        assert len(step["commands"]) == 1
+        command = step["commands"][0]
         assert "-m rocm" not in command
         tokens = split(command)
         runner_index = tokens.index(runner)
@@ -3990,29 +4019,23 @@ def test_weekly_tts_jobs_match_cuda_files_on_rocm() -> None:
 
     jobs = {
         "CosyVoice3 offline and online · 1-GPU": {
-            "timeout": 240,
-            "test_timeout": 210,
-            "count": 6,
+            "timeout": 180,
+            "test_timeout": 150,
+            "count": 5,
             "artifact_name": "rocm-cosyvoice3-weekly",
             "dependency": "tts_cosyvoice3_function",
             "files": (
                 "tests/e2e/offline_inference/test_cosyvoice3_expansion.py",
                 "tests/e2e/online_serving/test_cosyvoice3_tts_expansion.py",
-                "tests/e2e/online_serving/test_cosyvoice3_dspark.py",
             ),
         },
         "Qwen3-TTS word timestamps · 1-GPU": {
-            "timeout": 560,
-            "test_timeout": 530,
-            "count": 13,
+            "timeout": 120,
+            "test_timeout": 90,
+            "count": 3,
             "artifact_name": "rocm-qwen3-tts-word-timestamps-weekly",
             "dependency": "tts_qwen3_tts_function",
-            "files": (
-                "tests/e2e/online_serving/test_qwen3_tts_word_timestamps.py",
-                "tests/e2e/online_serving/test_qwen3_tts_customvoice.py",
-                "tests/e2e/offline_inference/test_qwen3_tts_customvoice.py",
-                "tests/e2e/features/prefill_phase/test_chunked_prefill_tail.py",
-            ),
+            "files": ("tests/e2e/online_serving/test_qwen3_tts_word_timestamps.py",),
         },
         "VoxCPM2 TTS · 1-GPU": {
             "timeout": 180,
@@ -5911,26 +5934,37 @@ def test_minicpmo_ready_core_model_cases_declare_mi325() -> None:
             assert '"rocm": "MI325"' in head[-300:]
 
 
+_WAN22_READY_MARKER = "core_model and diffusion and rocm and MI325 and cards_1"
+_WAN22_READY_NODE = "tests/e2e/online_serving/test_wan22_t2v.py::test_text_to_video_001[default0]"
+
+
 def test_wan22_ready_fail_closes_on_the_one_card_rocm_node() -> None:
-    """Wan2.2 T2V-A14B leaves Ready and Merge. Weekly selects the slow cases."""
-    online = Path("tests/e2e/online_serving/test_wan22_t2v.py").read_text(encoding="utf-8")
-    assert "pytest.mark.slow" in online
-    for pipeline in (AMD_READY_PIPELINE, AMD_MERGE_PIPELINE):
-        text = pipeline.read_text(encoding="utf-8")
-        assert "test_wan22_t2v.py" not in text
-    weekly = [
-        step
-        for step in _walk_steps(_load_yaml(AMD_WEEKLY_PIPELINE)["steps"])
-        if any("test_wan22_t2v.py" in command and "full_model" in command for command in step.get("commands", []))
-    ]
-    assert len(weekly) == 1
-    command = "\n".join(weekly[0]["commands"])
-    assert "slow" in command
-    assert "full_model" in command
-    assert "core_model" not in command
+    """READY keeps the blocking 40-minute Wan2.2 job and rejects the NPU param.
+
+    Both params use id ``default``. Pytest 9 names them ``default0`` (CUDA/ROCm,
+    one card) and ``default1`` (NPU, two cards) in source order.
+    """
+    step = _find_step("Diffusion · Wan22 Test", AMD_READY_PIPELINE)
+    command = "\n".join(step["commands"])
+
+    assert step["agent_pool"] == "mi300_1"
+    assert step["mirror_hardwares"] == ["amdproduction"]
+    assert step["grade"] == "Blocking"
+    assert "timeout_in_minutes" not in step
+    assert "timeout 40m" in command
+    assert _marker_expressions(step) == [_WAN22_READY_MARKER, _WAN22_READY_MARKER]
+    assert command.count('--run-level "core_model"') == 2
     assert "advanced_model" not in command
-    assert weekly[0]["grade"] == "Blocking"
+    assert command.count(_WAN22_READY_NODE) == 1
+    assert "test_text_to_video_001[default1]" not in command
     assert "default1" not in command
+    assert "diff -u /tmp/wan22-ready-expected.txt /tmp/wan22-ready-collected.txt" in command
+
+    merge_online = _find_step("Diffusion · Wan22 Online Test", AMD_MERGE_PIPELINE)
+    merge_markers = _marker_expressions(merge_online)
+    assert merge_markers
+    assert all("advanced_model" in marker and "core_model" not in marker for marker in merge_markers)
+    assert "tests/e2e/online_serving/test_wan22_t2v.py" in "\n".join(merge_online["commands"])
 
 
 _ENGINE_ABORT_READY_MARKER = "core_model and omni and rocm and MI325 and cards_1"
@@ -5952,28 +5986,44 @@ def test_engine_abort_ready_pins_the_mi325_node() -> None:
     assert "diff -u /tmp/engine-abort-ready-expected.txt" in command
 
 
+_QWEN3_TTS_READY_MARKER = "core_model and tts and rocm and MI325 and cards_1"
+_QWEN3_TTS_READY_NODES = (
+    "tests/e2e/online_serving/test_qwen3_tts_customvoice.py::test_cached_predictor_streaming_audio[omni_server0]",
+    "tests/e2e/online_serving/test_qwen3_tts_customvoice.py::test_default_cuda_graph_startup[async_chunk]",
+    "tests/e2e/online_serving/test_qwen3_tts_customvoice.py::test_text_to_audio_001[async_chunk]",
+    "tests/e2e/online_serving/test_qwen3_tts_customvoice.py::test_text_to_audio_002[async_chunk]",
+    "tests/e2e/online_serving/test_qwen3_tts_customvoice.py::test_run_stage_chain_returns_speech[omni_server0]",
+    "tests/e2e/online_serving/test_qwen3_tts_customvoice.py::"
+    "test_run_rejects_edited_stage_input_and_keeps_serving[edit0-omni_server0]",
+    "tests/e2e/online_serving/test_qwen3_tts_customvoice.py::"
+    "test_run_rejects_edited_stage_input_and_keeps_serving[edit1-omni_server0]",
+    "tests/e2e/online_serving/test_qwen3_tts_customvoice.py::test_run_stage_chain_across_single_stage_servers",
+)
 _QWEN3_TTS_CUSTOMVOICE = Path("tests/e2e/online_serving/test_qwen3_tts_customvoice.py")
 
 
 def test_qwen3_tts_ready_pins_selected_customvoice_core_nodes() -> None:
-    """CustomVoice leaves Ready. Weekly collects the slow ROCm cases."""
+    """READY fail-closes on the existing one-card CustomVoice core cases."""
+    step = _find_step("Qwen3-TTS E2E Test", AMD_READY_PIPELINE)
+    command = "\n".join(step["commands"])
     source = _QWEN3_TTS_CUSTOMVOICE.read_text(encoding="utf-8")
-    assert "pytest.mark.slow" in source
-    assert source.count('"rocm": "MI325"') == 7
-    assert "test_qwen3_tts_customvoice.py" not in AMD_READY_PIPELINE.read_text(encoding="utf-8")
-    weekly = [
-        step
-        for step in _walk_steps(_load_yaml(AMD_WEEKLY_PIPELINE)["steps"])
-        if any("test_qwen3_tts_customvoice.py" in command for command in step.get("commands", []))
+
+    assert step["grade"] == "Blocking"
+    assert "timeout 50m" in command
+    assert _marker_expressions(step) == [
+        _QWEN3_TTS_READY_MARKER,
+        _QWEN3_TTS_READY_MARKER,
+        "core_model and rocm and cards_1",
+        "core_model and rocm and cards_1",
     ]
-    assert len(weekly) == 1
-    command = "\n".join(weekly[0]["commands"])
-    assert "test_chunked_prefill_tail.py" in command
-    assert "ROCM_E2E_LEVEL_MARKER=slow" in command
-    assert "full_model" in command
-    assert weekly[0]["grade"] == "Blocking"
+    for node in _QWEN3_TTS_READY_NODES:
+        assert command.count(node) == 1
+    assert "diff -u /tmp/qwen3-tts-ready-expected.txt" in command
+    assert source.count('"rocm": "MI325"') == 7
 
 
+_CUSTOMVOICE_MERGE_LABEL = "Qwen3-TTS CustomVoice E2E Test · Shard %N/%t"
+_CUSTOMVOICE_QUARANTINE_LABEL = "Qwen3-TTS CustomVoice async_chunk Test (quarantined)"
 _CUSTOMVOICE_MERGE_NODES = (
     "tests/e2e/online_serving/test_qwen3_tts_customvoice.py::test_default_cuda_graph_startup[async_chunk]",
     "tests/e2e/online_serving/test_qwen3_tts_customvoice.py::test_text_to_audio_002[async_chunk]",
@@ -5983,15 +6033,44 @@ _CUSTOMVOICE_MERGE_NODES = (
 
 
 def test_customvoice_merge_restores_async_chunk_to_the_blocking_shard() -> None:
-    """CustomVoice leaves Merge. The speech helper still transcribes at full_model."""
-    merge_text = AMD_MERGE_PIPELINE.read_text(encoding="utf-8")
-    for node in _CUSTOMVOICE_MERGE_NODES:
-        assert node not in merge_text
-    assert "test_chunked_prefill_tail" not in merge_text
+    """The async_chunk speech node is the fourth blocking MERGE shard.
+
+    The command leaves five minutes for Buildkite cleanup and fails closed if
+    the selected node does not execute. The speech helper still transcribes at
+    advanced_model.
+    """
+    step = _find_step(_CUSTOMVOICE_MERGE_LABEL, AMD_MERGE_PIPELINE)
+    command = "\n".join(step["commands"])
+    pipeline = _load_yaml(AMD_MERGE_PIPELINE)
+    labels = [item.get("label") for item in _walk_steps(pipeline["steps"])]
     source = _QWEN3_TTS_CUSTOMVOICE.read_text(encoding="utf-8")
     function = source.split("def test_text_to_audio_001", 1)[1].split("\ndef ", 1)[0]
     assertions = Path("tests/helpers/assertions.py").read_text(encoding="utf-8")
     speech = assertions.split("def assert_audio_speech_response", 1)[1].split("\ndef ", 1)[0]
+    body = command.split("TESTS=(", 1)[1].split(")", 1)[0]
+    quoted = tuple(re.findall(r'"(tests/[^"]+)"', body))
+
+    assert step["agent_pool"] == "mi300_1"
+    assert step["mirror_hardwares"] == ["amdproduction"]
+    assert step["depends_on"] == "amd-build"
+    assert step["grade"] == "Blocking"
+    assert step["parallelism"] == 4
+    assert step["timeout_in_minutes"] == 80
+    assert step["artifact_paths"] == ["artifacts/rocm-qwen3-tts-customvoice-merge/**/*"]
+    assert "retry" not in step
+    assert "timeout --signal=TERM --kill-after=2m 75m" in command
+    assert "timeout --signal=TERM --kill-after=2m 80m" not in command
+    assert _marker_expressions(step) == ["advanced_model"]
+    assert command.count('--run-level "advanced_model"') == 1
+    assert "--junitxml=" in command
+    assert "pytest-summary.txt" in command
+    assert "Expected exactly one executed Qwen3-TTS CustomVoice MERGE test" in command
+    assert quoted == _CUSTOMVOICE_MERGE_NODES
+    for node in _CUSTOMVOICE_MERGE_NODES:
+        assert command.count(node) == 1
+        assert AMD_MERGE_PIPELINE.read_text(encoding="utf-8").count(node) == 1
+    assert _CUSTOMVOICE_QUARANTINE_LABEL not in labels
+    assert "test_chunked_prefill_tail" not in command
     assert "send_audio_speech_request(request_config, request_num=get_max_batch_size())" in function
     assert "pytest.skip" not in function
     assert 'run_level in {"advanced_model", "full_model"}' in speech
@@ -6751,6 +6830,7 @@ def test_weekly_final_diffusion_parity_qualifiers_are_blocking() -> None:
         "Bagel online · 2-GPU",
         "Bagel multi-replica · 4-GPU",
     }
+    assert len(steps) == 76
     assert len(promoted_labels) == 13
     assert {step["label"] for step in steps if step["label"] in promoted_labels} == promoted_labels
     assert all(step["grade"] == "Blocking" for step in steps)
@@ -6927,6 +7007,16 @@ class _JunitGuardJob:
             job_id_prefix="minicpmo-ready-duplex-guard",
             pipeline_path=AMD_READY_PIPELINE,
             command_fragment='pytest -s -v "$${nodes[@]}"',
+        ),
+        _JunitGuardJob(
+            expected_tests=1,
+            step_label=_CUSTOMVOICE_MERGE_LABEL,
+            expected_message="Expected exactly one executed Qwen3-TTS CustomVoice MERGE test",
+            artifact_env="ROCM_QWEN3_TTS_CUSTOMVOICE_MERGE_ARTIFACT_DIR",
+            job_id_prefix="customvoice-merge-guard",
+            pipeline_path=AMD_MERGE_PIPELINE,
+            command_fragment='pytest -s -v -ra "$$TEST"',
+            extra_env={"BUILDKITE_PARALLEL_JOB": "3"},
         ),
         _JunitGuardJob(
             expected_tests=1,
