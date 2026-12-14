@@ -326,7 +326,11 @@ def _minicpm_direct_projection(source: dict, deploy: dict, target: dict, expecte
             f"MiniCPM source stage topology changed: devices={devices} replicas={replicas} speculation={speculation}"
         )
     if layout == "h100-session":
-        if target != {"config_cls": "MiniCPMODuplexPipelineConfig", "model_path": server["model"]}:
+        if target != {
+            "config_cls": "MiniCPMODuplexPipelineConfig",
+            "model_path": server["model"],
+            "max_sessions": updates["duplex_session.max_sessions"],
+        }:
             raise ValueError("MiniCPM native Session deployment changed")
     elif layout == "h100-replica2":
         if (

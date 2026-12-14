@@ -2,3 +2,4 @@
 # Use the same single-GPU topology as sgl-omni serve --variant session.
 config_cls: MiniCPMODuplexPipelineConfig
 model_path: openbmb/MiniCPM-o-4_5
+max_sessions: 8
