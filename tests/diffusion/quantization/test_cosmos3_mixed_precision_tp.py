@@ -17,7 +17,7 @@ import torch.nn.functional as F
 
 from tests.helpers.mark import hardware_marks
 
-pytestmark = [pytest.mark.full_model, pytest.mark.diffusion]
+pytestmark = [pytest.mark.diffusion]
 
 
 TOPOLOGIES = [
@@ -367,8 +367,15 @@ def _hardware_marks(backend: str | None, num_cards: int) -> list:
     if backend == "flashinfer_cutedsl":
         return hardware_marks(res={"cuda": "B200"}, num_cards=num_cards)
     if num_cards == 1:
-        return hardware_marks(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=num_cards)
+        return hardware_marks(res={"cuda": ["L4", "H100", "B200"], "rocm": "MI325"}, num_cards=num_cards)
     return hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=num_cards)
+
+
+def _level_and_hardware_marks(backend: str | None, num_cards: int) -> list:
+    # Single-GPU Cosmos3 operator cases run in CUDA Ready on L4. Multi-card and
+    # B200-only FlashInfer CuTe DSL variants stay full_model.
+    level = pytest.mark.core_model if num_cards == 1 and backend != "flashinfer_cutedsl" else pytest.mark.full_model
+    return [level, *_hardware_marks(backend, num_cards)]
 
 
 @pytest.mark.parametrize(
@@ -379,7 +386,7 @@ def _hardware_marks(backend: str | None, num_cards: int) -> list:
             backend,
             *case.values,
             id=f"{precision}-{backend or 'native'}-{case.id}",
-            marks=_hardware_marks(backend, prod(case.values[0])),
+            marks=_level_and_hardware_marks(backend, prod(case.values[0])),
         )
         for precision, backend in (("fp8", None), ("nvfp4", "emulation"), ("nvfp4", "flashinfer_cutedsl"))
         for case in TOPOLOGIES
