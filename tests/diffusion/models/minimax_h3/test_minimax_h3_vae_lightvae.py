@@ -815,9 +815,7 @@ def test_diffusers_directory_uses_explicit_kept_layer_mapping(lite_directory_fac
 
 
 @pytest.mark.parametrize("declared,kept", [(26, 25), (26, 27), (12, 11), (12, 13)])
-def test_diffusers_directory_rejects_student_depth_kept_layer_mismatch(
-    lite_directory_factory, declared, kept
-):
+def test_diffusers_directory_rejects_student_depth_kept_layer_mismatch(lite_directory_factory, declared, kept):
     path = lite_directory_factory(student_layers=declared, config_changes={"kept_layers": list(range(kept))})
     with pytest.raises(ValueError, match="does not match"):
         _api().read_h3_lite_decoder_checkpoint(path, teacher_num_layers=36)

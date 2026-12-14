@@ -370,8 +370,7 @@ def _read_diffusers_directory(
     kept_layers = raw.get("kept_layers", list(range(student_num_layers)))
     if isinstance(kept_layers, list) and len(kept_layers) != student_num_layers:
         raise ValueError(
-            f"{path}: decoder_num_layers={student_num_layers} does not match "
-            f"len(kept_layers)={len(kept_layers)}"
+            f"{path}: decoder_num_layers={student_num_layers} does not match len(kept_layers)={len(kept_layers)}"
         )
     config: dict[str, object] = {
         "family": "h3",
