@@ -1369,13 +1369,17 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         image_grid_thw: torch.Tensor | None = None,
         pixel_values_videos: torch.Tensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
+        prepare_host_positions: bool = False,
     ) -> torch.Tensor:
         device = self.device_target
         ids = input_ids.to(device, torch.long)[None]
-        attention_mask = torch.ones_like(ids)
-        mm_types = torch.zeros_like(ids, dtype=torch.int32)
-        mm_types[ids == self.image_token_id] = 1
-        mm_types[ids == self.video_token_id] = 2
+        # Position construction groups the token types in Python. When tokenization
+        # and image grids are still on the host, construct the same integer indices
+        # there and upload the completed table once.
+        position_ids = input_ids.to(torch.long)[None] if prepare_host_positions else ids
+        mm_types = torch.zeros_like(position_ids, dtype=torch.int32)
+        mm_types[position_ids == self.image_token_id] = 1
+        mm_types[position_ids == self.video_token_id] = 2
 
         inputs_embeds = self.text_model.embed_tokens(ids)
         image_mask = None
@@ -1408,16 +1412,16 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         )
 
         positions, _ = _get_rope_index(
-            ids,
+            position_ids,
             mm_token_type_ids=mm_types,
-            image_grid_thw=image_grid_thw.to(device, torch.long) if image_grid_thw is not None else None,
-            video_grid_thw=video_grid_thw.to(device, torch.long) if video_grid_thw is not None else None,
-            attention_mask=attention_mask,
+            image_grid_thw=image_grid_thw.to(position_ids.device, torch.long) if image_grid_thw is not None else None,
+            video_grid_thw=video_grid_thw.to(position_ids.device, torch.long) if video_grid_thw is not None else None,
+            attention_mask=None if prepare_host_positions else torch.ones_like(ids),
             spatial_merge_size=int(self.vision.config.spatial_merge_size),
         )
         hidden = self.text_model(
             inputs_embeds,
-            positions,
+            positions.to(device),
             visual_pos_masks=visual_pos_masks,
             deepstack_visual_embeds=deepstack_visual_embeds,
         )[0]
@@ -1489,6 +1493,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         image_grid_thw: torch.Tensor | None = None,
         pixel_values_videos: torch.Tensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
+        keep_on_device: bool = False,
     ) -> torch.Tensor:
         if not self.is_loaded:
             raise RuntimeError("MiniMax H3 text encoder is only loaded on the encoder TP ranks")
@@ -1504,14 +1509,22 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         cudnn_sdp_enabled = torch.backends.cuda.cudnn_sdp_enabled()
         torch.backends.cuda.enable_cudnn_sdp(self.cudnn_sdp)
         try:
+            host_positions = (
+                keep_on_device
+                and getattr(self._encode, "__func__", None) is _NATIVE_QWEN_ENCODE
+                and self.device_target.type == "npu"
+                and input_ids.device.type == "cpu"
+                and all(grid is None or grid.device.type == "cpu" for grid in (image_grid_thw, video_grid_thw))
+            )
             hidden = self._encode(
                 input_ids,
                 pixel_values=pixel_values,
                 image_grid_thw=image_grid_thw,
                 pixel_values_videos=pixel_values_videos,
                 video_grid_thw=video_grid_thw,
+                **({"prepare_host_positions": True} if host_positions else {}),
             )
-            return hidden.cpu()
+            return hidden if keep_on_device else hidden.cpu()
         finally:
             torch.backends.cuda.enable_cudnn_sdp(cudnn_sdp_enabled)
 
@@ -1535,6 +1548,10 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
                 video_grid_thw=video_grid_thw,
             )
         return self.encode_ids(input_ids, **kwargs)
+
+
+_NATIVE_QWEN_ENCODE = MiniMaxH3Qwen3VLEncoder._encode
+_NATIVE_QWEN_ENCODE_IDS = MiniMaxH3Qwen3VLEncoder.encode_ids
 
 
 __all__ = ["MiniMaxH3Qwen3VLEncoder"]

@@ -16,7 +16,7 @@ from vllm_omni.platforms import current_omni_platform
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 
-def _projection_worker(rank, world_size, rendezvous, offload_weights, compiled):
+def _projection_worker(rank, world_size, rendezvous, offload_weights, compiled, device_type):
     from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
     from vllm.distributed.parallel_state import (
         cleanup_dist_env_and_memory,
@@ -31,16 +31,17 @@ def _projection_worker(rank, world_size, rendezvous, offload_weights, compiled):
     )
 
     torch.set_num_threads(1)
-    device = torch.device("cuda", rank)
+    device = torch.device(device_type, rank)
     current_omni_platform.set_device(device)
-    config = VllmConfig(device_config=DeviceConfig(device="cuda"))
+    config = VllmConfig(device_config=DeviceConfig(device=device_type))
     with set_current_vllm_config(config):
+        current_omni_platform.init_diffusion_worker_vllm_config(config)
         init_distributed_environment(
             world_size=world_size,
             rank=rank,
             local_rank=rank,
             distributed_init_method=f"file://{rendezvous}",
-            backend="nccl",
+            backend=current_omni_platform.dist_backend,
             timeout=timedelta(seconds=45),
         )
         initialize_model_parallel(tensor_model_parallel_size=world_size)
@@ -155,20 +156,23 @@ def _projection_worker(rank, world_size, rendezvous, offload_weights, compiled):
 
 
 @pytest.mark.parametrize(
-    "world_size",
+    ("world_size", "device_type"),
     [
-        pytest.param(1, marks=hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=1)),
-        pytest.param(2, marks=hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=2)),
+        pytest.param(1, "cuda", marks=hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=1)),
+        pytest.param(2, "cuda", marks=hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=2)),
+        pytest.param(2, "npu", marks=hardware_marks(res={"npu": "A2"}, num_cards=2)),
     ],
 )
 @pytest.mark.parametrize("offload_weights", [False, True], ids=["resident", "offloaded"])
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
-def test_real_projection_cache_parity_and_rank_local_invalidation(tmp_path, world_size, offload_weights, compiled):
-    if not current_omni_platform.is_cuda():
-        pytest.skip("Requires CUDA")
+def test_real_projection_cache_parity_and_rank_local_invalidation(
+    tmp_path, world_size, offload_weights, compiled, device_type
+):
+    if current_omni_platform.device_type != device_type:
+        pytest.skip(f"Requires {device_type}")
     context = mp.spawn(
         _projection_worker,
-        args=(world_size, str(tmp_path / "rendezvous"), offload_weights, compiled),
+        args=(world_size, str(tmp_path / "rendezvous"), offload_weights, compiled, device_type),
         nprocs=world_size,
         join=False,
     )
