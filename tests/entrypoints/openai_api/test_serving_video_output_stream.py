@@ -908,8 +908,16 @@ class _MockVideoOutputWebSocket:
     async def accept(self) -> None:
         return None
 
+    async def receive(self) -> dict[str, Any]:
+        """Return one scripted client frame as an ASGI websocket packet."""
+        return {"type": "websocket.receive", "text": await self._messages.get()}
+
     async def receive_text(self) -> str:
-        return await self._messages.get()
+        packet = await self.receive()
+        text = packet.get("text")
+        if not isinstance(text, str):
+            raise KeyError("text")
+        return text
 
     async def send_json(self, data: dict) -> None:
         self.sent.append(data)
@@ -1973,6 +1981,100 @@ async def test_control_ack_outbox_overflow_aborts_before_notification(mocker: Mo
         session.cancel()
         await asyncio.gather(session, return_exceptions=True)
     assert not (asyncio.all_tasks() - tasks_before)
+
+
+def _asgi_websocket(messages: list[dict[str, Any]]) -> WebSocket:
+    """Starlette socket whose receive channel yields the given ASGI packets.
+
+    ``accept()`` consumes a leading ``websocket.connect`` before the control
+    loop reads ``messages``.
+    """
+    incoming: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    incoming.put_nowait({"type": "websocket.connect"})
+    for message in messages:
+        incoming.put_nowait(message)
+
+    async def send(_message: dict[str, Any]) -> None:
+        return None
+
+    return WebSocket({"type": "websocket"}, incoming.get, send)
+
+
+@pytest.mark.asyncio
+async def test_control_loop_binary_frame_then_session_stop(mocker: MockerFixture):
+    """A binary frame must not kill the control loop before session.stop."""
+    from vllm_omni.entrypoints.openai.serving_video_output_stream import _SessionProgress
+
+    websocket = _asgi_websocket(
+        [
+            {"type": "websocket.receive", "bytes": b"\x00\x01\x02"},
+            {"type": "websocket.receive", "text": json.dumps({"type": "session.stop"})},
+        ]
+    )
+    await websocket.accept()
+
+    engine = mocker.MagicMock()
+    engine.abort = mocker.AsyncMock()
+    handler = OmniStreamingVideoOutputHandler(engine)
+    stop_event = asyncio.Event()
+    stop_received_at: list[float] = []
+    responses: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    await asyncio.wait_for(
+        handler._control_loop(
+            websocket,
+            "req-binary",
+            stop_event,
+            asyncio.Lock(),
+            _SessionProgress(),
+            set(),
+            asyncio.Queue(),
+            stop_received_at=stop_received_at,
+            response_queue=responses,
+        ),
+        timeout=2,
+    )
+
+    assert stop_event.is_set()
+    assert stop_received_at, "session.stop should record a timestamp after the binary frame"
+    engine.abort.assert_awaited_once_with("req-binary", timeout=ANY)
+    error = responses.get_nowait()
+    assert error == {"type": "error", "message": "Expected a text control message"}
+    assert responses.empty()
+
+
+@pytest.mark.asyncio
+async def test_control_loop_disconnect_packet_stops_and_aborts(mocker: MockerFixture):
+    """A disconnect packet stops the session even when receive() does not raise."""
+    from vllm_omni.entrypoints.openai.serving_video_output_stream import _SessionProgress
+
+    websocket = _asgi_websocket([{"type": "websocket.disconnect", "code": 1000}])
+    await websocket.accept()
+
+    engine = mocker.MagicMock()
+    engine.abort = mocker.AsyncMock()
+    handler = OmniStreamingVideoOutputHandler(engine)
+    stop_event = asyncio.Event()
+    responses: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    await asyncio.wait_for(
+        handler._control_loop(
+            websocket,
+            "req-disconnect",
+            stop_event,
+            asyncio.Lock(),
+            _SessionProgress(),
+            set(),
+            asyncio.Queue(),
+            stop_received_at=[],
+            response_queue=responses,
+        ),
+        timeout=2,
+    )
+
+    assert stop_event.is_set()
+    engine.abort.assert_awaited_once_with("req-disconnect", timeout=ANY)
+    assert responses.empty()
 
 
 def test_chunk_metadata_preserves_engine_pacing_fields():
