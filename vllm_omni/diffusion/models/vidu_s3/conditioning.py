@@ -684,13 +684,16 @@ class DacAudioVAE(nn.Module):
             raise ValueError(f"audio must be [C, L] or [B, C, L], got {tuple(audio.shape)}")
         if audio.shape[1] != self.io_channels:
             raise ValueError(f"audio must have {self.io_channels} channels, got {audio.shape[1]}")
-        native_convolutions = (
-            torch.backends.cudnn.flags(
+        native_convolutions = nullcontext()
+        if current_omni_platform is not None and current_omni_platform.is_rocm():
+            native_convolutions = torch.backends.cudnn.flags(
                 enabled=False, benchmark=None, benchmark_limit=None, deterministic=None, allow_tf32=None
             )
-            if current_omni_platform is not None and current_omni_platform.is_rocm()
-            else nullcontext()
-        )
+        elif current_omni_platform is not None and current_omni_platform.is_npu() and self.device.type == "cpu":
+            from vllm_omni.platforms.npu.models.vidu_s3 import needs_native_cpu_dac
+
+            if needs_native_cpu_dac():
+                native_convolutions = torch.backends.mkldnn.flags(enabled=False)
         with native_convolutions:
             latents = self.encoder(audio.to(self.encoder.proj_out.weight)).chunk(2, dim=1)[0]
         if self.norm_latents:

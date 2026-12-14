@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 import threading
 import wave
 from dataclasses import dataclass
@@ -1313,6 +1314,8 @@ def test_vidu_s3_attention_layers_use_unified_attention(tmp_path, monkeypatch):
     from vllm_omni.diffusion.models.vidu_s3.moe_backbone import MoEAttention
     from vllm_omni.platforms import current_omni_platform
 
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(
         type(current_omni_platform),
         "get_device_capability",
@@ -2293,6 +2296,7 @@ class _AudioVAEDouble(torch.nn.Module):
 def test_avatar_audio_vae_stays_off_gpu_until_audio_encoding(tmp_path, monkeypatch):
     pipeline = ViduS3Pipeline(od_config=_config_for(tmp_path, "avatar-mini"))
     target_device = _DeviceDouble("musa", 1)
+    pipeline.ascend_avatar_fast = False
     pipeline.device = target_device
     pipeline.text_encoder_device = _DeviceDouble("npu", 1)
     recorded: dict[str, object] = {}
@@ -2588,7 +2592,8 @@ def test_dac_audio_vae_encode_disables_miopen_on_rocm(tmp_path, monkeypatch, roc
         str(tmp_path / "model.safetensors"),
     )
     vae = DacAudioVAE(str(tmp_path), device="cpu")
-    monkeypatch.setattr(conditioning, "current_omni_platform", SimpleNamespace(is_rocm=lambda: rocm))
+    platform = SimpleNamespace(is_rocm=lambda: rocm, is_npu=lambda: False)
+    monkeypatch.setattr(conditioning, "current_omni_platform", platform)
 
     seen: list[bool] = []
     orig_forward = vae.encoder.forward
@@ -2603,6 +2608,37 @@ def test_dac_audio_vae_encode_disables_miopen_on_rocm(tmp_path, monkeypatch, roc
     assert out.shape[1] == 64
     assert seen == [expected and before]
     assert torch.backends.cudnn.enabled == before
+
+
+@pytest.mark.parametrize(
+    ("name", "device", "expected"),
+    [
+        ("Ascend910_9382", "cpu", False),
+        ("Ascend910_9382", "privateuseone", True),
+        ("Ascend910_9381", "cpu", True),
+        ("Ascend910B4", "cpu", True),
+    ],
+)
+def test_dac_native_cpu_convolutions_on_a3(monkeypatch, name, device, expected):
+    from vllm_omni.diffusion.models.vidu_s3 import conditioning
+
+    platform = SimpleNamespace(is_rocm=lambda: False, is_npu=lambda: True)
+    monkeypatch.setattr(conditioning, "current_omni_platform", platform)
+    npu = SimpleNamespace(get_device_name=lambda: name)
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu=npu))
+
+    class Encoder:
+        proj_out = SimpleNamespace(weight=torch.zeros(1))
+
+        def __call__(self, audio):
+            assert torch.backends.mkldnn.enabled is expected
+            raise RuntimeError("encoder failed")
+
+    vae = SimpleNamespace(device=torch.device(device), io_channels=2, encoder=Encoder())
+    with torch.backends.mkldnn.flags(enabled=True):
+        with pytest.raises(RuntimeError, match="encoder failed"):
+            conditioning.DacAudioVAE.encode(vae, torch.zeros(1, 2, 8000))
+        assert torch.backends.mkldnn.enabled
 
 
 def _tiny_vidu_wan_vae(*, dtype: torch.dtype = torch.bfloat16):

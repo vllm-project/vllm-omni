@@ -329,7 +329,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if self.task == "avatar" and self.device.type == "npu" and not od_config.step_execution:
             from vllm_omni.platforms.npu.models.vidu_s3 import supports_avatar_acceleration
 
-            self.ascend_avatar_fast = supports_avatar_acceleration(self.device)
+            self.ascend_avatar_fast = supports_avatar_acceleration(self.device, variant=self.variant)
         self.loaded = False
         resident = cfg.get("keep_models_resident", None if self.variant == "mini" else False)
         if resident is not None and not isinstance(resident, bool):

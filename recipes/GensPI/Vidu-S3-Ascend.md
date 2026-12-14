@@ -1,10 +1,11 @@
-# Vidu S3 on Ascend 910B4
+# Vidu S3 on Ascend 910B4 and 910C
 
 ## Summary
 
 [`GensPI/Vidu-S3`](https://modelscope.cn/models/GensPI/Vidu-S3) provides
 Avatar for audio-driven character video and Editing for reference-guided
-editing of a source video. The profiles below use four Ascend 910B4 devices
+editing of a source video. The [910C profile](#offline-avatar-on-910c) covers
+offline Avatar. The following 910B4 profiles use four Ascend 910B4 devices
 with 32 GiB each and run one offline request at a time through `Omni`.
 
 | Variants | Backbone | Parallelism | T5Gemma text encoder |
@@ -125,7 +126,7 @@ ffprobe -v error -count_frames \
 ffmpeg -v error -xerror -i editing.mp4 -f null -
 ```
 
-## Validated output
+## Validated output on 910B4
 
 The Mini and Pro smoke tests used real quantized checkpoints, the `384`
 backbone preset, and seed `42`. Each run produced a decodable MP4 with 25
@@ -138,6 +139,93 @@ H.264 frames at 24 fps, or about 1.04 seconds of video.
 
 These runs cover short offline generation. Longer clips and real-time
 interaction require separate validation.
+
+## Offline Avatar on 910C
+
+On the tested A3 host, each physical card exposes two logical devices.
+Check the device name with `torch_npu.npu.get_device_name(0)`.
+The offline Avatar Mini fast path recognizes `Ascend910_9382`. It uses the same
+BF16 activation and quantized weight kernels as the 910B4 path below.
+Other A3 device names retain their previous behavior. The acceleration
+switch does not apply to Editing or real-time sessions.
+On this A3 host, oneDNN dilated CPU convolutions in the DAC audio encoder
+could produce non-finite values even on silence. CPU DAC encoding uses
+native PyTorch convolutions on this SKU and restores the process-wide
+backend setting when encoding finishes. The tests ran one request at a time
+per engine.
+
+The 910C tests used 64 GiB per logical device, the
+`v0.35.0rc1-a3` vLLM-Omni image, PyTorch 2.13.0 and TorchNPU 2.13.0.post1.
+Keep the image's CANN Python paths when running from a source checkout.
+Use the local snapshot and generation example above with `task = "avatar"`.
+For Mini, expose one logical device, set `size = "mini"`, keep
+`text_encoder_device="cpu"` and use `parallelism = {"ulysses_degree": 1}`.
+For two or four logical devices, set the degree to the number exposed.
+For Pro, expose four logical devices, set `size = "pro"` and keep
+`tensor_parallel_size=4`. Pro retains the original W4A8 path on this device.
+The tests used no `ascend_g16` cache. Set `OMP_NUM_THREADS=4` and
+`VLLM_WORKER_MULTIPROC_METHOD=spawn`. For long requests set
+`VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=3600` before starting the engine.
+The 241-frame Pro run exceeded the default 600-second timeout.
+
+With the [official example assets](https://github.com/shengshu-ai/Vidu-S3/tree/main/assets)
+(`avatar_example_image.png` and `avatar_example_audio.wav`), the plain prompt
+above and seed 42, the following runs produced H.264 video at 24 fps
+with 48 kHz AAC audio. The accelerated kernels can change the output.
+
+| Variant | Logical devices | Preset | Frames | Output size |
+| --- | --- | --- | --- | --- |
+| Mini | 1 | `384` | 25 | 576 × 1024 |
+| Mini | 1, 2 or 4 | `512` | 241 | 768 × 1376 |
+| Pro | 4 | `512` | 241 | 768 × 1376 |
+
+Check the full video for black frames in addition to verifying the frame
+count. For the example portrait, the following command should print no
+`black_start` intervals.
+
+```bash
+ffmpeg -hide_banner -xerror -i avatar.mp4 -vf blackdetect=d=0.04:pix_th=0.02 -an -f null -
+```
+
+### Compare Mini with and without acceleration
+
+Use the generation example above as `avatar.py`. Keep the same checkpoint,
+device placement, prompt and media for both runs. To measure Mini without
+acceleration while keeping the DAC fix, add the following test-only code at
+module scope before the main guard so spawned workers also see it.
+
+```python
+import os
+import time
+
+if os.environ.get("MINI_CONTROL") == "1":
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    vidu_s3.supports_avatar_acceleration = lambda device, *, variant: False
+```
+
+Replace the contents of the `try` block with the following loop. Use
+`25` and `"384"` for the shorter case. Keep the `finally` block.
+
+```python
+for i in range(4):
+    params = OmniDiffusionSamplingParams(num_frames=241, seed=42)
+    params.extra_args = {"backbone_resolution": "512", **media}
+    start = time.perf_counter()
+    output = omni.generate(prompt, params, use_tqdm=False)
+    print(i, time.perf_counter() - start)
+    Path(f"avatar-{os.environ['MINI_CONTROL']}-{i}.mp4").write_bytes(output[0].images[0])
+```
+
+```bash
+MINI_CONTROL=1 python avatar.py
+MINI_CONTROL=0 python avatar.py
+ffmpeg -i avatar-1-1.mp4 -i avatar-0-1.mp4 -lavfi ssim -an -f null -
+```
+
+Check all clips for black frames before comparing latency. Discard request
+zero and average requests one through three. Repeated inputs exercise
+Mini's conditioning cache. These times exclude engine startup and file I/O.
 
 ## Avatar acceleration on 910B4
 
