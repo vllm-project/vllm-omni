@@ -96,6 +96,7 @@ from vllm_omni.metrics.utils import (
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.mixfusion.scheduling import MixFusionCapability
+    from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
     from vllm_omni.outputs import OmniRequestOutput
 
 logger = init_logger(__name__)
@@ -1560,8 +1561,11 @@ class DiffusionEngine:
         Returns:
             The ``DiffusionEngine`` (sub)class to instantiate.
         """
-        backend = getattr(config, "engine_backend", "default") or "default"
+        return DiffusionEngine._resolve_engine_backend(getattr(config, "engine_backend", "default"))
 
+    @staticmethod
+    def _resolve_engine_backend(backend: str | type | None) -> type[DiffusionEngine]:
+        backend = backend or "default"
         if isinstance(backend, type):
             if not issubclass(backend, DiffusionEngine):
                 raise TypeError(f"engine_backend must be a DiffusionEngine subclass. Got {backend}.")
@@ -1579,6 +1583,28 @@ class DiffusionEngine:
                 raise TypeError(f"engine_backend must resolve to a DiffusionEngine subclass. Got {engine_class}.")
             return engine_class
         raise ValueError(f"Unknown engine_backend: {backend!r}")
+
+    @staticmethod
+    def resolve_model_runner_class(
+        *, engine_backend: str | type | None, diffusion_model_runner_cls: str | None
+    ) -> type[DiffusionModelRunner]:
+        """Select the runner from the explicit override, engine default, or platform."""
+        from vllm_omni.platforms import current_omni_platform
+
+        # Guard against non-string values such as unconfigured test mocks.
+        if isinstance(diffusion_model_runner_cls, str) and diffusion_model_runner_cls:
+            return resolve_obj_by_qualname(diffusion_model_runner_cls)
+
+        try:
+            engine_class = DiffusionEngine._resolve_engine_backend(engine_backend)
+        except (ImportError, AttributeError, TypeError, ValueError):
+            logger.warning("engine_backend resolution failed; using platform diffusion runner", exc_info=True)
+        else:
+            engine_runner = engine_class.default_diffusion_model_runner_cls
+            if isinstance(engine_runner, str) and engine_runner:
+                return resolve_obj_by_qualname(engine_runner)
+
+        return resolve_obj_by_qualname(current_omni_platform.get_diffusion_model_runner_cls())
 
     @staticmethod
     def make_engine(

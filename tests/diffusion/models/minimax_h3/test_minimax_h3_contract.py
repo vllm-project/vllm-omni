@@ -26,7 +26,6 @@ from vllm_omni.diffusion.data import (
     AttentionScheduleConfig,
     OmniDiffusionConfig,
 )
-from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3
 from vllm_omni.diffusion.models.minimax_h3.lora import TurboSpec, parse_turbo_filename
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3Attention
 from vllm_omni.diffusion.models.minimax_h3.quality_policy import MINIMAX_H3_HIGH_CACHE_KEY, MiniMaxH3QualityPolicy
@@ -610,7 +609,6 @@ def _write_partition_index(path, *, partition, tasks):
     )
 
 
-@pytest.mark.skip(reason="upstream utility was removed from this branch")
 def test_modular_diffusers_index_is_resolved_generically(tmp_path):
     from vllm_omni.config.resolver import resolve_omni_config
     from vllm_omni.diffusion.data import OmniDiffusionConfig, resolve_model_class_name
@@ -637,7 +635,7 @@ def test_modular_diffusers_index_is_resolved_generically(tmp_path):
         strategy_config_path=None,
     )
     assert resolved.config_path is None
-    assert resolved.stage_by_id(0).engine_args.model_class_name == "MiniMaxH3ModularPipeline"
+    assert resolved.stage_by_id(0).diffusion_config.model_class_name == "MiniMaxH3ModularPipeline"
 
     config = OmniDiffusionConfig(model=str(tmp_path))
     config.enrich_config()
@@ -761,16 +759,19 @@ def test_encoder_task_validation_and_transformer_routing():
         "component_partition",
         "source_partitions",
         "expected_tasks",
+        "merged_transformer",
     ),
     [
-        (None, "combined", 2, "FL2VA", ["FL2VA", "Ref2VA"], {"t2va", "fl2va", "ref2va"}),
-        ("fl2va", "fl2va", 1, "FL2VA", ["FL2VA"], {"t2va", "fl2va"}),
-        ("ref2va", "ref2va", 1, "Ref2VA", ["Ref2VA"], {"ref2va"}),
+        (None, "combined", 2, "FL2VA", ["FL2VA", "Ref2VA"], {"t2va", "fl2va", "ref2va"}, False),
+        ("fl2va", "fl2va", 1, "FL2VA", ["FL2VA"], {"t2va", "fl2va"}, False),
+        ("ref2va", "ref2va", 1, "Ref2VA", ["Ref2VA"], {"ref2va"}, False),
+        ("fl2va", "fl2va", 1, "FL2VA", ["FL2VA"], {"t2va"}, True),
     ],
 )
 @pytest.mark.parametrize("load_text_encoder", [None, True, False])
 @pytest.mark.parametrize("trust_remote_code", [False, True])
 @pytest.mark.parametrize("custom_transformer", [False, True])
+@pytest.mark.parametrize("quantization_request", [None, {"transformer": None, "default": None}, {"default": None}])
 def test_pipeline_loads_task_selected_components_with_encoder_ownership(
     monkeypatch,
     tmp_path,
@@ -780,9 +781,11 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
     component_partition,
     source_partitions,
     expected_tasks,
+    merged_transformer,
     load_text_encoder,
     trust_remote_code,
     custom_transformer,
+    quantization_request,
 ):
     from vllm_omni.diffusion.data import (
         DiffusionParallelConfig,
@@ -873,12 +876,31 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
     # independently resolve the gated repository through the local HF cache.
     monkeypatch.setattr("vllm_omni.diffusion.data.get_model_path", lambda model, revision: model)
 
+    merged_path = tmp_path / "qat" / "transformer"
+    if merged_transformer:
+        merged_path.mkdir(parents=True)
+        (merged_path / "config.json").write_text("{}")
+        (merged_path / "model.safetensors").touch()
+        (merged_path.parent / "model_index.json").write_text(
+            json.dumps(
+                {
+                    "_minimax_h3": {
+                        "partition": "fl2va",
+                        "tasks": ["t2va"],
+                        "base_schedule": [1, 0.7, 0.4, 0.15, 0],
+                        "sigma_shift_scales": {"video": 10, "audio": 2},
+                    }
+                }
+            )
+        )
+
     od_config = OmniDiffusionConfig(
         model="MiniMaxAI/MiniMax-H3",
         trust_remote_code=trust_remote_code,
         revision=None,
         task_type=task_type,
-        quantization_config=None,
+        quantization_config=quantization_request,
+        additional_config={"transformer_checkpoint": str(merged_path)} if merged_transformer else {},
         parallel_config=DiffusionParallelConfig(
             cfg_parallel_size=1,
             text_encoder_tp_size=1,
@@ -888,6 +910,17 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
         od_config.model_loaded["text_encoder"] = load_text_encoder
         od_config.model_loaded["vae_encoder"] = load_text_encoder
     pipeline_cls = CustomPipeline if custom_transformer else pipeline_module.MiniMaxH3Pipeline
+    if expected_dits == 2 and load_text_encoder is False:
+        serialized_partition = "FL2VA" if trust_remote_code else "Ref2VA"
+        metadata = {"quantization_config": {"quant_method": "mxfp4", "is_checkpoint_mxfp4_serialized": True}}
+        (tmp_path / serialized_partition / "transformer" / "config.json").write_text(json.dumps(metadata))
+    else:
+        serialized_partition = None
+    if quantization_request is not None and serialized_partition is not None:
+        with pytest.raises(ValueError, match="Quantization is disabled"):
+            pipeline_cls(od_config=od_config)
+        assert not created["dit"]
+        return
     pipeline = pipeline_cls(od_config=od_config)
     expect_encoder = load_text_encoder is not False
 
@@ -897,8 +930,21 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
         assert type(pipeline.transformers_ref) is FakeDiT
     assert pipeline.partition == expected_partition
     assert pipeline.supported_tasks == expected_tasks
+    if merged_transformer:
+        assert pipeline._base_schedule_by_partition["fl2va"].base_schedule == (1, 0.7, 0.4, 0.15, 0)
+        assert pipeline.default_video_shift == 10 and pipeline.default_audio_shift == 2
     assert len(created["dit"]) == expected_dits
     assert all(kwargs["diffusers_weights"] is False for _, kwargs in created["dit"])
+    for partition_name, (_, kwargs) in zip(source_partitions, created["dit"], strict=True):
+        quant_config = kwargs["quant_config"]
+        from vllm_omni.diffusion.models.minimax_h3.qat import h3_quantization_lora_error
+
+        dit = pipeline.transformers_ref if partition_name == "Ref2VA" and expected_dits == 2 else pipeline.transformer
+        assert dit._quantization_lora_error == h3_quantization_lora_error(quant_config)
+        if partition_name == serialized_partition:
+            assert quant_config.is_checkpoint_mxfp4_serialized
+        else:
+            assert quant_config is None
     component_path = tmp_path / component_partition
     assert created["video_vae"] == [str(component_path / "video_vae")]
     assert created["audio_vae"] == [str(component_path / "audio_vae")]
@@ -942,11 +988,14 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
     if expected_partition == "ref2va":
         assert pipeline._transformer_for_task("ref2va") is pipeline.transformer
     assert [source.model_or_path for source in pipeline.weights_sources] == [
-        *(str(tmp_path / partition_name) for partition_name in source_partitions),
+        *([str(merged_path)] if merged_transformer else [str(tmp_path / part) for part in source_partitions]),
         *([str(component_path)] if expect_encoder else []),
     ]
+    transformer_subfolders: list[str | None] = (
+        [None] if merged_transformer else ["transformer"] * len(source_partitions)
+    )
     assert [source.subfolder for source in pipeline.weights_sources] == [
-        *("transformer" for _ in source_partitions),
+        *transformer_subfolders,
         *(["text_encoder"] if expect_encoder else []),
     ]
     expected_prefixes = ["transformer."]
@@ -1394,14 +1443,17 @@ def _scheduled_od_config(default=None, **fields):
     )
 
 
-def _allow_cpu_empty_cache(monkeypatch) -> None:
-    """CPU platform objects may leave empty_cache unset; the forward still calls it at stage boundaries."""
-    monkeypatch.setattr(pipeline_minimax_h3.current_omni_platform, "empty_cache", lambda: None, raising=False)
+def test_stage_cache_release_uses_accelerator_allocator(monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as mod
+
+    empty_cache = Mock()
+    monkeypatch.setattr(mod.current_omni_platform, "empty_cache", empty_cache, raising=False)
+    mod.MiniMaxH3Pipeline._release_stage_cache(SimpleNamespace(device=torch.device("cuda")))
+    empty_cache.assert_called_once_with()
 
 
-def test_forward_checks_the_attention_schedule_against_the_actual_step_count(monkeypatch):
+def test_forward_checks_the_attention_schedule_against_the_actual_step_count():
     """The distilled table's four steps bound the schedule; num_inference_steps is omitted."""
-    _allow_cpu_empty_cache(monkeypatch)
     diffuse_calls: list[dict[str, Any]] = []
     pipeline = _distilled_pipeline(diffuse_calls, {"fl2va": [1.0, 0.7, 0.4, 0.15, 0.0], "ref2va": None})
     pipeline.od_config = _scheduled_od_config()
@@ -1425,10 +1477,9 @@ def test_prepare_encode_checks_the_attention_schedule_before_any_step():
         pipeline.prepare_encode(state)
 
 
-def test_inherited_default_range_past_the_sequence_end_is_not_rejected(monkeypatch):
+def test_inherited_default_range_past_the_sequence_end_is_not_rejected():
     """A service default serves requests of any length, so a default range that ends after this
     request's four distilled steps applies up to the last step instead of failing the request."""
-    _allow_cpu_empty_cache(monkeypatch)
     diffuse_calls: list[dict[str, Any]] = []
     pipeline = _distilled_pipeline(diffuse_calls, {"fl2va": [1.0, 0.7, 0.4, 0.15, 0.0], "ref2va": None})
     pipeline.od_config = _scheduled_od_config(default=[{"start": 2, "end": 6, "profile": "sparse"}])
@@ -1450,9 +1501,8 @@ class _RecordingCacheDiTRuntime(RequestScopedCacheDiTRuntime):
 
 
 @pytest.mark.parametrize("schedule_kind", ["step", "sigma-request", "sigma-default"])
-def test_forward_rejects_an_attention_schedule_with_request_scoped_cache_dit(monkeypatch, schedule_kind):
+def test_forward_rejects_an_attention_schedule_with_request_scoped_cache_dit(schedule_kind):
     """A schedule is rejected before Cache-DiT is prepared when the quality plan installs it."""
-    _allow_cpu_empty_cache(monkeypatch)
     diffuse_calls: list[dict[str, Any]] = []
     pipeline = _distilled_pipeline(diffuse_calls, {"fl2va": None, "ref2va": None})
     pipeline.od_config = _scheduled_od_config()
@@ -1485,10 +1535,9 @@ def test_forward_rejects_an_attention_schedule_with_request_scoped_cache_dit(mon
     assert len(diffuse_calls) == count
 
 
-def test_cache_dit_rejection_names_both_schedule_fields(monkeypatch):
+def test_cache_dit_rejection_names_both_schedule_fields():
     """An empty list of one kind keeps the service default of the other, so the Cache-DiT rejection
     asks for both fields to be emptied, and a request that follows it runs with Cache-DiT."""
-    _allow_cpu_empty_cache(monkeypatch)
     diffuse_calls: list[dict[str, Any]] = []
     pipeline = _distilled_pipeline(diffuse_calls, {"fl2va": None, "ref2va": None})
     pipeline.od_config = _scheduled_od_config()
@@ -2600,11 +2649,12 @@ def test_distributed_layerwise_resident_blocks_can_be_skipped():
     controller.offload_resident_layers.assert_not_called()
 
 
-@pytest.mark.skip(reason="encoder layerwise API is not part of this branch")
 def test_encoder_layerwise_offload_keeps_tp_blocks_rank_local(monkeypatch):
     from vllm_omni.diffusion.models.minimax_h3.encoder import (
         MiniMaxH3Qwen3VLEncoder,
     )
+    from vllm_omni.diffusion.offloader.layerwise_backend import enable_plan_encoder_layerwise_offload
+    from vllm_omni.diffusion.offloader.plan_resolver import BlockStack, ResolvedComponent
 
     class Stack(torch.nn.Module):
         def __init__(self, count):
@@ -2618,7 +2668,7 @@ def test_encoder_layerwise_offload_keeps_tp_blocks_rank_local(monkeypatch):
 
     hooks = []
 
-    def fake_apply(block, next_block, device, stream, pin_memory):
+    def fake_apply(block, next_block, device, stream, pin_memory, *, materialization_probe_tensor):
         hook = SimpleNamespace(
             block=block,
             next_block=next_block,
@@ -2635,17 +2685,21 @@ def test_encoder_layerwise_offload_keeps_tp_blocks_rank_local(monkeypatch):
         "vllm_omni.diffusion.offloader.layerwise_backend.apply_block_hook",
         fake_apply,
     )
-    monkeypatch.setattr(
-        "vllm_omni.platforms.current_omni_platform.Stream",
-        Mock(return_value="copy-stream"),
-    )
     encoder = object.__new__(MiniMaxH3Qwen3VLEncoder)
     torch.nn.Module.__init__(encoder)
     encoder.device_target = torch.device("cpu")
     encoder.vision = Stack(2)
     encoder.text_model = TextStack(3)
 
-    encoder.enable_omni_layerwise_offload(pin_memory=False)
+    stacks = (BlockStack(tuple(encoder.vision.blocks)), BlockStack(tuple(encoder.text_model.layers)))
+    component = ResolvedComponent("text_encoder", encoder, selected=True, stacks=stacks, on_demand=True)
+    assert enable_plan_encoder_layerwise_offload(
+        component, device=encoder.device_target, stream=Mock(), pin_memory=False
+    )
+    for stack in stacks:
+        ring = [hook for hook in hooks if hook.block in stack.blocks]
+        assert {hook.next_block for hook in ring} == set(stack.blocks)
+        assert all(hook._prev_hook.next_block is hook.block for hook in ring)
 
     assert len(hooks) == 5
     assert all(hook._prev_hook is not None for hook in hooks)
