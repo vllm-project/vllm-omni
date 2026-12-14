@@ -763,14 +763,14 @@ class Cosmos3CausalAttention(nn.Module):
         # computed once and replicated across SP ranks.
         # Only the GEN pathway is sequence-sharded.
         self.attn = build_attention(
-            num_heads=self.num_heads,
+            num_heads=self.num_heads_local,
             head_size=self.head_dim,
             causal=True,
             role="cosmos3.und",
             operation=operation,
             role_category="self",
             softmax_scale=1.0 / (self.head_dim**0.5),
-            num_kv_heads=self.num_kv_heads,
+            num_kv_heads=self.num_kv_heads_local,
             skip_sequence_parallel=True,
         )
 
@@ -1477,7 +1477,9 @@ class Cosmos3VFMTransformer(nn.Module):
     ``Attention`` layer (with Ulysses all-to-all) or plain SDPA accordingly.
     """
 
-    attention_strategy_support = StrategyModelSupport(prepares_inputs=True, ulysses=True)
+    attention_strategy_support = StrategyModelSupport(
+        prepares_inputs=True, ulysses=True, ring=True, tensor_parallel=True
+    )
     attention_execution = DEFAULT_ATTENTION_EXECUTION
 
     _cache_dit_adapter_config = CacheDiTAdapterConfig(
@@ -1508,9 +1510,11 @@ class Cosmos3VFMTransformer(nn.Module):
 
     _hsdp_shard_conditions = [_is_transformer_block]
 
-    # Standard unquantized vLLM linears need no value-dependent post-load
-    # processing on accelerators. Edge inherits the same loading contract.
-    _hsdp_pre_sharded_meta_post_load = True
+    # Block weights load correctly through each block's own loader: the
+    # pipeline's checkpoint key remap is applied per group and no tensor
+    # conversion happens only in the root's load_weights. Required by
+    # hsdp_weight_load_strategy="pre_sharded".
+    _hsdp_pre_sharded_block_load = True
 
     # Modules whose parameters must NOT be FSDP-sharded at the root level.
     # time_embedder is cast to fp32 by post_load_weights for precision; if it
