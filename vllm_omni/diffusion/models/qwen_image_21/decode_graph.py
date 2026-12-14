@@ -55,7 +55,7 @@ from typing import TYPE_CHECKING
 import torch
 from vllm.logger import init_logger
 
-from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload_strategy
+from vllm_omni.diffusion.offloader.config import offload_streams_blocks
 from vllm_omni.platforms import current_omni_platform
 
 
@@ -88,15 +88,8 @@ def decode_graph_config_eligible(od_config) -> bool:
     if getattr(od_config, "diffusion_kv_cache_dtype", None) not in (None, "auto"):
         return False
 
-    # Model-level offload installs persistent staging for graph-enabled CUDA
-    # DiTs. Layer-wise offload does not preserve captured weight pointers.
-    if resolve_offload_strategy(od_config) not in {
-        OffloadStrategy.NONE,
-        OffloadStrategy.MODEL_LEVEL,
-        OffloadStrategy.DISTRIBUTED_LAYER_WISE,
-    }:
-        return False
-    return True
+    # Streaming block hooks prevent capture. Model-level offload can use persistent staging.
+    return not offload_streams_blocks(od_config)
 
 
 if TYPE_CHECKING:
