@@ -427,7 +427,9 @@ def flashinfer_attn_forward(
     return_softmax: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert HAS_FLASHINFER, "FlashInfer is not available"
+    # Deliberately deferred: importing FlashInfer can initialize CUDA/JIT state.
     from flashinfer.prefill import single_prefill_with_kv_cache
+
     if q.ndim == 4:
         if q.shape[0] > 1:
             raise ValueError("batch size > 1 is not supported")

@@ -95,8 +95,13 @@ def is_flash_attn_4_available() -> bool:
 # logical FLASH_ATTN backend; this never substitutes SDPA at runtime.
 # Bind via aliases so mypy does not treat each candidate import as a redefinition.
 _FLASH_ATTN_BINDINGS = (
-    "flash_attn_func", "flash_attn_varlen_func", "optional_fa3_fwd_dense_func",
-    "FLASH_ATTN_SUPPORTS_FP8", "IS_FLASH_ATTN_4", "IS_AITER", "HAS_FLASH_ATTN",
+    "flash_attn_func",
+    "flash_attn_varlen_func",
+    "optional_fa3_fwd_dense_func",
+    "FLASH_ATTN_SUPPORTS_FP8",
+    "IS_FLASH_ATTN_4",
+    "IS_AITER",
+    "HAS_FLASH_ATTN",
 )
 
 
@@ -212,7 +217,6 @@ def _initialize_flash_attention() -> None:
                 except (ImportError, ModuleNotFoundError):
                     pass
 
-
     # If no FA backend available, SDPA backend will be selected at the platform level
     # flash_attn_func and flash_attn_varlen_func will be None
     HAS_FLASH_ATTN = (
@@ -222,6 +226,7 @@ def _initialize_flash_attention() -> None:
 
 
 def __getattr__(name: str) -> object:
+    """Resolve backend bindings on first attribute access."""
     if name in _FLASH_ATTN_BINDINGS:
         _initialize_flash_attention()
         return globals()[name]

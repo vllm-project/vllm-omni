@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 import os
 import subprocess
 import sys
@@ -7,7 +10,7 @@ import pytest
 
 from vllm_omni.fork_resource_tracker import ensure_fork_resource_tracker
 
-pytestmark = pytest.mark.cpu
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 class _Context:
@@ -32,7 +35,8 @@ def _run_sibling_probe(initialise_tracker: bool) -> subprocess.CompletedProcess[
         f"""
         import multiprocessing.resource_tracker as rt
         from multiprocessing import shared_memory
-        import os, time
+        import os
+        import time
         if {initialise_tracker!r}:
             rt.ensure_running()
         name = 'omni_test_' + str(os.getpid()) + '_' + str(time.monotonic_ns())
@@ -51,7 +55,13 @@ def _run_sibling_probe(initialise_tracker: bool) -> subprocess.CompletedProcess[
         os.waitpid(producer, 0); os.waitpid(consumer, 0)
         """
     )
-    return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=os.environ.copy())
+    return subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env=os.environ.copy(),
+        timeout=30,
+    )
 
 
 def test_sibling_fork_tracker_initialization_removes_stale_registration():
