@@ -220,9 +220,10 @@ omni = Omni(
 ## Cosmos3 QKV fusion
 
 Cosmos3 Nano and Super accept `cosmos3_qkv_fusion` in `--additional-config`.
-The default, `auto`, fuses eligible BF16 projections and quantized projections
-whose Q, K and V share input and global weight scales. Use `off` to benchmark
-the original separate projections. Precision is resolved per attention layer,
+Cosmos3 keeps Q, K and V separate by default (`off`). To fuse eligible BF16
+projections and quantized projections with identical input and global weight
+scales, pass `--additional-config '{"cosmos3_qkv_fusion":"auto"}'`.
+Precision is resolved per attention layer,
 so a BF16 reasoner and a quantized generator can use the same packed projection
 path. Layers with different Q/K/V recipes or exclusions keep separate projections.
 Even for BF16, changing the GEMM shape can change rounding and the final video.
@@ -233,6 +234,8 @@ For tensorwise ModelOpt FP8 this can requantize the projection weights once
 at load time. For NVFP4 it can round the per-block scales to use a common
 global weight scale while preserving the packed FP4 weights. Triplets with
 different input scales continue to use separate projections in both modes.
+If rebasing would round a nonzero NVFP4 block scale to zero, loading fails.
+Use `auto` or `off` to avoid requantization.
 
 ## Cosmos3 Mixed-Precision Schedule
 

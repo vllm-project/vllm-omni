@@ -54,7 +54,7 @@ def read_qkv_scales(files: Iterable[str], remap: Callable[[str], str | None]) ->
 
 
 def parse_qkv_fusion_policy(od_config: OmniDiffusionConfig) -> QKVFusionPolicy:
-    policy = (getattr(od_config, "additional_config", None) or {}).get("cosmos3_qkv_fusion", "auto")
+    policy = (getattr(od_config, "additional_config", None) or {}).get("cosmos3_qkv_fusion", "off")
     if policy not in ("off", "auto", "requantize"):
         raise ValueError("cosmos3_qkv_fusion must be one of 'off', 'auto', or 'requantize'")
     return policy
@@ -174,5 +174,9 @@ def prepare_qkv_scales(layer: torch.nn.Module, prefix: str, *, requantize: bool)
     shared = global_scales.max()
     for rows, old in zip(block_scales.split(layer.output_partition_sizes), global_scales, strict=True):
         if old != shared:
-            rows.copy_(rows.float() * (old / shared))
+            original = rows.float()
+            rebased = (original * (old / shared)).to(rows.dtype)
+            if ((original != 0) & (rebased.float() == 0)).any():
+                raise ValueError(f"{prefix} NVFP4 block scales underflowed during QKV requantization; use auto or off")
+            rows.copy_(rebased)
     global_scales.fill_(shared)

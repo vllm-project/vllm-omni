@@ -12,6 +12,7 @@ from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3 import Cosmos3OmniDiffu
 from vllm_omni.diffusion.models.cosmos3.qkv_fusion import (
     Cosmos3QKVLayoutResolver,
     parse_qkv_fusion_policy,
+    prepare_qkv_scales,
     read_qkv_scales,
 )
 from vllm_omni.quantization.component_config import ComponentQuantizationConfig
@@ -121,8 +122,8 @@ def test_component_leaf_shared_by_packed_and_logical_projections():
 
 
 def test_parse_qkv_fusion_policy():
-    assert parse_qkv_fusion_policy(SimpleNamespace()) == "auto"
-    assert parse_qkv_fusion_policy(SimpleNamespace(additional_config=None)) == "auto"
+    assert parse_qkv_fusion_policy(SimpleNamespace()) == "off"
+    assert parse_qkv_fusion_policy(SimpleNamespace(additional_config=None)) == "off"
     for policy in ("off", "auto", "requantize"):
         assert parse_qkv_fusion_policy(SimpleNamespace(additional_config={"cosmos3_qkv_fusion": policy})) == policy
     with pytest.raises(ValueError, match="cosmos3_qkv_fusion"):
@@ -148,3 +149,19 @@ def test_invalid_policy_rejected_when_loading_requires_split(loading):
     )
     with pytest.raises(ValueError, match="cosmos3_qkv_fusion"):
         Cosmos3VFMTransformer(config)
+
+
+@pytest.mark.parametrize("scale", [0.0, 2**-9, 1.0])
+def test_nvfp4_rebase_rejects_only_new_zero_blocks(scale):
+    layer = torch.nn.Module()
+    layer.input_scale = torch.ones(3)
+    layer.weight_scale_2 = torch.tensor([1.0, 4.0, 4.0])
+    layer.output_partition_sizes = [1, 1, 1]
+    layer.weight_scale = torch.tensor([[scale], [1.0], [1.0]], dtype=torch.float8_e4m3fn)
+    if scale == 2**-9:
+        with pytest.raises(ValueError, match="NVFP4 block scales underflowed"):
+            prepare_qkv_scales(layer, _GEN, requantize=True)
+    else:
+        prepare_qkv_scales(layer, _GEN, requantize=True)
+        assert layer.weight_scale.float().flatten().tolist() == [scale / 4, 1.0, 1.0]
+        assert layer.weight_scale_2.tolist() == [4.0] * 3

@@ -1644,7 +1644,8 @@ class Cosmos3VFMTransformer(nn.Module):
         policy = parse_qkv_fusion_policy(od_config)
         resolve_qkv = None
         if (
-            type(self) is Cosmos3VFMTransformer
+            policy != "off"
+            and type(self) is Cosmos3VFMTransformer
             and not release_completed_blocks_to_meta
             and not offload_streams_blocks(od_config)
         ):
