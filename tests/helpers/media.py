@@ -805,11 +805,6 @@ def _get_whisper_model(model_size: str) -> Any:
 _HF_WHISPER_MODELS: dict[str, tuple[Any, Any]] = {}
 
 
-def _is_hf_whisper_model(model_size: str) -> bool:
-    """True when ``model_size`` is a HF repo id rather than an openai-whisper size."""
-    return "/" in model_size
-
-
 def _get_hf_whisper_model(model_id: str) -> tuple[Any, Any]:
     global _WHISPER_LOADED_DEVICE
     cached = _HF_WHISPER_MODELS.get(model_id)
@@ -882,7 +877,7 @@ def _whisper_transcribe_in_current_process(
     language: str | None = None,
     temperature_fallback: bool = False,
 ) -> tuple[str, str, float]:
-    if _is_hf_whisper_model(model_size):
+    if "/" in model_size:
         text = _hf_whisper_transcribe(output_path, model_size, language)
     else:
         model = _get_whisper_model(model_size)

@@ -1611,7 +1611,7 @@ source_file_dependencies:
     - tests/helpers/client.py
     - tests/helpers/stage_config.py
     - tests/helpers/media.py
-    - vllm_omni/platforms/npu/worker/npu_omni_v2_model_runner.py
+    - vllm_omni/platforms/npu/worker/npu_omni_model_runner.py
     - vllm_omni/worker_v2/
 
   tts_lfm3_function:
