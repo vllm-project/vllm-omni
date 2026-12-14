@@ -330,6 +330,5 @@ def test_stream_finish_decodes_only_the_unaligned_tail_window():
             parts.append(part)
     parts.append(session.finish())
     torch.testing.assert_close(torch.cat(parts, dim=2), full, rtol=0, atol=0)
-    # Windows 45 and 50 were decoded by the last push; finish adds only the tail window at 51.
     assert decoded_starts[-1] == [51]
     assert sorted(start for starts in decoded_starts for start in starts) == [*range(0, 51, 5), 51]

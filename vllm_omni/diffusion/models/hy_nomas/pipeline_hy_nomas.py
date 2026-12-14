@@ -158,7 +158,6 @@ def validate_config(config: OmniDiffusionConfig) -> None:
         raise ValueError("Hy-Nomas requires strict Ulysses SP.")
     if parallel.ulysses_overlap_chunks > 0:
         raise ValueError("Hy-Nomas does not support ulysses_overlap_chunks.")
-    # The copy engine is opt-in: auto keeps NCCL, and an explicit copy_engine is validated per group at first use.
     if parallel.ulysses_a2a_backend == AUTO:
         parallel.ulysses_a2a_backend = NCCL
     if parallel.vae_patch_parallel_size != 1 or parallel.text_encoder_tp_size != 1 or parallel.enable_expert_parallel:

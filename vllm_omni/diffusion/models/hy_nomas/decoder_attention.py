@@ -368,7 +368,6 @@ def plan_halo_local_attention(
     h_ranges = _partition_tiles(tiles_h, gh)
     w_ranges = _partition_tiles(tiles_w, gw)
 
-    # Map every global tile (th, tw) to its owning rank and build shard boxes.
     tile_owner: dict[tuple[int, int], int] = {}
     boxes: list[HaloShardBox] = []
     for r in range(world_size):
@@ -414,8 +413,6 @@ def plan_halo_local_attention(
     def _tile_token_count(th: int, tw: int) -> int:
         return frames * min(tile, height - th * tile) * min(tile, width - tw * tile)
 
-    # Order local tiles as (is_boundary, center_h, center_w, th, tw) so interior
-    # queries form a contiguous prefix [0, n_interior) and boundary queries follow.
     local_tiles = []
     for th in range(my_th0, my_th1):
         for tw in range(my_tw0, my_tw1):
@@ -450,7 +447,6 @@ def plan_halo_local_attention(
     perm = torch.argsort(order)
     inverse = torch.argsort(perm)
 
-    # Determine remote tiles we receive from each peer and local tiles we send to each peer.
     recv_tiles_by_peer: dict[int, set[tuple[int, int]]] = {}
     for _, _, _, _, _, nbrs in local_tiles:
         for nh, nw in nbrs:
@@ -472,7 +468,6 @@ def plan_halo_local_attention(
                     if tile_owner[nh, nw] == rank:
                         send_tiles_by_peer.setdefault(peer, set()).add((nh, nw))
 
-    # Build deterministic send indices (expanded across batch).
     send_peers: list[HaloPeerSend] = []
     for peer in sorted(send_tiles_by_peer):
         sorted_tiles = sorted(send_tiles_by_peer[peer])
@@ -484,7 +479,6 @@ def plan_halo_local_attention(
             batched_indices = torch.cat([single_indices + b * n_local for b in range(batch)])
         send_peers.append(HaloPeerSend(rank=peer, token_index=batched_indices))
 
-    # Build deterministic receive layout per peer.
     recv_peers: list[HaloPeerRecv] = []
     remote_tile_loc: dict[tuple[int, int], tuple[int, int, int]] = {}
     peer_halo_base: list[int] = []
@@ -500,7 +494,6 @@ def plan_halo_local_attention(
         peer_halo_base.append(halo_cursor)
         halo_cursor += batch * peer_offset
 
-    # Group local tiles into interior and boundary neighborhoods.
     interior_neighborhoods: list[tuple[tuple[int, int], tuple[tuple[int, int], ...]]] = []
     boundary_neighborhoods: list[tuple[tuple[int, int], tuple[tuple[int, int, int], ...]]] = []
     first = 0
@@ -525,7 +518,6 @@ def plan_halo_local_attention(
             boundary_neighborhoods.append(((q_start, q_end), tuple(refs)))
         first = last + 1
 
-    # Build packed varlen plans when the backend supports multi-doc packed varlen.
     backend = getattr(attention, "attn_backend", None)
     use_packed = (
         backend is not None

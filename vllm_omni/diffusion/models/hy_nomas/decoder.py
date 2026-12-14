@@ -450,7 +450,6 @@ class PixelUMMDecoderModel(nn.Module):
                 perm, inverse, neighborhoods = layout
                 cos = cos[:, perm].contiguous()
                 sin = sin[:, perm].contiguous()
-                # Every layer's attention shares one backend and one packed plan.
                 packed = packed_local_attention(attention, neighborhoods, tokens)
         plan = (cos, sin, perm, inverse, neighborhoods, packed)
         if cacheable:
@@ -1215,9 +1214,6 @@ class PixelUMMDecoder(nn.Module):
             idle_shape = (latent.shape[0], 3, length * 4, tile_h * 32, tile_w * 32)
             pending: dict[int, list[torch.Tensor | None]] = {}
             next_window = 0
-            # Merging runs only on receiving ranks. A merge failure is held
-            # until the next decode guard, where every rank sees it, so one
-            # rank cannot leave its peers waiting in a later collective.
             merge_error: Exception | None = None
 
             def _raise_merge_error() -> None:
@@ -1338,7 +1334,6 @@ class PixelUMMDecoder(nn.Module):
                         _merge_round(first, gathered)
                         del gathered, local
                 else:
-                    # Overlap round k compute with round k-1 P2P transfer, skipping idle ranks.
                     in_flight: tuple[list[dist.Work], int, list[torch.Tensor] | None, torch.Tensor | None] | None = None
                     try:
                         for first in range(0, window_task_count, size):
@@ -1360,8 +1355,6 @@ class PixelUMMDecoder(nn.Module):
                                 in_flight = None
                             round_outputs: list[torch.Tensor] | None = None
                             ops: list[dist.P2POp] = []
-                            # Allocate receive buffers under the guard: a rank that cannot
-                            # receive must stop its peers before they send.
                             with self._decode_guard("window computation"):
                                 if compute_error is not None:
                                     raise compute_error
@@ -1398,8 +1391,6 @@ class PixelUMMDecoder(nn.Module):
             if halo_start_idx < len(tasks):
                 _run_halo_tasks(halo_start_idx, len(tasks))
             result = None
-            # Always synchronized: it reports deferred merge failures, and
-            # multistep decoding enters another collective after it.
             with self._decode_guard("window finalization"):
                 _raise_merge_error()
                 if receives:
@@ -1750,8 +1741,6 @@ class PixelUMMStreamingDecodeSession:
                     len(starts) - 1,
                 )
                 selected_starts = starts[first_index:]
-                # Regular windows before next_window_start are already blended into pending, with the same weights
-                # a fresh merge would use from the committed boundary on. Decode only the tail windows.
                 tail_starts = [
                     start for start in selected_starts if start >= self.next_window_start or start % self.stride != 0
                 ]

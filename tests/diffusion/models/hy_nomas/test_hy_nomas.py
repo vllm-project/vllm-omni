@@ -725,7 +725,6 @@ def test_supported_ulysses_config(sp_size, backend, resolved):
         dtype=torch.bfloat16,
     )
     validate_config(config)
-    # The copy engine is opt-in: "auto" keeps NCCL, and an explicit "copy_engine" is kept for the strategy to resolve.
     assert config.parallel_config.ulysses_a2a_backend == resolved
 
 
@@ -1008,7 +1007,6 @@ def test_cpu_rotary_tables_use_one_thread_and_restore_the_pool(mocker):
 
 def test_rank_rotary_rows_reject_uneven_token_split():
     transformer = _small_transformer(sp_size=4)
-    # 3 * 1 * 2 = 6 tokens cannot be split evenly across 4 Ulysses ranks.
     with pytest.raises(ValueError, match="divide evenly"):
         transformer._resolve_step_rope_tables(3, 1, 2, 0, 0, None, torch.device("cpu"))
     assert not transformer._step_rope_cache
@@ -1026,10 +1024,8 @@ def test_sp_local_patch_embed_matches_full_projection(monkeypatch):
     text_mask = torch.ones(1, 3, dtype=torch.bool)
     total_tokens = 2 * 2 * 2
 
-    # Reference SP1 PatchEmbed output without running multi-rank attention.
     expected_embed = sp1.img_in(hidden_states)
 
-    # Bypass attention blocks so the gathered hidden states are the PatchEmbed output.
     for block in sp2.double_blocks:
         monkeypatch.setattr(block, "forward", lambda img, txt, *args, **kwargs: (img, txt))
     sp2.action_modules = nn.ModuleList()

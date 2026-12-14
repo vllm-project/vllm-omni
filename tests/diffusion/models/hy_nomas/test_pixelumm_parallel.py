@@ -140,7 +140,6 @@ def check_fast_path_failures(rank, world_size):
             fail_pixel_buffers(patch)
         expect_collective_error(lambda: session.push(latent), "injected receive buffer failure|another decode rank")
 
-    # With two more latent frames the peers decode a window; with one they only reach the end of push().
     for frames in (2, 1):
         session = model.create_streaming_decode_session()
         session.final_segment = False
@@ -151,7 +150,6 @@ def check_fast_path_failures(rank, world_size):
             lambda: session.push(latent[:, :, :frames]), "Sizes of tensors must match|another decode rank"
         )
 
-    # The peers have no window left to decode when the output rank fails to commit.
     session = model.create_streaming_decode_session()
     if rank == 0:
 
@@ -199,7 +197,6 @@ def _window_worker(rank, world_size, rendezvous):
         assert all(value.item() > 0 for value in all_calls)
         assert sum(value.item() for value in all_calls) == baseline.decoder.calls
 
-        # Fast-path mode (validate_inputs=False) must stay bit-exact and skip redundant checks.
         fast_parallel = make_decoder()
         fast_parallel.configure_distributed_decode(dist.group.WORLD, validate_inputs=False)
         fast_actual, fast_positions = run_stream(fast_parallel, chunks)
@@ -209,8 +206,6 @@ def _window_worker(rank, world_size, rendezvous):
         fast_session = fast_parallel.create_streaming_decode_session()
         expect_collective_error(lambda: fast_session.push(chunks[2]), "injected window failure|another decode rank")
         fast_parallel.decoder.fail = False
-        # Window inputs are prepared inside the synchronized guard, so a rank-local preparation failure must
-        # also reach every rank in fast-path mode instead of stranding peers in the next collective.
         if rank == world_size - 1:
             fast_parallel._make_noise = fail_window_noise
         fast_session = fast_parallel.create_streaming_decode_session()
@@ -495,7 +490,6 @@ def _halo_and_hybrid_worker(rank, world_size, rendezvous):
             try:
                 with set_forward_context(vllm_config=config):
                     torch.manual_seed(23)
-                    # 4x6 latent cells -> 8x12 tokens -> 4x6 local-attention tiles (tile=2 tokens).
                     latent = torch.randn(1, 32, 8, 4, 6)
                     baseline = _make_local_attn_decoder(num_steps=1)
                     expected_offline = baseline.decode(latent).sample
@@ -529,8 +523,6 @@ def _halo_and_hybrid_worker(rank, world_size, rendezvous):
 
                         _check_halo_oom(parallel, latent[:, :, :4], rank)
 
-                        # A rank-local failure while preparing window inputs must surface on every
-                        # rank, whether the window runs as a halo task or a hybrid window round.
                         if rank == world_size - 1:
                             parallel._make_noise = fail_window_noise
                         expect_collective_error(
@@ -539,8 +531,6 @@ def _halo_and_hybrid_worker(rank, world_size, rendezvous):
                         if rank == world_size - 1:
                             del parallel._make_noise
 
-                        # A merge failure on the output rank must not strand peers in
-                        # the next window or halo collective.
                         def failing_merge(*args, **kwargs):
                             raise RuntimeError("injected merge failure")
 
@@ -552,7 +542,6 @@ def _halo_and_hybrid_worker(rank, world_size, rendezvous):
                         if rank == 0:
                             del parallel._merge_tiles
 
-                        # Failures before any halo transfer must also stop the peers first.
                         with pytest.MonkeyPatch.context() as failure_patch:
                             parallel.decoder._halo_plan_cache.clear()
                             if rank == world_size - 1:
@@ -567,7 +556,6 @@ def _halo_and_hybrid_worker(rank, world_size, rendezvous):
                                 lambda: parallel.decode(latent), "injected receive buffer failure|another decode rank"
                             )
 
-                        # The group stays usable after these failures.
                         recovered = parallel.decode(latent).sample
                         if rank == 0:
                             torch.testing.assert_close(recovered, expected_offline, rtol=1e-5, atol=1e-5)

@@ -413,9 +413,6 @@ class HyNomasTransformer(nn.Module):
         axes, theta = self.config.rope_axes_dim, self.config.rope_theta
         token_range = None
         if self.sp_size > 1:
-            # Ulysses all-to-all needs equal per-rank lengths, so each rank owns an equal contiguous slice; build
-            # only that slice instead of the whole table on every rank. Requests are checked per frame in the
-            # pipeline; this guards direct callers whose tokens would otherwise misalign with their RoPE rows.
             total = frames * height * width
             if total % self.sp_size:
                 raise ValueError(
@@ -424,8 +421,6 @@ class HyNomasTransformer(nn.Module):
             local = total // self.sp_size
             token_range = (rank * local, (rank + 1) * local)
         if compute_device is None:
-            # Every Ulysses worker inherits an intra-op pool sized for the whole machine, so this small CPU table
-            # oversubscribes the cores and takes hundreds of milliseconds; one thread builds it in a few.
             threads = torch.get_num_threads()
             torch.set_num_threads(1)
             try:
@@ -569,7 +564,6 @@ class HyNomasTransformer(nn.Module):
             return self._no_parallel_strategy
         group = get_sp_group()
         if self._parallel_strategy_cache is None or self._parallel_strategy_cache[0] != id(group):
-            # Collective on the first call: every rank resolves the transport together, and agrees on it.
             transport = select_transport(
                 self.ulysses_a2a_backend,
                 group.ulysses_group,
@@ -610,8 +604,6 @@ class HyNomasTransformer(nn.Module):
         batch, channels, frames, height, width = hidden_states.shape
         rank = get_sp_group().rank_in_group if self.sp_size > 1 else 0
         if self.sp_size > 1:
-            # PatchEmbed is a 1x1x1 pointwise Conv3d, so slicing tokens before projection avoids redundant
-            # full-sequence projection on every SP rank.
             local_hidden = torch.chunk(hidden_states.flatten(2), self.sp_size, 2)[rank]
             img = self.img_in(local_hidden.contiguous().view(batch, channels, 1, 1, -1))
         else:
@@ -659,8 +651,6 @@ class HyNomasTransformer(nn.Module):
         if self.sp_size > 1:
             group = get_sp_group()
             img = group.all_gather(img, dim=1, group=group.ulysses_group)
-        # FinalLayer stays after the gather: running it per rank changes cuBLAS shapes and therefore bf16 rounding,
-        # which the sampler amplifies into a different video, for no measurable speedup.
         img = self.final_layer(img, vec)
         img = img.reshape(batch, frames, height, width, self.out_channels).permute(0, 4, 1, 2, 3)
         written = frames * height * width + (txt.shape[1] if cache_txt else 0)
