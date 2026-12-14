@@ -515,6 +515,26 @@ def _audio_metrics(reference: np.ndarray, prediction: np.ndarray) -> dict[str, f
     }
 
 
+def _export_diagnostics(output_root: Path, case_name: str) -> None:
+    """Copy both raw audio outputs and the run metadata to the CI artifact directory, if one is set.
+
+    The full output tree also holds the official source checkout and the video arrays, which
+    are too large to upload. These files are enough to tell which side moved (#12106).
+    """
+    artifact_dir = os.environ.get("ROCM_DIFFUSION_ARTIFACT_DIR")
+    if not artifact_dir:
+        return
+    target = Path(artifact_dir) / "ltx_official" / case_name
+    target.mkdir(parents=True, exist_ok=True)
+    for name in ("metrics.json", "request.json"):
+        shutil.copy2(output_root / name, target / name)
+    for side in ("official", "omni"):
+        (target / side).mkdir(parents=True, exist_ok=True)
+        for name in ("audio.npy", "metadata.json"):
+            if (output_root / side / name).is_file():
+                shutil.copy2(output_root / side / name, target / side / name)
+
+
 @pytest.mark.parametrize("case", WEEKLY_CASES, ids=lambda case: case.name)
 @pytest.mark.slow
 @pytest.mark.benchmark
@@ -635,6 +655,7 @@ def test_ltx_matches_official(case: LTXAccuracyCase, accuracy_artifact_root: Pat
         "audio": audio_metrics,
     }
     (output_root / "metrics.json").write_text(json.dumps(result, indent=2) + "\n")
+    _export_diagnostics(output_root, case.name)
     write_accuracy_result(
         model_id=f"ltx_{case.name}",
         dataset="video_audio_similarity",

@@ -1,0 +1,119 @@
+# Vidu S3 realtime video — NVIDIA H200
+
+## Summary
+
+- Vendor: Shengshu Technology (Vidu)
+- Model: [`GensPI/Vidu-S3`](https://huggingface.co/GensPI/Vidu-S3)
+- Tasks: Audio-driven Avatar Mini and reference-guided Editing Mini
+- Mode: AR-Diffusion streaming over `/v1/realtime/video`
+- Hardware: One NVIDIA H200
+- Maintainer: Community
+
+## Supported model contract
+
+| Profile | Inputs | Stream |
+| --- | --- | --- |
+| `avatar-mini` | A text prompt, one portrait, and driving audio | 24 fps video with 48 kHz AAC audio |
+| `editing-mini` | A text prompt, a source video, and one or two ordered reference images | 24 fps video |
+
+The server runs one active session. Avatar accepts 25 to 1441 frames in steps
+of 12 and applies `session.interaction` prompt updates at generation window
+boundaries. Editing uses one prompt for the session. Each request streams
+fragmented MP4 as its windows complete.
+
+## Hardware and software
+
+Both Mini profiles were validated on one H200 with vLLM 0.34.0, PyTorch
+2.14.0+cu130, the published INT8 checkpoints, and BF16 activations. The
+default `stage_residency: auto` keeps the backbone and refiner on this GPU.
+The AR-Diffusion runner reserves paged KV for the session.
+
+Install vLLM-Omni using the [installation guide](../../docs/getting_started/installation/README.md)
+and assemble the local Mini weights using [checkpoint preparation](Vidu-S3-RTX-5090.md#prepare-the-checkpoint).
+Keep `ffmpeg` and `ffprobe` on `PATH`. Put the [official sample inputs](https://github.com/shengshu-ai/Vidu-S3/tree/8bbc0e7fa769264212d85b4ab2eb1d3572b6bf85/assets)
+in the locations used by the commands below.
+
+## Avatar Mini
+
+Start the server from the repository root. Use your local checkpoint directory
+in place of `/path/to/Vidu-S3`.
+
+```bash
+vllm serve /path/to/Vidu-S3 --omni --served-model-name vidu-s3-mini \
+  --host 127.0.0.1 --deploy-config vllm_omni/deploy/vidu_s3_mini_realtime.yaml \
+  --allowed-local-media-path /media
+```
+
+In a second terminal on the same host, send a request and save the resulting
+audio and video. The server reads the Avatar inputs from `/media`.
+
+```bash
+python examples/online_serving/streaming_video_generation/streaming_video_client.py \
+  --model vidu-s3-mini --no-helios-distilled-preset \
+  --fps 24 --num-frames 37 --width 768 --height 1376 --seed 42 \
+  --prompt 'The person looks toward the camera and speaks naturally with small head movements.' \
+  --extra-params '{"image_path":"/media/avatar_example_image.png",
+                   "audio_path":"/media/avatar_example_audio.wav","backbone_resolution":"512"}' \
+  --output avatar.mp4
+```
+
+The server accepts local media only under `--allowed-local-media-path`. Avatar
+can also use an inline `image_reference` and `extra_params.audio_base64` when
+the server is started without local media access; the full `session.start` JSON
+message is capped at 4 MiB, so longer uncompressed 48 kHz clips should use
+`audio_path` or a compressed audio container.
+
+## Editing Mini
+
+Copy `vllm_omni/deploy/vidu_s3_mini_realtime.yaml` and set the stage's
+`model_config.model_variant` to `editing-mini`. Start the server with that copy
+as `--deploy-config` and `--allowed-local-media-path /media`. Pass the source
+video via `extra_params.video_path` and the ordered reference images via
+`extra_params.reference_image_paths` under `/media`.
+
+```bash
+python examples/online_serving/streaming_video_generation/streaming_video_client.py \
+  --model vidu-s3-mini --no-helios-distilled-preset \
+  --fps 24 --num-frames 37 --width 832 --height 1248 --seed 42 \
+  --prompt "$(cat /path/to/assets/editing_example_prompt.txt)" \
+  --extra-params '{"video_path":"/media/editing_example_source.mp4",
+                   "reference_image_paths":["/media/editing_example_subject.webp",
+                                            "/media/editing_example_background.png"],
+                   "backbone_resolution":"512"}' \
+  --output editing.mp4
+```
+
+## Verification
+
+```bash
+for video in avatar.mp4 editing.mp4; do
+  ffprobe -v error -count_frames \
+    -show_entries stream=codec_type,width,height,avg_frame_rate,nb_read_frames,sample_rate \
+    -of json "$video"
+done
+```
+
+Both examples yield 37 video frames at 24 fps. The Avatar file also has a
+48 kHz audio track. The Avatar validation exercised a prompt update in a
+61-frame session and stopped a separate session after its first 13-frame
+window. A new connection then completed a 37-frame session.
+
+## Deployment parameters
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| `backbone_resolution` | `512` | Sets the input canvas area. The refiner doubles both axes. Presets above `512` (`480p` = 1600, `540p` = 2025, `768` = 2304, `720p` = 3600 grid tokens) require raising `ar_diffusion_max_grid_tokens` accordingly. |
+| `model_config.ar_diffusion_max_grid_tokens` | `1152` | Bounds the canvas at one token per 16 × 16 pixels (covers up to `backbone_resolution: "512"` after 16-pixel rounding). Increasing it reserves more GPU memory before serving. |
+| `model_config.stage_residency` | `auto` | Keeps both stages resident on GPUs with at least 64 GiB. `cpu_offload` moves the backbone and refiner between CPU and GPU and requires room for the active stage and AR KV together. |
+| `model_config.avatar_cuda_graph` | `false` | Enables reusable static KV buffers and `GraphedForward` capture for `avatar-mini` backbone conditioning and denoising steps (requires resident stages). |
+| `model_config.refiner_cuda_graph` | `false` | Captures and replays the refiner transformer blocks with `GraphedForward` (requires resident stages; works with realtime serving and resident offline reuse). |
+| `model_config.fp8_linear` | `off` | Opt-in W8A8 FP8 linear conversion on NVIDIA SM89+ GPUs (`off`, `refiner`, or `all` for Mini). Converting `Int8Linear` weights to per-channel FP8 reduces latency at the cost of quantization drift vs INT8. |
+| `model_config.sm90_int8_kernel` | `false` | Opt-in SM90 TMA+WGMMA groupwise INT8 GEMM extension compiled or loaded from the user vLLM cache at model load time (falls back to Triton when unavailable). |
+
+The [Pro realtime configuration](../../vllm_omni/deploy/vidu_s3_pro_realtime.yaml)
+uses TP4 (`tensor_parallel_size: 4`) across four devices and was validated at
+`5f1beeb8a` on four NVIDIA L20X GPUs (`avatar-pro` 61-frame prompt-update across
+5 windows with 0-sample audio drift, stop after window 1 plus clean 37-frame
+restart, and `editing-pro` 37 frames across 10 windows). `avatar-mini` and
+`editing-mini` were also validated with `ulysses_degree: 2` on two L20X GPUs in
+addition to the single-H200 verification.
