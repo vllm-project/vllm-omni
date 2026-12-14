@@ -154,6 +154,32 @@ def test_dequant_weight_matches_torch_reference(smooth: bool, k: int, n: int, st
     assert torch.equal(dense, ref.t().to(torch.bfloat16))
 
 
+@hardware_test(res={"cuda": ["H100", "B200"]})
+@requires_cuda
+@pytest.mark.parametrize("smooth", [False, True])
+def test_int8_materialize_cuda_matches_cpu(smooth: bool) -> None:
+    torch.manual_seed(0)
+    n, k, pad = 96, 160, 32
+
+    def layer_on(device: str) -> Module:
+        layer = Module()
+        layer.output_size_per_partition = n
+        layer.input_size_per_partition = k
+        layer.weight = weight.to(device)
+        layer.weight_scale = scale.to(device)
+        if smooth:
+            layer.pre_quant_scale = pre_quant_scale.to(device)
+        return layer
+
+    weight = torch.randint(-128, 128, (k + pad, n + pad), dtype=torch.int8)
+    scale = torch.rand(n, 1) + 0.01
+    pre_quant_scale = torch.rand(k) + 0.5
+    strategy = Int8W8A8W8A16Strategy()
+    dense = strategy.materialize(layer_on("cuda"))
+    assert dense.shape == (n, k)
+    assert torch.equal(dense.cpu(), strategy.materialize(layer_on("cpu")))
+
+
 @pytest.fixture
 def _tp_stub(mocker: MockerFixture):
     group = mocker.Mock(rank_in_group=0, world_size=1)
