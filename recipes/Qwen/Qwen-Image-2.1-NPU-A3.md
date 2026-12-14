@@ -49,6 +49,14 @@ resolution and the condition-image count.
 Edit manifests contain 3–5 prompts; `N` counts requests, so the client cycles
 the prompts when `N` is larger than the manifest size.
 
+The teapot anchor is a **fixed-input control**, not a prompt-diversity or
+quality sample: one prompt (`A ceramic teapot on a wooden table`), seed 42,
+1024×1024. Because every TP/SP profile sees the same input, latency changes
+can be attributed to the parallel configuration rather than prompt content;
+it also provides the direct link to the historical 910B1 recipe numbers. The
+50-step base variant measures step-count sensitivity. Both anchors use N=5
+because they are controls, not the headline latency distribution.
+
 The prompts and condition images used for the tables are internal test assets;
 the automation harness is not synced to the repository.
 
