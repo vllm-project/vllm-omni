@@ -190,25 +190,60 @@ The native image pipeline also offers exact request-local text refinement reuse:
 --additional-config '{"minimax_h3_reuse_refined_text":true}'
 ```
 
-On CUDA, this option defaults to false and requires unquantized native Flash
-Attention with TP2, USP1 and DP1. It applies to text-to-image requests.
+On CUDA, this option defaults to false and requires unquantized native CUDA
+Flash Attention, TP1, TP2, or TP4, with USP1 and DP1. It applies to both
+text-to-image and image editing requests.
 
 On Ascend, the eager image pipeline enables this reuse by default for
 unquantized native Flash Attention with TP4, USP1 and DP1. Reference editing
 uses the same request-constant text embedding regardless of the number of
-reference images. The reported quality and latency checks used one reference. Set `minimax_h3_reuse_refined_text` to `false` to
-disable it. This path requires the default attention schedule and KV dtype,
-with CPU and layerwise offload, diffusion profiling, LoRA and diffusion cache
-backends disabled. The four ranks check eligibility together so that a hook
-or replaced refiner on one rank selects the ordinary path for the request.
-On Ascend 910B1, the separate native row-parallel projection path also requires
+reference images. The reported quality and latency checks used one reference.
+Set `minimax_h3_reuse_refined_text` to `false` to disable it. This path
+requires the default attention schedule and KV dtype, with CPU and layerwise
+offload, diffusion profiling, LoRA and diffusion cache backends disabled. The
+four ranks check eligibility together so that a hook or replaced refiner on
+one rank selects the ordinary path for the request. On Ascend 910B1, the
+separate native row-parallel projection path also requires
 `HCCL_DETERMINISTIC=true` for a reproducible reduction order.
 
-In eval and no-grad mode the first denoising step computes the refined text
-activation. Subsequent steps within that request reuse it before local
-slicing. Latent projections, timestep embeddings and every main DiT block
-still run at each step. The request releases the activation when it finishes.
+In eval and no-grad mode, the first denoising step computes the refined text
+activation at the original point in the forward pass. Later steps within that
+request reuse those rows before local slicing. Latent projections, timestep
+embeddings, and every main DiT block still run at each step. The activation
+belongs to one denoise invocation and is released when the request finishes.
+Requests with per-step attention schedules use the ordinary refinement path.
 When combining additional options, supply them in one JSON object.
+
+For the CUDA image VAE, set `minimax_h3_vae_decode_tile_batch_size` in
+`--additional-config` to batch decoder tiles per rank. The default is 1.
+Larger batches use eager decode and can increase peak activation memory.
+Reference image encoding keeps a batch size of 1 to preserve the reference
+latent. The single-GPU 2048×2048 profile on L20X uses these options together:
+
+```bash
+--additional-config '{"minimax_h3_vae_decode_tile_batch_size":128,"minimax_h3_reuse_refined_text":true}'
+```
+
+The four-GPU resident TP4 profile uses a decode tile batch size of 32 per rank.
+The CUDA Nightly case sets `minimax_h3_adaln_cache` to `false` in
+`--cache-config` for this profile. This runs the resident AdaLN projections
+directly and avoids the TP vote used to check each cache lookup.
+
+On single-GPU CUDA with rank-local DLO, you can also set
+`"minimax_h3_adaln_online": true` in `--additional-config` (with
+`"minimax_h3_adaln_cache": true` in `--cache-config`, without
+`minimax_h3_adaln_offload`) to omit the 24.3 GiB AdaLN projection weights from
+resident host memory and compute missing timestep plans directly from the
+native safetensors files on demand. Set `minimax_h3_dlo_pack_bf16` to `true` in
+`--additional-config` (with either AdaLN host staging or online AdaLN) to reduce
+the bytes transferred for BF16 DiT blocks. The option defaults to false.
+DLO packs suitable DiT weights once after model loading. Text and vision
+encoder blocks use their ordinary BF16 transfer path.
+The copy stream restores the original BF16 bits in the existing GPU slot before
+the block is used. Blocks that do not shrink use the ordinary pinned path.
+The GPU keeps one shared packed buffer sized to the largest encoded block.
+Enable this option for unquantized H3-Image with pinned CPU weights and sleep
+mode disabled.
 
 ## Host-weight loading
 
