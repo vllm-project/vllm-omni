@@ -53,8 +53,8 @@ connectors:
       # Enable NPU cross-reference CFM batching for same-shape and ragged
       # requests, including different token/query, reference prompt and
       # conformer/CFM attention-history lengths and mixed final-chunk flags.
-      # Requires FP32 fused Whole-Euler, FP32 attention caches, no slot pool
-      # and code2wav_min_batch_size=1; otherwise warn and retain existing dispatch.
+      # Requires fused Whole-Euler with matching FP32 or FP16 attention caches,
+      # no slot pool and code2wav_min_batch_size=1.
       # Encoder/HiFT run in compatible subgroups; CFM uses per-request masks,
       # noise offsets and cache trimming. CNN/HiFT cache shapes, dtypes,
       # devices and the cache-epoch policy still constrain batching.
@@ -83,7 +83,6 @@ connectors:
       # startup instead of the first request. Overlays that still set
       # cfm_graph_precapture_after_load get a warning; it no longer has any effect.
       cfm_graph_precapture_at_init: true
-      # Non-CUDA retains FP32 Flow (required for NPU cross-reference CFM).
       # CUDA reference and flow tuning is scoped in platforms.cuda.connectors.
       token2wav_n_timesteps: 5
 
@@ -94,11 +93,14 @@ stages:
     # The NPU block below overrides this with measured single-card budgets.
     gpu_memory_utilization: 0.55
     enforce_eager: false
-    # Duplex and ngram speculation require prefix caching to stay disabled.
+    # Duplex keeps prefix caching disabled for its mutable KV window.
     enable_prefix_caching: false
     tensor_parallel_size: 1
     max_num_batched_tokens: 16384
     devices: "0"
+    # vLLM 0.35 defaults to 4 renderer workers, so the pooled tokenizer holds 5
+    # copies and every HF processor build (warmup, first request) deep-copies them.
+    renderer_num_workers: 1
     # Required for MiniCPM interleaved image/audio Daily-Omni packs (~78% recipe).
     # Keep these in YAML so they are applied through --deploy-config.
     interleave_mm_strings: true
@@ -174,17 +176,29 @@ platforms:
       connector_of_shared_memory:
         extra:
           # Seed-TTS tuning; retain shared connector options on every platform.
+          micro_batch_size: 8
+          token2wav_setup_cache_size: 16
+          code2wav_encoder_graph_rows: 8
+          code2wav_encoder_max_graphs: 26
           hift_graph_continuation_frames: [3, 43]
+          flow_cache_suffix_frames: 50
           hift_graph_capture_batch_sizes: [1, 2, 4, 8, 16]
+          token2wav_cuda_fp16_reference_encoders: true
           token2wav_spk_cpu_reference: false
           token2wav_spk_cuda_graph: true
           token2wav_s3_cuda_graph: true
+          token2wav_precapture_reference_tokenizer: true
+          token2wav_capture_reference_frontend: true
           ref_setup_batch_size: 4
           token2wav_float16: true
+          hift_cuda_fp16_convolutions: true
+          hift_cuda_channels_last_resblocks: true
           token2wav_runtime_prompt_cache_size: 16
           # BatchedToken2Wav owns its caches; omit unused upstream chunk buffers
           # before device placement, saving about 1.04 GiB per FP16 replica.
           cfm_drop_upstream_att_buffer: true
+          flow_reference_max_codec_frames: 50
+          flow_cuda_relative_sdpa: true
     # Private MPS for colocated CUDA stages. NPU does not read this block.
     # A missing or failing nvidia-cuda-mps-control daemon, parallel stage
     # init, or a stage that is not one numeric GPU disables MPS and continues. Set false
@@ -225,11 +239,10 @@ platforms:
         # Automatic KV sizing must not request generic prompt logprobs.
         max_logprobs: 0
         kv_cache_memory_bytes: 4294967296  # 4 GiB
-        # Fifteen continuation drafts reserve sixteen codec positions per step.
         # K-step requires synchronous scheduling and the control stop ID.
         speculative_config:
           method: ngram
-          num_speculative_tokens: 15
+          num_speculative_tokens: 24
           prompt_lookup_min: 1
           prompt_lookup_max: 1
         async_scheduling: false
@@ -245,7 +258,9 @@ platforms:
         max_num_seqs: 64
         additional_config:
           generation_min_batch_size: auto
-          generation_max_wait_ms: 25
+          generation_max_wait_ms: 12
+          # Only stateless reference-audio requests are eligible. Sessions keep their worker.
+          replica_routing_policy: reference
 
   npu:
     stages:
@@ -360,6 +375,8 @@ platforms:
     connectors:
       connector_of_shared_memory:
         extra:
+          # Set to true to opt in to FP16 CFM.
+          cfm_npu_float16: false
           codec_chunk_frames: 32
           token2wav_spk_cpu_reference: true
           token2wav_runtime_prompt_cache_size: 64

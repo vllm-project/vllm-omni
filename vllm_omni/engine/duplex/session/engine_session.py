@@ -276,6 +276,9 @@ class DuplexEngineSession:
     capture_retention_sink: Callable[[DuplexActionRecordSet], None] | None = field(default=None, repr=False)
     # Responses begun in this session (monotone); mixed into the capture seed.
     capture_response_count: int = field(default=0)
+    # Listening scopes begun in this session (monotone), and whether one is taking appends.
+    capture_listening_scope_count: int = field(default=0)
+    capture_listening_scope_open: bool = field(default=False)
     # One-shot seal status an accepted client cancel leaves for the next seal;
     # whichever of ``_cancel_active_response`` or ``barge_in`` consumes it clears it.
     capture_epoch_cause: str | None = field(default=None)
@@ -1203,17 +1206,42 @@ class DuplexEngineSession:
             self.reserve_history_item(f"item_{response_id}")
         if self.actions is not None:
             self.capture_response_count += 1
+            self.capture_listening_scope_open = False
             try:
                 # Binding the response seals the listening scope; make retention
                 # room first. A re-bind of the same response seals nothing.
                 if self.actions.open_scope_response_id != response_id:
                     self.ensure_capture_retention_room()
                 self.actions.bind_response(
-                    response_id, epoch=self.epoch, turn_id=self._response.active_response_turn_id
+                    response_id,
+                    epoch=self.epoch,
+                    turn_id=self._response.active_response_turn_id,
+                    response_index=self.capture_response_count,
                 )
             except ActionLedgerError as exc:
                 self._defer_capture_failure(exc)
         return response_id
+
+    def capture_scope_index(self) -> int:
+        """The capture envelope's scope index of an append submitted now, capture on only.
+
+        A response's appends carry its bind count. The appends submitted while no
+        response is bound belong to one listening scope, from the first of them
+        until a response binds or the epoch advances; they carry ``-(scope + 1)``
+        for the session's ``scope``-th listening scope, so no two scopes of a
+        session share a derived seed. The first of them opens the scope in the
+        ledger, so a bind that precedes its payload seals it with its index.
+        """
+        if self.active_response_id is not None:
+            return self.capture_response_count
+        if not self.capture_listening_scope_open:
+            self.capture_listening_scope_count += 1
+            self.capture_listening_scope_open = True
+            if self.actions is not None:
+                self.actions.open_listening_scope(
+                    -self.capture_listening_scope_count, epoch=self.epoch, turn_id=self.turn_id
+                )
+        return -self.capture_listening_scope_count
 
     def pop_ended_response_stage_metrics(self, response_id: object) -> dict[str, dict[str, object]] | None:
         if not isinstance(response_id, str):
@@ -2249,6 +2277,7 @@ class DuplexEngineSession:
         if self.perf is not None:
             self.perf.cancel_epoch(self.epoch)
         if self.actions is not None:
+            self.capture_listening_scope_open = False
             # Seal before the epoch bump — stale-epoch outputs are dropped below.
             cause = self.capture_epoch_cause
             self.capture_epoch_cause = None
