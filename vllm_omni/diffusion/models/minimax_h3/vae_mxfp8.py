@@ -14,11 +14,11 @@ from torch import nn
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
-from vllm_omni.diffusion.layers.npu_quantmm_swiglu import try_quantmm_swiglu
 from vllm_omni.platforms.npu import is_a5
 from vllm_omni.quantization.component_config import ComponentQuantizationConfig
 
 from .ops.vae import _npu_swiglu_forward
+from .ops.vae.quantmm_swiglu import try_quantmm_swiglu
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -126,6 +126,7 @@ def _forward_quantmm_swiglu(
     fallback: Callable[[torch.Tensor], torch.Tensor],
     x: torch.Tensor,
 ) -> torch.Tensor:
+    """Use the fused gate output and scales directly, or run the installed SwiGLU path."""
     if feed_forward.training or x.device.type != "npu" or not x.numel() or torch.compiler.is_compiling():
         return fallback(x)
     w1, w2 = feed_forward.w1, feed_forward.w2

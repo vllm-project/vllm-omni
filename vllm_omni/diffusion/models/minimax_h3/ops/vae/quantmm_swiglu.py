@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Optional Ascend A5 quantized GEMM, SwiGLU, and activation requantization."""
+"""Fuse MXFP8 gate projection, SwiGLU and requantization in the H3 video VAE on Ascend A5."""
 
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ from vllm_omni.platforms.npu import is_a5
 
 logger = init_logger(__name__)
 _OPERATOR = "quant_matmul_activation_quant"
-_FRACTAL_NZ = 29
 _runtime_unavailable = False
 
 
@@ -33,29 +32,6 @@ def _runtime() -> tuple[Callable[..., tuple[torch.Tensor, torch.Tensor]], Module
     if not callable(op) or not all(hasattr(torch_npu, dtype) for dtype in ("float8_e4m3fn", "float8_e8m0fnu")):
         return None
     return op, torch_npu
-
-
-def prepare_quantmm_swiglu_nz(weight: torch.Tensor) -> torch.Tensor | None:
-    """Return a DiT gate weight in the layout that makes fusion faster."""
-    if weight.device.type != "npu" or weight.dtype != torch.float8_e4m3fn:
-        return None
-    runtime = _runtime()
-    if runtime is None:
-        return None
-    _, npu = runtime
-    try:
-        if int(npu.get_npu_format(weight)) != _FRACTAL_NZ:
-            weight = npu.npu_format_cast(weight, _FRACTAL_NZ, customize_dtype=weight.dtype)
-        if int(npu.get_npu_format(weight)) == _FRACTAL_NZ:
-            return weight
-    except (AttributeError, ImportError, OSError, NotImplementedError) as error:
-        logger.warning_once("Ascend quantmm SwiGLU could not prepare NZ weights: %s", error)
-    except RuntimeError as error:
-        message = str(error).lower()
-        if not any(detail in message for detail in ("unsupported", "not support", "only support", "not enabled")):
-            raise
-        logger.warning_once("Ascend quantmm SwiGLU could not prepare NZ weights: %s", error)
-    return None
 
 
 def _missing_swiglu_support(error: Exception) -> bool:

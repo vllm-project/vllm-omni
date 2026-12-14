@@ -112,14 +112,6 @@ vllm serve <your-model> --omni --quantization mxfp8
 
 ### MiniMax H3 video VAE on Ascend A5
 
-The video VAE and DiT have separate fusion switches. The DiT switch
-(`minimax_h3_dit_quantmm_swiglu`, default off) can reduce video and audio
-quality. In one four-device T2VA comparison, DiT-only fusion saved 0.49% in
-end-to-end latency, the requested sail was no longer clearly visible, and audio
-SNR was 6.64 dB against baseline. With VAE-only fusion, decoded audio PCM
-matched exactly and video SSIM was 0.984864. Evaluate both modalities on your
-own prompts and seeds before enabling DiT fusion.
-
 On Ascend A5, select the native MiniMax H3 video decoder explicitly to enable
 online MXFP8 with a floating-point checkpoint:
 
