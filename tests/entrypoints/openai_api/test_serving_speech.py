@@ -7149,6 +7149,8 @@ class TestTTSAsyncOffloading:
         adapter_model_type = "adapter_dummy_tts"
 
         class FakeAdapter:
+            sequential_full_payload = False
+
             def normalize(self, request):
                 return
 

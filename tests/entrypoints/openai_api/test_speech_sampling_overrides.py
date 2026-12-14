@@ -58,6 +58,7 @@ def speech_sampling_server(mocker):
     adapter = SimpleNamespace(
         name="higgs_audio_v3",
         supports_temperature=True,
+        sequential_full_payload=False,
         normalize=lambda request: None,
         validate=lambda request: None,
         build=mocker.AsyncMock(side_effect=build),
