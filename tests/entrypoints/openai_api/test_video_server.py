@@ -3696,7 +3696,6 @@ def test_download_variant_serves_lidar_sidecar_and_delete_removes_it(
     assert final["lidar"]["url"] == f"/v1/videos/{video_id}/content?variant=lidar"
     assert final["lidar"]["file_name"] == f"{video_id}.lidar.safetensors"
 
-    # Follow the descriptor and stream the numeric file, as the notebook does.
     destination = tmp_path / final["lidar"]["file_name"]
     with test_client.stream("GET", final["lidar"]["url"]) as lidar:
         assert lidar.status_code == 200

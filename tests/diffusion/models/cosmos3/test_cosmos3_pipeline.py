@@ -5738,28 +5738,6 @@ def test_diffuse_releases_conditioning_after_completion_or_failure(
     assert "cache-lifetime" not in pipeline._memory_manager
 
 
-@pytest.mark.parametrize("output_type", ["np", "pt", "pil"])
-def test_multiview_postprocess_honors_request_output_type(output_type) -> None:
-    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3_multiview import (
-        get_cosmos3_multiview_post_process_func,
-    )
-    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
-
-    postprocess = get_cosmos3_multiview_post_process_func(SimpleNamespace(model_config={"guardrails": False}))
-    payload = {
-        "payload": {"video": torch.zeros(1, 3, 6, 4, 4)},
-        "metadata": {"multiview": {"cameras": ["front", "rear"], "frames_per_view": 3}},
-    }
-    result = postprocess(payload, sampling_params=OmniDiffusionSamplingParams(output_type=output_type))
-    video = result["payload"]["video"]
-    if output_type == "pil":
-        assert isinstance(video, list) and isinstance(video[0][0], Image.Image)
-    elif output_type == "pt":
-        assert isinstance(video, torch.Tensor) and video.shape == (1, 6, 3, 4, 4)
-    else:
-        assert isinstance(video, np.ndarray) and video.shape == (1, 6, 4, 4, 3)
-
-
 @pytest.mark.parametrize("output_type", ["np", "pil"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_multiview_cpu_worker_transport_engine_route_releases_raw_video(monkeypatch, output_type, dtype) -> None:
@@ -5805,7 +5783,7 @@ def test_multiview_cpu_worker_transport_engine_route_releases_raw_video(monkeypa
         assert runner._prepare_output_for_transport(output, params) is output
         ipc.pack_diffusion_output_shm(output, d2h_stream=cast(torch.Stream, object()))
         gc.collect()
-        assert worker_raw() is None  # Packing committed handles before enqueue.
+        assert worker_raw() is None
         assert worker_storage() is None
         names = [output.output["payload"][key]["name"] for key in ("video", "lidar")]
         ipc.unpack_diffusion_output_shm(output)
@@ -5830,15 +5808,23 @@ def test_multiview_cpu_worker_transport_engine_route_releases_raw_video(monkeypa
         previous = pixels.copy()
         del output
         gc.collect()
-        assert consumer_raw() is None  # Formatted PIL/NumPy output retains no raw F32 video.
+        assert consumer_raw() is None
         assert consumer_storage() is None
 
 
 @pytest.mark.parametrize(
     ("explicit_type", "requested_type", "expected_type"),
-    [("pil", "np", "pil"), ("np", "pil", "np"), ("pt", "pil", "pt"), (None, "pil", "pil"), (None, None, "np")],
+    [
+        (None, "np", "np"),
+        (None, "pt", "pt"),
+        (None, "pil", "pil"),
+        (None, None, "np"),
+        ("pil", "np", "pil"),
+        ("np", "pil", "np"),
+        ("pt", "pil", "pt"),
+    ],
 )
-def test_multiview_explicit_output_type_precedes_request_default(
+def test_multiview_postprocess_output_type(
     explicit_type: str | None, requested_type: str | None, expected_type: str
 ) -> None:
     from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3_multiview import (

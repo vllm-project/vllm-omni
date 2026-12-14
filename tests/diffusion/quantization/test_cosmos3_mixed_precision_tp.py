@@ -255,6 +255,15 @@ def _quant_config(precision):
     )
 
 
+def _fp8_kernel_fuses_bias(layer) -> bool:
+    from vllm.model_executor.kernels.linear.scaled_mm.flashinfer import FlashInferFP8ScaledMMLinearKernel
+
+    kernel = layer.quant_method.base_method.kernel
+    if not isinstance(kernel, FlashInferFP8ScaledMMLinearKernel):
+        return True
+    return getattr(kernel.apply_scaled_mm, "_omni_quack_patched", False)
+
+
 def _run_parallel(
     rank: int, init_method: str, precision: str, backend: str | None, topology: tuple[int, int, int]
 ) -> None:
@@ -296,16 +305,7 @@ def _run_parallel(
                 runtime.install(transformer)
 
                 if precision == "fp8":
-                    from vllm.model_executor.kernels.linear.scaled_mm.flashinfer import (
-                        FlashInferFP8ScaledMMLinearKernel,
-                    )
-
-                    kernel = generation.quant_method.base_method.kernel
-                    # FlashInfer rounds the GEMM to BF16 before adding bias.
-                    # CUTLASS and Omni's Quack override fuse the bias epilogue.
-                    native_fused_bias = not isinstance(kernel, FlashInferFP8ScaledMMLinearKernel) or getattr(
-                        kernel.apply_scaled_mm, "_omni_quack_patched", False
-                    )
+                    native_fused_bias = _fp8_kernel_fuses_bias(generation)
                     case = _fp8_case(kind, k, n, topology, sp_rank, cfg_rank, native_fused_bias=native_fused_bias)
                 else:
                     case = _nvfp4_case(kind, k, n, topology, sp_rank, cfg_rank)
