@@ -1126,7 +1126,7 @@ async def test_audio_speech_stream_server_wav_is_handled_explicitly(
     wavs = list(run_dir.glob("bench_*.wav"))
     assert len(wavs) == 1
     assert wavs[0].read_bytes() == wav_bytes
-    with wave.open(wavs[0], "rb") as wav_file:
+    with wave.open(str(wavs[0]), "rb") as wav_file:
         assert wav_file.getnframes() == 12000
         assert wav_file.getframerate() == 48000
         assert wav_file.readframes(12000) == wav_bytes[44:]
@@ -1194,7 +1194,7 @@ async def test_audio_speech_stream_streaming_wav_header_uses_received_payload(
     data_offset, _ = patch._wav_data_chunk_extent(saved)
     assert int.from_bytes(saved[4:8], "little") == len(saved) - 8
     assert int.from_bytes(saved[data_offset - 4 : data_offset], "little") == len(saved) - data_offset
-    with wave.open(wavs[0], "rb") as wav_file:
+    with wave.open(str(wavs[0]), "rb") as wav_file:
         assert wav_file.getnframes() == 12000
         assert wav_file.getframerate() == 48000
         assert wav_file.readframes(12000) == wav_bytes[44:]

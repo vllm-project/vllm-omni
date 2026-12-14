@@ -2993,7 +2993,7 @@ async def async_request_openai_image_edits_omni(
 _BENCH_AUDIO_SAVE_INDEX = itertools.count(1)
 _BENCH_AUDIO_MANIFEST_OPENED: set[str] = set()
 _BENCH_AUDIO_MANIFEST_LOCK = threading.Lock()
-_BENCH_AUDIO_SAVE_TASKS: set[asyncio.Task[None]] = set()
+_BENCH_AUDIO_SAVE_TASKS: set[asyncio.Task[str]] = set()
 _BENCH_AUDIO_RUN_DIRS: dict[str, str] = {}
 
 
@@ -3098,7 +3098,7 @@ def _save_streamed_pcm_as_wav(
 
 _BENCH_AUDIO_PENDING_BYTE_CAP = 1 << 30
 _BENCH_AUDIO_PENDING_BYTES = 0
-_BENCH_AUDIO_SAVE_TASK_BYTES: dict[asyncio.Task, int] = {}
+_BENCH_AUDIO_SAVE_TASK_BYTES: dict[asyncio.Task[str], int] = {}
 
 
 def _schedule_streamed_pcm_save(save_dir: str, pcm: bytes, **kwargs) -> None:
@@ -3130,7 +3130,7 @@ def _schedule_streamed_pcm_save(save_dir: str, pcm: bytes, **kwargs) -> None:
     task.add_done_callback(_bench_audio_save_done)
 
 
-def _bench_audio_save_done(task: asyncio.Task[None]) -> None:
+def _bench_audio_save_done(task: asyncio.Task[str]) -> None:
     global _BENCH_AUDIO_PENDING_BYTES
     _BENCH_AUDIO_SAVE_TASKS.discard(task)
     _BENCH_AUDIO_PENDING_BYTES -= _BENCH_AUDIO_SAVE_TASK_BYTES.pop(task, 0)
@@ -3191,12 +3191,12 @@ class _StreamingRiffAccountant:
         while True:
             if self._mode == "data":
                 if self.data_declared == _WAV_STREAM_SIZE_PLACEHOLDER:
-                    take = len(self._queue)
+                    n = len(self._queue)
                 else:
-                    take = min(len(self._queue), self.data_declared - self.data_bytes)
-                self.data_bytes += take
-                self._pos += take
-                del self._queue[:take]
+                    n = min(len(self._queue), self.data_declared - self.data_bytes)
+                self.data_bytes += n
+                self._pos += n
+                del self._queue[:n]
                 if self.data_declared != _WAV_STREAM_SIZE_PLACEHOLDER and self.data_bytes >= self.data_declared:
                     self._mode = "header"
                     self._need = 8
