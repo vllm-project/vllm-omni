@@ -26,15 +26,13 @@ switch in #11863, client TTFT measures the first streamed text delta. Earlier
 Duplex runs waited for the complete Thinker text. Start a new TTFT baseline
 at that boundary. The C64 run also records WER and speaker similarity.
 
-On Ascend, stage 0 uses `additional_config.enable_per_request_rope` to switch
+On Ascend, stage 0 uses `additional_config.per_request_rope` to switch
 between native RoPE and YaRN per request. Disable it when using prefix caching.
-Older configurations can still use `minicpmo_request_rope`. Update overlays to
-the new name because it takes precedence when both keys are present.
+Older configurations can still use `enable_per_request_rope` or
+`minicpmo_request_rope`. The canonical key takes precedence.
 
 Use a local model directory in place of the model ID for offline serving.
-Wait for `/health` before sending requests. The chat-capable frontend qualifies
-prefill graphs during startup. The session-only frontend selected by
-`--duplex-engine-backend-as-process` skips this warmup.
+Wait for `/health` before sending requests.
 
 ## Optional Thinker DSpark
 
