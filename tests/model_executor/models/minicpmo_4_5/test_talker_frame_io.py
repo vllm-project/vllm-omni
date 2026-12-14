@@ -12,7 +12,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.ops.talker_frame_io import col
 pytestmark = pytest.mark.core_model
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize(
     "rows,frames,last_frame",
     [(1, 3, False), (7, 16, True), (64, 16, True)],
@@ -49,7 +49,7 @@ def test_upload_preserves_strided_independent_metadata(rows, frames, last_frame)
     assert cursor.item() == frame
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize(
     "rows,frames,width,last_frame,dtype",
     [
