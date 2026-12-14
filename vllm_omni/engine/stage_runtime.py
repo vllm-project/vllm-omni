@@ -74,6 +74,7 @@ from vllm_omni.engine.stage_init_utils import (
     get_stage_connector_spec,
     inject_kv_stage_info,
     inject_omni_kv_connector_config,
+    is_cpu_diffusion_encode_replica,
     load_omni_transfer_config_for_model,
     parse_physical_device_ids,
     prepare_engine_environment,
@@ -1325,13 +1326,7 @@ class StageRuntime:
                 # skip the ledger: a LOCAL replica that resolves to None below
                 # fails admission (fail-closed in check_admission).
                 return ADMISSION_EXEMPT
-            runtime_cfg = replica.metadata.runtime_cfg
-            devices = (
-                runtime_cfg.get("devices")
-                if isinstance(runtime_cfg, Mapping)
-                else getattr(runtime_cfg, "devices", None)
-            )
-            if devices == "cpu":
+            if is_cpu_diffusion_encode_replica(replica):
                 return ADMISSION_EXEMPT
             resolved = self._resolve_replica_physical_devices(replica.metadata.stage_id, replica.metadata.runtime_cfg)
             parsed = parse_physical_device_ids(resolved)

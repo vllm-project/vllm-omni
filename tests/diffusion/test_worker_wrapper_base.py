@@ -772,6 +772,30 @@ class TestCustomPipelineWorkerExtension:
         # Verify re_init_pipeline was called with custom_pipeline_args
         mock_worker_instance.re_init_pipeline.assert_called_once_with(custom_args)
 
+
+def test_get_local_device_only_overrides_for_cpu_device_config(mocker: MockerFixture):
+    from vllm_omni.diffusion.distributed.utils import get_local_device
+
+    platform_device = torch.device("xpu:2")
+    mock_platform = mocker.patch("vllm_omni.diffusion.distributed.utils.current_omni_platform")
+    mock_platform.is_initialized.return_value = True
+    mock_platform.current_device.return_value = 2
+    mock_platform.get_torch_device.return_value = platform_device
+
+    mocker.patch(
+        "vllm_omni.diffusion.distributed.utils.get_current_vllm_config_or_none",
+        return_value=SimpleNamespace(device_config=SimpleNamespace(device=torch.device("cpu"))),
+    )
+    assert get_local_device() == torch.device("cpu")
+    mock_platform.get_torch_device.assert_not_called()
+
+    mocker.patch(
+        "vllm_omni.diffusion.distributed.utils.get_current_vllm_config_or_none",
+        return_value=SimpleNamespace(device_config=SimpleNamespace(device=torch.device("cuda:0"))),
+    )
+    assert get_local_device() == platform_device
+    mock_platform.get_torch_device.assert_called_once_with(2)
+
     @pytest.mark.parametrize("cleanup_fails", [False, True])
     def test_custom_pipeline_initialization_failure_cleans_worker(
         self, mocker: MockerFixture, mock_od_config, cleanup_fails

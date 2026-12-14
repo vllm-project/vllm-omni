@@ -420,6 +420,29 @@ def _get_attr_or_item(obj: Any, key: str, default: Any = None) -> Any:
     return getattr(obj, key, default)
 
 
+def is_cpu_runtime_devices(runtime_cfg: Any) -> bool:
+    return _get_attr_or_item(runtime_cfg, "devices", None) == "cpu"
+
+
+def is_cpu_diffusion_encode_replica(replica: ReplicaInitPlan) -> bool:
+    metadata = replica.metadata
+    if getattr(metadata, "stage_type", None) != "diffusion":
+        return False
+    if not is_cpu_runtime_devices(getattr(metadata, "runtime_cfg", None)):
+        return False
+    stage_cfg = replica.stage_cfg
+    engine_args = getattr(stage_cfg, "engine_args", None)
+    stage_role = getattr(stage_cfg, "stage_role", None)
+    if stage_role is None and engine_args is not None:
+        stage_role = _get_attr_or_item(engine_args, "stage_role", None)
+    model_stage = getattr(metadata, "model_stage", None)
+    if model_stage is None:
+        model_stage = getattr(stage_cfg, "model_stage", None)
+    if model_stage is None and engine_args is not None:
+        model_stage = _get_attr_or_item(engine_args, "model_stage", None)
+    return resolve_diffusion_stage_role(stage_role, model_stage) == DiffusionStageRole.ENCODE
+
+
 def _tp_size_for_stage(stage_configs: Sequence[Any], stage_id: Any) -> int | None:
     """Resolve tensor_parallel_size for *stage_id* from the loaded stage configs."""
     id_strs = {str(stage_id)}
@@ -2187,8 +2210,7 @@ def build_diffusion_config(
     )
     od_config = OmniDiffusionConfig(**{name: value for name, value in diffusion_kwargs.items() if value is not None})
 
-    stage_devices = _get_attr_or_item(metadata.runtime_cfg, "devices", None)
-    if stage_devices == "cpu":
+    if is_cpu_runtime_devices(metadata.runtime_cfg):
         stage_role = resolve_diffusion_stage_role(
             od_config.stage_role,
             getattr(od_config, "model_stage", None),
