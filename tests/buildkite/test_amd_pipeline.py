@@ -29,7 +29,7 @@ AMD_WEEKLY_PIPELINE = Path(".buildkite/amd/test-amd-weekly.yml")
 AMD_READY_PIPELINE = Path(".buildkite/amd/test-amd-ready.yml")
 AMD_BOOTSTRAP = Path(".buildkite/amd/scripts/bootstrap-amd-omni.sh")
 AMD_COLLECTION_GUARD = Path(".buildkite/amd/scripts/assert-pytest-collection.sh")
-R2_01_EXPECTED_COUNT = 1549
+R2_01_EXPECTED_COUNT = 1556
 AMD_SOURCE_DEPENDENCIES = Path(".buildkite/common/ci_source_file_dependencies.yml")
 AMD_SUITE_COMBINER = Path(__file__).resolve().parents[2] / ".buildkite/amd/scripts/combine_test_suites.py"
 AMD_RUNNER = Path(".buildkite/amd/scripts/run-amd-test.sh")
@@ -858,7 +858,7 @@ _ROCM_MIGRATED_AMD_GPU_JOBS = (
         "Diffusion · Model Test",
         AMD_READY_PIPELINE,
         "Blocking",
-        215,
+        247,
         "core_model and rocm and MI325 and not nvidia_only and not "
         "(cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)",
     ),
@@ -1194,8 +1194,15 @@ def test_wan_sdpa_alignment_cpu_case_stays_shared_and_cuda_kernel_stays_nvidia()
     )
     assert "pytest.mark.cpu" in cpu_case
     assert "rocm" not in cpu_case
+    # Only the channels-last alignment case runs on MI325; ROCm memory-efficient
+    # SDPA has no kernel for the real Wan head, so that case is nvidia_only.
     assert 'res={"cuda": "L4"}' in cuda_case
-    assert "rocm" not in cuda_case
+    assert cuda_case.count('"rocm": "MI325"') == 1
+    rocm_mark = cuda_case.index('"rocm": "MI325"')
+    assert cuda_case.index("def test_alignment_keeps_channels_last_spatial_local_queries") > rocm_mark
+    real_kernel = cuda_case.index("def test_real_wan_attention_memory_efficient_sdpa")
+    assert real_kernel < rocm_mark
+    assert cuda_case.rindex("@pytest.mark.nvidia_only", 0, real_kernel) > cuda_case.rindex("\n\n\n", 0, real_kernel)
 
 
 @pytest.mark.parametrize("label", ["Diffusion · Batch Test", "Diffusion · Offloader Test", "Diffusion · Cache Test"])
@@ -1909,11 +1916,11 @@ def test_weekly_reliability_is_distinct_from_nightly() -> None:
         "Reliability Test · Invalid parameters · MI300 · Single-GPU": {
             "artifact_path": "artifacts/rocm-invalid-parameters-single/**/*",
             "artifact_env": "ROCM_INVALID_PARAMETERS_SINGLE_ARTIFACT_DIR",
-            "expected_nodes": 37,
+            "expected_nodes": 38,
             "expected_skipped": 5,
             "timeout": "75m",
-            "collection_message": "Expected exactly 37 single-GPU invalid-parameter nodes",
-            "junit_message": "Expected exactly 37 single-GPU invalid-parameter tests with 5 known skips",
+            "collection_message": "Expected exactly 38 single-GPU invalid-parameter nodes",
+            "junit_message": "Expected exactly 38 single-GPU invalid-parameter tests with 5 known skips",
         },
         "Reliability Test · Invalid parameters · MI300 · 2-GPU": {
             "artifact_path": "artifacts/rocm-invalid-parameters-reliability/**/*",
@@ -2079,9 +2086,9 @@ def test_weekly_invalid_parameter_single_gpu_jobs_use_sdpa() -> None:
             "Reliability Test · Invalid parameters · MI300 · Single-GPU",
             "ROCM_INVALID_PARAMETERS_SINGLE_ARTIFACT_DIR",
             "invalid-parameters-single-reliability-guard",
-            37,
+            38,
             5,
-            "Expected exactly 37 single-GPU invalid-parameter tests with 5 known skips",
+            "Expected exactly 38 single-GPU invalid-parameter tests with 5 known skips",
         ),
         (
             "Reliability Test · Invalid parameters · MI300 · 2-GPU",
@@ -5274,6 +5281,15 @@ _LINGBOT_EXPANSION_NIGHTLY_JOBS = (
         ("tests/e2e/online_serving/test_lingbot_video.py::test_batch_cfg_extra_params",),
     ),
     (
+        "LingBot-Video Dense Image and Video Modes",
+        2,
+        "rocm-lingbot-dense-modes",
+        (
+            "tests/e2e/online_serving/test_lingbot_video.py::test_text_to_image_001",
+            "tests/e2e/online_serving/test_lingbot_video.py::test_video_generation_modes_001",
+        ),
+    ),
+    (
         "LingBot-Video MoE Image and Video Modes",
         2,
         "rocm-lingbot-moe-modes",
@@ -6064,6 +6080,8 @@ def test_customvoice_merge_restores_async_chunk_to_the_blocking_shard() -> None:
 _WORKER_ONE_CARD_MARKER = "core_model and rocm and MI325 and cards_1"
 _WORKER_ONE_CARD_FILES = (
     "tests/worker/test_batched_omni_output.py",
+    "tests/worker/test_process_gpu_memory_cuda.py",
+    "tests/worker/test_talker_cuda_graph.py",
     "tests/worker_v2/test_eager_frame_kernels.py",
 )
 _WORKER_ONE_CARD_EXCLUDED = (
@@ -6072,6 +6090,10 @@ _WORKER_ONE_CARD_EXCLUDED = (
 )
 _WORKER_ONE_CARD_NODES = (
     "tests/worker/test_batched_omni_output.py::test_mixed_stop_flags_do_not_synchronize_cuda",
+    "tests/worker/test_process_gpu_memory_cuda.py::test_returns_memory_for_current_process",
+    "tests/worker/test_talker_cuda_graph.py::test_real_cuda_fused_first_capture_and_replay_match_eager_frames[False]",
+    "tests/worker/test_talker_cuda_graph.py::test_real_cuda_fused_first_capture_and_replay_match_eager_frames[True]",
+    "tests/worker/test_talker_cuda_graph.py::test_narrow_metadata_group_refresh_and_cache_reuse_cuda",
     "tests/worker_v2/test_eager_frame_kernels.py::test_settled_frames_match_torch[step_dtype0]",
     "tests/worker_v2/test_eager_frame_kernels.py::test_settled_frames_match_torch[step_dtype1]",
     "tests/worker_v2/test_eager_frame_kernels.py::test_codec_graph_inputs_match_the_copies[3-8-1]",
@@ -6110,7 +6132,7 @@ def test_worker_one_card_ready_stays_outside_r2_01() -> None:
     ]
     assert command.count('--run-level "core_model"') == 2
     assert quoted == _WORKER_ONE_CARD_NODES
-    assert len(_WORKER_ONE_CARD_NODES) == 12
+    assert len(_WORKER_ONE_CARD_NODES) == 16
     for path in _WORKER_ONE_CARD_FILES:
         assert sum(node.startswith(path + "::") for node in quoted) >= 1
         assert command.count(f"\n  {path} \\\n") == 2
@@ -6119,7 +6141,7 @@ def test_worker_one_card_ready_stays_outside_r2_01() -> None:
         assert "MI325" not in Path(path).read_text(encoding="utf-8")
     assert "diff -u /tmp/worker-ready-expected.txt" in command
     assert "--junitxml=" in command
-    assert "Expected exactly 12 executed one-card worker GPU tests" in command
+    assert "Expected exactly 16 executed one-card worker GPU tests" in command
     assert "pytest.log" not in command
     assert "pytest-summary.txt" not in command
     assert "PIPESTATUS" not in command
@@ -6131,7 +6153,9 @@ def test_worker_one_card_ready_stays_outside_r2_01() -> None:
     # The Intel single-card lane selects some cases of this file too, so their
     # res dicts name a third platform. The AMD node list is unchanged: the marker
     # expression for this step is still core_model and rocm and MI325 and cards_1.
-    eager = Path(_WORKER_ONE_CARD_FILES[1]).read_text(encoding="utf-8")
+    talker = Path("tests/worker/test_talker_cuda_graph.py").read_text(encoding="utf-8")
+    assert talker.count('res={"cuda": "L4", "rocm": "MI325"}, num_cards=1') == 2
+    eager = Path("tests/worker_v2/test_eager_frame_kernels.py").read_text(encoding="utf-8")
     assert eager.count('res={"cuda": "L4", "rocm": "MI325", "xpu": "B60"}, num_cards=1') == 3
     assert eager.count('res={"cuda": "L4", "rocm": "MI325"}, num_cards=1') == 4
 
@@ -6671,6 +6695,22 @@ def test_qwen3_omni_async_perf_renders_after_the_no_async_perf() -> None:
     assert no_async["soft_fail"] is async_chunk["soft_fail"] is True
 
 
+@pytest.mark.parametrize(
+    ("label", "size"),
+    [
+        ("Diffusion X2I · Perf · Qwen-Image-2.1-Turbo · 1-GPU", "16Gi"),
+        ("Diffusion X2V · Perf · LingBot World realtime · 2-GPU", "32Gi"),
+        ("Diffusion X2I · Perf · HunyuanImage3 Distil FP8 AR TP2 + DiT SP2 · 4-GPU", "64Gi"),
+    ],
+)
+def test_pod_dev_shm_scales_with_gpu_count(label: str, size: str) -> None:
+    """Multi-GPU stages pass KV caches through /dev/shm; 16 GiB per GPU (16.6 GB peak seen on 4 GPUs)."""
+    rendered = _rendered_ready_step(label, AMD_NIGHTLY_PIPELINE)
+    pod = rendered["plugins"][0]["kubernetes"]["podSpecPatch"]
+    devshm = next(volume for volume in pod["volumes"] if volume["name"] == "devshm")
+    assert devshm["emptyDir"] == {"medium": "Memory", "sizeLimit": size}
+
+
 def test_distributed_buffer_ready_pins_two_gpu_smokes() -> None:
     """READY fail-closes on the two device-buffer round trips.
 
@@ -6743,7 +6783,7 @@ def test_device_reduction_ready_renders_blocking() -> None:
     [
         (
             "ROCm · One-Card Worker GPU Test",
-            "Expected exactly 12 executed one-card worker GPU tests",
+            "Expected exactly 16 executed one-card worker GPU tests",
         ),
         (
             "ROCm · One-Card Worker Copy Test",
@@ -7006,9 +7046,9 @@ class _JunitGuardJob:
             command_fragment="pytest -s -v",
         ),
         _JunitGuardJob(
-            expected_tests=12,
+            expected_tests=16,
             step_label="ROCm · One-Card Worker GPU Test",
-            expected_message="Expected exactly 12 executed one-card worker GPU tests",
+            expected_message="Expected exactly 16 executed one-card worker GPU tests",
             artifact_env="WORKER_READY_ARTIFACT_DIR",
             job_id_prefix="worker-ready-guard",
             pipeline_path=AMD_READY_PIPELINE,

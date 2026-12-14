@@ -26,6 +26,7 @@ from vllm_omni.diffusion.models.minimax_h3.adaln_cache import (
     timestep_plans,
 )
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+from vllm_omni.quantization.mxfp4_config import DiffusionMXFP4Config
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -516,7 +517,7 @@ def test_adaln_offload_preserves_incompatible_modes(offload_model_config, monkey
         monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: False)
         monkeypatch.setattr(h3.current_omni_platform, "is_npu", lambda: False)
     else:
-        quant = object()
+        quant = DiffusionMXFP4Config(mxfp4_recipe="mxfp4_c7")
     if explicit:
         with pytest.raises(ValueError, match="[Aa]da[Ll][Nn]|adaln"):
             h3.MiniMaxH3DiTModel(config, quant_config=quant)
@@ -600,8 +601,9 @@ def test_npu_adaln_default_preserves_opt_out_and_incompatible_modes(offload_mode
         config.additional_config = {"minimax_h3_file_backed_offload": True}
     elif setting == "hsdp":
         config.parallel_config.use_hsdp = True
+    quant = DiffusionMXFP4Config(mxfp4_recipe="mxfp4_c7") if setting == "quantized" else None
     with torch.device("meta"):
-        model = h3.MiniMaxH3DiTModel(config, quant_config=object() if setting == "quantized" else None)
+        model = h3.MiniMaxH3DiTModel(config, quant_config=quant)
     assert not model.adaln_cache.offload_weights
 
 
