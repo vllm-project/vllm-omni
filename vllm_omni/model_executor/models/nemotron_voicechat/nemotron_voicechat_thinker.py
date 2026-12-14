@@ -1061,28 +1061,49 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
 
     @staticmethod
     def _sync_tool_ack(session: dict[str, Any], runtime_config: dict[str, Any]) -> None:
-        """Load a newly published on-hold batch into model-owned session state.
+        """Load newly published on-hold batches into model-owned session state.
 
-        The session publishes the client-declared phrase for a tool call as a
-        runtime batch (``nvc_tool_ack_batch``). The thinker adopts it here, once
-        per generation, as a queue of text tokens that ``sample`` drains one
-        per frame -- the spoken wait NeMo-Speech.cpp implements with
-        ``<TOOL_ACK_MESSAGES>``.
+        The session publishes client-declared phrases for tool calls as ordered
+        runtime batches (``nvc_tool_ack_batches``). The thinker adopts every
+        generation above its watermark here, preserving publish order, and
+        extends the queue of text tokens that ``sample`` drains one per frame.
+        ``nvc_tool_ack_batch`` is accepted as a one-element compatibility shape.
         """
-        batch = runtime_config.get("nvc_tool_ack_batch")
-        if not isinstance(batch, dict):
+        raw_batches = runtime_config.get("nvc_tool_ack_batches")
+        if isinstance(raw_batches, list):
+            batches = raw_batches
+        else:
+            batch = runtime_config.get("nvc_tool_ack_batch")
+            batches = [batch] if isinstance(batch, dict) else []
+        if not batches:
             return
         try:
-            generation = int(batch.get("generation", 0))
+            watermark = int(session.get("nvc_tool_ack_generation", 0))
         except (TypeError, ValueError):
             return
-        if generation <= int(session.get("nvc_tool_ack_generation", 0)):
+        new_tokens: list[int] = []
+        new_watermark = watermark
+        for batch in batches:
+            if not isinstance(batch, dict):
+                continue
+            try:
+                generation = int(batch.get("generation", 0))
+            except (TypeError, ValueError):
+                continue
+            if generation <= watermark:
+                continue
+            tokens = batch.get("tokens")
+            if not isinstance(tokens, list) or not tokens:
+                continue
+            new_tokens.extend(int(token) for token in tokens)
+            new_watermark = max(new_watermark, generation)
+        if not new_tokens:
             return
-        tokens = batch.get("tokens")
-        if not isinstance(tokens, list) or not tokens:
-            return
-        session["nvc_tool_ack_generation"] = generation
-        session["nvc_tool_ack_pending"] = [int(token) for token in tokens]
+        pending = session.get("nvc_tool_ack_pending")
+        queue = list(pending) if isinstance(pending, list) else []
+        queue.extend(new_tokens)
+        session["nvc_tool_ack_generation"] = new_watermark
+        session["nvc_tool_ack_pending"] = queue
 
     @staticmethod
     def _sync_forced_function_response(
