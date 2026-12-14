@@ -540,6 +540,8 @@ async def test_input_clock_counts_one_failed_budget_after_retries(monkeypatch):
     assert not output.success and output.duplex_retries == 1
     successful = {"units_expected": 1, "unit_lags_s": [0.3], "units_missed": 0}
     metrics = duplex_stream_metrics([successful, output.duplex_session_metrics])
+    assert metrics["sessions_failed"] == 1
+    assert metrics["units_on_time"] == 1
     assert metrics["units_expected"] == 3
     assert metrics["units_completed"] == 1
     assert metrics["unit_miss_rate"] == pytest.approx(2 / 3)

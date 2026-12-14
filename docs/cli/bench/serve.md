@@ -455,8 +455,12 @@ silence until the reply ends. Only the clip units count.
 p99). A SPEAK receipt covers audio available at that boundary, subject to
 [vocoder lookahead](../../serving/realtime_duplex_api.md#input-clocked-sessions).
 `unit_miss_rate` is the fraction of expected units missing or taking longer
-than one unit period. A failed session with a recorded unit budget counts
-all its units as missed. Check failed sessions and retries separately.
+than one unit period. `units_completed` includes late receipts. Only
+`units_on_time` counts units that met the deadline. For example, one on-time
+unit, one late unit and one missing unit give two completions and two misses.
+`sessions_failed` counts failed sessions with a recorded unit budget.
+Even if only the final drain fails, all units of that session count as misses
+and its lags are excluded from percentiles. Check setup failures separately.
 Compare runs using the same clock mode because the client controls model
 progress in this mode.
 

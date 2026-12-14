@@ -192,12 +192,23 @@ def test_native_unit_deadlines_pool_units_and_ignore_drain_padding():
     receipt(3000, "timed_out", 13)
     receipt(4000, "listen", 13.9)
     row = collect_unit_metrics(collector, expected=3, period_ms=1000, success=True)
-    assert row == {"unit_lags_s": [0.25, 1.25], "units_expected": 3, "units_completed": 2, "units_missed": 2}
+    assert row == {
+        "unit_lags_s": [0.25, 1.25],
+        "units_expected": 3,
+        "units_completed": 2,
+        "units_on_time": 1,
+        "units_missed": 2,
+        "sessions_failed": 0,
+    }
     failed = collect_unit_metrics(collector, expected=1, period_ms=1000, success=False)
     assert duplex_stream_metrics([failed])["unit_lag_s"]["p90"] is None
     summary = duplex_stream_metrics([row, failed])
     assert summary["unit_lag_s"]["p90"] == pytest.approx(1.15)
     assert summary["unit_miss_rate"] == 3 / 4
+    assert summary["sessions_failed"] == 1
+    assert summary["units_completed"] == 2
+    assert summary["units_on_time"] == 1
+    assert summary["units_on_time"] + summary["units_missed"] == summary["units_expected"]
     assert "unit_lag_s" not in duplex_stream_metrics([{}])
 
 

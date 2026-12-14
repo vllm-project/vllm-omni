@@ -354,6 +354,8 @@ def test_benchmark_result_flattens_duplex_per_response_latency(monkeypatch):
     assert saved_result["request_audio_metrics"] == [None]
     assert saved_result["unit_lag_s"]["p90"] == pytest.approx(1.15)
     assert saved_result["units_completed"] == 2
+    assert saved_result["units_on_time"] == 1
+    assert saved_result["sessions_failed"] == 0
     assert saved_result["unit_miss_rate"] == pytest.approx(2 / 3)
     assert saved_result["num_duplex_client_ttfp_ms_samples"] == 2
     assert saved_result["mean_duplex_client_ttfp_ms"] == pytest.approx(600.0)

@@ -96,7 +96,10 @@ Stage 0; clients do not delay the first camera frame to 1030 ms.
 With `extra_body.clock=input`, Omni-DuplexEval sends one padded audio unit
 per append. The client times each unit from send completion to its processed
 receipt. Missing and late units count against the clip's expected unit count.
-Silence appended to drain the response is outside that count.
+Silence appended to drain the response is outside that count. If a session
+fails after its budget is known, the entire budget counts as missed once
+so that a dropped session cannot improve the rate. A late receipt counts
+as both completed and missed.
 
 The Realtime benchmark client treats `server_vad_unavailable` and
 `semantic_vad_unavailable` as terminal backend configuration errors. It stops
