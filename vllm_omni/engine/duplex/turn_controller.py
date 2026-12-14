@@ -169,6 +169,7 @@ class EagerDraftRelease:
     text_chunks: tuple[str, ...]
     audio_chunks: tuple[bytes, ...]
     token_ids: tuple[int, ...]
+    sample_rate_hz: int = 24000
 
 
 class EagerDraftGate:
@@ -191,6 +192,7 @@ class EagerDraftGate:
         self._text: list[str] = []
         self._audio: list[bytes] = []
         self._tokens: list[int] = []
+        self._sample_rate_hz: int = 24000
 
     @property
     def is_holding(self) -> bool:
@@ -207,6 +209,7 @@ class EagerDraftGate:
         self._text.clear()
         self._audio.clear()
         self._tokens.clear()
+        self._sample_rate_hz = 24000
 
     def push_text(self, text: str) -> bool:
         """Buffer text if holding (returns True); caller emits live if promoted (False)."""
@@ -216,11 +219,13 @@ class EagerDraftGate:
             return True
         return False
 
-    def push_audio(self, audio_bytes: bytes) -> bool:
+    def push_audio(self, audio_bytes: bytes, *, sample_rate_hz: int = 24000) -> bool:
         """Buffer synthesized audio if holding (returns True); emit live if promoted (False)."""
         if self.state == EagerDraftState.HOLDING:
             if audio_bytes:
                 self._audio.append(audio_bytes)
+                if sample_rate_hz > 0:
+                    self._sample_rate_hz = int(sample_rate_hz)
             return True
         return False
 
@@ -240,10 +245,12 @@ class EagerDraftGate:
             text_chunks=tuple(self._text),
             audio_chunks=tuple(self._audio),
             token_ids=tuple(self._tokens),
+            sample_rate_hz=self._sample_rate_hz,
         )
         self._text.clear()
         self._audio.clear()
         self._tokens.clear()
+        self._sample_rate_hz = 24000
         self.state = EagerDraftState.PROMOTED
         return release
 
@@ -253,6 +260,7 @@ class EagerDraftGate:
         self._text.clear()
         self._audio.clear()
         self._tokens.clear()
+        self._sample_rate_hz = 24000
         self.draft_id = None
         self.epoch = -1
         self.state = EagerDraftState.IDLE

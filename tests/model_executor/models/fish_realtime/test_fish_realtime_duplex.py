@@ -271,24 +271,45 @@ async def test_fish_atd_turn_controller_streaming_and_duplex_pipeline_yamls():
     )
     from vllm_omni.engine.duplex.plugin import DuplexModelPlugin
     from vllm_omni.model_executor.models.fish_realtime.duplex import FishRealtimeDuplexPlugin
-    from vllm_omni.model_executor.models.fish_realtime.pipeline import FISH_REALTIME_DUPLEX_DRAMA3_PIPELINE
+    from vllm_omni.model_executor.models.fish_realtime.pipeline import (
+        FISH_REALTIME_DUPLEX_DRAMA3_PIPELINE,
+        FISH_REALTIME_DUPLEX_QWEN3_TTS_PIPELINE,
+        FISH_REALTIME_DUPLEX_S2_PRO_PIPELINE,
+    )
     from vllm_omni.model_executor.stage_input_processors.fish_realtime import (
+        set_default_qwen3_tts_model_path,
+        set_default_tts_model_path,
         thinker2drama3,
         thinker2qwen3tts,
+        thinker2s2pro,
     )
 
     assert "fish_realtime_duplex" in OMNI_PIPELINES
     assert "fish_realtime_duplex_drama3" in OMNI_PIPELINES
+    assert "fish_realtime_duplex_qwen3_tts" in OMNI_PIPELINES
+    assert FISH_REALTIME_DUPLEX_PIPELINE is FISH_REALTIME_DUPLEX_S2_PRO_PIPELINE
     assert FISH_REALTIME_DUPLEX_PIPELINE.stages[0].duplex_plane_role == "data"
     assert FISH_REALTIME_DUPLEX_PIPELINE.stages[1].duplex_plane_role == "turn_controller"
+    assert FISH_REALTIME_DUPLEX_PIPELINE.stages[2].model_stage == "fish_speech_slow_ar"
+    assert FISH_REALTIME_DUPLEX_PIPELINE.stages[3].model_stage == "dac_decoder"
     assert len(FISH_REALTIME_DUPLEX_PIPELINE.stages) == 4
     assert len(FISH_REALTIME_DUPLEX_DRAMA3_PIPELINE.stages) == 4
+    assert len(FISH_REALTIME_DUPLEX_QWEN3_TTS_PIPELINE.stages) == 4
+
+    s2_deploy = load_deploy_config(get_deploy_config_path("fish_realtime_duplex_s2_pro.yaml"))
+    s2_stages = merge_pipeline_deploy(FISH_REALTIME_DUPLEX_S2_PRO_PIPELINE, s2_deploy)
+    assert len(s2_stages) == 4
+    assert s2_stages[0].yaml_engine_args["enable_prefix_caching"] is False
+    assert s2_stages[1].yaml_engine_args["enable_prefix_caching"] is False
+    assert s2_stages[1].yaml_engine_args["max_num_batched_tokens"] == 1024
+    assert s2_stages[2].yaml_engine_args["enable_chunked_prefill"] is False
+    assert s2_stages[2].yaml_engine_args["async_scheduling"] is False
+    assert s2_stages[2].yaml_engine_args["max_num_batched_tokens"] == 16384
 
     qwen_deploy = load_deploy_config(get_deploy_config_path("fish_realtime_duplex_qwen3_tts.yaml"))
-    qwen_stages = merge_pipeline_deploy(FISH_REALTIME_DUPLEX_PIPELINE, qwen_deploy)
+    qwen_stages = merge_pipeline_deploy(FISH_REALTIME_DUPLEX_QWEN3_TTS_PIPELINE, qwen_deploy)
     assert len(qwen_stages) == 4
     assert qwen_stages[0].yaml_engine_args["enable_prefix_caching"] is False
-    assert qwen_stages[1].yaml_engine_args["enable_prefix_caching"] is False
     assert qwen_stages[1].yaml_engine_args["max_num_batched_tokens"] == 1024
 
     drama_deploy = load_deploy_config(get_deploy_config_path("fish_realtime_duplex_drama3.yaml"))
@@ -296,7 +317,7 @@ async def test_fish_atd_turn_controller_streaming_and_duplex_pipeline_yamls():
     assert len(drama_stages) == 4
     assert drama_stages[2].yaml_engine_args["enable_prefix_caching"] is False
 
-    # Verify formal DuplexModelPlugin subclass wiring + stage processors + barge-in fallback Y_played.
+    # Verify formal DuplexModelPlugin subclass wiring + configure_resolved_stages + stage processors.
     plugin = FishRealtimeDuplexPlugin(lambda *_a, **_kw: "")
     assert isinstance(plugin, DuplexModelPlugin)
     plugin.configure_pipeline(FISH_REALTIME_DUPLEX_PIPELINE)
@@ -304,6 +325,19 @@ async def test_fish_atd_turn_controller_streaming_and_duplex_pipeline_yamls():
     assert plugin.turn_controller_stage_id == 1
     assert plugin.tts_stage_id == 2
     assert plugin.audio_stage_id == 3
+    assert plugin._tts_backend == "s2_pro"
+    assert plugin._tts_mode == "sentence"
+    assert plugin._fish_data_plane.default_audio_sample_rate_hz == 44100
+    plugin.configure_resolved_stages(
+        [
+            SimpleNamespace(stage_id=0, model_config=SimpleNamespace(model="/models/thinker")),
+            SimpleNamespace(stage_id=1, model_config=SimpleNamespace(model="/models/atd")),
+            SimpleNamespace(stage_id=2, model_config=SimpleNamespace(model="/models/s2-pro")),
+            SimpleNamespace(stage_id=3, model_config=SimpleNamespace(model="/models/s2-pro")),
+        ],
+        local_full_pipeline=True,
+    )
+    assert plugin._tts_model_path == "/models/s2-pro"
     caps = plugin.capabilities(max_sessions=16)
     assert caps.supports_barge_in is True and caps.supports_core_resumable_request is True
     assert caps.chunk_period_ms == 320
@@ -312,29 +346,70 @@ async def test_fish_atd_turn_controller_streaming_and_duplex_pipeline_yamls():
     tc_req_id = duplex_turn_controller_request_id("sess-42")
     assert duplex_is_turn_controller_request(tc_req_id) is True
 
-    # Stage input processors strip <think> and <tool_call> cleanly.
+    # Stage input processors strip <think> and <tool_call> cleanly and fail fast without tokenizer.
     fake_out = SimpleNamespace(
         request_id="req-1",
         outputs=[SimpleNamespace(text='<think>\nplan\n</think>\n\nHello there!<tool_call>{"name":"t"}</tool_call>')],
     )
-    # Missing tokenizer/model must raise explicitly rather than using an inaccurate heuristic.
-    from vllm_omni.model_executor.stage_input_processors.fish_realtime import (
-        set_default_qwen3_tts_model_path,
-    )
-
+    set_default_tts_model_path("s2_pro", None)
+    set_default_tts_model_path("drama3", None)
     set_default_qwen3_tts_model_path(None)
+    with pytest.raises(RuntimeError, match="thinker2s2pro requires a real s2_pro tokenizer"):
+        thinker2s2pro([fake_out])
+    with pytest.raises(RuntimeError, match="thinker2drama3 requires a real drama3 tokenizer"):
+        thinker2drama3([fake_out])
     with pytest.raises(RuntimeError, match="thinker2qwen3tts requires a real Qwen3-TTS tokenizer"):
         thinker2qwen3tts([fake_out])
 
-    def _fake_tok(text: str, padding: bool = False) -> dict[str, list[int]]:
-        del padding
-        return {"input_ids": list(range(len(text) + 8))}
+    class _FakeFishTok:
+        unk_token_id = 0
+        _special = {
+            "<|im_start|>": 100,
+            "<|im_end|>": 101,
+            "<|voice|>": 102,
+            "<|audio_start|>": 103,
+            "<|audio_end|>": 104,
+        }
 
-    qwen_in = thinker2qwen3tts([fake_out], prompt={"additional_information": {"_tts_tokenizer": _fake_tok}})
+        def convert_tokens_to_ids(self, token: str) -> int:
+            return self._special.get(token, 0)
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            del add_special_tokens
+            return [200 + (i % 50) for i in range(max(1, len(text)))]
+
+        def __call__(self, text: str, padding: bool = False) -> dict[str, list[int]]:
+            del padding
+            return {"input_ids": list(range(len(text) + 8))}
+
+    fake_tok = _FakeFishTok()
+    s2_in = thinker2s2pro([fake_out], prompt={"additional_information": {"_tts_tokenizer": fake_tok}})
+    assert len(s2_in) == 1 and s2_in[0]["additional_information"]["text"] == ["Hello there!"]
+    assert s2_in[0]["prompt_token_ids"][-1] == 102  # ends with <|voice|>
+
+    # S2-Pro voice-clone path uses exact normalized prompt length.
+    s2_clone_in = thinker2s2pro(
+        [fake_out],
+        prompt={
+            "additional_information": {
+                "_tts_tokenizer": fake_tok,
+                "ref_audio_wav": np.zeros(44100, dtype=np.float32),
+                "ref_audio_sr": 44100,
+                "ref_text": "Reference clip.",
+            }
+        },
+    )
+    assert len(s2_clone_in) == 1
+    assert s2_clone_in[0]["additional_information"]["fish_structured_voice_clone"] is True
+    assert len(s2_clone_in[0]["prompt_token_ids"]) > 20
+
+    qwen_in = thinker2qwen3tts([fake_out], prompt={"additional_information": {"_tts_tokenizer": fake_tok}})
     assert len(qwen_in) == 1 and qwen_in[0]["additional_information"]["text"] == ["Hello there!"]
     assert len(qwen_in[0]["prompt_token_ids"]) > 0
-    drama_in = thinker2drama3([fake_out])
-    assert len(drama_in) == 1 and drama_in[0]["additional_information"]["text"] == ["Hello there!"]
+
+    drama_in = thinker2drama3([fake_out], prompt={"additional_information": {"_tts_tokenizer": fake_tok}})
+    assert len(drama_in) == 1 and drama_in[0]["additional_information"]["text"] == "Hello there!"
+    assert len(drama_in[0]["prompt_token_ids"]) > 0
 
     # Parse <tool_call> natively in plugin.
     call = plugin.parse_function_call(
@@ -442,10 +517,19 @@ def test_plan_append_empty_actions_ndarray_and_xml_tool_call():
     json_parsed = plugin.parse_function_call({"text": '<tool_call>{"name": "ping", "arguments": {"x": 1}}</tool_call>'})
     assert json_parsed is not None and json_parsed["name"] == "ping"
 
-    # thinker2drama3 returns OmniTextPrompt with 'prompt' key.
-    drama_prompts = thinker2drama3([{"text": "<think>hi</think>Hello world."}])
+    # thinker2drama3 returns OmniTokensPrompt sized via FishOmniForConditionalGeneration.
+    class _FakeDramaTok:
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            del add_special_tokens
+            return [10] * max(1, len(text))
+
+    drama_prompts = thinker2drama3(
+        [{"text": "<think>hi</think>Hello world."}],
+        prompt={"additional_information": {"_tts_tokenizer": _FakeDramaTok()}},
+    )
     assert len(drama_prompts) == 1
-    assert drama_prompts[0]["prompt"] == "Hello world."
+    assert drama_prompts[0]["additional_information"]["text"] == "Hello world."
+    assert len(drama_prompts[0]["prompt_token_ids"]) > 10
 
 
 def test_data_plane_project_unwraps_model_channel_outputs_and_stage_routing():
@@ -927,5 +1011,71 @@ async def test_duplex_session_runner_e2e_open_output_continue_and_close():
         await asyncio.sleep(0.05)
         assert session_id not in plugin._fish_data_plane._session_states
         assert not any(session_id in r for r in plugin._fish_data_plane._routers)
+        assert not any(session_id in r for r in plugin._fish_data_plane._partial_routers)
     finally:
         await manager.shutdown()
+
+
+def test_dac_44k_model_outputs_tensor_sr_and_partial_router_isolation():
+    """FishSpeechDACDecoder ``model_outputs`` + tensor ``sr=44100`` work live and via EagerDraftGate."""
+    from types import SimpleNamespace
+
+    from vllm_omni.engine.duplex.contracts import DuplexFence, duplex_ephemeral_stage_request_id
+    from vllm_omni.model_executor.models.fish_realtime.duplex.plugin import (
+        FishRealtimeDuplexPlugin,
+        FishRealtimeSessionState,
+    )
+
+    encoded_calls: list[int] = []
+
+    def _rec_encode(audio: object, sr: int, fmt: str, speed: float | None) -> str:
+        del audio, fmt, speed
+        encoded_calls.append(int(sr))
+        return "B64_44K"
+
+    plugin = FishRealtimeDuplexPlugin(_rec_encode)
+    plugin.configure_pipeline(FISH_REALTIME_DUPLEX_PIPELINE)
+    state = FishRealtimeSessionState(tts_mode="sentence")
+    plugin._fish_data_plane.bind_session_state("sess-44k", state)
+
+    rid = duplex_ephemeral_stage_request_id(DuplexFence(session_id="sess-44k", epoch=1, turn_id=1), stage_id=0)
+    # 1. Partial stage forward router is isolated from DataPlane _routers.
+    partial = plugin.plan_partial_stage_output(
+        orchestrator=None,
+        stage_id=0,
+        replica_id=0,
+        output=SimpleNamespace(outputs=[SimpleNamespace(text="plan</think>Hello world.")], finished=True),
+        req_state=SimpleNamespace(request_id=rid),
+    )
+    assert partial is not None and partial.target_stage_id == 2
+    assert rid in plugin._fish_data_plane._partial_routers
+    assert rid not in plugin._fish_data_plane._routers
+
+    # 2. Live 44.1 kHz DAC output with ``model_outputs`` list + tensor ``sr``.
+    dac_out = SimpleNamespace(
+        request_id=rid,
+        stage_id=3,
+        finished=False,
+        outputs=[],
+        multimodal_output={
+            "model_outputs": [torch.ones(4410, dtype=torch.float32) * 0.1],
+            "sr": [torch.tensor(44100, dtype=torch.int32)],
+        },
+    )
+    events = list(plugin._fish_data_plane.project({"data_plane_outputs": [dac_out]}))
+    assert len(events) == 1
+    assert events[0]["sample_rate_hz"] == 44100
+    assert events[0]["audio_duration_ms"] == pytest.approx(100.0, abs=0.5)
+    assert encoded_calls[-1] == 44100
+
+    # 3. EagerDraftGate holding + promotion preserves 44.1 kHz sample rate.
+    state.coordinator.eager_gate.start_draft(draft_id="d-44k", epoch=1)
+    held_events = list(plugin._fish_data_plane.project({"data_plane_outputs": [dac_out]}))
+    assert held_events == []
+    release = state.coordinator.eager_gate.promote()
+    assert release.sample_rate_hz == 44100
+    promoted_ev = plugin._fish_data_plane.build_promoted_release_event(release, request_id=rid, model_turn_id=1)
+    assert promoted_ev is not None
+    assert promoted_ev["sample_rate_hz"] == 44100
+    assert promoted_ev["audio_duration_ms"] == pytest.approx(100.0, abs=0.5)
+    assert encoded_calls[-1] == 44100

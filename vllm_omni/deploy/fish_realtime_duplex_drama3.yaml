@@ -3,7 +3,17 @@
 # Fish Audio Realtime1-Mini Decoupled Full-Duplex with Fish Audio Drama 3 TTS
 # (Control-Plane ATD Sidecar || Streaming Resident Thinker -> Drama 3 AR + DAC).
 #
-# Notes:
+# Optional all-Fish-Audio high-capacity deployment using Drama 3 (35B-A3B MoE TTS).
+# For 2x 96 GiB GPUs (e.g. RTX PRO 6000) or smaller footprints, use the default
+# fish_realtime_duplex_s2_pro.yaml (Fish Speech S2 Pro, 4B).
+#
+# Sizing:
+# - Default 3-GPU 96 GiB layout (3x RTX PRO 6000):
+#     GPU 0: Thinker BF16 (66.1 GiB, 0.88)
+#     GPU 1: ATD Sidecar BF16 (9.1 GiB, 0.25)
+#     GPU 2: Drama 3 AR (~70 GiB / block-FP8 ~38 GiB, 0.78) + DAC (~1 GiB, 0.10) via MPS
+# - 2-GPU 141/192 GiB layout (2x H200 / 2x B200):
+#     co-locate Stage 0 (0.68) + Stage 1 (0.18) on GPU 0 and Stage 2+3 on GPU 1.
 # - Drama 3 uses reference-bracket-v1 full-text prefill and disables generic
 #   token-id prefix caching (enable_prefix_caching: false) because reference
 #   audio rows carry 10 codebook channels invisible to token-id block hashes.
@@ -44,7 +54,7 @@ stages:
     max_num_seqs: 32
     max_model_len: 32768
     max_num_batched_tokens: 8192
-    gpu_memory_utilization: 0.72
+    gpu_memory_utilization: 0.88
     enforce_eager: false
     async_scheduling: true
     enable_prefix_caching: false
@@ -64,14 +74,14 @@ stages:
   - stage_id: 1
     # Decoupled Control-Plane Sidecar (FishAtdForConditionalGeneration, 320 ms cadence)
     model: fishaudio/realtime1-mini-atd
-    devices: "0"
+    devices: "1"
     tensor_parallel_size: 1
     limit_mm_per_prompt:
       audio: 32
     max_num_seqs: 64
     max_model_len: 16384
     max_num_batched_tokens: 1024
-    gpu_memory_utilization: 0.18
+    gpu_memory_utilization: 0.25
     enforce_eager: false
     async_scheduling: true
     enable_prefix_caching: false
@@ -88,7 +98,7 @@ stages:
   - stage_id: 2
     # Drama 3 AR TTS (FishOmniForConditionalGeneration, clause-streamed)
     model: fishaudio/drama-3
-    devices: "1"
+    devices: "2"
     tensor_parallel_size: 1
     max_num_seqs: 64
     max_model_len: 8192
@@ -113,7 +123,7 @@ stages:
   - stage_id: 3
     # Drama 3 Stateful Streaming DAC Vocoder (44.1 kHz)
     model: fishaudio/drama-3
-    devices: "1"
+    devices: "2"
     tensor_parallel_size: 1
     max_num_seqs: 64
     max_model_len: 65536

@@ -327,9 +327,9 @@ class FishRealtimeDuplexSession:
                 self.eager_gate.push_tokens(token_ids)
         return routed, held
 
-    def on_tts_audio_chunk(self, pcm_bytes: bytes) -> bool:
+    def on_tts_audio_chunk(self, pcm_bytes: bytes, *, sample_rate_hz: int = 24000) -> bool:
         """Returns True if audio was held behind ``EagerDraftGate``; False if ready to emit live."""
-        return self.eager_gate.push_audio(pcm_bytes)
+        return self.eager_gate.push_audio(pcm_bytes, sample_rate_hz=sample_rate_hz)
 
     def on_assistant_turn_complete(self) -> FishRealtimeDuplexAction:
         """Emit background ``C_turn`` rollback + clean ``<think>``-stripped assistant prefill."""
@@ -671,11 +671,13 @@ class FishRealtimeDataPlane(DuplexDataPlane):
         self._encode_audio = encode_audio
         self._terminal: set[str] = set()
         self._routers: dict[str, FishRealtimeOutputRouter] = {}
+        self._partial_routers: dict[str, FishRealtimeOutputRouter] = {}
         self._seen_raw_len: dict[str, int] = {}
         self._session_states: dict[str, FishRealtimeSessionState] = {}
         self._pending_promoted_releases: dict[str, list[EagerDraftRelease]] = {}
         self.thinker_stage_id: int = 0
         self.audio_stage_id: int = 3
+        self.default_audio_sample_rate_hz: int = 44100
 
     def bind_session_state(self, session_id: str, state: FishRealtimeSessionState) -> None:
         self._session_states[session_id] = state
@@ -697,11 +699,13 @@ class FishRealtimeDataPlane(DuplexDataPlane):
     def close_stream(self, request_id: str) -> None:
         self._terminal.add(request_id)
         self._routers.pop(request_id, None)
+        self._partial_routers.pop(request_id, None)
         self._seen_raw_len.pop(request_id, None)
 
     def close_session(self, session_id: str, *, active_request_id: str | None = None) -> None:
         if active_request_id:
             self._routers.pop(active_request_id, None)
+            self._partial_routers.pop(active_request_id, None)
             self._seen_raw_len.pop(active_request_id, None)
             self._terminal.discard(active_request_id)
         self._terminal = {
@@ -709,6 +713,8 @@ class FishRealtimeDataPlane(DuplexDataPlane):
         }
         for rid in [r for r in self._routers if duplex_resource_request_belongs_to_session(r, session_id)]:
             self._routers.pop(rid, None)
+        for rid in [r for r in self._partial_routers if duplex_resource_request_belongs_to_session(r, session_id)]:
+            self._partial_routers.pop(rid, None)
         for rid in [r for r in self._seen_raw_len if duplex_resource_request_belongs_to_session(r, session_id)]:
             self._seen_raw_len.pop(rid, None)
         state = self._session_states.pop(session_id, None)
@@ -730,13 +736,12 @@ class FishRealtimeDataPlane(DuplexDataPlane):
         joined_text = "".join(release.text_chunks)
         joined_audio_b64 = ""
         dur_ms = 0.0
+        sr = int(release.sample_rate_hz) if int(release.sample_rate_hz) > 0 else self.default_audio_sample_rate_hz
         if release.audio_chunks:
             raw_pcm16 = b"".join(release.audio_chunks)
             pcm_f32 = np.frombuffer(raw_pcm16, dtype=np.int16).astype(np.float32) / 32768.0
-            dur_ms = pcm_f32.size * 1000.0 / 24000.0
-            joined_audio_b64 = (
-                self._encode_audio(pcm_f32, 24000, response_format, speed) or "" if pcm_f32.size > 0 else ""
-            )
+            dur_ms = pcm_f32.size * 1000.0 / float(sr)
+            joined_audio_b64 = self._encode_audio(pcm_f32, sr, response_format, speed) or "" if pcm_f32.size > 0 else ""
         if not joined_text and not joined_audio_b64:
             return None
         return self._build_channel_event(
@@ -746,26 +751,38 @@ class FishRealtimeDataPlane(DuplexDataPlane):
             audio_data=joined_audio_b64,
             audio_format=response_format,
             audio_duration_ms=dur_ms,
-            sample_rate_hz=24000,
+            sample_rate_hz=sr,
             end_of_turn=False,
             audio_complete=False,
             modalities=modalities,
         )
 
     @staticmethod
-    def _extract_audio_and_rate(output: Any, completion: Any) -> tuple[np.ndarray | None, int]:
+    def _extract_audio_and_rate(
+        output: Any,
+        completion: Any,
+        *,
+        default_rate: int = 24000,
+    ) -> tuple[np.ndarray | None, int]:
         mm = getattr(output, "multimodal_output", None)
-        if not isinstance(mm, Mapping) or "audio" not in mm:
+        if not isinstance(mm, Mapping) or not any(k in mm for k in ("audio", "model_outputs")):
             mm = getattr(completion, "multimodal_output", None)
         if not isinstance(mm, Mapping):
-            return None, 24000
+            return None, default_rate
         audio = mm.get("audio")
         if audio is None:
-            return None, 24000
-        rate_raw = mm.get("sr", mm.get("sample_rate", mm.get("sample_rate_hz", 24000)))
+            audio = mm.get("model_outputs")
+        if audio is None:
+            return None, default_rate
+        rate_raw = mm.get("sr", mm.get("sample_rate", mm.get("sample_rate_hz", default_rate)))
         if isinstance(rate_raw, (list, tuple)):
-            rate_raw = next((v for v in rate_raw if v is not None), 24000)
-        rate = int(rate_raw) if isinstance(rate_raw, (int, float)) and int(rate_raw) > 0 else 24000
+            rate_raw = next((v for v in rate_raw if v is not None), default_rate)
+        if hasattr(rate_raw, "item"):
+            try:
+                rate_raw = rate_raw.item()
+            except (TypeError, ValueError):
+                rate_raw = default_rate
+        rate = int(rate_raw) if isinstance(rate_raw, (int, float)) and int(rate_raw) > 0 else default_rate
         chunks = audio if isinstance(audio, (list, tuple)) else [audio]
         arrays = [
             np.asarray(
@@ -897,11 +914,17 @@ class FishRealtimeDataPlane(DuplexDataPlane):
 
                 encoded_audio = ""
                 audio_duration_ms = 0.0
-                sample_rate_hz = 24000
-                audio_arr, sample_rate_hz = self._extract_audio_and_rate(output, completion)
+                sample_rate_hz = self.default_audio_sample_rate_hz
+                audio_arr, sample_rate_hz = self._extract_audio_and_rate(
+                    output,
+                    completion,
+                    default_rate=self.default_audio_sample_rate_hz,
+                )
                 if audio_arr is not None and audio_arr.size > 0 and "audio" in modalities:
                     pcm16_bytes = (np.clip(audio_arr, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
-                    if state is not None and state.coordinator.on_tts_audio_chunk(pcm16_bytes):
+                    if state is not None and state.coordinator.on_tts_audio_chunk(
+                        pcm16_bytes, sample_rate_hz=sample_rate_hz
+                    ):
                         held_by_gate = True
                     else:
                         audio_duration_ms = audio_arr.size * 1000.0 / float(sample_rate_hz)
@@ -994,9 +1017,19 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
         self.turn_controller_stage_id: int | None = 1
         self.tts_stage_id: int | None = 2
         self.audio_stage_id: int = 3
-        self._tts_mode: TTSStreamMode = "streamed_text"
+        self._tts_backend: str = "s2_pro"
+        self._tts_mode: TTSStreamMode = "sentence"
         self._tts_model_path: str | None = None
         self._session_states: dict[str, FishRealtimeSessionState] = {}
+
+    def _register_tts_model_path(self, model_path: str | None) -> None:
+        if isinstance(model_path, str) and model_path.strip():
+            self._tts_model_path = model_path.strip()
+            from vllm_omni.model_executor.stage_input_processors.fish_realtime import (
+                set_default_tts_model_path,
+            )
+
+            set_default_tts_model_path(self._tts_backend, self._tts_model_path)
 
     def configure_pipeline(self, pipeline_config: Any) -> None:
         super().configure_pipeline(pipeline_config)
@@ -1008,26 +1041,50 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
             (int(s.stage_id) for s in stages if getattr(s, "duplex_plane_role", "data") == "turn_controller"),
             by_stage.get("turn_controller"),
         )
-        if "drama3_tts" in by_stage or "fish_omni" in by_stage:
+        if "fish_speech_slow_ar" in by_stage:
+            self.tts_stage_id = by_stage["fish_speech_slow_ar"]
+            self.audio_stage_id = by_stage.get("dac_decoder", self.tts_stage_id)
+            self._tts_backend = "s2_pro"
+            self._tts_mode = "sentence"
+            self._fish_data_plane.default_audio_sample_rate_hz = 44100
+        elif "drama3_tts" in by_stage or "fish_omni" in by_stage:
             self.tts_stage_id = by_stage.get("drama3_tts", by_stage.get("fish_omni"))
             self.audio_stage_id = by_stage.get("dac_decoder", self.tts_stage_id or 2)
+            self._tts_backend = "drama3"
             self._tts_mode = "sentence"
+            self._fish_data_plane.default_audio_sample_rate_hz = 44100
         else:
             self.tts_stage_id = by_stage.get("qwen3_tts")
             self.audio_stage_id = by_stage.get("code2wav", self.tts_stage_id or 0)
+            self._tts_backend = "qwen3_tts"
             self._tts_mode = "streamed_text"
-            if self.tts_stage_id is not None and self.tts_stage_id in stage_by_id:
-                tts_stage = stage_by_id[self.tts_stage_id]
-                model_path = getattr(tts_stage, "model", None)
-                if isinstance(model_path, str) and model_path.strip():
-                    self._tts_model_path = model_path.strip()
-                    from vllm_omni.model_executor.stage_input_processors.fish_realtime import (
-                        set_default_qwen3_tts_model_path,
-                    )
-
-                    set_default_qwen3_tts_model_path(self._tts_model_path)
+            self._fish_data_plane.default_audio_sample_rate_hz = 24000
+        if self.tts_stage_id is not None and self.tts_stage_id in stage_by_id:
+            self._register_tts_model_path(getattr(stage_by_id[self.tts_stage_id], "model", None))
         self._fish_data_plane.thinker_stage_id = self.thinker_stage_id
         self._fish_data_plane.audio_stage_id = self.audio_stage_id
+
+    def configure_resolved_stages(self, stages: Any, *, local_full_pipeline: bool) -> None:
+        del local_full_pipeline
+        if self.tts_stage_id is None:
+            return
+        for stage in stages:
+            sid = getattr(stage, "stage_id", None)
+            if sid != self.tts_stage_id:
+                continue
+            model_cfg = getattr(stage, "model_config", None)
+            engine_args = getattr(stage, "engine_args", None)
+            model_path = (
+                getattr(model_cfg, "model", None)
+                or (
+                    engine_args.get("model")
+                    if isinstance(engine_args, Mapping)
+                    else getattr(engine_args, "model", None)
+                )
+                or getattr(stage, "model", None)
+            )
+            self._register_tts_model_path(model_path)
+            break
 
     def capabilities(self, *, max_sessions: int) -> DuplexCapabilities:
         supports_multi_session = max_sessions > 1
@@ -1299,7 +1356,7 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
         if not raw_text and not finished:
             return None
         req_id = getattr(req_state, "request_id", "")
-        router = self._fish_data_plane._routers.setdefault(
+        router = self._fish_data_plane._partial_routers.setdefault(
             req_id,
             FishRealtimeOutputRouter(starts_in_think=True, tts_mode=self._tts_mode),
         )

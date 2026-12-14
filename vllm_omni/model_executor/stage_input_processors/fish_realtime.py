@@ -1,41 +1,93 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Fish Audio Realtime1-Mini Stage Input Processors (Thinker -> Qwen3-TTS / Drama 3).
+"""Fish Audio Realtime1-Mini Stage Input Processors (Thinker -> S2-Pro / Drama 3 / Qwen3-TTS).
 
 Strips ``<think>...</think>`` reasoning and guards ``<tool_call>`` blocks via
 ``FishRealtimeOutputRouter`` before constructing downstream TTS stage prompts.
+All three TTS backends compute exact placeholder/prompt token lengths from the
+real stage tokenizer and model config (no heuristic fallbacks).
 """
 
 from __future__ import annotations
 
 import json
+import math
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from vllm_omni.inputs.data import OmniTextPrompt, OmniTokensPrompt
+import numpy as np
+import torch
+
+from vllm_omni.inputs.data import OmniTokensPrompt
 from vllm_omni.model_executor.models.fish_realtime.duplex.output_router import (
     FishRealtimeOutputRouter,
 )
 
-_default_qwen3_tts_model_path: str | None = None
+_default_tts_model_paths: dict[str, str | None] = {
+    "s2_pro": None,
+    "drama3": None,
+    "qwen3_tts": None,
+}
 _qwen3_tts_prompt_len_cache: dict[str, tuple[Any, Mapping[str, int] | None, Mapping[str, object] | None]] = {}
+_tokenizer_cache: dict[tuple[str, bool], Any] = {}
+
+_FISH_CONTROL_TOKEN_RE = re.compile(r"<\|[^>]+\|>")
+_FISH_ALLOWED_TAG_RE = re.compile(r"<\|(?:speaker:\d+|phoneme_(?:start|end))\|>")
+
+
+def set_default_tts_model_path(backend: str, model_path: str | None) -> None:
+    """Register the resolved TTS stage model path for a Fish Realtime duplex backend."""
+    clean = model_path.strip() if isinstance(model_path, str) and model_path.strip() else None
+    _default_tts_model_paths[str(backend)] = clean
 
 
 def set_default_qwen3_tts_model_path(model_path: str | None) -> None:
-    """Register the active Qwen3-TTS stage model path from pipeline configuration."""
-    global _default_qwen3_tts_model_path
-    _default_qwen3_tts_model_path = model_path.strip() if isinstance(model_path, str) and model_path.strip() else None
+    """Backwards-compatible helper registering the active Qwen3-TTS stage model path."""
+    set_default_tts_model_path("qwen3_tts", model_path)
 
 
-def _resolve_qwen3_tts_model_path(info: Mapping[str, Any]) -> str | None:
-    for key in ("tts_tokenizer", "tts_model", "qwen3_tts_model"):
+def _resolve_tts_model_path(info: Mapping[str, Any], *, backend: str, keys: tuple[str, ...]) -> str | None:
+    for key in keys:
         raw = info.get(key)
         if isinstance(raw, list) and raw:
             raw = raw[0]
         if isinstance(raw, str) and raw.strip():
             return raw.strip()
-    return _default_qwen3_tts_model_path
+    return _default_tts_model_paths.get(backend)
+
+
+def _load_cached_tokenizer(
+    info: Mapping[str, Any],
+    *,
+    backend: str,
+    keys: tuple[str, ...],
+    trust_remote_code: bool,
+    processor_name: str,
+) -> Any:
+    tokenizer = info.get("_tts_tokenizer")
+    if tokenizer is not None:
+        return tokenizer
+
+    path = _resolve_tts_model_path(info, backend=backend, keys=keys)
+    if not path:
+        raise RuntimeError(
+            f"{processor_name} requires a real {backend} tokenizer/config to compute exact "
+            "prompt_token_ids length (pass '_tts_tokenizer' or 'tts_model' in "
+            "additional_information, or configure the TTS stage model path)."
+        )
+
+    cache_key = (path, trust_remote_code)
+    cached = _tokenizer_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    from transformers import AutoTokenizer
+
+    loaded = AutoTokenizer.from_pretrained(path, trust_remote_code=trust_remote_code)
+    _tokenizer_cache[cache_key] = loaded
+    return loaded
 
 
 def _load_qwen3_tts_prompt_len_tools(
@@ -53,7 +105,11 @@ def _load_qwen3_tts_prompt_len_tools(
             spk_is_dialect if isinstance(spk_is_dialect, Mapping) else None,
         )
 
-    path = _resolve_qwen3_tts_model_path(info)
+    path = _resolve_tts_model_path(
+        info,
+        backend="qwen3_tts",
+        keys=("tts_tokenizer", "tts_model", "qwen3_tts_model"),
+    )
     if not path:
         raise RuntimeError(
             "thinker2qwen3tts requires a real Qwen3-TTS tokenizer/config to compute exact "
@@ -109,6 +165,15 @@ def _extract_spoken_text(source_output: Any) -> str:
     return router.spoken_full.strip()
 
 
+def _sanitize_fish_speech_text(text: str) -> str:
+    """Strip any stray Thinker special tokens unsupported by Fish Speech S2 Pro."""
+    cleaned = _FISH_CONTROL_TOKEN_RE.sub(
+        lambda m: m.group(0) if _FISH_ALLOWED_TAG_RE.fullmatch(m.group(0)) else "",
+        text,
+    )
+    return cleaned.strip()
+
+
 def _source_additional_info(source_output: Any, prompt: Any) -> dict[str, Any]:
     if isinstance(prompt, dict):
         info = prompt.get("additional_information")
@@ -123,6 +188,114 @@ def _source_additional_info(source_output: Any, prompt: Any) -> dict[str, Any]:
                     if isinstance(info, dict):
                         return info
     return {}
+
+
+def _unwrap_scalar(value: Any) -> Any:
+    if isinstance(value, list) and len(value) == 1:
+        return value[0]
+    return value
+
+
+def _extract_ref_audio_wav_sr(info: Mapping[str, Any]) -> tuple[torch.Tensor, int] | None:
+    wav = _unwrap_scalar(info.get("ref_audio_wav", info.get("tts_ref_audio_wav")))
+    sr_raw = _unwrap_scalar(info.get("ref_audio_sr", info.get("tts_ref_audio_sr")))
+    if wav is None:
+        ref_pair = _unwrap_scalar(info.get("ref_audio", info.get("tts_ref_audio")))
+        if isinstance(ref_pair, (list, tuple)) and len(ref_pair) == 2:
+            wav, sr_raw = ref_pair
+    if wav is None or sr_raw is None:
+        return None
+    sr = int(sr_raw)
+    if sr <= 0:
+        return None
+    if isinstance(wav, torch.Tensor):
+        wav_t = wav.detach().to(dtype=torch.float32).reshape(-1)
+    else:
+        wav_t = torch.from_numpy(np.asarray(wav, dtype=np.float32).reshape(-1))
+    if wav_t.numel() <= 0:
+        return None
+    return wav_t, sr
+
+
+def thinker2s2pro(
+    source_outputs: list[Any],
+    prompt: Any = None,
+    requires_multimodal_data: bool = False,
+) -> list[OmniTokensPrompt]:
+    """Convert Thinker spoken clauses into Fish Speech S2 Pro (``fish_speech_slow_ar``) prompts.
+
+    Matches ``FishSpeechAdapter._build_prompt`` so both text-only and reference
+    voice-cloning modes receive exact prompt token IDs / placeholder lengths.
+    """
+    del requires_multimodal_data
+    from vllm_omni.model_executor.models.fish_speech.dac_utils import (
+        DAC_HOP_LENGTH,
+        DAC_SAMPLE_RATE,
+    )
+    from vllm_omni.model_executor.models.fish_speech.prompt_utils import (
+        build_fish_text_only_prompt_ids,
+        estimate_fish_voice_clone_prompt_len_from_normalized,
+        normalize_fish_voice_clone_texts,
+    )
+
+    next_inputs: list[OmniTokensPrompt] = []
+    for source_output in source_outputs:
+        spoken = _sanitize_fish_speech_text(_extract_spoken_text(source_output))
+        if not spoken:
+            continue
+        info = _source_additional_info(source_output, prompt)
+        tokenizer = _load_cached_tokenizer(
+            info,
+            backend="s2_pro",
+            keys=("tts_tokenizer", "tts_model", "fish_s2_pro_model"),
+            trust_remote_code=True,
+            processor_name="thinker2s2pro",
+        )
+        max_new_tokens = _unwrap_scalar(info.get("tts_max_new_tokens"))
+        ref_audio = _extract_ref_audio_wav_sr(info)
+        ref_text = _unwrap_scalar(info.get("ref_text", info.get("tts_ref_text")))
+        if ref_audio is None or not isinstance(ref_text, str) or not ref_text.strip():
+            prompt_ids, normalized_text = build_fish_text_only_prompt_ids(tokenizer, spoken)
+            s2_info: dict[str, Any] = {"text": [normalized_text]}
+            if max_new_tokens is not None:
+                s2_info["max_new_tokens"] = [int(max_new_tokens)]
+            next_inputs.append(
+                OmniTokensPrompt(
+                    prompt_token_ids=prompt_ids,
+                    additional_information=s2_info,
+                )
+            )
+            continue
+
+        wav_t, sr = ref_audio
+        normalized_text, normalized_ref_text = normalize_fish_voice_clone_texts(spoken, ref_text)
+        semantic_len = max(1, math.ceil(max(1, math.ceil(wav_t.numel() * DAC_SAMPLE_RATE / sr)) / DAC_HOP_LENGTH))
+        prompt_len = estimate_fish_voice_clone_prompt_len_from_normalized(
+            tokenizer,
+            normalized_text,
+            normalized_ref_text,
+            semantic_len,
+        )
+        s2_clone_info: dict[str, Any] = {
+            "text": normalized_text,
+            "ref_text": normalized_ref_text,
+            "ref_audio_wav": wav_t,
+            "ref_audio_sr": int(sr),
+            "fish_structured_voice_clone": True,
+        }
+        for key in ("voice_name", "voice_created_at"):
+            val = _unwrap_scalar(info.get(key))
+            if val is not None:
+                s2_clone_info[key] = val
+        if max_new_tokens is not None:
+            s2_clone_info["max_new_tokens"] = int(max_new_tokens)
+        next_inputs.append(
+            OmniTokensPrompt(
+                prompt_token_ids=[1] * prompt_len,
+                additional_information=s2_clone_info,
+            )
+        )
+    return next_inputs
 
 
 def thinker2qwen3tts(
@@ -193,26 +366,69 @@ def thinker2drama3(
     source_outputs: list[Any],
     prompt: Any = None,
     requires_multimodal_data: bool = False,
-) -> list[OmniTextPrompt]:
-    """Convert Thinker spoken clauses into Fish Drama 3 (``fish_omni``) prompts."""
+) -> list[OmniTokensPrompt]:
+    """Convert Thinker spoken clauses into Fish Drama 3 (``fish_omni``) prompts.
+
+    Matches ``FishOmniAdapter._build_prompt`` by sizing ``prompt_token_ids`` to the
+    exact prompt row count computed by ``FishOmniForConditionalGeneration``.
+    """
     del requires_multimodal_data
-    next_inputs: list[OmniTextPrompt] = []
+    from vllm_omni.model_executor.models.fish_omni.fish_omni_model import (
+        FishOmniForConditionalGeneration,
+    )
+
+    next_inputs: list[OmniTokensPrompt] = []
     for source_output in source_outputs:
         spoken = _extract_spoken_text(source_output)
         if not spoken:
             continue
         info = _source_additional_info(source_output, prompt)
-        drama_info: dict[str, Any] = {"text": [spoken]}
-        for key in ("voice_name", "ref_audio", "ref_text", "reference_id"):
-            if key in info:
-                drama_info[key] = [info[key]]
+        tokenizer = _load_cached_tokenizer(
+            info,
+            backend="drama3",
+            keys=("tts_tokenizer", "tts_model", "drama3_model"),
+            trust_remote_code=False,
+            processor_name="thinker2drama3",
+        )
+        drama_info: dict[str, Any] = {"text": spoken}
+        ref_codes = _unwrap_scalar(info.get("ref_codes", info.get("ref_audio_codes")))
+        ref_text = _unwrap_scalar(info.get("ref_text", info.get("tts_ref_text")))
+        if ref_codes is not None:
+            drama_info["ref_codes"] = (
+                ref_codes if isinstance(ref_codes, torch.Tensor) else torch.as_tensor(ref_codes, dtype=torch.long)
+            )
+            if isinstance(ref_text, str) and ref_text.strip():
+                drama_info["ref_text"] = ref_text
+        else:
+            ref_audio = _extract_ref_audio_wav_sr(info)
+            if ref_audio is not None and isinstance(ref_text, str) and ref_text.strip():
+                wav_t, sr = ref_audio
+                drama_info["ref_text"] = ref_text
+                drama_info["ref_audio_wav"] = wav_t
+                drama_info["ref_audio_sr"] = int(sr)
+        for key in ("voice_name", "voice_created_at"):
+            val = _unwrap_scalar(info.get(key))
+            if val is not None:
+                drama_info[key] = val
+        prompt_len = int(
+            FishOmniForConditionalGeneration.estimate_prompt_len_from_additional_information(
+                drama_info,
+                tokenizer=tokenizer,
+            )
+        )
         next_inputs.append(
-            OmniTextPrompt(
-                prompt=spoken,
+            OmniTokensPrompt(
+                prompt_token_ids=[1] * prompt_len,
                 additional_information=drama_info,
             )
         )
     return next_inputs
 
 
-__all__ = ["set_default_qwen3_tts_model_path", "thinker2drama3", "thinker2qwen3tts"]
+__all__ = [
+    "set_default_qwen3_tts_model_path",
+    "set_default_tts_model_path",
+    "thinker2drama3",
+    "thinker2qwen3tts",
+    "thinker2s2pro",
+]

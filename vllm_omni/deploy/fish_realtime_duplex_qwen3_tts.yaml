@@ -8,7 +8,7 @@
 #   GPU 1 co-locates ATD sidecar (9.1 GiB) + Qwen3-TTS Talker + Code2Wav via CUDA MPS.
 # - Single-GPU FP8 layout (B200 180 GiB or RTX PRO 6000 95 GiB): set devices: "0" on all
 #   stages with FP8 Thinker (34.1 GiB) + ATD (9.1 GiB) + Qwen3-TTS (~4 GiB) = 47.2 GiB.
-pipeline: fish_realtime_duplex
+pipeline: fish_realtime_duplex_qwen3_tts
 session_mode: duplex
 async_chunk: true
 trust_remote_code: false
@@ -105,6 +105,11 @@ stages:
       top_k: 50
       max_tokens: 4096
       repetition_penalty: 1.05
+    subtalker_sampling_params:
+      do_sample: true
+      temperature: 0.9
+      top_k: 50
+      top_p: 1.0
 
   - stage_id: 3
     # Streaming Codec Vocoder (Qwen3-TTS Code2Wav)
