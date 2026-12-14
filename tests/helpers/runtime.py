@@ -1489,7 +1489,10 @@ def iter_omni_server(
     """Start/stop an Omni HTTP server; used by ``omni_server`` / ``omni_server_function`` fixtures."""
     model_prefix = get_model_prefix()
     with omni_fixture_lock, _whisper_device_free_around():
-        params: OmniServerParams = request.param
+        raw_params = request.param() if callable(request.param) else request.param
+        if not isinstance(raw_params, OmniServerParams):
+            raise TypeError("omni_server param must be OmniServerParams or a callable returning OmniServerParams")
+        params: OmniServerParams = raw_params
         # For now, when a tiny model is substituted, we preserve the original model
         # name via --served-model-name (so that the server still accepts requests with
         # the original name). We also do the same for server.model so that tests reading
