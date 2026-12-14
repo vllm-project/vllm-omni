@@ -51,6 +51,7 @@ class ExactProjectionCache:
         self._active_step: (
             dict[tuple[str, tuple[Any, ...]], tuple[weakref.ref[nn.Module], tuple[Any, ...], torch.Tensor]] | None
         ) = None
+        self._active_step_world_size = 0
         self._bytes = 0
         self._input: weakref.ReferenceType[torch.Tensor] | None = None
         self._key: Any | None = None
@@ -60,9 +61,27 @@ class ExactProjectionCache:
         self._entries.clear()
         self._step_entries.clear()
         self._active_step = None
+        self._active_step_world_size = 0
         self._bytes = 0
         self._input = None
         self._key = None
+
+    @staticmethod
+    def _step_keyset_words(
+        step_key: Any,
+        step_map: dict[tuple[str, tuple[Any, ...]], tuple[weakref.ref[nn.Module], tuple[Any, ...], torch.Tensor]],
+    ) -> tuple[int, int, int, int]:
+        # Encode the step cache key and sorted (name, settings) keyset into
+        # four non-zero 30-bit words so every TP rank verifies exact keyset parity.
+        canonical_keys = [
+            [
+                name,
+                [item if isinstance(item, (bool, int, float, str, type(None))) else str(item) for item in settings],
+            ]
+            for name, settings in sorted(step_map, key=lambda item: (item[0], tuple(str(x) for x in item[1])))
+        ]
+        digest = hashlib.sha256(canonical_json([str(step_key), canonical_keys]).encode()).digest()
+        return tuple((int.from_bytes(digest[i : i + 4], "little") & 0x3FFFFFFF) or 1 for i in range(0, 16, 4))
 
     def prepare(
         self,
@@ -79,16 +98,26 @@ class ExactProjectionCache:
         device inside a step. It must change whenever ``embedding`` would.
         ``digest`` is the spelling #11790 introduced for a precomputed digest
         and stays accepted for callers that already hold one.
+
+        When tensor parallelism is enabled (``world_size > 1``), every rank
+        unconditionally participates in one step-level consensus vote so warm
+        steps with identical cached keysets can skip per-projection TP votes.
         """
         if key is None:
             key = digest
         self._input = None
         self._key = None
         self._active_step = None
+        self._active_step_world_size = 0
         if not self.max_bytes or torch.is_grad_enabled() or torch.compiler.is_compiling():
             return
         self._key = key if key is not None else tensor_digest(embedding)
         self._input = weakref.ref(embedding)
+        from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
+
+        world_size = get_tensor_model_parallel_world_size()
+        if world_size <= 1:
+            return
         step_map = self._step_entries.get(self._key)
         ready = bool(step_map)
         if ready:
@@ -108,14 +137,28 @@ class ExactProjectionCache:
                         break
             except RuntimeError:
                 ready = False
-        from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
+        tp_group = get_tp_group()
+        rank = getattr(tp_group, "rank_in_group", None)
+        if rank is None:
+            from vllm.distributed import get_tensor_model_parallel_rank
 
-        world_size = get_tensor_model_parallel_world_size()
-        if world_size > 1 and self._step_entries:
-            vote = torch.tensor([int(ready)], device=embedding.device, dtype=torch.int32)
-            ready = int(get_tp_group().all_reduce(vote).item()) == world_size
-        if ready:
-            self._active_step = step_map
+            rank = get_tensor_model_parallel_rank()
+        vote_values = [0] * (1 + 4 * world_size)
+        if ready and step_map is not None:
+            vote_values[0] = 1
+            vote_values[1 + 4 * rank : 5 + 4 * rank] = self._step_keyset_words(self._key, step_map)
+        reduced = tp_group.all_reduce(torch.tensor(vote_values, device=embedding.device, dtype=torch.int32)).tolist()
+        ref = reduced[1:5]
+        if (
+            reduced[0] == world_size
+            and any(ref)
+            and all(reduced[1 + 4 * r : 5 + 4 * r] == ref for r in range(1, world_size))
+        ):
+            assert step_map is not None
+            # Snapshot the agreed keyset for this step; project() pops keys as
+            # they hit so repeated or unexpected keys fall back rank-consistently.
+            self._active_step = dict(step_map)
+            self._active_step_world_size = world_size
 
     @staticmethod
     def _numerical_settings(device_type: str) -> tuple[Any, ...]:
@@ -174,6 +217,17 @@ class ExactProjectionCache:
             return compute()
         settings = self._numerical_settings(embedding.device.type)
         key = self._key, name, settings
+        from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
+
+        world_size = get_tensor_model_parallel_world_size()
+        active = self._active_step
+        if world_size > 1 and active is not None and self._active_step_world_size == world_size:
+            step_entry = active.pop((name, settings), None)
+            if step_entry is not None:
+                self.hits += 1
+                return step_entry[2]
+            self._active_step = None
+            self._active_step_world_size = 0
         signature: tuple[Any, ...] | None
         try:
             signature = self._signature(module)
@@ -185,20 +239,8 @@ class ExactProjectionCache:
             # Inference tensors without version counters cannot establish that
             # weights stayed unchanged. Still participate in the TP vote.
             signature = None
-        active = self._active_step
-        if active is not None:
-            step_entry = active.get((name, settings))
-            if step_entry is not None and signature is not None:
-                mod_ref, step_sig, step_val = step_entry
-                if mod_ref() is module and step_sig == signature:
-                    self.hits += 1
-                    return step_val
-            self._active_step = None
         cached = self._entries.get(key)
         hit = signature is not None and cached is not None and cached[0] == signature
-        from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
-
-        world_size = get_tensor_model_parallel_world_size()
         if world_size > 1:
             vote = torch.tensor([int(hit)], device=embedding.device, dtype=torch.int32)
             hit = int(get_tp_group().all_reduce(vote).item()) == world_size
