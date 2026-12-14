@@ -1,13 +1,13 @@
 # Sol-Attn on Ascend
 
 Wan2.2-TI2V-5B can use MindIE-SD diagonal-threshold Sol-Attn for video
-self-attention on a single Ascend 910B. Install a MindIE-SD wheel exporting
-`mindiesd.sol_attn` from [MindIE-SD PR 929](https://gitcode.com/Ascend/MindIE-SD/pull/929)
-(merged in `3ec1e2ba4ddbf35a06c280c3bb3c4829df2d253e`).
-The CPython 3.12 Linux aarch64 PyPI wheel for MindIE-SD 3.3.3 lacks this
-entry point and uses the Flash fallback. To enable sparse attention on 910B,
-build the merged source with CANN 9 or later and include `mindie_sol_attn`
-for `ascend910b`.
+self-attention on a single Ascend 910B. Use `mindiesd==3.3.4` from the NPU
+requirements. Its CPython 3.12 Linux aarch64 PyPI wheel provides
+`mindiesd.sol_attn` and the `ascend910b` kernel. The corresponding 3.3.3
+wheel lacks the Python entry point and uses the Flash fallback.
+
+For a source build, include [MindIE-SD PR 929](https://gitcode.com/Ascend/MindIE-SD/pull/929)
+and build `mindie_sol_attn` for `ascend910b` with CANN 9 or later.
 The integration uses unmasked BF16 attention with a head dimension of 128.
 
 From the repository root, set `WAN_MODEL` to your local model path and `WAN_PROMPT`
