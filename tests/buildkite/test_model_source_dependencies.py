@@ -226,6 +226,7 @@ def test_duplex_directories_match_real_files(nightly, changed_file):
         "vllm_omni/worker_v2/omni_model_runner.py",
         "vllm_omni/worker_v2/mooncake_capture.py",
         "vllm_omni/worker/talker_multiframe.py",
+        "vllm_omni/worker_v2/ngram_adapter.py",
     ],
 )
 def test_shared_runner_selects_omni_consumers(nightly_pipeline, changed_file):
@@ -235,11 +236,23 @@ def test_shared_runner_selects_omni_consumers(nightly_pipeline, changed_file):
     assert _selected(path, doc, [changed_file]) & _labels(families) == _labels(families, _uses_omni_worker)
 
 
+def test_ngram_adapter_keeps_cuda_minicpm_turn_with_wan_change():
+    path = PIPELINES["cuda"]
+    doc = load_pipeline(path)
+    turn_jobs = {
+        step["label"]
+        for step in _leaves(doc)
+        if "test_minicpmo_4_5_cuda_turn_seed_tts" in json.dumps(step.get("commands", []))
+    }
+    assert turn_jobs
+    assert turn_jobs.isdisjoint(_selected(path, doc, [WAN]))
+    assert turn_jobs <= _selected(path, doc, ["vllm_omni/worker_v2/ngram_adapter.py", WAN])
+
+
 @pytest.mark.parametrize(
     "changed_file",
     [
         "vllm_omni/platforms/npu/worker/npu_omni_model_runner.py",
-        "vllm_omni/worker_v2/ngram_adapter.py",
         "vllm_omni/platforms/npu/worker/base.py",
         "vllm_omni/platforms/npu/worker/npu_ar_worker.py",
         "vllm_omni/platforms/npu/worker/npu_generation_model_runner.py",

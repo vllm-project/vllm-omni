@@ -102,7 +102,7 @@ x-runtime-common: &runtime_common
   - vllm_omni/entrypoints/omni.py
   - vllm_omni/entrypoints/openai/serving_chat.py
 
-# Shared MRv2 implementation. Only the Ascend runner imports ngram_adapter.py.
+# The shared AR scheduler imports ngram_adapter.py on every platform.
 x-omni-workers: &omni_workers
   - vllm_omni/core/prefix_cache/
   - vllm_omni/worker/talker_multiframe.py
@@ -112,6 +112,7 @@ x-omni-workers: &omni_workers
   - vllm_omni/worker_v2/mm_request_rng.py
   - vllm_omni/worker_v2/mooncake_capture.py
   - vllm_omni/worker_v2/native_output_worker.py
+  - vllm_omni/worker_v2/ngram_adapter.py
   - vllm_omni/worker_v2/omni_ar_model_runner.py
   - vllm_omni/worker_v2/omni_data_plane.py
   - vllm_omni/worker_v2/omni_generation_model_runner.py
@@ -971,7 +972,6 @@ source_file_dependencies:
 
   omni_npu_workers:
     - vllm_omni/platforms/npu/worker/
-    - vllm_omni/worker_v2/ngram_adapter.py
 
   # Reusable platform dependencies, composed explicitly by each model job.
   ci_cuda:
@@ -1197,7 +1197,6 @@ source_file_dependencies:
     - vllm_omni/patch.py
     - vllm_omni/platforms/npu/worker/npu_omni_model_runner.py
     - vllm_omni/platforms/npu/worker/talker_batched_decode.py
-    - vllm_omni/worker_v2/ngram_adapter.py
 
   omni_minicpmo_4_5_doc:
     - *minicpmo_4_5

@@ -684,9 +684,13 @@ does not select unrelated model evaluations.
 | `runtime_common` | Shared engine, stage lifecycle, output handling, configuration and serving |
 | `omni_runtime` | AR and generation jobs on CUDA, ROCm and NPU, including shared MRv2 workers and prefix cache |
 | `diffusion_runtime` | Diffusion execution across model families |
-| `omni_gpu_workers`, `omni_npu_workers` | GPU worker entrypoints or Ascend workers and the NPU n-gram adapter |
+| `omni_gpu_workers`, `omni_npu_workers` | GPU worker entrypoints or Ascend workers |
 | `ci_cuda`, `ci_npu`, `ci_rocm` | Platform builds, requirements and platform code |
 | `test_infrastructure`, `accuracy_tests`, `perf_tests`, `serving_benchmark` | Fixtures, evaluation helpers and benchmark clients |
+
+The shared AR scheduler imports `worker_v2/ngram_adapter.py` on all three
+platforms. Keeping it in `omni_workers` selects the CUDA MiniCPM-o Turn
+Seed-TTS job even when the same change also touches a Wan model.
 
 HunyuanImage3 performance jobs share a key for AR + DiT and DiT-only cases,
 so the key includes both execution paths. Keep model directories out of
