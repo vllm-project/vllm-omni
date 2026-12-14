@@ -18,10 +18,13 @@ from tests.helpers.media import convert_audio_file_to_text, get_asset_path
 from tests.helpers.runtime import OmniResponse
 from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
 from vllm_omni.model_executor.models.glm_tts.glm_tts import build_glm_tts_prefill_metadata
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.slow, pytest.mark.tts]
 
-_SKIP_ISSUE_10979 = pytest.mark.skip(
+# The issue is in the CUDA weekly; these cases pass on the AMD weekly.
+_SKIP_ISSUE_10979 = pytest.mark.skipif(
+    current_omni_platform.is_cuda(),
     reason="https://github.com/vllm-project/vllm-omni/issues/10979",
 )
 
