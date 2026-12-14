@@ -493,10 +493,15 @@ def apply_input_clock_capabilities(
     if capabilities.supports_concurrent_turn_requests:
         capabilities = replace(capabilities, supports_concurrent_turn_requests=False)
     if input_modalities is not None:
+        required = capabilities.required_input_modalities & input_modalities
+        optional = capabilities.optional_input_modalities & input_modalities
+        if "video" in optional and "audio" in optional:
+            required = required | {"audio"}
+            optional = optional - {"audio"}
         capabilities = replace(
             capabilities,
-            required_input_modalities=capabilities.required_input_modalities & input_modalities,
-            optional_input_modalities=capabilities.optional_input_modalities & input_modalities,
+            required_input_modalities=required,
+            optional_input_modalities=optional,
         )
     return capabilities
 

@@ -313,7 +313,12 @@ def test_benchmark_result_flattens_duplex_per_response_latency(monkeypatch):
             ttft=0.06,
             latency=1.0,
             duplex_request_metrics=request_metrics,
-            duplex_session_metrics={"ttft_ms": {"count": 2, "mean": 60.0, "p50": 50.0, "p99": 70.0}},
+            duplex_session_metrics={
+                "ttft_ms": {"count": 2, "mean": 60.0, "p50": 50.0, "p99": 70.0},
+                "units_expected": 3,
+                "units_missed": 2,
+                "unit_lags_s": [0.25, 1.25],
+            },
         )
 
     monkeypatch.setitem(patch.ASYNC_REQUEST_FUNCS, "test-duplex-result", request_func)
@@ -347,6 +352,9 @@ def test_benchmark_result_flattens_duplex_per_response_latency(monkeypatch):
     saved_result = json.loads(json.dumps(result, allow_nan=False))
     assert saved_result["max_output_tokens_per_s"] is None
     assert saved_result["request_audio_metrics"] == [None]
+    assert saved_result["unit_lag_s"]["p90"] == pytest.approx(1.15)
+    assert saved_result["units_completed"] == 2
+    assert saved_result["unit_miss_rate"] == pytest.approx(2 / 3)
     assert saved_result["num_duplex_client_ttfp_ms_samples"] == 2
     assert saved_result["mean_duplex_client_ttfp_ms"] == pytest.approx(600.0)
     assert saved_result["num_duplex_client_rtf_samples"] == 2

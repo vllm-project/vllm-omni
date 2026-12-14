@@ -173,6 +173,34 @@ def _stats_chunk(seq, submitted, done, spans_by_stage, *, complete=True, truncat
     }
 
 
+def test_native_unit_deadlines_pool_units_and_ignore_drain_padding():
+    from vllm_omni.benchmarks.duplex_session_metrics import collect_unit_metrics, duplex_stream_metrics
+
+    collector = EventCollector()
+    for i in range(4):
+        collector.note_client_append({"event_id": str(i), "sent_at_s": 10.0 + i})
+
+    def receipt(end_ms, decision, at):
+        collector.add(
+            {"type": "input_audio_buffer.processed", "units": [{"end_ms": end_ms, "decision": decision}]},
+            received_at_s=at,
+        )
+
+    receipt(1000, "listen", 10.25)
+    receipt(1000, "listen", 10.5)
+    receipt(2000, "speak", 12.25)
+    receipt(3000, "timed_out", 13)
+    receipt(4000, "listen", 13.9)
+    row = collect_unit_metrics(collector, expected=3, period_ms=1000, success=True)
+    assert row == {"unit_lags_s": [0.25, 1.25], "units_expected": 3, "units_completed": 2, "units_missed": 2}
+    failed = collect_unit_metrics(collector, expected=1, period_ms=1000, success=False)
+    assert duplex_stream_metrics([failed])["unit_lag_s"]["p90"] is None
+    summary = duplex_stream_metrics([row, failed])
+    assert summary["unit_lag_s"]["p90"] == pytest.approx(1.15)
+    assert summary["unit_miss_rate"] == 3 / 4
+    assert "unit_lag_s" not in duplex_stream_metrics([{}])
+
+
 def test_union_ns_counts_overlap_once() -> None:
     assert union_ns([]) == 0
     assert union_ns([[0, 10], [5, 10], [30, 5]]) == 20

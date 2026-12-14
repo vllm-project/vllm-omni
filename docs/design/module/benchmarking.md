@@ -93,6 +93,11 @@ the first frame accompanies the 1000 ms reservation, then each subsequent
 1000 ms reservation. MiniCPM-o supplies the first mel window's padding inside
 Stage 0; clients do not delay the first camera frame to 1030 ms.
 
+With `extra_body.clock=input`, Omni-DuplexEval sends one padded audio unit
+per append. The client times each unit from send completion to its processed
+receipt. Missing and late units count against the clip's expected unit count.
+Silence appended to drain the response is outside that count.
+
 The Realtime benchmark client treats `server_vad_unavailable` and
 `semantic_vad_unavailable` as terminal backend configuration errors. It stops
 streaming and waiting while preserving the protocol error code and message.

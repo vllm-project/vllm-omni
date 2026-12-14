@@ -889,6 +889,7 @@ async def _commit_clip_then_pad(client, period_ms: int, stop: asyncio.Event) -> 
 class AdmissionMetrics:
     retry_count: int = 0
     wait_ms: float = 0.0
+    units_expected: int = 0
 
 
 @asynccontextmanager
@@ -1043,6 +1044,9 @@ async def generate_sample(
     elif voice is not None:
         raise ValueError("voice is only supported by the Live backend")
     server_turns = turn_detection == TURN_DETECTION_SERVER_VAD
+    input_clock = bool(extra_body and extra_body.get("clock") == "input")
+    if input_clock and (server_turns or pace != "realtime" or backend == BACKEND_LIVE):
+        raise ValueError("clock=input requires native Realtime duplex with realtime pacing")
     if server_turns and pace != "realtime":
         raise ValueError("server_vad requires pace='realtime' to preserve turn and playback timing")
     output = Path(output_root) / sample.split / f"{sample.id}.json"
@@ -1134,7 +1138,18 @@ async def generate_sample(
         modalities=None,
     ) as client:
         frame_transport = select_frame_transport(_session_capabilities(client))
-        if not server_turns:
+        if input_clock:
+            from vllm_omni.clients.duplex import chunk_period_ms
+
+            period_ms = chunk_period_ms(client.events.events)
+            if unit_ms != period_ms:
+                raise ValueError(f"clock=input requires unit_ms={period_ms}")
+            pcm = _pad_pcm16_to_whole_units(
+                pcm, period_ms, bytes_per_sample=PCM16_BYTES_PER_SAMPLE, sample_rate_hz=PCM16_SAMPLE_RATE
+            )
+            expected_units = len(pcm) // (period_ms * PCM16_SAMPLE_RATE * PCM16_BYTES_PER_SAMPLE // 1000)
+            admission.units_expected = expected_units
+        elif not server_turns:
             from vllm_omni.clients.duplex import chunk_period_ms, has_residual_model_unit
 
             # Keep a residual model unit for the commit to flush, so the
@@ -1183,6 +1198,13 @@ async def generate_sample(
             settle_s = _SERVER_TURN_SETTLE_S if server_turns else _COMPLETION_SETTLE_S
 
             def terminal_decision(*, settled_silence_is_terminal: bool = False) -> bool:
+                if input_clock:
+                    for event in reversed(client.events.events[commit_from:]):
+                        units = event.get("units")
+                        if event.get("type") == "input_audio_buffer.processed" and isinstance(units, list) and units:
+                            last = units[-1]
+                            return last["end_ms"] > expected_units * period_ms and last["decision"] == "listen"
+                    return False
                 if server_turns:
                     return not server_turns_pending(client.events.events)
                 return _residual_unit_decided(
@@ -1214,7 +1236,9 @@ async def generate_sample(
             silence_task: asyncio.Task[None] | None = None
 
             try:
-                if not server_turns:
+                if input_clock:
+                    silence_task = asyncio.create_task(_pad_silence_until_stopped(client, period_ms, silence_stop))
+                elif not server_turns:
                     silence_task, commit_timeout = await _commit_clip_then_pad(client, period_ms, silence_stop)
                     input_committed = commit_timeout is None
                 await wait_for_condition(
@@ -1230,7 +1254,7 @@ async def generate_sample(
                 # every created response is done and the usual quiet window
                 # still holds.
                 drain_finished = responses_finished(settled_silence_is_terminal=True)
-                if drain_finished and not server_turns:
+                if drain_finished and not server_turns and not input_clock:
                     response_done = True
                 else:
                     drain_timeout = str(exc)
@@ -1270,7 +1294,7 @@ async def generate_sample(
             # After an unanswered error, only an observed decision can mark the
             # input complete. Settled silence at the deadline just ends the wait.
             if client.events.model_failed_without_response and (
-                server_turns or not _residual_unit_decided(client.events.events, commit_from)
+                input_clock or server_turns or not _residual_unit_decided(client.events.events, commit_from)
             ):
                 response_done = False
         finally:
@@ -1391,6 +1415,15 @@ async def generate_sample(
     # fail the sample instead of silently publishing a broken session.
     meta["unfinished_response_ids"] = sorted(set(client.events.response_ids) - finished)
     session_metrics = _with_sample_identity(bundle.session_metrics, sample)
+    if input_clock:
+        from vllm_omni.benchmarks.duplex_session_metrics import collect_unit_metrics
+
+        session_metrics.update(
+            collect_unit_metrics(
+                collector, expected=expected_units, period_ms=period_ms, success=response_done and not errors
+            )
+        )
+        meta["input_clock"] = True
     if server_stats := _session_stats_diagnostics(session_stats):
         session_metrics["server_stats"] = server_stats
     result = GenerateSampleResult(

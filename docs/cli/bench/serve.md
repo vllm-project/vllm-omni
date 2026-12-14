@@ -444,6 +444,22 @@ when the track starts later, so the overlay keeps the original timestamps. Use
 or heard in the clip, such as the word-repetition prompts in
 `PR_post_event_reminder` and `RTD_Omni`; a clip without an audio track keeps the
 instruction alone. The standalone `generate` command accepts the same choice as `--mix`.
+
+For MiniCPM-o 4.5, add `--extra-body '{"clock":"input"}'` to the Realtime
+command above to measure native unit deadlines. Use realtime pacing, native
+turn detection and a fresh output directory. The client sends one second of
+audio per append with its frames, pads the final partial second and sends
+silence until the reply ends. Only the clip units count.
+`unit_lag_s` measures client send completion to receipt of
+`input_audio_buffer.processed` for each LISTEN or SPEAK unit (linear p50, p90,
+p99). A SPEAK receipt covers audio available at that boundary, subject to
+[vocoder lookahead](../../serving/realtime_duplex_api.md#input-clocked-sessions).
+`unit_miss_rate` is the fraction of expected units missing or taking longer
+than one unit period. A failed session with a recorded unit budget counts
+all its units as missed. Check failed sessions and retries separately.
+Compare runs using the same clock mode because the client controls model
+progress in this mode.
+
 The MiniCPM-o Omni-DuplexEval nightly (`tests/dfx/perf/tests/test_minicpmo_4_5_omni_duplex_eval.json`)
 runs with `question` on the same 120 `PR_correction` IDs as Qwen3-Omni; the
 Qwen3-Omni `server_vad` nightly also uses `question`. It points `--deploy-config` at
