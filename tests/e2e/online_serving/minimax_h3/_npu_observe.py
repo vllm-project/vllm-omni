@@ -86,7 +86,6 @@ def _command(*args):
 
 
 def _topology_files():
-    # Only report open results. RootInfo can contain node-specific addresses.
     results = {}
     for name in (
         "/etc/hccl_rootinfo.json",
