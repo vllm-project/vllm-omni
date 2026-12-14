@@ -851,7 +851,8 @@ def test_from_realtime_maps_wire_fields_and_stores_realtime_keys_in_extra_body()
     assert config.speed == 1.25
     assert config.max_tokens is None
     assert config.response_format == "pcm"
-    assert config.modalities == ["text", "audio"]
+    assert config.modalities is None
+    assert config.with_output_capabilities(DuplexCapabilities()).modalities == ["text", "audio"]
     assert config.extra_body["custom"] is True
     assert config.extra_body["realtime_tools"] == [{"type": "function", "name": "lookup"}]
     assert config.extra_body["realtime_tool_choice"] == "auto"
@@ -1095,6 +1096,13 @@ def test_overlap_policy_defaults_and_invalid_values_to_listen_only():
         == DuplexOverlapPolicy.BARGE_IN_ON_SPEECH.value
     )
     assert DuplexSessionConfig.from_event({"session": {"overlap_policy": "bogus"}}).overlap_policy == "listen_only"
+
+
+@pytest.mark.parametrize("barge_in", [True, False])
+def test_positional_plugin_capabilities_preserve_barge_in(barge_in):
+    caps = DuplexCapabilities(True, frozenset({"text"}), ("text",), False, True, True, barge_in)
+    assert caps.supports_barge_in is barge_in
+    assert caps.supports_input_processing_ack is False
 
 
 def test_capabilities_as_dict_reports_declared_implementation():

@@ -64,6 +64,7 @@ _UNSUPPORTED_OPTIONAL_FIELDS = (
     "ambient_sound",
     "initial_codec_chunk_frames",
     "non_streaming_mode",
+    "text_lead",
 )
 
 _EXTRA_PARAMS_KEYS = ("cot", "abc", "abc_max_tokens", "cfg_scale")
@@ -74,6 +75,8 @@ class Yue2Adapter(ARTTSAdapter):
     """Lyrics plus a style caption in, one 48 kHz stereo song out."""
 
     name = "yue2"
+    # Semantic sampling uses the checkpoint's fixed SEMANTIC_SAMPLING preset.
+    supports_temperature = False
     stage_keys = frozenset({"yue2"})
     model_archs = frozenset({"Yue2ForCausalLM"})
     max_new_tokens_min = int(SEMANTIC_SAMPLING["min_tokens"])

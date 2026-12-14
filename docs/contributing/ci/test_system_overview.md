@@ -1,5 +1,15 @@
 # Multi-Level Automated Testing System Overview
 
+## H100 and L4 job isolation
+
+H100 and L4 jobs use fresh per-job caches, isolated service accounts without
+Kubernetes API tokens, and restricted container privileges. The command container
+receives `hf-readonly-token/token` as `VLLM_CI_HF_TOKEN`; the uploader exports it
+as `HF_TOKEN` at runtime so a stale scheduled-build value cannot override it.
+The cluster admission policy must explicitly permit this alias. The token only
+authorizes the repositories granted to that account; it does not automatically
+provide access to gated models.
+
 ## Document Overview
 
 This testing system aims to build a complete, efficient, and well-structured quality assurance framework for the development, integration, and release of model services. It draws on the concept of the test pyramid from modern software engineering, progressively expanding testing activities from basic code logic verification to complex end-to-end (E2E) functionality, performance, accuracy, and even long-term stability validation.

@@ -13,6 +13,72 @@ if TYPE_CHECKING:
 
 # Server-owned token IDs appended after the media in one native input unit.
 APPEND_TEXT_TOKEN_IDS_KEY = "duplex_append_text_token_ids"
+# Server-owned control carried on one append, echoed as row-local output metadata.
+INTERRUPTION_KEY = "duplex_interruption"
+
+
+@dataclass(kw_only=True)
+class MiniCPMO45TurnState:
+    """The native turn latches needed both while decoding and when cutting a replay."""
+
+    current_turn_ended: bool = True
+    pending_speech_context: bool = False
+    pending_speech_response_open: bool = False
+    explicit_response_awaiting_content: bool = False
+    interrupted_turn: bool = False
+
+    def interrupt(self) -> None:
+        """Close the answer, retaining input, generated history and decoder KV."""
+        self.current_turn_ended = True
+        self.pending_speech_context = False
+        self.pending_speech_response_open = False
+        self.explicit_response_awaiting_content = False
+        self.interrupted_turn = True
+
+    def observe_text_prefill(self, *, force_listen: bool, backend_result: bool) -> None:
+        """Apply the newly accepted client text or delegated result before sampling."""
+        self.pending_speech_context = True
+        if backend_result or (self.current_turn_ended and not force_listen):
+            self.current_turn_ended = False
+            self.pending_speech_response_open = True
+
+
+def record_turn_sample(
+    state: MiniCPMO45TurnState, sampled: int, token_ids: dict[str, int], payload: dict, *, terminator: bool
+) -> None:
+    if terminator:
+        opening = getattr(state, "explicit_response_awaiting_content", False)
+        if sampled == token_ids.get("listen_token_id") and (
+            payload.get("force_listen") is True
+            or opening
+            or getattr(state, "allow_speech_interruption", False)
+            or getattr(state, "keep_listen_on_speech", False)
+        ):
+            state.current_turn_ended = True
+            state.explicit_response_awaiting_content = False
+            state.pending_speech_response_open = False
+    elif sampled == token_ids.get("turn_eos_token_id"):
+        state.current_turn_ended = True
+        state.explicit_response_awaiting_content = False
+        state.pending_speech_response_open = False
+    else:
+        state.interrupted_turn = False
+        # A seeded prefix can open a response before tts_bos. Its pending
+        # input stays available until the first content token is accepted.
+        opening = getattr(state, "pending_speech_response_open", False)
+        ended = getattr(state, "current_turn_ended", True)
+        if (
+            sampled == token_ids.get("tts_bos_token_id")
+            and (ended or opening)
+            and getattr(state, "pending_speech_context", False)
+        ):
+            state.pending_speech_response_open = True
+        elif opening or ended:
+            state.pending_speech_response_open = False
+            state.pending_speech_context = False
+        if sampled != token_ids.get("tts_bos_token_id"):
+            state.explicit_response_awaiting_content = False
+        state.current_turn_ended = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,21 +195,40 @@ class MiniCPMO45DuplexPolicy:
         decision. Only the current unit counts: the scan stops at the previous
         unit terminator.
         """
-        listen_id = special_token_ids.get("listen_token_id")
         turn_eos_id = special_token_ids.get("turn_eos_token_id")
-        if listen_id is None or turn_eos_id is None or not token_ids or token_ids[-1] != listen_id:
-            return False
+        unit = MiniCPMO45DuplexPolicy._current_unit(token_ids, special_token_ids)
+        return turn_eos_id is not None and unit is not None and turn_eos_id in unit
+
+    @staticmethod
+    def listen_unit_carries_speech(token_ids: Sequence[int], special_token_ids: Mapping[str, int]) -> bool:
+        """Whether a unit ending in LISTEN still carries speech for the Talker to drain.
+
+        The Talker conditions on the tokens after the unit's opening decision
+        (``<|speak|>``, or the first text token when no marker is emitted), so
+        a current unit that is only that decision, or a bare LISTEN, has nothing
+        to drain: a flagged yield of that shape is a LISTEN decision and closes
+        the response directly. Anything after the decision is speech the Talker
+        must deliver before the response closes. A unit carrying ``<|turn_eos|>``
+        is speech under ``speech_unit_closed_by_listen``.
+        """
+        unit = MiniCPMO45DuplexPolicy._current_unit(token_ids, special_token_ids)
+        return unit is not None and len(unit) > 1
+
+    @staticmethod
+    def _current_unit(token_ids: Sequence[int], special_token_ids: Mapping[str, int]) -> Sequence[int] | None:
+        """The tokens after the previous unit terminator, for a unit that ends in LISTEN; else ``None``."""
+        listen_id = special_token_ids.get("listen_token_id")
+        if listen_id is None or not token_ids or token_ids[-1] != listen_id:
+            return None
         unit_terminators = {
             listen_id,
             special_token_ids.get("chunk_eos_token_id"),
             special_token_ids.get("chunk_tts_eos_token_id"),
         }
-        for token_id in reversed(token_ids[:-1]):
-            if token_id == turn_eos_id:
-                return True
-            if token_id in unit_terminators:
-                return False
-        return False
+        start = len(token_ids) - 1
+        while start > 0 and token_ids[start - 1] not in unit_terminators:
+            start -= 1
+        return token_ids[start:-1]
 
     @classmethod
     def audio_token_count(cls, sample_count: int) -> int:
@@ -157,6 +242,10 @@ class MiniCPMO45DuplexPolicy:
         mel_frames = (max(0, int(sample_count)) + 159) // 160
         cnn_frames = (mel_frames + 1) // 2
         return cnn_frames // 5
+
+    @staticmethod
+    def user_turn_text(text: str) -> str:
+        return f"\n<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n"
 
     @staticmethod
     def session_context_texts(
@@ -174,7 +263,7 @@ class MiniCPMO45DuplexPolicy:
             prefix += "\n<|audio_start|>"
             suffix = "<|audio_end|>" + suffix
         if isinstance(initial_user_text, str) and initial_user_text:
-            suffix += f"\n<|im_start|>user\n{initial_user_text}<|im_end|>\n<|im_start|>assistant\n"
+            suffix += MiniCPMO45DuplexPolicy.user_turn_text(initial_user_text)
         return prefix, suffix
 
     SPECIAL_TOKEN_FIELDS: dict[str, str] = {
@@ -193,6 +282,9 @@ class MiniCPMO45DuplexPolicy:
         "delegate_open_token_id": "<delegate>",
         "delegate_close_token_id": "</delegate>",
         "audio_placeholder_token_id": "<|audio|>",
+        "audio_start_token_id": "<|audio_start|>",
+        "audio_end_token_id": "<|audio_end|>",
+        "delegate_token_id": "<|delegate|>",
         "image_start_token_id": "<image>",
         "image_end_token_id": "</image>",
         "slice_start_token_id": "<slice>",

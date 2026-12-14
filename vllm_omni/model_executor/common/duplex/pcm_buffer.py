@@ -62,6 +62,7 @@ class FixedFramePcmAppendBuffer(PcmAppendBuffer):
         frame_samples: int,
         chunk_period_ms: int,
         model: str = "duplex",
+        raw_bytes: bool = False,
     ) -> None:
         if sample_rate_hz <= 0 or frame_samples <= 0 or chunk_period_ms <= 0:
             raise ValueError("FixedFramePcmAppendBuffer needs positive sample_rate_hz, frame_samples, chunk_period_ms")
@@ -69,6 +70,7 @@ class FixedFramePcmAppendBuffer(PcmAppendBuffer):
         self.frame_samples = int(frame_samples)
         self.chunk_period_ms = int(chunk_period_ms)
         self.model = model
+        self.raw_bytes = bool(raw_bytes)
         self._buffer = bytearray()
         self._reservations: list[FixedFramePcmAppendReservation] = []
 
@@ -163,7 +165,8 @@ class FixedFramePcmAppendBuffer(PcmAppendBuffer):
         payload["type"] = "audio"
         payload["format"] = "pcm_f32le"
         payload["sample_rate_hz"] = self.sample_rate_hz
-        payload["audio"] = base64.b64encode(encoded_raw).decode("ascii")
+        # Avoid base64 re-encode/decode round-trip when the plugin consumes raw bytes directly.
+        payload["audio"] = encoded_raw if self.raw_bytes else base64.b64encode(encoded_raw).decode("ascii")
         reservation = FixedFramePcmAppendReservation(owner=self, operation_id=operation_id, payload=payload, raw=raw)
         self._reservations.append(reservation)
         return reservation
