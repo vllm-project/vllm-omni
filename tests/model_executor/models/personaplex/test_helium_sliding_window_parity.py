@@ -182,7 +182,7 @@ def _reference_logprobs(
     return torch.log_softmax(logits, dim=-1).cpu()
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_helium_matches_moshi_past_the_sliding_window(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
