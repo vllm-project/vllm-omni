@@ -80,7 +80,7 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `shellcheck` | `*.sh` quoting / undefined vars | runs |
 | `check-spdx-header` | Omni SPDX header on `.py` / `.pyi` / `.sh` / `.rs` / `.proto` | runs |
 | `check-forbidden-imports` | pickle, stdlib `re`/`base64`, Triton, TileLang, Hugging Face Hub download/API, and new top-level vendor imports in shared models | runs |
-| `check-forbidden-api` | Direct `torch.cuda.*` helpers outside allowed paths and new literal CUDA selections in shared models | runs |
+| `check-forbidden-api` | CUDA portability and new violations of shared config, Connector and Attention API constraints | runs |
 | `check-merge-conflict`, `check-toml`, `check-json` | Conflict markers, TOML syntax, and JSON syntax | runs |
 | `check-added-large-files` | Files over 4096 KiB | runs |
 | `check-security` | Private key material via the upstream `detect-private-key` hook | runs |
@@ -88,7 +88,17 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `check-code-style` | Boolean expressions used as context managers in Python | runs |
 | `check-yaml` | YAML syntax, plus duplicate explicit keys in Buildkite and deploy YAML | runs |
 | `check-removed-config` | Removed serve flags in runnable examples and new uses of deprecated deploy fields | runs |
-| `check-buildkite` | `.buildkite/*.yml` against the Buildkite schema, with CUDA step dependencies and CUDA test-job preset limits | runs |
+| `check-buildkite` | Buildkite schema, CUDA step dependencies and hardware limits, and source dependency registry references | runs |
+
+CUDA Ready and Merge jobs must not newly target B200 through a hardware
+preset or inferred pytest markers. Outside AMD's separate pipeline flow, new
+step-level `source_file_dependencies` entries must name registered keys.
+Keep the actual path prefixes in `.buildkite/common/ci_source_file_dependencies.yml`.
+
+The API hook also checks new calls at specific shared entry points. Pass
+`trust_remote_code` from the caller in the config factory, construct connectors
+through `OmniConnectorFactory` in shared KV and chunk paths, and use
+`get_attn_backend_for_role` for backend selection in the shared attention layer.
 
 In shared model trees, `check-forbidden-imports` checks new unconditional
 top-level vendor imports. `check-forbidden-api` checks new literal CUDA

@@ -15,16 +15,28 @@ import os
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+if __package__:
+    from .git_baseline import check_new_findings
+else:
+    from git_baseline import check_new_findings
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / ".buildkite" / "common" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from upload_pipeline import _cuda_mirror_chips, _render_test_pipeline  # noqa: E402
+from upload_pipeline import (  # noqa: E402
+    SOURCE_FILTER_FALLBACK_KEY,
+    _cuda_mirror_chips,
+    _load_source_file_dependencies,
+    _parse_pytest_marks,
+    _render_test_pipeline,
+)
 
 SKIP_FILES = {
     ".buildkite/common/ci_mirror_hardwares.yml",
@@ -86,6 +98,53 @@ def _check_cuda_presets(doc: dict[str, Any]) -> None:
                 f"CUDA CI test step {label!r} selects preset {preset!r} for {count} GPUs. "
                 "Choose a mirror_hardwares preset with at most four GPUs."
             )
+
+
+def _pipeline_policy_findings(path: str, source: bytes) -> Iterator[tuple[int, str, str]]:
+    if not _policy_pipeline(path):
+        return
+    try:
+        doc = yaml.safe_load(source)
+    except yaml.YAMLError as exc:
+        raise ValueError(str(exc)) from exc
+    if not isinstance(doc, dict):
+        return
+
+    registry = _load_source_file_dependencies()
+    for step in _steps(doc):
+        label = step.get("key") or step.get("identifier") or step.get("id") or step.get("label") or "<unnamed>"
+        if path in {".buildkite/cuda/test-ready.yml", ".buildkite/cuda/test-merge.yml"} and _targets_b200(step):
+            yield (
+                1,
+                f"{path}:{label}:b200",
+                f"Step {label!r} targets B200. Use a non-B200 preset in CUDA Ready and Merge.",
+            )
+        deps = step.get("source_file_dependencies")
+        if deps is None:
+            continue
+        keys = deps if isinstance(deps, list) else [deps]
+        for key in keys:
+            if not isinstance(key, str) or key == SOURCE_FILTER_FALLBACK_KEY or key not in registry:
+                yield (
+                    1,
+                    f"{label}:{key!r}",
+                    f"Step {label!r} must reference a registered source_file_dependencies key for {key!r}. "
+                    "Define path prefixes in .buildkite/common/ci_source_file_dependencies.yml.",
+                )
+
+
+def _policy_pipeline(path: str) -> bool:
+    return path.startswith(".buildkite/") and not path.startswith(".buildkite/amd/") and path not in SKIP_FILES
+
+
+def _targets_b200(step: dict[str, Any]) -> bool:
+    if "mirror_hardwares" in step:
+        preset = step["mirror_hardwares"]
+        return isinstance(preset, str) and preset.strip().lower().partition("_")[0] == "b200"
+    if any(step.get(field) is not None for field in ("agents", "plugins", "image")):
+        return False
+    chips, _ = _parse_pytest_marks(step)
+    return "b200" in chips
 
 
 def _dependency_errors(path: Path, doc: dict[str, Any]) -> list[str]:
@@ -161,7 +220,10 @@ def _validate(path: Path, doc: dict[str, Any]) -> int:
 
 
 def main(argv: list[str]) -> int:
-    rc = 0
+    policy_paths = (
+        rel for raw in argv if _policy_pipeline(rel := _normalize(os.path.relpath(Path(raw).resolve(), ROOT)))
+    )
+    rc = check_new_findings(policy_paths, _pipeline_policy_findings)
     for raw in argv:
         path = Path(raw)
         rel = _normalize(str(path))

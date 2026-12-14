@@ -6,7 +6,25 @@ import sys
 from collections.abc import Iterator
 
 import regex as re
+from git_baseline import check_new_findings
 from shared_model_checks import check_shared_models
+
+_CONFIG_FACTORY = "vllm_omni/config/config_factory.py"
+_ATTENTION_LAYER = "vllm_omni/diffusion/attention/layer.py"
+_CONNECTOR_ROOT = "vllm_omni/distributed/omni_connectors/"
+_CONNECTOR_CALLERS = {
+    _CONNECTOR_ROOT + "kv_transfer_manager.py",
+    _CONNECTOR_ROOT + "transfer_adapter/chunk_transfer_adapter.py",
+}
+_CONNECTOR_CLASSES = {
+    "SharedMemoryConnector",
+    "NixlConnector",
+    "MooncakeStoreConnector",
+    "MooncakeTransferEngineConnector",
+    "MoriTransferEngineConnector",
+    "YuanrongConnector",
+}
+_ARCHITECTURE_PATHS = {_CONFIG_FACTORY, _ATTENTION_LAYER, *_CONNECTOR_CALLERS}
 
 # Match `torch.cuda.xxx` device/memory/seed helpers that have portable Omni
 # platform equivalents. CUDAGraph / is_available / stream capture are not in
@@ -111,12 +129,55 @@ def _shared_model_findings(path: str, source: bytes) -> Iterator[tuple[int, str,
                 )
 
 
+def _uses_concrete_attention_backend(node: ast.AST) -> bool:
+    prefix = "vllm_omni.diffusion.attention.backends"
+    shared_modules = {"abstract", "registry", "trtllm_calibration", "utils"}
+    if isinstance(node, ast.Import):
+        modules = [alias.name for alias in node.names]
+    elif isinstance(node, ast.ImportFrom):
+        module = node.module or ""
+        if node.level == 1:
+            module = f"vllm_omni.diffusion.attention.{module}" if module else "vllm_omni.diffusion.attention"
+        modules = [f"{module}.{alias.name}" for alias in node.names]
+    else:
+        return False
+    return any(
+        module.startswith(prefix + ".") and module[len(prefix) + 1 :].partition(".")[0] not in shared_modules
+        for module in modules
+    )
+
+
+def _architecture_findings(path: str, source: bytes) -> Iterator[tuple[int, str, str]]:
+    if path not in _ARCHITECTURE_PATHS:
+        return
+    for node in ast.walk(ast.parse(source, filename=path)):
+        if path == _ATTENTION_LAYER and _uses_concrete_attention_backend(node):
+            yield node.lineno, ast.dump(node), "Select attention backends through get_attn_backend_for_role."
+        if not isinstance(node, ast.Call):
+            continue
+        callee = node.func
+        if path == _CONFIG_FACTORY and isinstance(callee, ast.Name) and callee.id == "get_config":
+            if any(
+                kw.arg == "trust_remote_code" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+                for kw in node.keywords
+            ):
+                yield node.lineno, ast.dump(node), "Pass trust_remote_code from the caller's configuration."
+        if path in _CONNECTOR_CALLERS:
+            name = callee.id if isinstance(callee, ast.Name) else getattr(callee, "attr", None)
+            if name in _CONNECTOR_CLASSES:
+                yield node.lineno, ast.dump(node), "Use OmniConnectorFactory.create_connector(ConnectorSpec(...))."
+
+
 def main():
     returncode = 0
-    paths = [path for path in map(_normalize_path, sys.argv[1:]) if not _is_allowed(path)]
-    for path in paths:
+    paths = [_normalize_path(path) for path in sys.argv[1:]]
+    cuda_paths = [path for path in paths if not _is_allowed(path)]
+    for path in cuda_paths:
         returncode |= scan_file(path)
-    return returncode | check_shared_models(paths, _shared_model_findings)
+    returncode |= check_shared_models(cuda_paths, _shared_model_findings)
+    return returncode | check_new_findings(
+        (path for path in paths if path in _ARCHITECTURE_PATHS), _architecture_findings
+    )
 
 
 if __name__ == "__main__":

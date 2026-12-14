@@ -408,3 +408,59 @@ def test_forbidden_api_cuda_allowlist(tmp_path, monkeypatch, filename, expected)
 
     assert result.returncode == expected, result.stderr
     assert ("Use the tensor device" in result.stdout) == bool(expected)
+
+
+@pytest.mark.parametrize(
+    ("filename", "step", "expected"),
+    [
+        ("test-ready.yml", "mirror_hardwares: b200_1", "targets B200"),
+        ("test-merge.yml", "command: pytest -m 'B200 and cards_1'", "targets B200"),
+        ("test-merge.yml", "command: pytest -m 'L4 and not B200 and cards_1'", None),
+        ("test-ready.yml", "mirror_hardwares: l4_4, command: pytest -m 'B200 and cards_1'", None),
+        ("test-nightly.yml", "mirror_hardwares: b200_1", None),
+        ("test-ready.yml", "source_file_dependencies: tts_qwen3_tts_function", None),
+        ("test-ready.yml", "source_file_dependencies: vllm_omni/models/", "registered source_file_dependencies"),
+        (
+            "test-ready.yml",
+            "source_file_dependencies: [tts_qwen3_tts_function, missing_key]",
+            "registered source_file_dependencies",
+        ),
+    ],
+)
+def test_buildkite_pipeline_policy(filename, step, expected):
+    source = ("steps: [{key: job, " + step + "}]\n").encode()
+    findings = list(check_buildkite._pipeline_policy_findings(f".buildkite/cuda/{filename}", source))
+
+    assert len(findings) == int(expected is not None)
+    if expected:
+        assert expected in findings[0][2]
+
+
+@pytest.mark.parametrize(
+    ("path", "source", "expected"),
+    [
+        ("config/config_factory.py", "get_config(model, trust_remote_code=True)", "trust_remote_code"),
+        ("config/config_factory.py", "get_config(model, trust_remote_code=trust_remote_code)", None),
+        ("config/config_factory.py", "get_config(model, trust_remote_code=False)", None),
+        ("config/config_factory.py", "other_api(trust_remote_code=True)", None),
+        ("distributed/omni_connectors/kv_transfer_manager.py", "Shm.SharedMemoryConnector(cfg)", "ConnectorSpec"),
+        ("distributed/omni_connectors/kv_transfer_manager.py", "OmniConnectorFactory.create_connector(spec)", None),
+        ("diffusion/attention/layer.py", "from .backends.sdpa import SDPABackend", "get_attn_backend_for_role"),
+        ("diffusion/attention/layer.py", "from .backends.abstract import AttentionBackend", None),
+    ],
+)
+def test_forbidden_api_architecture_policy(tmp_path, monkeypatch, path, source, expected):
+    relative = Path("vllm_omni") / path
+    fixture = tmp_path / relative
+    fixture.parent.mkdir(parents=True)
+    fixture.write_text(source + "\n", encoding="utf-8")
+    monkeypatch.setenv("VLLM_OMNI_PRE_COMMIT_FULL_SCAN", "1")
+    checker = REPO_ROOT / "tools/pre_commit/check_forbidden_api.py"
+
+    result = subprocess.run(
+        [sys.executable, str(checker), relative.as_posix()], cwd=tmp_path, capture_output=True, text=True, check=False
+    )
+
+    assert result.returncode == int(expected is not None), result.stderr
+    if expected:
+        assert expected in result.stdout
