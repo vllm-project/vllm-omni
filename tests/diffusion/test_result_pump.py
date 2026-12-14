@@ -3,9 +3,11 @@
 """Unit tests for MultiprocDiffusionExecutor async result pump and wait_output_ready."""
 
 import concurrent.futures
+import gc
 import queue
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -1087,6 +1089,53 @@ def test_result_pump_routes_chunk_ready_without_completing_rpc():
     ready = executor.wait_output_ready("chunk-0")
     assert ready.done()
     assert ready.result().output is payload
+
+
+def _unpack_without_recording(output):
+    return None
+
+
+@pytest.mark.parametrize(
+    ("kind", "batched"),
+    [
+        (AsyncOutputKind.OUTPUT_READY, False),
+        (AsyncOutputKind.OUTPUT_READY, True),
+        (AsyncOutputKind.CHUNK_READY, False),
+    ],
+)
+def test_result_pump_releases_delivered_output_while_idle(monkeypatch, kind, batched):
+    monkeypatch.setattr(executor_module, "unpack_diffusion_output_shm", _unpack_without_recording)
+    executor = _make_executor()
+    ready = executor.wait_output_ready("out-1")
+    payload = torch.zeros(2)
+    payload_ref = weakref.ref(payload)
+    output = DiffusionOutput(output=payload)
+    if batched:
+        executor._batch_split_map["out-1"] = {"out-1": "r0"}
+        output = _FakeBatchOutput({"r0": output})
+    pending = [AsyncDiffusionOutput(kind=kind, async_output_id="out-1", output=output)]
+    del payload, output
+    idle = threading.Event()
+
+    def dequeue(timeout=None):
+        if pending:
+            return pending.pop()
+        idle.set()
+        executor._pump_stop.wait(0.01)
+        raise TimeoutError
+
+    executor._result_mq.dequeue = dequeue
+    pump = threading.Thread(target=executor._result_pump, daemon=True)
+    pump.start()
+    try:
+        assert ready.result(timeout=2.0).output is payload_ref()
+        del ready
+        assert idle.wait(timeout=2.0)
+        gc.collect()
+        assert payload_ref() is None
+    finally:
+        executor._pump_stop.set()
+        pump.join(timeout=2.0)
 
 
 def test_result_pump_closed_chunk_ready_reclaims_shm(mocker):

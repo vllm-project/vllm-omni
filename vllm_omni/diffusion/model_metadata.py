@@ -49,6 +49,8 @@ class DiffusionModelMetadata:
     # API's complete-MP4 requests pre-encode on the worker unless they opt out,
     # ask for another frame rate, or enable frame interpolation.
     preencode_mp4_default_fps: float | None = None
+    # Leave seconds-to-frames conversion to the pipeline when FPS is omitted.
+    uses_model_fps_for_video_duration: bool = False
 
     def default_attention_backend(self, capability_major: int | None) -> str | None:
         """This model's default attention backend on a CUDA device of ``capability_major``, if it has one."""
@@ -238,6 +240,11 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     ),
     "Cosmos3MultiviewPipeline": DiffusionModelMetadata(
         supports_multiview_reference_inputs=True,
+        final_output_type="video",
+    ),
+    "Cosmos3NanoSimAutoPipeline": DiffusionModelMetadata(
+        supports_multiview_reference_inputs=True,
+        uses_model_fps_for_video_duration=True,
         final_output_type="video",
     ),
     "SanaVideoPipeline": DiffusionModelMetadata(final_output_type="video"),

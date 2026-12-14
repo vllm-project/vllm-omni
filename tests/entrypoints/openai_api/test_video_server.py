@@ -28,6 +28,9 @@ from pytest_mock import MockerFixture
 from vllm import envs
 
 from vllm_omni.diffusion.data import DIFFUSION_REQUEST_LIFECYCLE_KEY, DIFFUSION_REQUEST_STARTED
+from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
+from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
+from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
 from vllm_omni.entrypoints.openai import api_server, video_api_utils
 from vllm_omni.entrypoints.openai.api_server import router
@@ -48,6 +51,8 @@ from vllm_omni.entrypoints.openai.video.generation.helpers import (
     _reference_video_decode_spec,
 )
 from vllm_omni.errors import GuardrailViolationError
+from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionRequestRejectedError
+from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -535,6 +540,9 @@ class BlockingVideoHandler:
     def set_stage_configs_if_missing(self, stage_configs):
         if self.stage_configs is None:
             self.stage_configs = stage_configs
+
+    def resolve_video_params(self, request):
+        return request.resolve_video_params()
 
     async def generate_video_bytes(
         self,
@@ -2373,6 +2381,32 @@ def test_seconds_defaults_fps_and_frames(test_client, mocker: MockerFixture):
     assert captured.fps is None
     assert captured.frame_rate is None
     assert fps_values == [24]
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected_frames", "expected_fps"),
+    [({}, 1, 30), ({"fps": "20"}, 40, 20), ({"num_frames": "13"}, 13, 30)],
+)
+def test_sim_auto_video_duration_and_encoding_fps(
+    test_client, mocker: MockerFixture, fields, expected_frames, expected_fps
+):
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "Cosmos3NanoSimAutoPipeline"
+    engine.default_sampling_params_list[0].num_frames = 201
+    encoder = mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-mp4")
+
+    async def generate(prompt, request_id, sampling_params_list):
+        sp = sampling_params_list[0]
+        assert sp.num_frames == expected_frames
+        assert sp.fps == (float(fields["fps"]) if "fps" in fields else None)
+        assert sp.extra_args["duration"] == 2.0
+        yield MockVideoResult([], multimodal_output={"video": [object()], "fps": expected_fps})
+
+    mocker.patch.object(engine, "generate", side_effect=generate)
+    response = test_client.post("/v1/videos/sync", data={"prompt": "Driving.", "seconds": "2", **fields})
+
+    assert response.status_code == 200, response.text
+    assert encoder.call_args.kwargs["fps"] == expected_fps
 
 
 def test_model_reported_fps_wins_when_request_fps_omitted(test_client, mocker: MockerFixture):
@@ -4410,6 +4444,35 @@ def test_sync_guardrail_error_returns_400(test_client, mocker: MockerFixture):
     )
     assert response.status_code == 400
     assert response.json()["detail"] == "Input was blocked by Cosmos3 guardrails."
+
+
+def test_sync_null_ar_diffusion_tick_returns_400(test_client, mocker: MockerFixture):
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "Cosmos3NanoSimAutoPipeline"
+    runner = object.__new__(ARDiffusionModelRunner)
+    runner._ar_diffusion_noisy_kv_capability = None
+    runner.kv_cache = mocker.Mock()
+    runner._ar_diffusion_capability = mocker.Mock()
+    diffusion_engine = object.__new__(DiffusionEngine)
+
+    async def generate(prompt, request_id, sampling_params_list):
+        request = OmniDiffusionRequest(prompt=prompt, request_id=request_id, sampling_params=sampling_params_list[0])
+        try:
+            output = runner.execute_model(request)
+        except ARDiffusionRequestRejectedError as exc:
+            # Model an exception escaping the worker's typed output envelope.
+            MultiprocDiffusionExecutor._raise_for_rpc_error_dict({"status": "error", "error": str(exc)})
+            raise
+        yield diffusion_engine.postprocess_output(request, output)[0]
+
+    mocker.patch.object(engine, "generate", side_effect=generate)
+    response = test_client.post(
+        "/v1/videos/sync",
+        data={"prompt": "Driving.", "extra_params": '{"ar_diffusion_tick": null}'},
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"] == "ar_diffusion_tick must be a mapping."
 
 
 def test_sync_does_not_create_store_entry(test_client, mocker: MockerFixture):

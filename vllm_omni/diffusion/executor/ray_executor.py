@@ -677,6 +677,7 @@ class RayDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         assert self._chunk_queue is not None
         empty_exc = RayQueueEmpty if RayQueueEmpty is not None else Exception
         while not self._chunk_pump_stop.is_set():
+            msg = None
             try:
                 msg = self._chunk_queue.get(block=True, timeout=0.1)
             except empty_exc:

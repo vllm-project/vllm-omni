@@ -22,7 +22,9 @@ from diffusers.video_processor import VideoProcessor
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.offloader.offload_plan import OffloadPlan
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_extras.cosmos3 import (
     COSMOS3_MULTIVIEW_FRAME_RATE_FIELDS,
     COSMOS3_MULTIVIEW_UNSUPPORTED_NEGATIVE_FIELDS,
@@ -324,8 +326,23 @@ def get_cosmos3_multiview_pre_process_func(od_config: OmniDiffusionConfig):
     return pre_process_func
 
 
+def _transports_uint8_frames(od_config: OmniDiffusionConfig, sampling_params: OmniDiffusionSamplingParams) -> bool:
+    """Whether decoded cameras leave their device as display-ready uint8 frames.
+
+    Float video is kept for the requests that consume it: a presentation other
+    than NumPy and the video guardrail.
+    """
+    from .guardrails import is_guardrails_enabled
+
+    return (sampling_params.output_type or "np") == "np" and not is_guardrails_enabled(od_config, sampling_params)
+
+
 def get_cosmos3_multiview_post_process_func(od_config: OmniDiffusionConfig):
-    """Process camera-major video one view at a time and preserve numeric LiDAR."""
+    """Process camera-major video one view at a time and preserve numeric LiDAR.
+
+    Float video is [1, 3, V*F, H, W] in [-1, 1]. Uint8 video is display-ready
+    [1, V*F, H, W, 3] and is returned as NumPy frames without conversion.
+    """
     from .guardrails import check_video_safety, is_guardrails_enabled
 
     video_processor = VideoProcessor(vae_scale_factor=16)
@@ -353,30 +370,49 @@ def get_cosmos3_multiview_post_process_func(od_config: OmniDiffusionConfig):
         ):
             raise ValueError("Cosmos3 multiview output requires cameras and a positive integer frames_per_view.")
         video = payload["video"]
-        if video.ndim != 5 or video.shape[:2] != (1, 3) or video.shape[2] != len(cameras) * frames_per_view:
+        uint8_frames = video.dtype == torch.uint8
+        if uint8_frames:
+            if video.ndim != 5 or video.shape[:2] != (1, len(cameras) * frames_per_view) or video.shape[4] != 3:
+                raise ValueError(
+                    "Cosmos3 multiview uint8 output must have shape [1, V*F, H, W, 3] matching its metadata."
+                )
+        elif video.ndim != 5 or video.shape[:2] != (1, 3) or video.shape[2] != len(cameras) * frames_per_view:
             raise ValueError("Cosmos3 multiview output must have shape [1, 3, V*F, H, W] matching its metadata.")
         if output_type not in ("np", "pt", "pil"):
             raise ValueError(f"{output_type} does not exist. Please choose one of ['np', 'pt', 'pil']")
 
         guardrails_enabled = is_guardrails_enabled(od_config, sampling_params)
-        processed_video = None
-        for view_index in range(len(cameras)):
+        if uint8_frames and (output_type != "np" or guardrails_enabled):
+            raise ValueError("Cosmos3 multiview uint8 output supports only NumPy presentation without guardrails.")
+        processed_video = video.detach().cpu().numpy() if uint8_frames else None
+        float_views = 0 if uint8_frames else len(cameras)
+        for view_index in range(float_views):
             frame_start = view_index * frames_per_view
             # Move only this camera to the host, even for an in-process CUDA
             # caller. Guardrail conversions then stay bounded to one CPU clip.
             view = video.narrow(2, frame_start, frames_per_view).detach().cpu()
             if guardrails_enabled:
                 view = check_video_safety(view)
+            if output_type == "np":
+                # Denormalize through the processor but skip its float32
+                # intermediate, stack and merge copies: one fused cast+permute
+                # writes [F, C, H, W] straight into the [F, H, W, C] output.
+                view = video_processor.postprocess_video(view, output_type="pt")[0]
+                if processed_video is None:
+                    output_shape = (1, video.shape[2], *view.shape[2:], view.shape[1])
+                    processed_video = np.empty(output_shape, dtype=np.float32)
+                torch.from_numpy(processed_video[0, frame_start : frame_start + frames_per_view]).copy_(
+                    view.permute(0, 2, 3, 1)
+                )
+                del view
+                continue
             processed_view = video_processor.postprocess_video(view, output_type=output_type)
             if processed_video is None:
                 if output_type == "pil":
                     processed_video = [[]]
                 else:
                     output_shape = (1, video.shape[2], *processed_view.shape[2:])
-                    if output_type == "np":
-                        processed_video = np.empty(output_shape, dtype=processed_view.dtype)
-                    else:
-                        processed_video = torch.empty(output_shape, dtype=processed_view.dtype, device="cpu")
+                    processed_video = torch.empty(output_shape, dtype=processed_view.dtype, device="cpu")
             if output_type == "pil":
                 processed_video[0].extend(processed_view[0])
             else:
@@ -395,6 +431,15 @@ def get_cosmos3_multiview_post_process_func(od_config: OmniDiffusionConfig):
     return post_process_func
 
 
+def _validate_multiview_cache_backend(od_config: OmniDiffusionConfig) -> None:
+    """SeaCache is the only cache backend validated with the model-local sparse multiview attention."""
+    if od_config.cache_backend not in (None, "none", "sea_cache"):
+        raise ValueError(
+            f"Cosmos3-Nano-Transfer-Auto does not support cache_backend={od_config.cache_backend!r}. "
+            "Use --cache-backend sea_cache or remove --cache-backend."
+        )
+
+
 class Cosmos3MultiviewPipeline(MultiviewVaeMixin, Cosmos3OmniDiffusersPipeline):
     """Joint camera/LiDAR and camera-only generation with checkpoint-owned view layouts."""
 
@@ -405,6 +450,9 @@ class Cosmos3MultiviewPipeline(MultiviewVaeMixin, Cosmos3OmniDiffusersPipeline):
     # model on its first real request instead of weakening request validation.
     dummy_run_num_frames: ClassVar[int] = 0
     _encoder_modules: ClassVar[list[str]] = []
+    _offload_plan: ClassVar[OffloadPlan] = OffloadPlan(
+        on_demand_component_paths=frozenset({"vae", "lidar_encoder", "lidar_decoder"})
+    )
 
     def predict_noise(self, **kwargs):
         # Resolve branch metadata on the host before entering the transformer.
@@ -441,6 +489,7 @@ class Cosmos3MultiviewPipeline(MultiviewVaeMixin, Cosmos3OmniDiffusersPipeline):
         )
         if od_config.enable_session_state_manager:
             raise ValueError("Cosmos3-Nano-Transfer-Auto does not support enable_session_state_manager.")
+        _validate_multiview_cache_backend(od_config)
         super().__init__(od_config=od_config, prefix=prefix)
         if self.device.type != "cuda":
             raise ValueError("Cosmos3-Nano-Transfer-Auto requires CUDA for multiview attention.")
@@ -459,6 +508,9 @@ class Cosmos3MultiviewPipeline(MultiviewVaeMixin, Cosmos3OmniDiffusersPipeline):
                 od_config.model, multiview_config["lidar"], self.device, od_config=od_config
             )
             self._vae_modules.append("lidar_decoder")
+        for module in (self.vae, self.lidar_encoder, self.lidar_decoder):
+            if module is not None:
+                module.pin_staged_memory = od_config.pin_cpu_memory
         self.multiview_cameras = tuple(multiview_config["cameras"])
         self.multiview_cross_view_past_window_seconds = multiview_config["cross_view_past_window_seconds"]
         self.multiview_backend = resolved_backend
@@ -682,12 +734,14 @@ class Cosmos3MultiviewPipeline(MultiviewVaeMixin, Cosmos3OmniDiffusersPipeline):
             condition_indexes = [
                 view * latent_frames_per_view + frame for view in known_views for frame in range(latent_frames_per_view)
             ]
+            vision_frames = num_frames
         else:
             if any(index < 0 or index >= latent_frames_per_view for index in local_indexes):
                 raise ValueError("Camera condition frame index is outside the generated latent clip.")
             condition_indexes = [
                 view * latent_frames_per_view + frame for view in range(num_views) for frame in local_indexes
             ]
+            vision_frames = max(local_indexes, default=0) * self.vae_scale_factor_temporal + 1
 
         # Only views with conditioned latent frames need their vision encoded.
         vision_views = sorted({index // latent_frames_per_view for index in condition_indexes}) if has_vision else []
@@ -698,6 +752,7 @@ class Cosmos3MultiviewPipeline(MultiviewVaeMixin, Cosmos3OmniDiffusersPipeline):
             num_frames=num_frames,
             frame_rate=frame_rate,
             vision_views=vision_views,
+            vision_frames=vision_frames,
             keep_first=condition_video_as_image,
             require_complete=completion,
             encode_control=bool(selected_hints),
@@ -708,6 +763,9 @@ class Cosmos3MultiviewPipeline(MultiviewVaeMixin, Cosmos3OmniDiffusersPipeline):
         seed = self._resolve_seed(sp, generator)
         if generator is None:
             generator = torch.Generator(device=self.device).manual_seed(seed)
+        # Multiview generates neither sound nor actions: reject noise supplied for them,
+        # as the single-view pipeline does, instead of dropping it.
+        self._check_request_noise(sp, sound_enabled=False, action_enabled=False)
         injected_latents = sp.latents if isinstance(sp.latents, torch.Tensor) else None
         latents, velocity_mask, condition_latents = self._prepare_multiview_latents(
             vision_latents=vision_latents,
@@ -908,6 +966,7 @@ class Cosmos3MultiviewPipeline(MultiviewVaeMixin, Cosmos3OmniDiffusersPipeline):
             height=height,
             width=width,
             return_lidar=lidar_request is not None and lidar_request.get("return_output", False),
+            uint8_frames=_transports_uint8_frames(self.od_config, sp),
         )
         if decoded is None:
             # Only the output rank holds the decoded request output.

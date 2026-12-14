@@ -24,10 +24,10 @@ from vllm_omni.diffusion.models.cosmos3.multiview_flex_attention import (
     padded_multiview_flex_attention,
 )
 from vllm_omni.diffusion.models.cosmos3.multiview_maskless_plan import (
-    META_IDENTITY_K,
-    META_IDENTITY_Q,
+    META_K_START,
     META_MAX_SEQLEN_K,
     META_MAX_SEQLEN_Q,
+    META_Q_START,
     TENSORS_PER_PASS,
     build_multiview_maskless_plan,
 )
@@ -153,11 +153,15 @@ def test_plan_covers_predicate_exactly_once(window: float, views: int, controls:
         assert attention_pass.meta[META_MAX_SEQLEN_K] == max(k_lengths)
         assert attention_pass.meta.device.type == "cpu"
         assert attention_pass.cu_seqlens_q.dtype == attention_pass.cu_seqlens_k.dtype == torch.int32
+        for field, index in ((META_Q_START, attention_pass.q_index), (META_K_START, attention_pass.k_index)):
+            first = int(index[0])
+            contiguous = torch.equal(index, torch.arange(first, first + index.numel()))
+            assert int(attention_pass.meta[field]) == (first if contiguous else -1)
     # The same-view pass needs no gathers when each view's tokens are already
     # contiguous: no control items, or a single camera view (control and target
     # items of one view follow each other in the packed stream).
     identity = (not controls) or views == 1
-    assert bool(same_view.meta[META_IDENTITY_Q]) == bool(same_view.meta[META_IDENTITY_K]) == identity
+    assert (int(same_view.meta[META_Q_START]) == 0) == (int(same_view.meta[META_K_START]) == 0) == identity
     assert len(plan.flatten()) == TENSORS_PER_PASS * len(plan.passes)
 
 
@@ -285,6 +289,37 @@ def test_chunked_merge_is_exact_for_any_chunk_size(monkeypatch: pytest.MonkeyPat
     torch.testing.assert_close(
         multiview_attention(*qkv, prepared_context(spec, num_und)), dense_reference(spec, *qkv), atol=1e-6, rtol=1e-5
     )
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_two_pass_plan_rounds_once_like_an_fp32_accumulator(dtype: torch.dtype) -> None:
+    # One view without controls: the same-view and caption passes both cover every row.
+    spec = layout(views=1, controls=False, lidar=False)
+    num_und = sum(spec.caption_lengths)
+    context = prepared_context(spec, num_und)
+    q, k, v, k_und, v_und = tensors(spec, num_und, dtype=dtype)
+    plan = context.maskless.plan
+    assert context.maskless.num_passes == 2
+    outputs, lses = [], []
+    for index, (keys, values) in enumerate(((k[0], v[0]), (k_und[0], v_und[0]))):
+        q_index, k_index, cu_seqlens_q, cu_seqlens_k, meta = plan[
+            index * TENSORS_PER_PASS : (index + 1) * TENSORS_PER_PASS
+        ]
+        assert q_index.numel() == spec.gen_tokens
+        out, lse = m.torch_reference_pass_kernel(
+            q[0][q_index],
+            keys[k_index],
+            values[k_index],
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=int(meta[META_MAX_SEQLEN_Q]),
+            max_seqlen_k=int(meta[META_MAX_SEQLEN_K]),
+        )
+        outputs.append(torch.empty_like(out).index_copy_(0, q_index, out))
+        lses.append(torch.empty_like(lse).index_copy_(0, q_index, lse))
+    expected = m._merge_attention_outputs(outputs, lses)
+    assert torch.equal(multiview_attention(q, k, v, k_und, v_und, context)[0], expected)
 
 
 @pytest.mark.cpu
@@ -478,19 +513,22 @@ def test_automatic_optimizations_keep_cpu_fallback(monkeypatch, views, lidar, he
 
 @pytest.mark.cpu
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-def test_fused_merge_preserves_partial_final_rows(dtype):
+@pytest.mark.parametrize("contiguous_final", [False, True])
+def test_fused_merge_preserves_partial_final_rows(dtype, contiguous_final):
     generator = torch.Generator().manual_seed(81)
     outputs = [torch.randn(n, 2, 8, generator=generator).to(dtype) for n in (7, 3, 2)]
     lses = [torch.randn(n, 2, generator=generator) for n in (7, 3, 2)]
-    indices = [torch.arange(7), torch.tensor([6, 1, 4]), torch.tensor([4, 0])]
+    final_index = torch.tensor([4, 5] if contiguous_final else [4, 0])
+    indices = [torch.arange(7), torch.tensor([6, 1, 4]), final_index]
+    query_rows = [slice(0, 7), indices[1], slice(4, 6) if contiguous_final else final_index]
     expected, expected_lse = outputs[0].float(), lses[0].clone()
     acc, acc_lse = torch.empty_like(expected), torch.empty_like(expected_lse)
     result = torch.empty_like(outputs[0])
-    for i, (out, lse, index) in enumerate(zip(outputs, lses, indices, strict=True)):
+    for i, (out, lse, index, rows) in enumerate(zip(outputs, lses, indices, query_rows, strict=True)):
         if i:
             merged, merged_lse = m.merge_step(expected[index], expected_lse[index], out, lse)
             expected[index], expected_lse[index] = merged, merged_lse
-        m._merge_pass(acc, acc_lse, out, lse, index, i == 0, i == 0, result if i == 2 else None)
+        m._merge_pass(acc, acc_lse, out, lse, rows, i == 0, result if i == 2 else None)
     assert torch.equal(acc, expected) and torch.equal(acc_lse, expected_lse)
     assert torch.equal(result.view(torch.uint8), expected.to(dtype).view(torch.uint8))
 
@@ -508,6 +546,7 @@ def test_same_view_planning_preserves_targets_and_kv_order():
     runtime = prepared_context(spec, 6).maskless
     ordered = m._sort_same_view_sequences(runtime)
     assert ordered.plan[3].diff().tolist() == [513, 397, 129]
+    assert ordered.plan[4][META_Q_START] == ordered.plan[4][META_K_START] == -1
     old_k = runtime.plan[1].split(runtime.plan[3].diff().tolist())
     new_k = ordered.plan[1].split(ordered.plan[3].diff().tolist())
     assert all(torch.equal(a, b) for a, b in zip(new_k, (old_k[1], old_k[0], old_k[2]), strict=True))
@@ -517,5 +556,5 @@ def test_same_view_planning_preserves_targets_and_kv_order():
     assert torch.equal(trimmed.plan[1], ordered.plan[1])
     assert torch.equal(trimmed.plan[3], ordered.plan[3])
     assert all(a is b for a, b in zip(trimmed.plan[5:], runtime.plan[5:], strict=True))
-    assert not trimmed.plan[4][META_IDENTITY_Q]
+    assert trimmed.plan[4][META_Q_START] == -1
     assert torch.unique(trimmed.plan[0]).numel() == trimmed.plan[0].numel()

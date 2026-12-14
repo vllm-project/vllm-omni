@@ -11,14 +11,16 @@ from __future__ import annotations
 
 import math
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
 from functools import cached_property, partial
 from pathlib import Path
 from typing import Any
 
 import torch
 
+from vllm_omni.diffusion.postprocess.device_reduction import reduce_video_to_uint8_frames
 from vllm_omni.model_extras.cosmos3_lidar import load_lidar_frames, required_lidar_sweeps
 
 from .transfer import IMAGE_EXTENSIONS, _pil_to_uint8_rgb, media_to_uint8_cthw, resize_center_crop_uint8_cthw
@@ -42,6 +44,34 @@ class MultiviewVaeMixin:
     def _vae_scheduler(self) -> OwnerScheduler:
         return OwnerScheduler.create(self.device, self.vae)
 
+    _loaded_vae_modules: tuple[str, ...] = ()
+
+    def _on_demand(self, name: str, run: Callable[[Any], torch.Tensor]) -> Callable[[Any], torch.Tensor]:
+        """Return ``run`` for a resident module, else ``run`` preceded by loading the staged module ``name``.
+
+        A module is loaded by its first task on this rank and stays on the
+        device until ``_release_vae_modules``.
+        """
+        module = getattr(self, name)
+        if getattr(module, "_stager", None) is None:
+            return run
+
+        def staged_run(prepared: Any) -> torch.Tensor:
+            """Load ``name`` unless an earlier task did, then run the task."""
+            if name not in self._loaded_vae_modules:
+                module.load_to_device()
+                self._loaded_vae_modules += (name,)
+            return run(prepared)
+
+        return staged_run
+
+    def _release_vae_modules(self) -> None:
+        """Offload every staged module that this rank's tasks loaded, also when one offload fails."""
+        names, self._loaded_vae_modules = self._loaded_vae_modules, ()
+        with ExitStack() as stack:
+            for name in reversed(names):
+                stack.callback(getattr(self, name).offload_to_cpu)
+
     def _encode_inputs(
         self,
         *,
@@ -51,6 +81,7 @@ class MultiviewVaeMixin:
         num_frames: int,
         frame_rate: float,
         vision_views: Sequence[int],
+        vision_frames: int,
         keep_first: bool,
         require_complete: bool,
         encode_control: bool,
@@ -60,7 +91,10 @@ class MultiviewVaeMixin:
 
         Returns camera-major vision latents, camera-major control latents, LiDAR
         control latents and LiDAR condition latents, each None when absent.
-        Vision is encoded only for ``vision_views`` and is zero for other views.
+        Vision is encoded only for the first ``vision_frames`` frames of
+        ``vision_views``; its other latent frames and views are zero. The VAE is
+        causal in time, so the encoded latent frames equal those of the full clip.
+        Staged VAE modules are on the device only while this rank runs their tasks.
         """
         latent_shape = (
             1,
@@ -69,23 +103,30 @@ class MultiviewVaeMixin:
             height // self.vae_scale_factor_spatial,
             width // self.vae_scale_factor_spatial,
         )
+        vision_shape = (
+            *latent_shape[:2],
+            (vision_frames - 1) // self.vae_scale_factor_temporal + 1,
+            *latent_shape[3:],
+        )
+        task_frames = {"vision": vision_frames, "control": num_frames}
+        shapes = {"vision": vision_shape, "control": latent_shape}
         fields = [("vision", index) for index in vision_views]
         if encode_control:
             fields += [("control", index) for index in range(len(views))]
         tasks = [
             VaeTask(
                 f"{field}/{index}",
-                _CAMERA_ENCODE_COST * num_frames * height * width,
-                latent_shape,
+                _CAMERA_ENCODE_COST * task_frames[field] * height * width,
+                shapes[field],
                 self.sampling_dtype,
-                run=self._encode_video_tensor,
+                run=self._on_demand("vae", self._encode_video_tensor),
                 prepare=partial(
                     self._prepare_camera_major_pixels,
                     [views[index]],
                     field=field,
                     height=height,
                     width=width,
-                    num_frames=num_frames,
+                    num_frames=task_frames[field],
                     keep_first=keep_first and field == "vision",
                     require_complete=require_complete and field == "vision",
                     load_frames=stream_media_to_uint8_cthw,
@@ -105,7 +146,10 @@ class MultiviewVaeMixin:
                     _LIDAR_ENCODE_COST * sweeps * h * w,
                     lidar_shape,
                     self.dtype,
-                    run=lambda frames: self.lidar_encoder(frames).to(device=self.device, dtype=self.dtype),
+                    run=self._on_demand(
+                        "lidar_encoder",
+                        lambda frames: self.lidar_encoder(frames).to(device=self.device, dtype=self.dtype),
+                    ),
                     prepare=partial(load_lidar_frames, lidar_request["control_path"], num_sweeps=sweeps),
                 )
             )
@@ -120,16 +164,27 @@ class MultiviewVaeMixin:
                         _LIDAR_ENCODE_COST * padded * h * w,
                         (*lidar_shape[:2], count, *lidar_shape[3:]),
                         self.sampling_dtype,
-                        run=lambda _: self._encode_lidar_condition(lidar_request, sweeps, lidar_shape),
+                        run=self._on_demand(
+                            "lidar_encoder",
+                            lambda _: self._encode_lidar_condition(lidar_request, sweeps, lidar_shape),
+                        ),
                     )
                 )
 
         os.environ.setdefault("IMAGEIO_FFMPEG_NO_PREVENT_SIGINT", "1")
-        results = self._vae_scheduler.run_on_all(tasks)
+        try:
+            results = self._vae_scheduler.run_on_all(tasks)
+        finally:
+            self._release_vae_modules()
         vision = control = lidar_control = None
         if vision_views:
-            blank = torch.zeros(latent_shape, dtype=self.sampling_dtype, device=self.device)
-            vision = torch.cat([results.get(f"vision/{index}", blank) for index in range(len(views))], dim=2)
+            vision = torch.zeros(
+                (*latent_shape[:2], len(views) * latent_shape[2], *latent_shape[3:]),
+                dtype=self.sampling_dtype,
+                device=self.device,
+            )
+            for index in vision_views:
+                vision.narrow(2, index * latent_shape[2], vision_shape[2]).copy_(results[f"vision/{index}"])
         if encode_control:
             control = torch.cat([results[f"control/{index}"] for index in range(len(views))], dim=2)
         if lidar_request is not None:
@@ -147,21 +202,38 @@ class MultiviewVaeMixin:
         height: int,
         width: int,
         return_lidar: bool,
+        uint8_frames: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
         """Decode every camera, and the LiDAR when ``return_lidar``, onto the output rank.
 
-        The output rank gets the camera-major video clamped to [-1, 1] and the
-        float32 LiDAR, both on the CPU. Other ranks get None.
+        The output rank gets the camera-major video and the float32 LiDAR, both
+        on the CPU. Other ranks get None. The video is [1, 3, V*F, H, W] in the
+        VAE dtype clamped to [-1, 1], or with ``uint8_frames`` display-ready
+        uint8 [1, V*F, H, W, 3] that each owner rank converts before transport.
+        Staged VAE modules are on the device only while this rank runs their tasks.
         """
         latents = final_targets[0]
         latent_frames = latents.shape[2] // num_views
+        if uint8_frames:
+            view_shape, video_dtype, frame_dim = (1, num_frames, height, width, 3), torch.uint8, 1
+        else:
+            view_shape, video_dtype, frame_dim = (1, 3, num_frames, height, width), self.vae.dtype, 2
+
+        def decode_view(view: torch.Tensor) -> torch.Tensor:
+            """Decode one camera into the transported representation."""
+            decoded = self._decode_latents(view)
+            return reduce_video_to_uint8_frames(decoded, preserve_input_dtype=True) if uint8_frames else decoded
+
         tasks = [
             VaeTask(
                 f"view/{index}",
                 _CAMERA_DECODE_COST * num_frames * height * width,
-                (1, 3, num_frames, height, width),
-                self.vae.dtype,
-                run=lambda _, view=latents.narrow(2, index * latent_frames, latent_frames): self._decode_latents(view),
+                view_shape,
+                video_dtype,
+                run=self._on_demand(
+                    "vae",
+                    lambda _, view=latents.narrow(2, index * latent_frames, latent_frames): decode_view(view),
+                ),
             )
             for index in range(num_views)
         ]
@@ -177,23 +249,33 @@ class MultiviewVaeMixin:
                     _LIDAR_DECODE_COST * lidar_latents.shape[2] * h * w,
                     lidar_shape,
                     torch.float32,
-                    run=lambda _: self.lidar_decoder(lidar_latents),
+                    run=self._on_demand("lidar_decoder", lambda _: self.lidar_decoder(lidar_latents)),
                 )
             )
 
         scheduler = self._vae_scheduler
         if not scheduler.is_output_rank:
-            scheduler.run_to_output(tasks, None)
+            try:
+                scheduler.run_to_output(tasks, None)
+            finally:
+                self._release_vae_modules()
             return None
         # Pinned host memory lets transported results copy asynchronously.
         pin = scheduler.distributed
-        video = torch.empty((1, 3, num_views * num_frames, height, width), dtype=self.vae.dtype, pin_memory=pin)
-        outputs = {f"view/{index}": video.narrow(2, index * num_frames, num_frames) for index in range(num_views)}
+        video_shape = list(view_shape)
+        video_shape[frame_dim] = num_views * num_frames
+        video = torch.empty(video_shape, dtype=video_dtype, pin_memory=pin)
+        outputs = {
+            f"view/{index}": video.narrow(frame_dim, index * num_frames, num_frames) for index in range(num_views)
+        }
         lidar = None
         if return_lidar:
             lidar = outputs["lidar"] = torch.empty(lidar_shape, dtype=torch.float32, pin_memory=pin)
-        scheduler.run_to_output(tasks, outputs)
-        return video.clamp_(-1, 1), lidar
+        try:
+            scheduler.run_to_output(tasks, outputs)
+        finally:
+            self._release_vae_modules()
+        return (video if uint8_frames else video.clamp_(-1, 1)), lidar
 
     def _encode_lidar_condition(
         self, lidar_request: Mapping[str, Any], num_sweeps: int, target_shape: Sequence[int]
