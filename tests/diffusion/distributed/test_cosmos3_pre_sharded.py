@@ -23,6 +23,8 @@ from tests.helpers.mark import hardware_test
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.parallel, pytest.mark.core_model]
 
+_FP8_E4M3_DTYPES = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+
 
 class _SDPAAttention(nn.Module):
     """Use deterministic native attention while testing loading and FSDP."""
@@ -211,7 +213,7 @@ def _load_cosmos_worker(rank, rendezvous, checkpoint_dir, edge, quant):
             assert full_parameters.keys() == dict(pre_sharded.transformer.named_parameters()).keys()
             if quant is not None:
                 # Post-load processing ran on real weights in both strategies.
-                assert any(p.dtype == torch.float8_e4m3fn for p in full_parameters.values())
+                assert any(p.dtype in _FP8_E4M3_DTYPES for p in full_parameters.values())
             for name, actual in pre_sharded.transformer.named_parameters():
                 expected = full_parameters[name]
                 assert actual.dtype == expected.dtype, name
@@ -227,7 +229,7 @@ def _load_cosmos_worker(rank, rendezvous, checkpoint_dir, edge, quant):
                     actual = actual.full_tensor()
                     expected = expected.full_tensor()
                 # FP8 has no assert_close kernel; compare the bytes.
-                if actual.dtype == torch.float8_e4m3fn:
+                if actual.dtype in _FP8_E4M3_DTYPES:
                     actual, expected = actual.view(torch.uint8), expected.view(torch.uint8)
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0, msg=name)
             assert pre_sharded.vae.weight.device == device
@@ -262,8 +264,11 @@ def _load_cosmos_worker(rank, rendezvous, checkpoint_dir, edge, quant):
     reason="requires two CUDA GPUs and NCCL",
 )
 def test_cosmos3_pre_sharded_matches_full_hsdp(tmp_path, edge, quant):
-    if quant is not None and torch.cuda.get_device_capability() < (8, 9):
-        pytest.skip("FP8 linears require compute capability 8.9 or newer")
+    if quant is not None:
+        from vllm.platforms import current_platform
+
+        if not current_platform.supports_fp8():
+            pytest.skip("FP8 linears require an FP8-capable platform")
     torch.multiprocessing.spawn(
         _load_cosmos_worker,
         args=(f"file://{tmp_path / 'rendezvous'}", str(tmp_path), edge, quant),
