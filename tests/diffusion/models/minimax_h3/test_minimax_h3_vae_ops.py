@@ -76,8 +76,10 @@ def _failing_norm_input(_module, _hidden_states):
 @pytest.mark.parametrize(("batch", "sequence"), [(1, 1), (1, 195), (2, 1797)])
 def test_h3_vae_qk_norm_rope_is_bit_exact(batch, sequence):
     device, operators = _selected_operators()
-    if operators.qk_norm_rope is None:
+    qk_norm_rope = operators.qk_norm_rope
+    if qk_norm_rope is None:
         pytest.skip("This target keeps the eager QK RMSNorm + RoPE")
+        return
 
     torch.manual_seed(17)
     qkv = torch.randn(
@@ -95,7 +97,7 @@ def test_h3_vae_qk_norm_rope_is_bit_exact(batch, sequence):
     expected_q = _qk_reference(q, cos, sin)
     expected_k = _qk_reference(k, cos, sin)
     with torch.inference_mode():
-        actual = operators.qk_norm_rope(q, k, (cos, sin), 1e-5)
+        actual = qk_norm_rope(q, k, (cos, sin), 1e-5)
 
     assert actual is not None
     actual_q, actual_k = actual
