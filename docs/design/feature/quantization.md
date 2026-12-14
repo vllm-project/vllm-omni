@@ -139,6 +139,11 @@ excludes the DiT, each MLP prepares NZ once on its first eligible forward
 after device placement. Ordinary DiT layerwise offload uses the ND weight
 restored by block prefetch.
 
+DiT fusion can change generated video and audio. Keep the switch off until
+representative paired outputs meet the deployment's quality criteria. See the
+[four-device T2VA comparison](https://github.com/vllm-project/vllm-omni/pull/11484#t2va-latency-and-same-seed-video-quality-on-four-ascend-950pr-devices)
+for the observed latency and quality trade-off.
+
 ## Online and pre-quantized checkpoints
 
 The same method name can represent two different loading paths:

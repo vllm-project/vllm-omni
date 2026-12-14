@@ -496,6 +496,10 @@ it.
 
 ## Optional quantized SwiGLU on Ascend A5
 
+**DiT fusion can reduce video and audio quality.** The switch defaults to off.
+Before enabling it, compare representative prompts and seeds against the unfused
+baseline using your application's video and audio acceptance criteria.
+
 For MiniMax-H3 DiT on Ascend A5 with TP=1, set
 `minimax_h3_dit_quantmm_swiglu` to `true` in `--additional-config` to fuse
 the gate/up projection, SwiGLU and output requantization. Both MLP projections
@@ -511,7 +515,8 @@ fusion reduced end-to-end latency from 9.386 s to 9.340 s (0.49%). The
 raised red sail was no longer clearly visible, and the decoded audio had
 6.64 dB SNR relative to the unfused baseline. With only video VAE fusion
 enabled, the raised sail remained visible and the decoded PCM matched the
-baseline exactly. See the [comparison clips and measurements](https://github.com/vllm-project/vllm-omni/pull/11484)
+baseline exactly. The VAE-only video had SSIM 0.984864 against baseline.
+See the [comparison clips and measurements](https://github.com/vllm-project/vllm-omni/pull/11484#t2va-latency-and-same-seed-video-quality-on-four-ascend-950pr-devices)
 when evaluating these switches on your own prompts and seeds.
 
 ## Optional LiteVAE video decoder
