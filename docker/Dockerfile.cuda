@@ -48,8 +48,7 @@ for dist in distributions():
     if name.lower().replace("_", "-").startswith(prefixes):
         print(f"{name}==={dist.version}")
 PY
-RUN sed -i 's/>=3.11,<3.14/>=3.11,<3.15/' pyproject.toml && \
-    VLLM_OMNI_TARGET_DEVICE=cuda uv pip install \
+RUN VLLM_OMNI_TARGET_DEVICE=cuda uv pip install \
     --python "$(python3 -c 'import sys; print(sys.executable)')" \
     --no-cache-dir --prerelease=allow --constraint /opt/vllm-base-constraints.txt .
 RUN python3 -c "from vllm_omni.entrypoints.cli.main import main"

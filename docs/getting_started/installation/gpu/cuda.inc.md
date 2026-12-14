@@ -209,7 +209,9 @@ Use a commit-pinned tag when you need a reproducible nightly environment.
 Experimental Rubin builds use the CUDA 13.5 vLLM nightly base and retain its GPU runtime packages.
 The nightly pipeline publishes `vllm/vllm-omni:cu135-nightly` and
 `vllm/vllm-omni:cu135-nightly-<commit>` for AMD64 and ARM64.
-These images permit Python 3.14; the release Python range remains unchanged.
+Both architectures use the same base digest, resolved once per nightly build.
+Retries reuse that digest. The image tag identifies the Omni commit; use the
+published image digest to retain an exact image across rebuilds.
 
 The [v0.34.0 release](https://github.com/vllm-project/vllm-omni/releases/tag/v0.34.0)
 provides CUDA images for `linux/amd64` and `linux/arm64`. Use the versioned
@@ -257,7 +259,10 @@ DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile.cuda --target rubin \
 ```
 
 The Rubin target retains the base runtime and skips release-specific native extension rebuilds.
-Model execution with the nightly vLLM APIs also requires <gh-pr:11552> and <gh-pr:11557>.
+The Rubin target also skips the release cuDNN preload, telemetry repair, and
+Python symlink steps. It retains the base image's cuDNN runtime, whose model
+output quality requires separate qualification. The release workaround for
+cuDNN 9.24 and Torch 2.14 does not qualify this experimental image.
 
 Both CUDA Dockerfiles pin the same base image by digest and verify the
 installed vLLM version and source revision. Two build arguments are kept

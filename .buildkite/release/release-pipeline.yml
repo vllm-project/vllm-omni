@@ -106,9 +106,23 @@ steps:
         env:
           DOCKER_BUILDKIT: "1"
 
+      - label: "Resolve Rubin base image"
+        key: resolve-rubin-base
+        depends_on: ~
+        if: build.env("NIGHTLY") == "1"
+        agents:
+          queue: cpu_queue_release
+        commands:
+          - |
+            if ! buildkite-agent meta-data exists rubin-base-image; then
+              digest=$$(docker buildx imagetools inspect vllm/vllm-openai:cu135-nightly --format '{{.Manifest.Digest}}')
+              test -n "$$digest"
+              buildkite-agent meta-data set rubin-base-image "vllm/vllm-openai:cu135-nightly@$$digest"
+            fi
+
       - label: "Build nightly image - x86_64 - Rubin CUDA 13.5"
         key: build-nightly-image-x86-cu135
-        depends_on: ~
+        depends_on: resolve-rubin-base
         if: build.env("NIGHTLY") == "1"
         agents:
           queue: cpu_queue_release
@@ -116,7 +130,7 @@ steps:
           - "aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin public.ecr.aws/q9t5s3a7"
           - |
             DOCKER_BUILDKIT=1 docker build --target rubin \
-              --build-arg BASE_IMAGE=vllm/vllm-openai:cu135-nightly \
+              --build-arg BASE_IMAGE="$$(buildkite-agent meta-data get rubin-base-image)" \
               --tag public.ecr.aws/q9t5s3a7/vllm-omni-release-repo:$BUILDKITE_COMMIT-$(uname -m)-cu135 \
               --progress plain \
               -f docker/Dockerfile.cuda .
@@ -124,7 +138,7 @@ steps:
 
       - label: "Build nightly image - aarch64 - Rubin CUDA 13.5"
         key: build-nightly-image-arm64-cu135
-        depends_on: ~
+        depends_on: resolve-rubin-base
         if: build.env("NIGHTLY") == "1"
         agents:
           queue: arm64_cpu_queue_release
@@ -132,7 +146,7 @@ steps:
           - "aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin public.ecr.aws/q9t5s3a7"
           - |
             DOCKER_BUILDKIT=1 docker build --target rubin \
-              --build-arg BASE_IMAGE=vllm/vllm-openai:cu135-nightly \
+              --build-arg BASE_IMAGE="$$(buildkite-agent meta-data get rubin-base-image)" \
               --tag public.ecr.aws/q9t5s3a7/vllm-omni-release-repo:$BUILDKITE_COMMIT-$(uname -m)-cu135 \
               --progress plain \
               -f docker/Dockerfile.cuda .

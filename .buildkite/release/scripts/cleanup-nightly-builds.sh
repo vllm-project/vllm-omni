@@ -1,6 +1,9 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+#
+# Clean up old nightly builds from DockerHub (vllm/vllm-omni, or the repo in $1), keeping the
+# newest 14 tags with the nightly- prefix.
 
 # Keep credentials and bearer tokens out of shell traces.
 set +x

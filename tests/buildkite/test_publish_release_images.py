@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 ROOT = Path(__file__).resolve().parents[2]
@@ -15,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 @pytest.fixture
 def registry_commands(tmp_path, monkeypatch):
     trace = tmp_path / "commands.jsonl"
+    trace.touch()
     stub = tmp_path / "stub"
     stub.write_text(
         "#!/usr/bin/env python3\n"
@@ -24,7 +26,15 @@ def registry_commands(tmp_path, monkeypatch):
         "with open(os.environ['COMMAND_TRACE'], 'a') as log:\n"
         "    log.write(json.dumps([name, *sys.argv[1:]]) + '\\n')\n"
         "if name == 'aws': print('test-token')\n"
-        "if name == 'buildkite-agent': print('0.34.0')\n"
+        "if name == 'buildkite-agent':\n"
+        "    metadata = Path(os.environ['COMMAND_TRACE'] + '.metadata')\n"
+        "    action, key = sys.argv[2:4]\n"
+        "    if key == 'release-version': print('0.35.0')\n"
+        "    elif action == 'exists': sys.exit(0 if metadata.exists() else 1)\n"
+        "    elif action == 'set': metadata.write_text(sys.argv[4])\n"
+        "    elif action == 'get': print(metadata.read_text())\n"
+        "if name == 'docker' and sys.argv[1:4] == ['buildx', 'imagetools', 'inspect']:\n"
+        "    print(os.environ['REGISTRY_DIGEST'])\n"
         "if name == 'curl':\n"
         "    if 'POST' in sys.argv: print(json.dumps({'access_token': 'test-token'}))\n"
         "    elif 'DELETE' in sys.argv: print('\\n204')\n"
@@ -41,6 +51,7 @@ def registry_commands(tmp_path, monkeypatch):
     monkeypatch.setenv("BUILDKITE_COMMIT", "abcdef123456")
     monkeypatch.setenv("RELEASE_DOCKERHUB_TOKEN", "test-token")
     monkeypatch.setenv("DOCKERHUB_USERNAME", "test-user")
+    monkeypatch.setenv("REGISTRY_DIGEST", "sha256:" + "a" * 64)
     return trace
 
 
@@ -65,7 +76,7 @@ def test_publish_images(registry_commands, mode, variant, repo, tag, source_suff
     assert pulls == (sources or ["public.ecr.aws/q9t5s3a7/vllm-omni-release-repo:abcdef123456-xpu"])
     if architectures:
         manifests = [args for args in commands if args[:3] == ["docker", "manifest", "create"]]
-        expected_tags = [tag, f"{tag}-abcdef123456"] if mode == "nightly" else ["latest", "v0.34.0"]
+        expected_tags = [tag, f"{tag}-abcdef123456"] if mode == "nightly" else ["latest", "v0.35.0"]
         assert [args[3] for args in manifests] == [f"{repo}:{value}" for value in expected_tags]
         for args in manifests:
             arch_base = tag if mode == "nightly" else args[3].split(":", 1)[1]
@@ -94,3 +105,27 @@ def test_cleanup_keeps_tag_families_separate(registry_commands, prefix):
     commands = [json.loads(line) for line in registry_commands.read_text().splitlines()]
     deletions = [args[-1].rsplit("/", 1)[1] for args in commands if args[0] == "curl" and "DELETE" in args]
     assert set(deletions) == {f"{prefix}0000", f"{prefix}0001"}
+
+
+def test_rubin_architectures_and_retry_share_base_digest(registry_commands, monkeypatch):
+    pipeline = yaml.safe_load((ROOT / ".buildkite/release/release-pipeline.yml").read_text())
+    steps = {step["key"]: step for group in pipeline["steps"] if "steps" in group for step in group["steps"]}
+    resolver = steps["resolve-rubin-base"]
+
+    def run_step(step):
+        for command in step["commands"]:
+            subprocess.run(["bash", "-euo", "pipefail", "-c", command.replace("$$", "$")], check=True)
+
+    run_step(resolver)
+    pinned_base = "vllm/vllm-openai:cu135-nightly@sha256:" + "a" * 64
+    monkeypatch.setenv("REGISTRY_DIGEST", "sha256:" + "b" * 64)
+    run_step(resolver)
+    for key in ("build-nightly-image-x86-cu135", "build-nightly-image-arm64-cu135"):
+        assert steps[key]["depends_on"] == resolver["key"]
+        run_step(steps[key])
+
+    commands = [json.loads(line) for line in registry_commands.read_text().splitlines()]
+    builds = [args for args in commands if args[:2] == ["docker", "build"]]
+    assert len(builds) == 2
+    assert all(f"BASE_IMAGE={pinned_base}" in args for args in builds)
+    assert sum(args[:4] == ["docker", "buildx", "imagetools", "inspect"] for args in commands) == 1

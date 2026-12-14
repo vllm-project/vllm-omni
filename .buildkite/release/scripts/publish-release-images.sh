@@ -18,7 +18,17 @@ set -euo pipefail
 MODE="${1:-release}"
 VARIANT="${2:-}"
 
-DOCKERHUB_REPO="vllm/vllm-omni${VARIANT:+-$VARIANT}"
+if [ "${VARIANT}" = "cu135" ]; then
+  if [ "${MODE}" != "nightly" ]; then
+    echo "The cu135 variant supports nightly publication only"
+    exit 2
+  fi
+  DOCKERHUB_REPO="vllm/vllm-omni"
+  NIGHTLY_TAG="cu135-nightly"
+else
+  DOCKERHUB_REPO="vllm/vllm-omni${VARIANT:+-$VARIANT}"
+  NIGHTLY_TAG="nightly"
+fi
 ECR_REPO="public.ecr.aws/q9t5s3a7/vllm-omni-release-repo"
 COMMIT="$BUILDKITE_COMMIT"
 PRIMARY_TAGS=()
@@ -35,8 +45,8 @@ case "${MODE}" in
     ;;
   nightly)
     # Commit-pinned manifest reuses nightly-{x86_64,aarch64} arch images.
-    PRIMARY_TAGS=("nightly")
-    EXTRA_MANIFEST_TAGS=("nightly-${COMMIT}")
+    PRIMARY_TAGS=("${NIGHTLY_TAG}")
+    EXTRA_MANIFEST_TAGS=("${NIGHTLY_TAG}-${COMMIT}")
     ;;
   *)
     echo "Usage: $0 {release|nightly}"
@@ -44,15 +54,6 @@ case "${MODE}" in
     ;;
 esac
 
-if [ "${VARIANT}" = "cu135" ]; then
-  if [ "${MODE}" != "nightly" ]; then
-    echo "The cu135 variant supports nightly publication only"
-    exit 2
-  fi
-  DOCKERHUB_REPO="vllm/vllm-omni"
-  PRIMARY_TAGS=("cu135-nightly")
-  EXTRA_MANIFEST_TAGS=("cu135-nightly-${COMMIT}")
-fi
 
 echo "========================================"
 echo "Publishing ${MODE} images to ${DOCKERHUB_REPO}"
