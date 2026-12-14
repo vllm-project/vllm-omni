@@ -7,11 +7,13 @@
 # https://github.com/feifeibear/long-context-attention/blob/main/yunchang/attention/layer.py
 
 
+import dataclasses
 import functools
 import itertools
 import json
 import weakref
 from collections.abc import Callable, Mapping
+from copy import deepcopy
 from dataclasses import MISSING, dataclass, fields, replace
 from typing import TYPE_CHECKING, Any, TypeGuard, cast
 
@@ -22,7 +24,8 @@ from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.torch_utils import direct_register_custom_op
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheSpec
+from vllm.v1.kv_cache_interface import AttentionSpec as NativeAttentionSpec
+from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionBackend,
@@ -41,17 +44,20 @@ from vllm_omni.diffusion.attention.backends.trtllm_calibration import (
 from vllm_omni.diffusion.attention.capabilities import (
     AttentionComputation,
     CapabilityResult,
+    CompilationMode,
     CrossAttentionParallelLayout,
     ExecutionContext,
     ExecutionPathResult,
     OuterBoundary,
     ParallelStrategy,
 )
+from vllm_omni.diffusion.attention.contracts import DEFAULT_ATTENTION_EXECUTION, validate_strategy_attention
 from vllm_omni.diffusion.attention.parallel import build_parallel_attention_strategy
 from vllm_omni.diffusion.attention.parallel.base import NoParallelAttention
 from vllm_omni.diffusion.attention.parallel.ring import RingParallelAttention
 from vllm_omni.diffusion.attention.selector import get_attn_backend_for_role
 from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
+from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec, BlockSparseAttentionSpec
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.diffusion_kv.layout import assert_backend_layout_supported
 from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
@@ -70,7 +76,7 @@ from vllm_omni.diffusion.mixfusion.packed_attention import (
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
-    from vllm_omni.diffusion.data import AttentionScheduleConfig, AttentionSpec, OmniDiffusionConfig
+    from vllm_omni.diffusion.data import AttentionScheduleConfig, OmniDiffusionConfig
 
 logger = init_logger(__name__)
 
@@ -416,6 +422,20 @@ def _try_extract_layer_index(prefix: str) -> int | None:
         return None
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class DiffusionFullAttentionSpec(NativeAttentionSpec):
+    """Full-attention geometry for an opted-in diffusion layer.
+
+    Upstream removed ``FullAttentionSpec`` when the allocation policy moved
+    out of ``KVCacheSpec`` (upstream #61452, pin eff4de9be3). The diffusion
+    paged-attention adapter still keys per-layer causality off
+    ``non_causal`` (``paged_attention_adapter`` reads it via getattr), so the
+    flag lives on this omni-local extension of the plain attention spec.
+    """
+
+    non_causal: bool = False
+
+
 @dataclass(frozen=True)
 class ScheduleCandidate:
     """A pre-constructed per-profile attention candidate.
@@ -437,15 +457,42 @@ def _is_nvidia_cuda() -> bool:
     return current_omni_platform.is_cuda() and torch.version.hip is None
 
 
+# Smallest per-peer slice (bytes) worth cutting out of one head chunk on NPU. Splitting the exchange
+# multiplies the collective count, and HCCL charges a fixed ~0.2 ms per collective on the measured
+# HCCS domain, so below this crossover the added fixed cost exceeds what the overlap can hide.
+_NPU_OVERLAP_MIN_CHUNK_BYTES = 3 << 20
+
+
+def _stream_capture_active(device_type: str) -> bool:
+    """Whether the current stream is being captured on the given device backend."""
+    if device_type == "npu":
+        capture = getattr(torch.npu, "is_current_stream_capturing", None)
+        return bool(capture()) if capture is not None else False
+    try:
+        return torch.cuda.is_current_stream_capturing()
+    except RuntimeError:
+        # A CUDA-less build (e.g. an NPU wheel) cannot be capturing a CUDA graph.
+        return False
+
+
 class Attention(nn.Module):
+    attention_execution = DEFAULT_ATTENTION_EXECUTION
+
     _scheduler_paged_kv = False
     _has_custom_attention = False
+    _has_spec_quantization = False
     # Whether this layer saw a schedule at construction. Attention can be built with no current
     # diffusion config, and such a layer legitimately prepares no candidates, so startup
     # validation must not report it as a missing profile.
     _schedule_configured = False
     # Id the compiled scheduled-attention op uses to find this layer (see _register_scheduled_op).
     _schedule_op_id: torch.Tensor | None = None
+
+    def for_layout(self, layout: int | None = None) -> "Attention":
+        """Return this fixed executor when no strategy layout is selected."""
+        if layout is not None:
+            raise ValueError("Fixed attention does not accept an attention layout")
+        return self
 
     def __init__(
         self,
@@ -490,6 +537,7 @@ class Attention(nn.Module):
         computation: AttentionComputation | str | None = None,
         cross_parallel_layout: CrossAttentionParallelLayout | str | None = None,
         cross_mask_kind: str | None = None,
+        _attention_spec: "AttentionSpec | BlockSparseAttentionSpec | None" = None,
     ):
         super().__init__()
 
@@ -536,6 +584,7 @@ class Attention(nn.Module):
         ):
             raise ValueError("Cross attention requires positive head dimensions and Q heads divisible by KV heads")
 
+        self.attn_impl_cls: type[AttentionImpl]
         self._has_custom_attention = custom_attention is not None
 
         # Per-step schedule candidates. Empty unless a startup schedule
@@ -556,6 +605,8 @@ class Attention(nn.Module):
 
         config = get_current_diffusion_config_or_none()
         attention_config = config.diffusion_attention_config if config is not None else None
+        if _attention_spec is not None:
+            attention_config = AttentionConfig(default=_attention_spec)
         parallel_config = getattr(config, "parallel_config", None)
         self._hsdp_compile_boundary_enabled = bool(getattr(parallel_config, "use_hsdp", False))
 
@@ -599,7 +650,8 @@ class Attention(nn.Module):
             _reject_allgather_trtllm(attn_backend_cls, skip_sequence_parallel, allgather_degree)
             self.attn_spec = spec
             if spec is not None:
-                backend_kwargs = spec.backend_kwargs()
+                if not isinstance(spec, BlockSparseAttentionSpec):
+                    backend_kwargs = spec.backend_kwargs()
                 self.backend_pref = spec.backend
                 self.backend_explicit = True
                 logger.debug("Attention(role=%s) → backend=%s", role, spec.backend)
@@ -609,8 +661,12 @@ class Attention(nn.Module):
                 self.backend_pref = attn_backend_cls.get_name()
                 logger.debug("Attention(role=%s) → platform default (%s)", role, self.backend_pref)
 
+            if _attention_spec is not None:
+                validate_strategy_attention(
+                    spec,
+                    attn_backend_cls,
+                )
             self.attn_backend = attn_backend_cls
-            self.attn_impl_cls = _select_impl_cls(attn_backend_cls, impl_overrides)
             # Every impl of this layer, the baseline and each schedule candidate, gets these
             # arguments; only the backend selection differs.
             impl_kwargs: dict[str, Any] = dict(
@@ -624,9 +680,43 @@ class Attention(nn.Module):
                 role=role,
                 computation=self.computation,
             )
-            self.attention = self.attn_impl_cls(
-                **impl_kwargs, backend_kwargs=backend_kwargs, backend_explicit=self.backend_explicit
-            )
+            if isinstance(spec, BlockSparseAttentionSpec):
+                from vllm_omni.diffusion.attention.block_sparse import (
+                    BlockSparseAttention,
+                    BlockSparseBackend,
+                    validate_block_sparse_parallel,
+                )
+
+                if impl_overrides and attn_backend_cls.get_name() in impl_overrides:
+                    raise ValueError("Block-sparse attention does not support dense implementation overrides")
+                adapter_cls = attn_backend_cls.get_block_sparse_adapter()
+                if adapter_cls is None:
+                    raise ValueError("Selected provider has no adapter for the shared block selection")
+                degree = validate_block_sparse_parallel(config)
+                self._sparse_ulysses_degree = 1 if skip_sequence_parallel else degree
+                if scatter_idx != 2 or gather_idx != 1:
+                    raise ValueError("Block-sparse attention requires BSHD sequence/head axes")
+                if num_heads % self._sparse_ulysses_degree or self.num_kv_heads % self._sparse_ulysses_degree:
+                    raise ValueError("Block-sparse Ulysses requires Q and KV heads divisible by ulysses_degree")
+                self.attention = BlockSparseAttention(
+                    num_heads // self._sparse_ulysses_degree,
+                    self.num_kv_heads // self._sparse_ulysses_degree,
+                    head_size,
+                    softmax_scale,
+                    causal,
+                    qkv_layout,
+                    spec,
+                    adapter=adapter_cls(),
+                )
+                self.attn_impl_cls = BlockSparseAttention
+                # Expose the selected method's capabilities, not the dense
+                # provider's packed/piecewise/paged declarations.
+                self.attn_backend = BlockSparseBackend
+            else:
+                self.attn_impl_cls = _select_impl_cls(attn_backend_cls, impl_overrides)
+                self.attention = self.attn_impl_cls(
+                    **impl_kwargs, backend_kwargs=backend_kwargs, backend_explicit=self.backend_explicit
+                )
             # Compatibility kernels run inside shared dispatch, between the
             # parallel strategy's input preparation and output restoration.
             self.sdpa_fallback = SDPABackend.get_impl_cls()(
@@ -838,7 +928,7 @@ class Attention(nn.Module):
         # carried per layer.
         with set_current_vllm_config(vllm_config):
             assert_backend_layout_supported(vllm_config, self.attn_backend)
-        return FullAttentionSpec(
+        return DiffusionFullAttentionSpec(
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_size,
@@ -853,7 +943,7 @@ class Attention(nn.Module):
         (e.g., in noise_refiner/context_refiner before unified_prepare in Z-Image).
         This avoids unnecessary SP communication for layers not covered by _sp_plan.
         """
-        if self.skip_sequence_parallel:
+        if self.skip_sequence_parallel or self.attention_execution.single_device_strategy:
             return self._no_parallel_strategy
         if is_forward_context_available():
             ctx = get_forward_context()
@@ -865,13 +955,15 @@ class Attention(nn.Module):
         if config is None or self._has_custom_attention:
             return
         assert self.attn_backend is not None
-        dtype = getattr(config, "diffusion_kv_cache_dtype", None)
-        if dtype == "auto":
-            dtype = None
+        global_dtype = getattr(config, "diffusion_kv_cache_dtype", None)
+        if global_dtype == "auto":
+            global_dtype = None
+        spec_precision = self._spec_quant_precision(self.attn_spec)
+        dtype = spec_precision or global_dtype
         parallel_config = getattr(config, "parallel_config", None)
         ring_degree = getattr(parallel_config, "ring_degree", 1)
         if dtype and dtype != "float":
-            if ring_degree > 1:
+            if ring_degree > 1 and not self._explicit_cross_contract and not self.skip_sequence_parallel:
                 raise ValueError(
                     "KV quantization is not compatible with ring attention "
                     "(ring_degree > 1). Ring kernels do not propagate quantization descale "
@@ -882,15 +974,32 @@ class Attention(nn.Module):
                 raise ValueError(
                     f"Attention backend {self.attn_backend.get_name()} does not support "
                     f"kv_cache_dtype={dtype!r} on {platform_key}. Select a compatible "
-                    "backend or set diffusion_kv_cache_dtype='auto'."
+                    "backend or disable attention quantization."
                 )
-        self._kv_cache_dtype = dtype
+        self._kv_cache_dtype = global_dtype
         self._kv_cache_skip_steps = getattr(config, "diffusion_kv_cache_skip_step_indices", None)
         self._kv_cache_skip_layers = getattr(config, "diffusion_kv_cache_skip_layer_indices", None)
         if self._kv_cache_skip_layers and self.layer_idx is None and not self._disable_kv_quant:
             raise ValueError("Attention quantization skip_layers requires a parseable transformer block index.")
+        self._has_spec_quantization = spec_precision is not None or any(
+            self._spec_quant_precision(candidate.spec) is not None for candidate in self._schedule_candidates.values()
+        )
+        if self._scheduler_paged_kv and self.paged_kv_cache_role is not None and self._has_spec_quantization:
+            raise ValueError(
+                "quant.precision is not supported on Scheduler-managed paged KV layers: "
+                "forward_paged does not apply the attention quantization policy. "
+                "Remove quant.precision from this layer's attention spec and schedule profiles, "
+                "or use diffusion_kv_mode='dense_legacy'."
+            )
+
+    @staticmethod
+    def _spec_quant_precision(spec: "AttentionSpec | BlockSparseAttentionSpec | None") -> str | None:
+        """Read only the spec's explicit precision, independent of the global policy."""
+        return spec.quant.precision if isinstance(spec, AttentionSpec) and spec.quant is not None else None
 
     def _should_apply_kv_cache_quant(self) -> bool:
+        if self.attention_execution.strategy_enabled:
+            return False  # Startup validation requires unquantized local execution.
         skip_steps = self._kv_cache_skip_steps
         skip_layers = self._kv_cache_skip_layers
         if skip_steps is not None:
@@ -911,6 +1020,8 @@ class Attention(nn.Module):
         so capability checks can gate on the same policy.
         """
         dtype = getattr(self, "_kv_cache_dtype", None)
+        if self._has_spec_quantization:
+            dtype = self._spec_quant_precision(self.effective_attention()[2]) or dtype
         if dtype in (None, "float", "auto"):
             return None
         if getattr(self, "_disable_kv_quant", False) or not self._should_apply_kv_cache_quant():
@@ -1115,6 +1226,8 @@ class Attention(nn.Module):
         return not (torch.is_grad_enabled() and (query.requires_grad or key.requires_grad or value.requires_grad))
 
     def _uses_hsdp_compile_boundary(self) -> bool:
+        if self.attention_execution.strategy_enabled:
+            return False
         if self._hsdp_compile_boundary_enabled:
             return True
         if not is_forward_context_available():
@@ -1130,8 +1243,15 @@ class Attention(nn.Module):
         key: torch.Tensor,
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None,
+        *,
+        inputs_are_local: bool = False,
     ) -> ExecutionPathResult:
-        """Compose backend capabilities with outer Attention boundaries."""
+        """Compose backend capabilities without executing communication or kernels.
+
+        Strategy Ulysses queries require ``inputs_are_local=True`` and the
+        actual local-kernel inputs after resharding, joint-KV assembly and
+        suffix trimming. Preparation evidence belongs to that geometry.
+        """
         boundaries = set(context.outer_boundaries)
         if self._uses_hsdp_compile_boundary():
             boundaries.add(OuterBoundary.HSDP)
@@ -1178,6 +1298,27 @@ class Attention(nn.Module):
                 type(self.attention).__name__,
                 resolved_context,
             )
+        if parallel_strategy is ParallelStrategy.ULYSSES and isinstance(self.attn_spec, BlockSparseAttentionSpec):
+            if get_ulysses_mode(default="strict") != "strict" or not inputs_are_local:
+                return ExecutionPathResult(
+                    backend="BLOCK_SPARSE",
+                    path="ulysses_local",
+                    platform=resolved_context.platform,
+                    kernel_variant=resolved_context.kernel_variant,
+                    support=CapabilityResult.unsupported(
+                        "Sparse capability queries require strict Ulysses and actual post-communication local inputs"
+                    ),
+                    compilation_mode=CompilationMode.EAGER_ONLY,
+                    parallel_strategy=parallel_strategy,
+                )
+            local = resolver(
+                replace(resolved_context, parallel_strategy=ParallelStrategy.NONE),
+                query,
+                key,
+                value,
+                attn_metadata,
+            )
+            return replace(local, parallel_strategy=parallel_strategy, compilation_mode=CompilationMode.EAGER_ONLY)
         return resolver(
             resolved_context,
             query,
@@ -1209,29 +1350,45 @@ class Attention(nn.Module):
         return self._forward_impl(query, key, value, attn_metadata)
 
     def _ulysses_ce_overlap_chunks(self, strategy, query, key, value, attn_metadata, use_paged_attention) -> int:
-        """Chunk count for the copy-engine overlapped strict-Ulysses path, or 0 when it does not apply."""
+        """Chunk count for the overlapped strict-Ulysses path (copy engine on CUDA, chunked HCCL on NPU),
+        or 0 when it does not apply."""
         chunks = int(getattr(strategy, "ce_overlap_chunks", 0))
         if chunks <= 0 or strategy.name != "ulysses" or use_paged_attention or self.use_ring:
             return 0
-        if getattr(self, "_explicit_cross_contract", False) or not getattr(strategy, "_ulysses_a2a_permute", False):
+        if getattr(self, "_explicit_cross_contract", False):
+            return 0
+        if not getattr(strategy, "_ulysses_a2a_permute", False) and query.device.type != "npu":
+            # On CUDA the gate is the copy-engine exchange; the NPU runner does its own permute and
+            # only needs plain HCCL.
             return 0
         if getattr(strategy, "_scatter_idx", None) != 2 or getattr(strategy, "_gather_idx", None) != 1:
             return 0
         sp_group = getattr(strategy, "_sp_group", None)
         if sp_group is None or sp_group.ring_world_size != 1 or sp_group.ulysses_world_size <= 1:
             return 0
-        if get_ulysses_mode(default="strict") != "strict" or not query.is_cuda or not _is_nvidia_cuda():
-            return 0
-        if torch.cuda.is_current_stream_capturing():
-            # The overlap's cross-rank flags carry host-side epochs that a replayed graph would not advance.
-            return 0
-        if self._has_custom_attention:
+        if get_ulysses_mode(default="strict") != "strict":
             return 0
         if query.dim() != 4 or query.shape[0] != 1 or key.shape != query.shape or value.shape != query.shape:
             return 0
-        if any(x.dtype != query.dtype or x.stride(-1) != 1 or x.stride(-2) != x.shape[-1] for x in (query, key, value)):
-            return 0
         if query.shape[2] % (sp_group.ulysses_world_size * chunks):
+            return 0
+        if query.device.type == "npu":
+            # Each extra chunk adds one collective per tensor, and HCCL charges ~0.2 ms of fixed cost
+            # per collective here. Splitting only pays when every chunk's per-peer slice is big enough
+            # to dominate that cost; below the crossover the overlap hides less than it adds.
+            per_peer = query.shape[1] * (query.shape[2] // (sp_group.ulysses_world_size * chunks)) * query.shape[3]
+            if per_peer * query.element_size() < _NPU_OVERLAP_MIN_CHUNK_BYTES:
+                return 0
+        elif query.is_cuda and _is_nvidia_cuda():
+            pass
+        else:
+            return 0
+        if _stream_capture_active(query.device.type):
+            # Both runners keep host-side state that a replayed graph would not advance.
+            return 0
+        if self._has_custom_attention:
+            return 0
+        if any(x.dtype != query.dtype or x.stride(-1) != 1 or x.stride(-2) != x.shape[-1] for x in (query, key, value)):
             return 0
         if attn_metadata is not None and (
             attn_metadata.attn_mask is not None
@@ -1289,11 +1446,17 @@ class Attention(nn.Module):
             raise
         if not VERDICTS[verdict_key]:
             logger.info_once(
-                "Ulysses copy-engine overlap skipped for %s with %d chunks on %s: chunked attention is not "
+                "Ulysses chunked overlap skipped for %s with %d chunks on %s: chunked attention is not "
                 "bit-identical at this shape",
                 tuple(query.shape),
                 chunks,
                 type(impl).__name__,
+            )
+        else:
+            logger.info_once(
+                "Ulysses chunked overlap active on %s with %d chunks (bit-identical to the standard exchange)",
+                query.device.type,
+                chunks,
             )
         return reference
 
@@ -1329,8 +1492,12 @@ class Attention(nn.Module):
                 "Cross attention with SP requires an explicit Q/KV placement; "
                 "declare local_q_replicated_kv when K/V is replicated on each rank"
             )
-        paged_adapter = self._active_paged_kv_adapter()
-        in_kv_memory_profile = is_forward_context_available() and get_forward_context().in_diffusion_kv_memory_profile
+        paged_adapter = None if self.attention_execution.strategy_enabled else self._active_paged_kv_adapter()
+        in_kv_memory_profile = (
+            not self.attention_execution.strategy_enabled
+            and is_forward_context_available()
+            and get_forward_context().in_diffusion_kv_memory_profile
+        )
         if (
             self._scheduler_paged_kv
             and self.paged_kv_cache_role is not None
@@ -1342,6 +1509,22 @@ class Attention(nn.Module):
                 "Only the startup KV memory profile may execute before paged KV initialization."
             )
         use_paged_attention = paged_adapter is not None and self.paged_kv_cache_role is not None
+        sparse_ulysses = False
+        if isinstance(self.attn_spec, BlockSparseAttentionSpec):
+            sparse_ulysses = (
+                strategy.name == "ulysses"
+                and strategy.enabled
+                and not self.use_ring
+                and self._sparse_ulysses_degree > 1
+            )
+            if sparse_ulysses and get_ulysses_mode(default="strict") != "strict":
+                raise ValueError("Block-sparse attention requires strict Ulysses mode")
+            if use_paged_attention or (
+                strategy is not self._no_parallel_strategy and strategy.enabled and not sparse_ulysses
+            ):
+                raise ValueError("Block-sparse attention does not support paged KV or this sequence parallel mode")
+            if self._sparse_ulysses_degree > 1 and not sparse_ulysses:
+                raise ValueError("Block-sparse Ulysses requires an active sharded region and initialized Ulysses group")
         if use_paged_attention and not getattr(self.attn_backend, "supports_paged_kv", False):
             backend_name = (
                 self.attn_backend.get_name() if self.attn_backend is not None else type(self.attention).__name__
@@ -1372,6 +1555,17 @@ class Attention(nn.Module):
             if not isinstance(isolation, tuple) or len(isolation) != 2:
                 raise TypeError("reference isolation metadata must be a (state, compact) tuple")
             isolated_dense = self._reference_isolation_dense_impl()
+        if (
+            attn_metadata is not None
+            and attn_metadata.video_layout is not None
+            and self.computation is AttentionComputation.SELF
+            and current_omni_platform.is_npu()
+        ):
+            from vllm_omni.diffusion.attention.distributed_sparse_attention import try_distributed_sparse_attention
+
+            output = try_distributed_sparse_attention(self, query, key, value, attn_metadata)
+            if output is not None:
+                return output
         chunks = self._ulysses_ce_overlap_chunks(strategy, query, key, value, attn_metadata, use_paged_attention)
         if chunks:
             output = self._ulysses_ce_overlap_or_none(strategy, query, key, value, attn_metadata, chunks)
@@ -1382,6 +1576,20 @@ class Attention(nn.Module):
         # For Ulysses: AllToAll Q/K/V; Slicing joint_q/k/v
         # For Ring: Concat joint_q
         query, key, value, attn_metadata, ctx = strategy.pre_attention(query, key, value, attn_metadata)
+
+        ulysses_sp_padding = 0
+        if strategy.name == "ulysses" and strategy.enabled and attn_metadata is not None:
+            ulysses_sp_padding = attn_metadata.extra.get("ulysses_sp_padding", 0)
+            if ulysses_sp_padding:
+                if (
+                    type(ulysses_sp_padding) is not int
+                    or not 0 < ulysses_sp_padding < query.shape[1]
+                    or attn_metadata.joint_strategy != "front"
+                ):
+                    raise ValueError("Invalid Ulysses suffix padding")
+                query = query[:, :-ulysses_sp_padding].contiguous()
+                key = key[:, :-ulysses_sp_padding].contiguous()
+                value = value[:, :-ulysses_sp_padding].contiguous()
 
         # MiniMax-H3 Tier2 stores reference K/V in the balanced layout produced
         # by Ulysses. Keeping this hook at the generic post-parallel boundary
@@ -1480,6 +1688,10 @@ class Attention(nn.Module):
             padding_start = paged_sp_padding_offset - paged_sp_padding
             output_padding = out.new_zeros((out.shape[0], paged_sp_padding, *out.shape[2:]))
             out = torch.cat((out[:, :padding_start], output_padding, out[:, padding_start:]), dim=1)
+
+        if ulysses_sp_padding:
+            padding = out.new_zeros((out.shape[0], ulysses_sp_padding, *out.shape[2:]))
+            out = torch.cat((out, padding), dim=1)
 
         # 3. Post-processing (Reverse Communication)
         # For Ulysses: AllToAll Output, and AllGather Joint Output
@@ -1726,7 +1938,11 @@ class Attention(nn.Module):
             logger.warning_once("Using SDPA for this layer's FP32 input with automatic CUDA FlashAttention selection.")
             return cast(AttentionImpl, self.sdpa_fallback).forward(query, key, value, attn_metadata)
 
-        in_kv_memory_profile = is_forward_context_available() and get_forward_context().in_diffusion_kv_memory_profile
+        in_kv_memory_profile = (
+            not self.attention_execution.strategy_enabled
+            and is_forward_context_available()
+            and get_forward_context().in_diffusion_kv_memory_profile
+        )
         # The startup KV-capacity profile needs tensor shapes, not a paged
         # attention result. If dense FLASH_ATTN deps are absent (NPU MindIE-SD
         # or CUDA CuTe FA4), SDPA provides that profile forward. Formal paged
@@ -1899,6 +2115,7 @@ def validate_attention_schedule_candidates(model: nn.Module, od_config: "OmniDif
       forward runs the native implementation bound to the baseline, so a candidate must support
       paged KV and match the baseline backend, explicit selection and backend kwargs;
     * KV-cache quantization: ``_init_kv_cache_quantization`` probes the baseline impl only;
+      candidates must support their resolved precision, and explicit ``quant.precision`` cannot use ring;
     * SP auto-pad: the pad-time mask probe checks only the baseline, so when the model masks SP
       padding (``mask_sp_padding``), a self-attention layer in a component that plans auto_pad
       needs mask-capable candidates;
@@ -1918,12 +2135,9 @@ def validate_attention_schedule_candidates(model: nn.Module, od_config: "OmniDif
         return 0
 
     profiles = tuple(sorted(schedule.profiles))
-    kv_dtype = od_config.diffusion_kv_cache_dtype
-    if kv_dtype in ("auto", "float"):
-        # The baseline guard treats both as "no quantization" (see _init_kv_cache_quantization,
-        # which probes only `if dtype and dtype != "float"`). Probing them here would reject a
-        # configuration that loads fine without a schedule.
-        kv_dtype = None
+    global_kv_dtype = od_config.diffusion_kv_cache_dtype
+    if global_kv_dtype in ("auto", "float"):
+        global_kv_dtype = None
     platform_key = current_omni_platform.device_name
     sp_size = od_config.parallel_config.sequence_parallel_size
     # mask_sp_padding turns on the SP padding mask in Wan2.2 T2V, I2V and VACE; without it, padded tokens are unmasked.
@@ -1956,6 +2170,8 @@ def validate_attention_schedule_candidates(model: nn.Module, od_config: "OmniDif
         for name in profiles:
             record = module._schedule_candidates[name]
             backend_name = record.backend_cls.get_name()
+            spec_precision = module._spec_quant_precision(record.spec)
+            kv_dtype = spec_precision or global_kv_dtype
             matches_baseline = (
                 _attention_identity(record.backend_cls, record.backend_explicit, record.spec) == baseline_identity
             )
@@ -1979,6 +2195,12 @@ def validate_attention_schedule_candidates(model: nn.Module, od_config: "OmniDif
             # Layers that can run ring: use_ring at construction (never explicit cross-attention), minus
             # layers that skip sequence parallelism, which always run local attention.
             if ring_degree > 1 and not module._explicit_cross_contract and not module.skip_sequence_parallel:
+                if spec_precision is not None:
+                    raise ValueError(
+                        f"attention schedule profile {name!r} requests kv_cache_dtype={kv_dtype!r}, "
+                        "but KV quantization is not compatible with ring attention (ring_degree > 1). "
+                        "Ring kernels do not propagate quantization descale factors. Use Ulysses SP instead."
+                    )
                 # The ring path bypasses the backend, so a candidate carrying skip_softmax
                 # would be silently ignored (_run_ring_attention only reads the baseline impl). The
                 # ring runner was constructed once from the baseline backend preference and explicit
@@ -2010,8 +2232,7 @@ def validate_attention_schedule_candidates(model: nn.Module, od_config: "OmniDif
                 raise ValueError(
                     f"attention schedule profile {name!r} selects backend {backend_name} which does "
                     f"not support kv_cache_dtype={kv_dtype!r} on {platform_key} (layer {layer_name!r}). "
-                    f"Select a compatible backend for that profile or set "
-                    f"diffusion_kv_cache_dtype='auto'."
+                    "Select a compatible backend for that profile or disable attention quantization."
                 )
             if requires_mask and not record.backend_cls.supports_attention_mask(record.spec):
                 raise ValueError(
@@ -2045,3 +2266,66 @@ def validate_attention_schedule_candidates(model: nn.Module, od_config: "OmniDif
             f"config; bind the config before constructing them, or remove the schedule."
         )
     return validated
+
+
+def build_attention(*, operation=None, **options) -> "Attention | StrategyAttention":
+    """Build ordinary attention or a layout bank using Attention's keyword options."""
+    config = get_current_diffusion_config_or_none()
+    attention_config = config.diffusion_attention_config if config is not None else None
+    strategy = attention_config.strategy if attention_config is not None else None
+    if strategy is None:
+        return Attention(**options)
+    if options.get("custom_attention") is not None:
+        raise ValueError("Attention strategies require configurable concrete methods, not a custom kernel")
+
+    from vllm_omni.diffusion.attention.strategy import AttentionOperation
+
+    if not isinstance(operation, AttentionOperation):
+        raise ValueError("Strategy attention requires an explicit AttentionOperation descriptor")
+    if operation.role != options.get("role", "self") or operation.category != options.get("role_category"):
+        raise ValueError("Attention operation descriptor does not match the model's declared role")
+    return StrategyAttention(strategy, operation, options)
+
+
+class StrategyAttention(nn.Module):
+    """Own concrete executors without inheriting their backend-specific state or methods."""
+
+    attention_execution = DEFAULT_ATTENTION_EXECUTION
+
+    def __init__(self, strategy, operation, options):
+        super().__init__()
+        self._attention_strategy = strategy
+        self._strategy_operation = operation
+        self.prefix = operation.identity
+        self.role = operation.role
+        self.role_category = operation.category
+        specs = []
+        layout_variants = []
+        for spec in strategy.assignments(operation):
+            if spec not in specs:
+                specs.append(spec)
+            layout_variants.append(specs.index(spec))
+        self._strategy_layout_variants = tuple(layout_variants)
+        self._strategy_variants = nn.ModuleList(Attention(**options, _attention_spec=deepcopy(spec)) for spec in specs)
+        for executor in self._strategy_variants:
+            executor.layer_idx = operation.layer
+
+    def for_layout(self, layout: int | None = None) -> Attention:
+        if layout is None:
+            if len(self._strategy_variants) != 1:
+                raise ValueError("Scheduled attention requires an explicit layout selection")
+            return self._strategy_variants[0]
+        if type(layout) is not int or not 0 <= layout < len(self._strategy_layout_variants):
+            raise ValueError(f"Invalid attention layout: {layout!r}")
+        return self._strategy_variants[self._strategy_layout_variants[layout]]
+
+    def forward(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AttentionMetadata | None = None,
+        *,
+        attention_layout: int | None = None,
+    ) -> torch.Tensor:
+        return self.for_layout(attention_layout)(query, key, value, attn_metadata)

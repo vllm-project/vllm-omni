@@ -14,6 +14,13 @@ This module installs a process-wide SDPA replacement for NPU tensors:
 * causal or masked calls (the Qwen3-VL text tower) use a chunked
   matmul/softmax implementation that keeps the same numerics.
 
+Block-causal prompts do not need a dense ``(B, 1, S, S)`` mask on this device.
+The SDPA backend is patched to consume the model's ``full_attn_spans`` plan
+(the one the CUDA backends already use) and issue one attention call per
+segment: the unmasked target segment reaches prompt flash attention while only
+the causal prefix segments stay on the chunked fallback. The shared backend and
+every other platform keep the dense-mask path.
+
 Every diffusion call site uses the ``[B, H, S, D]`` layout, which is exactly what
 prompt flash attention consumes. Calls that are not NPU 4D tensors are passed
 through untouched.
@@ -27,10 +34,13 @@ import torch
 import torch.nn.functional as F
 from vllm.logger import init_logger
 
+from vllm_omni.diffusion.attention.backends.utils.piecewise_attn import piecewise_attn
+
 logger = init_logger(__name__)
 
 _PATCHED = False
 _ORIGINAL_SDPA: Callable[..., torch.Tensor] | None = None
+_ORIGINAL_FORWARD_NPU: Callable[..., torch.Tensor] | None = None
 # Query rows per attention chunk. Bounds the [B, H, chunk, S] score buffer.
 _QUERY_CHUNK = 256
 
@@ -226,13 +236,110 @@ def _sdpa_310p(
     return chunked_attention(query, key, value, scale=softmax_scale, causal=is_causal, attn_mask=attn_mask)
 
 
+def _piecewise_segment_310p(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    causal: bool,
+    softmax_scale: float,
+) -> torch.Tensor:
+    """One ``piecewise_attn`` segment through the 310P SDPA entry point.
+
+    ``query``/``key``/``value`` are ``[B, S, H, D]``. The unmasked segment
+    reaches prompt flash attention through ``_sdpa_310p``; a masked one stays on
+    ``chunked_attention``.
+
+    ``piecewise_attn`` hands a causal segment to the kernel as ``Q[:, s:e]``
+    over ``K[:, :e]`` and expects FlashAttention's bottom-right diagonal
+    alignment. PyTorch defines ``is_causal`` with the diagonal anchored at the
+    top-left, which only agrees when the segment is square. A full-attention
+    block inside the prefix (the condition images of an image-conditioned
+    request) makes the following segments rectangular, and the top-left rule
+    would drop the ``kv_len - q_len`` most recent keys of every row. Build that
+    shift as an explicit boolean mask; square segments keep ``is_causal``.
+    """
+    query, key, value = (tensor.permute(0, 2, 1, 3) for tensor in (query, key, value))
+    attn_mask = None
+    if causal and query.shape[2] != key.shape[2]:
+        rows = torch.arange(query.shape[2], device=query.device).view(-1, 1)
+        rows = rows + (key.shape[2] - query.shape[2])
+        cols = torch.arange(key.shape[2], device=query.device).view(1, -1)
+        attn_mask = cols <= rows
+        causal = False
+    output = F.scaled_dot_product_attention(
+        query,
+        key,
+        value,
+        attn_mask=attn_mask,
+        dropout_p=0.0,
+        is_causal=causal,
+        scale=softmax_scale,
+        enable_gqa=query.shape[1] != key.shape[1],
+    )
+    return output.permute(0, 2, 1, 3)
+
+
+def _forward_npu_310p(
+    self,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attn_metadata=None,
+) -> torch.Tensor:
+    """``SDPAImpl.forward_npu`` with the 310P span plan.
+
+    A block-causal prompt arrives as one full-attention span per image block
+    over a causal prefix. Executing that plan segment by segment avoids the
+    dense mask build and the fp32 ``chunked_attention`` loop over the whole
+    sequence; only the causal prefix segments (which have no flash kernel on
+    310P) stay masked. Everything else, including packed padding and decode,
+    keeps the shared implementation.
+
+    Spans are consumed only when the metadata carries no mask. A mask and
+    spans together are a legal pair (``layer.py`` accepts it on any
+    mask-capable backend, and models built around it send both: HunyuanImage3
+    a 4D mask, HiDream-O1 a 2D padding mask), and the mask is the
+    authoritative structure in that case: the span plan alone would silently
+    drop it.
+    """
+    if attn_metadata is not None and attn_metadata.full_attn_spans is not None and attn_metadata.attn_mask is None:
+        if _ORIGINAL_FORWARD_NPU is None:  # pragma: no cover - set by apply_attention_patches()
+            raise RuntimeError("310P attention patch has no original forward_npu")
+        return piecewise_attn(
+            query,
+            key,
+            value,
+            attn_metadata.full_attn_spans,
+            self.softmax_scale,
+            _piecewise_segment_310p,
+            query_ranges=attn_metadata.query_ranges,
+        )
+    if _ORIGINAL_FORWARD_NPU is None:  # pragma: no cover - set by apply_attention_patches()
+        raise RuntimeError("310P attention patch has no original forward_npu")
+    return _ORIGINAL_FORWARD_NPU(self, query, key, value, attn_metadata)
+
+
 def apply_attention_patches() -> None:
-    global _PATCHED, _ORIGINAL_SDPA
+    global _PATCHED, _ORIGINAL_SDPA, _ORIGINAL_FORWARD_NPU
     if _PATCHED:
         return
     _ORIGINAL_SDPA = F.scaled_dot_product_attention
     F.scaled_dot_product_attention = _sdpa_310p
     # ``torch.nn.functional`` is the same module object for both spellings.
     torch.nn.functional.scaled_dot_product_attention = _sdpa_310p
+    # Block-causal prompts are cheaper as one call per segment than as a dense
+    # mask: the target span is unmasked and reaches prompt flash attention,
+    # while the masked path above is an fp32 matmul/softmax loop over the
+    # whole sequence. The segment plan itself is platform-neutral and already
+    # backs the CUDA backends; the 310P SDPA impl consumes it here, and the
+    # capability flag keeps it off every other platform. Metadata that also
+    # carries an attn_mask keeps the shared path, so a model that pairs a mask
+    # with spans (HunyuanImage3) is never narrowed to the span plan.
+    from vllm_omni.diffusion.attention.backends.sdpa import SDPABackend, SDPAImpl
+
+    SDPABackend.supports_piecewise_spans = True
+    _ORIGINAL_FORWARD_NPU = SDPAImpl.forward_npu
+    SDPAImpl.forward_npu = _forward_npu_310p  # type: ignore[method-assign]
     _PATCHED = True
     logger.info("310P diffusion attention: SDPA routed through npu_prompt_flash_attention")

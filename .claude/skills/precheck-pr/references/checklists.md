@@ -80,7 +80,7 @@ Judgment calls that don't grep cleanly — apply them while reading the diff, no
 - [ ] **PR body has 4 sections:** what broke (error message), repro steps, root cause, fix description
 - [ ] **Fix is minimal:** diff touches only files directly related to the bug. No unrelated refactors or style changes.
 - [ ] **Repro is runnable:** the PR body includes a copy-paste command that reproduces the bug
-- [ ] **Branch is rebased:** `git merge-base HEAD origin/main` is recent, no merge conflicts
+- [ ] **Branch is rebased:** check the pinned merge base against the target tip and check for merge conflicts
 
 ### Full (adds)
 
@@ -101,7 +101,7 @@ Judgment calls that don't grep cleanly — apply them while reading the diff, no
 - [ ] **Hardware specified:** GPU model, count, VRAM. "L4" or "H20" is sufficient. "tested on GPU" is not.
 - [ ] **Concurrency scaling:** if the optimization claims better throughput, numbers at 2+ concurrency levels
 - [ ] **No unexplained regressions:** if any metric goes down at any concurrency level, explain why
-- [ ] **Branch is rebased:** `git merge-base HEAD origin/main` is recent, no merge conflicts
+- [ ] **Branch is rebased:** check the pinned merge base against the target tip and check for merge conflicts
 
 ### Full (adds)
 
@@ -125,7 +125,7 @@ Judgment calls that don't grep cleanly — apply them while reading the diff, no
 - [ ] **Pipeline config `custom_process_input_func` paths resolve:** each referenced module.function exists
 - [ ] **`__init__.py` exports match registry:** each registered class appears in `__init__.py` and `__all__`
 - [ ] **Shell script modes match README:** `run_curl.sh` supports every mode the README documents
-- [ ] **Branch is rebased:** `git merge-base HEAD origin/main` is recent, no merge conflicts
+- [ ] **Branch is rebased:** check the pinned merge base against the target tip and check for merge conflicts
 
 ### Full (adds)
 
@@ -162,7 +162,7 @@ Diffusion models live under `vllm_omni/diffusion/`. In addition to the New Model
 ### Quick
 
 - [ ] **PR body matches diff:** description doesn't claim changes not in the diff
-- [ ] **Branch is rebased:** `git merge-base HEAD origin/main` is recent, no merge conflicts
+- [ ] **Branch is rebased:** check the pinned merge base against the target tip and check for merge conflicts
 - [ ] **CI gates passing:** DCO, pre-commit, build — check `gh pr view --json statusCheckRollup` if a PR already exists
 - [ ] **Local pre-commit gates:** full list in [Linting](../../../../docs/contributing/README.md#linting). Blocking when the diff introduces: stale `vLLM project` SPDX; stdlib `re`/`base64` or pickle in library code; new `torch.cuda` call sites; `tests/**/test_*.py` without level+hardware marks; new `_tts_model_type` branches in `serving_speech.py`; invalid `.buildkite` YAML. macOS/Windows need a native `shellcheck`. ✗ for growing `CHECK_IMPORTS[*].allowed_files`, `ALLOWED_FILES`, or `MAX_MODEL_TYPE_BRANCHES` without review.
 
