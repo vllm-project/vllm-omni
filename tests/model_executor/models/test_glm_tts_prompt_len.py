@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.helpers.fakes.models import make_embedding_model
 from vllm_omni.model_executor.models.common.nucleus_ras_sampling import nucleus_sample_one, ras_sample_one
 from vllm_omni.model_executor.models.glm_tts import glm_tts as glm_tts_module
 from vllm_omni.model_executor.models.glm_tts.glm_tts import (
@@ -342,18 +343,10 @@ def test_glm_tts_text_only_processor_skips_voice_clone(monkeypatch: pytest.Monke
 
 
 def test_glm_tts_embed_replaces_multimodal_positions_per_request() -> None:
-    class FakeModel(torch.nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.marker = torch.nn.Parameter(torch.zeros(()))
-
-        def embed_tokens(self, input_ids: torch.Tensor) -> torch.Tensor:
-            return input_ids.to(torch.float32).reshape(-1, 1)
-
     model = object.__new__(GLMTTSForConditionalGeneration)
     torch.nn.Module.__init__(model)
     model.model_stage = "glm_tts"
-    model.model = FakeModel()
+    model.model = make_embedding_model(preserve_shape=False)
 
     input_ids = torch.tensor([101, 102, 1, 1, 201, 1, 1, 1])
     is_multimodal = torch.tensor([False, False, True, True, False, True, True, True])
@@ -377,18 +370,10 @@ def test_glm_tts_embed_replaces_multimodal_positions_per_request() -> None:
 
 
 def test_glm_tts_embed_multimodal_keeps_all_batched_requests() -> None:
-    class FakeModel(torch.nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.marker = torch.nn.Parameter(torch.zeros(()))
-
-        def embed_tokens(self, input_ids: torch.Tensor) -> torch.Tensor:
-            return input_ids.to(torch.float32).reshape(*input_ids.shape, 1)
-
     model = object.__new__(GLMTTSForConditionalGeneration)
     torch.nn.Module.__init__(model)
     model.model_stage = "glm_tts"
-    model.model = FakeModel()
+    model.model = make_embedding_model(preserve_shape=True)
     model._ats = 1000
 
     out = model.embed_multimodal(
@@ -405,18 +390,10 @@ def test_glm_tts_embed_multimodal_keeps_all_batched_requests() -> None:
 
 
 def test_glm_tts_embed_multimodal_returns_one_item_for_single_request() -> None:
-    class FakeModel(torch.nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.marker = torch.nn.Parameter(torch.zeros(()))
-
-        def embed_tokens(self, input_ids: torch.Tensor) -> torch.Tensor:
-            return input_ids.to(torch.float32).reshape(*input_ids.shape, 1)
-
     model = object.__new__(GLMTTSForConditionalGeneration)
     torch.nn.Module.__init__(model)
     model.model_stage = "glm_tts"
-    model.model = FakeModel()
+    model.model = make_embedding_model(preserve_shape=True)
     model._ats = 1000
 
     out = model.embed_multimodal(prompt_speech_token=torch.tensor([[1, 2, 3]]))
@@ -427,18 +404,10 @@ def test_glm_tts_embed_multimodal_returns_one_item_for_single_request() -> None:
 
 
 def test_glm_tts_embed_multimodal_treats_scalar_tensor_list_as_one_item() -> None:
-    class FakeModel(torch.nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.marker = torch.nn.Parameter(torch.zeros(()))
-
-        def embed_tokens(self, input_ids: torch.Tensor) -> torch.Tensor:
-            return input_ids.to(torch.float32).reshape(*input_ids.shape, 1)
-
     model = object.__new__(GLMTTSForConditionalGeneration)
     torch.nn.Module.__init__(model)
     model.model_stage = "glm_tts"
-    model.model = FakeModel()
+    model.model = make_embedding_model(preserve_shape=True)
     model._ats = 1000
 
     out = model.embed_multimodal(prompt_speech_token=[torch.tensor(1), torch.tensor(2)])

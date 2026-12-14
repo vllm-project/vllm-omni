@@ -14,6 +14,7 @@ from omegaconf import OmegaConf
 from starlette.testclient import TestClient
 from vllm import SamplingParams
 
+from tests.helpers.fakes.engine import make_realtime_engine_client
 from vllm_omni.entrypoints.openpi import connection as openpi_connection
 from vllm_omni.entrypoints.openpi import serving as openpi_serving
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -505,41 +506,32 @@ def test_two_websocket_clients_with_identical_session_ids_are_isolated(monkeypat
 
 
 def test_infer_extracts_actions_from_generic_multimodal_output():
-    class FakeEngineClient:
-        def get_diffusion_od_config(self):
-            return SimpleNamespace(model_config={"policy_server_config": TEST_POLICY_SERVER_CONFIG})
-
-        async def generate(self, **kwargs):
-            self.generate_kwargs = kwargs
-            yield SimpleNamespace(multimodal_output={"actions": [[1.0, 2.0, 3.0]]})
-
-    engine_client = FakeEngineClient()
+    engine_client = make_realtime_engine_client(
+        TEST_POLICY_SERVER_CONFIG,
+        SimpleNamespace(multimodal_output={"actions": [[1.0, 2.0, 3.0]]}),
+    )
     serving = openpi_serving.ServingRealtimeRobotOpenPI(engine_client=engine_client)
 
     actions = asyncio.run(serving.infer({"prompt": "pick up"}, session_id="session-a", reset=True))
 
     np.testing.assert_allclose(actions, np.array([[1.0, 2.0, 3.0]], dtype=np.float32))
+    assert engine_client.generate_kwargs is not None
     assert engine_client.generate_kwargs["prompt"] == "pick up"
     assert engine_client.generate_kwargs["request_id"] == "robot-session-a-0"
 
 
 def test_infer_preserves_dict_actions_from_multimodal_output():
-    class FakeEngineClient:
-        def get_diffusion_od_config(self):
-            return SimpleNamespace(model_config={"policy_server_config": TEST_POLICY_SERVER_CONFIG})
-
-        async def generate(self, **kwargs):
-            self.generate_kwargs = kwargs
-            yield SimpleNamespace(
-                multimodal_output={
-                    "actions": {
-                        "left_arm": [[1.0, 2.0]],
-                        "right_arm": np.array([[3.0, 4.0]], dtype=np.float64),
-                    }
+    engine_client = make_realtime_engine_client(
+        TEST_POLICY_SERVER_CONFIG,
+        SimpleNamespace(
+            multimodal_output={
+                "actions": {
+                    "left_arm": [[1.0, 2.0]],
+                    "right_arm": np.array([[3.0, 4.0]], dtype=np.float64),
                 }
-            )
-
-    engine_client = FakeEngineClient()
+            }
+        ),
+    )
     serving = openpi_serving.ServingRealtimeRobotOpenPI(engine_client=engine_client)
 
     actions = asyncio.run(serving.infer({"prompt": "pick up"}, session_id="session-a", reset=True))

@@ -15,6 +15,7 @@ from unittest.mock import patch
 import pytest
 from transformers import PretrainedConfig, Qwen3OmniMoeConfig
 
+from tests.helpers.fakes.config import make_fake_config_class
 from tests.helpers.stage_config import get_deploy_config_path, get_deploy_config_stage, modify_stage_config
 from vllm_omni.config import config_factory as config_factory_module
 from vllm_omni.config.config_factory import StageConfigFactory, _materialize_object_storage_configs
@@ -1072,8 +1073,7 @@ class TestPipelineRegistration:
         deploy_path = tmp_path / "deploy.yaml"
         deploy_path.write_text(f"pipeline: {deploy_key}\n", encoding="utf-8")
 
-        class FakeConfig(PretrainedConfig):
-            model_type = model_type_key
+        FakeConfig = make_fake_config_class(model_type_key)
 
         fake_config = FakeConfig()
         with patch("vllm_omni.config.config_factory.get_config", return_value=fake_config):
@@ -1100,8 +1100,7 @@ class TestPipelineRegistration:
         deploy_path = tmp_path / "deploy.yaml"
         deploy_path.write_text("pipeline: missing_pipeline\n", encoding="utf-8")
 
-        class FakeConfig(PretrainedConfig):
-            model_type = model_type_key
+        FakeConfig = make_fake_config_class(model_type_key)
 
         with patch("vllm_omni.config.config_factory.get_config", return_value=FakeConfig()):
             with pytest.raises(KeyError, match="missing_pipeline"):
@@ -1134,8 +1133,7 @@ class TestPipelineRegistration:
         )
         register_pipeline(pipe_cfg)
 
-        class FakeConfig(PretrainedConfig):
-            model_type = "unregistered_model_type"
+        FakeConfig = make_fake_config_class("unregistered_model_type")
 
         fake_config = FakeConfig()
         fake_config.architectures = ["ArchitectureFallbackForTest"]
@@ -1178,8 +1176,7 @@ class TestPipelineRegistration:
         register_pipeline(raises_cfg)
         register_pipeline(accept_cfg)
 
-        class FakeConfig(PretrainedConfig):
-            model_type = "unregistered_model_type"
+        FakeConfig = make_fake_config_class("unregistered_model_type")
 
         fake_config = FakeConfig()
         fake_config.architectures = [shared_arch]
@@ -1211,8 +1208,7 @@ class TestPipelineRegistration:
         )
         register_pipeline(pipe_cfg)
 
-        class FakeConfig(PretrainedConfig):
-            model_type = "unregistered_model_type"
+        FakeConfig = make_fake_config_class("unregistered_model_type")
 
         fake_config = FakeConfig()
         fake_config.architectures = ["RequestedArchitectureForTest"]
@@ -1241,8 +1237,7 @@ class TestPipelineRegistration:
 
         register_pipeline(resolver, model_type=pipeline_key)
 
-        class FakeConfig(PretrainedConfig):
-            model_type = "unregistered_model_type"
+        FakeConfig = make_fake_config_class("unregistered_model_type")
 
         fake_config = FakeConfig()
         fake_config.architectures = ["CallableArchitectureForTest"]
@@ -1259,8 +1254,7 @@ class TestPipelineRegistration:
     def test_resolve_pipeline_returns_none_without_registry_or_architecture_match(
         self, clean_pipeline_registry, tmp_path
     ):
-        class FakeConfig(PretrainedConfig):
-            model_type = "unregistered_model_type"
+        FakeConfig = make_fake_config_class("unregistered_model_type")
 
         fake_config = FakeConfig()
         fake_config.architectures = ["UnmatchedArchitectureForTest"]
@@ -1274,8 +1268,7 @@ class TestPipelineRegistration:
         assert pipeline_cfg is None
 
     def test_create_from_model_returns_structured_omni_config(self):
-        class FakeConfig(PretrainedConfig):
-            model_type = "qwen3_tts"
+        FakeConfig = make_fake_config_class("qwen3_tts")
 
         with patch("vllm_omni.config.config_factory.get_config", return_value=FakeConfig()):
             omni_config = StageConfigFactory.create_from_model(
@@ -1290,8 +1283,7 @@ class TestPipelineRegistration:
         assert len(omni_config.stage_configs) == 2
 
     def test_create_from_model_preserves_model_on_structured_diffusion_stage(self):
-        class FakeConfig(PretrainedConfig):
-            model_type = "dreamzero"
+        FakeConfig = make_fake_config_class("dreamzero")
 
         with patch("vllm_omni.config.config_factory.get_config", return_value=FakeConfig()):
             omni_config = StageConfigFactory.create_from_model(
@@ -1397,8 +1389,7 @@ class TestPipelineRegistration:
         assert new_model_type in OMNI_PIPELINES
         assert OMNI_PIPELINES[new_model_type] is pipe_cfg
 
-        class FakeConfig(PretrainedConfig):
-            model_type = new_model_type
+        FakeConfig = make_fake_config_class(new_model_type)
 
         # Create the model
         fake_config = FakeConfig()
@@ -1425,12 +1416,11 @@ class TestPipelineRegistration:
         new_model_type = "new_model_type"
         resolved_type = "resolved_type"
 
-        class FakeConfig(PretrainedConfig):
-            model_type = new_model_type
+        FakeConfig = make_fake_config_class(new_model_type)
 
         @pipeline_cfg_resolver(config_type=FakeConfig)
         def custom_resolver(
-            hf_config: FakeConfig,
+            hf_config: PretrainedConfig,
         ) -> PipelineConfig:
             return PipelineConfig(
                 model_type=resolved_type,
@@ -1499,9 +1489,7 @@ class TestPipelineRegistration:
         deploy_path = tmp_path / "deploy_only.yaml"
         deploy_path.write_text(f"pipeline: {pipeline_key}\n", encoding="utf-8")
 
-        class FakeConfig(PretrainedConfig):
-            model_type = "dense"
-            architectures = ("UnregisteredArch",)
+        FakeConfig = make_fake_config_class("dense", architectures=("UnregisteredArch",))
 
         with patch("vllm_omni.config.config_factory.get_config", return_value=FakeConfig()):
             omni_config = StageConfigFactory.create_from_model(
@@ -1533,8 +1521,7 @@ class TestPipelineRegistration:
         deploy_path = tmp_path / "single_load.yaml"
         deploy_path.write_text(f"pipeline: {pipeline_key}\n", encoding="utf-8")
 
-        class FakeConfig(PretrainedConfig):
-            model_type = "unregistered"
+        FakeConfig = make_fake_config_class("unregistered")
 
         with (
             patch("vllm_omni.config.config_factory.get_config", return_value=FakeConfig()),
@@ -1594,8 +1581,7 @@ class TestPipelineRegistration:
 
         # Create a config with the autodetected type, and write the
         # deploy config specifying the override type to a temp path
-        class FakeConfig(PretrainedConfig):
-            model_type = "detect_type"
+        FakeConfig = make_fake_config_class("detect_type")
 
         deploy_yaml = tmp_path / "override.yaml"
         deploy_yaml.write_text("pipeline: override_type\n")

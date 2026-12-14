@@ -8,6 +8,7 @@ import pathlib
 
 import pytest
 
+from tests.helpers.fakes.tokenizer import make_fake_tokenizer_class
 from vllm_omni.diffusion.models.hunyuan_image3.prompt_utils import (
     _TASK_PRESETS,
     HUNYUAN_IMAGE3_SPECIAL_TOKEN_IDS,
@@ -23,30 +24,22 @@ from vllm_omni.diffusion.models.hunyuan_image3.prompt_utils import (
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-class FakeTokenizer:
-    SPECIAL = {
-        "<|startoftext|>": 1,
-        "<img>": 2,
-        "<think>": 3,
-        "<recaption>": 4,
-        "<|endoftext|>": 5,
-        "</recaption>": 6,
-        "</answer>": 7,
-        "<boi>": 8,
-        "</think>": 9,
-        **{f"<img_ratio_{i}>": 1000 + i for i in range(33)},
-    }
-
-    def __init__(self) -> None:
-        self.encode_calls: list[str] = []
-        self.eos_token_id = self.SPECIAL["<|endoftext|>"]
-
-    def convert_tokens_to_ids(self, tok: str) -> int:
-        return self.SPECIAL.get(tok, 0)
-
-    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
-        self.encode_calls.append(text)
-        return list(range(100, 100 + len(text)))
+SPECIAL_TOKENS = {
+    "<|startoftext|>": 1,
+    "<img>": 2,
+    "<think>": 3,
+    "<recaption>": 4,
+    "<|endoftext|>": 5,
+    "</recaption>": 6,
+    "</answer>": 7,
+    "<boi>": 8,
+    "</think>": 9,
+    **{f"<img_ratio_{i}>": 1000 + i for i in range(33)},
+}
+FakeTokenizer = make_fake_tokenizer_class(
+    SPECIAL_TOKENS,
+    eos_token_id=SPECIAL_TOKENS["<|endoftext|>"],
+)
 
 
 def test_available_tasks_covers_all_modalities():

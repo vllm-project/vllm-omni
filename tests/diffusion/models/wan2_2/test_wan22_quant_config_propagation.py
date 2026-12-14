@@ -11,13 +11,14 @@ Tests cover:
 """
 
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from pytest_mock import MockerFixture
 
 import vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 as wan22_module
 import vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2_vace as wan22_vace_module
+from tests.helpers.fakes.transformers import make_capturing_transformer
 from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import (
     create_transformer_from_config,
 )
@@ -37,11 +38,8 @@ class TestCreateTransformerQuant:
     """Verify quant_config and prefix are forwarded to WanTransformer3DModel."""
 
     def test_quant_config_passed_through(self, mocker: MockerFixture):
-        captured = {}
-
-        class FakeTransformer:
-            def __init__(self, **kwargs):
-                captured.update(kwargs)
+        captured: dict[str, object] = {}
+        FakeTransformer = make_capturing_transformer(captured)
 
         mocker.patch.object(wan22_module, "WanTransformer3DModel", FakeTransformer)
 
@@ -53,11 +51,8 @@ class TestCreateTransformerQuant:
         assert captured.get("quant_config") is fake_qc
 
     def test_prefix_passed_through(self, mocker: MockerFixture):
-        captured = {}
-
-        class FakeTransformer:
-            def __init__(self, **kwargs):
-                captured.update(kwargs)
+        captured: dict[str, object] = {}
+        FakeTransformer = make_capturing_transformer(captured)
 
         mocker.patch.object(wan22_module, "WanTransformer3DModel", FakeTransformer)
 
@@ -68,11 +63,8 @@ class TestCreateTransformerQuant:
         assert captured.get("prefix") == "model.transformer."
 
     def test_quant_config_none_by_default(self, mocker: MockerFixture):
-        captured = {}
-
-        class FakeTransformer:
-            def __init__(self, **kwargs):
-                captured.update(kwargs)
+        captured: dict[str, object] = {}
+        FakeTransformer = make_capturing_transformer(captured)
 
         mocker.patch.object(wan22_module, "WanTransformer3DModel", FakeTransformer)
 
@@ -81,11 +73,8 @@ class TestCreateTransformerQuant:
         assert "quant_config" not in captured or captured["quant_config"] is None
 
     def test_quant_config_and_prefix_together(self, mocker: MockerFixture):
-        captured = {}
-
-        class FakeTransformer:
-            def __init__(self, **kwargs):
-                captured.update(kwargs)
+        captured: dict[str, object] = {}
+        FakeTransformer = make_capturing_transformer(captured)
 
         mocker.patch.object(wan22_module, "WanTransformer3DModel", FakeTransformer)
 
@@ -212,7 +201,8 @@ class TestPatchWanRmsNorm:
         from vllm_omni.diffusion.models.wan2_2.patch_diffusers import patch_wan_rms_norm
 
         # Create a fake module that has WanRMS_norm
-        fake_module = SimpleNamespace(WanRMS_norm=lambda x: x)
+        fake_module = ModuleType("_test_fake_wan_module")
+        fake_module.__dict__["WanRMS_norm"] = lambda value: value
         sys.modules["_test_fake_wan_module"] = fake_module
 
         try:
@@ -232,7 +222,7 @@ class TestPatchWanRmsNorm:
             # This would cause RuntimeError without list() snapshot
             result = list(original_items())
             # Add a new module to simulate concurrent modification
-            sys.modules["_test_dynamic_module"] = SimpleNamespace()
+            sys.modules["_test_dynamic_module"] = ModuleType("_test_dynamic_module")
             return result
 
         try:

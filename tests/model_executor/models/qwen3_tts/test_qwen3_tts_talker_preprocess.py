@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.helpers.fakes.tokenizer import make_callable_tokenizer
 from vllm_omni.model_executor.models.qwen3_tts.input_stream import Qwen3TTSTextInput
 from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import (
     NORMALIZED_REF_AUDIO_KEY,
@@ -698,6 +699,10 @@ def _stub_text_embedding(device_param: torch.nn.Parameter):
     return fn
 
 
+def _make_tokenizer_input_ids() -> torch.Tensor:
+    return torch.arange(8, dtype=torch.long).reshape(1, -1)
+
+
 def test_base_voice_clone_normalizes_ref_audio_once_for_ref_code_and_speaker():
     builder = _make_minimal_builder()
     device_param = torch.nn.Parameter(torch.empty(0))
@@ -705,11 +710,7 @@ def test_base_voice_clone_normalizes_ref_audio_once_for_ref_code_and_speaker():
     builder._text_projection = lambda embeds: embeds
     builder._codec_embed = lambda ids: torch.zeros((*ids.shape, 4), device=ids.device)
 
-    class FakeTokenizer:
-        def __call__(self, *_args, **_kwargs):
-            return {"input_ids": torch.arange(8, dtype=torch.long).reshape(1, -1)}
-
-    builder._text_tokenizer = FakeTokenizer()
+    builder._text_tokenizer = make_callable_tokenizer(_make_tokenizer_input_ids)
 
     builder._generate_icl_prompt = lambda **kwargs: (
         torch.ones((1, 2, 4), device=kwargs["ref_code"].device),
@@ -718,15 +719,26 @@ def test_base_voice_clone_normalizes_ref_audio_once_for_ref_code_and_speaker():
 
     normalize_calls = []
     ref_audio = np.arange(1024, dtype=np.float32)
-    builder.normalize_ref_audio = lambda raw: normalize_calls.append(raw) or (ref_audio, 16000)
+    ref_audio_ids: list[int] = []
 
-    ref_audio_ids = []
-    builder._encode_ref_audio_batch_fn = lambda wavs, sr, *, device: (
-        [ref_audio_ids.append(id(w)) or torch.ones((2, 2), dtype=torch.long) for w in wavs]
-    )
-    builder.extract_speaker_embedding = lambda wav, _sr: (
-        ref_audio_ids.append(id(wav)) or torch.ones(4, dtype=torch.bfloat16)
-    )
+    def normalize_ref_audio(raw):
+        normalize_calls.append(raw)
+        return ref_audio, 16000
+
+    def encode_ref_audio_batch(wavs, sr, *, device):
+        codes = []
+        for wav in wavs:
+            ref_audio_ids.append(id(wav))
+            codes.append(torch.ones((2, 2), dtype=torch.long))
+        return codes
+
+    def extract_speaker_embedding(wav, _sr):
+        ref_audio_ids.append(id(wav))
+        return torch.ones(4, dtype=torch.bfloat16)
+
+    builder.normalize_ref_audio = normalize_ref_audio
+    builder._encode_ref_audio_batch_fn = encode_ref_audio_batch
+    builder.extract_speaker_embedding = extract_speaker_embedding
 
     _prompt, _trailing, ref_code_len, ref_code = builder.build_prompt_embeds(
         task_type="Base",
@@ -752,11 +764,7 @@ def test_base_voice_clone_rejects_speaker_embedding_dimension_before_cat():
     builder._text_projection = lambda embeds: embeds
     builder._codec_embed = lambda ids: torch.zeros((*ids.shape, 4), device=ids.device)
 
-    class FakeTokenizer:
-        def __call__(self, *_args, **_kwargs):
-            return {"input_ids": torch.arange(8, dtype=torch.long).reshape(1, -1)}
-
-    builder._text_tokenizer = FakeTokenizer()
+    builder._text_tokenizer = make_callable_tokenizer(_make_tokenizer_input_ids)
     builder.normalize_ref_audio = lambda _raw: (np.arange(1024, dtype=np.float32), 16000)
     builder.extract_speaker_embedding = lambda _wav, _sr: torch.ones(3, dtype=torch.bfloat16)
 
@@ -777,13 +785,12 @@ def test_base_voice_clone_batch_preprocess_encodes_ref_code_by_sample_rate():
     wav1 = np.arange(2048, dtype=np.float32)
     wav2 = np.arange(3072, dtype=np.float32)
     normalize_calls = []
-    builder.normalize_ref_audio = lambda raw: (
+
+    def normalize_ref_audio(raw):
         normalize_calls.append(raw)
-        or (
-            wav1 if raw == "a.wav" else wav2,
-            16000,
-        )
-    )
+        return (wav1 if raw == "a.wav" else wav2), 16000
+
+    builder.normalize_ref_audio = normalize_ref_audio
 
     encode_calls = []
 
@@ -963,11 +970,7 @@ def test_base_voice_clone_uses_batched_ref_code_without_serial_encode():
     builder._text_projection = lambda embeds: embeds
     builder._codec_embed = lambda ids: torch.zeros((*ids.shape, 4), device=ids.device)
 
-    class FakeTokenizer:
-        def __call__(self, *_args, **_kwargs):
-            return {"input_ids": torch.arange(8, dtype=torch.long).reshape(1, -1)}
-
-    builder._text_tokenizer = FakeTokenizer()
+    builder._text_tokenizer = make_callable_tokenizer(_make_tokenizer_input_ids)
     builder._generate_icl_prompt = lambda **kwargs: (
         torch.ones((1, 2, 4), device=kwargs["ref_code"].device),
         torch.ones((1, 4), device=kwargs["ref_code"].device),
@@ -980,9 +983,12 @@ def test_base_voice_clone_uses_batched_ref_code_without_serial_encode():
         AssertionError("serial encode not expected")
     )
     speaker_wav_ids = []
-    builder.extract_speaker_embedding = lambda wav, _sr: (
-        speaker_wav_ids.append(id(wav)) or torch.ones(4, dtype=torch.bfloat16)
-    )
+
+    def extract_speaker_embedding(wav, _sr):
+        speaker_wav_ids.append(id(wav))
+        return torch.ones(4, dtype=torch.bfloat16)
+
+    builder.extract_speaker_embedding = extract_speaker_embedding
 
     _prompt, _trailing, ref_code_len, out_ref_code = builder.build_prompt_embeds(
         task_type="Base",
@@ -1008,11 +1014,7 @@ def test_voice_clone_prompt_artifacts_do_not_resolve_ref_audio_for_cache_fill():
     builder._text_projection = lambda embeds: embeds
     builder._codec_embed = lambda ids: torch.zeros((*ids.shape, 4), device=ids.device)
 
-    class FakeTokenizer:
-        def __call__(self, *_args, **_kwargs):
-            return {"input_ids": torch.arange(8, dtype=torch.long).reshape(1, -1)}
-
-    builder._text_tokenizer = FakeTokenizer()
+    builder._text_tokenizer = make_callable_tokenizer(_make_tokenizer_input_ids)
     builder._generate_icl_prompt = lambda **kwargs: (
         torch.ones((1, 2, 4), device=kwargs["ref_code"].device),
         torch.ones((1, 4), device=kwargs["ref_code"].device),
@@ -1050,11 +1052,7 @@ def test_ref_audio_artifact_only_uses_cache_without_ref_audio_payload():
     builder._text_projection = lambda embeds: embeds
     builder._codec_embed = lambda ids: torch.zeros((*ids.shape, 4), device=ids.device)
 
-    class FakeTokenizer:
-        def __call__(self, *_args, **_kwargs):
-            return {"input_ids": torch.arange(8, dtype=torch.long).reshape(1, -1)}
-
-    builder._text_tokenizer = FakeTokenizer()
+    builder._text_tokenizer = make_callable_tokenizer(_make_tokenizer_input_ids)
     builder._generate_icl_prompt = lambda **kwargs: (
         torch.ones((1, 2, 4), device=kwargs["ref_code"].device),
         torch.ones((1, 4), device=kwargs["ref_code"].device),
@@ -1092,11 +1090,7 @@ def test_ref_audio_artifact_only_cache_miss_fails_fast():
     builder._text_projection = lambda embeds: embeds
     builder._codec_embed = lambda ids: torch.zeros((*ids.shape, 4), device=ids.device)
 
-    class FakeTokenizer:
-        def __call__(self, *_args, **_kwargs):
-            return {"input_ids": torch.arange(8, dtype=torch.long).reshape(1, -1)}
-
-    builder._text_tokenizer = FakeTokenizer()
+    builder._text_tokenizer = make_callable_tokenizer(_make_tokenizer_input_ids)
 
     with pytest.raises(RuntimeError, match="artifact cache miss"):
         builder.build_prompt_embeds(
@@ -1119,21 +1113,23 @@ def test_evicted_ref_audio_cache_key_with_payload_recomputes_artifacts():
     builder._text_projection = lambda embeds: embeds
     builder._codec_embed = lambda ids: torch.zeros((*ids.shape, 4), device=ids.device)
 
-    class FakeTokenizer:
-        def __call__(self, *_args, **_kwargs):
-            return {"input_ids": torch.arange(8, dtype=torch.long).reshape(1, -1)}
-
-    builder._text_tokenizer = FakeTokenizer()
+    builder._text_tokenizer = make_callable_tokenizer(_make_tokenizer_input_ids)
     builder._generate_icl_prompt = lambda **kwargs: (
         torch.ones((1, 2, 4), device=kwargs["ref_code"].device),
         torch.ones((1, 4), device=kwargs["ref_code"].device),
     )
     ref_audio = np.arange(1024, dtype=np.float32)
     builder.normalize_ref_audio = lambda _raw: (ref_audio, 16000)
-    encoded = []
-    builder._encode_ref_audio_batch_fn = lambda wavs, _sr, *, device: [
-        encoded.append(len(w)) or torch.ones((2, 2), dtype=torch.long) for w in wavs
-    ]
+    encoded: list[int] = []
+
+    def encode_ref_audio_batch(wavs, _sr, *, device):
+        codes = []
+        for wav in wavs:
+            encoded.append(len(wav))
+            codes.append(torch.ones((2, 2), dtype=torch.long))
+        return codes
+
+    builder._encode_ref_audio_batch_fn = encode_ref_audio_batch
     builder.extract_speaker_embedding = lambda _wav, _sr: torch.ones(4, dtype=torch.bfloat16)
 
     stale = {"ref_code": torch.zeros((3, 2), dtype=torch.long), "ref_spk_embedding": torch.zeros(4)}

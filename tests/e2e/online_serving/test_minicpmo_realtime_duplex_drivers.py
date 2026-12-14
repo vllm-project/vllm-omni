@@ -13,6 +13,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from tests.helpers.fakes.websocket import JsonRecordingWebSocket, NoopWebSocket
+
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 DRIVER_DIR = Path(__file__).resolve().parent
@@ -1660,15 +1662,11 @@ def test_realtime_duplex_demo_response_required_skips_audio_only_model_turn(monk
         state.add({"type": "response.created", "response": {"id": "resp-with-text"}})
         _add_response_transcript(state, "resp-with-text", transcript="你好", audio=True)
 
-    class FakeWebSocket:
-        async def send(self, payload):
-            return None
-
     monkeypatch.setattr(demo, "_send_pcm16", fake_send_pcm16)
 
     response_id, outcome = asyncio.run(
         demo._send_clean_turn(
-            FakeWebSocket(),
+            NoopWebSocket(),
             state,
             b"\x00\x00",
             transcript="fixture",
@@ -1766,15 +1764,11 @@ def test_realtime_duplex_demo_no_hint_realtime_turn_omits_transcript_hint(monkey
             }
         )
 
-    class FakeWebSocket:
-        async def send(self, payload):
-            del payload
-
     monkeypatch.setattr(demo, "_send_pcm16", fake_send_pcm16)
 
     response_id, outcome = asyncio.run(
         demo._send_clean_turn(
-            FakeWebSocket(),
+            NoopWebSocket(),
             state,
             b"\x00\x00",
             transcript="turn label only",
@@ -1804,15 +1798,8 @@ def test_realtime_duplex_demo_continuous_input_omits_browser_commit(monkeypatch)
         state.add({"type": "response.created", "response": {"id": "resp-continuous"}})
         _add_response_transcript(state, "resp-continuous", transcript="连续输入", audio=True)
 
-    class FakeWebSocket:
-        def __init__(self):
-            self.messages = []
-
-        async def send(self, payload):
-            self.messages.append(demo.json.loads(payload))
-
     monkeypatch.setattr(demo, "_send_pcm16", fake_send_pcm16)
-    ws = FakeWebSocket()
+    ws = JsonRecordingWebSocket()
 
     response_id, outcome = asyncio.run(
         demo._send_clean_turn(
@@ -1872,15 +1859,11 @@ def test_realtime_duplex_demo_model_policy_waits_for_speak_after_intermediate_li
 
         asyncio.create_task(delayed_speak())
 
-    class FakeWebSocket:
-        async def send(self, payload):
-            del payload
-
     monkeypatch.setattr(demo, "_send_pcm16", fake_send_pcm16)
 
     response_id, outcome = asyncio.run(
         demo._send_clean_turn(
-            FakeWebSocket(),
+            NoopWebSocket(),
             state,
             b"\x00\x00",
             transcript="fixture",
@@ -2091,13 +2074,6 @@ def test_realtime_duplex_demo_drains_late_model_response_before_close():
     state.add({"type": "response.created", "response": {"id": "resp-first"}})
     state.add({"type": "response.done", "response": {"id": "resp-first"}})
 
-    class FakeWebSocket:
-        def __init__(self):
-            self.messages = []
-
-        async def send(self, payload):
-            self.messages.append(demo.json.loads(payload))
-
     async def run_fixture():
         async def finish_late_response():
             await asyncio.sleep(0.01)
@@ -2106,7 +2082,7 @@ def test_realtime_duplex_demo_drains_late_model_response_before_close():
             state.add({"type": "response.done", "response": {"id": "resp-late"}})
 
         late_response = asyncio.create_task(finish_late_response())
-        ws = FakeWebSocket()
+        ws = JsonRecordingWebSocket()
         await demo._drain_model_policy_responses(
             ws,
             state,
@@ -2127,14 +2103,10 @@ def test_realtime_duplex_demo_model_response_drain_times_out_with_active_ids():
     state = demo.DemoState()
     state.add({"type": "response.created", "response": {"id": "resp-active"}})
 
-    class FakeWebSocket:
-        async def send(self, payload):
-            del payload
-
     with pytest.raises(TimeoutError, match="resp-active"):
         asyncio.run(
             demo._drain_model_policy_responses(
-                FakeWebSocket(),
+                NoopWebSocket(),
                 state,
                 timeout_s=0.03,
                 settle_s=0.01,
@@ -2145,15 +2117,8 @@ def test_realtime_duplex_demo_model_response_drain_times_out_with_active_ids():
 def test_realtime_duplex_demo_waits_at_each_model_unit_and_stops_after_speak():
     demo = _load_demo_module()
 
-    class FakeWebSocket:
-        def __init__(self):
-            self.messages = []
-
-        async def send(self, payload):
-            self.messages.append(demo.json.loads(payload))
-
     async def run_fixture():
-        ws = FakeWebSocket()
+        ws = JsonRecordingWebSocket()
         model_unit_message_counts = []
 
         async def on_model_unit_ready():

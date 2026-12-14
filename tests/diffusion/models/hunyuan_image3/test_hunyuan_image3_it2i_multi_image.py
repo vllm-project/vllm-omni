@@ -31,6 +31,7 @@ import os
 
 import pytest
 
+from tests.helpers.fakes.tokenizer import make_fake_tokenizer_class
 from vllm_omni.diffusion.models.hunyuan_image3.prompt_utils import (
     MAX_IMAGES_PER_REQUEST,
     build_prompt,
@@ -40,30 +41,13 @@ from vllm_omni.diffusion.models.hunyuan_image3.prompt_utils import (
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-class FakeTokenizer:
-    """Recording fake tokenizer mirroring the one in test_hunyuan_image3_prompt_utils.
-
-    Special token ids: `<|startoftext|>`=1, `<img>`=2, `<think>`=3,
-    `<recaption>`=4. encode() returns one id per character starting at
-    100, so substring-position assertions are stable.
-    """
-
-    SPECIAL = {
-        "<|startoftext|>": 1,
-        "<img>": 2,
-        "<think>": 3,
-        "<recaption>": 4,
-    }
-
-    def __init__(self) -> None:
-        self.encode_calls: list[str] = []
-
-    def convert_tokens_to_ids(self, tok: str) -> int:
-        return self.SPECIAL.get(tok, 0)
-
-    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
-        self.encode_calls.append(text)
-        return list(range(100, 100 + len(text)))
+SPECIAL_TOKENS = {
+    "<|startoftext|>": 1,
+    "<img>": 2,
+    "<think>": 3,
+    "<recaption>": 4,
+}
+FakeTokenizer = make_fake_tokenizer_class(SPECIAL_TOKENS)
 
 
 _IMAGE_TASK_COMBOS = (

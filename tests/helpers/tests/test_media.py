@@ -12,6 +12,7 @@ import pytest
 import soundfile as sf
 
 from tests.helpers import media
+from tests.helpers.fakes.audio import make_transcribing_model
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -28,15 +29,10 @@ def _stub_transcribe(monkeypatch) -> dict:
     """Capture the kwargs the helper hands to whisper, with no model and no device."""
     captured: dict = {}
 
-    class FakeModel:
-        def transcribe(self, path, **kwargs):
-            captured.update(kwargs)
-            return {"text": "London"}
-
     monkeypatch.setitem(
         sys.modules,
         "whisper",
-        SimpleNamespace(load_model=lambda size, device=None: FakeModel()),
+        SimpleNamespace(load_model=lambda size, device=None: make_transcribing_model(captured=captured)),
     )
     # Keep the unit test off the accelerator probe so it stays hermetic.
     monkeypatch.setitem(
@@ -244,13 +240,9 @@ def test_worker_loads_each_model_size_once(monkeypatch):
     """The worker-side cache is what removes the repeated whisper.load_model cost."""
     loaded: list[str] = []
 
-    class FakeModel:
-        def transcribe(self, path, **kwargs):
-            return {"text": "London"}
-
     def load_model(size, device=None):
         loaded.append(size)
-        return FakeModel()
+        return make_transcribing_model()
 
     monkeypatch.setitem(sys.modules, "whisper", SimpleNamespace(load_model=load_model))
     monkeypatch.setitem(

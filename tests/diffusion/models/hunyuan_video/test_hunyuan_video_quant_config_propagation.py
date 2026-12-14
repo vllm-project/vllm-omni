@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Unit tests for HunyuanVideo-1.5 quant_config propagation through transformer creation.
 
 Tests cover:
@@ -16,6 +16,7 @@ import torch
 
 import vllm_omni.diffusion.models.hunyuan_video.pipeline_hunyuan_video_1_5 as t2v_module
 import vllm_omni.diffusion.models.hunyuan_video.pipeline_hunyuan_video_1_5_i2v as i2v_module
+from tests.helpers.fakes.transformers import make_capturing_transformer
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -83,11 +84,8 @@ class TestHunyuanVideoQuantConfigPropagation:
         mock_prefetch,
         mock_get_device,
     ):
-        captured_kwargs = {}
-
-        class FakeTransformer:
-            def __init__(self, **kwargs):
-                captured_kwargs.update(kwargs)
+        captured_kwargs: dict[str, object] = {}
+        FakeTransformer = make_capturing_transformer(captured_kwargs)
 
         with patch.object(t2v_module, "HunyuanVideo15Transformer3DModel", FakeTransformer):
             fake_qc = MagicMock()
@@ -154,11 +152,8 @@ class TestHunyuanVideoQuantConfigPropagation:
         mock_prefetch,
         mock_get_device,
     ):
-        captured_kwargs = {}
-
-        class FakeTransformer:
-            def __init__(self, **kwargs):
-                captured_kwargs.update(kwargs)
+        captured_kwargs: dict[str, object] = {}
+        FakeTransformer = make_capturing_transformer(captured_kwargs)
 
         with patch.object(i2v_module, "HunyuanVideo15Transformer3DModel", FakeTransformer):
             fake_qc = MagicMock()
