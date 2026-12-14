@@ -96,18 +96,22 @@ def test_declined_probe_assembles_nothing_and_falls_back(monkeypatch) -> None:
     monkeypatch.setattr(fp, "_probe_fits", lambda *a, **k: False)
     fast_calls: list[bool] = []
     real_fast = fp._conv_with_spatial_padding
-    monkeypatch.setattr(
-        fp,
-        "_conv_with_spatial_padding",
-        lambda *a, **k: (fast_calls.append(True), real_fast(*a, **k))[1],
-    )
+
+    def counting_fast_path(*a, **k):
+        fast_calls.append(True)
+        return real_fast(*a, **k)
+
+    monkeypatch.setattr(fp, "_conv_with_spatial_padding", counting_fast_path)
     # The reference formulation concatenates too, so count its allocations and
     # require the declined call to make no more than that.
     counts = {"n": 0}
     real_cat = torch.cat
-    monkeypatch.setattr(
-        torch, "cat", lambda tensors, **kw: (counts.__setitem__("n", counts["n"] + 1), real_cat(tensors, **kw))[1]
-    )
+
+    def counting_cat(tensors, **kw):
+        counts["n"] += 1
+        return real_cat(tensors, **kw)
+
+    monkeypatch.setattr(torch, "cat", counting_cat)
     fp._SPATIAL_PAD_VERDICTS.pop(conv, None)
 
     expected = WanCausalConv3d.forward(conv, x, history)
