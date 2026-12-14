@@ -14,6 +14,12 @@ Please refer to [README.md](https://github.com/vllm-project/vllm-omni/tree/main/
 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091
 ```
 
+On Ascend NPU, set `QWEN3_OMNI_NPU_AUDIO_WARMUP=1` before starting the server to run one
+silent mel chunk through the Thinker audio encoder during model loading. This moves first-use
+convolution initialization out of the first audio request, which can otherwise stall ongoing
+text decoding. Warmup adds startup time and is disabled by default. Leave it disabled for
+deployments that never accept audio.
+
 For a local deployment with multiple API frontend processes sharing one set
 of stage engines, add `--api-server-count`:
 
