@@ -98,7 +98,11 @@ class LongCatAudioDiT2Pipeline(nn.Module):
                         audio = resample(audio, sample_rate, target_rate)
 
             seed = request.sampling_params.seed
-            seed = 1024 if seed is None else seed
+            if seed is None:
+                generator = request.sampling_params.generator
+                if not isinstance(generator, torch.Generator):
+                    raise ValueError("LongCat-AudioDiT2 requires a resolved seed or a single generator.")
+                seed = generator.initial_seed()
             npu = self.device.type == "npu"
             rng_scope = torch.random.fork_rng(devices=[self.device.index], device_type="npu") if npu else nullcontext()
             with rng_scope:

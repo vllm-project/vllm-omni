@@ -53,10 +53,10 @@ def longcat_server(checkpoint: Path) -> Iterator[OmniServer]:
         yield server
 
 
-def _post(server: OmniServer, *, seed: int = 1024, **fields: object) -> requests.Response:
+def _post(server: OmniServer, **fields: object) -> requests.Response:
     return requests.post(
         f"http://{server.host}:{server.port}/v1/audio/speech",
-        json={"model": SERVED_MODEL, "seed": seed, "response_format": "wav", **fields},
+        json={"model": SERVED_MODEL, "response_format": "wav", **fields},
         timeout=480,
     )
 
@@ -86,12 +86,16 @@ def test_tied_embeddings_and_rotary_buffers_after_real_checkpoint_load(checkpoin
 
 
 @hardware_test(res={"npu": "A3"}, num_cards=1)
-def test_bilingual_speech_and_determinism(longcat_server: OmniServer) -> None:
-    first = _post(longcat_server, input=CHINESE)
-    second = _post(longcat_server, input=CHINESE)
+def test_explicit_seed_is_deterministic(longcat_server: OmniServer) -> None:
+    first = _post(longcat_server, input=CHINESE, seed=1024)
+    second = _post(longcat_server, input=CHINESE, seed=1024)
     _assert_wav(first)
     _assert_wav(second)
     assert first.content == second.content
+
+
+@hardware_test(res={"npu": "A3"}, num_cards=1)
+def test_english_speech_without_seed(longcat_server: OmniServer) -> None:
     _assert_wav(_post(longcat_server, input="The station is just across the bridge."))
 
 
@@ -124,8 +128,8 @@ def test_voice_cloning_requires_paired_reference(longcat_server: OmniServer, che
     text = "这是一段测试音频。"
     encoded = base64.b64encode((checkpoint.parent / "assets" / "prompt.wav").read_bytes()).decode("ascii")
     audio = f"data:audio/wav;base64,{encoded}"
-    plain = _post(longcat_server, input=text)
-    cloned = _post(longcat_server, input=text, ref_audio=audio, ref_text=REF_TEXT)
+    plain = _post(longcat_server, input=text, seed=1024)
+    cloned = _post(longcat_server, input=text, ref_audio=audio, ref_text=REF_TEXT, seed=1024)
     _assert_wav(plain)
     _assert_wav(cloned)
     assert cloned.content != plain.content
@@ -143,4 +147,4 @@ def test_voice_cloning_resamples_16khz_reference(longcat_server: OmniServer, che
     soundfile.write(reference, samples_16khz, 16000, format="WAV", subtype="PCM_16")
     encoded = base64.b64encode(reference.getvalue()).decode("ascii")
     audio = f"data:audio/wav;base64,{encoded}"
-    _assert_wav(_post(longcat_server, input=CHINESE, ref_audio=audio, ref_text=REF_TEXT))
+    _assert_wav(_post(longcat_server, input=CHINESE, ref_audio=audio, ref_text=REF_TEXT, seed=1024))
