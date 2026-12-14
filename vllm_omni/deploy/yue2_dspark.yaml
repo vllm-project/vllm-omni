@@ -1,0 +1,10 @@
+# Opt-in YuE2 DSpark profile for cot=off and cfg_scale=1.
+base_config: yue2.yaml
+
+stages:
+  - stage_id: 0
+    speculative_config:
+      method: yue2_dspark
+      draft_sample_method: probabilistic
+      model: sphinxkkkbc/yue2_dspark
+      num_speculative_tokens: 2

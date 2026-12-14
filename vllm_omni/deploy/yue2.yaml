@@ -51,11 +51,6 @@ stages:
       yue2_vae_batch_size: 1
       yue2_nar_batch_wait_ms: 0
       yue2_nar_batch_max_tokens: 0
-    speculative_config:
-      method: yue2_dspark
-      draft_sample_method: probabilistic
-      model: sphinxkkkbc/yue2_dspark
-      num_speculative_tokens: 2
     default_sampling_params:
       # Defaults for callers that omit model-owned sampling options. The
       # opt-in prepare_runner_inputs hook reads each request's extra_args;
