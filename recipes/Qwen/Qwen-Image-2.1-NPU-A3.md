@@ -363,6 +363,12 @@ Only rows with collected `npu-smi` evidence are listed.
 - **Memory**: the NPU response does not provide `usage.peak_memory_mb`; memory is
   not taken from the response. Use the per-die `npu-smi` peak described above.
 - **Memory table**: `Peak HBM/die` is the mean per-die `npu-smi` maximum across the dies used by one test; `NPU dies` is the die count. On shared cards the peak includes baseline/neighbour memory.
+- **Base vs Turbo memory**: the two checkpoints share the same
+  DiT/VAE/text-encoder footprint and input shapes. Changing the inference
+  schedule changes compute, not peak resident HBM; the table also averages
+  per-die peaks and rounds to 0.1 GB, so base and Turbo rows can round to
+  the same value. The TP1 edit rows are backed by separate run receipts in
+  the evidence supplement.
 - **Memory vs parallelism**: Ulysses (SP) shards the sequence/tokens, not the weights; every rank still holds the full text encoder/DiT/VAE. At batch 1 the activation share is small, so SP4's per-die peak HBM is close to TP1, while TP2 is clearly lower because it shards weights. SP4 buys latency, not per-die memory.
 - **2048² extreme tier**: run separately. SP4 remains the fastest tier at 2048²; memory is reported from the per-die `npu-smi` peak.
 - **Quality scope**: this recipe covers latency, speedup, and memory only;
