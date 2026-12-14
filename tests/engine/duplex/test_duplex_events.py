@@ -14,6 +14,7 @@ import pytest
 from vllm_omni.clients.duplex import AudioFormat, SessionConfig
 from vllm_omni.engine.duplex import events as events_module
 from vllm_omni.engine.duplex.commands import CancelResponse, ClearOutputAudio, DeleteItem, TruncateItem
+from vllm_omni.engine.duplex.config import DuplexSessionConfig
 from vllm_omni.engine.duplex.events import (
     REALTIME_ERROR_TYPES_BY_CODE,
     AudioDelta,
@@ -306,13 +307,29 @@ def test_pcm16_applies_session_output_rate_to_each_delta(session_payload):
 
 
 @pytest.mark.parametrize("fmt,silence", [("g711_ulaw", 0xFF), ("g711_alaw", 0xD5)])
-def test_g711_emits_the_entire_chunk_before_response_done(fmt, silence):
-    state = RealtimeProjectionState(session_id="s", default_payload={"output_audio_format": fmt})
+@pytest.mark.parametrize("initial_payload", [None, SessionConfig().to_session_payload(model="m")], ids=["fresh", "sdk"])
+def test_g711_emits_the_entire_chunk_before_response_done(fmt, silence, initial_payload):
+    state = RealtimeProjectionState(session_id="s", default_payload=initial_payload)
+    state.apply_session_defaults({"output_audio_format": fmt})
     project_internal_event(state, {"type": "response.created", "response_id": "r"})
     event = {"type": "response.output_audio.delta", "response_id": "r", "format": "pcm16", "sample_rate_hz": 24_000}
     events = project_internal_event(state, {**event, "audio": base64.b64encode(bytes(2400 * 2)).decode()})
     [delta] = [e for e in events if isinstance(e, AudioDelta)]
     assert (delta.format, delta.sample_rate_hz, delta.audio) == (fmt, 8000, bytes([silence]) * 800)
+
+
+def test_g711_switch_does_not_echo_the_previous_output_rate():
+    sdk = SessionConfig(output_audio=AudioFormat("pcm16", 16_000)).to_session_payload(model="m")
+    config = DuplexSessionConfig.from_realtime(sdk)
+    state = RealtimeProjectionState(session_id="s", default_payload=sdk)
+    for fmt, rate in (("g711_ulaw", 8_000), ("pcm16", None), ("g711_alaw", 8_000)):
+        patch = {"output_audio_format": fmt}
+        config.apply_realtime_update(patch)
+        state.apply_session_defaults(patch)
+        assert state.output_sample_rate_hz == rate
+        session = realtime_session_payload(state, {"audio": config.extra_body["realtime_audio"]})
+        assert session["audio"]["output"].get("sample_rate_hz") == rate
+    assert sdk["audio"]["output"]["sample_rate_hz"] == 16_000
 
 
 def test_projection_of_the_main_internal_event_sequence():

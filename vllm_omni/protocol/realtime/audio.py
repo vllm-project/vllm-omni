@@ -21,6 +21,7 @@ except ImportError:  # pragma: no cover - audioop is removed in newer Python.
 
 MIN_INPUT_SAMPLE_RATE_HZ = 8_000
 MAX_INPUT_SAMPLE_RATE_HZ = 192_000
+G711_RATE_HZ = 8_000
 
 
 def validate_input_sample_rate_hz(sample_rate_hz: object) -> int:
@@ -195,10 +196,10 @@ def convert_input_audio_to_pcm_f32(
         return None, fmt, sample_rate_hz
     if normalized == "g711_ulaw":
         raw = decode_g711_ulaw(raw)
-        sample_rate_hz = sample_rate_hz if isinstance(sample_rate_hz, int | float) else 8_000
+        sample_rate_hz = sample_rate_hz if isinstance(sample_rate_hz, int | float) else G711_RATE_HZ
     elif normalized == "g711_alaw":
         raw = decode_g711_alaw(raw)
-        sample_rate_hz = sample_rate_hz if isinstance(sample_rate_hz, int | float) else 8_000
+        sample_rate_hz = sample_rate_hz if isinstance(sample_rate_hz, int | float) else G711_RATE_HZ
     elif len(raw) % 2:
         return None, fmt, sample_rate_hz
     if isinstance(sample_rate_hz, int | float) and int(sample_rate_hz) != target_sample_rate_hz:
@@ -254,7 +255,7 @@ def convert_output_audio(
         source_sample_rate_hz = source_sample_rate_hz or wav_rate
     elif not source_is_pcm16 or len(raw) % 2:
         return audio, source_fmt, source_sample_rate_hz
-    target_rate = target_sample_rate_hz or 8_000
+    target_rate = target_sample_rate_hz or G711_RATE_HZ
     if source_sample_rate_hz is not None:
         raw = resample_pcm16_mono(raw, source_rate_hz=source_sample_rate_hz, target_rate_hz=target_rate)
     if target == "g711_ulaw":

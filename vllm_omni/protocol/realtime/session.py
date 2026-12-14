@@ -28,6 +28,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
+from vllm_omni.protocol.realtime.audio import G711_RATE_HZ
 from vllm_omni.protocol.realtime.formats import (
     REALTIME_INPUT_AUDIO_FORMATS,
     REALTIME_OUTPUT_AUDIO_FORMATS,
@@ -42,6 +43,7 @@ __all__ = [
     "json_safe_realtime_payload",
     "realtime_max_output_tokens",
     "realtime_overlap_fields",
+    "resolve_g711_switch",
 ]
 
 
@@ -59,6 +61,15 @@ class RealtimeInputDefaults:
         """Return defaults updated from a Realtime ``session`` object (session.update)."""
         values = apply_realtime_session_defaults(self, session_payload)
         return values
+
+
+def resolve_g711_switch(previous: object, current: str, rate: int | None) -> tuple[bool, int | None]:
+    """Return whether the codec switched to or from G.711 and the new target rate."""
+    g711 = ("g711_ulaw", "g711_alaw")
+    switched = previous != current and (previous in g711 or current in g711)
+    if switched and rate is None and current in g711:
+        rate = G711_RATE_HZ
+    return switched, rate
 
 
 def apply_realtime_session_defaults(
@@ -103,6 +114,9 @@ def apply_realtime_session_defaults(
         output_rate = int(output_rate_raw)
     if isinstance(output_format, str) and output_format.lower() in REALTIME_OUTPUT_AUDIO_FORMATS:
         updates["output_audio_format"] = realtime_output_format(output_format)
+        switched, rate = resolve_g711_switch(defaults.output_audio_format, output_format, output_rate)
+        if switched and output_rate is None:
+            updates["output_sample_rate_hz"] = rate
     sample_rate = session_payload.get("sample_rate_hz") or session_payload.get("sample_rate")
     if sample_rate is None and isinstance(audio_config, dict):
         audio_input = audio_config.get("input")

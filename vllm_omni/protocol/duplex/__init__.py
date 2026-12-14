@@ -111,6 +111,7 @@ from vllm_omni.protocol.realtime.session import (
     json_safe_realtime_payload,
     realtime_max_output_tokens,
     realtime_overlap_fields,
+    resolve_g711_switch,
 )
 
 __all__ = [
@@ -152,6 +153,7 @@ __all__ = [
     "realtime_output_format",
     "realtime_overlap_fields",
     "resample_pcm16_mono",
+    "resolve_g711_switch",
     "text_chars_for_audio_ms_from_marks",
     "truncate_realtime_item_content",
     "validate_conversation_item_audio_formats",
