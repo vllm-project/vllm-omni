@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """CPU tests for the shared ``retrieve_timesteps`` helper.
 
-The pipelines used to keep their own copies of this diffusers helper. The
-copies that were removed matched diffusers 0.42.1, so the shared helper must
-return exactly what diffusers returns: the same timesteps, sigmas, step count
-and errors. If a diffusers upgrade changes this helper, this test fails;
-decide then whether vLLM-Omni should follow upstream.
+The pipelines used to keep their own copies of this diffusers helper. Most
+matched diffusers 0.42.1 apart from type hints. Three differed only on paths
+their pipelines never reach: OmniGen2's had no ``sigmas`` branch, Anima's
+filled in a ``None`` step count, and Ovis-Image's used other error text. The
+shared helper must return exactly what diffusers returns: the same timesteps,
+sigmas, step count and errors. If a diffusers upgrade changes this helper,
+this test fails; decide then whether vLLM-Omni should follow upstream.
 """
 
 import numpy as np
