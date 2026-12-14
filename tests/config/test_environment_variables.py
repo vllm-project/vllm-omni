@@ -210,7 +210,7 @@ def test_model_and_benchmark_inventory_entries_are_still_referenced():
     assert stale_names == set()
 
 
-def test_environment_scanner_covers_indirection_aliases_membership_and_casing():
+def test_environment_scanner_covers_indirection_aliases_membership_and_casing(tmp_path: Path):
     expected_by_path = {
         "metrics/definitions.py": {
             "VLLM_OMNI_BENCH_AUDIO_CHANNELS",
@@ -220,12 +220,18 @@ def test_environment_scanner_covers_indirection_aliases_membership_and_casing():
             "VLLM_VIDEO_ASYNC_CHUNK",
             "VLLM_VIDEO_AUDIO_DELTA_MODE",
         },
-        "model_executor/models/mimo_audio/mimo_audio.py": {"model_stage"},
         "model_executor/models/moss_tts/modeling_moss_tts_local_depth.py": {"VLLM_OMNI_MOSS_LOCAL_SHORT_ATTN"},
         "distributed/ray_utils/utils.py": {"RAY_RAYLET_PID"},
     }
     for relative_path, expected in expected_by_path.items():
         assert expected <= _environment_accesses(_PACKAGE_ROOT / relative_path)
+
+    lowercase_key = tmp_path / "lowercase_key.py"
+    lowercase_key.write_text(
+        'import os\n\nif "model_stage" in os.environ:\n    stage = os.environ["model_stage"]\n',
+        encoding="utf-8",
+    )
+    assert _environment_accesses(lowercase_key) == {"model_stage"}
 
 
 def test_generated_server_storage_environment_names_are_classified():
