@@ -388,28 +388,24 @@ def apply_rotary_pos_emb(t, freqs, scale=1):
 
     # cast to float32 if necessary for numerical stability
     dtype = reduce(torch.promote_types, (t.dtype, freqs.dtype, torch.float32))
-    rot_dim, seq_len = freqs.shape[-1], t.shape[-2]
+    seq_len = t.shape[-2]
     freqs, t = freqs.to(dtype), t.to(dtype)
     freqs = freqs[-seq_len:, :]
 
     if t.ndim == 4 and freqs.ndim == 3:
         freqs = rearrange(freqs, "b n d -> b 1 n d")
 
-    # partial rotary embeddings, Wang et al. GPT-J
-    t, t_unrotated = t[..., :rot_dim], t[..., rot_dim:]
-
-    t = (t * freqs.cos() * scale) + (rotate_half(t) * freqs.sin() * scale)
-
-    t, t_unrotated = t.to(out_dtype), t_unrotated.to(out_dtype)
-
-    return torch.cat((t, t_unrotated), dim=-1)
+    return _apply_partial_rope(t, freqs.cos(), freqs.sin(), scale=scale).to(out_dtype)
 
 
-def _apply_prepared_rope(t, cos, sin):
-    t = t.float()
+def _apply_partial_rope(t, cos, sin, *, scale=None):
     rot_dim = cos.shape[-1]
-    rotated = t[..., :rot_dim]
-    return torch.cat((rotated * cos + rotate_half(rotated) * sin, t[..., rot_dim:]), dim=-1)
+    rotated, passthrough = t[..., :rot_dim], t[..., rot_dim:]
+    real = rotated * cos
+    imag = rotate_half(rotated) * sin
+    if scale is not None:
+        real, imag = real * scale, imag * scale
+    return torch.cat((real + imag, passthrough), dim=-1)
 
 
 # norms
@@ -888,8 +884,8 @@ class Attention(nn.Module):
             # k = self.k_norm(k)
 
         if self_attn_rope is not None and not has_context and rotary_pos_emb_k is None:
-            q = _apply_prepared_rope(q, *self_attn_rope).to(v.dtype)
-            k = _apply_prepared_rope(k, *self_attn_rope).to(v.dtype)
+            q = _apply_partial_rope(q.float(), *self_attn_rope).to(v.dtype)
+            k = _apply_partial_rope(k.float(), *self_attn_rope).to(v.dtype)
         elif rotary_pos_emb is not None:
             freqs, _ = rotary_pos_emb
             q = q.to(torch.float32)
