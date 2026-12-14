@@ -1336,7 +1336,9 @@ class MiniCPMO45SchedulerWindowPolicy:
         if evicted_seq is not None:
             tail_rollback_spec["first_rolled_evicted_seq"] = evicted_seq
         replacement_len: int | None = None
-        if duplex_mgr is not None and single_manager and not rebuild_prefix:
+        raw_computed = getattr(session, "num_computed_tokens", None)
+        computed_enough = raw_computed is None or int(raw_computed) >= plan.cut_pos
+        if duplex_mgr is not None and single_manager and not rebuild_prefix and computed_enough:
             duplex_mgr.truncate_tail_blocks(session.request_id, keep_tokens=plan.cut_pos)
             out_ids = getattr(session, "_output_token_ids", None)
             if out_ids is not None and hasattr(out_ids, "clear"):
@@ -1359,12 +1361,11 @@ class MiniCPMO45SchedulerWindowPolicy:
             update.prompt_token_ids = [scheduler_token_id] * plan.new_tail_len
             tail_rollback_spec["in_place"] = True
         else:
-            if rebuild_prefix:
-                session._minicpmo45_reanchor_sink_end = 0
-                if mode == "context":
-                    previous_with_marker = marker_ids + previous_ids if previous_ids else []
-                    session._minicpmo45_window_previous_token_ids = previous_ids
-                    session._minicpmo45_window_previous_len = len(previous_with_marker)
+            session._minicpmo45_reanchor_sink_end = 0
+            if rebuild_prefix and mode == "context":
+                previous_with_marker = marker_ids + previous_ids if previous_ids else []
+                session._minicpmo45_window_previous_token_ids = previous_ids
+                session._minicpmo45_window_previous_len = len(previous_with_marker)
             replacement_len = final_projected_len
             update.prompt_token_ids = [scheduler_token_id] * replacement_len
             meta = info.setdefault("meta", {})

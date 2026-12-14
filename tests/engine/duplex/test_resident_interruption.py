@@ -1778,3 +1778,111 @@ async def test_stale_turnless_stage0_forwarded_after_interruption_does_not_mark_
         )
     )
     assert h.runner.run.submitted_unit_ledger[0].stage0_decided == "speak"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("h", [{"stages": 3}], indirect=True)
+async def test_pipelined_post_interruption_stage0_forwarded_is_not_dropped_before_control_drains(h):
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    await h.run(commands.BargeIn())
+    assert h.runner.run.interruption_pending
+
+    # Submit a post-interruption unit before the interruption control output settles.
+    await h.run(append_audio())
+    assert len(h.runner.run.submitted_unit_ledger) == 1
+    assert h.runner.run.submitted_unit_ledger[0].stage0_decided is None
+
+    # Deliver both the interruption completion and the pipelined post-interruption
+    # Stage-0 forward synchronously before the runner drains its mailbox.
+    h.deliver(_control(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+    assert h.runner.run.interruption_pending
+    h.deliver(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=1)
+    await h.settle()
+
+    assert not h.runner.run.interruption_pending
+    assert len(h.runner.run.submitted_unit_ledger) == 1
+    assert h.runner.run.submitted_unit_ledger[0].stage0_decided == "speak"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("h", [{"stages": 3}], indirect=True)
+async def test_buffering_result_removes_oldest_undecided_unit_in_fifo_order(h):
+    await h.run(append_audio())
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    assert [u.seq for u in h.runner.run.submitted_unit_ledger] == [1, 2]
+
+    # Stage-0 buffering notification belongs to the oldest undecided submission (seq=1).
+    await h.runner.model._send_one_model_output_event(
+        {"is_buffering": True, "prefill_success": False, "reason": "buffering"},
+        expected_epoch=h.session.epoch,
+    )
+    assert [u.seq for u in h.runner.run.submitted_unit_ledger] == [2]
+
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+    events = await h.deliver_and_settle(
+        tts_output(request_id, samples=4800, text="two", tts_is_last_chunk=True, turn_id=0), stage_id=2
+    )
+    await h.run(commands.AckPlayback(response_id=find(events, "response.created").response_id, played_ms=100))
+    await h.run(append_audio())
+    await h.run(commands.CancelResponse())
+    ctrl = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+    assert ctrl["rollback_after_seq"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("h", [{"stages": 3}], indirect=True)
+async def test_draining_earlier_turn_preserves_completed_audio_and_completes_on_drain(h):
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+    first_events = await h.deliver_and_settle(
+        tts_output(request_id, samples=4800, text="t0a", tts_is_last_chunk=True, turn_id=0), stage_id=2
+    )
+    turn0_resp = find(first_events, "response.created").response_id
+    await h.run(commands.AckPlayback(response_id=turn0_resp, played_ms=200))
+
+    # Turn 0 has a second speaking unit whose TTS is still draining when Turn 1 opens.
+    await h.run(append_audio())
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+    h.session.bind_draining_request("draining-t0-tts", turn0_resp)
+    h.session.complete_model_turn(0)
+    h.session.begin_response(turn_id=1)
+
+    await h.run(append_audio())
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=1)
+    await h.deliver_and_settle(
+        tts_output(request_id, samples=4800, text="t1a", tts_is_last_chunk=True, turn_id=1), stage_id=2
+    )
+
+    model = h.runner.model
+    # While Turn 0's seq=2 is still draining, interrupting Turn 1 must keep Turn 0's
+    # already-completed seq=1 instead of rolling it back under Turn 1's 0 ms cursor.
+    snap_draining = model.capture_interruption_playback_snapshot()
+    assert snap_draining is not None
+    assert snap_draining.active_turn == 0
+    assert snap_draining.playback_owner_turn == 1
+    assert model.resolve_interruption_rollback_seq(snap_draining) == 1
+
+    # Once Turn 0's draining TTS finishes through the normal output handler, exact-turn
+    # settlement closes seq=2 without disturbing Turn 1's units.
+    await model._send_one_model_output_event(
+        {
+            "stage_role": "tts",
+            "is_listen": False,
+            "data_plane_request_id": "draining-t0-tts",
+            "text": "",
+            "audio_data": "",
+            "abort_data_plane_request": True,
+            "end_of_turn": False,
+            "model_turn_id": 0,
+        },
+        expected_epoch=h.session.epoch,
+    )
+    assert h.runner.run.submitted_unit_ledger[1].audio_completed is True
+    assert h.runner.run.submitted_unit_ledger[2].turn_id == 1
+    snap_settled = model.capture_interruption_playback_snapshot()
+    assert snap_settled is not None
+    assert snap_settled.active_turn == 1
+    assert model.resolve_interruption_rollback_seq(snap_settled) == 2

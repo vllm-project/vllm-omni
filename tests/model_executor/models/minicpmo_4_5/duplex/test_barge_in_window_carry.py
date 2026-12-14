@@ -1958,3 +1958,36 @@ def test_mode_off_tail_rollback_drops_handed_carried_window(in_place: bool) -> N
     expected = expected_tail if in_place else [1, 2, 3, *expected_tail]
     assert result["input_token_ids"] == expected
     assert state.generated_tokens == [71]
+
+
+def test_tail_rollback_falls_back_to_replace_when_computed_tokens_below_cut_pos() -> None:
+    sched = _scheduler()
+    session = _new_request(_stage0_id("rb-uncomputed", 0))
+    _first_input(session, "basic")
+    session.num_computed_tokens = 0
+
+    duplex_mgr = MiniCPMO45DuplexWindowManager.__new__(MiniCPMO45DuplexWindowManager)
+    duplex_mgr.enable_caching = False
+    duplex_mgr.block_size = 16
+    duplex_mgr._null_block = -1
+    duplex_mgr.req_to_blocks = {session.request_id: [0, 1]}
+    duplex_mgr.num_cached_block = {session.request_id: 1}
+    duplex_mgr._remove_blocks_in_range = MagicMock()
+    sched.kv_cache_manager = SimpleNamespace(coordinator=SimpleNamespace(single_type_managers=[duplex_mgr]))
+
+    update = _second_append("basic", high=100, low=80)
+    update.prompt_token_ids = [0] * 4
+    control = update.model_intermediate_buffer["duplex"]
+    control["payload"] = {
+        "type": "text",
+        "force_listen": True,
+        "duplex_interruption": True,
+        "rollback_after_seq": 0,
+    }
+    assert sched._update_request_as_session(session, update)
+    rb = control["stage0_window"]["tail_rollback"]
+    assert rb["in_place"] is False
+    assert control.get("meta") is None
+    assert update.model_intermediate_buffer["meta"]["replace_streaming_prompt"] is True
+    assert session.num_computed_tokens == 0
+    duplex_mgr._remove_blocks_in_range.assert_not_called()

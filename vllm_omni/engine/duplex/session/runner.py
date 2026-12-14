@@ -602,11 +602,7 @@ class DuplexSessionRunner:
                 self._resident_tts_drained_at_turn = (
                     None if context.model_turn_id is None else context.model_turn_id + 1
                 )
-                if (
-                    not self.run.closing
-                    and not self.run.interruption_pending
-                    and self.session.state != DuplexSessionState.CLOSED
-                ):
+                if not self.run.closing and self.session.state != DuplexSessionState.CLOSED:
                     self._mailbox.put_nowait(
                         _Internal(
                             "stage0_unit_forwarded",

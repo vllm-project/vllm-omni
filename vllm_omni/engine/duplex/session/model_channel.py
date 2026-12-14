@@ -1915,12 +1915,13 @@ class ModelChannel:
             tts_segment_ended = (
                 model_result.get("stage_role") == "tts" and model_result.get("abort_data_plane_request") is True
             )
-            if tts_segment_ended and not draining:
+            if tts_segment_ended and (not draining or model_turn_id is not None):
                 self._record_unit_audio_progress(
                     turn_id=model_turn_id,
                     previous_sent_ms=None,
                     mark_duration_ms=None,
                     segment_ended=True,
+                    exact_turn_only=draining,
                 )
             text_unit_ended = model_result.get("segment_complete") is True
             auto_continues = auto_response and (model_turn_id is not None or session.active_response_id is not None)
@@ -2104,7 +2105,7 @@ class ModelChannel:
             audio_complete=model_result.get("audio_complete") is True,
             response_id=target_id,
         )
-        if target_id is None:
+        if target_id is None or model_turn_id is not None:
             self._record_unit_audio_progress(
                 turn_id=model_turn_id,
                 previous_sent_ms=previous_sent_ms,
@@ -2114,6 +2115,7 @@ class ModelChannel:
                     or end_of_turn
                 ),
                 has_audio=has_audio,
+                exact_turn_only=target_id is not None,
             )
         if self._ctx.history_calibration is not None and response_id is not None:
             self._ctx.history_calibration.record(target_id or response_id, model_result)
@@ -2718,11 +2720,9 @@ class ModelChannel:
 
     def _record_unit_buffered(self) -> None:
         epoch = self._ctx.session.epoch
-        ledger = self._ctx.run.submitted_unit_ledger
-        for idx in range(len(ledger) - 1, -1, -1):
-            u = ledger[idx]
+        for u in self._ctx.run.submitted_unit_ledger:
             if u.epoch == epoch and u.stage0_decided is None:
-                del ledger[idx]
+                self._discard_submitting_unit(u)
                 self.prune_submitted_unit_ledger()
                 break
 
@@ -2757,6 +2757,7 @@ class ModelChannel:
         mark_duration_ms: int | None,
         segment_ended: bool,
         has_audio: bool = False,
+        exact_turn_only: bool = False,
     ) -> None:
         session = self._ctx.session
         resolved_turn = (
@@ -2764,30 +2765,48 @@ class ModelChannel:
             if turn_id is not None
             else (session.active_response_turn_id if session.active_response_turn_id is not None else session.turn_id)
         )
-        target: SubmittedUnitAudioSpan | _PendingTTSSegment | None = self._pending_output_unit(
-            resolved_turn, decision="speak"
-        )
-        if target is None:
-            if (
-                self._pending_tts
-                and self._pending_tts[-1].turn_id == resolved_turn
-                and not self._pending_tts[-1].audio_completed
-            ):
-                target = self._pending_tts[-1]
-            else:
-                ledger = self._ctx.run.submitted_unit_ledger
-                last = next(
-                    (
-                        u
-                        for u in reversed(ledger)
-                        if u.epoch == session.epoch and u.stage0_decided is None and u.turn_id <= resolved_turn
-                    ),
+        if exact_turn_only:
+            target: SubmittedUnitAudioSpan | _PendingTTSSegment | None = next(
+                (
+                    u
+                    for u in self._ctx.run.submitted_unit_ledger
+                    if u.epoch == session.epoch
+                    and u.stage0_decided == "speak"
+                    and not u.audio_completed
+                    and u.turn_id == resolved_turn
+                ),
+                None,
+            )
+            if target is None:
+                target = next(
+                    (s for s in self._pending_tts if s.turn_id == resolved_turn and not s.audio_completed),
                     None,
                 )
-                if last is None:
-                    return
-                target = _PendingTTSSegment(resolved_turn, last.seq)
-                self._pending_tts.append(target)
+            if target is None:
+                return
+        else:
+            target = self._pending_output_unit(resolved_turn, decision="speak")
+            if target is None:
+                if (
+                    self._pending_tts
+                    and self._pending_tts[-1].turn_id == resolved_turn
+                    and not self._pending_tts[-1].audio_completed
+                ):
+                    target = self._pending_tts[-1]
+                else:
+                    ledger = self._ctx.run.submitted_unit_ledger
+                    last = next(
+                        (
+                            u
+                            for u in reversed(ledger)
+                            if u.epoch == session.epoch and u.stage0_decided is None and u.turn_id <= resolved_turn
+                        ),
+                        None,
+                    )
+                    if last is None:
+                        return
+                    target = _PendingTTSSegment(resolved_turn, last.seq)
+                    self._pending_tts.append(target)
         prev_ms = 0 if previous_sent_ms is None else max(0, int(previous_sent_ms))
         if has_audio and mark_duration_ms is not None and mark_duration_ms > prev_ms:
             if target.audio_start_ms is None:
@@ -2905,18 +2924,27 @@ class ModelChannel:
         for unit in reversed(self._ctx.run.submitted_unit_ledger):
             if unit.epoch != snapshot.epoch or (unit.stage0_decided == "listen" and not unit.silence_continuation):
                 continue
-            turn_id, audio_start_ms = unit.turn_id, unit.audio_start_ms
+            turn_id, audio_start_ms, audio_completed = unit.turn_id, unit.audio_start_ms, unit.audio_completed
             if (
                 pending is not None
                 and unit.stage0_decided is None
                 and unit.seq <= pending.through_seq
                 and unit.turn_id <= pending.turn_id
             ):
-                turn_id, audio_start_ms = pending.turn_id, pending.audio_start_ms
+                turn_id, audio_start_ms, audio_completed = (
+                    pending.turn_id,
+                    pending.audio_start_ms,
+                    pending.audio_completed,
+                )
                 pending = next(segments, None)
             if turn_id < snapshot.active_turn:
                 continue
-            if snapshot.heard(turn_id, audio_start_ms):
+            if snapshot.heard(turn_id, audio_start_ms) or (
+                snapshot.playback_owner_turn is not None
+                and turn_id < snapshot.playback_owner_turn
+                and audio_start_ms is not None
+                and audio_completed
+            ):
                 return keep_seq
             keep_seq = max(0, unit.seq - 1)
         if self._ledger_epoch != snapshot.epoch:
@@ -2924,7 +2952,11 @@ class ModelChannel:
         for boundary in reversed(self._playback_boundaries):
             if boundary.turn_id < snapshot.active_turn:
                 continue
-            if snapshot.heard(boundary.turn_id, boundary.audio_start_ms):
+            if snapshot.heard(boundary.turn_id, boundary.audio_start_ms) or (
+                snapshot.playback_owner_turn is not None
+                and boundary.turn_id < snapshot.playback_owner_turn
+                and boundary.audio_start_ms is not None
+            ):
                 break
             keep_seq = boundary.seq - 1
         return keep_seq
