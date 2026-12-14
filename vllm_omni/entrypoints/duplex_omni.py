@@ -460,10 +460,11 @@ class DuplexOmni(AsyncOmni):
 
         Returns:
             ``{"armed": bool, "dirty": bool, "sessions": list[str]}``: whether
-            a weight-sync call is in progress, whether a failed one left the
-            weights mixed, and the sorted ids of the open sessions that
-            appended data. Closing the named sessions and waiting for the
-            list to empty are the driver's job.
+            input is refused (an update session is open or a fenced call is in
+            flight), whether a failed weight update left the weights mixed, and
+            the sorted ids of the open sessions that appended data. Closing the
+            named sessions and waiting for the list to empty are the driver's
+            job.
 
         Raises:
             DuplexSessionError: ``unsupported_operation`` on the process duplex
@@ -504,22 +505,34 @@ class DuplexOmni(AsyncOmni):
             )
 
     @staticmethod
-    def _refuse_dirty(fence: DuplexWeightSyncFence, operation: str) -> None:
-        """Raise ``weight_sync_dirty`` once a weight update failed and no start has succeeded since."""
-        if fence.state()["dirty"]:
+    def _refuse_open_update(fence: DuplexWeightSyncFence, operation: str) -> None:
+        """Refuse ``operation`` while an update session is open or failed.
+
+        Raises ``weight_sync_dirty`` after a failed update write or finish,
+        else ``weight_sync_in_progress`` while an update session is open.
+        """
+        if fence.failed:
             raise DuplexSessionError(
                 f"{operation} refused: a weight update failed and the weights are mixed; "
-                f"run start_weight_update again before {operation}",
+                f"complete or restart the weight update through finish_weight_update before {operation}",
                 code="weight_sync_dirty",
+                retryable=True,
+            )
+        if fence.updating:
+            raise DuplexSessionError(
+                f"{operation} refused: a weight update is in progress; retry {operation} after finish_weight_update",
+                code="weight_sync_in_progress",
                 retryable=True,
             )
 
     async def start_weight_update(self, update_id: str | None = None) -> None:
-        """Start a weight update. The remedy for a dirty fence, so never refused for one.
+        """Start a weight update and keep input refused until ``finish_weight_update`` succeeds.
 
         Raises:
             DuplexSessionError: ``weight_sync_sessions_open`` while an open
-                session has appended data. A success clears the dirty state.
+                session has appended data. Never refused for an open or failed
+                update session: a retry is allowed and the base validates call
+                order.
         """
         fence = self._duplex_weight_sync_fence()
         if fence is None:
@@ -530,22 +543,42 @@ class DuplexOmni(AsyncOmni):
         try:
             self._refuse_sessions_open(fence, "start_weight_update")
             await super().start_weight_update(update_id)
-            fence.clear_dirty()
+            fence.begin_update()
         finally:
             fence.disarm()
 
-    async def _weight_update(
+    async def _run_weight_write(
         self,
         operation: str,
-        call: Callable[[], Awaitable[Any]],
+        call: Callable[[], Awaitable[None]],
         *,
-        marks_dirty: bool,
-    ) -> Any:
-        """Run one weight-sync call behind the fence: armed across it, refused while sessions are appending.
+        finishes: bool = False,
+    ) -> None:
+        """Run ``update_weights`` or ``finish_weight_update`` behind the fence.
 
-        A call that writes weights (``marks_dirty``) leaves the fence dirty when
-        it raises, so appends stay refused until a ``start_weight_update`` succeeds.
+        A raised error marks the fence failed; only a successful finish closes
+        the update session and clears any prior failure.
         """
+        fence = self._duplex_weight_sync_fence()
+        if fence is None:
+            self._warn_unfenced_weight_sync()
+            await call()
+            return
+        fence.arm()
+        try:
+            self._refuse_sessions_open(fence, operation)
+            try:
+                await call()
+            except BaseException:
+                fence.mark_failed()
+                raise
+            if finishes:
+                fence.end_update()
+        finally:
+            fence.disarm()
+
+    async def _run_lora_update(self, operation: str, call: Callable[[], Awaitable[bool]]) -> bool:
+        """Run ``add_lora`` or ``remove_lora`` behind the fence; refused while a weight update is open or failed."""
         fence = self._duplex_weight_sync_fence()
         if fence is None:
             self._warn_unfenced_weight_sync()
@@ -553,33 +586,28 @@ class DuplexOmni(AsyncOmni):
         fence.arm()
         try:
             self._refuse_sessions_open(fence, operation)
-            self._refuse_dirty(fence, operation)
-            try:
-                return await call()
-            except BaseException:
-                if marks_dirty:
-                    fence.mark_dirty()
-                raise
+            self._refuse_open_update(fence, operation)
+            return await call()
         finally:
             fence.disarm()
 
     async def update_weights(self, update_info: dict) -> None:
-        """Send one weight chunk; refused behind the fence, and a failure leaves it dirty."""
-        await self._weight_update("update_weights", partial(super().update_weights, update_info), marks_dirty=True)
+        """Send one weight chunk behind the fence; a failure marks the fence dirty."""
+        await self._run_weight_write("update_weights", partial(super().update_weights, update_info))
 
     async def finish_weight_update(self, weight_version: str | None = None) -> None:
-        """Finish the weight update; refused behind the fence, and a failure leaves it dirty."""
-        await self._weight_update(
-            "finish_weight_update", partial(super().finish_weight_update, weight_version), marks_dirty=True
+        """Finish the weight update behind the fence, reopening input on success; a failure marks it dirty."""
+        await self._run_weight_write(
+            "finish_weight_update", partial(super().finish_weight_update, weight_version), finishes=True
         )
 
     async def add_lora(self, lora_request: LoRARequest) -> bool:
-        """Load a LoRA adapter behind the fence; a failure leaves no dirty state."""
-        return await self._weight_update("add_lora", partial(super().add_lora, lora_request), marks_dirty=False)
+        """Load a LoRA adapter behind the fence; refused while a weight update is open or failed."""
+        return await self._run_lora_update("add_lora", partial(super().add_lora, lora_request))
 
     async def remove_lora(self, adapter_id: int) -> bool:
-        """Remove a LoRA adapter behind the fence; a failure leaves no dirty state."""
-        return await self._weight_update("remove_lora", partial(super().remove_lora, adapter_id), marks_dirty=False)
+        """Remove a LoRA adapter behind the fence; refused while a weight update is open or failed."""
+        return await self._run_lora_update("remove_lora", partial(super().remove_lora, adapter_id))
 
     # ---- session lifecycle ----
 

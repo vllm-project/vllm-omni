@@ -93,8 +93,10 @@ data samples from the weights its KV was computed under:
 6. Resume.
 
 `DuplexOmni` enforces it: steps 3 to 5 and `add_lora` / `remove_lora` raise
-`weight_sync_sessions_open` while a session that appended data is open, and new
-session input is refused with `weight_sync_in_progress` meanwhile. The fence is
+`weight_sync_sessions_open` while a session that appended data is open. Once
+`start_weight_update()` succeeds, new session input is refused with
+`weight_sync_in_progress` and `add_lora` / `remove_lora` wait until
+`finish_weight_update()` succeeds. The fence is
 in-process only, and `pause_generation` holds `generate()` but reaches no duplex
 session, so an adapter's `abort_all_requests` does not fence sessions either; see
 [Training readiness](duplex_action_capture.md#training-readiness).
@@ -114,11 +116,12 @@ meta tensors; resetting the target does not roll back model values. Stop trainin
 and recreate the rollout after a failed update. There is no automatic rollback
 or atomic commit across stages.
 
-A duplex engine keeps refusing session input with `weight_sync_in_progress` after
-a failed `update_weights` or `finish_weight_update`, and refuses the other weight
-calls with `weight_sync_dirty`, until a later `start_weight_update` succeeds.
-Nothing is rolled back: a full start, update and finish loads complete weights
-again.
+A duplex engine keeps refusing session input with `weight_sync_in_progress` —
+and refuses `add_lora` / `remove_lora` with `weight_sync_dirty` — after a failed
+`update_weights` or `finish_weight_update`, until a later `finish_weight_update`
+succeeds. A retried `start_weight_update` proceeds without reopening input;
+nothing is rolled back, so a full start, update and finish loads complete
+weights again.
 
 ## Merged adapter sessions
 

@@ -1363,19 +1363,38 @@ async def test_an_armed_fence_refuses_new_input_at_admission_and_the_session_sta
 
 
 @pytest.mark.asyncio
-async def test_a_dirty_fence_refuses_input_until_a_start_clears_it() -> None:
+async def test_a_failed_update_keeps_appends_refused_through_retried_start_until_finish() -> None:
+    """A failed chunk leaves appends refused through a retried start until finish succeeds."""
     h = await open_harness()
     try:
         fence = h.manager.weight_sync_fence
-        fence.mark_dirty()
-        events = await h.run(append_audio(event_id="evt"))
+        fence.begin_update()
+        events = await h.run(append_audio(event_id="evt-started"))
         assert [event.code for event in events] == ["weight_sync_in_progress"]
+        assert "finish_weight_update" in events[0].message
+        assert h.port.submissions == []
+        assert fence.state() == {"armed": True, "dirty": False, "sessions": []}
+
+        fence.mark_failed()
+        events = await h.run(append_audio(event_id="evt-failed"))
+        assert [event.code for event in events] == ["weight_sync_in_progress"]
+        assert "update_weights" in events[0].message
+        assert "finish_weight_update" in events[0].message
         assert "start_weight_update" in events[0].message
         assert h.port.submissions == []
-        assert fence.state() == {"armed": False, "dirty": True, "sessions": []}
-        fence.clear_dirty()
-        await h.run(append_audio(event_id="evt"))
+        assert fence.state() == {"armed": True, "dirty": True, "sessions": []}
+
+        fence.begin_update()
+        events = await h.run(append_audio(event_id="evt-retry"))
+        assert [event.code for event in events] == ["weight_sync_in_progress"]
+        assert h.port.submissions == []
+        assert fence.state() == {"armed": True, "dirty": True, "sessions": []}
+
+        fence.end_update()
+        assert fence.state() == {"armed": False, "dirty": False, "sessions": []}
+        await h.run(append_audio(event_id="evt-recovered"))
         assert len(h.port.submissions) == 1
+        assert fence.state()["sessions"] == [SESSION_ID]
     finally:
         await close_harness(h)
 

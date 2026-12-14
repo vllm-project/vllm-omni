@@ -595,6 +595,7 @@ def _patch_weight_sync_base(
     omni: DuplexOmni,
     *,
     fail: frozenset[str] = frozenset(),
+    fail_once: frozenset[str] = frozenset(),
     probe: Callable[[], bool | None] | None = None,
 ) -> dict[str, list[tuple[tuple[Any, ...], bool | None]]]:
     """Stand in for ``AsyncOmni``'s weight-sync methods: record ``(args, fence armed during the call)``."""
@@ -603,12 +604,16 @@ def _patch_weight_sync_base(
         return omni.duplex_weight_sync_state()["armed"]
 
     observe = armed if probe is None else probe
+    remaining_once = set(fail_once)
     calls: dict[str, list[tuple[tuple[Any, ...], bool | None]]] = {}
     for name in _WEIGHT_SYNC_CALLS:
 
         async def method(self: AsyncOmni, *args: Any, name: str = name) -> bool:
             calls[name].append((args, observe()))
             if name in fail:
+                raise RuntimeError("boom")
+            if name in remaining_once:
+                remaining_once.remove(name)
                 raise RuntimeError("boom")
             return True
 
@@ -686,38 +691,154 @@ async def test_only_a_failed_weight_write_leaves_the_fence_dirty(
     omni, engine = _make_omni(monkeypatch)
     _patch_weight_sync_base(monkeypatch, omni, fail=frozenset({operation}))
     try:
+        if marks_dirty:
+            await omni.start_weight_update("update-1")
         with pytest.raises(RuntimeError, match="boom"):
             await getattr(omni, operation)(*_WEIGHT_SYNC_CALLS[operation])
-        assert omni.duplex_weight_sync_state() == {"armed": False, "dirty": marks_dirty, "sessions": []}
+        assert omni.duplex_weight_sync_state() == {"armed": marks_dirty, "dirty": marks_dirty, "sessions": []}
     finally:
         omni.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_a_dirty_fence_refuses_weight_writes_and_appends_until_a_start_succeeds(monkeypatch) -> None:
-    """A failed ``finish_weight_update`` mixes the weights: writes and appends are refused; a start is the remedy."""
+async def test_open_update_session_refuses_input_and_lora_until_finish_weight_update(monkeypatch) -> None:
+    """After ``start_weight_update`` succeeds, input and LoRA stay refused until ``finish_weight_update`` succeeds."""
     omni, engine = _make_omni(monkeypatch)
-    calls = _patch_weight_sync_base(monkeypatch, omni, fail=frozenset({"finish_weight_update"}))
+    calls = _patch_weight_sync_base(monkeypatch, omni)
     try:
+        fence = engine.duplex_weight_sync_fence
+        await omni.start_weight_update("update-1")
+        assert omni.duplex_weight_sync_state() == {"armed": True, "dirty": False, "sessions": []}
+
+        for phase in ("before_chunk", "between_chunks"):
+            if phase == "between_chunks":
+                await omni.update_weights({"chunk": 0})
+                assert omni.duplex_weight_sync_state() == {"armed": True, "dirty": False, "sessions": []}
+            refusal = fence.refusal()
+            assert isinstance(refusal, DuplexWeightSyncInProgressError)
+            assert refusal.code == "weight_sync_in_progress"
+            assert "finish_weight_update" in str(refusal)
+            with pytest.raises(DuplexWeightSyncInProgressError) as excinfo:
+                fence.begin_submit("duplex-append")
+            assert excinfo.value.code == "weight_sync_in_progress"
+            assert omni.duplex_weight_sync_state()["sessions"] == []
+            for name in ("add_lora", "remove_lora"):
+                with pytest.raises(DuplexSessionError) as lora_exc:
+                    await getattr(omni, name)(*_WEIGHT_SYNC_CALLS[name])
+                assert (lora_exc.value.code, lora_exc.value.retryable) == ("weight_sync_in_progress", True)
+                assert "finish_weight_update" in str(lora_exc.value)
+
+        assert calls["add_lora"] == []
+        assert calls["remove_lora"] == []
+
+        await omni.finish_weight_update("weights-1")
+        assert omni.duplex_weight_sync_state() == {"armed": False, "dirty": False, "sessions": []}
+        assert fence.refusal() is None
+        fence.begin_submit("duplex-append")
+        fence.end_submit("duplex-append", submitted=False)
+        assert await omni.add_lora(_LORA) is True
+        assert await omni.remove_lora(7) is True
+        assert calls["add_lora"] == [((_LORA,), True)]
+        assert calls["remove_lora"] == [((7,), True)]
+    finally:
+        omni.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_failed_chunk_keeps_input_refused_through_retried_start_and_recovery_chunks_until_finish(
+    monkeypatch,
+) -> None:
+    """A failed chunk leaves input refused through retry start and recovery chunks until finish succeeds."""
+    omni, engine = _make_omni(monkeypatch)
+    calls = _patch_weight_sync_base(monkeypatch, omni, fail_once=frozenset({"update_weights"}))
+    try:
+        fence = engine.duplex_weight_sync_fence
+        await omni.start_weight_update("update-1")
         with pytest.raises(RuntimeError, match="boom"):
-            await omni.finish_weight_update()
-        for name in ("add_lora", "update_weights", "finish_weight_update", "remove_lora"):
+            await omni.update_weights({"chunk": 0})
+        assert omni.duplex_weight_sync_state() == {"armed": True, "dirty": True, "sessions": []}
+
+        def assert_input_refused() -> None:
+            refusal = fence.refusal()
+            assert isinstance(refusal, DuplexWeightSyncInProgressError)
+            assert refusal.code == "weight_sync_in_progress"
+            with pytest.raises(DuplexWeightSyncInProgressError) as excinfo:
+                fence.begin_submit("duplex-append")
+            assert isinstance(excinfo.value, DuplexInputCapacityError), "the append owner's recoverable class"
+            assert excinfo.value.code == "weight_sync_in_progress"
+            assert omni.duplex_weight_sync_state()["sessions"] == []
+
+        assert_input_refused()
+
+        await omni.start_weight_update("retry")
+        assert omni.duplex_weight_sync_state() == {"armed": True, "dirty": True, "sessions": []}
+        assert_input_refused()
+
+        await omni.update_weights({"chunk": 0})
+        assert omni.duplex_weight_sync_state() == {"armed": True, "dirty": True, "sessions": []}
+        assert_input_refused()
+
+        await omni.update_weights({"chunk": 1})
+        assert_input_refused()
+
+        await omni.finish_weight_update("weights-2")
+        assert omni.duplex_weight_sync_state() == {"armed": False, "dirty": False, "sessions": []}
+        assert fence.refusal() is None
+        fence.begin_submit("duplex-append")
+        fence.end_submit("duplex-append", submitted=True)
+        assert omni.duplex_weight_sync_state() == {"armed": False, "dirty": False, "sessions": ["duplex-append"]}
+        fence.forget("duplex-append")
+        assert len(calls["start_weight_update"]) == 2
+        assert len(calls["update_weights"]) == 3
+        assert len(calls["finish_weight_update"]) == 1
+    finally:
+        omni.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_finish_keeps_input_and_lora_refused_through_retried_start_until_finish_succeeds(
+    monkeypatch,
+) -> None:
+    """A failed ``finish_weight_update`` keeps input and LoRA refused across a retried start until finish succeeds."""
+    omni, engine = _make_omni(monkeypatch)
+    calls = _patch_weight_sync_base(monkeypatch, omni, fail_once=frozenset({"finish_weight_update"}))
+    try:
+        fence = engine.duplex_weight_sync_fence
+        await omni.start_weight_update("update-1")
+        await omni.update_weights({"chunk": 0})
+        with pytest.raises(RuntimeError, match="boom"):
+            await omni.finish_weight_update("weights-1")
+        assert omni.duplex_weight_sync_state() == {"armed": True, "dirty": True, "sessions": []}
+
+        for name in ("add_lora", "remove_lora"):
             with pytest.raises(DuplexSessionError) as excinfo:
                 await getattr(omni, name)(*_WEIGHT_SYNC_CALLS[name])
             assert (excinfo.value.code, excinfo.value.retryable) == ("weight_sync_dirty", True)
-            assert f"run start_weight_update again before {name}" in str(excinfo.value)
+            assert "finish_weight_update" in str(excinfo.value)
         with pytest.raises(DuplexWeightSyncInProgressError) as excinfo:
-            engine.duplex_weight_sync_fence.begin_submit("duplex-append")
+            fence.begin_submit("duplex-append")
         assert isinstance(excinfo.value, DuplexInputCapacityError), "the append owner's recoverable class"
-        assert "start_weight_update" in str(excinfo.value)
-        assert calls["finish_weight_update"] == [((None,), True)]
-        assert all(calls[name] == [] for name in calls if name != "finish_weight_update")
+        assert "finish_weight_update" in str(excinfo.value)
+        assert calls["add_lora"] == []
+        assert calls["remove_lora"] == []
 
         await omni.start_weight_update("retry")
+        assert omni.duplex_weight_sync_state() == {"armed": True, "dirty": True, "sessions": []}
+        with pytest.raises(DuplexWeightSyncInProgressError) as excinfo:
+            fence.begin_submit("duplex-append")
+        assert excinfo.value.code == "weight_sync_in_progress"
+        for name in ("add_lora", "remove_lora"):
+            with pytest.raises(DuplexSessionError) as lora_exc:
+                await getattr(omni, name)(*_WEIGHT_SYNC_CALLS[name])
+            assert (lora_exc.value.code, lora_exc.value.retryable) == ("weight_sync_dirty", True)
+
+        await omni.update_weights({"chunk": 0})
+        await omni.finish_weight_update("weights-2")
         assert omni.duplex_weight_sync_state() == {"armed": False, "dirty": False, "sessions": []}
-        engine.duplex_weight_sync_fence.begin_submit("duplex-append")
-        engine.duplex_weight_sync_fence.end_submit("duplex-append", submitted=False)
+        fence.begin_submit("duplex-append")
+        fence.end_submit("duplex-append", submitted=False)
         assert await omni.add_lora(_LORA) is True
+        assert await omni.remove_lora(7) is True
     finally:
         omni.shutdown()
 
@@ -731,10 +852,12 @@ async def test_duplex_weight_sync_state_reads_the_fence(monkeypatch) -> None:
         _appending(engine, "duplex-b")
         fence.begin_submit("duplex-a")
         fence.arm()
-        fence.mark_dirty()
+        fence.begin_update()
+        fence.mark_failed()
         assert omni.duplex_weight_sync_state() == {"armed": True, "dirty": True, "sessions": ["duplex-a", "duplex-b"]}
         fence.disarm()
-        fence.clear_dirty()
+        assert omni.duplex_weight_sync_state() == {"armed": True, "dirty": True, "sessions": ["duplex-a", "duplex-b"]}
+        fence.end_update()
         fence.end_submit("duplex-a", submitted=False)
         fence.forget("duplex-b")
         assert omni.duplex_weight_sync_state() == {"armed": False, "dirty": False, "sessions": []}

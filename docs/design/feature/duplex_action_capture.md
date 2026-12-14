@@ -248,19 +248,24 @@ same critical section as its gate check. An append that passed the gate before
 the fence armed is therefore counted when the arming call reads the fence, and
 one that arrives after is refused.
 
-`armed` is set at the entry and cleared at the exit of every fenced call,
-whether it raised or not; overlapping calls hold it until the last one exits.
-`dirty` is set when `update_weights` or `finish_weight_update` raises, since
-the weights may then be mixed, and cleared only by a later `start_weight_update`
-that succeeds. That is why `start_weight_update` is never refused for a dirty
-fence: it is the remedy. A failed `start_weight_update`, `add_lora` or
-`remove_lora` disarms and leaves `dirty` as it was.
+A fenced call holds the per-call arm from entry to exit, whether it raised or
+not; overlapping calls hold it until the last one exits. A successful
+`start_weight_update` opens an update session that keeps input refused until a
+successful `finish_weight_update` closes it, including between chunks. When
+`update_weights` or `finish_weight_update` raises, the update session stays
+open and `dirty` is set because weights may be mixed; `start_weight_update` (a
+retry), `update_weights` and `finish_weight_update` proceed so recovery can
+complete (the base validates call order), and only a successful
+`finish_weight_update` closes the session and clears `dirty`. `add_lora` and
+`remove_lora` wait for `finish_weight_update`: they are refused while an update
+session is open or `dirty`. A failed `start_weight_update`, `add_lora` or
+`remove_lora` disarms and leaves the update session and `dirty` as they were.
 
 | Code | Class | Raised when |
 | --- | --- | --- |
 | `weight_sync_sessions_open` | `invalid_request_error` | A fenced entry point runs while a session is appending. `DuplexSessionError`, `retryable=True`, naming the sorted session ids. |
-| `weight_sync_dirty` | `invalid_request_error` | `update_weights`, `finish_weight_update`, `add_lora` or `remove_lora` runs after an update failed and before a start succeeded. `DuplexSessionError`, `retryable=True`, naming the remedy. |
-| `weight_sync_in_progress` | `rate_limit_error` | An audio or text append, a commit or `response.create` arrives while the fence is armed or dirty. An `error` with `retryable=True`; the session stays open and the client sends the input again after `finish_weight_update`. |
+| `weight_sync_dirty` | `invalid_request_error` | `add_lora` or `remove_lora` runs after an update failed and before `finish_weight_update` succeeds. `DuplexSessionError`, `retryable=True`, naming the remedy. |
+| `weight_sync_in_progress` | `rate_limit_error` | An audio or text append, a commit or `response.create` arrives while an update session is open, a fenced call is in flight, or an update failed (an `error` with `retryable=True`; the session stays open and the client sends the input again after `finish_weight_update`); or `add_lora` / `remove_lora` runs while an update session is open (`DuplexSessionError`, `retryable=True`). |
 
 Input is refused at admission like `input_backpressure`, with the client's
 event id; an input-clocked session acknowledges it as `rejected` with that
@@ -272,9 +277,10 @@ drain and the resend cannot double it.
 The fence is in-process only. `ProcessDuplexEngineClient` has no reachable
 manager, so on that backend the fenced calls proceed unfenced and log one
 warning per process naming the backend. `DuplexOmni.duplex_weight_sync_state()`
-returns `{"armed": bool, "dirty": bool, "sessions": list[str]}`: whether a
-fenced call is in progress, whether an update failed, and the sorted ids of
-the appending sessions. It is a check a driver consults before opening
+returns `{"armed": bool, "dirty": bool, "sessions": list[str]}`: whether input
+is refused (an update session is open or a fenced call is in flight), whether
+an update failed and has not yet finished cleanly, and the sorted ids of the
+appending sessions. It is a check a driver consults before opening
 episodes or before a sync, not a quiesce: closing the named sessions and
 waiting for the list to empty are the driver's job. On the process backend it
 raises `unsupported_operation`. `pause_generation` holds `generate()` but no
@@ -425,13 +431,15 @@ generator map is the sampling metadata's own.
   mid-response returns the partial set, a multi-turn episode spills and drains
   every set in order, the cancel and interruption funnels own their statuses,
   admission rejection, `session.update` immutability; the weight-sync fence
-  counts a submit in flight, refuses input while armed or dirty, drops an
+  counts a submit in flight, refuses input across an update session and after
+  a failed chunk through a retried start until finish succeeds, drops an
   append that met the gate at its submit and forgets a closed session, with
   capture on or off.
 - `tests/entrypoints/test_duplex_omni.py`: the fenced entry points refuse over
-  an appending session and forward to `AsyncOmni` with the fence armed, a
-  failed weight write leaves the fence dirty until a start succeeds, the
-  process backend proceeds unfenced with one warning.
+  an appending session and forward to `AsyncOmni` with the fence armed, input
+  and LoRA calls are refused from `start_weight_update` until
+  `finish_weight_update` succeeds (including across a failed chunk or finish
+  and a retried start), the process backend proceeds unfenced with one warning.
 - Scheduler forwarding, including a capture-only step and a step the model would
   otherwise withhold: `tests/core/sched/test_omni_ar_scheduler_fast_decode.py`
   and `tests/core/sched/test_omni_generation_scheduler_update_session.py`.
