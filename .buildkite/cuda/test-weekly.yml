@@ -940,7 +940,7 @@ steps:
             --run-level "full_model"
         mirror_hardwares: l4_1
 
-      - label: "E2E · online_serving/minimax_h3"
+      - label: "Diffusion · MiniMax-H3 Latent Upscale and Refine"
         source_file_dependencies: diffusion_minimax_h3_function
         timeout_in_minutes: 180
         commands:
