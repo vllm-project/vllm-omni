@@ -466,6 +466,7 @@ class TestStageConfigFactory:
     @pytest.mark.parametrize(
         "model_class_name",
         [
+            "ABotWorldCausalPipeline",
             "MiniMaxH3Pipeline",
             "WanPipeline",
             "LTX2Pipeline",

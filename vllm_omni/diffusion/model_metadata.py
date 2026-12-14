@@ -233,6 +233,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         final_output_type="video",
         additional_output_types=("image",),
     ),
+    "ABotWorldCausalPipeline": DiffusionModelMetadata(final_output_type="video"),
     # World requires causal multi-frame blocks and does not support Video's T2I mode.
     "LingBotWorldCausalDMDPipeline": DiffusionModelMetadata(final_output_type="video"),
     "LongCatVideoAvatarPipeline": DiffusionModelMetadata(final_output_type="video"),
