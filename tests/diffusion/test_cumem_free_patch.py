@@ -211,8 +211,9 @@ def test_patch_installation_is_idempotent(allocator, allocator_api):
     assert getattr(owner, prefix + "unmap_and_release") is unmap
 
 
-@pytest.mark.parametrize("allocator_api", ["native"], indirect=True)
-def test_native_trim_preserves_swept_handle(allocator, mocker):
+def test_native_trim_preserves_swept_handle(allocator, mocker, request):
+    if request.node.callspec.params["allocator_api"] != "native":
+        pytest.skip("This case exercises the installed allocator API")
     allocator, is_rocm = allocator
     allocator.pointer_to_data[PTR] = AllocationData(HANDLE, "weights")
     pool = mocker.Mock(spec=omni_patch.torch.cuda.memory.MemPool)
