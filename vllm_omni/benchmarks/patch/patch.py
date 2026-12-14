@@ -3357,6 +3357,15 @@ async def async_request_openai_audio_speech(
                             "Audio stream returned an unparsable WAV header "
                             f"(Content-Type={response.headers.get('Content-Type')!r})"
                         )
+                    if (
+                        wav_accounting.data_declared != _WAV_STREAM_SIZE_PLACEHOLDER
+                        and wav_accounting.data_bytes != wav_accounting.data_declared
+                    ):
+                        raise ValueError(
+                            "Audio stream ended before delivering the declared data size "
+                            f"(declared {wav_accounting.data_declared} bytes, received "
+                            f"{wav_accounting.data_bytes}; Content-Type={response.headers.get('Content-Type')!r})"
+                        )
                     sample_rate = wav_accounting.sample_rate
                     channels = wav_accounting.channels
                     sample_width = wav_accounting.sample_width
@@ -4856,8 +4865,8 @@ async def benchmark(
             if pbar is not None:
                 pbar.close()
 
-    benchmark_duration = time.perf_counter() - benchmark_start_time
-    benchmark_end_time = datetime.now().isoformat()
+        benchmark_duration = time.perf_counter() - benchmark_start_time
+        benchmark_end_time = datetime.now().isoformat()
 
     await _await_pending_audio_saves()
 

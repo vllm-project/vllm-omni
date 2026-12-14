@@ -1483,7 +1483,9 @@ async def test_wav_with_a_trailing_partial_frame_is_rejected(mocker: MockerFixtu
         wav_file.setsampwidth(2)
         wav_file.setframerate(48000)
         wav_file.writeframes(_pcm_s16le_sine(0.5, 0.25))
-    wav_bytes = buf.getvalue()[:49]
+    header = bytearray(buf.getvalue()[:44])
+    header[40:44] = (5).to_bytes(4, "little")
+    wav_bytes = bytes(header) + b"\x00\x01\x00\x02\x00"
 
     mock_session = mocker.AsyncMock()
     mock_session.post = mocker.MagicMock(return_value=MockResponse(200, [wav_bytes[:64], wav_bytes[64:]]))
@@ -1556,6 +1558,8 @@ async def test_export_off_wav_accounting_matches_export_on(mocker: MockerFixture
 
 @pytest.mark.asyncio
 async def test_export_off_rejects_header_only_and_partial_frame_streams(mocker: MockerFixture, monkeypatch):
+    from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
+
     monkeypatch.delenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", raising=False)
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wav_file:
@@ -1573,10 +1577,19 @@ async def test_export_off_rejects_header_only_and_partial_frame_streams(mocker: 
         prompt_len=10,
         output_len=20,
     )
+    odd_declared = bytearray(final_wav[:44])
+    odd_declared[40:44] = (5).to_bytes(4, "little")
+    odd_declared = bytes(odd_declared) + b"\x00\x01\x00\x02\x00"
     for name, wav_bytes, match in (
-        ("header-only", final_wav[:44], "no complete PCM frame"),
-        ("one-byte", final_wav[:45], "no complete PCM frame"),
-        ("partial-frame", final_wav[:49], "incomplete final PCM frame"),
+        ("finalized-header-only", final_wav[:44], "ended before delivering the declared data size"),
+        ("finalized-one-byte", final_wav[:45], "ended before delivering the declared data size"),
+        ("finalized-truncated", final_wav[:49], "ended before delivering the declared data size"),
+        ("partial-frame", odd_declared, "incomplete final PCM frame"),
+        (
+            "placeholder-header-only",
+            _create_wav_header(48000, 1, 16)[:44],
+            "no complete PCM frame",
+        ),
     ):
         mock_session = mocker.AsyncMock()
         mock_session.post = mocker.MagicMock(return_value=MockResponse(200, [wav_bytes]))
