@@ -1275,6 +1275,7 @@ def test_sp_attention_padding_metadata(
 
     assert output.shape == (1, 2, 8)
     metadata = recording_attention.metadata
+    assert metadata is not None
     assert metadata.ulysses_suffix_padding == (0 if sparse else suffix)
     assert metadata.extra == {"protected_kv_prefix": 3, "ulysses_sp_padding": padding if sparse else 0}
     if padding and not suffix and not sparse:
@@ -1297,6 +1298,7 @@ def test_ulysses_suffix_padding_matches_unpadded_attention(monkeypatch: pytest.M
 
     strategy = SimpleNamespace(
         name="ulysses",
+        enabled=True,
         pre_attention=lambda q, k, v, md: (q, k, v, md, None),
         post_attention=lambda output, ctx: output,
     )
