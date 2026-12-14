@@ -15,16 +15,19 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 @pytest.mark.parametrize(
-    ("flag", "cached", "expected"),
+    ("flag", "entry_state", "expected"),
     [
-        (None, False, "stock"),
-        (None, True, "stock"),
-        (False, False, "eager"),
-        (True, False, "stock"),
+        (None, "missing", "stock"),
+        (None, "captured", "stock"),
+        (None, "uncaptured", "stock"),
+        (False, "missing", "eager"),
+        (False, "uncaptured", "eager"),
+        (False, "captured", "stock"),
+        (True, "missing", "stock"),
+        (True, "uncaptured", "stock"),
     ],
 )
-def test_static_shape_wrapper_capture_dispatch(monkeypatch, flag, cached, expected):
-    """Keep the legacy eager guard and delegate when vLLM removes its flag."""
+def test_static_shape_wrapper_capture_dispatch(monkeypatch, flag, entry_state, expected):
     if flag is None:
         monkeypatch.delattr(monitor, "cudagraph_capturing_enabled", raising=False)
     else:
@@ -34,7 +37,10 @@ def test_static_shape_wrapper_capture_dispatch(monkeypatch, flag, cached, expect
         def __init__(self) -> None:
             self.runtime_mode = "piecewise"
             self.runnable = Mock(return_value="eager")
-            self.concrete_aclgraph_entries = {"batch": Mock(aclgraph=object())} if cached else {}
+            self.concrete_aclgraph_entries = {}
+            if entry_state != "missing":
+                graph = object() if entry_state == "captured" else None
+                self.concrete_aclgraph_entries["batch"] = Mock(aclgraph=graph)
 
         def __call__(self):
             return "stock"
@@ -53,3 +59,7 @@ def test_static_shape_wrapper_capture_dispatch(monkeypatch, flag, cached, expect
     static_shape_decode.install_into_ascend_aclgraph()
 
     assert wrapper() == expected
+    if expected == "eager":
+        wrapper.runnable.assert_called_once_with()
+    else:
+        wrapper.runnable.assert_not_called()
