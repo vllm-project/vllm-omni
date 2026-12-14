@@ -963,6 +963,7 @@
         "random_mm_limit_mm_per_prompt": {"video": 1},
         "random_mm_bucket_config": {"(480, 832, 150)": 1.0},
         "extra_body": {
+          "poll_timeout_s": 1800,
           "width": 1344,
           "height": 768,
           "num_inference_steps": 50,
