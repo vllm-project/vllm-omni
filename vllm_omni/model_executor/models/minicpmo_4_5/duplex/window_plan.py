@@ -157,14 +157,13 @@ class PositionReanchor:
     """A renumbering of the retained tail, and the rotation it implies.
 
     Attributes:
-        delta: Positions subtracted from every retained token at or after
-            ``moved_from``. A multiple of ``block_size``, which is what lets the
-            tail keep the physical slots it is already written in: the block
-            table loses its gap entries, so logical index ``j`` becomes
-            ``j - delta / block_size``, and ``block_table[j']`` still names the
-            page that holds the row.
-        moved_from: First absolute position that moves.
-        sink_blocks: Table prefix that stays where it is.
+        delta: Total tokens removed. Basic trimming removes whole blocks
+            by updating the block table. Dual-span trimming moves individual
+            KV rows without changing the table, so the count need not be
+            block-aligned.
+        moved_from: Start of the tail shifted by the full delta. Earlier
+            retained spans shift only by the gaps preceding them.
+        sink_blocks: Table prefix that stays in place for a basic trim.
     """
 
     delta: int

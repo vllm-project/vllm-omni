@@ -118,6 +118,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, ManagerConfig
 
@@ -891,7 +892,11 @@ class MiniCPMO45SchedulerWindowPolicy:
         window = runtime.get("duplex_window_config")
         if not isinstance(window, dict):
             return None
-        dual = window.get("basic_dual_span") and window.get("sliding_window_mode") == "basic"
+        dual = (
+            window.get("basic_dual_span")
+            and window.get("sliding_window_mode") == "basic"
+            and current_platform.is_cuda()
+        )
         if plan is None and not dual:
             return None
 

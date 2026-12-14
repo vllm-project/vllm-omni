@@ -1546,8 +1546,11 @@ def test_flattened_layout_preflight_preserves_storage():
 
 
 def test_dual_span_preserves_the_same_units_on_scheduler_and_worker(monkeypatch):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import window_kv
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import MiniCPMO45DuplexWindowConfig
 
+    platform = SimpleNamespace(is_cuda=lambda: True)
+    monkeypatch.setattr(window_kv, "current_platform", platform)
     cfg = MiniCPMO45DuplexWindowConfig.from_mapping({"basic_dual_span": True}).as_dict()
     units = [{"length": 100, "input_seq": i, "score": float(i in (5, 6, 7, 15, 16, 17))} for i in range(80)]
     prefix = 16
@@ -1588,6 +1591,10 @@ def test_dual_span_preserves_the_same_units_on_scheduler_and_worker(monkeypatch)
     assert "stage0_reanchor" not in duplex
     assert session.num_computed_tokens == size - 2
     pages[0].ref_cnt = 1
+    platform.is_cuda = lambda: False
+    assert policy.apply_session_window(scheduler, session, update) is None
+    assert "stage0_reanchor" not in duplex
+    platform.is_cuda = lambda: True
     plan = policy.apply_session_window(scheduler, session, update)
     assert plan is not None
     command = duplex["stage0_reanchor"]
@@ -1683,3 +1690,24 @@ def test_dual_span_extends_opening_only_before_any_units_are_removed(monkeypatch
     gaps = _aligned_span_gaps(None, units, prefix=0, computed=8000, projected=8100, low=6000, block_size=1)
     expected = [(500, 2900)] if first_trim else [(0, 100), (500, 900), (1300, 2100)]
     assert gaps == expected
+
+
+def test_span_observation_preserves_the_other_modality_on_decode_failure():
+    from base64 import b64encode
+    from io import BytesIO
+    from struct import pack
+
+    from PIL import Image
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import _span_observation
+
+    payload = {"format": "pcm_f32le", "sample_rate_hz": 16000}
+    audio = b64encode(pack("<f", 0.5) * 320).decode()
+    assert _span_observation({**payload, "video_frames": ["!"], "audio": audio}) == (b"", 0.25)
+
+    image = BytesIO()
+    Image.new("RGB", (16, 16), "red").save(image, format="PNG")
+    frame = b64encode(image.getvalue()).decode()
+    observed, energy = _span_observation({**payload, "video_frames": [frame], "audio": "!"})
+    assert observed == bytes([255, 0, 0]) * 256
+    assert energy == 0.0
