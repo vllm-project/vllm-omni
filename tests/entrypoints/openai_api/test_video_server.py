@@ -2957,6 +2957,47 @@ def test_invalid_size_parse_returns_422(test_client):
     assert body["detail"][0]["input"] == "640x"
 
 
+@pytest.mark.parametrize("size", ["0x0", "0x720", "1280x0", "1000000x720", "1280x1000000"])
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+def test_zero_or_oversized_video_dimension_returns_422(test_client, endpoint, size):
+    """Zero sides and dimensions above 6 digits are client errors, not HTTP 500."""
+    response = test_client.post(endpoint, data={"prompt": "bad size", "size": size})
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"][0]
+    assert detail["loc"] == ["body", "size"]
+    assert detail["type"] == "string_pattern_mismatch"
+    assert detail["input"] == size
+
+
+@pytest.mark.parametrize("seconds", ["1" + "0" * 309, "10000000"])
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+def test_overflowing_video_seconds_returns_422(test_client, endpoint, seconds):
+    """Digit strings that overflow float(seconds) * fps fail request validation."""
+    response = test_client.post(endpoint, data={"prompt": "bad seconds", "seconds": seconds})
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"][0]
+    assert detail["loc"] == ["body", "seconds"]
+    assert detail["type"] == "string_pattern_mismatch"
+    assert detail["input"] == seconds
+
+
+@pytest.mark.parametrize(
+    ("size", "seconds", "width", "height", "num_frames"),
+    [
+        ("1280x720", "4", 1280, 720, 96),
+        ("1920x1080", "12", 1920, 1080, 288),
+        ("2560x1440", "300", 2560, 1440, 7200),
+        ("1344x768", "5", 1344, 768, 120),
+        ("4096x4096", "8", 4096, 4096, 192),
+        ("999999x999999", "9999999", 999999, 999999, 239_999_976),
+    ],
+)
+def test_documented_video_size_and_duration_remain_valid(size, seconds, width, height, num_frames):
+    request = VideoGenerationRequest(prompt="control", size=size, seconds=seconds)
+    params = request.resolve_video_params()
+    assert (params.width, params.height, params.num_frames) == (width, height, num_frames)
+
+
 def test_rejects_input_reference_and_image_reference_together(test_client):
     response = test_client.post(
         "/v1/videos",

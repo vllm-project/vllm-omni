@@ -33,8 +33,12 @@ class VideoGenerationStatus(str, Enum):
     FAILED = "failed"
 
 
-SizeStr = Annotated[str, StringConstraints(pattern=r"^\d+x\d+$")]
-SecondStr = Annotated[str, StringConstraints(pattern=r"^[1-9]\d*$")]
+# Each side is 1..999999. Documented canvases such as 1280x720, 1920x1080,
+# 2560x1440, and 4096x4096 fit, and a zero side is rejected before parse_size.
+# Seconds are 1..9999999, which covers documented clips (including 300s chains)
+# and stops digit strings that overflow float(seconds) * fps.
+SizeStr = Annotated[str, StringConstraints(pattern=r"^[1-9]\d{0,5}x[1-9]\d{0,5}$")]
+SecondStr = Annotated[str, StringConstraints(pattern=r"^[1-9]\d{0,6}$")]
 DEFAULT_FPS = 24
 
 
