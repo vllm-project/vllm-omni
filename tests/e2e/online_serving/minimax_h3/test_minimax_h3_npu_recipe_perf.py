@@ -24,11 +24,24 @@ from tests.helpers.media import generate_synthetic_image
 from tests.helpers.runtime import OmniServer
 
 from ._common import assert_h3_video, post_sync
+from ._npu_observe import observe
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 HARDWARE = [
-    pytest.param(chip, cards, id=f"{chip}-{cards}card", marks=hardware_marks(res={"npu": chip}, num_cards=cards))
-    for chip, cards in itertools.product(("A5",), (4, 8))
+    pytest.param(
+        chip,
+        cards,
+        dlo,
+        id=f"{chip}-{cards}card-dlo-{'on' if dlo else 'off'}",
+        marks=hardware_marks(res={"npu": chip}, num_cards=cards),
+    )
+    for chip, cards, dlo in (
+        ("A3", 4, True),
+        ("A3", 8, True),
+        ("A5", 4, True),
+        ("A5", 8, True),
+        ("A5", 8, False),
+    )
 ]
 SIZES = [(832, 480), (1344, 768)]
 PROMPT = "A small boat rocks gently as waves lap against a wooden dock. Include the sound of the waves."
@@ -115,10 +128,24 @@ def video_reference(tmp_path_factory):
     return [("input_references", (video.name, video.read_bytes(), "video/mp4"))]
 
 
-@pytest.mark.parametrize(("chip", "cards"), HARDWARE)
+@pytest.fixture
+def telemetry(chip, cards, dlo, task, mode, monkeypatch):
+    monkeypatch.setenv("VLLM_OMNI_VIDEO_SYNC_TIMEOUT", "3600")
+    monkeypatch.setenv("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True")
+    if chip == "A3":
+        monkeypatch.setenv("MINDIE_SD_FA_TYPE", "ascend_laser_attention")
+
+    artifacts = Path("h3-npu-perf")
+    artifacts.mkdir(exist_ok=True)
+    path = artifacts / f"{chip}-{cards}card-{task}-{mode}-dlo-{'on' if dlo else 'off'}.jsonl"
+    with observe(path, chip=chip, cards=cards, task=task, mode=mode, dlo=dlo):
+        yield path
+
+
+@pytest.mark.parametrize(("chip", "cards", "dlo"), HARDWARE)
 @pytest.mark.parametrize("task", ["t2va", "ref2va"])
 @pytest.mark.parametrize("mode", ["lossless", "lightx2v"])
-def test_minimax_h3_npu_recipe_perf(chip, cards, task, mode, request, monkeypatch):
+def test_minimax_h3_npu_recipe_perf(chip, cards, dlo, task, mode, request, telemetry):
     partition = "FL2VA" if task == "t2va" else "Ref2VA"
     model = (
         os.environ.get(f"VLLM_TEST_MINIMAX_H3_{partition.upper()}_MODEL")
@@ -144,7 +171,6 @@ def test_minimax_h3_npu_recipe_perf(chip, cards, task, mode, request, monkeypatc
         "--vae-use-tiling",
         "--vae-patch-parallel-size",
         count,
-        "--enable-distributed-layerwise-offload",
         "--diffusion-attention-backend",
         "FLASH_ATTN",
         "--enable-diffusion-pipeline-profiler",
@@ -153,11 +179,9 @@ def test_minimax_h3_npu_recipe_perf(chip, cards, task, mode, request, monkeypatc
         "--init-timeout",
         str(MODEL_INIT_TIMEOUT_S),
     ]
-    monkeypatch.setenv("VLLM_OMNI_VIDEO_SYNC_TIMEOUT", "3600")
-    monkeypatch.setenv("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True")
+    if dlo:
+        serve_args.append("--enable-distributed-layerwise-offload")
 
-    artifacts = Path("h3-npu-perf")
-    artifacts.mkdir(exist_ok=True)
     steps, shift = (8, 6) if mode == "lightx2v" else (50, 12)
     adapter = None
     if mode == "lightx2v":
@@ -182,7 +206,8 @@ def test_minimax_h3_npu_recipe_perf(chip, cards, task, mode, request, monkeypatc
                     request,
                     client,
                     startup_error,
-                    artifacts,
+                    telemetry,
+                    dlo,
                     chip,
                     cards,
                     task,
@@ -206,7 +231,8 @@ def run_case(
     request,
     client,
     startup_error,
-    artifacts,
+    telemetry,
+    dlo,
     chip,
     cards,
     task,
@@ -224,6 +250,8 @@ def run_case(
     result = {
         "chip": chip,
         "cards": cards,
+        "dlo": dlo,
+        "telemetry": telemetry.name,
         "task": task,
         "reference": reference,
         "mode": mode,
@@ -243,8 +271,7 @@ def run_case(
         "samples_s": [],
         "status": "failed",
     }
-    workload = f"{task}-{reference}" if reference else task
-    case = f"{chip}-{cards}card-{workload}-{height}p-{mode}"
+    case = f"{telemetry.stem}-{reference or task}-{height}p"
     try:
         if startup_error is not None:
             raise RuntimeError(f"Shared server startup failed: {startup_error}") from startup_error
@@ -291,4 +318,4 @@ def run_case(
         raise
     finally:
         print(f"H3_NPU_PERF {json.dumps(result)}", flush=True)
-        (artifacts / f"{case}.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        telemetry.with_name(f"{case}.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
