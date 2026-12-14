@@ -143,16 +143,21 @@ talker_dspark_params = [
             stage_config_path=modify_stage_config(
                 get_deploy_config_path("minicpmo_4_5_turn.yaml"),
                 updates={
-                    # The resolved CUDA stage list places the Talker at index 1.
-                    "platforms.cuda.stages.1.async_scheduling": True,
-                    "platforms.cuda.stages.1.default_sampling_params.stop_token_ids": [],
-                    "platforms.cuda.stages.1.speculative_config": {
-                        "method": "dspark",
-                        "model": str(_TALKER_DRAFT_DIR),
-                        "num_speculative_tokens": 7,
-                        "draft_sample_method": "probabilistic",
+                    # Stage 1 is the Talker. Set the draft on the shared stage, not a
+                    # platform overlay, so every platform's Talker verifies drafts.
+                    "stages": {
+                        0: {"default_sampling_params.max_tokens": 64},
+                        1: {
+                            "async_scheduling": True,
+                            "default_sampling_params.stop_token_ids": [],
+                            "speculative_config": {
+                                "method": "dspark",
+                                "model": str(_TALKER_DRAFT_DIR),
+                                "num_speculative_tokens": 7,
+                                "draft_sample_method": "probabilistic",
+                            },
+                        },
                     },
-                    "stages": {0: {"default_sampling_params.max_tokens": 64}},
                 },
             ),
             use_stage_cli=False,
@@ -423,7 +428,7 @@ def test_text_to_text_001(omni_server, openai_client) -> None:
 
 @pytest.mark.advanced_model
 @pytest.mark.omni
-@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.usefixtures("minicpmo_talker_draft")
 @pytest.mark.parametrize("omni_server", talker_dspark_params, indirect=True)
 def test_text_to_audio_talker_dspark(omni_server, openai_client) -> None:
