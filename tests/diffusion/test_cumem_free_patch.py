@@ -8,8 +8,6 @@ block through ``_python_free_callback``. Blocks already swept by
 C extension can release, instead of raising and poisoning later frees.
 """
 
-from types import SimpleNamespace
-
 import pytest
 from vllm.device_allocator import AllocationData
 from vllm.device_allocator import cumem as cumem_module
@@ -214,10 +212,11 @@ def test_patch_installation_is_idempotent(allocator, allocator_api):
 
 
 @pytest.mark.parametrize("allocator_api", ["native"], indirect=True)
-def test_native_trim_preserves_swept_handle(allocator):
+def test_native_trim_preserves_swept_handle(allocator, mocker):
     allocator, is_rocm = allocator
     allocator.pointer_to_data[PTR] = AllocationData(HANDLE, "weights")
-    pool = SimpleNamespace(snapshot=lambda: [{"address": PTR, "allocated_size": 0}])
+    pool = mocker.Mock(spec=omni_patch.torch.cuda.memory.MemPool)
+    pool.snapshot.return_value = [{"address": PTR, "allocated_size": 0}]
 
     allocator._trim(pool)
 
