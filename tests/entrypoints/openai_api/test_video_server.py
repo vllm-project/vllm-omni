@@ -813,6 +813,37 @@ def test_client():
         yield client
 
 
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+@pytest.mark.parametrize("typed_stage", [False, True], ids=["legacy", "typed"])
+@pytest.mark.parametrize("step_execution", [False, True], ids=["offline", "realtime"])
+def test_vidu_s3_rejects_http_video_generation(
+    endpoint, typed_stage, step_execution, test_client, mocker: MockerFixture
+):
+    from vllm_omni.config.config_factory import StageConfigFactory
+
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "ViduS3Pipeline"
+    options = {
+        "model_class_name": "ViduS3Pipeline",
+        "step_execution": step_execution,
+        "streaming_output": step_execution,
+    }
+    engine.stage_configs = (
+        list(StageConfigFactory.create_typed_default_diffusion("test-model", options).stage_configs)
+        if typed_stage
+        else StageConfigFactory.create_default_diffusion(options)
+    )
+    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"encoded-video")
+
+    response = test_client.post(endpoint, data={"prompt": "A person speaking."})
+
+    assert response.status_code == 400
+    assert (
+        response.json()["detail"] == "Vidu S3 does not support HTTP /v1/videos; use /v1/realtime/video or offline Omni."
+    )
+    assert engine.captured_prompt is None
+
+
 def _make_test_image_bytes(size=(64, 64)) -> bytes:
     image = Image.new("RGB", size, color="blue")
     buf = io.BytesIO()

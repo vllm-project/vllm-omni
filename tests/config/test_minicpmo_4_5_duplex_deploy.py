@@ -75,7 +75,7 @@ def test_duplex_cuda_profile(monkeypatch, deploy_name) -> None:
     assert [s.yaml_engine_args["async_chunk"] for s in stages] == [True, True, True]
     assert stages[0].yaml_engine_args["async_scheduling"] is True
     # K-step books its span with the synchronous runner contract.
-    assert stages[1].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 15
+    assert stages[1].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 24
     assert stages[1].yaml_engine_args["async_scheduling"] is False
     assert stages[2].yaml_engine_args.get("async_scheduling") is not False
     assert [s.yaml_engine_args["max_num_seqs"] for s in stages] == [64, 64, 64]
@@ -234,6 +234,56 @@ def test_turn_cuda_stage_settings(tmp_path, monkeypatch, pipeline, custom):
     assert config.stage_by_id(1).model_config.hf_overrides == talker_hf
 
 
+@pytest.mark.parametrize("suffix", ["", "_turn"])
+def test_sage_keeps_cuda_speech_defaults(monkeypatch, suffix):
+    _, stages = _resolve_stages(monkeypatch, "cuda", f"sage_interaction{suffix}.yaml")
+    assert stages[0].yaml_engine_args["enable_prefix_caching"] is False
+
+
+def test_live_deploy_disables_thinker_speculation(monkeypatch) -> None:
+    config, stages = _resolve_stages(monkeypatch, "cuda", "minicpmo_4_5_live.yaml")
+    assert config.live_session_config is not None
+    assert stages[0].yaml_engine_args.get("speculative_config") is None
+    # The inherited duplex profile's 8 GiB pool cannot hold 8 x 16,384-token
+    # Live sessions (~18 GiB at 144 KiB/token).
+    assert stages[0].yaml_engine_args["kv_cache_memory_bytes"] == 20 * 1024**3
+    # Only the Thinker's speculation is disabled; Stage 1 keeps the inherited
+    # duplex profile's Talker speculation, whatever upstream sets it to.
+    _, duplex_stages = _resolve_stages(monkeypatch, "cuda", _DEPLOY)
+    assert stages[1].yaml_engine_args["speculative_config"] == duplex_stages[1].yaml_engine_args["speculative_config"]
+    # Live resumable requests cross MRv2 receivers, so every stage keeps the
+    # pipeline's native streaming-session declaration.
+    assert all(stage.yaml_engine_args["supports_duplex_mrv2"] for stage in stages)
+    # Live unit audio reaches the Thinker through the resumable-request hook,
+    # which MRv2 only runs for stages that declare the Live deployment.
+    assert [stage.yaml_engine_args["supports_live_sessions"] for stage in stages] == [True, True, True]
+    structured = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, user_deploy_config=config)
+    assert all(stage.model_config.supports_duplex_mrv2 for stage in structured.stage_configs)
+    assert all(stage.model_config.supports_live_sessions for stage in structured.stage_configs)
+
+
+def test_live_deploy_npu_clears_talker_kstep(monkeypatch) -> None:
+    # The NPU Talker's K-step frame loop only runs in duplex sessions; Live
+    # uses turn sessions and the model refuses to load that combination.
+    config, stages = _resolve_stages(monkeypatch, "npu", "minicpmo_4_5_live.yaml")
+    assert config.session_mode == "turn"
+    assert stages[0].yaml_engine_args.get("speculative_config") is None
+    assert stages[1].yaml_engine_args.get("speculative_config") is None
+    # K-step's stop marker (1) is an ordinary codec id for the one-frame head;
+    # only the pipeline's codec EOS may stop a Live unit.
+    assert stages[1].yaml_extras["default_sampling_params"]["stop_token_ids"] == [6561]
+    structured = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, user_deploy_config=config)
+    assert structured.stage_by_id(1).model_config.default_sampling_params["stop_token_ids"] == [6561]
+
+
+def test_non_live_deploys_do_not_enable_live_sessions(monkeypatch) -> None:
+    config, stages = _resolve_stages(monkeypatch, "cuda")
+    assert config.live_session_config is None
+    assert [stage.yaml_engine_args["supports_live_sessions"] for stage in stages] == [False, False, False]
+    structured = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, user_deploy_config=config)
+    assert not any(stage.model_config.supports_live_sessions for stage in structured.stage_configs)
+
+
 def test_duplex_rocm_profile_preserves_shared_contract(monkeypatch) -> None:
     config, stages = _resolve_stages(monkeypatch, "rocm")
     assert config.session_mode == "duplex"
@@ -292,7 +342,7 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch, deploy_name, 
     }
     assert extra.keys().isdisjoint(coalescing)
     vocoder_options = vocoder.yaml_engine_args["additional_config"]
-    assert vocoder_options["minicpmo_vocoder_replica_route"] == "adaptive_secondary"
+    assert vocoder_options["replica_routing_policy"] == "adaptive_secondary"
     if mode == "turn":
         assert vocoder_options["code2wav_secondary_max_inflight"] == 12
     assert {key: vocoder_options[key] for key in coalescing} == coalescing
@@ -330,7 +380,7 @@ def test_multigpu_deploy_inherits_cuda_serving_defaults(monkeypatch, deploy_name
     assert thinker.yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 7
     assert (vocoder.yaml_runtime["devices"], vocoder.yaml_runtime["num_replicas"]) == (code2wav_device, 1)
     assert talker.yaml_engine_args["attention_backend"] == "FLASH_ATTN"
-    assert talker.yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 15
+    assert talker.yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 24
     assert vocoder.yaml_engine_args["additional_config"]["generation_min_batch_size"] == "auto"
     extra = config.connectors["connector_of_shared_memory"]["extra"]
     assert extra["token2wav_float16"] is True
@@ -476,3 +526,117 @@ def test_explicit_duplex_flag_cannot_enable_single_stage_preparation(monkeypatch
     worker_config = engine_args["additional_config"]
     assert worker_config[COLOCATED_NPU_DUPLEX_KEY] is True
     assert not has_colocated_npu_duplex_placement(worker_config)
+
+
+def test_two_card_npu_child_legacy_route_null_clears_inherited_policy(tmp_path, monkeypatch):
+    """A child YAML that nulls the legacy route key must disable the parent policy."""
+    child = tmp_path / "child_legacy_route_null.yaml"
+    child.write_text(
+        yaml.safe_dump(
+            {
+                "base_config": str(get_deploy_config_path("minicpmo_4_5_2device.yaml")),
+                "platforms": {
+                    "npu": {
+                        "stages": [
+                            {
+                                "stage_id": 2,
+                                "engine_extras": {"additional_config": {"minicpmo_vocoder_replica_route": None}},
+                            }
+                        ]
+                    }
+                },
+            }
+        )
+    )
+
+    config, stages = _resolve_stages(monkeypatch, "npu", str(child))
+    assert config.session_mode == "duplex"
+    options = stages[2].yaml_engine_args["additional_config"]
+    assert "minicpmo_vocoder_replica_route" not in options
+    assert options["replica_routing_policy"] is None
+
+
+@pytest.mark.parametrize("container", ["engine_extras", "engine_args"])
+def test_two_card_child_legacy_route_null_clears_npu_platform_default(tmp_path, container):
+    parent = tmp_path / "parent.yaml"
+    parent.write_text(
+        f'stages:\n  - stage_id: 2\n    devices: "0,1"\nplatforms:\n  npu:\n    stages:\n      - stage_id: 2\n        {container}:\n          additional_config:\n            replica_routing_policy: adaptive_secondary\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "child.yaml").write_text(
+        f"base_config: parent.yaml\nplatforms:\n  npu:\n    stages:\n      - stage_id: 2\n        {container}:\n          additional_config:\n            minicpmo_vocoder_replica_route: null\n",
+        encoding="utf-8",
+    )
+    vocoder = _apply_platform_overrides(load_deploy_config(tmp_path / "child.yaml"), platform="npu").stages[0]
+    options = vocoder.engine_extras["additional_config"]
+    assert "minicpmo_vocoder_replica_route" not in options
+    assert options["replica_routing_policy"] is None
+
+
+def test_child_legacy_route_null_clears_npu_additional_config_defaults(tmp_path):
+    (tmp_path / "parent.yaml").write_text(
+        """stages:
+  - stage_id: 2
+    devices: "0,1"
+platforms:
+  npu:
+    stages:
+      - stage_id: 2
+        additional_config_defaults:
+          minicpmo_vocoder_replica_route: adaptive_secondary
+          generation_max_regular_batch: 16
+""",
+        encoding="utf-8",
+    )
+    child = tmp_path / "child.yaml"
+    child.write_text(
+        """base_config: parent.yaml
+stages:
+  - stage_id: 2
+    additional_config:
+      minicpmo_vocoder_replica_route: null
+""",
+        encoding="utf-8",
+    )
+
+    vocoder = _apply_platform_overrides(load_deploy_config(child), platform="npu").stages[0]
+    assert vocoder.engine_extras["additional_config"] == {
+        "replica_routing_policy": None,
+        "generation_max_regular_batch": 16,
+    }
+
+
+def test_child_legacy_route_null_clears_nested_engine_args_defaults(tmp_path):
+    (tmp_path / "parent.yaml").write_text(
+        """stages:
+  - stage_id: 2
+    devices: "0,1"
+platforms:
+  npu:
+    stages:
+      - stage_id: 2
+        engine_args:
+          additional_config_defaults:
+            replica_routing_policy: adaptive_secondary
+            generation_max_regular_batch: 16
+""",
+        encoding="utf-8",
+    )
+    child = tmp_path / "child.yaml"
+    child.write_text(
+        """base_config: parent.yaml
+platforms:
+  npu:
+    stages:
+      - stage_id: 2
+        engine_args:
+          additional_config_defaults:
+            minicpmo_vocoder_replica_route: null
+""",
+        encoding="utf-8",
+    )
+
+    vocoder = _apply_platform_overrides(load_deploy_config(child), platform="npu").stages[0]
+    options = vocoder.engine_extras["additional_config"]
+    assert "minicpmo_vocoder_replica_route" not in options
+    assert options == {"replica_routing_policy": None, "generation_max_regular_batch": 16}

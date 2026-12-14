@@ -1714,7 +1714,7 @@ class TestDeployConfigLoading:
         assert stages[1].yaml_engine_args["async_scheduling"] is False
         assert "Async" in (stages[0].scheduler_cls or "")
         assert "Async" not in (stages[1].scheduler_cls or "")
-        assert stages[1].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 15
+        assert stages[1].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 24
         assert [stage.devices for stage in deploy.stages] == ["0", "0", "0,0"]
         assert deploy.stages[2].num_replicas == 2
         assert deploy.stages[1].enforce_eager is False
@@ -1751,7 +1751,7 @@ class TestDeployConfigLoading:
         assert stages[0].yaml_engine_args.get("enable_prefix_caching") is not True
         assert stages[1].yaml_engine_args["speculative_config"] == {
             "method": "ngram",
-            "num_speculative_tokens": 15,
+            "num_speculative_tokens": 24 if platform == "cuda" else 15,
             "prompt_lookup_min": 1,
             "prompt_lookup_max": 1,
         }
@@ -1763,7 +1763,7 @@ class TestDeployConfigLoading:
         ("deploy_name", "replicas", "devices", "mode"),
         [
             (None, 2, "0,0", "duplex"),
-            ("minicpmo_4_5_turn.yaml", 4, "0,0,0,0", "turn"),
+            ("minicpmo_4_5_turn.yaml", 2, "0,0", "turn"),
             ("minicpmo_4_5_duplex_h200.yaml", 4, "0,0,0,0", "duplex"),
         ],
         ids=["auto", "turn", "h200"],
@@ -1793,6 +1793,7 @@ class TestDeployConfigLoading:
         )
         extra = deploy.connectors["connector_of_shared_memory"]["extra"]
         assert extra["token2wav_float16"] is True
+        assert extra["micro_batch_size"] == (8 if mode == "turn" else 4)
         assert not extra.get("code2wav_bfloat16_attention_cache", False)
         assert config.stage_by_id(2).runtime_config.num_replicas == replicas
         assert [stage.session_mode for stage in stages] == [mode] * 3
@@ -1800,7 +1801,9 @@ class TestDeployConfigLoading:
         assert stages[2].yaml_runtime["devices"] == devices
         assert stages[0].yaml_engine_args["enable_prefix_caching"] is (mode == "turn")
         assert stages[0].yaml_engine_args["renderer_num_workers"] == 1
-        assert stages[0].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 7
+        assert stages[0].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == (
+            15 if mode == "turn" else 7
+        )
         assert stages[1].yaml_engine_args["additional_config"] == {
             "ar_prefill_admission_min_batch": 4,
             "ar_prefill_admission_max_wait_ms": 100,
@@ -1808,6 +1811,7 @@ class TestDeployConfigLoading:
         assert stages[2].yaml_engine_args["additional_config"] == {
             "generation_min_batch_size": "auto",
             "generation_max_wait_ms": 25,
+            "replica_routing_policy": "reference",
         }
 
     @pytest.mark.parametrize(
@@ -2405,7 +2409,7 @@ stages:
             ("qwen3_omni_duplex.yaml", "cuda", False),
             ("minicpmo_4_5_turn.yaml", "cuda", True),
             ("realtime_venus_omni_turn.yaml", "cuda", True),
-            ("sage_interaction_turn.yaml", "cuda", True),
+            ("sage_interaction_turn.yaml", "cuda", False),
             *(("minicpmo_4_5_turn.yaml", platform, False) for platform in ("npu", "rocm", "xpu", "musa")),
             ("minicpmo_4_5.yaml", "cuda", False),
             ("minicpmo_4_5_duplex_h200.yaml", "cuda", False),
