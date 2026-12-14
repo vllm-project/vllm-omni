@@ -351,12 +351,10 @@ version follows this declaration; it does not independently track SGLang main.
 
 `docker/Dockerfile.other` receives these immutable inputs. It derives the
 FlashInfer pin and dependency overrides from the same checkout, preserves
-the SGLang-Omni Git installation record, and runs the compatibility patches'
-CPU semantic tests. A patch already covered by upstream must pass the same
-tests; a skipped or failed test stops the image build. Patches are applied
-once inside the image. HunyuanVideo keeps its configured Diffusers fallback
-and pinned model snapshot. No model weights or GPU inference are needed for
-the image's compatibility checks.
+the SGLang-Omni Git installation record, and checks benchmark collection
+and the MiniCPM-o speech tokenizer import on CPU. The SGLang-Omni image
+records an empty compatibility-patch list. Diffusion jobs use their own
+images and compatibility requirements.
 
 After pushing the image, the producer records its digest, installed package
 inventories, upstream installation identity, patch status and runtime source

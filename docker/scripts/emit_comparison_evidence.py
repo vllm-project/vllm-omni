@@ -13,7 +13,6 @@ import subprocess
 from pathlib import Path
 
 EVIDENCE_PATH = Path("/opt/vllm-omni-comparison-evidence.json")
-PATCHES_PATH = Path("/opt/sglang-omni-comparison-patches.json")
 INTERPRETERS = {
     "sglang": "/opt/sglang/bin/python3",
     "benchmark": "/opt/vllm-omni-benchmark/bin/python",
@@ -81,7 +80,7 @@ def main() -> None:
         "sglang_omni_installation": installation,
         "sglang_installation": _sglang_installation(),
         "runtime_source_files": _runtime_sources(),
-        "compatibility_patches": json.loads(PATCHES_PATH.read_text()),
+        "compatibility_patches": {"schema_version": 1, "patches": []},
     }
     EVIDENCE_PATH.write_text(json.dumps(evidence, sort_keys=True) + "\n")
 

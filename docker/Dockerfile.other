@@ -111,10 +111,7 @@ RUN CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 \
       --collect-only -q tests/dfx/perf/scripts/run_benchmark.py \
       --test-config-file tests/dfx/perf/tests/test_tts.json --run-level full_model
 
-# Every comparison job consumes these patches once, from the shared image.
-# Upstream fixes are accepted only when the same CPU semantic tests pass.
-RUN /opt/sglang/bin/python3 docker/patches/apply_comparison_patches.py && \
-    CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 /opt/sglang/bin/python3 -c \
+RUN CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 /opt/sglang/bin/python3 -c \
       "from sglang_omni.models.minicpm_o.components.token2wav.speech_tokenizer_weights import load_tokenizer_weights"
 
 # The weekly job reads this file from a scratch stage. It does not load or pull

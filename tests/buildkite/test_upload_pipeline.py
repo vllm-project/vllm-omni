@@ -526,8 +526,9 @@ def test_backend_comparison_client_matches_cuda_runtime_pin() -> None:
         "build_gradio_pillow13.py",
     ):
         assert comparison.index(earlier) < copy_at
-    for later in ("--reinstall-package vllm-omni", "--collect-only", "apply_comparison_patches.py"):
+    for later in ("--reinstall-package vllm-omni", "--collect-only", "import load_tokenizer_weights"):
         assert copy_at < comparison.index(later)
+    assert "apply_comparison_patches.py" not in comparison
     assert "ENV LD_PRELOAD" not in comparison
     assert "ENV LD_LIBRARY_PATH" not in comparison
 
