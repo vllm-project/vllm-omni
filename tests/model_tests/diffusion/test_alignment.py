@@ -66,6 +66,10 @@ EXCLUDED_MODELS = [
     # Loads a single upstream model.safetensors + T5Gemma, no diffusers tiny
     # config; covered by the gated-checkpoint offline/online E2E tests.
     "StableAudio3Pipeline",
+    # The external LongCat runtime loads a merged checkpoint with UMT5 and WavVAE.
+    # See tests/diffusion/models/test_longcat_audiodit2.py and the real-weight
+    # tests in tests/e2e/online_serving/test_longcat_audiodit2.py.
+    "LongCatAudioDiT",
     "WanImageToVideoPipeline",
     "WanS2VPipeline",
     "WanT2VDMD2Pipeline",

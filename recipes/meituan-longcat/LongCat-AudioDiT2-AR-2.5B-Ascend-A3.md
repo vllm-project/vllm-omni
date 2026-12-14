@@ -101,6 +101,8 @@ LONGCAT_MODEL_ROOT="$PWD/longcat-audiodit2" \
 
 Four independent servers ran in parallel on four A3 compute units across two physical cards. Each server used a single device in eager FP32 with one sequence per batch. Clients kept up to 1, 2, 4 or 8 requests in flight against the local speech API. After two warmups per configuration, clients sent the same 24 [Seed-TTS](https://huggingface.co/datasets/zhaochenyang20/seed-tts-eval) inputs (12 Chinese and 12 English) with seed `1024`. All 384 measured requests succeeded.
 
+The runs with 1, 2, 4 and 8 clients used A3 devices 4, 5, 6 and 7, respectively, for both checkpoints and both tasks. Devices 4 and 5 shared physical card 2, and devices 6 and 7 shared card 3. Because each client count stayed on one device, the results cannot separate the effect of concurrency from device differences or shared-card contention.
+
 E2E latency includes queueing and ends when the client receives the complete WAV. P95 uses the nearest rank. RTF divides the sum of request latencies by the sum of generated audio durations. Throughput divides completed requests or generated audio seconds by elapsed wall time. TTFP and inter-chunk latency (ICL) are N/A because this endpoint returns one non-streaming WAV.
 
 ### Text-to-speech

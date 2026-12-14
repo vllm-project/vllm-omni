@@ -501,6 +501,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "LancePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "LingBotVideoPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "LingBotWorldCausalDMDPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
+    "LongCatAudioDiT": _not_capable("external LongCat runtime has no merged-LoRA contract"),
     "LongCatImageEditPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "LongCatImagePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "LongCatVideoAvatarPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
