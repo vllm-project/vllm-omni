@@ -3472,7 +3472,7 @@ class TestPlatformOverrides:
             assert deploy.stages[0].max_num_batched_tokens == 32768
         if profile == "qwen3_omni_moe_h200.yaml":
             assert [stage.devices for stage in deploy.stages] == ["0", "0", "0"]
-            assert [stage.gpu_memory_utilization for stage in deploy.stages[1:]] == [0.22, 0.1]
+            assert [stage.gpu_memory_utilization for stage in deploy.stages[1:]] == [0.22, 0.06]
 
     def test_qwen3_omni_musa_clears_parent_quantization_for_audio_stages(self):
         pipeline = resolve_pipeline_config(

@@ -45,10 +45,9 @@ from 34.34 to 43.95 requests/s. Mean client text TTFT rose from 75.18 to
 ## CUDA turn serving at high concurrency
 
 The default launch captures prefill graphs through 1,024 tokens for the
-Thinker and 224 for the Talker. The `standalone_platforms.cuda` block in
-`qwen3_omni_moe.yaml` applies only when launching that deployment directly.
-To use the earlier placement and connector settings, pass an overlay
-containing only `base_config` with the absolute path to that file.
+Thinker and 224 for the Talker. Deployments using `qwen3_omni_moe.yaml` as
+their `base_config` inherit its `platforms.cuda` settings. Override stage
+placement and memory fractions under `platforms.cuda.stages`.
 The CUDA chunk boundaries and left context stay the same.
 
 Once a non-resumable stream has finished, emitted EOS and drained its text
@@ -81,12 +80,19 @@ The shared predictor keeps the upstream re-prefill helper and its default
 sampling behavior; short KV is explicitly selected by the deployment profile.
 
 Use `vllm_omni/deploy/qwen3_omni_moe_h200.yaml` for the experimental H200
-profile. Preserve a control with `code_predictor_fused_sampling=false` and
+profile. All three stages share GPU 0 under an external MPS daemon. The
+effective CUDA memory fractions are 0.60, 0.22 and 0.06. The inherited
+stage 2 CUDA budget takes precedence over the top-level 0.10. This profile
+keeps the first-frame decoder and disables incremental codec state.
+Preserve a control with `code_predictor_fused_sampling=false` and
 `codec_cudnn_benchmark=false` when C64 P99 is the primary requirement.
 cuDNN search restores process settings on exit and has startup cost. Kernel
 arithmetic is not bitwise-equivalent; the first-frame decoder uses additional
 model memory. `vllm_omni/deploy/qwen3_omni_duplex.yaml` runs these MRv2
-stages for duplex. Qwen duplex submits each committed utterance as a new
+stages for duplex. It keeps Code2Wav on GPU 1 with the Talker for first-frame
+delivery and uses a 0.10 decoder budget. It opts out of the added prefill
+graph sizes, atomic chunk publication, compact frames and inline rendering.
+Qwen duplex submits each committed utterance as a new
 request, so it uses the turn-mode data plane. Turn-mode measurements do not
 establish duplex latency or interruption behavior.
 
@@ -127,9 +133,8 @@ Other deployments retain the regular Code2Wav path.
 
 To keep the four-frame first packet and 25-frame continuations but use the
 windowed decoder for every request, set `codec_state_slots: 0` under
-`standalone_platforms.cuda.connectors.connector_of_shared_memory.extra`
-in the default file or `platforms.cuda.connectors.connector_of_shared_memory.extra`
-in a custom overlay.
+`platforms.cuda.connectors.connector_of_shared_memory.extra`
+in the default file or in a custom overlay.
 
 To restore the upstream ramp and direct first-frame delivery on eligible CUDA
 Talkers, place this overlay alongside `qwen3_omni_moe.yaml` or set
@@ -151,6 +156,10 @@ platforms:
           codec_state_slots: 0
           codec_chunk_ramp: [1, 2, 4, 8, 16, 25]
           talker_first_audio: true
+    stages:
+      - stage_id: 2
+        devices: "1"
+        gpu_memory_utilization: 0.1
 ```
 
 For a two-step ramp, use `codec_chunk_ramp: [1, 25]` at the same CUDA path.

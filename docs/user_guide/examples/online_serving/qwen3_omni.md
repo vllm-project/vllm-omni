@@ -20,10 +20,14 @@ The Thinker uses a 0.92 memory fraction. The decoder keeps 64 streams of
 codec history. All stages need a shared Linux `/dev/shm` tmpfs with
 `O_TMPFILE` support and access to `/proc/self/fd`.
 
-For a custom topology, use a `base_config` overlay pointing to
-`qwen3_omni_moe.yaml`. The overlay inherits the original GPU 0 / 1 / 1
-layout and 32 codec slots. The single-H200 and duplex profiles keep
-their own settings.
+An overlay with `base_config: qwen3_omni_moe.yaml` inherits these CUDA settings.
+To move Code2Wav to GPU 1, set `devices: "1"` and the desired memory fraction
+for stage 2 under `platforms.cuda.stages`. Platform overrides take precedence
+over the top-level stage settings.
+
+For a single H200, use `--deploy-config vllm_omni/deploy/qwen3_omni_moe_h200.yaml`
+with an external MPS daemon. The CUDA memory fractions are 0.60 for the
+Thinker, 0.22 for the Talker and 0.06 for Code2Wav.
 
 For a local deployment with multiple API frontend processes sharing one set
 of stage engines, add `--api-server-count`:
