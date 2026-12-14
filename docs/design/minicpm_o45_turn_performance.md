@@ -22,12 +22,68 @@ control on device. Code2Wav reuses mainline Whole-Euler Flow graphs and shared
 prompt state. Eligible CUDA CFM shapes use tiled attention in the fused DiT
 body; unsupported shapes retain the existing attention fallback.
 
-## Ascend two-card profile
+The default asynchronous CUDA deployment groups up to eight Code2Wav rows
+per microbatch. Each vocoder replica caches up to sixteen reference setups
+so requests with the same conditioning can reuse the computed state.
+The CUDA flow encoder packs its self-attention query, key and value projections
+and passes the learned relative-position bias and padding mask to PyTorch
+scaled dot-product attention. Set `flow_cuda_relative_sdpa: false` in the
+CUDA connector options to use the checkpoint's original attention path.
 
-The [Ascend deployment recipe](gh-file:recipes/OpenBMB/MiniCPM-o-4_5-Ascend.md)
-keeps Thinker 40960, Talker 4096, two Talker and two Code2Wav replicas, and
-five-step CFM. Eligible graphs qualify against reference results before
-replay. Failed qualification keeps the reference path.
+## Ascend profiles
+
+On Ascend MRv2, the MiniCPM-o Talker selects fused or compact decode graphs,
+short-context replay, and short eager prefill using runtime eligibility.
+The Ascend runner logs a warning if a custom deployment still supplies a
+retired prefill or decode flag.
+The NPU K-step fallback skips the remaining slots after every request in an
+HTTP batch has stopped.
+The MiniCPM-o Talker excludes `ScatterPaKvCache` from the static attention backend.
+
+The Ascend encoder graph cache defaults to four entries. Set
+`encoder_max_npu_graphs: 0` to disable it. Existing configurations with an
+explicit `encoder_enable_npu_graph: false` still disable capture.
+
+On Ascend, Thinker validates exact-length prefill graphs on real requests.
+On both one-card and two-card deployments, Talker groups eligible single-request
+prefills of 7–64 tokens into 32- and 64-token graphs and validates each live length
+before direct replay. Padding stays inside the request's own KV pages, and the
+runner returns only the live hidden rows. If a bucket fails validation, requests in that bucket use the reference path. The bucket must fit within the request's last KV page.
+
+The one-card profile provides the shared Code2Wav tail graph settings. Its
+Code2Wav stage defaults to `async_scheduling: false` and accepts a stage
+override. The two-card profile applies synchronous scheduling to its primary
+Code2Wav replica through the connector policy.
+It also sets `secondary_vocoder_tight_memory` in the connector's `extra`
+configuration, which limits the secondary replica's prompt caches, microbatch
+size, and attention-cache copy chunks. On Ascend, the duplex MRv2 Thinker uses
+the native draft gather for synchronous DSpark.
+
+The Ascend MiniCPM-o MRv2 Thinker automatically selects per-request RoPE
+for compatible YaRN configurations with a 10,240-token native context and
+prefix caching disabled. Explicitly enabling per-request RoPE requires
+the MiniCPM-o Ascend worker, which updates the position offsets for each batch.
+Set `per_request_rope: false` in the Thinker's `additional_config` to use
+only the configured YaRN table.
+The shared Ascend deploy profile sets `vision_resampler_max_frames: 16` for
+the padded vision path. In an overlay, set this key under
+`engine_extras.additional_config` in the Thinker entry in `platforms.npu.stages`.
+The Ascend platform entry takes precedence over the shared stage entry.
+Set the limit to `0` to resample the entire padded batch together.
+When the option is absent, the Ascend padded path uses a limit of 16 with
+the default vision encoder batch size and resamples the entire batch with a
+custom vision encoder batch size.
+Thinker batches with both decode rows and a prefill exceeding the batch token
+budget use eager execution.
+
+The [two-card Ascend deployment recipe](gh-file:recipes/OpenBMB/MiniCPM-o-4_5-Ascend.md)
+inherits these settings and defines a 40,960-token Thinker, a 4,096-token
+Talker, two Talker and two Code2Wav replicas, and five-step CFM.
+Its Thinker reserves 16 GiB for KV on the NPU that also hosts a Talker and a
+Code2Wav replica. Long-prefill activations share that device memory budget.
+Local Talker replicas use the stage pool's default round-robin routing.
+The `alternate` routing policy is also accepted under its legacy name
+`half`.
 
 ## Turn prefix-cache memory
 
@@ -61,7 +117,7 @@ ordinary TF32 for CFM DiT GEMMs within Code2Wav forward/capture only
 (`torch.backends.cuda.matmul.allow_tf32` on dense QKV/MLP, Triton
 `input_precision="tf32"` on tiled attention). This is not compensated TF32x3.
 The previous process matmul policy is restored afterwards. cuDNN's TF32 policy
-is independent. HiFT stays IEEE FP32. TF32 changes rounding.
+is independent. TF32 changes rounding.
 The CUDA duplex profile uses MRv2 on all three stages.
 The H200 profile inherits matching FP16 Flow and attention caches. Forcing
 BF16 storage caches disables fused CFM and its dependent slot pool.
@@ -78,7 +134,10 @@ body. On CUDA, disabling `token2wav_allow_tf32` or setting
 `MINICPMO_CODE2WAV_TF32=off` disables the default fusion choice only for FP32; an explicit
 `cfm_fused_body` setting takes precedence. Startup precapture includes query
 buckets for final chunks with encoder lookahead, after steady-state buckets
-and within `cfm_max_graphs`. Capture logs report host warmup and capture times.
+and within `cfm_max_graphs`. With one configured width and a non-pooled CUDA
+graph, a 50-frame decode bucket uses a 56-frame graph for the six frames
+of encoder lookahead. Larger prompt shapes continue to round up on the
+50-frame grid. Capture logs report host warmup and capture times.
 With a reduced graph budget, steady-state graphs can consume all available
 entries before final-chunk buckets are captured. Uncached final-chunk shapes
 then execute eagerly, preserving correctness but losing the graph latency
@@ -113,6 +172,46 @@ cache returned by replay, which can own storage distinct from the supplied
 output buffer.
 
 ## Optional CFM precision and speaker replay
+
+The default CUDA deployment inherits the shared `token2wav_n_timesteps: 5`
+setting for both reference conditioning and generated packets.
+
+The default NVIDIA CUDA profile enables `token2wav_cuda_fp16_reference_encoders`.
+The joint reference graph and the individual S3 and CAM++ graph wrappers
+use private FP16 copies of the encoder weights. Waveform feature extraction,
+S3 codebook quantization and the returned speaker embedding use FP32. Each
+Code2Wav replica holds these FP16 weights alongside the original modules used
+by other consumers and fallback paths. Set the option to false to run the
+reference graph encoders with the original weights. Startup initializes DSP
+constants in FP32 and warms the joint graph for each row count from one
+through the configured reference setup batch size, up to four. A batch
+size of one therefore captures the first singleton runtime reference shape.
+
+The CUDA connector sets `flow_reference_max_codec_frames` to 50. For a
+longer normalized reference, the flow encoder conditions on the contiguous
+two-second window with the most active frames. Activity is measured from
+mel energy relative to that reference's peak. Ties select the earliest window.
+CAM++ uses the full normalized prompt for speaker identity. Set the limit to
+zero to use the full prompt for acoustic conditioning as well.
+
+The CUDA connector sets `flow_cache_suffix_frames` to 50 mel frames (one
+second). After a cache grows past the prompt length plus this suffix, it
+keeps its first prompt-length frames and its last 50. The Conformer appends
+new frames. Its 50 Hz layers retain the reference prefix and the newest 50
+generated frames. Its 25 Hz layers retain the corresponding prefix and
+newest 25 generated frames in both copies of their packed cache. The CFM estimator prepends new frames. For a 100-frame
+acoustic reference it eventually retains the newest 100 frames and the last
+50 reference frames. The full reference still enters all five setup steps.
+Omitting the setting uses the model's 100-frame suffix.
+
+The default MiniCPM-o CUDA deployment sets `hift_cuda_fp16_convolutions: true`
+in the shared-memory connector options for CUDA. HiFT uses FP16 for decoder
+convolutions and FP32 for excitation, spectral reconstruction and waveform
+synthesis. Set the option to false to use FP32 decoder convolutions. The CUDA
+profile also sets `hift_cuda_channels_last_resblocks`. Supported residual
+blocks keep channel values adjacent in memory across their convolutions and
+Snake activations. Their convolution kernels, dilation and learned weights
+are preserved. The option can be switched off independently.
 
 `cfm_float16: true` in connector `extra` opts CUDA or ROCm Code2Wav into FP16
 for the CFM estimator, its random-noise table and attention caches. The flow
@@ -158,6 +257,12 @@ Autocast or a changed precision policy also uses the eager path. Each replay
 returns an owned embedding. The backend option is off by default; the shipped
 CUDA deployment enables it. It does not expand the reference-audio cache or
 batch reference extraction.
+
+The CUDA deployment enables `token2wav_precapture_reference_tokenizer`.
+When joint frontend capture is disabled, startup warms S3 on its feature
+stream with silent waveforms at the normalized reference duration. It
+warms one row and the configured setup batch size, once per distinct shape,
+then discards the synthetic outputs.
 
 `token2wav_s3_cuda_graph: true` opts CUDA Code2Wav into exact-shape replay
 of the S3 reference tokenizer. Non-CUDA tokenizers skip this option. CUDA replay
@@ -310,6 +415,9 @@ each frame's position, KV slot, sequence length and pregenerated noise, and
 stores its outputs in the original row/frame order. Attention layers sharing
 metadata retain that aliasing; independent groups retain separate buffers.
 Capture warmup and failure rollback restore the request state, KV and RNG.
+The CUDA runner warms codec sampling before serving. When the native codec
+prelude is active, one kernel updates the stop flags, frame count and
+repetition history for all sampled rows after each frame.
 Other sampling paths retain the full-K graph callback and eager fallback.
 Ordinary HTTP chat can use this fast path through either the default duplex
 deployment or the turn engine. Requests marked `native_duplex` decline the
@@ -337,6 +445,10 @@ and histories on fused Whole-Euler graphs with matching FP32 or FP16 attention
 caches, no slot pool, and `code2wav_min_batch_size=1`. Configurations outside
 these paths retain reference-specific, exact-shape buckets.
 
+The default CUDA deployment waits up to 12 ms to coalesce ready Code2Wav
+requests. During startup, Whole-Euler can also capture grouped reference
+setup at offset zero, up to the reference batch limit and graph budget.
+
 Reference extraction and initial cache setup remain separate for each
 reference; speaker conditioning, attention lengths and cache trimming stay
 per request. Cache epochs remain separate unless cross-turn batching is enabled.
@@ -355,8 +467,10 @@ requests retain their resident history until the fallback reads it. On NPU,
 the same pre-warmup failure leaves the wrapper eligible for lazy capture.
 
 The MiniCPM Code2Wav stage runs CAM++ speaker embedding on CUDA and NPU using
-the in-tree torch model with FP32 weights and inputs, loaded from the
-checkpoint's `campplus.onnx`. On CUDA, reference preparation follows the
+the in-tree torch model loaded from the checkpoint's `campplus.onnx`. NPU and
+the ordinary CUDA speaker path use FP32 weights and inputs. The default
+NVIDIA reference graph uses its private FP16 copy as described above.
+On CUDA, reference preparation follows the
 stage's matmul policy (`token2wav_allow_tf32`, enabled by default); cuDNN's
 convolution TF32 policy is independent. FP32 tensors therefore do not imply
 strict FP32 arithmetic.
@@ -768,7 +882,7 @@ on one L20X; the CUDA tuning is not qualified for other platforms.
 
 CUDA stages admit up to 64 sequences each. Talker admits fresh prefills in
 groups of four, waiting at most 100 ms while another request is running.
-Code2Wav waits up to 25 ms for four ready requests without an additional
+Code2Wav waits up to 12 ms for four ready requests without an additional
 regular-batch cap; sequence and token budgets still apply.
 Refill coalescing keeps its disabled backend default. These existing controls
 remain workload-specific: disabling all policies met the C64 target and lowered
