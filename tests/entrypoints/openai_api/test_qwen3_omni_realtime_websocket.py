@@ -25,6 +25,7 @@ import os
 import wave
 from typing import Any
 
+import httpx
 import pytest
 import websockets
 from openai.types.realtime import (
@@ -38,6 +39,7 @@ from openai.types.realtime import (
 )
 from openai.types.realtime.realtime_client_event import RealtimeClientEvent
 from openai.types.realtime.realtime_conversation_item_user_message import Content
+from prometheus_client.parser import text_string_to_metric_families
 
 from tests.e2e.online_serving.helpers.minicpmo_4_5_duplex import validated_input_wav
 from tests.entrypoints.openai_api.helpers import (
@@ -366,6 +368,19 @@ def _synthetic_pcm16_input(
     return _pcm16_mono_from_wav_bytes(wav_bytes, sample_rate_hz=24000)
 
 
+def _thinker_prefix_hits(omni_server) -> float:
+    response = httpx.get(f"http://{omni_server.host}:{omni_server.port}/metrics", timeout=10)
+    response.raise_for_status()
+    hits = [
+        sample.value
+        for family in text_string_to_metric_families(response.text)
+        for sample in family.samples
+        if sample.name == "vllm:prefix_cache_hits_total" and sample.labels.get("stage") == "0"
+    ]
+    assert hits, "Missing Thinker prefix-cache metric"
+    return sum(hits)
+
+
 def _assert_realtime_smoke(result: dict) -> None:
     out_pcm = result["output_pcm"]
     assert result["audio_done"], "No response.output_audio.done event"
@@ -547,6 +562,28 @@ class TestQwen3OmniRealtimeWebSocket:
 
         _assert_realtime_smoke(result)
         _assert_realtime_accuracy(result)
+
+    @pytest.mark.advanced_model
+    @pytest.mark.omni
+    @hardware_test(res={"cuda": "H100"}, num_cards=2)
+    @pytest.mark.parametrize("omni_server", realtime_async_chunk_server_params, indirect=True)
+    def test_realtime_streaming_input_reuses_thinker_prefix(self, omni_server) -> None:
+        """Replay the same audio across fresh sessions on the cache-enabled CUDA deploy."""
+        pcm16 = _duplex_fixture_pcm(validated_input_wav())
+
+        def roundtrip(chunk_ms: int) -> None:
+            result = asyncio.run(
+                _run_realtime_audio_roundtrip(
+                    omni_server.host, omni_server.port, omni_server.model, pcm16, chunk_ms=chunk_ms
+                )
+            )
+            _assert_realtime_smoke(result)
+            assert result["transcription_text"].strip()
+
+        roundtrip(100)
+        before = _thinker_prefix_hits(omni_server)
+        roundtrip(50)
+        assert _thinker_prefix_hits(omni_server) > before, "No Thinker prefix reuse after replaying streamed audio"
 
     @pytest.mark.advanced_model
     @pytest.mark.omni
