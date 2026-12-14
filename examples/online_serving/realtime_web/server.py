@@ -402,6 +402,8 @@ def build_app(
     app_version_hash = hashlib.sha256()
     for asset_path in (
         STATIC_DIR / "app.js",
+        STATIC_DIR / "telephone_audio.js",
+        STATIC_DIR / "styles.css",
         STATIC_DIR / "pcm_worklet.js",
         STATIC_DIR / "playback_worklet.js",
         *sorted((STATIC_DIR / "profiles").glob("*.js")),

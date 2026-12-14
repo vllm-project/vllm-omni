@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light">
     <title>Omni Realtime Voice</title>
-    <link rel="stylesheet" href="static/styles.css">
+    <link rel="stylesheet" href="static/styles.css?v=__FULL_DUPLEX_APP_VERSION__">
   </head>
   <body>
     <header class="app-header">
@@ -41,6 +41,18 @@
         <div id="microphoneMeter" class="meter" aria-label="Microphone level">
           <span>Mic</span>
           <div class="meter-track"><div id="meterFill" class="meter-fill"></div></div>
+        </div>
+        <div id="wireAudio" class="wire-audio" hidden>
+          <label for="audioMode">Audio mode</label>
+          <select id="audioMode">
+            <option value="pcm16">PCM</option>
+            <option value="g711_alaw">8 kHz A-law (PCMA)</option>
+            <option value="g711_ulaw">8 kHz μ-law (PCMU)</option>
+          </select>
+          <dl class="wire-status">
+            <div><dt>Sent</dt><dd id="wireInput">Waiting for microphone audio</dd></div>
+            <div><dt>Received</dt><dd id="wireOutput">Waiting for reply audio</dd></div>
+          </dl>
         </div>
         <dl class="runtime-status">
           <div><dt>Model</dt><dd id="modelState">Idle</dd></div>
@@ -81,6 +93,7 @@
     <script src="static/profiles/qwen3_turn.js?v=__FULL_DUPLEX_APP_VERSION__"></script>
     <script src="static/profiles/aura_ptt.js?v=__FULL_DUPLEX_APP_VERSION__"></script>
     <script src="static/profiles/joyai_turn.js?v=__FULL_DUPLEX_APP_VERSION__"></script>
+    <script src="static/telephone_audio.js?v=__FULL_DUPLEX_APP_VERSION__"></script>
     <script src="static/app.js?v=__FULL_DUPLEX_APP_VERSION__"></script>
   </body>
 </html>

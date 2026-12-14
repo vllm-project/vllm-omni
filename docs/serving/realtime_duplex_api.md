@@ -491,6 +491,11 @@ profile. This selects `AsyncOmni` and the ordinary API initialization instead
 of the duplex handler. See [Full Duplex](full_duplex_api.md#enable-full-duplex)
 for the command and configuration requirements.
 
+For browser conversations, the [Realtime Web demo](https://github.com/vllm-project/vllm-omni/tree/main/examples/online_serving/realtime_web)
+defaults to PCM with 16 kHz input and 24 kHz output. Before connecting, select
+A-law (PCMA) or μ-law (PCMU) to use G.711 at 8 kHz in both directions. The
+page displays the format and rate of the packets sent and received.
+
 #### Compare MiniCPM-o attention backends
 
 The default `minicpmo_4_5.yaml` selects Triton attention for the CUDA Thinker

@@ -34,6 +34,13 @@ The compatibility wrapper serves the shared assets with `minicpm-native`.
 The current native query, `extra_body`, reference voice, continuous microphone
 upload, camera frames and playback acknowledgements are retained.
 
+Choose **Audio mode** before starting a MiniCPM session. PCM is the default
+with 16 kHz input and 24 kHz output. The A-law (PCMA) and μ-law (PCMU)
+modes negotiate 8 kHz G.711 in both directions. The browser encodes microphone
+audio and decodes the reply for playback. **Sent** and **Received** show the
+format, sample rate and cumulative bytes from the audio packets. To change
+modes, end the current session and start another.
+
 With **Camera** enabled, **Mute** first closes the open one-second audio unit
 with silence, then stops microphone uploads but keeps sending fresh video
 frames at 1 fps. These are frame-only MiniCPM VISION inputs, without
