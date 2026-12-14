@@ -202,6 +202,7 @@ def test_qkv_views_survive_gate_exchange_and_output_is_copied_out(monkeypatch):
 
     heads = shape[2] // world_size
     for rank, outputs in enumerate(results):
+        assert outputs is not None
         for output, name in zip(outputs, ("query", "key", "value", "gate")):
             expected = torch.cat([x[name][:, :, rank * heads : (rank + 1) * heads] for x in inputs], dim=1)
             torch.testing.assert_close(output, expected, rtol=0, atol=0)
@@ -301,6 +302,7 @@ def test_cuda_backend_does_not_require_eager(monkeypatch):
     monkeypatch.setattr(factory, "UlyssesParallelAttention", lambda **kwargs: kwargs)
     result = factory.build_parallel_attention_strategy(scatter_idx=2, gather_idx=1, use_sync=False)
     assert result["ulysses_a2a_permute"] is True
+    assert result["auto_min_qkv_bytes"] is None
 
 
 def test_disabled_optimization_does_not_load_backend(monkeypatch):
@@ -311,3 +313,47 @@ def test_disabled_optimization_does_not_load_backend(monkeypatch):
     group = SimpleNamespace(ulysses_group=object(), ulysses_world_size=2, ring_world_size=1)
     strategy = ulysses.UlyssesParallelAttention(group, 2, 1, False)
     assert strategy.name == "ulysses"
+
+
+def test_auto_transport_switches_per_shape_and_records_ctx(monkeypatch, mocker):
+    group = mocker.Mock(spec=ulysses.SequenceParallelGroupCoordinator)
+    group.ulysses_group = mocker.Mock(group_name="ulysses")
+    group.ulysses_world_size = 2
+    group.ulysses_rank = 0
+    group.ring_world_size = group.allgather_world_size = 1
+    monkeypatch.setattr(ulysses.dist, "get_world_size", lambda pg: 2)
+    monkeypatch.setattr(ulysses, "get_ulysses_mode", lambda **kwargs: "strict")
+    monkeypatch.setattr(a2a_permute, "ensure_a2a_permute_available", lambda: None)
+    monkeypatch.setattr(a2a_permute, "validate_a2a_permute_config", lambda **kwargs: None)
+    calls: list[tuple] = []
+
+    class FakeSeq:
+        @classmethod
+        def apply(cls, pg, tensor, scatter_idx, gather_idx, use_sync):
+            calls.append(("nccl", scatter_idx, gather_idx))
+            return tensor
+
+    def qkv_ce(q, k, v, group_name, world_size, zero_copy=False):
+        calls.append(("ce_qkv", group_name, world_size, zero_copy))
+        return q, k, v
+
+    def rev_ce(tensor, group_name, world_size):
+        calls.append(("ce_rev", group_name, world_size))
+        return tensor
+
+    monkeypatch.setattr(ulysses, "SeqAllToAll4D", FakeSeq)
+    monkeypatch.setattr(a2a_permute, "ulysses_qkv_fwd_group", qkv_ce)
+    monkeypatch.setattr(a2a_permute, "ulysses_o_rev", rev_ce)
+
+    monkeypatch.setenv("VLLM_OMNI_PACKED_QKV", "0")
+    small = torch.empty(1, 3, 4, 16)
+    large = torch.empty(1, 6, 4, 16)
+    strategy = ulysses.UlyssesParallelAttention(
+        group, 2, 1, False, ulysses_a2a_permute=True, auto_min_qkv_bytes=3 * large.nbytes
+    )
+    *_, small_ctx = strategy.pre_attention(small, small, small, None)
+    *_, large_ctx = strategy.pre_attention(large, large, large, None)
+    assert [call[0] for call in calls] == ["nccl", "nccl", "nccl", "ce_qkv"]
+    strategy.post_attention(small, small_ctx)
+    strategy.post_attention(large, large_ctx)
+    assert [call[0] for call in calls[4:]] == ["nccl", "ce_rev"]

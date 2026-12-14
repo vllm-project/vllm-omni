@@ -1,0 +1,475 @@
+{
+  "issue": 12026,
+  "purpose": "Qwen-Image-2.1 Ulysses transport A/B, auto acceptance, image parity",
+  "hardware": "4x L20X (sm_90, 139 GB, full NVLink); not H100",
+  "software": {
+    "vllm": "0.35.0",
+    "torch": "2.14.0+cu130"
+  },
+  "model": "Qwen/Qwen-Image-2.1 (local offline copy)",
+  "runtime_code": "vLLM-Omni 5633d0b2 + shape-aware auto transport policy",
+  "measured_branch_head": "94236a1e8",
+  "commands": {
+    "perf": "BENCHMARK_DIR=<dir> pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file <config> -k test_qwen_image_21_ulysses4 -m 'H100 and cards_4'",
+    "configs": "The ulysses4 server args were ulysses-degree=4 with ulysses-a2a-backend=nccl|copy_engine; resolutions 512/768/1024/1536/2048, 20 steps, c1, n10, 2 runs per config. The first 512 A/B adds 3 runs per transport.",
+    "auto": "The auto configs omit ulysses-a2a-backend; auto_min_bytes is the built-in 64 MiB unless set to 0."
+  },
+  "qwen_image_ulysses4": {
+    "512": {
+      "nccl": [
+        {
+          "run": 1,
+          "source_tag": "nccl_512",
+          "request_throughput": 1.2059328013088153,
+          "mean_e2el_ms": 827.3373557254672,
+          "mean_peak_memory_mb": 32378.0,
+          "mean_denoise_step_latency_ms": 37.407783484086394,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_512x512_steps20_random_1_10_in8_out1_20261212-013840.json"
+        },
+        {
+          "run": 2,
+          "source_tag": "nccl_512",
+          "request_throughput": 1.1690285351400194,
+          "mean_e2el_ms": 853.5544836893678,
+          "mean_peak_memory_mb": 32418.0,
+          "mean_denoise_step_latency_ms": 38.72780344448984,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_512x512_steps20_random_1_10_in8_out1_20261212-014259.json"
+        },
+        {
+          "run": 1,
+          "source_tag": "first_ab_nccl",
+          "request_throughput": 1.2036683097837046,
+          "mean_e2el_ms": 828.8665518164635,
+          "mean_peak_memory_mb": 32336.0,
+          "mean_denoise_step_latency_ms": 37.38626612350345,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_512x512_steps20_random_1_10_in8_out1_20261211-181823.json"
+        },
+        {
+          "run": 2,
+          "source_tag": "first_ab_nccl",
+          "request_throughput": 1.2043271073968858,
+          "mean_e2el_ms": 828.3182071521878,
+          "mean_peak_memory_mb": 32418.0,
+          "mean_denoise_step_latency_ms": 37.46080526150763,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_512x512_steps20_random_1_10_in8_out1_20261211-182329.json"
+        },
+        {
+          "run": 3,
+          "source_tag": "first_ab_nccl",
+          "request_throughput": 1.18682737671067,
+          "mean_e2el_ms": 840.6832592561841,
+          "mean_peak_memory_mb": 32418.0,
+          "mean_denoise_step_latency_ms": 38.00431374460459,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_512x512_steps20_random_1_10_in8_out1_20261211-182744.json"
+        }
+      ],
+      "copy_engine": [
+        {
+          "run": 1,
+          "source_tag": "ce_512",
+          "request_throughput": 0.8134741593812865,
+          "mean_e2el_ms": 1227.2813541814685,
+          "mean_peak_memory_mb": 32009.8,
+          "mean_denoise_step_latency_ms": 56.97618247009814,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_512x512_steps20_random_1_10_in8_out1_20261212-014720.json"
+        },
+        {
+          "run": 2,
+          "source_tag": "ce_512",
+          "request_throughput": 0.8025910320681782,
+          "mean_e2el_ms": 1244.0043637529016,
+          "mean_peak_memory_mb": 32009.8,
+          "mean_denoise_step_latency_ms": 57.7583862002939,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_512x512_steps20_random_1_10_in8_out1_20261212-015200.json"
+        },
+        {
+          "run": 1,
+          "source_tag": "first_ab_auto_ce",
+          "request_throughput": 0.8289753981633626,
+          "mean_e2el_ms": 1203.9328521117568,
+          "mean_peak_memory_mb": 32009.2,
+          "mean_denoise_step_latency_ms": 55.47096918337047,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_512x512_steps20_random_1_10_in8_out1_20261211-180507.json"
+        },
+        {
+          "run": 2,
+          "source_tag": "first_ab_auto_ce",
+          "request_throughput": 0.8213121784146514,
+          "mean_e2el_ms": 1215.6664282083511,
+          "mean_peak_memory_mb": 32009.8,
+          "mean_denoise_step_latency_ms": 55.916065601632,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_512x512_steps20_random_1_10_in8_out1_20261211-180927.json"
+        },
+        {
+          "run": 3,
+          "source_tag": "first_ab_auto_ce",
+          "request_throughput": 0.8194641401410216,
+          "mean_e2el_ms": 1218.3459175750613,
+          "mean_peak_memory_mb": 32009.8,
+          "mean_denoise_step_latency_ms": 55.93500045128167,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_512x512_steps20_random_1_10_in8_out1_20261211-181340.json"
+        }
+      ]
+    },
+    "768": {
+      "nccl": [
+        {
+          "run": 1,
+          "source_tag": "nccl_768",
+          "request_throughput": 1.140996836944173,
+          "mean_e2el_ms": 872.6286275312304,
+          "mean_peak_memory_mb": 34460.0,
+          "mean_denoise_step_latency_ms": 37.84995470196009,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_768x768_steps20_random_1_10_in8_out1_20261212-015629.json"
+        },
+        {
+          "run": 2,
+          "source_tag": "nccl_768",
+          "request_throughput": 1.1304942732465875,
+          "mean_e2el_ms": 880.5453665554523,
+          "mean_peak_memory_mb": 34460.0,
+          "mean_denoise_step_latency_ms": 38.15867726691067,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_768x768_steps20_random_1_10_in8_out1_20261212-020052.json"
+        }
+      ],
+      "copy_engine": [
+        {
+          "run": 1,
+          "source_tag": "ce_768",
+          "request_throughput": 0.7766990927254815,
+          "mean_e2el_ms": 1283.6973367258906,
+          "mean_peak_memory_mb": 33086.0,
+          "mean_denoise_step_latency_ms": 57.67964017577469,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_768x768_steps20_random_1_10_in8_out1_20261212-020445.json"
+        },
+        {
+          "run": 2,
+          "source_tag": "ce_768",
+          "request_throughput": 0.7772423774464472,
+          "mean_e2el_ms": 1282.8060917556286,
+          "mean_peak_memory_mb": 33086.0,
+          "mean_denoise_step_latency_ms": 57.73154863156378,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_768x768_steps20_random_1_10_in8_out1_20261212-020912.json"
+        }
+      ]
+    },
+    "1024": {
+      "nccl": [
+        {
+          "run": 1,
+          "source_tag": "nccl_1024",
+          "request_throughput": 1.075883289857922,
+          "mean_e2el_ms": 922.168361581862,
+          "mean_peak_memory_mb": 36928.0,
+          "mean_denoise_step_latency_ms": 37.58828519843519,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_1024x1024_steps20_random_1_10_in8_out1_20261212-021341.json"
+        },
+        {
+          "run": 2,
+          "source_tag": "nccl_1024",
+          "request_throughput": 1.0423378376815309,
+          "mean_e2el_ms": 951.2170072644949,
+          "mean_peak_memory_mb": 36928.0,
+          "mean_denoise_step_latency_ms": 38.74118356965482,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_1024x1024_steps20_random_1_10_in8_out1_20261212-021758.json"
+        }
+      ],
+      "copy_engine": [
+        {
+          "run": 1,
+          "source_tag": "ce_1024",
+          "request_throughput": 0.7334160759648882,
+          "mean_e2el_ms": 1355.7087114080787,
+          "mean_peak_memory_mb": 36910.0,
+          "mean_denoise_step_latency_ms": 59.09744733944535,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_1024x1024_steps20_random_1_10_in8_out1_20261212-022215.json"
+        },
+        {
+          "run": 2,
+          "source_tag": "ce_1024",
+          "request_throughput": 0.7322311402458374,
+          "mean_e2el_ms": 1357.6068049296737,
+          "mean_peak_memory_mb": 36910.0,
+          "mean_denoise_step_latency_ms": 59.168402925133705,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_1024x1024_steps20_random_1_10_in8_out1_20261212-022641.json"
+        }
+      ]
+    },
+    "1536": {
+      "nccl": [
+        {
+          "run": 1,
+          "source_tag": "nccl_1536",
+          "request_throughput": 0.47788486240114614,
+          "mean_e2el_ms": 2077.7877213433385,
+          "mean_peak_memory_mb": 44812.0,
+          "mean_denoise_step_latency_ms": 87.02289626933634,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_1536x1536_steps20_random_1_10_in8_out1_20261212-023115.json"
+        },
+        {
+          "run": 2,
+          "source_tag": "nccl_1536",
+          "request_throughput": 0.4792738040659268,
+          "mean_e2el_ms": 2070.898618735373,
+          "mean_peak_memory_mb": 44812.0,
+          "mean_denoise_step_latency_ms": 86.94396425969899,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_1536x1536_steps20_random_1_10_in8_out1_20261212-023551.json"
+        }
+      ],
+      "copy_engine": [
+        {
+          "run": 1,
+          "source_tag": "ce_1536",
+          "request_throughput": 0.48533477194751556,
+          "mean_e2el_ms": 2044.6451364085076,
+          "mean_peak_memory_mb": 44794.0,
+          "mean_denoise_step_latency_ms": 85.96928936429322,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_1536x1536_steps20_random_1_10_in8_out1_20261212-024020.json"
+        },
+        {
+          "run": 2,
+          "source_tag": "ce_1536",
+          "request_throughput": 0.4806346267667412,
+          "mean_e2el_ms": 2064.878404326737,
+          "mean_peak_memory_mb": 44794.0,
+          "mean_denoise_step_latency_ms": 86.23898641206324,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_1536x1536_steps20_random_1_10_in8_out1_20261212-024453.json"
+        }
+      ]
+    },
+    "2048": {
+      "nccl": [
+        {
+          "run": 1,
+          "source_tag": "nccl_2048",
+          "request_throughput": 0.24563885383784678,
+          "mean_e2el_ms": 4046.3687973096967,
+          "mean_peak_memory_mb": 54142.0,
+          "mean_denoise_step_latency_ms": 174.30866656824946,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_2048x2048_steps20_random_1_10_in8_out1_20261212-035157.json"
+        },
+        {
+          "run": 2,
+          "source_tag": "nccl_2048",
+          "request_throughput": 0.24554331938436533,
+          "mean_e2el_ms": 4048.00900761038,
+          "mean_peak_memory_mb": 54142.0,
+          "mean_denoise_step_latency_ms": 174.26989529281855,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_2048x2048_steps20_random_1_10_in8_out1_20261212-035651.json"
+        }
+      ],
+      "copy_engine": [
+        {
+          "run": 1,
+          "source_tag": "ce_2048",
+          "request_throughput": 0.24773876381003496,
+          "mean_e2el_ms": 4011.6684660315514,
+          "mean_peak_memory_mb": 54124.0,
+          "mean_denoise_step_latency_ms": 172.15596701018512,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_2048x2048_steps20_random_1_10_in8_out1_20261212-040147.json"
+        },
+        {
+          "run": 2,
+          "source_tag": "ce_2048",
+          "request_throughput": 0.24832345771024064,
+          "mean_e2el_ms": 4002.9652256518602,
+          "mean_peak_memory_mb": 54124.0,
+          "mean_denoise_step_latency_ms": 172.0337127894163,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_2048x2048_steps20_random_1_10_in8_out1_20261212-040640.json"
+        }
+      ]
+    }
+  },
+  "auto_acceptance": {
+    "auto_512": {
+      "selected": "nccl",
+      "runs": [
+        {
+          "run": 1,
+          "source_tag": "auto_512",
+          "request_throughput": 1.2479653053598387,
+          "mean_e2el_ms": 799.2894869297743,
+          "mean_peak_memory_mb": 32378.0,
+          "mean_denoise_step_latency_ms": 36.08116113580763,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_512x512_steps20_random_1_10_in8_out1_20261212-041316.json"
+        },
+        {
+          "run": 2,
+          "source_tag": "auto_512",
+          "request_throughput": 1.2359175725647344,
+          "mean_e2el_ms": 807.1621648967266,
+          "mean_peak_memory_mb": 32418.0,
+          "mean_denoise_step_latency_ms": 36.307932464405894,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_512x512_steps20_random_1_10_in8_out1_20261212-041727.json"
+        }
+      ]
+    },
+    "auto_1536": {
+      "selected": "nccl",
+      "runs": [
+        {
+          "run": 1,
+          "source_tag": "auto_1536",
+          "request_throughput": 0.4819839047875219,
+          "mean_e2el_ms": 2059.319220483303,
+          "mean_peak_memory_mb": 44812.0,
+          "mean_denoise_step_latency_ms": 85.89328732341528,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_1536x1536_steps20_random_1_10_in8_out1_20261212-042133.json"
+        }
+      ]
+    },
+    "auto_2048": {
+      "selected": "copy_engine",
+      "runs": [
+        {
+          "run": 1,
+          "source_tag": "auto_2048",
+          "request_throughput": 0.2483579310502587,
+          "mean_e2el_ms": 4002.6591360569005,
+          "mean_peak_memory_mb": 54142.0,
+          "mean_denoise_step_latency_ms": 171.89446480944753,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_2048x2048_steps20_random_1_10_in8_out1_20261212-042607.json"
+        }
+      ]
+    },
+    "auto_512_min_bytes_0": {
+      "selected": "copy_engine",
+      "runs": [
+        {
+          "run": 1,
+          "source_tag": "auto_force_ce_512",
+          "request_throughput": 0.8166231271310035,
+          "mean_e2el_ms": 1222.6705688983202,
+          "mean_peak_memory_mb": 32009.8,
+          "mean_denoise_step_latency_ms": 56.98017941787839,
+          "completed": 10,
+          "failed": 0,
+          "source": "result_test_qwen_image_21_ulysses4_L20X_512x512_steps20_random_1_10_in8_out1_20261212-043103.json"
+        }
+      ]
+    }
+  },
+  "image_parity": {
+    "model": "/data/models/hub/Qwen-Image-2.1",
+    "prompt": "A ceramic teapot on a wooden table, soft window light",
+    "seed": 42,
+    "size": "512x512",
+    "num_inference_steps": 20,
+    "nccl_sha256_rgb": "aeb40f23ad176305dc699305aaa2571542315ed57ee02357830cd8970173fb8a",
+    "copy_engine_sha256_rgb": "aeb40f23ad176305dc699305aaa2571542315ed57ee02357830cd8970173fb8a",
+    "pixels_identical": true,
+    "max_abs_diff": 0,
+    "jpeg": {
+      "nccl": {
+        "file_sha256": "4769ac8c87e4c5480f8c5af53df3966702ae2778c4518c89803ba387c1d60556",
+        "decoded_rgb_sha256": "c301550587ed8dac58e9a72e27ad90739c54450da0cb1a3586cd7884823bec09"
+      },
+      "copy_engine": {
+        "file_sha256": "4769ac8c87e4c5480f8c5af53df3966702ae2778c4518c89803ba387c1d60556",
+        "decoded_rgb_sha256": "c301550587ed8dac58e9a72e27ad90739c54450da0cb1a3586cd7884823bec09"
+      }
+    },
+    "jpeg_bytes_identical": true
+  },
+  "minimax_h3": {
+    "case": "test_minimax_h3_t2v_4gpu (1344x768, 209 frames, 8 steps)",
+    "nccl": [
+      {
+        "run": 1,
+        "source_tag": "nccl",
+        "request_throughput": 0.03116074101012173,
+        "mean_e2el_ms": 32091.129889711738,
+        "mean_peak_memory_mb": 45182.0,
+        "mean_denoise_step_latency_ms": 0.0,
+        "completed": 3,
+        "failed": 0,
+        "source": "result_test_minimax_h3_t2v_4gpu_L20X_1344x768_frames209_steps8_random_1_3_in8_out1_20261214-122410.json"
+      },
+      {
+        "run": 2,
+        "source_tag": "nccl",
+        "request_throughput": 0,
+        "mean_e2el_ms": 0,
+        "mean_peak_memory_mb": null,
+        "mean_denoise_step_latency_ms": null,
+        "completed": 0,
+        "failed": 0,
+        "source": "result_test_minimax_h3_t2v_4gpu_L20X_1344x768_frames209_steps8_random_1_3_in8_out1_20261214-125010.json"
+      }
+    ],
+    "copy_engine_invalid": [
+      {
+        "run": 1,
+        "source_tag": "copy_engine",
+        "request_throughput": 0.0015157741024672622,
+        "mean_e2el_ms": 30081.04026503861,
+        "mean_peak_memory_mb": 44092.0,
+        "mean_denoise_step_latency_ms": 0.0,
+        "completed": 1,
+        "failed": 2,
+        "source": "result_test_minimax_h3_t2v_4gpu_L20X_1344x768_frames209_steps8_random_1_3_in8_out1_20261214-143353.json"
+      }
+    ],
+    "copy_engine_note": "1/3 completed, 2 failed with Errno 116 Stale file handle; not a performance result."
+  }
+}

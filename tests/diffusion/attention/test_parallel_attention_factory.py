@@ -83,3 +83,15 @@ def test_ce_overlap_chunks_are_forwarded_on_npu_over_the_default_transport(monke
     kwargs = strategy.call_args.kwargs
     assert kwargs["ulysses_a2a_permute"] is False
     assert kwargs["ce_overlap_chunks"] == 4
+
+
+@pytest.mark.parametrize("threshold,expected", [(None, 64 * 1024 * 1024), (0, 0), (123, 123)])
+def test_auto_threshold_only_applies_to_eligible_groups(monkeypatch, parallel_context, threshold, expected):
+    parallel_context.ulysses_a2a_auto_min_bytes = threshold
+    monkeypatch.setattr(a2a_permute, "ensure_a2a_permute_available", lambda: None)
+    monkeypatch.setattr(factory, "select_transport", lambda *args, **kwargs: "copy_engine")
+    strategy = factory.build_parallel_attention_strategy(scatter_idx=2, gather_idx=1, use_sync=False)
+    assert strategy._auto_min_qkv_bytes == expected
+    monkeypatch.setattr(factory, "select_transport", lambda *args, **kwargs: "nccl")
+    strategy = factory.build_parallel_attention_strategy(scatter_idx=2, gather_idx=1, use_sync=False)
+    assert strategy._auto_min_qkv_bytes is None

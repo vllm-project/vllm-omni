@@ -1,0 +1,22 @@
+{
+  "model": "/data/models/hub/Qwen-Image-2.1",
+  "prompt": "A ceramic teapot on a wooden table, soft window light",
+  "seed": 42,
+  "size": "512x512",
+  "num_inference_steps": 20,
+  "nccl_sha256_rgb": "aeb40f23ad176305dc699305aaa2571542315ed57ee02357830cd8970173fb8a",
+  "copy_engine_sha256_rgb": "aeb40f23ad176305dc699305aaa2571542315ed57ee02357830cd8970173fb8a",
+  "pixels_identical": true,
+  "max_abs_diff": 0,
+  "jpeg": {
+    "nccl": {
+      "file_sha256": "4769ac8c87e4c5480f8c5af53df3966702ae2778c4518c89803ba387c1d60556",
+      "decoded_rgb_sha256": "c301550587ed8dac58e9a72e27ad90739c54450da0cb1a3586cd7884823bec09"
+    },
+    "copy_engine": {
+      "file_sha256": "4769ac8c87e4c5480f8c5af53df3966702ae2778c4518c89803ba387c1d60556",
+      "decoded_rgb_sha256": "c301550587ed8dac58e9a72e27ad90739c54450da0cb1a3586cd7884823bec09"
+    }
+  },
+  "jpeg_bytes_identical": true
+}

@@ -232,6 +232,7 @@ In `DiffusionParallelConfig`:
 | `allgather_degree` | int | 1 | Number of GPUs for AllGather-KV sequence parallelism. Gathers K/V in an orthogonal group so every rank runs local-Q/global-KV attention. May be combined with `ulysses_degree`, but not with `ring_degree > 1`. |
 | `ulysses_mode` | str | `"strict"` | Ulysses attention mode. Set to `"advanced_uaa"` to handle arbitrary sequence lengths and head counts without padding. |
 | `ulysses_a2a_backend` | str | `"auto"` | Strict Ulysses all-to-all transport: `auto`, `nccl` or `copy_engine` (see below). On NPU, `copy_engine` selects platform SHMEM. |
+| `ulysses_a2a_auto_min_bytes` | int \| None | `None` | Minimum combined Q/K/V bytes per rank for the CUDA copy engine under `auto`. The default is 64 MiB. Set `0` to disable the size check. |
 | `ulysses_overlap_chunks` | int | `0` | Overlap the copy-engine exchange with attention in this many head chunks; `0` disables. |
 | `mask_sp_padding` | bool | `False` | When the sequence length is not divisible by the SP size, tokens are auto-padded with zeros. Set to `True` to mask those padding tokens (strict, but uses the slower varlen attention path); the default `False` leaves them unmasked, keeping the fast path with negligible numerical impact. |
 
@@ -241,11 +242,21 @@ In `DiffusionParallelConfig`:
 - Degrees must evenly divide the sequence length for optimal performance (or use `ulysses_mode="advanced_uaa"` for Ulysses-SP)
 - `mask_sp_padding` is an experimental feature, currently only supported by `Wan2.2`, `Wan2.2 Vace`, `Qwen-Image`, `Flux 2`, and `HunyuanVideo 1.5`
 
-The copy engine is faster than NCCL, so the default `ulysses_a2a_backend="auto"` uses it wherever it is supported and
-NCCL otherwise. It follows vLLM's custom all-reduce rules: NVIDIA CUDA, the whole Ulysses group on one node, full
-NVLink connectivity for more than two GPUs (two GPUs may use PCIe P2P; check with `nvidia-smi topo -p2p r`), GPU P2P access and torch symmetric memory, plus
-strict pure Ulysses without CUDA graphs. The choice and any reason for NCCL are logged once per group. Set `--ulysses-a2a-backend` to override (an unsupported explicit
-`copy_engine` raises):
+With `ulysses_a2a_backend="auto"`, the CUDA copy engine requires strict pure Ulysses without denoising CUDA graphs.
+The group must be on one node with GPU peer access, torch symmetric memory and full NVLink connectivity for more
+than two GPUs. Two GPUs can use PCIe P2P. Other groups keep the default exchange.
+
+On an eligible group, each attention call uses NCCL below **64 MiB** of combined Q/K/V data per rank and the
+copy engine at or above that threshold. Sequence-sharded joint attention uses NCCL. Requesting CUDA overlap
+with `ulysses_overlap_chunks` bypasses the size check. Use the same settings on all ranks.
+
+Tune the threshold with `--ulysses-a2a-auto-min-bytes`. For example, with Qwen-Image-2.1, four ranks, BF16 and
+batch size one, 512×512 uses 6 MiB per rank, 1536×1536 uses 54 MiB and 2048×2048 uses 96 MiB.
+Setting `--ulysses-a2a-auto-min-bytes 50331648` (48 MiB) also selects the copy engine at 1536×1536.
+Benchmark end-to-end latency on your workload when tuning. A faster exchange can still increase denoising time.
+
+Explicit `--ulysses-a2a-backend nccl` and `--ulysses-a2a-backend copy_engine` skip the threshold.
+An unsupported explicit copy engine raises an error.
 
 ```bash
 vllm serve Qwen/Qwen-Image --omni --ulysses-degree 2 --ulysses-a2a-backend copy_engine

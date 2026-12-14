@@ -454,13 +454,24 @@ def test_serve_cli_preserves_ulysses_a2a_backend(backend: str) -> None:
     subparsers = parser.add_subparsers(dest="command")
     OmniServeCommand().subparser_init(subparsers)
     args = parser.parse_args(
-        ["serve", "fake-model", "--omni", "--ulysses-degree", "4", "--ulysses-a2a-backend", backend]
+        [
+            "serve",
+            "fake-model",
+            "--omni",
+            "--ulysses-degree",
+            "4",
+            "--ulysses-a2a-backend",
+            backend,
+            "--ulysses-a2a-auto-min-bytes",
+            "0",
+        ]
     )
 
     stage_cfg = StageConfigFactory.create_default_diffusion(args.get_explicit_kwargs_dict())[0]
     parallel_config = stage_cfg["engine_args"]["parallel_config"]
     assert parallel_config["ulysses_degree"] == 4
     assert parallel_config["ulysses_a2a_backend"] == backend
+    assert _terminal_config(stage_cfg).parallel_config.ulysses_a2a_auto_min_bytes == 0
 
 
 def test_serve_cli_accepts_text_encoder_tp_size():

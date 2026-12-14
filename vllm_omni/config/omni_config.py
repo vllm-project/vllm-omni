@@ -322,6 +322,7 @@ class _ParallelConfigEngineOverrides(TypedDict, total=False):
     ulysses_mode: str
     ulysses_overlap_chunks: int
     ulysses_a2a_backend: str
+    ulysses_a2a_auto_min_bytes: int | None
     cfg_parallel_size: int
     vae_patch_parallel_size: int
     vae_parallel_mode: str
@@ -932,6 +933,7 @@ class OmniStageDiffusionParallelConfig(OmniStageParallelConfig):
     ulysses_mode: str = "strict"
     ulysses_overlap_chunks: int = Field(default=0, ge=0)
     ulysses_a2a_backend: str = "auto"
+    ulysses_a2a_auto_min_bytes: int | None = Field(default=None, ge=0)
     cfg_parallel_size: int = Field(default=1, ge=1)
     vae_patch_parallel_size: int = Field(default=1, ge=1)
     text_encoder_tp_size: int = Field(default=1, ge=1)

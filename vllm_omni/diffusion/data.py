@@ -342,8 +342,8 @@ class DiffusionParallelConfig:
     P2P). On NPU it selects the eager, pure Ulysses implementation over WORLD in one HCCS domain, using TorchNPU's
     NPUSHMEM allocator, Triton-Ascend and a symmetric-memory runtime; ``"auto"`` keeps NPU on its default exchange.
 
-    ``"auto"`` uses the copy engine when the Ulysses group is on one node with CUDA peer access between every pair of
-    ranks and torch symmetric memory, and NCCL otherwise (and always with CUDA-graphed denoising).
+    On eligible strict pure CUDA Ulysses groups, ``"auto"`` selects the exchange per attention call
+    using ``ulysses_a2a_auto_min_bytes``. CUDA-graphed denoising keeps NCCL.
     """
 
     ulysses_overlap_chunks: int = 0
@@ -355,6 +355,13 @@ class DiffusionParallelConfig:
     outputs return as each chunk finishes. The first call for each attention kernel and shape runs the overlap and
     the standard path on every rank and keeps the overlap only if all ranks are bit-identical, so results match the
     unchunked path exactly; other kernels and shapes keep the standard exchange.
+    """
+
+    ulysses_a2a_auto_min_bytes: int | None = None
+    """Per-rank Q/K/V payload threshold for ``ulysses_a2a_backend="auto"``.
+
+    Eligible calls below this size use NCCL. ``None`` uses 64 MiB and ``0`` disables the size check.
+    CUDA overlap bypasses the threshold. Sequence-sharded joint attention keeps NCCL under auto.
     """
 
     cfg_parallel_size: int = 1
@@ -447,6 +454,8 @@ class DiffusionParallelConfig:
             raise ValueError(
                 f"ulysses_a2a_backend must be one of {ULYSSES_A2A_BACKENDS}, but got {self.ulysses_a2a_backend!r}."
             )
+        if self.ulysses_a2a_auto_min_bytes is not None and self.ulysses_a2a_auto_min_bytes < 0:
+            raise ValueError(f"ulysses_a2a_auto_min_bytes must be >= 0, but got {self.ulysses_a2a_auto_min_bytes}")
         assert self.vae_parallel_mode in {"tile", "batch", "spatial_shard_height", "spatial_shard_width"}, (
             "vae_parallel_mode must be one of {'tile', 'batch', 'spatial_shard_height', 'spatial_shard_width'}, "
             f"but got {self.vae_parallel_mode!r}."

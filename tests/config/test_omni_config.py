@@ -2320,6 +2320,7 @@ def test_sub_config_fields_match_structured_scopes():
         "ulysses_mode",
         "ulysses_overlap_chunks",
         "ulysses_a2a_backend",
+        "ulysses_a2a_auto_min_bytes",
         "cfg_parallel_size",
         "vae_patch_parallel_size",
         "vae_parallel_mode",
@@ -2615,6 +2616,39 @@ def test_from_pipeline_config_preserves_deployed_ulysses_a2a_backend() -> None:
     assert stage.parallel_config.ulysses_a2a_backend == "copy_engine"
 
 
+def test_from_pipeline_config_preserves_deployed_ulysses_auto_min_bytes() -> None:
+    pipeline = _resolve_pipeline_or_skip("dreamzero")
+    deploy = DeployConfig(
+        stages=[
+            StageDeployConfig(
+                stage_id=0,
+                ulysses_degree=2,
+                ulysses_a2a_auto_min_bytes=0,
+            )
+        ]
+    )
+
+    stage = VllmOmniConfig.from_pipeline_config(pipeline, user_deploy_config=deploy).stage_by_id(0)
+
+    assert isinstance(stage, VllmOmniDiffusionStageConfig)
+    assert stage.parallel_config.ulysses_a2a_auto_min_bytes == 0
+
+
+def test_from_pipeline_config_propagates_ulysses_auto_min_bytes_cli_override() -> None:
+    config = _from_pipeline_key(
+        "dreamzero",
+        cli_overrides={
+            "ulysses_degree": 2,
+            "ulysses_a2a_auto_min_bytes": 0,
+        },
+    )
+
+    stage = config.stage_by_id(0)
+
+    assert isinstance(stage, VllmOmniDiffusionStageConfig)
+    assert stage.parallel_config.ulysses_a2a_auto_min_bytes == 0
+
+
 @pytest.mark.parametrize(
     "values, message",
     [
@@ -2624,6 +2658,15 @@ def test_from_pipeline_config_preserves_deployed_ulysses_a2a_backend() -> None:
 def test_diffusion_parallel_config_rejects_invalid_ulysses_a2a_backend(values, message):
     with pytest.raises(ValueError, match=message):
         OmniStageDiffusionParallelConfig(ulysses_degree=2, **values)
+
+
+def test_diffusion_parallel_config_rejects_negative_ulysses_auto_min_bytes():
+    from vllm_omni.diffusion.data import DiffusionParallelConfig
+
+    with pytest.raises(ValueError, match="ulysses_a2a_auto_min_bytes"):
+        DiffusionParallelConfig(ulysses_degree=2, ulysses_a2a_auto_min_bytes=-1)
+    with pytest.raises(ValueError, match="ulysses_a2a_auto_min_bytes"):
+        OmniStageDiffusionParallelConfig(ulysses_degree=2, ulysses_a2a_auto_min_bytes=-1)
 
 
 def test_diffusion_parallel_config_accepts_four_way_guidance_parallelism():

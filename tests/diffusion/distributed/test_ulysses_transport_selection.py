@@ -8,7 +8,11 @@ import torch
 
 from vllm_omni.diffusion.data import DiffusionParallelConfig
 from vllm_omni.diffusion.distributed import ulysses_transport
-from vllm_omni.diffusion.distributed.ulysses_transport import select_transport
+from vllm_omni.diffusion.distributed.ulysses_transport import (
+    DEFAULT_AUTO_MIN_QKV_BYTES,
+    select_transport,
+    use_copy_engine_for_shape,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -57,7 +61,7 @@ def probe(monkeypatch):
         monkeypatch.setattr(ulysses_transport, "_symmetric_memory_available", lambda: True)
         monkeypatch.setattr(ulysses_transport, "_GROUPS", {})
         monkeypatch.setattr(ulysses_transport, "_LOGGED", set())
-        messages = []
+        messages: list[str] = []
         monkeypatch.setattr(ulysses_transport.logger, "info", messages.append)
         options = dict(cuda_graphs=False, strict_pure=True) | select
         requested = options.pop("requested", "auto")
@@ -106,7 +110,10 @@ def test_select_transport(probe, world_size, settings, transport, log, monkeypat
         return
     chosen, messages = probe(world_size, **settings)
     assert chosen == transport
-    assert (log is None and not messages) or (log in messages[0] and f"Using '{transport}'" in messages[0])
+    if transport == "copy_engine" and settings.get("requested", "auto") == "auto":
+        assert "copy engine available" in messages[0] and log in messages[0]
+    else:
+        assert (log is None and not messages) or (log in messages[0] and f"Using '{transport}'" in messages[0])
 
 
 def test_outside_nvidia_cuda_auto_is_nccl_without_a_probe(monkeypatch):
@@ -118,10 +125,15 @@ def test_outside_nvidia_cuda_auto_is_nccl_without_a_probe(monkeypatch):
 
 
 def test_probe_is_cached_per_group_and_members(monkeypatch):
-    probes = []
+    probes: list[SimpleNamespace] = []
     monkeypatch.setattr(ulysses_transport, "_GROUPS", {})
     monkeypatch.setattr(ulysses_transport, "dist", _FakeDist(2))
-    monkeypatch.setattr(ulysses_transport, "_probe", lambda group, world_size: probes.append(group) or (None, ""))
+
+    def fake_probe(group: SimpleNamespace, world_size: int) -> tuple[None, str]:
+        probes.append(group)
+        return None, ""
+
+    monkeypatch.setattr(ulysses_transport, "_probe", fake_probe)
     for group in (GROUP, GROUP, SimpleNamespace(group_name="sp0", ranks=[2, 3])):
         ulysses_transport._group_probe(group, 2)
     assert len(probes) == 2
@@ -178,3 +190,46 @@ def test_models_without_copy_engine_support(backend, pinned):
     else:
         ulysses_transport.require_default_ulysses_transport(parallel, "Model")
         assert parallel.ulysses_a2a_backend == pinned
+
+
+@pytest.mark.parametrize(
+    "threshold, joint_sharded, chunks, expected",
+    [
+        (0, False, 0, True),
+        (1024, False, 0, True),
+        (1025, False, 0, False),
+        (1025, False, 2, True),
+        (0, True, 0, False),
+        (0, True, 2, False),
+    ],
+)
+def test_auto_uses_actual_qkv_bytes(threshold, joint_sharded, chunks, expected):
+    q = torch.empty(1, 4, 4, 16, dtype=torch.bfloat16)
+    k = v = torch.empty(1, 4, 2, 16, dtype=torch.bfloat16)
+    assert (
+        use_copy_engine_for_shape(q, k, v, min_qkv_bytes=threshold, joint_sharded=joint_sharded, overlap_chunks=chunks)
+        is expected
+    )
+
+
+@pytest.mark.parametrize("seq_len, expected", [(256, False), (576, False), (1024, False), (2304, False), (4096, True)])
+def test_default_threshold_for_qwen_image_ulysses4(seq_len, expected):
+    q = torch.empty(1, seq_len, 32, 128, dtype=torch.bfloat16, device="meta")
+    assert (
+        use_copy_engine_for_shape(
+            q, q, q, min_qkv_bytes=DEFAULT_AUTO_MIN_QKV_BYTES, joint_sharded=False, overlap_chunks=0
+        )
+        is expected
+    )
+
+
+def test_auto_transport_compiles_with_dynamic_sequence_length():
+    @torch.compile(backend="eager", fullgraph=True, dynamic=True)
+    def exchange_id(q):
+        if use_copy_engine_for_shape(q, q, q, min_qkv_bytes=1024, joint_sharded=False, overlap_chunks=0):
+            return q + 1
+        return q
+
+    for length, expected in [(2, 0), (8, 1), (2, 0)]:
+        q = torch.zeros(1, length, 2, 8)
+        assert torch.equal(exchange_id(q), torch.full_like(q, expected))

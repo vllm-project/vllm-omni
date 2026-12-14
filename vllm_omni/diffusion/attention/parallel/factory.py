@@ -23,7 +23,12 @@ from vllm_omni.diffusion.distributed.parallel_state import (
     get_sequence_parallel_world_size,
     get_sp_group,
 )
-from vllm_omni.diffusion.distributed.ulysses_transport import AUTO, COPY_ENGINE, select_transport
+from vllm_omni.diffusion.distributed.ulysses_transport import (
+    AUTO,
+    COPY_ENGINE,
+    DEFAULT_AUTO_MIN_QKV_BYTES,
+    select_transport,
+)
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.platforms import current_omni_platform
 
@@ -139,6 +144,11 @@ def build_parallel_attention_strategy(
             overlap_chunks=ulysses_overlap_chunks,
         )
         ulysses_a2a_permute = transport == COPY_ENGINE
+        auto_min_qkv_bytes = None
+        if ulysses_a2a_backend == AUTO and ulysses_a2a_permute:
+            auto_min_qkv_bytes = getattr(p, "ulysses_a2a_auto_min_bytes", None)
+            if auto_min_qkv_bytes is None:
+                auto_min_qkv_bytes = DEFAULT_AUTO_MIN_QKV_BYTES
         # On NPU the overlap is a chunked HCCL pipeline that does its own permute, so it does not
         # depend on the copy-engine (symmetric-memory) transport being selected.
         npu_overlap = ulysses_overlap_chunks > 0 and current_omni_platform.is_npu()
@@ -148,6 +158,7 @@ def build_parallel_attention_strategy(
             gather_idx=gather_idx,
             use_sync=use_sync,
             ulysses_a2a_permute=ulysses_a2a_permute,
+            auto_min_qkv_bytes=auto_min_qkv_bytes,
             # On CUDA the overlap runs on the copy-engine exchange only.
             ce_overlap_chunks=ulysses_overlap_chunks if (ulysses_a2a_permute or npu_overlap) else 0,
         )

@@ -20,6 +20,7 @@ from vllm_omni.diffusion.distributed.packed_qkv import (
     packed_qkv_all_to_all,
     packed_qkv_eligible,
 )
+from vllm_omni.diffusion.distributed.ulysses_transport import use_copy_engine_for_shape
 from vllm_omni.diffusion.forward_context import (
     get_forward_context,
     get_ulysses_mode,
@@ -222,6 +223,7 @@ class _UlyssesCtx(ParallelAttentionContext):
     scatter_idx: int
     gather_idx: int
     use_sync: bool
+    a2a_permute: bool = False
     joint_len: int = 0
     joint_strategy: str = "front"
     # Joint q/k/v were sequence-sharded instead of replicated: the joint output must take the
@@ -263,6 +265,8 @@ class UlyssesParallelAttention:
         use_sync: bool,
         ulysses_a2a_permute: bool = False,
         ce_overlap_chunks: int = 0,
+        *,
+        auto_min_qkv_bytes: int | None = None,
     ) -> None:
         self._sp_group = sp_group
         self.ce_overlap_chunks = int(ce_overlap_chunks)
@@ -271,12 +275,17 @@ class UlyssesParallelAttention:
         self._gather_idx = gather_idx
         self._use_sync = use_sync
         self._ulysses_a2a_permute = ulysses_a2a_permute
+        self._auto_min_qkv_bytes = auto_min_qkv_bytes
         # Every rank must use the same setting. Unsupported layouts keep their
         # existing exchange, and explicit symmetric memory takes precedence.
         # The head-chunk overlap owns its exchange, so it is mutually exclusive with
         # the packed QKV exchange (on CUDA the two already exclude each other through
         # the copy-engine requirement).
-        self._packed_qkv = not ulysses_a2a_permute and self.ce_overlap_chunks == 0 and envs.VLLM_OMNI_PACKED_QKV
+        self._packed_qkv = (
+            (not ulysses_a2a_permute or auto_min_qkv_bytes is not None)
+            and self.ce_overlap_chunks == 0
+            and envs.VLLM_OMNI_PACKED_QKV
+        )
         if ulysses_a2a_permute:
             from vllm_omni.diffusion.distributed.a2a_permute import (
                 ensure_a2a_permute_available,
@@ -320,10 +329,6 @@ class UlyssesParallelAttention:
                 K/V once per AllGather rank.
         """
         mode = get_ulysses_mode(default="strict")
-        if self._ulysses_a2a_permute:
-            from vllm_omni.diffusion.distributed.a2a_permute import validate_a2a_permute_config
-
-            validate_a2a_permute_config(ulysses_mode=mode)
         ulysses_world_size = self._sp_group.ulysses_world_size
         use_packed_qkv = False
         gate_compress = None
@@ -357,6 +362,21 @@ class UlyssesParallelAttention:
             joint_sharded = attn_metadata.joint_sharded
             joint_valid_len = attn_metadata.joint_valid_len
 
+        use_ce = self._ulysses_a2a_permute
+        if use_ce and self._auto_min_qkv_bytes is not None:
+            use_ce = use_copy_engine_for_shape(
+                query,
+                key,
+                value,
+                min_qkv_bytes=self._auto_min_qkv_bytes,
+                joint_sharded=joint_sharded,
+                overlap_chunks=self.ce_overlap_chunks,
+            )
+        if use_ce:
+            from vllm_omni.diffusion.distributed.a2a_permute import validate_a2a_permute_config
+
+            validate_a2a_permute_config(ulysses_mode=mode)
+
         is_joint = False
         if joint_tensor_query is not None and joint_tensor_key is not None and joint_tensor_value is not None:
             supported_joint_strategy = ["front", "rear"]
@@ -374,9 +394,7 @@ class UlyssesParallelAttention:
             joint_v_head_cnt = int(joint_tensor_value.shape[-2])
             joint_orig_head_cnt = joint_q_head_cnt
 
-            if joint_sharded and (
-                mode == "advanced_uaa" or self._ulysses_a2a_permute or self._sp_group.ring_world_size > 1
-            ):
+            if joint_sharded and (mode == "advanced_uaa" or use_ce or self._sp_group.ring_world_size > 1):
                 # Only the plain strict-mode exchange is implemented for a sequence-sharded joint:
                 # the padded/permuted layouts have no matching reverse path here.
                 raise NotImplementedError(
@@ -607,7 +625,7 @@ class UlyssesParallelAttention:
 
             # (bs, seq_len/P, head_cnt, head_size) -> (bs, seq_len, head_cnt/P, head_size)
             if _a2a_permute_enabled(
-                self._ulysses_a2a_permute,
+                use_ce,
                 self._scatter_idx,
                 self._gather_idx,
                 ulysses_world_size,
@@ -628,7 +646,8 @@ class UlyssesParallelAttention:
                 if self._use_sync:
                     current_omni_platform.synchronize()
             elif (
-                self._packed_qkv
+                not use_ce
+                and self._packed_qkv
                 and self._scatter_idx == 2
                 and self._gather_idx == 1
                 and gate_compress is None
@@ -687,6 +706,7 @@ class UlyssesParallelAttention:
             scatter_idx=self._scatter_idx,
             gather_idx=self._gather_idx,
             use_sync=self._use_sync,
+            a2a_permute=use_ce,
             joint_len=joint_len,
             joint_strategy=joint_strategy,
             joint_sharded=joint_sharded,
@@ -781,7 +801,7 @@ class UlyssesParallelAttention:
         if ctx.use_packed_qkv:
             return packed_output_all_to_all(ctx.ulysses_pg, tensor, ctx.use_sync)
         if _a2a_permute_enabled(
-            self._ulysses_a2a_permute,
+            ctx.a2a_permute,
             ctx.scatter_idx,
             ctx.gather_idx,
             dist.get_world_size(ctx.ulysses_pg),

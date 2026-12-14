@@ -864,11 +864,21 @@ class OmniServeCommand(CLISubcommand):
             # would pull in vllm when the docs build renders the parser.
             choices=["auto", "nccl", "copy_engine"],
             help=(
-                "Transport for the strict Ulysses all-to-all. 'auto' (default) uses the copy engine when the "
-                "Ulysses group is on one node with CUDA peer access between all GPUs, otherwise 'nccl'. "
+                "Transport for the strict Ulysses all-to-all. 'auto' (default) checks CUDA group eligibility "
+                "and the per-rank Q/K/V payload before using the copy engine. "
                 "'copy_engine' uses CUDA copy engines on CUDA and TorchNPU on NPU. Only strict Ulysses layouts are "
                 "eligible. NPU currently requires --enforce-eager, pure Ulysses over all ranks in one HCCS domain, "
                 "TorchNPU NPUSHMEM and Triton-Ascend, with libshmem.so on LD_LIBRARY_PATH."
+            ),
+        )
+        omni_config_group.add_argument(
+            "--ulysses-a2a-auto-min-bytes",
+            type=int,
+            default=None,
+            help=(
+                "Minimum combined Q/K/V bytes per rank for the copy engine on eligible CUDA groups "
+                "under --ulysses-a2a-backend auto (default 64 MiB). Set 0 to disable the size check. "
+                "CUDA overlap bypasses this threshold."
             ),
         )
         omni_config_group.add_argument(

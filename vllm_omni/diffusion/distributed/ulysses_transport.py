@@ -2,11 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Transport for the strict Ulysses all-to-all (``ulysses_a2a_backend``).
 
-The copy engine is faster than NCCL, so ``"auto"`` uses it wherever it is supported, with vLLM's custom all-reduce
-rules (``CustomAllreduce``): NVIDIA CUDA, the whole group on one node, full NVLink connectivity for more than two GPUs
-(two GPUs may use PCIe P2P), P2P access between the GPUs and torch symmetric memory; plus a strict pure Ulysses layer
-and no CUDA graphs. The group is probed once and the ranks agree on the weakest answer, so they never pick different
-transports.
+Under ``"auto"``, probe copy-engine support once per group, then choose a transport for each attention call.
+Strict Ulysses has equal-sized shards, so ranks make the same decision without another collective.
+The hardware probe follows vLLM's custom all-reduce rules: NVIDIA CUDA, one node, full NVLink for more than
+two GPUs (two GPUs may use PCIe P2P), peer access and torch symmetric memory. Auto selection also requires
+strict pure Ulysses without CUDA graphs.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ logger = init_logger(__name__)
 AUTO = "auto"
 NCCL = "nccl"
 COPY_ENGINE = "copy_engine"
+DEFAULT_AUTO_MIN_QKV_BYTES = 64 * 1024 * 1024
 
 # Per Ulysses group (name, size, members): (why the copy engine is unsupported or None, what the probe found).
 _GROUPS: dict[tuple[str, int, tuple[int, ...]], tuple[str | None, str]] = {}
@@ -136,7 +137,7 @@ def select_transport(
     strict_pure: bool,
     overlap_chunks: int = 0,
 ) -> str:
-    """The copy engine is faster: use it if it is supported here, otherwise NCCL.
+    """Resolve group eligibility before applying the per-call payload threshold.
 
     ``"auto"`` falls back to NCCL and says why once per group; an explicit ``"copy_engine"`` that cannot run raises.
     """
@@ -154,11 +155,39 @@ def select_transport(
     reason = copy_engine_unsupported_reason(group, world_size, cuda_graphs=cuda_graphs, strict_pure=strict_pure)
     if reason is None:
         found = _group_probe(group, world_size)[1]
-        _log_once(f"Using 'copy_engine' Ulysses all-to-all for group {group.group_name!r} (auto: {found})")
+        _log_once(f"Ulysses copy engine available for group {group.group_name!r} (auto: {found})")
         return COPY_ENGINE
     ignored = "; ulysses_overlap_chunks ignored" if overlap_chunks and not current_omni_platform.is_npu() else ""
     _log_once(f"Using 'nccl' Ulysses all-to-all for group {group.group_name!r} (auto: {reason}{ignored})")
     return NCCL
+
+
+def use_copy_engine_for_shape(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    min_qkv_bytes: int,
+    joint_sharded: bool,
+    overlap_chunks: int,
+) -> bool:
+    """Choose the exchange for an eligible strict Ulysses group under auto."""
+    payload = (
+        query.numel() * query.element_size() + key.numel() * key.element_size() + value.numel() * value.element_size()
+    )
+    use_ce = not joint_sharded and (overlap_chunks > 0 or payload >= min_qkv_bytes)
+    if not torch.compiler.is_compiling():
+        logger.info_once(
+            "Ulysses auto transport: shape=%s qkv_bytes=%d threshold=%d joint_sharded=%s overlap_chunks=%d selected=%s",
+            tuple(query.shape),
+            payload,
+            min_qkv_bytes,
+            joint_sharded,
+            overlap_chunks,
+            COPY_ENGINE if use_ce else NCCL,
+            scope="process",
+        )
+    return use_ce
 
 
 def _log_once(line: str) -> None:

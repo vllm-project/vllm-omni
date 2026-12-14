@@ -944,6 +944,7 @@ DIFFUSION_PARALLEL_KNBS = [
     ("ulysses_mode", "advanced_uaa"),
     ("ulysses_overlap_chunks", 2),
     ("ulysses_a2a_backend", "copy_engine"),
+    ("ulysses_a2a_auto_min_bytes", 64 * 1024 * 1024),
     ("ring_degree", 2),
     ("allgather_degree", 8),
     ("use_hsdp", True),
