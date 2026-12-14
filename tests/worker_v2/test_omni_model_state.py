@@ -567,23 +567,34 @@ def test_glm_tts_stage0_reuses_encoder_embeds(monkeypatch):
 
 
 def test_run_preprocess_carries_each_requests_own_failure_reason() -> None:
+    from vllm_omni.model_executor.models.glm_tts.glm_tts import GLMTTSForConditionalGeneration
+
     state = _make_state(max_num_reqs=2, has_preprocess=True)
-    _fill_buffers(state, "stripped", "valid")
-
-    def preprocess(input_ids, input_embeds, **info):
-        if info["req_id"] == "stripped":
-            return input_ids, input_embeds, {"request_error": "GLM-TTS lost its voice-clone conditioning"}
-        return input_ids, input_embeds, {}
-
-    state.model.preprocess = preprocess
+    model = object.__new__(GLMTTSForConditionalGeneration)
+    model._pad = 0
+    model._model_dtype = lambda: torch.float32
+    state.model.preprocess = model.preprocess
+    features = [SimpleNamespace(modality="audio", data=None)]
+    state.intermediate_buffer.add_request(1, SimpleNamespace(req_id="stripped", mm_features=features))
+    state.intermediate_buffer.add_request(0, SimpleNamespace(req_id="valid", mm_features=[]))
     state.run_preprocess(
-        _DummyInputBatch([0, 1], num_computed_tokens_cpu=[0, 0], req_ids=["stripped", "valid"]),
+        _DummyInputBatch([1, 0], num_computed_tokens_cpu=[0, 0], req_ids=["stripped", "valid"]),
         {"input_ids": torch.tensor([1, 2]), "inputs_embeds": torch.zeros(2, 4)},
     )
 
     flags, reason = state.get_request_errors()
     assert flags.tolist() == [True, False]
-    assert reason == {"stripped": "GLM-TTS lost its voice-clone conditioning"}
+    assert set(reason) == {"stripped"}
+    assert "GLM-TTS prefill lost its voice-clone conditioning" in reason["stripped"]
+
+    state.intermediate_buffer.add_request(1, SimpleNamespace(req_id="replacement", mm_features=[]))
+    state.run_preprocess(
+        _DummyInputBatch([1], num_computed_tokens_cpu=[0], req_ids=["replacement"]),
+        {"input_ids": torch.tensor([3]), "inputs_embeds": torch.zeros(1, 4)},
+    )
+    assert state.get_request_errors() is None
+    assert flags.tolist() == [True, False]
+    assert set(reason) == {"stripped"}
 
 
 def test_preprocess_on_encoder_embeddings_keeps_media_rows():

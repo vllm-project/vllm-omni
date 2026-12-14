@@ -243,6 +243,11 @@ the request has no update for this field. The sync connector retains the
 previous value. The async chunk processor caches the reference at the first
 step and includes it in the first chunk.
 
+GLM-TTS gets the audio feature from `OmniIntermediateBuffer.add_request`.
+It does not opt in to structured postprocess feedback. If the hook receives
+batched feedback, `_omni_batch_row` selects the current request. Empty rows
+cannot overwrite cached conditioning or mark a field as emitted.
+
 ## Request-local model errors
 
 MRV2 model states can return an owned, step-local failure mask from

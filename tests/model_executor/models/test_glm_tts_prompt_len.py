@@ -12,6 +12,7 @@ from vllm_omni.model_executor.models.common.nucleus_ras_sampling import nucleus_
 from vllm_omni.model_executor.models.glm_tts import glm_tts as glm_tts_module
 from vllm_omni.model_executor.models.glm_tts.glm_tts import (
     _GLM_TTS_CONDITIONING_KEYS,
+    _GLM_TTS_VOICE_CLONE_KEYS,
     GLMTTSForConditionalGeneration,
     GLMTTSMultiModalProcessor,
     _glm_tts_allowed_token_ids,
@@ -663,3 +664,49 @@ def test_glm_tts_postprocess_caches_prompt_speech_token_len() -> None:
 
     assert update["prompt_speech_token_len"].item() == 13
     assert update["glm_tts_text_token_len"].item() == 6
+
+
+@pytest.mark.parametrize("empty_row", [None, 0, 1])
+def test_glm_tts_postprocess_preserves_each_conditioning_row(glm_tts_model, empty_row) -> None:
+    rows = [
+        {key: torch.tensor([index]) for key in _GLM_TTS_VOICE_CLONE_KEYS} if index != empty_row else {}
+        for index in range(2)
+    ]
+    hidden = torch.randn(2, 4)
+    outputs = glm_tts_model.make_omni_output(hidden, model_intermediate_buffer=rows).multimodal_outputs
+
+    for index in range(2):
+        update = glm_tts_model.postprocess(hidden[index : index + 1], multimodal_outputs=outputs, _omni_batch_row=index)
+        torch.testing.assert_close(update.pop("last_hidden")["last"], hidden[index])
+        if index == empty_row:
+            assert update == {}
+        else:
+            assert update.pop("_voice_clone_emitted_keys") == frozenset(_GLM_TTS_VOICE_CLONE_KEYS)
+            for key in _GLM_TTS_VOICE_CLONE_KEYS:
+                torch.testing.assert_close(update[key], rows[index][key])
+
+
+def test_glm_tts_postprocess_skips_missing_feedback_before_late_tensor(glm_tts_model) -> None:
+    hidden = torch.randn(1, 4)
+    row = glm_tts_model.postprocess(
+        hidden,
+        multimodal_outputs={"prompt_feat": [torch.ones(2, 4), None], "prompt_speech_token_len": [2, 3]},
+        _omni_batch_row=1,
+        _voice_clone_emitted_keys=frozenset({"embedding"}),
+    )
+    assert row["prompt_speech_token_len"] == 3
+    assert "prompt_feat" not in row
+    assert row["_voice_clone_emitted_keys"] == {"embedding", "prompt_speech_token_len"}
+    row["prompt_feat"] = torch.zeros(3, 4)
+    later = glm_tts_model.make_omni_output(hidden, model_intermediate_buffer=[row])
+    torch.testing.assert_close(later.multimodal_outputs["prompt_feat"][0], row["prompt_feat"])
+
+
+def test_glm_tts_postprocess_does_not_guess_a_batch_row(glm_tts_model) -> None:
+    update = glm_tts_model.postprocess(
+        torch.ones(1, 4),
+        multimodal_outputs={"embedding": [torch.zeros(4), torch.ones(4)], "prompt_speech_token_len": 3},
+    )
+    assert "embedding" not in update
+    assert update["prompt_speech_token_len"] == 3
+    assert update["_voice_clone_emitted_keys"] == {"prompt_speech_token_len"}
