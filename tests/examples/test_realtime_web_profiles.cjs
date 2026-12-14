@@ -757,6 +757,52 @@ test('AURA draws a box-only reply even after a newer commit from the same camera
   await app.ui.stopSession({ terminal: false });
 });
 
+for (const rearFrame of [true, false]) {
+  test(`AURA speech keeps the last frame's lens when switching cameras ${rearFrame ? 'with' : 'without'} a rear frame`, async () => {
+    const track = { stop() {} };
+    const app = shell('aura-ptt', 'manual', {
+      mediaDevices: {
+        getUserMedia: async () => ({ getTracks: () => [track], getVideoTracks: () => [track] }),
+      },
+    });
+    await app.ui.startSession();
+    await app.ui.startCamera();
+    app.elements.get('cameraPreview').getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 300 });
+    const socket = app.sockets[0];
+
+    app.ui.setPttHeld(true);
+    app.ui.setPendingFrame('front-frame');
+    app.ui.capture();
+    app.ui.flushCapture();
+    await app.elements.get('cameraSwitchButton').listeners.click();
+    app.ui.capture();
+    app.ui.flushCapture();
+    if (rearFrame) {
+      app.ui.setPendingFrame('rear-frame');
+      app.ui.capture();
+    }
+    app.ui.setPttHeld(false);
+    assert.deepEqual(
+      socket.sent.filter(event => event.type === 'input_audio_buffer.append').map(event => event.video_frames),
+      rearFrame ? [['front-frame'], undefined, ['rear-frame']] : [['front-frame'], undefined],
+    );
+    const commit = socket.sent.at(-1);
+    assert.equal(commit.type, 'input_audio_buffer.commit');
+    await app.ui.handleEvent({
+      type: 'input_audio_buffer.committed', event: { turn_id: 1, realtime_event_id: commit.event_id },
+    });
+    await app.ui.handleEvent({ type: 'response.created', response_id: 'speech-response' });
+    await app.ui.handleEvent({
+      type: 'response.output_text.done',
+      response_id: 'speech-response',
+      text: 'View <|box_start|>(100,100),(500,500)<|box_end|>',
+      metadata: { vllm_omni: { model_turn_id: 1 } },
+    });
+    assert.equal(app.elements.get('highlightLayer').children.length, rearFrame ? 1 : 0);
+    await app.ui.stopSession({ terminal: false });
+  });
+}
+
 test('Qwen does not duplicate text and audio-transcript channels', async () => {
   const app = shell('qwen3-turn', 'vad');
   await app.ui.startSession();
@@ -792,6 +838,32 @@ test('leaving the page closes the Qwen session and releases media without waitin
   assert.equal(microphoneStopped, true);
   await flushTasks();
   assert.equal(app.ui.state().running, false);
+});
+
+test('leaving during explicit hangup has already released both capture tracks', async () => {
+  const microphone = { stopped: false, stop() { this.stopped = true; } };
+  const camera = { stopped: false, stop() { this.stopped = true; } };
+  const app = shell('qwen3-turn', 'semantic_vad', {
+    mediaDevices: {
+      async getUserMedia({ audio }) {
+        const track = audio ? microphone : camera;
+        return { getTracks: () => [track], getVideoTracks: () => [track] };
+      },
+    },
+  });
+  await app.ui.startSession();
+  await app.ui.startCamera();
+  const socket = app.sockets[0];
+  app.elements.get('callButton').listeners.click();
+  const stopping = app.ui.stopSession();
+  assert.equal(socket.sent.at(-1).type, 'session.close');
+  app.windowListeners.get('pagehide')();
+  assert.equal(socket.readyState, socket.constructor.OPEN, 'the explicit hangup still waits for session.closed');
+  assert.equal(microphone.stopped, true);
+  assert.equal(camera.stopped, true);
+  socket.onmessage({ data: JSON.stringify({ type: 'session.closed' }) });
+  await stopping;
+  assert.equal(socket.readyState, 3);
 });
 
 test('leaving during microphone permission disposes the late stream and never opens a socket', async () => {
