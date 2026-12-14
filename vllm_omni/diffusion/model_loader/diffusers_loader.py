@@ -123,11 +123,17 @@ def _is_offline_quantized_checkpoint(quant_config: object) -> bool:
         "is_checkpoint_quantized",
         "is_checkpoint_fp8_serialized",
         "is_checkpoint_nvfp4_serialized",
-        "is_checkpoint_mixed_precision_serialized",
     )
     if getattr(quant_config, "data_type", None) == "mx_fp":
         return True
-    return any(bool(getattr(quant_config, marker, False)) for marker in checkpoint_markers)
+    if any(bool(getattr(quant_config, marker, False)) for marker in checkpoint_markers):
+        return True
+    layers = getattr(quant_config, "quantized_layers", None)
+    return bool(
+        getattr(getattr(quant_config, "nvfp4_config", None), "is_checkpoint_nvfp4_serialized", False)
+        and layers
+        and all(layer.get("quant_algo") in ("FP8", "NVFP4") for layer in layers.values())
+    )
 
 
 DIFFUSION_MODEL_WEIGHTS_INDEX = "diffusion_pytorch_model.safetensors.index.json"
@@ -832,8 +838,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 dit_uses_allgather = dit_distributed_offload and resolved_offload.uses_allgather(DIT_COMPONENT)
                 tensor_parallel_size = int(self.parallel_config.tensor_parallel_size)
                 use_hsdp = bool(self.parallel_config.use_hsdp)
-                data_parallel_size = int(self.parallel_config.data_parallel_size)
-                sequence_parallel_size = int(self.parallel_config.sequence_parallel_size)
+                data_parallel_size = int(cast(int, self.parallel_config.data_parallel_size))
+                sequence_parallel_size = int(cast(int, self.parallel_config.sequence_parallel_size))
                 dlo_group_size = data_parallel_size if data_parallel_size > 1 else sequence_parallel_size
                 modules = ModuleDiscovery.discover(model)
                 plan = get_offload_plan(model)
@@ -1249,7 +1255,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
                 quant_method.process_weights_after_loading(module)
 
-                if needs_device_move:
+                if needs_device_move or (module_device is not None and module_device.type == "cpu"):
                     module.to(module_device)
 
     def load_weights(
