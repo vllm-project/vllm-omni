@@ -410,7 +410,7 @@ steps:
       # DP2+DLO; the 4-GPU USP+HSDP accuracy/perf jobs do not cover it.
       - label: ":full_moon: Diffusion X2V · MiniMax H3 Function Test"
         source_file_dependencies: diffusion_minimax_h3_function
-        timeout_in_minutes: 180
+        timeout_in_minutes: 90
         commands:
           - pytest -s -v tests/e2e/online_serving/minimax_h3/test_minimax_h3_dlo_dp2_fl2va_ref2va.py -m "full_model and cuda and H100 and B200 and cards_2" --run-level "full_model"
           - |
