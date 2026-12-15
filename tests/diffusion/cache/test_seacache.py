@@ -479,6 +479,10 @@ def test_config_validation() -> None:
         SeaCacheConfig(residual_order=-1)
     with pytest.raises(ValueError, match="max_consecutive_cached"):
         SeaCacheConfig(max_consecutive_cached=-1)
+    with pytest.raises(ValueError, match="offload_history"):
+        SeaCacheConfig(offload_history=1)
+    with pytest.raises(ValueError, match="history_chunk_rows"):
+        SeaCacheConfig(history_chunk_rows=0)
 
 
 def test_sea_filter_matches_reference_equation() -> None:
@@ -552,6 +556,45 @@ def test_hook_skips_middle_steps_and_forces_endpoints() -> None:
     assert hook.full_count == 2
     assert hook.skip_count == 2
     assert [step for step, _ in hook.state_manager._states["cond"].history] == [0, 3]
+
+
+@pytest.mark.parametrize("chunk_rows", [1, 3, 8, 65536])
+@pytest.mark.parametrize("residual_order", [0, 1, 2])
+def test_offloaded_history_matches_resident_history(chunk_rows: int, residual_order: int) -> None:
+    generator = torch.Generator().manual_seed(0)
+    latents = [torch.randn(1, 2, 2, 2, 2, generator=generator) for _ in range(8)]
+    outputs = []
+    histories = []
+    for offload_history in (False, True):
+        transformer = TinyCosmos3Transformer()
+        metadata = SimpleNamespace(step=0, sigma=1.0, num_steps=len(latents))
+        hook = _apply_test_hook(
+            transformer,
+            metadata,
+            SeaCacheConfig(
+                threshold=100.0,
+                residual_order=residual_order,
+                max_consecutive_cached=1,
+                offload_history=offload_history,
+                history_chunk_rows=chunk_rows,
+            ),
+        )
+        hook.refresh(transformer)
+        run = []
+        for step, latent in enumerate(latents):
+            metadata.step = step
+            metadata.sigma = 1.0 - step / len(latents)
+            with torch.inference_mode(), hook.cache_context("cond"):
+                run.append(transformer(hidden_states=latent, timestep=torch.tensor([step])))
+        assert hook.skip_count == 3
+        outputs.append(run)
+        histories.append(hook.state_manager._states["cond"].history)
+
+    for resident, offloaded in zip(*outputs, strict=True):
+        assert torch.equal(resident, offloaded)
+    for (resident_step, resident), (offloaded_step, offloaded) in zip(*histories, strict=True):
+        assert resident_step == offloaded_step
+        assert torch.equal(resident, offloaded)
 
 
 def test_parameter_sharded_hook_skips_when_all_shard_ranks_agree(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -891,6 +934,7 @@ def test_backend_selector_and_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
         {
             "sea_threshold": 0.4,
             "sea_residual_order": 0,
+            "sea_offload_history": True,
         },
     )
     assert isinstance(backend, SeaCacheBackend)
@@ -900,6 +944,7 @@ def test_backend_selector_and_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
     backend.enable(pipeline)
     hook = pipeline.transformer._hook_registry.get_hook(SeaCacheRootHook._HOOK_NAME)
     assert isinstance(hook, SeaCacheRootHook)
+    assert hook.config.offload_history
     assert callable(getattr(pipeline, "_cache_context_factory", None))
     assert getattr(pipeline, "_cache_begin_step", None) == hook.begin_step
     for name in ("_seacache_skip", "_seacache_record", "_seacache_residual", "_seacache_last_residual"):
@@ -946,6 +991,7 @@ def test_shared_config_defaults() -> None:
     assert config.sea_residual_order == 1
     assert config.sea_max_consecutive_cached == 2
     assert config.sea_power_exp == 3.0
+    assert config.sea_offload_history is False
 
 
 def test_strategy_cache_misses_dispatch_without_resetting_history():

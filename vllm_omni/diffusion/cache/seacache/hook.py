@@ -24,6 +24,11 @@ from vllm_omni.diffusion.hooks import HookRegistry, ModelHook, StateManager
 logger = init_logger(__name__)
 
 
+def _row_slices(length: int, chunk_rows: int) -> Iterator[slice]:
+    for start in range(0, length, chunk_rows):
+        yield slice(start, min(start + chunk_rows, length))
+
+
 def _is_parameter_sharded(module: torch.nn.Module) -> bool:
     """Detect parameter-sharding runtimes whose collectives cannot be skipped."""
     for submodule in module.modules():
@@ -298,7 +303,7 @@ class SeaCacheRootHook(ModelHook):
             # Validate before collective agreement, never after a shared skip.
             if state.history and any(
                 residual.shape != ctx.hidden_states.shape
-                or residual.device != ctx.hidden_states.device
+                or residual.device != self._history_device(ctx.hidden_states)
                 or residual.dtype != ctx.hidden_states.dtype
                 for _, residual in state.history
             ):
@@ -329,15 +334,31 @@ class SeaCacheRootHook(ModelHook):
             self._record_execution(state, step, ctx.hidden_states, output)
             return result
 
-        residual = extrapolate_residual(
-            state.history,
-            step,
-            self.config.residual_order,
-        )
+        approximated = self._extrapolate_output(state, step, ctx.hidden_states)
         state.consecutive_cached += 1
         self.skip_count += 1
 
-        return ctx.postprocess(ctx.hidden_states + residual)
+        return ctx.postprocess(approximated)
+
+    def _history_device(self, hidden: torch.Tensor) -> torch.device:
+        return torch.device("cpu") if self.config.offload_history else hidden.device
+
+    def _extrapolate_output(self, state: SeaCacheState, step: int, hidden: torch.Tensor) -> torch.Tensor:
+        """Return ``hidden`` plus the extrapolated residual, streaming offloaded history in row chunks."""
+        if not self.config.offload_history:
+            return hidden + extrapolate_residual(state.history, step, self.config.residual_order)
+        output = torch.empty_like(hidden)
+        for rows in _row_slices(hidden.shape[1], self.config.history_chunk_rows):
+            window = [
+                (history_step, residual[:, rows].to(hidden.device, non_blocking=True))
+                for history_step, residual in state.history
+            ]
+            torch.add(
+                hidden[:, rows],
+                extrapolate_residual(window, step, self.config.residual_order),
+                out=output[:, rows],
+            )
+        return output
 
     @staticmethod
     def _run_full_stack(ctx: CacheContext) -> torch.Tensor:
@@ -362,7 +383,7 @@ class SeaCacheRootHook(ModelHook):
             and output.device == execution_input.device
             and output.dtype == execution_input.dtype
         ):
-            state.history.append((step, (output - execution_input).detach().clone()))
+            state.history.append((step, self._store_residual(execution_input, output)))
             state.history = state.history[-(self.config.residual_order + 1) :]
             state.consecutive_cached = 0
             return
@@ -370,6 +391,15 @@ class SeaCacheRootHook(ModelHook):
         state.history.clear()
         state.accumulated_distance = 0.0
         self._warn_once("SeaCache execution boundary returned an incompatible tensor; clearing cache history.")
+
+    def _store_residual(self, execution_input: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+        """Return ``output - execution_input``, written in row chunks to pinned host memory when offloaded."""
+        if not self.config.offload_history:
+            return (output - execution_input).detach().clone()
+        residual = torch.empty(output.shape, dtype=output.dtype, device="cpu", pin_memory=output.is_cuda)
+        for rows in _row_slices(output.shape[1], self.config.history_chunk_rows):
+            residual[:, rows].copy_(output[:, rows] - execution_input[:, rows], non_blocking=True)
+        return residual
 
     def reset_state(self, module: torch.nn.Module) -> torch.nn.Module:
         self.state_manager.reset()
