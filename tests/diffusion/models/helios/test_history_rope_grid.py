@@ -52,6 +52,59 @@ def single_rank_tp():
     destroy_distributed_environment()
 
 
+def _reinit_parameters(model: torch.nn.Module) -> None:
+    """Deterministically initialize every parameter of the tiny model.
+
+    The vllm parallel linear layers (QKV/Row/Column) allocate their weights
+    with torch.empty and rely on the checkpoint loader to fill them. A test
+    model that never loads weights therefore forwards whatever the allocator
+    returned; on CI hosts that memory can hold NaN bit patterns, which the
+    isfinite assertions would report as a grid failure even though the rotary
+    code is correct. Re-initializing the weights makes the forward numerics
+    deterministic and the finiteness assertions meaningful.
+    """
+
+    def init_module(module: torch.nn.Module) -> None:
+        if isinstance(
+            module,
+            (
+                torch.nn.Linear,
+                torch.nn.Conv1d,
+                torch.nn.Conv2d,
+                torch.nn.Conv3d,
+                torch.nn.ConvTranspose2d,
+                torch.nn.ConvTranspose3d,
+            ),
+        ):
+            torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            if module.bias is not None:
+                torch.nn.init.zeros_(module.bias)
+        elif isinstance(module, torch.nn.Embedding):
+            torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
+
+    with torch.no_grad():
+        model.apply(init_module)
+        for module_name, module in model.named_modules():
+            weight = getattr(module, "weight", None)
+            if (
+                isinstance(weight, torch.nn.Parameter)
+                and weight.ndim == 1
+                and isinstance(
+                    module,
+                    (
+                        torch.nn.LayerNorm,
+                        torch.nn.GroupNorm,
+                        torch.nn.BatchNorm1d,
+                        torch.nn.BatchNorm2d,
+                        torch.nn.BatchNorm3d,
+                    ),
+                )
+            ):
+                torch.nn.init.ones_(module.weight)
+                if getattr(module, "bias", None) is not None:
+                    torch.nn.init.zeros_(module.bias)
+
+
 def _tiny_model() -> HeliosTransformer3DModel:
     """Build the tiny model with the attention backend pinned to TORCH_SDPA.
 
@@ -70,7 +123,7 @@ def _tiny_model() -> HeliosTransformer3DModel:
             diffusion_attention_config={"default": {"backend": "TORCH_SDPA"}},
         )
     ):
-        return HeliosTransformer3DModel(
+        model = HeliosTransformer3DModel(
             patch_size=(1, 2, 2),
             num_attention_heads=HEADS,
             attention_head_dim=HEAD_DIM,
@@ -82,7 +135,9 @@ def _tiny_model() -> HeliosTransformer3DModel:
             num_layers=1,
             rope_dim=(4, 6, 6),
             has_multi_term_memory_patch=True,
-        ).eval()
+        )
+        _reinit_parameters(model)
+        return model.eval()
 
 
 def _assert_sdpa_backend(model: HeliosTransformer3DModel) -> None:
