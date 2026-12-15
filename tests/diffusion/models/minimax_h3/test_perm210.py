@@ -9,7 +9,7 @@ import torch
 
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
-from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionImpl
+from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend, FlashAttentionImpl
 from vllm_omni.diffusion.models.minimax_h3.attention import perm210
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
@@ -120,7 +120,10 @@ def test_model_registers_only_the_qualified_ulysses_override(monkeypatch, degree
 
     def attention(**kwargs):
         overrides.update(kwargs["impl_overrides"])
-        return torch.nn.Identity()
+        layer = torch.nn.Identity()
+        layer.attn_backend = FlashAttentionBackend
+        layer.add_schedule_candidate_check = lambda check: None
+        return layer
 
     monkeypatch.setattr(blocks, "Attention", attention)
     blocks.MiniMaxH3Attention(
