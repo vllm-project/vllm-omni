@@ -221,7 +221,6 @@ def _overlay(tmp_path, body: str):
     ("body", "devices", "degree"),
     [
         ('stages:\n  - stage_id: 0\n    devices: "1"\n', "1", 1),
-        # Restating the bundled value is still the user's choice.
         ('stages:\n  - stage_id: 0\n    devices: "0"\n', "0", 1),
         ("stages:\n  - stage_id: 0\n    parallel_config:\n      sequence_parallel_size: 1\n", "0", 1),
         ('platforms:\n  cuda:\n    stages:\n      - stage_id: 0\n        devices: "2,3"\n', "2,3", 1),
