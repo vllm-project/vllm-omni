@@ -378,8 +378,16 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
             if not fp8_linear_supported(self.device):
                 raise ValueError("Vidu S3 fp8_linear requires an NVIDIA SM89+ CUDA GPU")
-            if self.variant == "pro" and self.fp8_linear == "all":
-                raise ValueError("Vidu S3 Pro MoE backbone uses W4A8; use fp8_linear='refiner' instead of 'all'")
+            if self.checkpoint.refiner_precision != "int8":
+                raise ValueError(
+                    f"Vidu S3 fp8_linear={self.fp8_linear!r} requires refiner_precision='int8'. "
+                    "Use fp8_linear='off' with a BF16 refiner."
+                )
+            if self.fp8_linear == "all" and self.checkpoint.backbone_precision != "int8":
+                raise ValueError(
+                    "Vidu S3 fp8_linear='all' requires a Mini backbone with backbone_precision='int8'. "
+                    "Use fp8_linear='refiner' to convert only the INT8 refiner."
+                )
         sm90_int8_kernel = cfg.get("sm90_int8_kernel", False)
         if not isinstance(sm90_int8_kernel, bool):
             raise ValueError("sm90_int8_kernel must be a boolean")

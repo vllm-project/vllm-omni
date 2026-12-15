@@ -2245,6 +2245,38 @@ def test_sm90_int8_dispatch_guards_and_scale_cache(tmp_path, monkeypatch):
     assert imported == []
 
 
+@pytest.mark.parametrize(
+    ("size", "backbone", "refiner", "mode", "error"),
+    [
+        ("mini", "bf16", "int8", "all", "backbone_precision"),
+        ("mini", "int8", "bf16", "all", "refiner_precision"),
+        ("mini", "int8", "bf16", "refiner", "refiner_precision"),
+        ("pro", "w4a8", "int8", "all", "backbone_precision"),
+        ("pro", "bf16", "int8", "all", "backbone_precision"),
+        ("mini", "int8", "int8", "all", None),
+        ("mini", "bf16", "int8", "refiner", None),
+        ("pro", "w4a8", "int8", "refiner", None),
+        ("mini", "bf16", "bf16", "off", None),
+    ],
+)
+def test_fp8_linear_checkpoint_precision(tmp_path, monkeypatch, size, backbone, refiner, mode, error):
+    from vllm_omni.diffusion.models.vidu_s3.kernels import int8_sm90
+
+    monkeypatch.setattr(int8_sm90, "fp8_linear_supported", lambda device: True)
+    parallel = DiffusionParallelConfig(tensor_parallel_size=4 if size == "pro" else 1)
+    config = _config_for(tmp_path, f"avatar-{size}", parallel)
+    config.model_config.update(backbone_precision=backbone, refiner_precision=refiner, fp8_linear=mode)
+
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            ViduS3Pipeline(od_config=config)
+    else:
+        pipe = ViduS3Pipeline(od_config=config)
+        assert pipe.fp8_linear == mode
+        assert pipe.checkpoint.backbone_precision == backbone
+        assert pipe.checkpoint.refiner_precision == refiner
+
+
 def test_vidu_s3_fp8_linear_and_sm90_int8_config_validation(tmp_path, monkeypatch):
     root = _make_model_index(tmp_path, variants=("avatar-mini",))
     monkeypatch.setattr(pipeline_vidu_s3, "get_local_device", lambda: torch.device("cpu"))
