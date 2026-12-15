@@ -386,6 +386,7 @@ def test_worker_capture_uses_loaded_weights_and_actual_streaming_phases(monkeypa
 @pytest.mark.parametrize("force_eager", [False, True])
 @torch.inference_mode()
 def test_cuda_manager_replays_interleaved_sessions_exactly(monkeypatch, force_eager):
+    """Preserve private recurrent state through eager startup, capture and replay."""
     monkeypatch.setenv("VLLM_ENABLE_CUDAGRAPH_GC", "0")
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(42)
@@ -397,7 +398,6 @@ def test_cuda_manager_replays_interleaved_sessions_exactly(monkeypatch, force_ea
         chunk, drop = thinker_module.slice_perception_streaming_mel(mel, index, streaming)
         phases.append((chunk.shape[-1], drop))
     replay_stream = torch.cuda.current_stream()
-    # Reproduce weight loading before vLLM has cached a stream on this thread.
     monkeypatch.setattr(torch_utils._current_stream_tls, "value", None, raising=False)
     capture = EncoderCudaGraphManager.capture
 
@@ -440,7 +440,6 @@ def test_cuda_manager_replays_interleaved_sessions_exactly(monkeypatch, force_ea
                 saved, saved_copy = actual, tuple(value.clone() for value in actual)
             assert all(torch.equal(value, copy) for value, copy in zip(saved, saved_copy))
         if force_eager and index == 1:
-            # Eager first/steady phases must also survive subsequent real capture.
             capture_stream = torch.cuda.Stream()
             capture_stream.wait_stream(replay_stream)
             with freeze_gc_for_cudagraph_capture(), torch.cuda.stream(capture_stream):
@@ -448,8 +447,7 @@ def test_cuda_manager_replays_interleaved_sessions_exactly(monkeypatch, force_ea
             replay_stream.wait_stream(capture_stream)
     assert all(bool((state[2] == state[0].shape[2]).all()) for state in states)
     stats = graph.get_cumulative_stats()
-    # Two streams at first/steady startup (2 + 2), then one miss after capture.
-    misses = 5 if force_eager else 0
+    misses = len(states) * len(phases) + 1 if force_eager else 0
     assert stats["graph_hits"] == 2 * frame_count - misses
     assert stats["graph_misses"] == misses
     assert stats["ineligible_misses"] == 0

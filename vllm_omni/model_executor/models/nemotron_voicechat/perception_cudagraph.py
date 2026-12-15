@@ -36,6 +36,7 @@ _OUTPUT_KEYS = ("length", "next_channel", "next_time", "next_valid")
 
 
 def perception_step(perception: AudioPerceptionModule, mel: torch.Tensor, caches: Cache, drop: int) -> Frame:
+    """Compute one streaming frame and its next recurrent state from the supplied caches."""
     encoded, length, channel, time, valid = perception.encoder.cache_aware_stream_step(
         processed_signal=mel,
         processed_signal_length=torch.full((mel.shape[0],), mel.shape[-1], device=mel.device, dtype=torch.long),
@@ -50,6 +51,7 @@ def perception_step(perception: AudioPerceptionModule, mel: torch.Tensor, caches
 
 
 def _copy_exact(target: torch.Tensor, source: torch.Tensor) -> None:
+    """Copy a buffer without accepting shape broadcasting."""
     if target.shape != source.shape:
         raise ValueError(f"VoiceChat perception buffer shape mismatch: {target.shape} != {source.shape}")
     target.copy_(source)
@@ -106,13 +108,13 @@ class _PerceptionEncoder(SupportsEncoderCudaGraph):
         path: str = "default",
         axis_keys: tuple[Hashable, ...] | None = (),
     ) -> EncoderCudaGraphCaptureInputs:
+        """Allocate phase-owned capture buffers, replacing any earlier eager buffers."""
         phase = self.paths[path]
         values = {
             "mel": torch.zeros(1, self.perception.encoder._feat_in, phase[0], device=device, dtype=dtype),
             **{key: torch.zeros_like(cache) for key, cache in zip(_INPUT_KEYS[1:], self.caches)},
         }
         outputs = (torch.empty_like(values["valid"]), *(torch.empty_like(values[key]) for key in _INPUT_KEYS[1:]))
-        # Capture replaces eager buffers; run() gives callers private copies of state.
         self.outputs[phase] = outputs
         values.update(zip(_OUTPUT_KEYS, outputs))
         return EncoderCudaGraphCaptureInputs(values=values)
@@ -131,17 +133,15 @@ class _PerceptionEncoder(SupportsEncoderCudaGraph):
         return frame[0]
 
     def encoder_eager_forward(self, mm_kwargs: dict[str, object], path: str = "default") -> torch.Tensor:
+        """Compute a singleton manager miss while preserving reusable phase-buffer addresses."""
         phase = self.phase(mm_kwargs)
         outputs = self.outputs.get(phase)
         mel = cast(torch.Tensor, mm_kwargs["mel"])
         caches = cast(Cache, tuple(mm_kwargs[key] for key in _INPUT_KEYS[1:]))
         frame = perception_step(self.perception, mel, caches, cast(int, mm_kwargs["drop"]))
         if outputs is None:
-            # An uncaptured phase needs its own buffers, independent of eager outputs.
             outputs = tuple(torch.empty_like(value) for value in frame[1:])
             self.outputs[phase] = outputs
-        # Manager misses keep B1 geometry; run() routes other batches directly to perception_step.
-        # Preserve the buffers that later graph replays write into.
         for target, output in zip(outputs, frame[1:]):
             _copy_exact(target, output)
         return frame[0]
@@ -163,13 +163,13 @@ class PerceptionCudaGraph:
     """Two fixed phase graphs; caller owns all returned state across replays."""
 
     def __init__(self, perception: AudioPerceptionModule, vllm_config: VllmConfig, phases: tuple[Phase, ...]) -> None:
+        """Capture locally placed frames and caches without changing worker config or its active stream."""
         self.perception = perception
         parameter = next(perception.encoder.parameters())
         self.device, self.dtype = parameter.device, parameter.dtype
         caches = perception.encoder.get_initial_cache_state(batch_size=1, dtype=self.dtype, device=self.device)
         self.adapter = _PerceptionEncoder(perception, phases, caches)
         self._fallback_reasons: Counter[str] = Counter()
-        # A frame and its caches are already placed locally and cannot be split.
         config = copy(vllm_config)
         config.compilation_config = copy(config.compilation_config)
         config.compilation_config.encoder_cudagraph_token_budgets = [1]
@@ -181,7 +181,6 @@ class PerceptionCudaGraph:
         config.parallel_config.tensor_parallel_size = 1
         self.manager = EncoderCudaGraphManager(config, self.device, self.dtype, self.adapter)
         self.stream = torch.cuda.current_stream(self.device)
-        # Capture must not change the stream used by the rest of the worker.
         capture_stream = torch.cuda.Stream(device=self.device)
         capture_stream.wait_stream(self.stream)
         with freeze_gc_for_cudagraph_capture(), torch.cuda.stream(capture_stream):
@@ -195,7 +194,6 @@ class PerceptionCudaGraph:
             return "autocast"
         if self.perception.training:
             return "training"
-        # Both mel width and drop select the phase's capture geometry.
         if (mel.shape[-1], drop) not in self.adapter.phases:
             return "phase"
         if mel.shape[:2] != (1, self.perception.encoder._feat_in):
@@ -226,6 +224,7 @@ class PerceptionCudaGraph:
         }
 
     def run(self, mel: torch.Tensor, caches: Cache, drop: int) -> Frame:
+        """Return caller-owned frame state, using eager computation for ineligible inputs."""
         reason = self._ineligible_reason(mel, caches, drop)
         if reason is not None:
             first_fallback = not self._fallback_reasons
@@ -240,7 +239,6 @@ class PerceptionCudaGraph:
         phase = mel.shape[-1], drop
         inputs: dict[str, object] = {"mel": mel, "drop": drop, **dict(zip(_INPUT_KEYS[1:], caches))}
         encoded = self.manager.execute(inputs)[0]
-        # Manager owns reusable buffers; private copies prevent cross-session overwrite.
         length, channel, time, valid = (value.clone() for value in self.adapter.outputs[phase])
         return encoded, length, channel, time, valid
 
