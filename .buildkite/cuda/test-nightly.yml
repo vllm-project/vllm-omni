@@ -47,6 +47,17 @@ steps:
         commands:
           - pytest -s -v tests/examples/online_serving/test_qwen3_omni.py -m "full_model and omni and H100 and B200 and cards_2" --run-level "full_model"
 
+      - label: ":full_moon: Omni · MiniCPM-o 4.5 · Concurrency Sweep"
+        key: nightly-minicpmo-4-5-concurrency-sweep
+        source_file_dependencies: [omni_minicpmo_4_5_perf, ci_cuda, omni_gpu_workers]
+        timeout_in_minutes: 60
+        mirror_hardwares: h100_1
+        artifact_paths:
+          - tests/dfx/perf/results/*.json
+        commands:
+          - export BENCHMARK_DIR=tests/dfx/perf/results
+          - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_minicpmo_4_5_ready.json -m 'core_model and cuda'
+
       - label: ":full_moon: Omni · MiniCPM-o 4.5 · Async Prefix Daily-Omni Accuracy and Perf Test"
         source_file_dependencies: [omni_minicpmo_4_5_turn_perf, ci_cuda, omni_gpu_workers]
         key: nightly-omni-minicpmo-4-5-async-prefix-daily-omni
@@ -519,6 +530,14 @@ steps:
         timeout_in_minutes: 60
         commands:
           - pytest -sv tests/diffusion/distributed/ -m 'full_model and cuda and L4 and B200 and cards_4' --run-level "full_model"
+
+      - label: ":full_moon: Diffusion · Ulysses UAA Communication Perf · 4-GPU"
+        key: nightly-ulysses-uaa-comm-perf
+        source_file_dependencies: diffusion_distributed_attention
+        timeout_in_minutes: 15
+        mirror_hardwares: l4_4
+        commands:
+          - pytest -sv tests/diffusion/distributed/test_ulysses_uaa_perf.py -m 'full_model and cuda and L4 and cards_4' --run-level full_model
 
       - label: ":full_moon: Diffusion · Distributed Test with H100 · 2-GPU"
         source_file_dependencies: diffusion_distributed_attention
