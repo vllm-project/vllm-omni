@@ -183,9 +183,47 @@ def test_enabled_sampler_timing_measures_both_boundaries(monkeypatch):
     monkeypatch.setattr(pipeline_cosmos3, "sampler_timestamp", stamp)
     result, _, _ = run_policy()
     assert calls == ["cpu", "cpu"]
-    assert result.output["metadata"]["actions"]["policy_timing"]["infer_ms"] == 250
+    timing = result.output["metadata"]["actions"]["policy_timing"]
+    assert timing["infer_ms"] == 250
+    assert "callback_drain_ms" not in timing
     with pytest.raises(ValueError, match="profiling"):
         run_policy(profiling=True)
+
+
+@pytest.mark.parametrize("drain_ms", [0, 125])
+def test_streaming_sampler_excludes_callback_drain(monkeypatch, drain_ms):
+    from requests import Session
+
+    from vllm_omni.diffusion.models.cosmos3 import pipeline_cosmos3
+    from vllm_omni.diffusion.models.cosmos3.action_ready_stream import ActionReadyPublisher
+
+    clock = 1.0
+    verify = ActionReadyPublisher.verify_complete
+
+    def stamp(device):
+        nonlocal clock
+        clock += 0.25
+        return clock
+
+    def delayed_verify(publisher):
+        nonlocal clock
+        clock += drain_ms / 1000
+        verify(publisher)
+
+    monkeypatch.setenv("COSMOS3_EXECUTION_TIMING", "1")
+    monkeypatch.setattr(pipeline_cosmos3, "sampler_timestamp", stamp)
+    monkeypatch.setattr(
+        pipeline_cosmos3, "time", SimpleNamespace(time=pipeline_cosmos3.time.time, monotonic=lambda: clock)
+    )
+    monkeypatch.setattr(ActionReadyPublisher, "verify_complete", delayed_verify)
+    monkeypatch.setattr(
+        Session, "post", lambda *a, **kw: SimpleNamespace(status_code=200, raise_for_status=lambda: None)
+    )
+    result, _, calls = run_policy(stream={"version": 1, "token": "a" * 32})
+    assert len(calls) == 10
+    timing = result.output["metadata"]["actions"]["policy_timing"]
+    assert timing["infer_ms"] == 250
+    assert timing["callback_drain_ms"] == drain_ms
 
 
 @pytest.mark.parametrize("constant", [False, True])

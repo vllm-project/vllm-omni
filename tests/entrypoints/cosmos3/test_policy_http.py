@@ -51,7 +51,7 @@ def bridge(tmp_path):
         profile=True,
         stream_callbacks=True,
         callback_urls=[],
-        timing_contract="moh_sample_actions_v2",
+        timing_contract="moh_sample_actions_v3",
         sampler_ms=7.5,
         callback_finished={},
         release_final=threading.Event(),
@@ -134,6 +134,8 @@ def bridge(tmp_path):
             action.update(denoise_steps=10, requested_denoise_steps=10)
             action["timing_contract"] = state.timing_contract
             action["policy_timing"] = {"infer_ms": state.sampler_ms}
+            if "action_stream" in extra:
+                action["policy_timing"]["callback_drain_ms"] = 2.5
             self.reply(
                 {
                     "status": state.mode,
@@ -180,7 +182,7 @@ def test_three_terminal_http_path_preserves_inputs_and_denormalizes_once(bridge)
     assert info["backend"] == "vllm-omni" and not info["profile_confirmed"]
     assert info["measure_ttfa"] and "nonstream" in info["ttfa_scope"]
     assert info["timing_schema"] == "pi_libero_v1"
-    assert info["timing_contract"] == "moh_sample_actions_v2"
+    assert info["timing_contract"] == "moh_sample_actions_v3"
     response = session.post(url + "/predict", json=request_item(), timeout=3)
     response.raise_for_status()
     result = response.json()
@@ -197,7 +199,8 @@ def test_three_terminal_http_path_preserves_inputs_and_denormalizes_once(bridge)
     assert result["performance"]["generated_actions"] == 16
     assert result["performance"]["worker_metrics"][0]["worker_inference_ms"] == 12.5
     assert result["performance"]["worker_metrics"][0]["policy_infer_ms"] == 7.5
-    assert result["performance"]["worker_metrics"][0]["timing_contract"] == "moh_sample_actions_v2"
+    assert result["performance"]["worker_metrics"][0]["callback_drain_ms"] is None
+    assert result["performance"]["worker_metrics"][0]["timing_contract"] == "moh_sample_actions_v3"
     assert result["performance"]["worker_metrics"][0]["stage_durations"] == {"diffusion": 12.5}
     assert len(result["performance"]["action_timings"]) == 16
     assert not result["performance"]["streaming"]
@@ -331,7 +334,7 @@ def test_shared_http_handler_preserves_native_service_and_stream_callback(endpoi
         session.close()
 
 
-@pytest.mark.parametrize("contract", [None, "unversioned_policy_wall"])
+@pytest.mark.parametrize("contract", [None, "unversioned_policy_wall", "moh_sample_actions_v2"])
 def test_unversioned_worker_timing_is_not_used_as_sampler_time(bridge, contract):
     url, state, session, _ = bridge
     state.timing_contract = contract

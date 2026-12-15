@@ -451,7 +451,9 @@ class VideoAction(BaseModel):
     policy_profile: str | None = Field(default=None, description="Policy preprocessing and sampling profile executed")
     denoise_steps: int | None = Field(default=None, description="Actual Euler sampling iterations executed")
     requested_denoise_steps: int | None = Field(default=None, description="Original sampling grid length")
-    policy_timing: dict[str, float] | None = Field(default=None, description="Worker sampler wall time in milliseconds")
+    policy_timing: dict[str, float] | None = Field(
+        default=None, description="Worker sampler and optional post-sampling callback drain times in milliseconds"
+    )
     timing_contract: str | None = Field(default=None, description="Versioned model timing boundary")
 
     @model_serializer(mode="wrap")

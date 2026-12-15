@@ -7,7 +7,7 @@
 
 from typing import Any
 
-TIMING_CONTRACT = "moh_sample_actions_v2"
+TIMING_CONTRACT = "moh_sample_actions_v3"
 
 
 def make_request_record(

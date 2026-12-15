@@ -3,14 +3,14 @@
 
 import pytest
 
-from vllm_omni.diffusion.models.cosmos3.moh_timing import MOH_TIMING_CONTRACT, model_infer_ms
+from vllm_omni.diffusion.models.cosmos3.moh_timing import MOH_TIMING_CONTRACT, model_timing_ms
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-@pytest.mark.parametrize("contract", [None, "legacy_policy_wall", "moh_sample_actions_v1", ""])
+@pytest.mark.parametrize("contract", [None, "legacy_policy_wall", "moh_sample_actions_v1", "moh_sample_actions_v2", ""])
 def test_sampler_timing_requires_versioned_contract(contract):
-    assert model_infer_ms({"infer_ms": 7.5}, contract) is None
+    assert model_timing_ms({"infer_ms": 7.5}, contract, "infer_ms") is None
 
 
 @pytest.mark.parametrize(
@@ -29,12 +29,12 @@ def test_sampler_timing_requires_versioned_contract(contract):
     ],
 )
 def test_invalid_sampler_timing_is_missing(timing):
-    assert model_infer_ms(timing, MOH_TIMING_CONTRACT) is None
+    assert model_timing_ms(timing, MOH_TIMING_CONTRACT, "infer_ms") is None
 
 
 @pytest.mark.parametrize("value", [0, 7, 7.5])
 def test_sampler_timing_accepts_finite_nonnegative_numbers(value):
-    assert model_infer_ms({"infer_ms": value}, MOH_TIMING_CONTRACT) == float(value)
+    assert model_timing_ms({"infer_ms": value}, MOH_TIMING_CONTRACT, "infer_ms") == float(value)
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda", "npu"])

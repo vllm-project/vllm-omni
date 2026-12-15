@@ -5,13 +5,13 @@ import math
 import time
 from typing import Any
 
-MOH_TIMING_CONTRACT = "moh_sample_actions_v2"
+MOH_TIMING_CONTRACT = "moh_sample_actions_v3"
 
 
-def model_infer_ms(timing: Any, contract: Any) -> float | None:
+def model_timing_ms(timing: Any, contract: Any, field: str) -> float | None:
     if contract != MOH_TIMING_CONTRACT or not isinstance(timing, dict):
         return None
-    value = timing.get("infer_ms")
+    value = timing.get(field)
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
     return float(value) if math.isfinite(value) and value >= 0 else None

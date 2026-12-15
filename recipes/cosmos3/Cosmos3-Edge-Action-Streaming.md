@@ -125,8 +125,10 @@ export COSMOS3_WORKER_TIMELINE=/path/to/new/output/worker_timeline.jsonl
 ```
 
 Sampler timing adds device synchronization at its measurement boundaries. Use the
-same timing configuration in both comparison arms. The full-window wall time and
-client execution overlap are distinct from sampler time; see the
+same timing configuration in both comparison arms. Under `performance.worker_metrics`,
+`policy_infer_ms` ends before final callback verification and `callback_drain_ms`
+reports the remaining wait for a streaming job. The HTTP response's top-level
+`policy_timing.infer_ms` remains the full policy call, including that wait. See the
 [action inference contract](../../docs/design/feature/cosmos3_action_inference.md).
 
 The core contains a manual real-weight verification runner. Before running it,

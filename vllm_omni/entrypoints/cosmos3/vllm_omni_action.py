@@ -25,7 +25,7 @@ import requests
 from PIL import Image
 
 from vllm_omni.diffusion.models.cosmos3.action_ready_stream import BASELINE_PROFILE, POLICY_PROFILE
-from vllm_omni.diffusion.models.cosmos3.moh_timing import model_infer_ms
+from vllm_omni.diffusion.models.cosmos3.moh_timing import model_timing_ms
 from vllm_omni.entrypoints.cosmos3.action_policy_common import DEFAULT_LIBERO_STATS, LiberoActionNormalizer
 from vllm_omni.entrypoints.cosmos3.libero_policy_inputs import prepare_libero_policy_inputs
 
@@ -229,20 +229,17 @@ class VllmOmniActionTransport:
                             and worker_seconds >= 0
                         ):
                             worker_ms = float(worker_seconds) * 1000
+                        timing = payload.get("policy_timing") or {}
+                        contract = payload.get("timing_contract")
                         metrics.update(
-                            worker_trace_id=(payload.get("policy_timing") or {}).get("exec.trace_id"),
-                            worker_pid=(payload.get("policy_timing") or {}).get("exec.pid"),
-                            execution_stage_ms={
-                                key: value
-                                for key, value in (payload.get("policy_timing") or {}).items()
-                                if key.startswith("exec.")
-                            },
+                            worker_trace_id=timing.get("exec.trace_id"),
+                            worker_pid=timing.get("exec.pid"),
+                            execution_stage_ms={key: value for key, value in timing.items() if key.startswith("exec.")},
                             job_id=job_id,
                             worker_inference_ms=worker_ms,
-                            policy_infer_ms=model_infer_ms(
-                                payload.get("policy_timing"), payload.get("timing_contract")
-                            ),
-                            timing_contract=payload.get("timing_contract"),
+                            policy_infer_ms=model_timing_ms(timing, contract, "infer_ms"),
+                            callback_drain_ms=model_timing_ms(timing, contract, "callback_drain_ms"),
+                            timing_contract=contract,
                             worker_job_latency_ms=(time.perf_counter() - job_start) * 1000,
                             stage_durations=job.get("stage_durations", {}),
                             peak_memory_mb=job.get("peak_memory_mb"),

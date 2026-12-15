@@ -3400,6 +3400,7 @@ class Cosmos3OmniDiffusersPipeline(
         has_formula = shared_kwargs.pop("_has_formula", "paper_v3")
         action_stream = shared_kwargs.pop("_action_stream", None)
         sampler_metrics = shared_kwargs.pop("_sampler_metrics", None)
+        sampling_start = shared_kwargs.pop("_sampling_start", None)
         global_times = action_times = None
         if action_schedule != "default":
             if pp_active:
@@ -3807,8 +3808,14 @@ class Cosmos3OmniDiffusersPipeline(
                     _assign_step_out(_step(noise_pred, t, latents, action_latents, sound_latents), t)
             if sampler_metrics is not None:
                 sampler_metrics.update(denoise_steps=current_step + 1, requested_denoise_steps=len(timesteps))
+            # Finish device work before waiting for outstanding HTTP acknowledgments.
+            if sampling_start is not None:
+                sampling_end = sampler_timestamp(latents.device.type)
+                sampler_metrics["policy_timing"] = {"infer_ms": (sampling_end - sampling_start) * 1000}
             if publisher is not None:
                 publisher.verify_complete()
+                if sampling_start is not None:
+                    sampler_metrics["policy_timing"]["callback_drain_ms"] = (time.monotonic() - sampling_end) * 1000
         finally:
             # Conditioning is request-local and no longer needed by VAE decode.
             # Dropping session state alone leaves these transformer aliases live.
@@ -4948,7 +4955,7 @@ class Cosmos3OmniDiffusersPipeline(
 
         # --- Denoising loop ---
         shared_kwargs = dict(video_shape=video_shape, fps=frame_rate)
-        sampler_metrics = {}
+        sampler_metrics = {"policy_timing": None}
         if native_policy:
             shared_kwargs.update(
                 _action_schedule=self._get_sp_param(sp, "action_time_schedule", expected_schedule),
@@ -4957,6 +4964,7 @@ class Cosmos3OmniDiffusersPipeline(
                 _has_formula=self._get_sp_param(sp, "faster_formula", "paper_v3"),
                 _action_stream=action_stream,
                 _sampler_metrics=sampler_metrics,
+                _sampling_start=sampling_start if measure_sampler else None,
             )
         if velocity_mask is not None:
             shared_kwargs["noisy_frame_mask"] = velocity_mask
@@ -5028,10 +5036,6 @@ class Cosmos3OmniDiffusersPipeline(
             else:
                 latents = diffusion_output
 
-        policy_timing = (
-            {"infer_ms": (sampler_timestamp(self.device.type) - sampling_start) * 1000} if measure_sampler else None
-        )
-
         # --- Decode ---
         if _is_rank_zero():
             logger.info("Decoding video...")
@@ -5079,7 +5083,6 @@ class Cosmos3OmniDiffusersPipeline(
                                 "domain_id": domain_id,
                                 **(
                                     {
-                                        "policy_timing": policy_timing,
                                         "timing_contract": MOH_TIMING_CONTRACT,
                                         "policy_profile": policy_profile,
                                         **sampler_metrics,

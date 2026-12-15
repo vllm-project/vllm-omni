@@ -49,10 +49,14 @@ Regression coverage lives in `tests/diffusion/models/cosmos3/` and
 selected by the existing Simple Test sweep; optional CUDA and native-reference
 checks require their respective environments.
 
-The native sampler uses `moh_sample_actions_v2`; v1 values do not establish
-this completed-device timing contract. With `COSMOS3_EXECUTION_TIMING=1`, native
-sampler wall timing synchronizes the worker device before its start and end
-timestamps. Input transfer and output conversion remain outside the interval.
+The native sampler uses `moh_sample_actions_v3`. With `COSMOS3_EXECUTION_TIMING=1`,
+worker `policy_timing.infer_ms` runs from action latent preparation through the
+last denoising update, synchronizing the device at both boundaries. It includes
+in-loop snapshot and enqueue work, but not input transfer, output conversion or
+the final callback wait. Streaming workers report the remaining acknowledgment
+wait as `policy_timing.callback_drain_ms`, not the total time spent sending HTTP
+requests. Earlier contracts do not guarantee this separation.
+
 With timing disabled (the default), no timing synchronization is added and the
 diffusion pipeline profiler remains available. When enabled, sampler timing and
 the pipeline profiler are mutually exclusive.

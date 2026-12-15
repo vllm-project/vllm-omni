@@ -60,6 +60,10 @@ def test_partial_arrives_before_job_completion_and_matches_final(bridge):
     np.testing.assert_array_equal(merged, final["action"])
     assert final["timing_ms"]["ttfa"] < final["timing_ms"]["full_chunk"]
     assert final["performance"]["streaming"]
+    worker = final["performance"]["worker_metrics"][0]
+    assert worker["policy_infer_ms"] == 7.5
+    assert worker["callback_drain_ms"] == 2.5
+    assert final["policy_timing"]["infer_ms"] == final["benchmark"]["policy_wall_ms"]
     ready = final["performance"]["action_timings"]
     assert len(ready) == 16 and ready[0]["step"] == 1
     assert ready[0]["ready_ms"] == final["timing_ms"]["ttfa"]
