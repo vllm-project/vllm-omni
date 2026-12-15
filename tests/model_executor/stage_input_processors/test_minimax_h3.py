@@ -358,6 +358,78 @@ def test_encoder2diffusion_keeps_latent_edit_media_for_dit_vae_encoder() -> None
     }
 
 
+def test_encoder2diffusion_regenerate_handoff_passes_prepare_encoder_inputs(monkeypatch, tmp_path) -> None:
+    # The original #12048 failure: a legal regenerate request (t2va, one
+    # source_video draft, no source_audio, no noise masks) lost its draft in
+    # the encoder handoff, so the DiT stage's prepare_encoder_inputs() call
+    # rejected it. The handed-off prompt must survive that call end to end.
+    from vllm_omni.model_executor.models.minimax_h3 import encoder_processing as processing
+
+    latent_t, audio_t = 7, 37
+    calls: dict = {}
+
+    def prepare_video(value, **kwargs):
+        calls["prepare"] = kwargs
+        return {"prepared_path": str(tmp_path / "prepared.mp4"), "input_has_audio": True}
+
+    monkeypatch.setattr(processing, "resolve_minimax_h3_shape", lambda *_args: (64, 96, 22, latent_t, audio_t))
+    monkeypatch.setattr(processing, "prepare_edit_video", prepare_video)
+    monkeypatch.setattr(
+        processing, "load_video_frames", lambda _path: torch.zeros(22, 64, 96, 3, dtype=torch.uint8).numpy()
+    )
+    monkeypatch.setattr(processing, "load_video_audio", lambda *_args, **_kwargs: (torch.zeros(3_200), 32_000))
+
+    prompt = {"prompt": "regenerate this draft", "multi_modal_data": {"source_video": "draft.mp4"}}
+    source = SimpleNamespace(
+        finished=True,
+        request_id="request-1",
+        outputs=[SimpleNamespace(multimodal_output=flatten_payload(_encoder_output()))],
+    )
+
+    result = encoder2diffusion([source], prompt)
+
+    assert result["multi_modal_data"] == {"source_video": "draft.mp4"}
+    prepared = processing.prepare_encoder_inputs(
+        result,
+        SimpleNamespace(extra_args={"task": "t2va", "regenerate": True}),
+    )
+    assert calls["prepare"]["cover"] is True
+    assert prepared.media.video_edit is not None
+    torch.testing.assert_close(prepared.media.video_edit_mask, torch.zeros(latent_t, 4, 6))
+    torch.testing.assert_close(prepared.media.audio_edit_mask, torch.zeros(2, audio_t))
+
+
+def test_encoder2diffusion_connector_handoff_without_inline_output_keeps_latent_edit_media() -> None:
+    # A successful connector send omits the inline multimodal_output; the
+    # latent-edit media cleanup must still keep the DiT stage's source media
+    # and masks (and must not invent an encoder_output).
+    prompt = {
+        "prompt": "test prompt",
+        "multi_modal_data": {
+            "image": object(),
+            "source_video": "draft.mp4",
+            "source_audio": "draft.wav",
+            "video_noise_mask": "video-mask",
+            "audio_noise_mask": "audio-mask",
+        },
+        "additional_information": {
+            "hidden_states": {"layers": {0: torch.zeros(1)}},
+            "meta": {MINIMAX_H3_ENCODER_REQUEST_KEY: {"task": "t2va"}},
+        },
+    }
+    source = SimpleNamespace(finished=True, request_id="request-1", outputs=[SimpleNamespace()])
+
+    result = encoder2diffusion([source], prompt)
+
+    assert result["multi_modal_data"] == {
+        "source_video": "draft.mp4",
+        "source_audio": "draft.wav",
+        "video_noise_mask": "video-mask",
+        "audio_noise_mask": "audio-mask",
+    }
+    assert result["additional_information"] == {}
+
+
 def test_encoder2diffusion_waits_for_one_finished_source() -> None:
     assert encoder2diffusion([SimpleNamespace(finished=False)], {"prompt": "hello"}) is None
     with pytest.raises(RuntimeError, match="exactly one encoder source"):
