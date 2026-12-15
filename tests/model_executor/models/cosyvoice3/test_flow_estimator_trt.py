@@ -463,7 +463,8 @@ def test_build_flow_estimator_builds_dynamic_plan_once(tmp_path, monkeypatch):
     monkeypatch.setattr(flow_estimator_trt, "_trt_logger", lambda: object())
     monkeypatch.setattr(flow_estimator_trt.torch.cuda, "Stream", lambda device: object())
 
-    def fake_convert(onnx_path, output_path, strongly_typed, *, max_cfg_batch=None):
+    def fake_convert(onnx_path, output_path, strongly_typed, *, max_cfg_batch=None, bf16_attention=False):
+        assert not bf16_attention
         calls.append((onnx_path, output_path, strongly_typed, max_cfg_batch))
         plan_path.write_bytes(b"plan")
 
@@ -828,3 +829,82 @@ def test_dynamic_session_selects_profile_or_preserves_serial_fallback(monkeypatc
     assert wrapper._pool.qsize() == 1
     expected_switches = [(1, stream.cuda_stream)] if expected_profile == 1 else []
     assert context.profile_switches == expected_switches
+
+
+def test_bf16_attention_config_is_opt_in():
+    from vllm_omni.transformers_utils.configs.cosyvoice3 import CosyVoice3Config
+
+    assert not CosyVoice3Config().cosyvoice3_trt_bf16_attention
+    config = CosyVoice3Config(cosyvoice3_trt_bf16_attention=True)
+    assert CosyVoice3Config.from_dict(config.to_dict()).cosyvoice3_trt_bf16_attention
+    with pytest.raises(ValueError, match="must be a boolean"):
+        CosyVoice3Config(cosyvoice3_trt_bf16_attention="false")
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_bf16_attention_preserves_fp16_boundaries(shared):
+    onnx = pytest.importorskip("onnx")
+    h, t = onnx.helper, onnx.TensorProto
+    node = h.make_node
+    inputs = [h.make_tensor_value_info(name, t.FLOAT16, [2, 2]) for name in ("q", "k", "v", "zero", "neg")]
+    inputs.append(h.make_tensor_value_info("mask", t.BOOL, [2, 2]))
+    nodes = [
+        node("Where", ["mask", "zero", "neg"], ["bias"]),
+        node("Cast", ["q"], ["query"], to=t.FLOAT),
+        node("Cast", ["k"], ["key"], to=t.FLOAT),
+        node("Cast", ["bias"], ["bias32"], to=t.FLOAT),
+        node("MatMul", ["query", "key"], ["scores"]),
+        node("Add", ["scores", "bias32"], ["masked"]),
+        node("Softmax", ["masked"], ["probs"], axis=-1),
+        node("Cast", ["probs"], ["weights"], to=t.FLOAT16),
+        node("MatMul", ["weights", "v"], ["audio"]),
+        node("MatMul", ["q", "k"], ["fp16"]),
+    ]
+    outputs = [h.make_tensor_value_info(name, t.FLOAT16, [2, 2]) for name in ("audio", "fp16")]
+    if shared:
+        outputs.append(h.make_tensor_value_info("query", t.FLOAT, [2, 2]))
+    graph = h.make_graph(nodes, "attention", inputs, outputs)
+    model = h.make_model(graph, opset_imports=[h.make_opsetid("", 18)])
+    if shared:
+        before = model.SerializeToString()
+        with pytest.raises(ValueError, match="No compatible"):
+            flow_estimator_trt._use_bf16_attention(model)
+        assert before == model.SerializeToString()
+        return
+
+    assert flow_estimator_trt._use_bf16_attention(model) == 1
+    onnx.checker.check_model(model, full_check=True)
+    assert model.graph.node[-1] == nodes[-1]
+    casts = [n for n in model.graph.node if n.op_type == "Cast"]
+    assert [n.attribute[0].i for n in casts] == [t.BFLOAT16] * 5 + [t.FLOAT16]
+    assert casts[-1].output[0] == "audio"
+
+
+@pytest.mark.parametrize("batch", [None, 16])
+@pytest.mark.parametrize("scenario", ["enabled", "old_gpu", "fp32", "build_error"])
+def test_bf16_plan_isolation_and_fallback(tmp_path, monkeypatch, batch, scenario):
+    engine = _BuildEngine(2 if batch else 1)
+    monkeypatch.setitem(sys.modules, "tensorrt", _fake_tensorrt_module(engine))
+    monkeypatch.setattr(flow_estimator_trt, "_trt_logger", lambda: object())
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device: object())
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (7, 5) if scenario == "old_gpu" else (8, 0))
+    monkeypatch.setattr(flow_estimator_trt, "_resolve_plan_path", lambda path, prefix: str(tmp_path / prefix))
+    calls = []
+
+    def convert(path, plan, *, strongly_typed, max_cfg_batch, bf16_attention):
+        assert max_cfg_batch == batch
+        assert strongly_typed == (scenario != "fp32")
+        calls.append(bf16_attention)
+        if scenario == "build_error" and bf16_attention:
+            raise ValueError("unsupported graph")
+        Path(plan).write_bytes(b"plan")
+
+    monkeypatch.setattr(flow_estimator_trt, "_convert_onnx_to_trt", convert)
+    path = "model.fp32.onnx" if scenario == "fp32" else "model.fp16.onnx"
+    for enabled in [False, True, False]:
+        wrapper = flow_estimator_trt.build_flow_estimator_trt(
+            path, "cuda:0", max_cfg_batch=batch, bf16_attention=enabled
+        )
+        assert wrapper.trt_engine is engine
+    assert calls == ([False, True] if scenario in ("enabled", "build_error") else [False])
+    assert len(list(tmp_path.iterdir())) == (2 if scenario == "enabled" else 1)
