@@ -1419,3 +1419,14 @@ test('muted Qwen manual profile does not send MiniCPM frame-only input', async (
   app.ui.flushCapture();
   assert.equal(app.sockets[0].sent.some(e => e.type === 'input_audio_buffer.append'), false);
 });
+
+test('Qwen server-managed camera history keeps all sources without client timestamp injection', () => {
+  const profile = profiles['qwen3-turn']({ ...config, turnMode: 'vad', serverCameraHistory: true });
+  for (let i = 1; i <= 600; i++) {
+    const [event, extra] = plain(profile.imageMessages('JPEG'));
+    assert.equal(extra, undefined);
+    assert.equal(event.type, 'conversation.item.create');
+    assert.equal(event.item.id, 'camera_' + i);
+    assert.deepEqual(event.item.content, [{ type: 'input_image', image_url: 'data:image/jpeg;base64,JPEG' }]);
+  }
+});

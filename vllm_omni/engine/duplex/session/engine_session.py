@@ -150,6 +150,7 @@ class HistorySource:
     # even when an L1 rendering happens to retain exactly the same text.
     # It outlives disposable playback bookkeeping.
     hard_cutoff_ms: int | None = None
+    time_s: float = 0.0
 
 
 @dataclass
@@ -549,6 +550,7 @@ class DuplexEngineSession:
             item_ids=tuple(source.item_id for source in sources),
             source_ids=tuple(source.source_id for source in sources),
             source_revisions=tuple(source.revision for source in sources),
+            source_times_s=tuple(source.time_s for source in sources),
             history_revision=self.history_revision,
         )
 
@@ -578,6 +580,7 @@ class DuplexEngineSession:
         if source is None:
             source = HistorySource(
                 source_id=self._conversation.next_source_id,
+                time_s=max(0.0, self._clock() - self.created_monotonic),
                 message=message,
                 item_id=item_id,
                 hard_cutoff_ms=self._conversation.hard_truncations_ms.get(item_id) if item_id is not None else None,

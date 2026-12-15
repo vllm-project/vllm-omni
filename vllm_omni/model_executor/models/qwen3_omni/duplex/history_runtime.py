@@ -145,7 +145,7 @@ class QwenHistoryRuntime:
         self.summary_during_audio = summary_during_audio
         self.policy = load_history_policy(name)
         self.behavior = self.policy.behavior
-        self.limits = HistoryLimits(**dict(options))
+        self.limits = HistoryLimits.from_options(options)
         self.processor: ProcessorMixin | None = None
         self.max_model_len = 0
         self.max_audio = self.limits.max_audio_items
@@ -364,7 +364,7 @@ class QwenHistoryRuntime:
                 groups.append(PromptGroup((audio_message,), (encoded,)))
         if not groups:
             raise DuplexRuntimeConfigError("No usable current input for Qwen history policy")
-        return HistoryPrompt(tuple(groups), state.summary, visual_summary_text(state.visual))
+        return HistoryPrompt(tuple(groups), state.summary, visual_summary_text(state.visual, state.history))
 
     def _render(
         self, messages: list[dict], encoded: Sequence[str], images: Sequence[str | EncodedVisualImage] = ()
@@ -687,6 +687,7 @@ class QwenHistoryRuntime:
         costs = []
         total_tokens = batch_tokens = 0
         batch_end, batch_ready = work.start, False
+        keep = self.limits.keep_recent_dialogue_tokens
         for start, end in turn_ranges(state.history):
             if end <= work.start:
                 continue
@@ -738,7 +739,11 @@ class QwenHistoryRuntime:
                     batch_ready = end == work.end or (
                         self.limits.chunk_tokens is not None and batch_tokens >= self.limits.chunk_tokens
                     )
-            if batch_ready and (self.limits.recent_tokens is None or total_tokens > self.limits.recent_tokens):
+            if (
+                keep is None
+                and batch_ready
+                and (self.limits.recent_tokens is None or total_tokens > self.limits.recent_tokens)
+            ):
                 break  # Later sources cannot change this trigger or batch.
         cutoff = work.end
         if self.limits.recent_tokens is not None:
@@ -747,6 +752,20 @@ class QwenHistoryRuntime:
             # Media pressure can still require a prefix below the token trigger.
             if total_tokens <= self.limits.recent_tokens:
                 cutoff = audio_pressure_cutoff(state, self.limits, self.max_audio)
+            elif keep is not None:
+                # A camera run has its own retention target. Walk the dialogue
+                # backwards and keep the largest suffix of whole turns that fits.
+                # A zero-length prefix still signals the visual trigger to prepare().
+                cutoff = audio_pressure_cutoff(state, self.limits, self.max_audio)
+                for start, stop, count in reversed(costs):
+                    if stop == start + 1 and is_camera_observation(state.history[start], require_timestamp=True):
+                        continue
+                    if count > keep:
+                        cutoff = max(cutoff, min(stop, work.end))
+                        break
+                    keep -= count
+                if cutoff == work.start:
+                    return replace(work, end=work.start, sources=state.sources[: work.start], source_tokens=0)
         end, batch_tokens = work.start, 0
         for start, stop, count in costs:
             if start >= cutoff or stop > work.end:
@@ -1239,7 +1258,7 @@ class QwenHistoryRuntime:
                         request.model_source,
                     )
                 return request
-            if work is None:
+            if work is None or work.end <= work.start:
                 return None
             boundaries = [b for a, b in turn_ranges(state.history) if work.start <= a < work.end]
             while boundaries:
@@ -1255,7 +1274,7 @@ class QwenHistoryRuntime:
                     source_tokens=work.source_tokens if end == work.end else None,
                 )
                 if (
-                    self.limits.chunk_tokens is None
+                    self.limits.batch_by_messages
                     and candidate.end - candidate.start > self.limits.chunk_messages
                     and len(boundaries) > 1
                 ):

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Qwen image normalization and visual-memory prompt labels."""
 
+from collections.abc import Mapping, Sequence
 from io import BytesIO
 
 import pybase64
@@ -22,16 +23,16 @@ def decode_image(url: str) -> Image.Image:
         return image.convert("RGB").copy()
 
 
-def visual_summary_text(history: SessionVisualHistory) -> tuple[str, ...]:
+def visual_summary_text(history: SessionVisualHistory, messages: Sequence[Mapping[str, object]]) -> tuple[str, ...]:
     """Label resolved evidence with its current Session message positions."""
     result = []
     for item in history.summaries():
         first = history.inputs[int(item.first_source_id)].message_index
         last = history.inputs[int(item.last_source_id)].message_index
         source_text = []
-        if history.snapshot is not None:
+        if messages:
             for index in (first, last):
-                content = history.snapshot.messages[index].get("content")
+                content = messages[index].get("content")
                 source_text.append(
                     "\n".join(
                         str(part.get("text", ""))

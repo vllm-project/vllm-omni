@@ -305,13 +305,21 @@ Speak and let VAD commit your audio, or send `response.create` after adding an
 image/text item. A manual `input_audio_buffer.commit` only commits audio; follow
 it with `response.create` to generate. Images persist across audio commits,
 interruptions, and audio-buffer clears. Remove them with `conversation.item.delete`.
-The browser retains eight camera items and deletes the oldest before adding a
+By default, the browser retains eight camera items and deletes the oldest before adding a
 ninth. Camera-off stops capture but leaves those items in the conversation.
 
 This deployment accepts JPEG/PNG Base64 data URLs with a total image-context
 budget of eight images and 4 MiB; external image URLs are not supported. Clients
 must delete old image items when reaching the limit. There is no precise
 video/audio timestamp alignment or native streaming-video KV update.
+
+For long Qwen camera sessions, start the web server with
+`--server-camera-history` to disable browser eviction. Configure the backend
+[history policy](../../../docs/design/fullduplex.md) for the entire session.
+For example, 600 frames need at least 600 session image slots and sufficient
+image bytes. Compression reduces the model input while the session retains
+the original items. With `keep_recent_image_tokens` configured, the backend
+adds session-relative arrival times to standalone frames automatically.
 
 ### Protocol compatibility boundary
 

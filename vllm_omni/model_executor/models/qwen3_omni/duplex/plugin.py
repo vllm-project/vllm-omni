@@ -440,7 +440,9 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
 
     @property
     def uses_history_context(self) -> bool:
-        return self._history_runtime.uses_history_context
+        # Full history can opt into the same source clock as incremental
+        # history without enabling auxiliary generation or clipping.
+        return self._history_runtime.uses_history_context or self._history_runtime.limits.visual_tail_tokens is not None
 
     def bind_history_context(
         self, *, state: QwenDuplexSessionState, snapshot: DuplexHistorySnapshot, ledger: DuplexContextLedger
@@ -1198,7 +1200,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
     def _prepare_original_prompt_config(self, config, *, state, payload):
         """Prepare raw source items; only explicit recent enables legacy clipping."""
         current_is_in_history = self._bind_audio_history(config, state=state, payload=payload)
-        history = config.get("conversation", [])
+        history = state.history_policy_state.timed_history(config.get("conversation", []))
         # Formatting may read the L1 view; audio binding stays on ``history``.
         view = config.get("conversation_view")
         if not self._history_runtime.behavior.use_media_view or not isinstance(view, list) or len(view) != len(history):

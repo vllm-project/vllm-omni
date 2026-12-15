@@ -1,0 +1,209 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Session camera clock and retention-based dialogue compression."""
+
+import json
+from unittest.mock import Mock
+
+import pytest
+
+from tests.model_executor.models.qwen3_omni.test_history_full import plan, plugin_for
+from tests.model_executor.models.qwen3_omni.test_history_multimodal import image_message
+from tests.model_executor.models.qwen3_omni.test_history_policy import (
+    audio_message,
+    completion,
+    runtime,
+    sync_history,
+    text_history,
+)
+from tests.model_executor.models.qwen3_omni.test_history_visual_tail import camera
+from vllm_omni.engine.duplex.config import DuplexSessionConfig
+from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession
+from vllm_omni.engine.duplex.session.visual_history import VisualWork
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import HistoryLimits
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+def test_history_limit_names():
+    limits = HistoryLimits.from_options(
+        dict(
+            compression_trigger_tokens=15360,
+            keep_recent_dialogue_tokens=8192,
+            keep_recent_image_tokens=2048,
+            max_dialogue_summary_tokens=4096,
+            max_visual_summary_tokens=4096,
+            max_images_per_summary=100,
+            visual_summaries_per_merge=3,
+            max_long_term_visual_summaries=15,
+        )
+    )
+    assert (limits.recent_tokens, limits.keep_recent_dialogue_tokens, limits.visual_tail_tokens) == (15360, 8192, 2048)
+    assert limits.summary_tokens == limits.visual_summary_tokens == 4096
+    assert (limits.visual_chunk_images, limits.visual_mid_group, limits.visual_max_long) == (100, 3, 15)
+    assert limits.chunk_tokens is None
+    for bad in [
+        dict(keep_recent_dialogue_tokens=10),
+        dict(compression_trigger_tokens=50, keep_recent_dialogue_tokens=10, chunk_tokens=30),
+        dict(compression_trigger_tokens=50, keep_recent_dialogue_tokens=40, keep_recent_image_tokens=10),
+        dict(compression_trigger_tokens=50, recent_tokens=200),
+    ]:
+        with pytest.raises(ValueError):
+            HistoryLimits.from_options(bad)
+
+
+def test_timestamp_survives_deletion_and_does_not_change_protocol_or_pcm():
+    clock = Mock(return_value=10.25)
+    session = DuplexEngineSession(
+        session_id="clock", config=DuplexSessionConfig(model="test"), created_monotonic=10.0, _clock=clock
+    )
+    owner = runtime(compression_trigger_tokens=1024, keep_recent_image_tokens=310, keep_recent_dialogue_tokens=300)
+    st = owner.create_state()
+    session.register_history_item("first", image_message("green"))
+    clock.return_value = 12.5
+    session.register_history_item("second", image_message("red"))
+    clock.return_value = 15.0
+    session.register_history_item("explicit", camera(15))
+    msg, _ = audio_message(0)
+    session.register_history_item("mic", msg)
+    mixed = image_message("blue")
+    mixed["content"].append(dict(type="text", text="What is this?"))
+    session.register_history_item("mixed", mixed)
+    sync_history(st, session.history, session=session)
+    assert st.history[0]["content"][0]["text"] == "<0.250000 seconds>"
+    assert st.history[1]["content"][0]["text"] == "<2.500000 seconds>"
+    assert st.history[2] == camera(15)
+    assert st.history[3]["content"] is msg["content"]
+    assert st.history[4] == mixed
+    assert len(session.history[1]["content"]) == 1
+    session.delete_history_item("first")
+    clock.return_value = 20.0
+    sync_history(st, session.history, session=session)
+    assert st.history[0]["content"][0]["text"] == "<2.500000 seconds>"
+    assert session.history_snapshot().source_times_s == (2.5, 5.0, 5.0, 5.0)
+    session.delete_history_item("second")
+    session.register_history_item("second", image_message("red"))
+    assert session.history_snapshot().source_times_s[-1] == 10.0
+
+
+@pytest.mark.asyncio
+async def test_bare_camera_stream_triggers_visual_first_without_text_or_client_clock():
+    owner = runtime(compression_trigger_tokens=1200, keep_recent_dialogue_tokens=350, keep_recent_image_tokens=350)
+    owner.max_images = 100
+    state = owner.create_state()
+    h = [*text_history(2), *[image_message("blue") for _ in range(10)]]
+    sync_history(state, h)
+    req = await owner.prepare(state)
+    assert req is not None and isinstance(req.model_source, VisualWork)
+    assert "Write a compact timeline" in req.prompt["prompt"]
+    assert "seconds>" in req.prompt["prompt"]
+    assert len(req.prompt["multi_modal_data"]["image"]) == 8
+    assert owner.apply(state, req, completion("Blue tiles."))
+    assert await owner.prepare(state) is None
+    assert not state.summary
+    sync_history(state, [*h, {"role": "user", "content": "Which tiles?"}])
+    prompt = owner.build_foreground(owner.foreground(state, {}), {}, 64)
+    assert "Source video time range" in prompt["prompt"]
+    assert "message 0" in prompt["prompt"] and "message 1" in prompt["prompt"]
+    assert len(prompt["multi_modal_data"]["image"]) == 2
+    assert "Original image" not in prompt["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_retention_works_past_eight_messages_and_preserves_whole_turns():
+    history = text_history(32)
+    probe = runtime()
+    s = probe.create_state()
+    sync_history(s, history)
+    costs = [probe._source_tokens(probe.group(s, i, i + 2)) for i in range(0, len(history), 2)]
+    owner = runtime(
+        compression_trigger_tokens=sum(costs) - 1, keep_recent_dialogue_tokens=sum(costs[-4:]), chunk_messages=1
+    )
+    state = owner.create_state()
+    sync_history(state, history)
+    req = await owner.prepare(state)
+    assert req.model_source.end == 24
+    assert "message 23" in req.prompt["prompt"] and "message 24" not in req.prompt["prompt"]
+    assert owner.apply(state, req, completion("Earlier facts."))
+    assert await owner.prepare(state) is None
+    assert state.processed == 24
+    assert len(owner.foreground(state, {}).groups) == 4
+
+
+@pytest.mark.asyncio
+async def test_audio_pressure_and_unanswered_turn_take_priority():
+    owner = runtime(
+        compression_trigger_tokens=5000,
+        keep_recent_dialogue_tokens=1024,
+        keep_recent_image_tokens=512,
+        audio_summary_trigger_bytes=10,
+    )
+    state = owner.create_state()
+    msg, payload = audio_message(0)
+    state.retain([((msg["content"],), payload)], owner.limits)
+    history = [
+        msg,
+        {"role": "assistant", "content": "A"},
+        image_message("red"),
+        {"role": "user", "content": "Current question"},
+    ]
+    sync_history(state, history)
+    req = await owner.prepare(state)
+    assert req.model_source.end == 2
+    assert len(req.prompt["multi_modal_data"]["audio"]) == 1
+    assert "Current question" not in req.prompt["prompt"]
+
+
+def test_timed_images_are_identical_before_compression_on_both_policies():
+    clock = Mock(return_value=30.25)
+    session = DuplexEngineSession(
+        session_id="same", config=DuplexSessionConfig(model="test"), _clock=clock, created_monotonic=30.0
+    )
+    history = [image_message("blue"), {"role": "user", "content": "Describe the image."}]
+    for i, m in enumerate(history):
+        session.register_history_item(str(i), m)
+    snapshot = session.history_snapshot()
+    session.context_ledger.refresh(snapshot)
+    rendered = []
+    for policy in ("full_history", "incremental"):
+        plugin = plugin_for(
+            policy,
+            history_limits=dict(
+                compression_trigger_tokens=1536, keep_recent_image_tokens=512, keep_recent_dialogue_tokens=400
+            ),
+        )
+        state = plugin.create_session_state()
+        assert plugin.uses_history_context
+        plugin.bind_history_context(state=state, snapshot=snapshot, ledger=session.context_ledger)
+        actual = plan(plugin, history, state=state, runtime={"instructions": "Describe camera observations."})
+        rendered.append([m for m in json.loads(actual["prompt"]) if m["role"] == "user"])
+        assert actual["prompt"].count("<0.250000 seconds>") == 1
+    assert rendered[0] == rendered[1]
+    assert len(history[0]["content"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_retention_makes_progress_after_repeated_camera_batches_and_merge():
+    owner = runtime(
+        compression_trigger_tokens=1000,
+        keep_recent_image_tokens=220,
+        keep_recent_dialogue_tokens=300,
+        max_images_per_summary=4,
+        visual_summaries_per_merge=2,
+    )
+    owner.max_images = 100
+    state = owner.create_state()
+    h = [image_message("blue") for _ in range(16)]
+    sync_history(state, h)
+    for i in range(2):
+        req = await owner.prepare(state)
+        assert req.model_source.source.kind == "frames"
+        assert len(req.prompt["multi_modal_data"]["image"]) == 4
+        assert owner.apply(state, req, completion(f"Blue object at position {i}"))
+    req = await owner.prepare(state)
+    assert req.model_source.source.kind == "long"
+    assert "Write a compact timeline" in req.prompt["prompt"]
+    assert req.prompt["prompt"].count("Source video time range") == 2
+    assert owner.apply(state, req, completion("Two blue objects"))
+    assert state.visual.covered == 8
+    assert not state.summary

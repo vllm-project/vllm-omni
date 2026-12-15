@@ -37,3 +37,6 @@ class DuplexHistorySnapshot:
     source_ids: tuple[int, ...]
     source_revisions: tuple[int, ...]
     history_revision: int
+    # Server receipt offsets follow source identity, including across deletions.
+    # Older synthetic snapshots may lack timing information.
+    source_times_s: tuple[float, ...] = ()

@@ -471,6 +471,41 @@ batching while overriding compression. Omitting the policy selects `full_history
 The optional `history_limits.max_context_tokens` caps context below the resolved
 model limit, including reserved output; omitting it uses the model limit.
 
+For a continuous camera stream, the following alternative
+`duplex_session.model_custom_options.history_limits` configuration separates
+the trigger from the amount of original dialogue and imagery to retain.
+
+```yaml
+compression_trigger_tokens: 15360
+keep_recent_dialogue_tokens: 8192
+keep_recent_image_tokens: 2048
+max_dialogue_summary_tokens: 4096
+max_visual_summary_tokens: 4096
+max_images_per_summary: 100
+visual_summaries_per_merge: 3
+max_long_term_visual_summaries: 15
+```
+
+When the combined cost of remaining originals crosses 15360 tokens, Qwen
+tries old images first. If the dialogue still needs compression, Qwen selects
+the older completed turns outside the recent dialogue target, subject to
+model capacity. This replaces the fixed dialogue batch size. Omit
+`chunk_tokens` when setting `keep_recent_dialogue_tokens`. Recent dialogue
+includes audio. The two retention targets are soft and their sum must be
+below the trigger. Output limits apply per generation. Summary tokens and
+new input still need room in the model context.
+
+Setting `keep_recent_image_tokens` (also called `visual_tail_tokens`) enables
+event-oriented visual summaries and server timing. In both `full_history`
+and `incremental`, Qwen labels standalone camera images in the model input
+with elapsed time from session creation to item registration. Network and
+queueing delays affect this time. Mixed messages, including images with
+client timestamps, keep their original content. The stored conversation
+and client API stay unchanged. Deleting source items can invalidate
+summaries, so size session storage for the whole stream.
+
+The following settings describe the original fixed-batch mode.
+
 Message count alone cannot distinguish a short text turn from a large image or
 audio turn. Optional token targets let deployments trigger compression according
 to the cost of the originals that remain in context, while keeping the same
