@@ -40,6 +40,7 @@ from vllm_omni.engine.duplex.messages import (
     DuplexSessionFallbackStartedMessage,
     OpenDuplexSessionMessage,
 )
+from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
 from vllm_omni.engine.duplex.realtime_commands import translate_realtime_command
 from vllm_omni.engine.duplex.session.manager import DuplexSessionManager
 from vllm_omni.engine.duplex.session.runner import DuplexSessionRunner
@@ -54,6 +55,7 @@ SESSION_ID = "qwen3-duplex-test"
 _UNSUPPORTED_TOOL_OPTIONS = [
     {"tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}]},
     {"tool_choice": "auto"},
+    {"tools": [{"type": "function", "name": "lookup"}], "tool_choice": "none"},
     {"tool_choice": {"type": "function", "name": "lookup"}},
     {"extra_body": {"tools": [{"type": "function", "function": {"name": "lookup"}}]}},
     {"extra_body": {"realtime_tools": [{"type": "function", "name": "lookup"}]}},
@@ -328,6 +330,23 @@ def _event(events: Sequence[Any], event_type: str) -> Any:
         if event.type == event_type:
             return event
     raise AssertionError(f"missing {event_type}: {[event.type for event in events]}")
+
+
+@pytest.mark.asyncio
+async def test_fallback_capture_keeps_fractional_samples_across_appends() -> None:
+    harness = await open_harness()
+    try:
+        for samples in (481, 479):
+            await harness.run(
+                commands.AppendAudio(
+                    audio=_pcm_f32(samples=samples), format="pcm_f32le", sample_rate_hz=24_000, is_speech=True
+                )
+            )
+        await harness.run(commands.Commit())
+        [request] = harness.fallback_requests
+        assert len(base64.b64decode(request.request.input_payload["audio"])) == 640 * 4
+    finally:
+        await close_harness(harness)
 
 
 @pytest.mark.asyncio
@@ -1067,6 +1086,24 @@ async def test_deferred_followup_starts_once_after_completion_and_full_ack(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ack", [False, True])
+async def test_heartbeats_do_not_replace_fallback_playback_ack(ack: bool) -> None:
+    harness = await open_harness(modalities=("text", "audio"))
+    try:
+        first = await _start_fallback_with_pending_playback(harness)
+        await harness.send_fallback_output(first, {"end_of_turn": True})
+        if ack:
+            await harness.run(commands.AckPlayback(response_id=first.request.response_id, played_ms=1000))
+        now = harness.session.lease.last_activity + 305
+        harness.session.lease.last_activity = now
+        assert await harness.manager.reap_expired(now=now) == (0 if ack else 1)
+        if not ack:
+            assert harness.session.lease.terminal_reason == "playback_ack_timeout"
+    finally:
+        await harness.manager.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_followup_committed_during_playback_waits_for_full_ack() -> None:
     harness = await open_harness(modalities=("text", "audio"))
     try:
@@ -1510,14 +1547,31 @@ async def test_qwen_fallback_response_options_reject_unsupported_tools_without_c
 
 
 @pytest.mark.asyncio
-async def test_qwen_fallback_rejects_function_outputs_without_reporting_them_created() -> None:
+@pytest.mark.parametrize("end_of_turn", [False, True])
+async def test_qwen_fallback_rejects_provider_tool_call_before_registration(end_of_turn: bool) -> None:
     harness = await open_harness()
     try:
         request = await harness.start_fallback_turn()
-        await harness.send_fallback_output(
+        await harness.send_fallback_started(request)
+        events = await harness.send_fallback_output(
             request,
-            {"function_call": True, "call_id": "call-lookup", "name": "lookup", "arguments": "{}"},
+            {
+                "function_call": True,
+                "call_id": "call-lookup",
+                "name": "lookup",
+                "arguments": "{}",
+                "end_of_turn": end_of_turn,
+            },
         )
+        assert _event(events, "error").code == "unsupported_tools"
+        assert _event(events, "response.done").status == "failed"
+        assert not any(event.type == "function_call.done" for event in events)
+        assert harness.runner.tool_calls.record("call-lookup") is None
+        assert harness.session.active_response_id is None
+        assert harness.session.active_request_id is None
+        assert harness.runner.run.fallback_request_id is None
+        assert await harness.send_fallback_output(request, {"end_of_turn": True}) == []
+
         original_history = harness.session.history
         events = await harness.run(
             commands.CreateItem(
@@ -1527,21 +1581,32 @@ async def test_qwen_fallback_rejects_function_outputs_without_reporting_them_cre
         )
 
         error = _event(events, "error")
-        assert error.code == "unsupported_tools"
+        assert error.code == "invalid_function_call_output"
         assert not any(event.type in {"conversation.item.created", "conversation.item.added"} for event in events)
         assert harness.session.history == original_history
-        assert harness.session.active_response_id == request.request.response_id
     finally:
         await close_harness(harness)
 
 
+def test_qwen_fallback_plugin_refuses_function_output() -> None:
+    plugin = Qwen3OmniChatFallbackPlugin(_encode_audio)
+    with pytest.raises(DuplexRuntimeConfigError) as exc:
+        plugin.runtime_config_for_function_output(
+            DuplexSessionConfig.from_realtime({"model": "qwen"}), {}, {"call_id": "call-lookup", "output": "42"}
+        )
+    assert exc.value.code == "unsupported_tools"
+
+
 @pytest.mark.asyncio
-async def test_empty_tool_definitions_are_accepted_for_a_tool_free_fallback_turn() -> None:
+@pytest.mark.parametrize(
+    "options", [{"tools": [], "tool_choice": None}, {"tool_choice": "none"}, {"tools": [], "tool_choice": "none"}]
+)
+async def test_tool_free_fallback_turn_accepts_disabled_tools(options) -> None:
     harness = await open_harness(initial_user_text="hello")
     try:
-        events = await harness.run(commands.UpdateSession(patch={"tools": [], "tool_choice": None}))
+        events = await harness.run(commands.UpdateSession(patch=options))
         assert _event(events, "session.updated")
-        await harness.run(commands.CreateResponse(options={"tools": [], "tool_choice": None}))
+        await harness.run(commands.CreateResponse(options=options))
         assert len(harness.fallback_requests) == 1
     finally:
         await close_harness(harness)

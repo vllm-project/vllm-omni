@@ -54,6 +54,13 @@ The top-level vLLM `voice` and `speaker` fields take precedence over
 `audio.voice` and are validated against a declared speaker list. An unsupported
 top-level name returns a `400` error.
 
+## Audio output speed
+
+Set `audio.speed` to a number from `0.25` to `4.0` (default `1.0`).
+Non-default speeds post-process the generated audio for every chat-audio
+model, including each chunk of a streamed response. For example, `1.5`
+plays the audio at one and a half times the original speed.
+
 ## vLLM Extension Parameters
 
 Send standard and vLLM-specific Chat parameters as top-level fields in a

@@ -152,7 +152,7 @@ from vllm_omni.engine.duplex.turn_detection import (
     TurnDetectionResult,
 )
 from vllm_omni.metrics.stats import StageRequestStats
-from vllm_omni.protocol.duplex import CONVERTIBLE_INPUT_FORMATS, convert_input_audio_with_rate
+from vllm_omni.protocol.duplex import CONVERTIBLE_INPUT_FORMATS, InputAudioStream, convert_input_audio_with_rate
 from vllm_omni.protocol.duplex.action_records import STATUS_TRUNCATED_CLOSE, STATUS_TRUNCATED_INTERRUPTION
 
 if TYPE_CHECKING:
@@ -314,6 +314,8 @@ class DuplexSessionRunner:
         self.plugin = plugin
         self.stage_port = stage_port
         self.manager = manager
+        self._capture_stream = InputAudioStream()
+        self._fallback_ack_deadline: tuple[int, str, float] | None = None
         self.model_config = model_config
         if session.model_state is None:
             session.model_state = plugin.create_session_state()
@@ -439,6 +441,7 @@ class DuplexSessionRunner:
                 model=session.config.model,
                 default_payload=default_payload if isinstance(default_payload, Mapping) else None,
                 initial_session_update=True,
+                chat_fallback=session.capabilities.supports_chat_fallback,
             )
         # Every client speaks the Realtime protocol now; the old runner forced
         # the ACK-only playback ledger for that path.
@@ -1378,6 +1381,7 @@ class DuplexSessionRunner:
         if event_type == "input_audio_buffer.append":
             await self._on_append_audio(payload)
         elif event_type in {"input_audio_buffer.commit", "input.commit", "response.create"}:
+            await self._flush_capture_stream()
             await self._on_commit(payload)
         elif event_type == "playback.ack":
             events = playback_ledger.apply_playback_ack(
@@ -1393,6 +1397,15 @@ class DuplexSessionRunner:
             await self.control.on_turn_signal(payload)
         else:
             self._emit_error("unknown_event", f"Unknown duplex event: {event_type}")
+
+    def fallback_playback_expired(self, now: float) -> bool:
+        deadline = self._fallback_ack_deadline
+        return (
+            deadline is not None
+            and now >= deadline[2]
+            and (self.session.epoch, self.session.last_response_id) == deadline[:2]
+            and helpers.assistant_playback_active(self.session)
+        )
 
     def _fallback_message_matches(self, *, request_id: str, response_id: str, epoch: int) -> bool:
         session = self.session
@@ -1429,7 +1442,18 @@ class DuplexSessionRunner:
         if close_reason is not None:
             await self._close_from_runtime(close_reason)
             return
-        if finished and not self.closing:
+        if finished and helpers.assistant_playback_active(self.session):
+            # Allow the remaining audio to play plus one idle interval. Heartbeats
+            # prove connectivity, not that any of the audio was heard.
+            playback = self.session.playback
+            remaining_s = (playback.sent_ms - playback.committed_ms) / 1000
+            lease = self.session.lease
+            deadline = lease.last_activity + remaining_s + (lease.config.idle_ttl_s or 300.0)
+            self._fallback_ack_deadline = (message.epoch, message.response_id, deadline)
+        # A closing channel still needs this identity to cancel its producer
+        # (including a terminal packet rejected by output backpressure).
+        terminal = message.output.get("end_of_turn") is True or isinstance(message.output.get("error_code"), str)
+        if (finished or terminal) and not self.closing and self.run.fallback_request_id == message.request_id:
             self.run.fallback_request_identity = None
 
     async def _on_fallback_failed(self, message: DuplexSessionFallbackFailedMessage) -> None:
@@ -1497,6 +1521,7 @@ class DuplexSessionRunner:
                 task.add_done_callback(lambda _done: release())
         elif isinstance(command, Commit):
             session.release_pending_turn()
+            await self._flush_capture_stream()
             resolved = resolve_commit(projector, command)
             self._emit_events(resolved.events)
             if resolved.reset_vad:
@@ -1504,6 +1529,7 @@ class DuplexSessionRunner:
             if resolved.payload is not None:
                 await self._on_commit(resolved.payload)
         elif isinstance(command, CreateResponse):
+            await self._flush_capture_stream()
             await self._on_commit(command.payload())
         elif isinstance(command, ClearInput):
             self._on_clear_input()
@@ -1657,6 +1683,7 @@ class DuplexSessionRunner:
         self._emit_events([SessionHeartbeatAck()])
 
     def _on_clear_input(self) -> None:
+        self._capture_stream.reset()
         session = self.session
         model_state = self.model_state
         model_state.audio_buffer.clear()
@@ -2093,6 +2120,22 @@ class DuplexSessionRunner:
         )
         return True
 
+    async def _flush_capture_stream(self) -> None:
+        # A client commit ends the capture. A VAD boundary, in contrast, can
+        # occur inside a packet and must not flush samples from its next turn.
+        tail = self._capture_stream.flush()
+        if tail:
+            await self._append_detected_audio(
+                {
+                    "type": "input_audio_buffer.append",
+                    "audio": tail,
+                    "format": "pcm_f32le",
+                    "sample_rate_hz": self.plugin.silence_continuation_sample_rate_hz,
+                    "is_speech": self.model_state.speech_since_commit,
+                },
+                None,
+            )
+
     async def _on_append_audio(
         self,
         event: dict[str, object],
@@ -2164,11 +2207,14 @@ class DuplexSessionRunner:
                         fmt,
                         sample_rate_hz=sample_rate_hz,
                         target_sample_rate_hz=target_rate_hz,
+                        stream=self._capture_stream if clock is None else None,
                     )
                 except ValueError as exc:
                     self._refuse_append("bad_event", str(exc), event)
                     return
                 audio, converted_fmt, converted_rate = converted
+                if audio == "" and not has_video:
+                    return
                 fmt = cast("str", converted_fmt)  # a str format comes back as a str
                 if converted_rate is not None:
                     sample_rate_hz = converted_rate
@@ -3154,6 +3200,7 @@ class DuplexSessionRunner:
         self.memory.cancel_interaction()
         playback_was_active = helpers.assistant_playback_active(self.session)
         if event_type in {"input.cancel", "barge_in"}:
+            self._capture_stream.reset()
             model_state.audio_buffer.clear()
             session.release_buffered_input_bytes()
             model_state.input_since_commit = False
@@ -3613,6 +3660,7 @@ class DuplexSessionRunner:
 
     def _start_chat_fallback(self, input_payload: Mapping[str, object] | None) -> None:
         """Start one engine-owned response backed by the API-side chat service."""
+        self._fallback_ack_deadline = None
         session = self.session
         session.touch_lease(DuplexLeaseActivity.APPEND)
         session.reset_unanswered_user_items()

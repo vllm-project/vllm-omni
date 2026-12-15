@@ -178,15 +178,41 @@ def pcm_f32le_payload_to_wav(audio: str, sample_rate_hz: int | float) -> tuple[s
 CONVERTIBLE_INPUT_FORMATS = frozenset({"pcm16", "pcm_s16le", "s16le", "g711_ulaw", "g711_alaw"})
 
 
+class InputAudioStream:
+    """Keep float PCM filter history for one session until commit or clear."""
+
+    def __init__(self) -> None:
+        self._resampler: StreamingAudioResampler | None = None
+
+    def process(self, samples: np.ndarray, source_rate: int, target_rate: int) -> np.ndarray:
+        if self._resampler is None:
+            self._resampler = StreamingAudioResampler(source_rate, target_rate)
+        elif (source_rate, target_rate) != (self._resampler.source_rate, self._resampler.target_rate):
+            raise ValueError("Cannot change audio sample rate before commit or clear")
+        return self._resampler.process(samples, final=False)
+
+    def flush(self) -> str:
+        """Return the pending tail as base64 pcm_f32le and begin a fresh stream."""
+        if self._resampler is None:
+            return ""
+        tail = self._resampler.process(np.empty(0, dtype=np.float32), final=True)
+        self.reset()
+        return base64.b64encode(tail.astype("<f4", copy=False).tobytes()).decode("ascii")
+
+    def reset(self) -> None:
+        self._resampler = None
+
+
 def convert_input_audio_with_rate(
     audio: object,
     fmt: object,
     *,
     sample_rate_hz: int | float | None = None,
     target_sample_rate_hz: int = 16_000,
+    stream: InputAudioStream | None = None,
 ) -> tuple[object, object, int | float | None]:
     pcm, out_fmt, out_rate = convert_input_audio_to_pcm_f32(
-        audio, fmt, sample_rate_hz=sample_rate_hz, target_sample_rate_hz=target_sample_rate_hz
+        audio, fmt, sample_rate_hz=sample_rate_hz, target_sample_rate_hz=target_sample_rate_hz, stream=stream
     )
     if pcm is None:
         return audio, out_fmt, out_rate
@@ -199,6 +225,7 @@ def convert_input_audio_to_pcm_f32(
     *,
     sample_rate_hz: int | float | None = None,
     target_sample_rate_hz: int = 16_000,
+    stream: InputAudioStream | None = None,
 ) -> tuple[bytes | None, object, int | float | None]:
     """:func:`convert_input_audio_with_rate` returning the converted PCM as raw bytes.
 
@@ -237,6 +264,8 @@ def convert_input_audio_to_pcm_f32(
                 np.linspace(0.0, 1.0, num=samples.size),
                 samples,
             )
+        elif stream is not None:
+            samples = stream.process(samples, source_rate, target_sample_rate_hz)
         else:
             samples = StreamingAudioResampler(source_rate, target_sample_rate_hz).process(samples, final=True)
         return np.ascontiguousarray(samples, dtype="<f4").tobytes(), "pcm_f32le", target_sample_rate_hz

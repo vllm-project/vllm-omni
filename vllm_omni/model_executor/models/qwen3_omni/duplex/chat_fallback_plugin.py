@@ -126,18 +126,9 @@ class Qwen3OmniChatFallbackPlugin(DuplexModelPlugin):
 
     @staticmethod
     def _validate_tools(extra_body: Mapping[str, object]) -> None:
-        if any(
-            extra_body.get(key)
-            for key in (
-                "tools",
-                "tool_choice",
-                "realtime_tools",
-                "realtime_tool_choice",
-                "realtime_response_tools",
-                "realtime_response_tool_choice",
-            )
-        ):
-            raise DuplexRuntimeConfigError("Qwen duplex tool calls are not implemented", code="unsupported_tools")
+        for prefix in ("", "realtime_", "realtime_response_"):
+            if extra_body.get(f"{prefix}tools") or extra_body.get(f"{prefix}tool_choice") not in (None, "none"):
+                raise DuplexRuntimeConfigError("Qwen duplex tool calls are not implemented", code="unsupported_tools")
 
     async def prepare_runtime_config(
         self,

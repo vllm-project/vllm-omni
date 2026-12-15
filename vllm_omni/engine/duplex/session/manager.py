@@ -1397,6 +1397,8 @@ class DuplexSessionManager:
                 reason = "disconnect_grace_expired"
             elif lease.idle_expired(effective_now):
                 reason = "idle_ttl_expired"
+            elif runner.fallback_playback_expired(effective_now):
+                reason = "playback_ack_timeout"
             else:
                 continue
             self._session_snapshots[session_id] = runner.session

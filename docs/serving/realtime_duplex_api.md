@@ -92,6 +92,12 @@ audio (`ref_audio`) is not supported on this model.
 
 ### Optional history calibration for interrupted Qwen3-Omni replies
 
+On chat fallback, acknowledge playback even if you send heartbeats. After
+generation ends, the server allows the remaining playback duration plus one
+idle interval (300 seconds if idle expiry is disabled). If playback is still
+unconfirmed, the session expires with `playback_ack_timeout` rather than
+treating unheard audio as played.
+
 By default, Qwen3-Omni audio replies under `ack_only` retain their full text
 only after playback is completely acknowledged; an interrupted reply leaves an
 empty assistant turn. History calibration can retain a prefix of the original
@@ -1880,8 +1886,11 @@ Semantic divergences hidden behind shared names:
   before any commit; a commit may end in `response.listen` and no
   response, and the model may open a response with no commit at all.
   OpenAI: commit ⇒ item, `response.create` ⇒ exactly one response.
-- `turn_detection.interrupt_response=false` is rejected; the VAD runs per
-  session (Silero) and implies `overlap_policy=barge_in_on_speech`.
+- With VAD enabled, `turn_detection.interrupt_response` defaults to `true`
+  (`overlap_policy=barge_in_on_speech`) except on chat fallback, where it
+  defaults to `false` (`overlap_policy=listen_only`). Sessions with
+  `supports_model_native_turn_policy=true` reject `false`. Other sessions
+  can opt into either policy by setting `interrupt_response`.
   `semantic_vad` (Silero + Smart Turn v3.2, `eagerness` low/medium/high/auto;
   setup in the [realtime web guide](https://github.com/vllm-project/vllm-omni/blob/main/examples/online_serving/realtime_web/README.md#semantic-vad-silero--smart-turn))
   is accepted for turn-based sessions only; auto-responding (native duplex)
@@ -2969,8 +2978,9 @@ them out into typed events before they reach a client.
   be supplied through `initial_user_text` or the legacy
   `extra_body.duplex_initial_user_text` on `session.update`.
 - `turn_detection` supports `server_vad` and, for turn-based sessions,
-  `semantic_vad`, both with `interrupt_response=true`; `interrupt_response=false`
-  is not supported.
+  `semantic_vad`. Native turn policies require `interrupt_response=true`.
+  Engine-managed turns default to `true` and accept `false`; chat fallback
+  defaults to `false`.
 - `input_audio_transcription` and `input_audio_noise_reduction` are accepted
   and echoed but no separate transcription or noise-reduction stage runs;
   transcripts come from the model.

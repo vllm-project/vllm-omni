@@ -860,19 +860,21 @@ def test_from_realtime_validates_turn_detection():
     assert model_owned.extra_body["realtime_turn_detection"] is None
 
 
-def test_from_realtime_can_normalize_turn_based_server_vad_defaults():
+@pytest.mark.parametrize("vad_type", ["server_vad", "semantic_vad"])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_from_realtime_turn_based_vad_defaults(vad_type, fallback):
     config = DuplexSessionConfig.from_realtime(
         {
-            "audio": {"input": {"turn_detection": {"type": "server_vad"}}},
+            "audio": {"input": {"turn_detection": {"type": vad_type}}},
         },
         supports_model_native_turn_policy=False,
+        supports_chat_fallback=fallback,
     )
 
-    assert config.overlap_policy == DuplexOverlapPolicy.LISTEN_ONLY.value
-    assert config.extra_body["realtime_turn_detection"]["interrupt_response"] is False
-    assert (
-        config.extra_body["realtime_session_payload"]["audio"]["input"]["turn_detection"]["interrupt_response"] is False
-    )
+    assert config.overlap_policy == ("listen_only" if fallback else "barge_in_on_speech")
+    assert config.extra_body["realtime_turn_detection"]["interrupt_response"] is (not fallback)
+    nested = config.extra_body["realtime_session_payload"]["audio"]["input"]["turn_detection"]
+    assert nested["interrupt_response"] is (not fallback)
 
 
 def test_from_realtime_maps_wire_fields_and_stores_realtime_keys_in_extra_body():

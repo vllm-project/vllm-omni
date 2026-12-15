@@ -649,6 +649,7 @@ class DuplexOmni(AsyncOmni):
                 config,
                 model=model,
                 supports_model_native_turn_policy=self.duplex_capabilities.supports_model_native_turn_policy,
+                supports_chat_fallback=self.duplex_capabilities.supports_chat_fallback,
             )
         else:
             raise TypeError(f"unsupported duplex session config: {type(config).__name__}")

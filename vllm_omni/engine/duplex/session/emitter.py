@@ -90,6 +90,7 @@ class SessionEmitter:
                 session_id=session.session_id,
                 model=session.config.model,
                 initial_session_update=True,
+                chat_fallback=session.capabilities.supports_chat_fallback,
             )
             self.projector = projector
         return projector

@@ -708,6 +708,7 @@ class DuplexSessionConfig:
         *,
         model: str | None = None,
         supports_model_native_turn_policy: bool = True,
+        supports_chat_fallback: bool = False,
     ) -> DuplexSessionConfig:
         """Build a config from an OpenAI Realtime ``session`` object (session.update / open_session).
 
@@ -739,13 +740,13 @@ class DuplexSessionConfig:
         turn_detection_error = validate_realtime_turn_detection(
             payload,
             allow_interrupt_response_false=not supports_model_native_turn_policy,
-            default_interrupt_response=supports_model_native_turn_policy,
+            default_interrupt_response=not supports_chat_fallback,
         )
         if turn_detection_error is not None:
             raise DuplexConfigError(turn_detection_error, code="unsupported_turn_detection", param="turn_detection")
         normalize_turn_detection_session_payload(
             payload,
-            default_interrupt_response=supports_model_native_turn_policy,
+            default_interrupt_response=not supports_chat_fallback,
         )
         defaults = RealtimeInputDefaults().with_session_payload(payload)
         payload.update(realtime_overlap_fields(payload))

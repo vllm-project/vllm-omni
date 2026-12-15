@@ -4308,10 +4308,11 @@ async def test_session_update_replaces_config_and_runtime_config_together() -> N
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("overlap_policy", "accepted"), [("listen_only", False), ("barge_in_on_speech", True)])
-async def test_native_session_update_validates_omitted_vad_default_in_engine(
-    overlap_policy: str, accepted: bool
+@pytest.mark.parametrize("native_policy", [True, False])
+async def test_non_fallback_session_update_validates_omitted_vad_default_in_engine(
+    overlap_policy: str, accepted: bool, native_policy: bool
 ) -> None:
-    h = await open_harness()
+    h = await open_harness(plugin=None if native_policy else _NoNativeTurnPolicyPlugin(_fake_encode_audio))
     try:
         command = translate_realtime_command(
             {

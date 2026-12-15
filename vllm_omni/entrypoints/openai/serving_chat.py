@@ -711,6 +711,12 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         request: ChatCompletionRequest,
         raw_request: Request | None = None,
     ) -> AsyncGenerator[str, None] | ChatCompletionResponse | ErrorResponse:
+        # Validate before dispatch: encoding may happen after streaming starts.
+        try:
+            self._resolve_audio_speed(request)
+        except ValueError as exc:
+            return self._create_error_response(str(exc), status_code=400)
+
         stage_configs = getattr(self.engine_client, "stage_configs", ()) or ()
         serves_diffusion = self._diffusion_mode or any(
             get_stage_type(stage_config) == "diffusion" for stage_config in stage_configs
@@ -4706,7 +4712,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         """Read the optional speed extension from chat's nested audio params."""
         audio_params = getattr(request, "audio", None)
         speed = audio_params.get("speed") if isinstance(audio_params, Mapping) else getattr(audio_params, "speed", None)
-        return float(speed) if isinstance(speed, int | float) else 1.0
+        if speed is None:
+            return 1.0
+        if isinstance(speed, bool) or not isinstance(speed, int | float) or not 0.25 <= speed <= 4.0:
+            raise ValueError("audio.speed must be a number between 0.25 and 4.0")
+        return float(speed)
 
     def _create_error_response(
         self,

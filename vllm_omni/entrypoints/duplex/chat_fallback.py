@@ -14,12 +14,17 @@ import pybase64 as base64
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 
 from vllm_omni.engine.duplex.audio import pcm_f32le_payload_to_wav, wav_payload_to_pcm16
-from vllm_omni.engine.duplex.fallback import FALLBACK_AUDIO_PAYLOAD_KEY, DuplexFallbackRequest
+from vllm_omni.engine.duplex.fallback import (
+    FALLBACK_AUDIO_PAYLOAD_KEY,
+    MAX_HISTORY_AUDIO_BYTES,
+    MAX_PROMPT_AUDIO,
+    DuplexFallbackRequest,
+    fallback_audio_size,
+    strip_unbacked_audio,
+)
 
 _TOOL_CALL_FRAGMENT_KEY = "_duplex_tool_call_fragment"
 _TOOL_CALL_INDEX_KEY = "_duplex_tool_call_index"
-_MAX_PROMPT_AUDIO = 4
-_MAX_HISTORY_AUDIO_BYTES = 8 * 1024 * 1024
 
 
 class ChatFallbackStreamError(ValueError):
@@ -114,24 +119,6 @@ def _realtime_extra_body(response_config: Mapping[str, object]) -> dict[str, obj
     return model_extra
 
 
-def _fallback_history_messages(
-    history: tuple[Mapping[str, object], ...],
-    *,
-    initial_user_text: object,
-) -> list[dict[str, object]]:
-    """Build fallback history from an engine snapshot and insert its seed once.
-
-    Engine fallback snapshots omit the seeded initial user item from ``history``;
-    the session configuration carries it separately so repeated requests do not
-    mutate or duplicate the canonical native history.
-    """
-    messages = [dict(_copy_json(message)) for message in history]
-    if not isinstance(initial_user_text, str) or not initial_user_text:
-        return messages
-    messages.insert(0, {"role": "user", "content": initial_user_text})
-    return messages
-
-
 def _restore_history_audio(messages: list[dict[str, object]]) -> list[dict[str, object]]:
     """Replace each engine-only audio marker with that message's own payload."""
     restored: list[dict[str, object]] = []
@@ -160,15 +147,14 @@ def _bound_audio_history(messages: list[dict[str, object]]) -> list[dict[str, ob
         for message in turn:
             content = message.get("content")
             payload = message.get(FALLBACK_AUDIO_PAYLOAD_KEY)
-            audio = payload.get("audio") if isinstance(payload, Mapping) else None
             for part in content if isinstance(content, list) else ():
                 if not isinstance(part, Mapping) or part.get("type") != "audio_url":
                     continue
                 count += 1
                 audio_url = part.get("audio_url")
                 url = audio_url.get("url") if isinstance(audio_url, Mapping) else None
-                if isinstance(audio, str) and isinstance(url, str) and url.startswith("native-duplex:"):
-                    size += len(audio)
+                if isinstance(payload, Mapping) and isinstance(url, str) and url.startswith("native-duplex:"):
+                    size += fallback_audio_size(payload)
                 elif isinstance(url, str):
                     size += len(url)
         budgets.append((count, size))
@@ -177,12 +163,12 @@ def _bound_audio_history(messages: list[dict[str, object]]) -> list[dict[str, ob
     count = sum(budget[0] for budget in budgets)
     size = sum(budget[1] for budget in budgets)
     dropped: set[int] = set()
-    while len(audio_turns) > 1 and (count > _MAX_PROMPT_AUDIO or size > _MAX_HISTORY_AUDIO_BYTES):
+    while len(audio_turns) > 1 and (count > MAX_PROMPT_AUDIO or size > MAX_HISTORY_AUDIO_BYTES):
         oldest = audio_turns.pop(0)
         dropped.add(oldest)
         count -= budgets[oldest][0]
         size -= budgets[oldest][1]
-    if count > _MAX_PROMPT_AUDIO:
+    if count > MAX_PROMPT_AUDIO:
         raise ValueError("fallback user turn exceeds the four-audio prompt limit")
     # As with native Qwen history, always retain the newest audio-bearing turn
     # even when its own payload exceeds the encoded-history byte budget.
@@ -227,12 +213,7 @@ def build_chat_request(request: DuplexFallbackRequest, *, model: str) -> ChatCom
     instructions = response_config.get("instructions")
     if isinstance(instructions, str) and instructions:
         messages.append({"role": "system", "content": instructions})
-    messages.extend(
-        _fallback_history_messages(
-            tuple(history),
-            initial_user_text=response_config.get("initial_user_text"),
-        )
-    )
+    messages.extend(history)
     if input_payload is not None and not input_is_in_history:
         data_uri = _audio_data_uri(input_payload)
         replaced = False
@@ -249,7 +230,13 @@ def build_chat_request(request: DuplexFallbackRequest, *, model: str) -> ChatCom
                 }
             )
 
-    messages = _restore_history_audio(_bound_audio_history(messages))
+    messages = _restore_history_audio(_bound_audio_history([m for m in messages if strip_unbacked_audio(m)]))
+    # The engine sends the seed separately. Inserting it before pruning would
+    # group it with the oldest user audio and evict both together.
+    seed = response_config.get("initial_user_text")
+    if isinstance(seed, str) and seed:
+        index = next((i for i, m in enumerate(messages) if m.get("role") != "system"), len(messages))
+        messages.insert(index, {"role": "user", "content": seed})
 
     kwargs: dict[str, Any] = {
         "model": response_config.get("model") if isinstance(response_config.get("model"), str) else model,

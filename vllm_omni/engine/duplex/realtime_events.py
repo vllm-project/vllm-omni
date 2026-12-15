@@ -75,6 +75,8 @@ from vllm_omni.engine.duplex.events import (
     Speak,
     SpeechStarted,
     SpeechStopped,
+    TextDelta,
+    TextDone,
     TranscriptDelta,
     TranscriptDone,
     error_event,
@@ -149,6 +151,7 @@ class RealtimeProjectionState:
     defaults: RealtimeInputDefaults = field(default_factory=RealtimeInputDefaults)
     #: The first ``session.created`` also emits ``session.updated`` (client sent session.update to open).
     initial_session_update: bool = False
+    chat_fallback: bool = False
     # ---- response / item projection ----
     # Only responses between response.created and their terminal retain buffers.
     response_states: dict[str, _ResponseProjection] = field(default_factory=dict)
@@ -673,7 +676,7 @@ def _realtime_response_terminal_events(
     if projection is not None and projection.text_parts and not projection.output_text_done:
         projection.output_text_done = True
         events.append(
-            ResponseTextDone(
+            (ResponseTextDone if state.chat_fallback else TextDone)(
                 response_id=rid,
                 item_id=item_id,
                 content_index=1 if projection.audio_part_added else 0,
@@ -975,7 +978,7 @@ def _project(state: RealtimeProjectionState, event: dict[str, object]) -> list[D
             projection.text_parts.append(text)
         events = _ensure_response_text_part_added(state, response_id)
         events.append(
-            ResponseTextDelta(
+            (ResponseTextDelta if state.chat_fallback else TextDelta)(
                 response_id=_str_or_none(response_id),
                 item_id=_response_item_id(state, response_id),
                 content_index=1 if projection is not None and projection.audio_part_added else 0,

@@ -90,6 +90,9 @@ python examples/online_serving/barge_in_client.py --preset none \
     --output-dir ./duplex_out
 ```
 
+With `--preset none`, both audio commits omit `response_create` so the
+fallback starts a response automatically for each turn.
+
 The default fallback overlay disables asynchronous chunk streaming. The separate
 `qwen3_omni_chat_fallback_streaming.yaml` enables incremental output; both
 profiles start the fallback request after the input turn is committed.

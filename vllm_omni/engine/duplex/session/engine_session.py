@@ -40,7 +40,13 @@ from vllm_omni.engine.duplex.config import (
 )
 from vllm_omni.engine.duplex.contracts import DuplexFence
 from vllm_omni.engine.duplex.events import TurnEvent
-from vllm_omni.engine.duplex.fallback import FALLBACK_AUDIO_PAYLOAD_KEY
+from vllm_omni.engine.duplex.fallback import (
+    FALLBACK_AUDIO_PAYLOAD_KEY,
+    MAX_HISTORY_AUDIO_BYTES,
+    MAX_PROMPT_AUDIO,
+    fallback_audio_size,
+    strip_unbacked_audio,
+)
 from vllm_omni.engine.duplex.session.action_ledger import ActionLedgerError, SessionActionLedger
 from vllm_omni.engine.duplex.session.context_ledger import DuplexContextLedger
 from vllm_omni.engine.duplex.session.context_view import DuplexHistoryView
@@ -633,16 +639,22 @@ class DuplexEngineSession:
 
     @property
     def fallback_history(self) -> tuple[dict[str, object], ...]:
-        """Return the native history plus engine-only audio payload snapshots."""
-        placeholders = {id(message) for message in self._conversation.history_item_placeholders.values()}
+        """Project replayable audio and text without modifying native history."""
         history: list[dict[str, object]] = []
-        for message in self._conversation.messages:
-            if id(message) in placeholders:
+        missing_user = False
+        for message in self._visible_history_messages():
+            if message.get("role") == "user":
+                missing_user = False
+            elif missing_user and message.get("role") == "assistant":
+                # Do not replay an answer whose only prompt was evicted PCM.
                 continue
             snapshot = copy.deepcopy(message)
             audio_payload = self._conversation.fallback_audio_payloads.get(id(message))
             if audio_payload is not None:
                 snapshot[FALLBACK_AUDIO_PAYLOAD_KEY] = copy.deepcopy(audio_payload)
+            elif not strip_unbacked_audio(snapshot):
+                missing_user = message.get("role") == "user"
+                continue
             history.append(snapshot)
         return tuple(history)
 
@@ -1062,7 +1074,13 @@ class DuplexEngineSession:
             self._conversation.messages.insert(index, message)
             self._track_history_message(message)
         if fallback_audio_payload is not None:
-            self._conversation.fallback_audio_payloads[id(message)] = copy.deepcopy(dict(fallback_audio_payload))
+            payloads = self._conversation.fallback_audio_payloads
+            payloads[id(message)] = copy.deepcopy(dict(fallback_audio_payload))
+            # Commit order is replay order. Keep the newest input even if it
+            # alone exceeds the byte budget, as in the chat prompt builder.
+            size = sum(map(fallback_audio_size, payloads.values()))
+            while len(payloads) > 1 and (len(payloads) > MAX_PROMPT_AUDIO or size > MAX_HISTORY_AUDIO_BYTES):
+                size -= fallback_audio_size(payloads.pop(next(iter(payloads))))
         self._conversation.user_turn_seq += 1
         self.turn_state = DuplexTurnState.USER_COMMITTED
         return DuplexCommittedInput(

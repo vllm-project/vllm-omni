@@ -118,7 +118,8 @@ engine-managed `qwen3_omni_duplex.yaml` profile remains available.
 
 For an interruption smoke test, use
 `examples/online_serving/barge_in_client.py --preset none` with mono 16 kHz
-question and follow-up WAVs. See the
+question and follow-up WAVs. This preset lets the server start a response
+automatically on each commit. See the
 [deployment recipe](../../../recipes/Qwen/Qwen3-Omni.md#verification) for the
 complete server and client commands.
 

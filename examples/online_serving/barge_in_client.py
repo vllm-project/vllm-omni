@@ -194,16 +194,18 @@ async def run(args: argparse.Namespace) -> int:
 
     collector = EventCollector()
     client = _make_client(args, config)
+    # Leave response_create unset for the generic preset: an explicit false
+    # defers chat fallback until a separate response.create.
+    create_response = None if args.preset == "none" else False
     # GREET: open the voice session (handshake happens on enter).
     try:
         async with client:
             consume_task = asyncio.create_task(collector.consume(client))
 
             # ASK: stream the question at realtime pace, then commit the turn.
-            # The model decides on its own to answer (no VAD).
             print("[1] streaming question ...", file=sys.stderr)
             await client.stream_pcm(question, chunk_ms=chunk_ms)
-            await client.commit(create_response=False)
+            await client.commit(create_response=create_response)
             await wait_for_condition(
                 lambda: collector.count("response.created") > 0,
                 timeout_s=args.timeout_s,
@@ -221,7 +223,7 @@ async def run(args: argparse.Namespace) -> int:
             print("[2] interrupting mid-answer ...", file=sys.stderr)
             ids_before_interrupt = set(collector.response_ids)
             await client.stream_pcm(interrupt, chunk_ms=chunk_ms)
-            await client.commit(create_response=False)
+            await client.commit(create_response=create_response)
 
             # ANSWER AGAIN: wait for a response created *after* the interruption
             # to finish. The first answer may still be streaming here; matching on

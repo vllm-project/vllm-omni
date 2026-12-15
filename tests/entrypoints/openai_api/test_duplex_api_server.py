@@ -380,7 +380,7 @@ def test_process_worker_rejects_chat_fallback_before_starting_stages(monkeypatch
         pytest.fail("The fallback worker reached stage startup")
 
     monkeypatch.setattr(AsyncOmniEngine, "__init__", bootstrap)
-    monkeypatch.setattr("vllm_omni.entrypoints.omni_base.omni_snapshot_download", lambda model: model)
+    monkeypatch.setattr("vllm_omni.entrypoints.omni_base.omni_snapshot_download", lambda model, **kwargs: model)
     monkeypatch.setattr("vllm.plugins.load_general_plugins", lambda: None)
     with pytest.raises(ValueError, match="chat fallback requires the in-process duplex backend"):
         _ProcessWorkerRuntime("demo-qwen-model", {})
