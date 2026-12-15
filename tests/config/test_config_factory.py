@@ -1714,7 +1714,7 @@ class TestDeployConfigLoading:
         assert stages[1].yaml_engine_args["async_scheduling"] is False
         assert "Async" in (stages[0].scheduler_cls or "")
         assert "Async" not in (stages[1].scheduler_cls or "")
-        assert stages[1].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 15
+        assert stages[1].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 24
         assert [stage.devices for stage in deploy.stages] == ["0", "0", "0,0"]
         assert deploy.stages[2].num_replicas == 2
         assert deploy.stages[1].enforce_eager is False
@@ -1751,7 +1751,7 @@ class TestDeployConfigLoading:
         assert stages[0].yaml_engine_args.get("enable_prefix_caching") is not True
         assert stages[1].yaml_engine_args["speculative_config"] == {
             "method": "ngram",
-            "num_speculative_tokens": 15,
+            "num_speculative_tokens": 24 if platform == "cuda" else 15,
             "prompt_lookup_min": 1,
             "prompt_lookup_max": 1,
         }
@@ -1763,7 +1763,7 @@ class TestDeployConfigLoading:
         ("deploy_name", "replicas", "devices", "mode"),
         [
             (None, 2, "0,0", "duplex"),
-            ("minicpmo_4_5_turn.yaml", 4, "0,0,0,0", "turn"),
+            ("minicpmo_4_5_turn.yaml", 2, "0,0", "turn"),
             ("minicpmo_4_5_duplex_h200.yaml", 4, "0,0,0,0", "duplex"),
         ],
         ids=["auto", "turn", "h200"],
@@ -1793,6 +1793,7 @@ class TestDeployConfigLoading:
         )
         extra = deploy.connectors["connector_of_shared_memory"]["extra"]
         assert extra["token2wav_float16"] is True
+        assert extra["micro_batch_size"] == 8
         assert not extra.get("code2wav_bfloat16_attention_cache", False)
         assert config.stage_by_id(2).runtime_config.num_replicas == replicas
         assert [stage.session_mode for stage in stages] == [mode] * 3
@@ -1800,14 +1801,17 @@ class TestDeployConfigLoading:
         assert stages[2].yaml_runtime["devices"] == devices
         assert stages[0].yaml_engine_args["enable_prefix_caching"] is (mode == "turn")
         assert stages[0].yaml_engine_args["renderer_num_workers"] == 1
-        assert stages[0].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 7
+        assert stages[0].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == (
+            15 if mode == "turn" else 7
+        )
         assert stages[1].yaml_engine_args["additional_config"] == {
             "ar_prefill_admission_min_batch": 4,
             "ar_prefill_admission_max_wait_ms": 100,
         }
         assert stages[2].yaml_engine_args["additional_config"] == {
             "generation_min_batch_size": "auto",
-            "generation_max_wait_ms": 25,
+            "generation_max_wait_ms": 12,
+            "replica_routing_policy": "reference",
         }
 
     @pytest.mark.parametrize(
@@ -2397,6 +2401,29 @@ stages:
         assert deploy.stages[1].devices == "1"
 
     @pytest.mark.parametrize(
+        ("deploy_name", "platform", "expected_dtype"),
+        [
+            ("step_audio_2.yaml", "cuda", None),
+            ("step_audio_2.yaml", "npu", None),
+            ("step_audio_2_base.yaml", "cuda", None),
+            ("step_audio_2_base.yaml", "npu", None),
+            ("step_audio_2_async_chunk.yaml", "cuda", None),
+            ("step_audio_2_async_chunk.yaml", "npu", None),
+        ],
+    )
+    def test_step_audio2_stage1_platform_dtype(self, monkeypatch, deploy_name: str, platform: str, expected_dtype):
+        from vllm_omni import platforms
+
+        monkeypatch.setattr(platforms.current_omni_platform, "device_name", platform)
+        deploy = _apply_platform_overrides(
+            load_deploy_config(Path(get_deploy_config_path(deploy_name))), platform=platform
+        )
+        pipeline = resolve_pipeline_config("step_audio_2")
+        assert pipeline is not None
+        stage1 = next(stage for stage in merge_pipeline_deploy(pipeline, deploy) if stage.stage_id == 1)
+        assert stage1.yaml_engine_args.get("dtype") == expected_dtype
+
+    @pytest.mark.parametrize(
         ("yaml_name", "platform", "enabled"),
         [
             ("qwen3_omni_moe.yaml", "cuda", True),
@@ -2405,7 +2432,7 @@ stages:
             ("qwen3_omni_duplex.yaml", "cuda", False),
             ("minicpmo_4_5_turn.yaml", "cuda", True),
             ("realtime_venus_omni_turn.yaml", "cuda", True),
-            ("sage_interaction_turn.yaml", "cuda", True),
+            ("sage_interaction_turn.yaml", "cuda", False),
             *(("minicpmo_4_5_turn.yaml", platform, False) for platform in ("npu", "rocm", "xpu", "musa")),
             ("minicpmo_4_5.yaml", "cuda", False),
             ("minicpmo_4_5_duplex_h200.yaml", "cuda", False),
@@ -3468,7 +3495,19 @@ class TestPlatformOverrides:
             assert deploy.stages[0].max_num_batched_tokens == 32768
         if profile == "qwen3_omni_moe_h200.yaml":
             assert [stage.devices for stage in deploy.stages] == ["0", "0", "0"]
-            assert [stage.gpu_memory_utilization for stage in deploy.stages[1:]] == [0.22, 0.1]
+            assert [stage.gpu_memory_utilization for stage in deploy.stages[1:]] == [0.22, 0.06]
+
+    def test_qwen3_omni_cuda_four_gpu_replica_layout(self):
+        from vllm_omni.engine.stage_init_utils import compute_replica_layout
+
+        path = get_deploy_config_path("ci/qwen3_omni_moe_multi_replicas_4gpu.yaml")
+        deploy = _apply_platform_overrides(load_deploy_config(path), "cuda")
+        pipeline = resolve_pipeline_config("qwen3_omni_moe", Q3_OMNI_ALL_STAGES_HF_CONFIG)
+        assert isinstance(pipeline, PipelineConfig)
+        stages = [stage.to_omegaconf() for stage in merge_pipeline_deploy(pipeline, deploy)]
+        assert stages[0].runtime.devices == "0"
+        assert stages[2].engine_args.gpu_memory_utilization == 0.1
+        assert compute_replica_layout(stages) == ([1, 3, 3], {1: ["1", "2", "3"], 2: ["1", "2", "3"]})
 
     def test_qwen3_omni_musa_clears_parent_quantization_for_audio_stages(self):
         pipeline = resolve_pipeline_config(
@@ -3737,9 +3776,13 @@ class TestPlatformOverrides:
 
         cuda = _apply_platform_overrides(load_deploy_config(deploy_path), platform="cuda")
         cuda_stages = merge_pipeline_deploy(pipeline, cuda)
-        expected = {"custom_ops": ["+rotary_embedding"]}
-        assert cuda_stages[0].yaml_engine_args["compilation_config"] == expected
-        assert all("compilation_config" not in stage.yaml_engine_args for stage in cuda_stages[1:])
+        thinker, talker, decoder = (stage.yaml_engine_args for stage in cuda_stages)
+        assert thinker["compilation_config"]["custom_ops"] == ["+rotary_embedding"]
+        for args, limit in ((thinker, 1024), (talker, 224)):
+            sizes = args["compilation_config"]["prefill_cudagraph_capture_token_sizes"]
+            assert sizes == sorted(set(sizes))
+            assert sizes[0] == 1 and sizes[-1] == limit
+        assert "compilation_config" not in decoder
 
         for platform in ("cpu", "musa", "npu", "rocm", "xpu"):
             deploy = _apply_platform_overrides(
