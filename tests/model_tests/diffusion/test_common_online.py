@@ -33,7 +33,7 @@ from tests.model_tests.diffusion.task_runners import (
 from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 
 # NOTE: Hardware and model type marks are added dynamically based on test requirements and model type
-pytestmark = [pytest.mark.xdist]
+pytestmark = [pytest.mark.xdist, pytest.mark.usefixtures("diffusion_master_port")]
 
 
 @pytest.fixture(autouse=True)

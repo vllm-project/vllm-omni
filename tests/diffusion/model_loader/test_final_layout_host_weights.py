@@ -301,6 +301,7 @@ class _FakeH3Attention(nn.Module):
     def __init__(self, **kwargs: object) -> None:
         del kwargs
         super().__init__()
+        self.attn_backend = SimpleNamespace(get_name=lambda: "FLASH_ATTN")
 
     def add_schedule_candidate_check(self, check: object) -> None:
         del check
@@ -409,7 +410,7 @@ def _small_h3_config() -> SimpleNamespace:
             "final_adaln_out_features": 2 * 8,
             "rope_inv_freq_len": 2,
         },
-        parallel_config=SimpleNamespace(ulysses_degree=1),
+        parallel_config=SimpleNamespace(ulysses_degree=1, use_hsdp=False, hsdp_shard_layers=-1),
     )
 
 
