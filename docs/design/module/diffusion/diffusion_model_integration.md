@@ -176,8 +176,9 @@ setting on every worker. This option affects the video decoder only.
 The kernel targets eager BF16 inference on NCTHW inputs with 64, 128, 256
 or 512 channels. The decoder uses PyTorch for other dtypes, missing Triton,
 unsupported shapes, gradient-enabled execution and graph compilation.
-The fused path can change output values slightly. Unset the variable and
-recreate the decoder for the original numerical behavior.
+Tiles contain up to 16,384 elements. The kernel rounds the normalized
+values to BF16 before activation. Small numerical differences are possible.
+Unset the variable and recreate the decoder for the original numerical behavior.
 
 ## Weight reloading
 

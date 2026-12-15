@@ -30,7 +30,6 @@ def _channel_rms(
         else:
             x = tl.load(input_ptr + offsets, mask=spatial[None, :] < size, other=0.0).to(tl.float32)
         scale = tl.rsqrt(tl.sum(x * x, axis=0) * (1.0 / channels) + eps)
-        # Match the BF16 rounding boundary between normalization and activation.
         y = (x * scale[None, :]).to(tl.bfloat16)
         if act == 1:
             z = y.to(tl.float32)
@@ -48,7 +47,6 @@ def rmsnorm_activation(x: torch.Tensor, eps: float, activation: nn.Module | None
     n, c, t, h, w = x.shape
     act = 0 if activation is None else (1 if isinstance(activation, nn.SiLU) else 2)
     s = t * h * w
-    # Keep the channel-by-position tile within the tested Ascend local memory budget.
     block = min(128, 16384 // c)
     x = x.contiguous()
     out = torch.empty_like(x)
