@@ -1282,7 +1282,6 @@ source_file_dependencies:
     - .buildkite/amd/scripts/assert-pytest-collection.sh
     - *qwen3_tts
     - tests/e2e/features/prefill_phase/
-    - tests/e2e/features/prefill_phase/test_chunked_prefill_tail.py
     - tests/e2e/offline_inference/test_qwen3_tts_base.py
     - tests/e2e/offline_inference/test_qwen3_tts_customvoice.py
     - tests/e2e/online_serving/test_qwen3_tts_base.py
