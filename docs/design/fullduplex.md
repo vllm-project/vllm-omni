@@ -1840,8 +1840,8 @@ and speech quality on your workload before using it.
 
 The explicit C64 profile sets
 `duplex_session.model_custom_options.thinker_temperature` to `0.0` to
-prefer the highest-scoring text token. This reduces response variation
-and can produce shorter answers. The default deployment keeps `0.7`.
+prefer the highest-scoring text token. This can reduce response variation
+and produce shorter answers. The default deployment keeps `0.7`.
 An explicit session temperature takes precedence at startup and on
 updates. This setting leaves Talker sampling unchanged. Batch composition,
 floating-point rounding and speech synthesis can still affect the result.
@@ -1883,8 +1883,9 @@ scheduled worker pools described below. This option bounds the number
 of queued or prepared appends. The 64-session setting retains up to 4096 batches, which can
 require several GiB of host RAM at one frame per append. Unfinished work and mismatched
 payloads fall back to normal frame preparation. The encoder also uses pinned audio
-copies and CUDA graph buckets through 1450 cached audio positions. The graph
-batch cap of two matches the admission limit. Larger batches replay in groups
+copies and CUDA graph buckets through 1450 cached audio positions. The
+automatic 64-session profile captures batches of one and two. The explicit
+C64 profile also captures a batch of four. Larger batches replay in groups
 and the encoder keeps its original context reset and eager fallback.
 
 On Ascend, the default MiniCPM-o 4.5 duplex deployment prepares compatible
