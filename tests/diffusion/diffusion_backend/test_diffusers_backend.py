@@ -237,7 +237,6 @@ class TestPipelineArgumentsHandling:
         import vllm_omni.diffusion.models.diffusers_adapter.pipeline_diffusers_adapter as adapter_module
         from vllm_omni.platforms.interface import OmniPlatformEnum
 
-        # Patch the real platform object so is_cuda()/is_rocm() keep their real implementation.
         platform = adapter_module.current_omni_platform
         monkeypatch.setattr(platform, "_omni_enum", OmniPlatformEnum.ROCM if rocm else OmniPlatformEnum.CUDA)
         monkeypatch.setattr(platform, "get_device_capability", lambda *_: DeviceCapability(major, minor))
@@ -252,8 +251,6 @@ class TestPipelineArgumentsHandling:
         "backend", [None, "FLASH_ATTN", "FLASH_ATTN_HUB", "FLASH_ATTN_3_HUB", "SAGE_ATTN", "TORCH_SDPA", "ASCEND"]
     )
     def test_attempted_backends_exist_in_installed_diffusers(self, monkeypatch, rocm, major, minor, backend):
-        # Diffusers renames backends between releases (e.g. "aiter" -> "aiter_fa2_hub");
-        # catch stale names when the diffusers pin is bumped.
         from diffusers.models.attention_dispatch import AttentionBackendName
 
         self._patch_platform(monkeypatch, rocm=rocm, major=major, minor=minor)
@@ -270,6 +267,8 @@ class TestPipelineArgumentsHandling:
             pass
 
         assert set(calls) <= {b.value for b in AttentionBackendName}
+        if rocm and backend in (None, "FLASH_ATTN"):
+            assert "aiter_fa2_hub" in calls
 
     @pytest.mark.parametrize(
         "feature_id",
