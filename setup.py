@@ -7,6 +7,7 @@ dependencies (CUDA/ROCm/CPU/XPU/NPU/MUSA/SAIL) without requiring extras like `[c
 """
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -46,7 +47,7 @@ def detect_target_device() -> str:
 
     Priority order:
     1. VLLM_OMNI_TARGET_DEVICE environment variable (highest priority)
-    2. Torch backend detection (cuda, rocm, npu, xpu, musa)
+    2. SAIL PPU (``ppu-smi`` on PATH), then torch backend detection (cuda, rocm, npu, xpu, musa)
     3. CPU fallback (default)
 
     Returns:
@@ -68,7 +69,13 @@ def detect_target_device() -> str:
         print("Detected READTHEDOCS=1; using cpu requirements for docs build")
         return "cpu"
 
-    # Priority 2: Torch backend detection
+    # Priority 2a: SAIL PPU. Its PyTorch is CUDA-compatible (torch.version.cuda
+    # is set), so detect the SDK before the CUDA check below.
+    if shutil.which("ppu-smi") is not None:
+        print("Detected SAIL PPU from ppu-smi on PATH")
+        return "sail"
+
+    # Priority 2b: Torch backend detection
     # This is a code path for when user is using
     # --no-build-isolation flag
     try:

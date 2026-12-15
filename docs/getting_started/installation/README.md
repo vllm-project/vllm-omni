@@ -26,6 +26,9 @@ PyTorch. Install Omni from this checkout in the image's Python environment:
 VLLM_OMNI_TARGET_DEVICE=sail python -m pip install --no-build-isolation .
 ```
 
+Without `VLLM_OMNI_TARGET_DEVICE`, the build selects the `sail` target when
+`ppu-smi` is on `PATH`, before checking for CUDA.
+
 Omni detects SAIL PPU when `ppu-smi` runs successfully on `PATH` and the
 SAIL platform class can be imported. In that case Omni selects SAIL immediately,
 skipping CUDA and all other platform plugins, including external plugins.
