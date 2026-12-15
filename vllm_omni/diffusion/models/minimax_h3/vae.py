@@ -37,6 +37,7 @@ from .chunked_decode import decode_h3_chunks
 from .ops import install_h3_vae_optimizations
 from .packed_tokens import minimax_h3_patchify_video_latent
 from .vae_mxfp8 import install_h3_vae_mxfp8, resolve_h3_vae_mxfp8
+from .vae_stitch import install_stitched_tiled_decode
 from .vae_temporal import install_temporal_stream_patches
 
 if TYPE_CHECKING:
@@ -377,6 +378,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         quantization_config: QuantizationConfig | None = None,
         allow_decoder_compile: bool = False,
         stack_decode_tiles: bool = True,
+        stitch_tiles: bool = False,
     ) -> None:
         super().__init__()
         self._device_target = device
@@ -443,6 +445,8 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             install_h3_vae_mxfp8(decoder, decoder_quant, device=device, load_device=initial_device)
             self.remote.to(device=initial_device)
         install_temporal_stream_patches(self.remote.model, pixel_transform=self._pixel_transform)
+        if stitch_tiles:
+            install_stitched_tiled_decode(self.remote.model, parallel_state=self._native_parallel_state)
         # The three decoder fast paths below are XPU-only: they were written
         # against the XPU kernels/compile stack and validated there. CUDA and
         # Ascend A5 use the installer above. Like
