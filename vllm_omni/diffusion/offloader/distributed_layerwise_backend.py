@@ -1888,6 +1888,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         }
         started = time.monotonic()
         progress_stride = max(1, len(block_list) // 10)
+        packed_buffer_bytes = 0
         logger.info(
             "DLO ring setup: component=%s global_rank=%d transport_rank=%d/%d blocks=%d",
             component,
@@ -1924,13 +1925,12 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                     tensor_inventory=self._tensor_inventory,
                 )
             )
+            if not rank_local_mmap:
+                packed_buffer_bytes += sum(t.numel() * t.element_size() for t in hooks[-1].cpu_shards.values())
             if done % progress_stride and done != len(block_list):
                 continue
             elapsed = time.monotonic() - started
             if not rank_local_mmap:
-                packed_buffer_bytes = sum(
-                    tensor.numel() * tensor.element_size() for hook in hooks for tensor in hook.cpu_shards.values()
-                )
                 packed_buffer_mib = packed_buffer_bytes / (1 << 20)
                 logger.info(
                     "DLO ring setup progress: component=%s global_rank=%d transport_rank=%d/%d "
@@ -1959,7 +1959,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 )
 
         logger.info(
-            "DLO ring setup complete: component=%s global_rank=%d transport_rank=%d/%d blocks=%d elapsed=%.1fs",
+            "DLO ring hooks installed: component=%s global_rank=%d transport_rank=%d/%d blocks=%d elapsed=%.1fs",
             component,
             global_rank,
             group_rank,
@@ -2168,6 +2168,9 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 )
             logger.warning("No DiT/transformer modules found for selected DiT offload")
 
+        global_rank = self._global_worker_rank()
+        logger.info("DLO setup phase start: preparing weight sources global_rank=%d", global_rank)
+        source_started = time.monotonic()
         # Storage selection belongs to the loader.  DLO consumes the exact
         # prevalidated plan that caused the loader to skip materialization;
         # without a plan, all weights must already come from the ordinary
@@ -2238,9 +2241,14 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 )
             logger.info("DLO is using host tensors materialized by the ordinary loader")
 
+        logger.info(
+            "DLO setup phase done: weight sources prepared in %.1fs global_rank=%d",
+            time.monotonic() - source_started,
+            global_rank,
+        )
+
         # Apply each selected encoder transfer while keeping explicit VAEs and
         # unselected components resident.
-        global_rank = self._global_worker_rank()
         logger.info("DLO setup phase start: preparing pipeline components global_rank=%d", global_rank)
         phase_started = time.monotonic()
         prepare_pipeline_components(
