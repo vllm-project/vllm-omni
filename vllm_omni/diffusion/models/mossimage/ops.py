@@ -18,8 +18,8 @@ if HAS_TRITON:
     # constexpr. `seq` is not specialized on divisibility by 16 either.
     @triton.jit
     def _gated_residual_kernel(x, y, gate, out, per_batch, dim: tl.constexpr, gs: tl.constexpr, block: tl.constexpr):
-        batch = tl.program_id(1)
-        j = tl.program_id(0) * block + tl.arange(0, block)
+        batch = tl.program_id(1).to(tl.int64)
+        j = tl.program_id(0).to(tl.int64) * block + tl.arange(0, block)
         i = batch * per_batch + j
         a = tl.load(x + i, j < per_batch, 0).to(tl.float32)
         b = tl.load(y + i, j < per_batch, 0).to(tl.float32)
@@ -48,12 +48,12 @@ if HAS_TRITON:
             src, weight, dst = q, qw, oq
         else:
             src, weight, dst = k, kw, ok
-        batch = tl.program_id(2)
-        local = tl.program_id(0) * 4 + tl.arange(0, 4)
+        batch = tl.program_id(2).to(tl.int64)
+        local = tl.program_id(0).to(tl.int64) * 4 + tl.arange(0, 4)
         s = local // heads
         base = batch * bs + s * ss + local % heads * hs
-        rows = (batch + 1) * (seq * heads)
-        row = batch * (seq * heads) + local
+        rows = (batch + 1) * seq * heads
+        row = batch * seq * heads + local
         lane = tl.arange(0, 32)
         offset = base[:, None] + lane[None, :] * 4
         v0 = tl.load(src + offset, row[:, None] < rows, 0).to(tl.float32)
