@@ -105,14 +105,14 @@ response shorter than the cap is the model finishing rather than a truncation.
   geometry are fixed by the checkpoint and are not request parameters.
 - **Model runner:** both stages use the vLLM 0.34 MRV2 default. For the tested CUDA
   configuration and stage-1 batch budget, see
-  [MiniMax-Music3 with Model Runner V2](../../docs/configuration/stage_configs.md#minimax-music3-with-model-runner-v2).
+  [MiniMax-Music3 deployment](../../docs/configuration/stage_configs.md#minimax-music3-deployment).
 - **Streaming:** `stream: true` returns SSE events and `stream_format: "audio"`
   returns raw audio bytes, one window at a time with the default
   `async_chunk: true`. Use `response_format: "pcm"` when streaming.
 - **Known limitations:**
-    - `max_model_len` is 10,240, so a maximum-length prompt (5,000 tokens) and a
-      maximum-length song (9,000 frames) cannot both fit. Long captions shorten
-      the maximum song. This is a property of the checkpoint.
+    - Stage 0 reserves one context token to deliver the final audio. With the
+      default 10,240-token context, a 5,000-token prompt leaves room for 5,239
+      audio frames. Shorter prompts can use up to the 9,000-frame song limit.
     - The acoustic stage runs in float32. bfloat16 is accepted but measurably
       degrades the solver.
 

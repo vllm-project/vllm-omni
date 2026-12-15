@@ -70,6 +70,7 @@ def _make_worker(*, requested_memory: int, kv_cache_memory_bytes: int = 0, model
     worker.cache_config = SimpleNamespace(
         kv_cache_memory_bytes=kv_cache_memory_bytes,
         gpu_memory_utilization=0.8,
+        resolved_gpu_memory_utilization=0.8,
     )
     worker.model_runner = SimpleNamespace(
         profile_run=lambda: None,
@@ -283,6 +284,7 @@ def _reserve_message(monkeypatch, caplog, *, utilization, free, estimate=4 * GIB
     total = 40 * GIB
     worker = _make_worker(requested_memory=requested or math.ceil(total * utilization), model_memory_usage=10 * GIB)
     worker.cache_config.gpu_memory_utilization = utilization
+    worker.cache_config.resolved_gpu_memory_utilization = utilization
     worker.init_snapshot.free_memory = free
     worker.vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
     worker.model_runner.profile_cudagraph_memory = lambda: estimate
@@ -695,7 +697,7 @@ def test_xpu_workers_always_build_the_v2_runner(monkeypatch, module_name, class_
     # vLLM 0.34 removed Model Runner V1: the XPU workers have no runner choice.
     module = pytest.importorskip(module_name)
     worker_cls = getattr(module, class_name)
-    v2_module = pytest.importorskip("vllm_omni.platforms.xpu.worker.xpu_omni_v2_model_runner")
+    v2_module = pytest.importorskip("vllm_omni.platforms.xpu.worker.xpu_omni_model_runner")
     assert worker_cls.model_runner_cls is getattr(v2_module, v2_runner)
     assert worker_cls.use_v2_model_runner is True
 

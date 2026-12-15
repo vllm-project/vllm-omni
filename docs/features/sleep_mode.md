@@ -37,12 +37,16 @@ Omni Sleep Mode is optimized for high-performance computing backends:
 
 ### Recovering an interrupted AR sleep
 
-Cancelling an `AsyncOmni.sleep()` call can leave the remote RPC running after some AR stages
-have already offloaded memory. The frontend retains the attempted stages as wake targets.
-When the engine is still alive, use `wake_up(stage_ids=...)` to restore them, then explicitly
-call `resume_generation()` to reopen frontend admission. The existing level-2 restriction
-still applies when weights may have been discarded. Fatal worker errors that shut down the
-orchestrator require engine recovery instead.
+Cancelling a manual `AsyncOmni.sleep()` call leaves a dispatched AR sleep RPC running.
+On a live engine, `wake_up()` waits for sleep to finish recording both AR and diffusion
+state, including any remaining AR RPC. If sleep failed, stages whose
+replicas all report awake need no wake RPC. After level 1, wake any remaining targets and
+call `resume_generation()` explicitly to reopen admission, even if wake returned no ACKs.
+
+Use level 1 for recoverable offload. After level 2, a sleeping replica or an unavailable
+status check can mean weights were discarded. In that case the default wake restriction
+still applies and the engine may need to be restarted. Fatal worker errors also require
+engine recovery.
 
 ### Quiescing a busy diffusion stage: `pause_generation(mode="keep")`
 
@@ -98,6 +102,56 @@ Behavior notes:
 ---
 
 ## 2. Usage Examples
+
+### Automatic idle sleep
+
+Opt in at the serving entrypoint; omitting `--idle-sleep-timeout` leaves
+automatic sleep disabled:
+
+```bash
+vllm serve Qwen/Qwen2.5-Omni-7B --omni \
+  --idle-sleep-timeout 300 \
+  --stage-overrides '{
+    "0": {"enable_sleep_mode": true},
+    "1": {"enable_sleep_mode": true},
+    "2": {"enable_sleep_mode": true}
+  }'
+```
+
+The timeout must be finite and positive. Every resolved stage must have
+`enable_sleep_mode` enabled. This experimental policy requires one frontend
+owning the complete local pipeline; duplex sessions, PD, weight transfer, and
+stage-by-stage `/v1/run` execution (`VLLM_OMNI_ENABLE_RUN_ENDPOINT=1`) are
+unsupported.
+
+The timer starts after startup warmup and after the last tracked generation
+finishes. Streaming generation and background video generation remain tracked
+until their engine work finishes. Empty WebSockets, completed responses,
+health, metrics and result retrieval do not keep the GPU awake. Ordinary
+realtime sessions may sleep between turns and wake on the next generation.
+
+Automatic sleep uses level 1 and all stages. A request arriving during sleep
+waits for that transition; the first remaining request then starts shared
+`wake_up()` (followed by `resume_generation()` when AR admission is held).
+Cancelling a request does not cancel the shared transition. Admission wait time
+spent on sleep/wake is exported via `vllm_omni:idle_wake_wait_s` without
+altering warm request `submit_ts` timing. Manual sleep, wake, pause, resume and
+KV-release operations return HTTP `409` while the automatic policy is enabled;
+other control RPCs (LoRA management, cache resets, profiling, `collective_rpc`)
+return HTTP `409` while asleep or transitioning and pin awake state when active.
+
+If a queue submission is still settling when the timer fires, sleep is
+deferred by another full idle interval. Failed or timed-out transitions (control
+timeout defaults to 120 seconds and can be overridden via
+`VLLM_OMNI_IDLE_SLEEP_CONTROL_TIMEOUT_S`) make health fail and reject further
+generation. The existing engine-death watchdog exits or keeps the API server
+alive according to its keep-alive configuration; automatic retry or recovery is
+not attempted.
+
+Level 1 sleep requires enough host RAM to hold offloaded model weights. The
+example's 300-second timeout is an illustrative value rather than a universal
+default; tune it according to your idle pattern and acceptable cold-wake
+latency. See the [design and verification summary](../design/feature/consumer_idle_sleep.md).
 
 ### Python API Example
 

@@ -40,6 +40,8 @@ def _make_omni(*, stage_types: list[str]) -> AsyncOmni:
     omni._level2_sleeping = False
     omni.event_resolver = SimpleNamespace(watch_task=lambda *a, **k: None, resolve=AsyncMock())
     omni._final_output_handler = lambda: None
+    omni._check_frontend_admission = lambda: None
+    omni._frontend_shutting_down = False
     omni._clear_frontend_mm_cache = AsyncMock()
 
     stage_configs = [SimpleNamespace(stage_type=stage_type) for stage_type in stage_types]
@@ -358,6 +360,57 @@ def test_sleep_waits_for_in_flight_generate_admission():
         await asyncio.wait_for(sleep_task, timeout=1)
         assert rpc_started.is_set()
         assert omni._admitting == 0
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(("level", "stage_ids"), [(1, [0]), (2, None)])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_retained_core_sleep_rejected_before_admission(level, stage_ids, legacy):
+    from vllm_omni.config.config_factory import StageConfigFactory
+
+    async def run() -> None:
+        omni = _make_omni(stage_types=["diffusion", "llm"])
+        options = {
+            "model_class_name": "MiniMaxH3ImagePipeline",
+            "additional_config": {"minimax_h3_retain_resident_cores": True},
+        }
+        if legacy:
+            # Legacy stages can leave the pipeline class for the worker to resolve.
+            omni.engine.stage_configs[0].engine_args = {"additional_config": options["additional_config"]}
+        else:
+            stage = StageConfigFactory.create_typed_default_diffusion("unused", options).stage_by_id(0)
+            omni.engine.stage_configs[0] = stage
+
+        pending = asyncio.get_running_loop().create_future()
+        omni._pending_submits = {"queued": pending}
+        with pytest.raises(ValueError, match="minimax_h3_retain_resident_cores.*sleep"):
+            await omni.sleep(level=level, stage_ids=stage_ids)
+
+        assert omni._generation_admission_ready()
+        assert not pending.cancelled()
+        assert not await omni.is_sleeping()
+        omni.collective_rpc.assert_not_awaited()
+        omni._clear_frontend_mm_cache.assert_not_awaited()
+
+        # The retained stage is outside this request's target set.
+        await omni.sleep(level=1, stage_ids=[1])
+        omni.collective_rpc.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(("model_class_name", "retain"), [("FluxPipeline", True), ("MiniMaxH3ImagePipeline", False)])
+def test_sleep_allows_diffusion_stage_without_active_h3_retention(model_class_name, retain):
+    async def run() -> None:
+        omni = _make_omni(stage_types=["diffusion"])
+        omni.engine.stage_configs[0].diffusion_config = SimpleNamespace(
+            model_class_name=model_class_name, additional_config={"minimax_h3_retain_resident_cores": retain}
+        )
+        await omni.sleep(stage_ids=[0], level=1)
+        assert await omni.is_sleeping(stage_ids=[0])
 
     asyncio.run(run())
 
@@ -894,7 +947,7 @@ def test_wake_up_reaches_ar_stages_after_partial_sleep_failure(failure):
         omni = _make_omni(stage_types=["llm", "diffusion", "llm"])
         asleep: set[int] = set()
 
-        async def rpc(*, method, args, kwargs, stage_ids):
+        async def rpc(*, method, args, kwargs, stage_ids, timeout=None):
             if method == "sleep":
                 # One EngineCore has offloaded memory before another fails.
                 asleep.add(stage_ids[0])
@@ -930,6 +983,160 @@ def test_wake_up_reaches_ar_stages_after_partial_sleep_failure(failure):
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize("level", [1, 2])
+def test_failed_ar_sleep_with_warm_replicas_skips_wake(monkeypatch, level):
+    monkeypatch.delenv("VLLM_OMNI_AR_SLEEP_DISCARD_WEIGHTS", raising=False)
+
+    async def run() -> None:
+        omni = _make_omni(stage_types=["llm", "diffusion"])
+        omni.collective_rpc = AsyncMock(side_effect=[RuntimeError("not submitted"), [False, False], [None]])
+        omni._wake_diffusion = AsyncMock(return_value=[])
+        with pytest.raises(RuntimeError, match="not submitted"):
+            await omni.sleep(level=level)
+
+        assert await omni.wake_up(stage_ids=[1]) == []
+        assert await omni.wake_up() == []
+        assert not await omni.is_sleeping()
+        assert await omni.is_paused()
+        assert [call.kwargs["method"] for call in omni.collective_rpc.await_args_list] == ["sleep", "ar_sleep_status"]
+        omni._wake_diffusion.assert_not_awaited()
+        await omni.resume_generation()
+        assert not await omni.is_paused()
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
+def test_cancelled_default_sleep_does_not_latch_guard_when_no_replica_slept(monkeypatch):
+    monkeypatch.delenv("VLLM_OMNI_AR_SLEEP_DISCARD_WEIGHTS", raising=False)
+
+    async def run() -> None:
+        omni = _make_omni(stage_types=["llm", "diffusion"])
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def rpc(*, method, **kwargs):
+            if method == "sleep":
+                started.set()
+                await release.wait()
+                raise RuntimeError("transport unavailable")
+            assert method == "ar_sleep_status"
+            return [False]
+
+        omni.collective_rpc = AsyncMock(side_effect=rpc)
+        sleep = asyncio.create_task(omni.sleep())
+        await asyncio.wait_for(started.wait(), timeout=1)
+        sleep.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await sleep
+        release.set()
+        assert await asyncio.wait_for(omni.wake_up(), timeout=1) == []
+        assert not omni._level2_sleeping
+        assert not await omni.is_sleeping()
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
+def test_failed_ar_sleep_only_wakes_stages_that_may_have_slept():
+    async def run() -> None:
+        omni = _make_omni(stage_types=["llm", "diffusion", "llm"])
+        omni.collective_rpc = AsyncMock(side_effect=[RuntimeError("partial"), [False], [False, True], [None]])
+        omni._wake_diffusion = AsyncMock(return_value=[])
+        with pytest.raises(RuntimeError, match="partial"):
+            await omni.sleep(level=1)
+        assert not await omni.is_sleeping(stage_ids=[0])
+        assert [ack.stage_id for ack in await omni.wake_up()] == [2]
+        assert omni.collective_rpc.await_args_list[-1].kwargs["stage_ids"] == [2]
+        omni._wake_diffusion.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("status", [[], [None], [False, True], TimeoutError("probe timed out")])
+def test_unconfirmed_ar_level2_sleep_retains_guard(monkeypatch, status):
+    monkeypatch.delenv("VLLM_OMNI_AR_SLEEP_DISCARD_WEIGHTS", raising=False)
+
+    async def run() -> None:
+        omni = _make_omni(stage_types=["llm"])
+        omni.collective_rpc = AsyncMock(side_effect=[RuntimeError("sleep interrupted"), status])
+        with pytest.raises(RuntimeError, match="sleep interrupted"):
+            await omni.sleep()
+        with pytest.raises(NotImplementedError, match="weights were discarded"):
+            await omni.wake_up()
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("cancel", [False, True])
+def test_ar_wake_waits_for_sleep_result_even_after_caller_cancellation(cancel):
+    async def run() -> None:
+        omni = _make_omni(stage_types=["llm"])
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def rpc(*, method, args, kwargs, stage_ids):
+            if method == "sleep":
+                started.set()
+                await release.wait()
+            return [None]
+
+        omni.collective_rpc = AsyncMock(side_effect=rpc)
+        sleep = asyncio.create_task(omni.sleep(level=1))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        if cancel:
+            sleep.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await sleep
+        wake = asyncio.create_task(omni.wake_up())
+        try:
+            await asyncio.sleep(0)
+            assert not wake.done()
+            assert omni.collective_rpc.await_count == 1
+        finally:
+            release.set()
+        if not cancel:
+            await sleep
+        assert len(await asyncio.wait_for(wake, timeout=1)) == 1
+        assert not await omni.is_sleeping()
+        assert await omni.is_paused()
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
+def test_mixed_wake_waits_for_diffusion_sleep_ack():
+    async def run() -> None:
+        omni = _make_omni(stage_types=["llm", "diffusion"])
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def sleep_diffusion(stage_ids, level):
+            started.set()
+            await release.wait()
+            return [OmniACK(task_id="sleep", status="SUCCESS", stage_id=1, rank=0)]
+
+        omni._sleep_diffusion = sleep_diffusion
+        omni._wake_diffusion = AsyncMock(return_value=[OmniACK(task_id="wake", status="SUCCESS", stage_id=1, rank=0)])
+        sleep = asyncio.create_task(omni.sleep(level=1))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        wake = asyncio.create_task(omni.wake_up())
+        try:
+            await asyncio.sleep(0)
+            assert not wake.done()
+            assert omni.collective_rpc.await_count == 1
+        finally:
+            release.set()
+            await sleep
+        assert {ack.stage_id for ack in await asyncio.wait_for(wake, timeout=1)} == {0, 1}
+        assert not await omni.is_sleeping()
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
 def test_cancelled_ar_sleep_preserves_wake_targets():
     async def run() -> None:
         omni = _make_omni(stage_types=["llm", "llm"])
@@ -953,7 +1160,8 @@ def test_cancelled_ar_sleep_preserves_wake_targets():
         with pytest.raises(asyncio.CancelledError):
             await sleep_task
 
-        await omni.wake_up()
+        pending.set()
+        await asyncio.wait_for(omni.wake_up(), timeout=1)
 
         assert not asleep
         assert not await omni.is_sleeping()

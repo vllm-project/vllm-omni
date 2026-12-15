@@ -12,6 +12,10 @@ from prettytable import PrettyTable
 from vllm_omni.metrics import definitions as metric_defs
 
 if TYPE_CHECKING:
+    from typing import SupportsFloat, SupportsIndex, SupportsInt
+
+    from _typeshed import SupportsTrunc
+
     from vllm_omni.metrics.modality import OmniModalityMetrics
     from vllm_omni.metrics.prometheus import OmniPrometheusMetrics
     from vllm_omni.metrics.stats import StageRequestStats
@@ -214,8 +218,11 @@ def extract_diffusion_vae_decode_ms(output: Any) -> float | None:
     # Profiler keys are "<Class>.<target path>". Count decode and decode_latent
     # on a module named "vae" or ending in "_vae": the default "vae.decode",
     # MammothModa2 "gen_vae.decode" and MiniMax-H3 "video_vae.decode_latent".
+    # MiniMax-H3's chunked MP4 path records "video_vae.decode_chunks", the
+    # decode-only part of its "_decode_video_to_mp4" span (MP4 writer excluded).
     return sum_diffusion_stage_durations_ms(
-        output, (".vae.decode", "_vae.decode", ".vae.decode_latent", "_vae.decode_latent")
+        output,
+        (".vae.decode", "_vae.decode", ".vae.decode_latent", "_vae.decode_latent", "_vae.decode_chunks"),
     )
 
 
@@ -272,10 +279,10 @@ def coerce_positive_int_scalar(value: object) -> int | None:
         except Exception:
             return None
     try:
-        value = int(cast(Any, value))
+        converted = int(cast("str | bytes | bytearray | SupportsInt | SupportsIndex | SupportsTrunc", value))
     except (TypeError, ValueError):
         return None
-    return value if value > 0 else None
+    return converted if converted > 0 else None
 
 
 def coerce_positive_float_scalar(value: object) -> float | None:
@@ -300,10 +307,10 @@ def coerce_positive_float_scalar(value: object) -> float | None:
         except Exception:
             return None
     try:
-        value = float(cast(Any, value))
+        converted = float(cast("str | bytes | bytearray | SupportsFloat | SupportsIndex", value))
     except (TypeError, ValueError):
         return None
-    return value if value > 0 else None
+    return converted if converted > 0 else None
 
 
 def resolve_int_by_sequential_keys(
@@ -348,7 +355,7 @@ def extract_mm_output(mm_source: object) -> Mapping[str, Any]:
     if isinstance(mm, Mapping) and mm:
         return mm
     outs = getattr(mm_source, "outputs", None)
-    if outs:
+    if isinstance(outs, Sequence) and outs:
         nested = getattr(outs[0], "multimodal_output", None)
         if isinstance(nested, Mapping) and nested:
             return nested
@@ -414,8 +421,11 @@ def count_audio_chunk_frames(audio_chunk: object) -> int:
 
     Returns:
         Frame count for this chunk. Uses ``shape[-1]`` when shaped; otherwise
-        ``len(...)``; scalars / unlenable values count as ``1``.
+        ``len(...)``; scalars / unlenable values count as ``1``; ``None`` (an
+        output slot without audio, e.g. audio already muxed into a video) as ``0``.
     """
+    if audio_chunk is None:
+        return 0
     shape = getattr(audio_chunk, "shape", None)
     if shape is not None and len(shape) > 0:
         return int(shape[-1])
