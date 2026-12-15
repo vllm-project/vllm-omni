@@ -148,11 +148,6 @@ class SingleTokenRefiner(nn.Module):
 
 
 def rotary_tables(sizes, dimensions, theta, *, time_offset=0, device=None, token_range=None):
-    """Return the (cos, sin) rows for the flattened (frames, height, width) grid.
-
-    ``token_range=(start, end)`` returns only those rows. Every value is computed elementwise from its own position,
-    so the rows equal the same rows of the full table, at a fraction of the cost.
-    """
     # Preserve device-local first-segment tables and CPU offset tables thereafter.
     start = (time_offset, 0, 0)
     axes = [torch.linspace(a, a + n, n + 1, dtype=torch.float32, device=device)[:n] for a, n in zip(start, sizes)]

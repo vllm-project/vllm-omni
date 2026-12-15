@@ -116,7 +116,6 @@ def fail_halo_plan(*args, **kwargs):
 
 
 def fail_pixel_buffers(patch):
-    """Fail only the RGB receive buffers; other allocations keep working."""
     original_empty = torch.empty
 
     def empty(*args, **kwargs):
@@ -129,7 +128,6 @@ def fail_pixel_buffers(patch):
 
 
 def check_fast_path_failures(rank, world_size):
-    """Without input validation, one rank's failure in any push or finish stage must reach every rank."""
     model = make_decoder()
     model.configure_distributed_decode(dist.group.WORLD, validate_inputs=False)
     latent = torch.randn(1, 32, 2 * world_size + 4, 1, 1)

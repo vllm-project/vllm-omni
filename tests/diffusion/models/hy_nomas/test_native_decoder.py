@@ -309,7 +309,6 @@ def test_native_stream_matches_full_decode():
 
 @torch.no_grad()
 def test_stream_finish_decodes_only_the_unaligned_tail_window():
-    """The realtime geometry: 10-latent windows every 5 latents, 16-latent pushes, 61 latents in all."""
     model = tiny_decoder(temporal_window_latents=10, temporal_overlap_latents=5)
     latent = torch.randn(1, 32, 61, 1, 1, generator=torch.Generator().manual_seed(42))
     full = model.decode(latent).sample

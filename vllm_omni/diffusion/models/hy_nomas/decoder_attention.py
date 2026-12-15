@@ -109,7 +109,6 @@ def packed_local_attention(
 
 
 def choose_halo_grid(tiles_h: int, tiles_w: int, world_size: int) -> tuple[int, int] | None:
-    """Choose a 2D processor grid (gh, gw) minimizing halo boundary tiles."""
     if world_size <= 1 or (tiles_h <= 3 and tiles_w <= 3):
         return None
     best: tuple[tuple[int, float, int], tuple[int, int]] | None = None
@@ -140,8 +139,6 @@ def _partition_tiles(total: int, parts: int) -> list[tuple[int, int]]:
 
 @dataclass(frozen=True)
 class HaloShardBox:
-    """Spatial bounds owned by one rank in latent-cell and token coordinates."""
-
     rank: int
     latent_h0: int
     latent_h1: int
@@ -155,24 +152,18 @@ class HaloShardBox:
 
 @dataclass(frozen=True)
 class HaloPeerSend:
-    """Precomputed flat token indices to send to one neighbor rank."""
-
     rank: int
     token_index: torch.Tensor
 
 
 @dataclass(frozen=True)
 class HaloPeerRecv:
-    """Receive buffer geometry from one neighbor rank."""
-
     rank: int
     tokens_per_batch: int
 
 
 @dataclass
 class HaloExchange:
-    """Window-local P2P storage reused after each layer's sends and receives complete."""
-
     sends: list[torch.Tensor]
     recvs: list[torch.Tensor]
     ops: list[dist.P2POp]
@@ -195,8 +186,6 @@ class HaloExchange:
 
 @dataclass(frozen=True)
 class HaloLocalAttentionPlan:
-    """Per-layer exact 3x3 local attention with async K/V halo exchange and interior overlap."""
-
     n_interior: int
     n_boundary: int
     send_peers: tuple[HaloPeerSend, ...]
@@ -355,7 +344,6 @@ def plan_halo_local_attention(
     device: torch.device,
     attention: torch.nn.Module,
 ) -> tuple[HaloShardBox, tuple[HaloShardBox, ...], torch.Tensor, torch.Tensor, HaloLocalAttentionPlan] | None:
-    """Build the spatial-tile Halo-SP partition, local permutation, and attention plan."""
     frames, height, width = grid
     if tile <= 0 or tile % latent_token_grid != 0:
         return None

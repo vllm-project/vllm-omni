@@ -135,7 +135,6 @@ def mrope_tables_region(
     w_end: int,
     device,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """cos/sin [1, T*h_local*w_local, 1, head_dim] using global T/H/W coordinates."""
     axes = (
         torch.arange(frames, device=device),
         torch.arange(h_start, h_end, device=device),
@@ -544,11 +543,6 @@ class PixelUMMDecoderModel(nn.Module):
         output_rank: int = 0,
         all_ranks: bool = False,
     ) -> tuple[tuple, HaloExchange, dict[int, torch.Tensor]]:
-        """Prepare window-local K/V exchange and video gather buffers.
-
-        Nothing here communicates. Run it under a synchronized guard, so a rank
-        that cannot allocate fails before its peers enter the halo exchange.
-        """
         batch, _, frames, height, width = latent.shape
         grid = (frames, height * LATENT_TOKEN_GRID, width * LATENT_TOKEN_GRID)
         plan = self._get_halo_plan(grid, batch, latent.dtype, latent.device, process_group)
@@ -581,7 +575,6 @@ class PixelUMMDecoderModel(nn.Module):
         plan: tuple,
         exchange: HaloExchange,
     ) -> torch.Tensor:
-        """Compute the local shard and finish all K/V exchanges before reporting a local failure."""
         batch, _, frames, height, width = latent.shape
         pixel_shape = (batch, 3, frames * TUBELET[0], height * 32, width * 32)
         dtype = latent.dtype
@@ -963,12 +956,6 @@ class PixelUMMDecoder(nn.Module):
 
     @contextmanager
     def _strict_guard(self, operation: str) -> Iterator[None]:
-        """Synchronize every stage when validating; otherwise synchronize only failures.
-
-        Without validation, a failing rank joins the `_decode_guard` its peers
-        reach next. Every public decode call therefore has to end with a
-        `_decode_guard`, even when it decodes no window.
-        """
         if self._decode_group is not None and self._decode_validate_inputs:
             with self._decode_guard(operation):
                 yield
