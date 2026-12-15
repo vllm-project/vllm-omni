@@ -30,7 +30,7 @@ stages:
   thinker:
     gpu: 0
     # Eight warmup sessions need about 133k BF16 KV tokens at once.
-    gpu_memory_fraction: 0.89
+    gpu_memory_fraction: 0.88
     comm:
       cuda_ipc_pool_size_mb: 1536
     engine:
