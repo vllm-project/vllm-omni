@@ -1567,9 +1567,10 @@ request-level `scale` is a further multiplier on top of it.
 > it adds a rank-16 pair on the AdaLN projection of each of the 50 DiT blocks
 > and of the output layer, and stores an alpha tensor next to every pair. Those
 > 51 pairs are applied at their own `scale * alpha / rank` (16 / 16), not at
-> the rank-128 pairs' value. It is also the one `_768p` artifact that runs at
-> `flow_shift` 12: LightX2V's reference configs use 12 for it and 6 for the
-> other `_768p` files.
+> the rank-128 pairs' value.
+>
+> Two `_768p` artifacts use video `flow_shift` 12: FL2VA 8-step v1.2 and
+> Ref2VA 8-step v1.0. Both use audio `audio_flow_shift` 3.
 
 Every artifact except `minimax_h3_fl2v_turbo_4step_v0.1` also ships a
 `_comfyui_` export of the same weights. Those fuse Q/K/V into one projection
