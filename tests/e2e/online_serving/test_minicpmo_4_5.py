@@ -136,6 +136,16 @@ _TALKER_DRAFT_TOP_LEVEL_FIELDS = (
     "mask_token_id",
     "target_layer_ids",
 )
+_TALKER_DSPARK_UPDATES = {
+    "async_scheduling": True,
+    "default_sampling_params.stop_token_ids": [],
+    "speculative_config": {
+        "method": "dspark",
+        "model": str(_TALKER_DRAFT_DIR),
+        "num_speculative_tokens": 7,
+        "draft_sample_method": "probabilistic",
+    },
+}
 talker_dspark_params = [
     pytest.param(
         OmniServerParams(
@@ -143,21 +153,14 @@ talker_dspark_params = [
             stage_config_path=modify_stage_config(
                 get_deploy_config_path("minicpmo_4_5_turn.yaml"),
                 updates={
-                    # Stage 1 is the Talker. Set the draft on the shared stage, not a
-                    # platform overlay, so every platform's Talker verifies drafts.
+                    # Stage 1 is the Talker. ROCm has no Talker overlay, so it reads the draft
+                    # from the shared stage. The CUDA overlay sets ngram and wins over the
+                    # shared stage, so the draft goes there too.
                     "stages": {
                         0: {"default_sampling_params.max_tokens": 64},
-                        1: {
-                            "async_scheduling": True,
-                            "default_sampling_params.stop_token_ids": [],
-                            "speculative_config": {
-                                "method": "dspark",
-                                "model": str(_TALKER_DRAFT_DIR),
-                                "num_speculative_tokens": 7,
-                                "draft_sample_method": "probabilistic",
-                            },
-                        },
+                        1: _TALKER_DSPARK_UPDATES,
                     },
+                    **{f"platforms.cuda.stages.1.{key}": value for key, value in _TALKER_DSPARK_UPDATES.items()},
                 },
             ),
             use_stage_cli=False,
