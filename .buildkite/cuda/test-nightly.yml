@@ -560,7 +560,6 @@ steps:
 
       - label: ":full_moon: Diffusion · Cosmos3 NVFP4 QKV · Single B200"
         source_file_dependencies: diffusion_quantization
-        mirror_hardwares: b200_1
         timeout_in_minutes: 30
         commands:
           - pytest -sv tests/diffusion/quantization/test_cosmos3_mixed_precision_tp.py::test_nvfp4_qkv_requantize_native_and_a16 -m 'full_model and cuda and B200 and cards_1' --run-level full_model
