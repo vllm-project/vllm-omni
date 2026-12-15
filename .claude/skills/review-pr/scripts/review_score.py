@@ -7,7 +7,7 @@ import json
 
 WEIGHTS = {"scope": 15, "correctness": 35, "validation": 25, "claim_evidence": 20, "simplicity": 5}
 POINTS = {"supported": 10, "minor_limit": 8, "bounded_gap": 7, "material_gap": 3, "unsupported": 0}
-ARTIFACTS = ("not_applicable", "verified", "missing", "inaccessible", "wrong_run", "unverified")
+ARTIFACTS = ("not_applicable", "verified", "reused", "missing", "inaccessible", "wrong_run", "unverified")
 
 
 def score(
@@ -17,6 +17,9 @@ def score(
     *,
     unverified_claims: str = "none",
     stale: bool = False,
+    source_sha: str = "",
+    source_level: str = "",
+    equivalence: str = "",
 ) -> dict:
     """Apply the artifact rule before rounding and deduct at most one comment point.
 
@@ -25,6 +28,13 @@ def score(
     80
     >>> score(levels, "verified")["total"]
     100
+    >>> score(levels, "reused")["provisional"]
+    True
+    >>> prior = dict(source_sha="a" * 12, source_level="minor_limit", equivalence="Only prose changed")
+    >>> score(levels, "reused", **prior)["total"]
+    96
+    >>> score(levels, "reused", **prior)["measurement_source"]
+    'aaaaaaaaaaaa'
     >>> score(levels, "not_applicable")["provisional"]
     True
     >>> score(levels, "verified", unverified_claims="some")["total"]
@@ -44,6 +54,17 @@ def score(
     >>> score(dict.fromkeys(WEIGHTS, "N/A"), "not_applicable")["provisional"]
     True
     """
+    if artifact == "reused":
+        if (
+            not 12 <= len(source_sha) <= 64
+            or any(c not in "0123456789abcdef" for c in source_sha.lower())
+            or not POINTS.get(source_level)
+            or not equivalence.strip()
+            or levels["claim_evidence"] not in POINTS
+        ):
+            artifact = "unverified"
+        else:
+            levels = {**levels, "claim_evidence": source_level}
     ratings = {}
     provisional = stale or unverified_claims == "all" or "unassessed" in levels.values()
     for name in WEIGHTS:
@@ -70,6 +91,7 @@ def score(
     total = (20 * points + weight) // (2 * weight) if weight else 0
     penalty = int(bool(redundant_comment and ratings["simplicity"] and total))
     return {
+        **({"measurement_source": source_sha, "equivalence": equivalence} if artifact == "reused" else {}),
         "score_version": 2,
         "ratings": {k: "N/A" if v is None else v for k, v in ratings.items()},
         "applicable_weight": weight,
@@ -87,6 +109,9 @@ def main() -> None:
     parser.add_argument("--redundant-comment", action="store_true")
     parser.add_argument("--unverified-claims", choices=("none", "some", "all"), default="none")
     parser.add_argument("--stale", action="store_true")
+    parser.add_argument("--source-sha", default="")
+    parser.add_argument("--source-level", choices=tuple(POINTS))
+    parser.add_argument("--equivalence", default="")
     args = parser.parse_args()
     levels = {name: getattr(args, name) for name in WEIGHTS}
     result = score(
@@ -95,6 +120,9 @@ def main() -> None:
         args.redundant_comment,
         unverified_claims=args.unverified_claims,
         stale=args.stale,
+        source_sha=args.source_sha,
+        source_level=args.source_level or "",
+        equivalence=args.equivalence,
     )
     print(json.dumps(result))
 

@@ -21,9 +21,13 @@ review verdict rules independently of the score.
 - Inspect the [required artifacts](perf-verification.md#required-output-artifacts-by-modality)
   for each applicable claim, including raw records for both comparison arms.
   Follow [measurement reuse](perf-verification.md#reuse-existing-measurements-on-follow-up)
-  before deciding whether a run matches. Use `verified` for inspected records
-  or previously verified records that still apply. In the latter case cite
-  the original revision, explain equivalence and keep the supported rating.
+  before deciding whether a run matches. Use `verified` for current inspection.
+  For previously verified records that still apply use `--artifact reused`
+  with `--source-sha` (original commit, 12 or more hex characters),
+  `--source-level` (original positive evidence level) and `--equivalence`
+  (why the measured behavior is unchanged). Carry that level and original
+  source across follow-ups. Check each claim first. A conflicting record
+  or changed claim requires reassessment before using this option.
   A prior score without verified records is insufficient. An older revision
   alone never means `wrong_run`.
   **Claim evidence is 0/10** if any is `missing` (not supplied), `inaccessible`
@@ -116,3 +120,9 @@ Explain any reduction with concrete evidence,
 distinguish earlier omissions from new regressions, and withdraw incorrect
 advice. Do not downgrade a successful fix solely for following prior guidance.
 Compare like scales and disclose rubric changes across versions.
+
+Treat optional investigations as P3 with zero deduction. For every drop
+over three points, list each reduced dimension, the evidence and the
+smallest action that would resolve the gap. Distinguish a scale change
+from an author action. When only optional advice remains and there is no
+independent gap, preserve the prior supported ratings.

@@ -25,7 +25,13 @@ report or a benchmark rerun. Assess each claim separately.
    question first. Ask for a targeted rerun only when you can name the
    changed behavior, affected metric and reason the earlier comparison no
    longer holds. A one-line precision change can invalidate a quality claim.
-   For inaccessible links request access to the original records.
+   Compare effective registrations and defaults at both revisions before
+   assuming an omitted setting changed the run. For inaccessible links
+   request access to the original records.
+4. Distinguish a microbenchmark claim from a service speedup. If the
+   author disclaims the latter, extra service trials are optional and
+   carry no deduction. Still report a demonstrated regression against a
+   requirement. Name the affected metric and smallest necessary check.
 
 ## Comparable A/B contract
 
