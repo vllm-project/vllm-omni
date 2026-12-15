@@ -279,7 +279,10 @@ def test_mid_grid_is_independent_of_short_history(single_rank_tp):
 
     assert len([c for c in calls if c[2] == (5.0, 6.0)]) == 2
     assert len([c for c in calls if c[2] == (2.0, 3.0)]) == 1  # short branch ran
-    with_short = _rope_call(calls, [5, 6])
-    without_short = _rope_call(calls, [5, 6])
+    # The first mid call comes from the with-short forward and the second from the
+    # mid-only forward; compare the two distinct calls, not one call to itself.
+    mid_calls = [c for c in calls if c[2] == (5.0, 6.0)]
+    with_short, without_short = mid_calls
+    assert with_short is not without_short
     assert with_short[:2] == without_short[:2]
     assert with_short[:2] == history_rope_grid(16, 32)
