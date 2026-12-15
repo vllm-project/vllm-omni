@@ -625,3 +625,121 @@ def test_vidu_dac_audio_vae_staging_roundtrip(device: torch.device, tmp_path) ->
     torch.testing.assert_close(resident_first, resident_second, rtol=0.0, atol=0.0)
     torch.testing.assert_close(first, resident_first, rtol=0.0, atol=0.0)
     torch.testing.assert_close(first, second, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize("device", [_NVIDIA_CUDA], indirect=True)
+def test_vidu_s3_video_codec_fast_path_interleaved_causal_parity(device: torch.device, monkeypatch) -> None:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import OmniAutoencoderKLWan
+    from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import (
+        is_encoder_installed,
+        is_installed,
+    )
+    from vllm_omni.diffusion.models.vidu_s3.vae import ViduS3VideoCodec
+    from vllm_omni.diffusion.vae_fast_path import apply_vae_fast_paths
+    from vllm_omni.platforms import current_omni_platform
+
+    if not current_omni_platform.is_cuda():
+        pytest.skip("Wan VAE fast path parity check requires NVIDIA CUDA")
+
+    vae_kwargs = {
+        "base_dim": 16,
+        "decoder_base_dim": 8,
+        "z_dim": 48,
+        "dim_mult": [1, 2, 4, 4],
+        "num_res_blocks": 1,
+        "temperal_downsample": [False, True, True],
+        "is_residual": True,
+        "patch_size": 2,
+        "in_channels": 12,
+        "out_channels": 12,
+        "scale_factor_temporal": 4,
+        "scale_factor_spatial": 16,
+    }
+
+    def _build_codec(state_dict: dict[str, torch.Tensor]) -> ViduS3VideoCodec:
+        def _load_tiny(self, teacher, student):
+            del self, teacher, student
+            vae = OmniAutoencoderKLWan(**vae_kwargs)
+            vae.load_state_dict(state_dict, strict=True)
+            return vae.to(dtype=torch.bfloat16).eval().requires_grad_(False)
+
+        monkeypatch.setattr(ViduS3VideoCodec, "load_vae", _load_tiny)
+        return ViduS3VideoCodec(None, None, device=device)
+
+    torch.manual_seed(0)
+    template = OmniAutoencoderKLWan(**vae_kwargs).to(dtype=torch.bfloat16)
+    state_dict = {k: v.detach().clone() for k, v in template.state_dict().items()}
+
+    generator = torch.Generator().manual_seed(7)
+    pixels = torch.randn((1, 3, 9, 32, 32), generator=generator).clamp(-1.0, 1.0).to(device, torch.bfloat16)
+    windows = [torch.randn((1, 48, t, 2, 2), generator=generator).to(device, torch.float32) for t in (2, 1, 1)]
+
+    def _run_sequence(codec: ViduS3VideoCodec):
+        codec.reset_causal_state()
+        encoded_video = codec.encode(pixels)
+        decoded_windows = []
+        reencoded_refs = []
+        for idx, z in enumerate(windows):
+            frames = codec.decode_chunk(z)
+            decoded_windows.append(frames)
+            if idx + 1 < len(windows):
+                reencoded_refs.append(codec.encode(frames[:, :, -1:], image=True))
+        return encoded_video, decoded_windows, reencoded_refs
+
+    ref_codec = _build_codec(state_dict)
+    ref_enc, ref_dec, ref_reenc = _run_sequence(ref_codec)
+
+    lossless_codec = _build_codec(state_dict)
+    apply_vae_fast_paths(
+        lossless_codec,
+        OmniDiffusionConfig(
+            model=".",
+            dtype=torch.bfloat16,
+            enforce_eager=True,
+            vae_fast_path="lossless",
+            vae_encode_fast_path="lossless",
+        ),
+        platform=current_omni_platform,
+    )
+    assert is_installed(lossless_codec.vae)
+    assert is_encoder_installed(lossless_codec.vae)
+    fast_enc, fast_dec, fast_reenc = _run_sequence(lossless_codec)
+    assert torch.equal(fast_enc, ref_enc)
+    for got, expected in zip(fast_dec, ref_dec, strict=True):
+        assert torch.equal(got, expected)
+    for got, expected in zip(fast_reenc, ref_reenc, strict=True):
+        assert torch.equal(got, expected)
+
+    repeat_enc, repeat_dec, repeat_reenc = _run_sequence(lossless_codec)
+    assert is_installed(lossless_codec.vae)
+    assert is_encoder_installed(lossless_codec.vae)
+    assert torch.equal(repeat_enc, ref_enc)
+    for got, expected in zip(repeat_dec, ref_dec, strict=True):
+        assert torch.equal(got, expected)
+    for got, expected in zip(repeat_reenc, ref_reenc, strict=True):
+        assert torch.equal(got, expected)
+
+    cl_codec = _build_codec(state_dict)
+    apply_vae_fast_paths(
+        cl_codec,
+        OmniDiffusionConfig(
+            model=".",
+            dtype=torch.bfloat16,
+            enforce_eager=True,
+            vae_fast_path="channels_last",
+            vae_encode_fast_path="channels_last",
+        ),
+        platform=current_omni_platform,
+    )
+    assert is_installed(cl_codec.vae)
+    assert is_encoder_installed(cl_codec.vae)
+    cl_enc, cl_dec, cl_reenc = _run_sequence(cl_codec)
+    assert torch.isfinite(cl_enc).all()
+    assert torch.allclose(cl_enc, ref_enc, atol=5e-2, rtol=5e-2)
+    for got, expected in zip(cl_dec, ref_dec, strict=True):
+        assert torch.isfinite(got).all()
+        assert torch.allclose(got, expected, atol=5e-2, rtol=5e-2)
+    for got, expected in zip(cl_reenc, ref_reenc, strict=True):
+        assert torch.isfinite(got).all()
+        assert torch.allclose(got, expected, atol=5e-2, rtol=5e-2)
