@@ -450,8 +450,18 @@ def test_small_request_layout_boundary(tokens, expected):
         assert plan.layout_names[plan.current_layout()] == expected
 
 
+def test_unsupported_schedule_mode_is_rejected():
+    raw = recipe()
+    raw["additional_schedules"]["unknown"] = raw["additional_schedules"].pop("transfer")
+    config = SimpleNamespace(diffusion_attention_config=AttentionConfig(**raw))
+    pipeline = SimpleNamespace(attention_strategy_components=("transformer",), attention_schedule_modes=("transfer",))
+    with pytest.raises(ValueError, match="Unsupported attention schedule modes.*unknown"):
+        validate_pipeline_attention_strategy(pipeline, config)
+
+
 def test_small_request_layout_stays_reachable_outside_the_schedule():
     raw = recipe()
+    del raw["additional_schedules"]
     del raw["small_request"]
     raw["schedule"]["phases"] = [{"until": None, "layout": "mixed60"}]
     assert tuple(AttentionConfig(**raw).strategy.layouts) == ("mixed60",)
