@@ -56,11 +56,11 @@ def test_overlap_respects_explicit_transport_and_chunking(monkeypatch, backend, 
 
 @pytest.mark.parametrize("attention_cls", [MiniMaxH3Attention, TaoMateH3StreamingAttention])
 def test_constructor_excludes_streaming_attention_from_automatic_overlap(monkeypatch, attention_cls):
-    class SelectionComplete(Exception):
+    class SelectionCompleteError(Exception):
         pass
 
     def stop_before_weights(**kwargs):
-        raise SelectionComplete
+        raise SelectionCompleteError
 
     monkeypatch.setattr(torch.version, "hip", "rocm")
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
@@ -68,7 +68,7 @@ def test_constructor_excludes_streaming_attention_from_automatic_overlap(monkeyp
     config = _config(DiffusionParallelConfig(ulysses_degree=4, data_parallel_size=1))
     config.tf_model_config = {}
     model = object.__new__(h3.MiniMaxH3DiTModel)
-    with pytest.raises(SelectionComplete):
+    with pytest.raises(SelectionCompleteError):
         h3.MiniMaxH3DiTModel.__init__(model, config, attention_cls=attention_cls)
     assert model._rocm_head_overlap is (attention_cls is MiniMaxH3Attention)
 
