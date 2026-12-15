@@ -333,6 +333,24 @@ def _event(events: Sequence[Any], event_type: str) -> Any:
 
 
 @pytest.mark.asyncio
+async def test_mixed_rate_capture_flushes_previous_filter_before_native_pcm() -> None:
+    harness = await open_harness()
+    try:
+        native = _pcm_f32(0.375, samples=320)
+        for rate, audio in [(24_000, _pcm_f32(0.125, samples=480)), (16_000, native)]:
+            await harness.run(
+                commands.AppendAudio(audio=audio, format="pcm_f32le", sample_rate_hz=rate, is_speech=True)
+            )
+        await harness.run(commands.Commit())
+        [request] = harness.fallback_requests
+        captured = base64.b64decode(request.request.input_payload["audio"])
+        assert len(captured) == 640 * 4
+        assert captured.endswith(native)
+    finally:
+        await close_harness(harness)
+
+
+@pytest.mark.asyncio
 async def test_fallback_capture_keeps_fractional_samples_across_appends() -> None:
     harness = await open_harness()
     try:

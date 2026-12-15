@@ -2194,6 +2194,8 @@ class DuplexSessionRunner:
             # The front end already decodes appends to float PCM. Keep that fast
             # path when its capture rate matches the plugin's input rate.
             target_rate_hz = self.plugin.silence_continuation_sample_rate_hz
+            if self._capture_stream.needs_flush(fmt, sample_rate_hz, target_rate_hz):
+                await self._flush_capture_stream()
             needs_conversion = fmt.lower() in CONVERTIBLE_INPUT_FORMATS or (
                 fmt.lower() == "pcm_f32le" and sample_rate_hz != target_rate_hz
             )

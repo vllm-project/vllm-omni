@@ -184,6 +184,13 @@ class InputAudioStream:
     def __init__(self) -> None:
         self._resampler: StreamingAudioResampler | None = None
 
+    def needs_flush(self, fmt: str, source_rate: int | float, target_rate: int) -> bool:
+        return self._resampler is not None and (
+            fmt.lower() != "pcm_f32le"
+            or source_rate != self._resampler.source_rate
+            or target_rate != self._resampler.target_rate
+        )
+
     def process(self, samples: np.ndarray, source_rate: int, target_rate: int) -> np.ndarray:
         if self._resampler is None:
             self._resampler = StreamingAudioResampler(source_rate, target_rate)
