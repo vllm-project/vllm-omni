@@ -165,7 +165,7 @@ def test_h3_registers_grouped_override_only_when_enabled_for_role(monkeypatch, s
         def add_schedule_candidate_check(self, check):
             del check
 
-    monkeypatch.setattr(blocks, "Attention", RecordingAttention)
+    monkeypatch.setattr(blocks, "build_attention", RecordingAttention)
     monkeypatch.setattr(blocks, "QKVParallelLinear", _FakeLinear)
     monkeypatch.setattr(blocks, "RowParallelLinear", _FakeLinear)
     blocks.MiniMaxH3Attention(

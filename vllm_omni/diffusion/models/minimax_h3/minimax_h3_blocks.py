@@ -30,7 +30,8 @@ from vllm_omni.diffusion.attention.backends.abstract import (
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
 from vllm_omni.diffusion.attention.backends.utils.rocm_h3_bounds import has_packed_fmha_bounds
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
-from vllm_omni.diffusion.attention.layer import Attention, ScheduleCandidate
+from vllm_omni.diffusion.attention.layer import Attention, ScheduleCandidate, StrategyAttention, build_attention
+from vllm_omni.diffusion.attention.strategy import AttentionOperation
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION
 from vllm_omni.diffusion.layers.activation import SiluAndMul
@@ -217,6 +218,7 @@ class MiniMaxH3Attention(nn.Module):
         prefix: str,
         role: str = "self",
         role_category: str | None = None,
+        operation: AttentionOperation | None = None,
         skip_sequence_parallel: bool = False,
     ) -> None:
         super().__init__()
@@ -272,7 +274,8 @@ class MiniMaxH3Attention(nn.Module):
         # whether the platform can run it and warns when it cannot.
         if grouped_fmha_requested(role, role_category):
             impl_overrides["FLASH_ATTN"] = MiniMaxH3FlashAttentionImpl
-        self.attention = Attention(
+        self.attention = build_attention(
+            operation=operation,
             num_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_dim,
@@ -287,6 +290,8 @@ class MiniMaxH3Attention(nn.Module):
             impl_overrides=impl_overrides,
         )
         self.sla_module: nn.Module | None = None
+        if isinstance(self.attention, StrategyAttention):
+            return
         if self.attention.attn_backend.get_name() == "SLA_ATTN":
             from vllm_omni.diffusion.attention.backends.sla_attn import SLAAttentionImpl
 
@@ -374,6 +379,9 @@ class MiniMaxH3Attention(nn.Module):
         return torch.cat((x_rot, x_pass), dim=-1)
 
     @torch.compiler.disable
+    def _run_packed_attention_eager(self, *args, **kwargs):
+        return self._run_packed_attention(*args, **kwargs)
+
     def _run_packed_attention(
         self,
         q: torch.Tensor,
@@ -392,8 +400,9 @@ class MiniMaxH3Attention(nn.Module):
         reference_kv_compact: bool = False,
         reference_isolation: MiniMaxH3ReferenceIsolation | None = None,
         vdn_window: VDNLayout | None = None,
+        attention_layout: int | None = None,
     ) -> torch.Tensor:
-        """Run packed attention as a small eager island.
+        """Build packed metadata and run the selected attention executor.
 
         On a compact reuse step Q contains target rows only. Tier2 captures
         reference K/V after Ulysses has exchanged sequence rows for head shards,
@@ -424,16 +433,24 @@ class MiniMaxH3Attention(nn.Module):
 
         attn_mask = None
         mask_free_packed_padding = False
-        use_ring = _ring_sequence_parallel_is_active(self.attention)
+        strategy = isinstance(self.attention, StrategyAttention)
+        attention = self.attention.for_layout(attention_layout) if strategy else self.attention
+        use_ring = False if strategy else _ring_sequence_parallel_is_active(attention)
         # Read once per forward: during an active scheduled denoise step this is
         # the candidate the layer dispatches to, and the packed layout below
         # must match that backend rather than the baseline.
-        impl, backend, _ = self.attention.effective_attention()
+        if strategy:
+            impl, backend = None, attention.attn_backend
+        else:
+            impl, backend, _ = attention.effective_attention()
+        # Strategy executors never carry the grouped opt-in (see
+        # grouped_fmha_requested), so the grouped layout stays fixed-path only.
         grouped_fmha = (
-            isinstance(impl, MiniMaxH3FlashAttentionImpl)
+            not strategy
+            and isinstance(impl, MiniMaxH3FlashAttentionImpl)
             and impl.rocm_h3_grouped_fmha
-            and not self.attention.is_paged_kv_active()
-            and self.attention._effective_kv_cache_dtype() is None
+            and not attention.is_paged_kv_active()
+            and attention._effective_kv_cache_dtype() is None
             and not use_ring
             and q.device.type == "cuda"
             and q.dtype == k.dtype == v.dtype == torch.bfloat16
@@ -447,7 +464,7 @@ class MiniMaxH3Attention(nn.Module):
             and self.vsa_sparsity is None
             and packed_total == 37760
             and q.shape == k.shape == v.shape == (9440, 56, 128)
-            and self.attention._get_active_parallel_strategy().name == "ulysses"
+            and attention._get_active_parallel_strategy().name == "ulysses"
             and has_packed_fmha_bounds(cu_seqlens, max_seqlen)
         )
         if getattr(self, "sla_module", None) is not None and (
@@ -458,11 +475,11 @@ class MiniMaxH3Attention(nn.Module):
         ):
             raise ValueError("MiniMax-H3 SLA does not support reference-KV reuse, reference isolation or VDN windows.")
         if num_requests > 1:
-            if not _attention_isolates_packed_requests(self.attention, backend):
+            if not _attention_isolates_packed_requests(attention, backend):
                 backend_name = backend.get_name()
                 raise ValueError(
                     f"MiniMax H3 packed a {num_requests}-request batch, but the resolved "
-                    f"attention ({backend_name}, use_ring={getattr(self.attention, 'use_ring', False)}) "
+                    f"attention ({backend_name}, use_ring={getattr(attention, 'use_ring', False)}) "
                     "does not isolate multi-document packed cu_seqlens. Run one request "
                     "per forward on this backend."
                 )
@@ -542,7 +559,7 @@ class MiniMaxH3Attention(nn.Module):
             extra=extra,
             video_layout=video_layout,
         )
-        return self.attention(
+        return attention(
             q.unsqueeze(0),
             k.unsqueeze(0),
             v.unsqueeze(0),
@@ -596,6 +613,7 @@ class MiniMaxH3Attention(nn.Module):
         reference_kv_compact: bool = False,
         reference_isolation: MiniMaxH3ReferenceIsolation | None = None,
         vdn_window: VDNLayout | None = None,
+        attention_layout: int | None = None,
     ) -> torch.Tensor:
         """x: [T, hidden] packed thd rows -> [T, hidden].
 
@@ -631,7 +649,12 @@ class MiniMaxH3Attention(nn.Module):
         # Each request contributes a document for its rows plus one for any
         # nonempty alignment padding. Local/Ulysses backends unpad it, while
         # Ring keeps aligned rows for fixed-size P2P buffers.
-        out = self._run_packed_attention(
+        run_attention = (
+            self._run_packed_attention
+            if isinstance(self.attention, StrategyAttention)
+            else self._run_packed_attention_eager
+        )
+        out = run_attention(
             q,
             k,
             v,
@@ -650,6 +673,7 @@ class MiniMaxH3Attention(nn.Module):
             reference_kv_compact=reference_kv_compact,
             reference_isolation=reference_isolation,
             vdn_window=vdn_window,
+            **({"attention_layout": attention_layout} if attention_layout is not None else {}),
         )
         if self.vdn is not None:
             out = self.vdn.gate_softmax(out, x)
@@ -870,6 +894,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         prefix: str,
         layer_index: int,
         adaln_cache: MiniMaxH3RuntimeAdalnCache | None = None,
+        operation: AttentionOperation | None = None,
         attention_cls: type[MiniMaxH3Attention] = MiniMaxH3Attention,
     ) -> None:
         super().__init__()
@@ -885,6 +910,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             arch,
             quant_config,
             prefix=f"{prefix}.attn",
+            operation=operation,
             role="minimax_h3.dit",
             role_category="self",
         )
@@ -892,8 +918,9 @@ class MiniMaxH3DiTBlock(nn.Module):
         # padded packed documents and can carry a VSA gate. The token refiner's
         # text rows are unpadded, and FASTVIDEO_VSA falls back to dense SDPA
         # there for the baseline too, so the refiner registers neither check.
-        self.attn.attention.add_schedule_candidate_check(_candidate_excludes_packed_padding)
-        self.attn.attention.add_schedule_candidate_check(self.attn._vsa_candidate_needs_gate)
+        if not isinstance(self.attn.attention, StrategyAttention):
+            self.attn.attention.add_schedule_candidate_check(_candidate_excludes_packed_padding)
+            self.attn.attention.add_schedule_candidate_check(self.attn._vsa_candidate_needs_gate)
         self.mlp = MiniMaxH3MLP(
             arch,
             quant_config,
@@ -927,6 +954,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         reference_kv_compact: bool = False,
         reference_isolation: MiniMaxH3ReferenceIsolation | None = None,
         vdn_window: VDNLayout | None = None,
+        attention_layout: int | None = None,
         pending_gate: tuple[torch.Tensor, torch.Tensor] | None = None,
         defer_gate: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
@@ -982,6 +1010,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             reference_kv_compact=reference_kv_compact,
             reference_isolation=reference_isolation,
             vdn_window=vdn_window,
+            **({"attention_layout": attention_layout} if attention_layout is not None else {}),
         )
         x, h = indexed_gate_rms_norm_scale_shift(
             residual,
