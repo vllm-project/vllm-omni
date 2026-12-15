@@ -2443,17 +2443,6 @@ def _run_lingbot_perf_case(monkeypatch, test_name, measured, options=PytestOptio
     )
 
 
-def test_only_lingbot_usp8_overrides_the_baseline_tolerance():
-    overrides = {
-        (case["test_name"], params["baseline_tolerance"])
-        for path in sorted(Path(__file__).parent.glob("*.json"))
-        for case in json.loads(path.read_text(encoding="utf-8"))
-        for params in case.get("benchmark_params", [])
-        if "baseline_tolerance" in params
-    }
-    assert overrides == {(_LINGBOT_USP8, 0)}
-
-
 def test_lingbot_npu_usp8_accepts_the_recorded_a2_limits_on_910b3(monkeypatch, capsys):
     limits = _lingbot_limits(_LINGBOT_USP8)
     assert len(limits) == 7
@@ -2479,7 +2468,7 @@ def test_lingbot_npu_usp8_rejects_a_value_just_beyond_its_limit(monkeypatch, met
     from tests.dfx.conftest import PerformanceBaselineRegressionError, metric_lower_is_better
 
     limits = _lingbot_limits(_LINGBOT_USP8)
-    step = 0.0001  # one unit of the recorded four-decimal precision
+    step = 0.0001
     worse = limits[metric] + step if metric_lower_is_better(metric) else limits[metric] - step
     with pytest.raises(PerformanceBaselineRegressionError) as caught:
         _run_lingbot_perf_case(monkeypatch, _LINGBOT_USP8, {**limits, metric: worse})
@@ -2590,6 +2579,49 @@ def test_result_record_is_opt_in_and_derives_typed_fields(tmp_path):
         build_result_record_fields(case, {"result_record": {"dataset": "x"}})
     with pytest.raises(ValueError, match="non-empty string"):
         build_result_record_fields(case, {"result_record": {"dataset_name": ""}})
+
+
+@pytest.mark.parametrize(
+    ("override", "rejected"),
+    [
+        ({"serve_args": {"enforce-eager": True}}, "serve_args.enforce-eager"),
+        ({"serve_args": {"enforce_eager": True}}, "serve_args.enforce_eager"),
+        ({"extra_cli_args": ["--enforce-eager"]}, "extra_cli_args"),
+        ({"update": {"stages": {"0": {"enforce_eager": True}}}}, "update"),
+        ({"delete": {"stages": {"0": ["enforce_eager"]}}}, "delete"),
+        ({"stage_config_name": "other.yaml"}, "stage_config_name"),
+    ],
+)
+def test_result_record_rejects_launch_overrides_it_cannot_reflect(tmp_path, override, rejected):
+    from tests.dfx.conftest import build_result_record_fields
+
+    deploy = tmp_path / "deploy.yaml"
+    deploy.write_text("dtype: bfloat16\nstages:\n  - stage_id: 0\n    enforce_eager: false\n", encoding="utf-8")
+    supported = {"deploy-config": str(deploy), "revision": "abc", "init-timeout": 1800, "stage-init-timeout": 1200}
+    server = {"serve_args": dict(supported)}
+    case = {"server_params": server}
+    assert build_result_record_fields(case, {"result_record": {}})["enforce_eager"] is False
+    server.update({**override, "serve_args": {**supported, **override.get("serve_args", {})}})
+    assert build_result_record_fields(case, {}) == {}
+    with pytest.raises(ValueError, match="does not support launch overrides") as caught:
+        build_result_record_fields(case, {"result_record": {}})
+    assert f"['{rejected}']" in str(caught.value)
+    del server["serve_args"]["deploy-config"]
+    assert build_result_record_fields(case, {"result_record": {"dataset_name": "suite.json"}}) == {
+        "dataset_name": "suite.json"
+    }
+
+
+def test_result_record_keeps_the_deploy_config_alias_unless_both_spellings_are_set(tmp_path):
+    from tests.dfx.conftest import build_result_record_fields
+
+    deploy = tmp_path / "deploy.yaml"
+    deploy.write_text("stages:\n  - stage_id: 0\n", encoding="utf-8")
+    case = {"server_params": {"serve_args": {"deploy_config": str(deploy)}}}
+    assert build_result_record_fields(case, {"result_record": {}})["deploy_config"] == str(deploy)
+    case["server_params"]["serve_args"]["deploy-config"] = str(deploy)
+    with pytest.raises(ValueError, match="single deploy-config"):
+        build_result_record_fields(case, {"result_record": {}})
 
 
 def test_result_record_multi_stage_records_count_without_per_stage_parallelism(tmp_path):

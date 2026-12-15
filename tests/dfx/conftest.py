@@ -1101,6 +1101,8 @@ def annotate_dataset_result(
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _RESULT_RECORD_KEYS = frozenset({"dataset_name", "model_config_fields"})
+_RESULT_RECORD_SERVE_ARGS = frozenset({"deploy-config", "revision", "init-timeout", "stage-init-timeout"})
+_RESULT_RECORD_UNSUPPORTED_SERVER_PARAMS = ("extra_cli_args", "update", "delete", "stage_config_name")
 
 
 def _positive_int(value: Any, name: str) -> int:
@@ -1155,7 +1157,10 @@ def build_result_record_fields(case_config: Mapping[str, Any], params: Mapping[s
       ``default_sampling_params.num_inference_steps``.
       ``server_params.stage_overrides`` is applied to the YAML stages first, so these
       fields describe the launched topology rather than the base file; the overrides
-      themselves are recorded as ``stage_overrides``.
+      themselves are recorded as ``stage_overrides``. Launch inputs the record cannot
+      reflect are rejected: ``serve_args`` other than ``deploy-config``, ``revision``,
+      ``init-timeout`` and ``stage-init-timeout``, and ``extra_cli_args``, ``update``,
+      ``delete`` or ``stage_config_name``.
     * ``result_record.model_config_fields`` maps stage ``model_config`` keys to the
       pipeline default used when the YAML omits the key; the effective value is recorded.
     """
@@ -1194,6 +1199,13 @@ def build_result_record_fields(case_config: Mapping[str, Any], params: Mapping[s
         if model_config_fields:
             raise ValueError("result_record.model_config_fields requires a deploy-config server argument")
         return fields
+    if "deploy-config" in serve_args and "deploy_config" in serve_args:
+        raise ValueError("result_record deployment metadata requires a single deploy-config server argument")
+    unsupported = sorted(
+        f"serve_args.{key}" for key in serve_args if str(key).replace("_", "-") not in _RESULT_RECORD_SERVE_ARGS
+    ) + [key for key in _RESULT_RECORD_UNSUPPORTED_SERVER_PARAMS if server_params.get(key)]
+    if unsupported:
+        raise ValueError(f"result_record deployment metadata does not support launch overrides: {unsupported}")
 
     import yaml
 

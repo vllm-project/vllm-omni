@@ -881,8 +881,6 @@ def assert_result(
                 )
     hardware = result.get("Hardware")
     baseline_regression: PerformanceBaselineRegressionError | None = None
-    # ``baseline_tolerance: 0`` marks recorded limits that already include their
-    # margin; the default leaves every other case on the shared tolerance.
     tolerance = params.get("baseline_tolerance", BASELINE_REGRESSION_TOLERANCE)
     if not _is_finite_number(tolerance) or not 0 <= tolerance < 1:
         raise ValueError(f"baseline_tolerance must be a finite number in [0, 1), got {tolerance!r}")

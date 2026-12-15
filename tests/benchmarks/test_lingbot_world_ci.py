@@ -798,7 +798,6 @@ def test_npu_nightly_perf_jobs_stage_only_the_eight_card_comparison(key, cards, 
     (step,) = [step for group in pipeline["steps"] for step in group.get("steps", []) if step.get("key") == key]
     assert step["mirror_hardwares"] == f"a2b3_npu_{cards}"
     assert step["artifact_paths"] == ["tests/dfx/perf/results/*.json"]
-    # The benchmark is the last command and nothing masks its exit status.
     assert not {"soft_fail", "continue_on_failure"} & step.keys()
     assert not any(token in command for command in step["commands"] for token in ("set +e", "||", "; true"))
     args = shlex.split(step["commands"][-1])
