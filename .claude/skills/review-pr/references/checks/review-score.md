@@ -30,12 +30,15 @@ review verdict rules independently of the score.
   or changed claim requires reassessment before using this option.
   A prior score without verified records is insufficient. An older revision
   alone never means `wrong_run`.
-  **Claim evidence is 0/10** if any is `missing` (not supplied), `inaccessible`
-  (supplied but the reviewer cannot inspect it) or `wrong_run`. Identify the
-  claim and affected artifact. For access limits request access
-  to the original files without requesting a new run. Links, hashes, summary
-  metrics and green CI cannot substitute for inspection. Use `unverified` for
-  unknown applicability or status, yielding provisional zero on this dimension.
+  **Claim evidence is 0/10** for confirmed absence (`missing`) or
+  a demonstrably non-equivalent run (`wrong_run`). Name the claim and record.
+  An agent-side 403 or sparse checkout alone proves neither. Retry the
+  original link, inspect the pinned source and check for documented
+  verification by an authorized reviewer. If access remains unresolved,
+  use `inaccessible`. For unknown applicability use `unverified`. Both
+  mark the dimension unassessed and the score provisional automatically.
+  Seek access to the original record before asking the author to act.
+  Links, hashes, summary metrics and green CI cannot replace inspection.
 - Verify the claims themselves separately from artifact access. If some claims
   remain unverified, cap claim evidence at 7/10 (`--unverified-claims some`).
   If none of the applicable claims could be verified, use
@@ -58,7 +61,7 @@ Classify the strongest supported gap once, in one primary dimension.
 | Level | Points | Evidence |
 | --- | ---: | --- |
 | `supported` | 10 | All applicable checks supported |
-| `minor_limit` | 8 | Narrow limitation, such as partial CI visibility with relevant test results |
+| `minor_limit` | 8 | Narrow, demonstrated limitation in otherwise relevant coverage |
 | `bounded_gap` | 7 | Specific missing regression case or bounded defect |
 | `material_gap` | 3 | Major gap with partial support |
 | `unsupported` | 0 | No usable support or a confirmed material violation |
@@ -67,8 +70,9 @@ Classify the strongest supported gap once, in one primary dimension.
 
 Never interpolate ratings or count suggestions. Optional P3 advice alone
 cannot lower a rating. Group supporting tests and docs with their goal.
-For correctness cite a reachable input, path and consequence. Put unavailable
-ordinary CI logs and uninspected dependencies under validation alone.
+For correctness cite a reachable input, path and consequence. Check expected CI triggers and retry unavailable ordinary CI logs or
+pinned dependencies before judging coverage. Queue time alone costs no
+points. Mark validation unassessed if a material check remains impossible.
 A CI log serving as a required claim record follows the artifact rule. A low total
 without blockers needs an explanation of the evidence gaps and how to close
 them. Never invent a defect to justify a score.
@@ -96,6 +100,22 @@ dimensions are `N/A`, report provisional zero and explain why none apply.
 A provisional score cannot satisfy the independent pre-submission score gate.
 Do not present a stale snapshot as a review of the latest head. Follow the
 normal review authorization and delivery rules.
+
+### Worked example from #8761
+
+One output claim requires a recording. The reviewer cannot open the
+linked audio. Verify the existing recording through an authorized read.
+Do not request another GPU run to fix an access problem.
+
+```bash
+python3 scripts/review_score.py supported supported supported supported supported --artifact inaccessible --unverified-claims all
+```
+
+With all other checks supported, report **80–100 provisional**. The lower
+bound counts zero for unassessed evidence at full weight. The upper bound
+shows the maximum if verification succeeds. Neither clears the gate.
+Omitting the last flag still yields a provisional result. Reassess after
+inspection and report the observed level.
 
 ## Follow-up reviews
 
@@ -126,3 +146,13 @@ decrease, list each reduced dimension, the evidence and the
 smallest action that would resolve the gap. Distinguish a scale change
 from an author action. When only optional advice remains and there is no
 independent gap, preserve the prior supported ratings.
+
+For example, after a rebase on #8761, check the earlier conflict with
+`git merge-tree --write-tree "$base_sha" "$head_sha"` on the current pinned
+pair. Retire the conflict on exit 0 without asking for a regression test.
+Exit 1 indicates conflicts. Missing objects or tool errors leave the check
+unverified. Refresh queued checks on the same head, first checking whether
+a missing job should have run. Required CI remains a merge gate. If the
+checkout lacks the runner or data plane, read the exact path with
+`git show "$head_sha:$path"` or the pinned repository API. Name any path
+still unreadable and mark material uncertainty provisional.

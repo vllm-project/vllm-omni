@@ -24,8 +24,17 @@ def score(
     """Apply the artifact rule before rounding and deduct at most one comment point.
 
     >>> levels = dict.fromkeys(WEIGHTS, "supported")
-    >>> score(levels, "inaccessible")["total"]
+    >>> audio = score(levels, "inaccessible")
+    >>> audio["total"], audio["provisional"], audio["upper_bound"]
+    (80, True, 100)
+    >>> score(levels, "inaccessible", unverified_claims="all") == audio
+    True
+    >>> score(levels, "missing")["provisional"]
+    False
+    >>> score(levels, "wrong_run")["total"]
     80
+    >>> score({**levels, "validation": "unassessed"}, "inaccessible")["upper_bound"]
+    100
     >>> score(levels, "verified")["total"]
     100
     >>> score(levels, "reused")["provisional"]
@@ -66,20 +75,22 @@ def score(
         else:
             levels = {**levels, "claim_evidence": source_level}
     ratings = {}
+    pending_weight = 0
     provisional = stale or unverified_claims == "all" or "unassessed" in levels.values()
     for name in WEIGHTS:
         level = levels[name]
         if name == "claim_evidence":
-            if artifact in ("missing", "inaccessible", "wrong_run"):
+            if artifact in ("missing", "wrong_run"):
                 level = "unsupported"
             elif (
-                artifact == "unverified"
+                artifact in ("inaccessible", "unverified")
                 or (artifact == "not_applicable") != (level == "N/A")
                 or (level == "N/A" and unverified_claims != "none")
             ):
                 level = "unassessed"
         if level == "unassessed":
             provisional = True
+            pending_weight += WEIGHTS[name]
             level = "unsupported"
         ratings[name] = None if level == "N/A" else POINTS[level]
 
@@ -90,7 +101,9 @@ def score(
     points = sum(w * (ratings[name] or 0) for name, w in WEIGHTS.items())
     total = (20 * points + weight) // (2 * weight) if weight else 0
     penalty = int(bool(redundant_comment and ratings["simplicity"] and total))
+    upper = (20 * (points + 10 * pending_weight) + weight) // (2 * weight) if weight else 0
     return {
+        **({"upper_bound": upper - penalty} if pending_weight else {}),
         **({"measurement_source": source_sha, "equivalence": equivalence} if artifact == "reused" else {}),
         "score_version": 2,
         "ratings": {k: "N/A" if v is None else v for k, v in ratings.items()},

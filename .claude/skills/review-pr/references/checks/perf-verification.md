@@ -98,8 +98,8 @@ representative cases, and list untested combinations.
 
 Give the reviewer access to the actual artifacts through attachments or stable
 links. Open the media or response and confirm its run identity. Hashes, metric
-summaries, and screenshots can supplement the required files. A required artifact that is missing,
-inaccessible or tied to a non-equivalent run triggers the zero-score rule in
+summaries, and screenshots can supplement the required files. Confirm absence or run mismatch before assigning zero.
+A reviewer access failure leaves verification pending under
 [review-score.md](review-score.md#hard-scoring-requirements).
 
 ## E2e stage-attribution table
