@@ -27,7 +27,6 @@ from vllm_omni.diffusion.layers.indexed_modulation import (
 )
 from vllm_omni.platforms import current_omni_platform
 
-# Register MindIE-SD before earlier tests initialize the CANN custom-op registry.
 if current_omni_platform.is_npu() and find_spec("mindiesd") is not None:
     import mindiesd  # noqa: F401
 
