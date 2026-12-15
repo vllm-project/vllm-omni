@@ -688,7 +688,15 @@ def test_model_state_hook_detection_matches_upstream_contract():
         pytest.skip("installed vLLM has no GPUModelRunner._init_model_state")
     else:
         assert list(inspect.signature(upstream_hook).parameters) == ["self"]
-        assert "_init_model_state" in inspect.unwrap(GPUModelRunner.load_model).__code__.co_names
+        # load_model must reach the hook, directly or through the runner methods it calls.
+        reached, pending = set(), ["load_model"]
+        while pending:
+            name = pending.pop()
+            method = vars(GPUModelRunner).get(name)
+            if name not in reached and inspect.isfunction(method):
+                reached.add(name)
+                pending.extend(inspect.unwrap(method).__code__.co_names)
+        assert "_init_model_state" in reached
 
 
 @pytest.mark.parametrize("upstream_hook", [True, False])

@@ -531,8 +531,8 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
     def _init_model_state(self) -> ModelState:
         """Build this stage's ``ModelState`` for vLLM's runner hook.
 
-        Overrides ``GPUModelRunner._init_model_state``, which upstream
-        ``load_model`` calls with no arguments after it binds ``self.model``.
+        Overrides ``GPUModelRunner._init_model_state``, which upstream calls
+        with no arguments during ``load_model``, after it binds ``self.model``.
 
         Returns:
             The ``ModelState`` from :meth:`_build_omni_model_state`.
