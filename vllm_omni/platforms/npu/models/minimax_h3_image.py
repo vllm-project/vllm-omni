@@ -199,8 +199,20 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
             )
         return runner.run("decode", (z,), (), lambda value: (original_tile(value),))[0]
 
+    def get_streams_runner():
+        nonlocal streams_runner
+        if streams_runner is None:
+            streams_runner = _NPUTileGraphs(original_tile, autocast_dtype=torch.bfloat16)
+            streams_runner.replicas = stream_count
+        return streams_runner
+
+    def pack_tiles(tiles: list[torch.Tensor], per_rank: int) -> torch.Tensor | None:
+        if tiles[0].device.type != "npu":
+            return None
+        return get_streams_runner().map_stacked(tiles, per_rank)
+
     def map_tiles(tiles):
-        nonlocal streams_runner, runner
+        nonlocal runner
         if not tiles:
             return []
         if tiles[0].device.type != "npu":
@@ -220,11 +232,10 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
                 decoded = runner.run("decode_batch", (packed,), (), lambda value: (original_tile(value),))[0]
                 outputs.extend(decoded.split(1, dim=0))
             return outputs
-        if streams_runner is None:
-            streams_runner = _NPUTileGraphs(original_tile, autocast_dtype=torch.bfloat16)
-            streams_runner.replicas = stream_count
-        return streams_runner.map(tiles)
+        return get_streams_runner().map(tiles)
 
+    if stream_count > 1:
+        vae._pack_decode_tiles = pack_tiles
     if stream_count > 1 or batch_size > 1:
         setattr(decode_tile, "map", map_tiles)
     vae.prepare_decoder_weights = MethodType(prepare, vae)
@@ -293,20 +304,44 @@ class _NPUTileGraphs:
         entries = self._replicas(tiles[0], min(self.replicas, len(tiles)))
         if entries is None:
             return [self.fn(tile) for tile in tiles]
+        return self._replay(tiles, entries)
+
+    def map_stacked(self, tiles: list[torch.Tensor], per_rank: int) -> torch.Tensor | None:
+        if self.failed:
+            raise RuntimeError("NPU tile capture failed; restart the stage process")
+        entries = self._replicas(tiles[0], min(self.replicas, len(tiles)))
+        if entries is None:
+            return None
+        first = entries[0][2]
+        if any(
+            out.shape != first.shape or out.dtype != first.dtype or out.device != first.device
+            for _, _, out, _ in entries
+        ):
+            return None
+        stacked = first.new_empty((per_rank, *first.shape))
+        if len(tiles) < per_rank:
+            stacked[len(tiles) :].zero_()
+        self._replay(tiles, entries, stacked)
+        return stacked
+
+    def _replay(self, tiles: list[torch.Tensor], entries, stacked: torch.Tensor | None = None) -> list[torch.Tensor]:
         current = torch.npu.current_stream(tiles[0].device)
         for *_, stream in entries:
             stream.wait_stream(current)
         outputs = []
-        for index, tile in enumerate(tiles):
-            graph, static_in, static_out, stream = entries[index % len(entries)]
-            with torch.npu.stream(stream):
-                # Stage input and clone output before this replica is reused.
-                static_in.copy_(tile)
-                graph.replay()
-                output = static_out.clone()
-            # The consumer stream reads the output after the replica's stream.
-            output.record_stream(current)
-            outputs.append(output)
-        for *_, stream in entries:
-            current.wait_stream(stream)
+        try:
+            for index, tile in enumerate(tiles):
+                graph, static_in, static_out, stream = entries[index % len(entries)]
+                with torch.npu.stream(stream):
+                    static_in.copy_(tile)
+                    graph.replay()
+                    if stacked is not None:
+                        stacked[index].copy_(static_out)
+                        continue
+                    output = static_out.clone()
+                output.record_stream(current)
+                outputs.append(output)
+        finally:
+            for *_, stream in entries:
+                current.wait_stream(stream)
         return outputs
