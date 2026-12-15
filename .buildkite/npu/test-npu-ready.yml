@@ -21,6 +21,7 @@ steps:
           - >-
             pytest -s -v
             tests/platforms/npu/test_qwen3_omni_model_state.py
+            tests/platforms/npu/test_minicpmo_long_prefill.py
             tests/platforms/npu/test_npu_generation_forward_context.py
             tests/platforms/npu/test_code2wav_graph_wrapper.py
             -m 'core_model and cpu'
@@ -128,7 +129,7 @@ steps:
             -m 'core_model and npu and A3'
             --run-level 'core_model'
 
-      - label: "Diffusion online MoE quantization - A5"
+      - label: "Diffusion online MoE and Vidu S3 - A5"
         key: ready-diffusion-online-moe-a5
         depends_on: image-build-a5
         mirror_hardwares: a5_npu_2
@@ -138,6 +139,8 @@ steps:
             python3 -c "import torch; import torch_npu" &&
             exec pytest -s -v
             tests/diffusion/quantization/test_ascend_online_moe.py
+            tests/diffusion/models/vidu_s3/test_kernels.py
+            tests/diffusion/ar_diffusion/test_segmented_kv_npu.py
             -m "core_model and npu and A5"
             --run-level core_model'
 
@@ -184,7 +187,7 @@ steps:
 
       - label: "Omni · MiniCPM-o 4.5 Test"
         cancel_on_build_failing: true
-        source_file_dependencies: [omni_minicpmo_4_5_npu_function, ci_npu]
+        source_file_dependencies: [omni_minicpmo_4_5_npu_function, ci_npu, omni_npu_workers]
         depends_on: image-build-a3
         mirror_hardwares: a3_npu_2
         env:
@@ -195,7 +198,7 @@ steps:
 
       - label: "Omni · MiniCPM-o 4.5 Duplex Test"
         cancel_on_build_failing: true
-        source_file_dependencies: [omni_minicpmo_4_5_duplex_npu_function, ci_npu]
+        source_file_dependencies: [omni_minicpmo_4_5_duplex_npu_function, ci_npu, omni_npu_workers]
         depends_on: image-build-a3
         mirror_hardwares: a3_npu_2
         env:
@@ -206,7 +209,7 @@ steps:
 
       - label: "Omni · MiniCPM-o 4.5 Perf Test"
         cancel_on_build_failing: true
-        source_file_dependencies: [omni_minicpmo_4_5_npu_perf, ci_npu]
+        source_file_dependencies: [omni_minicpmo_4_5_npu_perf, ci_npu, omni_npu_workers]
         timeout_in_minutes: 60
         depends_on: image-build-a3
         mirror_hardwares: a3_npu_2
@@ -219,7 +222,7 @@ steps:
 
       - label: "Omni · Qwen3-Omni Test"
         cancel_on_build_failing: true
-        source_file_dependencies: [omni_qwen3_omni_function, ci_npu]
+        source_file_dependencies: [omni_qwen3_omni_function, ci_npu, omni_npu_workers]
         depends_on: image-build-a3
         mirror_hardwares: a3_npu_4
         env:
@@ -250,7 +253,7 @@ steps:
 
       - label: ":sound: TTS · Qwen3-TTS CustomVoice Test"
         cancel_on_build_failing: true
-        source_file_dependencies: [tts_qwen3_tts_npu_function, ci_npu]
+        source_file_dependencies: [tts_qwen3_tts_npu_function, ci_npu, omni_npu_workers]
         depends_on: image-build-a3
         mirror_hardwares: a3_npu_2
         env:
