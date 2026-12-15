@@ -26,9 +26,16 @@ import torch
 import torch.nn.functional as F
 from packaging.version import Version
 from torch import nn
+from torch.nn.attention import SDPBackend, sdpa_kernel
+
+from vllm_omni.platforms import current_omni_platform
 
 # 128-bit vector width used by the memory-efficient SDPA strideM check.
 _SDPA_ALIGNMENT_BYTES = 16
+_ROCM_GFX11_MAX_AOTRITON_HEAD_DIM = 256
+_ROCM_CHUNKED_ATTN_MAX_ROWS = 1024
+_ROCM_CHUNKED_ATTN_MAX_SCORE_ELEMS = 32 * 1024 * 1024
+_ATTENTION_BLOCK_NAMES = frozenset({"WanAttentionBlock", "QwenImageAttentionBlock"})
 
 # Diffusers series whose ``WanAttentionBlock.forward`` matches the copy below:
 # 0.40 was the previous pin and 0.42 is the current one; patch releases in a
@@ -89,6 +96,83 @@ def split_wan_attention_qkv(qkv: torch.Tensor) -> tuple[torch.Tensor, torch.Tens
     return query, key, value
 
 
+def _is_rocm_gfx11_high_head_dim(query: torch.Tensor) -> bool:
+    if (
+        not current_omni_platform.is_rocm()
+        or query.device.type != "cuda"
+        or query.shape[-1] <= _ROCM_GFX11_MAX_AOTRITON_HEAD_DIM
+    ):
+        return False
+    from vllm.platforms.rocm import on_gfx11
+
+    return on_gfx11()
+
+
+def _is_explicit_math_sdpa_context() -> bool:
+    return (
+        torch.backends.cuda.math_sdp_enabled()
+        and not torch.backends.cuda.flash_sdp_enabled()
+        and not torch.backends.cuda.mem_efficient_sdp_enabled()
+    )
+
+
+def _should_use_rocm_chunked_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+) -> bool:
+    if torch.is_grad_enabled() or torch.compiler.is_compiling() or _is_explicit_math_sdpa_context():
+        return False
+    return (
+        query.ndim == 4
+        and key.shape == query.shape
+        and value.shape == query.shape
+        and key.device == query.device
+        and value.device == query.device
+        and query.dtype in (torch.bfloat16, torch.float16)
+        and key.dtype == query.dtype
+        and value.dtype == query.dtype
+        and _is_rocm_gfx11_high_head_dim(query)
+    )
+
+
+def rocm_chunked_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+) -> torch.Tensor:
+    """Row-chunked attention for head_dim > 256 on ROCm gfx11."""
+    batch, heads, seq_len, head_dim = query.shape
+    if seq_len == 0 or batch * heads == 0:
+        return torch.empty_like(query)
+    rows = min(
+        _ROCM_CHUNKED_ATTN_MAX_ROWS,
+        seq_len,
+        max(1, _ROCM_CHUNKED_ATTN_MAX_SCORE_ELEMS // (batch * heads * seq_len)),
+    )
+    qs = query * (head_dim**-0.5)
+    kt = key.transpose(-1, -2)
+    out = torch.empty_like(query)
+    for i in range(0, seq_len, rows):
+        scores = torch.matmul(qs[..., i : i + rows, :], kt).float()
+        out[..., i : i + rows, :] = torch.matmul(scores.softmax(dim=-1).to(query.dtype), value)
+    return out
+
+
+def wan_attention_sdpa(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+) -> torch.Tensor:
+    """Dispatch Wan-family VAE attention with row-chunked matmuls on ROCm gfx11 for head_dim > 256."""
+    if _should_use_rocm_chunked_attention(query, key, value):
+        return rocm_chunked_attention(query, key, value)
+    if _is_rocm_gfx11_high_head_dim(query):
+        with sdpa_kernel(SDPBackend.MATH):
+            return F.scaled_dot_product_attention(query, key, value)
+    return F.scaled_dot_product_attention(query, key, value)
+
+
 def aligned_wan_attention_forward(self: nn.Module, x: torch.Tensor) -> torch.Tensor:
     """``WanAttentionBlock.forward`` with SDPA inputs realigned when required.
 
@@ -102,7 +186,7 @@ def aligned_wan_attention_forward(self: nn.Module, x: torch.Tensor) -> torch.Ten
     hidden = x.permute(0, 2, 1, 3, 4).reshape(batch_size * time, channels, height, width)
     hidden = self.norm(hidden)
     query, key, value = align_sdpa_qkv(*split_wan_attention_qkv(self.to_qkv(hidden)))
-    hidden = F.scaled_dot_product_attention(query, key, value)
+    hidden = wan_attention_sdpa(query, key, value)
 
     hidden = hidden.squeeze(1).permute(0, 2, 1).reshape(batch_size * time, channels, height, width)
     hidden = self.proj(hidden)
@@ -124,6 +208,14 @@ def install_wan_attention_sdpa_alignment(root: nn.Module) -> None:
     """
     if getattr(root, _ROOT_ATTR, False):
         return
+    if not any(
+        module.__class__.__name__ in _ATTENTION_BLOCK_NAMES
+        and not module.__class__.__module__.startswith("vllm_omni.")
+        and not getattr(module, "_vllm_omni_spatial_shard_attention", False)
+        for module in root.modules()
+    ):
+        setattr(root, _ROOT_ATTR, True)
+        return
     diffusers_version = metadata.version("diffusers")
     if Version(diffusers_version).release[:2] not in _VALIDATED_DIFFUSERS_SERIES:
         warnings.warn(
@@ -134,7 +226,9 @@ def install_wan_attention_sdpa_alignment(root: nn.Module) -> None:
             stacklevel=2,
         )
     for module in root.modules():
-        if module.__class__.__name__ != "WanAttentionBlock":
+        if module.__class__.__name__ not in _ATTENTION_BLOCK_NAMES or module.__class__.__module__.startswith(
+            "vllm_omni."
+        ):
             continue
         # LingBot installs this wrapper before the first decode. Replacing it
         # would drop the all-gather/reshard and silently attend to local shards.

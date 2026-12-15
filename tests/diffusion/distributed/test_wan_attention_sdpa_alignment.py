@@ -13,6 +13,8 @@ kernel; they check the stride condition and that realignment preserves values.
 
 from __future__ import annotations
 
+import sys
+import types
 import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -23,9 +25,11 @@ import torch.nn.functional as F
 from torch import nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from vllm_omni.diffusion.distributed.autoencoders import wan_sdpa_alignment
 from vllm_omni.diffusion.distributed.autoencoders.wan_sdpa_alignment import (
     align_sdpa_qkv,
     install_wan_attention_sdpa_alignment,
+    rocm_chunked_attention,
     sdpa_sequence_stride_alignment,
     sequence_stride_is_aligned,
     split_wan_attention_qkv,
@@ -286,3 +290,73 @@ def test_alignment_warns_on_unverified_diffusers_version(monkeypatch, installed_
         assert installed_version in str(recorded[0].message)
     hidden = torch.randn(1, 32, 1, 1, 1)
     _assert_matches_unaligned_math(root.block, hidden)
+
+
+@pytest.mark.parametrize(
+    ("is_rocm", "on_gfx11_flag", "dtype", "head_dim", "expected"),
+    [
+        (True, True, torch.bfloat16, 384, True),
+        (True, True, torch.float16, 1024, True),
+        (True, True, torch.bfloat16, 256, False),
+        (True, True, torch.float32, 384, False),
+        (True, False, torch.bfloat16, 384, False),
+        (False, True, torch.bfloat16, 384, False),
+    ],
+)
+def test_rocm_chunked_attention_gate(
+    monkeypatch, mocker, is_rocm: bool, on_gfx11_flag: bool, dtype: torch.dtype, head_dim: int, expected: bool
+) -> None:
+    rocm_stub = types.ModuleType("vllm.platforms.rocm")
+    rocm_stub.on_gfx11 = lambda: on_gfx11_flag
+    monkeypatch.setitem(sys.modules, "vllm.platforms.rocm", rocm_stub)
+    monkeypatch.setattr(wan_sdpa_alignment.current_omni_platform, "is_rocm", lambda: is_rocm)
+    proxy = mocker.Mock(ndim=4, shape=(1, 1, 4, head_dim), device=torch.device("cuda", 0), dtype=dtype)
+    with torch.no_grad():
+        assert wan_sdpa_alignment._should_use_rocm_chunked_attention(proxy, proxy, proxy) is expected
+        if expected:
+            with sdpa_kernel(SDPBackend.MATH):
+                assert wan_sdpa_alignment._should_use_rocm_chunked_attention(proxy, proxy, proxy) is False
+
+
+@pytest.mark.parametrize("seq_len", [0, 32, 97])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_rocm_chunked_attention_matches_math_sdpa(monkeypatch, seq_len: int, dtype: torch.dtype) -> None:
+    monkeypatch.setattr(wan_sdpa_alignment, "_ROCM_CHUNKED_ATTN_MAX_ROWS", 16)
+    monkeypatch.setattr(wan_sdpa_alignment, "_ROCM_CHUNKED_ATTN_MAX_SCORE_ELEMS", 4096)
+    g = torch.Generator().manual_seed(17)
+    q, k, v = (torch.randn((2, 1, seq_len, 384), generator=g).to(dtype) for _ in range(3))
+    with torch.no_grad():
+        actual = rocm_chunked_attention(q, k, v)
+        expected = F.scaled_dot_product_attention(q.float(), k.float(), v.float()).to(dtype)
+    torch.testing.assert_close(actual, expected, atol=2e-2 if dtype == torch.bfloat16 else 5e-3, rtol=1e-2)
+
+
+def test_install_skips_omni_owned_attention_blocks() -> None:
+    omni_block_cls = type(
+        "QwenImageAttentionBlock",
+        (nn.Module,),
+        {"__module__": "vllm_omni.diffusion.models.qwen_image.autoencoder_kl_qwenimage"},
+    )
+    block = omni_block_cls()
+    root = _Root(block)
+    original_forward = block.forward
+    install_wan_attention_sdpa_alignment(root)
+    assert block.forward == original_forward
+
+
+def test_wan_attention_sdpa_fp32_uses_math_kernel_on_rocm_gfx11(monkeypatch, mocker) -> None:
+    rocm_stub = types.ModuleType("vllm.platforms.rocm")
+    rocm_stub.on_gfx11 = lambda: True
+    monkeypatch.setitem(sys.modules, "vllm.platforms.rocm", rocm_stub)
+    monkeypatch.setattr(wan_sdpa_alignment.current_omni_platform, "is_rocm", lambda: True)
+    seen_math_only = []
+
+    def fake_sdpa(q, k, v):
+        seen_math_only.append(wan_sdpa_alignment._is_explicit_math_sdpa_context())
+        return q
+
+    monkeypatch.setattr(wan_sdpa_alignment.F, "scaled_dot_product_attention", fake_sdpa)
+    proxy = mocker.Mock(ndim=4, shape=(1, 1, 4, 384), device=torch.device("cuda", 0), dtype=torch.float32)
+    with torch.no_grad():
+        assert wan_sdpa_alignment.wan_attention_sdpa(proxy, proxy, proxy) is proxy
+    assert seen_math_only == [True]

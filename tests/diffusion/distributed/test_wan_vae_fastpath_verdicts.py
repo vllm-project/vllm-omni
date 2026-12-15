@@ -465,3 +465,29 @@ def test_other_runtime_errors_in_a_probe_are_not_swallowed(monkeypatch) -> None:
     monkeypatch.setattr(fp, "_random_like", broken)
     with pytest.raises(RuntimeError, match="some other failure"):
         fp._equal_on_random_operands(x, conv.weight, lambda a, w: a, lambda a, w: a, lambda a: a)
+
+
+def test_rocm_first_frame_conv2d_probe_uses_padded_template_and_skips_conv_out_cl(monkeypatch, mocker) -> None:
+    conv = fp.WanCausalConv3d(2, 2, 3, padding=1).to(torch.bfloat16)
+    monkeypatch.setattr(fp.torch.version, "hip", "10.1.0")
+    monkeypatch.setattr(fp, "_FIRST_FRAME_CONV2D_VERDICTS", weakref.WeakKeyDictionary())
+    fit_shapes = []
+
+    def decline_fit(template, weight):
+        fit_shapes.append(tuple(template.shape))
+        return False
+
+    monkeypatch.setattr(fp, "_probe_fits", decline_fit)
+    fake_x = mocker.Mock(
+        shape=(1, 2, 1, 4, 4),
+        dtype=torch.bfloat16,
+        device=torch.device("cuda", 0),
+        dim=mocker.Mock(return_value=5),
+        is_contiguous=mocker.Mock(return_value=False),
+    )
+    monkeypatch.setattr(fp, "suggests_channels_last", lambda t: False)
+    fp.reset_probe_stats()
+    assert fp._rocm_lossless_first_frame_conv2d_allowed(conv, fake_x, conv.bias) is False
+    assert fit_shapes == [(1, 2, 3, 4, 4)]
+    assert fp.probe_stats()["declined_memory"] == 1
+    assert fp._run_conv_out_channels_last(conv, fake_x, [None], 0) is None
