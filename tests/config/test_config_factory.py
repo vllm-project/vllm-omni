@@ -3871,8 +3871,14 @@ class TestPlatformOverrides:
         assert dac.yaml_engine_args["use_v2_model_runner"]
         assert dac.yaml_engine_args["supports_native_mrv2_data_plane"]
         if pipeline_key == "fish_qwen3_omni":
-            assert stage0.yaml_engine_args["enforce_eager"]
+            assert stage0.yaml_engine_args["enforce_eager"] is (platform != "cuda")
+            assert stage0.yaml_engine_args["supports_native_mrv2_data_plane"]
             assert not stage0.yaml_engine_args["enable_prefix_caching"]
+            extra = deploy.connectors["connector_of_shared_memory"]["extra"]
+            single_cuda = platform == "cuda" and filename == "fish_qwen3_omni.yaml"
+            assert extra["codec_chunk_frames"] == (24 if single_cuda else 25)
+            assert extra["initial_codec_chunk_frames"] == 4
+            assert extra["codec_left_context_frames"] == 25
 
     @pytest.mark.parametrize(
         "filename,pipeline_key",

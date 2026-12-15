@@ -328,12 +328,13 @@ def test_slow_ar_to_dac_async_chunk_reads_mrv2_frames():
     assert len(transfer_manager.code_prompt_token_ids["req"]) == 1
 
 
-def test_mrv2_dac_stream_preserves_each_frame_across_overlapping_windows():
+@pytest.mark.parametrize("chunk_frames", [24, 25])
+def test_mrv2_dac_stream_preserves_each_frame_across_overlapping_windows(chunk_frames):
     from vllm_omni.data_entry_keys import to_dict
     from vllm_omni.model_executor.models.fish_speech.fish_speech_dac_decoder import FishSpeechDACDecoder
     from vllm_omni.worker.scheduling_metadata_adapter import DefaultSchedulingMetadataAdapter
 
-    tm = _make_transfer_manager(tensor_payload=True, chunk_frames=25, left_context=25, initial_chunk_frames=4)
+    tm = _make_transfer_manager(tensor_payload=True, chunk_frames=chunk_frames, left_context=25, initial_chunk_frames=4)
     request = _make_request()
     adapter = DefaultSchedulingMetadataAdapter(window_codes_as_placeholder=True)
     decoder = FishSpeechDACDecoder(vllm_config=SimpleNamespace(model_config=SimpleNamespace(model="test")))
@@ -356,3 +357,23 @@ def test_mrv2_dac_stream_preserves_each_frame_across_overlapping_windows():
 
     assert bool(payload.meta.finished)
     torch.testing.assert_close(torch.cat(chunks), torch.arange(320, dtype=torch.float32).repeat_interleave(2))
+
+
+def test_backlog_capacity_falls_back_to_the_stage_scheduler_config():
+    transfer_manager = _make_transfer_manager(
+        chunk_frames=5,
+        left_context=5,
+        initial_chunk_frames=2,
+        single_initial_chunk=True,
+        backlog_chunk_frames=8,
+        backlog_load_threshold=0.5,
+    )
+    # The MRV2 data plane has no scheduler handle, only the stage config.
+    del transfer_manager.scheduler_max_num_seqs
+    transfer_manager.vllm_config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=8))
+    for idx in range(2):
+        _seed_frames(transfer_manager, f"other-{idx}", 10)
+
+    assert _call_seeded(transfer_manager, "req", n_frames=2) is not None
+    # 3 of 8 active is below the 0.5 threshold, so the steady chunk stays at 5.
+    assert _call_seeded(transfer_manager, "req", n_frames=7) is not None

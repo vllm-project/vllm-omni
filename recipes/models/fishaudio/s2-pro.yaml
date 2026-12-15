@@ -80,9 +80,13 @@ guide: |
 
   ### Decode attention
 
-  The eager Slow AR profile uses the standard attention backend when the CPU
-  sequence-length bounds required by the Fish Triton decode kernel are
-  unavailable. Leave `VLLM_OMNI_FISH_KVCACHE_ATTN` at its default for this profile.
+  CUDA uses the Fish Triton attention kernel for eligible decode batches.
+  The standard attention backend handles other layouts. Set
+  `VLLM_OMNI_FISH_KVCACHE_ATTN=0` to disable the kernel.
+  For strict diagnostics, set `VLLM_OMNI_FISH_KVCACHE_ATTN=required` with
+  `--stage-overrides '{"0": {"enforce_eager": true}}'`.
+  This mode raises an error if a decode batch cannot use the kernel and
+  requires eager execution for its host-side sequence length check.
 
   ## Launch the server
 

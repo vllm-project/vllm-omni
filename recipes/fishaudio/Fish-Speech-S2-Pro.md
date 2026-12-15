@@ -48,12 +48,28 @@ No extra packages are required: the DAC codec architecture is vendored in
 vLLM-Omni (`vllm_omni/model_executor/models/fish_speech/dac_modules/`), so the
 model runs out of the box, including in the official Docker image.
 
-#### Decode attention
+#### Kvcache attention fast path
 
-The eager Slow AR profile uses the standard attention backend when the
-per-request CPU sequence-length bounds needed by the Fish Triton decode
-kernel are unavailable. Leave `VLLM_OMNI_FISH_KVCACHE_ATTN` at its default
-for this profile.
+CUDA uses the Fish Triton attention kernel for eligible decode batches.
+The standard attention backend handles other layouts. Set
+`VLLM_OMNI_FISH_KVCACHE_ATTN=0` to disable the kernel.
+For strict diagnostics, set `VLLM_OMNI_FISH_KVCACHE_ATTN=required` with
+`--stage-overrides '{"0": {"enforce_eager": true}}'`.
+This mode raises an error if a decode batch cannot use the kernel and
+requires eager execution for its host-side sequence length check.
+
+```bash
+# Verify fast path availability.
+python - <<'PY'
+from vllm_omni.attention import fish_kvcache_attn
+
+print(fish_kvcache_attn.is_available())
+print(fish_kvcache_attn.load_error())
+PY
+
+# Optional: disable the runtime fast path.
+export VLLM_OMNI_FISH_KVCACHE_ATTN=0
+```
 
 #### Command
 
@@ -66,9 +82,9 @@ Notes:
 - `--omni` is required.
 - The default deploy config `vllm_omni/deploy/fish_qwen3_omni.yaml` is loaded
   automatically by model registry (HF `model_type=fish_qwen3_omni`).
-- Both stages use Model Runner V2. The Slow AR stage runs eagerly and completes
-  each sampled codec frame before the next step. The DAC receives the frame
-  windows through the native data plane. Prefix caching is disabled because
+- Both stages use Model Runner V2. On CUDA the Slow AR stage enables graph capture. Its
+  model state prepares the attention metadata and workspaces for decode. It
+  sends frame windows to the DAC through the native data plane. Prefix caching is disabled because
   the Slow AR builds its prompt embeddings from the first prompt token.
 
 #### Verification

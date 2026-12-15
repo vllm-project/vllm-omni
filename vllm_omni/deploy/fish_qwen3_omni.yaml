@@ -64,6 +64,14 @@ stages:
       repetition_penalty: 1.0
 
 platforms:
+  cuda:
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          codec_chunk_frames: 24
+    stages:
+      - stage_id: 0
+        enforce_eager: false
   npu:
     # Ascend paged attention only accepts 128-token cache blocks
     # (AscendAttentionBackend.get_supported_kernel_block_sizes() == [128]),

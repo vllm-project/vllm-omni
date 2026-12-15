@@ -120,3 +120,70 @@ def test_eager_text_step_is_cached_in_the_embedding_dtype():
     assert step is model.eager_settled_text_step()
     assert (step.shape, step.dtype) == ((1, _HIDDEN), torch.bfloat16)
     assert not step.any()
+
+
+@pytest.mark.parametrize("for_capture", [False, True])
+def test_mrv2_state_hands_the_batch_bound_to_fish_attention(monkeypatch, for_capture):
+    from vllm_omni.model_executor.models.fish_speech.model_state import FishSpeechModelState
+    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+
+    monkeypatch.setenv("VLLM_OMNI_FISH_KVCACHE_ATTN", "1")
+    calls = []
+
+    def base_prepare_attn(self, input_batch, cudagraph_mode, *args, for_capture=False, **kwargs):
+        calls.append(for_capture)
+        return {"layer.0": SimpleNamespace()}
+
+    monkeypatch.setattr(OmniModelState, "prepare_attn", base_prepare_attn)
+    state = object.__new__(FishSpeechModelState)
+    state.model_config = SimpleNamespace(model_arch="FishSpeechSlowARForConditionalGeneration", max_model_len=4096)
+    batch = SimpleNamespace(seq_lens_cpu_upper_bound=torch.tensor([9, 0], dtype=torch.int32))
+
+    metadata = state.prepare_attn(batch, None, (), None, [], None, for_capture=for_capture)
+
+    assert calls == [for_capture]
+    expected = [4096, 4096] if for_capture else [9, 0]
+    assert metadata["layer.0"].seq_lens_cpu_upper_bound.tolist() == expected
+
+
+@pytest.mark.parametrize("sizes", [[1, 2], [1, 2, 4]])
+def test_fast_ar_buffers_are_stable_before_and_after_graph_capture(monkeypatch, sizes):
+    from vllm_omni.model_executor.models.fish_speech import model_state
+    from vllm_omni.model_executor.models.fish_speech.fish_speech_fast_ar import FishSpeechFastAR
+    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+
+    model = _model()
+    fast = object.__new__(FishSpeechFastAR)
+    torch.nn.Module.__init__(fast)
+    fast.config = SimpleNamespace(num_hidden_layers=1, num_key_value_heads=1, head_dim=_HIDDEN)
+    fast._num_codebooks = _Q
+    fast._fast_dim = _HIDDEN
+    fast._embed_buf = fast._pos_ids = fast._k_cache = fast._v_cache = None
+    model.fast_ar = fast
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(),
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        compilation_config=SimpleNamespace(cudagraph_capture_sizes=sizes),
+    )
+
+    def init(self, cfg, model, encoder_cache, device):
+        self.scheduler_config = cfg.scheduler_config
+        self.dtype = torch.bfloat16
+        self.model = model
+
+    monkeypatch.setattr(OmniModelState, "__init__", init)
+    monkeypatch.setattr(OmniModelState, "_is_mtp_graph_runner", lambda self: True)
+    monkeypatch.setattr(OmniModelState, "_get_mtp_capture_sizes", lambda self: sizes[::-1])
+    monkeypatch.setattr(model_state, "prewarm_fish_kvcache_attn_capture_workspaces", lambda **kw: None)
+    model_state.FishSpeechModelState(config, model, None, torch.device("cpu"))
+
+    assert fast._embed_buf is not None and fast._embed_buf.shape[0] == 4
+    assert torch.equal(fast._pos_ids[0], torch.arange(_Q + 1))
+
+    def addresses(rows):
+        fast._ensure_buffers(rows, torch.device("cpu"), torch.bfloat16)
+        return [t.data_ptr() for t in (fast._embed_buf, fast._pos_ids, fast._k_cache, fast._v_cache)]
+
+    captured = addresses(2)
+    assert addresses(3) == captured
+    assert addresses(1) == captured
