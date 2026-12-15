@@ -2063,20 +2063,36 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         if width <= frame or first < 0 or first + (len(spans) - 1) * width >= inputs_embeds.shape[0]:
             return False
         sampled_ids = []
+        finished_rows = []
         for row, ((start, end), info) in enumerate(zip(spans, infos)):
             if int(start) + frame != first + row * width or int(end) - int(start) != width:
                 return False
             if not isinstance(info, dict) or info.get("_omni_is_prefill", False):
                 return False
             state = self._request_audio_states.get(_request_key(info, row))
-            if not isinstance(state, dict) or state.get("finished") or "_gpu_slot" in state:
+            if not isinstance(state, dict) or "_gpu_slot" in state:
                 return False
+            if state.get("finished"):
+                finished_rows.append(row)
+                sampled_ids.append(None)
+                continue
             code = state.get("_kstep_last_code")
             if not isinstance(code, torch.Tensor) or code.device != inputs_embeds.device or code.numel() != 1:
                 return False
             sampled_ids.append(code.reshape(1))
         last = first + (len(spans) - 1) * width
-        inputs_embeds[first : last + 1 : width].copy_(self.emb_code[0](torch.cat(sampled_ids)))
+        target = inputs_embeds[first : last + 1 : width]
+        if finished_rows:
+            live = next((code for code in sampled_ids if code is not None), None)
+            if live is None:
+                target.zero_()
+                return True
+            for row in finished_rows:
+                sampled_ids[row] = live
+        values = self.emb_code[0](torch.cat(sampled_ids))
+        for row in finished_rows:
+            values[row].zero_()
+        target.copy_(values)
         return True
 
     def mrv2_custom_sampler(self, sampler: Any) -> tuple[Any, Any]:
@@ -3884,15 +3900,22 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 probs /= probs.sum()
                 threshold = probs.max() * min_p
                 lg[probs < threshold] = -np.inf
-            if 0 < top_k < lg.size:
-                # Same semantics as the engine prelude: keep every logit
-                # >= the k-th largest value (ties keep all members).
-                threshold = np.partition(lg, -int(top_k))[-int(top_k)]
-                lg[lg < threshold] = -np.inf
-            # top_p and the draw run on the surviving candidate subset
-            # only: -inf entries carry probability zero, so the cumsum is
-            # just shifted across them and the draw is unchanged.
-            cand = np.flatnonzero(lg > -np.inf)
+            if top_k == 100 and lg.size >= 4096:
+                sample = lg[::16]
+                floor = np.partition(sample, -16)[-16]
+                possible = np.flatnonzero(lg >= floor)
+                if possible.size >= top_k:
+                    shortlist = lg[possible]
+                    threshold = np.partition(shortlist, -top_k)[-top_k]
+                    cand = possible[(shortlist >= threshold) & (shortlist > -np.inf)]
+                else:
+                    threshold = np.partition(lg, -top_k)[-top_k]
+                    cand = np.flatnonzero((lg >= threshold) & (lg > -np.inf))
+            else:
+                if 0 < top_k < lg.size:
+                    threshold = np.partition(lg, -int(top_k))[-int(top_k)]
+                    lg[lg < threshold] = -np.inf
+                cand = np.flatnonzero(lg > -np.inf)
             sub = lg[cand]
             if 0.0 < float(top_p) < 1.0:
                 order = np.argsort(sub)

@@ -356,16 +356,17 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch, deploy_name, 
     # Talker also reads shared connector extras when initializing its scheduler.
     coalescing = {
         "generation_max_regular_batch": 16,
-        "generation_min_batch_size": 4,
-        "generation_max_wait_ms": 25,
+        "generation_min_batch_size": 8,
+        "generation_max_wait_ms": 12,
         "generation_first_chunk_express": True,
         "generation_first_chunk_express_min_slack_s": 0.30,
     }
     assert extra.keys().isdisjoint(coalescing)
     vocoder_options = vocoder.yaml_engine_args["additional_config"]
     assert vocoder_options["replica_routing_policy"] == "adaptive_secondary"
-    if mode == "turn":
-        assert vocoder_options["code2wav_secondary_max_inflight"] == 12
+    assert vocoder_options["code2wav_primary_weight"] == 1.45
+    assert "code2wav_secondary_max_inflight" not in vocoder_options
+    assert extra["codec_chunk_frames"] == 32
     assert {key: vocoder_options[key] for key in coalescing} == coalescing
 
 

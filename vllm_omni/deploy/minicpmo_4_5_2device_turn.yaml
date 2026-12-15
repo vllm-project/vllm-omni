@@ -14,7 +14,3 @@ platforms:
         engine_extras:
           additional_config:
             replica_routing_policy: alternate
-      - stage_id: 2
-        engine_extras:
-          additional_config:
-            code2wav_secondary_max_inflight: 12
