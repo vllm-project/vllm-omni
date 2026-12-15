@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from vllm_omni.diffusion.models.sam3.sam3_layernorm_kernel import can_use_layernorm2d_kernel, layernorm2d
 from vllm_omni.diffusion.models.sam3.sam3_tracker import (
     NO_OBJ_SCORE,
     Sam3Tracker,
@@ -136,6 +137,8 @@ class Sam3MultiplexLayerNorm2d(nn.Module):
         self.eps = eps
 
     def forward(self, x_nchw: torch.Tensor) -> torch.Tensor:
+        if can_use_layernorm2d_kernel(x_nchw):
+            return layernorm2d(x_nchw, self.weight, self.bias, self.eps)
         mean = x_nchw.mean(1, keepdim=True)
         var = (x_nchw - mean).pow(2).mean(1, keepdim=True)
         normalized = (x_nchw - mean) / torch.sqrt(var + self.eps)
