@@ -11,7 +11,7 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 def _available(device_index: int | None) -> bool:
     if not HAS_TRITON or "ascend" not in getattr(triton.backends, "backends", {}):
         return False
-    return torch.npu.get_device_name(device_index) == "Ascend910B1"
+    return torch.npu.get_device_name(device_index) in {"Ascend910B1", "Ascend910B4"}
 
 
 def can_fuse_swiglu(hidden_states: torch.Tensor) -> bool:
@@ -20,7 +20,7 @@ def can_fuse_swiglu(hidden_states: torch.Tensor) -> bool:
         and hidden_states.dtype == torch.bfloat16
         and hidden_states.ndim == 3
         and hidden_states.shape[0] == 1
-        and hidden_states.shape[1] >= 4096
+        and hidden_states.shape[1] >= 2048
         and hidden_states.shape[2] == 4096
         and not torch.is_grad_enabled()
         and not torch.compiler.is_compiling()
