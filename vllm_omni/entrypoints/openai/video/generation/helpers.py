@@ -56,6 +56,7 @@ from vllm_omni.entrypoints.openai.protocol.videos import (
     VideoGenerationRequest,
     VideoGenerationStatus,
     VideoLidarArtifact,
+    VideoParams,
     VideoResponse,
 )
 from vllm_omni.entrypoints.openai.serving_video import (
@@ -107,7 +108,7 @@ CONTROL_REFERENCE_MAX_BYTES = 512 * 1024 * 1024
 TIMELINE_GUIDE_MAX_ENTRIES = 8
 TIMELINE_GUIDE_MAX_FILES = 16
 TIMELINE_GUIDE_AUDIO_SUFFIXES = frozenset({".wav", ".mp3", ".flac"})
-_TIMELINE_GUIDES_ADAPTER = TypeAdapter(list[TimelineGuide])
+_TIMELINE_GUIDES_ADAPTER: TypeAdapter[list[TimelineGuide]] = TypeAdapter(list[TimelineGuide])
 
 LATENT_EDIT_SOURCE_MAX_BYTES = 512 * 1024 * 1024
 LATENT_EDIT_MASK_FILE_MAX_BYTES = 8 * 1024 * 1024
@@ -294,8 +295,9 @@ def _reference_video_decode_spec(
     return ReferenceVideoDecodeSpec(max_frames=video_params.num_frames, keep="first")
 
 
-def video_response_from_request(model_name: str, req: VideoGenerationRequest) -> VideoResponse:
-    video_params = req.resolve_video_params()
+def video_response_from_request(
+    model_name: str, req: VideoGenerationRequest, video_params: VideoParams
+) -> VideoResponse:
     duration_s = None
     if req.seconds is not None:
         duration_s = float(req.seconds)
@@ -1299,6 +1301,18 @@ async def _parse_video_form(
             detail=f"Video generation setup failed: {str(e)}",
         )
 
+    stage_configs = (
+        handler.stage_configs
+        or app_stage_configs
+        or getattr(getattr(handler, "_engine_client", None), "stage_configs", None)
+    )
+    for stage in stage_configs or ():
+        if _stage_diffusion_model_class_name(stage) == "ViduS3Pipeline":
+            raise HTTPException(
+                status_code=HTTPStatus.BAD_REQUEST.value,
+                detail="Vidu S3 does not support HTTP /v1/videos; use /v1/realtime/video or offline Omni.",
+            )
+
     resources = VideoRequestResources()
     parsed_timeline_guides = _parse_timeline_guides(handler, timeline_guides, guide_files or [])
 
@@ -1389,11 +1403,6 @@ async def _parse_video_form(
 
         decode_spec = ReferenceVideoDecodeSpec()
         if not input_references and (parsed_video_reference is not None or input_reference_bytes is not None):
-            stage_configs = (
-                handler.stage_configs
-                or app_stage_configs
-                or getattr(getattr(handler, "_engine_client", None), "stage_configs", None)
-            )
             decode_spec = _reference_video_decode_spec(request, stage_configs)
         reference_image = None
         reference_video = None
@@ -1401,7 +1410,8 @@ async def _parse_video_form(
         if input_references:
             if not supports_mixed_reference_inputs:
                 video_paths = await _persist_uploaded_video_references(input_references, resources)
-                images, audio_paths = [], []
+                images: list[Image.Image] = []
+                audio_paths: list[str] = []
             else:
                 images, video_paths, audio_paths = await _persist_uploaded_media_references(
                     input_references,
@@ -1415,7 +1425,7 @@ async def _parse_video_form(
             if audio_paths:
                 reference_audio = ReferenceAudio(path=audio_paths)
         else:
-            video_paths: list[str] = []
+            video_paths = []
             try:
                 image_items = _reference_list(request.image_reference)
                 video_items = _reference_list(request.video_reference)
@@ -1476,8 +1486,8 @@ async def _parse_video_form(
         audio_paths = [] if reference_audio is None else list(_reference_list(reference_audio.path))
         if request.audio_reference is not None:
             try:
-                for audio_reference in _reference_list(request.audio_reference):
-                    audio_path = await decode_audio_url(audio_reference.audio_url)
+                for audio_item in _reference_list(request.audio_reference):
+                    audio_path = await decode_audio_url(audio_item.audio_url)
                     resources.add(audio_path)
                     audio_paths.append(audio_path)
             except InvalidInputReferenceError as exc:

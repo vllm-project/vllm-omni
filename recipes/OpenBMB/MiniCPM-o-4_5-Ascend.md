@@ -13,13 +13,26 @@
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0,1 vllm serve openbmb/MiniCPM-o-4_5 \
   --omni --trust-remote-code \
-  --deploy-config vllm_omni/deploy/minicpmo_4_5_2gpu.yaml
+  --deploy-config vllm_omni/deploy/minicpmo_4_5_2device.yaml
 ```
 
+For Turn-only HTTP serving, use `vllm_omni/deploy/minicpmo_4_5_2device_turn.yaml`
+instead. This is the A3 Seed-TTS Nightly profile. It uses fixed YaRN so Thinker
+can reuse KV prefixes with Ngram. Keep the Duplex profile above for native sessions.
+
+If upgrading, replace the former two-device `2gpu` filename with the `2device`
+path above. The A3 Nightly keeps its Seed-TTS test ID. Starting with the Turn
+switch in #11863, client TTFT measures the first streamed text delta. Earlier
+Duplex runs waited for the complete Thinker text. Start a new TTFT baseline
+at that boundary. The C64 run also records WER and speaker similarity.
+
+On Ascend, stage 0 uses `additional_config.per_request_rope` to switch
+between native RoPE and YaRN per request. Disable it when using prefix caching.
+Older configurations can still use `enable_per_request_rope` or
+`minicpmo_request_rope`. The canonical key takes precedence.
+
 Use a local model directory in place of the model ID for offline serving.
-Wait for `/health` before sending requests. The chat-capable frontend qualifies
-prefill graphs during startup. The session-only frontend selected by
-`--duplex-engine-backend-as-process` skips this warmup.
+Wait for `/health` before sending requests.
 
 ## Optional Thinker DSpark
 

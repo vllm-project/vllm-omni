@@ -5,7 +5,8 @@
       {
         "hardware_marks": {
           "res": {
-            "cuda": "H100"
+            "cuda": "H100",
+            "rocm": "MI325"
           },
           "num_cards": 1
         }
@@ -17,15 +18,15 @@
     "server_params": {
       "model": "Qwen/Qwen-Image-2.1-Turbo",
       "serve_args": {
-        "step-execution": true,
-        "max-num-seqs": 8,
-        "vae-use-tiling": true,
-        "enable-diffusion-pipeline-profiler": true
+        "max-num-seqs": 1,
+        "no-enable-cuda-graph-decode": true,
+        "vae-fast-path": "channels_last",
+        "diffusion-attention-backend": "FLASH_ATTN"
       }
     },
     "benchmark_params": [
       {
-        "name": "1024x1024_t2i",
+        "name": "1024x1024_t2i_steps8",
         "dataset_name": "random",
         "tokenizer": "gpt2",
         "endpoint": "/v1/images/generations",
@@ -50,7 +51,7 @@
         }
       },
       {
-        "name": "1024x1024_edit_1img",
+        "name": "1024x1024_edit_1img_steps8",
         "dataset_name": "random-mm",
         "tokenizer": "gpt2",
         "endpoint": "/v1/images/edits",
@@ -111,7 +112,7 @@
     },
     "benchmark_params": [
       {
-        "name": "1024x1024_t2i",
+        "name": "1024x1024_t2i_steps8",
         "dataset_name": "random",
         "tokenizer": "gpt2",
         "endpoint": "/v1/images/generations",
@@ -164,7 +165,7 @@
     },
     "benchmark_params": [
       {
-        "name": "1024x1024_edit_1img",
+        "name": "1024x1024_edit_1img_steps8",
         "dataset_name": "random-mm",
         "tokenizer": "gpt2",
         "endpoint": "/v1/images/edits",

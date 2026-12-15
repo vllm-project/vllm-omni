@@ -46,7 +46,6 @@ import numpy as np
 import torch
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect
 from PIL import Image
-from pydantic import ValidationError
 from starlette.websockets import WebSocketState
 from vllm.logger import init_logger
 
@@ -113,6 +112,8 @@ class OmniStreamingVideoOutputHandler:
         stage_configs: list[Any] | None = None,
         stall_timeout: float = _DEFAULT_STALL_TIMEOUT,
         start_timeout: float = _DEFAULT_START_TIMEOUT,
+        *,
+        allowed_local_media_path: str = "",
         proxy_spec: ProxyStreamSpec | None = None,
     ) -> None:
         self._engine_client = engine_client
@@ -121,6 +122,7 @@ class OmniStreamingVideoOutputHandler:
         self._stall_timeout = stall_timeout
         self._start_timeout = start_timeout
         self._proxy_spec = proxy_spec
+        self._local_media_root = Path(allowed_local_media_path).resolve() if allowed_local_media_path else None
 
     async def warmup(self, request_path: str, *, timeout: float = 180.0) -> None:
         """Drain a configured generation and its encoder before HTTP admission.
@@ -248,7 +250,7 @@ class OmniStreamingVideoOutputHandler:
                         "type": "video.start",
                         "request_id": request_id,
                         "format": output_format,
-                        "config": request.model_dump(exclude_none=True),
+                        "config": self._public_start_config(request),
                         **({"proxy": proxy.start_metadata()} if proxy is not None else {}),
                     },
                     send_lock,
@@ -291,9 +293,9 @@ class OmniStreamingVideoOutputHandler:
             )
             if proxy is not None:
                 await proxy.wait_for_bootstrap(stop_event, self._stall_timeout)
-                stream = self._stream_video_bytes(request, request_id, output_format, progress, proxy=proxy)
-            else:
-                stream = self._stream_video_bytes(request, request_id, output_format, progress)
+            stream = self._stream_video_bytes(
+                request, request_id, output_format, progress, stop_event=stop_event, proxy=proxy
+            )
             async with aclosing(stream) as chunks:
                 async for chunk, metadata in chunks:
                     if stop_event.is_set():
@@ -521,7 +523,8 @@ class OmniStreamingVideoOutputHandler:
         request_data = self._coerce_request_data(msg)
         try:
             request = VideoGenerationRequest(**request_data)
-        except ValidationError as e:
+            self._validate_local_media(request.extra_params)
+        except ValueError as e:
             await self._send_error(websocket, f"Invalid session.start: {e}")
             return None
 
@@ -534,6 +537,45 @@ class OmniStreamingVideoOutputHandler:
             return None
 
         return request, output_format
+
+    @staticmethod
+    def _public_start_config(request: VideoGenerationRequest) -> dict[str, Any]:
+        config = request.model_dump(exclude_none=True)
+        extra_params = config.get("extra_params")
+        if isinstance(extra_params, dict) and "audio_base64" in extra_params:
+            extra_params = {key: value for key, value in extra_params.items() if key != "audio_base64"}
+            if extra_params:
+                config["extra_params"] = extra_params
+            else:
+                config.pop("extra_params", None)
+        return config
+
+    def _validate_local_media(self, extra_params: dict[str, Any] | None) -> None:
+        if not extra_params:
+            return
+        for field in ("image_path", "audio_path", "video_path"):
+            if value := extra_params.get(field):
+                extra_params[field] = self._resolve_local_media_path(value)
+        if references := extra_params.get("reference_image_paths"):
+            if not isinstance(references, list):
+                raise ValueError("reference_image_paths must be a list of local media paths.")
+            extra_params["reference_image_paths"] = [self._resolve_local_media_path(path) for path in references]
+
+    def _resolve_local_media_path(self, value: object) -> str:
+        root = self._local_media_root
+        if root is None:
+            raise ValueError("Server-local media requires --allowed-local-media-path.")
+        if not root.is_dir():
+            raise ValueError("--allowed-local-media-path must point to a directory.")
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("Local media paths must be non-empty strings.")
+        try:
+            path = Path(value).resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ValueError("Invalid local media path.") from exc
+        if root not in path.parents:
+            raise ValueError("Local media path is outside --allowed-local-media-path.")
+        return str(path)
 
     @staticmethod
     def _coerce_request_data(msg: dict[str, Any]) -> dict[str, Any]:
@@ -1076,9 +1118,26 @@ class OmniStreamingVideoOutputHandler:
         progress: _SessionProgress,
         *,
         proxy: ProxyIngress | None = None,
+        stop_event: asyncio.Event | None = None,
     ) -> AsyncGenerator[tuple[bytes, dict[str, Any]], None]:
         """Yield encoded video bytes from diffusion streaming outputs."""
-        prompt, gen_params, vp = await self._build_prompt_and_sampling_params(request)
+        if stop_event is None:
+            prompt, gen_params, vp = await self._build_prompt_and_sampling_params(request)
+        else:
+            if stop_event.is_set():
+                return
+            prep_task = asyncio.create_task(self._build_prompt_and_sampling_params(request))
+            stop_task = asyncio.create_task(stop_event.wait())
+            try:
+                done, _ = await asyncio.wait({prep_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+                if stop_event.is_set() or stop_task in done:
+                    return
+                prompt, gen_params, vp = await prep_task
+            finally:
+                for task in (prep_task, stop_task):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(prep_task, stop_task, return_exceptions=True)
         if proxy is not None:
             media = prompt.get("multi_modal_data") or {}
             prompt["multi_modal_data"] = {**media, **proxy.bootstrap_media()}
