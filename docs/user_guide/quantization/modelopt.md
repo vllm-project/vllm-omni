@@ -248,8 +248,9 @@ The schedule supports tensor parallelism and HSDP. Regression tests cover FP8
 and native or emulated NVFP4 with TP 2 and 4, Ulysses SP 2 and 4, CFG 2, and
 the pairwise TP/SP/CFG combinations, and with HSDP alone, with Ulysses SP or
 CFG, and with `hsdp_replicate_size=2`. HSDP cannot be combined with CPU offload.
-Under HSDP, NVFP4 packed weights stay replicated, so their memory does not
-shrink with the shard count.
+Block-local `pre_sharded` HSDP can shard packed NVFP4 parameters on models
+that opt in. Scalar global scales and model-specific exceptions remain
+replicated. The `full` strategy keeps NVFP4 packed weights replicated.
 
 ModelOpt FP8 routed experts (`FusedMoE` layers) follow the same schedule. On
 A16 steps, the experts are dequantized from the live FP8 weights and run with

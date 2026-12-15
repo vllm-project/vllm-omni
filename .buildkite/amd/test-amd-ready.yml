@@ -224,6 +224,26 @@ steps:
       tests/model_executor/models/chatterbox/test_chatterbox_gpu.py
       -m 'advanced_model and rocm and MI325 and cards_1 and not nvidia_only'
 
+# CUDA READY "TTS · CosyVoice3 DSpark Test". SDPA keeps a cold AITER MHA
+# build out of this bounded lane, as for the CosyVoice3 smoke.
+- label: "ROCm · TTS CosyVoice3 DSpark GPU Test"
+  agent_pool: mi300_1
+  depends_on: amd-build
+  mirror_hardwares: [amdproduction]
+  grade: Blocking
+  timeout_in_minutes: 40
+  env:
+    ROCM_DIFFUSION_RUN_LEVEL: advanced_model
+    DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
+  artifact_paths:
+    - "artifacts/rocm-tts-cosyvoice3-dspark/**/*"
+  commands:
+    - >-
+      bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+      1 1 30m rocm-tts-cosyvoice3-dspark
+      tests/e2e/online_serving/test_cosyvoice3_dspark.py
+      -m 'advanced_model and rocm and MI325 and cards_1 and not nvidia_only'
+
 - label: "Voxtral TTS CUDA Unit Test"
   agent_pool: mi300_1
   depends_on: amd-build
@@ -539,7 +559,7 @@ steps:
         # H3 VAE ops run on ROCm except the CUDA operator-set cases (nvidia_only).
         # MAGI-2 NPU modules import torch_npu before marker selection.
         - >-
-          bash .buildkite/amd/scripts/assert-pytest-collection.sh 245
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 252
           tests/diffusion/models/
           --ignore=tests/diffusion/models/auk/test_auk_vae_fastpath.py
           --ignore=tests/diffusion/models/flux3/test_flux3_transformer.py
@@ -913,7 +933,7 @@ steps:
     # Keep the initial ROCm burn-in scoped to tests/model_executor/.
     - |
       if [[ "$${BUILDKITE_PARALLEL_JOB:-0}" == "0" ]]; then
-        bash .buildkite/amd/scripts/assert-pytest-collection.sh 1555 \
+        bash .buildkite/amd/scripts/assert-pytest-collection.sh 1556 \
           tests/model_executor/ \
           -m 'core_model and rocm and MI325 and not nvidia_only and not (cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)' \
           --run-level "core_model"
@@ -1096,7 +1116,7 @@ steps:
   commands:
     - >-
       bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-      2 7 30m rocm-diffusion-distributed-2gpu
+      2 11 30m rocm-diffusion-distributed-2gpu
       tests/diffusion/ar_diffusion/test_noisy_kv_transport_cuda.py
       tests/diffusion/attention/test_attention_sp.py::test_packed_allgather_matches_unsplit_flash_varlen
       tests/diffusion/distributed/test_boogu_image_sp.py
@@ -1184,6 +1204,7 @@ steps:
       set -euo pipefail
       nodes=(
             "tests/worker/test_batched_omni_output.py::test_mixed_stop_flags_do_not_synchronize_cuda"
+            "tests/worker/test_process_gpu_memory_cuda.py::test_returns_memory_for_current_process"
             "tests/worker/test_talker_cuda_graph.py::test_real_cuda_fused_first_capture_and_replay_match_eager_frames[False]"
             "tests/worker/test_talker_cuda_graph.py::test_real_cuda_fused_first_capture_and_replay_match_eager_frames[True]"
             "tests/worker/test_talker_cuda_graph.py::test_narrow_metadata_group_refresh_and_cache_reuse_cuda"
@@ -1202,6 +1223,7 @@ steps:
       printf '%s\n' "$${nodes[@]}" | sort > /tmp/worker-ready-expected.txt
       pytest -q \
         tests/worker/test_batched_omni_output.py \
+        tests/worker/test_process_gpu_memory_cuda.py \
         tests/worker/test_talker_cuda_graph.py \
         tests/worker_v2/test_eager_frame_kernels.py \
         -m "core_model and rocm and MI325 and cards_1" \
@@ -1210,7 +1232,7 @@ steps:
         | sed -n 's/^\(tests\/.*::.*\)/\1/p' \
         | sort > /tmp/worker-ready-collected.txt
       if ! diff -u /tmp/worker-ready-expected.txt /tmp/worker-ready-collected.txt; then
-        echo "One-card worker READY collection drifted from the 15 MI325 nodes" >&2
+        echo "One-card worker READY collection drifted from the 16 MI325 nodes" >&2
         exit 1
       fi
       WORKER_READY
@@ -1219,13 +1241,14 @@ steps:
       timeout --signal=TERM --kill-after=1m 25m \
         pytest -s -v \
         tests/worker/test_batched_omni_output.py \
+        tests/worker/test_process_gpu_memory_cuda.py \
         tests/worker/test_talker_cuda_graph.py \
         tests/worker_v2/test_eager_frame_kernels.py \
         -m "core_model and rocm and MI325 and cards_1" \
         --run-level "core_model" \
         --junitxml="$$WORKER_READY_ARTIFACT_DIR/pytest.xml" || status=$$?
       if [[ "$$status" -eq 0 ]]; then
-        if python -c 'import sys, xml.etree.ElementTree as ET; root = ET.parse(sys.argv[1]).getroot(); suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite")); tests = sum(int(suite.attrib.get("tests", "0")) for suite in suites); skipped = sum(int(suite.attrib.get("skipped", "0")) for suite in suites); ok = tests == 15 and skipped == 0; print(f"Expected exactly 15 executed one-card worker GPU tests; reported tests={tests}, skipped={skipped}.", file=sys.stderr) if not ok else None; raise SystemExit(0 if ok else 5)' "$$WORKER_READY_ARTIFACT_DIR/pytest.xml"
+        if python -c 'import sys, xml.etree.ElementTree as ET; root = ET.parse(sys.argv[1]).getroot(); suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite")); tests = sum(int(suite.attrib.get("tests", "0")) for suite in suites); skipped = sum(int(suite.attrib.get("skipped", "0")) for suite in suites); ok = tests == 16 and skipped == 0; print(f"Expected exactly 16 executed one-card worker GPU tests; reported tests={tests}, skipped={skipped}.", file=sys.stderr) if not ok else None; raise SystemExit(0 if ok else 5)' "$$WORKER_READY_ARTIFACT_DIR/pytest.xml"
         then
           status=0
         else
