@@ -28,9 +28,7 @@ _DEFAULT_OMNIINTERACT_NUM_PROMPTS = 3
 def _positive_finite_float(value: str) -> float:
     parsed = float(value)
     if not math.isfinite(parsed) or parsed <= 0:
-        raise argparse.ArgumentTypeError(
-            f"must be a finite positive number, got {value!r}"
-        )
+        raise argparse.ArgumentTypeError(f"must be a finite positive number, got {value!r}")
     return parsed
 
 
@@ -160,9 +158,7 @@ def add_omniinteract_cli_args(parser: argparse.ArgumentParser) -> None:
         default="http://127.0.0.1:8000",
         help="Base URL of an already-running OpenAI-compatible judge server.",
     )
-    group.add_argument(
-        "--omniinteract-judge-model", help="Model name exposed by the judge server."
-    )
+    group.add_argument("--omniinteract-judge-model", help="Model name exposed by the judge server.")
     group.add_argument(
         "--omniinteract-judge-api-key",
         default="EMPTY",
@@ -213,9 +209,7 @@ def add_duplex_eval_cli_args(parser: argparse.ArgumentParser) -> None:
 
     group = parser.add_argument_group("Omni-DuplexEval Benchmark Options")
     group.add_argument("--duplex-eval-split", default="all")
-    group.add_argument(
-        "--duplex-eval-family", choices=("all", "rtd", "pr"), default="all"
-    )
+    group.add_argument("--duplex-eval-family", choices=("all", "rtd", "pr"), default="all")
     group.add_argument("--duplex-eval-ids", nargs="+")
     group.add_argument("--duplex-eval-media-root", type=Path)
     group.add_argument(
@@ -255,13 +249,9 @@ def add_duplex_eval_cli_args(parser: argparse.ArgumentParser) -> None:
         default="http://127.0.0.1:8001/v1",
         help="Base URL of an already-running OpenAI-compatible judge server.",
     )
-    group.add_argument(
-        "--duplex-eval-judge-model", help="Model name exposed by the judge server."
-    )
+    group.add_argument("--duplex-eval-judge-model", help="Model name exposed by the judge server.")
     group.add_argument("--duplex-eval-judge-api-key", default="EMPTY")
-    group.add_argument(
-        "--duplex-eval-judge-timeout-s", type=_positive_finite_float, default=600.0
-    )
+    group.add_argument("--duplex-eval-judge-timeout-s", type=_positive_finite_float, default=600.0)
     group.add_argument(
         "--duplex-eval-judge-video-mode",
         choices=("video_url", "frame-sample"),
@@ -274,9 +264,7 @@ def add_duplex_eval_cli_args(parser: argparse.ArgumentParser) -> None:
         default=DEFAULT_JUDGE_FRAME_MAX_SIDE,
         help="Scale judge frames down so the longer side is at most this many pixels (0 keeps source resolution).",
     )
-    group.add_argument(
-        "--duplex-eval-window-size", type=_positive_finite_float, default=10.0
-    )
+    group.add_argument("--duplex-eval-window-size", type=_positive_finite_float, default=10.0)
     group.add_argument("--duplex-eval-eval-workers", type=_positive_int, default=1)
 
 
@@ -370,9 +358,7 @@ def add_long_video_cli_args(parser: argparse.ArgumentParser) -> None:
         "--long-video-annotation-sha256",
         help="Require an exact annotation-file revision.",
     )
-    group.add_argument(
-        "--long-video-ids", nargs="+", help="Original question IDs (not video IDs)."
-    )
+    group.add_argument("--long-video-ids", nargs="+", help="Original question IDs (not video IDs).")
     group.add_argument("--long-video-fps", type=_positive_finite_float, default=1.0)
     group.add_argument("--long-video-max-edge", type=int, default=336)
     group.add_argument(
@@ -381,9 +367,7 @@ def add_long_video_cli_args(parser: argparse.ArgumentParser) -> None:
         default=180.0,
         help="Timeout for each observation or question, excluding paced playback.",
     )
-    group.add_argument(
-        "--long-video-output-dir", type=Path, default=Path("long-video-output")
-    )
+    group.add_argument("--long-video-output-dir", type=Path, default=Path("long-video-output"))
 
 
 def add_daily_omni_cli_args(parser: argparse.ArgumentParser) -> None:
@@ -631,11 +615,7 @@ def extend_omni_choices(parser: argparse.ArgumentParser) -> None:
     for current_parser in parsers:
         for action in current_parser._actions:
             if action.dest == "dataset_name" and action.choices is not None:
-                extra = [
-                    choice
-                    for choice in _OMNI_BENCH_DATASET_CHOICES
-                    if choice not in action.choices
-                ]
+                extra = [choice for choice in _OMNI_BENCH_DATASET_CHOICES if choice not in action.choices]
                 if extra:
                     action.choices = list(action.choices) + extra
             if action.dest == "backend" and action.choices is not None:
@@ -709,15 +689,11 @@ def add_realtime_video_cli_args(parser: argparse.ArgumentParser) -> None:
     from vllm_omni.benchmarks.realtime_video.workload import CAMERA_PATTERNS
 
     group = parser.add_argument_group("Realtime Video Benchmark Options")
-    group.add_argument(
-        "--realtime-video-image", help="First frame: local path, HTTP URL or data URL."
-    )
+    group.add_argument("--realtime-video-image", help="First frame: local path, HTTP URL or data URL.")
     group.add_argument("--realtime-video-prompt")
     group.add_argument("--realtime-video-negative-prompt")
     group.add_argument("--realtime-video-num-chunks", type=_positive_int, default=16)
-    group.add_argument(
-        "--realtime-video-camera-pattern", choices=CAMERA_PATTERNS, default="forward"
-    )
+    group.add_argument("--realtime-video-camera-pattern", choices=CAMERA_PATTERNS, default="forward")
     for name in ("width", "height", "fps"):
         group.add_argument(f"--realtime-video-{name}", type=_positive_int)
     group.add_argument("--realtime-video-seed", type=int)
@@ -726,26 +702,20 @@ def add_realtime_video_cli_args(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--realtime-video-warmup-chunks", type=int, default=6)
     group.add_argument("--realtime-video-chunk-slo-ms", type=_positive_finite_float)
     group.add_argument("--realtime-video-target-fps", type=_positive_finite_float)
-    group.add_argument(
-        "--realtime-video-playback-buffer-chunks", type=_positive_int, default=1
-    )
+    group.add_argument("--realtime-video-playback-buffer-chunks", type=_positive_int, default=1)
     group.add_argument(
         "--realtime-video-first-chunk-timeout",
         type=_positive_finite_float,
         default=900.0,
     )
-    group.add_argument(
-        "--realtime-video-chunk-timeout", type=_positive_finite_float, default=300.0
-    )
+    group.add_argument("--realtime-video-chunk-timeout", type=_positive_finite_float, default=300.0)
     group.add_argument("--realtime-video-ping-interval", type=float, default=20.0)
     group.add_argument(
         "--realtime-video-save-video",
         help="Save the last measured rollout without re-encoding.",
     )
     group.add_argument("--realtime-video-print-chunks", action="store_true")
-    group.add_argument(
-        "--realtime-video-evaluate", choices=("precision", "wbench", "vbench")
-    )
+    group.add_argument("--realtime-video-evaluate", choices=("precision", "wbench", "vbench"))
     group.add_argument(
         "--realtime-video-candidate",
         type=Path,
@@ -772,43 +742,25 @@ def _preprocess_realtime_video_args(args: argparse.Namespace) -> None:
         args.percentile_metrics = ",".join(("e2el", *defs.VIDEO_STREAM_METRIC_UNITS))
     unsupported = set(args.percentile_metrics.split(",")) - supported_metrics
     if unsupported:
-        raise ValueError(
-            f"realtime-video does not support percentile metrics: {sorted(unsupported)}"
-        )
+        raise ValueError(f"realtime-video does not support percentile metrics: {sorted(unsupported)}")
     for name, expected in (
         ("backend", "realtime-video"),
         ("dataset_name", "realtime-video"),
         ("endpoint", "/v1/realtime/video"),
     ):
         if name in explicit and getattr(args, name) != expected:
-            raise ValueError(
-                f"realtime-video requires --{name.replace('_', '-')} {expected}"
-            )
+            raise ValueError(f"realtime-video requires --{name.replace('_', '-')} {expected}")
         setattr(args, name, expected)
     if "num_prompts" not in explicit:
         args.num_prompts = 1
     if args.num_prompts < 1 or args.num_warmups < 0:
-        raise ValueError(
-            "realtime-video requires positive --num-prompts and non-negative --num-warmups"
-        )
+        raise ValueError("realtime-video requires positive --num-prompts and non-negative --num-warmups")
     if args.max_concurrency is None:
         args.max_concurrency = 1
-    if (
-        args.max_concurrency != 1
-        or args.request_rate != math.inf
-        or args.burstiness != 1.0
-    ):
-        raise ValueError(
-            "realtime-video requires --max-concurrency 1 --request-rate inf --burstiness 1"
-        )
-    if (
-        args.self_timed is not None
-        or args.ramp_up_strategy is not None
-        or args.probe_request_rate != 0
-    ):
-        raise ValueError(
-            "realtime-video does not support self-timed, ramp-up or probe traffic"
-        )
+    if args.max_concurrency != 1 or args.request_rate != math.inf or args.burstiness != 1.0:
+        raise ValueError("realtime-video requires --max-concurrency 1 --request-rate inf --burstiness 1")
+    if args.self_timed is not None or args.ramp_up_strategy is not None or args.probe_request_rate != 0:
+        raise ValueError("realtime-video does not support self-timed, ramp-up or probe traffic")
     for name in (
         "profile",
         "plot_timeline",
@@ -821,22 +773,13 @@ def _preprocess_realtime_video_args(args: argparse.Namespace) -> None:
         "extra_body",
     ):
         if getattr(args, name, None):
-            raise ValueError(
-                f"realtime-video does not support --{name.replace('_', '-')}"
-            )
+            raise ValueError(f"realtime-video does not support --{name.replace('_', '-')}")
     if "ready_check_timeout_sec" in explicit and args.ready_check_timeout_sec != 0:
-        raise ValueError(
-            "realtime-video requires --ready-check-timeout-sec 0; use explicit warmups"
-        )
+        raise ValueError("realtime-video requires --ready-check-timeout-sec 0; use explicit warmups")
     if args.realtime_video_warmup_chunks < 0:
         raise ValueError("--realtime-video-warmup-chunks must be non-negative")
-    if (
-        not math.isfinite(args.realtime_video_ping_interval)
-        or args.realtime_video_ping_interval < 0
-    ):
-        raise ValueError(
-            "--realtime-video-ping-interval must be finite and non-negative"
-        )
+    if not math.isfinite(args.realtime_video_ping_interval) or args.realtime_video_ping_interval < 0:
+        raise ValueError("--realtime-video-ping-interval must be finite and non-negative")
     args.skip_tokenizer_init = True
     args.ready_check_timeout_sec = 0
     if args.model is None:
@@ -856,9 +799,7 @@ def _preprocess_realtime_video_args(args: argparse.Namespace) -> None:
                 args.realtime_video_evaluator_requirements,
             )
         ):
-            raise ValueError(
-                "Semantic evaluation requires evaluator root, Python and requirements lock"
-            )
+            raise ValueError("Semantic evaluation requires evaluator root, Python and requirements lock")
 
 
 def add_sovbench_o_cli_args(parser: argparse.ArgumentParser) -> None:
@@ -955,16 +896,9 @@ def preprocess_serve_args(args: argparse.Namespace) -> None:
         _preprocess_realtime_video_args(args)
     if getattr(args, "dataset_name", None) in {"ovo-bench", "videomme-streaming"}:
         if args.backend != "openai-realtime-duplex" or args.endpoint != "/v1/realtime":
-            raise ValueError(
-                "Visual-session QA requires --backend openai-realtime-duplex --endpoint /v1/realtime"
-            )
-        if (
-            not 0 < args.long_video_fps <= 4
-            or not 32 <= args.long_video_max_edge <= 1024
-        ):
-            raise ValueError(
-                "Visual-session QA requires 0 < FPS <= 4 and 32 <= max edge <= 1024"
-            )
+            raise ValueError("Visual-session QA requires --backend openai-realtime-duplex --endpoint /v1/realtime")
+        if not 0 < args.long_video_fps <= 4 or not 32 <= args.long_video_max_edge <= 1024:
+            raise ValueError("Visual-session QA requires 0 < FPS <= 4 and 32 <= max edge <= 1024")
         if args.num_prompts < 0:
             raise ValueError("--num-prompts must be non-negative (0 selects all)")
         if args.max_concurrency is None:
@@ -978,9 +912,7 @@ def preprocess_serve_args(args: argparse.Namespace) -> None:
             "probe_request_rate",
         ):
             if getattr(args, name, False):
-                raise ValueError(
-                    f"Visual-session QA does not support --{name.replace('_', '-')}"
-                )
+                raise ValueError(f"Visual-session QA does not support --{name.replace('_', '-')}")
     if getattr(args, "dataset_name", None) == "omni-duplex-eval":
         if (args.backend, args.endpoint) not in {
             ("openai-realtime-duplex", "/v1/realtime"),
@@ -990,27 +922,17 @@ def preprocess_serve_args(args: argparse.Namespace) -> None:
                 "Omni-DuplexEval requires --backend openai-realtime-duplex --endpoint /v1/realtime "
                 "or --backend openai-live --endpoint /v1/live/sessions"
             )
-        if args.backend == "openai-live" and (
-            args.duplex_eval_ref_audio or args.duplex_eval_turn_detection != "none"
-        ):
-            raise ValueError(
-                "--backend openai-live does not support --duplex-eval-ref-audio or turn detection"
-            )
+        if args.backend == "openai-live" and (args.duplex_eval_ref_audio or args.duplex_eval_turn_detection != "none"):
+            raise ValueError("--backend openai-live does not support --duplex-eval-ref-audio or turn detection")
         if args.duplex_eval_evaluate and not args.duplex_eval_judge_model:
-            raise ValueError(
-                "Omni-DuplexEval evaluation requires --duplex-eval-judge-model"
-            )
+            raise ValueError("Omni-DuplexEval evaluation requires --duplex-eval-judge-model")
         for name in ("ignore_eos", "skip_tokenizer_init", "probe_request_rate"):
             if getattr(args, name, False):
-                raise ValueError(
-                    f"Omni-DuplexEval does not support --{name.replace('_', '-')}"
-                )
+                raise ValueError(f"Omni-DuplexEval does not support --{name.replace('_', '-')}")
         if "num_prompts" not in getattr(args, "explicit_keys", ()):
             args.num_prompts = 3
         if args.num_prompts < 0:
-            raise ValueError(
-                "Omni-DuplexEval --num-prompts must be non-negative (0 selects all)"
-            )
+            raise ValueError("Omni-DuplexEval --num-prompts must be non-negative (0 selects all)")
         if args.max_concurrency is None:
             args.max_concurrency = 1
         elif args.max_concurrency <= 0:
@@ -1024,45 +946,29 @@ def preprocess_serve_args(args: argparse.Namespace) -> None:
         if "num_prompts" not in getattr(args, "explicit_keys", ()):
             args.num_prompts = 3
         if args.num_prompts < 0:
-            raise ValueError(
-                "SOVBench-O --num-prompts must be non-negative (0 selects all sessions)"
-            )
+            raise ValueError("SOVBench-O --num-prompts must be non-negative (0 selects all sessions)")
         if getattr(args, "max_concurrency", None) is None:
             args.max_concurrency = 1
         if getattr(args, "backend", None) != "openai-realtime-duplex":
             raise ValueError("OmniInteract requires --backend openai-realtime-duplex")
         if getattr(args, "endpoint", None) != "/v1/realtime":
             raise ValueError("OmniInteract requires --endpoint /v1/realtime")
-        if getattr(args, "omniinteract_evaluate", False) and not getattr(
-            args, "omniinteract_judge_model", None
-        ):
-            raise ValueError(
-                "OmniInteract evaluation requires --omniinteract-judge-model"
-            )
+        if getattr(args, "omniinteract_evaluate", False) and not getattr(args, "omniinteract_judge_model", None):
+            raise ValueError("OmniInteract evaluation requires --omniinteract-judge-model")
         if getattr(args, "omniinteract_video_list", None):
             explicit = getattr(args, "explicit_keys", ())
             if "seed" in explicit:
-                raise ValueError(
-                    "--omniinteract-video-list cannot be combined with --seed"
-                )
+                raise ValueError("--omniinteract-video-list cannot be combined with --seed")
             if "dataset_path" in explicit:
-                raise ValueError(
-                    "--omniinteract-video-list cannot be combined with --dataset-path"
-                )
+                raise ValueError("--omniinteract-video-list cannot be combined with --dataset-path")
             if getattr(args, "omniinteract_scenario_tags", None):
-                raise ValueError(
-                    "--omniinteract-video-list cannot be combined with --omniinteract-scenario-tags"
-                )
+                raise ValueError("--omniinteract-video-list cannot be combined with --omniinteract-scenario-tags")
             if getattr(args, "omniinteract_scenario_focus", False):
-                raise ValueError(
-                    "--omniinteract-video-list cannot be combined with --omniinteract-scenario-focus"
-                )
+                raise ValueError("--omniinteract-video-list cannot be combined with --omniinteract-scenario-focus")
         if getattr(args, "omniinteract_scenario_focus", False) and not getattr(
             args, "omniinteract_scenario_tags", None
         ):
-            raise ValueError(
-                "--omniinteract-scenario-focus requires --omniinteract-scenario-tags"
-            )
+            raise ValueError("--omniinteract-scenario-focus requires --omniinteract-scenario-tags")
         if getattr(args, "ignore_eos", False):
             raise ValueError("OmniInteract does not support --ignore-eos")
         if getattr(args, "profile", False):
@@ -1085,8 +991,7 @@ def preprocess_serve_args(args: argparse.Namespace) -> None:
     # serve.py remaps implicit backend to the endpoint path for image edits;
     # inject bot_task for both the named backend and /v1/images/edits.
     if bot_task is not None and (
-        backend in ("openai-image-edits-omni", "/v1/images/edits")
-        or endpoint == "/v1/images/edits"
+        backend in ("openai-image-edits-omni", "/v1/images/edits") or endpoint == "/v1/images/edits"
     ):
         extra_body.setdefault("bot_task", bot_task)
     args.extra_body = extra_body

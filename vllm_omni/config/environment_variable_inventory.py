@@ -370,9 +370,7 @@ def _build_inventory() -> Mapping[str, EnvironmentVariableClassification]:
     ) -> None:
         for name in names:
             if name in inventory:
-                raise ValueError(
-                    f"Environment variable {name!r} is classified more than once"
-                )
+                raise ValueError(f"Environment variable {name!r} is classified more than once")
             inventory[name] = EnvironmentVariableClassification(
                 name=name,
                 category=category,
@@ -416,6 +414,4 @@ def _build_inventory() -> Mapping[str, EnvironmentVariableClassification]:
 # All reviewed environment-variable names, indexed by exact name. This is
 # classification metadata, not the executable value registry used by
 # ``vllm.envs``.
-ENVIRONMENT_VARIABLE_INVENTORY: Mapping[str, EnvironmentVariableClassification] = (
-    _build_inventory()
-)
+ENVIRONMENT_VARIABLE_INVENTORY: Mapping[str, EnvironmentVariableClassification] = _build_inventory()

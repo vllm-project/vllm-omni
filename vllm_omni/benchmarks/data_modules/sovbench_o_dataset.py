@@ -74,9 +74,7 @@ QUESTION_TMPL = (
     "Do not include explanation, markdown emphasis, or LaTeX boxes."
 )
 
-HISTORY_TMPL = (
-    "Dialogue history for relevant previous turns:\n{history}\nEnd of history."
-)
+HISTORY_TMPL = "Dialogue history for relevant previous turns:\n{history}\nEnd of history."
 
 _CHOICE_LINE_RE = re.compile(r"^\(?[A-Z]\)?[.)]")
 _VIDEO_TAG_RE = re.compile(r"^\s*<video>\s*", re.IGNORECASE)
@@ -172,9 +170,7 @@ class SOVBenchOSampleRequest(SampleRequest):
     sovbench_output_len: int = 64
 
 
-def _parse_session(
-    item: dict[str, Any], session_id: int
-) -> SOVBenchOSessionData | None:
+def _parse_session(item: dict[str, Any], session_id: int) -> SOVBenchOSessionData | None:
     """Expand one JSONL session line into turn rows, or return ``None`` with a warning.
 
     Faithful port of the reference ``prepare_dataset`` session loop: strict
@@ -196,21 +192,14 @@ def _parse_session(
         for i in range(0, len(messages), 2):
             user_msg = messages[i]
             assistant_msg = messages[i + 1]
-            if (
-                user_msg.get("role") != "user"
-                or assistant_msg.get("role") != "assistant"
-            ):
-                raise ValueError(
-                    f"Session {session_id} has non user/assistant alternating messages."
-                )
+            if user_msg.get("role") != "user" or assistant_msg.get("role") != "assistant":
+                raise ValueError(f"Session {session_id} has non user/assistant alternating messages.")
             user_contents.append(_safe_str(user_msg.get("content")))
             assistant_contents.append(_safe_str(assistant_msg.get("content")))
             turn_types.append(_safe_str(assistant_msg.get("category")))
 
         if len(videos) > len(user_contents):
-            raise ValueError(
-                f"Session {session_id} has {len(videos)} videos but only {len(user_contents)} user turns."
-            )
+            raise ValueError(f"Session {session_id} has {len(videos)} videos but only {len(user_contents)} user turns.")
 
         # Carry the question stem forward over continuation turns ("<video>\n\nChoices: ...").
         resolved_questions: list[str] = []
@@ -227,9 +216,7 @@ def _parse_session(
         turn_ptr = 0
         for group_id, meta in enumerate(entry_metadata):
             if not isinstance(meta, dict):
-                raise ValueError(
-                    f"Session {session_id} group {group_id} entry_metadata is not a mapping."
-                )
+                raise ValueError(f"Session {session_id} group {group_id} entry_metadata is not a mapping.")
             n_turns = _entry_meta_turn_count(meta)
             if n_turns <= 0:
                 raise ValueError(
@@ -245,18 +232,14 @@ def _parse_session(
             elif "correct_index" in meta:
                 expected = [meta["correct_index"]]
             else:
-                raise ValueError(
-                    f"Session {session_id} group {group_id} missing answer metadata."
-                )
+                raise ValueError(f"Session {session_id} group {group_id} missing answer metadata.")
             if len(expected) != n_turns:
                 raise ValueError(
                     f"Session {session_id} group {group_id} has {n_turns} turns "
                     f"but metadata has {len(expected)} answers."
                 )
             group_sizes[group_id] = n_turns
-            for step_id, (turn_idx, answer_idx) in enumerate(
-                zip(range(turn_ptr, turn_ptr + n_turns), expected)
-            ):
+            for step_id, (turn_idx, answer_idx) in enumerate(zip(range(turn_ptr, turn_ptr + n_turns), expected)):
                 turn_to_group[turn_idx] = {
                     "group_id": group_id,
                     "group_start_turn_id": turn_ptr,
@@ -284,15 +267,9 @@ def _parse_session(
     )
     for turn_idx in range(len(user_contents)):
         group_info = turn_to_group[turn_idx]
-        answer_from_assistant = extract_sovbench_choice_letter(
-            assistant_contents[turn_idx]
-        )
+        answer_from_assistant = extract_sovbench_choice_letter(assistant_contents[turn_idx])
         answer_from_meta = group_info["answer_by_meta"]
-        if (
-            answer_from_assistant
-            and answer_from_meta
-            and answer_from_assistant != answer_from_meta
-        ):
+        if answer_from_assistant and answer_from_meta and answer_from_assistant != answer_from_meta:
             logger.warning(
                 "SOVBench-O JSONL session %d skipped: turn %d answer mismatch: %s vs %s",
                 session_id,
@@ -334,9 +311,7 @@ def _history_turn_indices(turn: SOVBenchOTurn, reference_mode: str) -> list[int]
     return list(range(start_turn, turn.session_turn_id))
 
 
-_ANSWER_LINE_RE = re.compile(
-    r"^\s*(?:final\s+)?answer\s*[:\-]?\s*([ABCDE])\s*[.):]?\s*$", re.IGNORECASE
-)
+_ANSWER_LINE_RE = re.compile(r"^\s*(?:final\s+)?answer\s*[:\-]?\s*([ABCDE])\s*[.):]?\s*$", re.IGNORECASE)
 _STANDALONE_LETTER_RE = re.compile(r"^\s*\(?([ABCDE])\)?\s*[.):]?\s*$")
 
 
@@ -347,11 +322,7 @@ def _final_line_is_standalone_answer(prediction: str) -> bool:
     rejects a choice-list line like ``B. Bowl``, whose text continues past the
     letter.
     """
-    lines = [
-        line.strip()
-        for line in _safe_str(prediction).strip().splitlines()
-        if line.strip()
-    ]
+    lines = [line.strip() for line in _safe_str(prediction).strip().splitlines() if line.strip()]
     if not lines:
         return False
     last = lines[-1]
@@ -384,20 +355,9 @@ def sovbench_o_history_text(
     for turn_idx in _history_turn_indices(turn, reference_mode):
         _, choices = _parse_user_content(session.user_contents[turn_idx])
         question = session.resolved_questions[turn_idx]
-        block = (
-            f"Turn {turn_idx + 1}\nUser question: {question}\nChoices:\n"
-            + "\n".join(choices)
-        )
-        pred = (
-            _safe_str(prior_predictions[turn_idx]).strip()
-            if turn_idx < len(prior_predictions)
-            else ""
-        )
-        finish = (
-            prior_finish_reasons[turn_idx]
-            if turn_idx < len(prior_finish_reasons)
-            else ""
-        )
+        block = f"Turn {turn_idx + 1}\nUser question: {question}\nChoices:\n" + "\n".join(choices)
+        pred = _safe_str(prior_predictions[turn_idx]).strip() if turn_idx < len(prior_predictions) else ""
+        finish = prior_finish_reasons[turn_idx] if turn_idx < len(prior_finish_reasons) else ""
         if finish == "length":
             # A truncated turn only replays when it carries a complete answer:
             # an explicit marker (answer tag, JSON field, boxed/bold) or a
@@ -406,9 +366,7 @@ def sovbench_o_history_text(
             # echo ending mid-choice-list ("...Choices:\nA. Cup\nB. Bowl")
             # matches them but is not an answer.
             explicit = bool(
-                extract_sovbench_choice_letter(
-                    pred, allow_any_letter_fallback=False, explicit_markers_only=True
-                )
+                extract_sovbench_choice_letter(pred, allow_any_letter_fallback=False, explicit_markers_only=True)
                 or _final_line_is_standalone_answer(pred)
             )
         else:
@@ -419,9 +377,7 @@ def sovbench_o_history_text(
     return "\n\n".join(history_lines)
 
 
-def _subsample_parts(
-    parts: list[dict[str, Any]], max_frames: int
-) -> list[dict[str, Any]]:
+def _subsample_parts(parts: list[dict[str, Any]], max_frames: int) -> list[dict[str, Any]]:
     """Uniformly thin the image parts down to ``max_frames``, preserving order."""
     if max_frames <= 0 or len(parts) <= max_frames:
         return parts
@@ -449,11 +405,7 @@ def build_sovbench_o_turn_messages(
     carries only the question, its choices, and the revealed clips.
     """
     turn = session.turns[turn_index]
-    mode_label = (
-        "entire session history"
-        if reference_mode == "sample_level_multi_turn"
-        else "current group history"
-    )
+    mode_label = "entire session history" if reference_mode == "sample_level_multi_turn" else "current group history"
 
     content: list[dict[str, Any]] = [
         {
@@ -485,9 +437,7 @@ def build_sovbench_o_turn_messages(
             )
             frame_parts = _subsample_parts(frame_parts, max_frames)
         content.extend(frame_parts)
-        content.extend(
-            audio_parts[clip] for clip in turn.clip_paths if clip in audio_parts
-        )
+        content.extend(audio_parts[clip] for clip in turn.clip_paths if clip in audio_parts)
     content.insert(
         1,
         {
@@ -496,17 +446,11 @@ def build_sovbench_o_turn_messages(
         },
     )
 
-    history = sovbench_o_history_text(
-        session, turn, prior_predictions, reference_mode, prior_finish_reasons
-    )
+    history = sovbench_o_history_text(session, turn, prior_predictions, reference_mode, prior_finish_reasons)
     if history:
         content.append({"type": "text", "text": HISTORY_TMPL.format(history=history)})
 
-    question_prefix = (
-        ""
-        if turn.raw_question
-        else "This step continues the current streaming question.\n"
-    )
+    question_prefix = "" if turn.raw_question else "This step continues the current streaming question.\n"
     content.append(
         {
             "type": "text",
@@ -547,9 +491,7 @@ def _clip_declared_duration(path: Path) -> float | None:
     return float(match.group(2)) - float(match.group(1))
 
 
-def _reconcile_frame_count(
-    num_frames: int, avg_fps: float, declared_duration: float | None
-) -> int:
+def _reconcile_frame_count(num_frames: int, avg_fps: float, declared_duration: float | None) -> int:
     """Prefer the file-name window when the container frame count is off by >15%.
 
     Some benchvideos containers over-report the frame count (and hence the
@@ -574,9 +516,7 @@ class SOVBenchOFrameCountOverreportedError(ValueError):
     """
 
 
-def sovbench_o_prefix_frame_plan(
-    probe_results: Sequence[tuple[int, float]], fps: float
-) -> list[tuple[int, int]]:
+def sovbench_o_prefix_frame_plan(probe_results: Sequence[tuple[int, float]], fps: float) -> list[tuple[int, int]]:
     """Session-relative sampling grid over the concatenated clip prefix.
 
     Mirrors the reference's merged-video sampling: one grid point per ``1 / fps``
@@ -644,9 +584,7 @@ class SOVBenchOMediaResolver:
             rel = rel[len(prefix) :]
         return (self.media_root / rel).resolve()
 
-    def prefix_frame_image_parts(
-        self, clip_paths: Sequence[str]
-    ) -> list[dict[str, Any]]:
+    def prefix_frame_image_parts(self, clip_paths: Sequence[str]) -> list[dict[str, Any]]:
         """Image parts for the session-relative grid over the whole revealed prefix."""
         probes = [self._probe_clip(clip_relpath) for clip_relpath in clip_paths]
         try:
@@ -680,8 +618,7 @@ class SOVBenchOMediaResolver:
             if local_idx not in needed.setdefault(clip_idx, []):
                 needed[clip_idx].append(local_idx)
         per_clip = {
-            clip_idx: self._frames_by_index(clip_paths[clip_idx], indices)
-            for clip_idx, indices in needed.items()
+            clip_idx: self._frames_by_index(clip_paths[clip_idx], indices) for clip_idx, indices in needed.items()
         }
         return plan, per_clip
 
@@ -710,9 +647,7 @@ class SOVBenchOMediaResolver:
                 num_frames, avg_fps = corrected
             else:
                 num_frames, avg_fps = _probe_video_frames_and_fps(path)
-                num_frames = _reconcile_frame_count(
-                    num_frames, avg_fps, _clip_declared_duration(path)
-                )
+                num_frames = _reconcile_frame_count(num_frames, avg_fps, _clip_declared_duration(path))
             self._probe_memo[key] = (num_frames, avg_fps)
         return self._probe_memo[key]
 
@@ -729,13 +664,9 @@ class SOVBenchOMediaResolver:
     def _write_corrected_probe(self, key: str, num_frames: int, avg_fps: float) -> None:
         cache_path = self._cache_root / "probe" / f"{key}.json"
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        cache_path.write_text(
-            json.dumps({"num_frames": num_frames, "avg_fps": avg_fps}), encoding="utf-8"
-        )
+        cache_path.write_text(json.dumps({"num_frames": num_frames, "avg_fps": avg_fps}), encoding="utf-8")
 
-    def _correct_probes_with_real_counts(
-        self, probes: list[tuple[int, float]], clip_paths: Sequence[str]
-    ) -> None:
+    def _correct_probes_with_real_counts(self, probes: list[tuple[int, float]], clip_paths: Sequence[str]) -> None:
         """Replace every clip's probe with its real decodable frame count and persist it."""
         for clip_idx, clip_relpath in enumerate(clip_paths):
             key = _clip_media_key(self.clip_path(clip_relpath))
@@ -759,9 +690,7 @@ class SOVBenchOMediaResolver:
             raise ValueError(f"Decoded no frames from {self.clip_path(clip_relpath)}")
         return count
 
-    def _frames_by_index(
-        self, clip_relpath: str, indices: Sequence[int]
-    ) -> dict[int, bytes]:
+    def _frames_by_index(self, clip_relpath: str, indices: Sequence[int]) -> dict[int, bytes]:
         """Decode the requested frame indices of one clip, with disk and memory caching.
 
         Holds a per-clip file lock for the read-decode-write sequence so two
@@ -786,9 +715,7 @@ class SOVBenchOMediaResolver:
                         still_missing.append(index)
             if still_missing:
                 wanted = sorted(still_missing)
-                decoded = self._decode_indices_validated(
-                    self.clip_path(clip_relpath), wanted
-                )
+                decoded = self._decode_indices_validated(self.clip_path(clip_relpath), wanted)
                 for index in wanted:
                     jpeg = self._encode_frame(decoded[index])
                     memo[index] = jpeg
@@ -924,9 +851,7 @@ def _extract_sovbench_o_videos_tar(tar_path: Path, cache_key: str) -> Path:
         shutil.rmtree(work, ignore_errors=True)
         work.mkdir(parents=True)
         try:
-            logger.info(
-                "Extracting SOVBench-O %s from %s", SOVBENCH_O_MEDIA_TAR, tar_path
-            )
+            logger.info("Extracting SOVBench-O %s from %s", SOVBENCH_O_MEDIA_TAR, tar_path)
             with tarfile.open(tar_path, "r:*") as tf:
                 tf.extractall(path=work, filter="data")
             found = work / SOVBENCH_O_MEDIA_DIRNAME
@@ -957,11 +882,7 @@ def ensure_sovbench_o_videos_dir(repo_id: str | None = None) -> Path:
             "vLLM) or provide --sovbench-video-dir with a local benchvideos extract."
         ) from e
 
-    tar_path = Path(
-        hf_api().hf_hub_download(
-            repo_id=rid, filename=SOVBENCH_O_MEDIA_TAR, repo_type="dataset"
-        )
-    )
+    tar_path = Path(hf_api().hf_hub_download(repo_id=rid, filename=SOVBENCH_O_MEDIA_TAR, repo_type="dataset"))
     return _extract_sovbench_o_videos_tar(tar_path, rid)
 
 
@@ -986,9 +907,7 @@ class SOVBenchODataset(BenchmarkDataset):
         **kwargs,
     ) -> None:
         if reference_mode not in SOVBENCH_O_REFERENCE_MODES:
-            raise ValueError(
-                f"reference_mode must be one of {SOVBENCH_O_REFERENCE_MODES}, got {reference_mode!r}"
-            )
+            raise ValueError(f"reference_mode must be one of {SOVBENCH_O_REFERENCE_MODES}, got {reference_mode!r}")
         if fps is not None and float(fps) <= 0:
             raise ValueError(f"fps must be positive, got {fps!r}")
         self.jsonl_path = Path(jsonl_path).expanduser() if jsonl_path else None
@@ -1029,10 +948,7 @@ class SOVBenchODataset(BenchmarkDataset):
     def _resolve_media_root(self, jsonl_path: Path) -> Path:
         """Return the ``benchvideos`` directory: the flag value, the JSONL sibling, or a Hub extract."""
         if self._media_dir_arg is not None:
-            if (
-                self._media_dir_arg.name == SOVBENCH_O_MEDIA_DIRNAME
-                and self._media_dir_arg.is_dir()
-            ):
+            if self._media_dir_arg.name == SOVBENCH_O_MEDIA_DIRNAME and self._media_dir_arg.is_dir():
                 return self._media_dir_arg
             nested = self._media_dir_arg / SOVBENCH_O_MEDIA_DIRNAME
             if nested.is_dir():
@@ -1060,9 +976,7 @@ class SOVBenchODataset(BenchmarkDataset):
                 else:
                     self.sessions.append(session)
         if skipped:
-            logger.warning(
-                "SOVBench-O: skipped %d invalid session(s) from %s", skipped, jsonl_path
-            )
+            logger.warning("SOVBench-O: skipped %d invalid session(s) from %s", skipped, jsonl_path)
         if not self.sessions:
             raise ValueError(f"No valid SOVBench-O sessions loaded from {jsonl_path}")
         total_turns = sum(s.num_turns for s in self.sessions)
@@ -1092,11 +1006,7 @@ class SOVBenchODataset(BenchmarkDataset):
 
         # 0 selects all sessions; sessions are never oversampled because
         # duplicating one would double-count its turns in the accuracy.
-        wanted = (
-            len(self.sessions)
-            if num_requests <= 0
-            else min(num_requests, len(self.sessions))
-        )
+        wanted = len(self.sessions) if num_requests <= 0 else min(num_requests, len(self.sessions))
         if num_requests > len(self.sessions):
             logger.warning(
                 "SOVBench-O: requested %d sessions but only %d available; running the available set "
@@ -1108,9 +1018,7 @@ class SOVBenchODataset(BenchmarkDataset):
         prompt_len = 0
         try:
             if tokenizer is not None:
-                prompt_len = len(
-                    tokenizer.encode(self.sessions[0].turns[0].resolved_question)
-                )
+                prompt_len = len(tokenizer.encode(self.sessions[0].turns[0].resolved_question))
         except (TypeError, ValueError):
             prompt_len = 0
 

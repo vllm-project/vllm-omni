@@ -54,10 +54,7 @@ def test_extract_choice_letter(prediction: Any, expected: str) -> None:
 
 
 def test_extract_choice_letter_prefers_last_answer_tag() -> None:
-    assert (
-        extract_sovbench_choice_letter("<answer>A</answer> then <answer>D</answer>")
-        == "D"
-    )
+    assert extract_sovbench_choice_letter("<answer>A</answer> then <answer>D</answer>") == "D"
 
 
 def _turn(
@@ -80,9 +77,7 @@ def _turn(
     )
 
 
-def _session(
-    session_id: int, turns: list[SimpleNamespace], predictions: list[str]
-) -> SimpleNamespace:
+def _session(session_id: int, turns: list[SimpleNamespace], predictions: list[str]) -> SimpleNamespace:
     return SimpleNamespace(
         session_id=session_id,
         turns=turns,
@@ -131,9 +126,7 @@ def test_accuracy_metrics_match_reference_semantics() -> None:
     requests = [_request(session0), _request(session1)]
     outputs = [SimpleNamespace(success=True), SimpleNamespace(success=True)]
 
-    metrics = compute_sovbench_o_accuracy_metrics(
-        requests, outputs, include_per_item=True
-    )
+    metrics = compute_sovbench_o_accuracy_metrics(requests, outputs, include_per_item=True)
     assert metrics is not None
     assert metrics["sovbench_o_total"] == 4
     assert metrics["sovbench_o_valid"] == 3
@@ -166,12 +159,8 @@ def test_accuracy_metrics_none_for_other_workloads() -> None:
 
 
 def test_all_unparsable_yields_nan_overall() -> None:
-    session = _session(
-        0, [_turn(0, 0, "Real-time", "C", group_num_turns=1)], [SOVBENCH_O_FAIL_MSG]
-    )
-    metrics = compute_sovbench_o_accuracy_metrics(
-        [_request(session)], [SimpleNamespace()]
-    )
+    session = _session(0, [_turn(0, 0, "Real-time", "C", group_num_turns=1)], [SOVBENCH_O_FAIL_MSG])
+    metrics = compute_sovbench_o_accuracy_metrics([_request(session)], [SimpleNamespace()])
     assert metrics is not None
     assert metrics["sovbench_o_valid"] == 0
     assert metrics["sovbench_o_accuracy"] != metrics["sovbench_o_accuracy"]  # NaN
@@ -200,10 +189,7 @@ def test_extract_letter_explicit_mode_rejects_any_letter_fallback() -> None:
     masquerade as an answer; the default scorer path is unchanged.
     """
     # Loose fallback would read a letter out of the echoed question.
-    assert (
-        extract_sovbench_choice_letter("User question: what happens after the timer")
-        != ""
-    )
+    assert extract_sovbench_choice_letter("User question: what happens after the timer") != ""
     assert (
         extract_sovbench_choice_letter(
             "User question: what happens after the timer",
@@ -212,25 +198,9 @@ def test_extract_letter_explicit_mode_rejects_any_letter_fallback() -> None:
         == ""
     )
     # Every explicit form still resolves in explicit mode.
-    assert (
-        extract_sovbench_choice_letter(
-            "The answer is B", allow_any_letter_fallback=False
-        )
-        == "B"
-    )
-    assert (
-        extract_sovbench_choice_letter('"answer": "C"', allow_any_letter_fallback=False)
-        == "C"
-    )
-    assert (
-        extract_sovbench_choice_letter("\boxed{A}", allow_any_letter_fallback=False)
-        == "A"
-    )
-    assert (
-        extract_sovbench_choice_letter(
-            "<answer>E</answer>", allow_any_letter_fallback=False
-        )
-        == "E"
-    )
+    assert extract_sovbench_choice_letter("The answer is B", allow_any_letter_fallback=False) == "B"
+    assert extract_sovbench_choice_letter('"answer": "C"', allow_any_letter_fallback=False) == "C"
+    assert extract_sovbench_choice_letter("\boxed{A}", allow_any_letter_fallback=False) == "A"
+    assert extract_sovbench_choice_letter("<answer>E</answer>", allow_any_letter_fallback=False) == "E"
     # The default (scorer) behavior is unchanged.
     assert extract_sovbench_choice_letter("The answer is B") == "B"
