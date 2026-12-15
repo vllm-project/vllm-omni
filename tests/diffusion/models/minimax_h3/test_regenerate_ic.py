@@ -14,7 +14,7 @@ from vllm_omni.diffusion.data import resolve_model_class_name
 from vllm_omni.diffusion.models.minimax_h3.denoise_loop import minimax_h3_denoise_loop
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import _minimax_h3_output_canvas
 from vllm_omni.diffusion.models.regenerate_ic import adapter as ic
-from vllm_omni.diffusion.models.regenerate_ic.config import IC_DEFAULT_OUTPUT_SIZE, IC_MODEL_ID
+from vllm_omni.diffusion.models.regenerate_ic.config import IC_MODEL_ID, resolve_ic_output_size
 from vllm_omni.diffusion.models.regenerate_ic.pipeline import RegenerateH3Pipeline
 from vllm_omni.diffusion.registry import DiffusionModelRegistry
 from vllm_omni.errors import OmniClientError
@@ -109,6 +109,7 @@ def test_ic_model_id_loads_source_video_refiner():
 
 def test_ic_defaults_and_fixed_sampler(adapter):
     defaults = get_video_generation_defaults("RegenerateH3Pipeline")
+    assert resolve_ic_output_size({}) == (2560, 1440)
     assert (defaults.width, defaults.height, defaults.num_inference_steps) == (1344, 768, 3)
     assert adapter.check_request(_sampling()) == 3
     for key, value in [("sigmas", [1.0, 0.0]), ("guidance_scale", 2.0), ("num_inference_steps", 5)]:
@@ -165,7 +166,9 @@ def test_ic_denoise_preserves_reference_and_uses_clean_audio_with_next_sigma(pip
     pipeline.partition = "ref2va"
     pipeline._validate_refine_token_budget = lambda **kwargs: None
     source = replace(_draft_conditioning(), task="ref2va", num_frames=124)
-    context = pipeline._prepare_refinement_inputs(source, _sampling(), num_steps=3, output_size=IC_DEFAULT_OUTPUT_SIZE)
+    context = pipeline._prepare_refinement_inputs(
+        source, _sampling(), num_steps=3, output_size=resolve_ic_output_size({})
+    )
     kwargs = pipeline._denoise_kwargs(context)
     kwargs.update(latent_h=8, latent_w=12)
     built = pipeline._build_denoise_inputs(

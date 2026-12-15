@@ -6,24 +6,24 @@ import json
 from collections.abc import Mapping
 from pathlib import Path
 
+from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 from vllm_omni.errors import OmniClientError
 
 IC_MODEL_ID = "Efficient-Large-Model/Open-H3-Regenerate-2K-IC"
 IC_REVISION = "54a7104b204fb46486cf85c2f600942118186d57"
 
-IC_DEFAULT_OUTPUT_SIZE = (2560, 1440)
-IC_OUTPUT_SIZES = {"2560x1440": IC_DEFAULT_OUTPUT_SIZE, "1920x1080": (1920, 1080), "3840x2160": (3840, 2160)}
-
 
 def resolve_ic_output_size(extra: Mapping[str, object]) -> tuple[int, int]:
     if "latent_upscale" in extra:
         raise OmniClientError("Set output_size to select the IC output dimensions.")
+    sizes = get_diffusion_model_metadata("RegenerateH3Pipeline").refinement_output_sizes
     size = extra.get("output_size")
     if size is None:
-        return IC_DEFAULT_OUTPUT_SIZE
-    if not isinstance(size, str) or size not in IC_OUTPUT_SIZES:
-        raise OmniClientError(f"IC output_size must be one of {', '.join(IC_OUTPUT_SIZES)}.")
-    return IC_OUTPUT_SIZES[size]
+        size = sizes[0]
+    if not isinstance(size, str) or size not in sizes:
+        raise OmniClientError(f"IC output_size must be one of {', '.join(sizes)}.")
+    width, height = size.split("x")
+    return int(width), int(height)
 
 
 def is_regenerate_ic_model(model: str) -> bool:

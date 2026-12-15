@@ -3,8 +3,6 @@
 
 from dataclasses import dataclass
 
-from vllm_omni.diffusion.models.regenerate_ic.config import IC_OUTPUT_SIZES
-
 
 @dataclass(frozen=True)
 class DiffusionModelMetadata:
@@ -145,7 +143,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     "RegenerateH3Pipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,
         max_multimodal_image_inputs=0,
-        refinement_output_sizes=tuple(IC_OUTPUT_SIZES),
+        refinement_output_sizes=("2560x1440", "1920x1080", "3840x2160"),
         final_output_type="video",
         attention_mask_free=True,
     ),
