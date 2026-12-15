@@ -2,15 +2,25 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Request-local cache validation and upstream streaming parity."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
+import benchmarks.diffusion.abot_fantasydecoder as bench_mod
+from benchmarks.diffusion.abot_fantasydecoder import (
+    internal_groups,
+    make_wan_stats,
+    parse_arrivals,
+    prepare_wan_chunk,
+    resolve_arrivals,
+)
+from vllm_omni.diffusion.distributed.autoencoders.streaming_decode import StreamingDecodeState
 from vllm_omni.diffusion.models.abot_world.fantasydecoder import (
     FantasyStreamingDecoder,
     FlashDecoder,
     FlashDecoderConfig,
 )
-from vllm_omni.diffusion.distributed.autoencoders.streaming_decode import StreamingDecodeState
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -159,6 +169,115 @@ def test_decode_emits_partial_group_within_call(decoder):
     assert video.shape == (1, 3, 13, 16, 16)
     torch.testing.assert_close(video, expected)
     assert state.frames_decoded == 4 and state.chunks_decoded == 1
+
+
+def test_live_iris_arrivals_4_3_cadence(decoder):
+    """Live Iris arrivals [4, 3] emit 13 then 12 frames via internal groups [3, 1, 3]."""
+    z = torch.randn(1, 48, 7, 2, 3, generator=torch.Generator().manual_seed(43))
+    live_state = decoder.new_decode_state("live-iris")
+    arrivals = resolve_arrivals(z.shape[2], group_size=decoder.group_size)
+    assert arrivals == [4, 3]
+    assert internal_groups(arrivals, decoder.group_size) == [3, 1, 3]
+
+    first, second = z.split(arrivals, dim=2)
+    out_first = decoder.decode_chunk(first, live_state)
+    assert out_first.shape == (1, 3, 13, 32, 48)
+    assert live_state.frames_decoded == 4 and live_state.chunks_decoded == 1
+
+    out_second = decoder.decode_chunk(second, live_state)
+    assert out_second.shape == (1, 3, 12, 32, 48)
+    assert live_state.frames_decoded == 7 and live_state.chunks_decoded == 2
+    live_video = torch.cat((out_first, out_second), dim=2)
+
+    # Immediate [4, 3] must be bit-identical to explicit [3, 1, 3] sequential groups.
+    seq_state = decoder.new_decode_state("explicit-3-1-3")
+    seq_video = torch.cat([decoder.decode_chunk(g, seq_state) for g in z.split((3, 1, 3), dim=2)], dim=2)
+    torch.testing.assert_close(live_video, seq_video, rtol=0, atol=0)
+
+    # Compared against aligned [3, 3, 1], frames 0..8 match exactly while frames 9+ differ
+    # because noncausal attention within group 2 sees [L3] vs [L3, L4, L5].
+    aligned_state = decoder.new_decode_state("aligned-3-3-1")
+    aligned_video = torch.cat([decoder.decode_chunk(g, aligned_state) for g in z.split((3, 3, 1), dim=2)], dim=2)
+    torch.testing.assert_close(live_video[:, :, :9], aligned_video[:, :, :9], rtol=0, atol=0)
+    assert (live_video[:, :, 9:] - aligned_video[:, :, 9:]).abs().max().item() > 1e-2
+
+
+def test_benchmark_resolve_arrivals():
+    assert resolve_arrivals(7, group_size=3) == [4, 3]
+    assert resolve_arrivals(25, group_size=3) == [4, 3, 3, 3, 3, 3, 3, 3]
+    assert resolve_arrivals(6, group_size=3) == [3, 3]
+    assert resolve_arrivals(7, group_size=3, aligned_groups=True) == [3, 3, 1]
+    assert resolve_arrivals(7, group_size=3, arrivals=parse_arrivals("3,3,1")) == [3, 3, 1]
+    assert internal_groups([4, 3], 3) == [3, 1, 3]
+    with pytest.raises(ValueError, match="at least two arrivals"):
+        resolve_arrivals(4, group_size=3)
+    with pytest.raises(ValueError, match="sum to"):
+        resolve_arrivals(7, group_size=3, arrivals=[4, 4])
+
+
+def test_benchmark_wan_preprocessing_retains_captured_dtype(monkeypatch, tmp_path):
+    """load_decoder('wan') must denormalize in captured latent dtype before casting to target dtype."""
+    gen = torch.Generator().manual_seed(123)
+    z_fp32 = torch.randn(1, 48, 7, 2, 3, generator=gen, dtype=torch.float32)
+    mean_vals = torch.randn(48, generator=gen, dtype=torch.float32).tolist()
+    std_vals = (torch.rand(48, generator=gen, dtype=torch.float32) + 0.5).tolist()
+
+    # Exact formula from ABotWorldCausalPipeline._vae_latent_stats + _decode_realtime_chunk:
+    mean_fp32 = torch.as_tensor(mean_vals, dtype=torch.float32).view(1, -1, 1, 1, 1)
+    std_fp32 = torch.as_tensor(std_vals, dtype=torch.float32).view(1, -1, 1, 1, 1)
+    expected_input = (z_fp32 * std_fp32 + mean_fp32).to(dtype=torch.bfloat16)
+
+    stats = make_wan_stats(mean_vals, std_vals, device=z_fp32.device, dtype=z_fp32.dtype)
+    assert torch.equal(prepare_wan_chunk(z_fp32, stats, torch.bfloat16), expected_input)
+
+    # Verify load_decoder('wan') hands the exact same tensor to WanStreamingDecoder.decode_chunk.
+    received: list[torch.Tensor] = []
+
+    class FakeWanVAE:
+        def __init__(self):
+            self.config = SimpleNamespace(latents_mean=mean_vals, latents_std=std_vals)
+
+        def eval(self):
+            return self
+
+        def to(self, device, dtype):
+            return self
+
+    class FakeWanStreamingDecoder:
+        def __init__(self, vae):
+            self.vae = vae
+
+        def new_decode_state(self, session_id):
+            return StreamingDecodeState(session_id)
+
+        def decode_chunk(self, latent, state):
+            received.append(latent.clone())
+            return torch.zeros(1, 3, 1, 16, 16)
+
+    import vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan as wan_mod
+    import vllm_omni.diffusion.distributed.autoencoders.wan_streaming_decode as wan_stream_mod
+
+    monkeypatch.setattr(wan_mod.OmniAutoencoderKLWan, "from_wan22_state_dict", staticmethod(lambda _: FakeWanVAE()))
+    monkeypatch.setattr(wan_stream_mod, "WanStreamingDecoder", FakeWanStreamingDecoder)
+    ckpt = tmp_path / "wan.pth"
+    torch.save({}, ckpt)
+
+    args = SimpleNamespace(wan_checkpoint=ckpt)
+    start, budget = bench_mod.load_decoder(
+        "wan", args, torch.bfloat16, torch.device("cpu"), (2, 3), latent_dtype=z_fp32.dtype
+    )
+    assert budget is None
+    decode, _ = start()
+    decode(z_fp32)
+    assert len(received) == 1
+    assert received[0].dtype == torch.bfloat16
+    assert torch.equal(received[0], expected_input)
+
+    # Casting to BF16 before multiply/add produces ULP drift on the same tensor.
+    wrong_stats = make_wan_stats(mean_vals, std_vals, device=z_fp32.device, dtype=torch.bfloat16)
+    assert wrong_stats is not None
+    wrong_input = z_fp32.to(torch.bfloat16) * wrong_stats[1] + wrong_stats[0]
+    assert not torch.equal(wrong_input, expected_input)
 
 
 @pytest.mark.parametrize("overrides", [{"latent_channels": 16}, {"temporal_layout": "h3"}])

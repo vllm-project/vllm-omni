@@ -106,8 +106,11 @@ Save one clip's normalized latent stream as a floating-point PyTorch tensor of
 shape `[1,48,T,H,W]` in `iris-latents.pt`. Concatenate the generator outputs in
 time order and include the opening image latent exactly once. The released
 checkpoint uses groups of three latents with noncausal attention within a
-group. For arrivals of four then three latents, replay groups the seven saved
-latents as **3, 3, 1**, yielding **9, 12, 4** RGB frames.
+group. By default, replay matches live Iris serving arrivals (`[4, 3, ...]` when
+`(T - 1) % 3 == 0`): for seven saved latents, arrivals of **4, 3** decode
+internally as groups **3, 1, 3**, yielding **13, 12** RGB frames. Pass
+`--aligned-groups` (or `--arrivals 3,3,1`) to replay checkpoint-aligned groups
+instead.
 
 ```bash
 python -m benchmarks.diffusion.abot_fantasydecoder \
@@ -116,18 +119,21 @@ python -m benchmarks.diffusion.abot_fantasydecoder \
   --output iris-decoder.json
 ```
 
-Both decoders replay the same GPU-resident latents in checkpoint-sized groups.
-Each pass starts a fresh cache. FantasyDecoder takes normalized latents directly.
-The full Wan decoder applies the Wan channel mean and standard deviation once.
+Both decoders replay the same GPU-resident latents across the same arrival
+boundaries. Each pass starts a fresh cache. FantasyDecoder casts normalized
+latents to `--dtype` directly. The full Wan decoder retains the captured latent
+dtype while applying the Wan channel standard deviation and mean once, then
+casts to `--dtype`, matching `ABotWorldCausalPipeline._decode_realtime_chunk`.
 
-The JSON records input hashes, group sizes, per-group session cache bytes,
+The JSON records input hashes, `latent_dtype`, `arrival_sizes`, internal
+`latent_groups`, per-arrival output frame counts and session cache bytes,
 FantasyDecoder's declared cache budget, and peak allocated and reserved device
 memory including resident weights and inputs. Warm decode FPS divides the RGB
 frame count by the median synchronized rollout time. Timing excludes warmup,
 model loading, host transfers, generation and video encoding. Per-frame MAE,
 maximum absolute error, MSE and PSNR use float RGB in [-1,1] and a PSNR peak
 of 2. Boundary entries compare the RGB change from the preceding frame to
-the first frame of each new group, using a peak of 4. Frame indices start at
+the first frame of each new arrival, using a peak of 4. Frame indices start at
 zero, and exact matches have PSNR `"inf"`. The Wan comparison measures decoder disagreement on this
 clip. Ground-truth reconstruction quality and end-to-end serving FPS require
 separate measurements.
@@ -328,6 +334,7 @@ your cluster scheduler first. The benchmark does not select or reserve a GPU.
 export ABOT_MODEL=/path/to/ABot-World-0-5B-LF
 export ABOT_IMAGE=/path/to/image.jpg
 export ABOT_RESULTS=/path/to/new-evidence-directory
+export PYTHONPATH="$PWD"
 for vae in wan taew2_2; do
   for phase in stepwise offline; do
     python -m benchmarks.diffusion.abot_review_evidence \

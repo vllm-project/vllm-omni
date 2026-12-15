@@ -294,6 +294,37 @@ def test_decode_failure_releases_partial_session_cache(backend) -> None:
     assert state.nbytes() == 0
 
 
+def test_fantasydecoder_benchmark_wan_preprocessing_matches_pipeline() -> None:
+    """Replay Wan preprocessing must hand the exact same BF16 tensor to the decoder as serving."""
+    from benchmarks.diffusion.abot_fantasydecoder import make_wan_stats, prepare_wan_chunk
+
+    gen = torch.Generator().manual_seed(123)
+    z_fp32 = torch.randn(1, 48, 7, 2, 3, generator=gen, dtype=torch.float32)
+    mean_vals = torch.randn(48, generator=gen, dtype=torch.float32).tolist()
+    std_vals = (torch.rand(48, generator=gen, dtype=torch.float32) + 0.5).tolist()
+
+    captured: list[torch.Tensor] = []
+
+    class CaptureDecoder:
+        def decode_chunk(self, latent, cache):
+            captured.append(latent.clone())
+            return torch.zeros(1, 3, 1, 16, 16)
+
+    pipeline = _bare_pipeline(
+        _streaming_decoder=CaptureDecoder(),
+        _vae_backend="wan",
+        vae=SimpleNamespace(dtype=torch.bfloat16),
+        vae_encoder=SimpleNamespace(config=SimpleNamespace(latents_mean=mean_vals, latents_std=std_vals)),
+    )
+    ABotWorldCausalPipeline._decode_realtime_chunk(pipeline, z_fp32, StreamingDecodeState("capture"))
+    assert len(captured) == 1
+    assert captured[0].dtype == torch.bfloat16
+
+    stats = make_wan_stats(mean_vals, std_vals, device=z_fp32.device, dtype=z_fp32.dtype)
+    bench_input = prepare_wan_chunk(z_fp32, stats, torch.bfloat16)
+    assert torch.equal(bench_input, captured[0])
+
+
 def test_session_close_releases_decode_state_without_touching_other_session() -> None:
     a = TAEW2DecodeState("a", memory=[torch.ones(2)], frames_decoded=3)
     b = TAEW2DecodeState("b", memory=[torch.ones(2)], frames_decoded=3)
