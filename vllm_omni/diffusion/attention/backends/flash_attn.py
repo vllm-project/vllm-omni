@@ -1787,8 +1787,10 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
 
         Same numerical contract as the varlen path: the padding document is a
         strict suffix, so dropping it from K/V is identical to masking it out.
-        Query keeps full length; outputs on padding rows are never consumed
-        downstream. Returns None when the packed contract does not hold.
+        Query is also sliced to the valid prefix for laser attention when at
+        least 512 suffix padding tokens can be dropped, then zero-padded back
+        to full length; outputs on padding rows are never consumed downstream.
+        Returns None when the packed contract does not hold.
 
         Used when MINDIE_SD_FA_TYPE=ascend_laser_attention: the TND varlen op
         cannot honor the env-selected op type, while attention_forward can.
@@ -1804,8 +1806,8 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         resolved = self._resolve_packed_seq_npu(query, key, extra, query_ranges)
         if resolved is None:
             return None
-        _, seq_k = resolved
-        used_k = seq_k[0]  # real document length (first cumulative end)
+        seq_q, seq_k = resolved
+        used_q, used_k = seq_q[0], seq_k[0]
 
         from mindiesd import attention_forward
 
@@ -1813,6 +1815,16 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         # selects the op-internal layout and laser only supports BNSD, so do
         # NOT forward the model's qkv_layout ("BSND" for MiniMax-H3) here.
         layout = "BNSD"
+        orig_q_len = query.shape[1]
+        slice_q = (
+            os.environ.get("MINDIE_SD_FA_TYPE") == "ascend_laser_attention"
+            and query_ranges is None
+            and used_q == used_k
+            and used_k >= 4000
+            and orig_q_len - used_k >= 512
+        )
+        if slice_q:
+            query = query[:, :used_k]
         key = key[:, :used_k]
         value = value[:, :used_k]
 
@@ -1833,7 +1845,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         def _postprocess(out: torch.Tensor) -> torch.Tensor:
             return out * input_scale if preserve_input_range else out
 
-        return _postprocess(
+        out = _postprocess(
             attention_forward(
                 query,
                 key,
@@ -1845,3 +1857,9 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
                 scale=scale,
             )
         )
+        if slice_q:
+            padded = out.new_empty((out.shape[0], orig_q_len, out.shape[2], out.shape[3]))
+            padded[:, :used_k].copy_(out)
+            padded[:, used_k:].zero_()
+            return padded
+        return out
