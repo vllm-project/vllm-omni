@@ -78,6 +78,7 @@ def _session_action_capture(value: object) -> bool:
 class DuplexOverlapPolicy(str, Enum):
     LISTEN_ONLY = "listen_only"
     BARGE_IN_ON_SPEECH = "barge_in_on_speech"
+    TURN_CONTROLLER = "turn_controller"
 
 
 class DuplexPlaybackCommitPolicy(str, Enum):
@@ -94,6 +95,7 @@ class DuplexSessionState(str, Enum):
 class DuplexTurnState(str, Enum):
     IDLE = "idle"
     USER_SPEAKING = "user_speaking"
+    EAGER_DRAFTING = "eager_drafting"
     USER_COMMITTED = "user_committed"
     ASSISTANT_GENERATING = "assistant_generating"
     ASSISTANT_PLAYING = "assistant_playing"
@@ -102,7 +104,11 @@ class DuplexTurnState(str, Enum):
 
 class DuplexTurnEventType(str, Enum):
     USER_STARTED = "user_started"
+    EAGER_END = "eager_end"
+    USER_RESUMED = "user_resumed"
     USER_COMMITTED = "user_committed"
+    BACKCHANNEL = "backchannel"
+    THIRD_PARTY = "third_party"
     ASSISTANT_STARTED = "assistant_started"
     ASSISTANT_DONE = "assistant_done"
     BARGE_IN = "barge_in"
@@ -735,13 +741,15 @@ class DuplexSessionConfig:
             extra_body["realtime_input_audio_noise_reduction"] = dict(audio_noise_reduction)
         if isinstance(audio_config, dict):
             extra_body["realtime_audio"] = dict(audio_config)
+        else:
+            extra_body.pop("realtime_audio", None)
         if isinstance(payload.get("tracing"), str | dict):
             extra_body["realtime_tracing"] = payload["tracing"]
         if isinstance(payload.get("turn_detection"), dict):
             extra_body["realtime_turn_detection"] = dict(cast("Mapping[str, object]", payload["turn_detection"]))
         elif "turn_detection" in payload and payload.get("turn_detection") is None:
             extra_body["realtime_turn_detection"] = None
-        extra_body.setdefault("realtime_output_audio_format", defaults.output_audio_format)
+        extra_body["realtime_output_audio_format"] = defaults.output_audio_format
         voice = payload.get("voice")
         if not isinstance(voice, str) and isinstance(audio_output, dict):
             voice = audio_output.get("voice")
@@ -873,6 +881,7 @@ class DuplexSessionConfig:
         response_format, _ = parse_realtime_audio_format(response_format)
         if isinstance(response_format, str) and response_format.lower() in REALTIME_OUTPUT_AUDIO_FORMATS:
             self.response_format = duplex_response_format(response_format)
+            self.extra_body["realtime_output_audio_format"] = response_format.lower()
         if isinstance(payload.get("temperature"), int | float):
             self.temperature = float(payload["temperature"])
         if "action_capture" in payload:
@@ -954,8 +963,10 @@ class DuplexSessionConfig:
                         param=key,
                     )
         if isinstance(payload.get("extra_body"), dict):
-            self.extra_body.update(payload["extra_body"])
             extra = payload["extra_body"]
+            self.extra_body.update(
+                (k, v) for k, v in extra.items() if k not in ("realtime_audio", "realtime_output_audio_format")
+            )
             if isinstance(extra.get("overlap_policy"), str):
                 self.overlap_policy = self._normalize_overlap_policy(str(extra["overlap_policy"]))
             if isinstance(extra.get("playback_commit_policy"), str):

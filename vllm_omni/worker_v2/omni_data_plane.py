@@ -155,7 +155,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         )
         self._native_resumable = uses_native_qwen3_omni_resumable(model_config)
         spec_config = getattr(vllm_config, "speculative_config", None)
-        self.uses_dflash = spec_config is not None and spec_config.use_dflash()
+        self.uses_dflash = spec_config is not None and spec_config.method == "dflash"
         self._pending_streaming_prefills: dict[str, Any] = {}
         self._paused_chunk_receivers: set[str] = set()
         self._chunk_receiver_handles: dict[str, Any] = {}
@@ -402,6 +402,25 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 resumable=bool(getattr(request_data, "resumable", False)),
                 segment_generation=segment_generation,
             )
+
+    def reset_request_checkpoint(self, req_id: str, target_tokens: int) -> None:
+        """Align native resumable tracking after a hybrid checkpoint rollback.
+
+        Drops any uncommitted draft payloads for ``req_id`` and rewinds
+        ``num_computed_tokens`` to ``target_tokens`` so subsequent prefills
+        continue cleanly from the restored boundary.
+        """
+        with self._native_output_lock:
+            pending = self._uncommitted_payloads.get(req_id)
+            if pending is not None:
+                while pending:
+                    pending.popleft()
+                    self._release_output_reservation(req_id)
+            self._native_terminal_pending.discard(req_id)
+            state = self._native_requests.get(req_id)
+            if state is not None:
+                state.num_computed_tokens = int(target_tokens)
+                state.output_token_ids.clear()
 
     def commit_resumable_outputs(self, commits: list[OmniChunkCommit]) -> None:
         """Deliver pending spans in scheduler order, before registering the next prompt."""
