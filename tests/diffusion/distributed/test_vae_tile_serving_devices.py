@@ -65,7 +65,11 @@ def test_image_tile_serving(batch_size: int, graph: bool, step_execution: bool):
     worker.rank = 0
     worker.device = device
     worker.od_config = SimpleNamespace(
-        vae_use_tiling=True, vae_tile_batch_size=batch_size, vae_tile_graph=graph, step_execution=step_execution
+        vae_use_tiling=True,
+        vae_tile_batch_size=batch_size,
+        vae_tile_graph=graph,
+        step_execution=step_execution,
+        additional_config={"diffusion_kv_profile_height": 16, "diffusion_kv_profile_width": 16},
     )
     worker.model_runner = SimpleNamespace(
         pipeline=SimpleNamespace(vae=vae, vae_autocast_dtype=torch.float16 if mixed else None)

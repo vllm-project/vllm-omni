@@ -51,6 +51,11 @@ Add `--vae-tile-graph` to request replay on supported backends. These options
 increase startup work and can increase peak memory. Compare warm requests at
 your target resolution. Defaults keep the original execution path.
 
+The default tile profile covers 1024×1024 images. For a different target size,
+set both `diffusion_kv_profile_height` and `diffusion_kv_profile_width` in the
+diffusion stage's `additional_config` in pixels. Edge tile shapes affect graph
+reuse. Unmatched shapes can run eagerly.
+
 ## Hardware Support
 
 ## GPU

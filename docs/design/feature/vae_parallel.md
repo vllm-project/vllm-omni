@@ -462,6 +462,11 @@ prepares FP32 conditioning images and FP32 request-mode decoder inputs. Step
 execution restores BF16 latents after each scheduler step, so the worker prepares
 BF16 decoder inputs in that mode. Preparation leaves the request tensors unchanged.
 
+The default profile matches Hunyuan's 1024×1024 image, including partial edge
+tiles. A configured profile height and width take precedence over a maximum image
+size hint. The worker converts pixel dimensions to latent dimensions using the
+VAE spatial compression factor. Other shapes can fall back to eager execution.
+
 For distributed execution, `exec_many` receives only the tiles assigned to the local rank.
 A batch contains compatible tiles from one request and one operation. Edge tiles and
 short final batches keep their actual shapes. The encoder restores the single image's

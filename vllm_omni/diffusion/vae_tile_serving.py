@@ -50,25 +50,19 @@ def _latent_channels(vae: DistributedAutoencoderKLHunyuan) -> int:
 
 
 def _example_latent_hw(od_config: Any, vae: DistributedAutoencoderKLHunyuan) -> tuple[int, int]:
-    """Pick a bounded latent H×W for preparation examples."""
+    """Convert the pixel profile or Hunyuan's default 1024×1024 image to latent dimensions."""
     additional = getattr(od_config, "additional_config", None) or {}
+    ffactor = vae.config.ffactor_spatial
     if isinstance(additional, dict):
         h = additional.get("diffusion_kv_profile_height")
         w = additional.get("diffusion_kv_profile_width")
         if isinstance(h, int) and isinstance(w, int) and h > 0 and w > 0:
-            ffactor = int(getattr(getattr(vae, "config", None), "ffactor_spatial", 16) or 16)
-            if h >= 64 and w >= 64:
-                return max(1, h // ffactor), max(1, w // ffactor)
-            return h, w
+            return max(1, h // ffactor), max(1, w // ffactor)
 
     max_px = getattr(od_config, "max_generated_image_size", None)
-    ffactor = int(getattr(getattr(vae, "config", None), "ffactor_spatial", 16) or 16)
-    if isinstance(max_px, int) and max_px > 0:
-        side = max(1, max_px // ffactor)
-        return side, side
-
-    tile = int(getattr(vae, "tile_latent_min_size", 8) or 8)
-    return tile * 2, tile * 2
+    side_px = max_px if isinstance(max_px, int) and max_px > 0 else 1024
+    side = max(1, side_px // ffactor)
+    return side, side
 
 
 def build_hunyuan_example_tiles(
@@ -214,8 +208,6 @@ def setup_hunyuan_vae_tile_runner(worker: Any) -> dict[str, Any] | None:
             encode = runner.contract.operation == "encode"
             input_dtype = None
             if runner.contract.autocast_dtype is not None:
-                # Images and request-mode scheduler outputs are FP32. The step
-                # scheduler restores the original BF16 latent after every step.
                 step_decode = not encode and getattr(od_config, "step_execution", False)
                 input_dtype = torch.bfloat16 if step_decode else torch.float32
             examples = partial(

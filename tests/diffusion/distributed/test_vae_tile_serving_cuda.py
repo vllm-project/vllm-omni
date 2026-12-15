@@ -63,6 +63,7 @@ def test_setup_hunyuan_vae_tile_runner_cuda(batch_size: int, graph: bool, mocker
         vae_use_tiling=True,
         vae_tile_batch_size=batch_size,
         vae_tile_graph=graph,
+        additional_config={"diffusion_kv_profile_height": 16, "diffusion_kv_profile_width": 16},
     )
     worker.model_runner = mocker.Mock(pipeline=SimpleNamespace(vae=vae))
     mocker.patch(

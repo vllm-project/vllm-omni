@@ -317,10 +317,35 @@ def image_vae(mocker: MockerFixture):
 def _image_worker(vae, mocker, k=3):
     worker = DiffusionWorker.__new__(DiffusionWorker)
     worker.rank = 0
-    worker.od_config = OmniDiffusionConfig(model="x", vae_use_tiling=True, vae_tile_batch_size=k)
+    worker.od_config = OmniDiffusionConfig(
+        model="x",
+        vae_use_tiling=True,
+        vae_tile_batch_size=k,
+        additional_config={"diffusion_kv_profile_height": 16, "diffusion_kv_profile_width": 16},
+    )
     worker.model_runner = SimpleNamespace(pipeline=SimpleNamespace(vae=vae))
     mocker.patch("vllm_omni.diffusion.vae_tile_serving.current_omni_platform.get_free_memory", return_value=10**12)
     return worker
+
+
+@pytest.mark.parametrize("operation", ["encode", "decode"])
+@pytest.mark.parametrize("height,width", [(1024, 1024), (768, 1024)])
+def test_hunyuan_prepared_tiles_match_request_geometry(image_vae, operation, height, width):
+    vae = image_vae
+    vae.register_to_config(ffactor_spatial=16)
+    vae.ffactor_spatial = 16
+    vae.tile_sample_min_size = 384
+    vae.tile_latent_min_size = 24
+    config = {}
+    if height != 1024:
+        config = {"diffusion_kv_profile_height": height, "diffusion_kv_profile_width": width}
+    od = SimpleNamespace(additional_config=config)
+    prepared = build_hunyuan_example_tiles(vae, od, device=torch.device("cpu"), operation=operation)[0]
+    if operation == "encode":
+        requested, _ = vae.encode_tile_split(torch.zeros(1, 3, 1, height, width))
+    else:
+        requested, _ = vae.tile_split(torch.zeros(1, 16, 1, height // 16, width // 16))
+    assert [t.tensor.shape for t in prepared] == [t.tensor.shape for t in requested]
 
 
 @pytest.mark.parametrize(
