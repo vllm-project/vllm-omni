@@ -134,6 +134,27 @@ def test_tool_response_injection_frames_are_suppressed():
     assert encoded[-1].tolist() == [6] * 1764 + [9] * 1764
 
 
+def test_native_eos_after_listening_pads_subtracts_only_codec_warmup():
+    projector = _projector(lambda *_: "audio")
+    projector._decode = lambda _token_ids: "Hi."
+
+    for token in (12, 12, 42, 1):
+        list(projector.project_output(_stage0_output(text_token=token)))
+
+    quiet = list(projector.project_output(_audio_output([0.000025] * 3)))
+    assert not any(event.get("end_of_turn") for event in quiet)
+    state = projector._requests["req-0"]
+    assert state.pending_speech_end_frames == [4]
+    assert state.first_speech_text_frame == 3
+    assert state.speech_started_frame is None
+
+    speech = list(projector.project_output(_audio_output([0.1] * 2)))
+    assert any(event.get("end_of_turn") for event in speech)
+    state = projector._requests["req-0"]
+    assert state.pending_speech_end_frames == []
+    assert state.speech_started_frame == 4
+
+
 def test_native_eos_waits_for_rendered_speech_after_codec_warmup_silence():
     projector = _projector(lambda *_: "audio")
     projector._decode = lambda _token_ids: "Hi."
