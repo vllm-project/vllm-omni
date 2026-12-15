@@ -1832,12 +1832,24 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
     ) -> torch.Tensor | None:
         """Direct Ascend LaserAttention fast path using reusable padded BNSD buffers.
 
-        Eliminates 4x full-tensor scaling, 3x per-call ``torch.cat`` padding
-        allocations, and redundant ``fp32 -> fp16 -> bf16`` double-casting on
-        the LaserAttention output while preserving exact numerical semantics.
+        Eliminates per-call ``torch.cat`` 256-alignment padding allocations and
+        intermediate scaled Q/K/V allocations by writing scaled/transposed Q/K/V
+        directly into reusable 256-aligned BNSD scratch buffers before invoking
+        ``mindiesd.layers._custom_ops.laser_attention``.
+
+        When ``query``/``key`` are BF16 and ``value`` is FP16, the Ascend
+        LaserAttention custom op returns BF16 directly (matching
+        ``AscendLaserAttention.la_postprocess_output`` where
+        ``dtype == attention_out.dtype`` skips the FP16 cast). If the op ever
+        returns a different dtype, this helper preserves the original
+        ``to(float16).to(query.dtype)`` cast ordering before post-scaling.
+
         Returns ``None`` to fall back to ``mindiesd.attention_forward`` whenever
-        shapes/dtypes or custom ops do not match.
+        LaserAttention is not selected, the platform is A5, shapes/dtypes do not
+        match, or no padding/scaling work would be saved.
         """
+        if os.environ.get("MINDIE_SD_FA_TYPE", "") != "ascend_laser_attention":
+            return None
         if (
             query.ndim != 4
             or query.shape[0] != 1
@@ -1847,13 +1859,31 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             or key.shape != value.shape
         ):
             return None
-        try:
-            from mindiesd.layers._custom_ops import ops as mindie_ops
-        except Exception:
-            return None
 
         batch, seq_q, num_heads, head_dim = query.shape
         seq_k = key.shape[1]
+        # Match AscendLaserAttention.is_supported_shape: self-attn >= 4000,
+        # cross-attn in [118404, 119056].
+        if seq_q == seq_k:
+            if seq_q < 4000:
+                return None
+        elif not (118404 <= seq_q <= 119056 and 118404 <= seq_k <= 119056):
+            return None
+
+        # Only enter the reusable-buffer path when it avoids scaling copies or
+        # 256-alignment padding allocations; otherwise mindiesd's direct view is
+        # already zero-pad and avoids an extra buffer copy.
+        if input_scale <= 1.0 and seq_q % 256 == 0 and seq_k % 256 == 0:
+            return None
+
+        try:
+            from mindiesd.layers import _custom_ops as mindie_ops
+            from mindiesd.utils.get_platform import is_a5_device
+        except Exception:
+            return None
+        if is_a5_device():
+            return None
+
         seq_pad = ((max(seq_q, seq_k) + 255) // 256) * 256
         inv_scale = 1.0 / input_scale
 
@@ -1892,7 +1922,8 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             k_buf[:, :, :seq_k, :].copy_(k_t)
             v_buf[:, :, :seq_k, :].copy_(v_t.to(torch.float16))
 
-        _, out_fp32 = mindie_ops.laser_attention(
+        pre_tokens = 2147483647 if (seq_k % 256 == 0) else (((seq_k // 256) + 1) * 256 - seq_k)
+        _, out_raw = mindie_ops.laser_attention(
             q_buf,
             k_buf,
             v_buf,
@@ -1902,12 +1933,13 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             scale,
             num_heads,
             "BNSD",
+            1.0,
+            pre_tokens,
             1,
-            2147483647,
-            2147483647,
             True,
         )
-        out_slice = out_fp32[:, :, :seq_q, :]
-        if input_scale > 1.0:
-            out_slice = out_slice * input_scale
-        return out_slice.transpose(1, 2).to(query.dtype).contiguous()
+        out_slice = out_raw[:, :, :seq_q, :]
+        if out_slice.dtype != query.dtype:
+            out_slice = out_slice.to(torch.float16).to(query.dtype)
+        out = out_slice.transpose(1, 2).contiguous()
+        return out * input_scale if input_scale > 1.0 else out
