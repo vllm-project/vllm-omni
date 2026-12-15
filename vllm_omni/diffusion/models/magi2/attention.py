@@ -6,9 +6,12 @@
 
 from __future__ import annotations
 
+import logging
+import os
 from dataclasses import dataclass
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
@@ -20,6 +23,20 @@ from .parallel import (
     scatter_heads_gather_seqlen,
     scatter_seqlen_gather_heads,
 )
+
+logger = logging.getLogger(__name__)
+
+# Overlap the QKV pre all-to-all with attention by splitting the Ulysses
+# head exchange into ``chunks`` groups on a side stream. Disabled by default
+# (0/1 = off). Only the forward (pre) exchange is overlapped; ``post`` stays a
+# single collective because its per-peer slice is below the ~3 MiB crossover
+# where HCCL's fixed per-collective cost stops dominating.
+_MAGI2_OVERLAP_CHUNKS_ENV = "MAGI2_ULYSSES_OVERLAP_CHUNKS"
+_MAGI2_OVERLAP_CHECK_ENV = "MAGI2_ULYSSES_OVERLAP_CHECK"
+
+_SIDE_STREAMS: dict = {}
+_OVERLAP_VALIDATED: set = set()
+_OVERLAP_BAD_LAYOUTS: set = set()
 
 
 @dataclass(frozen=True)
@@ -74,6 +91,180 @@ def packed_attention_with_sink(
     )
 
 
+def _overlap_chunks_from_env() -> int:
+    raw = os.environ.get(_MAGI2_OVERLAP_CHUNKS_ENV, "").strip()
+    if not raw:
+        return 0
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
+def _exactness_check_from_env() -> bool:
+    return os.environ.get(_MAGI2_OVERLAP_CHECK_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _get_side_stream(device: torch.device):
+    stream = _SIDE_STREAMS.get(device)
+    if stream is None:
+        stream = torch.npu.Stream(device=device)
+        _SIDE_STREAMS[device] = stream
+    return stream
+
+
+def _overlap_layout(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    split_sizes: list[int],
+    group: Magi2ParallelGroup,
+    chunks: int,
+    *,
+    sink: torch.Tensor | None,
+):
+    """Return a cache key for the overlapped path, or None when it does not apply."""
+
+    if chunks <= 1 or group.world_size <= 1:
+        return None
+    if q.device.type != "npu":
+        return None
+    if q.ndim != 3 or k.ndim != 3 or v.ndim != 3:
+        return None
+    if not (q.dtype == k.dtype == v.dtype):
+        return None
+    if not (q.is_contiguous() and k.is_contiguous() and v.is_contiguous()):
+        return None
+    if sink is not None and sink.shape[-1] != q.shape[1]:
+        return None
+    world = group.world_size
+    if len(split_sizes) != world or split_sizes[group.rank] != q.shape[0]:
+        return None
+    if k.shape[0] != q.shape[0] or v.shape[0] != q.shape[0]:
+        return None
+    if k.shape[2] != q.shape[2] or v.shape[2] != q.shape[2]:
+        return None
+    for tensor in (q, k, v):
+        if tensor.shape[1] % (world * chunks):
+            return None
+    return (sum(split_sizes), q.shape[1], k.shape[1], v.shape[1], q.shape[2], q.dtype, chunks, tuple(split_sizes))
+
+
+def _ulysses_packed_attention_plain(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    varlen: VarlenHandler,
+    split_sizes: list[int],
+    *,
+    softcap: float,
+    sink: torch.Tensor | None,
+    group: Magi2ParallelGroup,
+) -> torch.Tensor:
+    """Current synchronous Ulysses path (also the exactness reference)."""
+
+    if group.world_size > 1:
+        q, k, v = scatter_heads_gather_seqlen((q, k, v), split_sizes, group)
+        if sink is not None:
+            if sink.shape[-1] % group.world_size:
+                raise ValueError("attention sink heads must divide across Ulysses ranks")
+            sink = torch.chunk(sink, group.world_size, dim=-1)[group.rank].contiguous()
+    output = packed_attention_with_sink(q, k, v, varlen, softcap=softcap, sink=sink)
+    if group.world_size > 1:
+        output = scatter_seqlen_gather_heads(output.contiguous(), split_sizes, group)
+        assert isinstance(output, torch.Tensor)
+    return output
+
+
+def _ulysses_packed_attention_overlap(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    varlen: VarlenHandler,
+    split_sizes: list[int],
+    *,
+    softcap: float,
+    sink: torch.Tensor | None,
+    group: Magi2ParallelGroup,
+    chunks: int,
+) -> torch.Tensor:
+    """Chunked QKV pre exchange overlapped with attention; single post at the end.
+
+    Mirrors ``scatter_heads_gather_seqlen`` but only for a head sub-range per
+    chunk, keeping Q/K/V fused into one ``all_to_all_single`` per chunk and the
+    uneven sequence ``split_sizes``. The attention output of every chunk keeps
+    the framework's ``[S_total, heads_per_rank, D]`` layout so the existing
+    ``scatter_seqlen_gather_heads`` post exchange stays unchanged.
+    """
+
+    world = group.world_size
+    device = q.device
+    s_rank = q.shape[0]
+    s_total = sum(split_sizes)
+    head_dim = q.shape[2]
+    hq, hk, hv = q.shape[1], k.shape[1], v.shape[1]
+    hpr_q, hpr_k, hpr_v = hq // world, hk // world, hv // world
+    hc_q, hc_k, hc_v = hpr_q // chunks, hpr_k // chunks, hpr_v // chunks
+    fused_hc = hc_q + hc_k + hc_v
+
+    compute = torch.npu.current_stream(device)
+    side = _get_side_stream(device)
+    # Inputs were produced on the compute stream; make the side stream observe them.
+    side.wait_stream(compute)
+
+    outs = [torch.empty((s_total, fused_hc, head_dim), dtype=q.dtype, device=device) for _ in range(chunks)]
+    works: list = []
+    # Keep every fused pre-input alive until the matching async exchange is
+    # waited on; ``permute().reshape()`` + ``torch.cat`` materialises a fresh
+    # buffer per chunk, so the tensor must outlive the in-flight all-to-all.
+    pre_inputs: list[torch.Tensor] = []
+    with torch.npu.stream(side):
+        for c in range(chunks):
+            # Fuse this chunk's Q/K/V head range into one contiguous pre buffer.
+            # ``permute().reshape()`` + ``torch.cat`` is cheaper on NPU than a
+            # strided ``copy_`` into a persistent buffer (which lowers to a slow
+            # ViewCopy), so keep the materialising path.
+            parts = [
+                tensor.view(s_rank, world, hpr, head_dim)[:, :, c * hc : (c + 1) * hc, :]
+                .permute(1, 0, 2, 3)
+                .reshape(world * s_rank, hc, head_dim)
+                for tensor, hpr, hc in ((q, hpr_q, hc_q), (k, hpr_k, hc_k), (v, hpr_v, hc_v))
+            ]
+            fused = torch.cat(parts, dim=1).contiguous()
+            pre_inputs.append(fused)
+            works.append(
+                dist.all_to_all_single(
+                    outs[c],
+                    fused,
+                    output_split_sizes=split_sizes,
+                    input_split_sizes=[s_rank] * world,
+                    group=group.group,
+                    async_op=True,
+                )
+            )
+
+    chunk_outputs: list[torch.Tensor] = []
+    for c in range(chunks):
+        works[c].wait()
+        block = outs[c]
+        # Keep the three cheap slice copies. A single permute-copy to
+        # [3, S_total, hc, D] lowers to a bandwidth-poor Transpose kernel on NPU
+        # (measured ~1 ms/op, ~+90 ms/step), far worse than these slices.
+        q_c = block[:, :hc_q, :].contiguous()
+        k_c = block[:, hc_q : hc_q + hc_k, :].contiguous()
+        v_c = block[:, hc_q + hc_k :, :].contiguous()
+        sink_c = None
+        if sink is not None:
+            base = group.rank * hpr_q
+            sink_c = sink[:, base + c * hc_q : base + (c + 1) * hc_q].contiguous()
+        chunk_outputs.append(packed_attention_with_sink(q_c, k_c, v_c, varlen, softcap=softcap, sink=sink_c))
+
+    # Concatenating the per-chunk outputs restores the plain-Ulysses per-rank
+    # head layout, so the existing (unchunked) post exchange applies as-is.
+    merged = torch.cat(chunk_outputs, dim=1).contiguous()
+    return scatter_seqlen_gather_heads(merged, split_sizes, group)
+
+
 def ulysses_packed_attention_with_sink(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -85,21 +276,45 @@ def ulysses_packed_attention_with_sink(
     sink: torch.Tensor | None = None,
     group: Magi2ParallelGroup | None = None,
 ) -> torch.Tensor:
-    """MAGI-2 attention with overlapping Ulysses CP/head exchange."""
+    """MAGI-2 attention with Ulysses CP/head exchange.
+
+    Set ``MAGI2_ULYSSES_OVERLAP_CHUNKS=N`` (N>1, NPU) to hide the QKV pre
+    all-to-all behind attention; default off keeps the synchronous path.
+    ``MAGI2_ULYSSES_OVERLAP_CHECK=1`` runs the plain path per new shape and
+    falls back for that shape on any mismatch (bit-exact guard).
+    """
 
     group = group or get_magi2_ulysses_group()
     if isinstance(split_sizes, torch.Tensor):
         split_sizes = [int(v) for v in split_sizes.detach().cpu().tolist()]
-    if group.world_size > 1:
-        q, k, v = scatter_heads_gather_seqlen((q, k, v), split_sizes, group)
-        if sink is not None:
-            if sink.shape[-1] % group.world_size:
-                raise ValueError("attention sink heads must divide across Ulysses ranks")
-            sink = torch.chunk(sink, group.world_size, dim=-1)[group.rank].contiguous()
-    output = packed_attention_with_sink(q, k, v, varlen, softcap=softcap, sink=sink)
-    if group.world_size > 1:
-        output = scatter_seqlen_gather_heads(output.contiguous(), split_sizes, group)
-        assert isinstance(output, torch.Tensor)
+
+    chunks = _overlap_chunks_from_env()
+    layout = _overlap_layout(q, k, v, split_sizes, group, chunks, sink=sink)
+
+    def plain() -> torch.Tensor:
+        return _ulysses_packed_attention_plain(
+            q, k, v, varlen, split_sizes, softcap=softcap, sink=sink, group=group
+        )
+
+    if layout is None or layout in _OVERLAP_BAD_LAYOUTS:
+        return plain()
+
+    output = _ulysses_packed_attention_overlap(
+        q, k, v, varlen, split_sizes, softcap=softcap, sink=sink, group=group, chunks=chunks
+    )
+
+    if _exactness_check_from_env() and layout not in _OVERLAP_VALIDATED:
+        _OVERLAP_VALIDATED.add(layout)
+        reference = plain()
+        if not torch.equal(output, reference):
+            _OVERLAP_BAD_LAYOUTS.add(layout)
+            logger.warning(
+                "MAGI-2 Ulysses overlap output differs from plain Ulysses for layout %r; "
+                "disabling overlap for this shape (set %s=0 to silence).",
+                layout,
+                _MAGI2_OVERLAP_CHUNKS_ENV,
+            )
+            return reference
     return output
 
 

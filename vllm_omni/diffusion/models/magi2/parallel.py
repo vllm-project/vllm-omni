@@ -276,16 +276,24 @@ def scatter_heads_gather_seqlen(
         )
 
     fused = torch.cat(reshaped, dim=1).contiguous()
-    output = torch.empty(
-        (sum(split_sizes), fused.shape[1], head_dim),
-        dtype=fused.dtype,
-        device=fused.device,
-    )
+    return exchange_ulysses_heads(fused, local_head_counts, split_sizes, group)
+
+
+def exchange_ulysses_heads(
+    send: torch.Tensor,
+    local_head_counts: list[int],
+    split_sizes: list[int],
+    group: Magi2ParallelGroup,
+) -> list[torch.Tensor]:
+    """Exchange an already rank-major buffer and split the received heads."""
+    if len(split_sizes) != group.world_size or send.shape[0] != group.world_size * split_sizes[group.rank]:
+        raise ValueError("Ulysses split sizes must match the packed send buffer")
+    output = send.new_empty((sum(split_sizes), send.shape[1], send.shape[2]))
     dist.all_to_all_single(
         output,
-        fused,
+        send,
         output_split_sizes=split_sizes,
-        input_split_sizes=[local_tokens] * group.world_size,
+        input_split_sizes=[split_sizes[group.rank]] * group.world_size,
         group=group.group,
     )
     return list(torch.split(output, local_head_counts, dim=1))
