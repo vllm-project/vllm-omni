@@ -113,7 +113,7 @@ The API hook also flags direct writes to the caller's `hf_config` in the
 shared pipeline resolver and its config factory entry points. Make a local
 copy before changing those fields.
 
-`check-vendored-source` checks new Python files under `vllm_omni/` with
+`check-source-provenance` checks new Python files under `vllm_omni/` with
 a `*_vendored.py` name or in a `vendor`, `vendored`, or `*_vendored`
 directory. Record the source and revision in a leading comment or module
 docstring using `Vendored from owner/repo/path/to/file.py @ revision`.

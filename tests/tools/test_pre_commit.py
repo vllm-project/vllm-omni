@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from tools.pre_commit import check_buildkite, check_marks, check_tts_adapter, check_vendored_source, git_baseline
+from tools.pre_commit import check_buildkite, check_marks, check_source_provenance, check_tts_adapter, git_baseline
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -586,4 +586,4 @@ def test_shared_config_is_read_only(tmp_path, monkeypatch, statement, expected):
     ],
 )
 def test_vendored_source_provenance(path, source, expected):
-    assert bool(list(check_vendored_source._findings(path, source.encode()))) is expected
+    assert bool(list(check_source_provenance._findings(path, source.encode()))) is expected

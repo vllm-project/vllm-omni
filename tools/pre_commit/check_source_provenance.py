@@ -37,7 +37,7 @@ def _findings(path: str, source: bytes) -> Iterator[tuple[int, str, str]]:
     first_statement = tree.body[0].lineno if tree.body else len(source.splitlines()) + 1
     leading_comments = "\n".join(source.decode("utf-8-sig").splitlines()[: first_statement - 1])
     if not _PROVENANCE.search(leading_comments) and not _PROVENANCE.search(ast.get_docstring(tree) or ""):
-        yield 1, "vendored-source", "Add a source header: Vendored from <repository>/<source-path> @ <revision>."
+        yield 1, "source-provenance", "Add a source header: Vendored from <repository>/<source-path> @ <revision>."
 
 
 if __name__ == "__main__":

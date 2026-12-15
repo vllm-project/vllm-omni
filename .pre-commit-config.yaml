@@ -163,9 +163,9 @@ repos:
       files: \.(py|pyi|rs|proto|sh)$
       exclude: ^vllm_omni/diffusion/models/sam3d_body/sam_licensed/
 
-    - id: check-vendored-source
-      name: Check vendored Python source provenance
-      entry: python tools/pre_commit/check_vendored_source.py
+    - id: check-source-provenance
+      name: Check source provenance
+      entry: python tools/pre_commit/check_source_provenance.py
       language: python
       types: [python]
       files: ^vllm_omni/
