@@ -444,7 +444,7 @@ def test_request_sampling_overrides_select_explicit_sampling_fields(mock_engine_
         "presence_penalty": 0.2,
         "n": 1,
     }
-    request = ChatCompletionRequest(model="test", messages=[], logprobs=True, **values)
+    request = ChatCompletionRequest(model="test", messages=[], stream=True, **values)
     serving_chat = build_serving_chat(engine_client=mock_engine_client)
     assert serving_chat._request_sampling_overrides(request) == values
 
