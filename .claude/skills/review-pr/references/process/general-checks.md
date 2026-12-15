@@ -23,10 +23,10 @@ and [design documents](https://docs.vllm.ai/projects/vllm-omni/en/latest/design/
 
 Apply these rules to new or materially changed production code; do not require
 unrelated cleanup from untouched files.
-Remove explanatory code comments added or rewritten by the diff. Use names,
-types, and assertions to express behavior. Preserve required license headers,
-shebangs, tool directives, and docstrings. For scored reviews, apply the
-[simplicity rule](../checks/review-score.md#hard-scoring-requirements).
+Prefer clear names, types and assertions over comments that repeat the code.
+Keep explanations of non-obvious intent, invariants and edge cases. Preserve
+license headers, shebangs, tool directives and docstrings. For scored reviews,
+apply the [simplicity rule](../checks/review-score.md#hard-scoring-requirements).
 
 1. Start each source module with a concise module docstring that defines its
    responsibility and boundaries and identifies its primary classes and key
