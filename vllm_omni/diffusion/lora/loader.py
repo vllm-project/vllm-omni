@@ -635,8 +635,19 @@ class WanLoraLoaderMixin(LoraLoaderMixin):
                 f".safetensors files, one per transformer."
             )
 
-        module_to_lora_sd = dict()
+        # Prepare and validate all LoRA files before mutating any transformer so
+        # a failure on a later file never leaves earlier transformers partially fused.
+        prepared: list[tuple[str, torch.nn.Module, dict[str, torch.Tensor]]] = []
         for lora_path, target_module_name in zip(lora_paths, target_modules):
+            module = get_transformer_from_pipeline(self, transformer_name=target_module_name)
+            if module is None:
+                logger.warning(
+                    f"Skip LoRA {lora_path}: target module '{target_module_name}' "
+                    f"is not loaded in pipeline {self.__class__.__name__} "
+                    f"(e.g. disabled by boundary_ratio)."
+                )
+                continue
+
             state_dict = _load_lora_state_dict(lora_path)
             is_non_diffusers_format = any(k.startswith("diffusion_model.") for k in state_dict)
             if is_non_diffusers_format:
@@ -662,18 +673,19 @@ class WanLoraLoaderMixin(LoraLoaderMixin):
                     (".lora_B.bias", ".bias"),
                 ],
             )
+            prepared.append((target_module_name, module, state_dict))
 
-            module = get_transformer_from_pipeline(self, transformer_name=target_module_name)
-            if module is None:
-                logger.warning(
-                    f"Skip LoRA {lora_path}: target module '{target_module_name}' "
-                    f"is not loaded in pipeline {self.__class__.__name__} "
-                    f"(e.g. disabled by boundary_ratio)."
-                )
-                continue
-
-            self.load_lora_into_module(state_dict, module, prefix=self.transformer_name, lora_bias_suffix="bias")
-            module_to_lora_sd[target_module_name] = state_dict
+        module_to_lora_sd: dict[str, dict[str, torch.Tensor]] = {}
+        try:
+            for target_module_name, module, state_dict in prepared:
+                self.load_lora_into_module(state_dict, module, prefix=self.transformer_name, lora_bias_suffix="bias")
+                module_to_lora_sd[target_module_name] = state_dict
+        except Exception:
+            for loaded_name, loaded_sd in reversed(list(module_to_lora_sd.items())):
+                loaded_module = get_transformer_from_pipeline(self, transformer_name=loaded_name)
+                if loaded_module is not None:
+                    self.unload_module_lora(loaded_sd, loaded_module, prefix=self.transformer_name)
+            raise
 
         self.lora_loaded[adapter_name] = module_to_lora_sd
 

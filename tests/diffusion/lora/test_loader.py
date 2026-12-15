@@ -650,6 +650,33 @@ def test_wan_load_diffusers_lora_applies_non_unit_alpha(mocker: MockerFixture):
     assert "adapter_alpha" not in pipeline.lora_loaded
 
 
+def test_wan_load_lora_weights_invalid_second_file_leaves_first_unchanged(mocker: MockerFixture):
+    pipeline = DummyWanPipeline(1, HEAD_DIM)
+    original_high = {name: param.detach().clone() for name, param in pipeline.transformer.named_parameters()}
+    original_low = {name: param.detach().clone() for name, param in pipeline.transformer_2.named_parameters()}
+
+    base_key = "transformer.blocks.0.attn.to_out.0"
+    valid_high_sd = {
+        f"{base_key}.lora_A.weight": torch.randn(RANK, HEAD_DIM),
+        f"{base_key}.lora_B.weight": torch.randn(HEAD_DIM, RANK),
+        f"{base_key}.alpha": torch.tensor(6.0),
+    }
+    invalid_low_sd = {
+        f"{base_key}.alpha": torch.tensor(6.0),
+    }
+    mocker.patch(
+        "vllm_omni.diffusion.lora.loader._load_lora_state_dict",
+        side_effect=[valid_high_sd, invalid_low_sd],
+    )
+
+    with pytest.raises(ValueError, match="does not have matching lora_A and lora_B weights"):
+        pipeline.load_lora_weights(["high.safetensors", "low.safetensors"], "adapter_invalid")
+
+    assert_params_equal(pipeline.transformer, original_high)
+    assert_params_equal(pipeline.transformer_2, original_low)
+    assert "adapter_invalid" not in pipeline.lora_loaded
+
+
 def test_prepare_lora_delta_disambiguates_prefix_overlapping_stacked_names():
     """A fused name can be a prefix of another fused name.
 
