@@ -321,11 +321,14 @@ def test_whole_euler_npugraph_matches_eager_and_owns_outputs(
                 assert final_att[0] is shared
 
 
+@pytest.mark.parametrize("segmented", [False, True])
 @torch.inference_mode()
-def test_ragged_terminal_reuses_only_finished_flow_history(monkeypatch):
+def test_ragged_terminal_reuses_only_finished_flow_history(monkeypatch, segmented):
+    from dataclasses import replace
     from types import SimpleNamespace
 
     from tests.model_executor.models.minicpmo_4_5.test_code2wav_batching import _model
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import SegmentedAttCache
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import PromptFeatures
 
     model, token2wav = _model()
@@ -334,7 +337,26 @@ def test_ragged_terminal_reuses_only_finished_flow_history(monkeypatch):
     speech, _, speaker, mel, _ = token2wav._prepare_prompt(None)
     prompt = PromptFeatures(("test", "test"), speech.npu(), speaker.npu(), mel.npu())
     adapter = model.backend
-    states = adapter.setup_batch(prompt, 2)
+    reference = adapter.setup_batch(prompt, 2)
+
+    # The fake estimator stamps every frame. Real attention prepends new KV and preserves history.
+    step = adapter._estimator_step
+
+    def preserve_history(*args, **kwargs):
+        estimate, cnn, attention = step(*args, **kwargs)
+        history = kwargs["att_cache"]
+        attention[..., -history.shape[-2] :, :].copy_(history)
+        return estimate, cnn, attention
+
+    monkeypatch.setattr(adapter, "_estimator_step", preserve_history)
+    states = list(reference)
+    if segmented:
+        for row, state in enumerate(reference):
+            history = state.flow_cache["estimator_att_cache"]
+            parts = tuple(part.clone() for part in history.chunk(2, dim=-2))
+            assert len(parts) == 2
+            flow = dict(state.flow_cache, estimator_att_cache=SegmentedAttCache(parts))
+            states[row] = replace(state, flow_cache=flow)
     items = [
         SimpleNamespace(tokens=torch.tensor(codes, device="npu"), last_chunk=final)
         for codes, final in (([10, 11, 12], False), ([20, 21], True))
@@ -354,11 +376,16 @@ def test_ragged_terminal_reuses_only_finished_flow_history(monkeypatch):
     assert updated[0].flow_cache is not states[0].flow_cache
     for row, item in enumerate(items):
         expected, next_states = adapter.decode_batch(
-            item.tokens.unsqueeze(0), prompt, [states[row]], last_chunk=item.last_chunk
+            item.tokens.unsqueeze(0), prompt, [reference[row]], last_chunk=item.last_chunk
         )
         torch.testing.assert_close(audio[row], expected[0])
         if not item.last_chunk:
-            torch.testing.assert_close(updated[row].flow_cache, next_states[0].flow_cache)
+            flow = updated[row].flow_cache.copy()
+            if segmented:
+                history = flow["estimator_att_cache"]
+                assert isinstance(history, SegmentedAttCache)
+                flow["estimator_att_cache"] = history.materialize()
+            torch.testing.assert_close(flow, next_states[0].flow_cache)
 
 
 @torch.inference_mode()
