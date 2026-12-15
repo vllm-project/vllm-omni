@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """CUDA numerics for SenseNova-U1-A3B FusedMoE vs. the official Qwen3-MoE loop.
 
-Collected by the ready ``Diffusion · Model Test`` job
+Collected by the ready ``Diffusion · Model Test with L4`` job
 (``tests/diffusion/models/ -m 'core_model and cuda'``), not by the CPU simple lane.
 """
 

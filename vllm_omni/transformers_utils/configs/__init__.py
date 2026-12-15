@@ -44,12 +44,14 @@ _CLASS_TO_MODULE: dict[str, str] = {
     "BailingMoeV3AudioEncoderConfig": "vllm_omni.transformers_utils.configs.ming3_audio",
     "BailingMoeV3TextConfig": "vllm_omni.transformers_utils.configs.ming3_audio",
     "WhisperEncoderConfig": "vllm_omni.transformers_utils.configs.ming_flash_omni",
+    "MisoTTSConfig": "vllm_omni.transformers_utils.configs.miso_tts",
     "AuKConfig": "vllm_omni.transformers_utils.configs.auk",
     "SenseNovaU1Config": "vllm_omni.transformers_utils.configs.sensenova_u1",
     "SophonRealtimeConfig": "vllm_omni.transformers_utils.configs.sophon_realtime",
     "Qwen3ASREncoderConfig": "vllm_omni.transformers_utils.configs.sophon_realtime",
     "SenseNovaU1MoELLMConfig": "vllm_omni.transformers_utils.configs.sensenova_u1",
     "ChatterboxConfig": "vllm_omni.transformers_utils.configs.chatterbox",
+    "MagentaRealtime3Config": "vllm_omni.transformers_utils.configs.magenta_realtime_3",
 }
 
 __all__ = [
@@ -87,9 +89,11 @@ __all__ = [
     "BailingMoeV3AudioEncoderConfig",
     "BailingMoeV3TextConfig",
     "WhisperEncoderConfig",
+    "MisoTTSConfig",
     "SenseNovaU1Config",
     "SenseNovaU1MoELLMConfig",
     "ChatterboxConfig",
+    "MagentaRealtime3Config",
     "SophonRealtimeConfig",
     "Qwen3ASREncoderConfig",
 ]
@@ -120,10 +124,12 @@ from vllm_omni.transformers_utils.configs import fish_speech as _fish_speech  # 
 from vllm_omni.transformers_utils.configs import glm_tts as _glm_tts  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import haru as _haru  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import higgs_audio_v3 as _higgs_audio_v3  # noqa: F401, E402
+from vllm_omni.transformers_utils.configs import magenta_realtime_3 as _magenta_realtime_3  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import mammoth_moda2 as _mammoth_moda2  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import ming3_audio as _ming3_audio  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import ming_flash_omni as _ming_flash_omni  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import minimax_music3 as _minimax_music3  # noqa: F401, E402
+from vllm_omni.transformers_utils.configs import miso_tts as _miso_tts  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import omnivoice as _omnivoice  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import phonon as _phonon  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import realtime_venus as _realtime_venus  # noqa: F401, E402

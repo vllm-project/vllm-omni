@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import torch
 
+from vllm_omni.model_executor.models.personaplex.live.stage0 import LIVE_KEY
 from vllm_omni.model_executor.models.personaplex.model_state import PersonaPlexModelState
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -108,3 +109,59 @@ def test_preprocess_reuses_batch_encode_and_preserves_turn_order(turn):
         assert updates[-1][1]["codes"]["audio"].tolist() == [[7] * 8]
     else:
         assert model_inputs["inputs_embeds"].tolist() == [[3] * 4]
+
+
+def _live_state(buffers, *, turn_codes=None, preempted=False):
+    state = object.__new__(PersonaPlexModelState)
+    frame = torch.full((1, 16), 5, dtype=torch.long)
+    state.model = SimpleNamespace(
+        vllm_config=SimpleNamespace(model_config=SimpleNamespace(session_mode="turn")),
+        num_active_codebooks=8,
+        dep_q=16,
+        _personaplex_live_stage0=SimpleNamespace(
+            take_codes=lambda request_id: frame if request_id == "a" else None,
+            is_preempted=lambda request_id: preempted,
+        ),
+    )
+    state._turn_codes = turn_codes
+    state.intermediate_buffer = SimpleNamespace(gather=lambda batch: buffers)
+    return state
+
+
+def test_live_step_outputs_are_per_request():
+    buffers = [{"req_id": "a", LIVE_KEY: {"seq": 2}}, {"req_id": "b"}]
+    state = _live_state(buffers, preempted=True)
+    batch = SimpleNamespace(
+        num_reqs=2,
+        num_tokens=3,
+        idx_mapping_np=np.array([0, 1]),
+        num_scheduled_tokens=np.array([1, 2]),
+        query_start_loc_np=np.array([0, 1, 3]),
+    )
+
+    _, mm = state.postprocess_model_output(torch.randn(3, 4), batch, None)
+
+    assert mm["codes"]["audio"][0].tolist() == [[5] * 16]
+    assert mm["codes"]["audio"][1].shape == (0, 16)
+    assert mm["meta"]["codec_frame_valid"][0].tolist() == [True]
+    assert mm["meta"]["codec_frame_valid"][1].tolist() == []
+    assert mm["live_preempted"] == [True, False]
+
+
+def test_live_step_outputs_keep_a_co_batched_turn_request_rows():
+    buffers = [{"req_id": "a", LIVE_KEY: {"seq": 2}}, {"req_id": "b"}]
+    turn_codes = (torch.tensor([1]), torch.full((1, 8), 9, dtype=torch.long))
+    state = _live_state(buffers, turn_codes=turn_codes)
+    batch = SimpleNamespace(
+        num_reqs=2,
+        num_tokens=3,
+        idx_mapping_np=np.array([0, 1]),
+        num_scheduled_tokens=np.array([1, 2]),
+        query_start_loc_np=np.array([0, 1, 3]),
+    )
+
+    _, mm = state.postprocess_model_output(torch.randn(3, 4), batch, None)
+
+    assert mm["codes"]["audio"][1].tolist() == [[9] * 8, [0] * 8]
+    assert mm["meta"]["codec_frame_valid"][1].tolist() == [True, False]
+    assert state._turn_codes is None
