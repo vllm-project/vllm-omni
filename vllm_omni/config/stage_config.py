@@ -682,7 +682,7 @@ class StageDeployConfig:
     # === Omni stage wrapper fields ===
     # Stage identity and Omni runtime placement.
     stage_id: int
-    devices: str | None = None
+    devices: str | dict[str, str] | None = None
     num_replicas: int = 1
     env: dict[str, Any] | None = None
 
@@ -805,6 +805,7 @@ class StageDeployConfig:
     diffusion_kv_cache_skip_layers: str | None = None
 
     # Runtime optimizations used by diffusion loading/execution.
+    weight_backend: str | None = None
     hsdp_weight_load_strategy: str | None = None
     enable_multithread_weight_load: bool | None = None
     enable_broadcast_weight_load: bool | None = None
@@ -1155,8 +1156,10 @@ def _parse_stage_deploy(stage_data: dict[str, Any]) -> StageDeployConfig:
     if "engine_args" in stage_data:
         for k, v in stage_data["engine_args"].items():
             existing = flat_args.get(k)
-            # If we have multiple dictionaries, merge recursively.
-            if isinstance(v, dict) and isinstance(existing, dict):
+            # An explicit engine config replaces a platform selector wholesale.
+            if k == "compilation_config" and isinstance(existing, dict) and "default" in existing:
+                flat_args[k] = v
+            elif isinstance(v, dict) and isinstance(existing, dict):
                 flat_args[k] = _get_recursively_merged_dict(existing, v)
             else:
                 flat_args[k] = v
@@ -1662,8 +1665,20 @@ def _apply_platform_overrides(
         # backend extras. Reapply normalization and first-class precedence.
         _normalize_stage_engine_fields(base)
 
-    # Resolve per-platform memory defaults after explicit platform overrides.
+    # Resolve defaults only after child stages and explicit platform overrides.
+    # A regular compilation_config is itself a dict, so require the default
+    # key to distinguish a platform map from vLLM compilation options.
     for stage in deploy.stages:
+        devices = stage.devices
+        if isinstance(devices, dict):
+            if "default" not in devices or not all(isinstance(v, str) for v in devices.values()):
+                raise ValueError(f"stage {stage.stage_id}: devices mapping requires a default and string values")
+            stage.devices = devices.get(platform or "default", devices["default"])
+        compilation = stage.compilation_config
+        if isinstance(compilation, dict) and "default" in compilation:
+            if not all(v is None or isinstance(v, dict) for v in compilation.values()):
+                raise ValueError(f"stage {stage.stage_id}: compilation_config mapping requires dict or null values")
+            stage.compilation_config = compilation.get(platform or "default", compilation["default"])
         utilization = stage.gpu_memory_utilization
         if isinstance(utilization, dict):
             stage.gpu_memory_utilization = utilization.get(platform or "default", utilization.get("default"))

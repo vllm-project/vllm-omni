@@ -464,6 +464,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "Cosmos3MultiviewPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "Cosmos3NanoSimAutoPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "Cosmos3NanoSimBimanualPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
+    "Cosmos3NanoSimTransferPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "Cosmos3OmniDiffusersPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "Cosmos3OmniPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "DepthAnything3Pipeline": _not_capable("depth estimator pipeline; no merged-LoRA contract"),
