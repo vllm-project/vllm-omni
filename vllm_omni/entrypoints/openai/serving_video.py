@@ -235,7 +235,6 @@ class OmniOpenAIServingVideo:
         value = _config_value(self._resolve_diffusion_od_config(), key)
         if value is not None:
             return value
-        # Remote clients expose model metadata only. Read deployment settings from the stage.
         stages = self.stage_configs or getattr(self._engine_client, "stage_configs", None) or ()
         for stage in stages:
             if get_stage_type(stage) != "diffusion":

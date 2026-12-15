@@ -768,7 +768,6 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 "AR-Diffusion step execution supports one request at a time; "
                 f"got {len(request_ids)} scheduled requests."
             )
-        # Full forwards enter execute_model(), which owns their session binding and cleanup.
         if scheduler_output.scheduled_new_reqs and not scheduler_output.scheduled_new_reqs[0].req.use_step_execution:
             return super().execute_stepwise(scheduler_output)
         request_id = request_ids[0]

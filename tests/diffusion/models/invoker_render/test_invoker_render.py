@@ -194,7 +194,6 @@ def test_tae_encoder_preserves_packet_and_eos_latent_counts(tmp_path, stateful):
         dim=1,
     )
     if stateful:
-        # Different convolution batch sizes can round FP32 results to adjacent BF16 values.
         torch.testing.assert_close(
             paired, full_clips, rtol=torch.finfo(torch.bfloat16).eps, atol=torch.finfo(torch.float32).eps
         )
@@ -754,7 +753,6 @@ def test_bundle_detection_handles_malformed_manifest_and_root_config_stub(bundle
 
 @pytest.mark.parametrize("projection", ["diffusion_config", "engine_args"])
 def test_live_proxy_spec_from_remote_stage(bundle, projection):
-    # A remote worker exposes the architecture but keeps the runtime config in the worker.
     config = SimpleNamespace(model_class_name=INVOKER_RENDER_PIPELINE_CLASS_NAME)
     settings = {"streaming_output": True}
     stage = {"stage_type": "diffusion", projection: settings}
@@ -763,6 +761,9 @@ def test_live_proxy_spec_from_remote_stage(bundle, projection):
     try:
         spec = handler.live_proxy_spec()
         assert spec is not None and spec.size == (448, 256)
+        config.streaming_output = False
+        assert handler.live_proxy_spec() is None
+        del config.streaming_output
         settings["streaming_output"] = False
         assert handler.live_proxy_spec() is None
     finally:
