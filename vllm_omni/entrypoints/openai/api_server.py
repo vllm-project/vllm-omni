@@ -3786,7 +3786,9 @@ async def list_videos(
     return await list_media_jobs("video", after, limit, order)
 
 
-@router.get("/v1/videos/{video_id}", response_model=None, dependencies=[Depends(_require_single_api_video_store)])
+@router.get(
+    "/v1/videos/{video_id}", response_model=VideoResponse, dependencies=[Depends(_require_single_api_video_store)]
+)
 async def retrieve_video(video_id: str) -> VideoResponse:
     """Retrieve metadata for a previously created video job.
 
