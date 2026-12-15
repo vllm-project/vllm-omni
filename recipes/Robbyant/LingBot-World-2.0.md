@@ -78,6 +78,8 @@ parallel settings and parallel strategies set in the deploy YAML, including a
 `base_config` overlay, or on the command line are preserved as written. On CUDA,
 automatic selection falls back to `single` (eager BF16) if the NVML capability
 lookup fails or FlashAttention resolves to FA2.
+It also keeps `single` when stage 0 sets a LoRA adapter, weight transfer, CPU offload,
+a size other than 480x832 or KV reuse, which the SM90 profiles would override or reject.
 
 | Visible devices | Automatic profile | Execution |
 | --- | --- | --- |
