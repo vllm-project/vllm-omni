@@ -32,18 +32,20 @@ CUDA connector options to use the checkpoint's original attention path.
 
 ## Ascend profiles
 
-For two-device Turn serving, select
-`vllm_omni/deploy/minicpmo_4_5_2device_turn_npu_streaming.yaml` to try
-reference-affine routing and FP16 CFM. The Talker reuses a 256-token graph
-for short single-request decode and qualifies additional compact batches
-of 9–12 and 15 rows against the existing reference path.
+The Ascend two-device Turn profile (`minicpmo_4_5_2device_turn.yaml`) uses
+reference-affine Code2Wav routing and FP16 CFM. Split Turn Talker replicas
+reuse a 256-token graph for short single-request decode and qualify compact
+batches of 9–15 rows against the reference path.
 
-This profile retains five CFM steps and 32 codec frames per chunk. It selects
+Turn shares the two-device layout and connector settings with Duplex.
+Its stage 2 `additional_config` replaces the Duplex map so reference routing
+uses the runtime defaults for graph limits and scheduling. Nesting that
+map under `engine_extras` would also inherit the Duplex batching policy.
+
+The profile retains five CFM steps and 32 codec frames per chunk. It selects
 up to 50 codec frames of acoustic reference and retains 50 mel frames of
 streaming history. These windows can change generated audio. Compare WER,
-speaker similarity and listening quality on representative voices before
-rollout. Use `minicpmo_4_5_2device_turn.yaml` for the original windows
-and adaptive routing.
+speaker similarity and listening quality on representative voices before rollout.
 
 On Ascend MRv2, the MiniCPM-o Talker selects fused or compact decode graphs,
 short-context replay, and short eager prefill using runtime eligibility.

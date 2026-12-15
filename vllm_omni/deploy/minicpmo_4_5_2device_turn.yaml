@@ -14,3 +14,12 @@ platforms:
         engine_extras:
           additional_config:
             replica_routing_policy: alternate
+      - stage_id: 2
+        additional_config:
+          replica_routing_policy: reference
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          cfm_npu_float16: true
+          flow_reference_max_codec_frames: 50
+          flow_cache_suffix_frames: 50

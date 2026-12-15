@@ -316,24 +316,6 @@ def test_duplex_mrv2_profile_npu_full_mrv2(monkeypatch) -> None:
     assert vocoder.yaml_engine_args["async_scheduling"] is False
 
 
-def test_two_device_turn_streaming_profile(monkeypatch) -> None:
-    config, stages = _resolve_stages(monkeypatch, "npu", "minicpmo_4_5_2device_turn_npu_streaming.yaml")
-    thinker, talker, vocoder = stages
-    assert config.session_mode == "turn"
-    assert thinker.yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 15
-    options = talker.yaml_engine_args["additional_config"]
-    assert options["replica_routing_policy"] == "alternate"
-    assert options["talker_single_short_bucket"] is True
-    assert options["talker_expand_compact_batches"] is True
-    assert vocoder.yaml_engine_args["additional_config"]["replica_routing_policy"] == "reference"
-    extra = config.connectors["connector_of_shared_memory"]["extra"]
-    assert extra["cfm_npu_float16"] is True
-    assert extra["flow_reference_max_codec_frames"] == 50
-    assert extra["flow_cache_suffix_frames"] == 50
-    assert extra["codec_chunk_frames"] == 32
-    assert extra["token2wav_n_timesteps"] == 5
-
-
 @pytest.mark.parametrize(
     ("deploy_name", "mode"), [("minicpmo_4_5_2device.yaml", "duplex"), ("minicpmo_4_5_2device_turn.yaml", "turn")]
 )
@@ -363,9 +345,9 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch, deploy_name, 
     assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [16, 16, 32]
     extra = config.connectors["connector_of_shared_memory"]["extra"]
     assert extra["token2wav_n_timesteps"] == 5
-    assert extra["cfm_npu_float16"] is False
-    assert extra.get("flow_reference_max_codec_frames", 0) == 0
-    assert extra.get("flow_cache_suffix_frames", 100) == 100
+    assert extra["cfm_npu_float16"] is (mode == "turn")
+    assert extra.get("flow_reference_max_codec_frames", 0) == (50 if mode == "turn" else 0)
+    assert extra.get("flow_cache_suffix_frames", 100) == (50 if mode == "turn" else 100)
     assert (extra["micro_batch_size"], extra["secondary_vocoder_micro_batch_size"]) == (8, 4)
     assert extra["secondary_vocoder_tight_memory"] is True
     assert (extra["token2wav_setup_cache_size"], extra["token2wav_setup_host_cache_size"]) == (64, 512)
@@ -384,11 +366,14 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch, deploy_name, 
     }
     assert extra.keys().isdisjoint(coalescing)
     vocoder_options = vocoder.yaml_engine_args["additional_config"]
-    assert vocoder_options["replica_routing_policy"] == "adaptive_secondary"
-    assert vocoder_options["code2wav_primary_weight"] == 1.45
-    assert "code2wav_secondary_max_inflight" not in vocoder_options
     assert extra["codec_chunk_frames"] == 32
-    assert {key: vocoder_options[key] for key in coalescing} == coalescing
+    if mode == "turn":
+        assert vocoder_options == {"replica_routing_policy": "reference"}
+    else:
+        assert vocoder_options["replica_routing_policy"] == "adaptive_secondary"
+        assert vocoder_options["code2wav_primary_weight"] == 1.45
+        assert "code2wav_secondary_max_inflight" not in vocoder_options
+        assert {key: vocoder_options[key] for key in coalescing} == coalescing
 
 
 @pytest.mark.parametrize(

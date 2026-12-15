@@ -225,9 +225,12 @@ def test_thinker_prefill_shapes_share_the_worker_pool(monkeypatch):
     assert [call.kwargs for call in capture.call_args_list] == [{"pool": pool, "stream": warmup}] * 2
 
 
-@pytest.mark.parametrize(("single_bucket", "capacity"), [(False, 128), (True, 256)])
+@pytest.mark.parametrize(
+    ("mode", "route", "capacity"),
+    [("turn", None, 128), ("duplex", "alternate", 128), ("turn", "alternate", 256)],
+)
 @pytest.mark.parametrize("matches", [False, True])
-def test_fused_decode_checks_shadow_before_commit(monkeypatch, matches, single_bucket, capacity):
+def test_fused_decode_checks_shadow_before_commit(monkeypatch, matches, mode, route, capacity):
     graph = Mock(spec=["layer_names", "kv", "bind", "run", "snapshot_kv", "restore_kv", "qualified"])
     graph.layer_names = ("layer",)
     graph.kv = [torch.zeros(2, 1)]
@@ -247,7 +250,8 @@ def test_fused_decode_checks_shadow_before_commit(monkeypatch, matches, single_b
     monkeypatch.setattr(talker_fused_decode, "check_shadow", shadow_check)
     commit = Mock(return_value="optimized")
     monkeypatch.setattr(talker_fused_decode, "commit", commit)
-    runner.vllm_config.additional_config = {"talker_single_short_bucket": single_bucket}
+    runner.model_config.session_mode = mode
+    runner.vllm_config.additional_config = {"replica_routing_policy": route}
     batch = Mock(spec=["num_reqs", "seq_lens_np"], num_reqs=1, seq_lens_np=np.array([64]))
     assert talker_fused_decode.run_fused_step(runner, None, {}, batch, None) == "reference"
     assert runner._talker_fused_graphs == {capacity: graph}
@@ -328,10 +332,7 @@ def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity,
         "positions": torch.arange(tokens),
     }
 
-    if rows in (9, 15):
-        assert talker_batched_decode.prepare(runner, None, inputs, batch, 16) is None
-        runner.vllm_config.additional_config["talker_expand_compact_batches"] = True
-    if rows == 12 or (13 <= rows <= 14 and (replica_route, session_mode) != ("alternate", "turn")):
+    if 8 < rows < 16 and (replica_route != "alternate" or session_mode != "turn"):
         assert talker_batched_decode.prepare(runner, None, inputs, batch, 16) is None
         return
     if rows > 8 and wide_capacity == 256:
