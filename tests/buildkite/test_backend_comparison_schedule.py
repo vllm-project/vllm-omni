@@ -251,7 +251,7 @@ def test_schedule_first_uploads_cuda_image_and_npu_cases(comparison_runner, tmp_
     assert cuda["command"].splitlines()[-1] == "python3 .buildkite/cuda/scripts/build_weekly_comparison.py"
     npu_image = by_key["image-build-sglang-omni-npu"]
     assert "if" not in npu_image
-    assert npu_image["timeout_in_minutes"] == 120
+    assert npu_image["timeout_in_minutes"] == 180
     assert npu_image["agents"] == {"queue": "ascend-a3", "resource_class": "npu-2"}
     assert "build-comparison-image.sh --image-only" in npu_image["command"]
     assert "vault.hashicorp.com/role" in str(npu_image["plugins"])
@@ -271,6 +271,7 @@ def test_schedule_first_uploads_cuda_image_and_npu_cases(comparison_runner, tmp_
     assert qwen_tts["image"] == minicpm["image"]
     npu_diffusion = by_key["image-build-sglang-diffusion-npu"]
     assert "if" not in npu_diffusion
+    assert npu_diffusion["timeout_in_minutes"] == 180
     assert npu_diffusion["agents"] == {"queue": "ascend-a3", "resource_class": "npu-2"}
     assert "build-comparison-diffusion-image.sh --image-only" in npu_diffusion["command"]
     assert "build-comparison-image.sh" not in npu_diffusion["command"]
