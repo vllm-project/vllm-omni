@@ -212,10 +212,21 @@ _MODEL_PROMOTE = (
     "OMNIVOICE_TF32",
     # Qwen-Image-2.1 runtime controls should migrate to typed model config.
     "QWEN21_FUSION_PRECISE",
+    "STEP_AUDIO2_TOKEN2WAV_BATCHED_CFM",
+    "STEP_AUDIO2_TOKEN2WAV_DEVICE_SPK",
+    "STEP_AUDIO2_TOKEN2WAV_FLOAT16",
+    "STEP_AUDIO2_TOKEN2WAV_SPK_TRT",
+    "STEP_AUDIO2_TOKEN2WAV_TRT",
+    "STEP_AUDIO2_TOKEN2WAV_TRT_CACHE_DIR",
+    "STEP_AUDIO2_TOKEN2WAV_TRT_DTYPE",
+    "STEP_AUDIO2_TOKEN2WAV_TRT_MAX_BATCH",
+    "STEP_AUDIO2_TOKEN2WAV_TRT_MAX_CACHE_LEN",
+    "STEP_AUDIO2_TOKEN2WAV_TRT_MAX_LEN",
     "VLLM_GEPARD_CHUNK_FRAMES",
     "VLLM_GEPARD_FIRST_CHUNK_FRAMES",
     "VLLM_GEPARD_LOOKBACK_FRAMES",
     "VLLM_OMNI_FISH_KVCACHE_ATTN",
+    "VLLM_OMNI_H3_REFERENCE_DECODE_WORKERS",
     "VLLM_OMNI_MOSS_LOCAL_SHORT_ATTN",
     "VLLM_OMNI_MOSS_REF_ATTN",
     "VLLM_OMNI_MOSS_REF_BATCHED_TRANSFER",
@@ -328,12 +339,6 @@ _BENCHMARK_TRANSITIONAL = (
 )
 
 _INTERNAL = (
-    "MINICPMO_CODE2WAV_SECONDARY_TIGHT_MEMORY",
-    "MINICPMO_NPU_DSPARK_NATIVE_GATHER",
-    "MINICPMO_NPU_KSTEP_SKIP_TERMINAL_TAIL",
-    "MINICPMO_NPU_TALKER_PREFILL_STARTUP",
-    "MINICPMO_NPU_THINKER_PREFILL_STARTUP",
-    "MINICPMO_TALKER_STATIC_EXCLUDED_OP",
     "VLLM_OMNI_STATIC_SHAPE_V2",
     "VLLM_OMNI_TALKER_FIRST_AUDIO",
     "VLLM_OMNI_CONNECTOR_RECV_POLL_MS",
@@ -365,7 +370,9 @@ def _build_inventory() -> Mapping[str, EnvironmentVariableClassification]:
     ) -> None:
         for name in names:
             if name in inventory:
-                raise ValueError(f"Environment variable {name!r} is classified more than once")
+                raise ValueError(
+                    f"Environment variable {name!r} is classified more than once"
+                )
             inventory[name] = EnvironmentVariableClassification(
                 name=name,
                 category=category,
@@ -376,13 +383,21 @@ def _build_inventory() -> Mapping[str, EnvironmentVariableClassification]:
     add(_PUBLIC_OMNI, EnvironmentVariableCategory.PUBLIC_OMNI)
     add(_INHERITED_VLLM, EnvironmentVariableCategory.INHERITED_VLLM)
     add(_PLATFORM_EXTERNAL, EnvironmentVariableCategory.PLATFORM_EXTERNAL)
-    add(_MODEL_PROMOTE, EnvironmentVariableCategory.MODEL_SPECIFIC, ModelEnvironmentVariableDisposition.PROMOTE)
+    add(
+        _MODEL_PROMOTE,
+        EnvironmentVariableCategory.MODEL_SPECIFIC,
+        ModelEnvironmentVariableDisposition.PROMOTE,
+    )
     add(
         _MODEL_REQUEST_SCOPE,
         EnvironmentVariableCategory.MODEL_SPECIFIC,
         ModelEnvironmentVariableDisposition.REQUEST_SCOPE,
     )
-    add(_MODEL_EXTERNAL, EnvironmentVariableCategory.MODEL_SPECIFIC, ModelEnvironmentVariableDisposition.EXTERNAL)
+    add(
+        _MODEL_EXTERNAL,
+        EnvironmentVariableCategory.MODEL_SPECIFIC,
+        ModelEnvironmentVariableDisposition.EXTERNAL,
+    )
     add(
         _MODEL_INTERNALIZE,
         EnvironmentVariableCategory.MODEL_SPECIFIC,
@@ -401,4 +416,6 @@ def _build_inventory() -> Mapping[str, EnvironmentVariableClassification]:
 # All reviewed environment-variable names, indexed by exact name. This is
 # classification metadata, not the executable value registry used by
 # ``vllm.envs``.
-ENVIRONMENT_VARIABLE_INVENTORY: Mapping[str, EnvironmentVariableClassification] = _build_inventory()
+ENVIRONMENT_VARIABLE_INVENTORY: Mapping[str, EnvironmentVariableClassification] = (
+    _build_inventory()
+)
