@@ -10,26 +10,24 @@ from vllm import forward_context
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, ForwardContext
 
-from vllm_omni.platforms.npu import ascend_warmup_patch
 from vllm_omni.platforms.npu.attention import static_shape_decode
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 @pytest.mark.parametrize(
-    ("runtime_mode", "entry", "kstep", "soc", "expected"),
+    ("runtime_mode", "entry", "kstep", "expected"),
     [
-        pytest.param(CUDAGraphMode.FULL, None, False, "Ascend910B3", "stock", id="missing-entry"),
-        pytest.param(CUDAGraphMode.FULL, Mock(aclgraph=None), False, "Ascend910B3", "stock", id="uncaptured-entry"),
-        pytest.param(CUDAGraphMode.FULL, Mock(aclgraph=object()), True, "Ascend910B3", "stock", id="captured-kstep"),
-        pytest.param(CUDAGraphMode.NONE, None, True, "Ascend910B3", "stock", id="other-mode"),
-        pytest.param(None, None, False, "Ascend910B3", "stock", id="no-forward-context"),
-        pytest.param(CUDAGraphMode.FULL, None, True, "Ascend910B3", "eager", id="910b-kstep"),
-        pytest.param(CUDAGraphMode.FULL, None, True, "", "eager", id="unknown-device-kstep"),
-        pytest.param(CUDAGraphMode.FULL, None, True, "Ascend910C", "stock", id="other-device-kstep"),
+        pytest.param(CUDAGraphMode.FULL, None, False, "eager", id="missing-entry"),
+        pytest.param(CUDAGraphMode.FULL, Mock(aclgraph=None), False, "eager", id="uncaptured-entry"),
+        pytest.param(CUDAGraphMode.FULL, Mock(aclgraph=object()), False, "stock", id="captured-entry"),
+        pytest.param(CUDAGraphMode.FULL, Mock(aclgraph=object()), True, "stock", id="captured-kstep"),
+        pytest.param(CUDAGraphMode.NONE, None, True, "stock", id="other-mode"),
+        pytest.param(None, None, False, "stock", id="no-forward-context"),
+        pytest.param(CUDAGraphMode.FULL, None, True, "eager", id="kstep-miss"),
     ],
 )
-def test_aclgraph_wrapper_without_static_capacity(monkeypatch, runtime_mode, entry, kstep, soc, expected):
+def test_aclgraph_wrapper_without_static_capacity(monkeypatch, runtime_mode, entry, kstep, expected):
     context = ForwardContext(
         no_compile_layers={},
         attn_metadata={},
@@ -47,7 +45,7 @@ def test_aclgraph_wrapper_without_static_capacity(monkeypatch, runtime_mode, ent
                 model_config=Mock(model_stage="tts"),
                 speculative_config=Mock(method="ngram", num_speculative_tokens=15) if kstep else None,
             )
-            self.runnable = Mock(return_value="eager")
+            self.runnable = Mock(side_effect=lambda value, keyword: value + keyword)
             self.stock_call = Mock(return_value="stock")
 
         def __call__(self, *args, **kwargs):
@@ -66,7 +64,6 @@ def test_aclgraph_wrapper_without_static_capacity(monkeypatch, runtime_mode, ent
         get_context.side_effect = AssertionError("Forward context is unavailable")
     monkeypatch.setattr(forward_context, "get_forward_context", get_context)
     monkeypatch.setattr(forward_context, "is_forward_context_available", lambda: runtime_mode is not None)
-    monkeypatch.setattr(ascend_warmup_patch, "_probe_soc_name", lambda: soc)
     monkeypatch.setitem(sys.modules, "vllm_ascend", ascend)
     monkeypatch.setitem(sys.modules, "vllm_ascend.compilation", ascend_compilation)
     monkeypatch.setattr(static_shape_decode, "_runtime_bucket", None)
@@ -75,12 +72,13 @@ def test_aclgraph_wrapper_without_static_capacity(monkeypatch, runtime_mode, ent
     static_shape_decode.install_into_ascend_aclgraph()
     wrapper = ACLGraphWrapper()
 
-    assert wrapper("input", keyword="value") == expected
+    result = wrapper(2, keyword=3)
+    assert result == (5 if expected == "eager" else "stock")
     if runtime_mode is None:
         get_context.assert_not_called()
     if expected == "stock":
-        wrapper.stock_call.assert_called_once_with("input", keyword="value")
+        wrapper.stock_call.assert_called_once_with(2, keyword=3)
         wrapper.runnable.assert_not_called()
     else:
-        wrapper.runnable.assert_called_once_with("input", keyword="value")
+        wrapper.runnable.assert_called_once_with(2, keyword=3)
         wrapper.stock_call.assert_not_called()

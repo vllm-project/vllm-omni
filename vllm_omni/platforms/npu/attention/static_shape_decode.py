@@ -167,9 +167,6 @@ def install_into_ascend_aclgraph() -> None:
     from vllm.forward_context import get_forward_context, is_forward_context_available
     from vllm_ascend.compilation import acl_graph
 
-    from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import talker_kstep_frames
-    from vllm_omni.platforms.npu.ascend_warmup_patch import _probe_soc_name
-
     wrapper_cls = acl_graph.ACLGraphWrapper
     if getattr(wrapper_cls, "_omni_static_shape_call", False):
         return
@@ -182,15 +179,9 @@ def install_into_ascend_aclgraph() -> None:
         if context.cudagraph_runtime_mode != self.runtime_mode:
             return False
         entry = self.concrete_aclgraph_entries.get(context.batch_descriptor)
-        if entry is not None and entry.aclgraph is not None:
-            return False
-
-        config = self.vllm_config
-        stage = getattr(config.model_config, "model_stage", None)
-        if not talker_kstep_frames(stage, config.speculative_config):
-            return False
-        soc = _probe_soc_name().strip().lower()
-        return not soc or soc.startswith("ascend910b")
+        # A missing graph would make the stock wrapper capture and return the
+        # capture output. vLLM 0.34's forward context has no capture-phase flag.
+        return entry is None or entry.aclgraph is None
 
     def _call(self, *args, **kwargs):
         capacity = current_capacity()
