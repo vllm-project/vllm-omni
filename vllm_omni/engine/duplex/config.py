@@ -96,6 +96,7 @@ def _session_top_k(value: object) -> int | None:
 class DuplexOverlapPolicy(str, Enum):
     LISTEN_ONLY = "listen_only"
     BARGE_IN_ON_SPEECH = "barge_in_on_speech"
+    TURN_CONTROLLER = "turn_controller"
 
 
 class DuplexPlaybackCommitPolicy(str, Enum):
@@ -112,6 +113,7 @@ class DuplexSessionState(str, Enum):
 class DuplexTurnState(str, Enum):
     IDLE = "idle"
     USER_SPEAKING = "user_speaking"
+    EAGER_DRAFTING = "eager_drafting"
     USER_COMMITTED = "user_committed"
     ASSISTANT_GENERATING = "assistant_generating"
     ASSISTANT_PLAYING = "assistant_playing"
@@ -120,7 +122,11 @@ class DuplexTurnState(str, Enum):
 
 class DuplexTurnEventType(str, Enum):
     USER_STARTED = "user_started"
+    EAGER_END = "eager_end"
+    USER_RESUMED = "user_resumed"
     USER_COMMITTED = "user_committed"
+    BACKCHANNEL = "backchannel"
+    THIRD_PARTY = "third_party"
     ASSISTANT_STARTED = "assistant_started"
     ASSISTANT_DONE = "assistant_done"
     BARGE_IN = "barge_in"
