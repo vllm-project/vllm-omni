@@ -2037,7 +2037,7 @@ class OnlineOmniClient:
             if current_status == "failed":
                 error = status_data.get("error")
                 if isinstance(error, dict):
-                    error_msg = error.get("message") or error
+                    error_msg = error.get("message") or error or "Unknown error"
                 else:
                     error_msg = error or "Unknown error"
                 raise RuntimeError(f"Job failed: {error_msg}")

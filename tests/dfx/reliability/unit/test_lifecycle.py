@@ -22,6 +22,21 @@ launch = load_scenario("launch")
 process_kill = load_scenario("process_kill")
 
 
+@pytest.mark.parametrize(
+    ("http_status", "body", "expected"),
+    [
+        (200, {"status": "failed", "error": {"code": 500}}, 500),
+        (200, {"status": "completed", "error": {"code": 500}}, 200),
+        (200, {"status": "failed", "error": {"code": "EngineGenerateError"}}, 200),
+        (200, {"status": "failed", "error": {"code": 200}}, 200),
+        (503, {}, 503),
+    ],
+)
+def test_process_kill_response_status(http_status, body, expected):
+    response = SimpleNamespace(status_code=http_status, json_body=body)
+    assert process_kill._response_status([response]) == expected
+
+
 class _LaunchModel(FaultModel):
     worker_pattern = "stage0"
 
