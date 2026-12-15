@@ -15,7 +15,11 @@ review verdict rules independently of the score.
 ## Hard scoring requirements
 
 - Decide whether the PR claims model support, output quality, accuracy,
-  performance, scaling or memory improvements. For ordinary tooling, CI,
+  performance, scaling or memory improvements. A claim that generated
+  outputs agree, such as captions matching streaming text deltas, needs
+  the corresponding records even without a quality gain. A recording
+  linked only as a UI demonstration does not establish such a claim.
+  For ordinary tooling, CI,
   documentation or functional changes without such claims use `N/A` and
   `not_applicable`. Evaluate functional tests under validation only.
 - Inspect the [required artifacts](perf-verification.md#required-output-artifacts-by-modality)
@@ -73,6 +77,8 @@ cannot lower a rating. Group supporting tests and docs with their goal.
 For correctness cite a reachable input, path and consequence. Check expected CI triggers and retry unavailable ordinary CI logs or
 pinned dependencies before judging coverage. Queue time alone costs no
 points. Mark validation unassessed if a material check remains impossible.
+Use `minor_limit` only for a concrete limitation that would remain after
+the missing files were available and CI finished.
 A CI log serving as a required claim record follows the artifact rule. A low total
 without blockers needs an explanation of the evidence gaps and how to close
 them. Never invent a defect to justify a score.

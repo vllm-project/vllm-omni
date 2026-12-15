@@ -1,7 +1,7 @@
 # Performance and Accuracy Verification
 
 Activate this reference when the PR adds a model or claims or intentionally
-changes latency, throughput, memory, scaling, precision, or output quality.
+changes latency, throughput, memory, scaling, precision, output quality or agreement between generated outputs.
 
 Official docs: [profiling](https://docs.vllm.ai/projects/vllm-omni/en/latest/contributing/profiling/),
 [serving benchmarks](https://docs.vllm.ai/projects/vllm-omni/en/latest/cli/bench/serve/),
