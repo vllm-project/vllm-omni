@@ -141,6 +141,7 @@ else:
             logger.warning("SAIL Ring FA3 has an unsupported forward signature: %s", exc)
         else:
             HAS_PPU_FA3 = True
+            logger.info("SAIL Ring FA3 is available")
     else:
         fa3_fwd_func = _fa3_fwd_func
         # The NVIDIA source build is for Hopper, even if it imports on Blackwell.
