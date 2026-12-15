@@ -43,7 +43,7 @@ def _channel_rms(
 
 
 def rmsnorm_activation(x: torch.Tensor, eps: float, activation: nn.Module | None) -> torch.Tensor:
-    """Reduce across channels at each THW position. The caller checks shape and dtype."""
+    """Reduce across channels at each temporal and spatial position. The caller checks shape and dtype."""
     n, c, t, h, w = x.shape
     act = 0 if activation is None else (1 if isinstance(activation, nn.SiLU) else 2)
     s = t * h * w
