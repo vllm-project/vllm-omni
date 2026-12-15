@@ -485,6 +485,36 @@ def test_channel_first_video_tensor_is_converted_to_channel_last():
     np.testing.assert_array_equal(frames, video.permute(1, 2, 3, 0).numpy())
 
 
+def test_unit_range_float_video_tensor_matches_numpy_payload():
+    video = np.linspace(0.0, 1.0, 2 * 4 * 5 * 3, dtype=np.float32).reshape(2, 4, 5, 3)
+
+    from_tensor = video_api_utils._coerce_video_to_uint8_frames(torch.from_numpy(video))
+    from_array = video_api_utils._coerce_video_to_uint8_frames(video)
+
+    np.testing.assert_array_equal(from_tensor, from_array)
+    assert (from_tensor.min(), from_tensor.max()) == (0, 255)
+
+
+def test_unit_range_bfloat16_video_tensor_matches_numpy_payload():
+    # Values exactly representable in bf16 so the comparison is not a rounding check.
+    levels = np.array([0.0, 0.25, 0.5, 0.75, 1.0], dtype=np.float32)
+    video = np.tile(levels, 2 * 4 * 5 * 3 // levels.size).reshape(2, 4, 5, 3)
+    expected = video_api_utils._coerce_video_to_uint8_frames(video)
+
+    from_tensor = video_api_utils._coerce_video_to_uint8_frames(torch.from_numpy(video).to(torch.bfloat16))
+
+    np.testing.assert_array_equal(from_tensor, expected)
+
+
+def test_negative_range_float_video_tensor_maps_to_unit_range():
+    video = torch.linspace(-1.0, 1.0, 2 * 4 * 5 * 3, dtype=torch.float32).reshape(2, 4, 5, 3)
+
+    frames = video_api_utils._coerce_video_to_uint8_frames(video)
+
+    assert (frames.min(), frames.max()) == (0, 255)
+    np.testing.assert_array_equal(frames, video_api_utils._coerce_video_to_uint8_frames(video.numpy()))
+
+
 def test_contiguous_uint8_video_reaches_mux_without_conversion(monkeypatch):
     video = np.arange(2 * 4 * 5 * 3, dtype=np.uint8).reshape(2, 4, 5, 3)
 
