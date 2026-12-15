@@ -19,7 +19,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 def _install_fake_torch_and_torch_npu(monkeypatch, *, preinstalled_npu: bool, torch_npu_loader):
     fake_torch = ModuleType("torch")
     if preinstalled_npu:
-        fake_torch.npu = SimpleNamespace(is_available=lambda: True)
+        setattr(fake_torch, "npu", SimpleNamespace(is_available=lambda: True))
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
     monkeypatch.delitem(sys.modules, "torch_npu", raising=False)
 
@@ -131,7 +131,7 @@ def test_npu_plugin_imports_torch_npu_when_torch_has_no_npu_attr(monkeypatch):
 
     def load_torch_npu(fake_torch):
         imports.append("torch_npu")
-        fake_torch.npu = SimpleNamespace(is_available=lambda: True)
+        setattr(fake_torch, "npu", SimpleNamespace(is_available=lambda: True))
         mod = ModuleType("torch_npu")
         sys.modules["torch_npu"] = mod
         return mod
