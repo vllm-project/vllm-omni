@@ -282,17 +282,18 @@ class Lfm3OmniForConditionalGeneration(nn.Module, SupportsMultiModal):
         rows, start = [], 0
         extras = kwargs.get("sampling_extra_args") or [_sampling_extra_args(info) for info in infos]
         for index, (info, extra) in enumerate(zip(infos, extras, strict=True)):
-            req_id = _request_id(info)
-            if req_id is None and "lfm3_span" not in info:
-                # Model Runner V2 dummy batches (memory profiling) have rows
-                # that carry no request. Skip each such row in place, so every
-                # row keeps its own token span and logits row.
+            if "lfm3_span" not in info:
+                # Only preprocess writes ``lfm3_span``. Model Runner V2 does not
+                # preprocess profiling placeholders (no request) or upstream
+                # warmup rows (a ``_warmup_`` req_id but no request state).
+                # Skip each such row in place, so every row keeps its own token
+                # span and logits row.
                 if counts is None:
-                    raise ValueError("LFM3-Omni needs seq_token_counts to skip a row without a request")
+                    raise ValueError("LFM3-Omni needs seq_token_counts to skip a row without request state")
                 rows.append((start, start + counts[index], None))
                 start += counts[index]
                 continue
-            state = self._states[req_id]
+            state = self._states[_request_id(info)]
             for name in ("audio_temperature", "audio_top_k", "audio_repetition_penalty", "audio_repetition_window"):
                 if name in extra:
                     setattr(state, name, extra[name])

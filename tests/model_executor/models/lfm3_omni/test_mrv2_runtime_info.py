@@ -85,6 +85,31 @@ def test_placeholder_rows_are_skipped_in_place():
     assert not torch.isinf(logits[[0, 2]]).any()
 
 
+def test_upstream_warmup_rows_are_skipped_in_place():
+    # MRv2 skips preprocess for upstream warmup rows, which keep their req_id.
+    model = make_model()
+    model.lm_head = nn.Linear(4, 16, bias=False)
+    model._placeholder_token_ids = []
+    state = RequestState()
+    model._states = {"a": state}
+    warmup = {"req_id": "_warmup_0_", "sampling_params": SamplingParams()}
+    live = {"req_id": "a", "lfm3_span": 2, "sampling_params": SamplingParams(extra_args={"generation_mode": "text"})}
+    output = model(
+        torch.arange(5),
+        torch.arange(5),
+        inputs_embeds=torch.zeros(5, 4),
+        runtime_additional_information=[warmup, live],
+        seq_token_counts=[3, 2],
+    )
+    assert model.model.language_model.requests == [(3, 5, state)]
+    assert set(model._states) == {"a"}
+    assert [frame.shape for frame in output.multimodal_outputs["codes"]["audio"]] == [(0, 12)] * 2
+    logits = model.compute_logits(torch.zeros(2, 4))
+    masked = [model.config.audio_start_token_id, model.config.mixed_start_token_id]
+    assert torch.isinf(logits[1, masked]).all()
+    assert not torch.isinf(logits[0]).any()
+
+
 def test_placeholder_rows_need_seq_token_counts():
     model = make_model()
     with pytest.raises(ValueError, match="seq_token_counts"):
