@@ -29,7 +29,7 @@ AMD_WEEKLY_PIPELINE = Path(".buildkite/amd/test-amd-weekly.yml")
 AMD_READY_PIPELINE = Path(".buildkite/amd/test-amd-ready.yml")
 AMD_BOOTSTRAP = Path(".buildkite/amd/scripts/bootstrap-amd-omni.sh")
 AMD_COLLECTION_GUARD = Path(".buildkite/amd/scripts/assert-pytest-collection.sh")
-R2_01_EXPECTED_COUNT = 1556
+R2_01_EXPECTED_COUNT = 1558
 AMD_SOURCE_DEPENDENCIES = Path(".buildkite/common/ci_source_file_dependencies.yml")
 AMD_SUITE_COMBINER = Path(__file__).resolve().parents[2] / ".buildkite/amd/scripts/combine_test_suites.py"
 AMD_RUNNER = Path(".buildkite/amd/scripts/run-amd-test.sh")
@@ -1716,6 +1716,18 @@ def test_diffusion_perf_nightly_jobs_mirror_cuda_perf(
         f"--test-config-file tests/dfx/perf/tests/{config}.json{baseline_flag} "
         f"-m 'full_model and diffusion and rocm and MI325 and cards_{cards}'"
     ) in command
+
+
+def test_lingbot_world_accuracy_runs_the_cuda_tests_with_the_rocm_profile() -> None:
+    step = _find_step("LingBot World Accuracy · 2-GPU", AMD_NIGHTLY_PIPELINE)
+    assert (step["agent_pool"], step["grade"]) == ("mi300_2", "Blocking")
+    command = step["commands"][-1]
+    for test in ("test_precision", "test_wbench", "test_vbench"):
+        assert f"tests/e2e/accuracy/lingbot_world/{test}.py" in command
+    assert "--lingbot-profile=tests/e2e/accuracy/lingbot_world/configs/rocm.json" in command
+    assert "--lingbot-output=tests/e2e/accuracy/results/lingbot_world/rocm" in command
+    assert "tests/e2e/accuracy/results/lingbot_world/rocm/**/*" in step["artifact_paths"]
+    assert "requirements/video-quality-rocm.txt" in AMD_SOURCE_DEPENDENCIES.read_text(encoding="utf-8")
 
 
 def test_lingbot_video_perf_job_is_removed() -> None:

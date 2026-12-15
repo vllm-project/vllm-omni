@@ -10,20 +10,29 @@ from tests.helpers.mark import hardware_marks
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
-_ASCEND = pytest.param("npu", marks=hardware_marks(res={"npu": "A2"}, num_cards=1))
+_ASCEND = [
+    pytest.param("a2", marks=hardware_marks(res={"npu": "A2"}, num_cards=1)),
+    pytest.param("a5", marks=hardware_marks(res={"npu": "A5"}, num_cards=1)),
+]
 _CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1))
 # SM90 CUTLASS INT8 and SM89+ FP8 kernels have no ROCm implementation.
 _NVIDIA_CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1))
-_shared_devices = pytest.mark.parametrize("device", [_ASCEND, _CUDA], indirect=True)
+_shared_devices = pytest.mark.parametrize("device", [*_ASCEND, _CUDA], indirect=True)
 
 
 @pytest.fixture
 def device(request: pytest.FixtureRequest) -> torch.device:
-    if request.param == "npu":
+    if request.param in ("a2", "a5"):
         pytest.importorskip("torch_npu")
         if not torch.npu.is_available():
             pytest.skip("Requires an Ascend NPU")
-    elif not torch.cuda.is_available():
+        from vllm_omni.platforms.npu import is_a5
+
+        device = torch.device("npu", 0)
+        if is_a5(device) != (request.param == "a5"):
+            pytest.skip(f"Requires {request.param.upper()} hardware")
+        return device
+    if not torch.cuda.is_available():
         pytest.skip("Requires a CUDA or ROCm GPU")
     return torch.device(request.param, 0)
 
@@ -48,6 +57,23 @@ def test_vidu_int8_group_scales(device: torch.device, rows: int, groups: int, gr
     torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.008)
 
 
+@pytest.mark.cpu
+@pytest.mark.parametrize(("rows", "columns"), [(0, 128), (3, 0)])
+def test_vidu_a5_groupwise_int8_empty_output(rows: int, columns: int) -> None:
+    from vllm_omni.platforms.npu.models.vidu_s3 import _a5_groupwise_int8
+
+    groups, group_size = 3, 64
+    quantized = torch.empty((rows, groups, group_size), dtype=torch.int8)
+    activation_scale = torch.empty((rows, groups), dtype=torch.float32)
+    weight = torch.empty((columns, groups, group_size), dtype=torch.int8)
+    weight_scale = torch.empty((columns, groups), dtype=torch.float32)
+    result = torch.empty((rows, columns), dtype=torch.float32)
+
+    _a5_groupwise_int8(quantized, activation_scale, weight, weight_scale, result)
+
+    assert result.shape == (rows, columns)
+
+
 @_shared_devices
 def test_vidu_attention_noncausal(device: torch.device) -> None:
     from vllm_omni.diffusion.models.vidu_s3.layers import vidu_attention
@@ -61,7 +87,7 @@ def test_vidu_attention_noncausal(device: torch.device) -> None:
     torch.testing.assert_close(actual, expected, atol=0.005, rtol=0.02)
 
 
-@pytest.mark.parametrize("device", [_ASCEND], indirect=True)
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
 def test_vidu_int8_rounds_values_next_to_half_integer(device: torch.device) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear
 
@@ -75,7 +101,7 @@ def test_vidu_int8_rounds_values_next_to_half_integer(device: torch.device) -> N
     torch.testing.assert_close(output.cpu(), torch.zeros_like(output, device="cpu"), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("device", [_ASCEND], indirect=True)
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
 def test_vidu_int8_saturates_large_finite_activations(device: torch.device) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear
 
@@ -177,7 +203,7 @@ def _pro_reference(x: torch.Tensor, weight: torch.Tensor, channel: torch.Tensor,
     return ((quantized @ weight.T).float() * scale * channel).to(x.dtype)
 
 
-@pytest.mark.parametrize("device", [_ASCEND], indirect=True)
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
 def test_vidu_pro_w4a8_unpack_preserves_signed_byte_wrapping(device: torch.device) -> None:
     from vllm_omni.platforms.npu.models.vidu_s3 import _unpack_w4a8_weights
 
@@ -194,7 +220,7 @@ def test_vidu_pro_w4a8_unpack_preserves_signed_byte_wrapping(device: torch.devic
 
 
 @pytest.mark.parametrize(("width", "columns"), [(128, 128), (153, 29)])
-@pytest.mark.parametrize("device", [_ASCEND], indirect=True)
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
 def test_vidu_pro_w4a8_linear(device: torch.device, width: int, columns: int) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import w4a8_linear
 
@@ -208,7 +234,7 @@ def test_vidu_pro_w4a8_linear(device: torch.device, width: int, columns: int) ->
     torch.testing.assert_close(actual.cpu(), expected, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.parametrize("device", [_ASCEND], indirect=True)
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
 def test_vidu_pro_routed_w4a8(device: torch.device) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import dispatch, grouped_w4a8_linear
     from vllm_omni.diffusion.models.vidu_s3.kernels.shuffle_weighted_sum import shuffle_weighted_sum
@@ -241,6 +267,31 @@ def test_vidu_pro_routed_w4a8(device: torch.device) -> None:
     actual = torch.empty(expected.shape, dtype=x.dtype, device=device)
     shuffle_weighted_sum(routed, actual, routing.reverse_indices, weights.to(device))
     torch.testing.assert_close(actual.cpu(), expected.to(x.dtype), rtol=0.008, atol=0.004)
+
+
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
+def test_vidu_bf16_expert_projections(device: torch.device) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import dispatch
+    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import GroupedBF16Linear
+
+    generator = torch.Generator().manual_seed(17)
+    x = torch.randn(4, 128, generator=generator, dtype=torch.bfloat16)
+    weights = torch.randn(4, 128, 96, generator=generator, dtype=torch.bfloat16)
+    indices = torch.tensor([[2, 0], [0, 3], [3, 2], [2, 3]])
+    routing = dispatch(indices.to(device), len(weights))
+    module = GroupedBF16Linear(4, 128, 96).to(device)
+    with torch.no_grad():
+        module.weight.copy_(weights)
+        out = module(x.to(device), routing, gather=True)
+        routed = x.index_select(0, routing.token_indices.cpu().long())
+        torch.testing.assert_close(module(routed.to(device), routing), out, rtol=0, atol=0)
+    expected = torch.stack(
+        [
+            row.float() @ weights[expert].float()
+            for row, expert in zip(routed, routing.expert_indices.cpu(), strict=True)
+        ]
+    )
+    torch.testing.assert_close(out.cpu(), expected.bfloat16(), rtol=0.01, atol=0.063)
 
 
 @pytest.mark.parametrize(
@@ -574,3 +625,121 @@ def test_vidu_dac_audio_vae_staging_roundtrip(device: torch.device, tmp_path) ->
     torch.testing.assert_close(resident_first, resident_second, rtol=0.0, atol=0.0)
     torch.testing.assert_close(first, resident_first, rtol=0.0, atol=0.0)
     torch.testing.assert_close(first, second, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize("device", [_NVIDIA_CUDA], indirect=True)
+def test_vidu_s3_video_codec_fast_path_interleaved_causal_parity(device: torch.device, monkeypatch) -> None:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import OmniAutoencoderKLWan
+    from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import (
+        is_encoder_installed,
+        is_installed,
+    )
+    from vllm_omni.diffusion.models.vidu_s3.vae import ViduS3VideoCodec
+    from vllm_omni.diffusion.vae_fast_path import apply_vae_fast_paths
+    from vllm_omni.platforms import current_omni_platform
+
+    if not current_omni_platform.is_cuda():
+        pytest.skip("Wan VAE fast path parity check requires NVIDIA CUDA")
+
+    vae_kwargs = {
+        "base_dim": 16,
+        "decoder_base_dim": 8,
+        "z_dim": 48,
+        "dim_mult": [1, 2, 4, 4],
+        "num_res_blocks": 1,
+        "temperal_downsample": [False, True, True],
+        "is_residual": True,
+        "patch_size": 2,
+        "in_channels": 12,
+        "out_channels": 12,
+        "scale_factor_temporal": 4,
+        "scale_factor_spatial": 16,
+    }
+
+    def _build_codec(state_dict: dict[str, torch.Tensor]) -> ViduS3VideoCodec:
+        def _load_tiny(self, teacher, student):
+            del self, teacher, student
+            vae = OmniAutoencoderKLWan(**vae_kwargs)
+            vae.load_state_dict(state_dict, strict=True)
+            return vae.to(dtype=torch.bfloat16).eval().requires_grad_(False)
+
+        monkeypatch.setattr(ViduS3VideoCodec, "load_vae", _load_tiny)
+        return ViduS3VideoCodec(None, None, device=device)
+
+    torch.manual_seed(0)
+    template = OmniAutoencoderKLWan(**vae_kwargs).to(dtype=torch.bfloat16)
+    state_dict = {k: v.detach().clone() for k, v in template.state_dict().items()}
+
+    generator = torch.Generator().manual_seed(7)
+    pixels = torch.randn((1, 3, 9, 32, 32), generator=generator).clamp(-1.0, 1.0).to(device, torch.bfloat16)
+    windows = [torch.randn((1, 48, t, 2, 2), generator=generator).to(device, torch.float32) for t in (2, 1, 1)]
+
+    def _run_sequence(codec: ViduS3VideoCodec):
+        codec.reset_causal_state()
+        encoded_video = codec.encode(pixels)
+        decoded_windows = []
+        reencoded_refs = []
+        for idx, z in enumerate(windows):
+            frames = codec.decode_chunk(z)
+            decoded_windows.append(frames)
+            if idx + 1 < len(windows):
+                reencoded_refs.append(codec.encode(frames[:, :, -1:], image=True))
+        return encoded_video, decoded_windows, reencoded_refs
+
+    ref_codec = _build_codec(state_dict)
+    ref_enc, ref_dec, ref_reenc = _run_sequence(ref_codec)
+
+    lossless_codec = _build_codec(state_dict)
+    apply_vae_fast_paths(
+        lossless_codec,
+        OmniDiffusionConfig(
+            model=".",
+            dtype=torch.bfloat16,
+            enforce_eager=True,
+            vae_fast_path="lossless",
+            vae_encode_fast_path="lossless",
+        ),
+        platform=current_omni_platform,
+    )
+    assert is_installed(lossless_codec.vae)
+    assert is_encoder_installed(lossless_codec.vae)
+    fast_enc, fast_dec, fast_reenc = _run_sequence(lossless_codec)
+    assert torch.equal(fast_enc, ref_enc)
+    for got, expected in zip(fast_dec, ref_dec, strict=True):
+        assert torch.equal(got, expected)
+    for got, expected in zip(fast_reenc, ref_reenc, strict=True):
+        assert torch.equal(got, expected)
+
+    repeat_enc, repeat_dec, repeat_reenc = _run_sequence(lossless_codec)
+    assert is_installed(lossless_codec.vae)
+    assert is_encoder_installed(lossless_codec.vae)
+    assert torch.equal(repeat_enc, ref_enc)
+    for got, expected in zip(repeat_dec, ref_dec, strict=True):
+        assert torch.equal(got, expected)
+    for got, expected in zip(repeat_reenc, ref_reenc, strict=True):
+        assert torch.equal(got, expected)
+
+    cl_codec = _build_codec(state_dict)
+    apply_vae_fast_paths(
+        cl_codec,
+        OmniDiffusionConfig(
+            model=".",
+            dtype=torch.bfloat16,
+            enforce_eager=True,
+            vae_fast_path="channels_last",
+            vae_encode_fast_path="channels_last",
+        ),
+        platform=current_omni_platform,
+    )
+    assert is_installed(cl_codec.vae)
+    assert is_encoder_installed(cl_codec.vae)
+    cl_enc, cl_dec, cl_reenc = _run_sequence(cl_codec)
+    assert torch.isfinite(cl_enc).all()
+    assert torch.allclose(cl_enc, ref_enc, atol=5e-2, rtol=5e-2)
+    for got, expected in zip(cl_dec, ref_dec, strict=True):
+        assert torch.isfinite(got).all()
+        assert torch.allclose(got, expected, atol=5e-2, rtol=5e-2)
+    for got, expected in zip(cl_reenc, ref_reenc, strict=True):
+        assert torch.isfinite(got).all()
+        assert torch.allclose(got, expected, atol=5e-2, rtol=5e-2)
