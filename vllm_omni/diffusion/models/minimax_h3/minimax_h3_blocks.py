@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import math
+import os
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -296,6 +298,67 @@ class MiniMaxH3Attention(nn.Module):
                 parameter.is_checkpoint_optional = impl.config.zero_init
                 parameter.is_checkpoint_required = not impl.config.zero_init
         self.attention.add_schedule_candidate_check(self._sla_candidate_check)
+        self._laser_input_scale_folded: float | None = None
+        self._laser_fold_checked: bool = False
+
+    def fold_laser_input_scale(self, input_scale: float = MINIMAX_H3_LASER_INPUT_SCALE) -> bool:
+        """Fold an exact power-of-two LaserAttention input scale into weights once.
+
+        Absorbs ``1 / input_scale`` into ``q_norm.weight``, ``k_norm.weight``, and
+        the V slice of ``qkv_proj.weight``, and ``input_scale`` into
+        ``out_proj.weight``. Because ``input_scale`` is a power of two (256.0 =
+        2^8), multiplying floating-point weights shifts only the exponent bits
+        with zero mantissa rounding error, eliminating 4 full-tensor HBM passes
+        per layer (``q/256``, ``k/256``, ``v/256``, ``out*256``).
+        """
+        if self._laser_input_scale_folded is not None:
+            return self._laser_input_scale_folded == float(input_scale)
+        scale = float(input_scale)
+        if not (math.isfinite(scale) and scale > 1.0 and math.frexp(scale)[0] == 0.5):
+            return False
+        if (
+            self.vdn is not None
+            or self.to_gate_compress is not None
+            or isinstance(self.qkv_proj, BaseLayerWithLoRA)
+            or isinstance(self.out_proj, BaseLayerWithLoRA)
+            or type(getattr(self.qkv_proj, "quant_method", None)) is not UnquantizedLinearMethod
+            or type(getattr(self.out_proj, "quant_method", None)) is not UnquantizedLinearMethod
+            or getattr(self.qkv_proj, "bias", None) is not None
+            or getattr(self.out_proj, "bias", None) is not None
+            or getattr(self.q_norm, "weight", None) is None
+            or getattr(self.k_norm, "weight", None) is None
+            or self.qkv_proj.weight.numel() == 0
+            or self.out_proj.weight.numel() == 0
+            or not self.qkv_proj.weight.is_floating_point()
+            or not self.out_proj.weight.is_floating_point()
+        ):
+            return False
+
+        v_start = (self.num_heads + self.num_kv_heads) * self.head_dim
+        if v_start >= self.qkv_proj.weight.shape[0]:
+            return False
+
+        inv_scale = 1.0 / scale
+        with torch.no_grad():
+            self.q_norm.weight.data.mul_(inv_scale)
+            self.k_norm.weight.data.mul_(inv_scale)
+            self.qkv_proj.weight.data[v_start:].mul_(inv_scale)
+            self.out_proj.weight.data.mul_(scale)
+        self._laser_input_scale_folded = scale
+        return True
+
+    def _maybe_fold_laser_input_scale(self, x: torch.Tensor) -> None:
+        if self._laser_fold_checked:
+            return
+        self._laser_fold_checked = True
+        if (
+            x.device.type == "npu"
+            and os.environ.get("VLLM_OMNI_MINIMAX_H3_LASER_WEIGHT_FOLD", "0") == "1"
+            and os.environ.get("MINDIE_SD_FA_TYPE", "") == "ascend_laser_attention"
+            and "blocks." in self._prefix
+            and "refiner" not in self._prefix
+        ):
+            self.fold_laser_input_scale(MINIMAX_H3_LASER_INPUT_SCALE)
 
     def _sla_candidate_check(self, record: ScheduleCandidate) -> str | None:
         if self.sla_module is not None or record.backend_cls.get_name() == "SLA_ATTN":
@@ -479,6 +542,11 @@ class MiniMaxH3Attention(nn.Module):
             "protected_kv_prefix": 0,
             "npu_attn_varlen": not use_ring,
             "laser_input_scale": MINIMAX_H3_LASER_INPUT_SCALE,
+            **(
+                {"laser_input_scale_folded": True}
+                if self._laser_input_scale_folded == MINIMAX_H3_LASER_INPUT_SCALE
+                else {}
+            ),
             **({"vsa_h3_sparsity": self.vsa_sparsity} if self.vsa_sparsity is not None else {}),
             "vsa_h3_tile_size": self.vsa_tile_size,
             "vsa_h3_ref_policy": self.vsa_ref_policy,
@@ -587,6 +655,7 @@ class MiniMaxH3Attention(nn.Module):
         so cu_seqlens retains global packed-document semantics. The inverse
         all-to-all restores the row shard before the output projection.
         """
+        self._maybe_fold_laser_input_scale(x)
         total = x.shape[0]
         if reference_kv_compact:
             if reference_kv_state is None or reference_kv_layer_index is None:

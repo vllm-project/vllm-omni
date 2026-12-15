@@ -1822,7 +1822,12 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         else:
             input_scale = 1.0
         preserve_input_range = input_scale > 1
-        if preserve_input_range:
+        # When the caller already folded exact power-of-two 1/input_scale and
+        # input_scale into q_norm, k_norm, V projection, and out_proj weights,
+        # skip the 4 per-layer full-tensor HBM scaling passes while keeping the
+        # compensating kernel softmax scale factor (input_scale ** 2).
+        weights_folded = preserve_input_range and bool(extra.get("laser_input_scale_folded", False))
+        if preserve_input_range and not weights_folded:
             query = query / input_scale
             key = key / input_scale
             value = value / input_scale
@@ -1831,7 +1836,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             scale *= input_scale**2
 
         def _postprocess(out: torch.Tensor) -> torch.Tensor:
-            return out * input_scale if preserve_input_range else out
+            return out * input_scale if (preserve_input_range and not weights_folded) else out
 
         return _postprocess(
             attention_forward(
