@@ -26,7 +26,12 @@ report or a benchmark rerun. Assess each claim separately.
    changed behavior, affected metric and reason the earlier comparison no
    longer holds. A one-line precision change can invalidate a quality claim.
    Compare effective registrations and defaults at both revisions before
-   assuming an omitted setting changed the run. For inaccessible links
+   assuming an omitted setting changed the run. Read the measured
+   revision and current source separately. Include inherited settings,
+   registered input modes and launch overrides. Cite both revisions,
+   paths and effective values when reporting a mismatch. When the old
+   source or command is unavailable, record the comparison as unverified
+   and ask for existing configuration or logs first. For inaccessible links
    request access to the original records.
 4. Distinguish a microbenchmark claim from a service speedup. If the
    author disclaims the latter, extra service trials are optional and

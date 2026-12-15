@@ -147,6 +147,22 @@ distinguish earlier omissions from new regressions, and withdraw incorrect
 advice. Do not downgrade a successful fix solely for following prior guidance.
 Compare like scales and disclose rubric changes across versions.
 
+Start with findings, including on the first review. Link each lowered
+dimension to a distinct required finding at a specific file and line, a
+confirmed required CI failure for validation, or a documented artifact gap
+for claim evidence. Apply the existing hard rules first. A shared file
+alone cannot establish the link. If a deduction has no basis, reassess
+without it. Mark unresolved dimensions unassessed and provisional. Never
+promote optional advice to justify a deduction.
+
+Match previous issues by path, affected behavior and defect, even when the
+line or wording moves. Keep optional advice optional on unchanged evidence.
+Explain any newly demonstrated serious failure separately. If the proposed
+total moves by more than three points on equivalent inputs, request one
+independent read without showing either score, even with no blockers.
+Compare dimension evidence. Preserve supported ratings when confirmation
+is unavailable. Never average scores or select the higher one.
+
 Treat optional investigations as P3 with zero deduction. For every score
 decrease, list each reduced dimension, the evidence and the
 smallest action that would resolve the gap. Distinguish a scale change
