@@ -12,14 +12,17 @@ and any contract changed. File inventories, alternatives and trade-offs belong i
 
 ## End-to-end evidence
 
-<!-- New model:
+<!-- Omit this section for documentation-only PRs. Put lint and other validation
+checks under Details for agents; they are not end-to-end evidence.
+
+New model:
 - Batch 1: <command> -> <result>
 - Batch > 1 / parallelism / concurrency: <topology and command> -> <result>
 - Accuracy check: <command or artifact link>; metric <name> = <value>; tolerance <...>
 
 Bug fix: reproducer command that fails on base, root cause, fix.
 Performance: before/after metric, hardware, commands.
-General: focused test command and result. -->
+General: command or workflow exercising the affected behavior and its result. -->
 
 <details>
 <summary>Details for agents</summary>
