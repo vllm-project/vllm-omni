@@ -7867,30 +7867,15 @@ class TestLengthTruncationSignal:
 
     @pytest.fixture
     def make_server(self, mocker: MockerFixture):
-        mocker.patch(
-            "vllm_omni.entrypoints.openai.tts_adapters.base.load_supported_speakers",
-            return_value=set(),
-        )
-        mocker.patch(
-            "vllm_omni.entrypoints.openai.tts_adapters.base.load_codec_frame_rate",
-            return_value=None,
-        )
         servers = []
 
         def make(model_stage: str) -> OmniOpenAIServingSpeech:
-            engine_client = mocker.MagicMock()
-            engine_client.errored = False
-            engine_client.model_config = mocker.MagicMock(model="test-model", hf_config=mocker.MagicMock())
-            engine_client.default_sampling_params_list = [SimpleNamespace(max_tokens=2048)]
-            engine_client.tts_batch_max_items = 32
-            engine_client.tts_max_instructions_length = None
-            engine_client.stage_configs = [
-                SimpleNamespace(engine_args=SimpleNamespace(model_stage=model_stage), tts_args={})
-            ]
-            models = mocker.MagicMock()
-            models.is_base_model.return_value = True
-            server = OmniOpenAIServingSpeech(
-                engine_client=engine_client, models=models, request_logger=mocker.MagicMock()
+            server = make_tts_speech_server(
+                mocker,
+                model="test-model",
+                model_stage=model_stage,
+                model_config={"hf_config": mocker.MagicMock()},
+                engine_client_attrs={"tts_max_instructions_length": None},
             )
             mocker.patch.object(server, "_count_usage_text_tokens", return_value=2)
             servers.append(server)
