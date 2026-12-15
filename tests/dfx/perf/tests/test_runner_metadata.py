@@ -2642,6 +2642,29 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_service(mode):
     assert cuda_stages[1]["speculative_config"]["num_speculative_tokens"] == 24
 
 
+def test_hunyuan_image3_a3_perf_requests_full_ar_graph():
+    from tests.dfx.conftest import create_paired_omni_benchmark_pytest_params, load_benchmark_configs
+    from tests.dfx.perf.scripts.run_benchmark import DEPLOY_CONFIGS_DIR
+
+    path = Path(__file__).with_name("test_hunyuan_image3_ar_tp2_dit_sp2.json")
+    cases = load_benchmark_configs(str(path))
+    case = next(row for row in cases if row["test_name"] == "test_hunyuan_image3_distil_int8_ar_tp2_dit_sp2_a3")
+    pairs = create_paired_omni_benchmark_pytest_params([case], DEPLOY_CONFIGS_DIR)
+    assert pairs
+    for pair in pairs:
+        server, (_, index) = pair.values
+        stages = json.loads(server[3])
+        ar = stages["0"]
+        assert ar["enforce_eager"] is False
+        compilation = ar["compilation_config"]
+        assert compilation["mode"] == "VLLM_COMPILE"
+        assert compilation["cudagraph_mode"] == "FULL"
+        concurrency = case["benchmark_params"][index]["max_concurrency"]
+        assert set(concurrency) <= set(compilation["cudagraph_capture_sizes"])
+        assert ar.get("limit_mm_per_prompt", {}).get("image") != 0
+        assert ar.get("limit_mm_per_prompt", {}).get("img2img") != 0
+
+
 def test_minicpmo_cuda_nightly_daily_omni_keeps_async_prefix():
     configs = json.loads((Path(__file__).parent / "test_minicpmo_4_5.json").read_text())
     daily = next(case for case in configs if case["test_name"] == "test_minicpmo_4_5_async_prefix_daily_omni")
