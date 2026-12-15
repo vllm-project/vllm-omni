@@ -20,11 +20,12 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
+from dataclasses import replace
 
 from vllm.logger import init_logger
 
 from vllm_omni.engine.duplex.commands import CancelFunctionCall
-from vllm_omni.engine.duplex.config import DuplexConfigError, realtime_item_to_history_message
+from vllm_omni.engine.duplex.config import DuplexConfigError, DuplexOverlapPolicy, realtime_item_to_history_message
 from vllm_omni.engine.duplex.contracts import ToolCallAbandonReason
 from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError, validate_session_tools
 from vllm_omni.engine.duplex.session import helpers
@@ -87,8 +88,19 @@ class SessionControl:
             self._detector = config.build_detector(self._vad_backend_provider(), self._semantic_vad_backend_provider())
         except Exception as exc:
             logger.warning("Duplex session %s: turn detection disabled: %s", self._ctx.session.session_id, exc)
-            self._config = None
-            self._detector = None
+            self._disable_turn_detection()
+
+    def _disable_turn_detection(self) -> None:
+        self._detector = None
+        self._config = None
+        session = self._ctx.session
+        session.replace_config(
+            replace(
+                session.config,
+                overlap_policy=DuplexOverlapPolicy.LISTEN_ONLY.value,
+                extra_body={**session.config.extra_body, "realtime_turn_detection": None},
+            )
+        )
 
     def _vad_backend_provider(self) -> SileroVADBackendProvider | None:
         """The engine-wide Silero backend, so one model serves every session.
@@ -141,13 +153,12 @@ class SessionControl:
                 fmt=fmt,
                 sample_rate_hz=sample_rate_hz if isinstance(sample_rate_hz, int) else None,
             )
-        except SemanticVADUnavailableError as exc:
-            self._out.emit_error("semantic_vad_unavailable", str(exc))
-            self._detector = None
-            return [(event, None)]
         except ServerVADUnavailableError as exc:
-            self._out.emit_error("server_vad_unavailable", str(exc))
-            self._detector = None
+            self._disable_turn_detection()
+            code = (
+                "semantic_vad_unavailable" if isinstance(exc, SemanticVADUnavailableError) else "server_vad_unavailable"
+            )
+            self._out.emit_error(code, str(exc))
             return [(event, None)]
         except ValueError as exc:
             # The runner refuses the append (error ``bad_audio`` with the

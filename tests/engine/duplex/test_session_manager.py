@@ -16,7 +16,7 @@ from vllm.sampling_params import SamplingParams
 
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.engine.duplex import messages as duplex_messages_module
-from vllm_omni.engine.duplex.commands import AppendAudio, CloseSession, Commit, DuplexCommand, Heartbeat
+from vllm_omni.engine.duplex.commands import AppendAudio, CloseSession, Commit, DuplexCommand, Heartbeat, UpdateSession
 from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexSessionConfig, DuplexSessionState
 from vllm_omni.engine.duplex.contracts import (
     DuplexAppendPlan,
@@ -38,6 +38,7 @@ from vllm_omni.engine.duplex.events import (
     SessionCreated,
     SessionExpired,
     SessionHeartbeatAck,
+    SessionUpdated,
     TranscriptDelta,
 )
 from vllm_omni.engine.duplex.messages import (
@@ -65,6 +66,7 @@ from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession
 from vllm_omni.engine.duplex.session.lease import DuplexLeaseActivity
 from vllm_omni.engine.duplex.session.manager import DuplexSessionManager
 from vllm_omni.engine.duplex.session.runner import _Internal
+from vllm_omni.engine.duplex.turn_detection import SemanticTurnDetector, ServerTurnDetector
 from vllm_omni.engine.messages import EngineQueueMessage
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -533,6 +535,181 @@ async def test_open_answers_with_capabilities_and_emits_session_created() -> Non
         assert isinstance(session.model_state, FakeModelSessionState)
         assert harness.manager.active_count() == 1
         assert harness.manager.sessions() == {"sid-open": session}
+
+
+@pytest.mark.parametrize("typed", [False, True])
+async def test_open_applies_deployment_turn_detection_defaults(typed: bool) -> None:
+    defaults = {"type": "semantic_vad", "eagerness": "high"}
+    config = (
+        DuplexSessionConfig(instructions="Keep this instruction", extra_body={"auto_response": False})
+        if typed
+        else DuplexSessionConfig.from_realtime(
+            {"instructions": "Keep this instruction", "extra_body": {"auto_response": False}}
+        )
+    )
+    async with Harness.create(default_turn_detection=defaults) as harness:
+        result = await harness.open("sid-default-vad", config)
+
+        assert result.ok
+        session = harness.session("sid-default-vad")
+        assert session.config.instructions == "Keep this instruction"
+        assert session.config.overlap_policy == "barge_in_on_speech"
+        expected = {**defaults, "create_response": True, "interrupt_response": True}
+        assert session.config.extra_body["realtime_turn_detection"] == expected
+        detector = harness.manager.runners["sid-default-vad"].control._detector
+        assert isinstance(detector, SemanticTurnDetector)
+        assert detector.candidate_silence_ms == 300
+        assert detector.max_silence_ms == 2000
+        events = await harness.events("sid-default-vad")
+        assert isinstance(events[0], SessionCreated)
+        assert events[0].session["turn_detection"] == expected
+        assert "realtime_turn_detection" not in config.extra_body
+        assert defaults == {"type": "semantic_vad", "eagerness": "high"}
+        assert harness.manager.vad_backend_provider._backend is None
+        assert harness.manager.semantic_vad_backend_provider._backend is None
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("turn_detection", [None, {"type": "server_vad"}, {"type": "semantic_vad", "eagerness": "low"}])
+async def test_open_preserves_explicit_turn_detection_over_deployment_default(
+    nested: bool, turn_detection: dict[str, object] | None
+) -> None:
+    payload: dict[str, object] = (
+        {"audio": {"input": {"turn_detection": turn_detection}}} if nested else {"turn_detection": turn_detection}
+    )
+    config = DuplexSessionConfig.from_realtime({**payload, "extra_body": {"auto_response": False}})
+    async with Harness.create(default_turn_detection={"type": "semantic_vad", "eagerness": "high"}) as harness:
+        result = await harness.open("sid-client-vad", config)
+
+        assert result.ok
+        session = harness.session("sid-client-vad")
+        assert session.config.extra_body["realtime_turn_detection"] == config.extra_body["realtime_turn_detection"]
+        detector = harness.manager.runners["sid-client-vad"].control._detector
+        if turn_detection is None:
+            assert detector is None
+            assert session.config.overlap_policy == "listen_only"
+        elif turn_detection["type"] == "server_vad":
+            assert isinstance(detector, ServerTurnDetector)
+        else:
+            assert isinstance(detector, SemanticTurnDetector)
+            assert detector.config.eagerness == "low"
+
+
+@pytest.mark.parametrize("defaults", [{}, {"type": "unknown"}, {"type": "semantic_vad", "eagerness": "invalid"}])
+def test_invalid_deployment_turn_detection_is_rejected(defaults: dict[str, object]) -> None:
+    with pytest.raises(ValueError, match="default_turn_detection"):
+        Harness.create(default_turn_detection=defaults)
+
+
+@pytest.mark.parametrize(
+    "defaults",
+    [
+        {"type": "server_vad", "silence_duration_ms": None},
+        {"type": "server_vad", "prefix_padding_ms": None},
+        {"type": "server_vad", "min_speech_duration_ms": None},
+        {"type": "server_vad", "create_response": 0},
+        {"type": "semantic_vad", "create_response": "false"},
+    ],
+)
+def test_invalid_vad_field_rejected_at_startup(defaults) -> None:
+    with pytest.raises(ValueError, match="default_turn_detection"):
+        Harness.create(default_turn_detection=defaults)
+
+
+@pytest.mark.parametrize("kind", ["semantic_vad", "server_vad"])
+async def test_vad_backend_failure_echo_and_recovery(kind, tmp_path) -> None:
+    detector = {"type": kind}
+    async with Harness.create(
+        default_turn_detection=detector,
+        server_vad_model_path=str(tmp_path / "missing-silero.onnx"),
+        semantic_vad_model_path=str(tmp_path / "missing-smart-turn.onnx"),
+    ) as harness:
+        config = DuplexSessionConfig.from_realtime(
+            {"audio": {"input": {"turn_detection": detector}}} if kind == "server_vad" else {}
+        )
+        assert (await harness.open("sid", config)).ok
+        await harness.events("sid")
+        control = harness.manager.runners["sid"].control
+        await control.run_turn_detection({"audio": bytes(4096), "format": "pcm_f32le", "sample_rate_hz": 16000})
+        [error] = await harness.events("sid")
+        assert isinstance(error, ErrorEvent) and error.code == f"{kind}_unavailable"
+        assert control._detector is None
+        harness.command("sid", UpdateSession(patch={"instructions": "Be brief"}))
+        await _settle()
+        [updated] = await harness.events("sid")
+        assert isinstance(updated, SessionUpdated)
+        assert updated.session["turn_detection"] is None
+        assert updated.session["audio"]["input"].get("turn_detection") is None
+        assert updated.session["overlap_policy"] == "listen_only"
+        harness.command("sid", UpdateSession(patch={"turn_detection": detector}))
+        await _settle()
+        [restored] = await harness.events("sid")
+        assert isinstance(restored, SessionUpdated)
+        assert restored.session["turn_detection"]["type"] == kind
+        assert control._detector is not None
+
+
+async def test_default_vad_preserves_explicit_false() -> None:
+    async with Harness.create(default_turn_detection={"type": "server_vad", "create_response": False}) as harness:
+        assert (await harness.open("sid")).ok
+        detector = harness.manager.runners["sid"].control._detector
+        assert isinstance(detector, ServerTurnDetector)
+        assert detector.config.create_response is False
+
+
+async def test_default_vad_survives_instructions_update() -> None:
+    defaults = {"type": "semantic_vad", "eagerness": "high"}
+    async with Harness.create(default_turn_detection=defaults) as harness:
+        assert (await harness.open("sid")).ok
+        detector = harness.manager.runners["sid"].control._detector
+        assert isinstance(detector, SemanticTurnDetector)
+        await harness.events("sid")
+        harness.command("sid", UpdateSession(patch={"instructions": "Answer briefly"}))
+        await _settle()
+        [updated] = await harness.events("sid")
+        assert isinstance(updated, SessionUpdated)
+        assert updated.session["instructions"] == "Answer briefly"
+        assert updated.session["turn_detection"] == {**defaults, "create_response": True, "interrupt_response": True}
+        assert harness.manager.runners["sid"].control._detector is detector
+
+
+@pytest.mark.parametrize("supports_commit", [True, False])
+async def test_default_vad_rejects_auto_response_before_admission(supports_commit: bool) -> None:
+    class AutoRespondingPlugin(FakePlugin):
+        def capabilities(self, *, max_sessions: int) -> DuplexCapabilities:
+            return DuplexCapabilities(supports_client_commit=supports_commit)
+
+    async with Harness.create(
+        plugin=AutoRespondingPlugin(), default_turn_detection={"type": "semantic_vad"}
+    ) as harness:
+        config = DuplexSessionConfig(extra_body={"auto_response": supports_commit})
+        result = await harness.open("sid", config)
+        assert not result.ok
+        assert result.error_code == "unsupported_turn_detection"
+        assert not harness.manager.runners
+        assert not await harness.events("sid")
+        config.extra_body["realtime_turn_detection"] = None
+        assert (await harness.open("manual", config)).ok
+
+
+async def test_session_update_can_disable_default_vad_without_changing_new_sessions() -> None:
+    async with Harness.create(default_turn_detection={"type": "semantic_vad", "eagerness": "high"}) as harness:
+        config = DuplexSessionConfig(extra_body={"auto_response": False})
+        assert (await harness.open("sid-disable-vad", config)).ok
+
+        await harness.events("sid-disable-vad")
+        harness.command("sid-disable-vad", UpdateSession(patch={"audio": {"input": {"turn_detection": None}}}))
+        await _settle()
+
+        [updated] = await harness.events("sid-disable-vad")
+        assert isinstance(updated, SessionUpdated)
+        assert updated.session["turn_detection"] is None
+        assert harness.manager.runners["sid-disable-vad"].control._detector is None
+        assert harness.session("sid-disable-vad").config.extra_body["realtime_turn_detection"] is None
+        assert (await harness.open("sid-new-vad", config)).ok
+        detector = harness.manager.runners["sid-new-vad"].control._detector
+        assert isinstance(detector, SemanticTurnDetector)
+        assert detector.config.eagerness == "high"
 
 
 async def test_open_reserves_the_fenced_stage0_request_with_a_frozen_context() -> None:

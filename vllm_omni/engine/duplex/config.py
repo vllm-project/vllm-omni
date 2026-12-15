@@ -574,6 +574,23 @@ class DuplexSessionConfig:
         """Apply the clamps / defaults ``from_event`` applies to a wire object (typed configs skip them)."""
         return DuplexSessionConfig.from_event({"session": self.as_dict()})
 
+    def with_turn_detection_defaults(
+        self, defaults: Mapping[str, object] | None, *, auto_responds: bool
+    ) -> DuplexSessionConfig:
+        """Apply deployment defaults only when the client omitted turn detection."""
+        if defaults is None or "realtime_turn_detection" in self.extra_body:
+            return self
+        if defaults.get("type") == "semantic_vad" and auto_responds:
+            raise DuplexConfigError(
+                "turn_detection.type='semantic_vad' requires a turn-based (committing) session",
+                code="unsupported_turn_detection",
+            )
+        return replace(
+            self,
+            overlap_policy=DuplexOverlapPolicy.BARGE_IN_ON_SPEECH.value,
+            extra_body={**self.extra_body, "realtime_turn_detection": dict(defaults)},
+        )
+
     @property
     def resolved_modalities(self) -> list[str]:
         """Output modalities after admission; ``None`` means the deployment default is not applied yet."""

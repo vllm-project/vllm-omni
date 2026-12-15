@@ -892,6 +892,7 @@ class DuplexSessionRuntimeConfig:
     # stays so the deploy configs of the models that are not ported yet still
     # parse, and goes away with the PR that ports the last of them.
     completed_append_cache_size: int = 256
+    default_turn_detection: dict[str, object] | None = None
     server_vad_model_path: str | None = None
     # Local Smart Turn v3.2 ONNX artifact for ``turn_detection: semantic_vad``;
     # null resolves the pinned file from the Hugging Face cache.
@@ -1004,6 +1005,8 @@ class DuplexSessionRuntimeConfig:
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool):
                 raise ValueError(f"duplex_session.{name} must be a positive integer")
+        if self.default_turn_detection is not None and not isinstance(self.default_turn_detection, dict):
+            raise ValueError("duplex_session.default_turn_detection must be an object or null")
         if self.server_vad_model_path is not None and (
             not isinstance(self.server_vad_model_path, str) or not self.server_vad_model_path.strip()
         ):
@@ -1418,6 +1421,14 @@ def resolve_deploy_yaml(path: str | Path) -> dict[str, Any]:
         {k: v for k, v in raw_dict.items() if k not in ("connectors", "stages", "platforms")},
         deep_merge_keys=_DEPLOY_DEEP_MERGE_KEYS,
     )
+    base_session = base_dict.get("duplex_session")
+    overlay_session = raw_dict.get("duplex_session")
+    if (
+        isinstance(base_session, dict)
+        and "default_turn_detection" in base_session
+        and isinstance(overlay_session, dict)
+    ):
+        merged["duplex_session"] = {"default_turn_detection": base_session["default_turn_detection"], **overlay_session}
     merged_connectors = _merge_connectors(base_dict.get("connectors"), raw_dict.get("connectors"))
     if merged_connectors is not None:
         merged["connectors"] = merged_connectors

@@ -1814,6 +1814,20 @@ Semantic divergences hidden behind shared names:
   before any commit; a commit may end in `response.listen` and no
   response, and the model may open a response with no commit at all.
   OpenAI: commit ⇒ item, `response.create` ⇒ exactly one response.
+- A deployment can set `duplex_session.default_turn_detection` for new sessions
+  that omit turn detection. The Qwen3-Omni duplex profile selects
+  `semantic_vad` with `eagerness: high`. An explicit `turn_detection: null`
+  disables it; an explicit detector object replaces the deployment default.
+  The same precedence applies to `audio.input.turn_detection`.
+- For Qwen3-Omni, use `SessionConfig(auto_response=False)` to inherit the
+  deployment detector. Pass `turn_detection=None` for manual commits. The
+  same distinction applies to `RealtimeDuplexClient.configure()` with
+  `auto_response=False`. Native auto-responding clients retain their explicit
+  opt-out when no detector is supplied.
+- If the backend reports `server_vad_unavailable` or `semantic_vad_unavailable`,
+  the session falls back to `listen_only`. Subsequent session snapshots report
+  `turn_detection: null`. After restoring the model files, commit or clear
+  any pending input and send a new detector object in `session.update`.
 - `turn_detection.interrupt_response=false` is rejected; the VAD runs per
   session (Silero) and implies `overlap_policy=barge_in_on_speech`.
   `semantic_vad` (Silero + Smart Turn v3.2, `eagerness` low/medium/high/auto;

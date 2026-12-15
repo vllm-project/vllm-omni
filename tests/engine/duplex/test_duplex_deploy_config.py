@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
+from pathlib import Path
 
 import pytest
 
@@ -53,9 +54,46 @@ def test_duplex_session_runtime_defaults_are_typed_and_immutable(tmp_path) -> No
     assert deploy.duplex_session.replica_groups is None
     assert deploy.duplex_session.worker_max_sessions == 1
     assert deploy.duplex_session.completed_append_cache_size == 256
+    assert deploy.duplex_session.default_turn_detection is None
     assert deploy.duplex_session.server_vad_model_path is None
     with pytest.raises(FrozenInstanceError):
         deploy.duplex_session.idle_ttl_s = 1.0  # type: ignore[misc]
+
+
+def test_qwen_duplex_defaults_to_high_eagerness_semantic_vad() -> None:
+    deploy_path = Path(__file__).parents[3] / "vllm_omni/deploy/qwen3_omni_duplex.yaml"
+
+    deploy = load_deploy_config(deploy_path)
+
+    assert deploy.duplex_session.default_turn_detection == {"type": "semantic_vad", "eagerness": "high"}
+
+
+@pytest.mark.parametrize(
+    ("override", "expected"),
+    [
+        ("", {"type": "semantic_vad", "eagerness": "high"}),
+        ("default_turn_detection: null", None),
+        ("default_turn_detection: {type: server_vad}", {"type": "server_vad"}),
+    ],
+)
+def test_qwen_vad_overlay(tmp_path, override, expected) -> None:
+    base = Path(__file__).parents[3] / "vllm_omni/deploy/qwen3_omni_duplex.yaml"
+    overlay = tmp_path / "local.yaml"
+    overlay.write_text(
+        f"base_config: {base.as_posix()}\nduplex_session:\n"
+        "  server_vad_model_path: /silero.onnx\n  semantic_vad_model_path: /smart-turn.onnx\n"
+        f"  {override}\n",
+        encoding="utf-8",
+    )
+    session = load_deploy_config(overlay).duplex_session
+    assert session.server_vad_model_path == "/silero.onnx"
+    assert session.default_turn_detection == expected
+
+
+@pytest.mark.parametrize("value", [[], "semantic_vad", True])
+def test_default_turn_detection_requires_an_object(value: object) -> None:
+    with pytest.raises(ValueError, match="default_turn_detection"):
+        DuplexSessionRuntimeConfig(default_turn_detection=value)
 
 
 def test_duplex_session_runtime_accepts_disabled_idle_expiry(tmp_path) -> None:

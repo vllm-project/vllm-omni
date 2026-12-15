@@ -43,6 +43,7 @@ from abc import ABC, abstractmethod
 from bisect import bisect_left, bisect_right, insort
 from collections.abc import AsyncIterator, Awaitable, Callable, Container, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import TypedDict
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -229,6 +230,10 @@ class AudioFormat:
         return int(samples) * self.bytes_per_sample
 
 
+class _Unset(Enum):
+    TURN_DETECTION = "turn_detection"
+
+
 @dataclass
 class SessionConfig:
     """Model-agnostic duplex session configuration.
@@ -249,7 +254,7 @@ class SessionConfig:
     temperature: float | None = None
     overlap_policy: str | None = None
     playback_commit_policy: str | None = None
-    turn_detection: dict[str, object] | None = None
+    turn_detection: dict[str, object] | None | _Unset = _Unset.TURN_DETECTION
     idle_timeout_s: float | None = None
     #: Caps the response length for every turn in the session. Left unset the
     #: server decides, so existing callers send exactly what they sent before.
@@ -270,7 +275,6 @@ class SessionConfig:
                 "input": {"sample_rate_hz": self.input_audio.sample_rate_hz},
                 "output": {"sample_rate_hz": self.output_audio.sample_rate_hz},
             },
-            "turn_detection": self.turn_detection,
         }
         if self.modalities is not None:
             payload["modalities"] = list(self.modalities)
@@ -292,6 +296,10 @@ class SessionConfig:
             payload["max_output_tokens"] = self.max_output_tokens
         extra_body: dict[str, object] = {"auto_response": self.auto_response}
         extra_body.update(self.extra_body)
+        if self.turn_detection is not _Unset.TURN_DETECTION:
+            payload["turn_detection"] = self.turn_detection
+        elif extra_body.get("auto_response") is True:
+            payload["turn_detection"] = None
         payload["extra_body"] = extra_body
         return payload
 
