@@ -59,3 +59,19 @@ def test_wait_matches_whisper_on_physical_id_not_logical(mocker, monkeypatch):
     clean.wait_for_gpu_memory_to_clear(devices=[0, 1], threshold_ratio=0.15, timeout_s=1)
 
     assert queried == [0, 1]
+
+
+def test_empty_device_cache_skips_non_callable_empty_cache(monkeypatch):
+    """#12354: Unspecified platform resolves empty_cache to None via __getattr__."""
+    monkeypatch.setattr(clean.current_omni_platform, "empty_cache", None)
+
+    clean._empty_device_cache()  # must not raise TypeError
+
+
+def test_empty_device_cache_calls_platform_empty_cache(mocker, monkeypatch):
+    empty_cache = mocker.Mock()
+    monkeypatch.setattr(clean.current_omni_platform, "empty_cache", empty_cache)
+
+    clean._empty_device_cache()
+
+    empty_cache.assert_called_once_with()
