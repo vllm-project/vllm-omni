@@ -22,7 +22,7 @@ from ._common import (
 )
 
 pytestmark = [pytest.mark.advanced_model, pytest.mark.diffusion]
-H100_TWO_CARD_MARKS = hardware_marks(res={"cuda": "H100"}, num_cards=2)
+TWO_CARD_MARKS = hardware_marks(res={"cuda": "H100", "rocm": "MI325"}, num_cards=2)
 
 
 @pytest.fixture(scope="module")
@@ -40,8 +40,6 @@ def omni_server(request: pytest.FixtureRequest, run_level: str):
     yield from iter_omni_server(request, run_level, omni_fixture_lock)
 
 
-
-
 @pytest.mark.skipif(not FASTH3_SUPPORTED, reason="requires FastH3 support from MiniMax-H3 PR #6714")
 @pytest.mark.parametrize(
     "omni_server",
@@ -50,8 +48,8 @@ def omni_server(request: pytest.FixtureRequest, run_level: str):
             fasth3_params(None),
             id="minimax_h3_fasth3_lora_hsdp2_usp2_vpp2",
             marks=[
-                *H100_TWO_CARD_MARKS,
-                pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="requires CUDA"),
+                *TWO_CARD_MARKS,
+                pytest.mark.skipif(not current_omni_platform.is_cuda_alike(), reason="requires CUDA or ROCm"),
             ],
         ),
         pytest.param(
@@ -69,7 +67,7 @@ def test_minimax_h3_fasth3_lora(
     omni_server: OmniServer,
     openai_client: OpenAIClientHandler,
 ) -> None:
-    """Run the dense/data-free FastH3 adapter on two H100s or four A3 dies.
+    """Run the dense/data-free FastH3 adapter on two H100s/MI325s or four A3 dies.
 
     The preview adapter is T2VA-only and must be fused through ``--lora-path``;
     it is not a request-switchable PEFT adapter. 1024x576 is intentionally

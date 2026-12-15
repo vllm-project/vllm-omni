@@ -23,6 +23,7 @@ MODEL = os.environ.get("VLLM_TEST_MINIMAX_H3_MODEL", "MiniMaxAI/MiniMax-H3")
 UPSCALER = os.environ.get("VLLM_TEST_MINIMAX_H3_LATENT_UPSCALER")
 pytestmark = [pytest.mark.advanced_model, pytest.mark.slow, pytest.mark.diffusion]
 
+
 @pytest.fixture(scope="module")
 def omni_server(request: pytest.FixtureRequest, run_level: str):
     import json
@@ -41,8 +42,6 @@ def omni_server(request: pytest.FixtureRequest, run_level: str):
     server_args[index + 1] = json.dumps(config)
     request.param = params._replace(server_args=server_args)
     yield from iter_omni_server(request, run_level, omni_fixture_lock)
-
-
 
 
 @pytest.mark.parametrize(

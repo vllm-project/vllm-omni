@@ -22,12 +22,12 @@ from ._common import (
 pytestmark = [pytest.mark.advanced_model, pytest.mark.diffusion]
 TWO_CARD_MARKS = hardware_marks(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=2)
 
+
 @pytest.fixture(scope="module")
 def omni_server(request: pytest.FixtureRequest, run_level: str):
+    import tests.e2e.online_serving.minimax_h3._common as common
     from tests.helpers.fixtures.runtime import omni_fixture_lock
     from tests.helpers.runtime import iter_omni_server
-
-    import tests.e2e.online_serving.minimax_h3._common as common
 
     path = common.download_turbo_lora()
     common.TURBO_LORA = path
@@ -36,8 +36,6 @@ def omni_server(request: pytest.FixtureRequest, run_level: str):
     server_args[server_args.index("--lora-path") + 1] = path
     request.param = params._replace(server_args=server_args)
     yield from iter_omni_server(request, run_level, omni_fixture_lock)
-
-
 
 
 @pytest.mark.skipif(
