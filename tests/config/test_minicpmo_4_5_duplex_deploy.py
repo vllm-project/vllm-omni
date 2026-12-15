@@ -103,10 +103,12 @@ def test_duplex_cuda_profile(monkeypatch, deploy_name) -> None:
 @pytest.mark.parametrize(
     ("deploy_name", "free_gib", "override", "capacity"),
     [
-        (_DEPLOY, 80, False, 64),
-        (_DEPLOY, 79, False, 16),
-        (_DEPLOY, 80, True, 16),
-        ("minicpmo_4_5_duplex_h200.yaml", 140, False, 16),
+        (_DEPLOY, 80, {}, 64),
+        (_DEPLOY, 79, {}, 16),
+        (_DEPLOY, 80, {"stage_overrides": {"0": {"kv_cache_memory_bytes": 12 * 1024**3}}}, 16),
+        (_DEPLOY, 80, {"max_num_seqs": 32}, 16),
+        (_DEPLOY, 80, {"gpu_memory_utilization": 0.5}, 16),
+        ("minicpmo_4_5_duplex_h200.yaml", 140, {}, 16),
     ],
 )
 def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, override, capacity) -> None:
@@ -125,9 +127,7 @@ def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, over
     engine._single_stage_id_filter = None
     engine.single_stage_mode = False
     engine._validate_deployment()
-    kwargs: dict[str, object] = {"deploy_config": path}
-    if override:
-        kwargs["stage_overrides"] = {"0": {"kv_cache_memory_bytes": 12 * 1024**3}}
+    kwargs = {"deploy_config": path, **override}
     config_path, stages = engine._resolve_stage_configs(str(tmp_path), kwargs, trust_remote_code=True)
     engine._set_pipeline_runtime_config(engine.pipeline_config, config_path)
     assert engine.duplex_session_config.collect_stats
@@ -135,8 +135,11 @@ def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, over
     assert all(s.model_config.duplex_max_sessions == capacity for s in stages)
     assert all(_project_omni_stage_engine_args(s).get("quantization") is None for s in stages)
     thinker = _project_omni_stage_engine_args(stages[0])
+    for key in ("max_num_seqs", "gpu_memory_utilization"):
+        if key in override:
+            assert thinker[key] == override[key]
     if capacity == 16:
-        assert thinker["kv_cache_memory_bytes"] == (12 if override else 8) * 1024**3
+        assert thinker["kv_cache_memory_bytes"] == (12 if "stage_overrides" in override else 8) * 1024**3
         return
     assert thinker["kv_cache_memory_bytes"] == 26 * 1024**3
     assert thinker["max_num_batched_tokens"] == 256

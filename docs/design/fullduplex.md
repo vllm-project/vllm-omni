@@ -1822,8 +1822,9 @@ free it sets the frontend and all three stages to 64 sessions and
 enables incremental audio features and BF16 camera packing. It keeps
 the checkpoint weight precision. Smaller devices and failed memory
 queries retain 16 sessions and 8 GiB of Thinker KV. Derived deploy
-files, distributed stages, explicit stage or strategy overrides and
-custom parallelism bypass the automatic selection. On a single host,
+files, distributed stages, explicit stage or strategy overrides,
+custom parallelism and explicit `max_num_seqs` or `gpu_memory_utilization`
+bypass the automatic selection. On a single host,
 `--duplex-collect-stats` enables the session statistics used for busy RTF.
 
 For Omni-DuplexEval video at one frame per second the 64-session setting

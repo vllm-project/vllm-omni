@@ -168,7 +168,14 @@ class DuplexOmniEngine(AsyncOmniEngine):
             or any(kwargs.get(key) is not None for stage in defaults["stage_overrides"].values() for key in stage)
             or any(
                 kwargs.get(key) is not None
-                for key in ("devices", "tensor_parallel_size", "pipeline_parallel_size", "data_parallel_size")
+                for key in (
+                    "devices",
+                    "max_num_seqs",
+                    "gpu_memory_utilization",
+                    "tensor_parallel_size",
+                    "pipeline_parallel_size",
+                    "data_parallel_size",
+                )
             )
             or _free_cuda_memory() < defaults["min_free_gib"] * 1024**3
         ):
