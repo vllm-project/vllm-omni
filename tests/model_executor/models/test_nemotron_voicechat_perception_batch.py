@@ -5,7 +5,6 @@
 
 import base64
 import copy
-from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -19,7 +18,10 @@ from vllm_omni.model_executor.models.nemotron_voicechat.nemotron_voicechat_think
     NemotronVoiceChatThinkerForConditionalGeneration,
     slice_perception_streaming_mel,
 )
-from vllm_omni.model_executor.models.nemotron_voicechat.perception_cudagraph import perception_step
+from vllm_omni.model_executor.models.nemotron_voicechat.perception_cudagraph import (
+    PerceptionCudaGraph,
+    perception_step,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 DEVICE = torch.device("cpu")
@@ -165,7 +167,7 @@ def test_frames_and_caches_match_independent_full_history(thinker, batch):
 
 
 @pytest.mark.parametrize("batches", [(1, 2, 1), (2, 1, 2)])
-def test_batch_hook_routes_perception_graph_across_batch_sizes(thinker, batches):
+def test_batch_hook_routes_perception_graph_across_batch_sizes(thinker, batches, mocker):
     requests = ["a", "b"]
     buffer = {request: {"duplex": append(row, 1)} for row, request in enumerate(requests)}
     thinker.preprocess_batch(req_ids=requests, model_intermediate_buffer=buffer, device=DEVICE)
@@ -178,7 +180,7 @@ def test_batch_hook_routes_perception_graph_across_batch_sizes(thinker, batches)
         calls.append((mel.shape[0], drop))
         return perception_step(thinker.perception, mel, caches, drop)
 
-    thinker._perception_graph = SimpleNamespace(run=run)
+    thinker._perception_graph = mocker.Mock(spec=PerceptionCudaGraph, run=run)
     for batch in batches:
         rows = range(batch)
         buffer = {
@@ -395,11 +397,12 @@ def test_duplicate_request_does_not_publish_a_session(thinker):
     ],
 )
 def test_later_encoder_group_failure_preserves_sessions_for_retry(
-    thinker, monkeypatch, fault, error, message, use_graph
+    thinker, monkeypatch, fault, error, message, use_graph, mocker
 ):
     if use_graph:
-        thinker._perception_graph = SimpleNamespace(
-            run=lambda mel, caches, drop: perception_step(thinker.perception, mel, caches, drop)
+        thinker._perception_graph = mocker.Mock(
+            spec=PerceptionCudaGraph,
+            run=lambda mel, caches, drop: perception_step(thinker.perception, mel, caches, drop),
         )
     thinker.preprocess_batch(
         req_ids=["old"], model_intermediate_buffer={"old": {"duplex": append(0, 1)}}, device=DEVICE

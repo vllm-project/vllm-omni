@@ -12,6 +12,7 @@ from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import SupportsEncoderCudaGraph
+from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
 from vllm.v1.worker.encoder_cudagraph_defs import (
     EncoderCudaGraphCaptureInputs,
@@ -176,12 +177,14 @@ class PerceptionCudaGraph:
         config.compilation_config.encoder_cudagraph_max_frames_per_batch = 0
         config.model_config = copy(config.model_config)
         config.model_config.multimodal_config = MultiModalConfig(limit_per_prompt={"audio": 1, "video": 0})
+        config.parallel_config = copy(config.parallel_config)
+        config.parallel_config.tensor_parallel_size = 1
         self.manager = EncoderCudaGraphManager(config, self.device, self.dtype, self.adapter)
         self.stream = torch.cuda.current_stream(self.device)
         # Capture must not change the stream used by the rest of the worker.
         capture_stream = torch.cuda.Stream(device=self.device)
         capture_stream.wait_stream(self.stream)
-        with torch.cuda.stream(capture_stream):
+        with freeze_gc_for_cudagraph_capture(), torch.cuda.stream(capture_stream):
             self.manager.capture(graph_pool=None)
         self.stream.wait_stream(capture_stream)
 
@@ -246,12 +249,18 @@ def make_perception_graph(
     perception: AudioPerceptionModule, vllm_config: VllmConfig, phases: tuple[Phase, ...]
 ) -> PerceptionCudaGraph | None:
     compilation = vllm_config.compilation_config
-    if (
-        not compilation.cudagraph_mm_encoder
-        or vllm_config.model_config.enforce_eager
-        or compilation.cudagraph_mode == CUDAGraphMode.NONE
-        or not current_omni_platform.is_cuda()
-        or (torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1)
-    ):
+    if not compilation.cudagraph_mm_encoder:
+        return None
+    reason = None
+    if vllm_config.model_config.enforce_eager:
+        reason = "enforce_eager"
+    elif compilation.cudagraph_mode == CUDAGraphMode.NONE:
+        reason = "cudagraph_mode NONE"
+    elif not current_omni_platform.is_cuda():
+        reason = "non-CUDA platform"
+    elif torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+        reason = "world_size > 1"
+    if reason is not None:
+        logger.info("VoiceChat perception CUDA graphs stay off: %s.", reason)
         return None
     return PerceptionCudaGraph(perception, vllm_config, tuple(dict.fromkeys(phases)))

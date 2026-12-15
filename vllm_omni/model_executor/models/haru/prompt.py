@@ -74,13 +74,18 @@ def build_prompt(
     reference: torch.Tensor | None = None,
     speak_first: bool = False,
     generator: torch.Generator | None = None,
+    encoded_reference: tuple[torch.Tensor, int] | None = None,
 ) -> Prompt:
     """System prompt, then the voice reference, then (``speak_first``) an opening turn."""
     device = codec.device
     pad, eop = spec.pad_token_id, spec.eop_token_id
     card = system_prompt_ids(tokenizer, system_prompt)
     ref_latents = None
-    if reference is not None and len(reference):
+    quietest_idx: int | None = None
+    if encoded_reference is not None:
+        ref_mean, quietest_idx = encoded_reference
+        ref_latents = codec.sample(ref_mean, generator)[0].float()
+    elif reference is not None and len(reference):
         ref_latents = codec.sample(codec.encode(reference), generator)[0].float()
     n_ref = 0 if ref_latents is None else ref_latents.shape[0]
     # A reference already ends in EOP, so an opening turn starts with PAD, EOP.
@@ -98,7 +103,13 @@ def build_prompt(
     if n_ref:
         model_latents[n_card : n_card + n_ref] = ref_latents
     if n_grid:
-        model_latents[n - n_grid :] = _room_tone(codec, reference, ref_latents)
+        if quietest_idx is not None:
+            room_tone = (
+                ref_latents[quietest_idx] if quietest_idx >= 0 and ref_latents is not None else silence_latent(codec)
+            )
+        else:
+            room_tone = _room_tone(codec, reference, ref_latents)
+        model_latents[n - n_grid :] = room_tone
         user_latents[n - n_grid :] = silence_latent(codec)
     positions = torch.arange(n, device=device)
     return Prompt(

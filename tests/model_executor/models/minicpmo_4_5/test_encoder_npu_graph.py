@@ -11,13 +11,17 @@ pytestmark = [pytest.mark.core_model]
 
 
 @pytest.mark.cpu
-def test_npu_opt_in_and_enforce_eager(monkeypatch):
+def test_npu_default_budget_explicit_opt_out_and_enforce_eager(monkeypatch):
     import vllm_omni.platforms as platforms
 
     monkeypatch.setattr(platforms, "current_omni_platform", SimpleNamespace(is_npu=lambda: True))
     config = SimpleNamespace(model_config=SimpleNamespace(enforce_eager=False), additional_config={})
+    assert make_encoder_graph(torch.sin, config).max_graphs == 4
+    config.additional_config = {"encoder_enable_npu_graph": False, "encoder_max_npu_graphs": 4}
     assert make_encoder_graph(torch.sin, config) is None
-    config.additional_config = {"encoder_enable_npu_graph": True, "encoder_max_npu_graphs": 2}
+    config.additional_config = {"encoder_max_npu_graphs": 0}
+    assert make_encoder_graph(torch.sin, config) is None
+    config.additional_config = {"encoder_max_npu_graphs": 2}
     assert make_encoder_graph(torch.sin, config).max_graphs == 2
     config.model_config.enforce_eager = True
     assert make_encoder_graph(torch.sin, config) is None
@@ -54,7 +58,7 @@ def test_cpu_preserves_gradients():
     x = torch.randn(3, requires_grad=True)
     graph(x, None).sum().backward()
     torch.testing.assert_close(x.grad, x.detach().cos())
-    assert not graph._runners
+    assert not graph._graph_runners.runners
 
 
 @pytest.mark.cpu
@@ -97,7 +101,7 @@ def test_optional_masks_stream_isolation_and_global_cap(monkeypatch):
     stream.npu_stream = 3
     assert graph(x, None) is None
     assert len(calls) == 2
-    assert len(graph._runners) == 2
+    assert len(graph._graph_runners.runners) == 2
 
 
 @pytest.mark.skipif(not hasattr(torch, "npu"), reason="torch-npu required")
@@ -114,4 +118,4 @@ def test_npu_replay_updates_mask_and_retains_outputs():
     torch.testing.assert_close(graph(x, mask), x.sin() + mask)
     torch.testing.assert_close(old, expected_old)
     torch.testing.assert_close(graph(x, None), x.sin())
-    assert sum(r.stats["captures"] for r in graph._runners.values()) == 2
+    assert graph._graph_runners.captures == 2

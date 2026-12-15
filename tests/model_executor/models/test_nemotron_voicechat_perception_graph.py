@@ -3,6 +3,7 @@
 
 """CPU routing contracts and exact CUDA replay of independent recurrent state."""
 
+import gc
 from collections import Counter
 
 import pytest
@@ -11,6 +12,7 @@ from omegaconf import DictConfig
 from torch import nn
 from vllm.config import CompilationConfig, CUDAGraphMode, DeviceConfig, ModelConfig, ParallelConfig, VllmConfig
 from vllm.utils import torch_utils
+from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
 
 from tests.helpers.mark import hardware_test
@@ -251,6 +253,8 @@ def test_runtime_ineligible_frame_stays_eager(perception, monkeypatch, reason):
 @pytest.mark.cpu
 @pytest.mark.parametrize("reason", ["disabled", "enforce_eager", "mode_none", "cpu", "multi_rank"])
 def test_ineligible_configuration_never_constructs_manager(perception, monkeypatch, reason):
+    messages = []
+    monkeypatch.setattr(graphs.logger, "info", lambda *args: messages.append(args))
     config = VllmConfig.__new__(VllmConfig)
     config.compilation_config = CompilationConfig(cudagraph_mm_encoder=True, cudagraph_mode=CUDAGraphMode.FULL)
     config.model_config = ModelConfig.__new__(ModelConfig)
@@ -274,6 +278,7 @@ def test_ineligible_configuration_never_constructs_manager(perception, monkeypat
 
     monkeypatch.setattr(graphs, "PerceptionCudaGraph", unexpected)
     assert graphs.make_perception_graph(perception, config, ((1, 0), (3, 1))) is None
+    assert len(messages) == (reason != "disabled")
 
 
 def _small_perception():
@@ -381,6 +386,7 @@ def test_worker_capture_uses_loaded_weights_and_actual_streaming_phases(monkeypa
 @pytest.mark.parametrize("force_eager", [False, True])
 @torch.inference_mode()
 def test_cuda_manager_replays_interleaved_sessions_exactly(monkeypatch, force_eager):
+    monkeypatch.setenv("VLLM_ENABLE_CUDAGRAPH_GC", "0")
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(42)
         perception = _small_perception().to("cuda")
@@ -393,13 +399,22 @@ def test_cuda_manager_replays_interleaved_sessions_exactly(monkeypatch, force_ea
     replay_stream = torch.cuda.current_stream()
     # Reproduce weight loading before vLLM has cached a stream on this thread.
     monkeypatch.setattr(torch_utils._current_stream_tls, "value", None, raising=False)
+    capture = EncoderCudaGraphManager.capture
+
+    def checked_capture(manager, *args, **kwargs):
+        assert not gc.isenabled()
+        if not force_eager:
+            return capture(manager, *args, **kwargs)
+
+    config = _config("cuda")
     with monkeypatch.context() as patch:
-        if force_eager:
-            patch.setattr(EncoderCudaGraphManager, "capture", lambda *args, **kwargs: None)
-        graph = graphs.make_perception_graph(perception, _config("cuda"), tuple(phases))
+        patch.setattr(EncoderCudaGraphManager, "capture", checked_capture)
+        graph = graphs.make_perception_graph(perception, config, tuple(phases))
     assert graph is not None
     assert torch.cuda.current_stream() == replay_stream
     assert graph.stream == replay_stream
+    assert graph.manager.vllm_config.parallel_config is not config.parallel_config
+    assert graph.manager.vllm_config.parallel_config.tensor_parallel_size == 1
     assert graph.manager.path_token_budgets == {"default": [0, 1], "steady": [0, 1]}
     assert bool(graph.adapter.outputs) is not force_eager
     states = [perception.encoder.get_initial_cache_state(1, torch.float32, torch.device("cuda")) for _ in range(2)]
@@ -428,7 +443,7 @@ def test_cuda_manager_replays_interleaved_sessions_exactly(monkeypatch, force_ea
             # Eager first/steady phases must also survive subsequent real capture.
             capture_stream = torch.cuda.Stream()
             capture_stream.wait_stream(replay_stream)
-            with torch.cuda.stream(capture_stream):
+            with freeze_gc_for_cudagraph_capture(), torch.cuda.stream(capture_stream):
                 graph.manager.capture(graph_pool=None)
             replay_stream.wait_stream(capture_stream)
     assert all(bool((state[2] == state[0].shape[2]).all()) for state in states)

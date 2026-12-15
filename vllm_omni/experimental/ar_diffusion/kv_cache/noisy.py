@@ -975,6 +975,8 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
         for key in drop:
             self.cache.transport.discard(key)
             self.cache.pool.release(key)
+            req, chunk, step, block = key
+            self._last_use_global[req].pop((chunk, step, block))
         self.cache.resident_peak = max(self.cache.resident_peak, self.resident_versions)
 
     def await_ready(self, slot: int) -> int:

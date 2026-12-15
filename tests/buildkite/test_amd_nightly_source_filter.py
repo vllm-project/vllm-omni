@@ -155,6 +155,9 @@ def test_wan_device_postprocess_changes_keep_equivalence_nightly(changed_file: s
         "vllm_omni/model_executor/stage_input_processors/voxtral_tts.py",
         "vllm_omni/entrypoints/openai/tts_adapters/base.py",
         "vllm_omni/engine/stage_runtime.py",
+        ".buildkite/amd/scripts/run_rocm_tts_perf.py",
+        ".buildkite/amd/scripts/run-rocm-diffusion-nightly.sh",
+        ".buildkite/amd/scripts/assert-pytest-collection.sh",
     ),
 )
 def test_voxtral_runtime_changes_keep_voxtral_perf_nightly(changed_file: str) -> None:
@@ -164,7 +167,9 @@ def test_voxtral_runtime_changes_keep_voxtral_perf_nightly(changed_file: str) ->
         pipeline_path=AMD_NIGHTLY_PIPELINE,
     )
 
-    assert "Voxtral TTS Perf" in _labels(filtered)
+    removed = {"Voxtral TTS Perf", "Voxtral TTS C1 Latency", "Chatterbox TTS Perf"}
+    assert not removed & _labels(filtered)
+    assert not removed & _labels(_load_pipeline(AMD_NIGHTLY_PIPELINE))
 
 
 @pytest.mark.parametrize(
@@ -173,6 +178,9 @@ def test_voxtral_runtime_changes_keep_voxtral_perf_nightly(changed_file: str) ->
         "vllm_omni/model_executor/models/qwen3_tts/qwen3_tts_talker.py",
         "vllm_omni/model_executor/stage_input_processors/qwen3_tts.py",
         "vllm_omni/deploy/qwen3_tts.yaml",
+        ".buildkite/amd/scripts/run_rocm_tts_perf.py",
+        ".buildkite/amd/scripts/run-rocm-diffusion-nightly.sh",
+        ".buildkite/amd/scripts/assert-pytest-collection.sh",
     ),
 )
 def test_qwen3_tts_runtime_changes_keep_qwen3_tts_perf_nightly(changed_file: str) -> None:
@@ -182,7 +190,7 @@ def test_qwen3_tts_runtime_changes_keep_qwen3_tts_perf_nightly(changed_file: str
         pipeline_path=AMD_NIGHTLY_PIPELINE,
     )
 
-    assert "Qwen3-TTS Perf" in _labels(filtered)
+    assert {"Qwen3-TTS Perf", "Qwen3-TTS C1 Latency Qualification"} <= _labels(filtered)
 
 
 @pytest.mark.parametrize(
@@ -193,14 +201,14 @@ def test_qwen3_tts_runtime_changes_keep_qwen3_tts_perf_nightly(changed_file: str
         "vllm_omni/deploy/minicpmo_4_5.yaml",
     ),
 )
-def test_minicpmo_runtime_changes_keep_minicpmo_perf_nightly(changed_file: str) -> None:
+def test_minicpmo_runtime_changes_keep_minicpmo_nightly_jobs(changed_file: str) -> None:
     filtered = FILTER.filter_amd_nightly_suite(
         _load_pipeline(AMD_NIGHTLY_PIPELINE),
         [changed_file],
         pipeline_path=AMD_NIGHTLY_PIPELINE,
     )
 
-    assert "MiniCPM-o 4.5 Perf" in _labels(filtered)
+    assert "MiniCPM-o 4.5 Duplex Function" in _labels(filtered)
 
 
 def test_missing_base_and_shared_filter_changes_keep_full_amd_nightly_suite() -> None:
@@ -208,6 +216,7 @@ def test_missing_base_and_shared_filter_changes_keep_full_amd_nightly_suite() ->
     for changed_file in (
         AMD_NIGHTLY_PIPELINE.as_posix(),
         AMD_FILTER_PATH.as_posix(),
+        ".buildkite/amd/scripts/check_process_cleanup.py",
         ".buildkite/common/ci_source_file_dependencies.yml",
     ):
         filtered = FILTER.filter_amd_nightly_suite(
@@ -412,3 +421,56 @@ def test_unknown_dependency_key_fails_closed() -> None:
             ["README.md"],
             pipeline_path=AMD_NIGHTLY_PIPELINE,
         )
+
+
+@pytest.mark.parametrize(
+    ("changed_file", "expected"),
+    [
+        ("src/a.py", {"job-a": "amd-build", "job-b": "job-a-key"}),
+        ("src/b.py", {"job-b": "amd-build"}),
+    ],
+)
+def test_filtered_out_dependency_falls_back_to_the_image_build(changed_file: str, expected: dict[str, str]) -> None:
+    doc = _small_nightly_pipeline()
+    job_a, job_b = doc["steps"][0]["steps"][:2]
+    job_a.update(key="job-a-key", depends_on="amd-build")
+    job_b.update(
+        depends_on="job-a-key", allow_dependency_failure=True, source_file_dependencies=["src/a.py", "src/b.py"]
+    )
+
+    filtered = FILTER.filter_amd_nightly_suite(doc, [changed_file], pipeline_path=AMD_NIGHTLY_PIPELINE)
+
+    steps = {step["label"]: step for step in _leaf_steps(filtered)}
+    assert {label: step["depends_on"] for label, step in steps.items()} == expected
+    assert steps["job-b"].get("allow_dependency_failure") is (True if "job-a" in steps else None)
+
+
+def test_qwen3_omni_perf_filter_keeps_the_async_chain_together() -> None:
+    filtered = FILTER.filter_amd_nightly_suite(
+        _load_pipeline(AMD_NIGHTLY_PIPELINE),
+        ["tests/dfx/perf/tests/test_qwen3_omni_async_chunk.json"],
+        pipeline_path=AMD_NIGHTLY_PIPELINE,
+    )
+
+    steps = {step["label"]: step for step in _leaf_steps(filtered)}
+    assert steps["Qwen3-Omni Async-Chunk Perf"]["depends_on"] == steps["Qwen3-Omni No-Async-Chunk Perf"]["key"]
+
+
+def test_filtered_out_list_and_group_dependencies_keep_the_remaining_steps() -> None:
+    doc = _small_nightly_pipeline()
+    group = doc["steps"][0]
+    job_a, job_b = group["steps"][:2]
+    job_a.update(key="job-a-key")
+    job_b.update(depends_on=["amd-build", {"step": "job-a-key", "allow_failure": True}], allow_dependency_failure=True)
+    doc["steps"].append({**copy.deepcopy(group), "group": "Later group", "depends_on": "job-a-key"})
+    for step in doc["steps"][1]["steps"]:
+        step["label"] = f"later-{step['label']}"
+        step.pop("key", None)
+        step.pop("depends_on", None)
+
+    filtered = FILTER.filter_amd_nightly_suite(doc, ["src/b.py"], pipeline_path=AMD_NIGHTLY_PIPELINE)
+
+    steps = {step["label"]: step for step in _leaf_steps(filtered)}
+    assert steps["job-b"]["depends_on"] == ["amd-build"]
+    assert steps["job-b"]["allow_dependency_failure"] is True
+    assert filtered["steps"][-1]["depends_on"] == "amd-build"
