@@ -240,10 +240,9 @@ the starting point: codec chunk controls use `codec_chunk_frames`,
 Defaults now use a 2048-token context and temperature 0.9; set temperature
 to zero explicitly when comparing greedy generation with the earlier runtime.
 
-The supported execution scope is one CUDA GPU, TP=1, PP=1 and unquantized
-released weights. Named voices, speaker embeddings, dual CFG and multiple
-reference recordings are not supported. The original public fast runtime
-also does not expose dual CFG.
+Use one accelerator with TP=1, PP=1, and unquantized released weights.
+Named voices, speaker embeddings, dual CFG, and multiple reference recordings
+are not supported.
 
 ## Offline inference and validation
 

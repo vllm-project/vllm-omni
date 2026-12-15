@@ -60,3 +60,16 @@ stages:
       top_k: -1
       repetition_penalty: 1.0
       max_tokens: 32768
+
+platforms:
+  npu:
+    connectors:
+      shm:
+        extra:
+          decode_cudagraph_batch_sizes: null
+    stages:
+      - stage_id: 0
+        enforce_eager: true
+        compilation_config: null
+      - stage_id: 1
+        enforce_eager: true

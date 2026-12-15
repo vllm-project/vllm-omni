@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
@@ -28,6 +29,7 @@ from vllm_omni.model_executor.models.breeze_tts_2.text_encoder_graph import (
     BreezeTextEncoderGraph,
 )
 from vllm_omni.model_executor.models.output_templates import OmniOutput
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.worker_v2.warmup import is_warmup_request
 
 if TYPE_CHECKING:
@@ -89,7 +91,14 @@ class BreezeForConditionalGeneration(nn.Module):
         self.text_encoder_proj = nn.Linear(text_config.hidden_size, self.hidden_size, bias=False)
         self._long_text_encoder = BreezeTextEncoderCompiled(self.text_encoder, self.text_encoder_proj)
         self.reference_encoder = BreezeReferenceEncoder(vllm_config)
-        self.depth_decoder = BreezeDepthDecoder(self.config.depth_decoder_config)
+        self.depth_decoder = BreezeDepthDecoder(
+            self.config.depth_decoder_config,
+            enable_npu_greedy_graph=(
+                current_omni_platform.is_npu()
+                and vllm_config.model_config.enforce_eager
+                and os.getenv("VLLM_OMNI_BREEZE_NPU_GREEDY_GRAPH") == "1"
+            ),
+        )
         self._first_code_sampler = BreezeFirstCodeSampler()
         self.lm_head = nn.Linear(self.hidden_size, self.config.vocab_size, bias=False, dtype=torch.float32)
         self.register_buffer(

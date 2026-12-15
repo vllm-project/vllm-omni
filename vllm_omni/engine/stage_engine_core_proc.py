@@ -392,6 +392,15 @@ class StageEngineCoreProc(EngineCoreProc):
 
             vllm_config = kwargs.get("vllm_config")
             model_config = getattr(vllm_config, "model_config", None)
+
+            if getattr(getattr(model_config, "hf_config", None), "model_type", None) == "breeze":
+                from transformers import AutoConfig
+                from vllm.transformers_utils.config import _CONFIG_REGISTRY
+
+                from vllm_omni.model_executor.models.breeze_tts_2.configuration_breeze import BreezeConfig
+
+                AutoConfig.register(BreezeConfig.model_type, BreezeConfig, exist_ok=True)
+                _CONFIG_REGISTRY.setdefault(BreezeConfig.model_type, BreezeConfig)
             connector = getattr(model_config, "stage_connector_config", None) or {}
             connector_extra = connector.get("extra", {})
             if (
