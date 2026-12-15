@@ -2,10 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from dataclasses import asdict
+from types import SimpleNamespace
 
 import pytest
 import torch
 
+from tests.diffusion.models.minimax_h3.test_minimax_h3_quantization import _FakeLinear
 from vllm_omni.diffusion.attention.backends import flash_attn
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.backends.utils import fa, rocm_h3_fmha
@@ -110,6 +112,69 @@ def test_only_h3_override_enables_grouped_attention(monkeypatch, mocker, scenari
     )
     assert MiniMaxH3FlashAttentionImpl(**kwargs).rocm_h3_grouped_fmha is (scenario == "enabled")
     assert not hasattr(flash_attn.FlashAttentionImpl(**kwargs), "rocm_h3_grouped_fmha")
+
+
+_GROUPED = AttentionSpec("FLASH_ATTN", rocm_h3_grouped_fmha={"enabled": True})
+
+
+@pytest.mark.parametrize(
+    ("scenario", "registered"),
+    [
+        ("no_config", False),
+        ("plain", False),
+        ("disabled", False),
+        ("default", True),
+        ("dit_role", True),
+        ("other_role", False),
+        ("profile", True),
+    ],
+)
+def test_h3_registers_grouped_override_only_when_enabled_for_role(monkeypatch, scenario, registered):
+    from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
+
+    attention_config = {
+        "plain": AttentionConfig(default=AttentionSpec("FLASH_ATTN")),
+        "disabled": AttentionConfig(default=AttentionSpec("FLASH_ATTN", rocm_h3_grouped_fmha={"enabled": False})),
+        "default": AttentionConfig(default=_GROUPED),
+        "dit_role": AttentionConfig(per_role={"minimax_h3.dit": _GROUPED}),
+        "other_role": AttentionConfig(per_role={"cross": _GROUPED}),
+        "profile": AttentionConfig(),
+    }.get(scenario)
+    schedule = (
+        AttentionScheduleConfig(profiles={"grouped": AttentionConfig(default=_GROUPED)}, default=[])
+        if scenario == "profile"
+        else None
+    )
+    od_config = (
+        None
+        if scenario == "no_config"
+        else SimpleNamespace(diffusion_attention_config=attention_config, diffusion_attention_schedule=schedule)
+    )
+    monkeypatch.setattr(flash_h3, "get_current_diffusion_config_or_none", lambda: od_config)
+    # Registration no longer depends on the platform: ROCm without the opt-in keeps stock FLASH_ATTN.
+    monkeypatch.setattr(flash_h3.current_omni_platform, "is_rocm", lambda: True)
+    overrides = {}
+
+    class RecordingAttention(torch.nn.Module):
+        def __init__(self, **options):
+            super().__init__()
+            assert options["role"] == "minimax_h3.dit" and options["role_category"] == "self"
+            overrides.update(options["impl_overrides"])
+            self.attn_backend = flash_attn.FlashAttentionBackend
+
+        def add_schedule_candidate_check(self, check):
+            del check
+
+    monkeypatch.setattr(blocks, "Attention", RecordingAttention)
+    monkeypatch.setattr(blocks, "QKVParallelLinear", _FakeLinear)
+    monkeypatch.setattr(blocks, "RowParallelLinear", _FakeLinear)
+    blocks.MiniMaxH3Attention(
+        blocks.MiniMaxH3DiTArchConfig(num_attention_heads=2, attention_head_dim=64, hidden_size=128),
+        None,
+        prefix="blocks.0.attn",
+    )
+    assert (overrides.get("FLASH_ATTN") is MiniMaxH3FlashAttentionImpl) is registered
+    assert "FASTVIDEO_VSA" in overrides
 
 
 def test_h3_grouped_bound_provenance(monkeypatch):

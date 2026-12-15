@@ -7,6 +7,7 @@ import torch
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionImpl
 from vllm_omni.diffusion.attention.backends.utils.rocm_h3_bounds import has_packed_fmha_bounds
+from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 from vllm_omni.platforms import current_omni_platform
 
 _GROUPED_KEYS = frozenset(
@@ -26,6 +27,24 @@ _GROUPED_KEYS = frozenset(
         "vsa_h3_ref_keep_rate",
     }
 )
+
+
+def grouped_fmha_requested(role: str, role_category: str | None) -> bool:
+    """Whether the baseline or any schedule profile enables ``rocm_h3_grouped_fmha`` for this role."""
+    config = get_current_diffusion_config_or_none()
+    if config is None:
+        return False
+    schedule = getattr(config, "diffusion_attention_schedule", None)
+    profiles = schedule.profiles.values() if schedule is not None else ()
+    for attention_config in (getattr(config, "diffusion_attention_config", None), *profiles):
+        # An active strategy excludes default and per_role specs, so it cannot carry this option.
+        if attention_config is None or attention_config.strategy is not None:
+            continue
+        spec, _ = attention_config.resolve_with_source(role=role, role_category=role_category)
+        options = getattr(spec, "rocm_h3_grouped_fmha", None)
+        if options is not None and options.enabled:
+            return True
+    return False
 
 
 class MiniMaxH3FlashAttentionImpl(FlashAttentionImpl):

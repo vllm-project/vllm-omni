@@ -233,8 +233,11 @@ calls are shared through `attention/ops/block_sparse.py`.
 
 ## MiniMax-H3 grouped ROCm FlashAttention
 
-On ROCm the H3 layer also supplies `MiniMaxH3FlashAttentionImpl` for
-`FLASH_ATTN`. The layer resolves the active baseline or scheduled implementation
+When `rocm_h3_grouped_fmha.enabled` is true for an H3 attention role, in the
+baseline config or any schedule profile, the H3 layer also supplies
+`MiniMaxH3FlashAttentionImpl` for `FLASH_ATTN`; otherwise `FLASH_ATTN` keeps its
+stock implementation.
+The layer resolves the active baseline or scheduled implementation
 before publishing the strided Ulysses receive capability. The H3 override
 validates the document boundaries again at dispatch and can return to the
 inherited packed attention path independently on each rank.

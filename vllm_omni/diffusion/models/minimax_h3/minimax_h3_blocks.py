@@ -43,10 +43,9 @@ from vllm_omni.diffusion.layers.indexed_modulation import (
 from vllm_omni.diffusion.layers.norm import RMSNorm
 from vllm_omni.diffusion.layers.rope import RotaryEmbedding
 from vllm_omni.diffusion.offloader.module_residency import BoundedAllocatorCache, PinnedModuleStager
-from vllm_omni.platforms import current_omni_platform
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache
-from .attention.flash_h3 import MiniMaxH3FlashAttentionImpl
+from .attention.flash_h3 import MiniMaxH3FlashAttentionImpl, grouped_fmha_requested
 from .ops.fc1_swiglu import fc1_swiglu, fc1_swiglu_supported
 from .vdnh3 import VDNConfig, VDNH3HybridAttention
 
@@ -269,7 +268,9 @@ class MiniMaxH3Attention(nn.Module):
                 role_category = "self"
 
         impl_overrides: dict[str, type[AttentionImpl]] = {"FASTVIDEO_VSA": MiniMaxH3VSAImpl}
-        if current_omni_platform.is_rocm():
+        # Only an explicit opt-in replaces FLASH_ATTN; the override then decides
+        # whether the platform can run it and warns when it cannot.
+        if grouped_fmha_requested(role, role_category):
             impl_overrides["FLASH_ATTN"] = MiniMaxH3FlashAttentionImpl
         self.attention = Attention(
             num_heads=self.num_heads,
