@@ -1380,8 +1380,6 @@ class ModelChannel:
             # token does not mean the model is listening, and the step is
             # already scheduled by the output handler.
             return close_reason, emitted_response
-        if session.perf is not None:
-            session.perf.mark_listen()
         if (
             auto_response
             and model_result.get("continue_with_partial_input") is True
@@ -1789,6 +1787,8 @@ class ModelChannel:
             # Reserve the protocol response only when Stage1 emits text/audio.
             return close_reason, False
         is_listen = model_result.get("is_listen")
+        if is_listen is True and session.perf is not None and not self._ctx.run.fast_path_active:
+            session.perf.mark_listen()
         if model_result.get("is_buffering") is True or model_result.get("prefill_success") is False:
             if model_result.get("data_plane_request_id") == session.active_request_id:
                 session.clear_request()
