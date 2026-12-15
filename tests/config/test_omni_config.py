@@ -185,6 +185,11 @@ def test_hunyuan_ar_a2_graph_profile(platform, monkeypatch, tmp_path):
         return
     assert default.enforce_eager is True
     assert base.stages[0].compilation_config is None
+    pipeline = _resolve_pipeline_or_skip("hunyuan_image3_ar")
+    base_args = merge_pipeline_deploy(pipeline, base)[0].yaml_engine_args
+    graph_args = merge_pipeline_deploy(pipeline, graph)[0].yaml_engine_args
+    for key in ("use_v2_model_runner", "supports_native_mrv2_data_plane", "hf_overrides"):
+        assert graph_args[key] == base_args[key]
     stage = graph.stages[0]
     assert stage.enforce_eager is False
     assert stage.devices == "0,1,2,3"
