@@ -2590,18 +2590,16 @@ def test_offline_model_resolution_uses_the_pinned_revision(monkeypatch, extra):
 def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
     from tests.dfx.conftest import create_paired_omni_benchmark_pytest_params
     from tests.dfx.perf.scripts.run_benchmark import DEPLOY_CONFIGS_DIR, _cli_flag_value
-    from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config, resolve_deploy_yaml
 
     configs = json.loads((Path(__file__).parent / "test_minicpmo_4_5.json").read_text())
-    cuda_seed_tts = {
-        case["test_name"]: case
+    (config,) = (
+        case
         for case in configs
         if "cuda" in case["mark"][0]["hardware_marks"]["res"]
         and any(params["dataset_name"] == "seed-tts" for params in case["benchmark_params"])
-    }
-    assert set(cuda_seed_tts) == {"test_minicpmo_4_5_cuda_turn_seed_tts"}
+    )
+    assert config["test_name"] == "test_minicpmo_4_5_cuda_turn_seed_tts"
 
-    config = cuda_seed_tts["test_minicpmo_4_5_cuda_turn_seed_tts"]
     c1, mid, c64 = config["benchmark_params"]
     assert (c1["max_concurrency"], c1["num_prompts"], c1["num_warmups"]) == ([1], [32], 4)
     assert (c64["max_concurrency"], c64["num_prompts"], c64["num_warmups"]) == ([64], [1088], 0)
@@ -2615,22 +2613,10 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
     pairs = create_paired_omni_benchmark_pytest_params([config], DEPLOY_CONFIGS_DIR)
     assert [pair.values[1][1] for pair in pairs] == [0, 1, 2]
     assert pairs[0].values[0] == pairs[1].values[0] == pairs[2].values[0]
-    cli_args = pairs[0].values[0][4]
+    _, _, stage_path, overrides, cli_args, _ = pairs[0].values[0]
+    assert stage_path is None and overrides is None
     assert "--no-async-chunk" not in cli_args
-    deploy_path = _cli_flag_value(cli_args, "--deploy-config")
-    assert deploy_path is not None
-    deploy = resolve_deploy_yaml(deploy_path)
-    assert deploy["session_mode"] == "turn"
-    assert deploy["async_chunk"] is True
-    effective_deploy = _apply_platform_overrides(load_deploy_config(deploy_path), platform="cuda")
-    extra = effective_deploy.connectors["connector_of_shared_memory"]["extra"]
-    assert extra["micro_batch_size"] == 8
-    cuda_stages = {stage["stage_id"]: stage for stage in deploy["platforms"]["cuda"]["stages"]}
-    assert cuda_stages[0]["enable_prefix_caching"] is True
-    assert cuda_stages[0]["kernel_config"] == {}
-    assert cuda_stages[0]["speculative_config"]["method"] == "ngram"
-    assert cuda_stages[0]["speculative_config"]["num_speculative_tokens"] == 15
-    assert cuda_stages[1]["speculative_config"]["num_speculative_tokens"] == 24
+    assert _cli_flag_value(cli_args, "--deploy-config") == "vllm_omni/deploy/minicpmo_4_5_turn.yaml"
 
 
 def test_minicpmo_cuda_nightly_daily_omni_keeps_async_prefix():

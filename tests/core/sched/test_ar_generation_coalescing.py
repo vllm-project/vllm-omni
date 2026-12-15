@@ -639,9 +639,9 @@ def test_turn_cuda_thinker_waits_only_for_registered_requests():
     settings = deploy.stages[0].engine_extras["additional_config"]
     assert not scheduler(extras=settings, population=1)._should_defer_ar_generation({"0"})
     s = scheduler(extras=settings, population=2)
-    assert s._generation_min_batch_size == 8
+    assert s._generation_min_batch_size == 4
     assert s._should_defer_ar_generation({"0"})
-    s.max_num_running_reqs = 4
+    s.max_num_running_reqs = 2
     _init_policies(s)
     assert s._generation_min_batch_size == 1
 

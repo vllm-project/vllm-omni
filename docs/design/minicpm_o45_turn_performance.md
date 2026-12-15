@@ -880,18 +880,15 @@ Speaker replay also checks the selected backend, so CPU ONNX Runtime and
 TensorRT overrides remain usable. The development runs used private CUDA MPS
 on one L20X; the CUDA tuning is not qualified for other platforms.
 
-CUDA stages admit up to 64 sequences each. While decoding, Talker can
-defer new prefills until four requests are waiting or the oldest has
-waited 100 ms. CUDA Turn switches to 12 requests or 150 ms when at least
-32 requests are running (`ar_prefill_admission_high_load`). Each scheduling
-decision uses the current load and original arrival times. Larger batches
-can improve throughput at the cost of higher first-packet latency.
+CUDA stages admit up to 64 sequences each. During decode, Talker batches
+prefills until four requests are waiting or the oldest reaches 100 ms.
+CUDA Turn raises these thresholds to 12 requests or 150 ms at 32 running
+requests (`ar_prefill_admission_high_load`), which can increase first-packet
+latency. Thinker inherits the four-request target with an 8 ms wait threshold.
 
-CUDA Turn targets batches of eight for Thinker generation, with a 10 ms
-wait threshold. Each Code2Wav worker sets
-`CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=50` to limit its active threads.
-Validate the generated waveform and WER before deployment. Some other
-percentages produced constant PCM samples despite successful responses.
+CUDA Turn sets `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=50` per Code2Wav worker.
+Check waveforms and WER before deployment. Other tested caps produced
+constant PCM samples despite successful responses.
 
 Code2Wav waits up to 12 ms for four ready requests without an additional
 regular-batch cap; sequence and token budgets still apply.

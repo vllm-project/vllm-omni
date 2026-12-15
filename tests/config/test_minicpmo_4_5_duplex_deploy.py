@@ -236,8 +236,8 @@ def test_turn_cuda_stage_settings(tmp_path, monkeypatch, pipeline, custom):
     assert thinker.model_config.hf_overrides == thinker_hf
     if pipeline == "minicpmo_4_5":
         scheduling = {
-            "ar_default_generation_min_batch_size": 8,
-            "generation_max_wait_ms": 10,
+            "ar_default_generation_min_batch_size": 4,
+            "generation_max_wait_ms": 8,
             "generation_always_wait_target_batch": True,
             **scheduling,
         }

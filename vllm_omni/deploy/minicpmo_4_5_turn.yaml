@@ -16,10 +16,6 @@ platforms:
       - stage_id: 0
         enable_prefix_caching: true
         hf_overrides_defaults: {}
-        additional_config_defaults:
-          ar_default_generation_min_batch_size: 8
-          generation_max_wait_ms: 10
-          generation_always_wait_target_batch: true
         # Keep the turn engine's upstream kernel and compilation defaults.
         kernel_config: {}
         compilation_config: {}
