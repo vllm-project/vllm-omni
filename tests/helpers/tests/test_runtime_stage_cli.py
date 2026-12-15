@@ -14,6 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from tests.helpers import runtime
+from tests.helpers.mock import patch_hf_snapshot_download
 from tests.helpers.runtime import OmniServerParams, OmniServerStageCli
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -76,6 +77,37 @@ def test_stage_cli_launches_one_process_per_stage(tmp_path: Path, monkeypatch: p
     server._start_server()
 
     assert launched == [(0, False), (1, True)]
+
+
+@pytest.mark.parametrize(
+    ("buildkite", "cuda", "model", "prefetch"),
+    [
+        (True, True, "Qwen/Qwen3-Omni-30B-A3B-Instruct", True),
+        (False, True, "Qwen/Qwen3-Omni-30B-A3B-Instruct", False),
+        (True, False, "Qwen/Qwen3-Omni-30B-A3B-Instruct", False),
+        (True, True, "/models/Qwen/Qwen3-Omni-30B-A3B-Instruct", False),
+    ],
+)
+def test_stage_cli_prefetch_before_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, buildkite: bool, cuda: bool, model: str, prefetch: bool
+) -> None:
+    server = OmniServerStageCli(model, _write_stage_config(tmp_path))
+    monkeypatch.setenv("BUILDKITE_JOB_ID", "job" if buildkite else "")
+    monkeypatch.setattr("vllm_omni.platforms.current_omni_platform.is_cuda", lambda: cuda)
+    download = MagicMock(side_effect=OSError("download failed"))
+    patch_hf_snapshot_download(monkeypatch, download)
+    launch = MagicMock(side_effect=RuntimeError("stage launched"))
+    monkeypatch.setattr(server, "_launch_stage", launch)
+
+    if prefetch:
+        with pytest.raises(OSError, match="download failed"):
+            server._start_server()
+        download.assert_called_once_with(model)
+        launch.assert_not_called()
+    else:
+        with pytest.raises(RuntimeError, match="stage launched"):
+            server._start_server()
+        download.assert_not_called()
 
 
 def test_stage_cli_loads_stage_ids_and_replica_counts(tmp_path: Path) -> None:

@@ -40,6 +40,7 @@ from tests.helpers.stage_config import load_stage_ids, load_stage_replica_counts
 from tests.model_tests.diffusion.utils import resolve_tiny_model_path
 from vllm_omni.config.stage_config import resolve_deploy_yaml
 from vllm_omni.outputs import OmniRequestOutput
+from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
 
@@ -808,6 +809,20 @@ class OmniServerStageCli(OmniServer):
     def _start_server(self) -> None:
         startup_t0 = time.perf_counter()
         ordered_stage_ids = [0, *[stage_id for stage_id in self.stage_ids if stage_id != 0]]
+
+        # A cold Buildkite pod can exhaust the headless deployment-ID timeout
+        # while stage 0 downloads the checkpoint before starting the master.
+        if (
+            os.environ.get("BUILDKITE_JOB_ID")
+            and self.model == "Qwen/Qwen3-Omni-30B-A3B-Instruct"
+            and current_omni_platform.is_cuda()
+            and not Path(self.model).is_dir()
+        ):
+            from vllm_omni.transformers_utils.repo_utils import hf_api
+
+            print(f"Prefetching {self.model} before Stage CLI launch", flush=True)
+            hf_api().snapshot_download(self.model)
+            print(f"Prefetched {self.model} in {time.perf_counter() - startup_t0:.2f}s", flush=True)
 
         self._launch_stage(0, headless=False)
         time.sleep(2)
