@@ -1221,7 +1221,7 @@ class OmniDiffusionConfig:
     enable_broadcast_weight_load: bool = False
     num_weight_load_threads: int = 4
 
-    # Shard meta parameters before reading rank-local HF safetensors slices.
+    # Read rank-local checkpoint slices into sharded storage.
     hsdp_weight_load_strategy: str = "full"
 
     # Enable sleep mode
@@ -1625,6 +1625,9 @@ class OmniDiffusionConfig:
         # Resolve offload only after DP/SP normalization so cached policy
         # validation observes the actual execution topology.
         offload_strategy = materialize_legacy_offload_flags(self)
+        # Match vLLM's config flow: parse entrypoint shorthands before the
+        # config object is built, and keep a single runtime truth source.
+        self.diffusion_attention_config = build_attention_config(self.diffusion_attention_config)
         # Parsed before the 'full' check, which needs the normalized value: a schedule without
         # profiles parses to None.
         self.diffusion_attention_schedule = parse_attention_schedule_config(self.diffusion_attention_schedule)
@@ -1634,7 +1637,11 @@ class OmniDiffusionConfig:
             assert self.parallel_config.sequence_parallel_size is not None
             if self.parallel_config.use_hsdp:
                 incompatible_features.append("HSDP")
-            if self.parallel_config.sequence_parallel_size > 1:
+            ring_recipe = (
+                self.diffusion_attention_config.strategy is not None
+                and self.parallel_config.ring_degree == self.parallel_config.sequence_parallel_size
+            )
+            if self.parallel_config.sequence_parallel_size > 1 and not ring_recipe:
                 incompatible_features.append("sequence parallelism")
             if offload_strategy is not OffloadStrategy.NONE:
                 incompatible_features.append(
@@ -1710,9 +1717,6 @@ class OmniDiffusionConfig:
                     f"got {type(self.quantization_config)!r}"
                 )
 
-        # Match vLLM's config flow: parse entrypoint shorthands before the
-        # config object is built, and keep a single runtime truth source.
-        self.diffusion_attention_config = build_attention_config(self.diffusion_attention_config)
         if self.diffusion_attention_schedule is not None:
             configs = {"baseline": self.diffusion_attention_config}
             configs.update(
@@ -2967,6 +2971,7 @@ class AttentionConfig:
     layouts: dict[str, Any] | None = None
     schedule: dict[str, Any] | None = None
     small_request: dict[str, Any] | None = None
+    additional_schedules: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         active = any(value is not None for value in (self.layout, self.layouts, self.schedule))
@@ -2995,8 +3000,10 @@ class AttentionConfig:
             from vllm_omni.diffusion.attention.strategy import AttentionStrategy
 
             self.strategy = AttentionStrategy(
-                self.presets, self.layout, self.layouts, self.schedule, self.small_request
+                self.presets, self.layout, self.layouts, self.schedule, self.small_request, self.additional_schedules
             )
+        elif self.additional_schedules:
+            raise ValueError("Named schedules require an active attention strategy")
         elif self.small_request is not None:
             raise ValueError("small_request requires an active strategy with layouts and a schedule")
 

@@ -12,28 +12,23 @@ floors is rejected.
 - NPU (`configs/npu.json`): vllm-omni-npu-ci build 11412 at
   `49a7059849dd235e26ce43221bf33c06ea2f7ba7` (A2 generation, H100 scoring).
   The largest per-dimension difference against CUDA build 19532 was 0.0499.
+- ROCm (`configs/rocm.json`): vllm-omni-amd-ci builds 18874 and 18782 (MI300X
+  generation, MI325X scoring), the lower of the two scores minus 0.05. The
+  largest per-dimension spread across these and two MI325X captures was 0.0339.
 
-### Qualify ROCm accuracy
+## ROCm scoring
 
-AMD NIGHTLY captures the same pinned checkpoint, three scenes, SP2 topology and
-fixed-input VAE replay on two MI300-family GPUs. The advisory step publishes
-the generation manifest, checksums and raw outputs. The pinned WBench/VBench
-environment uses CUDA wheels. To score a capture, use an H100 checkout at its
-exact Git commit and set `AMD_BUILD_ID` to the source Buildkite build UUID:
-
-```bash
-buildkite-agent artifact download 'artifacts/rocm-lingbot-world-capture/**/*' . \
-    --build "$AMD_BUILD_ID" --step rocm-lingbot-world-capture
-python -m tests.e2e.accuracy.lingbot_world.prepare measure \
-    --profile tests/e2e/accuracy/lingbot_world/configs/rocm.json \
-    --generation artifacts/rocm-lingbot-world-capture --output artifacts/lingbot-rocm-scores \
-    --root "$HOME/.cache/lingbot-rocm-qualification/evaluators"
-```
-
-The three measurement reports are written under `artifacts/lingbot-rocm-scores`.
-Compare independent captures across workers before recording ROCm score floors
-and a ROCm precision baseline with its source artifact. The normal accuracy
-tests require those baselines for a blocking verdict.
+AMD NIGHTLY runs the same three tests on two MI300-family GPUs, generation and
+scoring in one step. The evaluator lock `requirements/video-quality-rocm.txt`
+is the CUDA lock with the PyTorch 2.4.0 ROCm 6.1 stack in place of the CUDA
+one; provisioning selects it from the inference PyTorch build. The evaluator
+subprocess drops the inference image's ROCm runtime settings (`HIP_*`,
+`HSA_*`, `MIOPEN_*`, `ROCM_*`, `ROCBLAS_*`, `HIPBLASLT_*`, `PYTORCH_ROCM_*`,
+`LD_LIBRARY_PATH`, `PYTHONPATH`), which target the image's own ROCm and
+PyTorch and crash or misconfigure the older evaluator stack. WBench turns off
+the memory-efficient and flash SDPA kernels on ROCm: with them, HPSv3's BF16
+Qwen2-VL returns NaN rewards. The ROCm precision baseline comes from build
+18874's `precision.npz`; all four ROCm captures reproduce its samples exactly.
 
 The numerical profiles contain recorded `precision_baseline` values from
 successful CUDA build [19900](https://buildkite.com/vllm/vllm-omni/builds/19900)
