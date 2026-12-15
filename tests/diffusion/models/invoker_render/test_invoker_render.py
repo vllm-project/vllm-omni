@@ -46,6 +46,7 @@ from vllm_omni.diffusion.models.invoker_render.tae import TAEProxyEncoder, _make
 from vllm_omni.diffusion.models.taomate_h3.attention import StreamMode
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.utils import hf_utils
+from vllm_omni.entrypoints.openai.serving_video import OmniOpenAIServingVideo
 from vllm_omni.entrypoints.openai.video.generation.helpers import (
     VideoRequestResources,
     _persist_uploaded_media_references,
@@ -154,11 +155,13 @@ def test_tae_bundle_requires_a_local_weight_file(bundle):
 @pytest.mark.parametrize("stateful", [False, True])
 def test_tae_encoder_preserves_packet_and_eos_latent_counts(tmp_path, stateful):
     weights = tmp_path / "tae.pth"
-    checkpoint = {f"encoder.{name}": value for name, value in _make_encoder().state_dict().items()}
+    with torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(24)
+        checkpoint = {f"encoder.{name}": value for name, value in _make_encoder().state_dict().items()}
+        tail = torch.rand(5, 3, 16, 32)
     checkpoint["decoder.1.weight"] = torch.ones(1)
     torch.save(checkpoint, weights)
     encoder = TAEProxyEncoder(weights, torch.device("cpu"))
-    tail = torch.rand(5, 3, 16, 32)
     full = torch.cat((tail, tail[-1:].expand(12, -1, -1, -1)))
 
     regular_latents = encoder(full, eos=False)
@@ -182,6 +185,7 @@ def test_tae_encoder_preserves_packet_and_eos_latent_counts(tmp_path, stateful):
     paired = torch.cat([pipeline._encode_paired_proxy(session, part) for part in batches], dim=1)
     if stateful:
         assert session.tae_state is not None and session.tae_state.block_frames == 0
+        assert all(frame is None for frame in session.tae_state.memory)
     else:
         assert session.tae_state is None
     assert session.proxy_prefix is None
@@ -189,7 +193,13 @@ def test_tae_encoder_preserves_packet_and_eos_latent_counts(tmp_path, stateful):
         [encoder(invoker_pipeline.prepare_rgb(part, pipeline.device, None), eos=False) for part in np.split(source, 2)],
         dim=1,
     )
-    torch.testing.assert_close(paired, full_clips, rtol=0, atol=0)
+    if stateful:
+        # Different convolution batch sizes can round FP32 results to adjacent BF16 values.
+        torch.testing.assert_close(
+            paired, full_clips, rtol=torch.finfo(torch.bfloat16).eps, atol=torch.finfo(torch.float32).eps
+        )
+    else:
+        torch.testing.assert_close(paired, full_clips, rtol=0, atol=0)
     with pytest.raises(ValueError, match="expects 17 frames"):
         encoder(tail, eos=False)
     del checkpoint["encoder.0.weight"]
@@ -740,6 +750,23 @@ def test_bundle_detection_handles_malformed_manifest_and_root_config_stub(bundle
     spec = get_proxy_stream_spec(config.model_class_name, model=str(bundle))
     assert spec is not None
     assert (spec.width, spec.height, spec.fps, spec.min_source_frames) == (448, 256, 24, 39)
+
+
+@pytest.mark.parametrize("projection", ["diffusion_config", "engine_args"])
+def test_live_proxy_spec_from_remote_stage(bundle, projection):
+    # A remote worker exposes the architecture but keeps the runtime config in the worker.
+    config = SimpleNamespace(model_class_name=INVOKER_RENDER_PIPELINE_CLASS_NAME)
+    settings = {"streaming_output": True}
+    stage = {"stage_type": "diffusion", projection: settings}
+    engine = SimpleNamespace(od_config=config, model=str(bundle), stage_configs=[stage])
+    handler = OmniOpenAIServingVideo.for_diffusion(engine, model_name="served-alias")
+    try:
+        spec = handler.live_proxy_spec()
+        assert spec is not None and spec.size == (448, 256)
+        settings["streaming_output"] = False
+        assert handler.live_proxy_spec() is None
+    finally:
+        handler.shutdown()
 
 
 def test_ulysses_padding_is_zero_when_tokens_divide_degree():
