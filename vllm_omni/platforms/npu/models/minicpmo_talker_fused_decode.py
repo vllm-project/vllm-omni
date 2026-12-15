@@ -382,7 +382,9 @@ def run_fused_step(runner, batch_desc, model_inputs, batch, run_model):
     if lengths is not None and len(lengths) >= 1 and runner.vllm_config.cache_config.block_size == 128:
         length = int(lengths[0])
         if WIDTH <= length <= 256:
-            capacity = 128 if length <= 128 else 256
+            extra = getattr(runner.vllm_config, "additional_config", None)
+            single_bucket = isinstance(extra, dict) and extra.get("talker_single_short_bucket") is True
+            capacity = 128 if length <= 128 and not single_bucket else 256
     graphs = getattr(runner, "_talker_fused_graphs", None)
     if graphs is None:
         graphs = runner._talker_fused_graphs = {}

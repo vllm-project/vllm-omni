@@ -211,7 +211,8 @@ def prepare(runner, talker, model_inputs, input_batch, width):
     if route is None and isinstance(extra, dict):
         route = extra.get("minicpmo_talker_replica_route")
     near_full_enabled = runner.model_config.session_mode == "turn" and route in ("alternate", "half")
-    if 8 < rows < 16 and not (near_full_enabled and rows in (13, 14)):
+    expanded = isinstance(extra, dict) and extra.get("talker_expand_compact_batches") is True
+    if 8 < rows < 16 and not (near_full_enabled and (expanded or rows in (13, 14))):
         return None
     if model_inputs.get("intermediate_tensors") is not None:
         return None
