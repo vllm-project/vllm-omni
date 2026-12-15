@@ -55,25 +55,6 @@ def _turn(collector: EventCollector, response_id: str, created_at_s: float, *, t
     collector.add({"type": "response.done", "response": {"id": response_id}}, received_at_s=created_at_s + 1.0)
 
 
-def test_client_latency_includes_what_the_server_ttft_leaves_out():
-    # The server stamps TTFT after it built the prompt and submitted it, so its
-    # 50 ms hides the 250 ms the client waited after response.created.
-    collector = EventCollector()
-    _turn(collector, "r1", 10.0, text_s=0.3, audio_s=0.4)
-
-    bundle = collect_duplex_session_metrics(collector, stream_start=9.0, session_id="s")
-
-    (metric,) = bundle.request_metrics
-    assert (metric["ttft_ms"], metric["ttfp_ms"]) == (50.0, 150.0)
-    assert metric["client_ttft_ms"] == 300.0
-    assert metric["response_created_to_first_audio_ms"] == 400.0
-    assert "client_ttfp_ms" not in metric
-    assert "prompt preparation" in metric["measurement_origin"]["client_ttft"]
-    assert metric["measurement_origin"]["ttft"] == "accepted native-append start"
-    assert bundle.session_metrics["client_ttft_ms"]["mean"] == 300.0
-    assert "client_ttfp_ms" not in bundle.session_metrics
-
-
 def test_client_append_ttfp_is_not_mixed_with_created_ttfp():
     collector = EventCollector()
     collector.note_client_append({"sent_at_s": 9.6, "event_id": "append-last"})
@@ -101,9 +82,9 @@ def test_client_latency_is_absent_for_a_response_without_output():
 def test_response_latency_counts_every_response_once_across_sessions():
     # One session has three responses, the other one. A mean of session means
     # would weigh the lone response like the other three together.
-    rows: list[dict[str, object]] = [{"ttft_ms": 10.0, "client_ttft_ms": 100.0, "client_rtf": 0.5}] * 3
-    rows.append({"ttft_ms": 50.0, "client_ttft_ms": 500.0, "client_rtf": 0.7})
-    rows.append({"ttft_ms": None, "client_ttft_ms": float("nan"), "ttfp_ms": True, "client_rtf": True})
+    rows: list[dict[str, object]] = [{"ttft_ms": 10.0, "client_rtf": 0.5}] * 3
+    rows.append({"ttft_ms": 50.0, "client_rtf": 0.7})
+    rows.append({"ttft_ms": None, "ttfp_ms": True, "client_rtf": True})
 
     metrics = duplex_response_latency_metrics(rows)
 
@@ -112,10 +93,6 @@ def test_response_latency_counts_every_response_once_across_sessions():
         "mean_duplex_response_ttft_ms": 20.0,
         "median_duplex_response_ttft_ms": 10.0,
         "p99_duplex_response_ttft_ms": 50.0,
-        "num_duplex_client_ttft_ms_samples": 4,
-        "mean_duplex_client_ttft_ms": 200.0,
-        "median_duplex_client_ttft_ms": 100.0,
-        "p99_duplex_client_ttft_ms": 500.0,
         "num_duplex_client_rtf_samples": 4,
         "mean_duplex_client_rtf": 0.55,
         "median_duplex_client_rtf": 0.5,
@@ -164,7 +141,7 @@ def test_report_and_console_expose_the_flat_latency_keys(capsys):
     print_duplex_response_latency_metrics(duplex_response_latency_metrics(bundle.request_metrics))
     printed = capsys.readouterr().out
     assert "Duplex Per-Response Latency" in printed
-    assert "Mean client TTFT (ms):" in printed and "300.00" in printed
+    assert "Mean server TTFT (ms):" in printed and "50.00" in printed
     assert "Mean client append TTFP" not in printed
     assert "Mean client append RTF" not in printed
     print_duplex_response_latency_metrics({})

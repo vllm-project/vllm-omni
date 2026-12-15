@@ -637,6 +637,36 @@ def test_request_sampling_overrides_preserve_deploy_defaults(mock_engine_client,
     assert defaults["stop_token_ids"] == original.stop_token_ids == [2, 32000]
 
 
+@pytest.mark.parametrize(
+    "options,expected",
+    [
+        ({"logprobs": True}, 0),
+        ({"logprobs": True, "top_logprobs": 5}, 5),
+        ({"logprobs": False}, None),
+    ],
+)
+def test_chat_logprobs_only_override_comprehension_stage(mock_engine_client, options, expected):
+    _set_raw_sampling_defaults(mock_engine_client, {"logprobs": 2})
+    chat = build_serving_chat(engine_client=mock_engine_client)
+    request = ChatCompletionRequest(model="test", messages=[], **options)
+    params = chat._build_sampling_params_list_from_request(request)
+    assert params[0].logprobs == expected
+    assert params[1].logprobs is None
+    assert mock_engine_client.default_sampling_params_list[0].logprobs == 2
+
+
+def test_chat_selected_logprob_ids_and_prompt_cache_policy(mock_engine_client):
+    _set_raw_sampling_defaults(mock_engine_client, {})
+    chat = build_serving_chat(engine_client=mock_engine_client)
+    request = ChatCompletionRequest(
+        model="test", messages=[], logprobs=True, logprob_token_ids=[11, 12], prompt_logprobs=1
+    )
+    params = chat._build_sampling_params_list_from_request(request)[0]
+    assert params.logprob_token_ids == [11, 12]
+    assert params.prompt_logprobs == 1
+    assert params.skip_reading_prefix_cache
+
+
 def test_build_sampling_params_list_empty_stop_preserves_yaml(mock_engine_client, mock_request):
     """Test that empty stop list in request preserves YAML defaults via
     _build_sampling_params_list_from_request."""
