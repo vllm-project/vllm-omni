@@ -13,7 +13,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from tests.helpers.mark import hardware_test
+from tests.helpers.mark import hardware_marks
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionImpl
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import (
@@ -22,7 +22,11 @@ from vllm_omni.diffusion.attention.backends.vdnh3_attn import (
     VDNLayout,
 )
 
-pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
+pytestmark = [
+    pytest.mark.core_model,
+    pytest.mark.diffusion,
+    *hardware_marks(res={"npu": "A3"}, num_cards=1),
+]
 
 
 @pytest.fixture(scope="module")
@@ -79,17 +83,14 @@ def _impl(heads: int = 2, head_dim: int = 16) -> VDNAttentionImpl:
     return VDNAttentionImpl(num_heads=heads, head_size=head_dim, softmax_scale=head_dim**-0.5)
 
 
-@hardware_test(res={"npu": "A3"}, num_cards=1)
 def test_backend_declares_npu_and_validates():
     from vllm_omni.platforms import current_omni_platform
 
     assert "npu" in VDNAttentionBackend.supported_platforms
     VDNAttentionBackend.validate_available()
-    # Explicit selection must pass the platform's own gate, not just ours.
     current_omni_platform.validate_diffusion_attn_backend("VDNH3_ATTN")
 
 
-@hardware_test(res={"npu": "A3"}, num_cards=1)
 @pytest.mark.parametrize("anchor_frames", ["none", "columns", "rows", "both"])
 @pytest.mark.parametrize(("chunk", "radius"), [(2, 1), (0, 1)])
 def test_forward_npu_window_matches_dense_mask(npu_device, anchor_frames, chunk, radius):
@@ -111,7 +112,6 @@ def test_forward_npu_window_matches_dense_mask(npu_device, anchor_frames, chunk,
     assert torch.isfinite(out).all()
 
 
-@hardware_test(res={"npu": "A3"}, num_cards=1)
 def test_forward_npu_without_window_delegates(monkeypatch):
     impl = _impl()
     sentinel = torch.empty(1, 20, 2, 16)

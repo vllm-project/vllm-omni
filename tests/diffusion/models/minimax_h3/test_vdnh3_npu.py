@@ -13,11 +13,15 @@ from __future__ import annotations
 import pytest
 import torch
 
-from tests.helpers.mark import hardware_test
+from tests.helpers.mark import hardware_marks
 from vllm_omni.diffusion.models.minimax_h3 import vdnh3
 from vllm_omni.diffusion.models.minimax_h3.npu import vdn_npu
 
-pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
+pytestmark = [
+    pytest.mark.core_model,
+    pytest.mark.diffusion,
+    *hardware_marks(res={"npu": "A3"}, num_cards=1),
+]
 
 
 @pytest.fixture(scope="module")
@@ -42,7 +46,6 @@ def _spd_batch(frames: int, heads: int, tokens: int, dim: int, *, spread: float 
     return 0.5 * (a + a.transpose(-1, -2)), k, beta
 
 
-@hardware_test(res={"npu": "A3"}, num_cards=1)
 @pytest.mark.parametrize(("frames", "heads"), [(1, 1), (4, 2)])
 def test_delta_factors_match_fp64_solve(npu_device, frames, heads):
     dim, tokens = 128, 64
@@ -60,11 +63,8 @@ def test_delta_factors_match_fp64_solve(npu_device, frames, heads):
     assert torch.isfinite(transition).all() and torch.isfinite(injection).all()
 
 
-@hardware_test(res={"npu": "A3"}, num_cards=1)
 @pytest.mark.parametrize("tokens", [512, 1008, 2304])
 def test_newton_schulz_residual_on_ill_conditioned_spectrum(npu_device, tokens):
-    # A dominant shared direction drives the condition number into the
-    # hundreds across both small and production frame token counts.
     dim, frames, heads = 128, 2, 2
     a, _, _ = _spd_batch(frames, heads, tokens, dim, spread=0.02)
     m = a.to(npu_device) + torch.eye(dim, device=npu_device)
@@ -72,22 +72,19 @@ def test_newton_schulz_residual_on_ill_conditioned_spectrum(npu_device, tokens):
     residual = (m @ inverse - torch.eye(dim, device=npu_device)).abs().amax(dim=(-1, -2))
     normalizer = m.abs().sum(-1).amax(-1) * inverse.abs().sum(-1).amax(-1)
     assert (residual / normalizer).max().item() < 1e-6
-    assert residual.max().item() < 1e-3  # fp32 floor for this conditioning
+    assert residual.max().item() < 1e-3
     torch.testing.assert_close(inverse.cpu().double(), torch.linalg.inv(m.cpu().double()), rtol=1e-4, atol=1e-5)
 
 
-@hardware_test(res={"npu": "A3"}, num_cards=1)
 def test_newton_schulz_handles_zero_and_reports_non_finite(npu_device):
     eye = torch.eye(8, device=npu_device)
     inverse = vdn_npu.newton_schulz_inverse(eye.expand(3, 2, 8, 8))
     torch.testing.assert_close(inverse, torch.eye(8, device=npu_device).expand(3, 2, 8, 8))
-    # Non-finite statistics must propagate, never be silently replaced.
     broken = eye.expand(1, 1, 8, 8).clone()
     broken[0, 0, 0, 0] = float("nan")
     assert not torch.isfinite(vdn_npu.newton_schulz_inverse(broken)).all()
 
 
-@hardware_test(res={"npu": "A3"}, num_cards=1)
 def test_short_conv_matches_cpu(npu_device):
     torch.manual_seed(0)
     conv = vdnh3._ShortConv(channels=6, targets=("k",))
@@ -133,7 +130,6 @@ def _fill(module: torch.nn.Module, seed: int = 0) -> None:
             parameter.copy_(torch.randn_like(parameter) * 0.2)
 
 
-@hardware_test(res={"npu": "A3"}, num_cards=1)
 def test_linear_branch_matches_cpu_reference(npu_device, monkeypatch):
     _single_rank_tp(monkeypatch)
     hidden, heads, head_dim = 16, 2, 8
@@ -170,7 +166,6 @@ def test_linear_branch_matches_cpu_reference(npu_device, monkeypatch):
     assert torch.isfinite(got[1]).all()
 
 
-@hardware_test(res={"npu": "A3"}, num_cards=1)
 def test_hybrid_attention_branch_matches_cpu_reference(npu_device, monkeypatch):
     _single_rank_tp(monkeypatch)
     hidden, heads, head_dim = 16, 2, 8
