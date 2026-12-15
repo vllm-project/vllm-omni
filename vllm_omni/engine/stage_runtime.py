@@ -1289,7 +1289,13 @@ class StageRuntime:
                     f"device(s) {shared} shared with other stages. Disable parallel_stage_init or give the stage "
                     "its own device."
                 )
-            cache_config.enable_extensible_kv_cache = False
+            # Replicas of a stage share one stage_vllm_config when native_kv is False;
+            # copy before mutating so dedicated-GPU or remote replicas keep theirs.
+            replica_vllm_config = copy.copy(vllm_config)
+            replica_cache_config = copy.copy(cache_config)
+            replica_cache_config.enable_extensible_kv_cache = False
+            replica_vllm_config.cache_config = replica_cache_config
+            replica.stage_vllm_config = replica_vllm_config
             logger.info(
                 "parallel_stage_init: stage %s shares device(s) %s with other stages; turning off the extensible "
                 "KV cache, so its KV cache is sized from profiling",

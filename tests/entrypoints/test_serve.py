@@ -218,7 +218,7 @@ def test_serve_parser_exposes_parallel_stage_init() -> None:
 
 
 def test_serve_validate_accepts_parallel_stage_init_with_headless() -> None:
-    """The engine decides what the flag means for a single-stage process."""
+    """Headless launch logs a warning and keeps serial init instead of failing validation."""
     args = _parse_serve_args(
         [
             "serve",
@@ -983,6 +983,24 @@ def test_run_headless_rejects_non_multiprocess_worker_backend() -> None:
     args = _make_headless_args(worker_backend="ray")
     with pytest.raises(ValueError, match="worker_backend=multi_process"):
         run_headless(args)
+
+
+def test_run_headless_warns_and_drops_parallel_stage_init(
+    mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+) -> None:
+    captured_kwargs: dict[str, object] = {}
+
+    def _capture_and_stop(model, kwargs, **_extra):
+        captured_kwargs.update(kwargs)
+        raise RuntimeError("captured")
+
+    mocker.patch("vllm_omni.entrypoints.cli.serve.prepare_stage_config_inputs", side_effect=_capture_and_stop)
+    args = _make_headless_args(parallel_stage_init=True)
+    with caplog.at_level("WARNING"), pytest.raises(RuntimeError, match="captured"):
+        run_headless(args)
+
+    assert "parallel_stage_init has no effect in single-stage mode" in caplog.text
+    assert "parallel_stage_init" not in captured_kwargs
 
 
 # ---------------------------------------------------------------------------

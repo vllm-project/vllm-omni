@@ -236,7 +236,8 @@ class OmniEngineBase:
         # Sourced from the parallel_stage_init orchestrator/CLI arg (config,
         # not an env var); default False preserves serial init.
         self._parallel_stage_init: bool = self._resolve_parallel_stage_init(
-            bool(kwargs.get("parallel_stage_init") or False), single_stage_mode
+            bool(kwargs.get("parallel_stage_init") or False),
+            single_stage_mode or self._single_stage_id_filter is not None,
         )
 
         if single_stage_mode:

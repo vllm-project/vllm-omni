@@ -159,9 +159,11 @@ to the deployment, `vllm serve --omni --parallel-stage-init` (or
   memory: "Free memory on device ... on startup", the CUDA graph capture size
   and the `--kv-cache-memory` suggestion. Start the stages one after another to
   read them.
-- A process started with `--stage-id` (including `--headless`) launches one
-  stage, so the flag has no effect there and logs a warning; stages that
-  separate processes launch on one GPU still initialize one after another.
+- A process started with `--stage-id` (including `--headless` or standalone
+  `--stage-id <N>`) launches one stage, so `vllm serve` accepts
+  `--parallel-stage-init`, logs a warning, and degrades to serial init;
+  overlapping initialization across separate `vllm serve` processes on the same
+  GPU is not supported, so those stages still initialize one after another.
 - It is not supported with Ray executors or across nodes, and it disables
   NVIDIA MPS. Platforms whose workers size the KV cache their own way log a
   warning; put their stages on separate GPUs.

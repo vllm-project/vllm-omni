@@ -25,9 +25,11 @@ import threading
 import time
 import types
 from pathlib import Path
+from typing import Any
 
 import pytest
-from vllm.config.kv_transfer import KVCacheAccess
+from vllm.config import CacheConfig, VllmConfig
+from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
 from vllm.v1.worker.worker_base import WorkerWrapperBase
 
 from vllm_omni.engine.omni_engine_base import OmniEngineBase
@@ -200,6 +202,57 @@ def test_single_stage_process_keeps_serial_init(caplog, requested, single_stage_
     with caplog.at_level("WARNING"):
         assert OmniEngineBase._resolve_parallel_stage_init(requested, single_stage_mode) is expected
     assert ("no effect in single-stage mode" in caplog.text) is (requested and single_stage_mode)
+
+
+def test_standalone_stage_id_without_master_keeps_serial_init(monkeypatch, caplog):
+    """Standalone --stage-id <N> (without --omni-master-address) leaves
+    single_stage_mode=False; parallel_stage_init must still degrade to serial."""
+    from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
+
+    stage_cfgs = [
+        types.SimpleNamespace(
+            stage_id=i,
+            stage_type="llm",
+            runtime=types.SimpleNamespace(devices="0"),
+            runtime_config=types.SimpleNamespace(devices="0", num_replicas=1),
+            engine_args=types.SimpleNamespace(async_chunk=False, model_stage=None, engine_output_type=None),
+        )
+        for i in range(2)
+    ]
+
+    def _resolve_stage_configs(self, *args, **kwargs):
+        return None, stage_cfgs
+
+    class _DummyFuture:
+        def result(self, *args, **kwargs):
+            return object()
+
+    class _DummyThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        def is_alive(self):
+            return False
+
+        def join(self, timeout=None):
+            pass
+
+    monkeypatch.setattr(AsyncOmniEngine, "_resolve_stage_configs", _resolve_stage_configs)
+    monkeypatch.setattr(AsyncOmniEngine, "_bootstrap_orchestrator", lambda self, *a, **kw: None)
+    monkeypatch.setattr("vllm_omni.engine.omni_engine_base.StageConfigFactory.get_pipeline_config", lambda **kw: None)
+    monkeypatch.setattr("threading.Thread", _DummyThread)
+    monkeypatch.setattr("concurrent.futures.Future", _DummyFuture)
+
+    with caplog.at_level("WARNING"):
+        engine = AsyncOmniEngine(model="fake-model", stage_id=0, parallel_stage_init=True)
+
+    assert engine.single_stage_mode is False
+    assert engine._single_stage_id_filter == 0
+    assert engine._parallel_stage_init is False
+    assert "no effect in single-stage mode" in caplog.text
 
 
 def test_overlapping_device_stages_initialize_sequentially(monkeypatch):
@@ -444,12 +497,16 @@ def _capture_admission(monkeypatch, runtime, replicas):
 def _stub_platform(monkeypatch, seen: list[int], total: int = 80 * 1024**3):
     import vllm_omni.engine.stage_runtime as runtime_mod
 
+    def _get_total(d: int) -> int:
+        seen.append(d)
+        return total
+
     monkeypatch.setattr(
         runtime_mod,
         "current_omni_platform",
         types.SimpleNamespace(
             device_control_env_var="CUDA_VISIBLE_DEVICES",
-            get_device_total_memory=lambda d: (seen.append(d), total)[1],
+            get_device_total_memory=_get_total,
         ),
     )
 
@@ -816,6 +873,7 @@ def test_resolve_driver_device_ids_dp_slice(monkeypatch):
 class _RecordingLocker:
     def __init__(self):
         self.events: list[str] = []
+        self.device_ids: list[int] = []
 
     @contextlib.contextmanager
     def shared(self):
@@ -1012,6 +1070,59 @@ def test_shared_device_stage_that_needs_the_extensible_kv_cache_is_rejected(monk
         _runtime(parallel_stage_init=True)._size_shared_device_kv_from_profiling(plans)
 
 
+def test_shared_device_disables_extensible_kv_without_mutating_shared_stage_config(monkeypatch):
+    """When native_kv=False, replicas of a stage share one stage_vllm_config object.
+    Disabling extensible KV for a shared-GPU replica must not mutate sibling replicas
+    on dedicated GPUs or the stage plan config."""
+    monkeypatch.delenv(current_omni_platform.device_control_env_var, raising=False)
+    shared_cfg = VllmConfig(cache_config=CacheConfig(enable_extensible_kv_cache=True))
+    rep0_shared = _llm_replica(0, 0, "0", vllm_config=shared_cfg)
+    rep1_dedicated = _llm_replica(0, 1, "1", vllm_config=shared_cfg)
+    stage1_peer = _extensible_replica(1, "0")
+    plan0 = LogicalStageInitPlan(
+        stage_idx=0,
+        stage_id=0,
+        replicas=[rep0_shared, rep1_dedicated],
+        stage_vllm_config=shared_cfg,
+    )
+    plan1 = LogicalStageInitPlan(stage_idx=1, stage_id=1, replicas=[stage1_peer])
+
+    _runtime(parallel_stage_init=True)._size_shared_device_kv_from_profiling([plan0, plan1])
+
+    assert rep0_shared.stage_vllm_config.cache_config.enable_extensible_kv_cache is False
+    assert rep1_dedicated.stage_vllm_config.cache_config.enable_extensible_kv_cache is True
+    assert shared_cfg.cache_config.enable_extensible_kv_cache is True
+    assert stage1_peer.stage_vllm_config.cache_config.enable_extensible_kv_cache is False
+
+
+@pytest.mark.parametrize(
+    "kv_transfer_config",
+    [
+        KVTransferConfig(),
+        KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_both"),
+    ],
+    ids=["no_connector", "nixl_connector"],
+)
+def test_shared_device_connector_guard_with_real_kv_transfer_config(monkeypatch, kv_transfer_config):
+    """Exercise the real vLLM KVTransferConfig.kv_cache_access() contract."""
+    monkeypatch.delenv(current_omni_platform.device_control_env_var, raising=False)
+    vllm_cfg = types.SimpleNamespace(
+        cache_config=types.SimpleNamespace(enable_extensible_kv_cache=True),
+        kv_transfer_config=kv_transfer_config,
+    )
+    rep0 = _llm_replica(0, 0, "0", vllm_config=vllm_cfg)
+    rep0.launch_mode = "local"
+    rep0.engine_args_dict = {}
+    plans = [
+        LogicalStageInitPlan(stage_idx=0, stage_id=0, replicas=[rep0]),
+        LogicalStageInitPlan(stage_idx=1, stage_id=1, replicas=[_extensible_replica(1, "0")]),
+    ]
+
+    _runtime(parallel_stage_init=True)._size_shared_device_kv_from_profiling(plans)
+
+    assert rep0.stage_vllm_config.cache_config.enable_extensible_kv_cache is False
+
+
 def test_wrapper_locks_warmup_and_capture_separately():
     """Regression guard for the upstream split.
 
@@ -1056,7 +1167,7 @@ def test_install_phase_locks_wraps_executor(monkeypatch):
         "from_child",
         classmethod(lambda _cls, _cfg, _rank: locker),
     )
-    kwargs = {"vllm_config": object(), "executor_class": _FakeExecutor}
+    kwargs: dict[str, Any] = {"vllm_config": object(), "executor_class": _FakeExecutor}
 
     _install_phase_locks(kwargs, local_dp_rank=0)
 
