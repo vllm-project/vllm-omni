@@ -114,12 +114,6 @@ class NemotronVoiceChatTalkerForConditionalGeneration(nn.Module):
         self.has_postprocess = False
         self.requires_full_prefix_cached_hidden_states = False
 
-        # The vendored (eager / captured-step) paths share single-session
-        # buffers (StaticCache, capture-time addresses) and stay batch=1; the
-        # NATIVE path keeps per-request feedback in _sessions and batches
-        # MoG sampling over ready hidden rows. It supports
-        # multi-session batching (validated at max_num_seqs<=4). The native
-        # flag is read below, so peek at it here for the guard.
         max_num_seqs = int(getattr(vllm_config.scheduler_config, "max_num_seqs", 1))
         if max_num_seqs != 1 and not bool(getattr(self.config, "use_native_talker", False)):
             raise NotImplementedError(
@@ -156,7 +150,6 @@ class NemotronVoiceChatTalkerForConditionalGeneration(nn.Module):
         self._native_guidance = self._use_native_backbone and bool(
             getattr(self.config, "native_talker_guidance", False)
         )
-        # Fixed-shape MoG graphs are warmed at load time; failed captures retain eager sampling.
         self._mog_max_batch_size = max_num_seqs
         self._mog_graphs: dict[int, MoGStepGraph] = {}
         self._uncond_graph: Any | None = None
@@ -729,7 +722,10 @@ class NemotronVoiceChatTalkerForConditionalGeneration(nn.Module):
         return embeds.to(self._dtype)
 
     def _sample_native_mog(self, hidden: torch.Tensor) -> torch.Tensor:
-        """Sample already-ready requests with the existing fixed-shape MoG graphs."""
+        """Pad ready rows (all cond, then uncond) to a warmed MoG width and return active codes.
+
+        Raise RuntimeError if no warmed width covers the effective request batch.
+        """
         guidance_rows = 2 if self._native_guidance else 1
         rows = hidden.shape[0] // guidance_rows
         bucket = next((size for size in self._mog_graphs if size >= rows), None)
@@ -747,6 +743,7 @@ class NemotronVoiceChatTalkerForConditionalGeneration(nn.Module):
         return self._mog_graphs[bucket].run(hidden)[:rows]
 
     def _native_make_omni_output(self, hidden: torch.Tensor, **kwargs: Any) -> OmniOutput:
+        """Batch ready native rows, then commit independently owned feedback per request."""
         infos = kwargs.get("model_intermediate_buffer") or kwargs.get("runtime_additional_information") or []
         spans = kwargs.get("request_token_spans")
         flag = torch.zeros(hidden.shape[0], 2, dtype=torch.float32, device=hidden.device)
@@ -809,7 +806,6 @@ class NemotronVoiceChatTalkerForConditionalGeneration(nn.Module):
             if self._native_guidance:
                 uncond_rows = [session["uncond_hidden"].reshape(1, 1, -1) for _, _, session in ready]
                 uncond_hidden = uncond_rows[0] if len(ready) == 1 else torch.cat(uncond_rows, dim=0)
-                # generate_step expects all conditional rows before all unconditional rows.
                 sample_hidden = torch.cat([sample_hidden, uncond_hidden], dim=0).to(self._dtype)
             codes = self._sample_native_mog(sample_hidden)
 
@@ -818,7 +814,6 @@ class NemotronVoiceChatTalkerForConditionalGeneration(nn.Module):
             session["pending_step"] = None
             session["uncond_hidden"] = None
             start, end = spans[i]
-            # Own each row so a session history cannot retain another cohort's storage.
             row_codes = codes if len(ready) == 1 else codes[row : row + 1].clone()
             session["code"] = row_codes
             session["codes_rows"].append(row_codes.reshape(1, -1).to(torch.long))

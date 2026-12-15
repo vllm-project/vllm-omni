@@ -96,6 +96,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
     def _extract_scheduling_metadata_update(
         self, payload: dict[str, Any] | OmniPayload
     ) -> SchedulingMetadataUpdate | None:
+        """Extract metadata while leaving explicit async AR prefill sizing to its request owner."""
         # Native async receive keeps the built-in interpretation. Configured
         # adapters remain scoped to the full-payload receive transaction.
         adapter = DefaultSchedulingMetadataAdapter() if self._async_chunk else self._scheduling_metadata_adapter
@@ -109,7 +110,6 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             hf_config = getattr(self._get_model_config(), "hf_config", None)
             prewarm_len = getattr(hf_config, "async_chunk_prewarm_prompt_len", None)
             if prewarm_len is not None and int(prewarm_len) > 1:
-                # The declared prefill owns placeholder sizing; resumable request updates extend the prompt.
                 update = replace(update, resize_prompt_to=None)
         if self._payload_finished(payload):
             update = replace(update or SchedulingMetadataUpdate(), input_terminal=True)
