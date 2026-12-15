@@ -23,6 +23,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
         pytest.param(CUDAGraphMode.FULL, Mock(aclgraph=None), False, "Ascend910B3", "stock", id="uncaptured-entry"),
         pytest.param(CUDAGraphMode.FULL, Mock(aclgraph=object()), True, "Ascend910B3", "stock", id="captured-kstep"),
         pytest.param(CUDAGraphMode.NONE, None, True, "Ascend910B3", "stock", id="other-mode"),
+        pytest.param(None, None, False, "Ascend910B3", "stock", id="no-forward-context"),
         pytest.param(CUDAGraphMode.FULL, None, True, "Ascend910B3", "eager", id="910b-kstep"),
         pytest.param(CUDAGraphMode.FULL, None, True, "", "eager", id="unknown-device-kstep"),
         pytest.param(CUDAGraphMode.FULL, None, True, "Ascend910C", "stock", id="other-device-kstep"),
@@ -33,7 +34,7 @@ def test_aclgraph_wrapper_without_static_capacity(monkeypatch, runtime_mode, ent
         no_compile_layers={},
         attn_metadata={},
         slot_mapping={},
-        cudagraph_runtime_mode=runtime_mode,
+        cudagraph_runtime_mode=runtime_mode if runtime_mode is not None else CUDAGraphMode.FULL,
         batch_descriptor=BatchDescriptor(num_tokens=1),
     )
 
@@ -60,8 +61,11 @@ def test_aclgraph_wrapper_without_static_capacity(monkeypatch, runtime_mode, ent
     setattr(ascend, "__path__", [])
     setattr(ascend, "compilation", ascend_compilation)
 
-    monkeypatch.setattr(forward_context, "get_forward_context", lambda: context)
-    monkeypatch.setattr(forward_context, "is_forward_context_available", lambda: True)
+    get_context = Mock(return_value=context)
+    if runtime_mode is None:
+        get_context.side_effect = AssertionError("Forward context is unavailable")
+    monkeypatch.setattr(forward_context, "get_forward_context", get_context)
+    monkeypatch.setattr(forward_context, "is_forward_context_available", lambda: runtime_mode is not None)
     monkeypatch.setattr(ascend_warmup_patch, "_probe_soc_name", lambda: soc)
     monkeypatch.setitem(sys.modules, "vllm_ascend", ascend)
     monkeypatch.setitem(sys.modules, "vllm_ascend.compilation", ascend_compilation)
@@ -72,6 +76,8 @@ def test_aclgraph_wrapper_without_static_capacity(monkeypatch, runtime_mode, ent
     wrapper = ACLGraphWrapper()
 
     assert wrapper("input", keyword="value") == expected
+    if runtime_mode is None:
+        get_context.assert_not_called()
     if expected == "stock":
         wrapper.stock_call.assert_called_once_with("input", keyword="value")
         wrapper.runnable.assert_not_called()
