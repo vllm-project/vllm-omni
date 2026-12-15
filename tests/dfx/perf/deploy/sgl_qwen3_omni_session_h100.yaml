@@ -9,9 +9,9 @@
 # depends on the device: per-stage GPUs and memory budgets and the number of
 # concurrent sessions those budgets hold.
 #
-# GPU 0 hosts the thinker and image encoder. GPU 1 hosts the audio encoder,
-# talker, and Code2Wav. The thinker uses the original 0.82 KV memory
-# budget. Eight sessions match C8 client concurrency.
+# GPU 0 hosts the thinker. GPU 1 hosts both encoders, the talker, and
+# Code2Wav. Keeping the image encoder off GPU 0 leaves room for the thinker
+# to copy large CUDA IPC payloads during concurrent Session warmups.
 config_cls: Qwen3OmniSessionPipelineConfig
 model_path: Qwen/Qwen3-Omni-30B-A3B-Instruct
 max_sessions: 8
@@ -20,7 +20,7 @@ max_utterance_frames: 8
 
 stages:
   image_encoder:
-    gpu: 0
+    gpu: 1
     gpu_memory_fraction: 0.02
   audio_encoder:
     gpu: 1
