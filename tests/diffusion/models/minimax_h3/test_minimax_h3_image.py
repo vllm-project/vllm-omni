@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import weakref
 from typing import Any
 
 import numpy as np
@@ -349,6 +350,36 @@ def _reference_loop_assemble_tiles(
             x_offset += tile.shape[-1]
         y_offset += row_height
     return output
+
+
+@torch.inference_mode()
+def test_vae_tile_assembly_releases_previous_grid_before_each_cat(monkeypatch):
+    rows = [[torch.full((1, 3, 1, 8, 8), float(2 * i + j)) for j in range(2)] for i in range(2)]
+    expected = _reference_loop_assemble_tiles(rows, [2], [2])
+    stack, cat = torch.stack, torch.cat
+    grids = []
+
+    def track_grid(tensor):
+        grids.append(weakref.ref(tensor.untyped_storage()))
+        assert grids[-1]() is not None
+
+    def track_stack(*args, **kwargs):
+        stacked = stack(*args, **kwargs)
+        track_grid(stacked)
+        return stacked
+
+    def check_cat(tensors, dim=0, **kwargs):
+        assert grids[-1]() is None, f"Previous grid still alive before concatenation on dimension {dim}"
+        track_grid(tensors[0])
+        return cat(tensors, dim=dim, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "stack", track_stack)
+        patch.setattr(torch, "cat", check_cat)
+        actual = image_vae._assemble_tiles(rows, [2], [2])
+
+    assert len(grids) == 3
+    assert torch.equal(actual, expected)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
