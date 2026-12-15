@@ -132,7 +132,20 @@ def prepare_standalone_encoder_prompt(
         raise OmniClientError(
             f"MiniMax H3 standalone encoding expects one stage parameter, got {len(sampling_params_list)}"
         )
-    return _prepare_encoder_prompt(prompt, sampling_params_list[0])
+    sampling = sampling_params_list[0]
+    # `/v1/run` submits stage 0 directly without applying the pipeline's
+    # sampling constraints, so caller overrides can reach here. The encoder
+    # must emit exactly one decode row: every eligible step appends a layout
+    # tensor, and the conditioning decoder accepts exactly one layout. Reject
+    # conflicting overrides here rather than letting extra rows concatenate.
+    max_tokens = getattr(sampling, "max_tokens", None)
+    if max_tokens is not None and max_tokens != 1:
+        raise OmniClientError(f"MiniMax H3 standalone encoding requires max_tokens=1, got {max_tokens}")
+    if getattr(sampling, "ignore_eos", False):
+        raise OmniClientError(
+            "MiniMax H3 standalone encoding does not support ignore_eos; the stage must emit exactly one step"
+        )
+    return _prepare_encoder_prompt(prompt, sampling)
 
 
 def _original_prompt(prompt: Any) -> dict[str, Any]:

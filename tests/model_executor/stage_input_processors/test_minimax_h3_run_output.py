@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Client-side round trip of the MiniMax H3 standalone encoder output."""
 
-from types import SimpleNamespace
-
+import numpy as np
 import pytest
 import torch
 from vllm.sampling_params import RequestOutputKind
@@ -15,13 +14,15 @@ from vllm_omni.model_executor.models.minimax_h3.conditioning import (
     MINIMAX_H3_ENCODER_LAYOUT_KEY,
     MINIMAX_H3_ENCODER_REQUEST_KEY,
     MiniMaxH3EncoderConditioning,
+    MiniMaxH3EncoderMediaConditioning,
 )
 from vllm_omni.model_executor.models.minimax_h3.encoder import (
     _MEDIA_CONDITIONING_CACHE_KEY,
     MiniMaxH3StandaloneEncoder,
 )
 from vllm_omni.outputs.output_processor import OmniRequestState
-from vllm_omni.utils.mm_outputs import partition_flat_payload
+from vllm_omni.utils.mm_outputs import build_mm_cpu
+from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -85,7 +86,7 @@ def _request_state() -> OmniRequestState:
         max_tokens_param=None,
         arrival_time=0.0,
         queue=None,
-        log_stats=False,
+        collect_stats=False,
         stream_interval=1,
     )
 
@@ -135,7 +136,7 @@ def test_standalone_encoder_run_output_decodes_to_nested_payload(with_media):
 
 
 def test_standalone_encoder_publication_path_matches_client_contract(monkeypatch):
-    """Exercise the real make_omni_output plus runner-style client partition."""
+    """Exercise the real make_omni_output plus the runner's pooler payload build."""
     original = _conditioning(False)
     expected = original.to_omni_payload()
     client_keys = MiniMaxH3StandaloneEncoder.omni_client_multimodal_output_keys
@@ -147,12 +148,13 @@ def test_standalone_encoder_publication_path_matches_client_contract(monkeypatch
 
     info = {
         "meta": {MINIMAX_H3_ENCODER_REQUEST_KEY: {}},
-        _MEDIA_CONDITIONING_CACHE_KEY: SimpleNamespace(
-            to_omni_components=lambda: (
-                expected["embed"]["embedding"],
-                expected["embed"]["speech_feat"],
-                expected["kv_metadata"][MINIMAX_H3_ENCODER_LAYOUT_KEY],
-            )
+        _MEDIA_CONDITIONING_CACHE_KEY: MiniMaxH3EncoderMediaConditioning(
+            task="t2va",
+            height=256,
+            width=448,
+            num_frames=17,
+            latent_t=5,
+            audio_t=10,
         ),
     }
     output = encoder.make_omni_output(
@@ -161,12 +163,24 @@ def test_standalone_encoder_publication_path_matches_client_contract(monkeypatch
         request_sample_eligible=[True],
     )
 
-    flat = flatten_payload(output.multimodal_outputs)
-    _, client_flat = partition_flat_payload(flat, client_keys)
-    assert set(client_flat) == set(client_keys)
+    # This single-stage latent deployment publishes the runner's full per-request
+    # pooler payload without a client-key partition. Assert the complete,
+    # unfiltered key set so an unexpected extra field cannot reach clients
+    # unnoticed.
+    mm_cpu = build_mm_cpu(output.multimodal_outputs or {})
+    num_tokens = original.hidden_states.shape[0]
+    [runner_flat] = OmniARModelRunner._build_pooler_output_from_cpu(
+        hidden_cpu=None,
+        mm_cpu=mm_cpu,
+        query_start_loc_np=np.array([0, num_tokens]),
+        num_scheduled_tokens=np.array([num_tokens]),
+        num_reqs=1,
+        engine_output_type="latent",
+    )
+    assert set(runner_flat) == set(client_keys)
 
     state = _request_state()
-    state.add_multimodal_tensor(client_flat, mm_type=None)
+    state.add_multimodal_tensor(runner_flat, mm_type=None)
     request_output = state.make_request_output([0], None, FinishReason.LENGTH, None)
     assert request_output is not None
     result = decode_output(encode_payload(request_output))

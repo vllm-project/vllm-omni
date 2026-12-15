@@ -659,6 +659,7 @@ AR_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "MingLLMModel": _not_capable(_PENDING_AR_MAPPING),
     "MingTTSForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "MiniMaxH3Encoder": _not_capable(_NON_LLM_STAGE),
+    "MiniMaxH3StandaloneEncoder": _not_capable(_NON_LLM_STAGE),
     "MiniMaxMusic3AcousticForConditionalGeneration": _not_capable(_NON_LLM_STAGE),
     "MiniMaxMusic3TalkerForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "MisoTTSForCausalLM": _not_capable(_PENDING_AR_MAPPING),

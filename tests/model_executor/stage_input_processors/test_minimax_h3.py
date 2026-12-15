@@ -58,6 +58,22 @@ def test_standalone_encoder_invalid_stage_count_is_client_error(count):
     assert exc_info.value.status_code == 400
 
 
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"max_tokens": 2}, "requires max_tokens=1, got 2"),
+        ({"max_tokens": 2, "ignore_eos": True}, "requires max_tokens=1, got 2"),
+        ({"max_tokens": 1, "ignore_eos": True}, "does not support ignore_eos"),
+    ],
+)
+def test_standalone_encoder_rejects_multi_step_overrides(overrides, message):
+    """The one-step encoder contract must survive caller overrides on /v1/run."""
+    sampling = SimpleNamespace(extra_args={"task": "t2va"}, **overrides)
+    with pytest.raises(OmniClientError, match=message) as exc_info:
+        prepare_standalone_encoder_prompt("a prompt", [sampling])
+    assert exc_info.value.status_code == 400
+
+
 class _SegmentTokenizer:
     _special_ids = {
         "<|vision_start|>": 1,
