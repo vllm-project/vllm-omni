@@ -9,7 +9,7 @@ import torch
 from vllm.inputs import TextPrompt
 from vllm.logger import init_logger
 
-from vllm_omni.data_entry_keys import CodesStruct, MetaStruct, OmniPayloadStruct
+from vllm_omni.data_entry_keys import TURN_CHUNK_CLOSE_KEY, CodesStruct, MetaStruct, OmniPayloadStruct
 from vllm_omni.engine.duplex.intermediate import (
     build_duplex_intermediate_buffer,
     set_ref_audio,
@@ -1804,7 +1804,7 @@ def _next_turn_chunk(
     meta = buffer.setdefault("meta", {})
     meta["next_stage_prompt_len"] = condition_length
     meta["turn_chunk"] = True
-    meta["turn_chunk_close"] = finished
+    meta[TURN_CHUNK_CLOSE_KEY] = finished
     meta["streaming_condition_seq"] = condition_seq
     if not finished:
         meta["turn_chunk_max_codes"] = open_codes

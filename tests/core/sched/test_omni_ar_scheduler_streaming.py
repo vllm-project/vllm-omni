@@ -166,6 +166,33 @@ def test_native_talker_waiting_for_prompt_consumes_boundary_without_decode(reque
         assert sched._resume_chunk_receivers == {req_id}
 
 
+@pytest.mark.parametrize(
+    ("meta", "status"),
+    [
+        ({"turn_chunk": True, "turn_chunk_close": True}, RequestStatus.FINISHED_STOPPED),
+        ({"turn_chunk": True, "turn_chunk_close": False}, RequestStatus.FINISHED_ABORTED),
+        ({}, RequestStatus.FINISHED_ABORTED),
+    ],
+    ids=["closing-block", "open-block", "plain-session"],
+)
+def test_terminal_update_after_parked_closing_block_is_a_stop(meta, status):
+    sched = _make_scheduler(stage_id=1)
+    sched._talker_kstep_armed = lambda: False
+    sched._pending_data_plane_terminal_req_ids = set()
+    sched.finish_requests = MagicMock()
+    session = _make_request()
+    session.resumable = True
+    session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
+    session.model_intermediate_buffer = {"meta": meta}
+    sched.requests = {session.request_id: session}
+
+    sched.add_request(_make_request())
+
+    sched.finish_requests.assert_called_once_with(session.request_id, status)
+    stopped = status == RequestStatus.FINISHED_STOPPED
+    assert sched._pending_data_plane_terminal_req_ids == ({session.request_id} if stopped else set())
+
+
 def test_ordinary_native_talker_prefills_when_first_chunk_and_terminal_coalesce():
     from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
     from vllm_omni.outputs import OmniConnectorOutput, SchedulingMetadataUpdate
