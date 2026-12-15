@@ -156,6 +156,31 @@ receive also uses this coordinator and typed updates, with the built-in
 metadata adapter. Other async-chunk paths retain `OmniChunkTransferAdapter`
 ownership of chunk transfer and request updates.
 
+## Admission on stages that cannot replay preemption
+
+On a stage with `recompute_preemption: fail`, a preempted request ends with
+`FINISHED_ERROR`. For a single full-attention KV cache group, `OmniARScheduler`
+uses `reserved_blocks` in `allocate_slots` to leave room for unfinished prompts
+and expected growth. A new request waits if the free blocks cannot cover both
+its own needs and those of admitted requests. For an in-flight prefill or
+parked async KV load, the scheduler counts the larger of the two overlapping
+reservations once.
+
+For example, with five usable blocks of 16 tokens each, three requests with
+16 prompt tokens and up to 32 output tokens each can all fit their prompts.
+Each may need three blocks to finish. With no completion history, the scheduler
+admits one and queues the other two because two requests would need six blocks.
+
+Until the first normal completion, each request's growth estimate is its
+`max_tokens`. After that, the stage uses the largest growth observed on normal
+completions, capped by each request's `max_tokens`. A longer request can still
+be preempted, and a large past request can delay shorter ones.
+
+The first tracked request can always try to allocate blocks so the queue can
+make progress. The reserve never delays an already admitted request. Resumable
+sessions remain untracked even after input ends, so their future growth can
+still put pressure on the pool. Stages with `allow` keep vLLM's admission policy.
+
 ## Candidate invariants
 
 ### AR-INV-001: vLLM owns base scheduling semantics
