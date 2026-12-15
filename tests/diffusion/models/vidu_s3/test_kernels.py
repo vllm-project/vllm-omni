@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from itertools import accumulate
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -46,6 +47,46 @@ def test_vidu_int8_group_scales(device: torch.device, rows: int, groups: int, gr
 
     actual = int8_linear(x.to(device), weights.to(device), scales.to(device)).cpu()
     torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.008)
+
+
+@pytest.mark.parametrize(
+    "device",
+    [_ASCEND, pytest.param("npu", marks=hardware_marks(res={"npu": "A5"}, num_cards=1))],
+    indirect=True,
+)
+def test_vidu_npu_triton_int8_mlp(device: torch.device, monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+    from vllm_omni.diffusion.models.vidu_s3.layers import GatedMLP
+    from vllm_omni.diffusion.models.vidu_s3.utils import use_npu_triton_int8
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    flag = "VLLM_OMNI_VIDU_S3_TRITON_MATMUL"
+    monkeypatch.delenv(flag, raising=False)
+    assert not use_npu_triton_int8(device, 64)
+    generator = torch.Generator().manual_seed(42)
+    mlp = GatedMLP(384, 192, quantized=True)
+    for layer in (mlp.linear_fc1, mlp.linear_fc2):
+        layer.weight.random_(-127, 128, generator=generator)
+        layer.weight_scale.uniform_(0.0001, 0.001, generator=generator)
+    mlp.to(device)
+    x = torch.randn(1, 17, 384, dtype=torch.bfloat16, generator=generator).to(device)
+    expected = mlp(x)
+    monkeypatch.setenv(flag, "1")
+    if not use_npu_triton_int8(device, 64):
+        pytest.skip("Requires Triton-Ascend on 910B or 950")
+    assert not use_npu_triton_int8(device, 32)
+    with (
+        patch.object(vidu_s3, "groupwise_int8_linear", side_effect=AssertionError("unexpected fallback")),
+        patch.object(gemm, "_quantize_rows", wraps=gemm._quantize_rows) as quantize,
+        patch.object(gemm, "_swiglu_quantize_rows", wraps=gemm._swiglu_quantize_rows) as swiglu,
+        patch.object(gemm, "_int8_matmul", wraps=gemm._int8_matmul) as matmul,
+    ):
+        actual = mlp(x)
+    quantize.assert_called_once()
+    swiglu.assert_called_once()
+    assert matmul.call_count == 2
+    torch.testing.assert_close(actual.cpu(), expected.cpu(), atol=0.02, rtol=0.008)
+    assert mlp(x[:, :0]).shape == (1, 0, 384)
 
 
 @_shared_devices
