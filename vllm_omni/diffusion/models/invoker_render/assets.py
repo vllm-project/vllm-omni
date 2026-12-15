@@ -15,21 +15,35 @@ PACKET_FRAMES = 17
 TAIL_FRAMES = 5
 
 
+def read_manifest(model: str) -> dict:
+    with (Path(model) / "native-runtime.json").open() as source:
+        manifest = json.load(source)
+    recipe = manifest.get("recipe") if isinstance(manifest, dict) else None
+    if not isinstance(recipe, Mapping) or manifest.get("schema") != BUNDLE_SCHEMA or recipe.get("protocol") != PROTOCOL:
+        raise ValueError("Invoker-Render requires a prepared cwm_causal/v1 bundle")
+    return manifest
+
+
 def is_invoker_render_bundle(model: str) -> bool:
-    manifest_path = Path(model) / "native-runtime.json"
-    if not manifest_path.is_file():
+    if not (Path(model) / "native-runtime.json").is_file():
         return False
     try:
-        with manifest_path.open() as source:
-            manifest = json.load(source)
-    except (OSError, ValueError, TypeError):
+        read_manifest(model)
+    except (OSError, ValueError):
         return False
-    if not isinstance(manifest, Mapping):
-        return False
-    recipe = manifest.get("recipe")
-    return (
-        manifest.get("schema") == BUNDLE_SCHEMA and isinstance(recipe, Mapping) and recipe.get("protocol") == PROTOCOL
-    )
+    return True
+
+
+def proxy_canvas(manifest: Mapping) -> tuple[int, int]:
+    canvas = manifest["canvas"]
+    size = (canvas["proxy_width"], canvas["proxy_height"])
+    if (
+        (canvas["width"], canvas["height"]) != VIDEO_SIZE
+        or any(type(side) is not int or side <= 0 or side % 32 for side in size)
+        or size[0] * 4 != size[1] * 7
+    ):
+        raise ValueError("Invalid Invoker-Render output or proxy canvas")
+    return size
 
 
 def _file(value: str) -> Path:
@@ -61,10 +75,7 @@ class InvokerRenderAssets:
 
     @classmethod
     def read(cls, model: str) -> "InvokerRenderAssets":
-        if not is_invoker_render_bundle(model):
-            raise ValueError("Invoker-Render requires a prepared cwm_causal/v1 bundle")
-        with (Path(model) / "native-runtime.json").open() as source:
-            manifest = json.load(source)
+        manifest = read_manifest(model)
         recipe = manifest["recipe"]
         sampler = recipe["diffusion"]["sampling_timesteps"]["args"]
         if (
@@ -81,14 +92,7 @@ class InvokerRenderAssets:
             or recipe["guidance"] != {"mode": "plain", "drop": "proxy", "scale": 1.0}
         ):
             raise ValueError("Invoker-Render bundle uses a different CWM sampling recipe")
-        canvas = manifest["canvas"]
-        proxy_size = (canvas["proxy_width"], canvas["proxy_height"])
-        if (
-            (canvas["width"], canvas["height"]) != VIDEO_SIZE
-            or any(type(size) is not int or size <= 0 or size % 32 for size in proxy_size)
-            or proxy_size[0] * 4 != proxy_size[1] * 7
-        ):
-            raise ValueError("Invalid Invoker-Render output or proxy canvas")
+        proxy_size = proxy_canvas(manifest)
         cwm, codec = manifest["cwm"], manifest["codec"]
         resize = cwm["proxy_resize"]
         if (

@@ -20,7 +20,7 @@ The model ID is `inclusionAI/invoker-render-1.0`.
 | Deployment | Configuration |
 | --- | --- |
 | Offline and file API | BF16 TP4, full forward, request overlay below |
-| Live | TP4, step execution, FP8 DiT block projections with BF16 attention, TAE proxy encoder and TP4 decoder |
+| Live | TP4, step execution, FP8 DiT block projections with BF16 attention and a TAE proxy encoder |
 
 ## Hardware
 
@@ -33,7 +33,8 @@ The base `invoker_render.yaml` uses TP1 and Ulysses8 on eight devices. That layo
 Use the [source installation guide](../../docs/getting_started/installation/README.md) for the current checkout.
 CPU validation used Ubuntu 22.04, Python 3.12, vLLM 0.35.0 and PyTorch 2.14.0+cu130.
 The earlier GPU smoke run at `482de665d` used vLLM 0.34.0, PyTorch 2.14.0+cu130 and NVIDIA driver 570.133.20.
-That run used the earlier TP communicator. Real-weight validation with standard diffusion TP remains pending.
+It used a different TP communicator and optimized decoder. The current profiles use standard diffusion TP
+for the DiT and run the causal decoder independently on each rank. Real-weight validation remains pending.
 
 ## Prepare assets
 
@@ -130,9 +131,8 @@ See the [interactive racing example](../../examples/online_serving/invoker_rende
 ### Four-GPU Streaming
 
 The BF16 streaming profile sets `parallel_config.tensor_parallel_size: 4` to shard the DiT using
-[diffusion tensor parallelism](../../docs/user_guide/diffusion/parallelism/tensor_parallel.md). The profile also enables
-packed FlashAttention windows in the causal decoder and batched AdaLN cache checks.
-The last BF16 live smoke attempt stopped during initialization. The successful live run used the FP8 command below.
+[diffusion tensor parallelism](../../docs/user_guide/diffusion/parallelism/tensor_parallel.md).
+The earlier BF16 live smoke attempt stopped during initialization. The earlier successful live run used FP8.
 
 ```bash
 vllm serve /models/invoker-render/bundle --omni --trust-remote-code \
@@ -142,18 +142,16 @@ vllm serve /models/invoker-render/bundle --omni --trust-remote-code \
 
 To use the lightweight TAE proxy encoder, prepare a separate CodeWorldModel bundle with
 `--proxy-encoder tae --tae-weights /models/taeh3_official.pth`. The reference image uses the H3 VAE.
-Use the bundle path in the same serving command. Set `invoker_render_decoder_tp: true` under `cache_config`
-to shard the causal decoder across the same TP ranks.
-With paired packets, `cache_config.invoker_render_stateful_tae: true` reuses the encoder's temporal state instead of
-encoding the padded prefix again. This experimental setting can change latent values.
+Use the bundle path in the same serving command. For short packets, the encoder reconstructs the prefix
+of each 17-frame block and supplies the newly completed latents to the next window.
 
 `cache_config.invoker_render_recent_latents` controls how many recent latent positions the model retains
 when preparing subsequent windows after bootstrap. The default is 12. A lower value reduces attention
 work and can change the rendered scene during continuation.
 
-Use the four-GPU FP8 streaming profile with a TAE bundle. It runs the decoder with TP4, retains four recent
-latent positions after bootstrap, and keeps AdaLN weights on the GPUs. The command quantizes the DiT block
-projections and uses BF16 attention.
+Use the four-GPU FP8 streaming profile with a TAE bundle. It retains four recent latent positions after
+bootstrap and keeps AdaLN weights on the GPUs. The command quantizes the DiT block projections and
+uses BF16 attention.
 
 ```bash
 vllm serve /models/invoker-render/bundle-tae --omni --trust-remote-code \
@@ -173,16 +171,15 @@ ffprobe -v error -count_frames -select_streams v:0 \
 ```
 
 Expect 1344×768, `24/1` and 175 decoded frames. Confirm that the final live media chunk
-accounts for all source frames before `session.done`. In the earlier 175-frame smoke run,
-the highest sampled device memory was 72,287 MiB for offline and file generation and 65,869 MiB
-for FP8 streaming. The 24 FPS timeline describes playback. Generation can be slower.
+accounts for all source frames before `session.done`. The 24 FPS timeline describes playback.
+Generation can be slower. Size the deployment for the full decoder and the combined retained and pending KV budget.
 
 ## Supported features
 
 | Feature | Scope |
 | --- | --- |
 | [Execution modes](../../docs/user_guide/diffusion/execution_modes.md) | Full forward for files and single-request step execution for live input |
-| [Tensor parallelism](../../docs/user_guide/diffusion/parallelism/tensor_parallel.md) | TP4 for the DiT and optional decoder sharding across the same ranks |
+| [Tensor parallelism](../../docs/user_guide/diffusion/parallelism/tensor_parallel.md) | TP4 for the DiT, replicated causal decoder |
 | [Sequence parallelism](../../docs/user_guide/diffusion/parallelism/sequence_parallel.md) | Keep `ring_degree=1`. The four-GPU profiles use `ulysses_degree=1`. |
 | [Quantization](../../docs/user_guide/quantization/overview.md) | Online FP8 only, with the exclusions in the live command |
-| [Feature compatibility](../../docs/user_guide/feature_compatibility.md) | No frame interpolation or CFG. Stateful proxy encoding needs TAE and paired packets. |
+| [Input and sampling constraints](#supported-model-contract) | No frame interpolation or CFG. Short continuation packets require TAE. |

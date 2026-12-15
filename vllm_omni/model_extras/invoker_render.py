@@ -3,16 +3,13 @@
 
 from dataclasses import replace
 
-from vllm_omni.diffusion.models.interface import ProxyStreamSpec
+from vllm_omni.diffusion.interaction.proxy import ProxyStreamSpec
 
 
-def invoker_render_proxy_stream_spec(*, model: str | None, revision: str | None = None) -> ProxyStreamSpec:
-    del revision
-    from vllm_omni.diffusion.models.invoker_render.assets import InvokerRenderAssets
+def invoker_render_proxy_stream_spec(model: str) -> ProxyStreamSpec:
+    from vllm_omni.diffusion.models.invoker_render.assets import proxy_canvas, read_manifest
     from vllm_omni.diffusion.models.invoker_render.proxy import PAIRED_PACKETS_KEY, invoker_render_proxy_spec
 
-    if not model:
-        raise RuntimeError("Missing prepared Invoker-Render bundle for streaming")
-    assets = InvokerRenderAssets.read(model)
-    spec = invoker_render_proxy_spec(assets.proxy_size, paired_packets=assets.tae_weights is not None)
+    manifest = read_manifest(model)
+    spec = invoker_render_proxy_spec(proxy_canvas(manifest), paired_packets=manifest["codec"]["encoder"] == "tae")
     return replace(spec, continuation_option=PAIRED_PACKETS_KEY)

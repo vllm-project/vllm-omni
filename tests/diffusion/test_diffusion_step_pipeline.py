@@ -1359,34 +1359,15 @@ class TestRunner:
         assert "req-1" not in runner.state_cache
         assert runner.pipeline.denoise_calls == 1
 
-    def test_resume_cannot_return_a_single_wait_for_a_batch(self, monkeypatch):
-        runner = _make_runner()
-        runner.pipeline = _HoldingChunkPipeline()
-        monkeypatch.setattr(runner.pipeline, "ar_diffusion_resume_step", lambda state, reason: StepWait())
-        runner.state_cache = {key: _make_input_batch_state(key, 1.0) for key in ("req-1", "req-2")}
-        scheduled = _make_cached_scheduler_output()
-        scheduled.scheduled_cached_reqs.request_ids.append("req-2")
-        scheduled.num_running_reqs = 2
-        scheduled.step_resumes["req-1"] = "timeout"
-
-        with pytest.raises(RuntimeError, match="single scheduled request"):
-            runner.execute_stepwise(scheduled)
-
-        assert not runner.state_cache
-        assert runner.pipeline.denoise_calls == 0
-
     def test_step_wait_requires_a_clean_nonterminal_output(self):
         """An errored or finished chunk may not install a wait."""
         runner = _make_runner()
         waits: list[object] = []
         state = object()
         runner.state_cache = {"req-1": state}
-
-        def wait(request_state):
-            waits.append(request_state)
-            return StepWait()
-
-        runner.pipeline = SimpleNamespace(ar_diffusion_step_wait=wait)
+        runner.pipeline = SimpleNamespace(
+            ar_diffusion_step_wait=lambda request_state: waits.append(request_state) or StepWait()
+        )
         scheduled = _make_cached_scheduler_output(step_id=1)
 
         def apply(result: DiffusionOutput | None, *, finished: bool = False) -> RunnerOutput:

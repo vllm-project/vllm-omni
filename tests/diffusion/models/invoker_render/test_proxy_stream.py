@@ -66,7 +66,7 @@ def test_credit_wait_and_unknown_length():
     state = StepRequestState(request_id="live", sampling=OmniDiffusionSamplingParams(), total_chunks=None)
     state.chunk_num_steps, state.chunk_index = 4, 500
     assert not state.request_denoise_completed
-    state.stream_input_drained = True
+    state.total_chunks = state.chunk_index
     assert state.request_denoise_completed
 
 
@@ -150,7 +150,7 @@ def test_resume_starts_each_window_at_first_timestep(monkeypatch):
 
 
 @pytest.mark.parametrize("input_ready", [False, True])
-def test_paired_history_commit_runs_between_media_and_next_window(mocker, input_ready):
+def test_paired_history_commit_precedes_delivery_and_next_window(mocker, input_ready):
     pipeline = object.__new__(InvokerRenderPipeline)
     torch.nn.Module.__init__(pipeline)
     cache = object()
@@ -161,7 +161,6 @@ def test_paired_history_commit_runs_between_media_and_next_window(mocker, input_
     causal = mocker.Mock()
     causal.prepare.return_value = latents
     pipeline._cache = mocker.Mock(return_value=cache)
-    pipeline._decoder_stream = None
     pipeline.decoder = mocker.Mock()
     pipeline.decoder.decode.return_value = video
     pipeline.apply_interaction_at_chunk_boundary = mocker.Mock()
@@ -180,22 +179,48 @@ def test_paired_history_commit_runs_between_media_and_next_window(mocker, input_
 
     result = pipeline.post_decode(state)
     assert result.output["payload"]["video"] is video and session.delivered == 39
-    causal.commit.assert_not_called()
-    pipeline.prepare_next_chunk(state)
-    assert session.active is None and pipeline.ar_diffusion_step_wait(state) == StepWait(timeout_seconds=0.001)
+    assert result.total_chunks is None and not state.request_denoise_completed
+    causal.commit.assert_called_once_with(cache, window, latents)
     if input_ready:
         session.windows.append(next_window)
-        assert pipeline.ar_diffusion_resume_step(state, "interaction") is None
+    pipeline.prepare_next_chunk(state)
+    if input_ready:
+        assert pipeline.ar_diffusion_step_wait(state) is None
     else:
-        assert pipeline.ar_diffusion_resume_step(state, "timeout") == StepWait()
-        assert session.active is None
+        assert session.active is None and pipeline.ar_diffusion_step_wait(state) == StepWait()
         causal.prepare.assert_not_called()
         session.windows.append(next_window)
-        assert pipeline.ar_diffusion_resume_step(state, "interaction") is None
+        pipeline.ar_diffusion_resume_step(state, "interaction")
 
     assert session.active is next_window and state.step_index == state.step_in_chunk == 0
-    assert session.pending_history_commit is None
     assert causal.method_calls == [mocker.call.commit(cache, window, latents), mocker.call.prepare(cache, next_window)]
+
+
+def test_live_eos_sets_the_final_chunk_count(mocker):
+    pipeline = object.__new__(InvokerRenderPipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline._cache = mocker.Mock()
+    pipeline.decoder = mocker.Mock()
+    pipeline.decoder.decode.return_value = torch.zeros((13, 1, 1, 3), dtype=torch.uint8)
+    queue = ProxyQueue((32, 32))
+    for seq, count in enumerate((17, 17, 5)):
+        queue.append(queue.packet({**header(seq, eos=seq == 2), "rgb": bytes(count * 32 * 32 * 3)}))
+        queue.take()
+    session = _Session(mocker.Mock(), DecodeState([], []), delivered=26, active=Window(9, 12, True))
+    state = StepRequestState(
+        request_id="live",
+        sampling=OmniDiffusionSamplingParams(),
+        latents=torch.ones(1, 3, 1, 1),
+        chunk_index=1,
+        chunk_num_steps=4,
+        total_chunks=None,
+        extra={"invoker_session": session, PROXY_MODALITY: queue},
+    )
+    assert not state.request_denoise_completed
+    result = pipeline.post_decode(state)
+    assert result.finished and state.request_denoise_completed
+    assert result.total_chunks == state.total_chunks == 2
+    assert result.output["metadata"]["stream"]["source_frames_consumed"] == 39
 
 
 def test_paired_windows_preserve_bootstrap_and_flush_every_latent():

@@ -28,8 +28,6 @@ The simulation pauses when input credit runs out or the number of frames awaitin
 A short key press during the pause is applied to the first proxy frame after capture resumes.
 To try the experimental short-packet profile with a TAE bundle, open the page with `?low_latency=1`.
 The session sends the two standard bootstrap packets before switching to packets of five or eight frames.
-With the default decoder configuration, the pipeline publishes each non-final continuation chunk to the output stream
-before committing its history for the next window.
 After bootstrap the demo permits up to nine captured frames ahead of the displayed video during driving.
 This includes one frame that the fMP4 muxer can hold until the next packet.
 The short-packet profiles use the same four Euler steps as the standard profile.

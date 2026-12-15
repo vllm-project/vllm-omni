@@ -213,7 +213,6 @@ def test_native_constructor_enables_cache_by_default(monkeypatch, tp_size):
     config = _small_od_config()
     model = h3.MiniMaxH3DiTModel(config, diffusers_weights=False)
     assert model.adaln_cache.max_bytes > 0
-    assert not model._adaln_batch_votes
     assert model.blocks[0].adaln_proj._adaln_cache is model.adaln_cache
     assert model.final_layer.adaln_proj._adaln_cache is model.adaln_cache
     assert "blocks.0.adaln_proj.linear.weight" in dict(model.named_parameters())

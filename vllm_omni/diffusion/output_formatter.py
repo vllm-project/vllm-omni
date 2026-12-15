@@ -62,9 +62,8 @@ def normalize_diffusion_postprocess_output(
         )
 
     if isinstance(outputs, dict):
-        legacy = cast(DiffusionPayload, outputs)
-        payload = {key: value for key, value in legacy.items() if key not in {"audio_sample_rate", "fps"}}
-        metadata = _metadata_from_legacy_payload(legacy)
+        payload = {key: value for key, value in outputs.items() if key not in {"audio_sample_rate", "fps"}}
+        metadata = _metadata_from_legacy_payload(cast(DiffusionPayload, outputs))
         if "text" in payload and "text" not in metadata:
             metadata["text"] = {}
         if metadata:
@@ -189,7 +188,8 @@ def format_diffusion_outputs(
 
 def _stream_metadata_from_diffusion_output(diffusion_output: DiffusionOutput) -> DiffusionMetadata | None:
     has_stream_data = (
-        diffusion_output.total_chunks != 1
+        diffusion_output.total_chunks is None
+        or diffusion_output.total_chunks > 1
         or not diffusion_output.finished
         or bool(diffusion_output.started_event_ids)
         or bool(diffusion_output.active_event_ids)
@@ -378,17 +378,26 @@ def _trajectory_payload(
     postprocess_output: DiffusionPostprocessOutput,
     diffusion_output: DiffusionOutput,
 ) -> DiffusionTrajectoryPayload:
+    trajectory: dict[str, object] = {}
     payload = postprocess_output.outputs.get("trajectory")
-    trajectory = {}
-    for key, fallback in (
+    if isinstance(payload, Mapping):
+        for source_key, target_key in (
+            ("latents", "latents"),
+            ("timesteps", "timesteps"),
+            ("log_probs", "log_probs"),
+            ("decoded", "decoded"),
+        ):
+            value = payload.get(source_key)
+            if value is not None:
+                trajectory[target_key] = value
+
+    fallback_fields = (
         ("latents", diffusion_output.trajectory_latents),
         ("timesteps", diffusion_output.trajectory_timesteps),
         ("log_probs", diffusion_output.trajectory_log_probs),
         ("decoded", diffusion_output.trajectory_decoded),
-    ):
-        value = payload.get(key) if isinstance(payload, Mapping) else None
-        if value is None:
-            value = fallback
-        if value is not None:
+    )
+    for key, value in fallback_fields:
+        if key not in trajectory and value is not None:
             trajectory[key] = value
     return cast(DiffusionTrajectoryPayload, trajectory)

@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from vllm_omni.diffusion.interaction.proxy import ProxyPacket, ProxySequence
-from vllm_omni.diffusion.models.interface import ProxyStreamSpec
+from vllm_omni.diffusion.interaction.proxy import ProxyPacket, ProxySequence, ProxyStreamSpec
 
 from .assets import FPS, PACKET_FRAMES, TAIL_FRAMES
 

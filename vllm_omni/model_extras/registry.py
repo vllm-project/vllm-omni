@@ -8,7 +8,7 @@ from typing import Any, Literal, Protocol
 
 from PIL import Image
 
-from vllm_omni.diffusion.models.interface import ProxyStreamSpec
+from vllm_omni.diffusion.interaction.proxy import ProxyStreamSpec
 from vllm_omni.model_executor.stage_input_processors.glm_image import (
     compute_max_tokens as glm_image_ar_max_tokens,
 )
@@ -172,15 +172,6 @@ class TransformerConfigSubfolderResolver(Protocol):
         model: str | None,
         revision: str | None = None,
     ) -> str: ...
-
-
-class ProxyStreamSpecResolver(Protocol):
-    def __call__(
-        self,
-        *,
-        model: str | None,
-        revision: str | None = None,
-    ) -> ProxyStreamSpec: ...
 
 
 def default_x_to_text_prompt(
@@ -528,16 +519,9 @@ def get_transformer_config_subfolder(
     return resolver(model=model, revision=revision) if resolver else "transformer"
 
 
-def get_proxy_stream_spec(
-    model_class_name: str | None,
-    *,
-    model: str | None,
-    revision: str | None = None,
-) -> ProxyStreamSpec | None:
-    """Return a model's live structural proxy video stream contract, if declared."""
+def get_proxy_stream_spec_resolver(model_class_name: str | None) -> Callable[[str], ProxyStreamSpec] | None:
     spec = _get_spec(model_class_name)
-    resolver: ProxyStreamSpecResolver | None = spec.get("proxy_stream_spec_resolver") if spec else None
-    return resolver(model=model, revision=revision) if resolver is not None else None
+    return spec.get("proxy_stream_spec_resolver") if spec else None
 
 
 def should_preserve_reference_image_size(

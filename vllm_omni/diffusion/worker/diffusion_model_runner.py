@@ -105,7 +105,6 @@ from vllm_omni.diffusion.worker.utils import (
     BatchRunnerOutput,
     RunnerOutput,
     StepRequestState,
-    StepWait,
     attach_stage_durations,
     clear_pipeline_stage_durations,
     consume_pipeline_stage_durations,
@@ -442,8 +441,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             max_size=self.od_config.prompt_embed_cache_size,
         )
         resolved_offload = resolve_offload(self.od_config)
-        dp_size = self.od_config.parallel_config.data_parallel_size
-        assert dp_size is not None, "Data parallel size must be resolved before loading model weights"
+        dp_size = int(self.od_config.parallel_config.data_parallel_size)
         if (
             enable_pec
             and dp_size > 1
@@ -464,6 +462,11 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
 
         load_device = "cpu" if offload_enabled(self.od_config) else str(self.device)
 
+        # Built inline: ``load_class_methods`` executes this method with a
+        # whitelisted namespace, so module-level helpers are not reachable here.
+        get_memory_context = (
+            partial(memory_pool_context_fn, "weights") if memory_pool_context_fn is not None else nullcontext
+        )
         # Load model within forward context
         weight_sharing_backend = None
         if shared_group is not None:
@@ -479,7 +482,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         model_loader = DiffusersPipelineLoader(load_config, od_config=self.od_config)
         time_before_load = time.perf_counter()
 
-        with memory_pool_context_fn("weights") if memory_pool_context_fn is not None else nullcontext():
+        with get_memory_context():
             with DeviceMemoryProfiler() as m:
                 self.pipeline = model_loader.load_model(
                     load_device=load_device,
@@ -1681,9 +1684,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 if new_req.diffusion_kv_metadata is not None:
                     self.install_diffusion_kv_metadata(new_req.diffusion_kv_metadata)
                     installed_request_ids.append(new_req.request_id)
-            waiting = self._dispatch_step_resumes(scheduler_output)
-            if waiting is not None:
-                return BatchRunnerOutput.from_list([waiting])
+            self._dispatch_step_resumes(scheduler_output)
             run_step = partial(
                 self._execute_stepwise_core,
                 record_output_peak_memory=record_output_peak_memory,
@@ -1701,7 +1702,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 self.remove_diffusion_kv_requests(installed_request_ids)
             raise
 
-    def _dispatch_step_resumes(self, scheduler_output: DiffusionSchedulerOutput) -> RunnerOutput | None:
+    def _dispatch_step_resumes(self, scheduler_output: DiffusionSchedulerOutput) -> None:
         """Let the pipeline install the input each woken request resumes with.
 
         The scheduler owns the wait deadline and chooses the wake reason. This
@@ -1710,21 +1711,12 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         exception path, which releases the scheduled requests.
         """
         if not scheduler_output.step_resumes:
-            return None
+            return
         resume = getattr(self.pipeline, "ar_diffusion_resume_step", None)
         if not callable(resume):
             raise RuntimeError("Pipeline requested a step wait without a resume hook")
         for request_id, reason in scheduler_output.step_resumes.items():
-            state = self.state_cache[request_id]
-            wait = resume(state, reason)
-            if wait is None:
-                continue
-            if not isinstance(wait, StepWait):
-                raise TypeError("A step resume hook must return StepWait or None")
-            if scheduler_output.scheduled_request_ids != [request_id]:
-                raise RuntimeError("Waiting again on resume requires a single scheduled request")
-            return RunnerOutput(request_id, step_index=state.step_index, wait_for_interaction=wait)
-        return None
+            resume(self.state_cache[request_id], reason)
 
     def _apply_step_wait(self, scheduler_output: DiffusionSchedulerOutput, output: BatchRunnerOutput) -> None:
         """Ask the pipeline whether each request that emitted a clean chunk waits before the next one."""

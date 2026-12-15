@@ -8,7 +8,6 @@ from dataclasses import dataclass
 
 import torch
 
-from vllm_omni.diffusion.distributed.comm import all_to_all_5D
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTModel
 from vllm_omni.diffusion.models.minimax_h3.packed_sequence import _axis_from_sqrt_area, _video_t_grid, _video_t_span
 from vllm_omni.diffusion.models.minimax_h3.packed_tokens import (
@@ -16,7 +15,6 @@ from vllm_omni.diffusion.models.minimax_h3.packed_tokens import (
     minimax_h3_unpatchify_video_tokens,
 )
 from vllm_omni.diffusion.models.taomate_h3.attention import (
-    _STREAM_CONTEXT,
     StreamContext,
     StreamMode,
     TaoMateH3StreamingAttention,
@@ -30,70 +28,21 @@ from .schedule import DEFAULT_RECENT_LATENTS, Window, WindowPlanner
 @dataclass
 class _CausalContext(StreamContext):
     read_history: bool = True
-    proxy_tokens: int = 0
 
 
 class InvokerRenderAttention(TaoMateH3StreamingAttention):
-    def can_stage_kv_only(self) -> bool:
-        context = _STREAM_CONTEXT.get()
-        return (
-            isinstance(context, _CausalContext)
-            and context.mode is StreamMode.CLEAN_COMMIT
-            and context.proxy_tokens == 0
-            and context.media_span is not None
-            and self.layer_name is not None
-            and self.layer_index is not None
-            and self.vdn is None
-            and self.to_gate_compress is None
-        )
-
-    @torch.compiler.disable
-    def stage_kv_only(self, x: torch.Tensor, *, rope_table: torch.Tensor | None) -> None:
-        context = _STREAM_CONTEXT.get()
-        if not isinstance(context, _CausalContext) or context.media_span is None or self.layer_index is None:
-            raise RuntimeError("Invalid Invoker-Render KV staging context")
-        if rope_table is None:
-            raise ValueError("Invoker-Render streaming attention requires the phase RoPE table")
-        _, k, v, _, _ = self._project_qkv(x, rope_table)
-        if self.ulysses_world_size > 1:
-            stacked = all_to_all_5D(
-                torch.stack((k, v), dim=1).unsqueeze(0),
-                scatter_idx=3,
-                gather_idx=1,
-                group=self.ulysses_group,
-            )
-            k, v = stacked[0].unbind(1)
-        if k.shape[0] != context.seq_len:
-            raise RuntimeError("Invalid Invoker-Render packed attention context")
-        _, used = context.media_span
-        context.cache.assemble(self.layer_index, k[used:used], v[used:used], k[:used], v[:used])
-        context.cache.stage(self.layer_index)
-
     @torch.compiler.disable
     def _streaming_attention(self, q, k, v, context: _CausalContext):
         if q.shape[0] != context.seq_len or context.media_span is None or self.layer_index is None:
             raise RuntimeError("Invalid Invoker-Render packed attention context")
         _, used = context.media_span
-        proxy_tokens = context.proxy_tokens
-        staged_tokens = proxy_tokens or used
-        keys, values = context.cache.assemble(
-            self.layer_index, k[staged_tokens:used], v[staged_tokens:used], k[:staged_tokens], v[:staged_tokens]
-        )
+        keys, values = context.cache.assemble(self.layer_index, k[used:used], v[used:used], k[:used], v[:used])
         if not context.read_history:
             keys, values = keys[-used:], values[-used:]
         metadata = self.attention._with_kv_cache_dtype(None)
-        if proxy_tokens == 0 and used == q.shape[0]:
-            output = self.attention._run_local_attention(q[None], keys[None], values[None], metadata)[0]
-        else:
-            output = torch.zeros_like(q)
-            if proxy_tokens:
-                proxy_key_end = keys.shape[0] - (used - proxy_tokens)
-                output[:proxy_tokens] = self.attention._run_local_attention(
-                    q[None, :proxy_tokens], keys[None, :proxy_key_end], values[None, :proxy_key_end], metadata
-                )[0]
-            output[proxy_tokens:used] = self.attention._run_local_attention(
-                q[None, proxy_tokens:used], keys[None], values[None], metadata
-            )[0]
+        output = self.attention._run_local_attention(q[None, :used], keys[None], values[None], metadata)[0]
+        if used < q.shape[0]:
+            output = torch.cat((output, torch.zeros_like(q[used:])))
         if context.mode is StreamMode.CLEAN_COMMIT:
             context.cache.stage(self.layer_index)
         return output
@@ -134,7 +83,6 @@ class CausalSession:
         image: torch.Tensor,
         seed: int,
         ulysses: int,
-        fuse_proxy_prefill: bool = False,
         recent_latents: int = DEFAULT_RECENT_LATENTS,
         paired_windows: bool = False,
     ) -> None:
@@ -145,8 +93,6 @@ class CausalSession:
         self.image = image
         self.seed = seed
         self.ulysses = ulysses
-        self.fuse_proxy_prefill = fuse_proxy_prefill
-        self._proxy_prefill_start: int | None = None
         self.image_noise = torch.randn(image.shape, generator=generator("cpu", seed, "first_frame", "static")).to(
             self.device
         )
@@ -218,29 +164,21 @@ class CausalSession:
             ]
             cache.retain([handle for _, handle in recent])
             self.handles = recent
-            if not self.fuse_proxy_prefill:
-                self._forward(cache, tuple(range(window.start, window.stop)), video=False, commit=True)
+            self._forward(cache, tuple(range(window.start, window.stop)), video=False, commit=True)
         return torch.cat([self.frames[index].noise for index in range(window.start, window.stop)], dim=1)
 
     def predict(
         self, cache: ARDiffusionSegmentedKVState, window: Window, latents: torch.Tensor, step: int
     ) -> torch.Tensor:
-        fuse_proxy = self.fuse_proxy_prefill and window.start > 0 and self._proxy_prefill_start != window.start
-        if fuse_proxy and step != 0:
-            raise RuntimeError("Invoker-Render proxy prefill requires the first denoise step")
         logits = self._forward(
             cache,
             tuple(range(window.start, window.stop)),
             static=window.start == 0,
-            proxies=window.start == 0 or fuse_proxy,
+            proxies=window.start == 0,
             latents=latents,
             sigma=self.sigmas[step],
             sigma_float=self._sigmas_cpu[step],
-            commit=fuse_proxy,
-            fuse_proxy=fuse_proxy,
         )
-        if fuse_proxy:
-            self._proxy_prefill_start = window.start
         channels, frames, height, width = latents.shape
         return minimax_h3_unpatchify_video_tokens(
             logits, latent_shape=(frames, height // 2, width // 2, channels), patch_size=(1, 2, 2)
@@ -272,7 +210,6 @@ class CausalSession:
         latents: torch.Tensor | None = None,
         sigma: torch.Tensor | None = None,
         sigma_float: float | None = None,
-        fuse_proxy: bool = False,
     ) -> torch.Tensor:
         rows, tags, rope = [], [], []
         image_rows, text_rows, output_rows = [], [], []
@@ -321,7 +258,7 @@ class CausalSession:
             frame = self.frames[index]
             if proxies:
                 add(frame.proxy, frame.proxy_noise, index, text_len)
-            if video and not fuse_proxy:
+            if video:
                 value = frame.clean if latents is None else latents[:, offset : offset + 1]
                 if value is None:
                     raise RuntimeError("Missing Invoker-Render clean video history")
@@ -330,11 +267,6 @@ class CausalSession:
                 segments.append((index, cursor - previous))
         if prefix:
             segments.append((None, cursor))
-        proxy_tokens = cursor if fuse_proxy else 0
-        if fuse_proxy:
-            assert latents is not None
-            for offset, index in enumerate(positions):
-                add(latents[:, offset : offset + 1], self.frames[index].clean_noise, index, text_len, target=True)
         used = cursor
         padding = (-used) % self.ulysses if self.ulysses > 1 else 0
         if padding:
@@ -370,8 +302,7 @@ class CausalSession:
                 for start_row, stop_row in target_spans:
                     inverse[start_row:stop_row] = 1
         offsets = (0, used, used + padding) if padding else (0, used)
-        staged_tokens = proxy_tokens or used
-        cache.prepare_layer_views(staged_tokens, used - staged_tokens)
+        cache.prepare_layer_views(used, 0)
         pending = cache.begin_commit([count for _, count in segments]) if commit else ()
         context = _CausalContext(
             cache,
@@ -381,14 +312,12 @@ class CausalSession:
             used + padding,
             media_span=(0, used),
             read_history=not prefix,
-            proxy_tokens=proxy_tokens,
         )
         rope_key = (
             positions,
             static,
             self.shift if static else 0.0,
-            bool(proxies and video and not fuse_proxy),
-            fuse_proxy,
+            proxies and video,
             padding,
         )
         rope_table: torch.Tensor | None = None

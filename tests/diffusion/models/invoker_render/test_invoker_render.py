@@ -5,7 +5,6 @@ import asyncio
 import io
 import json
 import tempfile
-from contextlib import nullcontext
 from fractions import Fraction
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -14,7 +13,8 @@ import av
 import numpy as np
 import pytest
 import torch
-from fastapi import HTTPException, UploadFile
+from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi.testclient import TestClient
 from PIL import Image
 from safetensors.torch import save_file
 from starlette.datastructures import Headers
@@ -36,7 +36,7 @@ from vllm_omni.diffusion.models.invoker_render.causal import (
     euler_step,
     generator,
 )
-from vllm_omni.diffusion.models.invoker_render.codec import CausalVideoDecoder, DecodeState, encode_rgb
+from vllm_omni.diffusion.models.invoker_render.codec import CausalVideoDecoder, encode_rgb
 from vllm_omni.diffusion.models.invoker_render.pipeline import (
     get_invoker_render_pre_process_func,
     read_proxy_video,
@@ -46,16 +46,18 @@ from vllm_omni.diffusion.models.invoker_render.tae import TAEProxyEncoder, _make
 from vllm_omni.diffusion.models.taomate_h3.attention import StreamMode
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.utils import hf_utils
+from vllm_omni.entrypoints.openai.api_server import router
 from vllm_omni.entrypoints.openai.serving_video import OmniOpenAIServingVideo
 from vllm_omni.entrypoints.openai.video.generation.helpers import (
     VideoRequestResources,
     _persist_uploaded_media_references,
 )
+from vllm_omni.entrypoints.openai.video.proxy_ingress import live_proxy_spec
 from vllm_omni.errors import OmniClientError
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import SegmentHandle
 from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
-from vllm_omni.model_extras import get_proxy_stream_spec
+from vllm_omni.model_extras import get_proxy_stream_spec_resolver
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -129,6 +131,16 @@ def test_bundle_discovery_and_missing_shard(bundle, mocker, model_class_name):
         InvokerRenderAssets.read(str(bundle))
 
 
+@pytest.mark.parametrize("root_config", [False, True])
+def test_bundle_keeps_explicit_pipeline_and_component_config(bundle, root_config):
+    if root_config:
+        (bundle / "config.json").write_text(json.dumps({"architectures": ["MiniMaxH3CausalDiTModel"]}))
+    config = OmniDiffusionConfig.from_kwargs(model=str(bundle), model_class_name="MiniMaxH3Pipeline")
+    config.enrich_config()
+    assert config.model_class_name == "MiniMaxH3Pipeline"
+    assert config.tf_model_config.num_layers == 1
+
+
 def test_bundle_requires_transformer_config(bundle):
     (bundle / "transformer" / "config.json").unlink()
     (bundle / "unet").mkdir()
@@ -153,8 +165,7 @@ def test_tae_bundle_requires_a_local_weight_file(bundle):
     assert InvokerRenderAssets.read(str(bundle)).tae_weights == weights
 
 
-@pytest.mark.parametrize("stateful", [False, True])
-def test_tae_encoder_preserves_packet_and_eos_latent_counts(tmp_path, stateful):
+def test_tae_encoder_preserves_packet_and_eos_latent_counts(tmp_path):
     weights = tmp_path / "tae.pth"
     with torch.random.fork_rng(devices=[]):
         torch.default_generator.manual_seed(24)
@@ -179,27 +190,16 @@ def test_tae_encoder_preserves_packet_and_eos_latent_counts(tmp_path, stateful):
     pipeline.device = torch.device("cpu")
     pipeline.assets = Mock(proxy_resize=None)
     pipeline.proxy_encoder = encoder
-    pipeline.stateful_tae = stateful
     source = np.random.default_rng(42).integers(0, 256, size=(34, 16, 32, 3), dtype=np.uint8)
-    session = SimpleNamespace(tae_state=None, proxy_prefix=None)
+    session = SimpleNamespace(proxy_prefix=None)
     batches = np.split(source, [5, 13, 18, 26])
     paired = torch.cat([pipeline._encode_paired_proxy(session, part) for part in batches], dim=1)
-    if stateful:
-        assert session.tae_state is not None and session.tae_state.block_frames == 0
-        assert all(frame is None for frame in session.tae_state.memory)
-    else:
-        assert session.tae_state is None
     assert session.proxy_prefix is None
     full_clips = torch.cat(
         [encoder(invoker_pipeline.prepare_rgb(part, pipeline.device, None), eos=False) for part in np.split(source, 2)],
         dim=1,
     )
-    if stateful:
-        torch.testing.assert_close(
-            paired, full_clips, rtol=torch.finfo(torch.bfloat16).eps, atol=torch.finfo(torch.float32).eps
-        )
-    else:
-        torch.testing.assert_close(paired, full_clips, rtol=0, atol=0)
+    torch.testing.assert_close(paired, full_clips, rtol=0, atol=0)
     with pytest.raises(ValueError, match="expects 17 frames"):
         encoder(tail, eos=False)
     del checkpoint["encoder.0.weight"]
@@ -386,55 +386,7 @@ def test_streaming_attention_uses_rank_local_backend(read_history, mode, kv_cach
         cache.stage.assert_not_called()
 
 
-def test_fused_proxy_attention_preserves_separate_key_ranges():
-    def dense(query, key, value, metadata=None):
-        return torch.nn.functional.scaled_dot_product_attention(
-            query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2)
-        ).transpose(1, 2)
-
-    attention = InvokerRenderAttention.__new__(InvokerRenderAttention)
-    torch.nn.Module.__init__(attention)
-    attention.layer_index = 2
-    attention.attention = Mock()
-    attention.attention._with_kv_cache_dtype.return_value = None
-    attention.attention._run_local_attention.side_effect = dense
-    rng = torch.Generator().manual_seed(42)
-    query, key, value = (torch.randn(5, 2, 4, generator=rng) for _ in range(3))
-    history_key, history_value = (torch.randn(3, 2, 4, generator=rng) for _ in range(2))
-    cache = Mock()
-
-    def assemble(layer, scratch_key, scratch_value, media_key, media_value):
-        assert layer == 2
-        torch.testing.assert_close(media_key, key[:2])
-        torch.testing.assert_close(media_value, value[:2])
-        torch.testing.assert_close(scratch_key, key[2:4])
-        torch.testing.assert_close(scratch_value, value[2:4])
-        return torch.cat((history_key, media_key, scratch_key)), torch.cat((history_value, media_value, scratch_value))
-
-    cache.assemble.side_effect = assemble
-    context = _CausalContext(
-        cache,
-        StreamMode.CLEAN_COMMIT,
-        torch.empty(0, dtype=torch.long),
-        torch.arange(4),
-        5,
-        media_span=(0, 4),
-        proxy_tokens=2,
-    )
-
-    result = attention._streaming_attention(query, key, value, context)
-
-    expected_proxy = dense(
-        query[None, :2], torch.cat((history_key, key[:2]))[None], torch.cat((history_value, value[:2]))[None]
-    )[0]
-    expected_noisy = dense(
-        query[None, 2:4], torch.cat((history_key, key[:4]))[None], torch.cat((history_value, value[:4]))[None]
-    )[0]
-    torch.testing.assert_close(result, torch.cat((expected_proxy, expected_noisy, torch.zeros_like(query[4:]))))
-    cache.stage.assert_called_once_with(2)
-
-
-def test_fused_first_denoise_publishes_proxy_rows_once():
+def test_proxy_prefill_publishes_rows_once_before_denoising():
     def forward(**kwargs):
         target_rows = kwargs["img_pos_for_infer_output_info"]["position_ids"]
         return torch.zeros(len(target_rows), 4), None
@@ -448,7 +400,6 @@ def test_fused_first_denoise_publishes_proxy_rows_once():
         image=torch.zeros(1, 1, 2, 2),
         seed=42,
         ulysses=1,
-        fuse_proxy_prefill=True,
     )
     for _ in range(4):
         session.append(torch.zeros(1, 5, 2, 2), eos=False)
@@ -460,18 +411,14 @@ def test_fused_first_denoise_publishes_proxy_rows_once():
     window = Window(14, 19, False)
 
     latents = session.prepare(cache, window)
-    model.assert_not_called()
+    model.assert_called_once()
     cache.retain.assert_called_once_with([prefix])
-    with pytest.raises(RuntimeError, match="requires the first denoise step"):
-        session.predict(cache, window, latents, 1)
-
-    session.predict(cache, window, latents, 0)
-    cache.prepare_layer_views.assert_called_once_with(5, 5)
+    cache.prepare_layer_views.assert_called_once_with(5, 0)
     cache.begin_commit.assert_called_once_with([1] * 5)
     cache.commit.assert_called_once_with(retain=[prefix, *proxies])
     first = model.call_args.kwargs
-    assert first["x"].shape == (1, 10, 4)
-    torch.testing.assert_close(first["img_pos_for_infer_output_info"]["position_ids"], torch.arange(5, 10))
+    assert first["x"].shape == (1, 5, 4)
+    assert first["img_pos_for_infer_output_info"]["position_ids"].numel() == 0
 
     session.predict(cache, window, latents, 0)
     cache.prepare_layer_views.assert_called_with(5, 0)
@@ -494,7 +441,6 @@ def test_static_timesteps_avoid_torch_unique(monkeypatch):
         image=torch.zeros(1, 1, 2, 2),
         seed=42,
         ulysses=1,
-        fuse_proxy_prefill=True,
     )
     for _ in range(3):
         session.append(torch.zeros(1, 5, 2, 2), eos=False)
@@ -516,9 +462,9 @@ def test_static_timesteps_avoid_torch_unique(monkeypatch):
     cont_window = Window(9, 14, False)
     cont_latents = session.prepare(cache, cont_window)
     session.predict(cache, cont_window, cont_latents, 0)
-    fused_kwargs = model.call_args.kwargs
-    torch.testing.assert_close(fused_kwargs["unique_timesteps"], torch.tensor([0.0, 0.999]))
-    assert fused_kwargs["inverse_indices"].tolist() == [1] * 5 + [0] * 5
+    denoise_start = model.call_args.kwargs
+    torch.testing.assert_close(denoise_start["unique_timesteps"], torch.tensor([0.0]))
+    assert denoise_start["inverse_indices"].tolist() == [0] * 5
 
     session.predict(cache, cont_window, cont_latents, 2)
     denoise_kwargs = model.call_args.kwargs
@@ -540,59 +486,6 @@ def test_decoder_window_partition_keeps_spatial_geometry(shift):
     assert torch.equal(decoded, values.flatten(-2))
 
 
-@pytest.mark.parametrize("shift", [0, 8])
-@pytest.mark.parametrize("frames,suffix", [(2, 0), (2, 5), (4, 5), (6, 5)])
-def test_packed_decoder_windows_keep_spatial_and_suffix_rows(shift, frames, suffix):
-    height, width = 48, 84
-    layout = CausalVideoDecoder._packed_window_indices((frames, height, width), shift, suffix, torch.device("cpu"))
-    spatial_rows = frames * height * width
-    lengths = layout.offsets.diff()
-    assert layout.offsets[0] == 0 and layout.offsets[-1] == len(layout.rows)
-    assert lengths.max() == layout.max_tokens and bool((lengths > suffix).all())
-    counts = torch.bincount(layout.rows, minlength=spatial_rows + suffix)
-    assert torch.equal(counts[:spatial_rows], torch.ones(spatial_rows, dtype=torch.long))
-    assert torch.equal(counts[spatial_rows:], torch.full((suffix,), len(lengths)))
-
-
-@pytest.mark.parametrize("ranks,rank", [(2, 1), (4, 2)])
-@pytest.mark.parametrize("gated", [False, True])
-def test_decoder_tensor_parallel_shards_heads_and_gate_weights(ranks, rank, gated):
-    decoder = CausalVideoDecoder.__new__(CausalVideoDecoder)
-    torch.nn.Module.__init__(decoder)
-    decoder.heads = 4
-    block = torch.nn.Module()
-    block.attn = torch.nn.Module()
-    block.ff = torch.nn.Module()
-    block.ff.use_gated = gated
-    qkv = block.attn.to_qkv = torch.nn.Linear(8, 24)
-    projection = block.attn.to_out = torch.nn.Linear(8, 8)
-    gate_up = block.ff.w1 = torch.nn.Linear(8, 16 * (2 if gated else 1))
-    down = block.ff.w2 = torch.nn.Linear(16, 8, bias=False)
-    decoder.blocks = torch.nn.ModuleList([block])
-    group = Mock()
-
-    decoder._shard_blocks(group, rank, ranks)
-
-    heads = 4 // ranks
-    assert decoder.heads == heads
-    head_rows = slice(rank * heads * 6, (rank + 1) * heads * 6)
-    torch.testing.assert_close(block.attn.to_qkv.weight, qkv.weight[head_rows])
-    torch.testing.assert_close(block.attn.to_qkv.bias, qkv.bias[head_rows])
-    gate_rows = slice(rank * (16 // ranks), (rank + 1) * (16 // ranks))
-    gate_up_rows = [gate_rows]
-    if gated:
-        gate_up_rows.append(slice(16 + gate_rows.start, 16 + gate_rows.stop))
-    torch.testing.assert_close(block.ff.w1.weight, torch.cat([gate_up.weight[rows] for rows in gate_up_rows]))
-    torch.testing.assert_close(block.ff.w1.bias, torch.cat([gate_up.bias[rows] for rows in gate_up_rows]))
-    torch.testing.assert_close(
-        block.attn.to_out.weight, projection.weight[:, rank * 2 * heads : (rank + 1) * 2 * heads]
-    )
-    torch.testing.assert_close(block.attn.to_out.bias, projection.bias)
-    torch.testing.assert_close(block.ff.w2.weight, down.weight[:, gate_rows])
-    assert block.ff.w2.bias is None
-    assert block.attn.to_out.group is block.ff.w2.group is group
-
-
 @pytest.mark.parametrize("position", range(5))
 def test_decoder_pair_slices_preserve_presentation_frames(position):
     samples = torch.arange(8).reshape(1, 1, 8, 1, 1)
@@ -606,69 +499,30 @@ def test_decoder_pair_slices_preserve_presentation_frames(position):
     torch.testing.assert_close(frames, samples[:, :, keep])
 
 
-@pytest.mark.parametrize("commit_fails", [False, True])
-def test_decoder_overlap_publishes_after_commit_and_copy(monkeypatch, commit_fails):
-    pipeline = invoker_pipeline.InvokerRenderPipeline.__new__(invoker_pipeline.InvokerRenderPipeline)
-    torch.nn.Module.__init__(pipeline)
-    decoder_stream = Mock()
-    compute_stream = object()
-    platform = Mock()
-    platform.current_stream.return_value = compute_stream
-    platform.stream.return_value = nullcontext()
-    monkeypatch.setattr(invoker_pipeline, "current_omni_platform", platform)
-    make_empty_like = torch.empty_like
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+@pytest.mark.parametrize("via_stage", [True, False])
+def test_file_api_rejects_one_frame_before_dispatch(endpoint, via_stage):
+    from tests.entrypoints.openai_api.test_video_server import FakeAsyncOmni
 
-    def host_buffer(tensor, *, device, pin_memory):
-        assert device == "cpu" and pin_memory
-        return make_empty_like(tensor, device=device)
-
-    monkeypatch.setattr(invoker_pipeline.torch, "empty_like", host_buffer)
-    cache = object()
-    pipeline._cache = Mock(return_value=cache)
-    pipeline._decoder_stream = decoder_stream
-    pipeline.decoder = Mock()
-    latents = torch.ones(1, 5, 2, 2)
-    frames = torch.arange(17 * 2 * 3 * 3, dtype=torch.int64).to(torch.uint8).reshape(17, 2, 3, 3)
-    initial_key = torch.zeros(1)
-    previous = DecodeState([initial_key], [initial_key], position=12)
-    causal = Mock()
-    session = invoker_pipeline._Session(causal, previous, delivered=40)
-    window = Window(14, 19, False)
-    order = []
-
-    def decode(state, source, *, eos):
-        order.append("decode")
-        assert source is latents and not eos
-        assert session.decoder is previous
-        state.keys[0] = torch.ones(1)
-        state.position += 4
-        return frames
-
-    def commit(active_cache, active_window, source):
-        order.append("commit")
-        assert active_cache is cache and active_window is window and source is latents
-        assert session.decoder is previous
-        if commit_fails:
-            raise RuntimeError("history commit failed")
-
-    pipeline.decoder.decode_to_device.side_effect = decode
-    causal.commit.side_effect = commit
-    decoder_stream.synchronize.side_effect = lambda: order.append("synchronize")
-
-    if commit_fails:
-        with pytest.raises(RuntimeError, match="history commit failed"):
-            pipeline._decode(session, window, latents)
-        assert session.decoder is previous and session.delivered == 40
+    engine = FakeAsyncOmni()
+    if via_stage:
+        engine.model_class_name = None
+        engine.stage_configs[0].model_arch = INVOKER_RENDER_PIPELINE_CLASS_NAME
     else:
-        video = pipeline._decode(session, window, latents)
-        torch.testing.assert_close(video, frames)
-        assert session.decoder.position == 16 and session.delivered == 57
-        torch.testing.assert_close(session.decoder.keys[0], torch.ones(1))
-
-    assert previous.keys[0] is initial_key and previous.position == 12
-    assert order == ["decode", "commit", "synchronize"]
-    decoder_stream.wait_stream.assert_called_once_with(compute_stream)
-    platform.stream.assert_called_once_with(decoder_stream)
+        engine.model_class_name = INVOKER_RENDER_PIPELINE_CLASS_NAME
+    app = FastAPI()
+    app.state.api_server_count = 1
+    app.include_router(router)
+    handler = OmniOpenAIServingVideo.for_diffusion(engine, model_name="served-alias")
+    app.state.openai_serving_video = handler
+    try:
+        with TestClient(app) as client:
+            response = client.post(endpoint, data={"prompt": "Render the road", "num_frames": 1})
+        assert response.status_code == 400
+        assert "proxy video frame count" in response.json()["detail"]
+        assert engine.captured_prompt is None
+    finally:
+        handler.shutdown()
 
 
 def test_mixed_matroska_upload_preserves_full_proxy(bundle, monkeypatch):
@@ -765,8 +619,9 @@ def test_bundle_detection_handles_malformed_manifest_and_root_config_stub(bundle
     config.enrich_config()
     assert config.model_class_name == INVOKER_RENDER_PIPELINE_CLASS_NAME
     assert config.tf_model_config.num_layers == 1
-    spec = get_proxy_stream_spec(config.model_class_name, model=str(bundle))
-    assert spec is not None
+    resolver = get_proxy_stream_spec_resolver(config.model_class_name)
+    assert resolver is not None
+    spec = resolver(str(bundle))
     assert (spec.width, spec.height, spec.fps, spec.min_source_frames) == (448, 256, 24, 39)
 
 
@@ -776,17 +631,14 @@ def test_live_proxy_spec_from_remote_stage(bundle, projection):
     settings = {"streaming_output": True}
     stage = {"stage_type": "diffusion", projection: settings}
     engine = SimpleNamespace(od_config=config, model=str(bundle), stage_configs=[stage])
-    handler = OmniOpenAIServingVideo.for_diffusion(engine, model_name="served-alias")
-    try:
-        spec = handler.live_proxy_spec()
-        assert spec is not None and spec.size == (448, 256)
-        config.streaming_output = False
-        assert handler.live_proxy_spec() is None
-        del config.streaming_output
-        settings["streaming_output"] = False
-        assert handler.live_proxy_spec() is None
-    finally:
-        handler.shutdown()
+    (bundle / "transformer" / "shard.safetensors").unlink()
+    spec = live_proxy_spec(engine, None)
+    assert spec is not None and spec.size == (448, 256)
+    config.streaming_output = False
+    assert live_proxy_spec(engine, None) is None
+    del config.streaming_output
+    settings["streaming_output"] = False
+    assert live_proxy_spec(engine, None) is None
 
 
 def test_ulysses_padding_is_zero_when_tokens_divide_degree():
@@ -864,7 +716,7 @@ def test_read_proxy_video_validates_before_rgb_conversion(
     assert converted_frames == converted
 
 
-def test_cache_only_forward_skips_final_layer_and_last_block_tail(monkeypatch):
+def test_clean_commit_stages_all_layers_without_output_rows(monkeypatch):
     import vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks as h3_blocks
     import vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer as h3
     from tests.diffusion.models.minimax_h3.test_minimax_h3_quantization import (
@@ -919,11 +771,6 @@ def test_cache_only_forward_skips_final_layer_and_last_block_tail(monkeypatch):
         block.attn.attention._with_kv_cache_dtype = lambda _meta: None
         block.attn.attention._run_local_attention = lambda q, _k, _v, _m: q
 
-    monkeypatch.setattr(
-        model.final_layer,
-        "forward",
-        Mock(side_effect=AssertionError("final_layer must be skipped when no outputs are requested")),
-    )
     assembled: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
     staged: list[int] = []
     cache = Mock()
@@ -943,7 +790,6 @@ def test_cache_only_forward_skips_final_layer_and_last_block_tail(monkeypatch):
         seq_len=seq_len,
         media_span=(0, seq_len),
         read_history=True,
-        proxy_tokens=0,
     )
     video_width = model.arch.latents_dim * 4
     model.rope.inv_freq.fill_(1)
@@ -969,25 +815,15 @@ def test_cache_only_forward_skips_final_layer_and_last_block_tail(monkeypatch):
             "max_seqlen_q": 0,
         },
     )
-    last_attention = model.blocks[-1].attn
-    with monkeypatch.context() as baseline, stream_context(ctx):
-        baseline.setattr(last_attention, "can_stage_kv_only", lambda: False)
-        model(**inputs)
+    with stream_context(ctx):
+        model(
+            **{**inputs, "img_pos_for_infer_output_info": {"position_ids": img_ids}, "update_mask": torch.ones(seq_len)}
+        )
     reference = assembled.copy()
     assert staged == [0, 1]
     assembled.clear()
     staged.clear()
 
-    monkeypatch.setattr(
-        last_attention.out_proj,
-        "forward",
-        Mock(side_effect=AssertionError("last block out_proj must be skipped")),
-    )
-    monkeypatch.setattr(
-        model.blocks[-1].mlp,
-        "forward",
-        Mock(side_effect=AssertionError("last block mlp must be skipped")),
-    )
     with stream_context(ctx):
         video_logits, audio_logits = model(**inputs)
     assert video_logits.shape == (0, video_width)
@@ -999,48 +835,45 @@ def test_cache_only_forward_skips_final_layer_and_last_block_tail(monkeypatch):
         torch.testing.assert_close(value, reference[layer][1], rtol=0, atol=0)
 
 
-def test_decoder_pixel_output_false_skips_pixel_head_and_preserves_frame_counts():
+@torch.inference_mode()
+def test_decoder_preserves_frame_counts_across_pairs_and_eos():
     decoder = CausalVideoDecoder.__new__(CausalVideoDecoder)
     torch.nn.Module.__init__(decoder)
-    decoder._pixel_output = False
-    decoder._packed_fa_options = None
-    decoder._compiled_ops = None
     decoder._silu_and_mul = None
     decoder.latents_mean = torch.zeros(24)
     decoder.latents_std = torch.ones(24)
     decoder.post_quant_conv = torch.nn.Identity()
     decoder.x_embedder = torch.nn.Linear(24, 8)
     decoder.register_tokens = torch.nn.Parameter(torch.zeros(1, 2, 8), requires_grad=False)
+    decoder.heads, decoder.head_dim = 2, 4
     decoder.blocks = torch.nn.ModuleList()
-    decoder.rope = lambda pos: (torch.ones(1, pos.shape[1], 4), torch.zeros(1, pos.shape[1], 4))
-    decoder.norm_out = Mock(side_effect=AssertionError("norm_out must be skipped when pixel_output=False"))
-    decoder.proj_out = Mock(side_effect=AssertionError("proj_out must be skipped when pixel_output=False"))
+    for _ in range(2):
+        block = torch.nn.Module()
+        block.norm1 = torch.nn.RMSNorm(8)
+        block.norm2 = torch.nn.RMSNorm(8)
+        block.attn = torch.nn.Module()
+        block.attn.to_qkv = torch.nn.Linear(8, 24)
+        block.attn.to_out = torch.nn.Linear(8, 8)
+        block.attn.norm_q = torch.nn.RMSNorm(4)
+        block.attn.norm_k = torch.nn.RMSNorm(4)
+        block.scale1 = block.scale2 = 1.0
+        block.ff = torch.nn.Linear(8, 8)
+        decoder.blocks.append(block)
+    decoder.rope = lambda pos: (torch.ones(1, pos.shape[1], 1, 4), torch.zeros(1, pos.shape[1], 1, 4))
+    decoder.norm_out = torch.nn.Identity()
+    decoder.proj_out = torch.nn.Linear(8, 3 * 4 * 16 * 16)
+    decoder.processor = Mock(revert_tensor=lambda values: values.clamp(0, 1))
 
     state = decoder.start()
-    counts = []
-    for frames, eos in ((2, False), (2, False), (2, False), (1, True)):
-        out = decoder.decode(state, torch.zeros(24, frames, 1, 1), eos=eos)
-        assert out.device.type == "cpu" and out.dtype == torch.uint8 and out.shape[1:] == (0, 0, 3)
-        counts.append(len(out))
-    assert counts == [5, 8, 5, 4]
-
-
-def test_row_parallel_decoder_linear_uses_coordinator_all_reduce():
-    from vllm_omni.diffusion.models.invoker_render.codec import _RowParallelDecoderLinear
-
-    src = torch.nn.Linear(8, 4, bias=True).to(torch.bfloat16)
-    x = torch.randn(2, 3, 8, dtype=torch.bfloat16)
-    reduced = []
-
-    class _FakeCoordinator:
-        def all_reduce(self, tensor):
-            reduced.append(tensor.dtype)
-            return tensor.clone()
-
-    rank0 = _RowParallelDecoderLinear(src, _FakeCoordinator(), 0, 2)
-    rank1 = _RowParallelDecoderLinear(src, _FakeCoordinator(), 1, 2)
-    out0 = rank0(x[..., :4]) - src.bias
-    out1 = rank1(x[..., 4:]) - src.bias
-    expected = src(x)
-    assert reduced == [torch.bfloat16, torch.bfloat16]
-    torch.testing.assert_close((out0 + out1 + src.bias).float(), expected.float(), rtol=2e-2, atol=2e-2)
+    latents = torch.randn(24, 7, 1, 1, generator=torch.Generator().manual_seed(42))
+    clips = []
+    for index, part in enumerate(latents.split([2, 2, 2, 1], dim=1)):
+        out = decoder.decode(state, part, eos=index == 3)
+        assert out.device.type == "cpu" and out.dtype == torch.uint8 and out.shape[1:] == (16, 16, 3)
+        clips.append(out)
+    assert [len(clip) for clip in clips] == [5, 8, 5, 4]
+    assert all(key.shape[1] == 4 for key in state.keys)
+    torch.testing.assert_close(torch.cat(clips), decoder.decode(decoder.start(), latents, eos=True), rtol=0, atol=0)
+    assert state.pending is None and state.finished
+    with pytest.raises(RuntimeError, match="already received EOS"):
+        decoder.decode(state, torch.zeros(24, 1, 1, 1), eos=True)

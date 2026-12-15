@@ -49,7 +49,7 @@ from PIL import Image
 from starlette.websockets import WebSocketState
 from vllm.logger import init_logger
 
-from vllm_omni.diffusion.models.interface import ProxyStreamSpec
+from vllm_omni.diffusion.interaction.proxy import ProxyStreamSpec
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.async_omni_base import ABORT_TIMEOUT_S
 from vllm_omni.entrypoints.openai.errors import InvalidInputReferenceError

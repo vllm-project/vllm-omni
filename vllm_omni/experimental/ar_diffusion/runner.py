@@ -785,10 +785,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             result = None if runner_output is None else runner_output.result
             errored = bool(result is not None and getattr(result, "error", None))
             chunk_emitted = result is not None or finished or errored
-            at_boundary = chunk_emitted or (
-                runner_output is not None and runner_output.wait_for_interaction is not None
-            )
-            if at_boundary:
+            if chunk_emitted:
                 # The barrier is where an asynchronous device error surfaces, so
                 # it must sit inside the same fail-closed scope as the step
                 # itself rather than leave cleanup to the scheduler's next cycle.
@@ -804,7 +801,6 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         # with request mode, where one execute_model() is one block.
         if chunk_emitted:
             self._perf_e2e_times.append(time.perf_counter() - chunk_started)
-        if at_boundary:
             self._stepwise_chunk_started.pop(request_id, None)
         if finished or errored:
             self._release_session(

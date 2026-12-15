@@ -3,11 +3,47 @@
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import Any
 
 import numpy as np
 
-from vllm_omni.diffusion.models.interface import ProxyStreamSpec
+
+@dataclass(frozen=True)
+class ProxyStreamSpec:
+    """Model-declared live structural proxy video stream contract."""
+
+    width: int
+    height: int
+    fps: int
+    packet_frames: int
+    tail_frames: int
+    credit_frames: int
+    bootstrap_packets: int
+    modality: str
+    bootstrap_key: str
+    continuation_packet_frames: tuple[int, ...] = ()
+    continuation_option: str | None = None
+
+    @property
+    def size(self) -> tuple[int, int]:
+        return (self.width, self.height)
+
+    @property
+    def min_source_frames(self) -> int:
+        return self.bootstrap_packets * self.packet_frames + self.tail_frames
+
+    def for_session(self, extra_params: Mapping[str, Any] | None) -> "ProxyStreamSpec":
+        if self.continuation_option is None:
+            return self
+        enabled = (extra_params or {}).get(self.continuation_option, False)
+        if type(enabled) is not bool:
+            raise ValueError(f"{self.continuation_option} must be a boolean")
+        if enabled:
+            if not self.continuation_packet_frames:
+                raise ValueError("Short proxy packets are unavailable for the loaded bundle")
+            return self
+        return replace(self, continuation_packet_frames=())
 
 
 @dataclass(frozen=True)

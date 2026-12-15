@@ -2005,15 +2005,16 @@ class OmniDiffusionConfig:
             else:
                 native_model_class = resolve_native_diffusion_model_class(self.model)
                 if native_model_class is not None:
-                    config_path = get_diffusion_model_metadata(native_model_class).native_transformer_config_path
-                    if config_path is not None and self.model_class_name in (None, native_model_class):
+                    if self.model_class_name is None:
+                        self.model_class_name = native_model_class
+                    config_path = get_diffusion_model_metadata(self.model_class_name).native_transformer_config_path
+                    if config_path is not None:
                         transformer_config = get_hf_file_to_dict(config_path, self.model, revision=self.revision)
                         if transformer_config is None:
-                            raise ValueError(f"{native_model_class} requires {config_path}")
-                    else:
-                        transformer_config = {}
-                    self.model_class_name = native_model_class
-                    self.set_tf_model_config(TransformerConfig.from_dict(transformer_config))
+                            raise ValueError(f"{self.model_class_name} requires {config_path}")
+                        self.set_tf_model_config(TransformerConfig.from_dict(transformer_config))
+                    elif self.model_class_name == native_model_class or not self._load_component_transformer_config():
+                        self.set_tf_model_config(TransformerConfig())
                     self.update_multimodal_support()
                     return
 

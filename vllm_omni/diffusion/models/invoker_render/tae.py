@@ -22,7 +22,6 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch
@@ -52,16 +51,6 @@ class _MemoryBlock(nn.Module):
         past = F.pad(values, (0, 0, 0, 0, 0, 0, 1, 0))[:-1]
         return F.relu(self.conv(torch.cat((values, past), dim=1)) + values, inplace=True)
 
-    def forward_stateful(self, values: torch.Tensor, prev: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
-        if prev is None:
-            past = F.pad(values, (0, 0, 0, 0, 0, 0, 1, 0))[:-1]
-        elif values.shape[0] == 1:
-            past = prev
-        else:
-            past = torch.cat((prev, values[:-1]), dim=0)
-        next_prev = values[-1:].detach().clone()
-        return F.relu(self.conv(torch.cat((values, past), dim=1)) + values, inplace=True), next_prev
-
 
 class _TemporalPool(nn.Module):
     def __init__(self, stride: int):
@@ -82,12 +71,6 @@ def _make_encoder() -> nn.Sequential:
     return nn.Sequential(*layers)
 
 
-@dataclass
-class TAEStreamState:
-    block_frames: int = 0
-    memory: list[torch.Tensor | None] = field(default_factory=list)
-
-
 class TAEProxyEncoder(nn.Module):
     def __init__(self, weights_file: Path, device: torch.device):
         super().__init__()
@@ -103,46 +86,6 @@ class TAEProxyEncoder(nn.Module):
             assign=True,
         )
         self.to(device=device, dtype=torch.float32).eval().requires_grad_(False)
-        self._num_memory_blocks = sum(isinstance(layer, _MemoryBlock) for layer in self.encoder)
-
-    def start_stream(self) -> TAEStreamState:
-        return TAEStreamState(0, [None] * self._num_memory_blocks)
-
-    def _run_stateful_block(self, chunk: torch.Tensor, memory: list[torch.Tensor | None]) -> torch.Tensor:
-        x = F.pixel_unshuffle(chunk, 2)
-        mem_idx = 0
-        with torch.autocast(device_type=x.device.type, dtype=torch.bfloat16, enabled=x.device.type != "cpu"):
-            for layer in self.encoder:
-                if isinstance(layer, _MemoryBlock):
-                    x, memory[mem_idx] = layer.forward_stateful(x, memory[mem_idx])
-                    mem_idx += 1
-                else:
-                    x = layer(x)
-        return x.transpose(0, 1).to(torch.bfloat16).contiguous()
-
-    def encode_stream_chunk(self, state: TAEStreamState, pixels: torch.Tensor) -> torch.Tensor:
-        if pixels.ndim != 4 or pixels.shape[1] != 3 or pixels.shape[0] < 1:
-            raise ValueError("Invoker-Render TAE stream chunk expects non-empty TCHW RGB frames")
-        if len(state.memory) != self._num_memory_blocks:
-            state.memory = [None] * self._num_memory_blocks
-        latents = []
-        offset = 0
-        total = pixels.shape[0]
-        while offset < total:
-            remaining = PACKET_FRAMES - state.block_frames
-            take = min(total - offset, remaining)
-            chunk = pixels[offset : offset + take]
-            if state.block_frames == 0:
-                chunk = F.pad(chunk, (0, 0, 0, 0, 0, 0, 3, 0))
-            if chunk.shape[0] % 4:
-                raise ValueError("Invoker-Render TAE stream chunk must end on a complete latent")
-            latents.append(self._run_stateful_block(chunk, state.memory))
-            state.block_frames += take
-            if state.block_frames == PACKET_FRAMES:
-                state.block_frames = 0
-                state.memory = [None] * self._num_memory_blocks
-            offset += take
-        return latents[0] if len(latents) == 1 else torch.cat(latents, dim=1)
 
     def encode_prefix(self, pixels: torch.Tensor) -> torch.Tensor:
         frames = len(pixels)

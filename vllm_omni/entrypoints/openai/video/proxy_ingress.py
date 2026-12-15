@@ -4,9 +4,35 @@
 import asyncio
 from typing import Any, cast
 
-from vllm_omni.diffusion.interaction.proxy import ProxyPacket, ProxySequence
-from vllm_omni.diffusion.models.interface import ProxyStreamSpec
+from vllm_omni.diffusion.interaction.proxy import ProxyPacket, ProxySequence, ProxyStreamSpec
+from vllm_omni.entrypoints.openai.serving_video import _config_value, _stage_diffusion_model_class_name
+from vllm_omni.entrypoints.openai.utils import get_stage_type, resolve_diffusion_od_config
 from vllm_omni.inputs.data import OmniInteractionEvent, OmniInteractionPrompt
+from vllm_omni.model_extras import get_proxy_stream_spec_resolver
+
+
+def live_proxy_spec(engine_client: Any, stage_configs: list[Any] | None) -> ProxyStreamSpec | None:
+    config = resolve_diffusion_od_config(None, engine_client)
+    stages = stage_configs or getattr(engine_client, "stage_configs", None) or ()
+    stage = next((s for s in stages if get_stage_type(s) == "diffusion"), None)
+    architecture = _config_value(config, "model_class_name") or _stage_diffusion_model_class_name(stage)
+    resolver = get_proxy_stream_spec_resolver(architecture)
+    if resolver is None:
+        return None
+
+    def option(name: str) -> Any:
+        for source in (config, _config_value(stage, "diffusion_config"), _config_value(stage, "engine_args")):
+            value = _config_value(source, name)
+            if value is not None:
+                return value
+        return None
+
+    if not option("streaming_output"):
+        return None
+    model = option("model") or getattr(engine_client, "model", None)
+    if not model:
+        raise ValueError(f"{architecture} requires a model path for proxy streaming")
+    return resolver(model)
 
 
 class ProxyIngress:

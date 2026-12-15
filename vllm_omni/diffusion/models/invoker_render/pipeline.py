@@ -7,7 +7,7 @@ from collections import deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import copy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 from typing import ClassVar
@@ -42,7 +42,6 @@ from vllm_omni.experimental.ar_diffusion.capability import (
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
 from vllm_omni.experimental.ar_diffusion.tick_protocol import AR_DIFFUSION_TICK_KEY
 from vllm_omni.model_executor.models.minimax_h3.preprocessing import minimax_h3_multi_image_presentation
-from vllm_omni.platforms import current_omni_platform
 from vllm_omni.quantization.fp8_config import DiffusionFp8Config
 
 from .assets import FPS, PACKET_FRAMES, TAIL_FRAMES, VIDEO_SIZE, InvokerRenderAssets
@@ -51,7 +50,7 @@ from .codec import CausalVideoDecoder, DecodeState, encode_rgb, prepare_rgb
 from .interaction import ProxyQueue
 from .proxy import BOOTSTRAP_KEY, PAIRED_PACKETS_KEY, PROXY_MODALITY
 from .schedule import DEFAULT_RECENT_LATENTS, Window
-from .tae import TAEProxyEncoder, TAEStreamState
+from .tae import TAEProxyEncoder
 
 MAX_FILE_PROXY_FRAMES = 1024
 MAX_FILE_PROXY_RGB_BYTES = 384 * 1024 * 1024
@@ -184,8 +183,6 @@ class _Session:
     windows: deque[Window] = field(default_factory=deque)
     active: Window | None = None
     proxy_prefix: np.ndarray | None = None
-    tae_state: TAEStreamState | None = None
-    pending_history_commit: tuple[Window, torch.Tensor] | None = None
 
 
 class InvokerRenderPipeline(nn.Module, InteractionMixin):
@@ -206,29 +203,6 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
         self.recent_latents = getattr(od_config.cache_config, "invoker_render_recent_latents", DEFAULT_RECENT_LATENTS)
         if type(self.recent_latents) is not int or not 1 <= self.recent_latents <= DEFAULT_RECENT_LATENTS:
             raise ValueError(f"invoker_render_recent_latents must be an integer in [1, {DEFAULT_RECENT_LATENTS}]")
-        self.paired_windows = getattr(od_config.cache_config, "invoker_render_paired_windows", False)
-        if type(self.paired_windows) is not bool:
-            raise ValueError("invoker_render_paired_windows must be a boolean")
-        self.stateful_tae = getattr(od_config.cache_config, "invoker_render_stateful_tae", False)
-        if type(self.stateful_tae) is not bool:
-            raise ValueError("invoker_render_stateful_tae must be a boolean")
-        if self.stateful_tae and self.assets.tae_weights is None:
-            raise ValueError("Invoker-Render stateful encoding requires a TAE bundle")
-        self.fuse_proxy_prefill = getattr(od_config.cache_config, "invoker_render_fuse_proxy_prefill", False)
-        if type(self.fuse_proxy_prefill) is not bool:
-            raise ValueError("invoker_render_fuse_proxy_prefill must be a boolean")
-        overlap_decoder_commit = getattr(od_config.cache_config, "invoker_render_overlap_decoder_commit", False)
-        if type(overlap_decoder_commit) is not bool:
-            raise ValueError("invoker_render_overlap_decoder_commit must be a boolean")
-        if overlap_decoder_commit and not current_omni_platform.is_cuda():
-            raise ValueError("Invoker-Render decoder overlap requires CUDA")
-        self._decoder_stream = current_omni_platform.Stream() if overlap_decoder_commit else None
-        packed_decoder = getattr(od_config.cache_config, "invoker_render_packed_decoder", False)
-        if type(packed_decoder) is not bool:
-            raise ValueError("invoker_render_packed_decoder must be a boolean")
-        decoder_tp = getattr(od_config.cache_config, "invoker_render_decoder_tp", False)
-        if type(decoder_tp) is not bool:
-            raise ValueError("invoker_render_decoder_tp must be a boolean")
         if parallel.ring_degree != 1:
             raise ValueError("Invoker-Render requires ring_degree=1")
         quant_config = od_config.quantization_config
@@ -259,13 +233,7 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
             TAEProxyEncoder(self.assets.tae_weights, self.device) if self.assets.tae_weights is not None else None
         )
         self.decoder = CausalVideoDecoder(
-            self.assets.decoder_config,
-            self.assets.decoder_weights,
-            self.vae,
-            self.device,
-            packed_windows=packed_decoder,
-            tp_group=tp_group if decoder_tp else None,
-            pixel_output=not decoder_tp or tp_group.rank_in_group == 0,
+            self.assets.decoder_config, self.assets.decoder_weights, self.vae, self.device
         )
         sample = self.processor.image_processor(images=[Image.new("RGB", VIDEO_SIZE)], return_tensors="pt")
         self.text_rows = len(self._presentation(sample)[0])
@@ -307,9 +275,8 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
             image=latent,
             seed=0 if seed is None else seed,
             ulysses=self.ulysses,
-            fuse_proxy_prefill=self.fuse_proxy_prefill,
             recent_latents=self.recent_latents,
-            paired_windows=self.paired_windows or paired_packets,
+            paired_windows=paired_packets,
         )
         return _Session(causal, self.decoder.start())
 
@@ -320,9 +287,6 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
         history = 24 * rows
         retained = prefix + history + 5 * rows
         pending = 19 * rows + self.text_rows
-        denoise_staging = retained + 5 * rows
-        rope_refresh_staging = 2 * prefix + history
-        staging = max(denoise_staging, rope_refresh_staging)
         latent_pixels = width // 16 * (height // 16)
         decoder_bytes = (
             2 * len(self.decoder.blocks) * 4 * latent_pixels * self.decoder.heads * self.decoder.head_dim * 2
@@ -343,7 +307,7 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
                 max_retained_segments=30,
                 max_pending_tokens=pending,
                 max_pending_segments=9,
-                initial_staging_tokens=staging,
+                initial_staging_tokens=retained + pending,
             ),
             model_owned_state_bytes_per_session=decoder_bytes + recent_latent_bytes,
         )
@@ -373,12 +337,6 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
         encoder = self.proxy_encoder
         if encoder is None:
             raise RuntimeError("Invoker-Render paired proxy packets require the TAE encoder")
-        if self.stateful_tae:
-            if session.tae_state is None:
-                session.tae_state = encoder.start_stream()
-            values = prepare_rgb(pixels, self.device, self.assets.proxy_resize)
-            return encoder.encode_stream_chunk(session.tae_state, values)
-
         latents = []
         while len(pixels):
             prefix = session.proxy_prefix
@@ -401,36 +359,9 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
             proxy = self.proxy_encoder(rgb, eos=eos)
         return session.causal.append(proxy, eos=eos, paired_packet=paired_packet)
 
-    def _decode(
-        self, session: _Session, window: Window, latents: torch.Tensor, *, defer_history_commit: bool = False
-    ) -> torch.Tensor:
-        cache = self._cache()
-        decoder_stream = self._decoder_stream
-        if defer_history_commit:
-            if session.pending_history_commit is not None:
-                raise RuntimeError("Invoker-Render history commit is still pending")
-            if not bool(torch.isfinite(latents).all()):
-                raise RuntimeError("Invoker-Render generated nonfinite latents")
-            video = self.decoder.decode(session.decoder, latents, eos=False)
-            session.pending_history_commit = (window, latents)
-        elif decoder_stream is None or window.start == 0 or window.eos:
-            session.causal.commit(cache, window, latents)
-            video = self.decoder.decode(session.decoder, latents, eos=window.eos)
-        else:
-            state = replace(session.decoder, keys=session.decoder.keys.copy(), values=session.decoder.values.copy())
-            decoder_stream.wait_stream(current_omni_platform.current_stream())
-            try:
-                with current_omni_platform.stream(decoder_stream):
-                    frames = self.decoder.decode_to_device(state, latents, eos=False)
-                    if frames.device.type == "cuda" and frames.numel() > 0:
-                        video = torch.empty_like(frames, device="cpu", pin_memory=True)
-                        video.copy_(frames, non_blocking=True)
-                    else:
-                        video = frames.cpu()
-                session.causal.commit(cache, window, latents)
-            finally:
-                decoder_stream.synchronize()
-            session.decoder = state
+    def _decode(self, session: _Session, window: Window, latents: torch.Tensor) -> torch.Tensor:
+        session.causal.commit(self._cache(), window, latents)
+        video = self.decoder.decode(session.decoder, latents, eos=window.eos)
         session.delivered += len(video)
         return video
 
@@ -453,9 +384,6 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
 
     def prepare_next_chunk(self, state: StepRequestState) -> None:
         session: _Session = state.extra["invoker_session"]
-        if session.pending_history_commit is not None:
-            session.active = None
-            return
         queue: ProxyQueue = state.extra[PROXY_MODALITY]
         while not session.windows and queue.pending:
             packet = queue.take()
@@ -477,23 +405,14 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
 
     def ar_diffusion_step_wait(self, state: StepRequestState) -> StepWait | None:
         session: _Session = state.extra["invoker_session"]
-        if session.pending_history_commit is not None:
-            return StepWait(timeout_seconds=0.001)
         return StepWait() if session.active is None else None
 
     @torch.inference_mode()
-    def ar_diffusion_resume_step(self, state: StepRequestState, reason: str) -> StepWait | None:
-        session: _Session = state.extra["invoker_session"]
-        pending = session.pending_history_commit
-        if reason != "interaction" and (reason != "timeout" or pending is None):
-            raise RuntimeError("Invoker-Render proxy stream ended while waiting for input")
-        if pending is not None:
-            window, latents = pending
-            session.causal.commit(self._cache(), window, latents)
-            session.pending_history_commit = None
+    def ar_diffusion_resume_step(self, state: StepRequestState, reason: str) -> None:
+        if reason != "interaction":
+            raise RuntimeError("Invoker-Render requires proxy input to resume")
         self.apply_interaction_at_chunk_boundary(state)
         self.prepare_next_chunk(state)
-        return StepWait() if pending is not None and session.active is None else None
 
     def peek_chunk_media(self, state: StepRequestState) -> ChunkMediaSpec:
         session: _Session = state.extra["invoker_session"]
@@ -533,19 +452,13 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
         window = session.active
         assert window is not None and state.latents is not None
         source_start = session.delivered
-        defer_commit = (
-            queue.paired_packets
-            and window.start >= 10
-            and not window.eos
-            and state.sampling.streaming_buffer_seconds is None
-            and self._decoder_stream is None
-        )
-        video = self._decode(session, window, state.latents, defer_history_commit=defer_commit)
+        video = self._decode(session, window, state.latents)
         chunk_index = state.chunk_index
         state.chunk_index += 1
-        state.stream_input_drained = window.eos
-        if window.eos and session.delivered != queue.sequence.accepted:
-            raise RuntimeError("Invoker-Render EOS left proxy frames unaccounted for")
+        if window.eos:
+            if session.delivered != queue.sequence.accepted:
+                raise RuntimeError("Invoker-Render EOS left proxy frames unaccounted for")
+            state.total_chunks = state.chunk_index
         return DiffusionOutput(
             output={
                 "payload": {"video": video},
@@ -559,7 +472,7 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
                 },
             },
             chunk_index=chunk_index,
-            total_chunks=state.chunk_index if window.eos else None,
+            total_chunks=state.total_chunks,
             finished=window.eos,
         )
 
