@@ -330,18 +330,14 @@ def _transfer_rgb_to_host(pixels: torch.Tensor) -> torch.Tensor:
         or not current_omni_platform.is_npu()
         or os.environ.get("VLLM_OMNI_MINIMAX_H3_PIN_RGB", "1").strip().lower() in ("0", "false", "no", "off")
     ):
-        # Device-side packing can stall repeated native-4K requests on Rubin.
         return pixels.cpu().permute(0, 2, 3, 1).contiguous()
 
     hwc = pixels.permute(0, 2, 3, 1).contiguous()
-    # NumPy and detached tensor views can outlive the original Tensor object.
-    # Let the pinned allocator recycle storage only after the last view dies.
     try:
         output = torch.empty(hwc.shape, dtype=hwc.dtype, device="cpu", pin_memory=True)
     except RuntimeError as exc:
         logger.debug("Pinned RGB allocation unavailable, using pageable host memory: %s", exc)
         return hwc.cpu()
-    # The postprocessor may immediately read the result on the host.
     return output.copy_(hwc, non_blocking=False)
 
 

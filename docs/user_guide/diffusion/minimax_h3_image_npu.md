@@ -34,6 +34,19 @@ To keep AdaLN weights resident, pass
 does not disable the projection cache. Explicitly enabling it with quantization,
 DiT offload or HSDP remains an error.
 
+## RGB output transfer
+
+By default, the NPU image pipeline packs the final RGB pixels in NHWC order
+on the device and copies them into a pinned CPU tensor. The copy completes
+before postprocessing. Each returned tensor owns its storage, so callers can
+keep tensor slices and NumPy arrays across subsequent requests.
+
+A 4096 × 4096 RGB image occupies 48 MiB. Retaining multiple outputs can keep
+that much pinned memory live per image. If pinned allocation fails, the worker
+copies the packed result to pageable CPU memory. Set
+`VLLM_OMNI_MINIMAX_H3_PIN_RGB=0` before starting the worker to transfer NCHW
+pixels first and pack them on the CPU. Other backends keep host-side packing.
+
 ## VAE options
 
 Pass these options through `--additional-config`:

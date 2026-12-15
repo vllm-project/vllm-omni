@@ -14,7 +14,6 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
 def _npu_input(data: torch.Tensor) -> MagicMock:
-    # Keep real CPU tensors for the packing result, copy and postprocessing.
     pixels = MagicMock(spec=torch.Tensor)
     pixels.device = MagicMock(type="npu")
     pixels.cpu.return_value = data
@@ -41,7 +40,6 @@ def npu(monkeypatch: pytest.MonkeyPatch):
 def test_numpy_result_survives_next_request(npu) -> None:
     postprocess = h3i.get_minimax_h3_image_post_process_func(None)
     data = torch.zeros((1, 3, 8, 8), dtype=torch.uint8)
-    # Keep only the NumPy array. Its detached tensor still owns the storage.
     first = postprocess(h3i._transfer_rgb_to_host(_npu_input(data)), output_type="np")
     second = postprocess(h3i._transfer_rgb_to_host(_npu_input(data + 1)), output_type="np")
     assert first.shape == (1, 8, 8, 3)
