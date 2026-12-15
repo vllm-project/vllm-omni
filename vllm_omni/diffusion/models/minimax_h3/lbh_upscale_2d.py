@@ -17,36 +17,14 @@ def _extract_upscaler_sd(sd):
     return sd
 
 
-# v12 训练用 F.interpolate(bilinear) 做中段上采样，且 forward 里没有全局残差支路。
-# 推理必须与训练一致，否则输入分布不一致（表现为晃动/发糊）。
-# 仅当加载旧 Ultimate + LocalEnsemble 架构权重时才置 True。
+# Only legacy checkpoints use local ensembling.
 USE_LOCAL_ENSEMBLE = False
 
-# 上采样路径自证：把「这次实际走的是学习型还是回退到插值」打到控制台。
-# 背景：_upsample_mid 在倍率不是整数 k 时会静默回退到 bilinear，从外部无法分辨，
-#       容易误判成「学习型效果和插值一样」。同一倍率只打一次，避免时间分块刷屏。
-_UP_PATH_LOGGED = set()
-
-
-def _log_up_path(desc, s):
-    key = round(float(s), 4)
-    if key in _UP_PATH_LOGGED:
-        return
-    _UP_PATH_LOGGED.add(key)
-    print(f"[MinimaxH3-2D] 上采样路径: {desc} | 目标倍率 {float(s):.4f}")
-
-
-# 时间分块的块长（帧）。上下文额外需要 ±感受野（v12 = 24 帧），单块前向实际帧数为
-# chunk + 48。显存不够可下调（如 16），代价是多跑几块。
 CHUNK_FRAMES = 32
 
 
 def local_ensemble_upsample(feat, target_size):
-    """
-    Local Ensemble 上采样：消除任意倍率下的锯齿 (LIIF 核心)
-    feat: [N, C, H, W]
-    target_size: (H_new, W_new)
-    """
+    """Average the central sample and four half-cell offsets."""
     N, C, H, W = feat.shape
     H_new, W_new = target_size
 
@@ -70,9 +48,6 @@ def local_ensemble_upsample(feat, target_size):
     return torch.stack(preds, dim=0).mean(dim=0)
 
 
-# ==========================================
-# Ultimate Architecture Components
-# ==========================================
 def normalization(channels):
     return nn.GroupNorm(32 if channels >= 32 else channels, channels)
 
@@ -84,15 +59,7 @@ def zero_module(module):
 
 
 class FourierScaleEmbedding2D(nn.Module):
-    """scale_h / scale_w 的 Fourier 编码，可选拼接【锐度档位】的 Fourier 编码。
-
-    【2026-11-05 新增 tier_dim】与训练脚本 Q-latent-2d-v15 的 EnhancedScaleEmbedding 逐位对齐：
-      输入 = [ sin/cos(scale_h) *16 频 → 32 维 ]
-             [ sin/cos(scale_w) *16 频 → 32 维 ]
-             [ sin/cos((tier-1)) *16 频 → 32 维 ]   ← tier_dim=32 时才存在
-    tier_dim=0 时输入仍是 4*freq（64 维），**旧权重行为完全不变**；
-    tier_dim=32 时是 96 维（e25 及之后带档位的权重）。
-    """
+    """Encode per-axis scales and the optional sharpness tier."""
 
     def __init__(self, embed_dim, num_frequencies=16, tier_dim=0):
         super().__init__()
@@ -100,17 +67,12 @@ class FourierScaleEmbedding2D(nn.Module):
         self.tier_dim = int(tier_dim)
         in_dim = 4 * num_frequencies + self.tier_dim
         self.linear = nn.Sequential(nn.Linear(in_dim, embed_dim), nn.SiLU(), nn.Linear(embed_dim, embed_dim))
-        # 仅对"新建模型"有意义：档位通道零初始化 → 等价于无档位。加载权重后这些列会被覆盖。
         if self.tier_dim > 0:
             with torch.no_grad():
                 self.linear[0].weight[:, 4 * num_frequencies :].zero_()
 
     def forward(self, scale_h, scale_w, tier=None):
-        # 【对齐 v12】与训练脚本 EnhancedScaleEmbedding 完全一致：
-        #   1) 支持 float/int 输入（训练里 scale_h 是 Python float）
-        #   2) 相位不乘 π —— 乘 π 后 scale*freq*π 在「倍率相差偶数整数」时恰为 π 的整数倍，
-        #      sin 恒 0、cos 恒 ±1，高频分量整体塌缩（1.2x/3.2x、2.0x/4.0x 无法区分）
-        #   3) 三角函数在 fp32 下计算，算完再回到权重 dtype
+        # The checkpoint uses raw frequencies without a pi multiplier.
         dev = self.linear[0].weight.device
         if isinstance(scale_h, (float, int)):
             scale_h = torch.tensor([float(scale_h)], device=dev)
@@ -142,9 +104,7 @@ class FourierScaleEmbedding2D(nn.Module):
         emb = torch.cat([emb_h, emb_w], dim=1)
 
         if self.tier_dim > 0:
-            # 与训练脚本一致：相位用 (tier-1)，档位 1 是规范零点。
-            # tier=None 表示"调用方没指定" → 按 t1 处理（相位 0），
-            # 不能按 0 处理（那会变成 tier=0，是训练里根本不存在的档位，属于分布外输入）。
+            # Tier 1 is the zero phase used during training.
             if tier is None:
                 t = torch.ones(1, device=dev)
             elif isinstance(tier, (float, int)):
@@ -159,7 +119,6 @@ class FourierScaleEmbedding2D(nn.Module):
                 dim=1,
             )
 
-        # 拼接后转回输入 dtype（如 fp16），以匹配 self.linear 的权重 dtype
         return self.linear(emb.to(self.linear[0].weight.dtype))
 
 
@@ -235,8 +194,6 @@ class MultiScaleTemporalConv(nn.Module):
 
 
 class TemporalConv(nn.Module):
-    # 【对齐 v12】参数名必须是 dwconv / pwconv，否则 strict=False 下加载不到权重
-    # （dwconv 是随机初始化，静默 mismatch 会直接毁掉输出）
     def __init__(self, ch, ks=5):
         super().__init__()
         self.norm = normalization(ch)
@@ -288,14 +245,8 @@ class ResBlockEmb(nn.Module):
         return self.skip(x) + h
 
 
-# ==========================================
-# Ultimate LatentResizer + Video Wrapper
-# ==========================================
-# ====================== 学习型上采样支路（2026-09-21，与训练脚本 Q-latent-2d-v16.py 对齐） ======================
-# 与插值上采样【严格互斥】：learned_up 存在时输出完全由 PixelShuffle 给出，不叠加 bilinear。
-# 训练侧用双线性核初始化；推理侧只构建结构并加载权重（若权重无 learned_up.* 键则不构建，保证旧权重兼容）。
 def _bilinear_taps(k):
-    """k 个长度为 3 的 1D 插值 tap（对应输入索引 i-1, i, i+1），align_corners=False 口径。"""
+    """Three-tap bilinear weights for each subpixel with align_corners=False."""
     taps = []
     for a in range(k):
         t = (a + 0.5) / k - 0.5
@@ -309,20 +260,16 @@ def _bilinear_taps(k):
 
 
 class PSUpsample(nn.Module):
-    """单倍率 PixelShuffle(k) 学习型上采样（独占式，不与插值叠加）。"""
-
     def __init__(self, channels, k=2):
         super().__init__()
         self.k = int(k)
         assert self.k >= 2, f"PS 倍数必须 >= 2，收到 {k}"
-        # padding_mode 必须 'replicate'：与训练侧一致，且使初始化输出与
-        # F.interpolate(bilinear) 的边界 clamp 行为对齐（'zeros' 会让边缘系统性偏低）
+        # Replicate padding matches bilinear edge clamping.
         self.conv = nn.Conv2d(channels, self.k * self.k * channels, 3, padding=1, padding_mode="replicate")
         self.ps = nn.PixelShuffle(self.k)
         self._init_bilinear_kernel()
 
     def _init_bilinear_kernel(self):
-        """双线性核初始化（与训练侧完全一致）。正常会被权重覆盖，仅作未加载时的合理兜底。"""
         k, C = self.k, self.conv.in_channels
         taps = _bilinear_taps(k)
         with torch.no_grad():
@@ -342,8 +289,6 @@ class PSUpsample(nn.Module):
 
 
 class PSUpsampleBank(nn.Module):
-    """一组 PS 支路，按目标倍率精确选 k。"""
-
     def __init__(self, channels, ks):
         super().__init__()
         self.ks = sorted({int(k) for k in ks})
@@ -351,10 +296,10 @@ class PSUpsampleBank(nn.Module):
         self.branches = nn.ModuleDict({str(k): PSUpsample(channels, k) for k in self.ks})
 
     def select_k(self, scale):
-        for k in self.ks:  # 精确匹配优先
+        for k in self.ks:
             if abs(k - scale) <= 1e-3:
                 return k
-        for k in self.ks:  # 兜底：最小的 k > scale
+        for k in self.ks:
             if k > scale:
                 return k
         return self.ks[-1]
@@ -364,8 +309,6 @@ class PSUpsampleBank(nn.Module):
 
 
 class LatentResizer(nn.Module):
-    """2D Ultimate Backbone with Local Ensemble"""
-
     def __init__(
         self,
         in_channels=24,
@@ -389,10 +332,8 @@ class LatentResizer(nn.Module):
         tier_dim=0,
     ):
         super().__init__()
-        # 【对齐 v12】EMBED_DIM=128，必须由权重推断后传入，不能写死
         self.use_dual_scale = use_dual_scale
         self.use_coord = use_coord
-        # 【2026-11-05】锐度档位通道宽度：0 = 旧权重无档位，32 = 带档位权重（e25 及之后）
         self.tier_dim = int(tier_dim)
 
         if use_dual_scale:
@@ -404,9 +345,6 @@ class LatentResizer(nn.Module):
         self.coord_conv = CoordConv2D() if use_coord else None
         self.conv_in = nn.Conv2d(conv_in_ch, channels, 3, padding=1)
 
-        # 【2026-09-21】学习型上采样支路（与训练脚本 v16 同款）。
-        # 仅当权重里存在 learned_up.* 时才构建（由 _detect_arch 推断），否则为 None → 纯插值，
-        # 保证旧权重仍能被 load_state_dict 严格校验通过。
         self.learned_up = PSUpsampleBank(channels, learned_upsample_ks) if learned_upsample_ks else None
 
         self.in_blocks = nn.ModuleList()
@@ -426,28 +364,15 @@ class LatentResizer(nn.Module):
         self.conv_out = nn.Conv2d(channels, in_channels, 3, padding=1)
 
     def _upsample_mid(self, x, size):
-        """中段上采样：学习型 PixelShuffle 与插值 bilinear【互斥二选一】。
-
-        - learned_up 存在且目标倍率精确等于某个 k → 完全用学习型输出（不叠加任何插值）
-        - 否则（无支路 / 倍率非整数，如 1.5x）→ 回退 F.interpolate(bilinear)
-        注意：训练脚本只在「倍率精确等于 k」的桶上训练学习型支路，推理端非整数倍率
-        必须回退插值，否则会因尺寸不符而裁掉内容。
-        """
+        """Only use PixelShuffle for a matching integer scale."""
         if self.learned_up is not None:
             s = min(size[0] / x.shape[-2], size[1] / x.shape[-1])
             k = self.learned_up.select_k(s)
             if abs(k - s) <= 1e-3 and x.shape[-2] * k >= size[0] and x.shape[-1] * k >= size[1]:
                 y = self.learned_up(x, s)
                 if y.shape[-2] != size[0] or y.shape[-1] != size[1]:
-                    y = y[..., : size[0], : size[1]]  # 仅裁剪对齐，不引入插值
-                _log_up_path(f"学习型 PixelShuffle(k={k})", s)
+                    y = y[..., : size[0], : size[1]]
                 return y
-            _log_up_path(f"回退插值：目标倍率不匹配整数 k={self.learned_up.ks}（学习型支路未生效）", s)
-            return (
-                local_ensemble_upsample(x, size) if USE_LOCAL_ENSEMBLE else F.interpolate(x, size=size, mode="bilinear")
-            )
-        s = min(size[0] / x.shape[-2], size[1] / x.shape[-1])
-        _log_up_path("回退插值：该权重不含学习型支路（旧权重）", s)
         return local_ensemble_upsample(x, size) if USE_LOCAL_ENSEMBLE else F.interpolate(x, size=size, mode="bilinear")
 
     def forward(self, x, scale_h=None, scale_w=None, target_hw=None, tier=None):
@@ -466,7 +391,6 @@ class LatentResizer(nn.Module):
         if scale_w is None:
             scale_w = size[1] / x.shape[-1]
 
-        # 【对齐 v12】嵌入输入是原始倍率（不减 1）
         if self.use_dual_scale:
             emb = self.embed(scale_h, scale_w, tier=tier)
         else:
@@ -482,7 +406,6 @@ class LatentResizer(nn.Module):
             else:
                 x = b(x)
 
-        # 【2026-09-21】中段上采样：学习型 / 插值【互斥二选一】（见 _upsample_mid）
         x = self._upsample_mid(x, size)
         if self.post_up:
             x = self.post_up(x)
@@ -497,8 +420,6 @@ class LatentResizer(nn.Module):
 
 
 class VideoLatentResizer(nn.Module):
-    """5D Ultimate Wrapper with Temporal Blocks + Global Skip Local Ensemble"""
-
     def __init__(
         self,
         in_channels=24,
@@ -544,11 +465,7 @@ class VideoLatentResizer(nn.Module):
         else:
             size = (H, W)
 
-        # Temporal Chunking for long videos
-        # 【上下文宽度 = 时间感受野，不是单个卷积核】
-        # temporal conv 在 in_blocks / out_blocks 里各插入 (blocks // temporal_every) 次，
-        # 每次影响 ±(k//2) 帧 → v12（k=5、每 2 层插一次、12+12 层）总感受野 = 2*(6+6) = 24 帧。
-        # 按 kernel 长度（5）给上下文会少 19 帧，块边界末段帧的邻居被当成 0 填充 → 接缝闪烁。
+        # Each temporal layer extends the overlap needed to avoid seams between chunks.
         tk = 0
         for b in self.temporal_blocks:
             if isinstance(b, TemporalConv):
@@ -567,23 +484,20 @@ class VideoLatentResizer(nn.Module):
         if not enable_chunking or T <= chunk or len(self.temporal_blocks) == 0:
             return self._forward_full(x, size, tier=tier)
 
-        # Chunked inference：每块只负责输出 [seg_start, seg_end)，输入额外带 ±overlap 的**真实**帧。
-        # 不补显式 0 帧：显式 0 帧经 GroupNorm/bias 后 ≠「不存在的帧」（conv 的隐式填充才是真 0 贡献），
-        # 会在视频首尾引入偏差。分段边缘交给 Conv3d 自带 padding，行为与训练时完全一致。
-        # 上下文给足 overlap 后，分块结果与整段一次前向只差浮点噪声，纯粹是省显存。
+        # Use real context frames and leave boundary padding to the convolutions.
         out_full = torch.zeros(B, C, T, size[0], size[1], device=x.device, dtype=x.dtype)
 
         start = 0
         while start < T:
             seg_start = start
             seg_end = min(T, start + chunk)
-            lo = max(0, seg_start - overlap)  # 左侧多给 overlap 帧真实上下文
-            hi = min(T, seg_end + overlap)  # 右侧同理
+            lo = max(0, seg_start - overlap)
+            hi = min(T, seg_end + overlap)
 
             seg = x[:, :, lo:hi].contiguous()
             seg_out = self._forward_full(seg, size, tier=tier)
 
-            s0 = seg_start - lo  # seg 内 s0 帧 = 视频第 seg_start 帧
+            s0 = seg_start - lo
             out_full[:, :, seg_start:seg_end] = seg_out[:, :, s0 : s0 + (seg_end - seg_start)]
 
             start += chunk
@@ -594,7 +508,6 @@ class VideoLatentResizer(nn.Module):
         return out_full
 
     def _forward_full(self, x, size, tier=None):
-        """与 v12 训练脚本 VideoLatentResizer.forward 逐行对齐（无全局残差支路）。"""
         B, C, T, H, W = x.shape
         x_flat = rearrange(x, "b c t h w -> (b t) c h w")
 
@@ -623,7 +536,6 @@ class VideoLatentResizer(nn.Module):
                 out_3d = self.temporal_blocks[0](out_3d)
                 out = rearrange(out_3d, "b c t h w -> (b t) c h w")
 
-        # 【2026-09-21】中段上采样：学习型 / 插值【互斥二选一】，训练与推理必须同款
         out = self.resizer._upsample_mid(out, size)
         if self.resizer.post_up:
             out = self.resizer.post_up(out)
@@ -644,11 +556,7 @@ class VideoLatentResizer(nn.Module):
         return rearrange(out, "(b t) c h w -> b c t h w", b=B, t=T)
 
 
-# ==========================================
-# Model Loading & Auto-Detection
-# ==========================================
 def _detect_arch(sd):
-    """Auto-detect Ultimate architecture parameters from state_dict"""
     cfg = {
         "in_channels": 24,
         "in_blocks": 8,
@@ -668,28 +576,25 @@ def _detect_arch(sd):
         "post_refine_layers": 2,
         "embed_dim": 128,
         "dual_embed_freq": 16,
-        "tier_dim": 0,  # 【2026-11-05】锐度档位通道宽度：0 = 旧权重无档位；32 = 带档位（e25+）
+        "tier_dim": 0,
         "use_multiscale_temporal": True,
         "temporal_kernel_sizes": (3, 5, 9),
         "temporal_kernel": 5,
-        "learned_upsample_ks": [],  # 【2026-09-21】学习型上采样 PixelShuffle 的 k 列表；空 = 纯插值
+        "learned_upsample_ks": [],
     }
 
-    # Detect channels from conv_in
     conv_key = "resizer.conv_in.weight"
     if conv_key in sd:
         w = sd[conv_key]
         cfg["channels"] = w.shape[0]
         conv_in_ch = w.shape[1]
 
-        # 【关键修复】CoordConv2D 无参数，不在 state_dict 中
-        # 通过 conv_in 输入通道数判断：26 = 24(latent) + 2(coord)
-        # 同时检查 conv_out 输出通道数确认真实 latent 通道数
+        # CoordConv has no weights. Infer its extra channels from the input and output convolutions.
         conv_out_key = "resizer.conv_out.weight"
         if conv_out_key in sd:
-            real_in_channels = sd[conv_out_key].shape[0]  # conv_out 输出 = 真实 latent 通道数
+            real_in_channels = sd[conv_out_key].shape[0]
         else:
-            real_in_channels = 24  # fallback
+            real_in_channels = 24
 
         if conv_in_ch == real_in_channels + 2:
             cfg["use_coord"] = True
@@ -698,7 +603,6 @@ def _detect_arch(sd):
             cfg["use_coord"] = False
             cfg["in_channels"] = conv_in_ch
 
-    # Count blocks
     in_ids, out_ids = set(), set()
     for k in sd.keys():
         m = re.match(r"resizer\.in_blocks\.(\d+)\.", k)
@@ -712,10 +616,8 @@ def _detect_arch(sd):
     if out_ids:
         cfg["out_blocks"] = max(out_ids) + 1
 
-    # Detect SE Block
     cfg["use_se"] = any(".se.fc." in k for k in sd)
 
-    # Detect Large Kernel
     cfg["use_large_kernel"] = any(".dw.weight" in k and "resizer.in_blocks" in k and "temporal" not in k for k in sd)
     if cfg["use_large_kernel"]:
         for k in sd.keys():
@@ -723,11 +625,8 @@ def _detect_arch(sd):
                 cfg["large_kernel_size"] = sd[k].shape[2]
                 break
 
-    # Detect Post Refine
     cfg["use_post_refine"] = any("resizer.post_up.refine." in k for k in sd)
 
-    # 【2026-09-21】Detect 学习型上采样（PixelShuffle）支路：从键名 resizer.learned_up.branches.<k>. 推断。
-    # 权重中没有该前缀 → 空列表 → 模型不构建该支路 → 走纯插值（旧权重完全兼容）。
     _lu_ks = set()
     for k in sd.keys():
         m = re.match(r"resizer\.learned_up\.branches\.(\d+)\.", k)
@@ -735,22 +634,17 @@ def _detect_arch(sd):
             _lu_ks.add(int(m.group(1)))
     cfg["learned_upsample_ks"] = sorted(_lu_ks)
 
-    # Detect Dual Scale Embedding（【v12】embed_dim / 频率数都由权重形状决定，不能写死）
     cfg["use_dual_scale"] = any("resizer.embed.linear." in k for k in sd)
     emb_k = sd.get("resizer.embed.linear.0.weight")
     if emb_k is not None:
-        cfg["embed_dim"] = int(emb_k.shape[0])  # Linear(in_dim, embed_dim)
+        cfg["embed_dim"] = int(emb_k.shape[0])
         _in_dim = int(emb_k.shape[1])
-        # 【2026-11-05】输入宽度判定：
-        #   64 = 4*16            → 只有 scale_h/scale_w，无档位（v12 ~ e24）
-        #   96 = 4*16 + 32       → 额外 32 维锐度档位 Fourier 编码（e25 及之后的 tier 权重）
-        # 训练脚本 num_frequencies 固定为 16，所以只认这两种；其它宽度按"无档位"兜底。
+        # Two axes use 64 Fourier features. Tier-aware checkpoints add another 32.
         if _in_dim == 96:
             cfg["dual_embed_freq"], cfg["tier_dim"] = 16, 32
         else:
             cfg["dual_embed_freq"], cfg["tier_dim"] = _in_dim // 4, 0
 
-    # Detect MultiScale Temporal
     cfg["use_multiscale_temporal"] = any("temporal_blocks.0.branches." in k for k in sd)
     if cfg["use_multiscale_temporal"]:
         ks = set()
@@ -761,13 +655,12 @@ def _detect_arch(sd):
         if ks:
             cfg["temporal_kernel_sizes"] = tuple(sorted(ks))
     else:
-        # 【v12】TemporalConv 的参数名是 dwconv/pwconv（旧版为 dw/pw），两种都要识别
         for k in sd.keys():
             if "temporal_blocks.0.dwconv.weight" in k or "temporal_blocks.0.dw.weight" in k:
                 cfg["temporal_kernel"] = sd[k].shape[2]
                 break
 
-    cfg["attn"] = False  # Force off for inference
+    cfg["attn"] = False
     return cfg
 
 
@@ -789,8 +682,8 @@ def load_model(path, device):
         "post_refine_layers": cfg["post_refine_layers"],
         "dual_embed_freq": cfg["dual_embed_freq"],
         "embed_dim": cfg["embed_dim"],
-        "tier_dim": cfg.get("tier_dim", 0),  # 【2026-11-05】0 = 无档位，32 = 支持锐度档位
-        "learned_upsample_ks": cfg["learned_upsample_ks"],  # 【2026-09-21】空列表 → 纯插值
+        "tier_dim": cfg.get("tier_dim", 0),
+        "learned_upsample_ks": cfg["learned_upsample_ks"],
     }
 
     model = VideoLatentResizer(

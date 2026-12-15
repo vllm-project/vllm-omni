@@ -76,6 +76,33 @@ def test_single_stage_encodes_without_stage_zero(pipeline, task):
     torch.testing.assert_close(audio, pipeline.decode.return_value[1])
 
 
+@pytest.mark.parametrize("height,width", [(384, 672), (720, 1280)])
+def test_adaptive_sr_routing_and_crop(pipeline, height, width):
+    from vllm_omni.diffusion.models.minimax_h3.lora import parse_turbo_filename
+
+    name = "minimax_h3_ref2v_turbo_8step_v1.1_768p_bf16.safetensors"
+    pipeline.default_video_shift = 6.0
+    pipeline.parallel_config = SimpleNamespace(ulysses_degree=4)
+    pipeline.od_config.additional_config["adaptive_sr_bundle"] = "test"
+    pipeline._active_turbo_spec = Mock(return_value=parse_turbo_filename(name))
+    pipeline._adaptive_sr = SimpleNamespace(turbo=name, run=Mock(return_value=pipeline.diffuse.return_value))
+    request = _request("ref2va")
+    params = request.sampling_params
+    params.height, params.width = height, width
+    params.num_inference_steps, params.quality = 8, "lossless"
+    params.extra_args.update(adaptive_sr=True, aspect_ratio="16:9")
+    pipeline.forward(request)
+    assert pipeline.decode.call_args.kwargs == {"height": height, "width": width}
+    if height == 384:
+        pipeline._adaptive_sr.run.assert_not_called()
+        pipeline.diffuse.assert_called_once()
+    else:
+        pipeline.diffuse.assert_not_called()
+        _, kwargs, low, _ = pipeline._adaptive_sr.run.call_args.args
+        assert low == (384, 672)
+        assert (kwargs["latent_h"], kwargs["latent_w"]) == (46, 80)
+
+
 def test_single_stage_reuses_legacy_text_but_encodes_media(pipeline):
     payload = {
         "hidden_states": torch.full((2, 5120), 3.0, dtype=torch.bfloat16),
