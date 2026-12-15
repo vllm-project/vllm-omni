@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -63,7 +64,7 @@ def test_phrases_are_read_per_tool() -> None:
     assert _tool_ack_phrases(tools) == {"generate_random_number": ["One moment."]}
 
 
-def test_publishing_a_call_queues_that_tools_phrase() -> None:
+def test_publishing_a_call_marks_it_outstanding_and_queues_ack() -> None:
     runtime = {
         "nvc_tool_ack_tokens": {"generate_random_number": [[1, 100, 12, 2], [1, 101, 12, 2]]},
     }
@@ -71,17 +72,28 @@ def test_publishing_a_call_queues_that_tools_phrase() -> None:
         runtime, call_id="call_1", history_len=3, name="generate_random_number"
     )
     assert updated is not None
+    assert updated["nvc_outstanding_tool_calls"] == ["call_1"]
     batch = updated["nvc_tool_ack_batch"]
     assert updated["nvc_tool_ack_generation"] == 1
     assert batch["generation"] == 1
+    assert batch["call_id"] == "call_1"
     assert batch["name"] == "generate_random_number"
     assert batch["tokens"] in ([1, 100, 12, 2], [1, 101, 12, 2])
     assert updated["nvc_tool_ack_batches"] == [batch]
-    # The tokens stay in the runtime: the next call picks from the same table.
     assert updated["nvc_tool_ack_tokens"] == runtime["nvc_tool_ack_tokens"]
 
 
-def test_publishing_two_calls_before_adoption_preserves_both_ack_phrases() -> None:
+def test_publishing_an_unconfigured_tool_still_marks_it_outstanding() -> None:
+    runtime = {"nvc_tool_ack_tokens": {"generate_random_number": [[1, 100, 12, 2]]}}
+    for name in ("get_recipe", None):
+        updated = _plugin().note_published_function_call(runtime, call_id="call_1", history_len=3, name=name)
+        assert updated is not None
+        assert updated["nvc_outstanding_tool_calls"] == ["call_1"]
+        assert "nvc_tool_ack_batch" not in updated
+        assert "nvc_tool_ack_batches" not in updated
+
+
+def test_publishing_two_calls_preserves_both_ack_phrases() -> None:
     runtime = {
         "nvc_tool_ack_tokens": {
             "first_tool": [[1, 100, 12, 2]],
@@ -93,68 +105,99 @@ def test_publishing_two_calls_before_adoption_preserves_both_ack_phrases() -> No
     assert first is not None
     second = plugin.note_published_function_call(first, call_id="call_2", history_len=4, name="second_tool")
     assert second is not None
+    assert second["nvc_outstanding_tool_calls"] == ["call_1", "call_2"]
     assert second["nvc_tool_ack_generation"] == 2
+    assert [batch["call_id"] for batch in second["nvc_tool_ack_batches"]] == ["call_1", "call_2"]
     assert [batch["name"] for batch in second["nvc_tool_ack_batches"]] == ["first_tool", "second_tool"]
 
-    session: dict[str, object] = {}
+    session: dict[str, Any] = {}
     NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, second)
+    assert session["nvc_outstanding_tool_calls"] == ["call_1", "call_2"]
     assert session["nvc_tool_ack_generation"] == 2
-    assert session["nvc_tool_ack_pending"] == [1, 100, 12, 2, 1, 101, 12, 2]
-
-
-def test_publishing_an_unknown_tool_queues_nothing() -> None:
-    runtime = {"nvc_tool_ack_tokens": {"generate_random_number": [[1, 100, 12, 2]]}}
-    assert _plugin().note_published_function_call(runtime, call_id="call_1", history_len=3, name="get_recipe") is None
-    assert _plugin().note_published_function_call(runtime, call_id="call_1", history_len=3, name=None) is None
+    assert session["nvc_tool_ack_queues"] == {
+        "call_1": [1, 100, 12, 2],
+        "call_2": [1, 101, 12, 2],
+    }
+    assert session["nvc_tool_ack_order"] == ["call_1", "call_2"]
 
 
 def test_sync_adopts_each_published_batch_once() -> None:
-    session: dict[str, object] = {}
-    batch = {"generation": 1, "tokens": [7, 8, 9]}
+    session: dict[str, Any] = {}
+    batch = {"generation": 1, "call_id": "call_1", "tokens": [7, 8, 9]}
+    runtime = {"nvc_outstanding_tool_calls": ["call_1"], "nvc_tool_ack_batches": [batch]}
 
-    NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, {"nvc_tool_ack_batch": batch})
+    NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, runtime)
     assert session["nvc_tool_ack_generation"] == 1
-    assert session["nvc_tool_ack_pending"] == [7, 8, 9]
+    assert session["nvc_tool_ack_queues"] == {"call_1": [7, 8, 9]}
+    assert session["nvc_tool_ack_order"] == ["call_1"]
 
-    # The same generation must not re-queue; a newer one replaces the queue.
-    session["nvc_tool_ack_pending"] = []
-    NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, {"nvc_tool_ack_batch": batch})
-    assert session["nvc_tool_ack_pending"] == []
+    session["nvc_tool_ack_queues"]["call_1"] = []
+    NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, runtime)
+    assert session["nvc_tool_ack_queues"] == {"call_1": []}
+
+    newer = {"generation": 2, "call_id": "call_1", "tokens": [4]}
     NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(
-        session, {"nvc_tool_ack_batch": {"generation": 2, "tokens": [4]}}
+        session,
+        {
+            "nvc_outstanding_tool_calls": ["call_1"],
+            "nvc_tool_ack_batches": [batch, newer],
+        },
     )
     assert session["nvc_tool_ack_generation"] == 2
-    assert session["nvc_tool_ack_pending"] == [4]
+    assert session["nvc_tool_ack_queues"] == {"call_1": [4]}
 
 
 def test_sync_rejects_malformed_batches() -> None:
-    session: dict[str, object] = {}
-    for bad in ({}, {"generation": 1}, {"generation": 1, "tokens": []}, {"generation": "x", "tokens": [1]}):
-        NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, {"nvc_tool_ack_batch": bad})
-    assert "nvc_tool_ack_pending" not in session
+    session: dict[str, Any] = {}
+    for bad in (
+        {},
+        {"generation": 1},
+        {"generation": 1, "call_id": "call_1"},
+        {"generation": 1, "call_id": "call_1", "tokens": []},
+        {"generation": "x", "call_id": "call_1", "tokens": [1]},
+    ):
+        NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(
+            session,
+            {
+                "nvc_outstanding_tool_calls": ["call_1"],
+                "nvc_tool_ack_batches": [bad],
+            },
+        )
+    assert session["nvc_tool_ack_queues"] == {}
+    assert session["nvc_tool_ack_order"] == []
 
 
 def test_sync_adopts_new_batches_without_replaying_adopted_ones() -> None:
-    session: dict[str, object] = {}
-    first = {"generation": 1, "tokens": [7, 8]}
-    second = {"generation": 2, "tokens": [9, 10]}
+    session: dict[str, Any] = {}
+    first = {"generation": 1, "call_id": "call_1", "tokens": [7, 8]}
+    second = {"generation": 2, "call_id": "call_2", "tokens": [9, 10]}
+    runtime = {
+        "nvc_outstanding_tool_calls": ["call_1", "call_2"],
+        "nvc_tool_ack_batches": [first, second],
+    }
 
-    NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, {"nvc_tool_ack_batches": [first, second]})
+    NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, runtime)
     assert session["nvc_tool_ack_generation"] == 2
-    assert session["nvc_tool_ack_pending"] == [7, 8, 9, 10]
+    assert session["nvc_tool_ack_queues"] == {"call_1": [7, 8], "call_2": [9, 10]}
+    assert session["nvc_tool_ack_order"] == ["call_1", "call_2"]
 
-    NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, {"nvc_tool_ack_batches": [first, second]})
-    assert session["nvc_tool_ack_pending"] == [7, 8, 9, 10]
+    NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, runtime)
+    assert session["nvc_tool_ack_queues"] == {"call_1": [7, 8], "call_2": [9, 10]}
 
-    third = {"generation": 3, "tokens": [11]}
+    third = {"generation": 3, "call_id": "call_1", "tokens": [11]}
     NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(
-        session, {"nvc_tool_ack_batches": [first, second, third]}
+        session,
+        {
+            "nvc_outstanding_tool_calls": ["call_1", "call_2"],
+            "nvc_tool_ack_batches": [first, second, third],
+        },
     )
     assert session["nvc_tool_ack_generation"] == 3
-    assert session["nvc_tool_ack_pending"] == [7, 8, 9, 10, 11]
+    assert session["nvc_tool_ack_queues"] == {"call_1": [7, 8, 11], "call_2": [9, 10]}
+    assert session["nvc_tool_ack_order"] == ["call_1", "call_2"]
 
 
-def _sampler_model(session: dict[str, object]):
+def _sampler_model(session: dict[str, Any]):
     import torch
 
     model = object.__new__(NemotronVoiceChatThinkerForConditionalGeneration)
@@ -167,83 +210,101 @@ def _sampler_model(session: dict[str, object]):
     return model
 
 
-def _sampler_session(pending: list[int] | None) -> dict[str, object]:
-    return {
+def _sampler_session(
+    queues: dict[str, list[int]] | None = None,
+    *,
+    outstanding: list[str] | None = None,
+    active: bool = False,
+) -> dict[str, Any]:
+    session: dict[str, Any] = {
         "sampling_frame_eligible": True,
         "nvc_text_pad_id": 12,
         "nvc_function_sotc_id": 20,
         "nvc_function_eotc_id": 21,
-        "function_call_active": True,
+        "function_call_active": active,
         "func_token": 12,
-        **({"nvc_tool_ack_pending": list(pending)} if pending is not None else {}),
     }
+    if queues is not None:
+        session["nvc_tool_ack_queues"] = {call: list(tokens) for call, tokens in queues.items()}
+        session["nvc_tool_ack_order"] = list(queues)
+        session["nvc_outstanding_tool_calls"] = list(queues) if outstanding is None else outstanding
+    elif outstanding is not None:
+        session["nvc_tool_ack_queues"] = {}
+        session["nvc_tool_ack_order"] = []
+        session["nvc_outstanding_tool_calls"] = outstanding
+    return session
 
 
-def test_retire_drops_a_pending_ack_batch() -> None:
+def test_retire_drops_ack_and_outstanding_calls() -> None:
     runtime = {
         "nvc_function_response_generation": 1,
         "nvc_function_response_floor_generation": 1,
         "nvc_function_response_batches": [{"generation": 1, "token_ids": [5]}],
-        "nvc_tool_ack_batch": {"generation": 1, "name": "tool", "tokens": [1, 2]},
+        "nvc_outstanding_tool_calls": ["call_1"],
+        "nvc_tool_ack_batch": {
+            "generation": 1,
+            "call_id": "call_1",
+            "name": "tool",
+            "tokens": [1, 2],
+        },
     }
     updated = _plugin().retire_pending_function_output(None, runtime)
     assert updated is not None
+    assert updated["nvc_outstanding_tool_calls"] == []
     assert "nvc_tool_ack_batch" not in updated
+    assert "nvc_tool_ack_batches" not in updated
     assert updated["nvc_function_response_batches"] == []
 
 
-def test_retire_drops_ack_batch_even_with_nothing_else_queued() -> None:
-    """An epoch bump must not replay an already-spoken on-hold phrase."""
-    runtime = {
-        "nvc_function_response_generation": 0,
-        "nvc_function_response_floor_generation": 0,
-        "nvc_tool_ack_batch": {"generation": 1, "name": "tool", "tokens": [1]},
-    }
-    updated = _plugin().retire_pending_function_output(None, runtime)
-    assert updated is not None
-    assert "nvc_tool_ack_batch" not in updated
-
-
-def test_retire_without_ack_batch_is_unchanged() -> None:
-    runtime = {
-        "nvc_function_response_generation": 0,
-        "nvc_function_response_floor_generation": 0,
-    }
-    assert _plugin().retire_pending_function_output(None, runtime) is None
-
-
-def test_queueing_a_function_result_discards_the_ack_batch() -> None:
+def test_queueing_one_result_preserves_the_other_call_ack() -> None:
     plugin = _plugin()
     plugin._tokenizers = {"tok": (None, _Tokenizer())}
+    first = {"generation": 1, "call_id": "call_1", "name": "first", "tokens": [1, 2]}
+    second = {"generation": 2, "call_id": "call_2", "name": "second", "tokens": [3, 4]}
     runtime = {
         "nvc_tokenizer_ref": "tok",
-        "nvc_tool_ack_batch": {"generation": 1, "name": "tool", "tokens": [1, 2]},
+        "nvc_outstanding_tool_calls": ["call_1", "call_2"],
+        "nvc_tool_ack_batches": [first, second],
+        "nvc_tool_ack_batch": second,
     }
 
-    updated = plugin._queue_function_response(runtime, "20")
+    updated = plugin._queue_function_response(runtime, "20", "call_1")
     assert updated is not None
-    assert "nvc_tool_ack_batch" not in updated
+    assert updated["nvc_outstanding_tool_calls"] == ["call_2"]
+    assert updated["nvc_tool_ack_batches"] == [second]
+    assert updated["nvc_tool_ack_batch"] == second
     assert updated["nvc_function_response_generation"] == 1
     assert updated["nvc_function_response_batches"][0]["generation"] == 1
 
 
-def test_syncing_a_forced_response_drops_pending_ack() -> None:
-    session: dict[str, object] = {"nvc_tool_ack_pending": [70, 71]}
+def test_result_reconciliation_removes_only_that_call_ack() -> None:
+    plugin = _plugin()
+    plugin._tokenizers = {"tok": (None, _Tokenizer())}
+    first = {"generation": 1, "call_id": "call_1", "name": "first", "tokens": [1, 2]}
+    second = {"generation": 2, "call_id": "call_2", "name": "second", "tokens": [3, 4]}
     runtime = {
-        "nvc_function_response_generation": 1,
-        "nvc_function_response_floor_generation": 0,
-        "nvc_function_response_batches": [{"generation": 1, "token_ids": [30]}],
+        "nvc_tokenizer_ref": "tok",
+        "nvc_outstanding_tool_calls": ["call_1", "call_2"],
+        "nvc_tool_ack_batches": [first, second],
     }
+    session: dict[str, Any] = {}
+    NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, runtime)
+    assert session["nvc_tool_ack_queues"] == {"call_1": [1, 2], "call_2": [3, 4]}
 
-    NemotronVoiceChatThinkerForConditionalGeneration._sync_forced_function_response(session, runtime)
-    assert session["forced_function_token"] == 30
-    assert "nvc_tool_ack_pending" not in session
+    updated = plugin._queue_function_response(runtime, "20", "call_1")
+    assert updated is not None
+    NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, updated)
+    NemotronVoiceChatThinkerForConditionalGeneration._sync_forced_function_response(session, updated)
+    assert session["nvc_outstanding_tool_calls"] == ["call_2"]
+    assert session["nvc_tool_ack_queues"] == {"call_2": [3, 4]}
+    assert session["nvc_tool_ack_order"] == ["call_2"]
+    assert session["forced_function_token"] is not None
 
 
 def test_sampler_prefers_a_forced_result_over_pending_ack() -> None:
     import torch
 
-    session = _sampler_session([101, 102])
+    session = _sampler_session({"call_1": [101, 102], "call_2": [103]})
     session["forced_function_token"] = 30
     session["forced_function_tokens"] = [30]
     model = _sampler_model(session)
@@ -252,35 +313,32 @@ def test_sampler_prefers_a_forced_result_over_pending_ack() -> None:
 
     out = model.sample(logits, None)
     assert int(out.sampled_token_ids[0, 0].item()) == 12
-    assert "nvc_tool_ack_pending" not in session
     assert session["func_token"] == 30
 
 
-def test_sampler_speaks_the_ack_token_in_place_of_pad() -> None:
+def test_sampler_speaks_ack_then_pads_while_call_is_outstanding() -> None:
     import torch
 
-    session = _sampler_session([101, 102])
+    session = _sampler_session({"call_1": [101, 102]}, active=False)
     model = _sampler_model(session)
     logits = torch.zeros(1, 1000)
     logits[0, 999] = 10.0
 
     out = model.sample(logits, None)
     assert int(out.sampled_token_ids[0, 0].item()) == 101
-    assert session["nvc_tool_ack_pending"] == [102]
+    assert session["nvc_tool_ack_queues"]["call_1"] == [102]
     assert model._duplex_previous_text_tokens["req-1"] == 101
 
-    import torch as _torch
-
     model._duplex_sampling_rows = {0: "req-1"}
-    model._nvc_function_sampling_tokens = _torch.tensor([12], dtype=_torch.int64)
+    model._nvc_function_sampling_tokens = torch.tensor([12], dtype=torch.int64)
     out = model.sample(logits, None)
     assert int(out.sampled_token_ids[0, 0].item()) == 102
-    assert session["nvc_tool_ack_pending"] == []
+    assert session["nvc_tool_ack_queues"]["call_1"] == []
 
     model._duplex_sampling_rows = {0: "req-1"}
-    model._nvc_function_sampling_tokens = _torch.tensor([12], dtype=_torch.int64)
+    model._nvc_function_sampling_tokens = torch.tensor([12], dtype=torch.int64)
     out = model.sample(logits, None)
-    # Queue drained: the call is active, so PAD silence returns.
+    # The ack clip has drained, but the external tool is still outstanding.
     assert int(out.sampled_token_ids[0, 0].item()) == 12
 
 

@@ -95,6 +95,7 @@ PRIVATE_RUNTIME_CONFIG_KEYS = frozenset(
         "nvc_tool_ack_generation",
         "nvc_tool_ack_batch",
         "nvc_tool_ack_batches",
+        "nvc_outstanding_tool_calls",
     }
 )
 
@@ -641,7 +642,7 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         history_len: int,
         name: str | None = None,
     ) -> dict[str, object] | None:
-        """Queue the called tool's on-hold message for the talker to speak.
+        """Queue the called tool's on-hold message and mark the call outstanding.
 
         The checkpoint can emit a call and then keep talking; it cannot be
         told (by prompt or by sampling) to stay quiet while the client runs
@@ -650,25 +651,39 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         the phrase the client declared for this tool is tokenised at session
         start and, from this frame on, replaces the model's own text token in
         the talker timeline until it has been spoken.
+
+        The call is recorded as outstanding even when no ack phrase is
+        configured. Once an ack clip drains, the sampler must continue emitting
+        PAD until the result, cancellation, or timeout clears that call; without
+        this bookkeeping a slow tool can make the model answer before its result
+        arrives.
         """
-        del call_id, history_len
+        del history_len
+        updated = dict(runtime_config)
+        outstanding = updated.get("nvc_outstanding_tool_calls")
+        calls = [call for call in outstanding if isinstance(call, str)] if isinstance(outstanding, list) else []
+        if call_id not in calls:
+            calls.append(call_id)
+        updated["nvc_outstanding_tool_calls"] = calls
+
         if not name:
-            return None
+            return updated
         table = runtime_config.get("nvc_tool_ack_tokens")
         if not isinstance(table, Mapping):
-            return None
+            return updated
         candidates = table.get(name)
         if not isinstance(candidates, list) or not candidates:
-            return None
+            return updated
         selected = candidates[random.randrange(len(candidates))]
         if not isinstance(selected, list | tuple) or not selected:
-            return None
-        updated = dict(runtime_config)
+            return updated
+
         generation = int(updated.get("nvc_tool_ack_generation", 0)) + 1
         prior = updated.get("nvc_tool_ack_batches")
         batches = [batch for batch in prior if isinstance(batch, dict)] if isinstance(prior, list) else []
         batch = {
             "generation": generation,
+            "call_id": call_id,
             "name": name,
             "tokens": [int(token_id) for token_id in selected],
         }
@@ -699,9 +714,9 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
                 "function_call_output requires a string output",
                 code="invalid_function_call_output",
             )
-        return self._queue_function_response(current, output)
+        return self._queue_function_response(current, output, call_id)
 
-    def _queue_function_response(self, current: Mapping[str, object], output: str) -> dict[str, object]:
+    def _queue_function_response(self, current: Mapping[str, object], output: str, call_id: str) -> dict[str, object]:
         """Tokenize one function-channel response and queue it for a later frame."""
         tokenizer_ref = current.get("nvc_tokenizer_ref")
         cached = self._tokenizers.get(str(tokenizer_ref)) if tokenizer_ref else None
@@ -723,11 +738,20 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
                 code="invalid_function_call_output",
             )
         runtime = deepcopy(dict(current))
-        # The acknowledgement describes waiting for this result.  Once the
-        # result is queued, keeping the batch risks a later epoch adopting it
-        # again and replaying the wait phrase over the completed tool call.
-        runtime.pop("nvc_tool_ack_batch", None)
-        runtime.pop("nvc_tool_ack_batches", None)
+        # The acknowledgement describes waiting for this result. Remove only
+        # this call's acknowledgement; another still-pending call must keep its
+        # on-hold speech.
+        outstanding = runtime.get("nvc_outstanding_tool_calls")
+        calls = [call for call in outstanding if isinstance(call, str)] if isinstance(outstanding, list) else []
+        runtime["nvc_outstanding_tool_calls"] = [call for call in calls if call != call_id]
+        batches = runtime.get("nvc_tool_ack_batches")
+        if isinstance(batches, list):
+            runtime["nvc_tool_ack_batches"] = [
+                batch for batch in batches if not (isinstance(batch, dict) and batch.get("call_id") == call_id)
+            ]
+        prior_batch = runtime.get("nvc_tool_ack_batch")
+        if isinstance(prior_batch, dict) and prior_batch.get("call_id") == call_id:
+            runtime.pop("nvc_tool_ack_batch", None)
         generation = int(runtime.get("nvc_function_response_generation", 0)) + 1
         token_ids = [int(token_id) for token_id in response_token_ids]
         batches = runtime.get("nvc_function_response_batches")
@@ -842,15 +866,21 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
             # A pending on-hold batch must still be dropped: the next epoch's
             # worker session has no ack watermark, so it would adopt the old
             # batch and replay the phrase over the new turn.
-            if "nvc_tool_ack_batch" in current or "nvc_tool_ack_batches" in current:
+            if (
+                "nvc_tool_ack_batch" in current
+                or "nvc_tool_ack_batches" in current
+                or "nvc_outstanding_tool_calls" in current
+            ):
                 runtime = deepcopy(dict(current))
                 runtime.pop("nvc_tool_ack_batch", None)
                 runtime.pop("nvc_tool_ack_batches", None)
+                runtime["nvc_outstanding_tool_calls"] = []
                 return runtime
             return None
         runtime = deepcopy(dict(current))
         runtime["nvc_function_response_batches"] = []
         runtime["nvc_function_response_floor_generation"] = max(floor, generation)
+        runtime["nvc_outstanding_tool_calls"] = []
         runtime.pop("nvc_tool_ack_batch", None)
         runtime.pop("nvc_tool_ack_batches", None)
         return runtime
