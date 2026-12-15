@@ -2004,6 +2004,10 @@ class Attention(nn.Module):
         """
         self._schedule_candidate_checks.append(check)
 
+    def remove_schedule_candidate_check(self, check: Callable[[ScheduleCandidate], str | None]) -> None:
+        """Detach a model-owned check when its owning module is replaced before weight loading."""
+        self._schedule_candidate_checks.remove(check)
+
     def effective_attention(
         self,
     ) -> tuple[AttentionImpl | nn.Module, type[AttentionBackend] | None, "AttentionSpec | None"]:

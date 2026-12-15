@@ -179,13 +179,13 @@ class MiniMaxH3ModelBatch:
         # profile, not the baseline, must isolate requests.
         if self.packed_supported(models[0].transformer):
             return None
-        from .minimax_h3_blocks import MiniMaxH3Attention
+        from .minimax_h3_blocks import _is_attention_layer
 
         modules = getattr(models[0].transformer, "modules", None)
         if callable(modules) and any(
             getattr(getattr(module, "attention", None), "use_ring", False)
             for module in modules()
-            if isinstance(module, MiniMaxH3Attention)
+            if _is_attention_layer(module)
         ):
             return (
                 logger.warning_once,

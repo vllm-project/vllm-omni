@@ -166,6 +166,11 @@ missing-kernel errors remain startup failures, not runtime fallbacks.
 Use a new backend for a new provider/capability contract. `custom_attention`
 instead owns communication and requires `skip_sequence_parallel=True`.
 
+On Ascend, MiniMax-H3 can [delegate VDN-H3 to MindIE-SD](../../user_guide/diffusion/attention_backends/vdnh3_attn.md#delegate-both-branches-to-mindie-sd).
+The DiT role still requires `VDNH3_ATTN` in every scheduled profile. Omni owns
+checkpoint loading, tensor-parallel groups and QKV projection. The optional
+SDK owns both branches and returns their projected sum to the block.
+
 ## MiniMax-H3 SLA
 
 `SLA_ATTN` is an NPU-only provider contract for MiniMax-H3. Its implementation

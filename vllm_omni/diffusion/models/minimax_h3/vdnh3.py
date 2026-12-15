@@ -65,6 +65,7 @@ if TYPE_CHECKING:
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
     from .minimax_h3_transformer import MiniMaxH3DiTModel
+    from .vdn_mindiesd import MindIEVDN
 
 logger = init_logger(__name__)
 
@@ -298,9 +299,18 @@ class VDNCheckpoint:
                 f"frame window and run the hybrid weights as dense attention (got {backend or 'default'})"
             )
         parallel = od_config.parallel_config
-        if any(int(getattr(parallel, key, 1) or 1) != 1 for key in ("ulysses_degree", "ring_degree")):
+        if any(
+            int(getattr(parallel, key, 1) or 1) != 1 for key in ("ulysses_degree", "ring_degree", "allgather_degree")
+        ):
             raise ValueError("VDN-H3 does not support sequence parallelism; use --tensor-parallel-size")
         resolved_offload = resolve_offload(od_config)
+        if current_omni_platform.is_npu():
+            if getattr(od_config, "dtype", _BF16) != _BF16 or getattr(od_config, "quantization_config", None):
+                raise ValueError("VDN-H3 on Ascend requires BF16 weights")
+            if resolved_offload.strategy is not OffloadStrategy.NONE and resolved_offload.offloads(DIT_COMPONENT):
+                raise ValueError("VDN-H3 on Ascend requires a resident DiT")
+            if getattr(od_config, "kv_isolate", False) or getattr(od_config, "kv_offload_config", None) is not None:
+                raise ValueError("VDN-H3 on Ascend requires complete conditioning tokens")
         if resolved_offload.strategy is OffloadStrategy.SUBMODULE:
             raise ValueError(
                 "VDN-H3 is fused while the weights stream in; use rank-local DLO or a non-distributed offload mode"
@@ -338,6 +348,32 @@ class VDNCheckpoint:
 # --------------------------------------------------------------------------
 # Modules
 # --------------------------------------------------------------------------
+
+
+VDN_MINDIESD = "minimax_h3_vdn_mindiesd"
+VDN_LINEAR_BACKENDS = ("torch", "fla_npu")
+
+
+def resolve_vdn_mindiesd(
+    od_config: OmniDiffusionConfig, checkpoint: VDNCheckpoint | None, transformer: MiniMaxH3DiTModel
+) -> MindIEVDN | None:
+    """Load MindIE-SD only when explicitly selected. Never silently fall back."""
+    linear = (od_config.additional_config or {}).get(VDN_MINDIESD)
+    if linear is None:
+        return None
+    if linear not in VDN_LINEAR_BACKENDS:
+        raise ValueError(f"{VDN_MINDIESD} must be one of {VDN_LINEAR_BACKENDS}, got {linear!r}")
+    if checkpoint is None:
+        raise ValueError(f"{VDN_MINDIESD} requires a VDN-H3 checkpoint")
+    if not current_omni_platform.is_npu():
+        raise ValueError(f"{VDN_MINDIESD} requires an Ascend NPU")
+    try:
+        from .vdn_mindiesd import MindIEVDN
+    except ImportError as exc:
+        raise ImportError(
+            f"{VDN_MINDIESD}={linear!r} requires MindIE-SD with mindiesd.layers.flash_attn.VDNAttention: {exc}"
+        ) from exc
+    return MindIEVDN.from_config(checkpoint.config, transformer.arch, linear_backend=linear)
 
 
 def _column(in_features: int, out_features: int, *, bias: bool, prefix: str) -> ColumnParallelLinear:
@@ -446,9 +482,8 @@ def _frame_statistics(k: torch.Tensor, v: torch.Tensor, beta: torch.Tensor) -> t
 def _delta_factors(a: torch.Tensor, b: torch.Tensor, alpha: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """S' = (S diag(alpha) + B)(I + A)^-1 as S' = S @ transition + injection (a, b = A, B)."""
     eye = torch.eye(a.shape[-1], device=a.device, dtype=a.dtype).expand_as(a)
-    if a.device.type == "xpu":
-        # XPU has no native triangular solve in this stack; solve() is native.
-        inverse = torch.linalg.solve(a + eye, eye)
+    if a.device.type in ("xpu", "npu"):
+        inverse = torch.inverse(a + eye) if a.device.type == "npu" else torch.linalg.solve(a + eye, eye)
         inverse = 0.5 * (inverse + inverse.transpose(-1, -2))
     else:
         # I + A is SPD by construction; the _ex form skips the error check's host sync.

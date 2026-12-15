@@ -72,6 +72,8 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache import MiniMaxH3ReferenceKVTier2State
 
+    from .vdn_mindiesd import MindIEVDN
+
 logger = init_logger(__name__)
 
 
@@ -1197,13 +1199,20 @@ class MiniMaxH3DiTModel(nn.Module):
             if isinstance(module, MiniMaxH3AdalnProj) and module._offload_weights
         )
 
-    def enable_vdn(self, config: VDNConfig) -> None:
+    def enable_vdn(self, config: VDNConfig, sdk: MindIEVDN | None = None) -> None:
         """Convert every DiT block to VDN-H3 hybrid attention before loading.
 
-        The token refiner attends over text only and stays dense.
+        The token refiner attends over text only and stays dense. With ``sdk``, each
+        block's attention is replaced by the MindIE-SD layer instead.
         """
-        for block in self.blocks:
-            block.attn.enable_vdn(config)
+        if sdk is None:
+            for block in self.blocks:
+                block.attn.enable_vdn(config)
+        else:
+            from .vdn_mindiesd import OmniVDNAttention
+
+            for block in self.blocks:
+                block.attn = OmniVDNAttention(block.attn, sdk)
         self.vdn_config = config
         self._mark_missing_params_required()
 
