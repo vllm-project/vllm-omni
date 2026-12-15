@@ -1114,12 +1114,13 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         The checkpoint's numpy path uploads the whole video as FP32, then
         ``transform_tensor`` materializes a second normalized copy, then
         ``encode_temporal`` pads through a full-video ``torch.cat``: three
-        resident pixel-scale copies on the device. Here the padding is
-        replicated on the host, a single preallocated ``(3, T', H, W)`` tensor
-        receives clip-by-clip uploads, and the ``÷255 → (x-mean)/std`` chain
-        runs in place on each clip's staging buffer in the same op order as
-        ``convert_numpy_to_tensor`` → ``transform_tensor``, so peak device
-        memory is the output tensor plus one clip instead of three copies.
+        resident pixel-scale copies on the device. Here the uint8 frames are
+        padded where they live (host array or device tensor), a single
+        preallocated ``(3, T', H, W)`` tensor receives them clip by clip, and
+        the ``÷255 → (x-mean)/std`` chain runs in place on each clip's staging
+        buffer in the same op order as ``convert_numpy_to_tensor`` →
+        ``transform_tensor``, so besides the uint8 frames, peak device memory
+        is the output tensor plus one clip instead of three copies.
 
         Returns ``None`` whenever the checkpoint contract this mirrors (uint8
         frames, ``clip_length`` alignment, processor ``transform`` constants)

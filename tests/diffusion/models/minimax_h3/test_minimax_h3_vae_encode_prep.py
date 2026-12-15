@@ -5,8 +5,9 @@
 
 ``_stream_prepare_video_tensor`` must be numerically identical to the
 checkpoint's whole-video numpy path (``convert_numpy_to_tensor`` →
-``transform_tensor`` → ``transpose``) while padding on the host, so the
-device-side copies never materialize.
+``transform_tensor`` → ``transpose``) while padding the uint8 frames where
+they live (host array or device tensor), so the checkpoint's device-side FP32
+copies never materialize.
 """
 
 import numpy as np
