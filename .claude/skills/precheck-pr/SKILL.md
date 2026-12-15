@@ -31,13 +31,11 @@ for any missing or materially ambiguous answers and wait before implementing
 or submitting the contribution. Read-only investigation may continue to make
 the questions concrete.
 
-Before submission, verify that the PR description answers all four required
-questions in the [PR template](../../../.github/PULL_REQUEST_TEMPLATE.md),
-or provides public-safe references to the human's explicit answers. Blank
-sections, unchanged placeholders, and agent-written guesses do not satisfy
-the gate. Missing or ambiguous answers block submission and readiness for
-review; ask the human and wait. This is a contributor workflow requirement,
-not a claim that GitHub or CI mechanically enforces the template.
+Before submission, verify that the human contributor has explicitly answered
+all four required questions to the self-review agent, and that the agent has
+recorded the answers and their source in the self-review report. Missing or
+ambiguous answers and agent-written guesses do not satisfy the gate and block
+submission and readiness for review; ask the human and wait. 
 
 Once the answers are clear, ask whether achieving the outcome actually needs
 a PR. Prefer an existing capability, configuration change, documentation or
@@ -56,6 +54,10 @@ and continue investigation rather than claiming a confirmed fix.
 Keep the answers and their source in the self-review report. Do not copy
 private task conversations into a public issue or PR; share an intent summary
 only within the audience and information-sharing scope the human authorized.
+
+The PR description follows the [PR template](../../../.github/PULL_REQUEST_TEMPLATE.md):
+Purpose, Design, and End-to-end evidence for human readers, and revision,
+validation, AI pre-review, and follow-up details under Details for agents.
 
 ## Mode Selection
 
@@ -124,9 +126,10 @@ Ask: "Quick mode or full mode?" Then walk the checklist for the detected PR type
 Use the candidate head's existing module and feature pages; update an affected
 active contract in the same PR. Check user guides and examples when public
 configuration, defaults, or supported behavior changes. Treat draft invariants
-as review questions, not automatic blockers. In the PR description, summarize
+as review questions, not automatic blockers. In the PR description, put
 before/after behavior, the affected documentation (or why it is unchanged),
-and the supporting regression evidence. Report checks not run explicitly.
+and the supporting regression evidence under Purpose and End-to-end evidence.
+Report checks not run explicitly under Details for agents.
 
 **Also run the Code-Quality sweep on every PR**, regardless of type or mode: the five diff-scoped checks in [references/code-quality.md](references/code-quality.md) — kwargs fragility, broad-except swallow, `Any`/wrong type hints, hot-path `.clone()`/`deepcopy`, and event-loop blocking — plus the advisory conventions (log level, structured logging, synchronization, cleanup, dependencies, naming) in [checklists.md](references/checklists.md). These count only lines the PR *adds* — the pre-existing backlog across the repo is out of scope.
 
@@ -160,8 +163,9 @@ Rescore if either SHA or any material claim or evidence changes. When no
 subagent is available, keep submission pending and report the blocker.
 This step applies in both modes.
 
-Include the score, reviewed base and head, and material validation gaps in the PR
-description. Existing human review, evidence, and CI requirements apply.
+Include the score, reviewed base and head, and material validation gaps in
+the Details for agents section of the PR description. Existing human review,
+evidence, and CI requirements apply.
 
 ### Step 6: Print Report
 
