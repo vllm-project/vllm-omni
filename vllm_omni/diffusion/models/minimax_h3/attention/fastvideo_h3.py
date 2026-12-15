@@ -154,6 +154,7 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
     """Apply release-specific H3 routing after parallel attention dispatch."""
 
     _supports_tile64_provider = True
+    _supports_twin_vsa = True
 
     def _forward_h3(
         self,
@@ -323,7 +324,7 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
             # recover the request.
             if isinstance(exc, torch.AcceleratorError):
                 raise
-            if requires_sparse or not self.fallback_on_error:
+            if requires_sparse or self.provider == "twinvsa" or not self.fallback_on_error:
                 raise
             return self._fallback(
                 original_query, original_key, original_value, attn_metadata, f"VSA-H3 kernel failed: {exc}"
@@ -337,6 +338,17 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
         return self._forward_h3_device(query, key, value, attn_metadata, fallback=super().forward_cuda)
+
+    def forward_musa(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AttentionMetadata | None = None,
+    ) -> torch.Tensor:
+        if self.provider != "twinvsa":
+            return super().forward_musa(query, key, value, attn_metadata)
+        return self._forward_h3_device(query, key, value, attn_metadata, fallback=super().forward_musa)
 
     def forward_xpu(
         self,
