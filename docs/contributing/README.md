@@ -95,10 +95,28 @@ preset or inferred pytest markers. Outside AMD's separate pipeline flow, new
 step-level `source_file_dependencies` entries must name registered keys.
 Keep the actual path prefixes in `.buildkite/common/ci_source_file_dependencies.yml`.
 
+For the CUDA Ready and Merge `E2E Test` groups, new pytest targets must use
+model-specific paths for Qwen3-Omni, Qwen3-TTS Base or CustomVoice,
+Hunyuan-Image, MiniMax-H3-Image, MiniMax-H3, Qwen-Image-2.1, Wan 2.2,
+LingBot-World, or MiniCPM. This also applies to explicit paths passed to
+`run_cov_split.sh`. Existing targets are compared with the Git baseline.
+
+`check-mark` requires each test item to select at most one of L4 and H100.
+Use separate pytest parameters when the same test needs coverage on both GPUs.
+
 The API hook also checks new calls at specific shared entry points. Pass
 `trust_remote_code` from the caller in the config factory, construct connectors
 through `OmniConnectorFactory` in shared KV and chunk paths, and use
 `get_attn_backend_for_role` for backend selection in the shared attention layer.
+
+The API hook also flags direct writes to the caller's `hf_config` in the
+shared pipeline resolver and its config factory entry points. Make a local
+copy before changing those fields.
+
+`check-vendored-source` checks new Python files under `vllm_omni/` with
+a `*_vendored.py` name or in a `vendor`, `vendored`, or `*_vendored`
+directory. Record the source and revision in a leading comment or module
+docstring using `Vendored from owner/repo/path/to/file.py @ revision`.
 
 In shared model trees, `check-forbidden-imports` checks new unconditional
 top-level vendor imports. `check-forbidden-api` checks new literal CUDA

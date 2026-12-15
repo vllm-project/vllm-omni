@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from tools.pre_commit import check_buildkite, check_marks, check_tts_adapter, git_baseline
+from tools.pre_commit import check_buildkite, check_marks, check_tts_adapter, check_vendored_source, git_baseline
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -464,3 +464,126 @@ def test_forbidden_api_architecture_policy(tmp_path, monkeypatch, path, source, 
     assert result.returncode == int(expected is not None), result.stderr
     if expected:
         assert expected in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("filename", "group", "command", "expected"),
+    [
+        ("test-ready.yml", "E2E Test", "pytest tests/e2e/test_qwen3_omni.py::test_run[param]", []),
+        ("test-merge.yml", "E2E Test", "timeout 2m pytest tests/e2e/minimax_h3/test_generate.py", []),
+        ("test-merge.yml", "E2E Test", "pytest tests/e2e/test_qwen_image_21.py tests/e2e/test_lingbot_world.py", []),
+        (
+            "test-ready.yml",
+            "E2E Test",
+            "pytest tests/e2e/test_qwen3_omni.py && pytest tests/e2e/test_lingbot_video.py",
+            ["tests/e2e/test_lingbot_video.py"],
+        ),
+        ("test-ready.yml", "E2E Test", "pytest tests/e2e/test_qwen_image.py", ["tests/e2e/test_qwen_image.py"]),
+        ("test-ready.yml", "E2E Test", "pytest tests/", ["tests/"]),
+        ("test-ready.yml", "E2E Test", "pytest -m core_model", ["<no explicit test target>"]),
+        ("test-nightly.yml", "E2E Test", "pytest tests/e2e/test_lingbot_video.py", []),
+        ("test-merge.yml", "Diffusion Test", "pytest tests/e2e/test_lingbot_video.py", []),
+        (
+            "test-merge.yml",
+            "E2E Test",
+            "./.buildkite/common/scripts/run_cov_split.sh --offline tests/e2e/test_qwen3_tts_base.py "
+            "--online tests/e2e/test_qwen3_tts_customvoice.py",
+            [],
+        ),
+        (
+            "test-merge.yml",
+            "E2E Test",
+            "pytest --deselect tests/e2e/test_lingbot_video.py tests/e2e/test_hunyuan_image.py",
+            [],
+        ),
+    ],
+)
+def test_ready_merge_e2e_model_targets(filename, group, command, expected):
+    doc = {"steps": [{"group": f":card_index_dividers: {group}", "steps": [{"key": "e2e", "command": command}]}]}
+    source = check_buildkite.yaml.safe_dump(doc).encode()
+    findings = list(check_buildkite._pipeline_policy_findings(f".buildkite/cuda/{filename}", source))
+
+    assert [message.split(" selects ", 1)[1].split(". Use ", 1)[0] for _, _, message in findings] == [
+        repr(target) for target in expected
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source", "conflict"),
+    [
+        ('@hardware_test(res={"cuda": ["L4", "H100"]})\ndef test_case(): pass', True),
+        (
+            'pytestmark = hardware_marks(res={"cuda": "H100"})\n'
+            '@hardware_test(res={"cuda": "L4"})\ndef test_case(): pass',
+            True,
+        ),
+        (
+            '@hardware_test(res={"cuda": "H100"})\n'
+            "class TestCases:\n"
+            '    @pytest.mark.parametrize("case", [pytest.param(1, marks=hardware_marks(res={"cuda": "L4"}))])\n'
+            "    def test_case(self, case): pass",
+            True,
+        ),
+        (
+            '@pytest.mark.parametrize("case", [pytest.param(1, marks=hardware_marks(res={"cuda": ["L4", "H100"]}))])\n'
+            "def test_case(case): pass",
+            True,
+        ),
+        ('@hardware_test(res={"cuda": "L4"})\ndef test_case(): pass', False),
+        ('@hardware_test(res={"cuda": "H100"})\ndef test_case(): pass', False),
+        (
+            '@pytest.mark.parametrize("case", ['
+            'pytest.param(1, marks=hardware_marks(res={"cuda": "L4"})), '
+            'pytest.param(2, marks=hardware_marks(res={"cuda": "H100"}))])\n'
+            "def test_case(case): pass",
+            False,
+        ),
+    ],
+)
+def test_l4_h100_are_mutually_exclusive_per_item(source, conflict):
+    expected = [check_marks.CONFLICTING_CUDA_SKU_MARKERS] if conflict else []
+    assert check_marks.hardware_contract_errors(source) == expected
+
+
+@pytest.mark.parametrize(
+    ("statement", "expected"),
+    [
+        ('hf_config.architectures = ["Example"]', 1),
+        ('setattr(hf_config, "architectures", ["Example"])', 1),
+        ("del hf_config.architectures", 1),
+        ("return hf_config.architectures", 0),
+        ('cloned = copy(hf_config)\n    cloned.architectures = ["Example"]', 0),
+    ],
+)
+def test_shared_config_is_read_only(tmp_path, monkeypatch, statement, expected):
+    path = Path("vllm_omni/config/pipeline_registry.py")
+    fixture = tmp_path / path
+    fixture.parent.mkdir(parents=True)
+    fixture.write_text(f"def resolve_pipeline_config(key, hf_config):\n    {statement}\n", encoding="utf-8")
+    monkeypatch.setenv("VLLM_OMNI_PRE_COMMIT_FULL_SCAN", "1")
+    result = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "tools/pre_commit/check_forbidden_api.py"), path.as_posix()],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == expected, result.stderr
+    assert ("Modify a local copy" in result.stdout) == bool(expected)
+
+
+@pytest.mark.parametrize(
+    ("path", "source", "expected"),
+    [
+        ("vllm_omni/model/example_vendored.py", 'print("example")\n', True),
+        ("vllm_omni/model/vendor/impl.py", "# Vendored from owner/repo/src/impl.py @ v1.2\npass\n", False),
+        ("vllm_omni/model/vendored/impl.py", '"""Vendored from owner/repo/src/impl.py @ abc123"""\npass\n', False),
+        ("vllm_omni/model/speech_vendored/impl.py", "# Vendored from owner/repo/src/impl.py\npass\n", True),
+        ("vllm_omni/model/vendor/impl.py", "pass\n# Vendored from owner/repo/src/impl.py @ v1.2\n", True),
+        ("vllm_omni/model/vendor/__init__.py", "", False),
+        ("vllm_omni/model/impl.py", "pass\n", False),
+    ],
+)
+def test_vendored_source_provenance(path, source, expected):
+    assert bool(list(check_vendored_source._findings(path, source.encode()))) is expected

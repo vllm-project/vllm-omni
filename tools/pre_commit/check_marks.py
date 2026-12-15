@@ -68,6 +68,7 @@ BARE_PLATFORM_MARKER = "Bare platform"
 INVALID_HARDWARE_HELPER = "Invalid hardware helper"
 CONFLICTING_DEVICE_MARKERS = "Conflicting CPU/accelerator marks"
 CONFLICTING_PLATFORM_MARKERS = "Conflicting rocm/nvidia_only marks"
+CONFLICTING_CUDA_SKU_MARKERS = "Conflicting L4/H100 marks"
 _DISALLOWED_MARKERS = frozenset(
     {
         DIRECT_SKU_MARKER,
@@ -75,6 +76,7 @@ _DISALLOWED_MARKERS = frozenset(
         INVALID_HARDWARE_HELPER,
         CONFLICTING_DEVICE_MARKERS,
         CONFLICTING_PLATFORM_MARKERS,
+        CONFLICTING_CUDA_SKU_MARKERS,
     }
 )
 _PROBLEM_TEXT = {
@@ -83,6 +85,7 @@ _PROBLEM_TEXT = {
     INVALID_HARDWARE_HELPER: "invalid hardware helper",
     CONFLICTING_DEVICE_MARKERS: "conflicting CPU/accelerator marks",
     CONFLICTING_PLATFORM_MARKERS: "conflicting rocm and nvidia_only marks",
+    CONFLICTING_CUDA_SKU_MARKERS: "conflicting L4 and H100 marks",
     MISSING_LEVEL_MARKER: "missing level mark",
     MISSING_HARDWARE_MARKER: "missing hardware mark",
 }
@@ -417,6 +420,9 @@ def hardware_contract_errors(contents: str) -> list[str]:
                     resources = _literal(resource_node) if resource_node is not None else None
                     if isinstance(resources, dict):
                         result.update(set(resources) & platforms)
+                        cuda = resources.get("cuda")
+                        skus = cuda if isinstance(cuda, (list, tuple)) else (cuda,)
+                        result.update(sku for sku in skus if sku in ("L4", "H100"))
         return result
 
     accelerator_marks = platforms | {"gpu"}
@@ -429,6 +435,8 @@ def hardware_contract_errors(contents: str) -> list[str]:
         # mark on the same item would both select and exclude that test.
         if "rocm" in marks and "nvidia_only" in marks:
             kinds.add(CONFLICTING_PLATFORM_MARKERS)
+        if {"L4", "H100"} <= marks:
+            kinds.add(CONFLICTING_CUDA_SKU_MARKERS)
         return kinds
 
     def parameter_mark_axes(decorators: list[ast.expr]) -> list[list[set[str]]]:
@@ -492,7 +500,9 @@ def hardware_contract_errors(contents: str) -> list[str]:
 
     conflicts = conflicting_marks(tree.body, [set()])
     return ([INVALID_HARDWARE_HELPER] if invalid else []) + [
-        kind for kind in (CONFLICTING_DEVICE_MARKERS, CONFLICTING_PLATFORM_MARKERS) if kind in conflicts
+        kind
+        for kind in (CONFLICTING_DEVICE_MARKERS, CONFLICTING_PLATFORM_MARKERS, CONFLICTING_CUDA_SKU_MARKERS)
+        if kind in conflicts
     ]
 
 
@@ -565,7 +575,8 @@ if __name__ == "__main__":
             "Use hardware_test(...) / hardware_marks(...) so the platform, a SKU, and cards_* are attached. "
             "pytest.mark.cpu stays direct because CPU has no SKU.\n"
             "Use hardware_test as a decorator; hardware_marks returns a mark list. "
-            "Use registered resource/card values and do not combine CPU and accelerator marks on one item.\n\n"
+            "Use registered resource/card values and do not combine CPU and accelerator marks on one item.\n"
+            "Select either L4 or H100 per test item. Use separate pytest parameters to cover both.\n\n"
             f"{heading}\n"
             f"{file_lines}\n\n"
             "To skip: SKIP=check-mark git commit ..."

@@ -3,13 +3,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 import ast
 import sys
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 
 import regex as re
 from git_baseline import check_new_findings
 from shared_model_checks import check_shared_models
 
 _CONFIG_FACTORY = "vllm_omni/config/config_factory.py"
+_SHARED_CONFIG_READERS = {
+    _CONFIG_FACTORY: {"_hf_config_for_resolver", "_get_deploy_override_pipe_config"},
+    "vllm_omni/config/pipeline_registry.py": {"resolve_pipeline_config"},
+}
 _ATTENTION_LAYER = "vllm_omni/diffusion/attention/layer.py"
 _CONNECTOR_ROOT = "vllm_omni/distributed/omni_connectors/"
 _CONNECTOR_CALLERS = {
@@ -24,7 +28,7 @@ _CONNECTOR_CLASSES = {
     "MoriTransferEngineConnector",
     "YuanrongConnector",
 }
-_ARCHITECTURE_PATHS = {_CONFIG_FACTORY, _ATTENTION_LAYER, *_CONNECTOR_CALLERS}
+_ARCHITECTURE_PATHS = {_ATTENTION_LAYER, *_SHARED_CONFIG_READERS, *_CONNECTOR_CALLERS}
 
 # Match `torch.cuda.xxx` device/memory/seed helpers that have portable Omni
 # platform equivalents. CUDAGraph / is_available / stream capture are not in
@@ -150,7 +154,9 @@ def _uses_concrete_attention_backend(node: ast.AST) -> bool:
 def _architecture_findings(path: str, source: bytes) -> Iterator[tuple[int, str, str]]:
     if path not in _ARCHITECTURE_PATHS:
         return
-    for node in ast.walk(ast.parse(source, filename=path)):
+    tree = ast.parse(source, filename=path)
+    yield from _shared_config_writes(tree, _SHARED_CONFIG_READERS.get(path, ()))
+    for node in ast.walk(tree):
         if path == _ATTENTION_LAYER and _uses_concrete_attention_backend(node):
             yield node.lineno, ast.dump(node), "Select attention backends through get_attn_backend_for_role."
         if not isinstance(node, ast.Call):
@@ -166,6 +172,21 @@ def _architecture_findings(path: str, source: bytes) -> Iterator[tuple[int, str,
             name = callee.id if isinstance(callee, ast.Name) else getattr(callee, "attr", None)
             if name in _CONNECTOR_CLASSES:
                 yield node.lineno, ast.dump(node), "Use OmniConnectorFactory.create_connector(ConnectorSpec(...))."
+
+
+def _shared_config_writes(tree: ast.Module, readers: Collection[str]) -> Iterator[tuple[int, str, str]]:
+    for function in ast.walk(tree):
+        if not isinstance(function, ast.FunctionDef) or function.name not in readers:
+            continue
+        for node in ast.walk(function):
+            match node:
+                case ast.Attribute(value=ast.Name(id="hf_config"), ctx=ast.Store() | ast.Del()):
+                    pass
+                case ast.Call(func=ast.Name(id="setattr" | "delattr"), args=[ast.Name(id="hf_config"), *_]):
+                    pass
+                case _:
+                    continue
+            yield node.lineno, ast.dump(node), "Keep the caller's hf_config unchanged. Modify a local copy."
 
 
 def main():

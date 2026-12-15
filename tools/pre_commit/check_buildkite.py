@@ -12,6 +12,8 @@ rendered YAML is checked with check-jsonschema.
 from __future__ import annotations
 
 import os
+import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -34,6 +36,7 @@ from upload_pipeline import (  # noqa: E402
     SOURCE_FILTER_FALLBACK_KEY,
     _cuda_mirror_chips,
     _load_source_file_dependencies,
+    _parse_command_text,
     _parse_pytest_marks,
     _render_test_pipeline,
 )
@@ -47,6 +50,17 @@ SKIP_FILES = {
 # AMD pipelines are uploaded by a different path and use list-valued
 # mirror_hardwares plus agent_pool/grade, which CUDA's expander rejects.
 AMD_STRIP_KEYS = frozenset({"mirror_hardwares", "agent_pool", "grade", "source_file_dependencies"})
+
+_CUDA_READY_MERGE = {".buildkite/cuda/test-ready.yml", ".buildkite/cuda/test-merge.yml"}
+_E2E_MODELS = re.compile(
+    r"^(?:qwen3_omni|qwen3_tts_(?:base|custom(?:voice)?)|hunyuan_image(?:3)?|"
+    r"minimax_h3(?:_image)?|qwen_image_(?:2_1|21)|wan_?2_?2|lingbot_world|"
+    r"minicpm(?:o|v)?(?:\d+)?)($|_)"
+)
+_E2E_RUNNER = re.compile(
+    r"^\s*(?:timeout\s+\S+\s+)?(?:uv\s+run\s+)?(?:(?:python3?\s+-m\s+)?pytest|"
+    r"(?:bash\s+)?(?:\./)?\.buildkite/common/scripts/run_cov_split\.sh)(?:\s|$)"
+)
 
 
 def _normalize(path: str) -> str:
@@ -110,10 +124,13 @@ def _pipeline_policy_findings(path: str, source: bytes) -> Iterator[tuple[int, s
     if not isinstance(doc, dict):
         return
 
+    if path in _CUDA_READY_MERGE:
+        yield from _e2e_model_findings(path, doc)
+
     registry = _load_source_file_dependencies()
     for step in _steps(doc):
         label = step.get("key") or step.get("identifier") or step.get("id") or step.get("label") or "<unnamed>"
-        if path in {".buildkite/cuda/test-ready.yml", ".buildkite/cuda/test-merge.yml"} and _targets_b200(step):
+        if path in _CUDA_READY_MERGE and _targets_b200(step):
             yield (
                 1,
                 f"{path}:{label}:b200",
@@ -135,6 +152,58 @@ def _pipeline_policy_findings(path: str, source: bytes) -> Iterator[tuple[int, s
 
 def _policy_pipeline(path: str) -> bool:
     return path.startswith(".buildkite/") and not path.startswith(".buildkite/amd/") and path not in SKIP_FILES
+
+
+def _e2e_targets(step: dict[str, Any]) -> Iterator[str]:
+    command_text = re.sub(r"\\\r?\n", " ", _parse_command_text(step))
+    for line in command_text.splitlines():
+        try:
+            lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|")
+            lexer.whitespace_split = True
+            tokens = list(lexer)
+        except ValueError:
+            continue
+        command = []
+        for token in [*tokens, ";"]:
+            if token and all(char in ";&|" for char in token):
+                if _E2E_RUNNER.match(" ".join(command)):
+                    targets = [
+                        arg.removeprefix("./")
+                        for index, arg in enumerate(command)
+                        if arg.removeprefix("./").startswith("tests/")
+                        and (index == 0 or command[index - 1] not in {"--ignore", "--deselect", "--ignore-glob"})
+                    ]
+                    yield from targets or ("<no explicit test target>",)
+                command.clear()
+            else:
+                command.append(token)
+
+
+def _e2e_model_findings(path: str, doc: dict[str, Any]) -> Iterator[tuple[int, str, str]]:
+    for group in _steps(doc):
+        name = group.get("group")
+        if not isinstance(name, str) or name.removeprefix(":card_index_dividers:").strip() != "E2E Test":
+            continue
+        for step in _steps(group):
+            label = step.get("key") or step.get("identifier") or step.get("id") or step.get("label") or "<unnamed>"
+            for target in _e2e_targets(step):
+                filename = target.partition("::")[0]
+                parts = Path(filename).parts
+                if (
+                    not re.search(r"[*?\[\]$]", filename)
+                    and ".." not in parts
+                    and any(
+                        _E2E_MODELS.match(Path(part).stem.removeprefix("test_").lower().replace("-", "_"))
+                        for part in parts[1:]
+                    )
+                ):
+                    continue
+                yield (
+                    1,
+                    f"{path}:{label}:{target}",
+                    f"E2E step {label!r} selects {target!r}. Use an explicit Ready/Merge E2E model test "
+                    "listed in docs/contributing/README.md.",
+                )
 
 
 def _targets_b200(step: dict[str, Any]) -> bool:
