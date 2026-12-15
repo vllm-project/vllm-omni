@@ -379,6 +379,22 @@ _OMNI_MODELS = {
         "fish_omni_model",
         "FishOmniForConditionalGeneration",
     ),
+    ## fish_realtime (Fish Audio Realtime1-Mini Thinker & ATD)
+    "FishOmniModel": (
+        "fish_realtime",
+        "thinker",
+        "FishRealtimeThinkerForConditionalGeneration",
+    ),
+    "FishRealtimeThinkerMTP": (
+        "fish_realtime",
+        "thinker",
+        "FishRealtimeThinkerMTP",
+    ),
+    "FishAtdForConditionalGeneration": (
+        "fish_realtime",
+        "atd",
+        "FishAtdForConditionalGeneration",
+    ),
     ## fish_speech (Fish Speech S2 Pro)
     "FishSpeechSlowARForConditionalGeneration": (
         "fish_speech",

@@ -447,6 +447,8 @@ TBE = "TBE"
 # (e.g. "</" + "thi" + "nk>"). The fragment "thi" appears literally in its
 # parser logic and tests and is not a typo of "the"/"this".
 thi = "thi"
+# ROCm runtime (Heterogeneous System Architecture) environment prefix, `HSA_*`.
+HSA = "HSA"
 ND = "ND"
 byt5 = "byt5"
 # "seeked" is the standard HTML media element DOM event name (fires when a
