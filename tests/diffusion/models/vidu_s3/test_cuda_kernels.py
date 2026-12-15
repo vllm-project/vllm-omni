@@ -552,14 +552,16 @@ def test_w4a8_linear_does_not_depend_on_the_tile(monkeypatch, dtype, m, k, n):
     packed, gs, cs, smooth = _pack_w4a8_matrix(n, k, gen, poison_tail=True)
     args = tuple(t.to("cuda") for t in (packed, gs, cs, smooth))
 
+    named = {"ROW_BUCKET": gemm.triton.next_power_of_2(m), "PADDED_K": smooth.shape[0]}
     outputs = []
-    for bm, bn in ((16, 64), (32, 128), (64, 128), (128, 64)):
-        monkeypatch.setattr(
-            gemm,
-            "_w4a8_tile",
-            lambda _m, _n, padded_k, device, bm=bm, bn=bn: (bm, bn, gemm._safe_block_k(device, padded_k), 4, 2),
-        )
-        outputs.append(gemm.w4a8_linear(x, *args))
+    for tile in gemm._prune_w4a8_tiles(gemm.W4A8_TILES, named):
+        # A single candidate bypasses benchmarking and runs that tile.
+        monkeypatch.setattr(gemm._packed_matmul_tuned, "configs", [tile])
+        try:
+            outputs.append(gemm.w4a8_linear(x, *args))
+        except gemm.triton.runtime.errors.OutOfResources:
+            continue
+    assert outputs
     assert all(torch.equal(outputs[0], other) for other in outputs[1:])
     assert torch.isfinite(outputs[0]).all()
     assert outputs[0].float().abs().mean().item() > 1e-3
