@@ -22,6 +22,7 @@ from vllm_omni.diffusion.distributed.parallel_state import (
 from vllm_omni.diffusion.forward_context import set_forward_context
 from vllm_omni.diffusion.models.hy_nomas import decoder as decoder_module
 from vllm_omni.diffusion.models.hy_nomas.decoder import PixelUMMDecoder
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.cpu, pytest.mark.diffusion, pytest.mark.parallel]
 
@@ -468,13 +469,21 @@ def _check_halo_oom(parallel, latent, rank):
         expect_collective_error(lambda: parallel.decode(latent), message)
 
 
-def _halo_and_hybrid_worker(rank, world_size, rendezvous):
+def halo_and_hybrid_worker(rank: int, world_size: int, rendezvous: str, backend: str) -> None:
+    device = torch.device("cuda", rank) if backend == "nccl" else torch.device("cpu")
+    if device.type == "cuda":
+        current_omni_platform.set_device(device)
     dist.init_process_group(
-        "gloo", init_method=rendezvous, rank=rank, world_size=world_size, timeout=timedelta(seconds=120)
+        backend,
+        init_method=rendezvous,
+        rank=rank,
+        world_size=world_size,
+        device_id=device if device.type == "cuda" else None,
+        timeout=timedelta(seconds=120),
     )
     try:
         torch.set_num_threads(1)
-        config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+        config = VllmConfig(device_config=DeviceConfig(device=device.type))
         with pytest.MonkeyPatch.context() as patch, set_current_vllm_config(config):
             patch.setattr(
                 "vllm.model_executor.layers.linear.dispatch_unquantized_gemm",
@@ -484,20 +493,21 @@ def _halo_and_hybrid_worker(rank, world_size, rendezvous):
                 "vllm_omni.diffusion.attention.selector._cached_get_backend_cls",
                 lambda *_args, **_kwargs: SDPABackend,
             )
-            patch.setattr(SDPAImpl, "forward", SDPAImpl.forward_oot)
-            init_distributed_environment(world_size=world_size, rank=rank, local_rank=rank, backend="gloo")
-            initialize_model_parallel(sequence_parallel_size=world_size, ulysses_degree=world_size, backend="gloo")
+            if device.type == "cpu":
+                patch.setattr(SDPAImpl, "forward", SDPAImpl.forward_oot)
+            init_distributed_environment(world_size=world_size, rank=rank, local_rank=rank, backend=backend)
+            initialize_model_parallel(sequence_parallel_size=world_size, ulysses_degree=world_size, backend=backend)
             try:
                 with set_forward_context(vllm_config=config):
                     torch.manual_seed(23)
-                    latent = torch.randn(1, 32, 8, 4, 6)
-                    baseline = _make_local_attn_decoder(num_steps=1)
+                    latent = torch.randn(1, 32, 2 * world_size + 4, 4, 6).to(device)
+                    baseline = _make_local_attn_decoder().to(device)
                     expected_offline = baseline.decode(latent).sample
                     expected_stream, expected_positions = run_stream(baseline, [latent[:, :, :5], latent[:, :, 5:]])
 
                     halo_calls = {"halo": 0, "hybrid": 0}
                     for mode in ("halo", "hybrid"):
-                        parallel = _make_local_attn_decoder(num_steps=1)
+                        parallel = _make_local_attn_decoder().to(device)
                         parallel.configure_distributed_decode(dist.group.WORLD, mode=mode, validate_inputs=False)
                         forward_halo = parallel.decoder.forward_halo
 
@@ -507,6 +517,7 @@ def _halo_and_hybrid_worker(rank, world_size, rendezvous):
 
                         parallel.decoder.forward_halo = counted_forward_halo
                         actual_offline = parallel.decode(latent).sample
+                        assert halo_calls[mode] == (world_size + 1 if mode == "halo" else 1)
                         if rank == 0:
                             torch.testing.assert_close(actual_offline, expected_offline, rtol=1e-5, atol=1e-5)
                         else:
@@ -519,7 +530,6 @@ def _halo_and_hybrid_worker(rank, world_size, rendezvous):
                                 torch.testing.assert_close(part, ref, rtol=1e-5, atol=1e-5)
                         else:
                             assert all(part.numel() == 0 for part in actual_stream)
-                        assert halo_calls[mode] > 0
 
                         _check_halo_oom(parallel, latent[:, :, :4], rank)
 
@@ -570,8 +580,8 @@ def _halo_and_hybrid_worker(rank, world_size, rendezvous):
 def test_halo_and_hybrid_parallel_matches_serial(tmp_path, monkeypatch, world_size):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[4]))
     mp.spawn(
-        _halo_and_hybrid_worker,
-        args=(world_size, (tmp_path / "halo-rendezvous").as_uri()),
+        halo_and_hybrid_worker,
+        args=(world_size, (tmp_path / "halo-rendezvous").as_uri(), "gloo"),
         nprocs=world_size,
         join=True,
     )
