@@ -181,7 +181,7 @@ class SessionPerfLedger:
             if found is None:
                 continue
             turn, chunk = found
-            if self.stages and int(stage_id) == self.stages[-1][0]:
+            if self.stages and int(stage_id) == self.stages[-1][0] and not turn.cancelled:
                 self._speaking_chunks.setdefault((int(epoch), int(seq)), chunk.submitted_ns)
             if turn.final:
                 # Reported numbers must not move; count the span instead.
@@ -218,7 +218,8 @@ class SessionPerfLedger:
         """
         if self._output_chunk is None:
             return None
-        taken = [chunk for chunk in self._speaking_chunks if chunk <= self._output_chunk]
+        epoch, seq = self._output_chunk
+        taken = [chunk for chunk in self._speaking_chunks if chunk[0] == epoch and chunk[1] <= seq]
         return min((self._speaking_chunks.pop(chunk) for chunk in taken), default=None)
 
     def record_audio(self, *, response_id: str, duration_ms: float) -> None:
@@ -252,8 +253,12 @@ class SessionPerfLedger:
         """The response finished (``response.done``); its turn may now become final.
 
         Chunks the last stage worked on up to this output were its tail, not the next response's start.
+        Outside an output the client ended it, and all the work so far was for it.
         """
-        self._take_speaking_chunks()
+        if self._output_chunk is None:
+            self._speaking_chunks.clear()
+        else:
+            self._take_speaking_chunks()
         turn_key = self._response_turns.get(response_id)
         turn = self._turns.get(turn_key) if turn_key is not None else None
         if turn is not None:
@@ -267,6 +272,7 @@ class SessionPerfLedger:
 
     def cancel_epoch(self, epoch: int) -> None:
         """Barge-in: every turn of the old epoch that is not final yet ends cancelled."""
+        self._speaking_chunks.clear()
         for turn in self._turns.values():
             if turn.epoch == epoch and not turn.final:
                 turn.cancelled = True

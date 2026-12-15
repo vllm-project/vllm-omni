@@ -283,8 +283,8 @@ def test_span_cap_marks_the_chunk_truncated_and_the_turn_never_final() -> None:
     assert stats["turns"][0]["final"] is False
 
 
-def _vocode(ledger: SessionPerfLedger, seq: int, *, at: int) -> None:
-    ledger.record_stage_work([(1, 0, seq, ledger.opened_at_ns + at, MS)])
+def _vocode(ledger: SessionPerfLedger, seq: int, *, at: int, epoch: int = 0) -> None:
+    ledger.record_stage_work([(1, epoch, seq, ledger.opened_at_ns + at, MS)])
 
 
 def _emit(
@@ -329,6 +329,30 @@ def test_the_silent_tail_of_a_reply_does_not_open_the_next_one() -> None:
     ledger.bind_response(epoch=0, turn_id=1, response_id="resp-2")
     _emit(ledger, clock, "resp-2", (0, 4), at=4300 * MS)
     assert session_stats_speak_open_ttfp_ms(_turn(ledger, turn_id=1), "resp-2") == 300.0
+
+
+@pytest.mark.parametrize("cancel", ["barge_in", "response_cancel"])
+def test_an_interrupted_reply_does_not_open_the_next_one(cancel) -> None:
+    """Chunk 2 was vocoded for a reply the user interrupted before its audio was handled.
+
+    A barge-in advances the epoch, and a span of the old epoch can still arrive after it. A cancel that
+    keeps the request ends the response outside any stage output, in the same epoch.
+    """
+    ledger, clock = _ledger()
+    _open(ledger, seq=2, at=2000 * MS)
+    ledger.bind_response(epoch=0, turn_id=0, response_id="resp-1")
+    _vocode(ledger, 2, at=2200 * MS)
+    ledger.end_response("resp-1")
+    epoch = 0
+    if cancel == "barge_in":
+        ledger.cancel_epoch(0)
+        _vocode(ledger, 2, at=2300 * MS)
+        epoch = 1
+    _open(ledger, seq=9, turn_id=1, epoch=epoch, at=10_000 * MS)
+    ledger.bind_response(epoch=epoch, turn_id=1, response_id="resp-2")
+    _vocode(ledger, 9, at=11_200 * MS, epoch=epoch)
+    _emit(ledger, clock, "resp-2", (epoch, 9), at=11_300 * MS)
+    assert session_stats_speak_open_ttfp_ms(_turn(ledger, turn_id=1, epoch=epoch), "resp-2") == 1300.0
 
 
 def test_a_chunk_in_a_final_and_later_evicted_turn_still_times_the_next_reply() -> None:
