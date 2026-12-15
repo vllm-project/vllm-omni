@@ -37,6 +37,8 @@ from vllm_omni.diffusion.layers.fused_qk_norm_rope import fused_qkv_split_norm_r
 from vllm_omni.diffusion.layers.indexed_modulation import (
     indexed_gate,
     indexed_gate_rms_norm_scale_shift,
+    indexed_gate_rms_norm_scale_shift_quant,
+    indexed_modulation_quant_supported,
     rms_norm_indexed_scale_shift,
 )
 from vllm_omni.diffusion.layers.norm import RMSNorm
@@ -676,8 +678,27 @@ class MiniMaxH3MLP(nn.Module):
             prefix=f"{prefix}.fc2",
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self._fuse_fc1_swiglu(x):
+    def can_consume_quantized_input(self) -> bool:
+        """Only a bare, local W8A8 projection can bypass the usual FC1 forward."""
+        from vllm_omni.quantization.int8_config import NPUInt8LinearMethod, NPUInt8OnlineLinearMethod
+
+        fc1 = self.fc1
+        return (
+            isinstance(fc1, MergedColumnParallelLinear)
+            and not isinstance(fc1, BaseLayerWithLoRA)
+            and getattr(fc1, "custom_op", None) is None
+            and type(fc1.quant_method) in (NPUInt8LinearMethod, NPUInt8OnlineLinearMethod)
+            and fc1.bias is None
+            and not fc1.gather_output
+            and not fc1._forward_hooks
+            and not fc1._forward_pre_hooks
+        )
+
+    def forward(self, x: torch.Tensor, *, token_scale: torch.Tensor | None = None) -> torch.Tensor:
+        if token_scale is not None:
+            hidden = self.fc1.quant_method.apply_quantized(self.fc1, x, token_scale, _BF16_DTYPE)
+            hidden = self.act_fn(hidden)
+        elif self._fuse_fc1_swiglu(x):
             hidden = fc1_swiglu(x, self.fc1.weight)
         else:
             hidden, _ = self.fc1(x)
@@ -973,7 +994,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             vdn_window=vdn_window,
             **({"attention_layout": attention_layout} if attention_layout is not None else {}),
         )
-        x, h = indexed_gate_rms_norm_scale_shift(
+        mlp_inputs = (
             residual,
             gate_msa,
             h,
@@ -983,8 +1004,13 @@ class MiniMaxH3DiTBlock(nn.Module):
             combined_indices,
             self.norm2.variance_epsilon,
         )
-        residual = x
-        h = self.mlp(h)
+        if indexed_modulation_quant_supported(residual) and self.mlp.can_consume_quantized_input():
+            residual, h, token_scale = indexed_gate_rms_norm_scale_shift_quant(*mlp_inputs)
+        else:
+            residual, h = indexed_gate_rms_norm_scale_shift(*mlp_inputs)
+            token_scale = None
+        del mlp_inputs
+        h = self.mlp(h) if token_scale is None else self.mlp(h, token_scale=token_scale)
         if defer_gate:
             return residual, (gate_mlp, h)
         return indexed_gate(residual, gate_mlp, h, combined_indices)

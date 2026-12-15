@@ -16,9 +16,9 @@ _DEVICE = torch.device("cpu:0")
 
 @pytest.fixture(autouse=True)
 def _clear_part_cache():
-    im._NPU_TILED_SOC_VERIFIED.clear()
+    im._NPU_SOC_NAMES.clear()
     yield
-    im._NPU_TILED_SOC_VERIFIED.clear()
+    im._NPU_SOC_NAMES.clear()
 
 
 def _fake_npu(monkeypatch, name=None, error=None):
@@ -65,4 +65,4 @@ def test_gate_fails_closed_and_retries_when_the_name_cannot_be_read(monkeypatch)
     """An unreadable part keeps the whole-row kernel, and the failed read is not cached."""
     _fake_npu(monkeypatch, error=RuntimeError("no device"))
     assert not im._npu_tiled_soc_verified(_DEVICE)
-    assert im._NPU_TILED_SOC_VERIFIED == {}
+    assert im._NPU_SOC_NAMES == {}

@@ -25,9 +25,9 @@ _TILED_HIDDEN = 3 * im._NPU_TILED_BLOCK
 @pytest.fixture(autouse=True)
 def _clear_soc_cache():
     """Every test resolves the part again; the gate caches it per device."""
-    im._NPU_TILED_SOC_VERIFIED.clear()
+    im._NPU_SOC_NAMES.clear()
     yield
-    im._NPU_TILED_SOC_VERIFIED.clear()
+    im._NPU_SOC_NAMES.clear()
 
 
 def _inputs(rows: int, hidden: int, dtype: torch.dtype = torch.bfloat16) -> Inputs:
@@ -156,11 +156,11 @@ def test_other_hidden_sizes_match_the_whole_row_kernel() -> None:
 def test_soc_gate_selects_only_the_measured_part(mocker) -> None:
     """The tiled kernel is allowed on the measured part and on no other part."""
     device = torch.device("npu:0")
-    im._NPU_TILED_SOC_VERIFIED.clear()
+    im._NPU_SOC_NAMES.clear()
     mocker.patch.object(torch.npu, "get_device_name", return_value="Ascend910_9382")
     assert im._npu_tiled_soc_verified(device)
     for name in ("Ascend910C", "Ascend910_93", "Ascend910B3", "Ascend310P3", ""):
-        im._NPU_TILED_SOC_VERIFIED.clear()
+        im._NPU_SOC_NAMES.clear()
         mocker.patch.object(torch.npu, "get_device_name", return_value=name)
         assert not im._npu_tiled_soc_verified(device)
 

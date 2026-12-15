@@ -542,16 +542,26 @@ class NPUInt8LinearMethod(BaseInt8LinearMethod):
         x = x.reshape(-1, ori_shape[-1])
         quantized_x, pertoken_scale = torch_npu.npu_dynamic_quant(x)
 
-        output = torch_npu.npu_quant_matmul(
+        output = self.apply_quantized(layer, quantized_x, pertoken_scale, ori_dtype, bias)
+        return output.reshape(*ori_shape[:-1], -1)
+
+    def apply_quantized(
+        self,
+        layer: torch.nn.Module,
+        quantized_x: torch.Tensor,
+        pertoken_scale: torch.Tensor,
+        output_dtype: torch.dtype,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Project an already quantized matrix with the usual W8A8 weight and scales."""
+        return torch_npu.npu_quant_matmul(
             quantized_x,
             layer.weight,
             layer.weight_scale,
             bias=bias,
             pertoken_scale=pertoken_scale,
-            output_dtype=ori_dtype,
+            output_dtype=output_dtype,
         )
-        output = output.reshape(*ori_shape[:-1], -1)
-        return output
 
 
 class Int8OnlineLinearMethod(LazyWeightMixin, Int8LinearMethod):

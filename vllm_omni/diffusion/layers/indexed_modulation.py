@@ -164,6 +164,27 @@ def _rms_norm_indexed_scale_shift_kernel(
 
 
 @triton.jit
+def _store_dynamic_int8_row(dst, token_scale_ptr, output):
+    """Match npu_dynamic_quant on an unpadded 910B3 row.
+
+    The affine is rounded to BF16 before measuring its peak. A single
+    32-byte vector reproduces Ascend vector division at half-integer
+    boundaries, where scalar division can differ by one ULP. Adding a
+    unit-spaced FP32 bias rounds to nearest even and leaves the signed
+    result in the low byte for every value in [-127, 127].
+    """
+    activation = output.to(tl.bfloat16).to(tl.float32)
+    peak = tl.max(tl.abs(activation), axis=0)
+    tl.store(token_scale_ptr, peak * (1.0 / 127.0))
+    active = (tl.arange(0, 8) == 0) & (peak > 0.0)
+    denominator = tl.where(active, peak, float("inf"))
+    multiplier = tl.max(127.0 / denominator, axis=0)
+    rounding_bias: tl.constexpr = 1.5 * (1 << 23)
+    rounded = (activation * multiplier + rounding_bias).to(tl.int32, bitcast=True)
+    tl.store(dst, rounded.to(tl.int8))
+
+
+@triton.jit
 def _indexed_gate_rms_norm_scale_shift_kernel(
     residual_out_ptr,
     modulated_out_ptr,
@@ -184,9 +205,10 @@ def _indexed_gate_rms_norm_scale_shift_kernel(
     stride_indices,
     row_offset,
     block_n: tl.constexpr,
+    token_scale_ptr=None,
 ):
     row = tl.program_id(0) + row_offset
-    columns = tl.arange(0, block_n)
+    columns = tl.arange(0, block_n) if token_scale_ptr is None else tl.arange(0, hidden_size)
     mask = columns < hidden_size
     index = tl.load(indices_ptr + row * stride_indices)
 
@@ -198,16 +220,23 @@ def _indexed_gate_rms_norm_scale_shift_kernel(
     tl.store(residual_out_ptr + row * hidden_size + columns, updated, mask=mask)
 
     weight = tl.load(weight_ptr + columns, mask=mask, other=0.0).to(tl.float32)
-    variance = tl.sum(updated * updated, axis=0) / hidden_size
+    if token_scale_ptr is None:
+        variance = tl.sum(updated * updated, axis=0) / hidden_size
+    else:
+        reduction_columns = tl.arange(0, block_n)
+        padded = tl.load(
+            residual_out_ptr + row * hidden_size + reduction_columns, mask=reduction_columns < hidden_size, other=0.0
+        ).to(tl.float32)
+        variance = tl.sum(padded * padded, axis=0) / hidden_size
     normalized = updated * tl.rsqrt(variance + eps) * weight
     shift = tl.load(shift_ptr + index * stride_shift_row + columns, mask=mask, other=0.0).to(tl.float32)
     scale = tl.load(scale_ptr + index * stride_scale_row + columns, mask=mask, other=0.0).to(tl.float32)
     output = normalized * (1.0 + scale) + shift
-    tl.store(
-        modulated_out_ptr + row * hidden_size + columns,
-        output,
-        mask=mask,
-    )
+    dst = modulated_out_ptr + row * hidden_size + columns
+    if token_scale_ptr is None:
+        tl.store(dst, output, mask=mask)
+    else:
+        _store_dynamic_int8_row(dst, token_scale_ptr + row, output)
 
 
 @triton.jit
@@ -386,31 +415,33 @@ def _indexed_gate_rms_norm_scale_shift_npu_kernel(
 _NPU_TILED_BLOCK = 1792
 
 _NPU_TILED_VERIFIED_SOC_PREFIXES = ("ascend910_9382",)
-_NPU_TILED_SOC_VERIFIED: dict[int, bool] = {}
+_NPU_SOC_NAMES: dict[int, str] = {}
 
 
-def _npu_tiled_soc_verified(device: torch.device) -> bool:
-    """Whether the tiled kernel's parity with the whole-row kernel was measured on ``device``'s part.
+def _npu_part_name(device: torch.device) -> str:
+    """Resolve the part once for both the BF16 and the W8A8 kernels.
 
     The part is read once per device and then cached. A read that fails keeps the whole-row
     kernel and is not cached, so a part that becomes readable later is still resolved.
     """
     index = device.index if device.index is not None else torch.npu.current_device()
-    verified = _NPU_TILED_SOC_VERIFIED.get(index)
-    if verified is not None:
-        return verified
+    if index in _NPU_SOC_NAMES:
+        return _NPU_SOC_NAMES[index]
     try:
         name = str(torch.npu.get_device_name(index)).lower()
     except Exception:
-        return False
-    verified = name.startswith(_NPU_TILED_VERIFIED_SOC_PREFIXES)
-    _NPU_TILED_SOC_VERIFIED[index] = verified
+        return ""
+    _NPU_SOC_NAMES[index] = name
     logger.info(
-        "NPU modulation kernel: part '%s' uses the %s kernel",
+        "NPU BF16 modulation kernel: part '%s' uses the %s kernel",
         name,
-        "tiled" if verified else "whole-row",
+        "tiled" if name.startswith(_NPU_TILED_VERIFIED_SOC_PREFIXES) else "whole-row",
     )
-    return verified
+    return name
+
+
+def _npu_tiled_soc_verified(device: torch.device) -> bool:
+    return _npu_part_name(device).startswith(_NPU_TILED_VERIFIED_SOC_PREFIXES)
 
 
 def indexed_scale_shift_(
@@ -561,8 +592,58 @@ def _indexed_gate_rms_norm_scale_shift_impl(
             input_dtype
         )
         return residual_out, modulated_out
+    return _launch_gated_modulation(residual, gate, branch, weight, shift, scale, indices, eps)
+
+
+def indexed_modulation_quant_supported(x: torch.Tensor) -> bool:
+    """Only the measured eager inference path supports the unpadded row reduction."""
+    return (
+        x.device.type == "npu"
+        and x.dtype == torch.bfloat16
+        and x.ndim == 2
+        and x.shape[1] == 5376
+        and x.is_contiguous()
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and _npu_part_name(x.device) == "ascend910b3"
+    )
+
+
+def indexed_gate_rms_norm_scale_shift_quant(
+    residual: torch.Tensor,
+    gate: torch.Tensor,
+    branch: torch.Tensor,
+    weight: torch.Tensor,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize the H3 NPU MLP input without a BF16 activation buffer.
+
+    Use the same padded variance reduction as the BF16 kernel. Reducing
+    just 5376 columns can move an affine value across a rounding boundary.
+    """
+    token_scale = residual.new_empty((residual.shape[0],), dtype=torch.float32)
+    updated, quantized = _launch_gated_modulation(
+        residual, gate, branch, weight, shift, scale, indices, eps, token_scale
+    )
+    return updated, quantized, token_scale
+
+
+def _launch_gated_modulation(
+    residual: torch.Tensor,
+    gate: torch.Tensor,
+    branch: torch.Tensor,
+    weight: torch.Tensor,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+    eps: float,
+    token_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     residual_out = torch.empty_like(residual)
-    modulated_out = torch.empty_like(residual)
+    modulated_out = torch.empty_like(residual, dtype=residual.dtype if token_scale is None else torch.int8)
     rows, hidden_size = residual.shape
     args = (
         residual_out,
@@ -584,7 +665,18 @@ def _indexed_gate_rms_norm_scale_shift_impl(
         indices.stride(0),
     )
     if rows:
-        if (
+        if token_scale is not None:
+            _launch_row_chunks(
+                _indexed_gate_rms_norm_scale_shift_kernel,
+                rows,
+                residual.device.type,
+                *args,
+                block_n=triton.next_power_of_2(hidden_size),
+                token_scale_ptr=token_scale,
+                num_warps=4,
+                num_stages=1,
+            )
+        elif (
             hidden_size == 3 * _NPU_TILED_BLOCK
             and residual.device.type == "npu"
             and residual.dtype == torch.bfloat16
@@ -712,6 +804,8 @@ def indexed_gate_rms_norm_scale_shift(
 __all__ = [
     "indexed_gate",
     "indexed_gate_rms_norm_scale_shift",
+    "indexed_gate_rms_norm_scale_shift_quant",
+    "indexed_modulation_quant_supported",
     "indexed_scale_shift_",
     "rms_norm_indexed_scale_shift",
 ]
