@@ -499,6 +499,13 @@ steps:
           - "tests/dfx/perf/results/*.json"
         commands:
           - python -m pip install modelscope==1.40.3
+          - |
+            python - <<'PY'
+            from modelscope.hub.snapshot_download import snapshot_download
+
+            snapshot_download("AI-ModelScope/gpt2", allow_file_pattern=["*.json", "*.txt"], local_files_only=False)
+            print(snapshot_download("AI-ModelScope/gpt2", local_files_only=True))
+            PY
           - export BENCHMARK_DIR=tests/dfx/perf/results
           - pytest -sv tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/tests/test_wan22_ti2v_vllm_omni.json -m "full_model and diffusion and npu and A3 and cards_2" --run-level full_model
 

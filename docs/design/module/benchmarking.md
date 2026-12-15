@@ -55,6 +55,10 @@ that backend's cache instead of querying the Hugging Face cache. Subfolder model
 paths retain their suffix and filter the selected snapshot. Existing local model
 directories and explicit MiniMax model-path overrides take precedence. When
 ModelScope is disabled, the existing Hugging Face resolution behavior is retained.
+The WAN2.2 NPU CI job prepares the separate GPT-2 benchmark tokenizer in the
+ModelScope cache before starting the server. Only configuration and tokenizer
+JSON/text files are downloaded; an offline lookup verifies that vLLM's client
+tokenizer resolver can find the snapshot.
 
 The DFX Omni runner validates the local Silero backend before model startup
 when an enabled workload requires `server_vad`. This CPU preflight uses the
