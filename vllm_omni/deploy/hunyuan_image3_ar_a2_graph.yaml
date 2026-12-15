@@ -12,6 +12,7 @@ platforms:
         gpu_memory_utilization: 0.90
         limit_mm_per_prompt:
           image: 0
+          img2img: 0
         skip_mm_profiling: true
         enforce_eager: false
         compilation_config:

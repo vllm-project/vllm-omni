@@ -199,7 +199,7 @@ def test_hunyuan_ar_a2_graph_profile(platform, monkeypatch, tmp_path):
     assert resolved.compilation_config.mode == CompilationMode.VLLM_COMPILE
     assert resolved.compilation_config.cudagraph_mode == CUDAGraphMode.FULL
     assert resolved.compilation_config.cudagraph_capture_sizes == [1, 2, 4, 8]
-    assert resolved.limit_mm_per_prompt == {"image": 0}
+    assert resolved.limit_mm_per_prompt == {"image": 0, "img2img": 0}
     assert resolved.additional_config["ascend_compilation_config"] == {
         "enable_npugraph_ex": False,
         "enable_static_kernel": False,
