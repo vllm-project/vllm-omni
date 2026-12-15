@@ -16,11 +16,7 @@ _CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI
 # SM90 CUTLASS INT8 and SM89+ FP8 kernels have no ROCm implementation.
 _NVIDIA_CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1))
 _TRITON_FLAG = "VLLM_OMNI_VIDU_S3_TRITON_MATMUL"
-_ascend_devices = pytest.mark.parametrize(
-    "device",
-    [_ASCEND, pytest.param("npu", marks=hardware_marks(res={"npu": "A5"}, num_cards=1))],
-    indirect=True,
-)
+_A5 = pytest.param("npu", marks=hardware_marks(res={"npu": "A5"}, num_cards=1))
 _shared_devices = pytest.mark.parametrize("device", [_ASCEND, _CUDA], indirect=True)
 
 
@@ -55,14 +51,19 @@ def test_vidu_int8_group_scales(device: torch.device, rows: int, groups: int, gr
     torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.008)
 
 
-@_ascend_devices
+@pytest.mark.parametrize("device", [_A5], indirect=True)
 def test_vidu_npu_triton_int8_mlp(device: torch.device, monkeypatch: pytest.MonkeyPatch) -> None:
     import torch_npu
 
     from vllm_omni.diffusion.models.vidu_s3.layers import GatedMLP
     from vllm_omni.platforms.npu.models import vidu_s3
 
-    monkeypatch.delenv(_TRITON_FLAG, raising=False)
+    if not torch.npu.get_device_name(device).startswith("Ascend950"):
+        pytest.skip("Requires Ascend 950")
+    if not vidu_s3.HAS_TRITON or "ascend" not in vidu_s3.triton.backends.backends:
+        pytest.skip("Requires Triton-Ascend")
+
+    monkeypatch.setenv(_TRITON_FLAG, "0")
     assert not vidu_s3.use_npu_triton_int8(device, 64)
     generator = torch.Generator().manual_seed(42)
     mlp = GatedMLP(384, 192, quantized=True)
@@ -72,9 +73,9 @@ def test_vidu_npu_triton_int8_mlp(device: torch.device, monkeypatch: pytest.Monk
     mlp.to(device)
     x = torch.randn(1, 17, 384, dtype=torch.bfloat16, generator=generator).to(device)
     expected = mlp(x)
-    monkeypatch.setenv(_TRITON_FLAG, "1")
-    if not vidu_s3.use_npu_triton_int8(device, 64):
-        pytest.skip("Requires Triton-Ascend on 910B or 950")
+    monkeypatch.delenv(_TRITON_FLAG)
+    assert vidu_s3.use_npu_triton_int8(device, 64)
+    assert vidu_s3.use_npu_triton_int8(device, 128)
     assert not vidu_s3.use_npu_triton_int8(device, 32)
     with (
         patch.object(torch_npu, "npu_quant_matmul", side_effect=AssertionError("unexpected tiled fallback")),
@@ -99,17 +100,9 @@ def test_vidu_attention_noncausal(device: torch.device) -> None:
     torch.testing.assert_close(actual, expected, atol=0.005, rtol=0.02)
 
 
-@_ascend_devices
-@pytest.mark.parametrize("enabled", [False, True], ids=["tiled", "triton"])
-def test_vidu_int8_rounds_values_next_to_half_integer(
-    device: torch.device, monkeypatch: pytest.MonkeyPatch, enabled: bool
-) -> None:
+@pytest.mark.parametrize("device", [_ASCEND, _A5], indirect=True)
+def test_vidu_int8_rounds_values_next_to_half_integer(device: torch.device) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear
-    from vllm_omni.platforms.npu.models.vidu_s3 import use_npu_triton_int8
-
-    monkeypatch.setenv(_TRITON_FLAG, "1" if enabled else "0")
-    if enabled and not use_npu_triton_int8(device, 128):
-        pytest.skip("Requires Triton-Ascend on 910B or 950")
 
     x = torch.zeros(1, 128, dtype=torch.bfloat16)
     x[0, :3] = torch.tensor([2.328125, 1.1640625, -1.1640625])

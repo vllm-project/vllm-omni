@@ -78,7 +78,7 @@ def use_npu_triton_int8(device: torch.device, group_size: int) -> bool:
         and envs.VLLM_OMNI_VIDU_S3_TRITON_MATMUL
         and HAS_TRITON
         and "ascend" in triton.backends.backends
-        and torch.npu.get_device_name(device).startswith(("Ascend910B", "Ascend950"))
+        and torch.npu.get_device_name(device).startswith("Ascend950")
     )
 
 
@@ -108,7 +108,8 @@ def groupwise_int8_linear(
         from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import _grouped_matmul
 
         output = flat.new_empty((m, n))
-        grid = (triton.cdiv(m, 64) * triton.cdiv(n, 64),)
+        block_m = block_n = 64
+        grid = (triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)
         with torch.npu.device(flat.device):
             _grouped_matmul[grid](
                 quantized,
@@ -121,8 +122,8 @@ def groupwise_int8_linear(
                 flat.shape[1],
                 groups,
                 group_width,
-                BLOCK_M=64,
-                BLOCK_N=64,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
                 BLOCK_K=group_width,
                 GROUP_M=4,
             )
