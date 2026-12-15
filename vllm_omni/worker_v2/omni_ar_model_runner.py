@@ -606,12 +606,18 @@ class OmniARModelRunner(OmniGPUModelRunner):
         )
         if draft_inputs is not None:
             self._propose_draft_tokens(input_batch, draft_inputs, num_sampled, num_rejected, mm_inputs)
+        if self.speculator is not None and self.kv_connector.requires_step_completion:
+            # The output copy was enqueued before the drafter's KV writes.
+            # Mirrors upstream GPUModelRunner.sample_tokens; kept ahead of
+            # post_forward and the native materializer so the re-recorded
+            # copy event is the one every consumer synchronizes on.
+            async_output.wait_for_stream(self.main_stream)
         model_runner_output.kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
         model_runner_output.ec_connector_output = ec_connector_output
 
         self._reserve_native_data_plane_outputs(model_runner_output)
         output = self._materialize_native_output(async_output) if materialize_native else async_output
-        return self._finalize_runner_output(output, idle=False)
+        return self.kv_connector.add_kv_checksums(self._finalize_runner_output(output, idle=False))
 
     def _uses_scheduler_speculative_payload(self) -> bool:
         if not getattr(self.model_config, "async_chunk", False):
@@ -683,7 +689,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
                     num_rejected,
                     self.req_states.last_sampled_tokens,
                     self.req_states.next_prefill_tokens,
-                    self.sampler.sampling_states.temperature.gpu,
+                    self.sampler.sampling_states.draft_temperature.gpu,
                     self.sampler.sampling_states.seeds.gpu,
                     num_speculative_tokens=num_spec_tokens,
                     dp_sync_state=draft.dp_sync_state,
@@ -1270,6 +1276,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         self.sampler_output = sampler_output
         self.num_sampled_tokens = num_sampled_tokens
         self.pending_aux_output = pending_aux_output
+        self.copy_stream = copy_stream
         self.copy_event = copy_event if copy_event is not None else torch.cuda.Event(blocking=True)
         self._async_chunk = bool(async_chunk)
         self._engine_output_type = engine_output_type
@@ -1470,6 +1477,17 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
             )
 
             self.copy_event.record(copy_stream)
+
+    def wait_for_stream(self, main_stream: torch.cuda.Stream) -> None:
+        """Delay output readiness until work queued on main_stream completes.
+
+        Mirrors upstream ``AsyncOutput.wait_for_stream``: the drafter's KV
+        writes land on the main stream after this output's D2H copies were
+        enqueued, so a KV producer/receiver must not see the step as done
+        before them.
+        """
+        self.copy_stream.wait_stream(main_stream)
+        self.copy_event.record(self.copy_stream)
 
     def get_output(self) -> OmniModelRunnerOutput:
         self.copy_event.synchronize()

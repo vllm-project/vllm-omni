@@ -52,6 +52,10 @@ from vllm_omni.metrics.stats import OrchestratorAggregator as OrchestratorMetric
 from vllm_omni.outputs import OmniRequestOutput
 
 if TYPE_CHECKING:
+    from vllm.distributed.weight_transfer.base import (
+        WeightTransferInitRequest,
+        WeightTransferUpdateRequest,
+    )
     from vllm.tokenizers import TokenizerLike
     from vllm.v1.engine import PauseMode
     from vllm.v1.engine.input_processor import InputProcessor
@@ -1848,8 +1852,13 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             return bool(self._sleeping_tags_for_stages(stage_ids))
         return bool(getattr(self, "_sleeping_tags", None))
 
-    async def checkpoint_prepare(self, mode: PauseMode = "wait") -> NoReturn:
-        """Reject process checkpointing without draining or modifying stages."""
+    async def checkpoint_prepare(self, mode: PauseMode = "wait", release_weights: bool = False) -> NoReturn:
+        """Reject process checkpointing without draining or modifying stages.
+
+        ``release_weights`` is accepted for upstream ``EngineClient``
+        compatibility (the protocol gained it after omni's stub was written);
+        omni rejects checkpointing either way.
+        """
         raise NotImplementedError("AsyncOmni does not support process checkpointing.")
 
     async def checkpoint_restore(self) -> NoReturn:
@@ -2003,12 +2012,19 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 raise RuntimeError(f"{method} failed on a stage: {result.get('error', result)}")
         return results
 
-    async def init_weight_transfer_engine(self, init_info: dict) -> None:
+    async def init_weight_transfer_engine(self, init_request: WeightTransferInitRequest | dict) -> None:
         """Initialize weight transfer mechanism across all stages.
 
         Args:
-            init_info: Backend-specific initialization information
+            init_request: Backend-specific initialization information. Either
+                the raw ``init_info`` mapping (what omni's own weight-transfer
+                router and trainer clients pass positionally) or an upstream
+                ``WeightTransferInitRequest`` carrying it, matching the
+                ``EngineClient`` protocol signature.
         """
+        # Mappings are already the init_info payload; only a typed upstream
+        # request wraps it and must be unwrapped before the stage RPC.
+        init_info = init_request if isinstance(init_request, Mapping) else init_request.init_info
         await self._weight_transfer_rpc("init_weight_transfer_engine", (init_info,))
         logger.info("[%s] Weight transfer engine initialized", self._name)
 
@@ -2028,12 +2044,19 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             await self._weight_transfer_rpc("start_weight_update_with_id", (update_id,))
         logger.info("[%s] Weight update session started", self._name)
 
-    async def update_weights(self, update_info: dict) -> None:
+    async def update_weights(self, request: WeightTransferUpdateRequest | dict) -> None:
         """Send weight update chunk to all stages.
 
         Args:
-            update_info: Backend-specific update information containing weight data
+            request: Backend-specific update information containing weight data.
+                Either the raw ``update_info`` mapping (what omni's own
+                weight-transfer router and trainer clients pass positionally) or
+                an upstream ``WeightTransferUpdateRequest`` carrying it — the
+                online RL router calls this with ``request=`` as a keyword.
         """
+        # Mappings are already the update_info payload; only a typed upstream
+        # request wraps it and must be unwrapped before the stage RPC.
+        update_info = request if isinstance(request, Mapping) else request.update_info
         await self._weight_transfer_rpc("update_weights", (update_info,))
         logger.debug("[%s] Weight chunk forwarded to stages", self._name)
 

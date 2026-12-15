@@ -27,7 +27,7 @@ def _setup(params, prompt_len=4, use_fp64_gumbel=False):
     device = torch.device("cuda", 0)
     req_states = RequestState(MAX_REQS, 256, 256, 0, VOCAB, device)
     base = Sampler(
-        vllm_config=types.SimpleNamespace(reasoning_config=None),
+        vllm_config=types.SimpleNamespace(reasoning_config=None, speculative_config=None),
         max_num_reqs=MAX_REQS,
         vocab_size=VOCAB,
         device=device,

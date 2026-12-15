@@ -40,7 +40,11 @@ class KimiAudioRenderer(BaseRenderer):
             raise ValueError("Kimi-Audio uses its native prompt format; custom chat templates are not supported")
         if params.mm_processor_kwargs:
             raise ValueError("Kimi-Audio does not support multimodal processor overrides")
-        if kwargs.get("reasoning_effort") not in (None, "none") or kwargs.get("enable_thinking"):
+        if (
+            kwargs.get("reasoning_effort") not in (None, "none")
+            or params.reasoning_effort not in (None, "none")
+            or kwargs.get("enable_thinking")
+        ):
             raise ValueError("Kimi-Audio does not support a separate reasoning mode")
         response_format = params.response_format
         if response_format is not None:

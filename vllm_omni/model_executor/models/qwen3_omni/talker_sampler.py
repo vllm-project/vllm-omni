@@ -85,7 +85,6 @@ class Qwen3OmniTalkerSampler(OmniSampler):
         pos: torch.Tensor,
         top_k: torch.Tensor | None,
         top_p: torch.Tensor | None,
-        has_topp_only_rows: bool,
         use_fused_sampler: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         original: Callable[..., tuple[torch.Tensor, torch.Tensor]] = self._sample_random
@@ -118,10 +117,9 @@ class Qwen3OmniTalkerSampler(OmniSampler):
                 pos,
                 top_k,
                 top_p,
-                has_topp_only_rows,
                 use_fused_sampler,
             )
-        masked = apply_top_k_top_p(processed_logits, top_k, top_p, has_topp_only_rows=has_topp_only_rows)
+        masked = apply_top_k_top_p(processed_logits, top_k, top_p)
         if len(generators) == n_rows:
             if not self._logged_v1:
                 logger.info("Qwen3-Omni Talker sampled %d rows with the V1 generator", n_rows)
@@ -152,7 +150,6 @@ class Qwen3OmniTalkerSampler(OmniSampler):
             pos[:n_rows].index_select(0, other_idx),
             None,
             None,
-            False,
             False,
         )
         sampled[other_idx] = other_sampled.to(torch.int64)

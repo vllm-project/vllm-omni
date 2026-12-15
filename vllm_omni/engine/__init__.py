@@ -14,6 +14,7 @@ from vllm.v1.engine import (
     EngineCoreOutputs,
     EngineCoreRequest,
 )
+from vllm.v1.outputs import LogprobsTensors
 
 # Stable stop-reason prefix shared by the scheduler and duplex client errors.
 CONTEXT_LENGTH_EXCEEDED = "context_length_exceeded"
@@ -190,6 +191,12 @@ class OmniEngineCoreOutput(EngineCoreOutput):
     # onto processed outputs so sentence-TTS park can tell leftover 2150 from
     # the next utterance. Not the chunk-transfer adapter watermark.
     segment_generation: int | None = None
+    # Per-request sampled-token logprobs for this delivery. Upstream moved the
+    # carrier from ``EngineCoreOutput.new_logprobs`` to the batch-level
+    # ``EngineCoreOutputs.packed_logprobs``; the omni schedulers still fill this
+    # per-output field through ``_make_omni_engine_output``. Appended last so
+    # ``array_like`` positional serialization stays compatible.
+    new_logprobs: LogprobsTensors | None = None
 
 
 class OmniEngineCoreOutputs(EngineCoreOutputs):
