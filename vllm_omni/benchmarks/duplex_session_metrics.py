@@ -29,15 +29,6 @@ _REQUEST_MEASUREMENT_ORIGIN = {
     "tpot": "Stage-0 engine mean time per output token",
     "rtf": "response.created client receive to last audio packet divided by emitted audio duration",
 }
-_CLIENT_MEASUREMENT_ORIGIN = {
-    "client_ttft": (
-        "response.created client receive to first non-empty text delta; includes server prompt preparation "
-        "and engine submission when they follow response creation, as in Qwen3-Omni"
-    ),
-}
-_TEXT_DELTA_TYPES = frozenset(
-    {"response.output_audio_transcript.delta", "response.output_text.delta", "response.text.delta"}
-)
 
 #: Per-response latencies exported as flat ``mean_/median_/p99_<name>`` keys,
 #: the shape perf baselines read (like ``mean_ttft_ms``). Every response
@@ -46,7 +37,6 @@ _TEXT_DELTA_TYPES = frozenset(
 DUPLEX_RESPONSE_LATENCY_FIELDS = (
     ("ttft_ms", "duplex_response_ttft_ms", "server TTFT", 3, "ms"),
     ("ttfp_ms", "duplex_response_ttfp_ms", "server TTFP", 3, "ms"),
-    ("client_ttft_ms", "duplex_client_ttft_ms", "client TTFT", 3, "ms"),
     ("client_ttfp_ms", "duplex_client_ttfp_ms", "client append TTFP", 3, "ms"),
     ("client_rtf", "duplex_client_rtf", "client append RTF", 6, ""),
     ("busy_rtf", "duplex_busy_rtf", "busy RTF", 6, ""),
@@ -60,6 +50,10 @@ _STREAM_MEASUREMENT_ORIGIN = {
         "includes concurrent realtime input"
     ),
 }
+_STREAM_PROCESSING_RTF_ORIGIN = (
+    "input stream start-to-last-audio receive time divided by input audio duration, with input sent "
+    "unpaced (as fast as possible); below 1 is faster than real time"
+)
 
 
 @dataclass(frozen=True)
@@ -221,40 +215,14 @@ def apply_session_stats_to_request_metrics(
         )
 
 
-def _client_response_latencies(
-    collector: EventCollector,
-    response_id: str,
-    *,
-    after_s: float,
-) -> float | None:
-    """Client-observed ``response.created`` to first non-empty text, in ms.
-
-    This timer starts when the client learns a response exists. Qwen3-Omni
-    creates the response before prompt preparation and engine submission, so
-    that work is included. Model-native duplex may create the response only
-    with the first output; its earlier preparation is then excluded.
-    """
-    created_at_s: float | None = None
-    first_text_at_s: float | None = None
-    for event, received_at_s in zip(collector.events, collector.event_received_at_s, strict=True):
-        if received_at_s < after_s or collector.response_id(event) != response_id:
-            continue
-        event_type = event.get("type")
-        if event_type == "response.created":
-            created_at_s = received_at_s if created_at_s is None else created_at_s
-        elif event_type in _TEXT_DELTA_TYPES and isinstance(event.get("delta"), str) and event["delta"]:
-            first_text_at_s = received_at_s if first_text_at_s is None else first_text_at_s
-    if created_at_s is None or first_text_at_s is None:
-        return None
-    return round(max(0.0, first_text_at_s - created_at_s) * 1000.0, 3)
-
-
 def collect_duplex_session_metrics(
     collector: EventCollector,
     *,
     stream_start: float,
     session_id: str | None,
     session_stats: Mapping[str, object] | None = None,
+    stream_response_ids: Sequence[str] | None = None,
+    input_duration_s: float | None = None,
 ) -> DuplexSessionMetricBundle:
     """Build per-response and session/stream metrics for one duplex session.
 
@@ -263,6 +231,9 @@ def collect_duplex_session_metrics(
     when present; RTF and the session ``stream_*`` window stay client-receive.
     ``session_stats`` is the raw ``session.stats`` document when the client
     fetched it before close; omitted rows keep client metrics only.
+    ``stream_response_ids`` names the output that makes up the stream window
+    (default: every response). ``input_duration_s`` is passed only for unpaced
+    input and adds ``stream_processing_rtf``.
     """
     from vllm_omni.clients.duplex import summarize_session_request_metrics
 
@@ -278,20 +249,18 @@ def collect_duplex_session_metrics(
         raw_metric = timing.get("request_metrics")
         stages = timing.get("stages")
         stage0 = timing.get("stage0_tokens")
+        stage_metrics = timing.get("stage_metrics")
         metric: dict[str, object] = {
             "session_id": session_id,
             "request_index": request_index,
             "response_id": response_id,
         }
+        if timing.get("output_modality") == "text":
+            # Classify the turn even when it ended before any text arrived.
+            metric["output_modality"] = "text"
         if isinstance(raw_metric, dict):
             metric.update(raw_metric)
             metric["rtf"] = audio_rtf_from_raw_metric(raw_metric)
-            metric["client_ttft_ms"] = _client_response_latencies(collector, response_id, after_s=stream_start)
-            origin = metric.get("measurement_origin")
-            metric["measurement_origin"] = {
-                **(origin if isinstance(origin, dict) else {}),
-                "client_ttft": _CLIENT_MEASUREMENT_ORIGIN["client_ttft"],
-            }
             client_rtf = audio_rtf_from_raw_metric(
                 {
                     "audio_generation_ms": raw_metric.get("client_audio_generation_ms"),
@@ -310,7 +279,13 @@ def collect_duplex_session_metrics(
         if isinstance(stage0, dict):
             metric["stage0_tokens"] = dict(stage0)
             output_tokens += int(stage0.get("output_token_count") or 0)
-        if isinstance(raw_metric, dict) or copied_stages or isinstance(stage0, dict):
+        if isinstance(stage_metrics, dict):
+            metric["stage_metrics"] = {
+                str(stage_id): dict(snapshot)
+                for stage_id, snapshot in stage_metrics.items()
+                if isinstance(snapshot, dict)
+            }
+        if isinstance(raw_metric, dict) or copied_stages or isinstance(stage0, dict) or isinstance(stage_metrics, dict):
             request_metrics.append(metric)
     apply_session_stats_to_request_metrics(request_metrics, session_stats)
     session_metrics = summarize_session_request_metrics(
@@ -319,14 +294,17 @@ def collect_duplex_session_metrics(
     )
     from vllm_omni.clients.duplex import distribution_summary
 
-    for field in ("client_ttft_ms", "client_ttfp_ms"):
-        if (summary := distribution_summary(_finite_nonnegative(request_metrics, field))) is not None:
-            session_metrics[field] = summary
+    if (summary := distribution_summary(_finite_nonnegative(request_metrics, "client_ttfp_ms"))) is not None:
+        session_metrics["client_ttfp_ms"] = summary
     stream_metrics = collector.global_timing_summary(
         after_s=stream_start,
         window_started_at_s=stream_start,
-        response_ids=list(collector.response_ids),
-        measurement_origin=_STREAM_MEASUREMENT_ORIGIN,
+        response_ids=list(collector.response_ids if stream_response_ids is None else stream_response_ids),
+        measurement_origin=(
+            _STREAM_MEASUREMENT_ORIGIN
+            if input_duration_s is None
+            else {**_STREAM_MEASUREMENT_ORIGIN, "processing_rtf": _STREAM_PROCESSING_RTF_ORIGIN}
+        ),
     )
     if stream_metrics:
         session_metrics.update(
@@ -339,6 +317,13 @@ def collect_duplex_session_metrics(
                 "stream_measurement_origin": stream_metrics.get("measurement_origin"),
             }
         )
+        if input_duration_s is not None:
+            session_metrics["stream_processing_rtf"] = audio_rtf_from_raw_metric(
+                {
+                    "audio_generation_ms": stream_metrics.get("audio_generation_ms"),
+                    "audio_duration_ms": input_duration_s * 1000.0,
+                }
+            )
     return DuplexSessionMetricBundle(
         request_metrics=request_metrics,
         session_metrics=session_metrics,
@@ -397,6 +382,7 @@ def duplex_stream_metrics(session_metrics: Sequence[Mapping[str, object]]) -> di
         ("stream_ttft_ms", "duplex_stream_ttft_ms", 3),
         ("stream_ttfp_ms", "duplex_stream_ttfp_ms", 3),
         ("stream_rtf", "duplex_stream_rtf", 6),
+        ("stream_processing_rtf", "duplex_stream_processing_rtf", 6),
     ):
         values = [
             float(value)
