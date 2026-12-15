@@ -176,18 +176,6 @@ def test_mrv2_replays_released_prefix_and_mixed_requests(v2, make_request, mocke
 
 
 @pytest.mark.cpu
-def test_mrv2_seeds_chat_img2img_references(v2, make_request):
-    refs = hunyuan_rng.images()
-    req = make_request("A", refs, 42, modality="img2img")
-    assert {f.modality for f in req.mm_features} == {"img2img"}
-    admit(v2, req)
-    expected, state = hunyuan_rng.reference(v2, refs, 42)
-    hunyuan_rng.assert_latents(encode(v2, {"A": [0, 1, 2]}), expected)
-    provider = v2.model._mm_rng_provider
-    assert torch.equal(provider.streams[provider.handles["A"]].generator.get_state(), state)
-
-
-@pytest.mark.cpu
 @pytest.mark.parametrize("consumed", [1, 3])
 @pytest.mark.parametrize("prefix_hit", [False, True])
 def test_mrv2_readmits_after_input_release_and_preemption(v2, make_request, consumed, prefix_hit):

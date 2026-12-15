@@ -86,7 +86,7 @@ def images():
     return [torch.full((3, 2, 2), 0.25), torch.full((3, 2, 3), 0.75), torch.full((3, 3, 3), -0.5)]
 
 
-def _make_request(mocker, req_id, images, seed=42, modality="image"):
+def _make_request(mocker, req_id, images, seed=42):
     features = BatchFeature(
         {
             "vit_pixel_values": torch.stack([im[:, :1, :1].reshape(1, 3) for im in images]),
@@ -104,8 +104,6 @@ def _make_request(mocker, req_id, images, seed=42, modality="image"):
     processor.info.ctx.get_mm_config.return_value = MultiModalConfig()
     processor.info.get_image_processor.return_value = lambda *args, **kwargs: features
     kwargs = {} if seed is None else {"vae_generator_seed": seed}
-    if modality == "img2img":
-        kwargs["modalities"] = ["img2img"]
     identities = processor._get_mm_hashes(
         ProcessorInputs(
             prompt=[],
@@ -113,7 +111,7 @@ def _make_request(mocker, req_id, images, seed=42, modality="image"):
             hf_processor_mm_kwargs=kwargs,
         )
     )["image"]
-    output = processor._call_hf_processor("", {f"{modality}s": images}, kwargs, {})
+    output = processor._call_hf_processor("", {"images": images}, kwargs, {})
     fields = processor._get_mm_fields_config(output, kwargs)
     elements = {key: field.build_elems(key, output[key]) for key, field in fields.items()}
 
@@ -123,7 +121,7 @@ def _make_request(mocker, req_id, images, seed=42, modality="image"):
         mm_features.append(
             MultiModalFeatureSpec(
                 data=MultiModalKwargsItem({key: elems[i] for key, elems in elements.items()}),
-                modality=modality,
+                modality="image",
                 identifier=identity,
                 mm_hash=identity,
                 mm_position=PlaceholderRange(offset=offset, length=length),

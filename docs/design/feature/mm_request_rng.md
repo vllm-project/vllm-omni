@@ -82,8 +82,8 @@ stripped with the inputs, and takes the seeded plan when a later admission
 carries the data again. A different seed or plan with data present is still rejected.
 
 `/v1/chat/completions` and `/v1/images/edits` both set `vae_generator_seed` for img2img.
-The chat path sends it for every img2img model, so Hunyuan also plans draws for
-`img2img` references, not only `image` ones.
+Hunyuan's AR stage drops `img2img` items before they become runner features, so the
+chat seed is validated there but does not draw anything.
 The `__cfg_text` and think-mode `__cfg_img` companions that carry the source image
 inherit it. Each companion is a separate request whose stream starts at the
 same seed, so all CFG branches are built from the same latent.
