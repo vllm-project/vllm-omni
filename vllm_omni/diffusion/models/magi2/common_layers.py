@@ -11,6 +11,8 @@ MagiCompiler and external Triton runtime dependencies.
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -31,11 +33,20 @@ def swiglu7(
 ) -> torch.Tensor:
     """Released GPT-OSS-style clamped SwiGLU activation."""
 
-    # Keep the native expression visible to torch.compile while dispatching
-    # the fused CustomOp for eager inference.
-    if not torch.compiler.is_compiling():
-        return _swiglu7_op(x, alpha, limit, out_dtype)
-    return _swiglu7_op.forward_native(x, alpha, limit, out_dtype)
+    # Keep the native expression visible to torch.compile.
+    if torch.compiler.is_compiling():
+        return _swiglu7_op.forward_native(x, alpha, limit, out_dtype)
+
+    if (
+        x.device.type == "npu"
+        and os.environ.get("MAGI2_FUSED_INTERLEAVED_SWIGLU", "0").lower() in ("1", "true")
+    ):
+        from .layers.npu.swiglu7 import try_swiglu7_interleaved
+
+        output = try_swiglu7_interleaved(x, alpha, limit, out_dtype)
+        if output is not None:
+            return output
+    return _swiglu7_op(x, alpha, limit, out_dtype)
 
 
 class ModalityDispatcher:

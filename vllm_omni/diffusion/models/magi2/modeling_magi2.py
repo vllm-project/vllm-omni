@@ -154,16 +154,15 @@ class Magi2Attention(nn.Module):
 
         q = self.q_norm(q, modality_dispatcher)
         k = self.k_norm(k, modality_dispatcher)
-        q = modality_dispatcher.inverse_permute(q).unsqueeze(0)
-        k = modality_dispatcher.inverse_permute(k).unsqueeze(0)
-        v = modality_dispatcher.inverse_permute(v).unsqueeze(0)
+        q = modality_dispatcher.inverse_permute(q)
+        k = modality_dispatcher.inverse_permute(k)
+        v = modality_dispatcher.inverse_permute(v)
+
         sin, cos = rope.tensor_split(2, dim=-1)
-        # The released implementation normalizes Q/K in fp32, applies RoPE,
-        # then converts Q/K/V to the checkpoint dtype at the attention
-        # boundary.  This conversion is also required by FlashAttention.
-        q = apply_rotary_emb(q, cos, sin).squeeze(0).to(self.config.params_dtype)
-        k = apply_rotary_emb(k, cos, sin).squeeze(0).to(self.config.params_dtype)
-        v = v.squeeze(0).to(self.config.params_dtype)
+        # Normalize and rotate Q/K in FP32 before converting at the attention boundary.
+        q = apply_rotary_emb(q.unsqueeze(0), cos, sin).squeeze(0).to(self.config.params_dtype)
+        k = apply_rotary_emb(k.unsqueeze(0), cos, sin).squeeze(0).to(self.config.params_dtype)
+        v = v.to(self.config.params_dtype)
         return q, k, v, gates
 
     def attend(
