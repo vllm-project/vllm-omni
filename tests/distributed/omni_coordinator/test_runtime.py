@@ -8,16 +8,13 @@ import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import zmq
 
 from vllm_omni.distributed.omni_coordinator import runtime as runtime_mod
-from vllm_omni.distributed.omni_coordinator.runtime import (
-    OmniCoordinatorRuntime,
-    _get_coordinator_mp_context,
-)
+from vllm_omni.distributed.omni_coordinator.runtime import OmniCoordinatorRuntime
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -38,8 +35,11 @@ def test_coordinator_context_follows_vllm_spawn(monkeypatch: pytest.MonkeyPatch,
         monkeypatch.setitem(sys.modules, "ray", fake_ray)
         monkeypatch.setattr("vllm.utils.system_utils.is_in_ray_actor", lambda: True)
 
-    ctx = _get_coordinator_mp_context()
-    assert ctx.get_start_method() == "spawn"
+    runtime = OmniCoordinatorRuntime(host="127.0.0.1", heartbeat_timeout=10.0)
+    try:
+        assert isinstance(runtime._proc, multiprocessing.get_context("spawn").Process)
+    finally:
+        runtime.close()
 
 
 @pytest.mark.parametrize(
@@ -61,6 +61,7 @@ def test_coordinator_ready_timeout_by_start_method(
     child_conn = Mock()
     proc = Mock()
     proc.sentinel = object()
+    proc.is_alive.side_effect = [True, True]
 
     fake_ctx = Mock()
     fake_ctx.get_start_method.return_value = start_method
@@ -68,7 +69,7 @@ def test_coordinator_ready_timeout_by_start_method(
     fake_ctx.Process.return_value = proc
 
     wait_mock = Mock(return_value=[])
-    monkeypatch.setattr(runtime_mod, "_get_coordinator_mp_context", lambda: fake_ctx)
+    monkeypatch.setattr(runtime_mod, "get_mp_context", Mock(return_value=fake_ctx))
     monkeypatch.setattr(runtime_mod, "get_open_ports_list", lambda count=2: [19001, 19002])
     monkeypatch.setattr(runtime_mod.multiprocessing.connection, "wait", wait_mock)
 
@@ -77,7 +78,8 @@ def test_coordinator_ready_timeout_by_start_method(
 
     wait_mock.assert_called_once_with([parent_conn, proc.sentinel], timeout=expected_timeout)
     proc.terminate.assert_called_once_with()
-    proc.join.assert_called_once_with(timeout=5)
+    proc.kill.assert_called_once_with()
+    assert proc.join.call_args_list == [call(timeout=5), call(timeout=2)]
     child_conn.close.assert_called_once_with()
     parent_conn.close.assert_called_once_with()
 

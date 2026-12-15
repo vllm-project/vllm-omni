@@ -54,16 +54,6 @@ def run_omni_coordinator_proc(
     coordinator.wait_for_shutdown()
 
 
-def _get_coordinator_mp_context() -> multiprocessing.context.BaseContext:
-    """Return the multiprocessing context used for OmniCoordinator.
-
-    Delegates to vLLM's ``get_mp_context()`` so coordinator startup respects
-    ``VLLM_WORKER_MULTIPROC_METHOD`` and automatically switches to ``spawn``
-    when forking is unsafe (for example inside a Ray actor or after CUDA init).
-    """
-    return get_mp_context()
-
-
 def _shutdown_proc(proc: multiprocessing.Process) -> None:
     """Best-effort process termination for weakref finalizer."""
     if proc.is_alive():
@@ -100,7 +90,7 @@ class OmniCoordinatorRuntime:
 
         self._closed = False
 
-        ctx = _get_coordinator_mp_context()
+        ctx = get_mp_context()
         parent_conn, child_conn = ctx.Pipe(duplex=False)
 
         self._proc: multiprocessing.Process = ctx.Process(
@@ -124,8 +114,7 @@ class OmniCoordinatorRuntime:
                 timeout=ready_timeout,
             )
             if not ready:
-                self._proc.terminate()
-                self._proc.join(timeout=5)
+                _shutdown_proc(self._proc)
                 raise RuntimeError(f"OmniCoordinator process failed to start within {ready_timeout:g}s")
 
             try:
