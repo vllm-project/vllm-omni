@@ -67,7 +67,7 @@ def test_dense_projection_keeps_original_silu_and_bf16():
 
 @pytest.fixture
 def curve_model(monkeypatch):
-    monkeypatch.setattr(blocks, "Attention", _FakeAttention)
+    monkeypatch.setattr(blocks, "build_attention", _FakeAttention)
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(h3.current_omni_platform, "get_device_capability", lambda *args, **kwargs: (8, 9))
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)

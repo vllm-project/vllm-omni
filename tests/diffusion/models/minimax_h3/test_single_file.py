@@ -268,7 +268,7 @@ def test_pipeline_loads_selected_file_for_each_task(
     tmp_path, checkpoint_tensors, monkeypatch, task, as_symlink, base_source, expected_revision, folders, filename
 ):
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0))
-    monkeypatch.setattr(blocks, "Attention", _FakeAttention)
+    monkeypatch.setattr(blocks, "build_attention", _FakeAttention)
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(h3.current_omni_platform, "get_device_capability", lambda *args, **kwargs: (8, 9))
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
@@ -415,7 +415,7 @@ def test_single_file_rejects_file_backed_offload(tmp_path, checkpoint_tensors, m
 
 def _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch):
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0))
-    monkeypatch.setattr(blocks, "Attention", _FakeAttention)
+    monkeypatch.setattr(blocks, "build_attention", _FakeAttention)
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(h3.current_omni_platform, "get_device_capability", lambda *args, **kwargs: (8, 9))
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)

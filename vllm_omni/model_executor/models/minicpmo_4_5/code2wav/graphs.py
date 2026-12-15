@@ -17,6 +17,7 @@ from torch.cuda import CUDAGraph
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
+from vllm_omni.platforms.interface import pause_gc_during_capture
 from vllm_omni.utils.device_copy import index_to_device, to_device_nonblocking
 
 logger = init_logger(__name__)
@@ -304,6 +305,7 @@ class HiFTGraphWrapper:
             with (
                 torch.no_grad(),
                 _graph_execution_context(self.device),
+                pause_gc_during_capture(),
                 _graph_api(self.device).graph(graph, pool=current_platform.get_global_graph_pool()),
             ):
                 static_magnitude_output, static_phase_output, static_cache_source_output = self.graph_fn(
@@ -930,6 +932,7 @@ class CFMGraphWrapper:
             with (
                 torch.no_grad(),
                 _graph_execution_context(self.device),
+                pause_gc_during_capture(),
                 _graph_api(self.device).graph(graph, pool=current_platform.get_global_graph_pool()),
             ):
                 static_output = self._call_graph_fn(static_inputs)
@@ -2007,6 +2010,7 @@ class WholeEulerCFMGraphWrapper:
             with (
                 torch.no_grad(),
                 _graph_execution_context(self.device),
+                pause_gc_during_capture(),
                 _graph_api(self.device).graph(graph, **capture_kwargs),
             ):
                 static_final_x = self._run_euler_loop(*loop_args, batch_size=graph_batch)
