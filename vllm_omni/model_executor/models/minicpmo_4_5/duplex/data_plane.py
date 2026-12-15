@@ -298,6 +298,7 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                     text_input=text_input,
                     context=context,
                     runtime_result=runtime_result,
+                    output_turn_id=output_turn_id,
                 )
                 if stale:
                     # Consume skipped tokens so their text and boundaries do not reach the next reply.
@@ -374,7 +375,7 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
         if not self.thinker_only and stage_id == 0:
             # Observe first speakable Thinker text for server TTFT. Do not emit
             # it on the wire or encode Stage 0 hidden states as PCM.
-            observed = self._observe_stage0_first_text(
+            yield from self._observe_stage0_first_text(
                 request_id=request_id,
                 request_state=request_state,
                 completion=completion,
@@ -385,8 +386,6 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                 runtime_result=runtime_result,
                 output_turn_id=output_turn_id,
             )
-            if observed is not None:
-                yield observed
             if text_input:
                 yield runtime_result(
                     requires_stage_handoff=True,
@@ -708,11 +707,14 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
         context: DuplexDataPlaneContext,
         runtime_result: Callable[..., dict[str, object]],
         output_turn_id: int | None,
-    ) -> dict[str, object] | None:
+    ) -> Iterator[dict[str, object]]:
         if request_state is None or self.tokenizer is None:
-            return None
-        first_text: str | None = None
-        model_turn_id = output_turn_id
+            return
+        fallback_turn_id = (
+            output_turn_id
+            if output_turn_id is not None
+            else (context.active_response_turn_id if context.active_response_turn_id is not None else context.turn_id)
+        )
         for result in self._project_stage0_text(
             request_id=request_id,
             request_state=request_state,
@@ -722,30 +724,25 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
             text_input=text_input,
             context=context,
             runtime_result=runtime_result,
+            output_turn_id=output_turn_id,
         ):
             text = result.get("text")
-            if first_text is None and isinstance(text, str) and text:
-                first_text = text
-                turn_id = result.get("model_turn_id")
-                if isinstance(turn_id, int) and not isinstance(turn_id, bool):
-                    model_turn_id = turn_id
-        if first_text is None:
-            return None
-        if model_turn_id is None:
-            model_turn_id = (
-                context.active_response_turn_id if context.active_response_turn_id is not None else context.turn_id
+            if not isinstance(text, str) or not text:
+                continue
+            model_turn_id = result.get("model_turn_id")
+            if not isinstance(model_turn_id, int) or isinstance(model_turn_id, bool):
+                model_turn_id = fallback_turn_id
+            if model_turn_id in request_state.observed_first_text_turns:
+                continue
+            request_state.observed_first_text_turns.add(model_turn_id)
+            yield runtime_result(
+                observes_first_text=True,
+                requires_stage_handoff=True,
+                text=text,
+                audio_data="",
+                data_plane_request_id=request_id,
+                model_turn_id=model_turn_id,
             )
-        if model_turn_id in request_state.observed_first_text_turns:
-            return None
-        request_state.observed_first_text_turns.add(model_turn_id)
-        return runtime_result(
-            observes_first_text=True,
-            requires_stage_handoff=True,
-            text=first_text,
-            audio_data="",
-            data_plane_request_id=request_id,
-            model_turn_id=model_turn_id,
-        )
 
     def _project_stage0_text(
         self,
@@ -758,6 +755,7 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
         text_input: bool,
         context: DuplexDataPlaneContext,
         runtime_result: Callable[..., dict[str, object]],
+        output_turn_id: int | None = None,
     ) -> Iterator[dict[str, object]]:
         if request_state.terminal:
             return
@@ -798,9 +796,6 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                 delta = request_state.stage0_decoder.step(self.tokenizer, token_id) or ""
                 request_state.stage0_decoded_tokens = start + index + 1
             decoded_text.append(delta)
-        turn_id = context.active_response_turn_id if context.active_response_turn_id is not None else context.turn_id
-        if text_input and context.model_turn_id is not None:
-            turn_id = context.model_turn_id
         special_token_ids = _special_token_ids(mm_output)
         listen_id = special_token_ids.get("listen_token_id")
         terminators = {
@@ -821,6 +816,18 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                 return
             request_state.stage0_skip_open_unit = False
             unit_start = terminator + 1
+        turn_id = context.active_response_turn_id if context.active_response_turn_id is not None else context.turn_id
+        producer_turn_id = output_turn_id
+        if producer_turn_id is None:
+            producer_turn_id = output_turn_id_from_metadata(mm_output)
+        turn_id = _seed_stage0_turn_id(
+            active_turn_id=turn_id,
+            producer_turn_id=producer_turn_id,
+            new_token_ids=new_token_ids[unit_start:],
+            special_token_ids=special_token_ids,
+        )
+        if text_input and context.model_turn_id is not None:
+            turn_id = context.model_turn_id
         has_text = any(decoded_text[unit_start:])
         text_parts: list[str] = []
         for index, token_id in enumerate(new_token_ids[unit_start:], start=unit_start):
@@ -1102,6 +1109,59 @@ def _stage0_unit_outcome(
     if terminator == special_token_ids.get("listen_token_id"):
         return "listen"
     return "segment_complete"
+
+
+def _new_slice_spans_turn_boundary(token_ids: list[int], special_token_ids: dict[str, int]) -> bool:
+    """True when new tokens still close one turn and then open another speak unit."""
+    terminators = {
+        token_id
+        for token_id in (
+            special_token_ids.get("listen_token_id"),
+            special_token_ids.get("chunk_eos_token_id"),
+            special_token_ids.get("chunk_tts_eos_token_id"),
+        )
+        if token_id is not None
+    }
+    closed_at: int | None = None
+    for index, token_id in enumerate(token_ids):
+        if token_id not in terminators:
+            continue
+        previous = token_ids[index - 1] if index else None
+        if _stage0_unit_outcome(token_id, previous, special_token_ids) == "turn_end":
+            closed_at = index
+            break
+    if closed_at is None:
+        return False
+    speak_id = special_token_ids.get("speak_token_id")
+    rest = token_ids[closed_at + 1 :]
+    if speak_id is not None:
+        return speak_id in rest
+    return any(token_id not in terminators for token_id in rest)
+
+
+def _seed_stage0_turn_id(
+    *,
+    active_turn_id: int | None,
+    producer_turn_id: int | None,
+    new_token_ids: list[int],
+    special_token_ids: dict[str, int],
+) -> int | None:
+    """Label a Stage-0 slice against the active protocol turn.
+
+    A resident Thinker request can start the next spoken reply while the
+    previous protocol response is still draining. The producer metadata then
+    names that later turn. Use it when the new slice belongs wholly to the
+    producer; keep the active seed when the same snapshot still closes the
+    earlier turn and then speaks again.
+    """
+    if (
+        producer_turn_id is not None
+        and active_turn_id is not None
+        and producer_turn_id > active_turn_id
+        and not _new_slice_spans_turn_boundary(new_token_ids, special_token_ids)
+    ):
+        return producer_turn_id
+    return active_turn_id
 
 
 def _stage0_snapshot_ids(completion: object, start: int) -> tuple[int, list[int]]:

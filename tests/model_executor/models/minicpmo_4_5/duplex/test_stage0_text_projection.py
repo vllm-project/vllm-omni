@@ -182,13 +182,32 @@ def test_full_pipeline_observes_first_text_per_turn_on_a_resident_request() -> N
         session,
         second,
         modalities=("text", "audio"),
-        turn_id=1,
-        active_response_turn_id=1,
+        turn_id=0,
+        active_response_turn_id=0,
     )
     assert encoded == []
     assert [result.get("observes_first_text") for result in second_results] == [True]
     assert second_results[0]["text"] == "二"
     assert second_results[0]["model_turn_id"] == 1
+    assert session.has_observed_first_text(REQUEST_ID, turn_id=1)
+
+
+def test_full_pipeline_spanning_snapshot_stamps_each_turn_while_prior_response_is_active() -> None:
+    session, encoded = _session(thinker_only=False)
+    output = _snapshot([SPEAK, A, TURN_EOS, LISTEN, SPEAK, B, CHUNK_EOS], "一二")
+    output.stage_id = 0
+    output.multimodal_output["duplex_turn_id"] = 1
+    results = _project(
+        session,
+        output,
+        modalities=("text", "audio"),
+        turn_id=0,
+        active_response_turn_id=0,
+    )
+    assert encoded == []
+    observed = [result for result in results if result.get("observes_first_text") is True]
+    assert [(result["model_turn_id"], result["text"]) for result in observed] == [(0, "一"), (1, "二")]
+    assert session.has_observed_first_text(REQUEST_ID, turn_id=0)
     assert session.has_observed_first_text(REQUEST_ID, turn_id=1)
 
 
@@ -319,6 +338,22 @@ def test_turns_in_one_snapshot_get_consecutive_ids() -> None:
     ends = [r["model_turn_id"] for r in results if r.get("end_of_turn")]
     assert ends == [4, 5]
     assert [(r["model_turn_id"], r["text"]) for r in results if r.get("text")] == [(4, "一"), (5, "二")]
+
+
+def test_producer_ahead_does_not_relabel_a_snapshot_that_spans_a_turn_boundary() -> None:
+    session, _ = _session()
+    tokens = [SPEAK, A, TURN_EOS, LISTEN, SPEAK, B, TURN_EOS, LISTEN]
+    output = _snapshot(tokens, "一二", stop=True)
+    output.multimodal_output["duplex_turn_id"] = 1
+    results = _project(
+        session,
+        output,
+        active_response_id="resp",
+        turn_id=0,
+        active_response_turn_id=0,
+    )
+    assert [(r["model_turn_id"], r["text"]) for r in results if r.get("text")] == [(0, "一"), (1, "二")]
+    assert [r["model_turn_id"] for r in results if r.get("end_of_turn")] == [0, 1]
 
 
 def test_coalesced_snapshot_keeps_the_next_turns_partial_text() -> None:
