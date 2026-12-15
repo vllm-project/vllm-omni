@@ -52,7 +52,6 @@ class MHCHandler:
         self.matmul_scale = 1.0 / math.sqrt(float(num_streams * hidden_size))
         # Hardware leaves may opt into FP32 stream contractions.
         self.fp32_stream_contractions = False
-        self._ones_cache: dict[tuple[torch.device, torch.dtype, int], torch.Tensor] = {}
 
     def flatten(self, tensor: torch.Tensor) -> torch.Tensor:
         self._check_multi(tensor)
@@ -63,12 +62,7 @@ class MHCHandler:
         flattened: torch.Tensor,
         norm: Callable[[torch.Tensor], torch.Tensor],
         phi_fused: torch.Tensor,
-        *,
-        fused_add: tuple[torch.Tensor, torch.Tensor, torch.Tensor, float] | None = None,
     ) -> MHCTensorTuple:
-        if fused_add is not None:
-            logits, _ = self.compute_logits_fused(*fused_add)
-            return logits
         if flattened.ndim != 2 or flattened.shape[-1] != self.num_streams * self.hidden_size:
             raise ValueError("invalid flattened mHC shape")
         if self.fp32_stream_contractions:
@@ -78,12 +72,7 @@ class MHCHandler:
             ).sum(0)
         else:
             fused = norm(flattened).to(self.dtype) @ phi_fused
-        pre, post, residual = torch.split(
-            fused,
-            (self.num_streams, self.num_streams, self.num_streams**2),
-            dim=-1,
-        )
-        return pre, post, residual.view(-1, self.num_streams, self.num_streams)
+        return self._split_logits(fused)
 
     def compute_logits_fused(
         self,
@@ -91,41 +80,42 @@ class MHCHandler:
         x2: torch.Tensor,
         phi_scaled: torch.Tensor,
         eps: float,
+        ones: torch.Tensor,
     ) -> tuple[MHCTensorTuple, torch.Tensor]:
-        """Fused add+RMSNorm+logits for a gamma-folded low-precision NPU norm.
+        """Portable add+RMSNorm+logits behind the NPU fused-kernel override.
 
-        ``phi_scaled`` already carries the norm gamma, so the fused norm uses a
-        unit gamma.  The bf16 sum returned alongside the logits lets callers
-        reuse it as the next residual stream instead of adding the operands
-        again.
+        ``phi_scaled`` carries the norm gamma, so this path applies a unit-gamma
+        RMSNorm and folds the gamma into the projection. ``ones`` is the NPU
+        unit-gamma buffer and is unused here. The rounded sum returned alongside
+        the logits lets callers reuse it as the next residual stream.
         """
 
+        self._check_fused_operands(x1, x2, phi_scaled)
+        summed = x1 + x2
+        flat = summed.reshape(summed.shape[0], -1)
+        compute = flat.float()
+        inv_rms = torch.rsqrt(compute.pow(2).mean(dim=-1, keepdim=True) + eps)
+        normed = (compute * inv_rms).to(self.dtype)
+        return self._split_logits(normed @ phi_scaled), summed
+
+    def _check_fused_operands(
+        self,
+        x1: torch.Tensor,
+        x2: torch.Tensor,
+        phi_scaled: torch.Tensor,
+    ) -> None:
         if x1.shape != x2.shape or x1.ndim < 2:
             raise ValueError("fused mHC add expects two equal-shaped operands")
         if phi_scaled.shape[0] != self.num_streams * self.hidden_size:
             raise ValueError("invalid gamma-folded mHC projection")
-        import torch_npu
 
-        flat1 = x1.reshape(x1.shape[0], -1)
-        flat2 = x2.reshape(x2.shape[0], -1)
-        ones = self._ones_for(flat1)
-        y1, _, _, x_sum = torch_npu.npu_add_rms_norm_cast(flat1, flat2, ones, eps)
-        fused = y1.to(self.dtype) @ phi_scaled
+    def _split_logits(self, fused: torch.Tensor) -> MHCTensorTuple:
         pre, post, residual = torch.split(
             fused,
             (self.num_streams, self.num_streams, self.num_streams**2),
             dim=-1,
         )
-        logits = (pre, post, residual.view(-1, self.num_streams, self.num_streams))
-        return logits, x_sum.view(x1.shape)
-
-    def _ones_for(self, flat: torch.Tensor) -> torch.Tensor:
-        key = (flat.device, flat.dtype, flat.shape[-1])
-        ones = self._ones_cache.get(key)
-        if ones is None:
-            ones = torch.ones(flat.shape[-1], dtype=flat.dtype, device=flat.device)
-            self._ones_cache[key] = ones
-        return ones
+        return pre, post, residual.view(-1, self.num_streams, self.num_streams)
 
     def _stream_major_normed(
         self,

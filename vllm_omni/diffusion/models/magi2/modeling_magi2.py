@@ -495,27 +495,57 @@ class Magi2TransformerLayer(nn.Module):
             sinkhorn_iterations=self.config.mhc.sinkhorn_iterations,
             sinkhorn_epsilon=self.config.mhc.sinkhorn_epsilon,
         )
-        self._phi_scaled_cache: dict[str, tuple[tuple, torch.Tensor]] = {}
-        self._fused_add_rmsnorm = os.environ.get("MAGI2_FUSED_ADD_RMSNORM", "0").strip().lower() in (
-            "1",
-            "true",
-            "yes",
+        # Derived inference-only state keeps the eager and compiled paths free
+        # of version counters and per-forward Python caches. Only the MLP
+        # branch is folded; attention needs the cross-layer interface.
+        self.register_buffer(
+            "mhc_phi_scaled_mlp",
+            torch.empty(0, dtype=torch.float32),
+            persistent=False,
         )
+        self.register_buffer(
+            "mhc_ones",
+            torch.ones(streams * hidden, dtype=torch.bfloat16),
+            persistent=False,
+        )
+        self._phi_scaled_source_dtype: tuple[torch.dtype, torch.dtype] | None = None
+        self._phi_scaled_ready = False
+
+    def _apply(self, fn, recurse: bool = True):
+        """Invalidate derived buffers after any device/dtype move (e.g. offload)."""
+
+        module = super()._apply(fn, recurse)
+        self._phi_scaled_ready = False
+        return module
+
+    def _sync_phi_scaled(self, *, force: bool = False) -> None:
+        """Fold the norm gamma into ``phi_fused`` once after loading or a move.
+
+        The buffers are non-persistent, so ``state_dict``/``load_weights`` keep
+        the checkpoint contract. Callers invoke this outside the compiled
+        regions; the fused region only reads the resulting tensors.
+        """
+
+        phi = self.mhc_phi_fused_mlp
+        source_dtype = (phi.dtype, self.mhc_norm.weight.dtype)
+        if (
+            not force
+            and self._phi_scaled_source_dtype == source_dtype
+            and self.mhc_phi_scaled_mlp.device == phi.device
+        ):
+            self._phi_scaled_ready = True
+            return
+        with torch.no_grad():
+            gamma = self.mhc_norm.weight.detach().to(dtype=torch.float32) + 1.0
+            scaled = phi.detach().to(dtype=torch.float32) * gamma.unsqueeze(-1)
+        self.mhc_phi_scaled_mlp = scaled.contiguous()
+        self._phi_scaled_source_dtype = source_dtype
+        self._phi_scaled_ready = True
 
     def _phi_scaled(self, branch: str) -> torch.Tensor:
-        """Return ``phi_fused * (mhc_norm.weight + 1)`` folded across the feature axis."""
+        """Return the precomputed ``phi_fused * (mhc_norm.weight + 1)``."""
 
-        phi = getattr(self, f"mhc_phi_fused_{branch}")
-        weight = self.mhc_norm.weight
-        key = (phi._version, weight._version, phi.device, weight.device, phi.dtype)
-        cached = self._phi_scaled_cache.get(branch)
-        if cached is not None and cached[0] == key:
-            return cached[1]
-        with torch.no_grad():
-            gamma = weight.detach().to(device=phi.device, dtype=torch.float32) + 1.0
-            scaled = phi.detach() * gamma.unsqueeze(-1)
-        self._phi_scaled_cache[branch] = (key, scaled)
-        return scaled
+        return getattr(self, f"mhc_phi_scaled_{branch}")
 
     def _branch_logits(
         self,
@@ -538,7 +568,7 @@ class Magi2TransformerLayer(nn.Module):
     ) -> tuple[MHCTensorTuple, torch.Tensor]:
         """Logits from a fused add+RMSNorm plus the bf16 sum for the next stream."""
 
-        return self.mhc_handler.compute_logits_fused(x1, x2, self._phi_scaled(branch), eps)
+        return self.mhc_handler.compute_logits_fused(x1, x2, self._phi_scaled(branch), eps, self.mhc_ones)
 
     def _branch_input(
         self,
@@ -623,9 +653,7 @@ class Magi2TransformerLayer(nn.Module):
     ) -> tuple[torch.Tensor, MHCTensorTuple, torch.Tensor]:
         attention_output = self.attention.output(attention, gates, modality_dispatcher)
         if (
-            self._fused_add_rmsnorm
-            and not torch.compiler.is_compiling()
-            and streams.device.type == "npu"
+            streams.dtype == self.mhc_ones.dtype == torch.bfloat16
             and self.mhc_norm.num_modality == 1
         ):
             mixed, branch = self._connect_pair(streams, attention_output, "attn", attention_logits)
@@ -683,6 +711,13 @@ class Magi2TransformerLayer(nn.Module):
         modality_dispatcher: ModalityDispatcher,
         cp_split_sizes: list[int] | torch.Tensor,
     ) -> torch.Tensor:
+        if (
+            self.mhc_norm.num_modality == 1
+            and hidden_states.dtype == torch.bfloat16
+            and not self._phi_scaled_ready
+            and not torch.compiler.is_compiling()
+        ):
+            self._sync_phi_scaled()
         streams, attention_logits, q, k, v, gates = self._attention_input(hidden_states, rope, modality_dispatcher)
         attention = self.attention.attend(q, k, v, varlen_handler, cp_split_sizes)
         if not isinstance(self.mlp, Magi2MultiHeadMoELayer):
@@ -877,6 +912,9 @@ class Magi2PreviewTransformer(nn.Module):
         missing = set(targets) - loaded
         if missing:
             raise ValueError(f"MAGI-2 preview checkpoint is missing {len(missing)} weights: {sorted(missing)[:8]}")
+        for layer in self.block.layers:
+            if layer.mhc_norm.num_modality == 1:
+                layer._sync_phi_scaled(force=True)
         return loaded
 
 
