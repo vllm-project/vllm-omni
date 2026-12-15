@@ -8,7 +8,7 @@ import os
 import random
 import warnings
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
@@ -27,6 +27,7 @@ from vllm.model_executor.layers.quantization.base_config import (
 )
 from vllm.transformers_utils.repo_utils import get_model_path
 
+from vllm_omni.diffusion.attention.backends.sla_attention.config import SLASpec
 from vllm_omni.diffusion.attention.backends.trtllm_calibration import (
     collect_calibration_specs,
     propagate_skip_softmax_calibration,
@@ -1216,7 +1217,7 @@ class OmniDiffusionConfig:
     enable_broadcast_weight_load: bool = False
     num_weight_load_threads: int = 4
 
-    # Shard meta parameters before reading rank-local HF safetensors slices.
+    # Read rank-local checkpoint slices into sharded storage.
     hsdp_weight_load_strategy: str = "full"
 
     # Enable sleep mode
@@ -1618,6 +1619,9 @@ class OmniDiffusionConfig:
         # Resolve offload only after DP/SP normalization so cached policy
         # validation observes the actual execution topology.
         offload_strategy = materialize_legacy_offload_flags(self)
+        # Match vLLM's config flow: parse entrypoint shorthands before the
+        # config object is built, and keep a single runtime truth source.
+        self.diffusion_attention_config = build_attention_config(self.diffusion_attention_config)
         # Parsed before the 'full' check, which needs the normalized value: a schedule without
         # profiles parses to None.
         self.diffusion_attention_schedule = parse_attention_schedule_config(self.diffusion_attention_schedule)
@@ -1627,7 +1631,11 @@ class OmniDiffusionConfig:
             assert self.parallel_config.sequence_parallel_size is not None
             if self.parallel_config.use_hsdp:
                 incompatible_features.append("HSDP")
-            if self.parallel_config.sequence_parallel_size > 1:
+            ring_recipe = (
+                self.diffusion_attention_config.strategy is not None
+                and self.parallel_config.ring_degree == self.parallel_config.sequence_parallel_size
+            )
+            if self.parallel_config.sequence_parallel_size > 1 and not ring_recipe:
                 incompatible_features.append("sequence parallelism")
             if offload_strategy is not OffloadStrategy.NONE:
                 incompatible_features.append(
@@ -1703,9 +1711,6 @@ class OmniDiffusionConfig:
                     f"got {type(self.quantization_config)!r}"
                 )
 
-        # Match vLLM's config flow: parse entrypoint shorthands before the
-        # config object is built, and keep a single runtime truth source.
-        self.diffusion_attention_config = build_attention_config(self.diffusion_attention_config)
         if self.diffusion_attention_schedule is not None:
             configs = {"baseline": self.diffusion_attention_config}
             configs.update(
@@ -2697,6 +2702,7 @@ class AttentionSpec:
     fastvideo_vsa_precision: str = "bf16"
     sparge: SpargeAttnSpec | None = None
     block_sparse: BlockSparseSpec | None = None
+    sla: SLASpec | None = None
     skip_calibration: dict | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
@@ -2706,6 +2712,11 @@ class AttentionSpec:
         self.quant = self._coerce(self.quant, AttnQuantSpec, "quant")
         self.sparge = self._coerce(self.sparge, SpargeAttnSpec, "sparge")
         self.block_sparse = self._coerce(self.block_sparse, BlockSparseSpec, "block_sparse")
+        self.sla = self._coerce(self.sla, SLASpec, "sla")
+        if self.backend.upper() == "SLA_ATTN":
+            self.sla = self.sla or SLASpec()
+        elif self.sla is not None:
+            raise ValueError("sla options require the SLA_ATTN backend.")
         if self.skip_softmax is not None and self.backend.upper() != "TRTLLM_ATTN":
             raise ValueError(
                 f"skip_softmax is only supported by the TRTLLM_ATTN backend, but backend={self.backend!r}. "
@@ -2777,6 +2788,8 @@ class AttentionSpec:
     def backend_kwargs(self) -> dict[str, Any] | None:
         """Serialize typed backend config into the kwargs dict the backend impl consumes."""
         kw: dict[str, Any] = {}
+        if self.sla is not None:
+            kw["sla"] = asdict(self.sla)
         if self.backend.upper() == "FASTVIDEO_VSA" and self.fastvideo_vsa_provider != "auto":
             kw["provider"] = self.fastvideo_vsa_provider
         if self.fastvideo_vsa_precision != "bf16":
@@ -2927,6 +2940,7 @@ class AttentionConfig:
     layouts: dict[str, Any] | None = None
     schedule: dict[str, Any] | None = None
     small_request: dict[str, Any] | None = None
+    additional_schedules: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         active = any(value is not None for value in (self.layout, self.layouts, self.schedule))
@@ -2955,8 +2969,10 @@ class AttentionConfig:
             from vllm_omni.diffusion.attention.strategy import AttentionStrategy
 
             self.strategy = AttentionStrategy(
-                self.presets, self.layout, self.layouts, self.schedule, self.small_request
+                self.presets, self.layout, self.layouts, self.schedule, self.small_request, self.additional_schedules
             )
+        elif self.additional_schedules:
+            raise ValueError("Named schedules require an active attention strategy")
         elif self.small_request is not None:
             raise ValueError("small_request requires an active strategy with layouts and a schedule")
 
@@ -3014,6 +3030,7 @@ class AttentionConfig:
             "fastvideo_vsa_precision",
             "sparge",
             "block_sparse",
+            "sla",
             "name",
             "config",
         }
