@@ -162,8 +162,14 @@ class Lfm3OmniForConditionalGeneration(nn.Module, SupportsMultiModal):
                 state.slots_left = self.config.interleaved_n_audio if state.speaking else self.config.interleaved_n_text
 
     def preprocess(self, input_ids, input_embeds, **info):
-        req_id = info["request_id"]
-        is_prefill = info["_omni_is_prefill"]
+        # MRv2's intermediate buffer keys the per-request id as req_id;
+        # the V1 path used request_id. Fail loudly when neither is present:
+        # a None key would silently share one state across such requests
+        # and never be cleaned up.
+        req_id = info.get("request_id", info.get("req_id"))
+        if req_id is None:
+            raise RuntimeError("LFM3-Omni preprocess is missing the per-request id (request_id/req_id)")
+        is_prefill = info.get("_omni_is_prefill", False)
         state = self._states.get(req_id)
         if state is None:
             state = RequestState(slots_left=self.config.interleaved_n_text, **self._speech_defaults)
@@ -265,7 +271,15 @@ class Lfm3OmniForConditionalGeneration(nn.Module, SupportsMultiModal):
         start = 0
         extras = kwargs.get("sampling_extra_args") or [{} for _ in infos]
         for info, extra in zip(infos, extras, strict=True):
-            state = self._states[info["request_id"]]
+            # MRv2's warmup/profile passes entries with no preprocess state;
+            # skip them (their output is discarded).
+            req_id = info.get("request_id", info.get("req_id"))
+            state = self._states.get(req_id)
+            if state is None:
+                # Keep the span cursor aligned for the entries after this
+                # one even if a warmup entry is ever batched with real ones.
+                start += int(info["lfm3_span"])
+                continue
             for name in ("audio_temperature", "audio_top_k", "audio_repetition_penalty", "audio_repetition_window"):
                 if name in extra:
                     setattr(state, name, extra[name])
