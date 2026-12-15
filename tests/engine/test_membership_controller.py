@@ -11,7 +11,9 @@ import pytest
 
 from vllm_omni.distributed.omni_coordinator.messages import ReplicaStatus
 from vllm_omni.engine.membership_controller import MembershipController
-from vllm_omni.engine.stage_pool import StagePool
+from vllm_omni.engine.stage_pool import StagePool, StageUnavailableError
+from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -24,6 +26,11 @@ class FakeHub:
     def get_replica_list(self):
         if self.snapshots:
             return self.snapshots.pop(0)
+        return SimpleNamespace(replicas=[])
+
+    def get_replicas_for_stage(self, _stage_id):
+        if self.snapshots:
+            return self.snapshots[0]
         return SimpleNamespace(replicas=[])
 
     def close(self):
@@ -45,6 +52,7 @@ class FakePool:
         self.added: list[tuple[str, object, int | None]] = []
         self.removed: list[str] = []
         self.invalidated: list[str] = []
+        self.released_replicas: list[int] = []
         self.hub = None
         self.lb = None
         self.replica_ids: dict[str, int] = {}
@@ -65,6 +73,10 @@ class FakePool:
     def invalidate_addr(self, input_addr):
         self.invalidated.append(input_addr)
         return ["req-1", "req-2"]
+
+    def release_replica_bindings(self, replica_id):
+        self.released_replicas.append(replica_id)
+        return []
 
     def remove_client(self, input_addr):
         self.removed.append(input_addr)
@@ -239,6 +251,78 @@ async def test_unregister_then_register_restores_coordinator_replica_slot(monkey
     assert pool.get_replica_id_by_addr("tcp://old-1") is None
     assert pool.available_replica_ids() == [1]
     assert removed_replicas == [(0, 0), (0, 1)]
+
+
+@pytest.mark.asyncio
+async def test_unregister_invalidates_sessions_before_slot_reuse(monkeypatch):
+    class Client:
+        stage_type = "diffusion"
+
+        def __init__(self, input_addr: str) -> None:
+            self.client_addresses = {"input_address": input_addr}
+            self.submissions: list[tuple[str, int, bool]] = []
+            self.shutdown_calls = 0
+
+        async def add_request_async(self, req_id, _request, params, **_kwargs):
+            tick = ARDiffusionTickRequest.from_extra_args(params.extra_args)
+            self.submissions.append((req_id, tick.chunk_index, tick.reset))
+
+        def shutdown(self) -> None:
+            self.shutdown_calls += 1
+
+    old = Client("tcp://old")
+    replacement = Client("tcp://new")
+    pool = StagePool(0, [old])
+    current = [_replica(0, "tcp://old")]
+    hub = FakeHub(snapshots=[SimpleNamespace(replicas=current)])
+    controller = _controller(monkeypatch, pool, hub, remote_replica_factory=lambda *_args: replacement)
+    pool._lb = SimpleNamespace(select=lambda *_args, **_kwargs: 0)
+    callback_bindings = []
+
+    async def on_removed(stage_id: int, replica_id: int) -> None:
+        assert (stage_id, replica_id) == (0, 0)
+        callback_bindings.append(dict(pool._session_bindings))
+
+    async def cleanup(_request_ids) -> None:
+        return None
+
+    controller.install_membership_handlers(
+        output_queue=asyncio.Queue(),
+        cleanup_callback=cleanup,
+        replica_removed_callback=on_removed,
+    )
+
+    async def submit(req_id: str, chunk_index: int, reset: bool = False) -> int:
+        tick = ARDiffusionTickRequest(
+            session_id="synthetic-session",
+            request_id=req_id,
+            chunk_index=chunk_index,
+            reset=reset,
+        )
+        params = OmniDiffusionSamplingParams(extra_args=tick.to_extra_args())
+        state = SimpleNamespace(sampling_params_list=[params], trace=None)
+        return await pool.submit_initial(req_id, state, SimpleNamespace())
+
+    assert await submit("initial", 0) == 0
+    assert old.submissions == [("initial", 0, False)]
+    pool.release_binding("initial")
+
+    current.clear()
+    await controller.handle_unregister(0, "tcp://old")
+    assert callback_bindings == [{"synthetic-session": 0}]
+    assert old.shutdown_calls == 1
+
+    await controller.handle_register(0, 0)
+    await controller.drain_tasks(timeout=1)
+    current.append(_replica(0, "tcp://new"))
+
+    with pytest.raises(StageUnavailableError, match="cannot be served from its history"):
+        await submit("next", 1)
+    assert replacement.submissions == []
+
+    assert await submit("reset", 0, reset=True) == 0
+    assert replacement.submissions == [("reset", 0, True)]
+    assert pool.is_session_stale("synthetic-session") is True
 
 
 @pytest.mark.asyncio

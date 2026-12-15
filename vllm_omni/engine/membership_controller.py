@@ -133,6 +133,9 @@ class MembershipController:
             removed = self._replica_removed_callback(stage_id, replica_id)
             if inspect.isawaitable(removed):
                 await removed
+        if replica_id is not None:
+            # A reused slot does not hold the detached replica's sessions.
+            affected = list(dict.fromkeys([*affected, *pool.release_replica_bindings(replica_id)]))
         if affected and effective_cleanup_callback is not None:
             await effective_cleanup_callback(affected)
         if affected and effective_output_queue is not None:

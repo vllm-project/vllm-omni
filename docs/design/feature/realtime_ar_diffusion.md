@@ -227,6 +227,11 @@ The single-replica restriction is intentional. Multi-replica support requires
 session-affine routing so every tick, reset, and close reaches the worker that
 owns the session. Random or round-robin routing is not correct.
 
+A replacement worker does not inherit sessions from the worker it replaces.
+Membership detachment invalidates those bindings after the stage owner's
+removal callback. A continuation that requires the lost history is rejected;
+an explicit reset starts a new session on the replacement worker.
+
 Multiple resident sessions may share one runner. Capacity selection accounts
 for all persistent pools, and the runner performs LRU eviction through the same
 model lifecycle hook used by explicit close.
