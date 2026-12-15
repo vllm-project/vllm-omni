@@ -28,6 +28,12 @@ _EXPLICIT_TOPOLOGY = {
     "vae_patch_parallel_size",
     "num_replicas",
 }
+_LEGACY_OFFLOAD_FLAGS = (
+    "enable_cpu_offload",
+    "enable_layerwise_offload",
+    "enable_distributed_layerwise_offload",
+    "enable_submodule_offload",
+)
 _SM90_HEAD_SIZE = 128
 
 
@@ -47,7 +53,13 @@ def rejects_fast_path(
     platform_overrides: list[dict[str, Any]],
     cli_overrides: dict[str, Any] | None,
 ) -> bool:
-    """Whether stage 0 resolves to a LoRA adapter or weight transfer that the SP fast path refuses."""
+    """Whether stage 0 resolves to a LoRA adapter, weight transfer or CPU offload.
+
+    The SP fast path refuses the first two and needs resident weights, so an
+    offload request keeps the baseline. Offload counts once every layer is
+    merged: a cleared ``diffusion_offload_config`` or a false legacy flag does
+    not.
+    """
     cli = cli_overrides if cli_overrides is not None else {}
     stage = next((stage for stage in deploy.stages if stage.stage_id == 0), None)
 
@@ -67,7 +79,12 @@ def rejects_fast_path(
     transfer = effective("weight_transfer_config")
     if transfer is None:
         transfer = deploy.weight_transfer_config
-    return bool(effective("lora_path")) or transfer is not None
+    return (
+        bool(effective("lora_path"))
+        or transfer is not None
+        or effective("diffusion_offload_config") is not None
+        or any(effective(flag) for flag in _LEGACY_OFFLOAD_FLAGS)
+    )
 
 
 def _nvml_cuda_platform():

@@ -1399,6 +1399,13 @@ def resolve_deploy_yaml(path: str | Path) -> dict[str, Any]:
     base_path = raw_dict.pop("base_config", None)
     if base_path is None:
         _normalize_deploy_overlay(raw_dict, raw_dict.get("pipeline"))
+        # A bundled deploy file ships placeholder devices; the same keys in a
+        # file outside the package are the user's placement.
+        if raw_dict.get("pipeline") == "lingbot_world" and _DEPLOY_DIR not in Path(path).resolve().parents:
+            from vllm_omni.config.lingbot_world import declares_topology
+
+            if declares_topology([raw_dict, *(raw_dict.get("stages") or ())]):
+                raw_dict["lingbot_explicit_topology"] = True
         return raw_dict
 
     # Resolve relative to the overlay file's directory
