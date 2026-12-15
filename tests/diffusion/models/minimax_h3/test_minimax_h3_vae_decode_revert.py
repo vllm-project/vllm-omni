@@ -126,6 +126,12 @@ def test_stage_cache_release_forces_component_cache():
     assert cache.calls == [True]
 
 
+def test_stage_cache_release_allows_cpu_without_allocator(monkeypatch):
+    monkeypatch.setattr(pipeline_module.current_omni_platform, "device_type", "cpu")
+    monkeypatch.setattr(pipeline_module.current_omni_platform, "empty_cache", None, raising=False)
+    _pipeline()._release_stage_cache()
+
+
 def test_stage_cache_release_falls_back_to_empty_cache(monkeypatch):
     released = []
     monkeypatch.setattr(

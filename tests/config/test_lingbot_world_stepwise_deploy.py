@@ -157,16 +157,24 @@ def test_explicit_a2_profile_does_not_probe_npu(deploy, monkeypatch):
     assert stage.devices == "0,1,2,3,4,5,6,7"
 
 
-@pytest.mark.parametrize("problem", [None, "mixed", "missing_sage", "missing_nvml", "unsupported_count"])
+@pytest.mark.parametrize(
+    "problem", [None, "mixed", "missing_sage", "missing_nvml", "unsupported_count", "nvml_error", "fa2"]
+)
 def test_cuda_auto_requires_all_sm90_devices_and_sage(deploy, monkeypatch, problem):
+    from vllm.utils.import_utils import import_pynvml
+
     from vllm_omni.config import lingbot_world
     from vllm_omni.experimental.ar_diffusion.kv_cache import sage_sp2
+
+    nvml = import_pynvml()
 
     class Inventory:
         def device_count(self):
             return 3 if problem == "unsupported_count" else 2
 
         def get_device_capability(self, device_id):
+            if problem == "nvml_error" and device_id == 1:
+                raise nvml.NVMLError(nvml.NVML_ERROR_GPU_IS_LOST)
             return (8, 0) if problem == "mixed" and device_id == 1 else (9, 0)
 
     probes = []
@@ -184,9 +192,119 @@ def test_cuda_auto_requires_all_sm90_devices_and_sage(deploy, monkeypatch, probl
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(lingbot_world, "_nvml_cuda_platform", inventory)
     monkeypatch.setattr(sage_sp2, "_sage_ops", check_sage)
+    monkeypatch.setattr(lingbot_world, "_paged_fa_version", lambda: 2 if problem == "fa2" else 3)
     (stage,) = _apply_platform_overrides(deploy, "cuda").stages
     assert stage.devices == ("0,1" if problem is None else "0")
-    assert len(probes) == (1 if problem in (None, "missing_sage") else 0)
+    assert stage.enforce_eager is (problem is not None)
+    assert len(probes) == (1 if problem in (None, "missing_sage", "fa2") else 0)
+
+
+def test_cuda_auto_does_not_hide_unrelated_probe_errors(deploy, monkeypatch):
+    from vllm_omni.config import lingbot_world
+
+    def inventory():
+        raise KeyError("not an NVML failure")
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(lingbot_world, "_nvml_cuda_platform", inventory)
+    with pytest.raises(KeyError):
+        _apply_platform_overrides(deploy, "cuda")
+
+
+def _overlay(tmp_path, body: str):
+    path = tmp_path / "overlay.yaml"
+    path.write_text(f"base_config: {get_deploy_config_path(_DEPLOY)}\n{body}")
+    return load_deploy_config(path)
+
+
+@pytest.mark.parametrize(
+    ("body", "devices", "degree"),
+    [
+        ('stages:\n  - stage_id: 0\n    devices: "1"\n', "1", 1),
+        # Restating the bundled value is still the user's choice.
+        ('stages:\n  - stage_id: 0\n    devices: "0"\n', "0", 1),
+        ("stages:\n  - stage_id: 0\n    parallel_config:\n      sequence_parallel_size: 1\n", "0", 1),
+        ('platforms:\n  cuda:\n    stages:\n      - stage_id: 0\n        devices: "2,3"\n', "2,3", 1),
+        ('platforms:\n  cuda:\n    stages:\n      - stage_id: 0\n        devices: "0"\n', "0", 1),
+        (
+            "platforms:\n  cuda:\n    stages:\n      - stage_id: 0\n        engine_args:\n"
+            '          max_num_seqs: 1\n        runtime:\n          devices: "3"\n',
+            "3",
+            1,
+        ),
+    ],
+    ids=[
+        "stage-devices",
+        "stage-devices-same-as-bundled",
+        "stage-parallel",
+        "platform-devices",
+        "platform-devices-same-as-bundled",
+        "platform-runtime-devices",
+    ],
+)
+def test_inherited_yaml_topology_skips_auto(tmp_path, monkeypatch, body, devices, degree):
+    from vllm_omni.config import lingbot_world
+
+    def unexpected():
+        pytest.fail("Topology written in an inheriting YAML must not probe CUDA.")
+
+    monkeypatch.setattr(lingbot_world, "_compatible_cuda_count", unexpected)
+    (stage,) = _apply_platform_overrides(_overlay(tmp_path, body), "cuda").stages
+    assert stage.devices == devices
+    assert stage.enforce_eager is True
+    assert stage.engine_extras.get("parallel_config", {}).get("sequence_parallel_size", 1) == degree
+    assert not stage.engine_extras["model_config"].get("lingbot_sp_fast_path")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "",
+        "stages:\n  - stage_id: 0\n    max_num_seqs: 1\n",
+        'platforms:\n  rocm:\n    stages:\n      - stage_id: 0\n        devices: "2,3"\n',
+        "platforms:\n  cuda:\n    stages:\n      - stage_id: 0\n        max_num_seqs: 1\n",
+    ],
+    ids=["empty", "stage-setting", "other-platform-devices", "platform-setting"],
+)
+def test_inheriting_yaml_without_topology_keeps_auto(tmp_path, monkeypatch, body):
+    from vllm_omni.config import lingbot_world
+
+    monkeypatch.setattr(lingbot_world, "_compatible_cuda_count", lambda: 2)
+    (stage,) = _apply_platform_overrides(_overlay(tmp_path, body), "cuda").stages
+    assert stage.devices == "0,1"
+    assert stage.engine_extras["model_config"]["lingbot_sp_fast_path"] is True
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'stages:\n  - stage_id: 0\n    devices: "0"\n',
+        'platforms:\n  cuda:\n    stages:\n      - stage_id: 0\n        devices: "0"\n',
+    ],
+    ids=["stage-devices", "platform-devices"],
+)
+def test_topology_survives_a_second_inheritance_hop(tmp_path, monkeypatch, body):
+    from vllm_omni.config import lingbot_world
+
+    def unexpected():
+        pytest.fail("Topology from an intermediate YAML must not probe CUDA.")
+
+    (tmp_path / "middle.yaml").write_text(f"base_config: {get_deploy_config_path(_DEPLOY)}\n{body}")
+    leaf = tmp_path / "leaf.yaml"
+    leaf.write_text("base_config: middle.yaml\nstages:\n  - stage_id: 0\n    max_num_seqs: 1\n")
+    monkeypatch.setattr(lingbot_world, "_compatible_cuda_count", unexpected)
+    (stage,) = _apply_platform_overrides(load_deploy_config(leaf), "cuda").stages
+    assert stage.devices == "0"
+    assert stage.enforce_eager is True
+    assert not stage.engine_extras["model_config"].get("lingbot_sp_fast_path")
+
+
+def test_inherited_yaml_topology_preserves_named_profile(tmp_path):
+    deploy = _overlay(tmp_path, 'stages:\n  - stage_id: 0\n    devices: "1"\n')
+    cli = {"stage_0_lingbot_profile": "sm90_sp4"}
+    (stage,) = _apply_platform_overrides(deploy, "cuda", cli_overrides=cli).stages
+    assert stage.devices == "0,1,2,3"
+    assert stage.engine_extras["model_config"]["lingbot_sp_fast_path"] is True
 
 
 def test_one_cuda_device_skips_nvml_probe(deploy, monkeypatch):

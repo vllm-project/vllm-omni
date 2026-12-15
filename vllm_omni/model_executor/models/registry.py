@@ -206,6 +206,11 @@ _OMNI_MODELS = {
         "personaplex_code2wav",
         "PersonaPlexCode2Wav",
     ),
+    "MagentaRT3ForConditionalGeneration": (
+        "magenta_realtime_3",
+        "mrt3",
+        "MagentaRT3ForConditionalGeneration",
+    ),
     ## nemotron_voicechat (NVIDIA-NemotronLabs-VoiceChat-11B, full-duplex S2S;
     ## 3-stage offline speech->speech pipeline: thinker/talker/code2wav)
     "NemotronVoiceChatThinkerForConditionalGeneration": (

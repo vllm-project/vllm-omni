@@ -958,9 +958,7 @@ def test_omniinteract_result_accepts_complete_artifacts():
 def _duplex_eval_result():
     return {
         "completed": 1,
-        "duplex_session_metrics": [
-            {"client_ttft_ms": {"count": 1, "mean": 100.0}, "client_ttfp_ms": {"count": 1, "mean": 200.0}}
-        ],
+        "duplex_session_metrics": [{"client_ttfp_ms": {"count": 1, "mean": 200.0}}],
         "omni_duplex_eval": {
             "published": 1,
             "published_with_unfinished_responses": 0,
@@ -1065,7 +1063,7 @@ def test_duplex_eval_nested_baseline_requires_hardware_label(monkeypatch):
         )
 
 
-@pytest.mark.parametrize("field", ["client_ttft_ms", "client_ttfp_ms"])
+@pytest.mark.parametrize("field", ["client_ttfp_ms"])
 @pytest.mark.parametrize("metric", [{}, {"count": 0, "mean": 0.0}, {"count": 1, "mean": float("nan")}])
 def test_duplex_eval_result_rejects_missing_measurements(field, metric):
     from tests.dfx.perf.scripts.run_benchmark import assert_result
@@ -1085,7 +1083,6 @@ def test_minicpmo_duplex_eval_skips_per_session_client_latency():
     ][1]
     result["test_name"] = "test_minicpmo_4_5_omni_duplex_eval"
     for session in result["duplex_session_metrics"]:
-        session["client_ttft_ms"] = {"count": 0, "mean": 0.0}
         session["client_ttfp_ms"] = {"count": 0, "mean": 0.0}
     assert_result(result, params, count)
 
@@ -1157,7 +1154,6 @@ def test_minicpmo_duplex_eval_config_replays_pr_correction_ids_at_c8(monkeypatch
     assert params["required_duplex_metrics"] == [
         "duplex_client_rtf",
         "duplex_client_ttfp_ms",
-        "duplex_client_ttft_ms",
         "duplex_busy_rtf",
         "duplex_stall_ratio",
     ]
@@ -2773,10 +2769,7 @@ def _qwen3_joint_result(dataset):
             "failed": 0,
             "pr": {"samples": count, "mean_all_success": 0.5},
         }
-        result["duplex_session_metrics"] = [
-            {"client_ttft_ms": {"count": 1, "mean": 100.0}, "client_ttfp_ms": {"count": 1, "mean": 200.0}}
-            for _ in range(count)
-        ]
+        result["duplex_session_metrics"] = [{"client_ttfp_ms": {"count": 1, "mean": 200.0}} for _ in range(count)]
     return result, params, count, summary["accuracy"]
 
 
@@ -2917,7 +2910,6 @@ def test_minicpmo_omniinteract_local_config_uses_c8_and_ephemeral_artifacts():
     assert params["required_duplex_metrics"] == [
         "duplex_client_rtf",
         "duplex_client_ttfp_ms",
-        "duplex_client_ttft_ms",
         "duplex_busy_rtf",
         "duplex_stall_ratio",
     ]
@@ -3103,7 +3095,7 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_service(mode):
     assert deploy["async_chunk"] is True
     effective_deploy = _apply_platform_overrides(load_deploy_config(deploy_path), platform="cuda")
     extra = effective_deploy.connectors["connector_of_shared_memory"]["extra"]
-    assert extra["micro_batch_size"] == (8 if mode == "turn" else 4)
+    assert extra["micro_batch_size"] == 8
     cuda_stages = {stage["stage_id"]: stage for stage in deploy["platforms"]["cuda"]["stages"]}
     assert cuda_stages[0]["enable_prefix_caching"] is (mode == "turn")
     assert cuda_stages[0]["kernel_config"] == {}

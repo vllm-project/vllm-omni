@@ -575,6 +575,7 @@ class DuplexModelPlugin(ABC):
     #: its input's acknowledgement was fixed and is reported with the next
     #: client input; a plugin that relies on those paths does not opt in yet.
     supports_input_clock: bool = False
+    input_audio_channels: int = 1
     #: Input modalities an input-clocked session of this model accepts, or
     #: ``None`` for the model's usual ones. A model whose committed turn can
     #: split into several Stage-0 submissions for some modality (vision units
