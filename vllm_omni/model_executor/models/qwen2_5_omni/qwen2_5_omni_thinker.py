@@ -28,6 +28,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
+    SupportsEagle3,
     SupportsLoRA,
     SupportsMRoPE,
     SupportsMultiModal,
@@ -992,6 +993,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
     SupportsPP,
     SupportsLoRA,
     SupportsMRoPE,
+    SupportsEagle3,
     Qwen2_5OmniConditionalGenerationMixin,
 ):
     hf_to_vllm_mapper = WeightsMapper(
@@ -1113,6 +1115,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
             )
 
         self.make_empty_intermediate_tensors = self.language_model.make_empty_intermediate_tensors
+        self._returns_aux_hidden_states = False
 
     def _parse_and_validate_multimodal_inputs(self, **kwargs: object) -> dict:
         mm_input_by_modality = {}
@@ -1130,6 +1133,28 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
 
     def get_language_model(self) -> torch.nn.Module:
         return self.language_model
+
+    @property
+    def mrv2_forward_returns_tensor(self) -> bool:
+        """Whether MRv2 forward returns a bare tensor rather than native aux hidden states."""
+        return not self._returns_aux_hidden_states
+
+    @property
+    def mrv2_forward_returns_native_aux(self) -> bool:
+        """Whether MRv2 forward returns native drafter auxiliary hidden states."""
+        return self._returns_aux_hidden_states
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        """Arm the Thinker decoder to return auxiliary hidden states for EAGLE-3."""
+        super().set_aux_hidden_state_layers(layers)
+        language_model = self.get_language_model()
+        decoder = getattr(language_model, "model", language_model)
+        if getattr(decoder, "aux_hidden_state_layers", None) is None:
+            raise RuntimeError(
+                f"Qwen2.5-Omni Thinker decoder {type(decoder).__name__} keeps no aux_hidden_state_layers "
+                "for the drafter's target layers"
+            )
+        self._returns_aux_hidden_states = True
 
     def _get_audio_for_video_mapping(self, mm_features: list[MultiModalFeatureSpec]) -> tuple[dict[int, int], set[int]]:
         """
@@ -1403,7 +1428,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
         if intermediate_tensors is not None:
             inputs_embeds = None
 
