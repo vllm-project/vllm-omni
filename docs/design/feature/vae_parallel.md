@@ -457,6 +457,11 @@ headroom for packing, gather and merge. Serial accelerator batching also profile
 activation memory and retained outputs. Graph inputs remain writable across
 inference contexts so each replay can copy in fresh data.
 
+Graph signatures include the input dtype. Under Hunyuan VAE autocast, the worker
+prepares FP32 conditioning images and FP32 request-mode decoder inputs. Step
+execution restores BF16 latents after each scheduler step, so the worker prepares
+BF16 decoder inputs in that mode. Preparation leaves the request tensors unchanged.
+
 For distributed execution, `exec_many` receives only the tiles assigned to the local rank.
 A batch contains compatible tiles from one request and one operation. Edge tiles and
 short final batches keep their actual shapes. The encoder restores the single image's

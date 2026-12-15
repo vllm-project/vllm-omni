@@ -46,9 +46,12 @@ def _tiny_hunyuan_vae(device: torch.device) -> _ComponentHunyuanVAE:
 
 
 @hardware_test(res={"cuda": "L4", "npu": "A2", "xpu": "B60"}, num_cards=1)
-@pytest.mark.parametrize("batch_size,graph", [(2, False), (1, True), (2, True)])
+@pytest.mark.parametrize(
+    "batch_size,graph,step_execution",
+    [(2, False, False), (1, True, False), (2, True, False), (2, True, True)],
+)
 @torch.inference_mode()
-def test_image_tile_serving(batch_size: int, graph: bool):
+def test_image_tile_serving(batch_size: int, graph: bool, step_execution: bool):
     device = current_omni_platform.get_torch_device(0)
     backend_cls = current_omni_platform.get_vae_tile_backend_cls()
     if graph and not getattr(backend_cls, "graph_supported", lambda: True)():
@@ -61,7 +64,9 @@ def test_image_tile_serving(batch_size: int, graph: bool):
     worker = DiffusionWorker.__new__(DiffusionWorker)
     worker.rank = 0
     worker.device = device
-    worker.od_config = SimpleNamespace(vae_use_tiling=True, vae_tile_batch_size=batch_size, vae_tile_graph=graph)
+    worker.od_config = SimpleNamespace(
+        vae_use_tiling=True, vae_tile_batch_size=batch_size, vae_tile_graph=graph, step_execution=step_execution
+    )
     worker.model_runner = SimpleNamespace(
         pipeline=SimpleNamespace(vae=vae, vae_autocast_dtype=torch.float16 if mixed else None)
     )
@@ -70,8 +75,9 @@ def test_image_tile_serving(batch_size: int, graph: bool):
         with torch.autocast(device.type, dtype=torch.float16, enabled=mixed):
             return vae.encode(image).latent_dist.parameters, vae.decode(latent).sample
 
+    latent_dtype = torch.bfloat16 if step_execution else torch.float32
     inputs = [
-        (torch.randn(1, 3, 16, 16, device=device), torch.randn(1, 16, 1, 8, 8, device=device, dtype=vae.dtype))
+        (torch.randn(1, 3, 16, 16, device=device), torch.randn(1, 16, 1, 8, 8, device=device, dtype=latent_dtype))
         for _ in range(2)
     ]
     expected = [run(*pair) for pair in inputs]
@@ -87,7 +93,8 @@ def test_image_tile_serving(batch_size: int, graph: bool):
             assert runner.last_run["tiles"] == 9
             assert runner.contract.capture_safe is graph
             if graph:
-                assert runner.last_run["graph_batches"] > 0
+                assert runner.last_run["fallback_reason"] is None
+                assert runner.last_run["graph_batches"] == runner.last_run["units"]
             if batch_size > 1:
                 assert runner.last_run["full_batches"] > 0
     finally:

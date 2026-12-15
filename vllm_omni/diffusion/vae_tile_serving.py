@@ -212,6 +212,12 @@ def setup_hunyuan_vae_tile_runner(worker: Any) -> dict[str, Any] | None:
     try:
         for runner in runners:
             encode = runner.contract.operation == "encode"
+            input_dtype = None
+            if runner.contract.autocast_dtype is not None:
+                # Images and request-mode scheduler outputs are FP32. The step
+                # scheduler restores the original BF16 latent after every step.
+                step_decode = not encode and getattr(od_config, "step_execution", False)
+                input_dtype = torch.bfloat16 if step_decode else torch.float32
             examples = partial(
                 build_hunyuan_example_tiles,
                 vae,
@@ -220,7 +226,7 @@ def setup_hunyuan_vae_tile_runner(worker: Any) -> dict[str, Any] | None:
                 rank=rank,
                 world_size=world_size,
                 operation="encode" if encode else "decode",
-                input_dtype=torch.float32 if encode and runner.contract.autocast_dtype is not None else None,
+                input_dtype=input_dtype,
             )
             worker.register_vae_tile_runner(runner, examples)
             registered.append(runner)

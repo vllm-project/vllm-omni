@@ -323,6 +323,33 @@ def _image_worker(vae, mocker, k=3):
     return worker
 
 
+@pytest.mark.parametrize(
+    "step_execution,autocast_dtype,encode_dtype,decode_dtype",
+    [
+        (False, torch.float16, torch.float32, torch.float32),
+        (True, torch.float16, torch.float32, torch.bfloat16),
+        (False, None, torch.bfloat16, torch.bfloat16),
+    ],
+)
+def test_hunyuan_tile_prepare_input_dtypes(
+    image_vae, mocker, step_execution, autocast_dtype, encode_dtype, decode_dtype
+):
+    vae = image_vae.to(dtype=torch.bfloat16)
+    worker = _image_worker(vae, mocker)
+    worker.od_config.step_execution = step_execution
+    worker.model_runner.pipeline.vae_autocast_dtype = autocast_dtype
+    encode_split = mocker.spy(vae, "encode_tile_split")
+    decode_split = mocker.spy(vae, "tile_split")
+    mocker.patch(
+        "vllm_omni.diffusion.vae_tile_serving.create_vae_tile_backend",
+        side_effect=[ControlledBackend(), ControlledBackend()],
+    )
+    report = setup_hunyuan_vae_tile_runner(worker)
+    assert report and not report["failed"] and len(report["prepared"]) == 2
+    assert encode_split.call_args.args[0].dtype == encode_dtype
+    assert decode_split.call_args.args[0].dtype == decode_dtype
+
+
 @pytest.mark.parametrize("distributed", [False, True])
 @torch.inference_mode()
 def test_hunyuan_image_roundtrip_and_owned_outputs(image_vae, mocker, distributed):
