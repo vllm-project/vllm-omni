@@ -1028,6 +1028,8 @@ def get_cosmos3_post_process_func(od_config: OmniDiffusionConfig):
     Guarded video, images, and video with audio/actions or transfer metadata
     retain the legacy payload and model postprocessing. Plain video uses the
     shared media finalizer. Image output with audio is rejected.
+    Worker-encoded MP4 bytes pass through unchanged and are refused when the
+    video guardrail applies.
     """
     from .guardrails import check_video_safety, is_guardrails_enabled
 
@@ -1083,9 +1085,19 @@ def get_cosmos3_post_process_func(od_config: OmniDiffusionConfig):
         output_type: str = "np",
         sampling_params=None,
     ):
+        """Return latents and worker-encoded MP4 bytes as they are and postprocess decoded media.
+
+        Raises ValueError for encoded bytes when the video guardrail applies.
+        """
         output_type = getattr(sampling_params, "output_type", None) or output_type
         if output_type == "latent":
             return output
+        if isinstance(output, dict) and isinstance(output.get("payload"), dict):
+            encoded = output["payload"].get("video")
+            if isinstance(encoded, list) and encoded and all(isinstance(item, bytes) for item in encoded):
+                if is_guardrails_enabled(od_config, sampling_params):
+                    raise ValueError("Cosmos3 pre-encoded video cannot pass the video guardrail.")
+                return output
 
         def _postprocess_action(action: Any, metadata: dict[str, Any]) -> Any:
             internal_metadata = metadata.get("internal")

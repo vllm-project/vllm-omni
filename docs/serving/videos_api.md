@@ -664,7 +664,7 @@ These `extra_params` control how the server turns decoded frames into MP4 bytes.
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `preencode_mp4` | boolean | false | Encode the MP4 on the worker while the VAE is still decoding, instead of after the full video is materialized |
-| `preencode_batch_frames` | positive integer | 17 (H3, Wan T2V/I2V); 1 (Wan S2V) | Minimum accumulated frames per worker transfer/encoding batch; used only with `preencode_mp4=true` |
+| `preencode_batch_frames` | positive integer | 17 (H3, Wan T2V/I2V); 1 (Wan S2V, Cosmos3-Nano-Sim-Bimanual) | Minimum accumulated frames per worker transfer/encoding batch; used only with `preencode_mp4=true` |
 | `video_codec_options` | object | null | Encoder options passed through to the H.264 encoder, such as `{"preset": "ultrafast", "threads": "0"}` |
 
 With `preencode_mp4` enabled, each committed VAE chunk leaves the accelerator and
@@ -700,13 +700,19 @@ chunk larger than 256 MiB is admitted only when the ring is otherwise empty,
 so supported chunk shapes cannot deadlock.
 
 `preencode_mp4` applies to the complete-MP4 response paths only. The
-`/v1/realtime/video` WebSocket endpoint rejects it, because that path already
-overlaps encoding through its own incremental fragmented-MP4 encoder. Wan also
+`/v1/realtime/video` WebSocket endpoint rejects it in a request and ignores it
+as a deployment default, because that path already overlaps encoding through
+its own incremental fragmented-MP4 encoder. Wan also
 rejects it together with `enable_frame_interpolation`, which needs the decoded
 frames the pre-encoded path no longer materializes.
 
-Support is per model: MiniMax-H3 and Wan 2.2 (T2V, I2V, and S2V) implement it,
-and other models ignore the flag and take the full-decode path.
+Support is per model: MiniMax-H3, Wan 2.2 (T2V, I2V, and S2V), and
+Cosmos3-Nano-Sim-Bimanual implement it, and other models ignore the flag and
+take the full-decode path. Cosmos3-Nano-Sim-Bimanual applies it only to fresh
+full-video requests with guardrails off. Its worker encodes with `fps` and
+`video_codec_options` from the sampling parameters, so with a stage default for
+either, or with `enable_device_postprocess`, the file can differ from the one
+without the flag.
 
 ## Storage
 

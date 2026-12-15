@@ -1734,6 +1734,16 @@ class TestStreamingVideoOutputExtraParams:
         assert excinfo.value.status_code == HTTPStatus.BAD_REQUEST.value
         assert "preencode_mp4" in excinfo.value.detail
 
+    async def test_preencode_mp4_deployment_default_is_dropped(self):
+        defaults = OmniDiffusionSamplingParams(extra_args={"preencode_mp4": True, "flow_shift": 3.0})
+        handler = self._handler()
+        handler._engine_client.default_sampling_params_list = [defaults]
+
+        _, gen_params, _ = await handler._build_prompt_and_sampling_params(VideoGenerationRequest(prompt="p"))
+
+        assert gen_params.extra_args == {"flow_shift": 3.0}
+        assert defaults.extra_args["preencode_mp4"] is True
+
     async def test_other_extra_params_still_reach_the_engine(self):
         request = VideoGenerationRequest(prompt="p", extra_params={"flow_shift": 3.0})
 

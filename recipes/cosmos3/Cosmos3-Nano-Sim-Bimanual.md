@@ -28,6 +28,14 @@ memory to bound GPU VAE history; host video memory grows with rollout length.
 Typed AgiBot tick requests use `robot_action.v2` and carry 8 normalized unified
 rows for each 2-latent-frame chunk.
 
+A fresh full-video request can set `"preencode_mp4": true` in `extra_params`.
+The worker then encodes each decoded chunk into the MP4 while later chunks are
+denoised. The flag is applied only when guardrails are off, so a default
+deployment also needs `--no-guardrails` on the server or `"guardrails": false`
+in `extra_params`. It is not applied to tick requests or to a request that
+continues an existing session. See
+[Output Encoding](../../docs/serving/videos_api.md#output-encoding).
+
 ## Reference images
 
 Pass the original reference image. When height and width are omitted, the
