@@ -557,11 +557,29 @@ This scheduling option does not complete the response or truncate its audio.
 It provides additional compute overlap, whose latency and throughput effects
 must be measured for the actual stage placement.
 
-Both token targets default to unset. Setting `recent_tokens` replaces
+The token targets default to unset. Setting `recent_tokens` replaces
 `recent_messages`; setting `chunk_tokens` replaces `chunk_messages` for batch
 size. Either can be used alone with the other message-count setting. Targets
 must be positive integers. Audio count/byte pressure and visual count pressure
 remain independent triggers, including below `recent_tokens`.
+
+For continuous video, set `visual_tail_tokens` below `recent_tokens` to keep
+a smaller suffix of original frames after compression. For example, with
+`recent_tokens=7680` and `visual_tail_tokens=2048`, passing 2048 alone does
+not start a summary. Once the combined source cost exceeds 7680, Qwen tries
+to compress old images first. This leaves room for incoming frames and
+retains short exchanges verbatim while they fit. A smaller suffix trades
+recent visual detail for fewer compression requests. Audio pressure and
+unfinished dialogue folds retain priority. The newest camera observation
+can exceed the soft target, and a frame blocking a required dialogue fold
+can be summarized earlier. The hard request limits still apply.
+
+With this option, fully summarized timestamped camera observations no longer
+add per-frame placeholders to the foreground prompt or the source count.
+Mixed user questions, decoding failures and partially covered observations
+retain their text and markers. The Session still owns the original records,
+so this does not limit total Session storage. Leaving the option unset keeps
+the original visual target and rendering behavior.
 
 Counting runs in joined CPU workers. Dialogue targets sum the rendered token
 costs of complete original turns, including their chat templates and expanded

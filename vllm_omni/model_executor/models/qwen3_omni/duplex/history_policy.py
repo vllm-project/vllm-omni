@@ -144,6 +144,7 @@ class HistoryLimits:
     recent_messages: int = 8
     chunk_messages: int = 8
     recent_tokens: int | None = field(default=None, kw_only=True)
+    visual_tail_tokens: int | None = field(default=None, kw_only=True)
     chunk_tokens: int | None = field(default=None, kw_only=True)
     summary_tokens: int = 512
     summary_target_tokens: int | None = field(default=None, kw_only=True)
@@ -171,12 +172,23 @@ class HistoryLimits:
                     raise ValueError("history policy visual_summary_repetition_penalty must be finite and positive")
                 continue
             if (
-                name in {"max_context_tokens", "recent_tokens", "chunk_tokens", "summary_target_tokens"}
+                name
+                in {
+                    "max_context_tokens",
+                    "recent_tokens",
+                    "chunk_tokens",
+                    "summary_target_tokens",
+                    "visual_tail_tokens",
+                }
                 and value is None
             ):
                 continue
             if type(value) is not int or value <= 0:
                 raise ValueError(f"history policy {name} must be a positive integer")
+        if self.visual_tail_tokens is not None and (
+            self.recent_tokens is None or self.visual_tail_tokens >= self.recent_tokens
+        ):
+            raise ValueError("history policy visual_tail_tokens requires a larger recent_tokens trigger")
         if self.summary_target_tokens is not None and self.summary_target_tokens >= self.summary_tokens:
             raise ValueError("history policy summary_target_tokens must be below summary_tokens")
 

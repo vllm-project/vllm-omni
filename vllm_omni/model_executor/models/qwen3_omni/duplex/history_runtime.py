@@ -233,8 +233,13 @@ class QwenHistoryRuntime:
         made a previously summarized or omitted image current again.
         """
         messages, audio, seen, images = [], [], set(), []
+        # Once a camera observation is represented by visual memory, charging
+        # its timestamp and placeholder again would eventually evict dialogue.
+        compact_camera = self.limits.visual_tail_tokens is not None and not preserve_images
         for index, message in enumerate(state.history[start:end], start):
-            if for_compression and is_camera_observation(message):
+            if (for_compression or compact_camera) and is_camera_observation(
+                message, require_timestamp=not for_compression
+            ):
                 content = message["content"]
                 image_parts = [i for i, part in enumerate(content) if part.get("type") == "image_url"]
                 if image_parts and all(state.visual.covered_image(index, i) for i in image_parts):
@@ -340,7 +345,7 @@ class QwenHistoryRuntime:
             )
             if group is None and is_current:
                 raise DuplexRuntimeConfigError("Current input contains unavailable audio without a transcript")
-            if group is not None:
+            if group is not None and group.messages:
                 groups.append(group)
         if state.history and last != len(state.history):
             raise ValueError("History policy must preserve the current turn")
@@ -688,7 +693,7 @@ class QwenHistoryRuntime:
                 break
             group = self.group(state, start, end, audio_provider() if audio_provider else ())
             count = 0
-            if group is not None:
+            if group is not None and group.messages:
                 held = {id(audio.encoded): audio.encoded for audio in state.held_audio}
                 held.update((id(value), value) for value in group.audio)
                 can_count = (
@@ -835,7 +840,7 @@ class QwenHistoryRuntime:
         original visual suffix independently, including images beyond a fitted
         dialogue batch. Cache only source references and numeric costs.
         """
-        remaining = self.limits.recent_tokens
+        remaining = self.limits.visual_tail_tokens or self.limits.recent_tokens
         if remaining is None:
             return work.end
         end, seen = work.end, set()
@@ -1196,11 +1201,30 @@ class QwenHistoryRuntime:
             visual_candidate = work
             if work is not None and plan is None and token_targets:
                 work = await self._token_work(state, work, audio_provider)
-            visual_work = self._visual_work(state, work)
+            # A short dialogue batch may end before the first camera frame.
+            # Once triggered, try to reclaim visual tokens before folding the
+            # earlier conversation. Never use the smaller tail as a trigger.
+            prefer_visual = (
+                self.limits.visual_tail_tokens is not None
+                and work is not None
+                and work.previous_partial is None
+                and audio_pressure_cutoff(state, self.limits, self.max_audio) == state.processed
+            )
+            visual_work = self._visual_work(state, visual_candidate if prefer_visual else work)
             if visual_work is not None and visual_candidate is not None:
                 visual_end = await self._recent_visual_end(state, visual_candidate)
                 if visual_end is None:
                     return None
+                if self.limits.visual_tail_tokens is not None and visual_work.source is None:
+                    # A dialogue batch containing an original image must wait
+                    # for visual evidence. Permit progress even if that image
+                    # alone fits the tail. A camera-only request still needs
+                    # its latest observation, even with a tiny soft target.
+                    oldest = visual_work.inputs[visual_work.start].message_index
+                    if work is not None and oldest < work.end:
+                        visual_end = max(visual_end, oldest + 1)
+                    if is_camera_observation(state.history[-1], require_timestamp=True):
+                        visual_end = min(visual_end, len(state.history) - 1)
                 visual_work = self._visual_work(state, replace(visual_candidate, end=visual_end), recent_end=visual_end)
             if visual_work is not None:
                 request = await self._prepare_visual(state, visual_work)
