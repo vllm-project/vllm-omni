@@ -2505,6 +2505,29 @@ stages:
         assert deploy.stages[1].devices == "1"
 
     @pytest.mark.parametrize(
+        ("deploy_name", "platform", "expected_dtype"),
+        [
+            ("step_audio_2.yaml", "cuda", None),
+            ("step_audio_2.yaml", "npu", None),
+            ("step_audio_2_base.yaml", "cuda", None),
+            ("step_audio_2_base.yaml", "npu", None),
+            ("step_audio_2_async_chunk.yaml", "cuda", None),
+            ("step_audio_2_async_chunk.yaml", "npu", None),
+        ],
+    )
+    def test_step_audio2_stage1_platform_dtype(self, monkeypatch, deploy_name: str, platform: str, expected_dtype):
+        from vllm_omni import platforms
+
+        monkeypatch.setattr(platforms.current_omni_platform, "device_name", platform)
+        deploy = _apply_platform_overrides(
+            load_deploy_config(Path(get_deploy_config_path(deploy_name))), platform=platform
+        )
+        pipeline = resolve_pipeline_config("step_audio_2")
+        assert pipeline is not None
+        stage1 = next(stage for stage in merge_pipeline_deploy(pipeline, deploy) if stage.stage_id == 1)
+        assert stage1.yaml_engine_args.get("dtype") == expected_dtype
+
+    @pytest.mark.parametrize(
         ("yaml_name", "platform", "enabled"),
         [
             ("qwen3_omni_moe.yaml", "cuda", True),
@@ -3576,7 +3599,19 @@ class TestPlatformOverrides:
             assert deploy.stages[0].max_num_batched_tokens == 32768
         if profile == "qwen3_omni_moe_h200.yaml":
             assert [stage.devices for stage in deploy.stages] == ["0", "0", "0"]
-            assert [stage.gpu_memory_utilization for stage in deploy.stages[1:]] == [0.22, 0.1]
+            assert [stage.gpu_memory_utilization for stage in deploy.stages[1:]] == [0.22, 0.06]
+
+    def test_qwen3_omni_cuda_four_gpu_replica_layout(self):
+        from vllm_omni.engine.stage_init_utils import compute_replica_layout
+
+        path = get_deploy_config_path("ci/qwen3_omni_moe_multi_replicas_4gpu.yaml")
+        deploy = _apply_platform_overrides(load_deploy_config(path), "cuda")
+        pipeline = resolve_pipeline_config("qwen3_omni_moe", Q3_OMNI_ALL_STAGES_HF_CONFIG)
+        assert isinstance(pipeline, PipelineConfig)
+        stages = [stage.to_omegaconf() for stage in merge_pipeline_deploy(pipeline, deploy)]
+        assert stages[0].runtime.devices == "0"
+        assert stages[2].engine_args.gpu_memory_utilization == 0.1
+        assert compute_replica_layout(stages) == ([1, 3, 3], {1: ["1", "2", "3"], 2: ["1", "2", "3"]})
 
     def test_qwen3_omni_musa_clears_parent_quantization_for_audio_stages(self):
         pipeline = resolve_pipeline_config(
@@ -3845,9 +3880,13 @@ class TestPlatformOverrides:
 
         cuda = _apply_platform_overrides(load_deploy_config(deploy_path), platform="cuda")
         cuda_stages = merge_pipeline_deploy(pipeline, cuda)
-        expected = {"custom_ops": ["+rotary_embedding"]}
-        assert cuda_stages[0].yaml_engine_args["compilation_config"] == expected
-        assert all("compilation_config" not in stage.yaml_engine_args for stage in cuda_stages[1:])
+        thinker, talker, decoder = (stage.yaml_engine_args for stage in cuda_stages)
+        assert thinker["compilation_config"]["custom_ops"] == ["+rotary_embedding"]
+        for args, limit in ((thinker, 1024), (talker, 224)):
+            sizes = args["compilation_config"]["prefill_cudagraph_capture_token_sizes"]
+            assert sizes == sorted(set(sizes))
+            assert sizes[0] == 1 and sizes[-1] == limit
+        assert "compilation_config" not in decoder
 
         for platform in ("cpu", "musa", "npu", "rocm", "xpu"):
             deploy = _apply_platform_overrides(
