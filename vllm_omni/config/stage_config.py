@@ -565,7 +565,6 @@ class StagePipelineConfig:
     extras: dict[str, Any] = field(default_factory=dict)
     # Set by a model whose stage cannot start on the current runner.
     unsupported_runner_reason: str | None = None
-    step_execution_default_steps: int | None = None
 
     def default_worker_cls(self) -> str | None:
         if not self.worker_cls_by_platform:
@@ -2126,7 +2125,6 @@ def merge_pipeline_deploy(
                 hf_config_name=ps.hf_config_name,
                 is_comprehension=ps.owns_tokenizer,
                 sampling_constraints=dict(ps.sampling_constraints),
-                step_execution_default_steps=ps.step_execution_default_steps,
                 yaml_engine_args=engine_args,
                 yaml_runtime=runtime,
                 yaml_extras=extras,
@@ -2160,7 +2158,6 @@ class StageConfig:
     yaml_runtime: dict[str, Any] = field(default_factory=dict)
     yaml_extras: dict[str, Any] = field(default_factory=dict)
     runtime_overrides: dict[str, Any] = field(default_factory=dict)
-    step_execution_default_steps: int | None = None
 
     def to_omegaconf(self) -> Any:
         """TODO(@lishunyang12): remove once engine consumes ResolvedStageConfig directly."""
@@ -2258,12 +2255,5 @@ class StageConfig:
         # Pass through extra YAML fields (default_sampling_params,
         # output_connectors, input_connectors, tts_args, etc.)
         config_dict.update(self.yaml_extras)
-        if self.step_execution_default_steps is not None and (
-            engine_args.get("step_execution") or engine_args.get("streaming_output")
-        ):
-            config_dict["default_sampling_params"] = {
-                "num_inference_steps": self.step_execution_default_steps,
-                **config_dict.get("default_sampling_params", {}),
-            }
 
         return create_config(config_dict)

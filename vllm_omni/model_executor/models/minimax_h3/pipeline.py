@@ -50,7 +50,6 @@ MINIMAX_H3_PIPELINE = PipelineConfig(
             final_output_type="video",
             requires_multimodal_data=False,
             model_arch="MiniMaxH3Pipeline",
-            step_execution_default_steps=50,
             custom_process_input_func=f"{_PROCESSOR}.encoder2diffusion",
             stage_input_payload_keys=("encoder_output",),
             omni_kv_config={"need_recv_cache": False},

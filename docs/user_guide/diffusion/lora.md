@@ -51,7 +51,7 @@ vllm-omni serve "$MODEL" --omni --task-type fl2va \
 To launch the encoder, DiT, and VAE decoder together from a checkout, use
 `minimax_h3_disaggregated_decode.yaml`. Set the partition on each stage and
 scope MXFP8 to the DiT on stage 1. The topology routes the fixed LoRA flags
-to stage 1.
+to stage 1. This example uses a four-step FlashGen adapter.
 
 ```bash
 vllm-omni serve "$MODEL" --omni \
@@ -60,6 +60,7 @@ vllm-omni serve "$MODEL" --omni \
   --lora-application startup-merge \
   --lora-path "$LORA" \
   --lora-scale 1.0 \
+  --default-sampling-params '{"1":{"num_inference_steps":4}}' \
   --stage-overrides '{
     "0":{"task_type":"fl2va"},
     "1":{"task_type":"fl2va","quantization_config":{"transformer":{"method":"mxfp8"}}},
@@ -70,10 +71,9 @@ vllm-omni serve "$MODEL" --omni \
 Requests omit `lora`. Change the fixed adapter or scale by restarting. Native
 FlashGen, LightX2V Turbo, and Pika Flex Turbo keep their task, schedule and
 sampling constraints. Startup rejects a nonzero Turbo adapter whose required
-step count conflicts with the checkpoint's pinned `base_schedule`. Standard
-split deployments leave the request-mode step count unset for native schedules.
-Step execution, including H3 streaming output, uses a 50-step admission default
-unless a step count is configured. Set the adapter's required count when it differs.
+step count conflicts with the checkpoint's pinned `base_schedule`. The standard
+split deployment YAMLs keep their 50-step DiT default. If the adapter requires a
+different count, set it for stage 1 as shown above or in each request.
 
 Pass the published Pika Flex Turbo filename or a directory containing just that file;
 its name selects the partition, step count and flow shifts. PEFT directories use

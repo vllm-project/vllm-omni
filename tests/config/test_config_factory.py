@@ -2203,7 +2203,7 @@ stages:
             assert sampling["num_inference_steps"] == 5
             assert sampling["extra_args"] == {"flow_shift": 6.0, "audio_flow_shift": 3.0}
         else:
-            assert "num_inference_steps" not in sampling
+            assert sampling["num_inference_steps"] == 50
 
         turbo = load_deploy_config(Path(get_deploy_config_path("minimax_h3_disaggregated_turbo.yaml")))
         turbo_stages = merge_pipeline_deploy(pipeline, turbo)
@@ -2344,21 +2344,25 @@ stages:
             assert decoder.lora_path == "/global/adapter"
             assert decoder.lora_scale == 0.75
 
-    def test_minimax_h3_decode_serve_scopes_startup_lora_and_quantization(self, monkeypatch):
+    @pytest.mark.parametrize("steps", [None, 4])
+    def test_minimax_h3_decode_serve_scopes_startup_lora_and_quantization(self, monkeypatch, steps):
         pipeline = OMNI_PIPELINES["minimax_h3_disaggregated_decode"]
         monkeypatch.setattr(StageConfigFactory, "get_pipeline_config", lambda **kwargs: pipeline)
         quantization = {"transformer": {"method": "mxfp8"}}
+        flags = {
+            SERVE_CLI_SCOPE_KEY: True,
+            "lora_application": "startup-merge",
+            "lora_backend": "peft",
+            "lora_path": "/adapter",
+            "lora_scale": 1.0,
+        }
+        if steps is not None:
+            flags["default_sampling_params"] = json.dumps({"1": {"num_inference_steps": steps}})
         config = resolve_omni_config(
             "MiniMaxAI/MiniMax-H3",
             trust_remote_code=False,
             deploy_config_path=get_deploy_config_path("minimax_h3_disaggregated_decode.yaml"),
-            cli_overrides={
-                SERVE_CLI_SCOPE_KEY: True,
-                "lora_application": "startup-merge",
-                "lora_backend": "peft",
-                "lora_path": "/adapter",
-                "lora_scale": 1.0,
-            },
+            cli_overrides=flags,
             stage_overrides=parse_stage_overrides(
                 {
                     "0": {"task_type": "fl2va"},
@@ -2375,57 +2379,14 @@ stages:
             == decoder.diffusion_config.task_type
             == "fl2va"
         )
+        assert dit.model_config.default_sampling_params["num_inference_steps"] == (50 if steps is None else steps)
+        assert dit.model_config.default_sampling_params["seed"] == 42
         assert dit.diffusion_config.lora_application == "startup-merge"
         assert dit.diffusion_config.lora_path == "/adapter"
         assert dit.diffusion_config.quantization_config == quantization
         assert decoder.diffusion_config.lora_application == "runtime"
         assert decoder.diffusion_config.lora_path is None
         assert decoder.diffusion_config.quantization_config is None
-
-    @pytest.mark.parametrize(
-        "deploy_name",
-        [
-            "minimax_h3_disaggregated.yaml",
-            "minimax_h3_disaggregated_decode.yaml",
-            "minimax_h3_disaggregated_16card_agkv2.yaml",
-        ],
-    )
-    @pytest.mark.parametrize(
-        ("step_execution", "streaming_output", "configured_steps", "expected_steps"),
-        [
-            (None, False, None, None),
-            (False, False, 4, 4),
-            (True, False, None, 50),
-            (True, False, 4, 4),
-            (None, True, None, 50),
-            (False, True, None, 50),
-            (None, True, 4, 4),
-        ],
-    )
-    def test_minimax_h3_split_dit_sampling_defaults(
-        self, deploy_name, step_execution, streaming_output, configured_steps, expected_steps
-    ):
-        deploy = load_deploy_config(get_deploy_config_path(deploy_name))
-        pipeline = OMNI_PIPELINES[deploy.pipeline]
-        dit = next(stage for stage in deploy.stages if stage.stage_id == 1)
-        if streaming_output:
-            dit.engine_extras["streaming_output"] = True
-        if configured_steps is not None:
-            dit.default_sampling_params = {"seed": 42, "num_inference_steps": configured_steps}
-        flags = {} if step_execution is None else {"stage_1_step_execution": step_execution}
-
-        legacy, _ = StageConfigFactory._create_legacy_from_registry(pipeline, flags, user_deploy_config=deploy)
-        legacy_dit = legacy[1].to_omegaconf()
-        structured = VllmOmniConfig.from_pipeline_config(pipeline, user_deploy_config=deploy, cli_overrides=flags)
-        structured_dit = structured.stage_by_id(1)
-        legacy_defaults = legacy_dit.default_sampling_params
-        structured_defaults = structured_dit.model_config.default_sampling_params
-
-        assert legacy_dit.engine_args.get("streaming_output", False) is streaming_output
-        assert structured_dit.diffusion_config.streaming_output is streaming_output
-        assert legacy_defaults.get("num_inference_steps") == expected_steps
-        assert structured_defaults.get("num_inference_steps") == expected_steps
-        assert legacy_defaults["seed"] == structured_defaults["seed"] == 42
 
     @pytest.mark.parametrize("stage_id", [0, 1, 2, pytest.param(FRONTEND_ONLY_ID_FILTER, id="none")])
     def test_minimax_h3_startup_lora_requires_dit_stage_for_single_stage_serve(self, stage_id):
