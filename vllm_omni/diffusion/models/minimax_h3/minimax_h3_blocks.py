@@ -208,6 +208,12 @@ class MiniMaxH3Attention(nn.Module):
     vsa_tile_size: int = 64
     vsa_ref_policy: str | None = None
     vsa_ref_keep_rate: float | None = None
+    # Class-level defaults keep folding disabled on instances that bypass
+    # __init__ (e.g., object.__new__ stubs) or return early for StrategyAttention.
+    _allow_laser_weight_fold: bool = False
+    _laser_input_scale_folded: bool = False
+    _laser_fold_checked: bool = False
+    _laser_folded_weight_ptrs: tuple[tuple[int, int], ...] | None = None
 
     def __init__(
         self,
