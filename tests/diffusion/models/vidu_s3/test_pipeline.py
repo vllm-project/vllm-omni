@@ -2672,6 +2672,12 @@ def test_load_vae_selects_parallel_group_for_mini_and_pro(
     assert seen_groups == [sentinel_group if expect_group else None]
 
 
+def test_pipeline_opts_out_of_the_registry_vae_patch_parallel_warning() -> None:
+    # load_vae wires vae_patch_parallel_size into the codec, so the registry must not
+    # warn on every multi-GPU Mini launch that the knob is ignored.
+    assert ViduS3Pipeline.handles_vae_patch_parallel is True
+
+
 @pytest.mark.parametrize("size", [2, 4, 8])
 @pytest.mark.parametrize("pixel_hw", [(384, 688), (512, 512), (768, 1376)])
 def test_vidu_s3_vae_spatial_sharding_matches_single_rank(monkeypatch, size: int, pixel_hw: tuple[int, int]) -> None:

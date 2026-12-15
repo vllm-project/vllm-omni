@@ -279,6 +279,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     dummy_run_num_frames: ClassVar[int] = 0
     support_image_input: ClassVar[bool] = True
     support_audio_input: ClassVar[bool] = True
+    # load_vae wires vae_patch_parallel_size into ViduS3VideoCodec itself, so the
+    # registry must not warn that the knob is ignored.
+    handles_vae_patch_parallel: ClassVar[bool] = True
 
     # Empty: all weights loaded lazily; loader skips the strict check.
     weights_sources: ClassVar[list] = []

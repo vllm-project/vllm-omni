@@ -673,7 +673,9 @@ def initialize_model(
             raise ValueError(
                 "VAE batch parallel decode requires DistributedAutoencoderKL or DistributedAutoencoderKLFlux2"
             )
-        if vae_pp_size > 1 and not is_distributed_vae:
+        # A pipeline that wires vae_patch_parallel_size into its own codec opts out of this warning.
+        handles_vae_pp = getattr(model, "handles_vae_patch_parallel", False)
+        if vae_pp_size > 1 and not is_distributed_vae and not handles_vae_pp:
             logger.warning(
                 "vae_patch_parallel_size=%d is set but VAE patch parallelism is NOT enabled for %s; ignoring.",
                 vae_pp_size,
