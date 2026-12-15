@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
 
-from vllm_omni.config.stage_config import _DEPLOY_DIR, DuplexSessionRuntimeConfig
+from vllm_omni.config.stage_config import _DEPLOY_DIR, _STAGE_OVERRIDE_PATTERN, DuplexSessionRuntimeConfig
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
 from vllm_omni.engine.duplex.config import (
     DuplexCapabilities,
@@ -165,6 +165,7 @@ class DuplexOmniEngine(AsyncOmniEngine):
             or self._client_config
             or kwargs.get("strategy_config")
             or kwargs.get("stage_overrides")
+            or any(value is not None and _STAGE_OVERRIDE_PATTERN.fullmatch(key) for key, value in kwargs.items())
             or any(kwargs.get(key) is not None for stage in defaults["stage_overrides"].values() for key in stage)
             or any(
                 kwargs.get(key) is not None

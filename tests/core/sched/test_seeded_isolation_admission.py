@@ -675,12 +675,38 @@ def test_turn_priority_is_opt_in_stable_and_scoped_to_continuations(enabled):
     assert list(scheduler.kv_holding_waiting) == [requests[i] for i in expected]
 
 
-def test_turn_priority_keeps_fifo_progress_under_continuous_speech():
+def test_turn_priority_keeps_oldest_append_moving_under_continuous_speech():
     listener, reply = _StubRequest("listen"), _StubRequest("reply")
     listener.rank, reply.rank = None, 0
     scheduler = _continuation_scheduler(listener, reply)
     queue = scheduler.kv_holding_waiting
-    for expected in (reply, reply, reply, listener):
+    for expected in [reply] * 15 + [listener]:
         scheduler._prioritize_continuations(1)
         assert queue.pop_request() is expected
         queue.add_request(expected)
+
+
+def test_turn_priority_serves_oldest_after_partial_admission():
+    listener, reply, spoken = (_StubRequest(name) for name in ("listener", "reply", "spoken"))
+    listener.rank, reply.rank, spoken.rank = 2, 0, 1
+    listener.arrival_time, reply.arrival_time, spoken.arrival_time = 1.0, 2.0, 3.0
+    scheduler = _continuation_scheduler(listener, reply, spoken)
+    scheduler._priority_steps = 14
+    queue = scheduler.kv_holding_waiting
+    scheduler._prioritize_continuations(2)
+    assert queue.pop_request() is reply
+    # Only one append fit. The other promoted row is still at the head.
+    assert queue.peek_request() is spoken
+    scheduler._prioritize_continuations(1)
+    assert queue.pop_request() is listener
+    assert queue.pop_request() is spoken
+
+
+@pytest.mark.parametrize(
+    ("priority", "running", "allowance"),
+    [(False, 1, 1), (True, 0, 2), (True, 1, 2), (True, 2, 1), (True, 4, 1)],
+)
+def test_streaming_turns_keep_a_pair_of_appends_alongside_one_decoder(priority, running, allowance):
+    scheduler = _continuation_scheduler(_StubRequest("a"), _StubRequest("b"), enabled=priority)
+    scheduler.running = [_StubRequest(str(i), status=RequestStatus.RUNNING) for i in range(running)]
+    assert scheduler._begin_seeded_isolation().limit == running + allowance

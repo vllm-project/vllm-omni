@@ -1273,9 +1273,15 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         priority = getattr(self._window_policy, "continuation_priority", None)
         if priority is None or self._pause_state != PauseState.UNPAUSED:
             return
-        # Leave at least one in four contested steps in original queue order.
-        if self._priority_steps >= 3:
+        # Give speech a bounded burst to catch up through queued media.
+        # A promoted append that did not fit the previous token budget can
+        # still be at the head. Serve the oldest input explicitly on step 16.
+        if self._priority_steps >= 15:
             self._priority_steps = 0
+            oldest = min(queue, key=lambda request: request.arrival_time)
+            if oldest is not queue.peek_request():
+                queue.remove_requests([oldest])
+                queue.prepend_request(oldest)
             return
         ranked = []
         for request in queue:
@@ -1424,10 +1430,12 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         max_prefill_rows = getattr(self, "_max_prefill_rows", 0)
         if max_prefill_rows and not (seeded_solo or deferred or drain_kv):
             occupied = len(self.running) + parked_streaming_sessions
-            # Let pure prefill steps use the entire budget. Each decoding
-            # row reduces the remaining allowance, but keep at least one
-            # append moving even during a long continuous response.
-            allowance = max(1, max_prefill_rows - len(self.running))
+            # Keep the two-row media batch intact alongside a single
+            # streaming decoder. With several running rows, protect audio
+            # latency while still admitting at least one append.
+            prioritize_turns = getattr(self, "_prioritize_streaming_turns", False)
+            running = len(self.running)
+            allowance = max_prefill_rows if prioritize_turns and running == 1 else max(1, max_prefill_rows - running)
             limit = min(limit, occupied + allowance)
             # A continuous supply of streaming continuations otherwise
             # starves new sessions when only one append fits per step.
@@ -1445,7 +1453,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 if self._prefer_new_stream:
                     original_wait_queues = self.waiting, self.kv_holding_waiting
                     self.kv_holding_waiting = create_request_queue(self.policy)
-            if getattr(self, "_prioritize_streaming_turns", False):
+            if prioritize_turns:
                 self._prioritize_continuations(limit - occupied)
         async_chunk_transport = self._async_chunk_transport_enabled()
         reserved_running_slots = self._get_async_chunk_reserved_running_slots() if async_chunk_transport else 0

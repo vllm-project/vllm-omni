@@ -1822,10 +1822,20 @@ free it sets the frontend and all three stages to 64 sessions and
 enables incremental audio features and BF16 camera packing. It keeps
 the checkpoint weight precision. Smaller devices and failed memory
 queries retain 16 sessions and 8 GiB of Thinker KV. Derived deploy
-files, distributed stages, explicit stage or strategy overrides,
+files, distributed stages, explicit stage overrides (including SDK
+`stage_<id>_*` arguments), strategy overrides,
 custom parallelism and explicit `max_num_seqs` or `gpu_memory_utilization`
 bypass the automatic selection. On a single host,
 `--duplex-collect-stats` enables the session statistics used for busy RTF.
+
+For a single FP8-capable CUDA GPU with at least 80 GiB free,
+`--deploy-config vllm_omni/deploy/minicpmo_4_5_duplex_c64.yaml` explicitly
+selects 64 sessions. This profile uses online FP8 for the Thinker language
+projections and enables SigLIP SDPA and fused vision layers. The KV cache,
+token embeddings and language head retain the checkpoint precision.
+Talker and Code2Wav use the standard CUDA settings. The explicit profile
+bypasses automatic memory sizing. Check free memory, scene recognition
+and speech quality on your workload before using it.
 
 For Omni-DuplexEval video at one frame per second the 64-session setting
 reserves 26 GiB for Thinker KV. The admission limit and `max_num_seqs` alone
@@ -1833,18 +1843,28 @@ do not guarantee space for all active histories. Duplex sessions retain KV
 between appends. Check the stage-0 KV utilization, running requests and
 capacity waiters together when sizing the pool for a different workload.
 
-At 64 sessions the scheduler limits new rows to two per Thinker step with
-`ar_max_prefill_rows_per_step`. Each running row reduces the allowance
-by one, with a floor of one append. Parked sessions keep their slots
-without consuming the prefill budget. With a row limit, the scheduler
-alternates resumable new streams with KV holders below 80% KV usage
-to prevent starvation. The 256-token budget covers two standard 1 FPS
-appends. Longer prompts may require multiple prefill steps.
+At 64 sessions the Thinker admits up to two new appends per step
+with zero or one running row, and one append with two or more running
+rows. This keeps camera and audio batching available alongside a single
+decoder. The 320-token budget accommodates two typical first appends
+including their session prefixes. Longer prompts can still span steps.
+Parked sessions keep their slots without consuming the prefill budget.
+The scheduler alternates resumable new streams with KV holders below
+80% KV usage to prevent starvation.
 
-With `ar_prioritize_streaming_turns`, the Thinker serves active replies
-first, followed by queued speech. Among quiet inputs it chooses the
-oldest pending append, including the last frame of a committed clip.
-Every fourth contested step retains FIFO order.
+With `ar_prioritize_streaming_turns`, active replies come first, followed
+by the shortest queued path to speech. The policy reads the current
+append and up to 64 already received updates, stopping at a stream
+boundary. Quiet inputs are ranked by arrival time. Every sixteenth
+contested step gives the oldest append the first slot, even if a
+previously promoted row could not fit in the previous step. Listeners
+can wait longer under sustained speech. No input is dropped or
+reordered within a session.
+
+The incremental audio frontend skips the Fourier transform and mel
+projection when the entire undithered sample buffer is zero. Both
+normalization modes produce the same constant features. Any nonzero
+sample in the window restores normal feature extraction.
 
 With a positive `duplex_vision_cpu_prefetch_batches`, a CUDA Thinker with BF16 input packing
 and a supported processor can decode and pack incoming frames on CPU before

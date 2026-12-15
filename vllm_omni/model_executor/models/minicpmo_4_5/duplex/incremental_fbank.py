@@ -102,6 +102,13 @@ class _IncrementalFbankMixin:
             fe.set_spac_log_norm(log_floor_db=-10)
         else:
             fe.set_spac_log_norm(dynamic_range_db=8)
+        # An entirely silent window has zero STFT power. Both floor modes
+        # leave log10(1e-10) at -10, which normalizes to (-10 + 4) / 4.
+        # Check the full buffer, not the last chunk or a VAD decision.
+        if not np.any(buffer):
+            self._ifb_valid = 0
+            shape = (1, fe.mel_filters.shape[1], len(buffer) // fe.hop_length)
+            return torch.from_numpy(np.full(shape, -1.5, dtype=np.float32))
         return _log_mel(self._ifb_update_power(buffer, fe), self._ifb_mel_filters, fe)
 
     def _ifb_update_power(self, buffer: np.ndarray, fe: Any) -> torch.Tensor:

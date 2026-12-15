@@ -178,7 +178,8 @@ platforms:
       stage_overrides:
         "0":
           kv_cache_memory_bytes: 27917287424
-          max_num_batched_tokens: 256
+          # Let two first appends include their session prefixes in the same step.
+          max_num_batched_tokens: 320
           async_scheduling: false
           additional_config:
             generation_min_batch_size: 1

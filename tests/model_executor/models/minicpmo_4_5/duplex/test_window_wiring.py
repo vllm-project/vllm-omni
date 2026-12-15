@@ -1558,7 +1558,9 @@ def test_continuation_priority_only_reads_received_speech_in_order():
     assert rank(request) == (1, 2)
     assert request.streaming_queue == [silent, spoken, None]
     assert rank(spoken) == (1, 0)
-    request.streaming_queue = [silent] * 32 + [spoken]
+    request.streaming_queue = [silent] * 63 + [spoken]
+    assert rank(request) == (1, 64)
+    request.streaming_queue = [silent] * 64 + [spoken]
     assert rank(request) == (2, 10.0)
     silent.arrival_time = 9.5
     assert rank(silent) == (2, 9.5)

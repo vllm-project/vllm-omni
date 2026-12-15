@@ -900,7 +900,7 @@ class MiniCPMO45SchedulerWindowPolicy:
         # Limit work per scheduler tick even if a peer has sent a very long
         # backlog. Only read speech flags, never decode audio in the scheduler.
         pending = getattr(request, "streaming_queue", None) or ()
-        for distance, update in enumerate(chain((request,), islice(pending, 32))):
+        for distance, update in enumerate(chain((request,), islice(pending, 64))):
             info = getattr(update, "model_intermediate_buffer", None)
             duplex = info.get("duplex") if isinstance(info, dict) else None
             if not isinstance(duplex, dict) or not duplex.get("data_plane"):
