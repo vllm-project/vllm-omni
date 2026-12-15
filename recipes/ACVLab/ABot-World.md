@@ -85,10 +85,10 @@ are not included in the per-session persistent-state figure.
 
 The built-in `fantasydecoder` backend accepts the same normalized Wan2.2
 latents as the DiT produces. The Wan encoder still handles the input image.
-To use it in the LF stepwise command above, put the Iris weights at
-`FantasyDecoder/model.pt` inside the LF checkpoint directory and pass
-`--model-config '{"abot_vae":"fantasydecoder"}'`. The LF stepwise pipeline loads the decoder directly from these weights. Full Iris generation has additional conditioning
-and a different first-frame schedule.
+Put the released weights at `FantasyDecoder/model.pt` inside either the
+`ABot-World-0-5B-LF` or `ABot-World-0-5-5B-Iris` checkpoint directory and pass
+`--model-config '{"abot_vae":"fantasydecoder"}'` to use the built-in decoder
+without importing the external `abot_world` package.
 
 From the Omni source root, install the local package in the project's CUDA
 environment and download the released FantasyDecoder and Wan checkpoints.
@@ -495,7 +495,7 @@ by the existing Buildkite `tests/diffusion -m 'core_model and cpu'` sweep.
 ## Current limitations
 
 - Only the `ABot-World-0-5B-LF` and `ABot-World-0-5-5B-Iris` causal student
-  checkpoints are supported; the Iris-BiT teacher and FantasyDecoder are not.
+  checkpoints are supported; the Iris-BiT teacher is not.
 - Mid-generation prompt, skill and text-action updates need an Iris
   checkpoint; ABot-World-0 takes camera keys only.
 - AR-Diffusion stages require one replica.

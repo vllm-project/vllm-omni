@@ -62,6 +62,10 @@ class FlashDecoderConfig:
             raise ValueError("Invalid temporal chunk size or trim")
         if self.window_frames < 1:
             raise ValueError("window_frames must be positive")
+        if self.mlp_ratio <= 0 or int(self.dim * self.mlp_ratio) < 1:
+            raise ValueError("mlp_ratio must yield a positive hidden dimension")
+        if self.rope_theta <= 0:
+            raise ValueError("rope_theta must be positive")
 
     @property
     def head_dim(self) -> int:
@@ -71,7 +75,7 @@ class FlashDecoderConfig:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, values: dict[str, Any]) -> FlashDecoderConfig:
+    def from_dict(cls, values: Mapping[str, Any]) -> FlashDecoderConfig:
         """Read inference settings from checkpoint model configuration."""
         return cls(**{field.name: values[field.name] for field in fields(cls) if field.name in values})
 
@@ -476,9 +480,10 @@ class FantasyStreamingDecoder(nn.Module):
         training = config.get("training", {})
         if not isinstance(training, Mapping):
             raise ValueError("Expected a mapping for config.training")
-        self.group_size = int(training.get("latent_chunk_size", 1))
-        if self.group_size < 1:
-            raise ValueError("latent_chunk_size must be positive")
+        raw_chunk_size = training.get("latent_chunk_size", 1)
+        if isinstance(raw_chunk_size, bool) or not isinstance(raw_chunk_size, int) or raw_chunk_size < 1:
+            raise ValueError("latent_chunk_size must be a positive integer")
+        self.group_size = raw_chunk_size
         self.causal = bool(training.get("latent_chunk_causal", False))
         self.decoder = FlashDecoder(cfg)
         self.decoder.load_state_dict(payload["model"], strict=True)
@@ -535,11 +540,24 @@ class FantasyStreamingDecoder(nn.Module):
                 raise ValueError("Invalid FantasyDecoder layer cache count.")
             layers = [LayerCache(*state.feat_map[idx : idx + 4]) for idx in range(0, len(state.feat_map), 4)]
             for layer in layers:
-                required = (layer.key, layer.value, layer.positions)
-                if self.causal or layer.groups is not None:
-                    required += (layer.groups,)
+                required = (layer.key, layer.value, layer.positions, layer.groups)
                 if any(not torch.is_tensor(tensor) or not tensor.numel() for tensor in required):
                     raise ValueError("Incomplete FantasyDecoder layer cache.")
+                if any(tensor.device != parameter.device for tensor in required):
+                    raise ValueError("FantasyDecoder layer cache device mismatch.")
+                if layer.key.dtype != parameter.dtype or layer.value.dtype != parameter.dtype:
+                    raise ValueError("FantasyDecoder layer cache dtype mismatch.")
+                if (
+                    layer.key.ndim != 4
+                    or layer.value.shape != layer.key.shape
+                    or layer.key.shape[0] != 1
+                    or layer.key.shape[1] != cfg.num_kv_heads
+                    or layer.key.shape[3] != cfg.head_dim
+                    or layer.positions.shape != (layer.key.shape[2], 3)
+                    or layer.groups is None
+                    or layer.groups.shape != (layer.key.shape[2],)
+                ):
+                    raise ValueError("Invalid FantasyDecoder layer cache shape.")
             cache.backbone = layers[: cfg.depth]
             cache.refinement = layers[cfg.depth :]
             cache.latent_frames_seen = state.frames_decoded
@@ -547,7 +565,7 @@ class FantasyStreamingDecoder(nn.Module):
         context = (
             torch.autocast(latent.device.type, dtype=parameter.dtype)
             if latent.device.type != "cpu"
-            and torch.amp.autocast_mode.is_autocast_available(latent.device.type)
+            and torch.amp.is_autocast_available(latent.device.type)
             and parameter.dtype in (torch.float16, torch.bfloat16)
             else nullcontext()
         )
@@ -555,7 +573,7 @@ class FantasyStreamingDecoder(nn.Module):
             for group in latent.to(dtype=parameter.dtype).split(self.group_size, dim=2):
                 pixels, cache = self.decoder.stream_chunk(group, cache, causal_within_chunk=self.causal)
                 outputs.append(pixels)
-        frames = torch.cat(outputs, dim=1).float().clamp_(-1, 1).transpose(1, 2)
+        frames = torch.cat(outputs, dim=1).float().clamp_(-1, 1).transpose(1, 2).contiguous()
         state.feat_map = [
             tensor
             for layer in (*cache.backbone, *cache.refinement)

@@ -150,13 +150,41 @@ def test_invalid_cache_length(decoder, length):
         decoder.decode_chunk(z, state)
 
 
-@pytest.mark.parametrize("slot", [0, 1, 2, 4, 5, 6])
+@pytest.mark.parametrize("slot", [0, 1, 2, 3, 4, 5, 6, 7])
 def test_missing_cache_tensor(decoder, slot):
     state = decoder.new_decode_state("a")
     z = torch.zeros(1, 48, 3, 2, 2)
     decoder.decode_chunk(z, state)
     state.feat_map[slot] = None
     with pytest.raises(ValueError, match="Incomplete"):
+        decoder.decode_chunk(z, state)
+
+
+def test_invalid_cache_device_dtype_and_shape(decoder):
+    z = torch.zeros(1, 48, 3, 2, 2)
+
+    state = decoder.new_decode_state("wrong-device")
+    decoder.decode_chunk(z, state)
+    state.feat_map[0] = state.feat_map[0].to("meta")
+    with pytest.raises(ValueError, match="device"):
+        decoder.decode_chunk(z, state)
+
+    state = decoder.new_decode_state("wrong-dtype")
+    decoder.decode_chunk(z, state)
+    state.feat_map[0] = state.feat_map[0].to(torch.bfloat16)
+    with pytest.raises(ValueError, match="dtype"):
+        decoder.decode_chunk(z, state)
+
+    state = decoder.new_decode_state("wrong-kv-shape")
+    decoder.decode_chunk(z, state)
+    state.feat_map[0] = state.feat_map[0][..., :4]
+    with pytest.raises(ValueError, match="shape"):
+        decoder.decode_chunk(z, state)
+
+    state = decoder.new_decode_state("wrong-positions-shape")
+    decoder.decode_chunk(z, state)
+    state.feat_map[2] = state.feat_map[2][:1]
+    with pytest.raises(ValueError, match="shape"):
         decoder.decode_chunk(z, state)
 
 
@@ -167,6 +195,7 @@ def test_decode_emits_partial_group_within_call(decoder):
     sequential = decoder.new_decode_state("sequential")
     expected = torch.cat([decoder.decode_chunk(block, sequential) for block in z.split(3, dim=2)], dim=2)
     assert video.shape == (1, 3, 13, 16, 16)
+    assert video.is_contiguous()
     torch.testing.assert_close(video, expected)
     assert state.frames_decoded == 4 and state.chunks_decoded == 1
 
@@ -267,8 +296,9 @@ def test_benchmark_wan_preprocessing_retains_captured_dtype(monkeypatch, tmp_pat
         "wan", args, torch.bfloat16, torch.device("cpu"), (2, 3), latent_dtype=z_fp32.dtype
     )
     assert budget is None
-    decode, _ = start()
+    decode, _, release = start()
     decode(z_fp32)
+    release()
     assert len(received) == 1
     assert received[0].dtype == torch.bfloat16
     assert torch.equal(received[0], expected_input)
@@ -287,12 +317,19 @@ def test_invalid_layout(tmp_path, tiny_weights, overrides):
         FantasyStreamingDecoder(path, torch.float32)
 
 
-def test_invalid_chunk_size(tmp_path, tiny_weights):
+@pytest.mark.parametrize("bad_chunk_size", [0, -1, None, True])
+def test_invalid_chunk_size(tmp_path, tiny_weights, bad_chunk_size):
     config, weights = tiny_weights
     path = tmp_path / "model.pt"
-    torch.save({"config": {**config, "training": {"latent_chunk_size": 0}}, "model": weights}, path)
+    torch.save({"config": {**config, "training": {"latent_chunk_size": bad_chunk_size}}, "model": weights}, path)
     with pytest.raises(ValueError, match="latent_chunk_size"):
         FantasyStreamingDecoder(str(path), torch.float32)
+
+
+@pytest.mark.parametrize("overrides", [{"mlp_ratio": 0.0}, {"mlp_ratio": -1.0}, {"rope_theta": 0.0}])
+def test_invalid_config_hyperparameters(overrides):
+    with pytest.raises(ValueError):
+        FlashDecoderConfig(dim=32, depth=1, refinement_depth=1, num_heads=2, num_kv_heads=1, **overrides)
 
 
 def test_fantasydecoder_upstream_parity(tmp_path, tiny_weights):

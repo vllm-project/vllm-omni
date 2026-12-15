@@ -117,7 +117,7 @@ def load_decoder(name, args, dtype, device, latent_hw, *, latent_dtype=None):
             def decode(z):
                 return model.decode_to_pixel(z.to(dtype=dtype).transpose(1, 2), use_cache=True).transpose(1, 2)
 
-            return decode, None
+            return decode, None, model.reset_streaming_state
 
         return start, None
 
@@ -138,7 +138,7 @@ def load_decoder(name, args, dtype, device, latent_hw, *, latent_dtype=None):
 
         def start():
             state = decoder.new_decode_state("benchmark")
-            return (lambda z: decoder.decode_chunk(prepare_wan_chunk(z, stats, dtype), state)), state
+            return (lambda z: decoder.decode_chunk(prepare_wan_chunk(z, stats, dtype), state)), state, state.release
 
         return start, None
 
@@ -148,14 +148,14 @@ def load_decoder(name, args, dtype, device, latent_hw, *, latent_dtype=None):
 
     def start():
         state = decoder.new_decode_state("benchmark")
-        return (lambda z: decoder.decode_chunk(z.to(dtype=dtype), state)), state
+        return (lambda z: decoder.decode_chunk(z.to(dtype=dtype), state)), state, state.release
 
     return start, decoder.persistent_state_bytes(*latent_hw, dtype)
 
 
 def measure(start, chunks, repeats):
     """Measure warm decode with weights and input resident, including them in allocator peaks."""
-    decode, state = start()
+    decode, state, release = start()
     state_bytes = []
     reference = []
     for i, z in enumerate(chunks):
@@ -169,19 +169,21 @@ def measure(start, chunks, repeats):
         reference.append(pixels)
         if state is not None:
             state_bytes.append(state.nbytes())
-    del decode, state
+    release()
+    del decode, state, release
     torch.accelerator.reset_peak_memory_stats()
 
     durations = []
     for _ in range(repeats):
-        decode, state = start()
+        decode, state, release = start()
         torch.accelerator.synchronize()
         begin = time.perf_counter()
         for z in chunks:
             decode(z)
         torch.accelerator.synchronize()
         durations.append(time.perf_counter() - begin)
-        del decode, state
+        release()
+        del decode, state, release
     frames = sum(group.shape[2] for group in reference)
     return reference, {
         "frames": frames,
@@ -252,6 +254,7 @@ def run(args):
         "gpu": current_omni_platform.get_device_name(torch.accelerator.current_device_index()),
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
+        "hip": torch.version.hip,
         "latent_shape": list(z.shape),
         "arrival_sizes": arrivals,
         "latent_groups": internal_groups(arrivals, group_size),
