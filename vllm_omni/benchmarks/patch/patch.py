@@ -3335,6 +3335,7 @@ async def async_request_openai_audio_speech(
     capture_wer_pcm = _seed_tts_capture_pcm_for_wer() and getattr(request_func_input, "seed_tts_row", False)
     pcm_capture = bytearray() if capture_wer_pcm else None
     audio_dump = bytearray() if audio_save_dir else None
+    audio_dump_overflow = False
     wav_accounting: _StreamingRiffAccountant | None = None
     _WAV_PROBE_BYTES = 12
     wav_prefix = bytearray()
@@ -3358,8 +3359,18 @@ async def async_request_openai_audio_speech(
                     total_pcm_bytes += len(chunk)
                     chunk_arrival_times_s.append(timestamp - st)
                     chunk_sizes.append(len(chunk))
-                    if audio_dump is not None:
-                        audio_dump.extend(chunk)
+                    if audio_dump is not None and not audio_dump_overflow:
+                        if len(audio_dump) + len(chunk) > _BENCH_AUDIO_PENDING_BYTE_CAP:
+                            audio_dump_overflow = True
+                            logger.warning(
+                                "Streamed PCM capture dropped: %d bytes at the %d byte cap (disk I/O "
+                                "lagging synthesis); request %s audio is not exported, metrics unaffected",
+                                len(audio_dump),
+                                _BENCH_AUDIO_PENDING_BYTE_CAP,
+                                getattr(request_func_input, "request_id", None),
+                            )
+                        else:
+                            audio_dump.extend(chunk)
                     if not wav_format_decided:
                         wav_prefix.extend(chunk)
                         if len(wav_prefix) >= _WAV_PROBE_BYTES:
@@ -3483,7 +3494,7 @@ async def async_request_openai_audio_speech(
                     except Exception as ex:
                         logger.warning("Seed-TTS WER PCM normalization failed: %s", ex)
                         output.tts_output_pcm_bytes = bytes(pcm_capture)
-                if audio_dump is not None:
+                if audio_dump is not None and not audio_dump_overflow:
                     _schedule_streamed_pcm_save(
                         audio_save_dir,
                         bytes(audio_dump),

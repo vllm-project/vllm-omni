@@ -1599,6 +1599,72 @@ async def test_export_off_rejects_header_only_and_partial_frame_streams(mocker: 
 
 
 @pytest.mark.asyncio
+async def test_stream_crossing_the_capture_cap_keeps_metrics_and_skips_export(
+    mocker: MockerFixture, monkeypatch, tmp_path, caplog
+):
+    from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
+
+    monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
+    patch._BENCH_AUDIO_SAVE_INDEX = count(1)
+    patch._BENCH_AUDIO_RUN_DIRS.clear()
+    monkeypatch.setattr(patch, "_BENCH_AUDIO_PENDING_BYTE_CAP", 1024)
+    header = bytearray(_create_wav_header(48000, 1, 16))
+    header[40:44] = (0xFFFFFFFF).to_bytes(4, "little")
+    stream = bytes(header) + _pcm_s16le_sine(0.5, 0.25)
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="capture cap check",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+        request_id="req-over-cap",
+    )
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(
+        return_value=MockResponse(200, [stream[:100], stream[100:24060], stream[24060:]])
+    )
+    with caplog.at_level("WARNING"):
+        out = await async_request_openai_audio_speech(request_input, mock_session)
+    assert out.success is True
+    assert out.audio_frames == 12000
+    assert out.audio_duration == pytest.approx(0.25)
+    await patch._await_pending_audio_saves()
+    assert patch._BENCH_AUDIO_PENDING_BYTES == 0
+    assert list(Path(tmp_path).glob("**/*.wav")) == []
+    assert "req-over-cap" in caplog.text
+    assert "not exported" in caplog.text
+
+
+def test_streaming_riff_walk_matches_the_buffered_walk():
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(48000)
+        wav_file.writeframes(_pcm_s16le_sine(0.5, 0.25))
+    clean = buf.getvalue()
+    info_payload = b"INFOIART" + b"vLLM-Omni replay"
+    assert len(info_payload) % 2 == 0
+    metadata = clean + b"LIST" + len(info_payload).to_bytes(4, "little") + info_payload
+    metadata = metadata[:4] + (len(metadata) - 8).to_bytes(4, "little") + metadata[8:]
+    placeholder = bytearray(clean[:44])
+    placeholder[40:44] = (0xFFFFFFFF).to_bytes(4, "little")
+    placeholder = bytes(placeholder) + clean[44:] + metadata[44:]
+    fixtures = (
+        ("finalized", clean),
+        ("finalized-with-metadata", metadata),
+        ("streaming-placeholder-with-metadata", placeholder),
+        ("truncated-finalized", clean[:49]),
+    )
+    for name, stream in fixtures:
+        accountant = patch._StreamingRiffAccountant()
+        accountant.feed(stream)
+        payload = patch._wav_data_payload(stream)
+        assert accountant.data_bytes == (len(payload) if payload is not None else 0), name
+
+
+@pytest.mark.asyncio
 async def test_pending_save_queue_is_bounded_with_explicit_overflow(monkeypatch, tmp_path, caplog):
     monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
     patch._BENCH_AUDIO_SAVE_INDEX = count(1)
