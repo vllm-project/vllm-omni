@@ -548,7 +548,16 @@ class MiniMaxH3ImagePipeline(
         self.text_encoder.cudnn_sdp = cudnn_sdp
         self.vae = MiniMaxH3ImageVAE.from_pretrained(root / "vae").to(self.device)
         self.vae.decode_tile_batch_size = decode_batch_size
-        if self._vae_group is not None and decode_batch_size > 1:
+        tile_streams = additional.get("npu_vae_tile_streams", 1)
+        multistream_decode = (
+            type(tile_streams) is int
+            and tile_streams > 1
+            and current_omni_platform.is_npu()
+            and additional.get("npu_vae_tile_graph", True)
+            and od_config.enable_cuda_graph_decode
+            and not od_config.enforce_eager
+        )
+        if self._vae_group is not None and (decode_batch_size > 1 or multistream_decode):
             self.vae.tile_error_group = _dit_cpu_rank_world()[0]
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=od_config.enable_diffusion_pipeline_profiler
