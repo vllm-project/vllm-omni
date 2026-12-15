@@ -19,6 +19,7 @@ import PIL.Image
 import torch
 import torch.nn.functional as F
 from diffusers.pipelines.wan.pipeline_wan import prompt_clean
+from diffusers.utils.torch_utils import randn_tensor
 from torch import nn
 from transformers import AutoTokenizer, UMT5EncoderModel
 
@@ -162,6 +163,8 @@ class MatrixGame3I2VPipeline(nn.Module, SupportImageInput, SupportsComponentDisc
             raise ValueError("Matrix-Game 3.0 requires one image in multi_modal_data.image.")
 
         sampling = req.sampling_params
+        if sampling.num_outputs_per_prompt != 1:
+            raise ValueError(f"Matrix-Game 3.0 generates one video per request, got {sampling.num_outputs_per_prompt}.")
         height, width = sampling.height or 704, sampling.width or 1280
         if height % 32 or width % 32:
             raise ValueError(f"height and width must be multiples of 32, got {height}x{width}.")
@@ -180,7 +183,7 @@ class MatrixGame3I2VPipeline(nn.Module, SupportImageInput, SupportsComponentDisc
             )
         default_guidance = 1.0 if self.distilled else 5.0
         guidance_scale = sampling.guidance_scale if sampling.guidance_scale_provided else default_guidance
-        generator = sampling.generator
+        generator = req.collate_request_generators(1, None)
         if generator is None:
             generator = torch.Generator(device=self.device)
             generator.seed()
@@ -217,7 +220,7 @@ class MatrixGame3I2VPipeline(nn.Module, SupportImageInput, SupportsComponentDisc
         num_inference_steps: int,
         guidance_scale: float,
         flow_shift: float,
-        generator: torch.Generator,
+        generator: torch.Generator | list[torch.Generator],
     ) -> torch.Tensor:
         """Return the normalized latents of the whole video: [1, 48, 1 + (num_frames - 1) // 4, H/16, W/16]."""
         dtype = self.transformer.dtype
@@ -276,7 +279,7 @@ class MatrixGame3I2VPipeline(nn.Module, SupportImageInput, SupportsComponentDisc
 
                 scheduler = FlowUniPCMultistepScheduler()
                 scheduler.set_timesteps(num_inference_steps, device=device, shift=flow_shift)
-                noise = torch.randn(
+                noise = randn_tensor(
                     (1, 48, lat_end - lat_start, lat_h, lat_w), generator=generator, device=device, dtype=dtype
                 )
                 fixed = reinjected.shape[2]
