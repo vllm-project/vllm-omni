@@ -67,19 +67,25 @@ DLO_ARGS = [
     "--diffusion-offload-config",
     '{"mode":"layer","components":["dit","text_encoder"]}',
 ]
-DLO_CUDA_SERVER = OmniServerParams(model=MODEL, server_args=DLO_ARGS, startup_timeout=1200)
+DLO_CUDA_SERVER = OmniServerParams(model=MODEL, server_args=DLO_ARGS, init_timeout=1800)
+# MI300-class GPUs hold the whole model (about 116 GiB), and layerwise offload of
+# the DiT and text encoder exceeds the 150 GiB host memory of the one-GPU CI pod.
+RESIDENT_ROCM_SERVER = OmniServerParams(model=MODEL, server_args=["--num-gpus", "1"], init_timeout=1800)
 DLO_NPU_SERVER = OmniServerParams(
     model=MODEL,
     server_args=[*DLO_ARGS, "--enforce-eager"],
-    # A3 READY build #13301 spent 858 s loading weights before offload setup.
-    init_timeout=1200,
-    startup_timeout=1500,
+    init_timeout=1800,
 )
 DLO_CASES = [
     pytest.param(
         DLO_CUDA_SERVER,
         id="single-gpu-dlo",
         marks=[pytest.mark.core_model, *hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=1)],
+    ),
+    pytest.param(
+        RESIDENT_ROCM_SERVER,
+        id="single-mi325-resident",
+        marks=[pytest.mark.core_model, *hardware_marks(res={"rocm": "MI325"}, num_cards=1)],
     ),
     pytest.param(
         DLO_NPU_SERVER,
@@ -93,10 +99,10 @@ TP2_CASE = pytest.param(
     OmniServerParams(
         model=MODEL,
         server_args=["--num-gpus", "2", "--tensor-parallel-size", "2", "--text-encoder-tp-size", "2"],
-        startup_timeout=1200,
+        init_timeout=1800,
     ),
     id="two-h100-tp2",
-    marks=[pytest.mark.advanced_model, *hardware_marks(res={"cuda": "H100"}, num_cards=2)],
+    marks=[pytest.mark.advanced_model, *hardware_marks(res={"cuda": "H100", "rocm": "MI325"}, num_cards=2)],
 )
 
 
@@ -146,6 +152,11 @@ def test_image_edit(omni_server, online_client, tmp_path):
             DLO_CUDA_SERVER,
             id="single-gpu-dlo",
             marks=hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=1),
+        ),
+        pytest.param(
+            RESIDENT_ROCM_SERVER,
+            id="single-mi325-resident",
+            marks=hardware_marks(res={"rocm": "MI325"}, num_cards=1),
         ),
         pytest.param(
             DLO_NPU_SERVER,
