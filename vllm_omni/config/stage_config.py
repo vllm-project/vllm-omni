@@ -1627,6 +1627,7 @@ def _apply_platform_overrides(
     if platform_section is not None and "model_runner" in platform_section:
         _warn_retired_model_runner(f"platforms.{platform}")
     platform_stages = platform_section.get("stages", []) if platform_section else []
+    lingbot_profile_start = len(platform_stages)
     if deploy.pipeline == "lingbot_world" and deploy.platforms:
         from vllm_omni.config.lingbot_world import declares_topology, rejects_fast_path, select_profile
 
@@ -1642,11 +1643,16 @@ def _apply_platform_overrides(
         ]
     base_by_id = {s.stage_id: s for s in deploy.stages}
 
-    for ps in platform_stages:
+    for index, ps in enumerate(platform_stages):
         base = base_by_id.get(ps["stage_id"])
         if base is None:
             continue
         po = _extract_platform_overrides(ps)
+        if index >= lingbot_profile_start:
+            inherited_model = base.engine_extras.get("model_config")
+            profile_model = po.overrides.get("model_config")
+            if isinstance(inherited_model, dict) and isinstance(profile_model, dict):
+                po.overrides["model_config"] = _get_recursively_merged_dict(inherited_model, profile_model)
         _validate_gpu_memory_utilization_mapping(po.overrides.get("gpu_memory_utilization"), stage_id=base.stage_id)
         resolved_defaults = _resolve_platform_engine_defaults(base.engine_extras, po.overrides)
         if po.devices is not None:
