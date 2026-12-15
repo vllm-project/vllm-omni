@@ -777,17 +777,18 @@ When the server falls more than one input period behind, the appends that arrive
 that start forward, so all of these read short by whole periods (a 2.3 s reply on 1 s units reads 0.3 s).
 `duplex_stats_ttfp_ms` starts at the speak-open chunk instead (RFC #8283, origin 2), when the server took up that
 chunk's append, so unlike the server key it also counts the plugin's prompt preparation for that chunk. It needs
-`collect_stats` and the response's own turn to be final, and it is omitted for a turn bound to more than one
-response. The speak-open chunk may sit in an earlier turn of the stats: a chunk joins the turn that was open when
-its append arrived, which under backlog is the previous one. So the key can be present on a row whose
-`duplex_busy_rtf` is withheld for missing stage work. A turn drops spans that arrive after it is final and counts
-them in `late_spans`; when such a turn has chunks after its last last-stage work that were submitted before the
-candidate chunk and after the last chunk that worked for earlier audio, the speak-open chunk's work may be among
-the dropped spans, so the key is withheld rather than started later. `num_duplex_stats_ttfp_ms_samples` against
-`num_duplex_response_ttfp_ms_samples` shows how many responses lack the key for any of the reasons above. It
-assumes the last stage works only while the model speaks, as on MiniCPM-o 4.5; on a pipeline whose last stage runs
-on every chunk it would count listening time. OmniInteract
-and Omni-DuplexEval report it; the Seed-TTS per-turn stats do not.
+`collect_stats` and the response's own turn to be final, and it is omitted for a turn bound to more than one response
+and for a response listed in more than one turn. Only turns of the response's own epoch are searched. The speak-open
+chunk may sit in an earlier turn of the stats: a chunk joins the turn that was open when its append arrived, which under
+backlog is the previous one. So the key can be present on a row whose `duplex_busy_rtf` is withheld for missing stage
+work. A turn drops spans that arrive after it is final and counts them in `late_spans`; when such a turn has chunks
+after its last last-stage work that were submitted before the candidate chunk and after the last chunk that worked for
+earlier audio, the speak-open chunk's work may be among the dropped spans, so the key is withheld rather than started
+later. A session's stats keep its latest 256 turns; once older ones are evicted (`dropped_turns`), the first response
+among an epoch's kept turns gets no key either. `num_duplex_stats_ttfp_ms_samples` against
+`num_duplex_response_ttfp_ms_samples` shows how many responses lack the key for any of the reasons above. It assumes the
+last stage works only while the model speaks, as on MiniCPM-o 4.5; on a pipeline whose last stage runs on every chunk it
+would count listening time. OmniInteract and Omni-DuplexEval report it; the Seed-TTS per-turn stats do not.
 Qwen3-Omni duplex reports no per-token timing, so TPOT and ITL are unavailable. A turn-based model acknowledges a proactive request right away but does not speak again when the
 event later happens, so proactive and 1QnA scenarios score low by construction.
 

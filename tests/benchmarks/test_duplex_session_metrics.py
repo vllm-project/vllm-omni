@@ -487,6 +487,56 @@ def test_stats_ttfp_with_the_speak_open_span_reaching_a_finalized_previous_turn(
     assert report["mean_duplex_stats_ttfp_ms"] == (300.0 if late else 850.0)
 
 
+def test_stats_ttfp_is_withheld_for_the_first_kept_response_after_the_ledger_evicts_a_turn() -> None:
+    """Chunk 2 joins turn 0 and opens r1; a two-turn ledger evicts turn 0 when turn 2 starts.
+
+    Among the kept turns r1 would read from chunk 3, 1000 ms short. r2 still has r1's audio before it.
+    """
+    now = [0]
+    ledger = SessionPerfLedger(
+        stages=[(0, "llm"), (1, "tts"), (2, "code2wav")], opened_at_ns=0, max_turns=2, clock=lambda: now[0]
+    )
+
+    def speak(seq, turn_id, turn_seq, submitted_ms, vocoder_ms):
+        chunk = ledger.open_chunk(epoch=0, seq=seq, turn_id=turn_id, turn_seq=turn_seq, submitted_ns=submitted_ms * _MS)
+        ledger.record_stage_work(
+            [
+                (0, *chunk, (submitted_ms + 10) * _MS, 100 * _MS),
+                (1, *chunk, (vocoder_ms - 100) * _MS, 90 * _MS),
+                (2, *chunk, vocoder_ms * _MS, 50 * _MS),
+            ]
+        )
+        now[0] = (vocoder_ms + 60) * _MS
+        ledger.mark_handled([chunk])
+
+    def finish(turn_id, response_id, audio_ms):
+        now[0] = audio_ms * _MS
+        ledger.record_audio(response_id=response_id, duration_ms=1000.0)
+        ledger.close_turns(epoch=0, up_to_turn_id=turn_id)
+        ledger.end_response(response_id)
+
+    ledger.bind_response(epoch=0, turn_id=0, response_id="r0")
+    speak(1, 0, 0, 0, 230)
+    now[0] = 300 * _MS
+    ledger.record_audio(response_id="r0", duration_ms=1000.0)
+    speak(2, 0, 1, 1000, 1500)
+    ledger.close_turns(epoch=0, up_to_turn_id=0)
+    ledger.end_response("r0")
+    ledger.bind_response(epoch=0, turn_id=1, response_id="r1")
+    speak(3, 1, 0, 2000, 2300)
+    finish(1, "r1", 2400)
+    ledger.bind_response(epoch=0, turn_id=2, response_id="r2")
+    speak(4, 2, 0, 3000, 3300)
+    finish(2, "r2", 3400)
+    stats = ledger.snapshot()
+    assert ([turn["turn_id"] for turn in stats["turns"]], stats["dropped_turns"]) == ([1, 2], 1)
+
+    rows: list[dict[str, object]] = [{"response_id": "r1"}, {"response_id": "r2"}]
+    apply_session_stats_to_request_metrics(rows, stats)
+
+    assert [row["stats_ttfp_ms"] for row in rows] == [None, 400.0]
+
+
 def test_stats_ttfp_withholds_only_the_response_a_dropped_span_could_open() -> None:
     """Turn 0 ends with a listening chunk and has a late span: only r1 could have opened there.
 

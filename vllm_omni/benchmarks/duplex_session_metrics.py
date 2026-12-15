@@ -165,6 +165,7 @@ def session_stats_speak_open_ttfp_ms(
     response_id: str,
     *,
     audio_stage_id: int | None,
+    dropped_turns: int = 0,
 ) -> float | None:
     """Milliseconds from ``response_id``'s speak-open chunk to its first audio piece.
 
@@ -174,6 +175,8 @@ def session_stats_speak_open_ttfp_ms(
     in order, so a chunk submitted before the last one that worked for earlier audio cannot open this
     response: the key is also None when the candidate itself worked for earlier audio, or when the
     real speak-open chunk's work may have been dropped as a late span (see ``_late_spans_may_hold``).
+    ``dropped_turns`` is the ledger's count of evicted turns: once it evicted any, a response with no
+    earlier audio among its epoch's kept turns is None too, since its speak-open chunk may be gone.
     """
     bound = [t for t in turns if isinstance(t, Mapping) and response_id in (t.get("response_ids") or ())]
     turn = bound[0] if len(bound) == 1 else None
@@ -190,6 +193,8 @@ def session_stats_speak_open_ttfp_ms(
     if first is None:
         return None
     previous = max((ns for rid, ns in pieces if rid != response_id and ns < first), default=None)
+    if previous is None and dropped_turns > 0:
+        return None
     chunks = [
         (int(chunk["submitted_ns"]), _stage_work_starts(chunk, audio_stage_id))
         for t in epoch_turns
@@ -267,6 +272,7 @@ def apply_session_stats_to_request_metrics(
     stage_ids = (
         [stage["stage_id"] for stage in stages if isinstance(stage, Mapping)] if isinstance(stages, list) else None
     )
+    dropped_turns = session_stats.get("dropped_turns")
     by_response: dict[str, Mapping[str, object]] = {}
     for turn in turns:
         if not isinstance(turn, Mapping):
@@ -302,7 +308,12 @@ def apply_session_stats_to_request_metrics(
                 "server_missing_stage_ids": derived.get("missing_stage_ids", []),
                 "server_stage_ids": reported_stage_ids,
                 "stats_ttfp_ms": (
-                    session_stats_speak_open_ttfp_ms(turns, response_id, audio_stage_id=max(stage_ids, default=None))
+                    session_stats_speak_open_ttfp_ms(
+                        turns,
+                        response_id,
+                        audio_stage_id=max(stage_ids, default=None),
+                        dropped_turns=dropped_turns if isinstance(dropped_turns, int) else 0,
+                    )
                     if stage_ids is not None
                     else None
                 ),
