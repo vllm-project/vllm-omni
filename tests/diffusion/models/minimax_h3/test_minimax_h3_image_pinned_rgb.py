@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Unit tests for the NPU pre-touched pinned RGB output transfer buffer."""
-
-from __future__ import annotations
+"""Check MiniMax-H3 RGB transfer ownership without requiring an NPU."""
 
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 import torch
 
@@ -14,160 +13,77 @@ from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_image as h
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
-class _FakeNpuTensor:
-    """Minimal stand-in mimicking an NPU uint8 NCHW tensor for host unit tests."""
-
-    def __init__(self, data: torch.Tensor) -> None:
-        self._data = data
-        self.device = MagicMock(type="npu")
-        self.dtype = data.dtype
-        self.ndim = data.ndim
-        self.shape = data.shape
-
-    def permute(self, *dims: int) -> _FakeNpuTensor:
-        return _FakeNpuTensor(self._data.permute(*dims))
-
-    def contiguous(self) -> _FakeNpuTensor:
-        return _FakeNpuTensor(self._data.contiguous())
-
-    def cpu(self) -> torch.Tensor:
-        return self._data.clone()
+def _npu_input(data: torch.Tensor) -> MagicMock:
+    # Keep real CPU tensors for the packing result, copy and postprocessing.
+    pixels = MagicMock(spec=torch.Tensor)
+    pixels.device = MagicMock(type="npu")
+    pixels.cpu.return_value = data
+    pixels.permute.side_effect = data.permute
+    return pixels
 
 
-def _install_fake_copy(monkeypatch: pytest.MonkeyPatch, calls: list[bool]) -> None:
-    real_copy = torch.Tensor.copy_
+@pytest.fixture
+def npu(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("VLLM_OMNI_MINIMAX_H3_PIN_RGB", raising=False)
+    platform = MagicMock()
+    platform.is_npu.return_value = True
+    monkeypatch.setattr(h3i, "current_omni_platform", platform)
+    empty = torch.empty
 
-    def _copy(self: torch.Tensor, src, non_blocking: bool = False):
-        if isinstance(src, _FakeNpuTensor):
-            calls.append(bool(non_blocking))
-            return real_copy(self, src._data, non_blocking=False)
-        return real_copy(self, src, non_blocking=non_blocking)
+    def allocate(shape, *, dtype, device, pin_memory):
+        assert pin_memory and device == "cpu"
+        return empty(shape, dtype=dtype, device=device)
 
-    monkeypatch.setattr(torch.Tensor, "copy_", _copy)
-
-
-def test_pinned_transfer_bitwise_equal_and_reuses_released_slot(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[bool] = []
-    _install_fake_copy(monkeypatch, calls)
-
-    sync_mock = MagicMock()
-    fake_platform = MagicMock()
-    fake_platform.is_npu.return_value = True
-    fake_platform.synchronize = sync_mock
-
-    real_empty = torch.empty
-
-    def _fake_empty(*args, **kwargs):
-        kwargs.pop("pin_memory", None)
-        return real_empty(*args, **kwargs)
-
-    monkeypatch.setattr(h3i, "current_omni_platform", fake_platform)
-    monkeypatch.setattr(torch, "empty", _fake_empty)
-
-    transfer = h3i._NpuPinnedPixelTransfer(max_slots=2, enabled=True)
-    x1 = torch.randint(0, 256, (1, 3, 16, 20), dtype=torch.uint8)
-    out1 = transfer.transfer(_FakeNpuTensor(x1))
-    assert torch.equal(out1, x1.permute(0, 2, 3, 1).contiguous())
-    ptr1 = out1.data_ptr()
-    del out1
-
-    # Once caller releases out1, slot 0 is reused without allocating a second slot.
-    x2 = torch.randint(0, 256, (1, 3, 16, 20), dtype=torch.uint8)
-    out2 = transfer.transfer(_FakeNpuTensor(x2))
-    assert torch.equal(out2, x2.permute(0, 2, 3, 1).contiguous())
-    assert out2.data_ptr() == ptr1
-    assert len(transfer._slots) == 1
-    assert calls == [True, True]
-    assert sync_mock.call_count == 2
+    with patch.object(torch, "empty", side_effect=allocate) as alloc:
+        yield alloc
 
 
-def test_pinned_transfer_is_alias_safe_when_caller_retains_outputs(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[bool] = []
-    _install_fake_copy(monkeypatch, calls)
-
-    fake_platform = MagicMock()
-    fake_platform.is_npu.return_value = True
-    real_empty = torch.empty
-
-    def _fake_empty(*args, **kwargs):
-        kwargs.pop("pin_memory", None)
-        return real_empty(*args, **kwargs)
-
-    monkeypatch.setattr(h3i, "current_omni_platform", fake_platform)
-    monkeypatch.setattr(torch, "empty", _fake_empty)
-
-    transfer = h3i._NpuPinnedPixelTransfer(max_slots=2, enabled=True)
-    inputs = [torch.full((1, 3, 8, 8), fill_value=v, dtype=torch.uint8) for v in (11, 22, 33)]
-    outputs = [transfer.transfer(_FakeNpuTensor(x)) for x in inputs]
-
-    # All three retained outputs remain distinct and uncorrupted.
-    for x, out in zip(inputs, outputs):
-        assert torch.equal(out, x.permute(0, 2, 3, 1).contiguous())
-    assert len({out.data_ptr() for out in outputs}) == 3
-    assert len(transfer._slots) == 2
+def test_numpy_result_survives_next_request(npu) -> None:
+    postprocess = h3i.get_minimax_h3_image_post_process_func(None)
+    data = torch.zeros((1, 3, 8, 8), dtype=torch.uint8)
+    # Keep only the NumPy array. Its detached tensor still owns the storage.
+    first = postprocess(h3i._transfer_rgb_to_host(_npu_input(data)), output_type="np")
+    second = postprocess(h3i._transfer_rgb_to_host(_npu_input(data + 1)), output_type="np")
+    assert first.shape == (1, 8, 8, 3)
+    assert not np.shares_memory(first, second)
+    assert not first.any()
+    assert (second == 1).all()
+    assert npu.call_count == 2
 
 
-def test_pinned_transfer_falls_back_when_pin_memory_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[bool] = []
-    _install_fake_copy(monkeypatch, calls)
-
-    fake_platform = MagicMock()
-    fake_platform.is_npu.return_value = True
-    real_empty = torch.empty
-
-    def _failing_pin_empty(*args, **kwargs):
-        if kwargs.get("pin_memory"):
-            raise RuntimeError("pin_memory unavailable in container")
-        return real_empty(*args, **kwargs)
-
-    monkeypatch.setattr(h3i, "current_omni_platform", fake_platform)
-    monkeypatch.setattr(torch, "empty", _failing_pin_empty)
-
-    transfer = h3i._NpuPinnedPixelTransfer(max_slots=2, enabled=True)
-    x = torch.randint(0, 256, (1, 3, 8, 12), dtype=torch.uint8)
-    out = transfer.transfer(_FakeNpuTensor(x))
-    assert torch.equal(out, x.permute(0, 2, 3, 1).contiguous())
-    assert transfer._pinned is False
-    assert calls == [False]
+def test_retained_view_and_shape_changes(npu) -> None:
+    data = torch.arange(2 * 3 * 8 * 12, dtype=torch.uint8).reshape(2, 3, 8, 12)
+    first = h3i._transfer_rgb_to_host(_npu_input(data)).detach()[:, ::2]
+    for batch in (data + 1, data[:, :, :4, :6], data + 2):
+        out = h3i._transfer_rgb_to_host(_npu_input(batch))
+        assert out.is_contiguous() and out.device.type == "cpu"
+        assert torch.equal(out, batch.permute(0, 2, 3, 1))
+    assert torch.equal(first, data.permute(0, 2, 3, 1)[:, ::2])
 
 
-def test_pinned_transfer_replaces_cache_on_shape_change(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[bool] = []
-    _install_fake_copy(monkeypatch, calls)
-
-    fake_platform = MagicMock()
-    fake_platform.is_npu.return_value = True
-    real_empty = torch.empty
-
-    def _fake_empty(*args, **kwargs):
-        kwargs.pop("pin_memory", None)
-        return real_empty(*args, **kwargs)
-
-    monkeypatch.setattr(h3i, "current_omni_platform", fake_platform)
-    monkeypatch.setattr(torch, "empty", _fake_empty)
-
-    transfer = h3i._NpuPinnedPixelTransfer(max_slots=2, enabled=True)
-    x1 = torch.randint(0, 256, (1, 3, 8, 8), dtype=torch.uint8)
-    out1 = transfer.transfer(_FakeNpuTensor(x1))
-    assert tuple(out1.shape) == (1, 8, 8, 3)
-
-    x2 = torch.randint(0, 256, (1, 3, 16, 12), dtype=torch.uint8)
-    out2 = transfer.transfer(_FakeNpuTensor(x2))
-    assert tuple(out2.shape) == (1, 16, 12, 3)
-    assert len(transfer._slots) == 1
-    assert transfer._shape == (1, 16, 12, 3)
+def test_pageable_fallback(npu) -> None:
+    npu.side_effect = RuntimeError("pinned allocation unavailable")
+    data = torch.arange(60, dtype=torch.uint8).reshape(1, 3, 4, 5)
+    out = h3i._transfer_rgb_to_host(_npu_input(data))
+    assert torch.equal(out, data.permute(0, 2, 3, 1))
+    assert out.is_contiguous()
+    npu.assert_called_once()
 
 
-def test_pinned_transfer_bypassed_on_non_npu_or_when_disabled() -> None:
-    x = torch.randint(0, 256, (1, 3, 8, 8), dtype=torch.uint8)
-    with patch.object(h3i.current_omni_platform, "is_npu", return_value=False):
-        transfer = h3i._NpuPinnedPixelTransfer(enabled=True)
-        out = transfer.transfer(x)
-        assert torch.equal(out, x.permute(0, 2, 3, 1).contiguous())
-        assert transfer._slots == []
+@pytest.mark.parametrize("disabled", [True, False])
+def test_host_packing_for_opt_out_or_other_platforms(npu, monkeypatch, disabled) -> None:
+    data = torch.arange(60, dtype=torch.uint8).reshape(1, 3, 4, 5)
+    pixels = _npu_input(data)
+    if disabled:
+        monkeypatch.setenv("VLLM_OMNI_MINIMAX_H3_PIN_RGB", "0")
+    else:
+        h3i.current_omni_platform.is_npu.return_value = False
+    assert torch.equal(h3i._transfer_rgb_to_host(pixels), data.permute(0, 2, 3, 1))
+    pixels.permute.assert_not_called()
+    npu.assert_not_called()
 
-    with patch.object(h3i.current_omni_platform, "is_npu", return_value=True):
-        disabled = h3i._NpuPinnedPixelTransfer(enabled=False)
-        out = disabled.transfer(x)
-        assert torch.equal(out, x.permute(0, 2, 3, 1).contiguous())
-        assert disabled._slots == []
+
+def test_cpu_tensor_skips_pinned_allocation(npu) -> None:
+    data = torch.arange(60, dtype=torch.uint8).reshape(1, 3, 4, 5)
+    assert torch.equal(h3i._transfer_rgb_to_host(data), data.permute(0, 2, 3, 1))
+    npu.assert_not_called()
