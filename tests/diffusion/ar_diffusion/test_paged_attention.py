@@ -548,15 +548,13 @@ def test_paged_attention_matches_dense_reference_gpu(
         pytest.importorskip("flashinfer")
     torch.manual_seed(0)
     device = torch.device("cuda")
-    # Pin the kernel choice: FlashInfer's paged prefill is the default on SM12x
-    # only, but runs on any CUDA GPU, so both kernels are covered on every card.
-    # The contiguous-gather switch would route both parametrizations elsewhere.
+    # Pin the kernel choice: FlashInfer's paged prefill runs wherever a workspace
+    # exists (the runner creates one on SM12x only), but works on any CUDA GPU, so
+    # both kernels are covered on every card. The contiguous-gather switch would
+    # route both parametrizations elsewhere.
     monkeypatch.delenv(KV_GATHER_ENV, raising=False)
-    monkeypatch.setitem(
-        paged_attention_module._FLASHINFER_PAGED_BY_DEVICE,
-        torch.device("cuda", torch.accelerator.current_device_index()),
-        flashinfer_paged,
-    )
+    monkeypatch.setattr(paged_attention_module, "_FLASHINFER_PAGED_WORKSPACES", {})
+    workspace = paged_attention_module.FlashInferPagedWorkspace(device) if flashinfer_paged else None  # noqa: F841
     dtype = torch.float16
     kv, st = make_state(dtype=dtype, device=device, window_chunks=2)
 
@@ -624,8 +622,14 @@ def test_paged_attention_matches_dense_reference_gpu(
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(("head_size", "num_kv_heads"), [(64, 4), (128, 2), (256, 1)])
-def test_flashinfer_paged_plan_follows_metadata_rewritten_in_place(monkeypatch, dtype, head_size, num_kv_heads):
-    """Noisy-KV preparation rewrites ``block_table`` and ``seq_lens`` in place between tasks: the plan must follow."""
+@pytest.mark.parametrize("table_dtype", [torch.int32, torch.int64])
+def test_flashinfer_paged_plan_follows_metadata_rewritten_in_place(
+    monkeypatch, dtype, head_size, num_kv_heads, table_dtype
+):
+    """Noisy-KV preparation rewrites ``block_table`` and ``seq_lens`` in place between tasks: the plan must follow.
+
+    An int32 table is borrowed by FlashInfer, so page ids rewritten at the same length need no new plan. Any
+    other table reaches FlashInfer as a copy, so every call plans again."""
     if not torch.cuda.is_available() or torch.version.hip is not None:
         pytest.skip("FlashInfer paged prefill needs a CUDA GPU")
     flashinfer = pytest.importorskip("flashinfer")
@@ -637,13 +641,14 @@ def test_flashinfer_paged_plan_follows_metadata_rewritten_in_place(monkeypatch, 
         return original_plan(self, *args, **kwargs)
 
     monkeypatch.setattr(flashinfer.BatchPrefillWithPagedKVCacheWrapper, "plan", counting_plan)
-    monkeypatch.setattr(paged_attention_module, "_FLASHINFER_PAGED_PLANS", {})
+    monkeypatch.setattr(paged_attention_module, "_FLASHINFER_PAGED_WORKSPACES", {})
     torch.manual_seed(0)
     device = torch.device("cuda")
     page, num_heads = 16, 4
     key_cache = torch.randn(32, page, num_kv_heads, head_size, dtype=dtype, device=device)
     value_cache = torch.randn_like(key_cache)
-    block_table = torch.zeros(1, 12, dtype=torch.int32, device=device)
+    workspace = paged_attention_module.FlashInferPagedWorkspace(device)  # noqa: F841
+    block_table = torch.zeros(1, 12, dtype=table_dtype, device=device)
     seq_lens = torch.zeros(1, dtype=torch.int32, device=device)
     query = torch.randn(40, num_heads, head_size, dtype=dtype, device=device)
 
@@ -658,19 +663,19 @@ def test_flashinfer_paged_plan_follows_metadata_rewritten_in_place(monkeypatch, 
         torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
 
     # Same tensors throughout, as noisy.py does for a single task: a new length, then new
-    # page ids at the same length (no new plan: FlashInfer reads the ids from block_table).
+    # page ids at the same length (no new plan for int32: FlashInfer reads the ids from block_table).
     for pages, kv_len in (([3, 7, 1], 40), ([9, 2, 5, 11, 4], 77), ([6, 8, 10, 12, 14], 77)):
         block_table.zero_()
-        block_table[0, : len(pages)] = torch.tensor(pages, dtype=torch.int32)
+        block_table[0, : len(pages)] = torch.tensor(pages, dtype=table_dtype)
         seq_lens.fill_(kv_len)
         attend(pages, kv_len, block_table, seq_lens)
     # New tensors with the same contents, as the AR-Diffusion window builds per block.
     attend(pages, kv_len, block_table.clone(), seq_lens.clone())
-    assert plans == [3, 5, 5]
+    assert plans == ([3, 5, 5] if table_dtype == torch.int32 else [3, 5, 5, 5])
 
 
 @pytest.mark.cpu
-def test_flashinfer_paged_is_used_only_where_it_was_measured(monkeypatch):
+def test_flashinfer_paged_is_supported_only_where_it_was_measured(monkeypatch):
     from vllm.platforms.interface import DeviceCapability
 
     import vllm_omni.platforms as platforms_mod
@@ -680,23 +685,41 @@ def test_flashinfer_paged_is_used_only_where_it_was_measured(monkeypatch):
         platforms_mod, "_current_omni_platform", SimpleNamespace(get_device_capability=lambda index: capability)
     )
     monkeypatch.setitem(sys.modules, "flashinfer", ModuleType("flashinfer"))
+    supported = paged_attention_module.flashinfer_paged_supported
+    cuda0 = torch.device("cuda", 0)
+
+    assert supported(cuda0, 128)
+    assert not supported(cuda0, 96)
+    assert not supported(torch.device("cpu"), 128)
+    capability = DeviceCapability(9, 0)
+    assert not supported(cuda0, 128)
+
+
+@pytest.mark.cpu
+def test_flashinfer_paged_runs_only_with_a_live_workspace(monkeypatch):
+    class Owner:
+        pass
+
+    import weakref
+
     capturing = False
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
-    monkeypatch.setattr(paged_attention_module, "_FLASHINFER_PAGED_BY_DEVICE", {})
+    monkeypatch.setattr(paged_attention_module, "_FLASHINFER_PAGED_WORKSPACES", {})
     use = paged_attention_module._use_flashinfer_paged
     query = torch.empty(8, 4, 128)
     one_seq = torch.zeros(1, 4, dtype=torch.int32)
 
+    assert not use(query, one_seq, causal=False)
+    owner = Owner()
+    paged_attention_module._FLASHINFER_PAGED_WORKSPACES[query.device] = weakref.ref(owner)
     assert use(query, one_seq, causal=False)
     assert not use(query, one_seq, causal=True)
     assert not use(query, torch.zeros(2, 4, dtype=torch.int32), causal=False)
     assert not use(torch.empty(8, 4, 96), one_seq, causal=False)
     capturing = True
     assert not use(query, one_seq, causal=False)
-
     capturing = False
-    capability = DeviceCapability(9, 0)
-    monkeypatch.setattr(paged_attention_module, "_FLASHINFER_PAGED_BY_DEVICE", {})
+    del owner
     assert not use(query, one_seq, causal=False)
 
 

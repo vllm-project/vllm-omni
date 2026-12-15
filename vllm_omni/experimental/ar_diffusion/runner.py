@@ -43,6 +43,8 @@ from vllm_omni.platforms import current_omni_platform
 if TYPE_CHECKING:
     from vllm.v1.attention.backend import MultipleOf
 
+    from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import FlashInferPagedWorkspace
+
 logger = init_logger(__name__)
 
 
@@ -130,6 +132,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         self.ar_diffusion_kv_config = resolve_ar_diffusion_kv_config(od_config)
         self.kv_cache: ARDiffusionKVCache | None = None
         self.noisy_kv_cache: NoisyKVCache | None = None
+        self.flashinfer_paged_workspace: FlashInferPagedWorkspace | None = None
         self._ar_diffusion_capability: SupportsARDiffusionPipeline | None = None
         self._ar_diffusion_noisy_kv_capability: SupportsARDiffusionNoisyKV | None = None
         self._ar_diffusion_kv_cache_spec: ARDiffusionKVCacheSpec | None = None
@@ -182,6 +185,31 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             raise RuntimeError("AR-Diffusion KV preallocation requires an initialized device")
         return current_omni_platform.get_free_memory(torch.device(self.device))
 
+    def _attach_flashinfer_paged_workspace(self, head_size: int, available_bytes: int | None) -> int | None:
+        """Create FlashInfer's paged-prefill workspace before the KV pools are sized.
+
+        On devices where paged attention runs FlashInfer's paged prefill, the
+        workspace is allocated here, before free memory is measured, so the KV
+        budget leaves it out and no forward, warmup or graph capture allocates it.
+        A caller-measured ``available_bytes`` predates it and is reduced by its size.
+        """
+        from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import (
+            FlashInferPagedWorkspace,
+            flashinfer_paged_supported,
+        )
+
+        device = getattr(self, "device", None)
+        if device is None or getattr(self, "flashinfer_paged_workspace", None) is not None:
+            return available_bytes
+        if not flashinfer_paged_supported(device, head_size):
+            return available_bytes
+        self.flashinfer_paged_workspace = FlashInferPagedWorkspace(device)
+        workspace_bytes = self.flashinfer_paged_workspace.device_bytes
+        logger.info("AR-Diffusion FlashInfer paged prefill workspace: %.1f MiB", workspace_bytes / (1 << 20))
+        if available_bytes is None:
+            return None
+        return max(0, available_bytes - workspace_bytes)
+
     @staticmethod
     def _segmented_all_rank_min(value: int) -> int:
         """Agree on segmented allocation admission before a model collective."""
@@ -222,6 +250,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         layer_groups = pp_world // step_replicas
         max_batch_size = int(stage_cfg.get("max_batch_size", 1) or 1)
         self._ar_diffusion_noisy_kv_capability = capability
+        available_bytes = self._attach_flashinfer_paged_workspace(spec.head_size, available_bytes)
         avail = self._available_memory_bytes() if available_bytes is None else available_bytes
         layer_offset = int(getattr(getattr(self.pipeline, "transformer", None), "start_layer", 0) or 0)
         blocks_per_rank = max(1, int(spec.num_layers))
@@ -288,6 +317,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         self.ar_diffusion_kv_config = config
         self._ar_diffusion_capability = capability
         self._ar_diffusion_kv_cache_spec = spec
+        available_bytes = self._attach_flashinfer_paged_workspace(spec.head_size, available_bytes)
         memory_bytes = self._available_memory_bytes() if available_bytes is None else available_bytes
         if spec.segmented is not None:
             memory_bytes = self._segmented_all_rank_min(memory_bytes)
