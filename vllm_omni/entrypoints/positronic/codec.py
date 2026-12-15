@@ -60,12 +60,15 @@ def unpack(
                 started = time.monotonic()
                 frames = []
                 for buf in buffers:
-                    with Image.open(io.BytesIO(buf)) as im:
-                        if im.format != "JPEG" or im.width * im.height * 3 > budget:
-                            raise ValueError("Invalid or oversized JPEG image")
-                        frame = np.asarray(im.convert("RGB"))
-                        budget -= frame.nbytes
-                        frames.append(frame)
+                    try:
+                        with Image.open(io.BytesIO(buf)) as im:
+                            if im.format != "JPEG" or im.width * im.height * 3 > budget:
+                                raise ValueError("Invalid or oversized JPEG image")
+                            frame = np.asarray(im.convert("RGB"))
+                            budget -= frame.nbytes
+                            frames.append(frame)
+                    except Image.DecompressionBombError as exc:
+                        raise ValueError("JPEG image exceeds Pillow's pixel limit") from exc
                 value = np.stack(frames) if ndim == 4 else frames[0]
                 jpeg_seconds += time.monotonic() - started
             else:

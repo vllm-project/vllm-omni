@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Positronic wire, session isolation and native-engine request contracts."""
 
+import asyncio
 import io
-from collections.abc import Callable
+import threading
 from unittest.mock import Mock
 from urllib.parse import urlencode
 
@@ -16,7 +17,6 @@ from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig
-from vllm_omni.diffusion.models.praxis1 import processing
 from vllm_omni.entrypoints.openpi.serving import ServingRealtimeRobotOpenPI
 from vllm_omni.entrypoints.positronic import codec, router
 from vllm_omni.entrypoints.positronic.praxis import parse_session
@@ -27,7 +27,6 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 class RecordingEngine:
-    prepare: Callable[[dict], processing.ChunkInputs] | None = None
     stage_configs: list[object] = []
 
     def __init__(self):
@@ -74,8 +73,6 @@ class RecordingEngine:
         self.sessions.add(session_id)
         if self.fail:
             raise RuntimeError("worker failed after allocating session")
-        if self.prepare is not None:
-            self.prepared = self.prepare(extra["robot_obs"])
         commands = [
             {
                 "robot_command": {
@@ -270,3 +267,131 @@ def test_malformed_jpeg_marker_is_a_validation_error(marker):
     """Malformed markers must be classifiable as client errors by the handler."""
     with pytest.raises(ValueError, match="Invalid JPEG stack"):
         codec.unpack(codec.pack({"image.exterior": marker}))
+
+
+def test_connections_isolate_sessions_and_cleanup_after_failure(server):
+    client, engine = server
+    with client.websocket_connect("/api/v1/session?rollout_id=same") as a:
+        ready(a)
+        with client.websocket_connect("/api/v1/session?rollout_id=same") as b:
+            ready(b)
+            for ws in (a, b):
+                ws.send_bytes(codec.pack({"task": "move"}))
+                assert "result" in codec.unpack(ws.receive_bytes())
+            assert len(engine.sessions) == 2
+        assert len(engine.sessions) == 1
+        engine.fail = True
+        a.send_bytes(codec.pack({"task": "move"}))
+        assert "error" in codec.unpack(a.receive_bytes())
+        with pytest.raises(WebSocketDisconnect) as closed:
+            a.receive_bytes()
+        assert closed.value.code == 1011
+    assert not engine.sessions
+
+
+@pytest.mark.parametrize("pipeline_next", [False, True])
+def test_disconnect_or_early_message_releases_worker_state(server, monkeypatch, pipeline_next):
+    client, engine = server
+    started, cancelled, released = threading.Event(), threading.Event(), threading.Event()
+    original = engine.generate
+
+    async def inflight(*, prompt, request_id, sampling_params_list):
+        extra = sampling_params_list[0].extra_args
+        if extra.get("close_session") or extra.get("reserve_session"):
+            async for output in original(
+                prompt=prompt, request_id=request_id, sampling_params_list=sampling_params_list
+            ):
+                yield output
+            if extra.get("close_session"):
+                released.set()
+        else:
+            engine.sessions.add(extra["session_id"])
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+    monkeypatch.setattr(engine, "generate", inflight)
+    with client.websocket_connect("/api/v1/session?sample_seed=7") as ws:
+        ready(ws)
+        ws.send_bytes(codec.pack({"task": "move"}))
+        assert started.wait(5)
+        if pipeline_next:
+            ws.send_bytes(codec.pack({"task": "move again"}))
+            assert ws.receive()["code"] == 1008
+        else:
+            ws.close()
+        assert cancelled.wait(5) and released.wait(5)
+        assert client.get("/api/v1/models").status_code == 200
+    assert not engine.sessions
+
+
+def test_capacity_is_refused_before_ready_and_reusable(server):
+    client, engine = server
+    from contextlib import ExitStack
+
+    with ExitStack() as sockets:
+        for _ in range(4):
+            ready(sockets.enter_context(client.websocket_connect("/api/v1/session")))
+        with client.websocket_connect("/api/v1/session") as ws:
+            assert codec.unpack(ws.receive_bytes())["status"] == "loading"
+            assert "capacity" in codec.unpack(ws.receive_bytes())["error"]
+            with pytest.raises(WebSocketDisconnect) as exc:
+                ws.receive_bytes()
+            assert exc.value.code == 1008
+    assert not engine.sessions
+    with client.websocket_connect("/api/v1/session") as ws:
+        ready(ws)
+
+
+def test_oversized_jpeg_is_a_client_error(server, monkeypatch, caplog):
+    client, engine = server
+    buffer = io.BytesIO()
+    Image.new("RGB", (8, 8)).save(buffer, format="JPEG")
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 16)
+    with pytest.raises(Image.DecompressionBombError):
+        Image.open(io.BytesIO(buffer.getvalue()))
+    marker = {b"__jpeg__": True, b"ndim": 3, b"frames": [buffer.getvalue()]}
+    with client.websocket_connect("/api/v1/session") as ws:
+        ready(ws)
+        ws.send_bytes(codec.pack({"image.exterior": marker}))
+        response = codec.unpack(ws.receive_bytes())
+        assert response["status"] == "error"
+        assert response["error"].startswith("Invalid observation")
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_bytes()
+        assert closed.value.code == 1008
+    assert not engine.sessions
+    assert all(p.extra_args.get("close_session") for p in engine.calls)
+    assert not any(record.levelname == "ERROR" for record in caplog.records)
+
+
+def test_worker_cleanup_failure_is_logged_without_escaping(server, monkeypatch, caplog):
+    client, engine = server
+    original = engine.generate
+    attempted = []
+
+    async def fail_cleanup(*, prompt, request_id, sampling_params_list):
+        extra = sampling_params_list[0].extra_args
+        if extra.get("close_session"):
+            attempted.append(extra["session_id"])
+            raise RuntimeError("worker unavailable during cleanup")
+        async for output in original(prompt=prompt, request_id=request_id, sampling_params_list=sampling_params_list):
+            yield output
+
+    monkeypatch.setattr(engine, "generate", fail_cleanup)
+    with client.websocket_connect("/api/v1/session") as ws:
+        ready(ws)
+        engine.fail = True
+        ws.send_bytes(codec.pack({"task": "move"}))
+        assert codec.unpack(ws.receive_bytes()) == {"error": "Policy request failed; this session has ended"}
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_bytes()
+        assert closed.value.code == 1011
+    assert len(attempted) == 1
+    assert attempted[0] in engine.sessions
+    assert any(
+        record.getMessage() == f"Failed to release robot worker session {attempted[0]}" and record.exc_info
+        for record in caplog.records
+    )
