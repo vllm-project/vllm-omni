@@ -130,7 +130,19 @@ def test_h3_grouped_bound_provenance(monkeypatch):
 
 @pytest.mark.parametrize(
     "scenario",
-    ["grouped", "declined", "separate_k", "unmarked", "mutable", "stale", "wrong_max", "mask", "vdn", "bias"],
+    [
+        "grouped",
+        "declined",
+        "separate_k",
+        "unmarked",
+        "mutable",
+        "stale",
+        "wrong_max",
+        "mask",
+        "vdn",
+        "bias",
+        "protected",
+    ],
 )
 def test_h3_grouped_fmha_dispatch(monkeypatch, mocker, scenario):
     packet = torch.randn(1, 16, 3, 2, 4)
@@ -145,7 +157,15 @@ def test_h3_grouped_fmha_dispatch(monkeypatch, mocker, scenario):
         bounds.add_(1).sub_(1)
     if scenario == "wrong_max":
         cut -= 1
-    extra = dict(cu_seqlens_q=bounds, cu_seqlens_k=bounds, max_seqlen_q=cut, max_seqlen_k=cut, valid_kv_length=cut)
+    # MiniMaxH3Attention always sends protected_kv_prefix; only a zero prefix may take the grouped path.
+    extra = dict(
+        cu_seqlens_q=bounds,
+        cu_seqlens_k=bounds,
+        max_seqlen_q=cut,
+        max_seqlen_k=cut,
+        valid_kv_length=cut,
+        protected_kv_prefix=4 if scenario == "protected" else 0,
+    )
     if scenario == "vdn":
         extra["vdn_window"] = object()
     if scenario == "bias":

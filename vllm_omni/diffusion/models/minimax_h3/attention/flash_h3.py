@@ -15,6 +15,7 @@ _GROUPED_KEYS = frozenset(
         "cu_seqlens_k",
         "max_seqlen_q",
         "max_seqlen_k",
+        "protected_kv_prefix",
         "minimax_h3_grouped_fmha",
         "accepts_strided_ulysses_qkv",
         "valid_kv_length",
@@ -71,6 +72,7 @@ class MiniMaxH3FlashAttentionImpl(FlashAttentionImpl):
                     and attn_metadata.query_ranges is None
                     and attn_metadata.cross_query_mask is None
                     and extra.keys() <= _GROUPED_KEYS
+                    and extra.get("protected_kv_prefix", 0) == 0
                     and cu is not None
                     and cu is extra.get("cu_seqlens_k")
                     and max_seqlen == extra.get("max_seqlen_k") == extra.get("valid_kv_length")
