@@ -243,6 +243,11 @@ def test_hsdp_request_lanes_do_not_change_vllm_model_layout_dp() -> None:
     assert vllm_config.parallel_config.data_parallel_size == 1
 
 
+@pytest.fixture
+def non_xpu_moe_platform(monkeypatch):
+    monkeypatch.setattr(diffusion_vllm_config.current_omni_platform, "is_xpu", lambda: False)
+
+
 @pytest.mark.parametrize(
     ("is_moe", "lora_backend", "lora_path", "enable_moe_lora", "expects_lora"),
     [
@@ -253,6 +258,7 @@ def test_hsdp_request_lanes_do_not_change_vllm_model_layout_dp() -> None:
         (False, "peft", None, True, False),
     ],
 )
+@pytest.mark.usefixtures("non_xpu_moe_platform")
 def test_diffusion_config_opts_in_moe_lora_before_model_load(
     is_moe,
     lora_backend,
@@ -318,6 +324,7 @@ def test_xpu_startup_adapter_still_installs_moe_lora(monkeypatch) -> None:
         ("/adapter", False, True),
     ],
 )
+@pytest.mark.usefixtures("non_xpu_moe_platform")
 def test_moe_lora_opt_in_covers_online_mxfp4_without_quant_exceptions(
     lora_path,
     enable_moe_lora,
@@ -357,6 +364,7 @@ def test_base_moe_without_opt_in_leaves_lora_config_unset() -> None:
     assert config.lora_config is None
 
 
+@pytest.mark.usefixtures("non_xpu_moe_platform")
 def test_enable_moe_lora_opts_in_for_non_mxfp4_online_moe() -> None:
     config = diffusion_vllm_config.create_diffusion_vllm_config(
         torch.device("cpu"),
@@ -414,6 +422,7 @@ def _modelopt_nvfp4_config(quant_method="NVFP4"):
         (lambda: _modelopt_mixed_config("FP8", "FP8"), None, True, "auto", True),
     ],
 )
+@pytest.mark.usefixtures("non_xpu_moe_platform")
 def test_modelopt_moe_lora_requires_explicit_opt_in(
     quant_config,
     lora_path,
@@ -465,6 +474,7 @@ def test_enable_moe_lora_is_scoped_to_moe() -> None:
         (DiffusionKVCacheMode.PAGED_SCHEDULER, 32768, 32768),
     ],
 )
+@pytest.mark.usefixtures("non_xpu_moe_platform")
 def test_moe_lora_token_capacity_uses_effective_diffusion_config(
     mode,
     configured_capacity,
@@ -499,33 +509,54 @@ def test_moe_lora_token_capacity_uses_effective_diffusion_config(
     assert manager_cls.call_args.kwargs["max_num_batched_tokens"] == expected_capacity
 
 
-def test_moe_lora_token_capacity_is_skipped_without_lora_config(monkeypatch) -> None:
-    import vllm_omni.diffusion.worker.diffusion_worker as worker_module
+@pytest.mark.parametrize(
+    ("is_xpu", "opt_in", "guidance"),
+    [
+        pytest.param(False, False, "--enable-moe-lora", id="default"),
+        pytest.param(True, True, r"startup `lora_path` .*required on XPU", id="xpu-opt-in-without-startup-adapter"),
+    ],
+)
+def test_moe_lora_token_capacity_is_skipped_without_lora_config(monkeypatch, is_xpu, opt_in, guidance) -> None:
+    import vllm.model_executor.layers.fused_moe as upstream_moe
 
-    od_config = _od_config(
+    import vllm_omni.diffusion.worker.diffusion_worker as worker_module
+    from vllm_omni.lora.request import LoRARequest
+
+    class _Experts(torch.nn.Module):
+        moe_config = SimpleNamespace(is_act_and_mul=True, num_experts=2)
+        global_num_experts = 2
+
+    monkeypatch.setattr(upstream_moe, "MoERunner", _Experts)
+    monkeypatch.setattr(diffusion_vllm_config.current_omni_platform, "is_xpu", lambda: is_xpu)
+    worker = object.__new__(worker_module.DiffusionWorker)
+    worker.od_config = _od_config(
         diffusion_kv_mode=DiffusionKVCacheMode.DENSE_LEGACY,
         is_moe=True,
         lora_backend=worker_module.LoRABackend.PEFT,
         lora_path=None,
+        enable_moe_lora=opt_in,
         lora_scale=1.0,
         max_cpu_loras=1,
-        max_num_batched_tokens=64,
     )
-    vllm_config = diffusion_vllm_config.create_diffusion_vllm_config(torch.device("cpu"), od_config)
-    vllm_config.lora_config = None
-    manager_cls = Mock()
-    monkeypatch.setattr(worker_module, "DiffusionLoRAManager", manager_cls)
-    worker = object.__new__(worker_module.DiffusionWorker)
-    worker.od_config = od_config
-    worker.vllm_config = vllm_config
-    worker.model_runner = Mock()
-    worker.model_runner.pipeline.lora_is_fused = False
-    worker.lora_manager = None
     worker.device = torch.device("cpu")
-
+    worker.vllm_config = diffusion_vllm_config.create_diffusion_vllm_config(worker.device, worker.od_config)
+    assert worker.vllm_config.lora_config is None
+    pipeline = torch.nn.Module()
+    pipeline.transformer = torch.nn.Module()
+    pipeline.transformer.experts = _Experts()
+    worker.model_runner = SimpleNamespace(pipeline=pipeline)
+    worker.lora_manager = None
     worker.init_lora_manager()
 
-    assert manager_cls.call_args.kwargs["max_num_batched_tokens"] is None
+    manager: worker_module.DiffusionLoRAManager | None = worker.lora_manager
+    assert manager is not None
+    assert manager._max_num_batched_tokens is None
+    helper = SimpleNamespace(r=4, target_modules=["gate_proj"])
+    monkeypatch.setattr(manager, "_load_adapter", lambda request: (SimpleNamespace(id=1), helper))
+    with pytest.raises(RuntimeError, match=guidance):
+        manager.set_active_adapter(LoRARequest(lora_name="expert", lora_int_id=1, lora_path="/expert"))
+    assert manager._active_adapter_id is None
+    assert not manager._registered_adapters
 
 
 def test_paged_config_forwards_gpu_memory_utilization_to_native_cache_config() -> None:

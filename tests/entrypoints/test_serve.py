@@ -72,45 +72,41 @@ def _resolved(*stages: SimpleNamespace) -> OmniConfigResolution:
     return OmniConfigResolution(config_path="/fake/stages.yaml", stage_configs=tuple(stages))
 
 
-def test_enable_moe_lora_cli_can_override_stage_opt_in(tmp_path) -> None:
+@pytest.mark.parametrize("stage_value", [False, True])
+@pytest.mark.parametrize("flag", [None, "--enable-moe-lora", "--no-enable-moe-lora"])
+def test_enable_moe_lora_cli_can_override_stage_opt_in(tmp_path, stage_value, flag) -> None:
     import yaml
 
     from vllm_omni.config.omni_config import VllmOmniConfig
-    from vllm_omni.config.pipeline_registry import resolve_pipeline_config
+    from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
+    from vllm_omni.entrypoints.utils import mark_serve_cli_args
 
     deploy_path = tmp_path / "moe_lora.yaml"
     deploy_path.write_text(
         yaml.safe_dump(
             {
                 "pipeline": "hunyuan_image3_dit",
-                "stages": [{"stage_id": 0, "enable_moe_lora": True}],
+                "stages": [{"stage_id": 0, "enable_moe_lora": stage_value}],
             }
         )
     )
     parser = TrackingArgumentParser()
-    subparsers = parser.add_subparsers(dest="subcommand")
-    OmniServeCommand().subparser_init(subparsers)
-
-    omitted = parser.parse_args(["serve", "fake-model", "--omni"])
-    assert omitted.enable_moe_lora is None
-    assert "enable_moe_lora" not in omitted.get_explicit_kwargs_dict()
-
-    enabled = parser.parse_args(["serve", "fake-model", "--omni", "--enable-moe-lora"])
-    assert enabled.get_explicit_kwargs_dict()["enable_moe_lora"] is True
-
-    disabled = parser.parse_args(["serve", "fake-model", "--omni", "--no-enable-moe-lora"])
-    assert disabled.enable_moe_lora is False
-    cli = disabled.get_explicit_kwargs_dict()
-    assert cli["enable_moe_lora"] is False
-
+    OmniServeCommand().subparser_init(parser.add_subparsers(dest="subparser"))
+    parsed = parser.parse_args(["serve", "fake-model", "--omni"] + ([flag] if flag else []))
+    mark_serve_cli_args(parsed)
+    explicit = parsed.get_explicit_kwargs_dict()
+    if flag is None:
+        assert "enable_moe_lora" not in explicit
+    inputs = prepare_stage_config_inputs("fake-model", explicit, trust_remote_code=False, snapshot_model=False)
     pipeline = resolve_pipeline_config("hunyuan_image3_dit")
     assert pipeline is not None
     stage = VllmOmniConfig.from_pipeline_config(
         pipeline,
         deploy_config_path=str(deploy_path),
-        cli_overrides={"enable_moe_lora": cli["enable_moe_lora"]},
+        cli_overrides=inputs.kwargs,
     ).stage_by_id(0)
-    assert stage.diffusion_config.enable_moe_lora is False
+    expected = stage_value if flag is None else flag == "--enable-moe-lora"
+    assert _project_omni_stage_engine_args(stage)["enable_moe_lora"] is expected
 
 
 def test_serve_parser_accepts_nested_watermark_config() -> None:

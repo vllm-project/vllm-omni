@@ -18,9 +18,9 @@ MoE kernels for base-model serving. Expert LoRA is enabled when either:
 - `--enable-moe-lora` is set before model load, or `enable_moe_lora: true` is
   set under the diffusion stage in the deploy YAML's `stages` list.
 
-`--no-enable-moe-lora` turns a stage YAML opt-in back off. Use the flag when
-the server starts without an adapter but must accept request-time expert
-`LoRARequest`s later. Dense-only adapters do not need it. On XPU,
+Use `--enable-moe-lora` when the server starts without an adapter but must
+accept request-time expert `LoRARequest`s later. Use `--no-enable-moe-lora`
+to turn a stage YAML opt-in back off. Dense-only adapters need neither flag. On XPU,
 `--enable-moe-lora` alone does not install `LoRAConfig`: a startup
 `--lora-path` is still required, and without it the experts stay on the native
 XPU backend instead of moving to EMULATION.
