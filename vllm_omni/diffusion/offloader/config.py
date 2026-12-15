@@ -82,6 +82,7 @@ class ParsedDiffusionOffloadConfig:
     components: frozenset[str]
     layer_options: Mapping[str, LayerOffloadOptions]
     pin_memory: bool | None = None
+    low_cpu_mem_usage: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "layer_options", _FrozenMapping(self.layer_options))
@@ -100,6 +101,10 @@ class ResolvedOffload:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "transfers", _FrozenMapping(self.transfers))
+
+    @property
+    def low_cpu_mem_usage(self) -> bool:
+        return self.public is not None and self.public.low_cpu_mem_usage
 
     def offloads(self, component: str) -> bool:
         return component in self.components
@@ -187,11 +192,11 @@ def parse_diffusion_offload_config(value: Any) -> ParsedDiffusionOffloadConfig |
         raise TypeError(f"diffusion_offload_config must be a mapping, got {type(value).__name__}")
 
     _validate_string_keys(value, "diffusion_offload_config")
-    unknown = sorted(set(value) - {"mode", "components", "layer_options", "pin_memory"})
+    unknown = sorted(set(value) - {"mode", "components", "layer_options", "pin_memory", "low_cpu_mem_usage"})
     if unknown:
         raise ValueError(
             f"Unknown diffusion_offload_config field(s): {', '.join(unknown)}; "
-            "choose from: mode, components, layer_options, pin_memory"
+            "choose from: mode, components, layer_options, pin_memory, low_cpu_mem_usage"
         )
     if "mode" not in value:
         raise ValueError("diffusion_offload_config requires 'mode'")
@@ -228,11 +233,25 @@ def parse_diffusion_offload_config(value: Any) -> ParsedDiffusionOffloadConfig |
     if dit is not None and dit.resident_layers and dit.weight_transfer is DLOTransfer.ALLGATHER:
         raise ValueError("resident_layers requires dit.weight_transfer='rank-local'")
 
+    low_cpu_mem_usage = value.get("low_cpu_mem_usage", False)
+    if type(low_cpu_mem_usage) is not bool:
+        raise TypeError("diffusion_offload_config.low_cpu_mem_usage must be a bool")
+    if low_cpu_mem_usage and (
+        mode is not OffloadMode.LAYER
+        or TEXT_ENCODER_COMPONENT not in components
+        or any(
+            option.resident_layers or option.weight_transfer is DLOTransfer.ALLGATHER
+            for option in layer_options.values()
+        )
+    ):
+        raise ValueError("low_cpu_mem_usage requires rank-local layerwise text_encoder offload without resident_layers")
+
     return ParsedDiffusionOffloadConfig(
         mode=mode,
         components=components,
         layer_options=layer_options,
         pin_memory=pin_memory,
+        low_cpu_mem_usage=low_cpu_mem_usage,
     )
 
 

@@ -1,0 +1,144 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Optional host storage preparation before ordinary checkpoint loading."""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+
+import torch
+from torch import nn
+
+from .tensor_utils import (
+    clear_tensor_storage,
+    describe_tensor_storage,
+    group_named_tensors_by_dtype,
+    set_tensor_storage,
+    tensor_storage_metadata,
+)
+
+_STORAGE_ATTRIBUTE = "_omni_prebound_host_storage"
+
+
+@dataclass(frozen=True)
+class PreboundStorage:
+    """One block's initialized host buffers and immutable layout description."""
+
+    flats: dict[torch.dtype, torch.Tensor]
+    layouts: dict[torch.dtype, tuple[tuple[str, tuple[int, ...], tuple[int, ...]], ...]]
+
+
+def get_prebound_storage(block: nn.Module) -> PreboundStorage | None:
+    return getattr(block, _STORAGE_ATTRIBUTE, None)
+
+
+def release_prebound_storage(block: nn.Module) -> None:
+    """Release only the additional owner; bound tensors retain their storage."""
+    if get_prebound_storage(block) is not None:
+        delattr(block, _STORAGE_ATTRIBUTE)
+
+
+def prebind_blocks(blocks: Iterable[nn.Module], *, pin_memory: bool, owner: nn.Module) -> int:
+    """Preserve initialized values, rebinding eligible blocks transactionally."""
+    inventories = [
+        (
+            block,
+            list(block.named_parameters(remove_duplicate=False)) + list(block.named_buffers(remove_duplicate=False)),
+        )
+        for block in blocks
+    ]
+    counts = Counter(
+        tensor.untyped_storage().data_ptr()
+        for _, tensor in list(owner.named_parameters(remove_duplicate=False))
+        + list(owner.named_buffers(remove_duplicate=False))
+        if tensor.device.type == "cpu"
+        and not hasattr(tensor, "to_local")
+        and not torch.nn.parameter.is_lazy(tensor)
+        and tensor.layout is torch.strided
+        and not tensor.is_quantized
+    )
+    prepared = 0
+    for block, named in inventories:
+        if get_prebound_storage(block) is not None or not named:
+            continue
+        if any(
+            tensor.device.type != "cpu"
+            or hasattr(tensor, "to_local")
+            or torch.nn.parameter.is_lazy(tensor)
+            or tensor.layout is not torch.strided
+            or tensor.is_quantized
+            or tensor.numel() == 0
+            or tensor._base is not None
+            or tensor.storage_offset() != 0
+            or not tensor.is_contiguous()
+            or counts[tensor.untyped_storage().data_ptr()] != 1
+            for _, tensor in named
+        ):
+            continue
+        grouped = group_named_tensors_by_dtype(dict(block.named_parameters()), dict(block.named_buffers()))
+        flats = {}
+        layouts = {}
+        bindings = []
+        for dtype, weights in grouped.items():
+            flat = torch.empty(
+                sum(value.numel() for _, value in weights), dtype=dtype, device="cpu", pin_memory=pin_memory
+            )
+            offset = 0
+            for name, value in weights:
+                view = flat.narrow(0, offset, value.numel()).view(value.shape)
+                view.copy_(value.detach())
+                bindings.append((value, view, value.data))
+                offset += value.numel()
+            flats[dtype] = flat
+            layouts[dtype] = tuple((name, tuple(value.shape), value.stride()) for name, value in weights)
+        try:
+            for target, view, _ in bindings:
+                set_tensor_storage(target, view)
+            setattr(block, _STORAGE_ATTRIBUTE, PreboundStorage(flats, layouts))
+        except BaseException:
+            for target, _, original in bindings:
+                set_tensor_storage(target, original)
+            raise
+        prepared += 1
+    return prepared
+
+
+def adopt_prebound_storage(
+    params: Mapping[str, nn.Parameter],
+    buffers: Mapping[str, torch.Tensor],
+    storage: PreboundStorage,
+    *,
+    pin_memory: bool,
+) -> tuple[dict[torch.dtype, torch.Tensor], dict[torch.dtype, list[dict[str, object]]]] | None:
+    """Adopt only the same CPU layout and pin policy; otherwise leave it intact."""
+    grouped = group_named_tensors_by_dtype(params, buffers)
+    if set(grouped) != set(storage.flats):
+        return None
+    metadata = {}
+    targets = []
+    for dtype, named in grouped.items():
+        flat = storage.flats[dtype]
+        layout = tuple((name, tuple(value.shape), value.stride()) for name, value in named)
+        if (
+            layout != storage.layouts[dtype]
+            or flat.device.type != "cpu"
+            or flat.dtype != dtype
+            or flat.is_pinned() != pin_memory
+        ):
+            return None
+        specs = describe_tensor_storage(named)
+        if flat.numel() != sum(spec.storage_numel for spec in specs):
+            return None
+        offset = 0
+        for spec in specs:
+            if spec.value.device.type != "cpu" or spec.value.dtype != dtype:
+                return None
+            if spec.value.data_ptr() != flat.data_ptr() + offset * flat.element_size():
+                return None
+            metadata.setdefault(dtype, []).append(tensor_storage_metadata(spec, offset, include_device=True))
+            targets.append(spec.target)
+            offset += spec.storage_numel
+    clear_tensor_storage(targets)
+    return storage.flats, metadata

@@ -58,3 +58,31 @@ this backend.
 
 Shared selection and lifecycle behavior is defined in the
 [CPU Offloading design](README.md).
+
+## Optional low-host-memory loading
+
+The compact configuration accepts `low_cpu_mem_usage: true` for ordinary,
+rank-local layerwise text-encoder offload. It is disabled by default. It is
+not supported with resident-layer or AllGather transfer policies.
+
+Before ordinary checkpoint loading, declared encoder sources may prepare
+flat CPU buffers that already back eligible encoder blocks. Preparation
+preserves initialized parameters and persistent and nonpersistent buffers.
+Dense CPU tensors with independent storage are eligible; shared storage,
+views, lazy tensors, quantized tensors and distributed tensors use the
+existing path. Each block allocates and copies all dtype groups before
+rebinding; a binding failure restores that block. Previously completed
+blocks remain valid owners if a later allocation fails.
+
+During hook initialization, adoption requires the same names, dtype, shape,
+stride, pointer offsets and pin policy. A mismatch uses the existing copy
+path. The block-side owner is released only after the hook has acquired a
+complete host representation. Releasing that owner does not invalidate
+remaining tensor views or promise that the host allocator returns cached
+pages to the operating system.
+
+For MiniMax-H3, this opt-in also constructs an unoffloaded dense DiT directly
+on its target device. Existing final-layout/meta construction remains
+unchanged. Filtered/shared/host-weight-plan and online-quantized loads do not
+prepare encoder storage. This avoids a redundant post-load host allocation
+when adoption succeeds; it does not establish a total process-memory bound.

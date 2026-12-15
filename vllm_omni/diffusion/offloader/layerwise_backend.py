@@ -22,6 +22,7 @@ from .component_utils import (
     set_encoder_layerwise_state,
 )
 from .plan_resolver import ResolvedComponent, resolve_offload_plan
+from .prebound_storage import PreboundStorage, adopt_prebound_storage, get_prebound_storage, release_prebound_storage
 from .tensor_utils import (
     clear_block_storage,
     clear_tensor_storage,
@@ -96,11 +97,14 @@ class LayerwiseOffloadHook(ModelHook):
         self.next_block_buffers: dict[str, torch.Tensor] = dict(self.next_block.named_buffers())
 
         # Pre-allocate gpu tensors in a flattened way
+        prebound = get_prebound_storage(self.next_block)
         self.dtype_cpu_flattened_weights, self.dtype_metadata = LayerwiseOffloadHook._to_cpu(
             self.next_block_parameters,
             self.next_block_buffers,
             self.pin_memory,
+            prebound=prebound,
         )
+        release_prebound_storage(self.next_block)
 
         return module
 
@@ -109,6 +113,8 @@ class LayerwiseOffloadHook(ModelHook):
         params: dict[str, nn.Parameter],
         bufs: dict[str, torch.Tensor],
         pin_memory: bool = True,
+        *,
+        prebound: PreboundStorage | None = None,
     ) -> tuple[dict[torch.dtype, torch.Tensor], dict[torch.dtype, list[dict[str, Any]]]]:
         """Helper method to move block parameters and buffers to CPU, flattening by dtype.
 
@@ -120,6 +126,10 @@ class LayerwiseOffloadHook(ModelHook):
                 flattened CPU tensors by dtype,
                 metadata for reconstruction by dtype
         """
+        if prebound is not None:
+            adopted = adopt_prebound_storage(params, bufs, prebound, pin_memory=pin_memory)
+            if adopted is not None:
+                return adopted
         dtype_cpu_flattened_weights: dict[torch.dtype, torch.Tensor] = {}
         # NOTE: order does matter
         dtype_metadata: dict[torch.dtype, list[dict[str, Any]]] = {}
