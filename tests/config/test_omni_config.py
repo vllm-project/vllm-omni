@@ -160,11 +160,17 @@ def test_hunyuan_ar_a2_graph_profile(platform):
         load_deploy_config(_DEPLOY_DIR / "hunyuan_image3_ar_a2_graph.yaml"),
         platform=platform,
     )
+    pipeline = _resolve_pipeline_or_skip("hunyuan_image3_ar")
+    args = merge_pipeline_deploy(pipeline, graph)[0].yaml_engine_args
+    base_args = merge_pipeline_deploy(pipeline, base)[0].yaml_engine_args
     if platform != "npu":
         assert graph.stages == base.stages
+        assert args == base_args
         return
     assert base.stages[0].enforce_eager is True
     assert base.stages[0].compilation_config is None
+    assert base_args["enforce_eager"] is True
+    assert base_args.get("compilation_config") is None
     stage = graph.stages[0]
     assert stage.enforce_eager is False
     assert stage.devices == "0,1,2,3"
@@ -179,7 +185,10 @@ def test_hunyuan_ar_a2_graph_profile(platform):
         "cudagraph_mode": "FULL",
         "cudagraph_capture_sizes": [1, 2, 4, 8],
     }
-    assert stage.engine_extras["limit_mm_per_prompt"] == {"image": 0}
+    assert args["enforce_eager"] is False
+    assert args["compilation_config"] == stage.compilation_config
+    assert args["additional_config"] == stage.engine_extras["additional_config"]
+    assert args["limit_mm_per_prompt"] == {"image": 0}
     assert stage.engine_extras["additional_config"]["ascend_compilation_config"] == {
         "enable_npugraph_ex": False,
         "enable_static_kernel": False,
