@@ -95,7 +95,8 @@ async def test_bare_camera_stream_triggers_visual_first_without_text_or_client_c
     sync_history(state, h)
     req = await owner.prepare(state)
     assert req is not None and isinstance(req.model_source, VisualWork)
-    assert "Write a compact timeline" in req.prompt["prompt"]
+    assert "single short paragraph for each distinct scene" in req.prompt["prompt"]
+    assert "tokens" not in req.prompt["prompt"]
     assert "seconds>" in req.prompt["prompt"]
     assert len(req.prompt["multi_modal_data"]["image"]) == 8
     assert owner.apply(state, req, completion("Blue tiles."))
@@ -202,7 +203,8 @@ async def test_retention_makes_progress_after_repeated_camera_batches_and_merge(
         assert owner.apply(state, req, completion(f"Blue object at position {i}"))
     req = await owner.prepare(state)
     assert req.model_source.source.kind == "long"
-    assert "Write a compact timeline" in req.prompt["prompt"]
+    assert "single short paragraph for each distinct scene" in req.prompt["prompt"]
+    assert "tokens" not in req.prompt["prompt"]
     assert req.prompt["prompt"].count("Source video time range") == 2
     assert owner.apply(state, req, completion("Two blue objects"))
     assert state.visual.covered == 8
