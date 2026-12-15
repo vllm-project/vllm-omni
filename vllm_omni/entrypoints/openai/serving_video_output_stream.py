@@ -1389,6 +1389,10 @@ class OmniStreamingVideoOutputHandler:
     @staticmethod
     def _num_video_frames(video: DiffusionPayloadValue) -> int:
         if isinstance(video, (torch.Tensor, np.ndarray)) and len(video.shape) > 0:
+            if len(video.shape) == 3:
+                return 1 if all(video.shape) else 0
+            if len(video.shape) == 4 and video.shape[0] in (3, 4) and video.shape[-1] not in (3, 4):
+                return int(video.shape[1])
             return int(video.shape[0])
         if isinstance(video, list):
             return len(video)
