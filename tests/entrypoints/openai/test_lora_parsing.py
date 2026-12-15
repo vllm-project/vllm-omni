@@ -34,6 +34,16 @@ class TestParseLoraRequest:
         with pytest.raises(ValueError, match="name and path are required"):
             parse_lora_request({"name": "a"})
 
+    @pytest.mark.parametrize("scale", [[], {}, "not-a-number"])
+    def test_rejects_invalid_scale(self, scale) -> None:
+        with pytest.raises(ValueError, match="Invalid lora scale"):
+            parse_lora_request({"name": "a", "path": "/tmp/a", "scale": scale})
+
+    @pytest.mark.parametrize("int_id", [{}, [], "not-an-int"])
+    def test_rejects_invalid_int_id(self, int_id) -> None:
+        with pytest.raises(ValueError, match="Invalid lora int_id"):
+            parse_lora_request({"name": "a", "path": "/tmp/a", "int_id": int_id})
+
 
 class TestParseLoraRequests:
     def test_none_returns_none(self) -> None:
@@ -128,3 +138,15 @@ class TestParseLoraRequestsHttpWrapper:
 
     def test_none_passthrough(self) -> None:
         assert _parse_lora_requests(None) == (None, None)
+
+    @pytest.mark.parametrize(
+        "lora_body",
+        [
+            {"name": "a", "path": "/tmp/a", "scale": []},
+            {"name": "a", "path": "/tmp/a", "int_id": {}},
+        ],
+    )
+    def test_invalid_numeric_field_becomes_http_400(self, lora_body) -> None:
+        with pytest.raises(HTTPException) as exc_info:
+            _parse_lora_requests(lora_body)
+        assert exc_info.value.status_code == 400
