@@ -941,7 +941,7 @@ class TestMiniMaxH3Extractor(BaseExtractorTest):
         monkeypatch.setattr(blocks, "MergedColumnParallelLinear", _MiniMaxH3FakeMergedLinear)
         monkeypatch.setattr(blocks, "QKVParallelLinear", _MiniMaxH3FakeQKVLinear)
         monkeypatch.setattr(blocks, "RowParallelLinear", _MiniMaxH3FakeLinear)
-        monkeypatch.setattr(blocks, "Attention", _MiniMaxH3FakeAttention)
+        monkeypatch.setattr(blocks, "build_attention", _MiniMaxH3FakeAttention)
         monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
 
         model = h3.MiniMaxH3DiTModel(_minimax_h3_small_od_config(), quant_config=None)

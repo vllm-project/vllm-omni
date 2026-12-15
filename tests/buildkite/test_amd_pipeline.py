@@ -29,7 +29,7 @@ AMD_WEEKLY_PIPELINE = Path(".buildkite/amd/test-amd-weekly.yml")
 AMD_READY_PIPELINE = Path(".buildkite/amd/test-amd-ready.yml")
 AMD_BOOTSTRAP = Path(".buildkite/amd/scripts/bootstrap-amd-omni.sh")
 AMD_COLLECTION_GUARD = Path(".buildkite/amd/scripts/assert-pytest-collection.sh")
-R2_01_EXPECTED_COUNT = 1556
+R2_01_EXPECTED_COUNT = 1558
 AMD_SOURCE_DEPENDENCIES = Path(".buildkite/common/ci_source_file_dependencies.yml")
 AMD_SUITE_COMBINER = Path(__file__).resolve().parents[2] / ".buildkite/amd/scripts/combine_test_suites.py"
 AMD_RUNNER = Path(".buildkite/amd/scripts/run-amd-test.sh")
@@ -903,7 +903,7 @@ _ROCM_MIGRATED_AMD_GPU_JOBS = (
         "Omni Model Test Qwen3-Omni",
         AMD_MERGE_PIPELINE,
         "Blocking",
-        11,
+        10,
         "advanced_model and rocm and MI325 and not nvidia_only",
     ),
     (
@@ -1533,11 +1533,12 @@ def test_cosyvoice_full_default_backend_suite_runs_nightly() -> None:
             "Blocking",
             [
                 "tests/e2e/offline_inference/test_qwen3_omni_colocate_async.py",
-                "13",
+                "14",
                 "omni",
                 "rocm-omni-full-model-additions",
                 "tests/e2e/online_serving/test_minicpmo_4_5_expansion.py",
                 "tests/e2e/online_serving/test_joyai_vl_interaction.py",
+                "tests/e2e/offline_inference/test_qwen3_omni.py",
             ],
         ),
         (
@@ -5623,7 +5624,7 @@ def test_qwen3_omni_shm_leak_is_a_separate_blocking_merge_job() -> None:
 
     assert blocking_step["agent_pool"] == "mi300_2"
     assert blocking_step["grade"] == "Blocking"
-    assert "assert-pytest-collection.sh 11" in blocking_commands
+    assert "assert-pytest-collection.sh 10" in blocking_commands
     assert shm_path not in blocking_commands
     assert "test_qwen3_omni_colocate_async.py" not in blocking_commands
 
