@@ -29,6 +29,9 @@ def score(
     (80, True, 100)
     >>> score(levels, "inaccessible", unverified_claims="all") == audio
     True
+    >>> pending = {**levels, "simplicity": "unassessed"}
+    >>> score(pending, "inaccessible", True)["upper_bound"]
+    99
     >>> score(levels, "missing")["provisional"]
     False
     >>> score(levels, "wrong_run")["total"]
@@ -102,8 +105,11 @@ def score(
     total = (20 * points + weight) // (2 * weight) if weight else 0
     penalty = int(bool(redundant_comment and ratings["simplicity"] and total))
     upper = (20 * (points + 10 * pending_weight) + weight) // (2 * weight) if weight else 0
+    upper_penalty = int(
+        bool(redundant_comment and upper and (ratings["simplicity"] or levels["simplicity"] == "unassessed"))
+    )
     return {
-        **({"upper_bound": upper - penalty} if pending_weight else {}),
+        **({"upper_bound": upper - upper_penalty} if pending_weight else {}),
         **({"measurement_source": source_sha, "equivalence": equivalence} if artifact == "reused" else {}),
         "score_version": 2,
         "ratings": {k: "N/A" if v is None else v for k, v in ratings.items()},
