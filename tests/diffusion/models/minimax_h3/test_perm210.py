@@ -3,6 +3,7 @@
 import ctypes
 import hashlib
 from importlib import resources
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -96,13 +97,14 @@ def test_packed_dispatch_and_fallback(monkeypatch, mode):
 _OPT_IN = {"minimax_h3_rocm_perm210": True}
 
 
-def _build_attention(monkeypatch, *, degree=8, ring=1, skip=False, rocm=True, extra=None):
+def _build_attention(monkeypatch, *, degree=8, ring=1, skip=False, rocm=True, extra=None, strategy=None):
     from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
 
     config = object.__new__(OmniDiffusionConfig)
     config.parallel_config = DiffusionParallelConfig(ulysses_degree=degree, ring_degree=ring)
     config.additional_config = {} if extra is None else extra
+    config.diffusion_attention_config = SimpleNamespace(strategy=strategy)
     monkeypatch.setattr(blocks, "get_current_diffusion_config_or_none", lambda: config)
     monkeypatch.setattr(blocks.current_omni_platform, "is_rocm", lambda: rocm)
     qkv = torch.nn.Identity()
@@ -118,7 +120,7 @@ def _build_attention(monkeypatch, *, degree=8, ring=1, skip=False, rocm=True, ex
         layer.add_schedule_candidate_check = lambda check: None
         return layer
 
-    monkeypatch.setattr(blocks, "Attention", attention)
+    monkeypatch.setattr(blocks, "build_attention", attention)
     blocks.MiniMaxH3Attention(
         blocks.MiniMaxH3DiTArchConfig(attention_head_dim=128), None, prefix="blocks.0.attn", skip_sequence_parallel=skip
     )
@@ -141,6 +143,13 @@ def _build_attention(monkeypatch, *, degree=8, ring=1, skip=False, rocm=True, ex
 def test_model_registers_only_the_qualified_ulysses_override(monkeypatch, degree, ring, skip, rocm, extra, enabled):
     overrides = _build_attention(monkeypatch, degree=degree, ring=ring, skip=skip, rocm=rocm, extra=extra)
     assert (overrides.get("FLASH_ATTN") is perm210.MiniMaxH3TileFirstFlashImpl) is enabled
+    assert "FASTVIDEO_VSA" in overrides
+
+
+@pytest.mark.cpu
+def test_attention_strategy_keeps_stock_flash_attention(monkeypatch):
+    overrides = _build_attention(monkeypatch, extra=_OPT_IN, strategy=object())
+    assert "FLASH_ATTN" not in overrides
     assert "FASTVIDEO_VSA" in overrides
 
 
