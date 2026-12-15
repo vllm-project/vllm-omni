@@ -779,17 +779,16 @@ class ViduS3MoEBackbone(nn.Module):
             max_audio_len = max(audio_length, BODY_AUDIO)
             max_hist_audio = HEAD_AUDIO + (self.cache_frames // BODY_FRAMES + 1) * BODY_AUDIO
             ref_tokens_cap = int(reference_kv[0][0].shape[0]) if reference_kv is not None else sum(pos.reference_sizes)
+            # Eager and graphed runs both size the scratch KV for the fullest
+            # window up front: the pipeline budgets that capacity, and growing
+            # it chunk by chunk would leave smaller cached blocks behind.
             min_cap = (
-                (
-                    self.cache_frames * (height * width)
-                    + max_hist_audio
-                    + ref_tokens_cap
-                    + max_curr_tokens
-                    + max_audio_len
-                    + cap_len
-                )
-                if self.pro_graph is not None
-                else 0
+                self.cache_frames * (height * width)
+                + max_hist_audio
+                + ref_tokens_cap
+                + max_curr_tokens
+                + max_audio_len
+                + cap_len
             )
             prepared_kv = self._prepare_reusable_avatar_kv(
                 conditions, histories, pos.history_video, curr_tokens, min_capacity=min_cap
@@ -1022,13 +1021,9 @@ class ViduS3MoEBackbone(nn.Module):
             cache_sink = self.chunk_index < self.sink_frames
             curr_tokens = frames * height * width
             min_cap = (
-                (
-                    (self.cache_frames + 2) * curr_tokens
-                    + self.static_conditions[0].reference_key.shape[0]
-                    + self.static_conditions[0].caption_key.shape[0]
-                )
-                if self.pro_graph is not None
-                else 0
+                (self.cache_frames + 2) * curr_tokens
+                + self.static_conditions[0].reference_key.shape[0]
+                + self.static_conditions[0].caption_key.shape[0]
             )
             prepared_kv = self._prepare_reusable_editing_kv(histories, pos, curr_tokens, min_capacity=min_cap)
             use_graph = self.pro_graph is not None and self.pro_graph.enabled and not cache_sink

@@ -2845,12 +2845,22 @@ def test_pro_cuda_graph_pipeline_flags_and_lifecycle(tmp_path, monkeypatch):
         )
     )
     layers, head_size, grid = 30, 3072 // 24, pro_pipe.ar_grid_tokens
+    kv_bytes_per_token = 4 * layers * (24 // 4) * head_size
+    media_bytes = grid * (2 * 1024**2 + 4 * 48 * ((pipeline_vidu_s3.MAX_REALTIME_FRAMES + 3) // 4))
     _, edit_limit = pipeline_vidu_s3.CACHE_FRAME_LIMITS["editing"]
     edit_static = (edit_limit + 2) * grid + 2 * grid + pipeline_vidu_s3.MAX_TEXT_TOKENS
+    # Without graphs the Pro backbone still holds the per-layer scratch KV
+    # until the next request, so the eager spec budgets it; graphs add a pool.
+    edit_off_bytes = pro_pipe_off.ar_diffusion_kv_cache_spec().model_owned_state_bytes_per_session
+    assert edit_off_bytes == (
+        kv_bytes_per_token * (pipeline_vidu_s3.MAX_TEXT_TOKENS + 2 * grid)
+        + media_bytes
+        + kv_bytes_per_token * edit_static
+    )
     assert (
         pro_pipe.ar_diffusion_kv_cache_spec().model_owned_state_bytes_per_session
-        - pro_pipe_off.ar_diffusion_kv_cache_spec().model_owned_state_bytes_per_session
-    ) == 4 * layers * (24 // 4) * head_size * edit_static + pipeline_vidu_s3.AVATAR_GRAPH_POOL_BYTES
+        == edit_off_bytes + pipeline_vidu_s3.AVATAR_GRAPH_POOL_BYTES
+    )
 
     _, av_limit = pipeline_vidu_s3.CACHE_FRAME_LIMITS["avatar"]
     av_segments = 1 + (av_limit - 1) // pipeline_vidu_s3.BODY_FRAMES
@@ -2861,10 +2871,14 @@ def test_pro_cuda_graph_pipeline_flags_and_lifecycle(tmp_path, monkeypatch):
         + 3 * grid
         + pipeline_vidu_s3.MAX_TEXT_TOKENS
     )
+    av_off_bytes = av_pro_off.ar_diffusion_kv_cache_spec().model_owned_state_bytes_per_session
+    assert av_off_bytes == (
+        kv_bytes_per_token * pipeline_vidu_s3.MAX_TEXT_TOKENS + media_bytes + kv_bytes_per_token * av_static
+    )
     assert (
         av_pro_on.ar_diffusion_kv_cache_spec().model_owned_state_bytes_per_session
-        - av_pro_off.ar_diffusion_kv_cache_spec().model_owned_state_bytes_per_session
-    ) == 4 * layers * (24 // 4) * head_size * av_static + pipeline_vidu_s3.AVATAR_GRAPH_POOL_BYTES
+        == av_off_bytes + pipeline_vidu_s3.AVATAR_GRAPH_POOL_BYTES
+    )
 
 
 def test_pro_rms_norm_cpu_fallback_validation_and_gelu_error():

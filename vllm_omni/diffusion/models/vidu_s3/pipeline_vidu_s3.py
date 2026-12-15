@@ -753,7 +753,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         elif avatar and self.variant == "mini" and self.device.type == "musa":
             static_kv_tokens = (limit + frames) * self.ar_grid_tokens + BODY_AUDIO + MAX_TEXT_TOKENS
             graph_kv_bytes = 4 * layers * heads * head_size * static_kv_tokens
-        elif getattr(self, "pro_cuda_graph", False):
+        elif self.variant == "pro":
+            # Eager and graphed Pro runs both hold per-layer scratch K/V of
+            # this capacity until the next request; only graphs add a pool.
             if avatar:
                 static_kv_tokens = (
                     (limit + frames) * self.ar_grid_tokens
@@ -764,7 +766,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 )
             else:
                 static_kv_tokens = (limit + 2) * self.ar_grid_tokens + 2 * self.ar_grid_tokens + MAX_TEXT_TOKENS
-            graph_kv_bytes = 4 * layers * heads * head_size * static_kv_tokens + AVATAR_GRAPH_POOL_BYTES
+            graph_kv_bytes = 4 * layers * heads * head_size * static_kv_tokens + (
+                AVATAR_GRAPH_POOL_BYTES if getattr(self, "pro_cuda_graph", False) else 0
+            )
         refiner_graph_bytes = REFINER_GRAPH_POOL_BYTES if getattr(self, "refiner_cuda_graph", False) else 0
         return ARDiffusionKVCacheSpec(
             num_layers=layers,
