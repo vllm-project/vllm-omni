@@ -96,6 +96,34 @@ def plane():
         p._stop_output_worker()
 
 
+def test_deferred_frame_keeps_other_requests_and_terminal_flush(plane):
+    deferred = []
+
+    def defer(manager, key, payload):
+        deferred.append(key)
+        return True
+
+    plane._custom_process_func = SimpleNamespace(_defer_frame=defer)
+    first = _new_request()
+    first.resumable = False
+    plane.register_request(first)
+    plane.register_request(_new_request("stream", "other"))
+    plane.complete_outputs(
+        req_ids=["internal", "stream"],
+        inter_stage_outputs=[{"codes.audio": [1]}, {"codes.audio": [2]}],
+        sampled_token_ids=[[21], [22]],
+    )
+    assert deferred == ["external"]
+    [(snapshot, _)] = plane.record.batches[0]
+    assert snapshot.external_req_id == "other"
+    assert _complete(plane, [{"codes.audio": [3]}], token=2150) == 0
+    assert plane.request_terminal({"internal"}) == 1
+    [(snapshot, payload)] = plane.record.batches[1]
+    assert payload is None
+    assert snapshot.is_finished() and snapshot.external_req_id == "external"
+    assert deferred == ["external", "external"]
+
+
 def test_full_payload_waits_for_terminal_and_last_deferred_frame(plane):
     plane._async_chunk = False
     plane._full_payload_replace_keys_cached = frozenset({"codes.ref"})
@@ -743,7 +771,7 @@ def test_worker_failure_surfaces_and_close_drains_in_order(plane):
     assert events == ["send", "shutdown"]
 
 
-def test_permanent_put_failure_quarantines_and_holds_state(raw_plane):
+def test_permanent_put_failure_fails_request_without_quarantine(raw_plane):
     puts = []
 
     def put(**_kw):
@@ -755,12 +783,14 @@ def test_permanent_put_failure_quarantines_and_holds_state(raw_plane):
     raw_plane.register_request(_new_request())
     raw_plane.reserve_outputs(["internal"])
     raw_plane.request_terminal({"internal"})
-    with pytest.raises(RuntimeError, match="connector send failed"):
-        raw_plane.complete_outputs(req_ids=["internal"], inter_stage_outputs=[{"c": 0}], sampled_token_ids=[[21]])
-    assert len(puts) == 1 and raw_plane._native_output_error is not None  # fail fast, no retry
-    assert raw_plane._native_outputs_in_flight["internal"] == 1 and "internal" in raw_plane._native_terminal_pending
-    with pytest.raises(RuntimeError, match="quarantined"):  # the quarantine rejects new tickets
-        raw_plane._delivery_manager.create_ticket(request_id="other", put_key="other_0_0")
+    raw_plane.complete_outputs(req_ids=["internal"], inter_stage_outputs=[{"c": 0}], sampled_token_ids=[[21]])
+    assert puts  # the failed put is attempted, then given up
+    assert raw_plane._native_output_error is None
+    assert not raw_plane._delivery_manager.is_quarantined
+    failures = raw_plane._permanent_send_failure_map()
+    assert "external" in failures
+    assert "send failed permanently" in failures["external"][1]
+    raw_plane._delivery_manager.create_ticket(request_id="other", put_key="other_0_0")
     _stop_save_thread(raw_plane)
 
 
@@ -1402,6 +1432,8 @@ def test_release_reclaims_segments_no_downstream_stage_consumed(plane):
     """A text-only request never runs the Talker, so the producer must unlink."""
     ext_id = f"release_{uuid.uuid4().hex}"
     connector = SharedMemoryConnector({"stage_id": 0})
+    # The sender refuses a put to a stage with no visible peer, so keep a stage-1 receiver alive.
+    downstream = SharedMemoryConnector({"stage_id": 1})
     plane.__dict__.update(_omni_connector=connector, _stage_id=0, _request_ids_mapping={})
     plane.register_request(_new_request(external_req_id=ext_id))
     sibling_key = f"{ext_id}_1_0_0"
@@ -1423,6 +1455,7 @@ def test_release_reclaims_segments_no_downstream_stage_consumed(plane):
         assert connector.put("0", "1", f"{ext_id}_0_2", "late")[0]
         assert plane.release_shm_resources([ext_id, "unknown"]) == 1
     finally:
+        downstream.close()
         connector.close()
 
 

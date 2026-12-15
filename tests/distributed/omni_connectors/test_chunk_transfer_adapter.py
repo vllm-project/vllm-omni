@@ -38,11 +38,14 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 def shm_sender(build_adapter):
     adapter, _ = build_adapter(stage_id=0)
     connector = SharedMemoryConnector({"stage_id": 0})
+    # put() refuses a stage whose marker is not in this IPC namespace.
+    receiver = SharedMemoryConnector({"stage_id": 1})
     adapter.connector = connector
     adapter.custom_process_next_stage_input_func = lambda **kwargs: OmniPayloadStruct(
         codes=CodesStruct(audio=torch.tensor([1], dtype=torch.long))
     )
     yield adapter, connector
+    receiver.close()
     connector.close()
 
 
@@ -1199,6 +1202,7 @@ def test_generation_window_ending_the_audio_is_not_decoded_again(build_adapter, 
     windows = [window for window in windows if window is not None]
 
     shm = SharedMemoryConnector({"stage_id": 0})
+    downstream = SharedMemoryConnector({"stage_id": 1})
     received = []
     try:
         for index, window in enumerate(windows):
@@ -1207,6 +1211,7 @@ def test_generation_window_ending_the_audio_is_not_decoded_again(build_adapter, 
             received.append(shm.get("0", "1", key))
             shm.cleanup(key)
     finally:
+        downstream.close()
         shm.close()
 
     adapter, connector = build_adapter(stage_id=1, model_mode="generation")
@@ -2906,7 +2911,7 @@ def test_generation_scheduler_calls_cleanup_on_finished(monkeypatch, mocker: Moc
     scheduler.connector = None
     scheduler.ec_connector = None
     scheduler.perf_metrics = None
-    scheduler.log_stats = False
+    scheduler.collect_stats = False
     scheduler.recompute_kv_load_failures = False
     scheduler.structured_output_manager = mocker.MagicMock()
     scheduler.structured_output_manager.accept_tokens.return_value = True
@@ -2991,7 +2996,7 @@ def test_ar_scheduler_defers_cleanup_and_queues_save_on_finished(mocker: MockerF
     bind_omits_transfer_helpers(scheduler)
     scheduler.connector = None
     scheduler.perf_metrics = None
-    scheduler.log_stats = False
+    scheduler.collect_stats = False
     scheduler.recompute_kv_load_failures = False
     scheduler.structured_output_manager = mocker.MagicMock()
     scheduler.structured_output_manager.accept_tokens.return_value = True
@@ -3511,7 +3516,7 @@ def _build_deferred_finish_scheduler(mocker, *, running, pending_finish_reqs):
     scheduler.connector = None
     scheduler.ec_connector = None
     scheduler.perf_metrics = None
-    scheduler.log_stats = False
+    scheduler.collect_stats = False
     scheduler.recompute_kv_load_failures = False
     scheduler.structured_output_manager = mocker.MagicMock()
     scheduler.structured_output_manager.accept_tokens.return_value = True

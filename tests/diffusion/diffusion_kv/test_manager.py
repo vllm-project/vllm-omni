@@ -3,9 +3,9 @@
 
 import pytest
 import torch
-import vllm.v1.core.single_type_kv_cache_manager as native_kv_managers
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
+from tests.helpers.kv_groups import full_attention_group
 from tests.helpers.kv_layout import build_kv_cache_tensor
 from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVAdmissionError, DiffusionKVCacheManager
 from vllm_omni.diffusion.diffusion_kv.request import DiffusionKVContext, DiffusionKVRequest
@@ -16,8 +16,7 @@ BLOCK_SIZE = 4
 
 
 def _config(num_blocks: int) -> KVCacheConfig:
-    native_kv_managers.register_all_kvcache_specs(None)
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=BLOCK_SIZE,
         num_kv_heads=2,
         head_size=8,
@@ -26,7 +25,7 @@ def _config(num_blocks: int) -> KVCacheConfig:
     return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[build_kv_cache_tensor(spec, num_blocks, ["layer0"])],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer0"], kv_cache_spec=spec)],
+        kv_cache_groups=[full_attention_group(["layer0"], spec)],
     )
 
 

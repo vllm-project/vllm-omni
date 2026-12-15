@@ -9,7 +9,7 @@ from tests.helpers.mark import hardware_test
 pytestmark = pytest.mark.core_model
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_returns_memory_for_current_process():
     import torch
 

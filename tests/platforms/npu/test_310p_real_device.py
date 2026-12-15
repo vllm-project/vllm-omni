@@ -14,7 +14,11 @@ leaves a 310P host on the generic worker/runner with no 310P patch applied.
 
 from __future__ import annotations
 
+import importlib.util
+
 import pytest
+import torch
+import torch.nn.functional as F
 
 pytest.importorskip("vllm_ascend")
 
@@ -65,3 +69,84 @@ def test_worker_patch_is_applied() -> None:
 
     apply_patches()
     assert patch_registry._WORKER_PATCHED is True
+
+
+def test_default_diffusion_attn_selector_picks_sdpa_with_mindiesd() -> None:
+    from vllm_omni.diffusion.attention import selector
+    from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
+    from vllm_omni.diffusion.attention.backends.sdpa import SDPABackend
+    from vllm_omni.platforms import current_omni_platform
+    from vllm_omni.platforms.npu.platform import NPUOmniPlatform
+
+    assert importlib.util.find_spec("mindiesd") is not None, "expected mindiesd to be installed on 310P CI"
+    assert isinstance(current_omni_platform, NPUOmniPlatform)
+    assert current_omni_platform.supports_diffusion_dense_flash_attention() is False
+
+    backend_path = current_omni_platform.get_diffusion_attn_backend_cls(None, head_size=64)
+    assert backend_path == DiffusionAttentionBackendEnum.TORCH_SDPA.get_path()
+
+    selector._cached_get_backend_cls.cache_clear()
+    try:
+        backend_cls, spec = selector.get_attn_backend_for_role("self", head_size=64)
+    finally:
+        selector._cached_get_backend_cls.cache_clear()
+
+    assert backend_cls is SDPABackend
+    assert spec is None
+
+
+def test_310p_int8_linear_real_device_accuracy_and_bias_dtype() -> None:
+    from vllm_omni.quantization.int8_config import (
+        DiffusionInt8Config,
+        NPUInt8LinearMethod,
+        NPUInt8OnlineLinearMethod,
+    )
+
+    assert DiffusionInt8Config.get_supported_act_dtypes() == [torch.float16]
+
+    torch.manual_seed(0)
+    weight_fp16 = torch.randn(128, 64, dtype=torch.float16, device="npu")
+    x = torch.randn(2, 16, 64, dtype=torch.float16, device="npu")
+    bias_fp32 = torch.randn(128, dtype=torch.float32, device="npu")
+    ref = F.linear(x.cpu().float(), weight_fp16.cpu().float(), bias_fp32.cpu().float())
+    ref_norm = ref.norm().clamp(min=1e-6)
+
+    quant_config = DiffusionInt8Config(activation_scheme="dynamic")
+
+    online_layer = torch.nn.Module()
+    online_layer.weight = torch.nn.Parameter(weight_fp16.clone(), requires_grad=False)
+    online_layer.orig_dtype = torch.float16
+    online_method = NPUInt8OnlineLinearMethod(quant_config)
+    online_method.process_weights_after_loading(online_layer)
+    assert online_layer.weight.shape == (128, 64)
+    assert online_layer.weight.dtype == torch.int8
+    assert online_layer.weight.is_contiguous()
+    assert online_layer.weight_scale.shape == (128,)
+    assert online_layer.weight_scale.dtype == torch.float32
+    assert online_layer.weight_scale_fp32.dtype == torch.float32
+
+    online_out = online_method.apply(online_layer, x, bias=bias_fp32)
+    assert online_out.shape == (2, 16, 128)
+    assert online_out.dtype == torch.float16
+    assert torch.isfinite(online_out).all()
+    online_rel_rmse = (online_out.cpu().float() - ref).norm() / ref_norm
+    assert online_rel_rmse.item() <= 0.05
+
+    qweight, scale = torch_npu.npu_dynamic_quant(weight_fp16)
+    offline_layer = torch.nn.Module()
+    offline_layer.weight = torch.nn.Parameter(qweight, requires_grad=False)
+    offline_layer.weight_scale = torch.nn.Parameter(scale.reshape(128, 1), requires_grad=False)
+    offline_layer.orig_dtype = torch.float16
+    offline_method = NPUInt8LinearMethod(quant_config)
+    offline_method.process_weights_after_loading(offline_layer)
+    assert offline_layer.weight.shape == (128, 64)
+    assert offline_layer.weight.dtype == torch.int8
+    assert offline_layer.weight_scale.shape == (128,)
+    assert offline_layer.weight_scale.dtype == torch.float32
+
+    offline_out = offline_method.apply(offline_layer, x, bias=bias_fp32)
+    assert offline_out.shape == (2, 16, 128)
+    assert offline_out.dtype == torch.float16
+    assert torch.isfinite(offline_out).all()
+    offline_rel_rmse = (offline_out.cpu().float() - ref).norm() / ref_norm
+    assert offline_rel_rmse.item() <= 0.05

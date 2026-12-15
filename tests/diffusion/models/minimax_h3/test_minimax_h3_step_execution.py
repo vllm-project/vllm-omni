@@ -23,6 +23,7 @@ from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNAttentionBacken
 from vllm_omni.diffusion.attention.parallel.base import NoParallelAttention
 from vllm_omni.diffusion.attention.schedule import (
     AttentionScheduleRange,
+    AttentionScheduleTrace,
     parse_attention_sigma_schedule,
     resolve_request_attention_schedule,
 )
@@ -165,6 +166,8 @@ def _step_pipeline(model, *, packed_batch_supported: bool = True):
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
+
+    torch.nn.Module.__init__(pipeline)
     pipeline.load_text_encoder = False
     pipeline.load_vae_encoder = False
     pipeline.transformer = model
@@ -199,7 +202,7 @@ def test_pdd_step_execution_keeps_request_steps_without_backend_warning(steps, m
     warning.assert_not_called()
 
 
-@pytest.mark.parametrize("sampler", ["euler", "res_multistep", "heun"])
+@pytest.mark.parametrize("sampler", ["euler", "res_multistep", "heun", "dpmpp_2m"])
 @pytest.mark.parametrize("num_steps", [1, 8, 50])
 def test_step_execution_matches_request_mode_denoise_loop(num_steps, sampler, mocker):
     """Stepping through the contract must reproduce the request-mode loop."""
@@ -411,7 +414,7 @@ def test_timeline_guides_request_step_batch_parity_and_target_only_unpack(mixed_
         assert target_audio.shape == (2, 32, audio_t)
 
 
-@pytest.mark.parametrize("sampler", ["euler", "res_multistep", "heun"])
+@pytest.mark.parametrize("sampler", ["euler", "res_multistep", "heun", "dpmpp_2m"])
 def test_step_execution_matches_request_mode_with_latent_edits(sampler):
     """Masked model rows, row timesteps, and scheduler math match both paths."""
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as mod
@@ -487,6 +490,8 @@ def test_step_execution_matches_request_mode_with_latent_edits(sampler):
         ("heun", "heun"),
         ("euler", "heun"),
         ("res_multistep", "heun"),
+        ("dpmpp_2m", "dpmpp_2m"),
+        ("res_multistep", "dpmpp_2m"),
     ],
 )
 @pytest.mark.parametrize("lock_audio", [False, True])
@@ -665,6 +670,29 @@ def test_mixed_step_batch_leaves_gated_attention_dense():
 
     assert recorder.denoise_step_idx is None
     assert recorder.denoise_timestep is None
+
+
+def test_request_denoise_windows_keep_each_scheduled_range():
+    from vllm_omni.diffusion.models.minimax_h3.denoise_loop import minimax_h3_denoise_loop
+
+    model = _SegmentMeanModel()
+    branch, video_rows, audio_rows = _make_branch(text_len=9, latent_t=2, latent_h=4, latent_w=6, audio_t=3, seed=14)
+    schedule = (AttentionScheduleRange(0, 1, "sparse"),)
+    trace = AttentionScheduleTrace()
+    with set_forward_context(), bind_attention_schedule(schedule, trace=trace):
+        for _ in range(2):
+            minimax_h3_denoise_loop(
+                model=model,
+                positive=branch,
+                initial_video_rows=video_rows,
+                initial_audio_rows=audio_rows,
+                keyframe_cond_rows=None,
+                sigmas_video=_sigmas(4, 12.0),
+                sigmas_audio=_sigmas(4, 3.0),
+                device=torch.device("cpu"),
+            )
+
+    assert trace.ranges == list(schedule) * 2
 
 
 class _ProgressRecordingModel(_SegmentMeanModel):
@@ -856,7 +884,7 @@ def test_sigma_windows_select_the_latent_refine_pass_by_its_own_tail_sigma():
     assert seen == [(step, total, pytest.approx(tail_video[step]), expected_profiles[step]) for step in range(total)]
 
 
-@pytest.mark.parametrize("sampler", ["euler", "res_multistep", "heun"])
+@pytest.mark.parametrize("sampler", ["euler", "res_multistep", "heun", "dpmpp_2m"])
 @pytest.mark.parametrize("batch_frames", [1, 33])
 def test_prepare_encode_seeds_runner_visible_state(monkeypatch, batch_frames, sampler):
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as mod
@@ -947,7 +975,8 @@ def test_prepare_encode_seeds_runner_visible_state(monkeypatch, batch_frames, sa
 
 
 def test_prepare_encode_rejects_request_mode_only_features():
-    """Multi-output and DLO have no representation in the step contract."""
+    """Multi-output and distributed/submodule offload have no representation
+    in the step contract."""
     from vllm_omni.diffusion.worker.utils import StepRequestState
     from vllm_omni.errors import OmniClientError
 
@@ -970,6 +999,17 @@ def test_prepare_encode_rejects_request_mode_only_features():
     dlo_pipeline._dlo_residency_controller = object()
     with pytest.raises(ValueError, match="distributed layerwise offload"):
         dlo_pipeline.prepare_encode(single_output)
+
+    # SUBMODULE is rejected from the resolved strategy even when no resident
+    # layers were requested and the backend therefore published no controller.
+    submodule_pipeline = _step_pipeline(_SegmentMeanModel())
+    submodule_pipeline.od_config = SimpleNamespace(
+        enable_submodule_offload=True,
+        dlo_resident_layers=0,
+    )
+    assert getattr(submodule_pipeline, "_dlo_residency_controller", None) is None
+    with pytest.raises(ValueError, match="submodule offload"):
+        submodule_pipeline.prepare_encode(single_output)
 
 
 def test_prepare_encode_rejects_high_quality_cache_dit():
@@ -1174,8 +1214,10 @@ def test_sigma_scheduled_step_batch_packs_only_at_one_step_and_sigma(case):
 
     model = _SigmaModel()
     states = _same_progress_states(model, [(), ()])
-    for state in states:
+    traces = [AttentionScheduleTrace() for _ in states]
+    for state, trace in zip(states, traces, strict=True):
         state.attention_sigma_schedule = windows
+        state.attention_schedule_trace = trace
     if case == "mixed-progress":
         _set_step_index(states[1], 2)
     if case == "different-windows":
@@ -1183,6 +1225,9 @@ def test_sigma_scheduled_step_batch_packs_only_at_one_step_and_sigma(case):
     with set_forward_context(), bind_attention_schedule(None, windows):
         result = _step_pipeline(model).denoise_step(InputBatch.make_batch(states), states=states)
     assert result == {state.request_id: None for state in states}
+    assert traces[0].ranges == [AttentionScheduleRange(1, 2, "sparse")]
+    second_step = 2 if case == "mixed-progress" else 1
+    assert traces[1].ranges == [AttentionScheduleRange(second_step, second_step + 1, "sparse")]
 
     sigmas = states[0].extra[pipeline_minimax_h3._STEP_SAMPLING_STATE].sigmas[0]
     if case == "one-progress":
@@ -1283,7 +1328,7 @@ def test_heun_rejects_prediction_cache_before_model_evaluation():
     assert not model.calls
 
 
-@pytest.mark.parametrize("sampler", ["euler", "res_multistep", "heun"])
+@pytest.mark.parametrize("sampler", ["euler", "res_multistep", "heun", "dpmpp_2m"])
 def test_steps_reuse_request_buffers_and_write_into_original_rows(sampler, monkeypatch):
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as mod
     from vllm_omni.diffusion.models.minimax_h3.sampling import MiniMaxH3Model

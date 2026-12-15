@@ -11,6 +11,15 @@ API](image_generation_api.md) or [Image Edit API](image_edit_api.md) for
 task-specific clients; their request fields and response contracts are more
 direct.
 
+Generated images are returned as PNG data URLs with Pillow's default compression
+when `output_compression` is omitted. To control PNG compression, pass an integer
+from 0 to 100, where higher values mean less compression. The mapping matches
+the Images API. For example, 33 maps to PNG level 6 and 100 maps to level 0.
+At level 0, the server writes eligible 8-bit grayscale, RGB, and RGBA images
+without metadata directly. This reduces encoding time and can increase response
+size. Images with metadata or other pixel formats use Pillow at the requested
+level. With the OpenAI Python SDK, pass `extra_body={"output_compression": 100}`.
+
 ## Basic Request
 
 ```bash
