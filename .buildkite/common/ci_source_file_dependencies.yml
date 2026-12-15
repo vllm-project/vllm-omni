@@ -319,6 +319,7 @@ x-lfm3: &lfm3
   - vllm_omni/model_executor/models/lfm3_audio/
   - vllm_omni/model_executor/stage_input_processors/lfm3_omni.py
   - vllm_omni/deploy/lfm3_omni.yaml
+  - vllm_omni/deploy/lfm3_omni_text.yaml
   - vllm_omni/deploy/lfm3_audio.yaml
   - vllm_omni/entrypoints/openai/tts_adapters/lfm3_omni.py
 
@@ -627,6 +628,7 @@ source_file_dependencies:
     - tests/e2e/accuracy/lingbot_world/
     - pyproject.toml
     - requirements/video-quality.txt
+    - requirements/video-quality-rocm.txt
     - requirements/video-quality.in
     - vllm_omni/benchmarks/realtime_video/
     - vllm_omni/benchmarks/patch/patch.py

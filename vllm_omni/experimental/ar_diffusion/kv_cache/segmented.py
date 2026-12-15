@@ -277,8 +277,11 @@ class ARDiffusionSegmentedKVState:
         key, value = staging.layers[layer_idx]
         start = self.history_tokens
         end = start + pending.slots.numel()
-        self.cache._k_pools[layer_idx].index_copy_(0, pending.slots, key[start:end])
-        self.cache._v_pools[layer_idx].index_copy_(0, pending.slots, value[start:end])
+        key_rows, value_rows = key[start:end], value[start:end]
+        if start and key.device.type == "npu":
+            key_rows, value_rows = key_rows.clone(), value_rows.clone()
+        self.cache._k_pools[layer_idx].index_copy_(0, pending.slots, key_rows)
+        self.cache._v_pools[layer_idx].index_copy_(0, pending.slots, value_rows)
         pending.written_layers.add(layer_idx)
 
     def _validate_retention(self, handles: Sequence[SegmentHandle]) -> tuple[SegmentHandle, ...]:

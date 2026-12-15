@@ -89,14 +89,15 @@ def _swiglu_quantize_groups(
         tl.store(SCALES + rows * GROUPS + group, scale, rows < M)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M", "STRIDE_SA"])
 def _grouped_matmul(
     QUANTIZED,
     ACT_SCALES,
     WEIGHT,
     WEIGHT_SCALES,
     OUTPUT,
-    M: tl.constexpr,
+    M,
+    STRIDE_SA,
     N: tl.constexpr,
     K: tl.constexpr,
     GROUPS: tl.constexpr,
@@ -104,36 +105,44 @@ def _grouped_matmul(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
-    GROUP_M: tl.constexpr,
+    GROUP_M: tl.constexpr = 8,
+    UNROLL: tl.constexpr = 1,
     FP16_DOT: tl.constexpr = False,
 ):
-    pid = tl.program_id(0)
-    num_pid_m = tl.cdiv(M, BLOCK_M)
-    num_pid_n = tl.cdiv(N, BLOCK_N)
-    num_pid_in_group = GROUP_M * num_pid_n
-    group_id = pid // num_pid_in_group
-    first_pid_m = group_id * GROUP_M
-    group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
-    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
-    pid_n = (pid % num_pid_in_group) // group_size_m
+    if GROUP_M > 0:
+        pid = tl.program_id(0)
+        num_pid_m = tl.cdiv(M, BLOCK_M)
+        num_pid_n = tl.cdiv(N, BLOCK_N)
+        num_pid_in_group = GROUP_M * num_pid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+        pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+        pid_n = (pid % num_pid_in_group) // group_size_m
+    else:
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
 
     rows = pid_m.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
     columns = pid_n.to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
+    even_k: tl.constexpr = GROUP_SIZE == BLOCK_K
     lanes = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_K), BLOCK_K), BLOCK_K)
 
     a_base = QUANTIZED + rows[:, None] * K
     b_base = WEIGHT + columns[None, :] * K
-    sa_base = ACT_SCALES + rows * GROUPS
+    a_ptrs = a_base + lanes[None, :]
+    b_ptrs = b_base + lanes[:, None]
+    sa_base = ACT_SCALES + rows
     sb_base = WEIGHT_SCALES + columns * GROUPS
     mask_m = rows < M
     mask_n = columns < N
     accumulator = tl.full((BLOCK_M, BLOCK_N), 0.0, tl.float32)
 
-    for group in range(GROUPS):
-        act_scale = tl.load(sa_base + group, mask_m, other=0)
-        weight_scale = tl.load(sb_base + group, mask_n, other=0)
-        scale = act_scale[:, None] * weight_scale[None, :]
+    for group in tl.range(GROUPS, loop_unroll_factor=UNROLL):
+        act_scale = tl.load(sa_base + group * STRIDE_SA, mask_m, other=0.0)
+        weight_scale = tl.load(sb_base + group, mask_n, other=0.0)
         if FP16_DOT:
+            scale = act_scale[:, None] * weight_scale[None, :]
             group_dot = tl.full((BLOCK_M, BLOCK_N), 0.0, tl.float32)
             for sub in tl.static_range(0, GROUP_SIZE, BLOCK_K):
                 k = group * GROUP_SIZE + sub + lanes
@@ -143,17 +152,84 @@ def _grouped_matmul(
                 group_dot = tl.dot(a, b, group_dot)
             accumulator = tl.fma(group_dot, scale, accumulator)
         else:
-            k = group * GROUP_SIZE + lanes
-            in_group = lanes < GROUP_SIZE
-            a = tl.load(a_base + k[None, :], mask_m[:, None] & in_group[None, :], other=0)
-            b = tl.load(b_base + k[:, None], mask_n[None, :] & in_group[:, None], other=0)
+            if even_k:
+                a = tl.load(a_ptrs + group * GROUP_SIZE, mask_m[:, None], other=0)
+                b = tl.load(b_ptrs + group * GROUP_SIZE, mask_n[None, :], other=0)
+            else:
+                in_group = lanes < GROUP_SIZE
+                a = tl.load(a_ptrs + group * GROUP_SIZE, mask_m[:, None] & in_group[None, :], other=0)
+                b = tl.load(b_ptrs + group * GROUP_SIZE, mask_n[None, :] & in_group[:, None], other=0)
             dot = tl.dot(a, b, out_dtype=tl.int32)
+            scale = act_scale[:, None] * weight_scale[None, :]
             accumulator = tl.fma(dot.to(tl.float32), scale, accumulator)
     tl.store(
         OUTPUT + rows[:, None] * N + columns[None, :],
         accumulator,
         mask_m[:, None] & mask_n[None, :],
     )
+
+
+# Ampere-class tiles for the grouped INT8 product. Each group's INT32 dot and
+# the FP32 accumulation over groups run in the same order for every tile, so
+# every candidate returns the same bits. The first is the previous fixed choice.
+INT8_TILES = [
+    triton.Config({"BLOCK_M": bm, "BLOCK_N": bn}, num_warps=w, num_stages=st)
+    for bm, bn, w, st in (
+        (128, 128, 8, 2),
+        (128, 128, 8, 3),
+        (128, 128, 4, 3),
+        (64, 128, 4, 3),
+        (128, 64, 4, 3),
+        (64, 64, 4, 4),
+        (128, 256, 8, 3),
+        (256, 128, 8, 3),
+    )
+]
+
+
+# The previous fixed choice below 2**24 output elements won 22 of the 48
+# measured SM120 refiner shapes by more than 3% over the entire INT8_TILES list.
+_SM120_INT8_BASELINE = triton.Config({"BLOCK_M": 64, "BLOCK_N": 128}, num_warps=4, num_stages=2)
+
+
+def cuda_capability(device: torch.device) -> tuple[int, int] | None:
+    """ROCm tensors also have device.type == "cuda". Keep them on the fixed path."""
+    if device.type != "cuda" or not current_omni_platform.is_cuda():
+        return None
+    capability = current_omni_platform.get_device_capability(device.index or 0)
+    return tuple(capability) if capability is not None else None
+
+
+# (BM, BN, warps, stages). The reduction tile follows the scale group.
+_INT8_TILES_BY_CAPABILITY = {
+    (8, 0): {(128, 64, 4, 3), (64, 128, 4, 3), (64, 64, 4, 4)},
+    (12, 0): {(64, 128, 4, 2), (128, 128, 8, 2), (128, 128, 8, 3), (128, 64, 4, 3)},
+}
+
+
+def _prune_int8_tiles(configs, named_args, **kwargs):
+    allowed = _INT8_TILES_BY_CAPABILITY.get(cuda_capability(named_args["QUANTIZED"].device))
+    if allowed is None:
+        return [c for c in configs if c is not _SM120_INT8_BASELINE]
+    return [c for c in configs if (c.kwargs["BLOCK_M"], c.kwargs["BLOCK_N"], c.num_warps, c.num_stages) in allowed]
+
+
+def bench_tile(kernel_call, quantiles):
+    """Time one tile candidate with a shorter run than Triton's default 25 ms warm-up and 100 ms.
+
+    Realtime Pro tunes several hundred candidates at startup, so the default
+    durations alone would take more than a minute.
+    """
+    return triton.testing.do_bench(kernel_call, warmup=5, rep=20, quantiles=quantiles)
+
+
+_grouped_matmul_tuned = triton.autotune(
+    configs=[*INT8_TILES, _SM120_INT8_BASELINE],
+    key=["M", "N", "K", "GROUPS"],
+    prune_configs_by={"early_config_prune": _prune_int8_tiles},
+    do_bench=bench_tile,
+    cache_results=True,
+)(_grouped_matmul)
 
 
 def _prepare_quant_buffers(
@@ -223,11 +299,23 @@ def _swiglu_quantize_rows(
     return quantized, scales
 
 
-def _int8_tile(m: int, n: int, group_size: int, device: torch.device) -> tuple[int, int, int, int, int]:
+def _is_hopper(device: torch.device) -> bool:
+    return cuda_capability(device) == (9, 0)
+
+
+def _is_sm89_tuned(group_size: int, device: torch.device) -> bool:
+    return group_size in (64, 128) and cuda_capability(device) == (8, 9)
+
+
+def _int8_tile(
+    m: int, n: int, group_size: int, device: torch.device, pro_k: int | None = None
+) -> tuple[int, int, int, int, int]:
     """Return ``(block_m, block_n, block_k, warps, stages)`` for the grouped INT8 matmul.
 
-    Hopper takes a three-stage pipeline, and the 64x128 tile for the large
-    products. Neither changes the per-group INT32 dots or the order of the FP32
+    Hopper and Ada (SM89) take three-stage rectangular tiles tuned to their
+    shared-memory budgets. Only the CUDA Pro refiner supplies pro_k; Hopper
+    uses measured FFN tiles for it without online tuning. None of these
+    choices changes the per-group INT32 dots or the order of the FP32
     accumulation, so the output does not depend on the choice.
     """
     if device.type == "musa":
@@ -235,10 +323,19 @@ def _int8_tile(m: int, n: int, group_size: int, device: torch.device) -> tuple[i
             return (128, 256, 32, 16, 1) if m >= 4096 else (64, 256, 32, 8, 1)
         return 16, 128 if n >= 128 else 64, 64, 4, 1
     block_k = max(32, triton.next_power_of_2(group_size))
-    hopper = device.type == "cuda" and torch.cuda.get_device_capability(device) == (9, 0)
+    capability = cuda_capability(device)
+    if capability == (8, 9) and group_size in (64, 128):
+        if min(m, n) < 128:
+            return 16, 64, block_k, 4, 3
+        if group_size == 128 or m >= n:
+            return 128, 64, block_k, 4, 3
+        return 64, 128, block_k, 4, 3
+    hopper = capability == (9, 0)
     stages = 3 if hopper else 2
     if min(m, n) < 128 or block_k > 128:
         return 16, 64, block_k, 4, stages
+    if hopper and (n, pro_k, group_size) == (4096, 10880, 64):
+        return (64, 64, 64, 4, 4) if m < 2048 else (128, 64, 64, 4, 3)
     if hopper or m * n < (1 << 24):
         return 64, 128, block_k, 4, stages
     return 128, 128, block_k, 8, stages
@@ -280,13 +377,49 @@ def _swiglu_int8_linear_sm90(
     return True
 
 
-def _int8_matmul(quantized, scales, weight, weight_scale, output):
+def _int8_matmul(quantized, scales, weight, weight_scale, output, *, autotune: bool):
     m, k = quantized.shape
     n, groups = weight_scale.shape
+    if scales.ndim != 2 or scales.shape[0] != groups or scales.shape[1] < m or scales.stride(1) != 1:
+        raise ValueError("INT8 activation scales must use the transposed [groups, padded_m] layout")
     group_size = k // groups
     is_musa = quantized.device.type == "musa"
-    block_m, block_n, block_k, warps, stages = _int8_tile(m, n, group_size, quantized.device)
-    grid = (triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)
+    pro = autotune and current_omni_platform.is_cuda()
+    if pro:
+        tile = _int8_tile(m, n, group_size, quantized.device, k)
+    else:
+        tile = _int8_tile(m, n, group_size, quantized.device)
+    block_m, block_n, block_k, warps, stages = tile
+    if pro and not _is_hopper(quantized.device) and min(m, n) >= 128 and block_k <= 128:
+
+        def tuned_grid(meta):
+            return (triton.cdiv(m, meta["BLOCK_M"]) * triton.cdiv(n, meta["BLOCK_N"]),)
+
+        _grouped_matmul_tuned[tuned_grid](
+            quantized,
+            scales,
+            weight,
+            weight_scale,
+            output,
+            M=m,
+            STRIDE_SA=scales.stride(0),
+            N=n,
+            K=k,
+            GROUPS=groups,
+            GROUP_SIZE=group_size,
+            BLOCK_K=block_k,
+            GROUP_M=8,
+            UNROLL=1,
+            FP16_DOT=False,
+            enable_fp_fusion=False,
+        )
+        return
+    sm89_tuned = _is_sm89_tuned(group_size, quantized.device)
+    group_m = 8 if (not sm89_tuned) or (min(m, n) >= 128 and m * k > (1 << 25)) else 0
+    unroll = 2 if sm89_tuned and group_size == 64 and groups >= 2 else 1
+    grid_m = triton.cdiv(m, block_m)
+    grid_n = triton.cdiv(n, block_n)
+    grid = (grid_m * grid_n,) if group_m > 0 else (grid_m, grid_n)
     _grouped_matmul[grid](
         quantized,
         scales,
@@ -294,6 +427,7 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output):
         weight_scale,
         output,
         m,
+        scales.stride(0),
         n,
         k,
         groups,
@@ -301,7 +435,8 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output):
         block_m,
         block_n,
         block_k,
-        8,
+        group_m,
+        unroll,
         is_musa,
         num_warps=warps,
         num_stages=stages,
@@ -334,7 +469,9 @@ def _validate_int8_linear_inputs(x: Tensor, k: int, weight: Tensor, weight_scale
     return n, groups
 
 
-def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor, *, use_sm90: bool = False) -> Tensor:
+def int8_linear(
+    x: Tensor, weight: Tensor, weight_scale: Tensor, *, use_sm90: bool = False, autotune: bool = False
+) -> Tensor:
     """Apply [N,K] INT8 weights with FP32 [N,K/G] scales; keep x's dtype and leading shape."""
     k = x.shape[-1]
     n, groups = _validate_int8_linear_inputs(x, k, weight, weight_scale)
@@ -350,8 +487,8 @@ def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor, *, use_sm90: bo
     if m:
         with current_omni_platform.device(x.device):
             if not (use_sm90 and _int8_linear_sm90(flat, weight, weight_scale, output)):
-                quantized, scales = _quantize_rows(flat, k // groups)
-                _int8_matmul(quantized, scales, weight, weight_scale, output)
+                quantized, scales = _quantize_rows(flat, k // groups, transposed_scales=True)
+                _int8_matmul(quantized, scales, weight, weight_scale, output, autotune=autotune)
     return output.reshape(*x.shape[:-1], n)
 
 
@@ -363,6 +500,7 @@ def swiglu_int8_linear(
     output_dtype: torch.dtype | None = None,
     cast_intermediate: bool = True,
     use_sm90: bool = False,
+    autotune: bool = False,
 ) -> Tensor:
     """Fuse SwiGLU activation and groupwise A8 quantization before INT8 projection."""
     two_k = gate_up.shape[-1]
@@ -390,8 +528,9 @@ def swiglu_int8_linear(
                     flat,
                     k // groups,
                     cast_intermediate=do_cast,
+                    transposed_scales=True,
                 )
-                _int8_matmul(quantized, scales, weight, weight_scale, output)
+                _int8_matmul(quantized, scales, weight, weight_scale, output, autotune=autotune)
     return output.reshape(*gate_up.shape[:-1], n)
 
 
@@ -519,16 +658,32 @@ def _packed_matmul(
     GROUP_SCALE,
     CHANNEL_SCALE,
     OUTPUT,
-    M: tl.constexpr,
+    M,
+    ROW_BUCKET,  # autotune key only
     N: tl.constexpr,
     PADDED_K: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
     FP16_DOT: tl.constexpr = False,
 ):
-    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
-    columns = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    if GROUP_SIZE_M == 0:
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+    else:
+        pid = tl.program_id(0)
+        num_pid_m = tl.cdiv(M, BLOCK_M)
+        num_pid_n = tl.cdiv(N, BLOCK_N)
+        num_pid_in_group = GROUP_SIZE_M * num_pid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * GROUP_SIZE_M
+        group_size_m = tl.minimum(num_pid_m - first_pid_m, GROUP_SIZE_M)
+        pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+        pid_n = (pid % num_pid_in_group) // group_size_m
+
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    columns = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     lanes = tl.arange(0, BLOCK_K)
     acc_dtype: tl.constexpr = tl.float32 if FP16_DOT else tl.int32
     accumulator = tl.full((BLOCK_M, BLOCK_N), 0.0 if FP16_DOT else 0, acc_dtype)
@@ -569,6 +724,121 @@ def _packed_matmul(
     )
 
 
+def dense_bucket_splits(padded_k: int, device: torch.device) -> tuple[int, ...]:
+    """Separate measured tile changes within Editing Pro FC2 row buckets."""
+    if padded_k != 24576:
+        return ()
+    capability = cuda_capability(device)
+    if capability == (8, 0):
+        return (320, 384)
+    if capability == (9, 0):
+        return (448,)
+    if capability == (12, 0):
+        return (576, 1152, 1536)
+    return ()
+
+
+def _dense_row_bucket(m: int, padded_k: int, device: torch.device) -> int:
+    bucket = 1 << (m - 1).bit_length()
+    for split in dense_bucket_splits(padded_k, device):
+        if m <= split < bucket:
+            return split
+    return bucket
+
+
+# (BM, BN, BK, warps, stages) measured on Pro TP4 shapes. The A800 can use
+# the 112 KiB tile that exceeds the RTX PRO 6000 shared memory limit.
+_DENSE_TILES_BY_CAPABILITY = {
+    (8, 0): {
+        (16, 128, 128, 4, 4),
+        (32, 128, 128, 4, 3),
+        (64, 64, 64, 4, 3),
+        (64, 128, 128, 4, 4),
+        (64, 256, 128, 8, 3),
+        (128, 256, 64, 8, 3),
+    },
+    (9, 0): {
+        (16, 128, 128, 4, 4),
+        (64, 128, 128, 4, 4),
+        (128, 256, 64, 8, 3),
+    },
+    (12, 0): {
+        (16, 128, 128, 4, 4),
+        (64, 64, 64, 4, 3),
+        (128, 128, 128, 8, 3),
+        (128, 256, 64, 8, 3),
+    },
+}
+
+
+def _prune_w4a8_tiles(configs, named_args, **kwargs):
+    """Drop tiles that cannot help or cannot compile for this product.
+
+    A row tile wider than the row bucket only adds masked rows. ``BLOCK_K ==
+    PADDED_K == 128`` hits a Triton compiler bug (see ``moe_gemm``), so a
+    single-step K loop is never offered.
+    """
+    rows = named_args["ROW_BUCKET"]
+    padded_k = named_args["PADDED_K"]
+    # The benchmark also calls this helper without a tensor to sweep the full search space.
+    x = named_args.get("QUANTIZED")
+    capability = cuda_capability(x.device) if x is not None and padded_k > 128 else None
+    allowed = _DENSE_TILES_BY_CAPABILITY.get(capability)
+    # Short timing windows inconsistently selected the slower 64x64 tile
+    # for the A800 TP4 caption projection. Rechecked M=65 through 128.
+    if capability == (8, 0) and (rows, named_args.get("N"), padded_k) == (128, 4096, 1024):
+        allowed = {(64, 128, 128, 4, 4)}
+    kept = []
+    for config in configs:
+        block_m = config.kwargs["BLOCK_M"]
+        block_k = config.kwargs["BLOCK_K"]
+        if block_m > max(16, rows) or block_k > padded_k:
+            continue
+        if block_k == padded_k == 128:
+            continue
+        if allowed is not None:
+            tile = (block_m, config.kwargs["BLOCK_N"], block_k, config.num_warps, config.num_stages)
+            if tile not in allowed:
+                continue
+        kept.append(config)
+    return kept
+
+
+# Full search space for other architectures and the standalone benchmark.
+W4A8_TILES = [
+    triton.Config({"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_K": bk, "GROUP_SIZE_M": 8}, num_warps=w, num_stages=st)
+    for bm, bn, bk, w, st in (
+        (64, 128, 128, 8, 3),
+        (64, 64, 128, 4, 3),
+        (32, 64, 128, 4, 3),
+        (16, 64, 128, 4, 3),
+        (64, 128, 64, 8, 3),
+        (64, 64, 64, 4, 3),
+        (32, 64, 64, 4, 3),
+        (16, 64, 64, 4, 3),
+        (128, 128, 128, 8, 3),
+        (128, 128, 64, 8, 4),
+        (128, 64, 128, 4, 3),
+        (128, 256, 64, 8, 3),
+        (64, 256, 128, 8, 3),
+        (64, 128, 128, 4, 4),
+        (32, 128, 128, 4, 3),
+        (16, 128, 128, 4, 4),
+    )
+]
+
+# The INT32 dot is exact and the FP32 epilogue is per element, so every
+# candidate returns the same bits: the tile only changes speed. The choices are
+# kept in Triton's disk cache, so a restarted server does not tune again.
+_packed_matmul_tuned = triton.autotune(
+    configs=W4A8_TILES,
+    key=["ROW_BUCKET", "N", "PADDED_K"],
+    prune_configs_by={"early_config_prune": _prune_w4a8_tiles},
+    do_bench=bench_tile,
+    cache_results=True,
+)(_packed_matmul)
+
+
 def _w4a8_quantize_rows(flat: Tensor, inv_smooth: Tensor) -> tuple[Tensor, Tensor]:
     m, k = flat.shape
     padded_k = inv_smooth.shape[0]
@@ -599,8 +869,38 @@ def _packed_matmul_into(
     output: Tensor,
 ) -> None:
     m, n = output.shape
-    is_musa = quantized.device.type == "musa"
-    _packed_matmul[(triton.cdiv(m, 16), triton.cdiv(n, 64))](
+    padded_k = quantized.shape[1]
+    row_bucket = _dense_row_bucket(m, padded_k, quantized.device)
+    if not current_omni_platform.is_cuda():
+        # Preserve the original 2-D launch and fixed tiles on ROCm and MUSA.
+        is_musa = quantized.device.type == "musa"
+        grid = (triton.cdiv(m, 16), triton.cdiv(n, 64))
+        _packed_matmul[grid](
+            quantized,
+            row_scale,
+            weight,
+            group_scale,
+            channel_scale,
+            output,
+            m,
+            row_bucket,
+            n,
+            padded_k,
+            16,
+            64,
+            64 if is_musa else 128,
+            0,
+            is_musa,
+            num_warps=4,
+            num_stages=1 if is_musa else 3,
+            enable_fp_fusion=False,
+        )
+        return
+
+    def grid(meta):
+        return (triton.cdiv(m, meta["BLOCK_M"]) * triton.cdiv(n, meta["BLOCK_N"]),)
+
+    _packed_matmul_tuned[grid](
         quantized,
         row_scale,
         weight,
@@ -608,16 +908,83 @@ def _packed_matmul_into(
         channel_scale,
         output,
         m,
+        row_bucket,
         n,
-        quantized.shape[1],
-        16,
-        64,
-        64 if is_musa else 128,
-        is_musa,
-        num_warps=4,
-        num_stages=1 if is_musa else 3,
+        padded_k,
         enable_fp_fusion=False,
     )
+
+
+@triton.jit
+def _scale_accumulator(
+    ACCUMULATOR,
+    ROW_SCALE,
+    CHANNEL_SCALE,
+    OUTPUT,
+    M,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """The packed kernel's epilogue, applied to an INT32 product computed elsewhere."""
+    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    columns = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    valid = (rows[:, None] < M) & (columns[None, :] < N)
+    offsets = rows[:, None].to(tl.int64) * N + columns[None, :]
+    accumulator = tl.load(ACCUMULATOR + offsets, valid, other=0)
+    row_scale = tl.load(ROW_SCALE + rows, rows < M, other=0)
+    channel_scale = tl.load(CHANNEL_SCALE + columns, columns < N, other=0)
+    output = (accumulator.to(tl.float32) * row_scale[:, None]) * channel_scale[None, :]
+    tl.store(OUTPUT + offsets, output, valid)
+
+
+def expand_w4a8_weight(weight: Tensor, group_scale: Tensor) -> Tensor:
+    """Return the INT8 ``[N, padded K]`` matrix the packed W4A8 kernel multiplies by.
+
+    Each K128 block keeps columns 0..63 in low nibbles and 64..127 in high
+    nibbles. A value is its sign-magnitude nibble times the G16 integer scale,
+    narrowed to INT8 the same way the packed kernel narrows it.
+    """
+    n, half = weight.shape
+    padded_k = 2 * half
+    packed = weight.view(n, padded_k // 128, 64)
+    nibble = torch.cat((packed & 15, packed >> 4), dim=-1).reshape(n, padded_k).to(torch.int32)
+    scale = group_scale.to(torch.int32).repeat_interleave(16, dim=1)
+    magnitude = (nibble & 7) * scale
+    return torch.where((nibble & 8) != 0, -magnitude, magnitude).to(torch.int8)
+
+
+def int8_weight_linear(x: Tensor, weight: Tensor, channel_scale: Tensor, inv_smooth: Tensor) -> Tensor:
+    """``w4a8_linear`` on a weight from ``expand_w4a8_weight``, with the product in cuBLAS.
+
+    The rows are quantized by the same kernel, the INT32 product is exact in
+    any order, and the epilogue repeats the packed kernel's, so the result has
+    the same bits.
+    """
+    k, n = x.shape[-1], weight.shape[0]
+    flat = x.reshape(-1, k).contiguous()
+    m = flat.shape[0]
+    output = torch.empty((m, n), device=x.device, dtype=x.dtype)
+    if m:
+        with current_omni_platform.device(x.device):
+            quantized, row_scale = _w4a8_quantize_rows(flat, inv_smooth)
+            if m <= 16:
+                # cuBLASLt INT8 needs more than 16 rows; zero rows leave the others unchanged.
+                quantized = torch.cat((quantized, quantized.new_zeros((32 - m, quantized.shape[1]))))
+            accumulator = torch._int_mm(quantized, weight.t())
+            _scale_accumulator[(triton.cdiv(m, 64), triton.cdiv(n, 128))](
+                accumulator,
+                row_scale,
+                channel_scale,
+                output,
+                m,
+                n,
+                64,
+                128,
+                num_warps=8,
+                enable_fp_fusion=False,
+            )
+    return output.reshape(*x.shape[:-1], n)
 
 
 def w4a8_linear(
