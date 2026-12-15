@@ -19,6 +19,7 @@ from .moe import RecordedMoE, ensure_supported_moe_method, install_moe_dispatch
 from .strategy import (
     Cosmos3PrecisionStrategy,
     Fp8W8A8W8A16Strategy,
+    Int8W8A8W8A16Strategy,
     Nvfp4W4A4W4A16Strategy,
 )
 
@@ -27,6 +28,7 @@ logger = init_logger(__name__)
 PrecisionPath = Literal["reasoner", "generation"]
 _STRATEGIES: tuple[Cosmos3PrecisionStrategy, ...] = (
     Fp8W8A8W8A16Strategy(),
+    Int8W8A8W8A16Strategy(),
     Nvfp4W4A4W4A16Strategy(),
 )
 
@@ -132,12 +134,14 @@ class Cosmos3MixedPrecisionRuntime:
 
         if not wrapped_counts and not self.routed_experts:
             raise ValueError(
-                "Cosmos3 mixed precision found no compatible FP8 or NVFP4 ModelOpt linears or FP8 routed experts"
+                "Cosmos3 mixed precision found no compatible FP8 or NVFP4 ModelOpt linears, serialized INT8 linears, "
+                "or FP8 routed experts"
             )
 
         logger.info(
-            "Cosmos3 mixed precision wrapped linears: fp8=%d, nvfp4=%d",
+            "Cosmos3 mixed precision wrapped linears: fp8=%d, int8=%d, nvfp4=%d",
             wrapped_counts["fp8"],
+            wrapped_counts["int8"],
             wrapped_counts["nvfp4"],
         )
 
