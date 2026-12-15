@@ -549,9 +549,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
     def load_vae(self) -> ViduS3VideoCodec:
         """Construct the video VAE codec and apply configured Wan VAE fast paths when enabled."""
-        world_group = get_world_group()
-        vae_parallel = self.variant == "pro" or self.od_config.parallel_config.vae_patch_parallel_size > 1
-        group = world_group.device_group if vae_parallel and world_group.world_size > 1 else None
+        group = None
+        if self.variant == "pro" or self.od_config.parallel_config.vae_patch_parallel_size > 1:
+            # Only a sharded VAE needs the world group; single-rank Mini never initializes it.
+            world_group = get_world_group()
+            if world_group.world_size > 1:
+                group = world_group.device_group
         codec = ViduS3VideoCodec(
             self.wan_vae_path(),
             self.model_root / "lightvae" / "decoder.safetensors",
