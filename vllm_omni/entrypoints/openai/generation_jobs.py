@@ -33,7 +33,7 @@ from vllm_omni.entrypoints.openai.protocol.videos import (
     VideoResponse,
     file_extension,
 )
-from vllm_omni.entrypoints.openai.storage import STORAGE_MANAGER, FileStorageHandle, LocalStorageManager, SaveContext
+from vllm_omni.entrypoints.openai.storage import STORAGE_MANAGER, FileStorageHandle, SaveContext, StorageBaseManager
 from vllm_omni.errors import OmniClientError
 
 logger = init_logger(__name__)
@@ -120,7 +120,7 @@ async def register_job(
     return job
 
 
-async def save_job_output(storage: LocalStorageManager, data: bytes, key: str) -> SaveContext:
+async def save_job_output(storage: StorageBaseManager[FileStorageHandle], data: bytes, key: str) -> SaveContext:
     """Let a running file write finish before cancellation removes its output."""
     task = asyncio.create_task(storage.save(data, key))
     try:
@@ -261,7 +261,9 @@ async def list_media_jobs(
     has_more = limit is not None and len(jobs) > limit
     if limit is not None:
         jobs = jobs[:limit]
-    response = VideoListResponse if kind == "video" else MediaJobListResponse
+    response: type[VideoListResponse] | type[MediaJobListResponse] = (
+        VideoListResponse if kind == "video" else MediaJobListResponse
+    )
     return response(
         data=jobs,
         has_more=has_more,
@@ -284,7 +286,7 @@ async def download_media_job(
     job_id: str,
     kind: JobKind,
     *,
-    storage: LocalStorageManager | None = None,
+    storage: StorageBaseManager[FileStorageHandle] | None = None,
     select_output: Callable[[Any], JobOutput] | None = None,
 ) -> FileResponse:
     job = await get_media_job(job_id, kind)
@@ -344,7 +346,7 @@ async def delete_media_job(
         task = await stores.JOB_TASKS.get(job_id)
         if task is not None:
             # Retried deletions must let an existing cancellation finish cleanup.
-            if not task.cancelling():
+            if not hasattr(task, "cancelling") or not task.cancelling():
                 task.cancel()
             try:
                 await asyncio.wait_for(asyncio.shield(task), timeout=abort_timeout + delete_timeout)
