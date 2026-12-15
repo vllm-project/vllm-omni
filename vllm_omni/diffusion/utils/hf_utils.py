@@ -135,11 +135,14 @@ def resolve_native_diffusion_model_class(model_name: str) -> str | None:
     """Resolve native checkpoints whose root has no HF or Diffusers config that names their pipeline."""
     from vllm_omni.diffusion.models.depth_anything_3.checkpoints import resolve_variant
     from vllm_omni.diffusion.models.kyutai_aura.config import resolve_kyutai_aura_config, unsupported_kyutai_aura
+    from vllm_omni.diffusion.models.minimax_h3.hyperflow.checkpoint import looks_like_hyperflow_h3_flash
     from vllm_omni.diffusion.models.sam3d_body.checkpoints import is_sam3d_body_checkpoint
     from vllm_omni.diffusion.models.video_depth_anything.checkpoints import resolve_checkpoint
 
     if resolve_kyutai_aura_config(model_name) is not None or unsupported_kyutai_aura(model_name) is not None:
         return "KyutaiAuraPipeline"  # the pipeline explains a checkpoint that is not supported yet
+    if looks_like_hyperflow_h3_flash(model_name):
+        return "MiniMaxH3Pipeline"
     if _looks_like_magi2(model_name):
         return "Magi2Pipeline"
     if _looks_like_stable_audio_3(model_name):
