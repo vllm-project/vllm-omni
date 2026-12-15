@@ -159,7 +159,7 @@ All parameters use the `inter_request_` prefix in the `cache_config` dictionary:
 | `inter_request_use_t2i_penalty` | bool | True | Enable t2i sigmoid penalty in hybrid similarity scoring |
 | `inter_request_lmcache_disk_dir` | str \| None | None | Root dir for LMCache CPU→disk tiering (see below); None disables tiering |
 | `inter_request_lmcache_max_cpu_gb` | float | 5.0 | LMCache CPU pool size (GB) |
-| `inter_request_lmcache_max_disk_gb` | float | 100.0 | LMCache disk quota (GB) |
+| `inter_request_lmcache_max_disk_gb` | float | 100.0 | Per-rank spill budget (GB), split equally between final tensors and LMCache steps |
 | `inter_request_max_stored_steps` | int | 0 | Max per-entry step latents stored (0 = all steps); semantic-hit resume is clamped to this |
 
 ### CLI Flags (example scripts)
@@ -198,6 +198,9 @@ cache-dit acceleration (DBCache + TaylorSeer + SCM) for the remaining denoising 
 
 ## Persistent Cache
 
+Without LMCache, an entry that exceeds the entire memory budget is skipped
+on insertion or snapshot restore. This leaves existing entries intact.
+
 At clean shutdown, `inter_request_persistent_cache_dir` saves resident entries
 as atomic snapshots containing the final output, available step latents,
 embeddings and cache key. Startup loads complete snapshots under
@@ -218,9 +221,16 @@ Set `inter_request_lmcache_disk_dir` to enable a process-local spill tier
 (`pip install 'vllm-omni[inter_request]'`). Each rank owns a separate engine
 and directory under `<dir>/<model-config-digest>/rank-<rank>/`.
 
-- Final latents are written to a temporary file in `final_direct/` and
-  atomically published once the tensor has been serialized.
-- A background worker writes step latents to LMCache under `steps/`. The
+- The entry limit counts both resident entries and entries backed by disk.
+  Reaching the limit keeps resident tensors in memory until the byte budget
+  is exceeded or another key needs the slot.
+- Each process owns a subdirectory of `final_direct/`. Final tensors use
+  half of `inter_request_lmcache_max_disk_gb` per rank. Files that exceed
+  the remaining space after serialization are skipped. A skipped write
+  can still serve hits while the tensor is resident. Eviction, replacement
+  and clearing remove the associated files. Clean shutdown removes the
+  process subdirectory.
+- LMCache uses the other half for step latents under `steps/`. The
   in-memory index marks an entry recoverable after its writes complete.
 - Under load, each rank can hold up to two in-flight writes. A full queue or
   failed write leaves the entry usable while its tensors remain in memory;

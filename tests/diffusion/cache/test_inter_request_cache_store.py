@@ -442,13 +442,50 @@ class TestEvictionAndAccounting:
         assert store.get(make_key(prompt="c")) is not None
 
     def test_memory_budget_evicts(self):
-        big = torch.zeros(1024, 1024)  # 4 MB
-        store = DiTCacheStore(max_entries=10, max_memory_gb=0.00002)  # ~84 bytes
-        store.put(make_key(prompt="a"), big.clone())
-        store.put(make_key(prompt="b"), big.clone())
-        # budget exceeded: first entry dropped
-        assert store.get(make_key(prompt="a")) is None
-        assert store.stats()["memory_mb"] >= 0
+        a, b = make_key("a"), make_key("b")
+        latent = torch.ones(4)
+        store = DiTCacheStore(max_memory_gb=latent.nbytes / 1024**3)
+        store.put(a, latent)
+        assert torch.equal(store.get(a), latent)
+        store.put(b, latent)
+        assert store.get(a) is None
+        assert torch.equal(store.get(b), latent)
+        assert store._current_memory_bytes == latent.nbytes
+
+    @pytest.mark.parametrize("mode", ["put", "restore", "restore_with_tier"])
+    def test_oversized_entry_preserves_cached_key(self, tmp_path, mode):
+        a, b = make_key("a"), make_key("b")
+        small, large = torch.ones(4), torch.ones(5)
+        engine = FakeLMCache() if mode == "restore_with_tier" else None
+        store = DiTCacheStore(max_memory_gb=small.nbytes / 1024**3, lmcache_engine=engine)
+        store.put(a, small)
+        if mode != "put":
+            writer = DiTCacheStore()
+            writer.put(b, large)
+            assert writer.save_to_disk(tmp_path) == 1
+            assert store.load_from_disk(tmp_path) == 0
+        else:
+            store.put(b, large)
+        assert store.get(b) is None
+        assert torch.equal(store.get(a), small)
+        assert store._current_memory_bytes == small.nbytes
+
+    def test_optional_image_does_not_displace_a_full_entry(self):
+        store = DiTCacheStore(max_memory_gb=16 / 1024**3)
+        key = make_key()
+        data = torch.ones(2)
+        store.put(key, data, clip_embedding=data)
+        assert not store.update_image_embedding(key.to_hash(), data)
+        assert torch.equal(store.get(key), data)
+        assert store._current_memory_bytes == 16
+
+    def test_lmcache_entry_limit_keeps_hot_entries(self):
+        store = DiTCacheStore(max_entries=2, lmcache_engine=FakeLMCache())
+        keys = [make_key("a"), make_key("b")]
+        for key in keys:
+            store.put(key, torch.ones(4))
+        assert store.stats()["shells_latents_evicted"] == 0
+        assert all(store.get(key) is not None for key in keys)
 
     def test_lmcache_mode_keeps_shell(self):
         # Zero CPU budget in LMCache mode: heavy tensors drop on every put
@@ -597,7 +634,10 @@ class TestMatrixGrowthAlignment:
             assert store._key_rows == {key.to_hash(): 0}
             assert store._img_matrix[0].count_nonzero().item() == 0
             assert store.semantic_search(text, threshold=0.9)[3] == key.prompt
-            assert store.update_image_embedding(key.to_hash(), text)
+            assert store._current_memory_bytes == latent.nbytes + text.nbytes
+            for image in (text, text.half()):
+                assert store.update_image_embedding(key.to_hash(), image)
+                assert store._current_memory_bytes == latent.nbytes + text.nbytes + image.nbytes
         store.clear()
         store.put(make_key(prompt="fresh"), latent, clip_embedding=text)
         assert store.semantic_search(text, threshold=0.9)[3] == "fresh"
@@ -816,8 +856,48 @@ class TestTierWriteConcurrency:
         store.close()
         assert store.get(key) is None
         assert store.get_step_latents(key) is None
+        assert not list(tmp_path.glob("*.pt"))
 
-    def test_clear_during_write_and_replace_same_key(self, tmp_path, monkeypatch):
+    def test_final_disk_budget(self, tmp_path):
+        budget = 10 * 1024
+        store = DiTCacheStore(
+            max_final_disk_gb=budget / 1024**3, lmcache_engine=FakeLMCache(), final_disk_dir=str(tmp_path)
+        )
+        latent = torch.ones(1024, dtype=torch.float32)
+        try:
+            for prompt in ("a", "b"):
+                store.put(make_key(prompt), latent)
+                store._tier_writer.submit(lambda: None).result(timeout=3)
+                files = list(tmp_path.glob("*.pt"))
+                assert len(files) == 1
+                assert files[0].stat().st_size <= budget
+            store.clear()
+            replacement = make_key("replacement")
+            store.put(replacement, latent)
+            store._tier_writer.submit(lambda: None).result(timeout=3)
+            assert (tmp_path / f"{replacement.to_hash()}.pt").is_file()
+            huge = make_key("huge")
+            store.put(huge, torch.ones(4096, dtype=torch.float32))
+        finally:
+            store.close()
+        assert not (tmp_path / f"{huge.to_hash()}.pt").exists()
+        assert store.get(huge) is not None
+
+    def test_eviction_and_clear_remove_final_files(self, tmp_path):
+        store = DiTCacheStore(max_entries=2, lmcache_engine=FakeLMCache(), final_disk_dir=str(tmp_path))
+        keys = [make_key(prompt) for prompt in ("a", "b", "c")]
+        try:
+            for key in keys:
+                store.put(key, torch.ones(4))
+                store._tier_writer.submit(lambda: None).result(timeout=3)
+            assert {p.stem for p in tmp_path.glob("*.pt")} == {k.to_hash() for k in keys[1:]}
+            store.clear()
+            assert not list(tmp_path.glob("*.pt"))
+        finally:
+            store.close()
+
+    @pytest.mark.parametrize("action", ["clear", "evict", "replace"])
+    def test_discard_during_final_write(self, tmp_path, monkeypatch, action):
         import threading
 
         from vllm_omni.diffusion.cache.inter_request import cache_store
@@ -825,24 +905,33 @@ class TestTierWriteConcurrency:
         entered, resume = threading.Event(), threading.Event()
         save = cache_store._atomic_tensor_save
 
-        def slow_save(tensor, path):
+        def slow_save(tensor, path, **kwargs):
             entered.set()
             assert resume.wait(5)
-            save(tensor, path)
+            return save(tensor, path, **kwargs)
 
         monkeypatch.setattr(cache_store, "_atomic_tensor_save", slow_save)
-        store = DiTCacheStore(max_memory_gb=0, lmcache_engine=FakeLMCache(), final_disk_dir=str(tmp_path))
+        store = DiTCacheStore(
+            max_entries=1, max_memory_gb=0, lmcache_engine=FakeLMCache(), final_disk_dir=str(tmp_path)
+        )
         key = make_key()
         try:
             store.put(key, torch.ones(1))
             assert entered.wait(3)
-            store.clear()
-            store.put(key, torch.full((1,), 2))
+            if action == "evict":
+                store.put(make_key("other"), torch.zeros(1))
+            else:
+                store.clear()
+                if action == "replace":
+                    store.put(key, torch.full((1,), 2))
             assert store.get(key) is None
         finally:
             resume.set()
             store.close()
-        assert store.get(key).item() == 2
+        if action == "replace":
+            assert store.get(key).item() == 2
+        else:
+            assert not (tmp_path / f"{key.to_hash()}.pt").exists()
 
     def test_corrupt_disk_file_is_a_miss(self, tmp_path):
         store = DiTCacheStore(max_memory_gb=0, lmcache_engine=FakeLMCache(), final_disk_dir=str(tmp_path))

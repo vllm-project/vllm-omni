@@ -92,14 +92,19 @@ class CacheEntry:
     image_embedding: torch.Tensor | None = None
     tier_ready: bool = False
     step_storage_key: str | None = None
+    final_disk_bytes: int = 0
 
 
-def _atomic_tensor_save(value: Any, path: Path) -> None:
+def _atomic_tensor_save(value: Any, path: Path, *, max_bytes: int | None = None) -> int:
     with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as tmp:
         temp_path = Path(tmp.name)
     try:
         torch.save(value, temp_path)
+        size = temp_path.stat().st_size
+        if max_bytes is not None and size > max_bytes:
+            return 0
         os.replace(temp_path, path)
+        return size
     finally:
         temp_path.unlink(missing_ok=True)
 
@@ -112,11 +117,14 @@ class DiTCacheStore:
         lmcache_engine: Any | None = None,
         max_stored_steps: int = 0,
         final_disk_dir: str | None = None,
+        max_final_disk_gb: float = 50.0,
     ):
         self._store: OrderedDict[str, CacheEntry] = OrderedDict()
         self._max_entries = max_entries
         self._max_memory_bytes = max_memory_gb * _GB
         self._current_memory_bytes = 0
+        self._max_final_disk_bytes = int(max_final_disk_gb * _GB)
+        self._final_disk_bytes = 0
         self._lock = threading.Lock()
         self._hits = 0
         self._misses = 0
@@ -266,67 +274,50 @@ class DiTCacheStore:
             total += self._estimate_step_latents_bytes(entry.step_latents)
         return total
 
-    def _evict_if_needed(self, required_bytes: int):
-        """Evict the oldest entries to make room.
+    def _unlink_final(self, path: Path, size: int) -> None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            # Unreclaimed space must still count against this process's quota.
+            logger.warning("Cannot remove spilled latent %s", path, exc_info=True)
+        else:
+            self._final_disk_bytes -= size
 
-        When LMCache is enabled, eviction clears the entry's heavy tensors
-        (latents, step_latents) from CPU memory but keeps a lightweight shell
-        (clip_embedding, cache_key) for semantic_search. The data was already
-        written to LMCache at put() time, so a subsequent get() can recover it.
-        Without LMCache, the entry is discarded entirely (original behaviour).
-        """
-        while len(self._store) >= self._max_entries or (
-            self._current_memory_bytes + required_bytes > self._max_memory_bytes and len(self._store) > 0
-        ):
-            # Find the oldest entry that still has heavy data in CPU.
-            oldest_key = None
-            oldest_entry = None
-            for kh, entry in self._store.items():
-                if entry.latents is not None:
-                    oldest_key = kh
-                    oldest_entry = entry
-                    break
-            if oldest_key is None:
-                # All entries are shells. If still over budget, purge the oldest
-                # shell entirely (frees its embedding bytes). But always keep at
-                # least max_entries shells (or all if fewer) so that exact-hit
-                # lookups can still find entries whose latents are in LMCache.
-                if len(self._store) > self._max_entries:
-                    purge_key = next(iter(self._store))
-                    purged = self._store.pop(purge_key)
-                    self._current_memory_bytes -= self._estimate_entry_bytes(purged)
-                    self._matrix_free(purge_key)
-                    continue
+    def _discard(self, key_hash: str) -> None:
+        entry = self._store.pop(key_hash)
+        self._current_memory_bytes -= self._estimate_entry_bytes(entry)
+        self._matrix_free(key_hash)
+        if entry.final_disk_bytes and self._final_disk_dir is not None:
+            self._unlink_final(self._final_disk_dir / f"{key_hash}.pt", entry.final_disk_bytes)
+
+    def _trim(self) -> None:
+        """Bound the index first. Only byte pressure should demote hot entries."""
+        while len(self._store) > self._max_entries:
+            self._discard(next(iter(self._store)))
+        if self._lmcache is None:
+            while self._store and self._current_memory_bytes > self._max_memory_bytes:
+                self._discard(next(iter(self._store)))
+            return
+        for entry in self._store.values():
+            if self._current_memory_bytes <= self._max_memory_bytes:
                 break
+            self._current_memory_bytes -= self._estimate_heavy_bytes(entry)
+            entry.latents = None
+            entry.step_latents = None
 
-            # Evict the heavy data. Use _estimate_entry_bytes so the freed
-            # amount matches what was counted at put() time (including embeddings
-            # that will remain in the shell — but we subtract the full amount and
-            # re-add just the shell's embedding bytes below for LMCache path).
-            full_bytes = self._estimate_entry_bytes(oldest_entry)
+    def _can_store(self, size: int, *, can_spill: bool) -> bool:
+        return self._max_entries > 0 and (can_spill or size <= self._max_memory_bytes)
 
-            if self._lmcache is not None:
-                # Keep shell; clear heavy data (already safe in LMCache).
-                heavy_bytes = self._estimate_heavy_bytes(oldest_entry)
-                oldest_entry.latents = None
-                oldest_entry.step_latents = None
-                # Subtract only the heavy portion; shell's embedding bytes stay counted.
-                self._current_memory_bytes -= heavy_bytes
-                logger.debug(
-                    "Evicted-to-lmcache %s, freed %.2f MB (shell kept)",
-                    oldest_key[:8],
-                    heavy_bytes / _MB,
-                )
-            else:
-                # No LMCache: discard entirely.
-                self._store.pop(oldest_key)
-                self._matrix_free(oldest_key)
-                self._current_memory_bytes -= full_bytes
-                logger.debug(
-                    "Evicted %s, freed %.2f MB",
-                    oldest_key[:8],
-                    full_bytes / _MB,
-                )
+    def _insert(self, entry: CacheEntry, size: int) -> None:
+        key_hash = entry.cache_key_hash
+        if key_hash in self._store:
+            self._discard(key_hash)
+        self._store[key_hash] = entry
+        self._current_memory_bytes += size
+        self._trim()
+        self._matrix_add(key_hash, entry.clip_embedding)
+        if entry.image_embedding is not None:
+            self._matrix_update_image(key_hash, entry.image_embedding)
 
     def put(
         self,
@@ -335,11 +326,16 @@ class DiTCacheStore:
         step_latents: list[StepLatentData] | None = None,
         metadata: dict[str, Any] | None = None,
         clip_embedding: torch.Tensor | None = None,
-    ):
+    ) -> bool:
         key_hash = key.to_hash()
         stored_steps = step_latents
         if step_latents is not None and self._max_stored_steps > 0:
             stored_steps = step_latents[: self._max_stored_steps]
+        entry = CacheEntry(latents, key_hash, stored_steps, metadata, clip_embedding, key)
+        tensor_bytes = self._estimate_entry_bytes(entry)
+        if not self._can_store(tensor_bytes, can_spill=self._lmcache is not None):
+            return False
+
         final = latents.detach().to(device="cpu", copy=True)
         steps = (
             [
@@ -349,38 +345,41 @@ class DiTCacheStore:
             if stored_steps is not None
             else None
         )
-        clip = clip_embedding.detach().to(device="cpu", copy=True) if clip_embedding is not None else None
-        entry = CacheEntry(final, key_hash, steps, metadata, clip, key)
-        tensor_bytes = self._estimate_entry_bytes(entry)
+        entry.latents = final
+        entry.step_latents = steps
+        if clip_embedding is not None:
+            entry.clip_embedding = clip_embedding.detach().to(device="cpu", copy=True)
 
         with self._lock:
             if self._closed:
-                return
-            old_entry = self._store.pop(key_hash, None)
-            if old_entry is not None:
-                self._current_memory_bytes -= self._estimate_entry_bytes(old_entry)
-                self._matrix_free(key_hash)
-
-            self._evict_if_needed(tensor_bytes)
-            self._store[key_hash] = entry
-            self._matrix_add(key_hash, clip)
-            self._current_memory_bytes += tensor_bytes
+                return False
+            self._insert(entry, tensor_bytes)
             needs_write = self._final_disk_dir is not None or (self._lmcache is not None and bool(steps))
             if needs_write and self._tier_slots.acquire(blocking=False):
                 # Submit under the index lock to preserve publication order.
                 # The job owns the snapshots even if the entry is evicted now.
                 self._tier_writer.submit(self._persist_tier, entry, final, steps)
-            if self._lmcache is not None:
-                self._evict_if_needed(0)
+            return True
 
     def _persist_tier(self, entry: CacheEntry, final: torch.Tensor, steps: list[StepLatentData] | None) -> None:
         key_hash = entry.cache_key_hash
+        path = self._final_disk_dir / f"{key_hash}.pt" if self._final_disk_dir is not None else None
+        written = 0
         try:
             with self._lock:
                 if self._store.get(key_hash) is not entry:
                     return
-            if self._final_disk_dir is not None:
-                _atomic_tensor_save(final, self._final_disk_dir / f"{key_hash}.pt")
+                available = self._max_final_disk_bytes - self._final_disk_bytes
+            if path is not None:
+                if self._estimate_tensor_bytes(final) > available:
+                    return
+                written = _atomic_tensor_save(final, path, max_bytes=available)
+                if not written:
+                    return
+                with self._lock:
+                    self._final_disk_bytes += written
+                    if self._store.get(key_hash) is not entry:
+                        return
             step_storage_key = None
             if self._lmcache is not None and steps:
                 # ECCache can retain an earlier write to an existing key. Each
@@ -397,9 +396,14 @@ class DiTCacheStore:
                 if self._store.get(key_hash) is entry:
                     entry.tier_ready = True
                     entry.step_storage_key = step_storage_key
+                    entry.final_disk_bytes = written
         except Exception:
             logger.warning("Failed to persist cache entry %s", key_hash[:8], exc_info=True)
         finally:
+            # The single writer cannot start the next generation until this one returns.
+            if written and path is not None and not entry.tier_ready:
+                with self._lock:
+                    self._unlink_final(path, written)
             self._tier_slots.release()
 
     def close(self) -> None:
@@ -489,9 +493,16 @@ class DiTCacheStore:
             if entry is None:
                 return False
             img_emb = image_embedding.detach().clone().cpu()
-            entry.image_embedding = img_emb
+            previous = entry.image_embedding
+            delta = self._estimate_tensor_bytes(img_emb)
+            if previous is not None:
+                delta -= self._estimate_tensor_bytes(previous)
+            if self._lmcache is None and self._current_memory_bytes + delta > self._max_memory_bytes:
+                return False
             self._matrix_update_image(key_hash, img_emb)
-            logger.debug("Updated image embedding for cache entry %s", key_hash[:8])
+            entry.image_embedding = img_emb
+            self._current_memory_bytes += delta
+            self._trim()
             return True
 
     def semantic_search(
@@ -837,7 +848,8 @@ class DiTCacheStore:
 
     def clear(self):
         with self._lock:
-            self._store.clear()
+            while self._store:
+                self._discard(next(iter(self._store)))
             self._current_memory_bytes = 0
             self._hits = 0
             self._misses = 0
@@ -940,16 +952,10 @@ class DiTCacheStore:
                         image_embedding=snapshot["image_embedding"],
                     )
                     size = self._estimate_entry_bytes(entry)
-                    old = self._store.pop(key_hash, None)
-                    if old is not None:
-                        self._current_memory_bytes -= self._estimate_entry_bytes(old)
-                        self._matrix_free(key_hash)
-                    self._evict_if_needed(size)
-                    self._store[key_hash] = entry
-                    self._matrix_add(key_hash, entry.clip_embedding)
-                    if entry.image_embedding is not None:
-                        self._matrix_update_image(key_hash, entry.image_embedding)
-                    self._current_memory_bytes += size
+                    # Restored snapshots have no backing file in this process's spill tier.
+                    if not self._can_store(size, can_spill=False):
+                        continue
+                    self._insert(entry, size)
                     loaded_count += 1
                 except Exception as exc:
                     logger.warning("Failed to restore cache snapshot %s: %s", path, exc)

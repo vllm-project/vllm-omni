@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import tempfile
 from copy import deepcopy
 from dataclasses import fields, is_dataclass
 from pathlib import Path
@@ -125,13 +126,16 @@ class InterRequestCacheBackend(CacheBackend):
     def __init__(self, config: DiffusionCacheConfig):
         super().__init__(config)
         max_entries = getattr(config, "inter_request_max_entries", 100)
-        max_memory_gb = getattr(config, "inter_request_max_memory_gb", 0.0)
+        max_memory_gb = getattr(config, "inter_request_max_memory_gb", 4.0)
 
         self._lmcache_engine = None
+        self._final_spill: tempfile.TemporaryDirectory | None = None
+        self._tier_disk_gb = getattr(config, "inter_request_lmcache_max_disk_gb", 100.0) / 2
         self._closed = False
         self._cache_store = DiTCacheStore(
             max_entries=max_entries,
             max_memory_gb=max_memory_gb,
+            max_final_disk_gb=self._tier_disk_gb,
             max_stored_steps=getattr(config, "inter_request_max_stored_steps", 0),
         )
         # Shared by rank-local storage paths and request keys.
@@ -198,7 +202,7 @@ class InterRequestCacheBackend(CacheBackend):
                 local_cpu=True,
                 max_local_cpu_size=getattr(self.config, "inter_request_lmcache_max_cpu_gb", 5.0),
                 local_disk=str(steps_dir),
-                max_local_disk_size=getattr(self.config, "inter_request_lmcache_max_disk_gb", 100.0),
+                max_local_disk_size=self._tier_disk_gb,
                 save_decode_cache=True,
             ),
             metadata=LMCacheMetadata(
@@ -212,7 +216,10 @@ class InterRequestCacheBackend(CacheBackend):
             ),
             encoder_dtype=torch.float32,
         )
-        self._cache_store.configure_tier(self._lmcache_engine, tier_dir / "final_direct")
+        final_dir = tier_dir / "final_direct"
+        final_dir.mkdir(parents=True, exist_ok=True)
+        self._final_spill = tempfile.TemporaryDirectory(dir=final_dir, ignore_cleanup_errors=True)
+        self._cache_store.configure_tier(self._lmcache_engine, self._final_spill.name)
 
     def enable(self, pipeline: Any) -> None:
         register_step_hook = getattr(pipeline, "register_diffuse_step_hook", None)
@@ -474,8 +481,7 @@ class InterRequestCacheBackend(CacheBackend):
         def _encode_and_store():
             # Force CPU for image embedding to avoid NPU async issues in executor threads
             image_emb = self._encode_image_cpu(image)
-            if image_emb is not None:
-                self._cache_store.update_image_embedding(cache_key_hash, image_emb)
+            if image_emb is not None and self._cache_store.update_image_embedding(cache_key_hash, image_emb):
                 logger.debug("stored image embedding for %s", cache_key_hash[:8])
 
         self._cache_store._embedding_executor.submit(_encode_and_store)
@@ -532,6 +538,8 @@ class InterRequestCacheBackend(CacheBackend):
             if self._persistent_cache_dir is not None and self._cache_store.size:
                 self._cache_store.save_to_disk(self._persistent_cache_dir)
         finally:
+            if self._final_spill is not None:
+                self._final_spill.cleanup()
             if self._lmcache_engine is not None:
                 self._lmcache_engine.close()
 
@@ -591,8 +599,10 @@ class InterRequestCacheBackend(CacheBackend):
             prompt = cache_key.prompt
             clip_emb = self.encode_prompt(prompt)
 
-        self._cache_store.put(cache_key, latents, step_latents=step_latents, metadata=metadata, clip_embedding=clip_emb)
-        return cache_key.to_hash()
+        stored = self._cache_store.put(
+            cache_key, latents, step_latents=step_latents, metadata=metadata, clip_embedding=clip_emb
+        )
+        return cache_key.to_hash() if stored else None
 
     @property
     def cache_store(self) -> DiTCacheStore:
