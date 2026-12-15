@@ -1372,10 +1372,7 @@ class DuplexEngineSession:
         if turn_id is None:
             turn_id = self.turn_id
         turn_id = int(turn_id)
-        if (
-            self.active_response_turn_id == turn_id
-            and self._response.active_response_request_started_at_s is not None
-        ):
+        if self.active_response_turn_id == turn_id and self._response.active_response_request_started_at_s is not None:
             if self._response.active_response_ttft_ms is None:
                 self._response.active_response_ttft_observed_before_protocol = True
             return self.mark_response_first_outputs(

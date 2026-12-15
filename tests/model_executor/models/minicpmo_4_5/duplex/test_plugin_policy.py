@@ -180,9 +180,7 @@ def _stage0_output(
 
 def test_project_intermediate_output_text_input_still_projects() -> None:
     plugin = _plugin()
-    assert plugin.project_intermediate_output(
-        stage_id=0, output=_stage0_output(text="", text_input=True), context=None
-    )
+    assert plugin.project_intermediate_output(stage_id=0, output=_stage0_output(text="", text_input=True), context=None)
     assert not plugin.project_intermediate_output(
         stage_id=1, output=_stage0_output(text="hi", text_input=True), context=None
     )
