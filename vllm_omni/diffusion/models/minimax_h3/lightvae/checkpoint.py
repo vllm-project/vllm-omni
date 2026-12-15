@@ -339,6 +339,12 @@ def _read_decode_profile(
         temporal_decode_protocol=protocol,
     )
     merged = _merge_profile(profile, fallback)
+    if merged.image_context_tokens is not None:
+        phase = merged.image_context_output_phase
+        if phase is None:
+            raise ValueError(f"{path}: image_context_tokens requires image_context_output_phase")
+        if not 0 <= phase < merged.image_context_tokens:
+            raise ValueError(f"{path}: image_context_output_phase={phase} must be inside the image context window")
     _validate_profile_overlaps(path, merged)
     return merged
 

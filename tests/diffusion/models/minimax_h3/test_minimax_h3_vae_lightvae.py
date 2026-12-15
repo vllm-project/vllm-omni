@@ -485,6 +485,7 @@ def test_diffusers_directory_maps_student_to_teacher_depth(lite_directory_factor
             "student_short_axis_overlap": 0,
             "student_long_axis_overlap": 16,
             "image_context_tokens": 5,
+            "image_context_output_phase": 3,
             "temporal_decode_protocol": "released-segment-prepadding-v3",
             "tile_layout": "native",
         },
@@ -643,6 +644,21 @@ def test_vae_decoder_tile_grid_uses_release_geometry():
         assert vae._tile_gather_expected_hw == (272, 208)
     assert vae._tile_gather_grid_uniform is False
     assert vae._tile_gather_expected_hw is None
+
+
+def test_diffusers_directory_requires_image_context_phase(lite_directory_factory):
+    path = lite_directory_factory(
+        decode_config={
+            "student_tile_size": 272,
+            "student_tile_overlap": 0,
+            "image_tile_size": 256,
+            "image_context_tokens": 5,
+            "temporal_decode_protocol": "released-segment-prepadding-v3",
+            "tile_layout": "native",
+        }
+    )
+    with pytest.raises(ValueError, match="image_context_output_phase"):
+        _api().read_h3_lite_decoder_checkpoint(path, teacher_num_layers=36)
 
 
 def test_persistent_tile_gather_uses_release_geometry_across_ranks(monkeypatch):
@@ -861,6 +877,7 @@ def test_decode_profile_accepts_minimum_positive_values(lite_directory_factory):
             "student_short_axis_overlap": 0,
             "student_long_axis_overlap": 0,
             "image_context_tokens": 1,
+            "image_context_output_phase": 0,
             "temporal_decode_protocol": "released-segment-prepadding-v3",
             "tile_layout": "native",
         }
@@ -889,6 +906,7 @@ def test_apply_decode_profile_is_scoped_to_the_native_vae():
         short_axis_overlap=0,
         long_axis_overlap=16,
         image_context_tokens=5,
+        image_context_output_phase=3,
         temporal_decode_protocol="released-segment-prepadding-v3",
     )
     _api("native").apply_h3_lite_decode_profile(model, profile)
@@ -1049,9 +1067,30 @@ def test_apply_decode_profile_rejects_token_window_mismatch():
         tile_size=272,
         tile_overlap=64,
         image_context_tokens=5,
+        image_context_output_phase=3,
         temporal_decode_protocol="released-segment-prepadding-v3",
     )
     with pytest.raises(ValueError, match="token window"):
+        _api("native").apply_h3_lite_decode_profile(_Model(), profile)
+
+
+def test_apply_decode_profile_requires_image_context_phase():
+    class _Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.decoder = torch.nn.Linear(2, 2)
+            self.vae_ratio = 8
+            self.tokens_chunk_size = 5
+            self.decoder_tile_size = 256
+            self.decoder_tile_overlap_min = 64
+
+    profile = _api().H3LiteDecodeProfile(
+        tile_size=272,
+        tile_overlap=0,
+        image_context_tokens=5,
+        temporal_decode_protocol="released-segment-prepadding-v3",
+    )
+    with pytest.raises(ValueError, match="image_context_output_phase"):
         _api("native").apply_h3_lite_decode_profile(_Model(), profile)
 
 

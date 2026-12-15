@@ -240,6 +240,8 @@ def _decode_profile_updates(model: nn.Module, profile: H3LiteDecodeProfile | Non
         updates[name] = value
 
     if profile.image_context_tokens is not None:
+        if profile.image_context_output_phase is None:
+            raise ValueError("H3 Lite image_context_tokens requires image_context_output_phase")
         tokens_chunk_size = getattr(model, "tokens_chunk_size", None)
         if type(tokens_chunk_size) is int and profile.image_context_tokens != tokens_chunk_size:
             raise ValueError(
