@@ -84,13 +84,15 @@ def test_replaced_parameter_mismatch_keeps_values():
     assert_values(block, before)
 
 
-@pytest.mark.parametrize("kind", ["shared", "view", "offset", "lazy"])
+@pytest.mark.parametrize("kind", ["shared", "view", "prefix", "offset", "lazy"])
 def test_unsupported_storage_is_untouched(kind):
     first, second = Block(), Block()
     if kind == "shared":
         second.weight = first.weight
     elif kind == "view":
         first.weight = nn.Parameter(torch.arange(24.0).reshape(3, 8)[:, ::2])
+    elif kind == "prefix":
+        first.weight = nn.Parameter(torch.arange(16.0)[:12].reshape(3, 4))
     elif kind == "offset":
         first.weight = nn.Parameter(torch.arange(16.0)[4:].reshape(3, 4))
     else:

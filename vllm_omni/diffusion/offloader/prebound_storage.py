@@ -73,6 +73,7 @@ def prebind_blocks(blocks: Iterable[nn.Module], *, pin_memory: bool, owner: nn.M
             or tensor._base is not None
             or tensor.storage_offset() != 0
             or not tensor.is_contiguous()
+            or tensor.untyped_storage().nbytes() != tensor.numel() * tensor.element_size()
             or counts[tensor.untyped_storage().data_ptr()] != 1
             for _, tensor in named
         ):
