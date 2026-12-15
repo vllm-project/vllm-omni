@@ -207,6 +207,11 @@ _OMNI_MODELS = {
         "personaplex_code2wav",
         "PersonaPlexCode2Wav",
     ),
+    "MagentaRT3ForConditionalGeneration": (
+        "magenta_realtime_3",
+        "mrt3",
+        "MagentaRT3ForConditionalGeneration",
+    ),
     ## nemotron_voicechat (NVIDIA-NemotronLabs-VoiceChat-11B, full-duplex S2S;
     ## 3-stage offline speech->speech pipeline: thinker/talker/code2wav)
     "NemotronVoiceChatThinkerForConditionalGeneration": (
@@ -354,6 +359,22 @@ _OMNI_MODELS = {
         "fish_omni_model",
         "FishOmniForConditionalGeneration",
     ),
+    ## fish_realtime (Fish Audio Realtime1-Mini Thinker & ATD)
+    "FishOmniModel": (
+        "fish_realtime",
+        "thinker",
+        "FishRealtimeThinkerForConditionalGeneration",
+    ),
+    "FishRealtimeThinkerMTP": (
+        "fish_realtime",
+        "thinker",
+        "FishRealtimeThinkerMTP",
+    ),
+    "FishAtdForConditionalGeneration": (
+        "fish_realtime",
+        "atd",
+        "FishAtdForConditionalGeneration",
+    ),
     ## fish_speech (Fish Speech S2 Pro)
     "FishSpeechSlowARForConditionalGeneration": (
         "fish_speech",
@@ -444,6 +465,22 @@ _OMNI_MODELS = {
         "moss_tts_nano",
         "modeling_moss_tts_nano",
         "MossTTSNanoForGeneration",
+    ),
+    ## Miso TTS (MisoLabs/MisoTTS, Sesame-style CSM + Mimi)
+    "MisoTTSTalkerForConditionalGeneration": (
+        "miso_tts",
+        "miso_tts_talker",
+        "MisoTTSTalkerForConditionalGeneration",
+    ),
+    "MisoTTSMimiDecoder": (
+        "miso_tts",
+        "miso_tts_mimi",
+        "MisoTTSMimiDecoder",
+    ),
+    "MisoTTSForCausalLM": (
+        "miso_tts",
+        "miso_tts_talker",
+        "MisoTTSTalkerForConditionalGeneration",
     ),
     ## MOSS-TTS (full variants: Delay + Realtime)
     # MossTTSDelayModel: MOSS-TTS (8B), MOSS-TTSD (8B), MOSS-SoundEffect (8B), MOSS-VoiceGenerator (1.7B)
@@ -582,6 +619,17 @@ _OMNI_MODELS = {
         "yue2",
         "runtime",
         "Yue2ForCausalLM",
+    ),
+    ## ACE-Music-V1-Flash (text-to-music; looped Qwen3.5 AR -> 2B DiT + 48 kHz SpecDecoder)
+    "AceMusicFlashARForConditionalGeneration": (
+        "ace_music_flash",
+        "loop_lm",
+        "AceMusicFlashARForConditionalGeneration",
+    ),
+    "AceMusicFlashAcousticForConditionalGeneration": (
+        "ace_music_flash",
+        "acoustic",
+        "AceMusicFlashAcousticForConditionalGeneration",
     ),
 }
 

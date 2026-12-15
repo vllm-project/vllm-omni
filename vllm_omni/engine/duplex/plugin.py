@@ -474,6 +474,7 @@ class PartialStageForward:
     source_stage_id: int | None = None
     forward: bool = True
     child_request_id: str | None = None
+    target_stage_id: int | None = None
 
 
 def duplex_text_history(conversation: Iterable[Mapping[str, object]]) -> tuple[tuple[str, str], ...]:
@@ -580,6 +581,7 @@ class DuplexModelPlugin(ABC):
     #: its input's acknowledgement was fixed and is reported with the next
     #: client input; a plugin that relies on those paths does not opt in yet.
     supports_input_clock: bool = False
+    input_audio_channels: int = 1
     #: Input modalities an input-clocked session of this model accepts, or
     #: ``None`` for the model's usual ones. A model whose committed turn can
     #: split into several Stage-0 submissions for some modality (vision units
@@ -953,6 +955,10 @@ class DuplexModelPlugin(ABC):
         """Stages that keep a turn-commit request open across downstream segments."""
         del stage_count
         return frozenset()
+
+    # A resident request can restart its draining stages for each utterance.
+    # Opt in when those stages form an independent async-chunk chain.
+    isolate_draining_requests: bool = False
 
     def draining_stage_ids(self, *, stage_count: int) -> frozenset[int]:
         """Output stages that may keep running after the next user turn starts.

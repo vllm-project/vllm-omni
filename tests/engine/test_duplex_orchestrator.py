@@ -1591,22 +1591,24 @@ async def test_model_epoch_close_joins_cancelled_admission(monkeypatch, failed_o
 
 
 @pytest.mark.asyncio
-async def test_partial_stage_children_keep_model_state_until_cancellation(monkeypatch) -> None:
+@pytest.mark.parametrize("target_stage_id", [None, 2])
+async def test_partial_stage_children_keep_model_state_until_cancellation(monkeypatch, target_stage_id) -> None:
     from vllm_omni.engine.duplex.plugin import PartialStageForward
 
-    orchestrator, clients, rpc_q, _ = _build(stages=2)
+    target_stage = target_stage_id or 1
+    orchestrator, clients, rpc_q, _ = _build(stages=target_stage + 1)
     request_id = _stage0_request_id()
 
     async def forward(child_id, stage_id, output, state, **kwargs):
         assert stage_id == 0 and output.request_id == child_id
-        assert kwargs["is_final_update"]
+        assert kwargs["is_final_update"] and kwargs["target_stage_id"] == target_stage_id
         session = orchestrator.session_manager.get(SESSION_ID)
-        assert session.stage_request_submitted(1, child_id)
-        replica_id = await orchestrator.stage_pools[1].submit_initial(child_id, state, output)
-        orchestrator._on_stage_submitted(1, child_id, replica_id, state)
+        assert session.stage_request_submitted(target_stage, child_id)
+        replica_id = await orchestrator.stage_pools[target_stage].submit_initial(child_id, state, output)
+        orchestrator._on_stage_submitted(target_stage, child_id, replica_id, state)
 
     monkeypatch.setattr(orchestrator, "_forward_to_next_stage", forward)
-    monkeypatch.setattr(orchestrator.plugin, "model_state_stage_ids", lambda: frozenset({1}))
+    monkeypatch.setattr(orchestrator.plugin, "model_state_stage_ids", lambda: frozenset({target_stage}))
     monkeypatch.setattr(orchestrator.plugin, "model_state_session_key", lambda sid, epoch: f"{sid}/{epoch}")
     try:
         assert (await _open(orchestrator, rpc_q)).ok
@@ -1621,23 +1623,25 @@ async def test_partial_stage_children_keep_model_state_until_cancellation(monkey
                 orchestrator.plugin,
                 "plan_partial_stage_output",
                 lambda *args, output=output, child_id=child_id: PartialStageForward(
-                    output, is_final_update=True, child_request_id=child_id
+                    output, is_final_update=True, child_request_id=child_id, target_stage_id=target_stage_id
                 ),
             )
             await orchestrator._route_output(
                 0, 0, _StageView(request_id=request_id, text="", finished=False), parent, None
             )
-            assert session.stage_request_submitted(1, child_id)
-            assert session.stage_request_submitted(1, request_id)
+            assert session.stage_request_submitted(target_stage, child_id)
+            assert session.stage_request_submitted(target_stage, request_id)
             if block == 0:
                 await orchestrator.cleanup([child_id])
                 session.release_resources_for_request_ids([child_id])
                 assert child_id not in orchestrator.request_states
                 assert orchestrator.request_states[request_id] is parent
-                assert clients[1].collective_rpc_calls == [("reset_ar_diffusion_session", 30, (f"{SESSION_ID}/0",), {})]
+                assert clients[target_stage].collective_rpc_calls == [
+                    ("reset_ar_diffusion_session", 30, (f"{SESSION_ID}/0",), {})
+                ]
 
         await _submit(orchestrator, commands.CancelInput())
-        assert clients[1].collective_rpc_calls == [
+        assert clients[target_stage].collective_rpc_calls == [
             ("reset_ar_diffusion_session", 30, (f"{SESSION_ID}/0",), {}),
             ("close_ar_diffusion_session", 30, (f"{SESSION_ID}/0",), {}),
         ]
