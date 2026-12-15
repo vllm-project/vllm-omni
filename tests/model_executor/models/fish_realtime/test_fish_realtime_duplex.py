@@ -2202,7 +2202,7 @@ async def test_round5_cancel_dual_ckpt_partial_reset_defer_and_atd_timeout(mocke
     """Regression suite for all Round 5 findings (#1-#8)."""
     import asyncio
 
-    from tests.engine.duplex.test_session_runner import close_harness, open_harness
+    from tests.engine.duplex.test_session_runner import append_audio, close_harness, open_harness
     from vllm_omni.core.sched.hybrid_checkpoint import (
         CHECKPOINT_RESTORE_TAG_KEY,
         CHECKPOINT_SAVE_TAG_KEY,
@@ -2230,20 +2230,24 @@ async def test_round5_cancel_dual_ckpt_partial_reset_defer_and_atd_timeout(mocke
             harness.port, "abort_downstream_stages", new_callable=mocker.AsyncMock, create=True
         )
         rid_cancel = harness.stage0_request_id()
-        harness.session.bind_request(rid_cancel)
-        harness.session.begin_response()
         plugin._fish_data_plane.bind_session_state(harness.session.session_id, harness.runner.model_state)
-        plugin._fish_data_plane.begin_request(rid_cancel)
+        prefill_task = await harness.runner._start_append(append_audio().payload(), final=False)
+        assert await prefill_task
+        assert not harness.runner.run.submitted_unit_ledger
+        harness.session.begin_response()
 
         await harness.run(CancelResponse())
 
         assert harness.session.active_response_id is None
         abort_downstream.assert_awaited_once_with(rid_cancel, from_stage_id=2)
-        (control,) = harness.port.submissions
+        prefill, control = harness.port.submissions
+        assert prefill.prompt["additional_information"]["fish_prefill_only"] is True
+        assert prefill.context.request_id == rid_cancel
         assert control.context.stage_id == 0
         assert control.context.request_id == rid_cancel
         assert control.prompt["additional_information"][ORDERED_CONTROL_BARRIER_KEY] is True
         assert control.prompt["model_intermediate_buffer"][ORDERED_CONTROL_BARRIER_KEY] is True
+        assert not harness.runner.run.submitted_unit_ledger
         late_dac = OmniRequestOutput.from_stage_output(
             SimpleNamespace(
                 request_id=rid_cancel,

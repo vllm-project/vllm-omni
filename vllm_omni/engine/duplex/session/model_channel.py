@@ -200,6 +200,10 @@ class SilenceContinuationScheduler(Protocol):
     ) -> bool: ...
 
 
+def _is_unit_rollback_control(payload: object) -> bool:
+    return isinstance(payload, Mapping) and payload.get("duplex_interruption") is True
+
+
 def _capture_input_modality(payload: object) -> str:
     """The capture ledger's input modality for one appended unit."""
     if not isinstance(payload, Mapping):
@@ -270,7 +274,9 @@ class ModelChannel:
         self._abort_request = abort_request
         self._rearm_playback_deferred_silence = rearm_playback_deferred_silence
         interruption_payload = getattr(ctx.plugin, "interruption_payload", None)
-        self._tracks_unit_playback = interruption_payload is not None and interruption_payload() is not None
+        self._tracks_unit_playback = interruption_payload is not None and _is_unit_rollback_control(
+            interruption_payload()
+        )
         self._pending_tts: deque[_PendingTTSSegment] = deque()
         self._playback_boundaries: deque[_PlaybackBoundary] = deque()
         self._reported_compacted_seq = 0
@@ -693,7 +699,7 @@ class ModelChannel:
                     seed=session.config.seed,
                     response_index=session.capture_scope_index(),
                 )
-            interruption = isinstance(payload, Mapping) and payload.get("duplex_interruption") is True
+            interruption = _is_unit_rollback_control(payload)
             unit = None
             if not interruption:
                 unit = self._record_submitted_unit(

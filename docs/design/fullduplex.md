@@ -1177,9 +1177,11 @@ for queue updates and the final validity check before delivery.
   reason `interruption_control_failed`. This retires the epoch and queued
   input before allowing new replies; it does not wait indefinitely for LISTEN.
   `input.cancel`, manual response sessions, context invalidation and
-  teardown retain destructive cancellation. Other plugins must explicitly opt
-  in via `interruption_payload`; MiniCPM-derived tool plugins retain their
-  epoch cancellation contract.
+  teardown retain destructive cancellation. Plugins opt into ordered interruption
+  via `interruption_payload`. Only the `duplex_interruption` control enables the
+  per-unit playback ledger. Fish Audio uses `resident_interruption` to stop
+  downstream audio without tracking units for KV rollback. MiniCPM-derived tool
+  plugins retain their epoch cancellation contract.
 - **Tool calls settle once, and the epoch settles them.** A function call the
   runtime exposes to the client (`response.function_call_arguments.done`) is
   recorded in a session-owned ledger before it is emitted, and its
