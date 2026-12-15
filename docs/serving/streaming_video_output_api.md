@@ -139,6 +139,7 @@ cancellation discards them.
 | Direction | Event or frame | Purpose |
 | ----------- | ---------------- | --------- |
 | Client to server | `session.start` | Starts generation with a prompt and video parameters |
+| Client to server | Binary frame | Sends one 500 ms mono PCM16LE packet at 48 kHz in a live Avatar session |
 | Server to client | `video.start` | Confirms the request ID, format, and accepted configuration |
 | Server to client | `video.chunk_metadata` | Describes the next binary media frame |
 | Server to client | Binary frame | Carries one fragmented MP4 chunk |
@@ -168,6 +169,27 @@ Start a minimal session with:
 Only `m4s` output is currently accepted. Concatenate the binary frames in
 receive order, then remux the fragmented stream if the target player requires
 a progressive MP4 file.
+
+### Microphone input for Vidu S3 Avatar
+
+On the regular video WebSocket, set `extra_params.live_pcm` to `true`, provide
+a portrait in `image_reference`, and use `fps=24` and `num_frames=1+12*N`
+for 2 to 120 audio windows. Omit `audio_path` and `audio_base64`. The
+[browser example](../../examples/online_serving/streaming_video_generation/README.md#live-avatar-with-a-microphone)
+captures from a microphone and plays the returning H.264/AAC stream.
+
+After `video.start`, send one binary WebSocket message per window in capture
+order. Each message contains 24,000 signed little-endian 16-bit mono samples
+(48,000 bytes) at 48 kHz, without a file header. The first window yields
+13 video frames with one silent portrait frame. Each later window yields
+12 frames. A partial or excess packet ends the session with an error. Use
+`session.stop` to cancel before sending all windows.
+
+The API process queues at most the requested duration of audio. Rank zero
+reads one window per step over a request-local abstract IPC socket, with a
+four-second receive timeout. Both processes must run in the same network
+namespace on a little-endian Linux host. Conditioning uses past audio and
+can differ from encoding a complete recording with future context.
 
 ### Audio and chunk boundaries
 

@@ -60,6 +60,7 @@ import numpy as np
 import pybase64
 import torch
 import torch.nn.functional as F
+import zmq
 from PIL import Image, ImageOps
 from torch import nn
 from transformers import AutoConfig, AutoTokenizer
@@ -72,6 +73,7 @@ from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.interaction.mixin import InteractionMixin
 from vllm_omni.diffusion.interaction.modality_handlers.prompt import PromptSession
 from vllm_omni.diffusion.interaction.types import ChunkMediaSpec
+from vllm_omni.diffusion.live_audio import LIVE_PCM, open_audio_receiver, receive_audio
 from vllm_omni.diffusion.models.interface import (
     SupportAudioInput,
     SupportAudioOutput,
@@ -96,6 +98,7 @@ from vllm_omni.platforms import current_omni_platform
 
 from .conditioning import (
     DacAudioVAE,
+    LiveAvatarAudio,
     Wav2Vec2Encoder,
     build_avatar_audio,
     canvas_size,
@@ -174,6 +177,8 @@ class _ViduS3Rollout:
     timeline_index: int = 0
     prompt_version: int = 0
     pending_window: torch.Tensor | None = None
+    pcm_channel: str | None = None
+    live_audio: LiveAvatarAudio | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -410,6 +415,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self._offloaded_stage_bytes = 0
         self._audio_stage_lock = threading.Lock()
         self._active_session: str | None = None
+        self._audio_receiver: zmq.Socket | None = None
         self._bound_ar_kv: ARDiffusionSegmentedKVState | None = None
 
         # Component holders; populated by ensure_loaded().
@@ -755,6 +761,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if self._active_session != session_id:
             return
         self._active_session = None
+        if self._audio_receiver is not None:
+            self._audio_receiver.close()
+            self._audio_receiver = None
         if self.backbone is not None:
             self.backbone.reset()
         if self.refiner is not None:
@@ -917,9 +926,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                     soundtrack_holder.append(F.pad(wave[0], (SAMPLES_PER_FRAME, 0)))
                     return conditions
 
-                conditions = run_on_rank_zero(group, encode_audio, client_error=OmniClientError)
-                soundtrack = soundtrack_holder[0] if soundtrack_holder else None
-                audio_ref, speech_cond = conditions.to(self.device).split((64, conditions.shape[1] - 64), dim=1)
+                if LIVE_PCM not in payload:
+                    conditions = run_on_rank_zero(group, encode_audio, client_error=OmniClientError)
+                    soundtrack = soundtrack_holder[0] if soundtrack_holder else None
+                    audio_ref, speech_cond = conditions.to(self.device).split((64, conditions.shape[1] - 64), dim=1)
             else:
                 cond_latent = self.conditioning.get(
                     "source",
@@ -962,6 +972,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             audio_ref=audio_ref,
             speech_cond=speech_cond,
             soundtrack=soundtrack,
+            pcm_channel=payload.get(LIVE_PCM),
         )
 
     def run(self, payload: dict, group) -> tuple[bytes, int | None]:
@@ -1102,7 +1113,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     def _refine_window(self, rollout: _ViduS3Rollout, lr: torch.Tensor, index: int, *, last: bool) -> torch.Tensor:
         lr = lr.to(self.device)
         if self.task == "avatar":
-            a = HEAD_AUDIO + BODY_AUDIO * index
+            a = 0 if rollout.pcm_channel and index > 0 else HEAD_AUDIO + BODY_AUDIO * index
             request = ViduS3AvatarRefinerRequest(
                 video_latent=lr,
                 audio_ref=rollout.audio_ref[..., a : a + BODY_AUDIO],
@@ -1171,6 +1182,15 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             state.prompt_embeds_mask = None
             state.txt_seq_lens = [state.prompt_embeds.size(-2)]
 
+    def _encode_microphone_window(self, rollout: _ViduS3Rollout) -> torch.Tensor:
+        if self._audio_receiver is None:
+            self._audio_receiver = open_audio_receiver(rollout.pcm_channel)
+            rollout.live_audio = LiveAvatarAudio()
+        data = receive_audio(self._audio_receiver)
+        wave = torch.frombuffer(bytearray(data), dtype=torch.int16).float().div_(32768).view(1, 1, -1)
+        rollout.soundtrack = F.pad(wave[0], (0 if rollout.emitted_frames else SAMPLES_PER_FRAME, 0))
+        return rollout.live_audio.encode(wave, self.audio_vae, self.speech_encoder, self.device).cpu()
+
     def denoise_step(
         self, input_batch: InputBatch, *, states: Sequence[StepRequestState] | None = None
     ) -> dict[str, Exception | None]:
@@ -1184,6 +1204,14 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if isinstance(prompt, PromptSession) and prompt.version != rollout.prompt_version:
             rollout.prompt_version = prompt.version
             live_prompt = state.prompt_embeds
+        if rollout.pcm_channel:
+            try:
+                conditions = run_on_rank_zero(
+                    get_world_group(), lambda: self._encode_microphone_window(rollout), client_error=OmniClientError
+                )
+            except OmniClientError as exc:
+                return {state.request_id: exc}
+            rollout.audio_ref, rollout.speech_cond = conditions.to(self.device).split((64, conditions.size(1) - 64), 1)
         if self.stage_residency == "cpu_offload":
             self.refiner.to("cpu")
             self.backbone.to(self.device)
@@ -1222,7 +1250,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             },
         }
         if rollout.soundtrack is not None:
-            start = frame_start * SAMPLES_PER_FRAME
+            start = 0 if rollout.pcm_channel else frame_start * SAMPLES_PER_FRAME
             audio = rollout.soundtrack[:, start : start + n * SAMPLES_PER_FRAME].T.contiguous().numpy()
             payload["audio"] = audio
             metadata["audio"] = {"sample_rate": AUDIO_SAMPLE_RATE}
@@ -1382,6 +1410,8 @@ def build_payload(
         raise OmniClientError("Vidu S3 requires the AI-generated watermark")
 
     extra = getattr(sp, "extra_args", {}) or {}
+    if LIVE_PCM in extra and (task != "avatar" or max_frames is None):
+        raise OmniClientError("Live PCM requires a realtime Avatar session")
     seed = sp.seed if sp.seed is not None else 42
     if task == "avatar":
         # The framework's image-model default is one frame. Treat it as unset
@@ -1411,7 +1441,13 @@ def build_payload(
             image_input = {"image": image}
         else:
             raise OmniClientError("Avatar requires extra_args.image_path or a portrait image")
-        if extra.get("audio_path"):
+        if LIVE_PCM in extra:
+            if not isinstance(extra[LIVE_PCM], str) or not extra[LIVE_PCM]:
+                raise OmniClientError("Live PCM requires a video WebSocket session")
+            if "audio_path" in extra or "audio_base64" in extra or "audio" in media:
+                raise OmniClientError("Live PCM cannot be combined with prerecorded audio")
+            audio_input = {LIVE_PCM: extra[LIVE_PCM]}
+        elif extra.get("audio_path"):
             audio_input = {"audio_path": str(Path(extra["audio_path"]).resolve())}
         elif extra.get("audio_base64"):
             audio_input = {"audio_base64": extra["audio_base64"]}

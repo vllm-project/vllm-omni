@@ -397,6 +397,32 @@ def build_avatar_audio(
     return torch.cat([latents.to(device), speech.to(device)], dim=1)
 
 
+class LiveAvatarAudio:
+    """Causal DAC and speech features for the current half-second of microphone audio."""
+
+    def __init__(self) -> None:
+        self.history: torch.Tensor | None = None
+
+    def encode(
+        self, wave: torch.Tensor, audio_vae: DacAudioVAE, wav2vec: Wav2Vec2Encoder, device: torch.device
+    ) -> torch.Tensor:
+        if wave.shape != (1, 1, CHUNK_SAMPLES):
+            raise ValueError("Expected a single 500 ms mono window at 48 kHz")
+        if self.history is None:
+            self.history = F.pad(wave, (round(AUDIO_SAMPLE_RATE * HEAD_SECONDS), 0))
+            return build_avatar_audio(wave, 0.5, audio_vae, wav2vec, device)
+
+        context = torch.cat((self.history, wave), dim=-1)
+        self.history = context[..., -2 * CHUNK_SAMPLES :].contiguous()
+        overlap = 5 * audio_vae.downsampling_ratio
+        stereo = context[..., -CHUNK_SAMPLES - overlap :].expand(-1, 2, -1)
+        latents = audio_vae.encode(stereo)[..., -CHUNK_TOKENS:]
+        speech = wav2vec(context).transpose(1, 2)[..., -CHUNK_TOKENS:]
+        if latents.size(-1) != CHUNK_TOKENS or speech.size(-1) != CHUNK_TOKENS:
+            raise ValueError("Invalid microphone conditioning length")
+        return torch.cat([latents.to(device), speech.to(device)], dim=1)
+
+
 # ===========================================================================
 # Wav2Vec2 speech encoder
 # ===========================================================================

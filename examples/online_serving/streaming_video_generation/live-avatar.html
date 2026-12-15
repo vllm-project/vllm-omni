@@ -1,0 +1,134 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0
+     SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Live avatar · Vidu S3 · vLLM-Omni</title>
+  <style>
+    * { box-sizing: border-box; }
+    :root { color: #182623; background: #f4f6f5; font: 16px/1.5 system-ui, sans-serif; accent-color: #087660; }
+    body { max-width: 1440px; margin: auto; padding: 0 4vw 32px; }
+    header, .row, footer { display: flex; align-items: center; gap: 12px; }
+    header, footer { justify-content: space-between; }
+    header { padding: 22px 0; }
+    header strong { font-size: 1.125rem; letter-spacing: -.025em; }
+    header span { color: #576561; font-size: .875rem; }
+    svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-width: 1.8; }
+    header svg { width: 32px; height: 32px; color: #087660; }
+    main { display: grid; grid-template-columns: minmax(0, 1fr) 354px; border: 1px solid #d6dfdb;
+           background: white; border-radius: 16px; overflow: hidden; }
+    .monitor { min-width: 0; background: #141a1b; color: #fafcfb; display: flex; flex-direction: column; }
+    .stage { position: relative; flex: 1; min-height: min(68vh, 740px); }
+    video, img, #empty { position: absolute; width: 100%; height: 100%; object-fit: contain; }
+    #empty { display: grid; align-content: center; justify-items: center; gap: 14px; text-align: center;
+             cursor: pointer; padding: 24px; color: #d5e2df; background: #171f20; }
+    #empty:hover { background: #1f3030; }
+    #empty svg { width: 104px; height: 104px; color: #8fdac1; stroke-width: 1.5; }
+    #empty small { color: #a8bbb6; }
+    [hidden] { display: none !important; }
+    footer { padding: 16px 22px; border-top: 1px solid #384244; font-size: .875rem; }
+    #state { display: flex; gap: 9px; align-items: center; }
+    #state::before { content: ""; background: #95a7a3; width: 9px; height: 9px; border-radius: 50%; }
+    #state.live::before { background: #6ee5b5; }
+    time { font-variant-numeric: tabular-nums; color: #c6d6d2; }
+    form { padding: 26px; display: flex; flex-direction: column; gap: 19px; min-width: 0; }
+    h1 { margin: 0; font-size: 1.5rem; font-weight: 650; letter-spacing: -.03em; }
+    label, summary, button, .row strong { font-size: .875rem; font-weight: 600; }
+    label { display: block; }
+    button, input, textarea, select { font: inherit; color: inherit; width: 100%; background: white;
+        border: 1px solid #bccac5; padding: 10px 12px; border-radius: 8px; }
+    textarea, input, select { margin-top: 6px; font-size: .9375rem; font-weight: 400; caret-color: #087660; }
+    textarea { display: block; resize: vertical; min-height: 98px; }
+    button, select, summary { cursor: pointer; }
+    button { font-weight: 600; font-size: .9375rem; }
+    button:hover { background: #f1f7f5; border-color: #73958c; }
+    button:active { background: #e1ebe7; }
+    button:disabled, input:disabled, select:disabled, textarea:disabled { opacity: .6; cursor: default; }
+    :focus-visible { outline: 3px solid #198868; outline-offset: 3px; }
+    ::selection { background: #bcf0dd; color: #113c2f; }
+    .options > label { flex: 1; }
+    details { padding-top: 14px; border-top: 1px solid #dde5e2; }
+    details label { margin-top: 12px; }
+    summary { color: #43554f; }
+    #level { flex: 1; height: 8px; overflow: hidden; border-radius: 3px; background: #dfe7e4; }
+    #level div { height: 100%; background: #087660; width: 0; }
+    .actions { margin-top: auto; }
+    #start { display: flex; align-items: center; justify-content: center; gap: 9px; color: white;
+             background: #086a55; padding: 13px; border: 0; font-size: 1rem; }
+    #start:hover { background: #075342; }
+    #stop { background: #a33535; color: white; border: 0; padding: 13px; }
+    #stop:hover { background: #832727; }
+    p { color: #546660; font-size: .875rem; margin: 10px 0 0; }
+    #error { color: #a12d2d; overflow-wrap: anywhere; }
+    @media (max-width: 840px) {
+      main { grid-template-columns: 1fr; }
+      .stage { min-height: 42vh; }
+      header { padding: 14px 0; }
+      form { padding: 20px; gap: 14px; }
+      input, textarea, select { font-size: 1rem; }
+      #empty svg { width: 76px; height: 76px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="row">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M3 14v4m5-9v14m5-19v24m6-18v12m5-15v18m5-12v6" stroke-width="3"/></svg>
+      <strong>Vidu S3</strong>
+    </div>
+    <span>vLLM-Omni</span>
+  </header>
+  <main>
+    <section class="monitor" aria-label="Avatar preview">
+      <div class="stage">
+        <video id="vllm-streaming-video-player" controls playsinline hidden aria-label="Generated avatar"></video>
+        <img id="portrait" alt="Selected portrait" hidden>
+        <label id="empty" for="file">
+          <svg viewBox="0 0 100 100" aria-hidden="true">
+            <path d="M8 30V16a8 8 0 0 1 8-8h14m40 0h14a8 8 0 0 1 8 8v14m0 40v14a8 8 0 0 1-8 8H70m-40 0H16a8 8 0 0 1-8-8V70"/>
+            <circle cx="50" cy="39" r="15"/><path d="M23 78c4-23 50-23 54 0"/>
+          </svg>
+          <strong>Drop a portrait here or click to upload</strong>
+          <small>Choose a clear, front-facing photo</small>
+        </label>
+      </div>
+      <footer><span id="state" role="status">Waiting for portrait</span><time id="time">00:00 / 00:30</time></footer>
+    </section>
+    <form>
+      <h1>Live avatar</h1>
+      <input id="file" type="file" accept="image/jpeg,image/png,image/webp" hidden>
+      <button type="button" id="choose">Upload portrait</button>
+      <label>Prompt
+        <textarea id="prompt" rows="3" required>The person looks at the camera and speaks naturally with small head movements.</textarea>
+      </label>
+      <div class="row options">
+        <label>Mic duration
+          <select id="duration"><option value="10">10 seconds</option><option value="30" selected>30 seconds</option><option value="60">60 seconds</option></select>
+        </label>
+        <label>Resolution preset
+          <select id="resolution"><option>384</option><option>512</option></select>
+        </label>
+      </div>
+      <details>
+        <summary>Server settings</summary>
+        <label>WebSocket URL<input id="url" type="url" required spellcheck="false" value="ws://127.0.0.1:8000/v1/realtime/video"></label>
+        <p>Connect to a trusted Avatar Mini or Pro server. It receives your portrait and microphone audio.</p>
+      </details>
+      <div class="actions">
+        <div class="row"><strong>Microphone</strong><div id="level" aria-hidden="true"><div></div></div><span id="mic">Off</span></div>
+        <p>Wear headphones to prevent echo.</p>
+      </div>
+      <button id="start" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3"/></svg>
+        Start live session
+      </button>
+      <button id="stop" type="button" hidden>Stop session</button>
+      <p id="error" role="alert" hidden></p>
+    </form>
+  </main>
+  <script src="video-stream-view.js"></script>
+  <script src="live-avatar.js"></script>
+</body>
+</html>
