@@ -487,54 +487,64 @@ def test_stats_ttfp_with_the_speak_open_span_reaching_a_finalized_previous_turn(
     assert report["mean_duplex_stats_ttfp_ms"] == (300.0 if late else 850.0)
 
 
-def test_stats_ttfp_is_withheld_for_the_first_kept_response_after_the_ledger_evicts_a_turn() -> None:
-    """Chunk 2 joins turn 0 and opens r1; a two-turn ledger evicts turn 0 when turn 2 starts.
+@pytest.mark.parametrize("turns_behind", [1, 2])
+def test_stats_ttfp_is_withheld_when_the_ledger_evicted_the_speak_open_chunk(turns_behind) -> None:
+    """Under backlog turn 0 holds the chunks that open the next ``turns_behind`` responses.
 
-    Among the kept turns r1 would read from chunk 3, 1000 ms short. r2 still has r1's audio before it.
+    Chunk k opens r_k, and the first chunk of turn 1 starts its Code2Wav work just before the last of
+    those speaks. Once the last turn evicts turn 0, that one would read one unit short. The last
+    response is opened by its own turn's chunk, after a kept chunk that worked for earlier audio.
     """
     now = [0]
+    last = turns_behind + 1
     ledger = SessionPerfLedger(
-        stages=[(0, "llm"), (1, "tts"), (2, "code2wav")], opened_at_ns=0, max_turns=2, clock=lambda: now[0]
+        stages=[(0, "llm"), (2, "code2wav")], opened_at_ns=0, max_turns=last, clock=lambda: now[0]
     )
+    chunks: list[tuple[int, int]] = []
 
-    def speak(seq, turn_id, turn_seq, submitted_ms, vocoder_ms):
-        chunk = ledger.open_chunk(epoch=0, seq=seq, turn_id=turn_id, turn_seq=turn_seq, submitted_ns=submitted_ms * _MS)
-        ledger.record_stage_work(
-            [
-                (0, *chunk, (submitted_ms + 10) * _MS, 100 * _MS),
-                (1, *chunk, (vocoder_ms - 100) * _MS, 90 * _MS),
-                (2, *chunk, vocoder_ms * _MS, 50 * _MS),
-            ]
-        )
-        now[0] = (vocoder_ms + 60) * _MS
-        ledger.mark_handled([chunk])
+    def append(turn_id, turn_seq):
+        seq = len(chunks)
+        submitted_ns = seq * 1000 * _MS
+        chunk = ledger.open_chunk(epoch=0, seq=seq, turn_id=turn_id, turn_seq=turn_seq, submitted_ns=submitted_ns)
+        ledger.record_stage_work([(0, *chunk, (4000 + seq) * _MS, 1 * _MS)])
+        chunks.append(chunk)
 
-    def finish(turn_id, response_id, audio_ms):
-        now[0] = audio_ms * _MS
-        ledger.record_audio(response_id=response_id, duration_ms=1000.0)
-        ledger.close_turns(epoch=0, up_to_turn_id=turn_id)
-        ledger.end_response(response_id)
+    def vocode(chunk, at_ms):
+        ledger.record_stage_work([(2, *chunk, at_ms * _MS, 30 * _MS)])
 
-    ledger.bind_response(epoch=0, turn_id=0, response_id="r0")
-    speak(1, 0, 0, 0, 230)
-    now[0] = 300 * _MS
-    ledger.record_audio(response_id="r0", duration_ms=1000.0)
-    speak(2, 0, 1, 1000, 1500)
-    ledger.close_turns(epoch=0, up_to_turn_id=0)
-    ledger.end_response("r0")
-    ledger.bind_response(epoch=0, turn_id=1, response_id="r1")
-    speak(3, 1, 0, 2000, 2300)
-    finish(1, "r1", 2400)
-    ledger.bind_response(epoch=0, turn_id=2, response_id="r2")
-    speak(4, 2, 0, 3000, 3300)
-    finish(2, "r2", 3400)
+    def speak(turn_id):
+        now[0] = (5100 + turn_id * 1000) * _MS
+        ledger.record_audio(response_id=f"r{turn_id}", duration_ms=1000.0)
+
+    for turn_seq in range(turns_behind + 1):
+        append(0, turn_seq)
+    for turn_id in range(turns_behind + 1):
+        ledger.bind_response(epoch=0, turn_id=turn_id, response_id=f"r{turn_id}")
+        if turn_id:
+            append(turn_id, 0)
+        vocode(chunks[turn_id], 5000 + turn_id * 1000)
+        if turn_id == turns_behind:
+            vocode(chunks[turns_behind + 1], 5060 + turn_id * 1000)
+        speak(turn_id)
+    ledger.mark_handled(chunks)
+    ledger.close_turns(epoch=0, up_to_turn_id=turns_behind)
+    for turn_id in range(turns_behind + 1):
+        ledger.end_response(f"r{turn_id}")
+    ledger.bind_response(epoch=0, turn_id=last, response_id=f"r{last}")
+    append(last, 0)
+    vocode(chunks[-1], 5000 + last * 1000)
+    speak(last)
+    ledger.mark_handled(chunks[-1:])
+    ledger.close_turns(epoch=0, up_to_turn_id=last)
+    ledger.end_response(f"r{last}")
     stats = ledger.snapshot()
-    assert ([turn["turn_id"] for turn in stats["turns"]], stats["dropped_turns"]) == ([1, 2], 1)
+    assert ([turn["turn_id"] for turn in stats["turns"]], stats["dropped_turns"]) == (list(range(1, last + 1)), 1)
+    assert [(turn["final"], turn["late_spans"]) for turn in stats["turns"]] == [(True, 0)] * last
 
-    rows: list[dict[str, object]] = [{"response_id": "r1"}, {"response_id": "r2"}]
+    rows: list[dict[str, object]] = [{"response_id": f"r{turn_id}"} for turn_id in range(1, last + 1)]
     apply_session_stats_to_request_metrics(rows, stats)
 
-    assert [row["stats_ttfp_ms"] for row in rows] == [None, 400.0]
+    assert [row["stats_ttfp_ms"] for row in rows] == [None] * turns_behind + [5100.0 - turns_behind * 1000]
 
 
 def test_stats_ttfp_withholds_only_the_response_a_dropped_span_could_open() -> None:

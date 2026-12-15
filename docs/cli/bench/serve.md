@@ -784,8 +784,8 @@ backlog is the previous one. So the key can be present on a row whose `duplex_bu
 work. A turn drops spans that arrive after it is final and counts them in `late_spans`; when such a turn has chunks
 after its last last-stage work that were submitted before the candidate chunk and after the last chunk that worked for
 earlier audio, the speak-open chunk's work may be among the dropped spans, so the key is withheld rather than started
-later. A session's stats keep its latest 256 turns; once older ones are evicted (`dropped_turns`), the first response
-among an epoch's kept turns gets no key either. `num_duplex_stats_ttfp_ms_samples` against
+later. A session's stats keep its latest 256 turns; once older ones are evicted (`dropped_turns`), a response gets the
+key only if a kept chunk of its epoch worked for earlier audio. `num_duplex_stats_ttfp_ms_samples` against
 `num_duplex_response_ttfp_ms_samples` shows how many responses lack the key for any of the reasons above. It assumes the
 last stage works only while the model speaks, as on MiniCPM-o 4.5; on a pipeline whose last stage runs on every chunk it
 would count listening time. OmniInteract and Omni-DuplexEval report it; the Seed-TTS per-turn stats do not.
