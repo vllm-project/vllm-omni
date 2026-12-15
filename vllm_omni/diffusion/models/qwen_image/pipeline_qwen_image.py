@@ -22,6 +22,7 @@ from torch import nn
 from transformers import Qwen2_5_VLForConditionalGeneration, Qwen2Tokenizer
 from vllm.model_executor.models.utils import AutoWeightsLoader
 
+from vllm_omni.diffusion.cache.cachedit import set_separate_cfg
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_qwenimage import DistributedAutoencoderKLQwenImage
 from vllm_omni.diffusion.distributed.text_encoder_tp import maybe_shard_text_encoder
@@ -1109,6 +1110,7 @@ class QwenImagePipeline(
             callback_on_step_end_tensor_inputs=callback_on_step_end_tensor_inputs,
         )
 
+        set_separate_cfg(self.transformer, ctx["do_true_cfg"])
         latents = self.diffuse(
             ctx["prompt_embeds"],
             ctx["prompt_embeds_mask"],
