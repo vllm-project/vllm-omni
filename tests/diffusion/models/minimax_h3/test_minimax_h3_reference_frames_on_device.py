@@ -82,7 +82,7 @@ def test_distribute_media_inputs_keeps_only_uint8_videos_on_device(monkeypatch, 
         broadcast.append(tensors[len(broadcast)].clone().as_subclass(_BroadcastBuffer))
         return broadcast[-1]
 
-    monkeypatch.setattr(pipeline_module, "_dit_rank_world", lambda: (None, rank, 2))
+    monkeypatch.setattr(pipeline_module, "_dit_cpu_rank_world", lambda: (None, rank, 2))
     monkeypatch.setattr(
         pipeline_module.dist, "broadcast_object_list", lambda values, src, group: values.__setitem__(0, header)
     )
