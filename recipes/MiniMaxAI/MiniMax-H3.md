@@ -696,10 +696,13 @@ gfx942; on gfx950 it was not exercised.
 
 ### Eight MI350X GPUs
 
-Use `--num-gpus 8 --usp 8 --ring 1` for eight-way Ulysses. With BF16
-FLASH_ATTN backed by AITER, the dense FL2VA path automatically selects
-`perm210` for the qualified 37,760-row layouts with seven local heads.
-Other shapes and AITER code-object revisions use the normal backend.
+Use `--num-gpus 8 --usp 8 --ring 1` for eight-way Ulysses. The `perm210`
+AITER schedule for BF16 FLASH_ATTN is opt-in and off by default. To enable it,
+add `--additional-config '{"minimax_h3_rocm_perm210":true}'`; the dense FL2VA
+path then selects `perm210` for the qualified 37,760-row layouts with seven
+local heads. Other shapes and AITER code-object revisions use the normal
+backend. End-to-end generation timings with `perm210` enabled have not yet been
+compared against the default path.
 
 ### Validated ROCm evidence
 

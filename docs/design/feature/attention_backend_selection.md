@@ -139,7 +139,8 @@ incompatible platform implementations raise `TypeError`. Unselected overrides
 have no effect. Backend capabilities, constructor options, and shared
 parallel dispatch remain unchanged and must be honored by the specialization.
 
-On eight gfx950 GPUs the H3 dense FLASH_ATTN override can schedule AITER's
+On eight gfx950 GPUs, when `additional_config.minimax_h3_rocm_perm210` is
+true (default false), the H3 dense FLASH_ATTN override can schedule AITER's
 grouped BF16 workgroups in (query tile, segment, head) order. It specializes
 only the existing packed-varlen call after Ulysses exchanges sequence rows
 for head shards. Both segments use the original device boundaries. Other

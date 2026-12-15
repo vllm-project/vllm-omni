@@ -64,6 +64,10 @@ _FP32_DTYPE = torch.float32
 # lookup and masked out afterwards).
 MINIMAX_H3_ADALN_MODALITY_NUM = 3
 
+# Opt-in boolean ``additional_config`` key for the ROCm SP8 tile-first
+# (perm210) AITER schedule. It stays off until an end-to-end A/B qualifies it.
+MINIMAX_H3_ROCM_PERM210_CONFIG = "minimax_h3_rocm_perm210"
+
 
 # Opt-in fp16-range protection for the NPU ascend_laser_attention kernel
 # (consumed only via the "laser_input_scale" extra key; other backends and
@@ -268,8 +272,14 @@ class MiniMaxH3Attention(nn.Module):
                 role_category = "self"
 
         cfg = get_current_diffusion_config_or_none()
+        perm210_enabled = False
+        if cfg is not None:
+            perm210_enabled = (getattr(cfg, "additional_config", None) or {}).get(MINIMAX_H3_ROCM_PERM210_CONFIG, False)
+            if not isinstance(perm210_enabled, bool):
+                raise ValueError(f"MiniMax H3 additional_config.{MINIMAX_H3_ROCM_PERM210_CONFIG} must be a boolean")
         perm210_sp8 = (
-            current_omni_platform.is_rocm()
+            perm210_enabled
+            and current_omni_platform.is_rocm()
             and not skip_sequence_parallel
             and self.num_heads == 56
             and self.head_dim == 128

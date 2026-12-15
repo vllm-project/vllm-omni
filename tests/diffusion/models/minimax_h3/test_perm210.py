@@ -93,23 +93,16 @@ def test_packed_dispatch_and_fallback(monkeypatch, mode):
         assert calls == ["stock"]
 
 
-@pytest.mark.cpu
-@pytest.mark.parametrize(
-    ("degree", "ring", "skip", "rocm", "enabled"),
-    [
-        (8, 1, False, True, True),
-        (4, 1, False, True, False),
-        (8, 2, False, True, False),
-        (8, 1, True, True, False),
-        (8, 1, False, False, False),
-    ],
-)
-def test_model_registers_only_the_qualified_ulysses_override(monkeypatch, degree, ring, skip, rocm, enabled):
+_OPT_IN = {"minimax_h3_rocm_perm210": True}
+
+
+def _build_attention(monkeypatch, *, degree=8, ring=1, skip=False, rocm=True, extra=None):
     from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
 
     config = object.__new__(OmniDiffusionConfig)
     config.parallel_config = DiffusionParallelConfig(ulysses_degree=degree, ring_degree=ring)
+    config.additional_config = {} if extra is None else extra
     monkeypatch.setattr(blocks, "get_current_diffusion_config_or_none", lambda: config)
     monkeypatch.setattr(blocks.current_omni_platform, "is_rocm", lambda: rocm)
     qkv = torch.nn.Identity()
@@ -129,8 +122,32 @@ def test_model_registers_only_the_qualified_ulysses_override(monkeypatch, degree
     blocks.MiniMaxH3Attention(
         blocks.MiniMaxH3DiTArchConfig(attention_head_dim=128), None, prefix="blocks.0.attn", skip_sequence_parallel=skip
     )
+    return overrides
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("degree", "ring", "skip", "rocm", "extra", "enabled"),
+    [
+        (8, 1, False, True, _OPT_IN, True),
+        (8, 1, False, True, {}, False),
+        (8, 1, False, True, {"minimax_h3_rocm_perm210": False}, False),
+        (4, 1, False, True, _OPT_IN, False),
+        (8, 2, False, True, _OPT_IN, False),
+        (8, 1, True, True, _OPT_IN, False),
+        (8, 1, False, False, _OPT_IN, False),
+    ],
+)
+def test_model_registers_only_the_qualified_ulysses_override(monkeypatch, degree, ring, skip, rocm, extra, enabled):
+    overrides = _build_attention(monkeypatch, degree=degree, ring=ring, skip=skip, rocm=rocm, extra=extra)
     assert (overrides.get("FLASH_ATTN") is perm210.MiniMaxH3TileFirstFlashImpl) is enabled
     assert "FASTVIDEO_VSA" in overrides
+
+
+@pytest.mark.cpu
+def test_model_rejects_non_boolean_perm210_switch(monkeypatch):
+    with pytest.raises(ValueError, match="minimax_h3_rocm_perm210 must be a boolean"):
+        _build_attention(monkeypatch, extra={"minimax_h3_rocm_perm210": "true"})
 
 
 @hardware_test(res={"rocm": "MI350"}, num_cards=1)
