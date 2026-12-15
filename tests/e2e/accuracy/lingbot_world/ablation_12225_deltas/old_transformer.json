@@ -1,0 +1,199 @@
+{
+ "mode": "old_transformer",
+ "package": "vllm_omni/diffusion/models/lingbot_world",
+ "base": {
+  "vllm_omni/diffusion/models/lingbot_world/pipeline.py": "715fc21f94c4792a9b539edcc7c0b72320fe3a0ef31d18e8508e173e1c2927e6",
+  "vllm_omni/diffusion/models/lingbot_world/transformer.py": "07db0c156022e67e453b64504baca4c98c5e785f11f9e015de021636a55fd562",
+  "vllm_omni/diffusion/models/lingbot_world/dmd_block.py": "dce51dcd130fda0cef5f52df16d9cadb2a1dcc67b7dc5078e96e5cd11bdb62a5"
+ },
+ "result": {
+  "vllm_omni/diffusion/models/lingbot_world/pipeline.py": "715fc21f94c4792a9b539edcc7c0b72320fe3a0ef31d18e8508e173e1c2927e6",
+  "vllm_omni/diffusion/models/lingbot_world/transformer.py": "3a18ce7ae2b351f76c21656aeb716b8ab0b74c83b8e9c18ac2fd0edafcd97d35",
+  "vllm_omni/diffusion/models/lingbot_world/dmd_block.py": "dce51dcd130fda0cef5f52df16d9cadb2a1dcc67b7dc5078e96e5cd11bdb62a5"
+ },
+ "edits": {
+  "vllm_omni/diffusion/models/lingbot_world/transformer.py": [
+   {
+    "start": 172,
+    "end": 195,
+    "lines": []
+   },
+   {
+    "start": 246,
+    "end": 247,
+    "lines": [
+     "        self.rotary_embedding = RotaryEmbeddingWan(is_neox_style=False, half_head_dim=True)\n"
+    ]
+   },
+   {
+    "start": 354,
+    "end": 355,
+    "lines": [
+     "        qkv, _ = self.qkv(hidden_states)\n"
+    ]
+   },
+   {
+    "start": 550,
+    "end": 551,
+    "lines": [
+     "        query = self.norm_q(self.q(hidden_states))\n"
+    ]
+   },
+   {
+    "start": 697,
+    "end": 702,
+    "lines": []
+   },
+   {
+    "start": 703,
+    "end": 707,
+    "lines": [
+     "        normalized = self.norm1(hidden_states.float()).unflatten(1, (num_frames, tokens_per_frame))\n",
+     "        normalized = (normalized * (1 + scale_msa) + shift_msa).flatten(1, 2).to(hidden_states.dtype)\n",
+     "        if hasattr(self, \"_lingbot_leased_post_attention\"):\n"
+    ]
+   },
+   {
+    "start": 731,
+    "end": 734,
+    "lines": [
+     "                hidden_states = hidden_grid.flatten(1, 2).to(hidden_states.dtype)\n"
+    ]
+   },
+   {
+    "start": 738,
+    "end": 741,
+    "lines": [
+     "                hidden_states = ((1 + camera_scale) * hidden_states + camera_shift).to(hidden_states.dtype)\n"
+    ]
+   },
+   {
+    "start": 749,
+    "end": 752,
+    "lines": [
+     "        normalized = self.norm2(hidden_states.float()).unflatten(1, (num_frames, tokens_per_frame))\n",
+     "        normalized = (normalized * (1 + scale_ffn) + shift_ffn).flatten(1, 2).to(hidden_states.dtype)\n"
+    ]
+   },
+   {
+    "start": 753,
+    "end": 756,
+    "lines": [
+     "        hidden_states = (hidden_grid + ffn_output * gate_ffn).flatten(1, 2).to(hidden_states.dtype)\n"
+    ]
+   },
+   {
+    "start": 820,
+    "end": 821,
+    "lines": [
+     "        normalized = self.norm(hidden_states.float())\n"
+    ]
+   },
+   {
+    "start": 832,
+    "end": 833,
+    "lines": [
+     "        normalized = normalized.to(hidden_states.dtype)\n",
+     "        return self.head(normalized)\n"
+    ]
+   },
+   {
+    "start": 850,
+    "end": 851,
+    "lines": [
+     "        empty = torch.empty(max_seq_len, 0, dtype=torch.float32)\n"
+    ]
+   },
+   {
+    "start": 856,
+    "end": 857,
+    "lines": [
+     "        torch.arange(0, dim, 2, dtype=torch.float64) / dim,\n"
+    ]
+   },
+   {
+    "start": 858,
+    "end": 861,
+    "lines": [
+     "    phase = torch.outer(torch.arange(start, start + max_seq_len, dtype=torch.float64), frequencies)\n",
+     "    return phase.cos().float(), phase.sin().float()\n"
+    ]
+   },
+   {
+    "start": 1035,
+    "end": 1040,
+    "lines": [
+     "            self.register_buffer(f\"_rope_{axis}_cosine\", cosine, persistent=False)\n",
+     "            self.register_buffer(f\"_rope_{axis}_sine\", sine, persistent=False)\n"
+    ]
+   },
+   {
+    "start": 1181,
+    "end": 1200,
+    "lines": [
+     "        if start_frame + frames <= self._rope_temporal_cosine.shape[0]:\n",
+     "            temporal_cosine = self._rope_temporal_cosine[start_frame : start_frame + frames]\n",
+     "            temporal_sine = self._rope_temporal_sine[start_frame : start_frame + frames]\n"
+    ]
+   },
+   {
+    "start": 1203,
+    "end": 1204,
+    "lines": [
+     "            temporal_dim = self._rope_temporal_cosine.shape[1] * 2\n"
+    ]
+   },
+   {
+    "start": 1205,
+    "end": 1209,
+    "lines": [
+     "            temporal_cosine = temporal_cosine.to(self._rope_temporal_cosine)\n",
+     "            temporal_sine = temporal_sine.to(self._rope_temporal_sine)\n"
+    ]
+   },
+   {
+    "start": 1220,
+    "end": 1222,
+    "lines": [
+     "                expand_axis(self._rope_height_cosine, \"height\"),\n",
+     "                expand_axis(self._rope_width_cosine, \"width\"),\n"
+    ]
+   },
+   {
+    "start": 1228,
+    "end": 1230,
+    "lines": [
+     "                expand_axis(self._rope_height_sine, \"height\"),\n",
+     "                expand_axis(self._rope_width_sine, \"width\"),\n"
+    ]
+   },
+   {
+    "start": 1234,
+    "end": 1236,
+    "lines": [
+     "            cosine.reshape(frames * height * width, -1).to(device=device, dtype=dtype),\n",
+     "            sine.reshape(frames * height * width, -1).to(device=device, dtype=dtype),\n"
+    ]
+   },
+   {
+    "start": 1311,
+    "end": 1321,
+    "lines": [
+     "        frequency_embedding = _sinusoidal_embedding(self.config.freq_dim, timestep.reshape(-1)).to(dtype=dtype)\n",
+     "        timestep_embedding = self.time_embedding(frequency_embedding).unflatten(0, (batch_size, frames))\n",
+     "        timestep_projection = self.time_projection(timestep_embedding).unflatten(2, (6, self.dim))\n"
+    ]
+   },
+   {
+    "start": 1568,
+    "end": 1572,
+    "lines": []
+   },
+   {
+    "start": 1585,
+    "end": 1591,
+    "lines": []
+   }
+  ]
+ }
+}
