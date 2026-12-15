@@ -2850,22 +2850,6 @@ def test_attention_history_materialization(keep_streaming, keep_segmented):
             torch.testing.assert_close(actual, dense)
 
 
-def test_replay_rows_match_dense_rows_for_prompt_backed_and_streaming_caches():
-    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import PromptBackedAttCache, StreamingAttCache
-
-    adapter = BatchedToken2Wav(_FakeToken2Wav())
-    mu = torch.arange(8, dtype=torch.float32).reshape(2, 1, 4)
-    speakers, cond = torch.ones(2, 1), torch.zeros_like(mu)
-    _, cnn, previous = adapter._decode_cfm(mu, speakers, cond, cnn_cache=None, att_cache=None)
-    rows = [
-        torch.cat((previous[:, :, :, row : row + 1], previous[:, :, :, 2 + row : 3 + row]), dim=3) for row in range(2)
-    ]
-    wrapped = [PromptBackedAttCache(rows[0], (), 4), StreamingAttCache(rows[1], (2, 2))]
-    expected = adapter._decode_cfm(mu, speakers, cond, cnn_cache=cnn, att_cache=rows, att_keep=(2, 2))
-    actual = adapter._decode_cfm(mu, speakers, cond, cnn_cache=cnn, att_cache=wrapped, att_keep=(2, 2))
-    torch.testing.assert_close(actual, expected)
-
-
 def test_eager_per_request_history_matches_stacked_history():
     adapter = BatchedToken2Wav(_FakeToken2Wav())
     mu = torch.arange(8, dtype=torch.float32).reshape(2, 1, 4)
@@ -2885,6 +2869,11 @@ def test_eager_per_request_history_matches_stacked_history():
     assert torch.equal(actual_cnn, expected_cnn)
     trimmed = torch.cat((expected_att[..., :2, :], expected_att[..., -2:, :]), dim=-2)
     assert torch.equal(adapter._stack_estimator_att(actual_rows), trimmed)
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import PromptBackedAttCache, StreamingAttCache
+
+    wrapped = [PromptBackedAttCache(rows[0], (), 4), StreamingAttCache(rows[1], (2, 2))]
+    replay = adapter._decode_cfm(mu, speakers, cond, cnn_cache=cnn, att_cache=wrapped, att_keep=(2, 2))
+    torch.testing.assert_close(replay, (actual, actual_cnn, actual_rows))
     # New row caches are independently owned; updating one cannot corrupt a peer.
     peer = actual_rows[1].clone()
     actual_rows[0].zero_()

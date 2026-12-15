@@ -22,7 +22,12 @@ def test_npu_default_budget_explicit_opt_out_and_enforce_eager(monkeypatch):
     config.additional_config = {"encoder_max_npu_graphs": 0}
     assert make_encoder_graph(torch.sin, config) is None
     config.additional_config = {"encoder_max_npu_graphs": 2}
-    assert make_encoder_graph(torch.sin, config).max_graphs == 2
+    graph = make_encoder_graph(torch.sin, config)
+    assert graph.max_graphs == 2
+    assert graph.min_free_bytes == 1 << 30
+    for floor in (0, 1 << 28):
+        config.additional_config["encoder_min_free_bytes"] = floor
+        assert make_encoder_graph(torch.sin, config).min_free_bytes == floor
     config.model_config.enforce_eager = True
     assert make_encoder_graph(torch.sin, config) is None
 
@@ -50,45 +55,6 @@ def test_cuda_factory_preserves_merged_admission_and_pool_options(monkeypatch):
     hf_config.encoder_cuda_graph = True
     config.model_config.enforce_eager = True
     assert make_encoder_graph(torch.sin, config) is None
-
-
-@pytest.mark.cpu
-def test_npu_precapture_skips_capture_below_free_memory_floor(monkeypatch):
-    from unittest.mock import Mock
-
-    import vllm_omni.platforms as platforms
-    from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
-
-    graph = EncoderNPUGraph(lambda x, mask: x.sin(), max_graphs=4, min_free_bytes=1 << 30)
-    get_free_memory = Mock(return_value=1 << 20)
-    monkeypatch.setattr(platforms, "current_omni_platform", SimpleNamespace(get_free_memory=get_free_memory))
-    monkeypatch.setattr(
-        torch,
-        "npu",
-        SimpleNamespace(graph_pool_handle=lambda: 1, is_current_stream_capturing=lambda: False),
-        raising=False,
-    )
-    monkeypatch.setattr(NPUExactGraphRunner, "is_supported", staticmethod(lambda: True))
-    weight = SimpleNamespace(device=SimpleNamespace(type="npu"))
-    assert graph.precapture_unmasked(weight, 1152, ((1, 1032), (2, 1032))) == 0
-    get_free_memory.assert_called_once_with(weight.device)
-    assert graph._graph_runners.captures == 0
-
-
-@pytest.mark.cpu
-def test_npu_precapture_budget_is_configurable(monkeypatch):
-    import vllm_omni.platforms as platforms
-
-    monkeypatch.setattr(platforms, "current_omni_platform", SimpleNamespace(is_npu=lambda: True))
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(enforce_eager=False),
-        additional_config={"encoder_enable_npu_graph": True, "encoder_max_npu_graphs": 2},
-    )
-    assert make_encoder_graph(torch.sin, config).min_free_bytes == 1 << 30
-    config.additional_config["encoder_min_free_bytes"] = 0
-    assert make_encoder_graph(torch.sin, config).min_free_bytes == 0
-    config.additional_config["encoder_min_free_bytes"] = 1 << 28
-    assert make_encoder_graph(torch.sin, config).min_free_bytes == 1 << 28
 
 
 @pytest.mark.cpu

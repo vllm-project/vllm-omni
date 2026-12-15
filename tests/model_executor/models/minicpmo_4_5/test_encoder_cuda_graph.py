@@ -24,19 +24,11 @@ pytestmark = [pytest.mark.core_model]
 
 
 @pytest.mark.cpu
-def test_ascend_duplex_zero_graph_slots_skip_vision_optimization():
-    vision = SimpleNamespace(training=False, _encoder_graph=EncoderNPUGraph(torch.sin, max_graphs=0))
-    model = SimpleNamespace(_colocated_npu_duplex=True, thinker=SimpleNamespace(vpm=vision, vision_packed_encode=False))
-
-    MiniCPMO45OmniForConditionalGeneration.capture_auxiliary_graphs(model)
-
-    assert vars(vision).keys() == {"training", "_encoder_graph"}
-
-
-@pytest.mark.cpu
-@pytest.mark.parametrize(("vision_batch", "resampler_limit", "batches"), [(16, 0, (1, 2)), (1, 0, (1,)), (16, 1, (1,))])
+@pytest.mark.parametrize(
+    ("vision_batch", "resampler_limit", "batches"), [(16, 0, (1, 2)), (1, 0, (1,)), (16, 1, (1,)), (16, 0, ())]
+)
 def test_ascend_duplex_vision_capture_runs_in_inference_mode(mocker, vision_batch, resampler_limit, batches):
-    graph = EncoderNPUGraph(torch.sin, max_graphs=2)
+    graph = EncoderNPUGraph(torch.sin, max_graphs=2 if batches else 0)
     weight = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.bfloat16)
     vision = SimpleNamespace(
         training=False,
@@ -62,7 +54,7 @@ def test_ascend_duplex_vision_capture_runs_in_inference_mode(mocker, vision_batc
 
     mocker.patch.object(graph, "precapture_unmasked", side_effect=precapture)
     MiniCPMO45OmniForConditionalGeneration.capture_auxiliary_graphs(model)
-    graph.precapture_unmasked.assert_called_once()
+    assert graph.precapture_unmasked.call_count == int(bool(batches))
 
 
 def _make_graph(forward, **kwargs):

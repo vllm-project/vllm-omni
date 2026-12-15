@@ -716,6 +716,25 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
             assert stage.compilation_config == original_modes[stage.stage_id]
 
 
+def _apply_npu_duplex_thinker_profile(monkeypatch, soc_supported, path=None, cli_overrides=None):
+    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setattr(
+        "vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin.supports_colocated_npu_duplex_preparation",
+        lambda device: soc_supported,
+    )
+    config = VllmOmniConfig.from_pipeline_config(
+        MINICPMO_4_5_PIPELINE,
+        user_deploy_config=load_deploy_config(path or get_deploy_config_path(_DEPLOY)),
+        cli_overrides=cli_overrides,
+    )
+    original = config.stage_by_id(0).compilation_config
+    plugin = MiniCPMO45DuplexPlugin(lambda *_: None)
+    plugin.configure_pipeline(config.pipeline_config)
+    plugin.configure_resolved_stages(config.stage_configs, local_full_pipeline=True)
+    return config, original
+
+
 @pytest.mark.parametrize(
     ("soc_supported", "override"),
     [
@@ -728,43 +747,21 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
     ],
 )
 def test_duplex_thinker_full_keeps_custom_and_unsupported_profiles(monkeypatch, soc_supported, override):
-    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
-    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
-    monkeypatch.setattr(
-        "vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin.supports_colocated_npu_duplex_preparation",
-        lambda device: soc_supported,
-    )
-    deploy = load_deploy_config(get_deploy_config_path(_DEPLOY))
-    config = VllmOmniConfig.from_pipeline_config(
-        MINICPMO_4_5_PIPELINE,
-        user_deploy_config=deploy,
-        cli_overrides={f"stage_0_{key}": value for key, value in override.items()},
+    config, original = _apply_npu_duplex_thinker_profile(
+        monkeypatch, soc_supported, cli_overrides={f"stage_0_{key}": value for key, value in override.items()}
     )
     thinker = config.stage_by_id(0)
     assert thinker.compilation_config is not None
-    original = thinker.compilation_config
-    plugin = MiniCPMO45DuplexPlugin(lambda *_: None)
-    plugin.configure_pipeline(config.pipeline_config)
-    plugin.configure_resolved_stages(config.stage_configs, local_full_pipeline=True)
     assert thinker.compilation_config is original
 
 
 def test_duplex_yaml_prefill_cap_preserves_thinker_profile(monkeypatch, tmp_path):
-    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
-    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
-    monkeypatch.setattr(
-        "vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin.supports_colocated_npu_duplex_preparation",
-        lambda device: True,
-    )
     raw = yaml.safe_load(Path(get_deploy_config_path(_DEPLOY)).read_text(encoding="utf-8"))
     thinker_yaml = next(stage for stage in raw["platforms"]["npu"]["stages"] if stage["stage_id"] == 0)
     thinker_yaml["compilation_config"]["max_prefill_cudagraph_capture_tokens"] = 128
     path = tmp_path / _DEPLOY
     path.write_text(yaml.safe_dump(raw), encoding="utf-8")
-    config = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, user_deploy_config=load_deploy_config(path))
-    plugin = MiniCPMO45DuplexPlugin(lambda *_: None)
-    plugin.configure_pipeline(config.pipeline_config)
-    plugin.configure_resolved_stages(config.stage_configs, local_full_pipeline=True)
+    config, _ = _apply_npu_duplex_thinker_profile(monkeypatch, True, path)
     compilation = _project_omni_stage_engine_args(config.stage_by_id(0))["compilation_config"]
     assert compilation.cudagraph_mode is CUDAGraphMode.FULL_DECODE_ONLY
     assert compilation.max_prefill_cudagraph_capture_tokens == 128

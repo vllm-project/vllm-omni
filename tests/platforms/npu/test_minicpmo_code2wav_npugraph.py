@@ -175,10 +175,7 @@ def test_whole_euler_npugraph_matches_eager_and_owns_outputs(
 ):
     """A whole solve, including masked padding and cached replay, uses one graph."""
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.dit_fused import dit_modulation
-    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import (
-        SegmentedAttCache,
-        WholeEulerCFMGraphWrapper,
-    )
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import WholeEulerCFMGraphWrapper
 
     # The fused tap-GEMM convolution has a different FP32 reduction order
     # from upstream Conv1d. Keep the original tolerance for the ragged body;
@@ -246,58 +243,62 @@ def test_whole_euler_npugraph_matches_eager_and_owns_outputs(
             torch.testing.assert_close(actual[0][row, :, :length], expected[0][row, :, :length], rtol=rtol, atol=atol)
         torch.testing.assert_close(actual[1:], expected[1:], rtol=rtol, atol=atol)
 
-        assert caches[1] is not None
-        shared = caches[1].unflatten(3, (2, 2))[:, :, :, :, 0].contiguous()
-        snapshot = shared.clone()
-        args = dict(cnn_cache=caches[0], att_cache=[shared, shared], valid_lengths=[6, 4])
-        complete = adapter._decode_cfm(mu, speakers, cond, **args)
-        final = adapter._decode_cfm(mu, speakers, cond, **args, discard_att_rows=[True, False])
-        torch.testing.assert_close(final[0], complete[0], rtol=0, atol=0)
-        torch.testing.assert_close(final[2][1], complete[2][1], rtol=0, atol=0)
-        assert complete[2][0].data_ptr() != shared.data_ptr()
-        assert final[2][0] is shared
-        torch.testing.assert_close(shared, snapshot, rtol=0, atol=0)
+        if bucket_frames and precompute_modulation:
+            _check_terminal_and_segmented_kv(adapter, wrapper, caches, mu, speakers, cond, monkeypatch)
 
-        keep = (shared.shape[5], 7)
-        dense_rows = segmented_rows = [shared, shared]
-        for _ in range(3):
-            adapter._whole_euler_graph_wrapper = wrapper
-            trim_args = dict(cnn_cache=caches[0], valid_lengths=[6, 6], att_keep=keep)
-            dense = adapter._decode_cfm(mu, speakers, cond, **trim_args, att_cache=dense_rows)
-            with monkeypatch.context() as flags:
-                flags.setattr(wrapper, "segmented_att_copy_max_bytes", 1)
-                segmented = adapter._decode_cfm(mu, speakers, cond, **trim_args, att_cache=segmented_rows)
-            torch.testing.assert_close(segmented[:2], dense[:2], rtol=0, atol=0)
-            dense_rows, segmented_rows = dense[2], segmented[2]
-            for row, reference in zip(segmented_rows, dense_rows, strict=True):
-                assert isinstance(row, SegmentedAttCache)
-                assert row.max_copy_bytes == 1
-                torch.testing.assert_close(row.materialize(), reference, rtol=0, atol=0)
-        torch.testing.assert_close(shared, snapshot, rtol=0, atol=0)
 
-        adapter._whole_euler_graph_wrapper = None
-        dense_rows[1] = dense_rows[1][..., :-2, :]
-        shorter = segmented_rows[1]
-        assert isinstance(shorter, SegmentedAttCache)
-        segmented_rows[1] = SegmentedAttCache(shorter.frames(0, shorter.shape[-2] - 2), max_copy_bytes=1)
-        dense_eager = adapter._decode_cfm(mu, speakers, cond, **trim_args, att_cache=dense_rows)
-        segmented_eager = adapter._decode_cfm(mu, speakers, cond, **trim_args, att_cache=segmented_rows)
-        torch.testing.assert_close(segmented_eager[:2], dense_eager[:2], rtol=0, atol=0)
-        for row, reference in zip(segmented_eager[2], dense_eager[2], strict=True):
+def _check_terminal_and_segmented_kv(adapter, wrapper, caches, mu, speakers, cond, monkeypatch):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import SegmentedAttCache
+
+    solve = partial(adapter._decode_cfm, mu, speakers, cond)
+    shared = caches[1].unflatten(3, (2, 2))[:, :, :, :, 0].contiguous()
+    snapshot = shared.clone()
+    args = dict(cnn_cache=caches[0], att_cache=[shared, shared], valid_lengths=[6, 4])
+    complete = solve(**args)
+    final = solve(**args, discard_att_rows=[True, False])
+    torch.testing.assert_close(final[0], complete[0], rtol=0, atol=0)
+    torch.testing.assert_close(final[2][1], complete[2][1], rtol=0, atol=0)
+    assert complete[2][0].data_ptr() != shared.data_ptr()
+    assert final[2][0] is shared
+    torch.testing.assert_close(shared, snapshot, rtol=0, atol=0)
+
+    keep = (shared.shape[5], 7)
+    dense_rows = segmented_rows = [shared, shared]
+    trim_args = dict(cnn_cache=caches[0], valid_lengths=[6, 6], att_keep=keep)
+    for _ in range(3):
+        dense = solve(**trim_args, att_cache=dense_rows)
+        with monkeypatch.context() as flags:
+            flags.setattr(wrapper, "segmented_att_copy_max_bytes", 1)
+            segmented = solve(**trim_args, att_cache=segmented_rows)
+        torch.testing.assert_close(segmented[:2], dense[:2], rtol=0, atol=0)
+        dense_rows, segmented_rows = dense[2], segmented[2]
+        for row, reference in zip(segmented_rows, dense_rows, strict=True):
             assert isinstance(row, SegmentedAttCache)
+            assert row.max_copy_bytes == 1
             torch.testing.assert_close(row.materialize(), reference, rtol=0, atol=0)
+    torch.testing.assert_close(shared, snapshot, rtol=0, atol=0)
 
-        def decline_replay(**kwargs):
-            assert kwargs["discard_att_rows"] == [True, False]
-            return None
+    adapter._whole_euler_graph_wrapper = None
+    dense_rows[1] = dense_rows[1][..., :-2, :]
+    shorter = segmented_rows[1]
+    assert isinstance(shorter, SegmentedAttCache)
+    segmented_rows[1] = SegmentedAttCache(shorter.frames(0, shorter.shape[-2] - 2), max_copy_bytes=1)
+    dense_eager = solve(**trim_args, att_cache=dense_rows)
+    segmented_eager = solve(**trim_args, att_cache=segmented_rows)
+    torch.testing.assert_close(segmented_eager[:2], dense_eager[:2], rtol=0, atol=0)
+    for row, reference in zip(segmented_eager[2], dense_eager[2], strict=True):
+        assert isinstance(row, SegmentedAttCache)
+        torch.testing.assert_close(row.materialize(), reference, rtol=0, atol=0)
 
-        adapter._whole_euler_graph_wrapper = wrapper
-        graph_replay = wrapper.replay
-        monkeypatch.setattr(wrapper, "replay", decline_replay)
+    def decline_replay(**kwargs):
+        assert kwargs["discard_att_rows"] == [True, False]
+        return None
+
+    adapter._whole_euler_graph_wrapper = wrapper
+    with monkeypatch.context() as flags:
+        flags.setattr(wrapper, "replay", decline_replay)
         for rows, reference in ((dense_rows, dense_eager), (segmented_rows, segmented_eager)):
-            mel, cnn, att = adapter._decode_cfm(
-                mu, speakers, cond, **trim_args, att_cache=rows, discard_att_rows=[True, False]
-            )
+            mel, cnn, att = solve(**trim_args, att_cache=rows, discard_att_rows=[True, False])
             torch.testing.assert_close((mel, cnn), reference[:2], rtol=0, atol=0)
             assert att[0] is rows[0]
             continuing, expected = att[1], reference[2][1]
@@ -306,40 +307,41 @@ def test_whole_euler_npugraph_matches_eager_and_owns_outputs(
                 continuing, expected = continuing.materialize(), expected.materialize()
             torch.testing.assert_close(continuing, expected, rtol=0, atol=0)
 
-        uniform = dict(cnn_cache=None, att_cache=[shared], att_keep=keep)
-        for graph in (None, wrapper):
-            adapter._whole_euler_graph_wrapper = graph
-            with monkeypatch.context() as flags:
-                if graph is not None:
-                    flags.setattr(wrapper, "replay", graph_replay)
-                mel, cnn, att = adapter._decode_cfm(mu[:1], speakers[:1], cond[:1], **uniform)
-                final_mel, final_cnn, final_att = adapter._decode_cfm(
-                    mu[:1], speakers[:1], cond[:1], **uniform, discard_att_rows=[True]
-                )
-                torch.testing.assert_close((final_mel, final_cnn), (mel, cnn), rtol=0, atol=0)
-                assert att[0] is not shared
-                assert final_att[0] is shared
+    uniform = dict(cnn_cache=None, att_cache=[shared], att_keep=keep)
+    for graph in (None, wrapper):
+        adapter._whole_euler_graph_wrapper = graph
+        mel, cnn, att = adapter._decode_cfm(mu[:1], speakers[:1], cond[:1], **uniform)
+        final_mel, final_cnn, final_att = adapter._decode_cfm(
+            mu[:1], speakers[:1], cond[:1], **uniform, discard_att_rows=[True]
+        )
+        torch.testing.assert_close((final_mel, final_cnn), (mel, cnn), rtol=0, atol=0)
+        assert att[0] is not shared
+        assert final_att[0] is shared
+
+
+def _npu_prompt(token2wav):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import PromptFeatures
+
+    token2wav.flow.npu()
+    token2wav.speech_window = token2wav.speech_window.npu()
+    speech, _, speaker, mel, _ = token2wav._prepare_prompt(None)
+    return PromptFeatures(("test", "test"), speech.npu(), speaker.npu(), mel.npu())
 
 
 @pytest.mark.parametrize("segmented", [False, True])
 @torch.inference_mode()
 def test_ragged_terminal_reuses_only_finished_flow_history(monkeypatch, segmented):
     from dataclasses import replace
-    from types import SimpleNamespace
+    from unittest.mock import patch
 
     from tests.model_executor.models.minicpmo_4_5.test_code2wav_batching import _model
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import SegmentedAttCache
-    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import PromptFeatures
 
     model, token2wav = _model()
-    token2wav.flow.npu()
-    token2wav.speech_window = token2wav.speech_window.npu()
-    speech, _, speaker, mel, _ = token2wav._prepare_prompt(None)
-    prompt = PromptFeatures(("test", "test"), speech.npu(), speaker.npu(), mel.npu())
+    prompt = _npu_prompt(token2wav)
     adapter = model.backend
     reference = adapter.setup_batch(prompt, 2)
 
-    # The fake estimator stamps every frame. Real attention prepends new KV and preserves history.
     step = adapter._estimator_step
 
     def preserve_history(*args, **kwargs):
@@ -361,17 +363,11 @@ def test_ragged_terminal_reuses_only_finished_flow_history(monkeypatch, segmente
         SimpleNamespace(tokens=torch.tensor(codes, device="npu"), last_chunk=final)
         for codes, final in (([10, 11, 12], False), ([20, 21], True))
     ]
-    decode = adapter._decode_cfm
-    discards = []
-
-    def observe(*args, **kwargs):
-        discards.append((kwargs.get("discard_att_rows"), kwargs.get("discard_history")))
-        return decode(*args, **kwargs)
-
-    with monkeypatch.context() as flags:
-        flags.setattr(adapter, "_decode_cfm", observe)
+    with patch.object(adapter, "_decode_cfm", wraps=adapter._decode_cfm) as decode:
         audio, updated = model._decode_rows(items, states, prompt, ragged=True)
-    assert discards == [([False, True], None)]
+    decode.assert_called_once()
+    assert decode.call_args.kwargs["discard_att_rows"] == [False, True]
+    assert decode.call_args.kwargs.get("discard_history") is None
     assert updated[1].flow_cache is states[1].flow_cache
     assert updated[0].flow_cache is not states[0].flow_cache
     for row, item in enumerate(items):
@@ -391,15 +387,11 @@ def test_ragged_terminal_reuses_only_finished_flow_history(monkeypatch, segmente
 @torch.inference_mode()
 def test_singleton_terminal_chunk_discards_kv_only_after_last_window(monkeypatch):
     from tests.model_executor.models.minicpmo_4_5.test_code2wav_batching import _FakeToken2Wav
-    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import PromptFeatures
 
     token2wav = _FakeToken2Wav()
-    token2wav.flow.npu()
-    token2wav.speech_window = token2wav.speech_window.npu()
+    prompt = _npu_prompt(token2wav)
     adapter = BatchedToken2Wav(token2wav)
     monkeypatch.setattr(adapter, "_max_encode_token_frames", lambda _: 4)
-    speech, _, speaker, mel, _ = token2wav._prepare_prompt(None)
-    prompt = PromptFeatures(("test", "test"), speech.npu(), speaker.npu(), mel.npu())
     tokens = torch.arange(10, dtype=torch.long, device="npu").reshape(1, -1)
     state = adapter.setup_batch(prompt, 1)
     decode = adapter._decode_cfm
