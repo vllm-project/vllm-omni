@@ -267,16 +267,25 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                         mm_output = inner_mm_output
         mm_output = dict(mm_output) if isinstance(mm_output, Mapping) else {}
 
-        output_turn_id = output_turn_id_from_metadata(mm_output)
+        # Stage 0 does not write duplex_turn_id; Talker/Code2Wav do. Mailbox hops
+        # pass DuplexOutputContext.model_turn_id instead. Stale/producer labels
+        # must use that captured turn, not an interruption rewrite to the session
+        # model turn (which may already be the next auto-response).
+        producer_turn_id = output_turn_id_from_metadata(mm_output)
+        if producer_turn_id is None:
+            producer_turn_id = context.model_turn_id
         text_input = coerce_int(mm_output.get("duplex_text_input")) == 1
         interruption = coerce_int(mm_output.get(INTERRUPTION_KEY)) == 1
-        if (text_input or interruption) and context.model_turn_id is not None:
-            output_turn_id = context.model_turn_id
         output_epoch = output_epoch_from_metadata(mm_output)
         expected_turn_id = context.active_response_turn_id
-        stale_turn = expected_turn_id is not None and output_turn_id is not None and output_turn_id < expected_turn_id
-        if expected_turn_id is None and output_turn_id is not None:
-            stale_turn = output_turn_id < context.turn_id
+        stale_turn = (
+            expected_turn_id is not None and producer_turn_id is not None and producer_turn_id < expected_turn_id
+        )
+        if expected_turn_id is None and producer_turn_id is not None:
+            stale_turn = producer_turn_id < context.turn_id
+        output_turn_id = producer_turn_id
+        if (text_input or interruption) and context.model_turn_id is not None:
+            output_turn_id = context.model_turn_id
         stale_epoch = output_epoch is not None and output_epoch != context.epoch
         # Advance the cumulative EOS cursor before skipping stale output, so a later
         # empty step does not rescan the skipped tokens.
@@ -298,16 +307,14 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                     text_input=text_input,
                     context=context,
                     runtime_result=runtime_result,
-                    output_turn_id=output_turn_id,
+                    output_turn_id=producer_turn_id,
                 )
                 if stale:
-                    # Consume skipped tokens so their text and boundaries do not reach the next reply.
-                    for _ in projected:
-                        pass
-                    snapshot_len, _ = _stage0_snapshot_ids(completion, request_state.stage0_consumed_tokens)
-                    if snapshot_len > request_state.stage0_consumed_tokens:
-                        request_state.stage0_consumed_tokens = snapshot_len
-                        request_state.stage0_skip_open_unit = True
+                    self._consume_stale_stage0_text(
+                        projected,
+                        request_state=request_state,
+                        completion=completion,
+                    )
                 elif interruption:
                     # Advance the decoder, but only the Stage 0 routing decision
                     # can confirm the control and advance the producer turn.
@@ -318,6 +325,32 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                     yield from projected
             if not interruption or stale:
                 return
+        if (
+            not self.thinker_only
+            and stage_id == 0
+            and request_state is not None
+            and (stale or (interruption and direct_decision is None))
+        ):
+            # Advance the resident text cursor before returning, matching
+            # Thinker-only. Queued cancelled snapshots often carry
+            # duplex_interruption; returning first would leave A unconsumed
+            # so the next hop stamps it as the new reply's TTFT.
+            self._consume_stale_stage0_text(
+                self._project_stage0_text(
+                    request_id=request_id,
+                    request_state=request_state,
+                    completion=completion,
+                    mm_output=mm_output,
+                    finished=bool(getattr(output, "finished", False)),
+                    text_input=text_input,
+                    context=context,
+                    runtime_result=runtime_result,
+                    output_turn_id=producer_turn_id,
+                ),
+                request_state=request_state,
+                completion=completion,
+            )
+            return
         if interruption and direct_decision is None:
             return
         raw_audio = next((mm_output[key] for key in ("audio", "model_outputs", "latent") if key in mm_output), None)
@@ -330,8 +363,8 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
         ):
             return
         if stale:
-            # A late TTS snapshot still contributes PCM to this request's
-            # next cumulative waveform. Stage 0 latents and delta lists do not.
+            # Stage 0 already returned after advancing its cursor. A late TTS
+            # snapshot still contributes PCM to this request's next waveform.
             if not stale_epoch and stage_id != 0 and request_state is not None and raw_audio is not None:
                 if not isinstance(raw_audio, list) and (num_samples := _audio_num_samples(raw_audio)):
                     request_state.discard_stale_audio(num_samples, output_turn_id)
@@ -384,7 +417,7 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                 text_input=text_input,
                 context=context,
                 runtime_result=runtime_result,
-                output_turn_id=output_turn_id,
+                output_turn_id=producer_turn_id,
             )
             if text_input:
                 yield runtime_result(
@@ -695,6 +728,21 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
             end_of_turn=unit_end_of_turn,
         )
 
+    def _consume_stale_stage0_text(
+        self,
+        projected: Iterator[dict[str, object]],
+        *,
+        request_state: _RequestState,
+        completion: object,
+    ) -> None:
+        """Advance the Stage-0 cursor past a stale snapshot without emitting text."""
+        for _ in projected:
+            pass
+        snapshot_len, _ = _stage0_snapshot_ids(completion, request_state.stage0_consumed_tokens)
+        if snapshot_len > request_state.stage0_consumed_tokens:
+            request_state.stage0_consumed_tokens = snapshot_len
+            request_state.stage0_skip_open_unit = True
+
     def _observe_stage0_first_text(
         self,
         *,
@@ -710,11 +758,13 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
     ) -> Iterator[dict[str, object]]:
         if request_state is None or self.tokenizer is None:
             return
-        fallback_turn_id = (
-            output_turn_id
-            if output_turn_id is not None
-            else (context.active_response_turn_id if context.active_response_turn_id is not None else context.turn_id)
-        )
+        fallback_turn_id = output_turn_id
+        if fallback_turn_id is None:
+            fallback_turn_id = context.model_turn_id
+        if fallback_turn_id is None:
+            fallback_turn_id = context.active_response_turn_id
+        if fallback_turn_id is None:
+            fallback_turn_id = context.turn_id
         for result in self._project_stage0_text(
             request_id=request_id,
             request_state=request_state,
@@ -820,6 +870,8 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
         producer_turn_id = output_turn_id
         if producer_turn_id is None:
             producer_turn_id = output_turn_id_from_metadata(mm_output)
+        if producer_turn_id is None:
+            producer_turn_id = context.model_turn_id
         turn_id = _seed_stage0_turn_id(
             active_turn_id=turn_id,
             producer_turn_id=producer_turn_id,
@@ -1149,8 +1201,9 @@ def _seed_stage0_turn_id(
     """Label a Stage-0 slice against the active protocol turn.
 
     A resident Thinker request can start the next spoken reply while the
-    previous protocol response is still draining. The producer metadata then
-    names that later turn. Use it when the new slice belongs wholly to the
+    previous protocol response is still draining. The producer turn then names
+    that later reply: ``duplex_turn_id`` when present, otherwise the mailbox's
+    captured ``model_turn_id``. Use it when the new slice belongs wholly to the
     producer; keep the active seed when the same snapshot still closes the
     earlier turn and then speaks again.
     """

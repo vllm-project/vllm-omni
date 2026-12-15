@@ -16,6 +16,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex import data_plane as da
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.data_plane import (
     MiniCPMO45DataPlaneSession,
 )
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import INTERRUPTION_KEY
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -208,6 +209,127 @@ def test_full_pipeline_spanning_snapshot_stamps_each_turn_while_prior_response_i
     observed = [result for result in results if result.get("observes_first_text") is True]
     assert [(result["model_turn_id"], result["text"]) for result in observed] == [(0, "一"), (1, "二")]
     assert session.has_observed_first_text(REQUEST_ID, turn_id=0)
+    assert session.has_observed_first_text(REQUEST_ID, turn_id=1)
+
+
+def test_full_pipeline_stale_snapshot_does_not_steal_the_next_reply_ttft() -> None:
+    session, encoded = _session(thinker_only=False)
+    context = {
+        "modalities": ("text", "audio"),
+        "active_response_id": "response",
+        "active_response_turn_id": 1,
+        "turn_id": 1,
+    }
+    old = _snapshot([SPEAK, A, CHUNK_EOS], "一")
+    old.stage_id = 0
+    old.multimodal_output["duplex_turn_id"] = 0
+    assert _project(session, old, **context) == []
+    assert encoded == []
+    assert not session.has_observed_first_text(REQUEST_ID)
+
+    current = _snapshot([SPEAK, A, CHUNK_EOS, SPEAK, B, CHUNK_EOS], "一二")
+    current.stage_id = 0
+    current.multimodal_output["duplex_turn_id"] = 1
+    results = _project(session, current, **context)
+    assert encoded == []
+    observed = [result for result in results if result.get("observes_first_text") is True]
+    assert [(result["model_turn_id"], result["text"]) for result in observed] == [(1, "二")]
+    assert session.has_observed_first_text(REQUEST_ID, turn_id=1)
+    assert not session.has_observed_first_text(REQUEST_ID, turn_id=0)
+
+
+def test_full_pipeline_stale_open_unit_does_not_stamp_cancelled_text() -> None:
+    session, encoded = _session(thinker_only=False)
+    context = {
+        "modalities": ("text", "audio"),
+        "active_response_id": "response",
+        "active_response_turn_id": 1,
+        "turn_id": 1,
+    }
+    old = _snapshot([SPEAK, A, TURN_EOS], "一")
+    old.stage_id = 0
+    old.multimodal_output["duplex_turn_id"] = 0
+    assert _project(session, old, **context) == []
+
+    current = _snapshot([SPEAK, A, TURN_EOS, LISTEN, SPEAK, B, CHUNK_EOS], "一二")
+    current.stage_id = 0
+    current.multimodal_output["duplex_turn_id"] = 1
+    results = _project(session, current, **context)
+    assert encoded == []
+    observed = [result for result in results if result.get("observes_first_text") is True]
+    assert [(result["model_turn_id"], result["text"]) for result in observed] == [(1, "二")]
+    assert session.has_observed_first_text(REQUEST_ID, turn_id=1)
+    assert not session.has_observed_first_text(REQUEST_ID, turn_id=0)
+
+
+@pytest.mark.parametrize(
+    ("old_turn", "current_turn"),
+    [
+        ({"duplex_turn_id": 0}, {"duplex_turn_id": 1}),
+        ({"model_turn_id": 0}, {"model_turn_id": 1}),
+        ({"model_turn_id": 1}, {"model_turn_id": 1}),
+    ],
+    ids=["metadata_turn", "context_producer", "context_already_advanced"],
+)
+def test_full_pipeline_interruption_snapshot_does_not_steal_the_next_reply_ttft(
+    old_turn: dict[str, int], current_turn: dict[str, int]
+) -> None:
+    session, encoded = _session(thinker_only=False)
+    context = {
+        "modalities": ("text", "audio"),
+        "active_response_id": "response",
+        "active_response_turn_id": 1,
+        "turn_id": 1,
+    }
+    old = _snapshot([SPEAK, A, CHUNK_EOS], "一")
+    old.stage_id = 0
+    old.multimodal_output[INTERRUPTION_KEY] = True
+    old_context = dict(context)
+    if "duplex_turn_id" in old_turn:
+        old.multimodal_output["duplex_turn_id"] = old_turn["duplex_turn_id"]
+    else:
+        old_context["model_turn_id"] = old_turn["model_turn_id"]
+    assert _project(session, old, **old_context) == []
+    assert encoded == []
+    assert not session.has_observed_first_text(REQUEST_ID)
+
+    current = _snapshot([SPEAK, A, CHUNK_EOS, SPEAK, B, CHUNK_EOS], "一二")
+    current.stage_id = 0
+    current_context = dict(context)
+    if "duplex_turn_id" in current_turn:
+        current.multimodal_output["duplex_turn_id"] = current_turn["duplex_turn_id"]
+    else:
+        current_context["model_turn_id"] = current_turn["model_turn_id"]
+    results = _project(session, current, **current_context)
+    assert encoded == []
+    observed = [result for result in results if result.get("observes_first_text") is True]
+    assert [(result["model_turn_id"], result["text"]) for result in observed] == [(1, "二")]
+    assert session.has_observed_first_text(REQUEST_ID, turn_id=1)
+    assert not session.has_observed_first_text(REQUEST_ID, turn_id=0)
+
+
+def test_full_pipeline_observes_first_text_per_turn_using_context_model_turn() -> None:
+    session, encoded = _session(thinker_only=False)
+    first = _snapshot([SPEAK, A, CHUNK_EOS], "一")
+    first.stage_id = 0
+    first_results = _project(session, first, modalities=("text", "audio"), turn_id=0, model_turn_id=0)
+    assert [result.get("observes_first_text") for result in first_results] == [True]
+    assert first_results[0]["model_turn_id"] == 0
+
+    second = _snapshot([SPEAK, A, CHUNK_EOS, SPEAK, B, CHUNK_EOS], "一二")
+    second.stage_id = 0
+    second_results = _project(
+        session,
+        second,
+        modalities=("text", "audio"),
+        turn_id=0,
+        active_response_turn_id=0,
+        model_turn_id=1,
+    )
+    assert encoded == []
+    assert [result.get("observes_first_text") for result in second_results] == [True]
+    assert second_results[0]["text"] == "二"
+    assert second_results[0]["model_turn_id"] == 1
     assert session.has_observed_first_text(REQUEST_ID, turn_id=1)
 
 
