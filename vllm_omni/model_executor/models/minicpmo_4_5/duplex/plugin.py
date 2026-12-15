@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 from numpy.typing import NDArray
 from tokenizers import Tokenizer
+from vllm.config import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
 from vllm.multimodal.media import MediaConnector
@@ -59,6 +60,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.config import (
     COLOCATED_NPU_DUPLEX_KEY,
     COLOCATED_NPU_DUPLEX_PLACEMENT_KEY,
     MiniCPMODuplexPlacement,
+    supports_colocated_npu_duplex_preparation,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.capabilities import (
     minicpmo45_native_capabilities,
@@ -729,8 +731,8 @@ def _apply_default_scheduler_policy(
     runtime_config["duplex_stage_max_tokens"] = {"0": stage0_max_tokens, "1": 8192}
     stage0_params: dict[str, object] = {
         "temperature": config.temperature if config.temperature is not None else default_temperature,
-        "top_p": 0.8,
-        "top_k": 20,
+        "top_p": config.top_p if config.top_p is not None else 0.8,
+        "top_k": config.top_k if config.top_k is not None else 20,
         "repetition_penalty": 1.05,
     }
     stop_token_ids = _stage0_stop_token_ids(tokenizer)
@@ -1101,8 +1103,31 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         thinker.runtime_config.additional_config = extra or None
         if reason is None:
             logger.info("MiniCPM-o duplex preparation eligible on device %s; the Thinker checks for 910B1", device)
+            self._configure_colocated_thinker_graphs(thinker, int(device))
         else:
             logger.info("MiniCPM-o duplex preparation disabled: %s", reason)
+
+    @staticmethod
+    def _configure_colocated_thinker_graphs(thinker: StageConfigType, device: int) -> None:
+        compilation = thinker.compilation_config
+        if (
+            thinker.model_config.enforce_eager
+            or thinker.compilation_config_overridden
+            or compilation is None
+            or compilation.cudagraph_mode is not CUDAGraphMode.FULL_DECODE_ONLY
+            or compilation.prefill_cudagraph_capture_token_sizes is not None
+            or compilation.max_prefill_cudagraph_capture_tokens is not None
+            or not supports_colocated_npu_duplex_preparation(device)
+        ):
+            return
+        compilation = deepcopy(compilation)
+        compilation.cudagraph_mode = CUDAGraphMode.FULL
+        compilation.prefill_cudagraph_capture_token_sizes = [80, 96, 160, 240, 320, 400]
+        thinker.compilation_config = compilation
+        logger.info(
+            "MiniCPM-o single-card Duplex Thinker: FULL graphs with prefill buckets %s",
+            compilation.prefill_cudagraph_capture_token_sizes,
+        )
 
     def validate_client_extra_body(self, extra_body: object) -> None:
         reject_private_runtime_keys(
@@ -1267,6 +1292,8 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         stage0 = stage_sampling.get("0")
         stage0 = deepcopy(stage0) if isinstance(stage0, dict) else {}
         stage0["temperature"] = config.temperature if config.temperature is not None else self._thinker_temperature
+        stage0["top_p"] = config.top_p if config.top_p is not None else 0.8
+        stage0["top_k"] = config.top_k if config.top_k is not None else 20
         stage_sampling["0"] = stage0
         runtime_config["duplex_stage_sampling_params"] = stage_sampling
         return runtime_config

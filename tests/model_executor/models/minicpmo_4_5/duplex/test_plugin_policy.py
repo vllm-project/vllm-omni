@@ -63,13 +63,14 @@ def _decide(
 async def test_thinker_temperature_at_creation_and_update(options, temperature, expected):
     plugin = _plugin()
     plugin.configure_server(DuplexSessionRuntimeConfig(model_custom_options=options))
-    config = DuplexSessionConfig(modalities=("text",), temperature=temperature)
+    config = DuplexSessionConfig(modalities=("text",), temperature=temperature, top_p=0.9, top_k=12)
     runtime = await plugin.prepare_runtime_config(config, model_config=None)
     for current in (runtime, plugin.runtime_config_for_update(config, runtime)):
         thinker, talker = plugin.configure_sampling_params(
             runtime_config=current, defaults=(SamplingParams(), SamplingParams(temperature=0.85))
         )
         assert thinker.temperature == expected
+        assert (thinker.top_p, thinker.top_k) == (0.9, 12)
         assert talker.temperature == 0.85
     config.temperature = 0.5
     updated = plugin.runtime_config_for_update(config, runtime)

@@ -572,6 +572,15 @@ class OmniServeCommand(CLISubcommand):
             help="The timeout for initializing the stages.",
         )
         omni_config_group.add_argument(
+            "--parallel-stage-init",
+            action="store_true",
+            default=False,
+            help=(
+                "Initialize stages that share a GPU concurrently instead of one after another, "
+                "on GPUs dedicated to this deployment. See docs/configuration/gpu_memory_utilization.md."
+            ),
+        )
+        omni_config_group.add_argument(
             "--log-stats",
             action="store_true",
             help="Enable logging the stats.",
@@ -705,7 +714,8 @@ class OmniServeCommand(CLISubcommand):
             default=None,
             help=(
                 "HSDP checkpoint loading strategy: 'full' loads then shards; "
-                "'pre_sharded' shards meta parameters first and reads rank-local HF safetensors slices."
+                "'pre_sharded' reads rank-local checkpoint slices and supports block-local "
+                "postprocessing on opted-in models."
             ),
         )
         omni_config_group.add_argument(
@@ -730,9 +740,9 @@ class OmniServeCommand(CLISubcommand):
         )
         omni_config_group.add_argument(
             "--lora-application",
-            choices=["runtime", "merged"],
+            choices=["runtime", "merged", "startup-merge"],
             default=None,
-            help="Apply diffusion LoRA per request, or merge one global policy into dense weights.",
+            help=("Apply runtime LoRA, a merged policy, or fixed startup fusion before quantization."),
         )
         omni_config_group.add_argument(
             "--lora-scale",
@@ -1181,6 +1191,14 @@ class OmniServeCommand(CLISubcommand):
             type=int,
             default=4,
             help="Number of threads for parallel weight loading (default: 4).",
+        )
+
+        omni_config_group.add_argument(
+            "--weight-backend",
+            "--weight_backend",
+            choices=["legacy"],
+            default=None,
+            help="Diffusion weight implementation (default: legacy).",
         )
 
         # diffusion model offload parameters
@@ -1703,8 +1721,15 @@ def run_headless(args: TrackingNamespace) -> None:
     if worker_backend != "multi_process":
         raise ValueError("headless mode requires worker_backend=multi_process")
 
+    if bool(getattr(args, "parallel_stage_init", False)):
+        logger.warning(
+            "parallel_stage_init has no effect in single-stage mode (--stage-id, --headless): "
+            "this process launches one stage, which initializes under the serial device lock."
+        )
+
     # Filter down to a dict of things explicitly requested by the user
     args_dict = args.get_explicit_kwargs_dict()
+    args_dict.pop("parallel_stage_init", None)
 
     # ``--replica-id`` is deprecated and ignored — replica ids are
     # auto-assigned by ``OmniMasterServer`` so headless processes carry
