@@ -611,11 +611,10 @@ text-only guidance is about 29.64 s for 512x512, 28-step requests, with roughly
 hardware and software revision before reporting a speedup; do not compare a
 multi-GPU result against these A40 numbers as if it were a controlled A/B.
 
-Run the dedicated perf rows in
-`tests/dfx/perf/tests/test_boogu_image_vllm_omni.json` and
-`tests/dfx/perf/tests/test_boogu_image_edit_vllm_omni.json` on 2x/3x H100, then
-record latency, throughput, and per-GPU peak memory beside the single-device
-run. The expected shape is close to the general CFG-parallel range (roughly
-1.5x-1.8x for balanced two-branch workloads); the three-branch Edit result will
-depend on whether two-rank round-robin or full three-rank execution is used and
-must be reported from measurement rather than assumed.
+The retired Boogu perf JSON configs are no longer in the tree. Collect new
+CFG-parallel latency, throughput, and per-GPU peak memory on 2x/3x H100 beside
+the single-device run before reporting a speedup. The expected shape is close
+to the general CFG-parallel range (roughly 1.5x-1.8x for balanced two-branch
+workloads); the three-branch Edit result will depend on whether two-rank
+round-robin or full three-rank execution is used and must be reported from
+measurement rather than assumed.

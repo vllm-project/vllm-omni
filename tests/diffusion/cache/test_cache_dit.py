@@ -219,6 +219,7 @@ def test_cachedit_public_api_is_explicit():
         "RequestScopedCacheDiTRuntime",
         "SensenovaCachedAdapter",
         "cache_summary",
+        "cached_step_count",
         "enable_cache_for_dit",
         "set_separate_cfg",
     }

@@ -17,6 +17,28 @@ same runner capability with two logical CFG branches.
 See the [KV backend and compute-member contract](ar_diffusion_kv_backends.md)
 for the storage-independent interfaces beneath the existing Session layer.
 
+## Hy-Nomas archived history selection
+
+Hy-Nomas keeps history selection in its model adapter. In addition to `full`
+and `recent`, `ar_history_mode` accepts `uniform`, `recent_mix_uniform`, and
+`temporal_context` with an explicitly positive `ar_history_archive_max_bytes`.
+The sampled policies use `ar_history_latent_frames` for video frames only,
+plus one text block for each represented prompt segment. This differs from
+the shared video/text token budget in `recent` mode. Temporal selection uses
+finite positive `ar_history_temporal_gamma`, default `2.0`.
+
+The archive preserves post-RoPE KV rows, masks, text, and action coordinates.
+Byte and frame quotas remain independent of the resident GPU working set;
+quota exhaustion fails explicitly. Replacement staging retains the previously
+committed history until all layers and SP ranks validate the replacement.
+Failed preparation leaves the old committed history and archive intact.
+Total generation limits remain separate from resident and archived capacity.
+
+See the [Hy-Nomas recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Tencent/Hy-Nomas.md#experimental-archived-history-sampling)
+for policy configuration and quota semantics. W6 visual-quality acceptance
+remains outstanding; these experimental policies do not change the `full`
+default or establish quality/performance equivalence.
+
 ## Identities
 
 Four identifiers have distinct lifetimes:
@@ -57,8 +79,9 @@ therefore does not require a private entrypoint override.
    `LingBotCameraControlReducer` and
    `LingBotWorldCausalDMDPipeline.forward()`; the generic runtime does not parse
    camera or action schemas.
-7. The pipeline returns one `DiffusionOutput` with the generated payload and an
-   `ARDiffusionChunkMetadata` mapping under `metadata["ar_diffusion"]`.
+7. The pipeline returns one `DiffusionOutput` with the generated payload and a
+   mapping under `metadata["ar_diffusion"]`, serialized from
+   `vllm_omni.diffusion.data.ARDiffusionChunkMetadata`.
    `AsyncOmni` exposes it as
    `OmniRequestOutput.multimodal_output["metadata"]["ar_diffusion"]`.
 8. The consumer parses the standard envelope. The session commits its reducer
@@ -79,6 +102,24 @@ The metadata envelope is:
   }
 }
 ```
+
+### One-segment rewind
+
+An undo-capable model may hold one checkpoint immediately before its most
+recently committed tick. Hy-Nomas captures its decoder window, RNG state and
+the exact ordered KV layout using the bounded CPU archive. The runner stages
+missing pages before publication and the pipeline synchronizes preparation
+across the sequence-parallel ranks. Rejection leaves the current checkpoint
+and session intact. Reset and close release the checkpoint through normal
+session cleanup.
+
+The session serializes undo with tick execution. It restores the previous
+prompt and controls and decrements the next chunk index only after the
+workers agree on the stable frame boundary. Event IDs remain monotonic.
+Sessions with queued events or a custom control reducer cannot use this
+operation. The transport owns invalidation and replacement of delivered media.
+The [Hy-Nomas recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Tencent/Hy-Nomas.md#undo-the-last-segment)
+describes the opt-in video WebSocket subprotocol.
 
 ## Transaction and failure semantics
 
@@ -108,8 +149,9 @@ ACTIVE or FAILED
 
 `CLEANUP_FAILED` is a local tombstone. The session manager retains it, rejects
 creation of the same `session_id`, and rejects reset. Only an idempotent close
-retry that succeeds removes the session. Transport disconnect uses the same
-path.
+retry that succeeds removes the session. Timeline WebSocket disconnect cancels
+an in-flight generation request through the engine abort path, then closes the
+worker session.
 
 ## KV ownership and capacity
 
@@ -204,6 +246,10 @@ For LingBot World v2:
 - `lingbot_world/pipeline.py` constructs conditioning, owns small non-KV session state, and
   produces one block plus the standard metadata envelope.
 
+For finite LingBot requests, each rank checks the full FP32 initial noise
+shape against a 512 MiB per-request budget before encoding the prompt.
+Open-ended ticks draw one block at a time and do not allocate a rollout buffer.
+
 ## Ulysses sequence parallelism
 
 LingBot supports pure Ulysses sequence parallelism for both direct and
@@ -229,6 +275,10 @@ from the CPU-owned forward context into paged attention after preparation.
 Direct replay uses the visible tensor shapes. The NPU custom op declares
 the KV pools as mutable inputs.
 
+LingBot preserves the input residual dtype after self-attention, camera
+modulation and the FFN on Ascend. This keeps BF16 residuals compatible with
+the cross-attention LayerNorm in both eager and leased execution.
+
 ## Non-goals
 
 This contract does not currently provide:
@@ -240,10 +290,31 @@ This contract does not currently provide:
 - session migration or replication across workers;
 - retry of an ambiguous partially executed chunk;
 - cross-stage KV transfer; or
-- stateful streaming VAE decode.
+- decoder state management by the explicit tick protocol.
 
 Those features can be layered on top without adding LingBot-specific identity
 or lifecycle fields to the generic runtime.
+
+## Streaming VAE ownership
+
+For stepwise video output, `SupportsStreamingDecode` defines the common
+`decode_chunk(latent, state)` call. `StreamingDecodeState` tracks progress,
+resident cache bytes, and release. `WanStreamingDecodeState` holds Wan's
+causal-convolution slots and cursor. ABot's TAEW2.2 decoder keeps its MemBlock
+history in its own state. The pipeline owns each session's state and releases
+it on reset or close. LingBot's SP8 output options belong to
+`WanStreamingDecoder`.
+
+`WanStreamingDecoder` supports interleaved sessions sharing a VAE. It advances
+the caller's cache under the VAE execution context and applies the opening
+frame rule once per session. The caller selects the non-tiled path and
+configures any spatial sharding before invoking the adapter.
+
+`DistributedAutoencoderKLWan` owns the module-cache path. Its public decode
+entry points select tiling and distributed execution before calling the
+temporal primitive. Vidu S3 uses that primitive with `keep_cache=True` for
+successive windows of one clip, with the caller managing `clear_cache()` and
+`first_chunk`. This path advances the VAE's own cache.
 
 ## Required regression coverage
 
