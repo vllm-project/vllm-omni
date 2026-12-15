@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import uuid
 import wave
@@ -184,8 +185,8 @@ def multi_session_args(
     response_required: bool,
     # A CI server can watermark for a single test, so sessions opt out unless they need it
     watermarking: bool = False,
-) -> SimpleNamespace:
-    return SimpleNamespace(
+) -> argparse.Namespace:
+    return argparse.Namespace(
         url=realtime_url(omni_server),
         model=omni_server.model,
         sessions=2,

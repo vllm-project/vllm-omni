@@ -994,8 +994,11 @@ def test_duplex_two_sessions_resume_and_takeover(omni_server, tmp_path: Path) ->
     )
     assert result["ok"] is True
     assert result["session_count"] == 2
-    assert result["resume"]["ok"] is True
-    assert result["takeover"]["ok"] is True
+
+    assert isinstance(result["sessions"], list)
+    assert isinstance(result["resume"], dict) and result["resume"]["ok"] is True
+    assert isinstance(result["takeover"], dict) and result["takeover"]["ok"] is True
+
     assert not result["failures"]
     assert all(session["audio_delta_count"] > 0 for session in result["sessions"])
     assert all(session["done_count"] == 1 for session in result["sessions"])
