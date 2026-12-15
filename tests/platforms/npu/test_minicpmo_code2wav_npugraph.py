@@ -5,6 +5,7 @@
 from functools import partial
 from math import prod
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -13,6 +14,7 @@ import torch.nn as nn
 pytest.importorskip("vllm_ascend")
 
 from tests.helpers.mark import hardware_marks
+from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import SegmentedAttCache
 from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import (
     BatchedToken2Wav,
     BatchedToken2WavState,
@@ -170,9 +172,7 @@ def test_minicpmo_cfm_estimator_npugraph_matches_eager():
 @pytest.mark.parametrize("precompute_modulation", [False, True])
 @pytest.mark.parametrize("fused_body", [False, True])
 @torch.inference_mode()
-def test_whole_euler_npugraph_matches_eager_and_owns_outputs(
-    bucket_frames, precompute_modulation, fused_body, monkeypatch
-):
+def test_whole_euler_npugraph_matches_eager_and_owns_outputs(bucket_frames, precompute_modulation, fused_body):
     """A whole solve, including masked padding and cached replay, uses one graph."""
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.dit_fused import dit_modulation
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import WholeEulerCFMGraphWrapper
@@ -244,101 +244,87 @@ def test_whole_euler_npugraph_matches_eager_and_owns_outputs(
         torch.testing.assert_close(actual[1:], expected[1:], rtol=rtol, atol=atol)
 
         if bucket_frames and precompute_modulation:
-            _check_terminal_and_segmented_kv(adapter, wrapper, caches, mu, speakers, cond, monkeypatch)
+            _check_terminal_and_segmented_kv(adapter, wrapper, caches, mu, speakers, cond)
 
 
-def _check_terminal_and_segmented_kv(adapter, wrapper, caches, mu, speakers, cond, monkeypatch):
-    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import SegmentedAttCache
-
-    solve = partial(adapter._decode_cfm, mu, speakers, cond)
+def _check_terminal_and_segmented_kv(adapter, wrapper, caches, mu, speakers, cond):
+    exact = partial(torch.testing.assert_close, rtol=0, atol=0)
+    solve = partial(adapter._decode_cfm, mu, speakers, cond, cnn_cache=caches[0])
     shared = caches[1].unflatten(3, (2, 2))[:, :, :, :, 0].contiguous()
     snapshot = shared.clone()
-    args = dict(cnn_cache=caches[0], att_cache=[shared, shared], valid_lengths=[6, 4])
+    args = dict(att_cache=[shared, shared], valid_lengths=[6, 4])
     complete = solve(**args)
     final = solve(**args, discard_att_rows=[True, False])
-    torch.testing.assert_close(final[0], complete[0], rtol=0, atol=0)
-    torch.testing.assert_close(final[2][1], complete[2][1], rtol=0, atol=0)
+    exact(final[0], complete[0])
+    exact(final[2][1], complete[2][1])
     assert complete[2][0].data_ptr() != shared.data_ptr()
     assert final[2][0] is shared
-    torch.testing.assert_close(shared, snapshot, rtol=0, atol=0)
+    exact(shared, snapshot)
 
     keep = (shared.shape[5], 7)
+    solve = partial(solve, valid_lengths=[6, 6], att_keep=keep)
+
+    def compare_rows(dense_rows, segmented_rows):
+        dense = solve(att_cache=dense_rows)
+        with patch.object(wrapper, "segmented_att_copy_max_bytes", 1):
+            segmented = solve(att_cache=segmented_rows)
+        exact(segmented[:2], dense[:2])
+        for row, reference in zip(segmented[2], dense[2], strict=True):
+            assert isinstance(row, SegmentedAttCache) and row.max_copy_bytes == 1
+            exact(row.materialize(), reference)
+        return dense, segmented
+
     dense_rows = segmented_rows = [shared, shared]
-    trim_args = dict(cnn_cache=caches[0], valid_lengths=[6, 6], att_keep=keep)
     for _ in range(3):
-        dense = solve(**trim_args, att_cache=dense_rows)
-        with monkeypatch.context() as flags:
-            flags.setattr(wrapper, "segmented_att_copy_max_bytes", 1)
-            segmented = solve(**trim_args, att_cache=segmented_rows)
-        torch.testing.assert_close(segmented[:2], dense[:2], rtol=0, atol=0)
+        dense, segmented = compare_rows(dense_rows, segmented_rows)
         dense_rows, segmented_rows = dense[2], segmented[2]
-        for row, reference in zip(segmented_rows, dense_rows, strict=True):
-            assert isinstance(row, SegmentedAttCache)
-            assert row.max_copy_bytes == 1
-            torch.testing.assert_close(row.materialize(), reference, rtol=0, atol=0)
-    torch.testing.assert_close(shared, snapshot, rtol=0, atol=0)
+    exact(shared, snapshot)
 
     adapter._whole_euler_graph_wrapper = None
     dense_rows[1] = dense_rows[1][..., :-2, :]
     shorter = segmented_rows[1]
-    assert isinstance(shorter, SegmentedAttCache)
     segmented_rows[1] = SegmentedAttCache(shorter.frames(0, shorter.shape[-2] - 2), max_copy_bytes=1)
-    dense_eager = solve(**trim_args, att_cache=dense_rows)
-    segmented_eager = solve(**trim_args, att_cache=segmented_rows)
-    torch.testing.assert_close(segmented_eager[:2], dense_eager[:2], rtol=0, atol=0)
-    for row, reference in zip(segmented_eager[2], dense_eager[2], strict=True):
-        assert isinstance(row, SegmentedAttCache)
-        torch.testing.assert_close(row.materialize(), reference, rtol=0, atol=0)
-
-    def decline_replay(**kwargs):
-        assert kwargs["discard_att_rows"] == [True, False]
-        return None
-
+    dense_eager, segmented_eager = compare_rows(dense_rows, segmented_rows)
     adapter._whole_euler_graph_wrapper = wrapper
-    with monkeypatch.context() as flags:
-        flags.setattr(wrapper, "replay", decline_replay)
+    with patch.object(wrapper, "replay", return_value=None) as replay:
         for rows, reference in ((dense_rows, dense_eager), (segmented_rows, segmented_eager)):
-            mel, cnn, att = solve(**trim_args, att_cache=rows, discard_att_rows=[True, False])
-            torch.testing.assert_close((mel, cnn), reference[:2], rtol=0, atol=0)
+            mel, cnn, att = solve(att_cache=rows, discard_att_rows=[True, False])
+            assert replay.call_args.kwargs["discard_att_rows"] == [True, False]
+            exact((mel, cnn), reference[:2])
             assert att[0] is rows[0]
             continuing, expected = att[1], reference[2][1]
             if isinstance(expected, SegmentedAttCache):
                 assert isinstance(continuing, SegmentedAttCache)
                 continuing, expected = continuing.materialize(), expected.materialize()
-            torch.testing.assert_close(continuing, expected, rtol=0, atol=0)
+            exact(continuing, expected)
 
-    uniform = dict(cnn_cache=None, att_cache=[shared], att_keep=keep)
+    uniform = partial(
+        adapter._decode_cfm, mu[:1], speakers[:1], cond[:1], cnn_cache=None, att_cache=[shared], att_keep=keep
+    )
     for graph in (None, wrapper):
         adapter._whole_euler_graph_wrapper = graph
-        mel, cnn, att = adapter._decode_cfm(mu[:1], speakers[:1], cond[:1], **uniform)
-        final_mel, final_cnn, final_att = adapter._decode_cfm(
-            mu[:1], speakers[:1], cond[:1], **uniform, discard_att_rows=[True]
-        )
-        torch.testing.assert_close((final_mel, final_cnn), (mel, cnn), rtol=0, atol=0)
-        assert att[0] is not shared
-        assert final_att[0] is shared
+        complete, final = uniform(), uniform(discard_att_rows=[True])
+        exact(final[:2], complete[:2])
+        assert complete[2][0] is not shared and final[2][0] is shared
 
 
-def _npu_prompt(token2wav):
+def _npu_model_and_prompt():
+    from tests.model_executor.models.minicpmo_4_5.test_code2wav_batching import _model
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import PromptFeatures
 
+    model, token2wav = _model()
     token2wav.flow.npu()
     token2wav.speech_window = token2wav.speech_window.npu()
     speech, _, speaker, mel, _ = token2wav._prepare_prompt(None)
-    return PromptFeatures(("test", "test"), speech.npu(), speaker.npu(), mel.npu())
+    return model, PromptFeatures(("test", "test"), speech.npu(), speaker.npu(), mel.npu())
 
 
 @pytest.mark.parametrize("segmented", [False, True])
 @torch.inference_mode()
 def test_ragged_terminal_reuses_only_finished_flow_history(monkeypatch, segmented):
     from dataclasses import replace
-    from unittest.mock import patch
 
-    from tests.model_executor.models.minicpmo_4_5.test_code2wav_batching import _model
-    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import SegmentedAttCache
-
-    model, token2wav = _model()
-    prompt = _npu_prompt(token2wav)
+    model, prompt = _npu_model_and_prompt()
     adapter = model.backend
     reference = adapter.setup_batch(prompt, 2)
 
@@ -386,11 +372,8 @@ def test_ragged_terminal_reuses_only_finished_flow_history(monkeypatch, segmente
 
 @torch.inference_mode()
 def test_singleton_terminal_chunk_discards_kv_only_after_last_window(monkeypatch):
-    from tests.model_executor.models.minicpmo_4_5.test_code2wav_batching import _FakeToken2Wav
-
-    token2wav = _FakeToken2Wav()
-    prompt = _npu_prompt(token2wav)
-    adapter = BatchedToken2Wav(token2wav)
+    model, prompt = _npu_model_and_prompt()
+    adapter = model.backend
     monkeypatch.setattr(adapter, "_max_encode_token_frames", lambda _: 4)
     tokens = torch.arange(10, dtype=torch.long, device="npu").reshape(1, -1)
     state = adapter.setup_batch(prompt, 1)

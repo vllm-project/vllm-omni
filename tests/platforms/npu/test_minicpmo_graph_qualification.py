@@ -28,30 +28,15 @@ pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"np
 
 @torch.inference_mode()
 def test_npu_precapture_unmasked_real_free_memory_and_replay(monkeypatch):
+    from tests.model_executor.models.minicpmo_4_5.test_encoder_npu_graph import _vision_model
     from vllm_omni.model_executor.models.minicpmo_4_5.encoder_graph import EncoderNPUGraph
-    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
-        MiniCPMO45OmniForConditionalGeneration,
-    )
+    from vllm_omni.platforms import current_omni_platform
     from vllm_omni.platforms.npu.worker.base import OmniNPUWorkerBase
 
+    weight = torch.ones(1, device="npu", dtype=torch.bfloat16)
     graph = EncoderNPUGraph(lambda x, mask: x + 1, max_graphs=2)
-    vision = SimpleNamespace(
-        training=False,
-        config=SimpleNamespace(hidden_size=1152),
-        embeddings=SimpleNamespace(
-            patch_embedding=SimpleNamespace(weight=torch.ones(1, device="npu", dtype=torch.bfloat16))
-        ),
-        _encoder_graph=graph,
-    )
-    model = object.__new__(MiniCPMO45OmniForConditionalGeneration)
-    torch.nn.Module.__init__(model)
-    model._colocated_npu_duplex = True
-    model.thinker = SimpleNamespace(
-        vpm=vision,
-        vision_packed_encode=False,
-        config=SimpleNamespace(vision_batch_size=16),
-        resampler_max_frames=16,
-    )
+    model = _vision_model(graph, weight)
+    vision = model.thinker.vpm
     worker = object.__new__(OmniNPUWorkerBase)
     worker.model_runner = SimpleNamespace(model=model)
 
@@ -67,15 +52,12 @@ def test_npu_precapture_unmasked_real_free_memory_and_replay(monkeypatch):
     worker._capture_auxiliary_graphs()
     assert vision._encoder_graph._graph_runners.captures == 0
 
-    from vllm_omni.platforms import current_omni_platform
-
     vision._encoder_graph = EncoderNPUGraph(lambda x, mask: x + 1, max_graphs=2)
     available = Mock(side_effect=[1 << 30, (1 << 30) - 1])
     monkeypatch.setattr(current_omni_platform, "get_free_memory", available)
     worker._capture_auxiliary_graphs()
     assert vision._encoder_graph._graph_runners.captures == 1
-    device = vision.embeddings.patch_embedding.weight.device
-    assert [call.args for call in available.call_args_list] == [(device,), (device,)]
+    assert [call.args for call in available.call_args_list] == [(weight.device,)] * 2
 
 
 def test_prefill_rejects_flash_attention_v3_metadata():

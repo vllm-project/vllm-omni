@@ -16,8 +16,12 @@ import torch.nn as nn
 import vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav as token2wav_module
 from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import (
     AttSlotPool,
+    PromptBackedAttCache,
+    SegmentedAttCache,
+    StreamingAttCache,
     WholeEulerCFMGraphWrapper,
     WholeEulerExecutionArena,
+    _materialize_att_rows,
     _pack_att_cache,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import (
@@ -2828,13 +2832,6 @@ def test_estimator_step_preserves_precomputed_time_embedding(monkeypatch):
 
 @pytest.mark.parametrize(("keep_streaming", "keep_segmented"), [(False, False), (False, True), (True, True)])
 def test_attention_history_materialization(keep_streaming, keep_segmented):
-    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import (
-        PromptBackedAttCache,
-        SegmentedAttCache,
-        StreamingAttCache,
-        _materialize_att_rows,
-    )
-
     dense = torch.arange(8).reshape(4, 2)
     rows = [
         PromptBackedAttCache(dense, (), 4),
@@ -2869,8 +2866,6 @@ def test_eager_per_request_history_matches_stacked_history():
     assert torch.equal(actual_cnn, expected_cnn)
     trimmed = torch.cat((expected_att[..., :2, :], expected_att[..., -2:, :]), dim=-2)
     assert torch.equal(adapter._stack_estimator_att(actual_rows), trimmed)
-    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import PromptBackedAttCache, StreamingAttCache
-
     wrapped = [PromptBackedAttCache(rows[0], (), 4), StreamingAttCache(rows[1], (2, 2))]
     replay = adapter._decode_cfm(mu, speakers, cond, cnn_cache=cnn, att_cache=wrapped, att_keep=(2, 2))
     torch.testing.assert_close(replay, (actual, actual_cnn, actual_rows))
