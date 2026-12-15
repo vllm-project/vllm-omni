@@ -308,6 +308,10 @@ class DiffusionEngine:
                 from the resolved execution mode.
         """
         self.od_config = od_config
+        graph_profiles = (getattr(od_config, "additional_config", None) or {}).get("diffusion_graph_warmup_profiles")
+        if graph_profiles is not None:
+            # Reject an unusable profile before the workers load weights.
+            self._validate_denoise_graph_profiles(od_config, graph_profiles)
         # Whether admitted requests may carry OmniCustomPrompt.prompt_ids. Read
         # once from the pipeline class so admission does not touch the registry.
         self._supports_pre_tokenized_prompt_ids: bool | None = supports_pre_tokenized_prompt_ids(od_config)
@@ -2005,17 +2009,21 @@ class DiffusionEngine:
             self.close()
             raise
 
-    def _warmup_denoise_graph_profiles(self, profiles: object) -> None:
-        """Run representative text-only requests before serving to capture graphs."""
-        if not self.od_config.diffusion_use_graph or self.od_config.enforce_eager:
+    @staticmethod
+    def _validate_denoise_graph_profiles(
+        od_config: OmniDiffusionConfig, profiles: object
+    ) -> list[tuple[int, int, str]]:
+        """Return ``(height, width, prompt)`` per startup graph profile, or raise ``ValueError``."""
+        if not od_config.diffusion_use_graph or od_config.enforce_eager:
             raise ValueError("diffusion_graph_warmup_profiles requires diffusion_use_graph and non-eager execution")
-        if self.od_config.diffusion_graph_release_after_denoise:
+        if od_config.diffusion_graph_release_after_denoise:
             raise ValueError("diffusion_graph_warmup_profiles cannot retain graphs when release_after_denoise is set")
-        if not pipeline_supports(self.od_config, "supports_graph_warmup_profiles"):
+        if not pipeline_supports(od_config, "supports_graph_warmup_profiles"):
             raise ValueError("The selected pipeline does not support diffusion graph warmup profiles")
         if not isinstance(profiles, list) or not 1 <= len(profiles) <= 2:
             raise ValueError("diffusion_graph_warmup_profiles must contain one or two profiles")
-        for index, profile in enumerate(profiles):
+        validated = []
+        for profile in profiles:
             if not isinstance(profile, dict) or set(profile) - {"height", "width", "prompt"}:
                 raise ValueError("Each graph warmup profile accepts only height, width, and prompt")
             height, width = profile.get("height"), profile.get("width")
@@ -2030,6 +2038,13 @@ class DiffusionEngine:
                 or not isinstance(prompt, str)
             ):
                 raise ValueError("Graph warmup requires positive integer height/width and a string prompt")
+            validated.append((height, width, prompt))
+        return validated
+
+    def _warmup_denoise_graph_profiles(self, profiles: object) -> None:
+        """Run representative text-only requests before serving to capture graphs."""
+        validated = self._validate_denoise_graph_profiles(self.od_config, profiles)
+        for index, (height, width, prompt) in enumerate(validated):
             request = OmniDiffusionRequest(
                 prompt=OmniTextPrompt(prompt=prompt),
                 request_id=f"{DUMMY_DIFFUSION_REQUEST_ID}/graph-warmup-{index}",

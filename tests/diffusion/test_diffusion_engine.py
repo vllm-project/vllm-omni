@@ -1593,6 +1593,24 @@ def test_denoise_graph_warmup_rejects_invalid_profiles(monkeypatch, profiles):
 
 
 @pytest.mark.cpu
+def test_denoise_graph_warmup_profiles_are_rejected_before_workers_start(monkeypatch):
+    od_config = SimpleNamespace(
+        diffusion_use_graph=False,
+        enforce_eager=False,
+        diffusion_graph_release_after_denoise=False,
+        additional_config={"diffusion_graph_warmup_profiles": [{"height": 512, "width": 512}]},
+    )
+    monkeypatch.setattr(diffusion_engine_module, "pipeline_supports", lambda *_: True)
+
+    def start_workers(*_args, **_kwargs):
+        raise AssertionError("workers started before the graph warmup profiles were validated")
+
+    monkeypatch.setattr(DiffusionEngine, "_init_executor", start_workers)
+    with pytest.raises(ValueError, match="requires diffusion_use_graph"):
+        DiffusionEngine(od_config)
+
+
+@pytest.mark.cpu
 def test_denoise_graph_warmup_rejects_capture_fallback(monkeypatch):
     engine = object.__new__(DiffusionEngine)
     engine.od_config = SimpleNamespace(
