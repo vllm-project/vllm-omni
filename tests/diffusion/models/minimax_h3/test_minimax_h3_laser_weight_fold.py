@@ -436,3 +436,16 @@ def test_fold_accepts_unquantized_linear_method_subclass_and_rejects_quantized()
     attn_quant.qkv_proj.quant_method = _CustomQuantMethod()
     assert attn_quant._fold_laser_input_scale(MINIMAX_H3_LASER_INPUT_SCALE) is False
     assert attn_quant._laser_input_scale_folded is False
+
+
+@pytest.mark.parametrize("proj", ["qkv_proj", "out_proj"])
+def test_fold_rejects_mxfp4_fake_linear_method(proj: str) -> None:
+    from vllm_omni.quantization.mxfp4_fake_config import MXFP4FakeLinearMethod
+
+    attn = _make_stub_attn(backend_name="FLASH_ATTN", dtype=torch.bfloat16)
+    setattr(getattr(attn, proj), "quant_method", MXFP4FakeLinearMethod())
+    before = {name: tensor.clone() for name, tensor in attn.state_dict().items()}
+    assert attn._fold_laser_input_scale(MINIMAX_H3_LASER_INPUT_SCALE) is False
+    assert attn._laser_input_scale_folded is False
+    for name, tensor in attn.state_dict().items():
+        assert torch.equal(tensor, before[name])

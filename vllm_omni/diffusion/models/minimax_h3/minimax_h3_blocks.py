@@ -346,8 +346,7 @@ class MiniMaxH3Attention(nn.Module):
             return False
         parallel_strategy = getattr(attn, "parallel_strategy", None)
         if parallel_strategy is not None and (
-            getattr(parallel_strategy, "enabled", False)
-            or getattr(parallel_strategy, "name", "none") != "none"
+            getattr(parallel_strategy, "enabled", False) or getattr(parallel_strategy, "name", "none") != "none"
         ):
             return False
         backend = getattr(attn, "attn_backend", None)
@@ -378,6 +377,9 @@ class MiniMaxH3Attention(nn.Module):
             return False
         if not self._attention_supports_fixed_laser_prefix_path():
             return False
+        # Fake MXFP4 subclasses UnquantizedLinearMethod but quantizes activations in apply().
+        from vllm_omni.quantization.mxfp4_fake_config import MXFP4FakeLinearMethod
+
         if (
             self.vdn is not None
             or self.to_gate_compress is not None
@@ -386,6 +388,8 @@ class MiniMaxH3Attention(nn.Module):
             or isinstance(self.out_proj, BaseLayerWithLoRA)
             or not isinstance(getattr(self.qkv_proj, "quant_method", None), UnquantizedLinearMethod)
             or not isinstance(getattr(self.out_proj, "quant_method", None), UnquantizedLinearMethod)
+            or isinstance(getattr(self.qkv_proj, "quant_method", None), MXFP4FakeLinearMethod)
+            or isinstance(getattr(self.out_proj, "quant_method", None), MXFP4FakeLinearMethod)
             or getattr(self.qkv_proj, "bias", None) is not None
             or getattr(self.out_proj, "bias", None) is not None
             or getattr(self.q_norm, "weight", None) is None
@@ -803,16 +807,17 @@ class MiniMaxH3Attention(nn.Module):
         so cu_seqlens retains global packed-document semantics. The inverse
         all-to-all restores the row shard before the output projection.
         """
-        self._maybe_fold_laser_input_scale(
-            x,
-            num_requests=num_requests,
-            sp_seq_lens=sp_seq_lens,
-            reference_kv_state=reference_kv_state,
-            reference_kv_compact=reference_kv_compact,
-            reference_isolation=reference_isolation,
-            vdn_window=vdn_window,
-            attention_layout=attention_layout,
-        )
+        if not self._laser_fold_checked:
+            self._maybe_fold_laser_input_scale(
+                x,
+                num_requests=num_requests,
+                sp_seq_lens=sp_seq_lens,
+                reference_kv_state=reference_kv_state,
+                reference_kv_compact=reference_kv_compact,
+                reference_isolation=reference_isolation,
+                vdn_window=vdn_window,
+                attention_layout=attention_layout,
+            )
         total = x.shape[0]
         if reference_kv_compact:
             if reference_kv_state is None or reference_kv_layer_index is None:
