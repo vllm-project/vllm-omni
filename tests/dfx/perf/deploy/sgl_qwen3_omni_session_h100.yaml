@@ -10,11 +10,8 @@
 # concurrent sessions those budgets hold.
 #
 # GPU 0 hosts the thinker and image encoder. GPU 1 hosts the audio encoder,
-# talker, and Code2Wav. On GPU 0 the C8 warmups exhausted device memory after
-# the CUDA IPC pools were allocated, leaving only 253 MiB for a 1.12 GiB
-# temporary tensor. Reserve additional headroom by reducing the thinker KV
-# budget. Eight sessions still match the C8 client concurrency. The lower
-# KV capacity needs to be validated under concurrent requests.
+# talker, and Code2Wav. The thinker uses the original 0.82 KV memory
+# budget. Eight sessions match C8 client concurrency.
 config_cls: Qwen3OmniSessionPipelineConfig
 model_path: Qwen/Qwen3-Omni-30B-A3B-Instruct
 max_sessions: 8
@@ -32,7 +29,7 @@ stages:
       cuda_ipc_pool_size_mb: 1536
   thinker:
     gpu: 0
-    gpu_memory_fraction: 0.76
+    gpu_memory_fraction: 0.82
     comm:
       cuda_ipc_pool_size_mb: 1536
     engine:
