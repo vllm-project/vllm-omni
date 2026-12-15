@@ -566,6 +566,52 @@ def test_explicit_fast_profile_still_applies_over_user_geometry(tmp_path):
     (stage,) = _apply_platform_overrides(_overlay(tmp_path, _STAGE_HEIGHT), "cuda", cli_overrides=cli).stages
     assert stage.devices == "0,1"
     assert stage.engine_extras["model_config"]["lingbot_sp_fast_path"] is True
+    assert stage.engine_extras["model_config"]["ar_diffusion_height"] == 480
+
+
+_STAGE_ACTION_ROOT = (
+    _STAGE_MODEL
+    + "      lingbot_action_root: /actions\n"
+    + "      ar_diffusion_kv_config:\n        gpu_memory_fraction: 0.5\n        block_size: 16\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("platform", "profile", "named", "fraction"),
+    [
+        ("cuda", "sm90_sp2", False, 0.6),
+        ("cuda", "sm90_sp4", True, 0.6),
+        ("rocm", "bf16_sp2", False, 0.6),
+        ("npu", "a2_sp4", True, 0.1),
+    ],
+    ids=["sm90-auto", "sm90-named", "rocm-auto", "a2-named"],
+)
+def test_selected_profile_keeps_inherited_action_root_and_nested_keys(
+    tmp_path, monkeypatch, platform, profile, named, fraction
+):
+    from vllm_omni.config import lingbot_world
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(lingbot_world, "_compatible_cuda_count", lambda: 2)
+    monkeypatch.setattr(current_omni_platform, "get_device_count", lambda: 2)
+    deploy = _overlay(tmp_path, _STAGE_ACTION_ROOT)
+    cli = {"stage_0_lingbot_profile": profile} if named else {}
+    (stage,) = _apply_platform_overrides(deploy, platform, cli_overrides=cli).stages
+    model = stage.engine_extras["model_config"]
+    assert stage.engine_extras["parallel_config"]["sequence_parallel_size"] == int(profile[-1])
+    assert model["lingbot_action_root"] == "/actions"
+    assert model["ar_diffusion_kv_config"]["block_size"] == 16
+    assert model["ar_diffusion_kv_config"]["gpu_memory_fraction"] == fraction
+    assert (model["ar_diffusion_height"], model["ar_diffusion_width"]) == (480, 832)
+    assert model.get("lingbot_sp_fast_path", False) is (platform == "cuda")
+    (profile_stage,) = deploy.platforms[platform]["lingbot_profiles"][profile]["stages"]
+    assert "lingbot_action_root" not in profile_stage["model_config"]
+
+
+def test_user_platform_model_config_still_replaces_the_stage_value(tmp_path):
+    body = _STAGE_ACTION_ROOT + _CUDA_MODEL + "          ar_diffusion_height: 464\n"
+    (stage,) = _apply_platform_overrides(_overlay(tmp_path, body), "cuda").stages
+    assert stage.engine_extras["model_config"] == {"ar_diffusion_height": 464}
 
 
 def test_fast_path_rejection_leaves_other_automatic_profiles(tmp_path, monkeypatch):
