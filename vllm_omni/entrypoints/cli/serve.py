@@ -348,9 +348,13 @@ class OmniServeCommand(CLISubcommand):
         # enable_expert_parallel:) and the process-local replica count from
         # --omni-dp-size-local. Passing the vLLM equivalents on the command line
         # would silently disagree with those sources of truth, so reject them at
-        # parse time. This runs after the diffusion early return above because
-        # diffusion's single-stage fallback feeds these same flags into
-        # DiffusionParallelConfig (StageConfigFactory.create_default_diffusion).
+        # parse time. This runs after the diffusion early return above: diffusion
+        # consumes --data-parallel-size, --pipeline-parallel-size and
+        # --enable-expert-parallel through DiffusionParallelConfig /
+        # StageConfigFactory.create_default_diffusion. The remaining DP-transport
+        # flags (--data-parallel-size-local/-address/-rpc-port/-start-rank/
+        # -backend) are not consumed on the diffusion path either; they are
+        # rejected here only for the stage-based runtime.
         if getattr(args, "omni", False):
             # ``explicit_keys`` is what TrackingNamespace records; there is no
             # ``_cli_explicit_keys`` attribute, so reading that name always fell
@@ -363,6 +367,7 @@ class OmniServeCommand(CLISubcommand):
                 "data_parallel_rpc_port": "--data-parallel-rpc-port",
                 "data_parallel_start_rank": "--data-parallel-start-rank",
                 "data_parallel_backend": "--data-parallel-backend",
+                "pipeline_parallel_size": "--pipeline-parallel-size",
                 "enable_expert_parallel": "--enable-expert-parallel",
             }
             offenders = sorted(flag for dest, flag in prohibited_with_omni.items() if dest in explicit_cli_keys)
@@ -372,7 +377,10 @@ class OmniServeCommand(CLISubcommand):
                     f"{', '.join(offenders)}. Configure parallelism through the "
                     "per-stage YAML (`--deploy-config`) "
                     "and replica count via the per-stage `num_replicas` config field "
-                    "(single-runtime) or `--omni-dp-size-local` (headless / multi-runtime)."
+                    "(single-runtime) or `--omni-dp-size-local` (headless / multi-runtime). "
+                    "These flags are supported for diffusion models via the single-stage "
+                    "fallback; if that was intended, verify the checkpoint resolved as "
+                    "diffusion (local path or cached model index)."
                 )
 
         validate_parsed_serve_args(args)

@@ -1614,6 +1614,12 @@ def test_serve_parser_rejects_removed_shm_threshold_bytes() -> None:
     "flags",
     [
         ["--data-parallel-size", "4"],
+        ["--data-parallel-size-local", "2"],
+        ["--data-parallel-address", "127.0.0.1"],
+        ["--data-parallel-rpc-port", "13345"],
+        ["--data-parallel-start-rank", "0"],
+        ["--data-parallel-backend", "nccl"],
+        ["--pipeline-parallel-size", "2"],
         ["--enable-expert-parallel"],
         ["--data-parallel-size", "4", "--enable-expert-parallel"],
     ],
