@@ -79,7 +79,7 @@ def _make_inputs(tokens: int, seed: int, device) -> tuple:
     )
 
 
-def _reference(args, out_dtype):
+def _reference(args, out_dtype, iterations=_ITERATIONS):
     post_logits, residual_logits, ap, bp, ar, br = args
     return mhc.MHCPostResidual.forward_native(
         post_logits,
@@ -89,7 +89,7 @@ def _reference(args, out_dtype):
         ar,
         br,
         scale=_SCALE,
-        iterations=_ITERATIONS,
+        iterations=iterations,
         epsilon=_EPSILON,
         out_dtype=out_dtype,
     )
@@ -121,11 +121,11 @@ def _failing_kernel(error: Exception):
     return Failing()
 
 
-def _fused(args, out_dtype):
+def _fused(args, out_dtype, iterations=_ITERATIONS):
     return mhc.MHCPostResidual()(
         *args,
         scale=_SCALE,
-        iterations=_ITERATIONS,
+        iterations=iterations,
         epsilon=_EPSILON,
         out_dtype=out_dtype,
     )
@@ -147,6 +147,22 @@ def test_mhc_post_residual_bit_exact(device_name, out_dtype, tokens, seed):
     assert torch.equal(_bits(fused_residual), _bits(ref_residual))
     # A launch failure would have been cached; a clean cache proves the
     # kernel really produced these outputs.
+    assert not mhc._FAILED_MHC_KERNELS
+
+
+@pytest.mark.parametrize("device_name", CUDA_DEVICES)
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("iterations", [0, 1])
+def test_mhc_post_residual_bit_exact_low_iterations(device_name, out_dtype, iterations):
+    dev = _device(device_name)
+    args = _make_inputs(97, 0, dev)
+    spy, launches = _launch_spy()
+    with spy:
+        fused_post, fused_residual = _fused(args, out_dtype, iterations=iterations)
+    ref_post, ref_residual = _reference(args, out_dtype, iterations=iterations)
+    assert len(launches) == 1
+    assert torch.equal(_bits(fused_post), _bits(ref_post))
+    assert torch.equal(_bits(fused_residual), _bits(ref_residual))
     assert not mhc._FAILED_MHC_KERNELS
 
 
