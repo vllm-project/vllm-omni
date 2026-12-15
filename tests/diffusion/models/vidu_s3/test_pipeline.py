@@ -1033,6 +1033,56 @@ def test_a_failure_before_any_stage_keeps_resident_models_unless_memory_ran_out(
     assert pipeline.keep_models_resident is kept
 
 
+class _StageGroup:
+    """Rank 0 of the eight-rank Ascend stage-parallel world group.
+
+    ``world_size`` is 1 so rank-zero conditioning runs its callback in place.
+    """
+
+    world_size = 1
+    ranks = list(range(8))
+    cpu_group = None
+    rank_in_group = rank = 0
+
+
+@pytest.mark.parametrize(
+    ("prompt", "message"),
+    [("[not json", "not valid timeline JSON"), ("A test prompt.", "Invalid Vidu S3 driving audio")],
+)
+def test_ascend_stream_rejects_a_request_before_staging_and_keeps_resident_models(
+    tmp_path, od_config, monkeypatch, prompt, message
+):
+    pipeline, built = _pipeline_with_stage_doubles(od_config, monkeypatch, resident=True)
+    pipeline.ascend_avatar_stage_parallel = True
+    pipeline.avatar_transfer_group = object()  # the stage groups already exist
+    group = _StageGroup()
+    monkeypatch.setattr(pipeline, "ensure_loaded", lambda: None)
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: group)
+    monkeypatch.setattr(pipeline_vidu_s3, "encode_prompts", lambda *args: ([torch.zeros(4)], [torch.ones(4)]))
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, op=None, group=None: None)
+
+    # A valid request left every stage resident.
+    resident = {name: pipeline.stage_model(name) for name in ("vae", "backbone", "refiner")}
+    # The placeholder driving audio is not decodable.
+    batch = _batch(tmp_path, task="avatar", prompt=prompt, size=(256, 256))
+    payload = build_payload(batch, "avatar", cache=pipeline.conditioning, stage_parallel=True)
+
+    pipeline.stage_reached = False
+    with pytest.raises(OmniClientError, match=message):
+        pipeline.stream_avatar_stages(payload, group)
+    assert not pipeline.stage_reached
+    assert pipeline.backbone is None and pipeline.refiner is None
+
+    with pytest.raises(OmniClientError, match=message):
+        pipeline.forward(batch)
+    assert pipeline.resident_models == resident
+    assert len(built) == 3
+
+    # The next valid request reuses the resident stages.
+    assert all(pipeline.stage_model(name) is model for name, model in resident.items())
+    assert len(built) == 3
+
+
 def _vote(
     od_config, monkeypatch, world_size, peers_fit, fits, wan_vae_path=lambda: Path("vae.pth"), device_type="cuda"
 ):

@@ -846,7 +846,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             if self.ascend_avatar_stage_parallel:
                 return self.stream_avatar_stages(payload, group)
             result = self.run(payload, group)
-        except DiffusionRequestAbortedError:
+        except (DiffusionRequestAbortedError, OmniClientError):
+            # A rejected request leaves the stage models as they were.
             raise
         except Exception as exc:
             exhausted = out_of_memory(exc)
@@ -950,29 +951,21 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if task == "editing" and len(segments) != 1:
             raise OmniClientError("Editing accepts one static prompt segment")
         prompt_embeds, prompt_masks = self._encode_text([segment.prompt for segment in segments], group)
-        vae = self.vae if self.od_config.step_execution else self.stage_model("vae")
-        if vae is None:
-            raise RuntimeError("Vidu S3 realtime VAE is not loaded")
+
+        def stage_vae() -> nn.Module:
+            codec = self.vae if self.od_config.step_execution else self.stage_model("vae")
+            if codec is None:
+                raise RuntimeError("Vidu S3 realtime VAE is not loaded")
+            return codec
+
+        vae: nn.Module | None = None
         ref_latents = ()
         reference = audio_ref = speech_cond = soundtrack = None
         try:
             if task == "avatar":
-                portrait = payload.get("image", payload.get("image_path"))
-                portrait_sync = (
-                    sync_stage_errors(
-                        "Vidu S3 portrait encoding", group.cpu_group, torch.zeros((), dtype=torch.int32, device="cpu")
-                    )
-                    if self.ascend_avatar_stage_parallel
-                    else nullcontext()
-                )
-                with portrait_sync:
-                    cond_latent, reference = self.conditioning.get(
-                        "portrait",
-                        lambda: (payload["digests"]["portrait"], w, h),
-                        lambda codec=vae: encode_portrait(codec, portrait, (w, h), self.device),
-                    )
-
-                # Keep driving audio on rank 0 only; other ranks do not emit audio.
+                # Read the driving audio before staging the VAE, so a rejected
+                # soundtrack fails the request before any stage model loads.
+                # Keep it on rank 0 only; other ranks do not emit audio.
                 soundtrack_holder: list[torch.Tensor] = []
 
                 def encode_audio() -> torch.Tensor:
@@ -990,7 +983,24 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 )
                 soundtrack = soundtrack_holder[0] if soundtrack_holder else None
                 audio_ref, speech_cond = conditions.to(self.device).split((64, conditions.shape[1] - 64), dim=1)
+
+                portrait = payload.get("image", payload.get("image_path"))
+                portrait_sync = (
+                    sync_stage_errors(
+                        "Vidu S3 portrait encoding", group.cpu_group, torch.zeros((), dtype=torch.int32, device="cpu")
+                    )
+                    if self.ascend_avatar_stage_parallel
+                    else nullcontext()
+                )
+                with portrait_sync:
+                    vae = stage_vae()
+                    cond_latent, reference = self.conditioning.get(
+                        "portrait",
+                        lambda: (payload["digests"]["portrait"], w, h),
+                        lambda codec=vae: encode_portrait(codec, portrait, (w, h), self.device),
+                    )
             else:
+                vae = stage_vae()
                 cond_latent = self.conditioning.get(
                     "source",
                     lambda: (payload["digests"]["source"], w, h, num_frames, tuple(payload["source_size"])),
@@ -1049,6 +1059,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                     group.ranks[ASCEND_STAGE_RANKS:], backend="hccl", timeout=timeout
                 )
                 self.avatar_transfer_group = dist.new_group([output_rank, source_rank], backend="gloo", timeout=timeout)
+        # Like run(), validate and encode the request before the Backbone and
+        # Refiner stages load, so a rejected request leaves them untouched.
+        # The VAE stages inside, after the prompt timeline and audio are read.
+        rollout = self._prepare_rollout(payload, group)
         emit = get_emit_chunk()
         self.stage_reached = True
         upscaler = None
@@ -1057,7 +1071,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             with sync_stage_errors("Vidu S3 stage loading", group.cpu_group, status):
                 if group.rank == output_rank and emit is None:
                     raise RuntimeError("Vidu S3 requires a replying worker with request streaming")
-                self.stage_model("vae")
                 if is_backbone:
                     self.backbone = self.stage_model("backbone")
                     if group.rank == source_rank:
@@ -1070,7 +1083,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 else:
                     self.refiner = self.stage_model("refiner")
 
-            rollout = self._prepare_rollout(payload, group)
             total = (rollout.num_frames - 1) // 12
             batch, channels, _, height, width = rollout.cond.shape
             upscaled_shape = (batch, channels, BODY_FRAMES + 1, 2 * height, 2 * width)
@@ -1788,6 +1800,10 @@ def run_on_rank_zero(
 ) -> _RankZeroResult:
     """Run the callback on rank 0 and share its result or failure with every rank.
 
+    The other ranks raise *client_error* when rank 0 rejected the request (a
+    *client_error* or an unreadable input) and ``RuntimeError`` otherwise, so
+    every rank classifies the failure alike.
+
     Tensor payloads can be a tensor or a dictionary of tensors. Use the
     group's tensor collectives for their data and send only metadata as objects.
     """
@@ -1799,14 +1815,15 @@ def run_on_rank_zero(
         try:
             payload = {"result": callback()}
         except Exception as exc:
+            rejected = client_error is not None and isinstance(exc, (client_error, *INPUT_ERRORS))
             with avatar_stage_transport() if tensor_payload else nullcontext():
-                broadcast({"error": f"{type(exc).__name__}: {exc}"}, src=0)
+                broadcast({"error": f"{type(exc).__name__}: {exc}", "client": rejected}, src=0)
             raise
     with avatar_stage_transport() if tensor_payload else nullcontext():
         payload = broadcast(payload, src=0)
     assert payload is not None
     if "error" in payload:
-        raise (client_error or RuntimeError)(payload["error"])
+        raise (client_error if client_error is not None and payload["client"] else RuntimeError)(payload["error"])
     return payload["result"]
 
 
