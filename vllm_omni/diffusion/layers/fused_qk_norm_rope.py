@@ -28,7 +28,8 @@ geometry contract (``head_dim == 128``, ``rotary_dim == 96``). Ascend
 composes its RMSNorm and rotary fused primitives on the MiniMax-H3 geometry;
 unsupported inputs use the eager reference. The packed MiniMax-H3 entry point
 ``fused_qkv_split_norm_rope`` uses MindIE-SD's Eagle operator when available
-on Ascend.
+on Ascend. An opt-in joint Q/K preparation kernel can instead handle supported
+packed BF16 inputs; see the dense attention backend guide.
 
 ``cuda_rms_norm=True`` (single-stream and joint ops) reproduces the vLLM CUDA
 RMSNorm reduction order and keeps the rotation free of FMA contraction, so for
@@ -1467,6 +1468,14 @@ def fused_qkv_split_norm_rope(
     """Split QKV and apply Q/K norm and RoPE. The fallback also returns its raw Q/K views."""
     packed = qkv.unflatten(-1, (-1, head_dim))
     head_counts = [num_heads, num_kv_heads, num_kv_heads]
+    if current_omni_platform.is_npu() and envs.VLLM_OMNI_NPU_JOINT_QK_ROPE:
+        from vllm_omni.platforms.npu.layers.qk_norm_rope import try_joint
+
+        q_raw, k_raw, v = packed.split(head_counts, dim=1)
+        result = try_joint(q_raw, k_raw, q_weight, k_weight, rope_table, eps)
+        if result is not None:
+            q, k = result
+            return q, k, v, q_raw, k_raw
     if current_omni_platform.is_npu():
         try:
             from mindiesd.fused_ops import eagle_split_norm_rope_concat
