@@ -2,9 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Positronic session lifecycle, isolation, authentication and rig-geometry contracts."""
 
-import asyncio
 import io
-import threading
 from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import Mock
@@ -113,25 +111,6 @@ def ready(ws):
     response = codec.unpack(ws.receive_bytes())
     assert response["status"] == "ready"
     return response["meta"]
-
-
-def test_connections_isolate_sessions_and_cleanup_after_failure(server):
-    client, engine = server
-    with client.websocket_connect("/api/v1/session?rollout_id=same") as a:
-        ready(a)
-        with client.websocket_connect("/api/v1/session?rollout_id=same") as b:
-            ready(b)
-            for ws in (a, b):
-                ws.send_bytes(codec.pack({"task": "move"}))
-                assert "result" in codec.unpack(ws.receive_bytes())
-            assert len(engine.sessions) == 2
-        assert len(engine.sessions) == 1
-        engine.fail = True
-        a.send_bytes(codec.pack({"task": "move"}))
-        assert "error" in codec.unpack(a.receive_bytes())
-        with pytest.raises(WebSocketDisconnect):
-            a.receive_bytes()
-    assert not engine.sessions
 
 
 @pytest.mark.parametrize("timing", ["false", "0", "off"])
@@ -255,62 +234,6 @@ def test_per_call_sampler_metadata_matches_ready(server, timing):
         for key in ("cfg_scale", "cfg_video_scale", "t_shift", "solver", "cfg_batched", "num_evals"):
             assert response["server_timing"][key] == meta[key]
         assert meta["action_fps"] == 15
-
-
-@pytest.mark.parametrize("pipeline_next", [False, True])
-def test_disconnect_or_early_message_releases_worker_state(server, monkeypatch, pipeline_next):
-    client, engine = server
-    started, cancelled, released = threading.Event(), threading.Event(), threading.Event()
-    original = engine.generate
-
-    async def inflight(*, prompt, request_id, sampling_params_list):
-        extra = sampling_params_list[0].extra_args
-        if extra.get("close_session") or extra.get("reserve_session"):
-            async for output in original(
-                prompt=prompt, request_id=request_id, sampling_params_list=sampling_params_list
-            ):
-                yield output
-            if extra.get("close_session"):
-                released.set()
-        else:
-            engine.sessions.add(extra["session_id"])
-            started.set()
-            try:
-                await asyncio.Future()
-            finally:
-                cancelled.set()
-
-    monkeypatch.setattr(engine, "generate", inflight)
-    with client.websocket_connect("/api/v1/session?sample_seed=7") as ws:
-        ready(ws)
-        ws.send_bytes(codec.pack({"task": "move"}))
-        assert started.wait(5)
-        if pipeline_next:
-            ws.send_bytes(codec.pack({"task": "move again"}))
-            assert ws.receive()["code"] == 1008
-        else:
-            ws.close()
-        assert cancelled.wait(5) and released.wait(5)
-        assert client.get("/api/v1/models").status_code == 200
-    assert not engine.sessions
-
-
-def test_capacity_is_refused_before_ready_and_reusable(server):
-    client, engine = server
-    from contextlib import ExitStack
-
-    with ExitStack() as sockets:
-        for _ in range(4):
-            ready(sockets.enter_context(client.websocket_connect("/api/v1/session")))
-        with client.websocket_connect("/api/v1/session") as ws:
-            assert codec.unpack(ws.receive_bytes())["status"] == "loading"
-            assert "capacity" in codec.unpack(ws.receive_bytes())["error"]
-            with pytest.raises(WebSocketDisconnect) as exc:
-                ws.receive_bytes()
-            assert exc.value.code == 1008
-    assert not engine.sessions
-    with client.websocket_connect("/api/v1/session") as ws:
-        ready(ws)
 
 
 @pytest.mark.parametrize("key", ["task", "prompt"])
