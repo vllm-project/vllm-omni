@@ -45,12 +45,10 @@ STRUCTURED_HANDLER_REGISTRY: dict[str, dict[str, type[InteractionHandler]]] = {
         "camera": SE3DeltaCameraHandler,
     },
     # ABot conditions on discrete W/A/S/D/I/J/K/L key actions, not SE3 poses.
-    # Prompt switches and skills apply at a chunk boundary without
-    # interpolation and only on ABot-World 0.5 Iris checkpoints.
     "ABotWorldCausalPipeline": {
         "prompt": ABotPromptInteractionHandler,
-        "skill": ABotSkillInteractionHandler,
         "camera": ABotCameraInteractionHandler,
+        "skill": ABotSkillInteractionHandler,
     },
     # TaoMate-H3 re-reads the prompt at every five-second request boundary; the
     # handler switches embeddings immediately (no cross-length interpolation).

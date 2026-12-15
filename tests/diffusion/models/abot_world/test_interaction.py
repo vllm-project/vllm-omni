@@ -258,6 +258,7 @@ def test_registered_handler_applies_an_early_update_to_the_first_chunk() -> None
         "skill": ABotSkillInteractionHandler,
         "camera": ABotCameraInteractionHandler,
     }
+    assert list(STRUCTURED_HANDLER_REGISTRY["ABotWorldCausalPipeline"]) == ["prompt", "camera", "skill"]
     pipeline = _OpeningChunkPipeline()
     coordinator = InteractionCoordinator.build(
         pipeline, OmniDiffusionConfig(model_class_name="ABotWorldCausalPipeline")
@@ -397,5 +398,40 @@ def test_an_invalid_prompt_part_queues_neither_track() -> None:
             transition_chunks=None,
         )
 
-    assert "prompt" not in state.interaction_sessions
+    assert state.interaction_sessions["prompt"].pending is None
     assert state.interaction_sessions["camera"].pending == []
+
+
+@pytest.mark.parametrize("queued", [0, MAX_PENDING_INTERACTION_EVENTS - 1])
+def test_an_event_with_two_prompt_parts_leaves_the_queue_unchanged(queued: int) -> None:
+    pipeline = _OpeningChunkPipeline()
+    coordinator = InteractionCoordinator.build(
+        pipeline, OmniDiffusionConfig(model_class_name="ABotWorldCausalPipeline")
+    )
+    state = _state()
+    coordinator.maybe_prepare_initial_session(state, pipeline)
+    for index in range(queued):
+        coordinator.enqueue_parts(
+            state,
+            parts=[("prompt", _prompt(f"p{index}"))],
+            event_id=f"e{index}",
+            received_at=float(index),
+            transition_chunks=None,
+        )
+    session = state.interaction_sessions["prompt"]
+    before = (session.pending, list(session.coalesced))
+
+    with pytest.raises(ValueError, match="more than one part for modality 'prompt'"):
+        coordinator.enqueue_parts(
+            state,
+            parts=[("prompt", _prompt("first")), ("camera", _hold("w")), ("prompt", _prompt("second"))],
+            event_id="dup",
+            received_at=1000.0,
+            transition_chunks=None,
+        )
+
+    assert (session.pending, session.coalesced) == before
+    assert state.interaction_sessions["camera"].pending == []
+    meta = coordinator.apply_at_chunk_boundary(state, boundary_at=2000.0, num_latent_frames=3)
+    assert "dup" not in meta.started_event_ids + meta.completed_event_ids
+    assert session.prompt == (f"p{queued - 1}" if queued else None)

@@ -29,7 +29,6 @@ IRIS_ACTION_CAPTIONS: dict[str, str] = {
     "alt": "The character lowers their body, tucks into a roll, rolls across the ground, and returns to a stable "
     "standing posture",
 }
-# Combinations are matched before single keys, in this order.
 _COMBINATION_CAPTIONS: dict[tuple[str, str], str] = {
     ("shift", "space"): "The character sprints forward, pushes off the ground into a running jump, travels through "
     "the air, and lands back on their feet",
@@ -55,9 +54,10 @@ def _select(keys: Set[str]) -> tuple[str, ...]:
 class IrisActionCaptions:
     """Basic-action caption state of one request, stepped once per chunk.
 
-    Held keys caption every chunk they stay held. A tap of Space, Alt or
-    MouseLeft starts a pulse that captions a fixed number of chunks, and any
-    new tap interrupts the running pulse.
+    Held keys caption every chunk they stay held, and the key combinations in
+    ``_COMBINATION_CAPTIONS`` are matched, in order, before single keys. A tap
+    of Space, Alt or MouseLeft starts a pulse that captions a fixed number of
+    chunks, and any new tap interrupts the running pulse.
     """
 
     selected: tuple[str, ...] = ()

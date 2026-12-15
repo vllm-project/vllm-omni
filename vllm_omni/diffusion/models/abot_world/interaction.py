@@ -307,10 +307,12 @@ class ABotPromptInteractionHandler(InteractionHandler):
     The new prompt replaces the 384-token global row and keeps the local row.
     The switch is immediate: the next chunk rebuilds the text cross-attention
     cache and keeps the retained video KV. Among switches that reach the
-    same boundary, the latest received one wins.
+    same boundary, the latest received one wins. A switch received before
+    the first chunk applies to it, before the source frame is prefilled.
     """
 
     modality: ClassVar[str] = "prompt"
+    lazy_initialize_session: ClassVar[bool] = False
 
     def __init__(self, *, iris: bool = False) -> None:
         self._iris = iris
@@ -374,7 +376,7 @@ class ABotPromptInteractionHandler(InteractionHandler):
         num_latent_frames: int | None = None,
     ) -> InteractionChunkMetadata | None:
         del chunk_index, num_media_frames, fps, num_latent_frames
-        session = state.interaction_sessions[self.modality]
+        session = state.interaction_sessions.setdefault(self.modality, ABotPromptSession())
         if not isinstance(session, ABotPromptSession):
             raise TypeError("ABot prompt interaction session has an unexpected type.")
         with session.lock:
@@ -397,12 +399,12 @@ class ABotPromptInteractionHandler(InteractionHandler):
 class ABotSkillSession(InteractionSession):
     """Request-local Iris skill.
 
-    ``prompt`` is the skill applied at the latest boundary and ``chunks`` the
-    number of chunks it still captions. The pipeline consumes one per chunk
-    and clears the skill when a text-action key is tapped.
+    ``event_id``, ``prompt`` and ``chunks`` describe the active skill and the
+    number of chunks it still captions; the pipeline consumes one per chunk.
     """
 
     pending: _QueuedText | None = None
+    event_id: str | None = None
     prompt: str = ""
     chunks: int = 0
 
@@ -412,10 +414,14 @@ class ABotSkillInteractionHandler(InteractionHandler):
 
     The skill prompt fills the 128-token local row for four chunks in place
     of the action caption. A second skill is rejected while one is pending or
-    active, and a tap of any text-action key cancels the active one.
+    active, and a tap of any text-action key cancels the active one. The skill
+    stays in ``active_event_ids`` for every chunk it captions and completes
+    with its last chunk, or at the boundary where a tap cancels it. The camera
+    handler runs first, so this boundary's taps are known here.
     """
 
     modality: ClassVar[str] = "skill"
+    lazy_initialize_session: ClassVar[bool] = False
 
     def __init__(self, *, iris: bool = False) -> None:
         self._iris = iris
@@ -476,18 +482,33 @@ class ABotSkillInteractionHandler(InteractionHandler):
         num_latent_frames: int | None = None,
     ) -> InteractionChunkMetadata | None:
         del chunk_index, num_media_frames, fps, num_latent_frames
-        session = state.interaction_sessions[self.modality]
+        session = state.interaction_sessions.setdefault(self.modality, ABotSkillSession())
         if not isinstance(session, ABotSkillSession):
             raise TypeError("ABot skill interaction session has an unexpected type.")
+        tapped: frozenset[str] = frozenset()
+        camera = state.interaction_sessions.get("camera")
+        if isinstance(camera, ABotCameraSession):
+            with camera.lock:
+                tapped = camera.text_actions_tapped
+        started: list[str] = []
         with session.lock:
             session.last_boundary_at = boundary_at
             due = session.pending
-            if due is None or due.received_at > boundary_at:
+            if due is not None and due.received_at <= boundary_at:
+                session.pending = None
+                session.event_id, session.prompt, session.chunks = due.event_id, due.text, IRIS_SKILL_CHUNKS
+                started.append(due.event_id)
+            event_id = session.event_id
+            if event_id is None:
                 return None
-            session.pending = None
-            session.prompt, session.chunks = due.text, IRIS_SKILL_CHUNKS
+            if tapped:
+                session.event_id, session.prompt, session.chunks = None, "", 0
+                return InteractionChunkMetadata(started_event_ids=started, completed_event_ids=[event_id])
+            last = session.chunks == 1
+            if last:
+                session.event_id = None
         return InteractionChunkMetadata(
-            started_event_ids=[due.event_id],
-            active_event_ids=[due.event_id],
-            completed_event_ids=[due.event_id],
+            started_event_ids=started,
+            active_event_ids=[event_id],
+            completed_event_ids=[event_id] if last else [],
         )

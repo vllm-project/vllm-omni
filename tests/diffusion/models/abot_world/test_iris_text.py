@@ -316,13 +316,75 @@ def test_text_action_keys_never_reach_the_action_latent() -> None:
     assert rollout.state.extra["iris_text"].local_prompt == IRIS_ACTION_CAPTIONS["shift"]
 
 
-def test_skill_acknowledgement_and_pending_rejection() -> None:
+def _acks(meta) -> tuple[list[str], list[str], list[str]]:
+    return meta.started_event_ids, meta.active_event_ids, meta.completed_event_ids
+
+
+def test_skill_stays_active_for_the_chunks_it_captions() -> None:
     rollout = _Rollout()
     assert rollout.send("skill", {"prompt": "  Draw the sword.  "})
     assert not rollout.send("skill", {"prompt": "Wave."})
 
-    assert rollout.next_chunk() == "Draw the sword."
-    assert rollout.meta.started_event_ids == rollout.meta.completed_event_ids == ["e1"]
+    seen = []
+    for _ in range(5):
+        local = rollout.next_chunk()
+        seen.append((local, _acks(rollout.meta)))
+
+    assert seen == [
+        ("Draw the sword.", (["e1"], ["e1"], [])),
+        ("Draw the sword.", ([], ["e1"], [])),
+        ("Draw the sword.", ([], ["e1"], [])),
+        ("Draw the sword.", ([], ["e1"], ["e1"])),
+        ("", ([], [], [])),
+    ]
+
+
+def test_a_tap_completes_the_active_skill_at_its_boundary() -> None:
+    rollout = _Rollout()
+    rollout.send("skill", {"prompt": "Draw the sword."})
+    rollout.next_chunk()
+    rollout.send("camera", {"mode": "state", "transitions": [{"actions": ["space"]}, {"actions": []}]})
+
+    assert rollout.next_chunk() == IRIS_ACTION_CAPTIONS["space"]
+    assert _acks(rollout.meta) == (["e2"], ["e2"], ["e2", "e1"])
+    assert rollout.state.interaction_sessions["skill"].chunks == 0
+    assert rollout.send("skill", {"prompt": "Wave."})
+
+
+def test_a_tap_with_a_new_skill_starts_and_completes_it_at_once() -> None:
+    rollout = _Rollout()
+    rollout.send("skill", {"prompt": "Draw the sword."})
+    rollout.send("camera", {"mode": "state", "transitions": [{"actions": ["alt"]}, {"actions": []}]})
+
+    assert rollout.next_chunk() == IRIS_ACTION_CAPTIONS["alt"]
+    assert _acks(rollout.meta) == (["e2", "e1"], ["e2"], ["e2", "e1"])
+
+
+def test_updates_sent_before_the_first_chunk_condition_its_source_frame() -> None:
+    pipeline = _IrisPipeline()
+    coordinator = InteractionCoordinator.build(
+        pipeline, OmniDiffusionConfig(model_class_name="ABotWorldCausalPipeline")
+    )
+    state = _iris_request(pipeline)
+    for event_id, modality, payload in [
+        ("early-prompt", "prompt", {"prompt": "A frozen canyon."}),
+        ("early-skill", "skill", {"prompt": "Draw the sword."}),
+    ]:
+        coordinator.enqueue_parts(
+            state, parts=[(modality, payload)], event_id=event_id, received_at=0.5, transition_chunks=None
+        )
+
+    meta = coordinator.maybe_prepare_initial_session(state, pipeline)
+    pipeline.prepare_next_chunk(state)
+
+    text = state.extra["iris_text"]
+    assert (text.global_prompt, text.local_prompt) == ("A frozen canyon.", "Draw the sword.")
+    assert pipeline.prefills == [(1, "A frozen canyon.")]
+    assert _acks(meta) == (
+        ["early-prompt", "early-skill"],
+        ["early-prompt", "early-skill"],
+        ["early-prompt"],
+    )
 
 
 def test_skill_and_prompt_updates_on_one_event_apply_together() -> None:

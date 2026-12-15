@@ -983,11 +983,15 @@ class ABotWorldCausalPipeline(
         return bool(self.transformer.config.use_relative_rope)
 
     def _ar_text_caches(self, prompt_embeds: torch.Tensor, *, invalidate: bool = False) -> list[ABotAttentionCache]:
+        """Return the text cross-attention caches, building them on first use.
+
+        ``invalidate`` releases only the text entry; the reference entry,
+        written once with the source frame, stays.
+        """
         state = self._ar_diffusion_kv_state
         if state is None:
             raise RuntimeError("ABot AR text cache requested without a bound state.")
         if invalidate:
-            # Only the text entry: the reference entry is written once, with the source frame.
             state.kv_cache.release_cross_attention_branch(state.session_id, self._AR_TEXT_CACHE, self._AR_BRANCH)
         if not state.is_cross_attention_populated(self._AR_BRANCH, self._AR_TEXT_CACHE):
             # These projections bypass transformer.forward and its offload hook.
@@ -1240,8 +1244,8 @@ class ABotWorldCausalPipeline(
         """Select this chunk's Iris global and local rows; return whether they changed.
 
         The local row is the active skill, else the caption of the text-action
-        keys the camera handler resolved at this boundary. A tapped key
-        cancels the skill. Only a changed row is re-encoded, and the caller
+        keys the camera handler resolved at this boundary; the skill handler
+        has already cancelled a skill on a tap. Only a changed row is re-encoded, and the caller
         rebuilds the text cross-attention cache; earlier chunks stay committed
         to the video KV under their own text.
         """
@@ -1261,8 +1265,6 @@ class ABotWorldCausalPipeline(
         skills = state.interaction_sessions.get("skill")
         if isinstance(skills, ABotSkillSession):
             with skills.lock:
-                if tapped:
-                    skills.prompt, skills.chunks = "", 0
                 skill = skills.prompt if skills.chunks else ""
         _, caption = text.captions.step(held, tapped)
         local_prompt = skill or caption
