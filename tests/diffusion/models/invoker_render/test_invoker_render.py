@@ -53,6 +53,7 @@ from vllm_omni.entrypoints.openai.video.generation.helpers import (
 )
 from vllm_omni.errors import OmniClientError
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import SegmentHandle
+from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_extras import get_proxy_stream_spec
 
@@ -291,6 +292,24 @@ def test_admission_keeps_request_identity(bundle):
     result.prompt["multi_modal_data"]["video"] = result.prompt["multi_modal_data"]["video"][:-1]
     with pytest.raises(OmniClientError, match="at least 39 frames"):
         pre_process(result)
+
+
+def test_file_request_rejects_caller_owned_tick_session(bundle):
+    pre_process = get_invoker_render_pre_process_func(OmniDiffusionConfig.from_kwargs(model=str(bundle)))
+    tick = ARDiffusionTickRequest(session_id="shared", request_id="tick", chunk_index=0)
+    request = OmniDiffusionRequest(
+        {
+            "prompt": "Render the road",
+            "multi_modal_data": {
+                "image": Image.new("RGB", (1344, 768)),
+                "video": np.zeros((39, 256, 448, 3), dtype=np.uint8),
+            },
+        },
+        OmniDiffusionSamplingParams(extra_args=tick.to_extra_args()),
+        "file-2",
+    )
+    with pytest.raises(OmniClientError, match="ar_diffusion_tick"):
+        pre_process(request)
 
 
 def test_window_boundaries_and_eos():
@@ -785,7 +804,7 @@ def test_ulysses_padding_is_zero_when_tokens_divide_degree():
         def prepare_layer_views(self, media_tokens: int, condition_tokens: int) -> None:
             return None
 
-    image = torch.zeros(2, 1, 4, 8)  # patch (1,2,2) -> 2*4 = 8 tokens per frame
+    image = torch.zeros(2, 1, 4, 8)
     session = CausalSession(
         _FakeDiT(),
         features=torch.zeros(3, 4),

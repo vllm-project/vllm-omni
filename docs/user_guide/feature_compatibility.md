@@ -226,6 +226,8 @@ Constraints on the packed path:
 
 ### Configuration Constraints
 
+- **Invoker-Render** uses a single request per group and requires `ring_degree=1`. Live proxy sessions use source credits and EOS for pacing. Paired packets and stateful proxy encoding require a TAE bundle. See the [H200 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/inclusionAI/Invoker-Render-H200.md).
+
 - **GPU Count Must Match Parallel Degrees**: Total GPU count must satisfy:
   ```text
   total_gpus = ulysses_degree × ring_degree × allgather_degree × cfg_parallel_size × tensor_parallel_size

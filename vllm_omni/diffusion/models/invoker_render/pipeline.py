@@ -40,6 +40,7 @@ from vllm_omni.experimental.ar_diffusion.capability import (
     ARDiffusionSegmentedKVSpec,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
+from vllm_omni.experimental.ar_diffusion.tick_protocol import AR_DIFFUSION_TICK_KEY
 from vllm_omni.model_executor.models.minimax_h3.preprocessing import minimax_h3_multi_image_presentation
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.quantization.fp8_config import DiffusionFp8Config
@@ -98,6 +99,9 @@ def get_invoker_render_pre_process_func(od_config: OmniDiffusionConfig):
     assets = InvokerRenderAssets.read(od_config.model)
 
     def preprocess(request: OmniDiffusionRequest) -> OmniDiffusionRequest:
+        extra_args = request.sampling_params.extra_args or {}
+        if AR_DIFFUSION_TICK_KEY in extra_args:
+            raise OmniClientError(f"Invoker-Render manages its own session and does not accept {AR_DIFFUSION_TICK_KEY}")
         prompt = request.prompt
         text = prompt.get("prompt") if isinstance(prompt, Mapping) else None
         if not isinstance(text, str) or text.strip() != assets.system_prompt:
@@ -109,7 +113,6 @@ def get_invoker_render_pre_process_func(od_config: OmniDiffusionConfig):
         if not isinstance(image, Image.Image) or image.size != VIDEO_SIZE:
             raise OmniClientError("Invoker-Render requires one 1344x768 reference image")
         live = BOOTSTRAP_KEY in data
-        extra_args = request.sampling_params.extra_args or {}
         paired_packets = extra_args.get(PAIRED_PACKETS_KEY, False)
         if type(paired_packets) is not bool:
             raise OmniClientError(f"{PAIRED_PACKETS_KEY} must be a boolean")
@@ -140,7 +143,6 @@ def get_invoker_render_pre_process_func(od_config: OmniDiffusionConfig):
             if count < 2 * PACKET_FRAMES + TAIL_FRAMES or count % PACKET_FRAMES != TAIL_FRAMES:
                 raise OmniClientError("Invoker-Render requires 17*N+5 proxy frames and at least 39 frames")
         sampling = copy(request.sampling_params)
-        extra = sampling.extra_args or {}
         if (
             sampling.width not in (None, VIDEO_SIZE[0])
             or sampling.height not in (None, VIDEO_SIZE[1])
@@ -156,7 +158,7 @@ def get_invoker_render_pre_process_func(od_config: OmniDiffusionConfig):
             or sampling.timesteps is not None
             or sampling.sigmas is not None
             or sampling.enable_frame_interpolation
-            or extra.get("flow_shift", 12) != 12
+            or extra_args.get("flow_shift", 12) != 12
             or prompt.get("negative_prompt")
             or set(data) != {"image", media_key}
         ):
@@ -165,7 +167,7 @@ def get_invoker_render_pre_process_func(od_config: OmniDiffusionConfig):
         sampling.fps = sampling.frame_rate = FPS
         sampling.num_frames = count
         sampling.num_inference_steps = 4
-        sampling.extra_args = {**extra, "session_id": request.request_id, "reset": True, "close_session": True}
+        sampling.extra_args = {**extra_args, "session_id": request.request_id, "reset": True, "close_session": True}
         request.prompt = {**prompt, "multi_modal_data": {"image": image.convert("RGB"), media_key: proxy}}
         request.sampling_params = sampling
         request.use_step_execution = live

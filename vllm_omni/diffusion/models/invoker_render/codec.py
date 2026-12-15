@@ -237,7 +237,6 @@ class CausalVideoDecoder(nn.Module):
         self.rope = vit.RotaryEmbeddingND(
             int(self.head_dim * options["rope_dim_ratio"]), options["rope_theta"], n_dim=3, use_angle=True
         )
-        self.apply_rotary = import_module(f"{package}.func")._apply_rotary_pos_emb_impl
         processor = import_module(f"{package}.vae_processor")
         self.processor = processor.VAEProcessor(
             vae_ratio=16,
@@ -369,8 +368,6 @@ class CausalVideoDecoder(nn.Module):
         suffix_value: torch.Tensor,
         shift: int,
     ) -> torch.Tensor:
-        if self._packed_fa_options is not None:
-            return self._packed_spatial_attention(query, key, value, suffix_key, suffix_value, shift)
         windowed_q, _, shape = self._windows(query, shift)
         windowed_k, mask, _ = self._windows(key, shift)
         windowed_v, _, _ = self._windows(value, shift)
@@ -398,35 +395,6 @@ class CausalVideoDecoder(nn.Module):
             lengths = mask.sum(dim=1, dtype=torch.int32)
             offsets = torch.cat((lengths.new_zeros(1), lengths.cumsum(dim=0, dtype=torch.int32)))
             return _WindowIndices(indices[mask].to(device), offsets.to(device), int(lengths.max()))
-
-    def _packed_spatial_attention(self, query, key, value, suffix_key, suffix_value, shift) -> torch.Tensor:
-        if query.shape[0] != 1:
-            raise ValueError("Invoker-Render packed decoder windows require batch size one")
-        assert self._packed_fa_options is not None and flash_attn_varlen_func is not None
-        device = query.device
-        shape = (tuple(query.shape[1:4]), key.shape[1], suffix_key.shape[1], shift, device)
-        layout = self._packed_layouts.get(shape)
-        if layout is None:
-            query_indices = self._packed_window_indices(tuple(query.shape[1:4]), shift, 0, device)
-            kv_indices = self._packed_window_indices(tuple(key.shape[1:4]), shift, suffix_key.shape[1], device)
-            layout = query_indices, kv_indices, query_indices.rows.argsort()
-            self._packed_layouts[shape] = layout
-        query_indices, kv_indices, restore = layout
-        q = query.flatten(1, 3)[0].index_select(0, query_indices.rows)
-        k = torch.cat((key.flatten(1, 3), suffix_key), dim=1)[0].index_select(0, kv_indices.rows)
-        v = torch.cat((value.flatten(1, 3), suffix_value), dim=1)[0].index_select(0, kv_indices.rows)
-        output = flash_attn_varlen_func(
-            q,
-            k,
-            v,
-            cu_seqlens_q=query_indices.offsets,
-            cu_seqlens_k=kv_indices.offsets,
-            max_seqlen_q=query_indices.max_tokens,
-            max_seqlen_k=kv_indices.max_tokens,
-            causal=False,
-            **self._packed_fa_options,
-        )
-        return output.index_select(0, restore).reshape(*query.shape[:4], -1)
 
     def _packed_spatial_attention_flat(
         self,

@@ -14,7 +14,6 @@
   let totalBytes = 0;
   let done = false;
   let objectUrl = null;
-  let retainSeconds = 0;
   let promptUpdateTimers = [];
   let detachCamera = null;
   let pendingCameraStop = null;
@@ -55,14 +54,9 @@
     return null;
   }
 
-  function pump() {
+  function pump(hooks) {
     if (!sourceBuffer || sourceBuffer.updating || queue.length === 0) return;
     try {
-      const before = el(playerId).currentTime - retainSeconds;
-      if (retainSeconds > 0 && sourceBuffer.buffered.length && before > sourceBuffer.buffered.start(0) + 1) {
-        sourceBuffer.remove(0, before);
-        return;
-      }
       sourceBuffer.appendBuffer(queue.shift());
     } catch (err) {
       done = true;
@@ -71,6 +65,7 @@
       log("SourceBuffer append error: " + err.message);
       finishStream();
       stopCurrent();
+      hooks.error?.(err.message);
     }
   }
 
@@ -260,7 +255,6 @@
     if (!video) return configJson;
     const sessionSource = new MediaSource();
     mediaSource = sessionSource;
-    retainSeconds = Number.isFinite(config.retain_seconds) ? config.retain_seconds : 0;
     objectUrl = URL.createObjectURL(sessionSource);
     video.src = objectUrl;
 
@@ -272,7 +266,7 @@
         sourceBuffer.mode = "segments";
         sourceBuffer.addEventListener("updateend", () => {
           if (sourceBuffer !== buffer) return;
-          pump();
+          pump(hooks);
           if (done) finishStream();
         });
       } catch (err) {
@@ -342,7 +336,7 @@
         chunkCount += 1;
         totalBytes += data.byteLength;
         log(`[chunk ${String(chunkCount).padStart(3, "0")}] bytes=${data.byteLength} total_bytes=${totalBytes}`);
-        pump();
+        pump(hooks);
       };
       ws.onerror = () => {
         if (ws !== connection) return;

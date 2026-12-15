@@ -1,6 +1,6 @@
 # Invoker-Render Interactive Racing Demo
 
-Start the live proxy service using the [Invoker-Render recipe](../../../recipes/inclusionAI/Invoker-Render.md).
+Start the live proxy service using the [Invoker-Render recipe](../../../recipes/inclusionAI/Invoker-Render-H200.md).
 Prepare a 1344×768 reference image that matches the opening camera view of the racing scene, along with the frozen prompt.
 
 Run the following commands from the repository root. Set `CWM_SOURCE` to a local checkout of the
