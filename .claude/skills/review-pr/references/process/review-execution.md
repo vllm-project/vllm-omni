@@ -207,7 +207,10 @@ snapshot and compare code, description, discussion, artifacts and CI with
 the previous review. Reassess any changed claims or advice. When nothing
 changed, report what was rechecked and what still applies. A new SHA alone
 does not invalidate every prior test. Verify current CI and cite any reused
-results with the original revision and the reason they still apply. Then:
+results with the original revision and the reason they still apply. For
+[performance or output claims](../checks/perf-verification.md#reuse-existing-measurements-on-follow-up),
+keep unaffected results even when the user did not request a score. Do not
+ask for a new report just to match the current head. Then:
 
 1. inspect the delta and every file affected by conflict resolution or rebase;
 2. revalidate earlier findings against current lines and behavior;

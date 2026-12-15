@@ -20,11 +20,16 @@ review verdict rules independently of the score.
   `not_applicable`. Evaluate functional tests under validation only.
 - Inspect the [required artifacts](perf-verification.md#required-output-artifacts-by-modality)
   for each applicable claim, including raw records for both comparison arms.
-  Set `verified` only after checking all required artifacts against their runs.
+  Follow [measurement reuse](perf-verification.md#reuse-existing-measurements-on-follow-up)
+  before deciding whether a run matches. Use `verified` for inspected records
+  or previously verified records that still apply. In the latter case cite
+  the original revision, explain equivalence and keep the supported rating.
+  A prior score without verified records is insufficient. An older revision
+  alone never means `wrong_run`.
   **Claim evidence is 0/10** if any is `missing` (not supplied), `inaccessible`
   (supplied but the reviewer cannot inspect it) or `wrong_run`. Identify the
-  claim and affected artifact. For access limits request a readable copy or
-  independent verification without blaming the author. Links, hashes, summary
+  claim and affected artifact. For access limits request access
+  to the original files without requesting a new run. Links, hashes, summary
   metrics and green CI cannot substitute for inspection. Use `unverified` for
   unknown applicability or status, yielding provisional zero on this dimension.
 - Verify the claims themselves separately from artifact access. If some claims

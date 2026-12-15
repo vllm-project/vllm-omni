@@ -7,9 +7,29 @@ Official docs: [profiling](https://docs.vllm.ai/projects/vllm-omni/en/latest/con
 [serving benchmarks](https://docs.vllm.ai/projects/vllm-omni/en/latest/cli/bench/serve/),
 and [metrics](https://docs.vllm.ai/projects/vllm-omni/en/latest/contributing/metrics/).
 
+## Reuse existing measurements on follow-up
+
+Start with the original report and compare the measured revisions with the
+current change. A new SHA alone does not require new evidence, a replacement
+report or a benchmark rerun. Assess each claim separately.
+
+1. Trace the delta through the measured path and its dependencies. Check
+   inputs, baseline, configuration, hardware assumptions and measurement
+   method. Cite the original run and explain why the result still applies.
+2. Keep existing results when impact is immaterial. Examples include edits
+   to comments, tests outside the benchmark harness and unrelated runtime
+   branches. A setup-only change may affect startup yet leave steady-state
+   throughput intact. Recheck current CI and affected functional tests
+   separately.
+3. If impact is unclear, inspect the relevant caller or ask a focused
+   question first. Ask for a targeted rerun only when you can name the
+   changed behavior, affected metric and reason the earlier comparison no
+   longer holds. A one-line precision change can invalidate a quality claim.
+   For inaccessible links request access to the original records.
+
 ## Comparable A/B contract
 
-Compare frozen base and head for an existing path. For a new model absent from
+For a new measurement, compare frozen base and head for an existing path. For a new model absent from
 base, compare head with a pinned canonical reference implementation. Use the same:
 
 - hardware, driver, software versions, model/checkpoint, and dependencies;
@@ -73,7 +93,7 @@ representative cases, and list untested combinations.
 Give the reviewer access to the actual artifacts through attachments or stable
 links. Open the media or response and confirm its run identity. Hashes, metric
 summaries, and screenshots can supplement the required files. A required artifact that is missing,
-inaccessible or tied to the wrong run or revision triggers the zero-score rule in
+inaccessible or tied to a non-equivalent run triggers the zero-score rule in
 [review-score.md](review-score.md#hard-scoring-requirements).
 
 ## E2e stage-attribution table
