@@ -177,7 +177,7 @@ class VDNAttentionBackend(FlashAttentionBackend):
 
     supports_paged_kv: bool = False
     supports_piecewise_spans: bool = False
-    supported_platforms = ("cuda", "xpu")
+    supported_platforms = ("cuda", "xpu", "npu")
 
     @classmethod
     def supports_multi_doc_packed_varlen(cls, kv_cache_dtype: str | None = None) -> bool:
@@ -186,6 +186,8 @@ class VDNAttentionBackend(FlashAttentionBackend):
 
     @classmethod
     def validate_available(cls) -> None:
+        if current_omni_platform.is_npu():
+            return
         if current_omni_platform.is_xpu():
             # The window is exact dense attention; SDPA is always available on
             # XPU, while vLLM XPU FlashAttention is preferred when present.
@@ -210,6 +212,12 @@ class VDNAttentionBackend(FlashAttentionBackend):
 
 
 class VDNAttentionImpl(FlashAttentionImpl):
+    _supported_kv_cache_dtypes = {
+        platform: dtypes
+        for platform, dtypes in FlashAttentionImpl._supported_kv_cache_dtypes.items()
+        if platform != "npu"
+    }
+
     def __init__(
         self,
         num_heads: int,
@@ -315,3 +323,30 @@ class VDNAttentionImpl(FlashAttentionImpl):
         if window is None:
             return self._dense_xpu(query, key, value, attn_metadata)
         return self._forward_window(query, key, value, window, self._dense_window_xpu)
+
+    def forward_npu(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AttentionMetadata | None = None,
+    ) -> torch.Tensor:
+        window = attn_metadata.extra.get("vdn_window") if attn_metadata is not None else None
+        if window is None or attn_metadata is None:
+            return super().forward_npu(query, key, value, attn_metadata)
+        if (
+            self.causal
+            or attn_metadata.attn_mask is not None
+            or attn_metadata.full_attn_spans is not None
+            or attn_metadata.extra.get("kv_cache_dtype") not in (None, "auto", "float")
+            or attn_metadata.extra.get("valid_kv_length", window.used) != window.used
+            or query.shape != key.shape
+            or query.shape != value.shape
+            or any(t.dtype != torch.bfloat16 or t.device != query.device for t in (query, key, value))
+        ):
+            raise ValueError("VDNH3_ATTN on NPU requires a non-causal VDN window with matching BF16 packed Q/K/V")
+
+        def attend(q, k, v):
+            return self._npu_fusion_attention(q, k, v, atten_mask=None, sparse_mode=0, softmax_scale=self.softmax_scale)
+
+        return self._forward_window(query, key, value, window, attend)

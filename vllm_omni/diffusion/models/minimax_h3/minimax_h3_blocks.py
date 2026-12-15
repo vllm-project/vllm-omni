@@ -138,6 +138,11 @@ def _vdn_requires_vdnh3_candidate(record: ScheduleCandidate) -> str | None:
     )
 
 
+def _is_attention_layer(module: nn.Module) -> bool:
+    """A ``MiniMaxH3Attention``, or the MindIE-SD VDN layer that replaces one at ``blocks[i].attn``."""
+    return isinstance(module, MiniMaxH3Attention) or getattr(module, "h3_attention", False)
+
+
 @dataclass
 class MiniMaxH3DiTArchConfig:
     num_layers: int = 50

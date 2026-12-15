@@ -204,6 +204,29 @@ def test_vdn_checkpoint_allows_dlo_with_the_fused_loader(tmp_path):
     ckpt.check_serving_contract(partition="fl2va", od_config=od_config)
 
 
+@pytest.mark.parametrize(
+    ("setting", "value", "reason"),
+    [
+        ("dtype", torch.float16, "BF16"),
+        ("quantization_config", "fp8", "BF16"),
+        ("kv_isolate", True, "complete conditioning"),
+        ("kv_offload_config", {}, "complete conditioning"),
+    ],
+)
+def test_vdn_ascend_rejects_incompatible_settings(tmp_path, monkeypatch, setting, value, reason):
+    _write_artifact(tmp_path)
+    ckpt = VDNCheckpoint.from_path(tmp_path, head_dim=4)
+    config = OmniDiffusionConfig(
+        diffusion_attention_config=AttentionConfig(default=AttentionSpec(backend="VDNH3_ATTN")),
+        dtype=torch.bfloat16,
+    )
+    monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: True)
+    ckpt.check_serving_contract(partition="fl2va", od_config=config)
+    setattr(config, setting, value)
+    with pytest.raises(ValueError, match=reason):
+        ckpt.check_serving_contract(partition="fl2va", od_config=config)
+
+
 def test_vdn_checkpoint_rejects_dlo_allgather(tmp_path):
     _write_artifact(tmp_path)
     ckpt = VDNCheckpoint.from_path(tmp_path, head_dim=4)

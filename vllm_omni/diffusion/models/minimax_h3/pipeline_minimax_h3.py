@@ -193,8 +193,8 @@ from .lora import (
     parse_pika_turbo_filename,
 )
 from .minimax_h3_blocks import (
-    MiniMaxH3Attention,
     _attention_isolates_packed_requests,
+    _is_attention_layer,
 )
 from .minimax_h3_transformer import MiniMaxH3DiTModel
 from .npu.lora import (
@@ -239,7 +239,7 @@ from .vae import (
 )
 from .vae_mxfp8 import supports_h3_vae_mxfp8_cpu_load
 from .variant import BASE_H3, FASTH3_PREVIEW, H3Variant, control_task
-from .vdnh3 import VDNCheckpoint
+from .vdnh3 import VDNCheckpoint, resolve_vdn_mindiesd
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.worker.input_batch import InputBatch
@@ -1601,10 +1601,11 @@ class MiniMaxH3Pipeline(
             self.transformers_ref._quantization_lora_error = h3_quantization_lora_error(ref_quant_config)
 
         self._vdn = VDNCheckpoint.from_od_config(od_config, self.transformer)
+        vdn_sdk = resolve_vdn_mindiesd(od_config, self._vdn, self.transformer)
         if self._vdn is not None:
             self._vdn.check_serving_contract(partition=self.partition, od_config=od_config)
             # The hybrid modules must exist before the branch tensors stream in.
-            self.transformer.enable_vdn(self._vdn.config)
+            self.transformer.enable_vdn(self._vdn.config, sdk=vdn_sdk)
         if self._vdn is None and not modular:
             self._regenerate = resolve_regenerate_adapter(od_config, self.transformer)
         if self._regenerate is not None:
@@ -5190,7 +5191,7 @@ class MiniMaxH3Pipeline(
         cu_seqlens outright — either would silently attend across request
         boundaries.
         """
-        attentions = [module for module in transformer.modules() if isinstance(module, MiniMaxH3Attention)]
+        attentions = [module for module in transformer.modules() if _is_attention_layer(module)]
         if not attentions:
             return False
         # Each layer is checked against the backend it runs under the published progress: inside a

@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import sys
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -120,3 +123,45 @@ def test_vdn_forward_xpu_without_window_delegates(monkeypatch):
     monkeypatch.setattr(impl, "_dense_xpu", lambda q, k, v, metadata: expected)
 
     assert impl.forward_xpu(q, q, q, AttentionMetadata()) is expected
+
+
+@pytest.mark.parametrize("frames", [6, 21])
+def test_flash_npu_uses_only_valid_window_keys(monkeypatch, frames):
+    from vllm_omni.diffusion.attention.backends import vdnh3_attn
+
+    monkeypatch.setattr(vdnh3_attn.current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setenv("MINDIE_SD_FA_TYPE", "ascend_laser_attention")
+    lengths = []
+
+    def fusion(q, k, v, **kw):
+        assert kw["input_layout"] == "BSND"
+        assert kw["head_num"] == 2 and kw["scale"] == 0.125
+        assert kw["sparse_mode"] == 0 and kw["atten_mask"] is None and kw["keep_prob"] == 1.0
+        assert all(t.is_contiguous() and t.dtype == torch.bfloat16 for t in (q, k, v))
+        lengths.append((q.shape[1], k.shape[1]))
+        return (
+            F.scaled_dot_product_attention(*(t.transpose(1, 2).float() for t in (q, k, v)), scale=0.125)
+            .transpose(1, 2)
+            .bfloat16(),
+        )
+
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_fusion_attention=fusion))
+    impl = VDNAttentionImpl(num_heads=2, head_size=128, softmax_scale=0.125)
+    window = VDNLayout(7 + frames * 2, 2, 5, frames, 1, 2, 5, 1)
+    q, k, v = [torch.randn(1, window.used + 3, 2, 128).bfloat16() for _ in range(3)]
+    actual = impl.forward(q, k, v, AttentionMetadata(extra={"vdn_window": window}))
+    expected = (
+        F.scaled_dot_product_attention(
+            *(t[:, : window.used].transpose(1, 2).float() for t in (q, k, v)),
+            attn_mask=_dense_mask(window),
+            scale=0.125,
+        )
+        .transpose(1, 2)
+        .bfloat16()
+    )
+    torch.testing.assert_close(actual[:, : window.used], expected)
+    assert not actual[:, window.used :].count_nonzero()
+    if frames == 6:
+        assert lengths == [(window.used, window.used)]
+    else:
+        assert any(sq != skv and skv < window.used for sq, skv in lengths)
