@@ -50,6 +50,13 @@ def test_parse_observation_reads_openpi_libero_keys():
         ({"observation/state": np.zeros(7)}, "8 values"),
         ({"observation/image": np.zeros((16, 16, 3), dtype=np.float32)}, "uint8"),
         ({"observation/wrist_image": np.zeros((16, 16), dtype=np.uint8)}, "uint8"),
+        ({"observation/image": np.zeros((0, 16, 3), dtype=np.uint8)}, "positive height and width"),
+        ({"observation/wrist_image": np.zeros((16, 0, 3), dtype=np.uint8)}, "positive height and width"),
+        ({"observation/state": np.array([0, 1, 2, np.nan, 4, 5, 6, 7])}, "finite"),
+        ({"observation/state": np.array([0, 1, 2, 3, np.inf, 5, 6, 7])}, "finite"),
+        ({"observation/state": np.array([0, 1, 2, 3, 4, -np.inf, 6, 7])}, "finite"),
+        # Finite in float64 but overflows the float32 the policy uses.
+        ({"observation/state": np.array([0, 1, 2, 3, 4, 5, 6, 1e300])}, "finite"),
         ({"task_suite": 3}, "string"),
     ],
 )

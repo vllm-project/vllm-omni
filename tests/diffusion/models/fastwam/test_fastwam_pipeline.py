@@ -165,10 +165,19 @@ def test_dummy_request_warms_up(tiny_assets, warmup):
         (["not", "a", "dict"], "must be a dict"),
         (_robot_obs(prompt=""), "prompt"),
         (_robot_obs(task_suite="libero_goal"), "Unknown task_suite"),
+        (_robot_obs(**{"observation/state": np.full(8, np.inf)}), "finite"),
+        (_robot_obs(**{"observation/state": np.full(8, np.nan)}), "finite"),
+        (_robot_obs(**{"observation/image": np.zeros((0, 0, 3), dtype=np.uint8)}), "positive height and width"),
     ],
 )
-def test_bad_requests_return_errors(tiny_assets, robot_obs, match):
+def test_bad_requests_return_errors(tiny_assets, monkeypatch, robot_obs, match):
     pipeline = _pipeline(tiny_assets)
+
+    def infer(*args, **kwargs):
+        raise AssertionError("an invalid observation reached policy inference")
+
+    # Every rejected request must stop before the policy runs.
+    monkeypatch.setattr(pipeline.policy, "infer", infer)
     if robot_obs is None:
         request = _request(None)
     else:
