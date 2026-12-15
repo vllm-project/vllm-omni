@@ -4,8 +4,9 @@
 
 [`GensPI/Vidu-S3`](https://modelscope.cn/models/GensPI/Vidu-S3) provides
 Avatar for audio-driven character video and Editing for reference-guided
-editing of a source video. The [910C profile](#offline-avatar-on-910c) covers
-offline Avatar. The following 910B4 profiles use four Ascend 910B4 devices
+editing of a source video. Both tasks run offline with Mini and Pro on
+910B4 and [910C (A3)](#offline-inference-on-910c).
+The following 910B4 profiles use four Ascend 910B4 devices
 with 32 GiB each and run one offline request at a time through `Omni`.
 
 | Variants | Backbone | Parallelism | T5Gemma text encoder |
@@ -140,33 +141,59 @@ H.264 frames at 24 fps, or about 1.04 seconds of video.
 These runs cover short offline generation. Longer clips and real-time
 interaction require separate validation.
 
-## Offline Avatar on 910C
+## Offline inference on 910C
 
-On the tested A3 host, each physical card exposes two logical devices.
-Check the device name with `torch_npu.npu.get_device_name(0)`.
-The offline Avatar Mini fast path recognizes `Ascend910_9382`. It uses the same
-BF16 activation and quantized weight kernels as the 910B4 path below.
-Other A3 device names retain their previous behavior. The acceleration
-switch does not apply to Editing or real-time sessions.
-On this A3 host, oneDNN dilated CPU convolutions in the DAC audio encoder
-could produce non-finite values even on silence. CPU DAC encoding uses
-native PyTorch convolutions on this SKU and restores the process-wide
-backend setting when encoding finishes. The tests ran one request at a time
-per engine.
-
-The 910C tests used 64 GiB per logical device, the
-`v0.35.0rc1-a3` vLLM-Omni image, PyTorch 2.13.0 and TorchNPU 2.13.0.post1.
+On the tested A3 host, each physical card exposes two 64 GiB logical NPUs.
+`torch_npu.npu.get_device_name(0)` reported `Ascend910_9382`.
+The tests used the `v0.35.0rc1-a3` vLLM-Omni image, PyTorch 2.13.0 and
+TorchNPU 2.13.0.post1, with one request at a time per engine.
 Keep the image's CANN Python paths when running from a source checkout.
-Use the local snapshot and generation example above with `task = "avatar"`.
-For Mini, expose one logical device, set `size = "mini"`, keep
-`text_encoder_device="cpu"` and use `parallelism = {"ulysses_degree": 1}`.
-For two or four logical devices, set the degree to the number exposed.
-For Pro, expose four logical devices, set `size = "pro"` and keep
-`tensor_parallel_size=4`. Pro retains the original W4A8 path on this device.
+
+In the [generation example](#generate-a-video), choose the task and size,
+then expose the corresponding logical NPUs. For Mini, set `ulysses_degree`
+to the number of logical NPUs exposed and keep `text_encoder_device="cpu"`.
+Pro uses four logical NPUs across two physical cards.
+
+| Task | Size | Tested logical NPUs | Parallelism |
+| --- | --- | --- | --- |
+| `avatar` | `mini` | 1, 2 or 4 | Ulysses |
+| `editing` | `mini` | 1 or 4 | Ulysses |
+| `avatar` or `editing` | `pro` | 4 | `tensor_parallel_size=4` |
+
 The tests used no `ascend_g16` cache. Set `OMP_NUM_THREADS=4` and
 `VLLM_WORKER_MULTIPROC_METHOD=spawn`. For long requests set
 `VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=3600` before starting the engine.
-The 241-frame Pro run exceeded the default 600-second timeout.
+The 241-frame Avatar Pro run exceeded the default 600-second timeout.
+
+### Offline Editing on 910C
+
+Set `task = "editing"` and use the example prompt, seed 42, 25 frames and
+the `384` preset. Use the [official Editing assets](https://github.com/shengshu-ai/Vidu-S3/tree/c03189aacaf4aed85d3cb26ef35ddae150c3086f/assets)
+in the order referenced by the prompt.
+
+```python
+media = {
+    "video_path": "editing_example_source.mp4",
+    "reference_image_paths": ["editing_example_subject.webp", "editing_example_background.png"],
+}
+```
+
+Editing uses the existing INT8 Mini and W4A8 Pro paths. In all three
+configurations above, the [output checks](#verify-the-output) confirmed
+25 H.264 frames at 24 fps with no audio track. For this 782 × 1174 source,
+the pipeline rounds each scaled dimension down to a multiple of 16 and
+the refiner doubles the resulting 304 × 464 canvas to 608 × 928.
+Inspect the frames for the reference character and beach background.
+
+### Offline Avatar on 910C
+
+Set `task = "avatar"`. Only offline Avatar Mini on `Ascend910_9382` uses
+the 910B4 acceleration path on A3. Pro retains the existing W4A8 path.
+Other A3 device names retain their previous behavior.
+On this A3 host, oneDNN dilated CPU convolutions in the DAC audio encoder
+could produce non-finite values even on silence. CPU DAC encoding uses
+native PyTorch convolutions on this SKU and restores the process-wide
+backend setting when encoding finishes.
 
 With the [official example assets](https://github.com/shengshu-ai/Vidu-S3/tree/main/assets)
 (`avatar_example_image.png` and `avatar_example_audio.wav`), the plain prompt
@@ -177,6 +204,7 @@ with 48 kHz AAC audio. The accelerated kernels can change the output.
 | --- | --- | --- | --- | --- |
 | Mini | 1 | `384` | 25 | 576 × 1024 |
 | Mini | 1, 2 or 4 | `512` | 241 | 768 × 1376 |
+| Pro | 4 | `384` | 25 | 576 × 1024 |
 | Pro | 4 | `512` | 241 | 768 × 1376 |
 
 Check the full video for black frames in addition to verifying the frame
