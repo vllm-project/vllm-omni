@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 from numpy.typing import NDArray
 from tokenizers import Tokenizer
+from vllm.config import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
 from vllm.multimodal.media import MediaConnector
@@ -59,6 +60,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.config import (
     COLOCATED_NPU_DUPLEX_KEY,
     COLOCATED_NPU_DUPLEX_PLACEMENT_KEY,
     MiniCPMODuplexPlacement,
+    supports_colocated_npu_duplex_preparation,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.capabilities import (
     minicpmo45_native_capabilities,
@@ -130,6 +132,7 @@ PRIVATE_RUNTIME_CONFIG_KEYS = frozenset(
         "duplex_scheduler_token_id",
         "duplex_listen_prob_scale",
         "duplex_listen_top_k",
+        "duplex_keep_listen_on_speech",
         TOKENIZER_KEY,
         "duplex_vision_tile_pixels",
         "duplex_first_append_context_tokens",
@@ -311,6 +314,25 @@ def _duplex_listen_knobs(extra_body: object) -> tuple[float, int | None]:
             )
         top_k = int(top_k_raw)
     return scale, top_k
+
+
+def _allow_speech_interruption(extra_body: object) -> bool:
+    """Whether the session opted in to speech-gated listen yielding.
+
+    Read from the bare ``allow_speech_interruption`` key of ``extra_body``.
+    Only ``bool`` (and ``None`` / absent, meaning ``False``) is accepted; any
+    other type fails at session creation.
+    """
+    if not isinstance(extra_body, dict):
+        return False
+    raw = extra_body.get("allow_speech_interruption")
+    if raw is None:
+        return False
+    if not isinstance(raw, bool):
+        raise MiniCPMO45ClientRuntimeConfigError(
+            "allow_speech_interruption must be a boolean", code="invalid_allow_speech_interruption"
+        )
+    return raw
 
 
 def build_duplex_data_plane_prompt(
@@ -968,7 +990,13 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             return None
         # A marked control is its own append. A length-capped predecessor can
         # leave TURN_EOS immediately before this LISTEN in cumulative output.
-        if not interruption and MiniCPMO45DuplexPolicy.speech_unit_closed_by_listen(unit_ids, special_token_ids):
+        if not interruption and (
+            MiniCPMO45DuplexPolicy.speech_unit_closed_by_listen(unit_ids, special_token_ids)
+            or (
+                _coerce_int(output_metadata.get("duplex_speech_yield")) == 1
+                and MiniCPMO45DuplexPolicy.listen_unit_carries_speech(unit_ids, special_token_ids)
+            )
+        ):
             # The unit's final speech and <|turn_eos|> must reach the Talker,
             # or the response never ends.
             return None
@@ -1057,8 +1085,31 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         thinker.runtime_config.additional_config = extra or None
         if reason is None:
             logger.info("MiniCPM-o duplex preparation eligible on device %s; the Thinker checks for 910B1", device)
+            self._configure_colocated_thinker_graphs(thinker, int(device))
         else:
             logger.info("MiniCPM-o duplex preparation disabled: %s", reason)
+
+    @staticmethod
+    def _configure_colocated_thinker_graphs(thinker: StageConfigType, device: int) -> None:
+        compilation = thinker.compilation_config
+        if (
+            thinker.model_config.enforce_eager
+            or thinker.compilation_config_overridden
+            or compilation is None
+            or compilation.cudagraph_mode is not CUDAGraphMode.FULL_DECODE_ONLY
+            or compilation.prefill_cudagraph_capture_token_sizes is not None
+            or compilation.max_prefill_cudagraph_capture_tokens is not None
+            or not supports_colocated_npu_duplex_preparation(device)
+        ):
+            return
+        compilation = deepcopy(compilation)
+        compilation.cudagraph_mode = CUDAGraphMode.FULL
+        compilation.prefill_cudagraph_capture_token_sizes = [80, 96, 160, 240, 320, 400]
+        thinker.compilation_config = compilation
+        logger.info(
+            "MiniCPM-o single-card Duplex Thinker: FULL graphs with prefill buckets %s",
+            compilation.prefill_cudagraph_capture_token_sizes,
+        )
 
     def validate_client_extra_body(self, extra_body: object) -> None:
         reject_private_runtime_keys(
@@ -1100,6 +1151,7 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         # 0 spells "absent" so the prompt builder's tolerant read maps it back
         # to the disabled knob.
         runtime_config["duplex_listen_top_k"] = listen_top_k if listen_top_k is not None else 0
+        runtime_config["duplex_keep_listen_on_speech"] = _allow_speech_interruption(extra_body)
 
         ref_audio = config.ref_audio
         extra_ref_audio = extra_body.get("ref_audio")
@@ -1194,6 +1246,13 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             runtime_config.get("duplex_listen_top_k"),
             message="listen decision knobs cannot be changed after the session is created",
             code="listen_knobs_update_unsupported",
+            error_cls=MiniCPMO45ClientRuntimeConfigError,
+        )
+        reject_changed_runtime_value(
+            _allow_speech_interruption(extra_body),
+            runtime_config.get("duplex_keep_listen_on_speech", False),
+            message="allow_speech_interruption cannot be changed after the session is created",
+            code="allow_speech_interruption_update_unsupported",
             error_cls=MiniCPMO45ClientRuntimeConfigError,
         )
         stage_max_tokens = runtime_config.get("duplex_stage_max_tokens")

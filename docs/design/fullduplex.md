@@ -40,6 +40,11 @@ turn-based stack free of duplex code, and exposes the same session to three
 consumers: the OpenAI Realtime WebSocket route, the in-process Python API and
 the model plugins.
 
+Frame-locked plugins may declare `input_audio_channels` when their engine-side
+PCM is interleaved multi-channel audio. The input clock counts scalar samples
+per channel, while the model's append buffer validates complete channel frames;
+the default remains mono for existing speech plugins.
+
 ## Runtime process placement
 
 The optional process runtime isolates the orchestrator from the frontend GIL
@@ -1742,12 +1747,32 @@ Opening a forced response permits the model to speak or listen. Its initial
 listen decision is preserved and closes the response without audio; only an
 already-speaking turn uses the normal listen-to-TTS continuation rewrite.
 
+By default an open turn keeps that continuation rewrite. A MiniCPM-o session may
+opt in to model-driven yielding with
+`extra_body={"allow_speech_interruption": true}` (default `false`): a sampled
+`<|listen|>` on a unit that carries the user's speech (`is_speech`) is then kept,
+ends the turn and, in automatic-response sessions, closes the active response
+instead of scheduling another continuation, after any speech the unit still
+carries has drained, whether or not the unit also holds an earlier
+`<|turn_eos|>`; an engine-forced listen never
+does. Silent units, including the engine's silence continuations, keep the
+rewrite. This is the yield path for
+`overlap_policy: "listen_only"` sessions and RL rollouts where user speech streams
+into Stage 0 mid-turn. It is distinct from Sage-Interaction's
+`duplex_allow_speech_interruption`, which keeps the listen unconditionally. The
+opt-in is fixed when the session opens; a `session.update` that changes it is
+rejected with `allow_speech_interruption_update_unsupported`.
+
 `<|turn_eos|>` does not terminate the input unit. The Thinker continues until
 a chunk terminator, and the Talker receives all forwarded tokens and their
 hidden states before that boundary, including any text after an intermediate
 EOS. Such text or a later speak decision reopens the turn. The bridge and
 Talker therefore report `turn_end` only when the final condition token is
-`<|turn_eos|>`, not merely when EOS occurs somewhere in the unit. For example,
+`<|turn_eos|>`, or when the unit ends in a kept `<|listen|>` flagged
+`duplex_speech_yield` by an opted-in session, not merely when EOS occurs
+somewhere in the unit. A yielding unit that still carries speech is always
+handed to the Talker, with or without an earlier `<|turn_eos|>`, and the
+response closes after it drains. For example,
 `<|speak|><|turn_eos|><|speak|>green<|chunk_eos|>` delivers `green` and keeps the
 response open. Async lookahead after the actual chunk terminator is excluded.
 
@@ -1797,6 +1822,11 @@ An unfinished prefetch falls back to ordinary frame preparation.
 The frame path qualifies BF16 preprocessing per layout against the checkpoint processor.
 The same deployment encodes compatible, ready audio units in pairs through Whisper SDPA.
 It keeps each session's native KV cache so a unit can go back to the single-session path at any time.
+
+The stock Thinker profile on this 910B1 placement uses FULL graphs and prefill
+buckets of 80, 96, 160, 240, 320 and 400 tokens. Explicit CLI compilation
+overrides, eager execution, custom prefill buckets, and turn deployments keep
+their resolved graph settings.
 
 Entirely zero PCM windows use the guarded log-mel shortcut, with
 nonzero windows still processed by the checkpoint. The Thinker can pass prompt
