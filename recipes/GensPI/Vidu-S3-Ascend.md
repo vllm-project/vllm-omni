@@ -293,3 +293,8 @@ audio, and prompt. Set `num_frames=241`, `seed=42`, and
 `backbone_resolution="512"`. Time `omni.generate` after engine startup and
 validate the completed MP4 with both commands above. The resulting
 768 × 1376 video has 241 frames at 24 fps and 48 kHz AAC.
+
+## Streaming on Ascend 950DT (A5)
+
+For Avatar and Editing over WebSocket, see the
+[Ascend 950DT streaming recipe](./Vidu-S3-NPU-950DT.md).
