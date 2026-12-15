@@ -384,10 +384,17 @@ def build_avatar_audio(
     n_chunks = body.shape[-1] // CHUNK_SAMPLES
     boundaries = range(0, n_chunks * CHUNK_TOKENS + 1, CHUNK_TOKENS)
 
-    latents = torch.cat(
-        [audio_vae.encode(head), encode_audio_chunks(audio_vae, body, boundaries, overlap_tokens=5)],
-        dim=2,
-    )  # [1, 64, 8 + 25*N]
+    if audio_vae.device.type == "npu":
+        from vllm_omni.platforms.npu.models.vidu_s3 import dac_conv_precision
+
+        conv_context = dac_conv_precision(audio_vae.device)
+    else:
+        conv_context = nullcontext()
+    with conv_context:
+        latents = torch.cat(
+            [audio_vae.encode(head), encode_audio_chunks(audio_vae, body, boundaries, overlap_tokens=5)],
+            dim=2,
+        )
 
     speech = wav2vec(torch.cat([head, body], dim=-1)).transpose(1, 2)
     # [1, 768, 8 + 25*N]

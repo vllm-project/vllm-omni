@@ -478,6 +478,28 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             torch.accelerator.synchronize()
             torch.accelerator.empty_cache()
 
+    def _avatar_dac_device(self) -> torch.device:
+        """Place DAC with the conditioning encoder or stage it from CPU."""
+        if self.device.type == "npu":
+            from vllm_omni.platforms.npu import is_a5
+
+            if self.ascend_avatar_fast or is_a5(self.device):
+                return self.text_encoder_device
+        if is_gpu_device(self.text_encoder_device) and not same_device(self.text_encoder_device, self.device):
+            return self.text_encoder_device
+        return torch.device("cpu")
+
+    def _load_avatar_dac(self) -> DacAudioVAE:
+        path = self.model_root / "audio_vae"
+        device = self._avatar_dac_device()
+        try:
+            return DacAudioVAE(path, device=device)
+        except RuntimeError as exc:
+            if not _a5_dac_oom(device, exc):
+                raise
+            logger.warning("Vidu S3 ran out of memory loading DAC on %s, loading on CPU", device)
+        return DacAudioVAE(path, device=torch.device("cpu"))
+
     def ensure_loaded(self) -> None:
         """Build the conditioning encoders (idempotent).
 
@@ -511,13 +533,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         # ── audio components (Avatar only) ────────────────────────────────────
         if self.task == "avatar" and conditioning_rank:
-            if self.ascend_avatar_fast or (
-                is_gpu_device(self.text_encoder_device) and not same_device(self.text_encoder_device, self.device)
-            ):
-                audio_device = self.text_encoder_device
-            else:
-                audio_device = torch.device("cpu")
-            self.audio_vae = DacAudioVAE(self.model_root / "audio_vae", device=audio_device)
+            self.audio_vae = self._load_avatar_dac()
             local_w2v = self.model_root / "local" / "wav2vec"
             w2v_path = str(local_w2v) if local_w2v.is_dir() else HF_WAV2VEC
             self.speech_encoder = Wav2Vec2Encoder(w2v_path, device=self.device)
@@ -834,6 +850,17 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         with self._audio_stage_lock:
             dac = self.audio_vae
+            if dac is not None and dac.device.type == "npu":
+                try:
+                    return encode()
+                except RuntimeError as exc:
+                    if not _a5_dac_oom(dac.device, exc):
+                        raise
+                    logger.warning("Vidu S3 ran out of memory on %s, retrying with DAC on CPU", dac.device)
+                cpu = torch.device("cpu")
+                dac.to(cpu)
+                dac.device = cpu
+                return encode()
             if dac is None or dac.device.type != "cpu" or not is_gpu_device(self.device):
                 return encode()
 
@@ -1272,6 +1299,14 @@ DAC_WORKING_BYTES = 1 << 30
 def out_of_memory(error: BaseException) -> bool:
     """Whether *error* reports an exhausted device, as its own type or in a backend's message."""
     return isinstance(error, torch.OutOfMemoryError) or "out of memory" in str(error).lower()
+
+
+def _a5_dac_oom(device: torch.device, error: RuntimeError) -> bool:
+    if device.type != "npu" or not out_of_memory(error):
+        return False
+    from vllm_omni.platforms.npu import is_a5
+
+    return is_a5(device)
 
 
 def models_fit_resident(
