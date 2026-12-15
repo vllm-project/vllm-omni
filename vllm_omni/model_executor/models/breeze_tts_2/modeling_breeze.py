@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any, TypedDict, cast
+from typing import Any, TypedDict, cast
 
 import torch
 import torch.nn.functional as F
@@ -29,9 +29,6 @@ from vllm_omni.model_executor.models.breeze_tts_2.text_encoder_graph import (
 )
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.worker_v2.warmup import is_warmup_request
-
-if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
 
 
 class BreezeSampling(TypedDict):
@@ -265,9 +262,7 @@ class BreezeForConditionalGeneration(nn.Module):
     ) -> torch.Tensor | IntermediateTensors:
         return self.model(None, positions, intermediate_tensors, inputs_embeds)
 
-    def compute_logits(
-        self, hidden_states: torch.Tensor, sampling_metadata: SamplingMetadata | None = None
-    ) -> torch.Tensor:
+    def compute_logits(self, hidden_states: torch.Tensor, sampling_metadata: Any = None) -> torch.Tensor:
         logits = hidden_states.new_full((hidden_states.shape[0], self.config.vocab_size), -torch.inf)
         if self._next_tokens is None:
             logits[:, 0] = 0

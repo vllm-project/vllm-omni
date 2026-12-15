@@ -37,7 +37,7 @@ path.
 from __future__ import annotations
 
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import Any, TypedDict
 
 import torch
 import torch.nn as nn
@@ -64,9 +64,6 @@ from vllm_omni.model_executor.models.higgs_audio_v2.configuration_higgs_audio_v2
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.worker_v2.omni_sampler import OmniSampler, OmniSamplingOutput, StandardSample
 from vllm_omni.worker_v2.warmup import is_warmup_request
-
-if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
 
 __all__ = [
     "HiggsAudioV2DecoderLayer",
@@ -1282,59 +1279,11 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
         rows = list(torch.split(packed, counts)) if counts else []
         return {"codes": {"audio": rows}}
 
-    def sample(
-        self,
-        logits: torch.Tensor,
-        sampling_metadata: SamplingMetadata | None,
-    ) -> SamplerOutput:
-        """Model-owned sampler with delay-pattern audio dispatch.
-
-        Each generation step the model emits one LM token. At audio positions
-        (where the previous LM token was ``audio_bos_token_id`` or
-        ``audio_token_id``), the same hidden state also drives the fused
-        ``audio_lm_head`` to produce ``[num_codebooks, codebook_size]``
-        per-codebook logits. We argmax those per-codebook, then APPLY THE
-        UPSTREAM DELAY PATTERN:
-
-          - For the first ``num_codebooks - 1`` audio steps, force codebooks
-            ``[num_delay + 1 :]`` to ``audio_stream_bos_id``; only codebooks
-            up to ``num_delay`` are real.
-          - When ``audio_stream_eos_id`` first appears in a codebook k, force
-            all earlier codebooks to ``eos`` too and start the trailing
-            ``num_codebooks - k - 1`` "ramp-down" steps where successive
-            codebooks also get ``eos``.
-          - When all 8 codebooks have ramped down, switch the LM next-token
-            from ``audio_token_id`` to ``audio_eos_token_id`` so the engine
-            sees a stop signal at the right place.
-
-        Per-request state (``num_delay``, ``num_remaining_delays``,
-        cumulative ``audio_out_ids: [num_codebooks, T_so_far]``) lives in
-        ``self._audio_state[req_id]``; ``embed_input_ids`` reads it on the
-        next step to substitute the audio-token embedding via
-        :meth:`embed_audio_codes`.
-        """
-        sampler = getattr(self, "_stock_sampler", None)
-        if sampler is None:
-            from vllm.v1.sample.sampler import Sampler
-
-            sampler = Sampler()
-            self._stock_sampler = sampler
-
-        # Bias the text-vocab logits so the LM stays on the audio path. This
-        # forces ``audio_token_id`` at audio positions; the delay-pattern
-        # logic below later overrides the LM token to ``audio_eos_token_id``
-        # when the ramp-down completes.
-        self._apply_audio_mode_bias(logits, sampling_metadata)
-        sampler_output = sampler(logits=logits, sampling_metadata=sampling_metadata)
-
-        hidden = getattr(self, "_last_logits_hidden", None)
-        return self._dispatch_audio_codes(sampler_output, hidden, sampling_metadata)
-
     def _dispatch_audio_codes(
         self,
         sampler_output: SamplerOutput,
         hidden: torch.Tensor | None,
-        sampling_metadata: SamplingMetadata | None,
+        sampling_metadata: Any,
         *,
         request_ids: list[str] | None = None,
     ) -> SamplerOutput:
@@ -1708,7 +1657,7 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
     def _apply_audio_mode_bias(
         self,
         logits: torch.Tensor,
-        sampling_metadata: SamplingMetadata | None,
+        sampling_metadata: Any,
         *,
         request_ids: list[str] | None = None,
         row_prev_tokens: list[int] | None = None,

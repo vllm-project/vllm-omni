@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -42,15 +41,6 @@ from .speaker_extractor import _resolve_speaker_embeddings
 
 if TYPE_CHECKING:
     pass
-
-
-class _ModelSampleAdapter(nn.Module):
-    def __init__(self, model: nn.Module):
-        super().__init__()
-        self.model = model
-
-    def forward(self, logits, sampling_metadata):
-        return self.model.sample(logits, sampling_metadata)
 
 
 class MingTTSForConditionalGeneration(nn.Module, SupportsPP, CustomProcessMixin):
@@ -96,16 +86,6 @@ class MingTTSForConditionalGeneration(nn.Module, SupportsPP, CustomProcessMixin)
             raise ValueError(f"Invalid Ming model_stage={self.model_stage}")
         self.make_empty_intermediate_tensors = getattr(self.model, "make_empty_intermediate_tensors", lambda: None)
 
-    @cached_property
-    def sampler(self):
-        from vllm.v1.sample.sampler import Sampler
-
-        if hasattr(self.model, "sample"):
-            return _ModelSampleAdapter(self.model)
-        if hasattr(self.model, "sampler"):
-            return self.model.sampler
-        return Sampler()
-
     def embed_input_ids(self, input_ids: torch.Tensor, **kwargs: Any) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids=input_ids, **kwargs)
 
@@ -114,9 +94,6 @@ class MingTTSForConditionalGeneration(nn.Module, SupportsPP, CustomProcessMixin)
 
     def compute_logits(self, hidden_states, sampling_metadata=None):
         return self.model.compute_logits(hidden_states, sampling_metadata=sampling_metadata)
-
-    def sample(self, logits, sampling_metadata):
-        return self.model.sample(logits, sampling_metadata) if hasattr(self.model, "sample") else None
 
     def on_requests_finished(self, finished_req_ids: set[str] | list[str]) -> None:
         on_finished = getattr(self.model, "on_requests_finished", None)
@@ -328,7 +305,6 @@ def _copy_runtime_controls(update: dict[str, Any], info_dict: dict[str, Any]) ->
 
 __all__ = [
     "MingTTSForConditionalGeneration",
-    "_ModelSampleAdapter",
     "_find_audio_placeholder_positions",
     "_find_speaker_placeholder_positions",
     "_initial_history",
