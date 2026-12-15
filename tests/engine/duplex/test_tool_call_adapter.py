@@ -12,6 +12,7 @@ show how a model responds to a notice; that needs a real checkpoint.
 from __future__ import annotations
 
 import json
+from uuid import uuid4
 
 import pytest
 
@@ -512,19 +513,39 @@ async def test_an_effective_cancel_is_reported_and_keeps_nemotron_queue_clean(mo
 
 
 @pytest.mark.asyncio
-async def test_keep_policy_admits_a_result_after_an_effective_cancel(monkeypatch):
-    async with open_nemotron_harness(monkeypatch, extra_body={"function_call_interrupt_policy": "keep"}) as h:
+async def test_keep_policy_retires_old_ack_and_admits_a_result_after_cancel(monkeypatch):
+    tools = [{"type": "function", "name": "lookup", "ack_messages": ["One moment."]}]
+    async with open_nemotron_harness(
+        monkeypatch,
+        extra_body={"function_call_interrupt_policy": "keep", "realtime_tools": tools},
+    ) as h:
         call_id = await prepare(h)
         epoch = h.session.epoch
+        runtime = h.session.runtime_config
+        assert runtime["nvc_outstanding_tool_calls"] == [call_id]
+        assert runtime["nvc_tool_ack_batches"]
 
         cancelled = await h.run(commands.CancelInput())
 
         assert h.session.epoch == epoch + 1
         assert wire(cancelled, "duplex.function_call.settled") == []
         assert h.runner.tool_calls.record(call_id).state is ToolCallState.PENDING
+        runtime = h.session.runtime_config
+        # The old epoch must not replay its ack phrase, but a kept call remains
+        # outstanding so ordinary sampling cannot answer before its result.
+        assert runtime["nvc_outstanding_tool_calls"] == [call_id]
+        assert runtime["nvc_tool_ack_batches"] == []
+        assert "nvc_tool_ack_batch" not in runtime
+
         result = await answer(h, call_id)
         assert error_codes(result) == []
         assert h.runner.tool_calls.record(call_id).state is ToolCallState.ACCEPTED
+        assert h.session.runtime_config["nvc_outstanding_tool_calls"] == []
+        assert len(batches(h)) == 1
+
+        replay = await answer(h, call_id, "different", id=f"item_{uuid4().hex}")
+        assert error_codes(replay) == ["invalid_function_call_output"]
+        assert len(batches(h)) == 1
 
 
 @pytest.mark.asyncio

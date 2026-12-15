@@ -29,13 +29,20 @@ from typing import TYPE_CHECKING, Any
 from vllm.logger import init_logger
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 
-from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexSessionConfig
+from vllm_omni.engine.duplex.config import (
+    FUNCTION_CALL_INTERRUPT_POLICY_KEY,
+    DuplexCapabilities,
+    DuplexSessionConfig,
+    resolve_function_call_policy,
+)
 from vllm_omni.engine.duplex.contracts import (
     DuplexAppendPlan,
     DuplexFence,
     DuplexOutputAction,
     DuplexOutputDecision,
+    ToolCallAbandonment,
     ToolCallAbandonReason,
+    abandoned_tool_call_notice,
 )
 from vllm_omni.engine.duplex.intermediate import build_duplex_append_prompt
 from vllm_omni.engine.duplex.plugin import (
@@ -681,6 +688,54 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
             )
         return self._queue_function_response(current, output, call_id)
 
+    def runtime_config_for_abandoned_tool_call(
+        self,
+        config: DuplexSessionConfig,
+        current: Mapping[str, object],
+        abandonment: ToolCallAbandonment,
+        *,
+        history_len: int,
+    ) -> dict[str, object] | None:
+        """Queue a terminal notice, but always retire the settled call.
+
+        A full function-response queue must not strand a call that the ledger
+        has already settled. If the notice cannot be queued, remove that call's
+        outstanding marker and on-hold speech while leaving other pending calls
+        and the existing response queue untouched.
+        """
+        if abandonment.reason not in self.abandoned_tool_call_reasons:
+            return None
+        origin = abandonment.origin
+        item: dict[str, object] = {
+            "type": "function_call_output",
+            "call_id": origin.call_id,
+            "output": abandoned_tool_call_notice(abandonment.reason),
+        }
+        if origin.name is not None:
+            item["name"] = origin.name
+        if origin.arguments is not None:
+            item["arguments"] = origin.arguments
+        try:
+            return self.runtime_config_for_function_output(config, current, item, history_len=history_len)
+        except DuplexRuntimeConfigError:
+            return self._retire_outstanding_call(current, origin.call_id)
+
+    def _retire_outstanding_call(self, current: Mapping[str, object], call_id: str) -> dict[str, object]:
+        """Remove one settled call's wait state without touching response batches."""
+        runtime = deepcopy(dict(current))
+        outstanding = runtime.get("nvc_outstanding_tool_calls")
+        calls = [call for call in outstanding if isinstance(call, str)] if isinstance(outstanding, list) else []
+        runtime["nvc_outstanding_tool_calls"] = [call for call in calls if call != call_id]
+        batches = runtime.get("nvc_tool_ack_batches")
+        if isinstance(batches, list):
+            runtime["nvc_tool_ack_batches"] = [
+                batch for batch in batches if not (isinstance(batch, dict) and batch.get("call_id") == call_id)
+            ]
+        prior_batch = runtime.get("nvc_tool_ack_batch")
+        if isinstance(prior_batch, dict) and prior_batch.get("call_id") == call_id:
+            runtime.pop("nvc_tool_ack_batch", None)
+        return runtime
+
     def _queue_function_response(self, current: Mapping[str, object], output: str, call_id: str) -> dict[str, object]:
         """Tokenize one function-channel response and queue it for a later frame."""
         tokenizer_ref = current.get("nvc_tokenizer_ref")
@@ -813,7 +868,9 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         batch). The next result is therefore contiguous, and the cancelled
         epoch's tokens are not speakable in the next one.
         """
-        del config
+        keep_pending_calls = (
+            resolve_function_call_policy(config.extra_body, FUNCTION_CALL_INTERRUPT_POLICY_KEY) == "keep"
+        )
         try:
             generation = int(current.get("nvc_function_response_generation", 0))
         except (TypeError, ValueError) as exc:
@@ -838,13 +895,21 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
                 runtime = deepcopy(dict(current))
                 runtime.pop("nvc_tool_ack_batch", None)
                 runtime.pop("nvc_tool_ack_batches", None)
-                runtime["nvc_outstanding_tool_calls"] = []
+                runtime["nvc_outstanding_tool_calls"] = (
+                    [call for call in current.get("nvc_outstanding_tool_calls", []) if isinstance(call, str)]
+                    if keep_pending_calls
+                    else []
+                )
                 return runtime
             return None
         runtime = deepcopy(dict(current))
         runtime["nvc_function_response_batches"] = []
         runtime["nvc_function_response_floor_generation"] = max(floor, generation)
-        runtime["nvc_outstanding_tool_calls"] = []
+        runtime["nvc_outstanding_tool_calls"] = (
+            [call for call in current.get("nvc_outstanding_tool_calls", []) if isinstance(call, str)]
+            if keep_pending_calls
+            else []
+        )
         runtime.pop("nvc_tool_ack_batch", None)
         runtime.pop("nvc_tool_ack_batches", None)
         return runtime

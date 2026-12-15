@@ -655,6 +655,10 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                 # A queued tool result is authoritative.  A fast tool may
                 # return while the fixed on-hold token tail is still draining.
                 sampled[row_idx] = pad_id
+            elif active:
+                # A new function-call span mutes this frame in the data plane.
+                # Preserve the ack queue so its unconsumed token is not lost.
+                sampled[row_idx] = pad_id
             else:
                 spoken_ack = False
                 if queue_valid:
@@ -667,7 +671,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                             sampled[row_idx] = queue.pop(0)
                             spoken_ack = True
                             break
-                if not spoken_ack and (active or (outstanding_valid and outstanding)):
+                if not spoken_ack and outstanding_valid and outstanding:
                     # Keep the text channel silent after an ack clip drains while
                     # a published call is still waiting for its client result.
                     sampled[row_idx] = pad_id

@@ -12,7 +12,13 @@ from typing import Any
 import pytest
 
 from vllm_omni.engine.duplex.config import DuplexSessionConfig
+from vllm_omni.engine.duplex.contracts import (
+    ToolCallAbandonment,
+    ToolCallAbandonReason,
+    ToolCallOrigin,
+)
 from vllm_omni.model_executor.models.nemotron_voicechat.duplex.plugin import (
+    _MAX_PENDING_FUNCTION_RESPONSE_BATCHES,
     _MIN_ACK_PAD_TOKENS,
     NemotronVoiceChatDuplexPlugin,
     _ack_token_sequence,
@@ -197,6 +203,62 @@ def test_sync_adopts_new_batches_without_replaying_adopted_ones() -> None:
     assert session["nvc_tool_ack_order"] == ["call_1", "call_2"]
 
 
+def _abandonment(reason: ToolCallAbandonReason) -> ToolCallAbandonment:
+    origin = ToolCallOrigin(
+        call_id="call_1",
+        epoch=1,
+        turn_id=2,
+        response_id="response_1",
+        item_id="item_1",
+        name="lookup",
+        arguments="{}",
+    )
+    return ToolCallAbandonment(origin, reason)
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [ToolCallAbandonReason.TIMEOUT, ToolCallAbandonReason.CLIENT_CANCELLED],
+)
+def test_full_queue_abandonment_retires_call_and_resumes_sampling(reason: ToolCallAbandonReason) -> None:
+    import torch
+
+    plugin = _plugin()
+    plugin._tokenizers = {"tok": (None, _Tokenizer())}
+    ack = {"generation": 1, "call_id": "call_1", "name": "lookup", "tokens": [101, 102]}
+    response_batches = [
+        {"generation": generation, "token_ids": [generation]}
+        for generation in range(1, _MAX_PENDING_FUNCTION_RESPONSE_BATCHES + 1)
+    ]
+    current = {
+        "nvc_tokenizer_ref": "tok",
+        "nvc_outstanding_tool_calls": ["call_1"],
+        "nvc_tool_ack_batches": [ack],
+        "nvc_tool_ack_batch": ack,
+        "nvc_function_response_generation": _MAX_PENDING_FUNCTION_RESPONSE_BATCHES,
+        "nvc_function_response_batches": response_batches,
+    }
+
+    updated = plugin.runtime_config_for_abandoned_tool_call(
+        DuplexSessionConfig(model="m"), current, _abandonment(reason), history_len=0
+    )
+    assert updated is not None
+    assert updated["nvc_outstanding_tool_calls"] == []
+    assert updated["nvc_tool_ack_batches"] == []
+    assert "nvc_tool_ack_batch" not in updated
+    assert updated["nvc_function_response_batches"] == response_batches
+
+    # The queue has drained in this model-owned state: no forced result, ack,
+    # or outstanding call remains, so ordinary sampling resumes.
+    session = _sampler_session(None, outstanding=[])
+    NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, updated)
+    model = _sampler_model(session)
+    logits = torch.zeros(1, 1000)
+    logits[0, 999] = 10.0
+    out = model.sample(logits, None)
+    assert int(out.sampled_token_ids[0, 0].item()) == 999
+
+
 def _sampler_model(session: dict[str, Any]):
     import torch
 
@@ -299,6 +361,35 @@ def test_result_reconciliation_removes_only_that_call_ack() -> None:
     assert session["nvc_tool_ack_queues"] == {"call_2": [3, 4]}
     assert session["nvc_tool_ack_order"] == ["call_2"]
     assert session["forced_function_token"] is not None
+
+
+def test_sampler_preserves_ack_on_active_function_frames() -> None:
+    import torch
+
+    session = _sampler_session({"call_1": [101, 102]}, active=False)
+    model = _sampler_model(session)
+    logits = torch.zeros(1, 1000)
+    logits[0, 999] = 10.0
+
+    # SOTC and an interior call frame are muted by the data plane. Their ack
+    # tokens must remain queued rather than being consumed invisibly.
+    for function_token in (20, 12):
+        model._nvc_function_sampling_tokens = torch.tensor([function_token], dtype=torch.int64)
+        out = model.sample(logits, None)
+        assert int(out.sampled_token_ids[0, 0].item()) == 12
+        assert session["nvc_tool_ack_queues"]["call_1"] == [101, 102]
+
+    # EOTC leaves the function span. Playback resumes with the first token that
+    # was not consumed on a muted frame.
+    model._nvc_function_sampling_tokens = torch.tensor([21], dtype=torch.int64)
+    out = model.sample(logits, None)
+    assert int(out.sampled_token_ids[0, 0].item()) == 101
+    assert session["nvc_tool_ack_queues"]["call_1"] == [102]
+
+    model._nvc_function_sampling_tokens = torch.tensor([12], dtype=torch.int64)
+    out = model.sample(logits, None)
+    assert int(out.sampled_token_ids[0, 0].item()) == 102
+    assert session["nvc_tool_ack_queues"]["call_1"] == []
 
 
 def test_sampler_prefers_a_forced_result_over_pending_ack() -> None:
