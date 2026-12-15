@@ -17,6 +17,9 @@ from vllm_omni.diffusion.models.taomate_h3.attention import TaoMateH3StreamingAt
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model, pytest.mark.diffusion]
 
+# Overlap is opt-in until a four-GPU end-to-end comparison qualifies it.
+_OPT_IN = {"rocm_h3_head_overlap": True}
+
 
 def _config(parallel: DiffusionParallelConfig, extra: dict[str, bool] | None = None) -> OmniDiffusionConfig:
     config = object.__new__(OmniDiffusionConfig)
@@ -28,14 +31,14 @@ def _config(parallel: DiffusionParallelConfig, extra: dict[str, bool] | None = N
 @pytest.mark.parametrize(
     ("hip", "degrees", "extra", "expected"),
     [
-        ("rocm", (4, 1, 1), {}, True),
+        ("rocm", (4, 1, 1), {}, False),
         ("rocm", (4, 1, 1), {"rocm_h3_head_overlap": False}, False),
-        ("rocm", (4, 1, 1), {"rocm_h3_head_overlap": True}, True),
-        ("rocm", (1, 1, 1), {}, False),
-        ("rocm", (2, 1, 1), {}, False),
-        ("rocm", (4, 2, 1), {}, False),
-        ("rocm", (4, 1, 2), {}, False),
-        (None, (4, 1, 1), {}, False),
+        ("rocm", (4, 1, 1), _OPT_IN, True),
+        ("rocm", (1, 1, 1), _OPT_IN, False),
+        ("rocm", (2, 1, 1), _OPT_IN, False),
+        ("rocm", (4, 2, 1), _OPT_IN, False),
+        ("rocm", (4, 1, 2), _OPT_IN, False),
+        (None, (4, 1, 1), _OPT_IN, False),
     ],
 )
 def test_auto_selection_depends_on_backend_and_topology(monkeypatch, hip, degrees, extra, expected):
@@ -51,7 +54,7 @@ def test_auto_selection_depends_on_backend_and_topology(monkeypatch, hip, degree
 def test_overlap_respects_explicit_transport_and_chunking(monkeypatch, backend, chunks, expected):
     monkeypatch.setattr(torch.version, "hip", "rocm")
     parallel = DiffusionParallelConfig(ulysses_degree=4, ulysses_a2a_backend=backend, ulysses_overlap_chunks=chunks)
-    assert _allow_rocm_head_overlap(_config(parallel)) is expected
+    assert _allow_rocm_head_overlap(_config(parallel, _OPT_IN)) is expected
 
 
 @pytest.mark.parametrize("attention_cls", [MiniMaxH3Attention, TaoMateH3StreamingAttention])
@@ -65,7 +68,7 @@ def test_constructor_excludes_streaming_attention_from_automatic_overlap(monkeyp
     monkeypatch.setattr(torch.version, "hip", "rocm")
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(h3.MiniMaxH3DiTModel, "_validate_tp_config", staticmethod(stop_before_weights))
-    config = _config(DiffusionParallelConfig(ulysses_degree=4, data_parallel_size=1))
+    config = _config(DiffusionParallelConfig(ulysses_degree=4, data_parallel_size=1), _OPT_IN)
     config.tf_model_config = {}
     model = object.__new__(h3.MiniMaxH3DiTModel)
     with pytest.raises(SelectionCompleteError):

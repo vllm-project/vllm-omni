@@ -755,7 +755,7 @@ class MiniMaxH3SPGather(nn.Module):
 
 
 def _allow_rocm_head_overlap(config: OmniDiffusionConfig) -> bool:
-    enabled = (getattr(config, "additional_config", None) or {}).get("rocm_h3_head_overlap", True)
+    enabled = (getattr(config, "additional_config", None) or {}).get("rocm_h3_head_overlap", False)
     if not isinstance(enabled, bool):
         raise ValueError("rocm_h3_head_overlap must be a boolean")
     parallel = config.parallel_config
