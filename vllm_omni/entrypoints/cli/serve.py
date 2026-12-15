@@ -16,7 +16,6 @@ import math
 import os
 import signal
 from collections.abc import Mapping
-from contextlib import ExitStack
 from types import FrameType
 from typing import TYPE_CHECKING, Any, cast
 
@@ -568,6 +567,15 @@ class OmniServeCommand(CLISubcommand):
             help="The timeout for initializing the stages.",
         )
         omni_config_group.add_argument(
+            "--parallel-stage-init",
+            action="store_true",
+            default=False,
+            help=(
+                "Initialize stages that share a GPU concurrently instead of one after another, "
+                "on GPUs dedicated to this deployment. See docs/configuration/gpu_memory_utilization.md."
+            ),
+        )
+        omni_config_group.add_argument(
             "--log-stats",
             action="store_true",
             help="Enable logging the stats.",
@@ -701,7 +709,8 @@ class OmniServeCommand(CLISubcommand):
             default=None,
             help=(
                 "HSDP checkpoint loading strategy: 'full' loads then shards; "
-                "'pre_sharded' shards meta parameters first and reads rank-local HF safetensors slices."
+                "'pre_sharded' reads rank-local checkpoint slices and supports block-local "
+                "postprocessing on opted-in models."
             ),
         )
         omni_config_group.add_argument(
@@ -726,9 +735,9 @@ class OmniServeCommand(CLISubcommand):
         )
         omni_config_group.add_argument(
             "--lora-application",
-            choices=["runtime", "merged"],
+            choices=["runtime", "merged", "startup-merge"],
             default=None,
-            help="Apply diffusion LoRA per request, or merge one global policy into dense weights.",
+            help=("Apply runtime LoRA, a merged policy, or fixed startup fusion before quantization."),
         )
         omni_config_group.add_argument(
             "--lora-scale",
@@ -1191,6 +1200,14 @@ class OmniServeCommand(CLISubcommand):
             help="Number of threads for parallel weight loading (default: 4).",
         )
 
+        omni_config_group.add_argument(
+            "--weight-backend",
+            "--weight_backend",
+            choices=["legacy"],
+            default=None,
+            help="Diffusion weight implementation (default: legacy).",
+        )
+
         # diffusion model offload parameters
         omni_config_group.add_argument(
             "--diffusion-offload-config",
@@ -1629,16 +1646,7 @@ def run_multi_api_server_omni(args: TrackingNamespace) -> None:
     stage_runtime = None
     api_server_manager = None
     engine_launch = None
-    startup_environment = ExitStack()
     try:
-        deploy_config = getattr(args, "deploy_config", None)
-        if deploy_config:
-            from vllm_omni.platforms import current_omni_platform
-
-            if current_omni_platform.is_npu():
-                from vllm_omni.model_executor.models.minicpmo_4_5.config import npu_prefill_startup_environment
-
-                startup_environment.enter_context(npu_prefill_startup_environment(deploy_config))
         stage_runtime = _build_multi_api_stage_runtime(args, num_api_servers)
         with stage_runtime.launch_stage_engines(num_api_servers) as engine_launch:
             args._omni_stage_client_configs = engine_launch.client_configs
@@ -1668,7 +1676,6 @@ def run_multi_api_server_omni(args: TrackingNamespace) -> None:
             if stage_runtime is not None:
                 stage_runtime.shutdown()
         finally:
-            startup_environment.close()
             sock.close()
             remove_api_server_shared_dir(shared_dir)
         if shutdown_requested:
@@ -1721,8 +1728,15 @@ def run_headless(args: TrackingNamespace) -> None:
     if worker_backend != "multi_process":
         raise ValueError("headless mode requires worker_backend=multi_process")
 
+    if bool(getattr(args, "parallel_stage_init", False)):
+        logger.warning(
+            "parallel_stage_init has no effect in single-stage mode (--stage-id, --headless): "
+            "this process launches one stage, which initializes under the serial device lock."
+        )
+
     # Filter down to a dict of things explicitly requested by the user
     args_dict = args.get_explicit_kwargs_dict()
+    args_dict.pop("parallel_stage_init", None)
 
     # ``--replica-id`` is deprecated and ignored — replica ids are
     # auto-assigned by ``OmniMasterServer`` so headless processes carry

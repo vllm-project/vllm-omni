@@ -154,6 +154,7 @@ from vllm_omni.entrypoints.openai.images.helpers import (
     _supports_segmentation,
     _update_if_not_none,
 )
+from vllm_omni.entrypoints.openai.live.serving import init_live_app_state, serve_live_session
 from vllm_omni.entrypoints.openai.lora import _get_lora_from_json_str, _parse_lora_requests
 from vllm_omni.entrypoints.openai.models import serving as openai_models_serving
 from vllm_omni.entrypoints.openai.protocol.audio import (
@@ -503,14 +504,6 @@ async def omni_run_server_worker(
 
         await omni_init_app_state(engine_client, app.state, args)
 
-        if os.getenv("MINICPMO_NPU_THINKER_PREFILL_STARTUP") or os.getenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP"):
-            if getattr(engine_client, "session_only", False):
-                logger.info("Skipping prefill precapture on the session-only frontend")
-            else:
-                from vllm_omni.platforms.npu.worker.prefill_startup import precapture_prefill
-
-                await precapture_prefill(engine_client, shared_dir=getattr(args, "_omni_api_server_shared_dir", None))
-
         # Complete the configured video request before serve_http can expose
         # /health or admit user traffic. Failure unwinds the engine context.
         video_warmup_request = getattr(args, "video_output_warmup", None)
@@ -727,14 +720,6 @@ async def build_async_omni(
         logger.debug("Forkserver setup complete!")
 
     async with AsyncExitStack() as stack:
-        deploy_config = getattr(args, "deploy_config", None)
-        if deploy_config and not getattr(args, "_omni_api_server_shared_dir", None):
-            from vllm_omni.platforms import current_omni_platform
-
-            if current_omni_platform.is_npu():
-                from vllm_omni.model_executor.models.minicpmo_4_5.config import npu_prefill_startup_environment
-
-                stack.enter_context(npu_prefill_startup_environment(deploy_config))
         async_omni = await stack.enter_async_context(
             build_async_omni_from_stage_config(
                 args,
@@ -1139,6 +1124,8 @@ async def omni_init_app_state(
     state.log_stats = not args.disable_log_stats
     state.args = args
     state.sleeping_stages = set()
+    state.live_session_config = None
+    state.live_session_deploy_config = None
 
     # For omni models
     state.stage_configs = engine_client.stage_configs if hasattr(engine_client, "stage_configs") else None
@@ -1326,6 +1313,7 @@ async def omni_init_app_state(
         lora_modules=lora_modules,
     )
     await state.openai_serving_models.init_static_loras()
+    init_live_app_state(engine_client, state)
 
     _init_chat_services(
         engine_client,
@@ -2153,6 +2141,12 @@ async def realtime_websocket(websocket: WebSocket):
         return
 
     await realtime_handler.handle_websocket(websocket)
+
+
+@router.websocket("/v1/live/sessions")
+async def live_sessions_websocket(websocket: WebSocket):
+    """WebSocket endpoint for the OpenAI Live API (native full-duplex models)."""
+    await serve_live_session(websocket)
 
 
 @router.websocket("/v1/duplex")

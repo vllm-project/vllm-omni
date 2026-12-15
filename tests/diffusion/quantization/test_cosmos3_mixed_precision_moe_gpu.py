@@ -36,7 +36,7 @@ from vllm_omni.diffusion.models.hunyuan_image3.hunyuan_image3_transformer import
 )
 from vllm_omni.platforms import current_omni_platform
 
-pytestmark = [pytest.mark.full_model, pytest.mark.diffusion]
+pytestmark = [pytest.mark.diffusion]
 
 NUM_EXPERTS, HIDDEN, INTERMEDIATE, TOP_K, NUM_TOKENS = 8, 256, 128, 2, 32
 # BF16 rounding of the intermediate and the output; the inputs keep outputs O(1).
@@ -110,10 +110,20 @@ def _load_fp8_routed_experts(
 @pytest.mark.parametrize(
     "backend",
     [
-        pytest.param("triton", marks=hardware_marks(res={"cuda": ["H100", "B200"], "rocm": "MI325"})),
-        # FlashInfer CUTLASS fused MoE is NVIDIA-only.
-        pytest.param("flashinfer_cutlass", marks=hardware_marks(res={"cuda": ["H100", "B200"]})),
-        pytest.param("triton_lora", marks=hardware_marks(res={"cuda": ["H100", "B200"], "rocm": "MI325"})),
+        pytest.param(
+            "triton",
+            marks=[pytest.mark.core_model, *hardware_marks(res={"cuda": ["L4", "H100", "B200"], "rocm": "MI325"})],
+        ),
+        # FlashInfer CUTLASS fused MoE is NVIDIA-only and needs SM90/SM100/SM120.
+        # Keep it on H100 in the weekly quantization job.
+        pytest.param(
+            "flashinfer_cutlass",
+            marks=[pytest.mark.slow, *hardware_marks(res={"cuda": ["H100", "B200"]})],
+        ),
+        pytest.param(
+            "triton_lora",
+            marks=[pytest.mark.core_model, *hardware_marks(res={"cuda": ["L4", "H100", "B200"], "rocm": "MI325"})],
+        ),
     ],
 )
 def test_modelopt_fp8_moe_maps(moe_env, backend: str) -> None:
@@ -213,6 +223,7 @@ def _hunyuan_file(filename: str) -> str:
     return str(local) if local.is_file() else hf_hub_download(HUNYUAN_FP8, filename)
 
 
+@pytest.mark.full_model
 @hardware_test(res={"cuda": ["H100", "B200"], "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a CUDA GPU")
 def test_hunyuan_image3_fp8_moe_maps(moe_env) -> None:
