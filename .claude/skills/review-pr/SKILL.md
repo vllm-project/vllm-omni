@@ -233,7 +233,15 @@ Re-read the remote head and reverify or recreate the pristine validation
 snapshot immediately before delivery. If either changed, mark the review stale
 and restart from the new snapshot.
 
-Return findings first. Use
+Lead with one or two short sentences for the author. State the most
+important consequence and the smallest next action. If earlier concerns
+remain open or evidence is incomplete, say so. Distinguish optional ideas
+from required fixes. When only access is missing, ask for existing records.
+
+Put the agent-facing review after that opening. Use a collapsible
+`<details>` section on GitHub and a separate details section in plain text.
+Keep the full findings, rechecks, evidence references and score breakdown
+there. Leave any stale-snapshot warning visible. Use
 [maintainer-style-study.md](references/delivery/maintainer-style-study.md) to keep them
 direct and brief. For consolidated replies with multiple actions, use its short
 contributor-owned checklist; omit routine process and maintainer CI narration.
