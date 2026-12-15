@@ -150,7 +150,8 @@ independent gap, preserve the prior supported ratings.
 For example, after a rebase on #8761, check the earlier conflict with
 `git merge-tree --write-tree "$base_sha" "$head_sha"` on the current pinned
 pair. Retire the conflict on exit 0 without asking for a regression test.
-Exit 1 indicates conflicts. Missing objects or tool errors leave the check
+Only interpret exit 1 as a conflict when Git also writes a valid merge tree.
+Missing objects or tool errors leave the check
 unverified. Refresh queued checks on the same head, first checking whether
 a missing job should have run. Required CI remains a merge gate. If the
 checkout lacks the runner or data plane, read the exact path with
