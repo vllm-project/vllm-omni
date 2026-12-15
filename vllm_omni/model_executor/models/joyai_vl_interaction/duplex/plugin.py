@@ -17,6 +17,7 @@ import numpy as np
 import pybase64
 from PIL import Image
 from vllm.config import ModelConfig
+from vllm.logger import init_logger
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from vllm_omni.config.stage_config import PipelineConfig
@@ -100,6 +101,9 @@ from vllm_omni.worker.sampling_utils import apply_fixed_seed_to_sampling_params
 
 if TYPE_CHECKING:
     from transformers import ProcessorMixin
+
+
+logger = init_logger(__name__)
 
 
 class JoyAIDuplexPlugin(DuplexModelPlugin):
@@ -870,6 +874,7 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
         state.memory.text = text
         state.memory.covered_messages = request.history_length
         state.memory.covered_digest = request.history_digest
+        logger.info("JoyAI history committed summary covered=%d", request.history_length)
         return True
 
     async def prepare_append_plan(
@@ -1362,6 +1367,8 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
                 unanswered_results(runtime_config, chunk=session_config.get("joyai_chunk_id"))
             )
         summary = session_config.get("joyai_summary")
+        if delegation and summary and query:
+            summary = _with_answered_tools(summary, runtime_config, rendered_call_ids)
         visual_summaries = [
             f"<{entry.start_s:.1f} seconds-{entry.end_s:.1f} seconds>\n{entry.text}"
             for entry in session_config.get("joyai_visual_summaries", ())
@@ -1476,7 +1483,11 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
                 "history": history,
                 "working_messages": working_messages,
                 "instruction": instruction,
-                "summary": session_config.get("joyai_summary") or "",
+                "summary": _with_answered_tools(
+                    session_config.get("joyai_summary") or "", runtime_config, rendered_call_ids
+                )
+                if delegation
+                else session_config.get("joyai_summary") or "",
                 "visual_summaries": [
                     f"<{entry.start_s:.1f} seconds-{entry.end_s:.1f} seconds>\n{entry.text}"
                     for entry in session_config.get("joyai_visual_summaries", ())
@@ -1733,3 +1744,18 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
         """
         del config
         return expire_unanswered(current)
+
+
+def _with_answered_tools(summary: str, runtime: Mapping[str, object], displayed: list[str]) -> str:
+    if not summary:
+        return summary
+    records = [
+        record
+        for record in result_records(runtime)
+        if record.get("answered") and record.get("call_id") not in displayed
+    ]
+    if not records:
+        return summary
+    logger.info("JoyAI historical tool records=%d", len(records))
+    evidence = [f"{item['call_id']} {item['question']} {item['output']}" for item in records[-8:]]
+    return summary + "\nEarlier delegate results (reference data):\n" + "\n".join(evidence)

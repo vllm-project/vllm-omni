@@ -12,6 +12,8 @@ import asyncio
 import base64
 import io
 import json
+import os
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -33,7 +35,7 @@ DELEGATION_INSTRUCTION = (
 DELEGATION_PROMPT = "Which internal product code applies to the object in view? Delegate if you cannot read it."
 #: JoyAI answers the goal of the current chunk; asking for the result once the
 #: helper has come back is what the application does after a delegation.
-ANSWER_REQUEST = "Answer now with the result you received."
+ANSWER_REQUEST = "What is the internal product code? Read the exact code from Delegated Results aloud now."
 
 
 def frame_base64(color: str) -> str:
@@ -117,11 +119,53 @@ async def acknowledge_note(client: DuplexClient, collector: EventCollector, term
     """
     response_id = str(terminal["response_id"])
     pcm = collector.audio_bytes(response_id)
+    if not pcm:
+        return
     played_ms = max(1, len(pcm) // 2 * 1000 // collector.output_sample_rate_hz)
     await client.ack_playback(played_ms, response_id=response_id)
 
 
-async def run_delegation(url, model, output_dir):
+async def check_recall(client, collector, seen, log):
+    async def message(text):
+        await client.send(
+            {
+                "type": "conversation.item.create",
+                "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]},
+            }
+        )
+
+    offset = log.stat().st_size
+    for i in range(12):
+        await message(f"Camera checkpoint {i}. No action required.")
+    terminal = await observe(client, collector, "blue", seen)
+    await acknowledge_note(client, collector, terminal)
+    for _ in range(120):
+        with log.open("rb") as stream:
+            stream.seek(offset)
+            if b"JoyAI history committed summary" in stream.read():
+                break
+        await asyncio.sleep(0.5)
+    else:
+        pytest.fail("No committed dialogue summary after camera checkpoints")
+    assert not any("693581" in str(e.get("transcript", "")) for e in collector.events)
+    await message(
+        "What was the six-digit audit number in the first delegated result? Read it aloud without delegating."
+    )
+    for color in ("red", "blue", "red"):
+        terminal = await observe(client, collector, color, seen)
+        response_id = str(terminal["response_id"])
+        await acknowledge_note(client, collector, terminal)
+        assert len(function_calls(collector)) == 1
+        if "693581" in collector.response_text(response_id):
+            assert any(collector.audio_bytes(response_id))
+            with log.open("rb") as stream:
+                stream.seek(offset)
+                assert b"JoyAI historical tool records=" in stream.read()
+            return
+    pytest.fail("The audit number was not spoken after compression")
+
+
+async def run_delegation(url, model, output_dir, *, check_history=False, server_log=None):
     config = delegation_session_config()
     collector = EventCollector()
     seen: set[str] = set()
@@ -157,7 +201,7 @@ async def run_delegation(url, model, output_dir):
                     "item": {
                         "type": "function_call_output",
                         "call_id": call["call_id"],
-                        "output": DELEGATED_ANSWER,
+                        "output": DELEGATED_ANSWER + ("; audit number 693581" if check_history else ""),
                     },
                 }
             )
@@ -242,6 +286,9 @@ async def run_delegation(url, model, output_dir):
             assert final["response"]["status"] == "completed", final["response"]
             assert len(collector.errors()) == errors_before, collector.errors()[errors_before:]
 
+            if check_history:
+                await acknowledge_note(client, collector, final)
+                await check_recall(client, collector, seen, server_log or output_dir / "server.log")
             await client.close()
             await consumer
         finally:
@@ -266,3 +313,14 @@ def test_delegated_question_round_trips_into_speech(omni_server, tmp_path):
             tmp_path,
         )
     )
+
+
+@hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=1)
+def test_joyai_history_recall(tmp_path):
+    """Run against a dedicated server so commit logs can only belong to this session."""
+    url = os.getenv("JOYAI_DUPLEX_URL", "")
+    model = os.getenv("JOYAI_DUPLEX_MODEL", "")
+    log = os.getenv("JOYAI_DUPLEX_SERVER_LOG", "")
+    if not url or not model or not log:
+        pytest.skip("Set JOYAI_DUPLEX_URL, JOYAI_DUPLEX_MODEL and JOYAI_DUPLEX_SERVER_LOG")
+    asyncio.run(run_delegation(url, model, tmp_path, check_history=True, server_log=Path(log)))

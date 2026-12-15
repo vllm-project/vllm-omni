@@ -149,6 +149,7 @@ class _UnrecoverableWindowError(RuntimeError):
 class _MiniCPMO45WindowUnit:
     embeds: list[Any] = field(default_factory=list)
     token_ids: list[int] = field(default_factory=list)
+    tool_ids: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -168,6 +169,7 @@ class _MiniCPMO45CarriedWindow:
     sampling_history: list[int] = field(default_factory=list)
     #: Units whose embeds could not be packed; kept as they are.
     units: list[_MiniCPMO45WindowUnit] | None = None
+    tool_ids: list[list[int]] = field(default_factory=list)
 
     @classmethod
     def pack(cls, units: list[_MiniCPMO45WindowUnit]) -> _MiniCPMO45CarriedWindow:
@@ -197,6 +199,7 @@ class _MiniCPMO45CarriedWindow:
             rows=[int(t.shape[0]) for t in tensors],
             unit_sizes=[len(unit.embeds) for unit in units],
             token_ids=[list(unit.token_ids) for unit in units],
+            tool_ids=[list(unit.tool_ids) for unit in units],
             device=first.device,
         )
 
@@ -205,8 +208,8 @@ class _MiniCPMO45CarriedWindow:
             return list(self.units or ())
         parts = iter(self.embeds.to(self.device, non_blocking=True).split(self.rows))
         return [
-            _MiniCPMO45WindowUnit(embeds=[next(parts) for _ in range(size)], token_ids=ids)
-            for size, ids in zip(self.unit_sizes, self.token_ids)
+            _MiniCPMO45WindowUnit(embeds=[next(parts) for _ in range(size)], token_ids=ids, tool_ids=tools)
+            for size, ids, tools in zip(self.unit_sizes, self.token_ids, self.tool_ids, strict=True)
         ]
 
 
@@ -226,6 +229,7 @@ class _MiniCPMO45Stage0SessionState(MiniCPMO45TurnState):
     context_prefix_token_ids: list[int] = field(default_factory=list)
     context_suffix_embeds: list[Any] = field(default_factory=list)
     context_suffix_token_ids: list[int] = field(default_factory=list)
+    archived_tools: list[list[int]] = field(default_factory=list)
     window_units: list[_MiniCPMO45WindowUnit] = field(default_factory=list)
     window_enabled: bool = False
     window_previous_ids: list[int] = field(default_factory=list)
@@ -1039,6 +1043,7 @@ class MiniCPMO45Stage0DuplexRuntime:
             if state.pending_window_unit is not None:
                 state.pending_window_unit.embeds.append(text_embeds)
                 state.pending_window_unit.token_ids.extend(text_token_ids)
+                state.pending_window_unit.tool_ids.extend(text_token_ids)
         # Match official streaming_prefill: a unit carries media and optional text.
         # The assistant turn opens once at session init; re-emitting its prefix per chunk
         # re-opened the turn each chunk -> degenerate repetition. tts_bos/listen/turn_eos are
@@ -1117,7 +1122,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         embeds = list(pending.embeds)
         embeds.extend(self._embed_token(token_id) for token_id in generated)
         embeds.extend(self._embed_token(token_id) for token_id in closure_token_ids)
-        state.window_units.append(_MiniCPMO45WindowUnit(embeds=embeds, token_ids=token_ids))
+        state.window_units.append(_MiniCPMO45WindowUnit(embeds=embeds, token_ids=token_ids, tool_ids=pending.tool_ids))
         state.pending_window_unit = None
         state.pending_window_generated_tokens.clear()
 
@@ -1316,6 +1321,7 @@ class MiniCPMO45Stage0DuplexRuntime:
             placed[-1] = _MiniCPMO45WindowUnit(
                 [*last.embeds[:-2], self._embed_token(self.turn_eos_token_id), *last.embeds[-2:]],
                 [*last.token_ids[:-2], self.turn_eos_token_id, *last.token_ids[-2:]],
+                tool_ids=last.tool_ids,
             )
         elif placed and not stage0_window.get("replay_cut"):
             self._end_carried_speech_with_listen(placed[-1])
@@ -1325,6 +1331,13 @@ class MiniCPMO45Stage0DuplexRuntime:
                 "MiniCPM-o Stage-0 window history is shorter than the scheduler drop plan: "
                 f"drop={drop_units}, completed={len(state.window_units)}"
             )
+        for dropped in state.window_units[:drop_units]:
+            if dropped.tool_ids:
+                state.archived_tools.append(dropped.tool_ids)
+        from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import retained_tool_lengths
+
+        lengths = retained_tool_lengths([len(frame) for frame in state.archived_tools])
+        state.archived_tools = state.archived_tools[-len(lengths) :] if lengths else []
         del state.window_units[:drop_units]
 
         mode = stage0_window.get("mode")
@@ -1352,6 +1365,17 @@ class MiniCPMO45Stage0DuplexRuntime:
         else:
             embeds.extend(state.context_embeds)
             token_ids.extend(state.context_token_ids)
+        if state.archived_tools:
+            logger.info(
+                "Duplex window replay session=%s dropped_units=%d tool_frames=%d tool_tokens=%d",
+                state.session_id,
+                drop_units,
+                len(state.archived_tools),
+                sum(lengths),
+            )
+        for result in state.archived_tools:
+            token_ids.extend(result)
+            embeds.extend(self._embed_token(token_id) for token_id in result)
         for unit in state.window_units:
             embeds.extend(unit.embeds)
             token_ids.extend(unit.token_ids)

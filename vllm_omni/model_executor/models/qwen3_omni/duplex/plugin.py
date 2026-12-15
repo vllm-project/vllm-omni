@@ -547,8 +547,6 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
     def validate_client_extra_body(self, extra_body):
         if not isinstance(extra_body, Mapping):
             return
-        if self._history_runtime.uses_history_context and extra_body.get("realtime_tools"):
-            raise DuplexRuntimeConfigError("Experimental Qwen history policies do not support tools")
         if extra_body.get("auto_response"):
             raise DuplexRuntimeConfigError(
                 "Qwen requires server VAD or explicit commits; native auto_response is unsupported"
@@ -609,6 +607,8 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         tools = config.extra_body.get("realtime_tools")
         if isinstance(tools, list):
             updated["qwen_tools"] = tools
+        if "qwen_completed_tools" in current:
+            updated["qwen_completed_tools"] = current["qwen_completed_tools"]
         turns = current.get("qwen_tool_turns")
         if isinstance(turns, list):
             updated["qwen_tool_turns"] = turns
@@ -879,7 +879,14 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             updated.pop("qwen_tool_response_id", None)
         if committed:
             updated["qwen_tool_turns"] = [turn for turn in waiting if turn not in tagged_waiting]
-        elif owned:
+        if committed and self._history_runtime.uses_history_context:
+            completed = list(runtime_config.get("qwen_completed_tools", ()))
+            for turn in [*owned, *tagged_waiting]:
+                if not turn.get("notice") and turn not in completed:
+                    completed.append(turn)
+            if completed:
+                updated["qwen_completed_tools"] = completed[-8:]
+        elif not committed and owned:
             restored = []
             for turn in owned:
                 if not isinstance(turn, dict):
@@ -1389,11 +1396,17 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             raise DuplexRuntimeConfigError("Qwen generation requires a committed audio turn")
         if HISTORY_PROMPT in session_config:
             output_tokens = getattr(sampling_params, "max_tokens", None) or 2048
-            return DuplexAppendPlan(
-                prompt=self._history_runtime.build_foreground(
-                    session_config[HISTORY_PROMPT], runtime_config, output_tokens
-                )
+            active = [
+                *self._collect_tool_turns(runtime_config.get("qwen_tool_turns_inflight")),
+                *self._collect_tool_turns(runtime_config.get("qwen_tool_turns")),
+            ]
+            prompt = self._history_runtime.build_foreground(
+                session_config[HISTORY_PROMPT], runtime_config, output_tokens
             )
+            if active:
+                prompt["_qwen_tool_turns_remaining"] = []
+                prompt["_qwen_tool_turns_inflight"] = active
+            return DuplexAppendPlan(prompt=prompt)
         has_audio = bool(payload.get("audio"))
         if not has_audio and payload.get("type") != "conversation":
             raise DuplexRuntimeConfigError("Qwen generation requires a committed audio turn")

@@ -283,6 +283,8 @@ def prepare_stage0_window(
         preserve_len = int(runtime_config.get("duplex_first_append_context_tokens", 0) or 0)
     except (TypeError, ValueError):
         return False
+    previous_tool_length = getattr(session, "_duplex_open_tool_length", 0)
+    session._duplex_open_tool_length = len(runtime_config.get("duplex_append_text_token_ids") or ())
     if seq <= 1:
         return False
 
@@ -336,6 +338,8 @@ def prepare_stage0_window(
             "generated_token_ids": [int(token_id) for token_id in generated_ids if token_id not in special_ids],
         }
     )
+    if previous_tool_length:
+        units[-1]["tool_length"] = previous_tool_length
     projected_len = base_len + len(update.prompt_token_ids)
     carried_units: list[dict[str, Any]] = []
     if carry is not None:
@@ -392,7 +396,14 @@ def prepare_stage0_window(
         session._minicpmo45_window_open_start = boundary
         return False
 
-    replacement_len = projected_len - dropped_len
+    archive = list(getattr(session, "_duplex_archived_tool_lengths", ()))
+    old_length = sum(archive)
+    archive.extend(unit["tool_length"] for unit in units[:drop_count] if unit.get("tool_length"))
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import retained_tool_lengths
+
+    session._duplex_archived_tool_lengths = retained_tool_lengths(archive)
+    archive_length = sum(session._duplex_archived_tool_lengths)
+    replacement_len = projected_len - dropped_len + archive_length - old_length
     if replacement_len <= 0:
         return False
     scheduler_token_id = runtime_config.get("duplex_scheduler_token_id", 0)
@@ -433,5 +444,7 @@ def prepare_stage0_window(
     suffix_len = len(runtime_config.get("duplex_window_suffix_token_ids", ()) or ())
     previous_len = int(getattr(session, "_minicpmo45_window_previous_len", 0) or 0)
     new_preserve_len = prefix_len + previous_len + suffix_len if mode == "context" else preserve_len
-    session._minicpmo45_window_open_start = new_preserve_len + sum(int(unit["length"]) for unit in retained_units)
+    session._minicpmo45_window_open_start = (
+        new_preserve_len + archive_length + sum(int(unit["length"]) for unit in retained_units)
+    )
     return True

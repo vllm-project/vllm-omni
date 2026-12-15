@@ -312,7 +312,12 @@ class QwenHistoryRuntime:
         return HistoryPrompt(tuple(groups), state.summary, visual_summary_text(state.visual))
 
     def _render(
-        self, messages: list[dict], encoded: Sequence[str], images: Sequence[str | EncodedVisualImage] = ()
+        self,
+        messages: list[dict],
+        encoded: Sequence[str],
+        images: Sequence[str | EncodedVisualImage] = (),
+        *,
+        tools=None,
     ) -> tuple[dict, int]:
         """Expand media tokens in a worker and return the exact input length."""
         assert self.processor is not None
@@ -324,7 +329,9 @@ class QwenHistoryRuntime:
             if not array.size or not np.isfinite(array).all():
                 raise ValueError("Invalid retained Qwen audio")
             audios.append(array)
-        prompt = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        prompt = self.processor.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True, **({"tools": tools} if tools else {})
+        )
         # Use the model processor's expanded audio tokens, not the single
         # placeholder token. Run in a worker: feature extraction is CPU work.
         decoded_images = [decode_image(value) if isinstance(value, str) else value.decode() for value in images]
@@ -377,6 +384,8 @@ class QwenHistoryRuntime:
             messages = []
             if runtime.get("instructions"):
                 messages.append({"role": "system", "content": runtime["instructions"]})
+            for turn in evidence:
+                messages.extend(turn["messages"])
             if summary:
                 messages.append(
                     {
@@ -396,10 +405,16 @@ class QwenHistoryRuntime:
                 images.extend(group.images)
             if runtime.get("initial_user_text"):
                 messages.append({"role": "user", "content": runtime["initial_user_text"]})
-            return self._render(messages, audio, images)
+            from .tools_utils import chat_template_tools
+
+            for key in ("qwen_tool_turns_inflight", "qwen_tool_turns"):
+                for turn in runtime.get(key, ()):
+                    messages.extend(turn["messages"])
+            return self._render(messages, audio, images, tools=chat_template_tools(runtime.get("qwen_tools")))
 
         groups = [context.groups[-1]]
         summary = context.summary
+        evidence = list(runtime.get("qwen_completed_tools", ()))
         visual = list(context.visual_summaries)
         prompt, count = render(groups, summary, visual)
         if count + output_tokens > self.max_model_len and summary:
@@ -407,6 +422,9 @@ class QwenHistoryRuntime:
             prompt, count = render(groups, summary, visual)
         while count + output_tokens > self.max_model_len and visual:
             visual.pop(0)
+            prompt, count = render(groups, summary, visual)
+        while count + output_tokens > self.max_model_len and evidence:
+            evidence.pop(0)
             prompt, count = render(groups, summary, visual)
         if count + output_tokens > self.max_model_len:
             raise DuplexInputCapacityError("Current input and reserved output exceed Qwen context capacity")
@@ -1135,5 +1153,6 @@ class QwenHistoryRuntime:
             state.counts["partial_summaries"] += 1
             return True
         state.advance(work, summary=memory)
+        logger.info("Qwen history committed summary processed=%d", state.processed)
         logger.debug("Qwen history memory counts=%s retained_audio_bytes=%d", dict(state.counts), state.audio_bytes)
         return True

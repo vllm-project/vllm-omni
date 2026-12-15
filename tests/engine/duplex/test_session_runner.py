@@ -779,6 +779,63 @@ async def test_open_announces_the_session_and_reserves_the_stage0_request() -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["open", "update", "result"])
+async def test_minicpmo_native_session_rejects_tools_and_keeps_audio_input(operation: str) -> None:
+    limits = DuplexSessionRuntimeConfig(max_sessions=2)
+    h = await open_harness(runtime_config=limits)
+    try:
+        capabilities = h.events[0].session["capabilities"]
+        assert capabilities["supports_model_native_turn_policy"] is True
+        assert capabilities["tool_mode"] == "none"
+        assert capabilities["function_call_output_continuation"] == "none"
+        tools = [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}]
+
+        if operation == "open":
+            before = list(h.port.ensured)
+            await h.manager.handle(
+                OpenDuplexSessionMessage(
+                    control_id="open-with-tools",
+                    session_id="with-tools",
+                    session_config=replace(
+                        h.session.config, extra_body={**h.session.config.extra_body, "realtime_tools": tools}
+                    ),
+                    output_buffer=DuplexOutputBuffer(
+                        max_bytes=limits.max_pending_output_bytes_per_session,
+                        max_events=limits.max_pending_output_events_per_session,
+                    ),
+                )
+            )
+            result = await asyncio.wait_for(h.results.get(), timeout=2)
+            assert result.ok is False
+            assert result.error_code == "tools_unsupported"
+            assert "with-tools" not in h.manager.runners
+            assert h.port.ensured == before
+        else:
+            if operation == "update":
+                command = commands.UpdateSession(patch={"tools": tools})
+                expected_error = "tools_unsupported"
+            else:
+                command = commands.command_from_realtime(
+                    {
+                        "type": "conversation.item.create",
+                        "item": {"type": "function_call_output", "call_id": "unknown-call", "output": "17"},
+                    }
+                )
+                expected_error = "invalid_function_call_output"
+            events = await h.run(command)
+            assert types(events) == ["error"]
+            assert events[0].code == expected_error
+
+        assert not h.session.config.extra_body.get("realtime_tools")
+        assert len(h.runner.tool_calls) == 0
+        assert not h.port.submissions
+        assert "error" not in types(await h.run(append_audio()))
+        assert len(h.port.submissions) == 1
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
 async def test_close_emits_session_closed_and_releases_stage_requests() -> None:
     h = await open_harness()
     await h.run(append_audio())

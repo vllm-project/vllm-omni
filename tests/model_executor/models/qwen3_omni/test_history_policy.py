@@ -407,13 +407,12 @@ def test_media_pool_deduplicates_bindings_and_enforces_single_item_limit():
     assert state.audio_bytes <= 1500
 
 
-def test_policy_accepts_images_but_rejects_tools_and_video_files():
+def test_policy_accepts_images_and_tools_but_rejects_video_files():
     plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
     assert plugin.capabilities(max_sessions=1).supports_image_input
     plugin.configure_server(DuplexSessionRuntimeConfig(model_custom_options={"history_policy": "incremental"}))
     assert plugin.capabilities(max_sessions=1).supports_image_input
-    with pytest.raises(DuplexRuntimeConfigError, match="tools"):
-        plugin.validate_client_extra_body({"realtime_tools": [{"name": "refund"}]})
+    plugin.validate_client_extra_body({"realtime_tools": [{"name": "refund"}]})
     with pytest.raises(DuplexRuntimeConfigError, match="video frames"):
         plugin._history_runtime.validate_history([{"role": "user", "content": [{"type": "video_url"}]}])
 

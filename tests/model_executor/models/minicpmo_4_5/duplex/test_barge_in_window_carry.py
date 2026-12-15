@@ -1553,3 +1553,29 @@ def test_preempted_mixed_span_keeps_generated_rows_after_the_prompt(surplus):
     expected = [10, 11, 12, 13] + [99] * surplus + [14, 15, 16, 17]
     assert ids.tolist() == expected
     assert embeds[:, 0].tolist() == expected
+
+
+@pytest.mark.parametrize("close_before_text", [False, True])
+def test_eviction_after_interruption_preserves_tool_frame(close_before_text):
+    helper = _worker()
+    helper.turn_eos_token_id = 77
+    helper._embed_token = lambda token: torch.full((1, 4), float(token))
+    unit = _unit_of([20, 21, 22, 23, 24])
+    unit.tool_ids = [21, 22]
+    helper._replay_windows = {"new": _MiniCPMO45CarriedWindow.pack([unit])}
+    state = _state()
+    plan = {
+        "replace": True,
+        "mode": "basic",
+        "replay_cut": "new",
+        "carried_units": 1,
+        "carried_unit_lengths": [5],
+        "close_before_text": close_before_text,
+        "replacement_prompt_len": 8 + int(close_before_text),
+    }
+    helper._window_replacement_parts(state, plan)
+    pieces, ids = helper._window_replacement_parts(
+        state, {"replace": True, "mode": "basic", "drop_units": 1, "replacement_prompt_len": 5}
+    )
+    assert ids == [1, 2, 3, 21, 22]
+    assert torch.cat(pieces)[-2:, 0].tolist() == [21, 22]

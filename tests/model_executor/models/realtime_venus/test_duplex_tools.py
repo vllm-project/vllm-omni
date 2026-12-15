@@ -166,7 +166,13 @@ def test_result_limit_is_retryable_without_mutation(plugin):
 
 @pytest.mark.parametrize(
     "key",
-    ["venus_function_results", "venus_function_generation", "duplex_tokenizer_key", "duplex_append_text_token_ids"],
+    [
+        "venus_function_results",
+        "venus_function_generation",
+        "duplex_tokenizer_key",
+        "duplex_append_text_token_ids",
+        "duplex_preserve_tool_frames",
+    ],
 )
 def test_client_cannot_inject_server_owned_tool_state(plugin, key):
     with pytest.raises(DuplexRuntimeConfigError):

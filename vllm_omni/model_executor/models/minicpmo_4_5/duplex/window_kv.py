@@ -650,6 +650,8 @@ class MiniCPMO45DuplexWindowPolicy:
         if not isinstance(window, dict):
             return None
         mode = window.get("sliding_window_mode", "off")
+        if runtime_config.get("duplex_preserve_tool_frames"):
+            return None
         if mode != "basic":
             # Only basic mode uses zero-copy KV reuse with in-place Re-RoPE.
             # Context mode relies on previous-text accumulation and partial forward,
