@@ -1636,6 +1636,55 @@ async def test_stream_crossing_the_capture_cap_keeps_metrics_and_skips_export(
     assert "not exported" in caplog.text
 
 
+@pytest.mark.asyncio
+async def test_capture_and_pending_save_share_one_budget(mocker: MockerFixture, monkeypatch, tmp_path, caplog):
+    from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
+
+    monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
+    patch._BENCH_AUDIO_SAVE_INDEX = count(1)
+    patch._BENCH_AUDIO_RUN_DIRS.clear()
+    monkeypatch.setattr(patch, "_BENCH_AUDIO_PENDING_BYTE_CAP", 1024)
+    real_save = patch._save_streamed_pcm_as_wav
+
+    def slow_save(*args, **kwargs):
+        time.sleep(0.3)
+        return real_save(*args, **kwargs)
+
+    monkeypatch.setattr(patch, "_save_streamed_pcm_as_wav", slow_save)
+    held = _pcm_s16le_sine(0.5, 0.008)
+    patch._schedule_streamed_pcm_save(
+        str(tmp_path), held, request_tag="req-held", sample_rate=48000, channels=1, sample_width=2, prompt="held"
+    )
+    assert patch._BENCH_AUDIO_PENDING_BYTES == len(held)
+    header = bytearray(_create_wav_header(48000, 1, 16))
+    header[40:44] = (0xFFFFFFFF).to_bytes(4, "little")
+    stream = bytes(header) + _pcm_s16le_sine(0.5, 0.25)
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="shared budget check",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+        request_id="req-stream",
+    )
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(
+        return_value=MockResponse(200, [stream[:520], stream[520:24060], stream[24060:]])
+    )
+    with caplog.at_level("WARNING"):
+        out = await async_request_openai_audio_speech(request_input, mock_session)
+    assert out.success is True
+    assert out.audio_frames == 12000
+    assert patch._BENCH_AUDIO_PENDING_BYTES == len(held)
+    await patch._await_pending_audio_saves()
+    assert patch._BENCH_AUDIO_PENDING_BYTES == 0
+    assert "dropped" in caplog.text and "req-stream" in caplog.text
+    wavs = list(Path(tmp_path).glob("**/*.wav"))
+    assert len(wavs) == 1
+    assert wavs[0].read_bytes() == held
+
+
 def test_streaming_riff_walk_matches_the_buffered_walk():
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wav_file:

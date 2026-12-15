@@ -3110,6 +3110,13 @@ _BENCH_AUDIO_PENDING_BYTES = 0
 _BENCH_AUDIO_SAVE_TASK_BYTES: dict[asyncio.Task[str], int] = {}
 
 
+def _release_audio_capture(audio_dump: bytearray) -> None:
+    """Return a capture's bytes to the shared audio budget immediately."""
+    global _BENCH_AUDIO_PENDING_BYTES
+    _BENCH_AUDIO_PENDING_BYTES -= len(audio_dump)
+    audio_dump.clear()
+
+
 def _schedule_streamed_pcm_save(save_dir: str, pcm: bytes, **kwargs) -> None:
     """Queue one WAV dump as a background task instead of awaiting it inline.
 
@@ -3336,6 +3343,7 @@ async def async_request_openai_audio_speech(
     pcm_capture = bytearray() if capture_wer_pcm else None
     audio_dump = bytearray() if audio_save_dir else None
     audio_dump_overflow = False
+    global _BENCH_AUDIO_PENDING_BYTES
     wav_accounting: _StreamingRiffAccountant | None = None
     _WAV_PROBE_BYTES = 12
     wav_prefix = bytearray()
@@ -3360,16 +3368,18 @@ async def async_request_openai_audio_speech(
                     chunk_arrival_times_s.append(timestamp - st)
                     chunk_sizes.append(len(chunk))
                     if audio_dump is not None and not audio_dump_overflow:
-                        if len(audio_dump) + len(chunk) > _BENCH_AUDIO_PENDING_BYTE_CAP:
+                        if _BENCH_AUDIO_PENDING_BYTES + len(chunk) > _BENCH_AUDIO_PENDING_BYTE_CAP:
                             audio_dump_overflow = True
+                            _release_audio_capture(audio_dump)
                             logger.warning(
-                                "Streamed PCM capture dropped: %d bytes at the %d byte cap (disk I/O "
-                                "lagging synthesis); request %s audio is not exported, metrics unaffected",
-                                len(audio_dump),
+                                "Streamed PCM capture dropped: the shared audio budget is at %d of %d bytes "
+                                "(disk I/O lagging synthesis); request %s audio is not exported, metrics unaffected",
+                                _BENCH_AUDIO_PENDING_BYTES,
                                 _BENCH_AUDIO_PENDING_BYTE_CAP,
                                 getattr(request_func_input, "request_id", None),
                             )
                         else:
+                            _BENCH_AUDIO_PENDING_BYTES += len(chunk)
                             audio_dump.extend(chunk)
                     if not wav_format_decided:
                         wav_prefix.extend(chunk)
@@ -3495,9 +3505,11 @@ async def async_request_openai_audio_speech(
                         logger.warning("Seed-TTS WER PCM normalization failed: %s", ex)
                         output.tts_output_pcm_bytes = bytes(pcm_capture)
                 if audio_dump is not None and not audio_dump_overflow:
+                    pcm_out = bytes(audio_dump)
+                    _release_audio_capture(audio_dump)
                     _schedule_streamed_pcm_save(
                         audio_save_dir,
-                        bytes(audio_dump),
+                        pcm_out,
                         sample_rate=sample_rate,
                         channels=channels,
                         sample_width=sample_width,
