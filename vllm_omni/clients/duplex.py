@@ -712,6 +712,9 @@ class DuplexClientBase(ABC):
     async def _teardown(self) -> None:
         """Release the transport; must be idempotent."""
 
+    def _abort_transport(self) -> None:
+        """Discard pending network I/O on deadline expiry, if the transport supports it."""
+
     # -- lifecycle ----------------------------------------------------------
 
     async def __aenter__(self) -> DuplexClientBase:
@@ -729,7 +732,9 @@ class DuplexClientBase(ABC):
                 ("session.created",),
                 timeout_s=self._handshake_timeout_s,
             )
-        except BaseException:
+        except BaseException as exc:
+            if isinstance(exc, (asyncio.CancelledError, TimeoutError)):
+                self._abort_transport()
             await self._teardown_quietly()
             raise
         finally:
@@ -739,6 +744,7 @@ class DuplexClientBase(ABC):
         return self
 
     async def __aexit__(self, exc_type, exc, traceback) -> None:
+        expired = isinstance(exc, (asyncio.CancelledError, TimeoutError))
         try:
             if exc_type is None and not self._closed.is_set():
                 await self.close()
@@ -751,10 +757,16 @@ class DuplexClientBase(ABC):
                 # whether or not the close reaches the server.
                 self._closing = True
                 try:
-                    await self.send({"type": "session.close"})
-                except DuplexClientError:
+                    async with asyncio.timeout(0 if expired else None):  # type: ignore[attr-defined]
+                        await self.send({"type": "session.close"})
+                except (DuplexClientError, TimeoutError):
                     pass
+        except asyncio.CancelledError:
+            expired = True
+            raise
         finally:
+            if expired:
+                self._abort_transport()
             await self._teardown_quietly()
 
     async def close(self, *, timeout_s: float = 20.0) -> None:
@@ -846,7 +858,7 @@ class DuplexClientBase(ABC):
         close the unit yet.
 
         ``stacked_video_frames`` is the optional parallel track of composites
-        (see ``vllm_omni.experimental.fullduplex.video_stacking``): entry ``k``
+        (see ``vllm_omni.clients.video_stacking``): entry ``k``
         tiles the sub-frames captured *inside* unit ``k`` and rides the same
         append right after the base frame. ``None`` entries send the base
         frame alone.
@@ -1278,6 +1290,11 @@ class DuplexClient(DuplexClientBase):
             raise DuplexConnectionError("send failed: transport is not connected")
         await self._ws.send(json.dumps(payload))
 
+    def _abort_transport(self) -> None:
+        abort = getattr(getattr(self._ws, "transport", None), "abort", None)
+        if callable(abort):
+            abort()
+
     async def _teardown(self) -> None:
         for task in (self._heartbeat_task, self._reader_task):
             if task is not None and not task.done():
@@ -1289,6 +1306,9 @@ class DuplexClient(DuplexClientBase):
         if self._ws is not None:
             try:
                 await self._ws.close()
+            except asyncio.CancelledError:
+                self._abort_transport()
+                raise
             except Exception:  # noqa: BLE001
                 pass
 

@@ -40,6 +40,7 @@ from vllm_omni.engine.duplex.config import (
 )
 from vllm_omni.engine.duplex.contracts import DuplexFence
 from vllm_omni.engine.duplex.events import TurnEvent
+from vllm_omni.engine.duplex.session.action_ledger import ActionLedgerError, SessionActionLedger
 from vllm_omni.engine.duplex.session.context_ledger import DuplexContextLedger
 from vllm_omni.engine.duplex.session.context_view import DuplexHistoryView
 from vllm_omni.engine.duplex.session.context_view import render_history_view as render_context_view
@@ -58,6 +59,7 @@ from vllm_omni.metrics.stats import (
     _tpot_interval_weight,
 )
 from vllm_omni.metrics.utils import _as_int, _as_optional_int
+from vllm_omni.protocol.duplex.action_records import STATUS_COMPLETED, DuplexActionRecordSet
 
 if TYPE_CHECKING:
     from vllm_omni.engine.duplex.plugin import DuplexModelSessionState
@@ -267,6 +269,24 @@ class DuplexEngineSession:
     #: Server-side stage work and audio by turn and chunk (RFC #8325); None when
     #: the deployment does not collect session stats.
     perf: SessionPerfLedger | None = field(default=None, repr=False)
+    # Per-session capture ledger; present when the session opened with capture on.
+    actions: SessionActionLedger | None = field(default=None, repr=False)
+    # Manager-installed spill target for sealed sets the retention window must
+    # drop before the next seal; None keeps the ledger's loud overflow.
+    capture_retention_sink: Callable[[DuplexActionRecordSet], None] | None = field(default=None, repr=False)
+    # Responses begun in this session (monotone); mixed into the capture seed.
+    capture_response_count: int = field(default=0)
+    # Listening scopes begun in this session (monotone), and whether one is taking appends.
+    capture_listening_scope_count: int = field(default=0)
+    capture_listening_scope_open: bool = field(default=False)
+    # One-shot seal status an accepted client cancel leaves for the next seal;
+    # whichever of ``_cancel_active_response`` or ``barge_in`` consumes it clears it.
+    capture_epoch_cause: str | None = field(default=None)
+    # Deferred capture failure: state methods cannot await the close path, so
+    # the next delivery fails the session with it.
+    capture_pending_error: str | None = field(default=None)
+    # The typed code of the pending capture failure.
+    capture_pending_error_code: str | None = field(default=None)
 
     def __post_init__(self) -> None:
         self.config = self.config.with_output_capabilities(self.capabilities)
@@ -1058,7 +1078,7 @@ class DuplexEngineSession:
         self._track_history_message(message, changed=True)
         return True
 
-    def complete_model_turn(self, turn_id: int) -> None:
+    def complete_model_turn(self, turn_id: int, *, advance_input_fence: bool = True) -> None:
         """Advance the model-owned output identity after its terminal signal."""
         completed_turn_id = int(turn_id)
         self._response.request_started_at_s_by_turn = {
@@ -1068,7 +1088,8 @@ class DuplexEngineSession:
         }
         if completed_turn_id >= self.turn_id:
             self.turn_id = completed_turn_id + 1
-            self.sync_fence()
+            if advance_input_fence:
+                self.sync_fence()
         if self.perf is not None:
             self.perf.close_turns(epoch=self.epoch, up_to_turn_id=completed_turn_id)
 
@@ -1183,7 +1204,44 @@ class DuplexEngineSession:
             # Input may continue while text is emitted. Reserve its position
             # before a later user commit, without waiting for playback.
             self.reserve_history_item(f"item_{response_id}")
+        if self.actions is not None:
+            self.capture_response_count += 1
+            self.capture_listening_scope_open = False
+            try:
+                # Binding the response seals the listening scope; make retention
+                # room first. A re-bind of the same response seals nothing.
+                if self.actions.open_scope_response_id != response_id:
+                    self.ensure_capture_retention_room()
+                self.actions.bind_response(
+                    response_id,
+                    epoch=self.epoch,
+                    turn_id=self._response.active_response_turn_id,
+                    response_index=self.capture_response_count,
+                )
+            except ActionLedgerError as exc:
+                self._defer_capture_failure(exc)
         return response_id
+
+    def capture_scope_index(self) -> int:
+        """The capture envelope's scope index of an append submitted now, capture on only.
+
+        A response's appends carry its bind count. The appends submitted while no
+        response is bound belong to one listening scope, from the first of them
+        until a response binds or the epoch advances; they carry ``-(scope + 1)``
+        for the session's ``scope``-th listening scope, so no two scopes of a
+        session share a derived seed. The first of them opens the scope in the
+        ledger, so a bind that precedes its payload seals it with its index.
+        """
+        if self.active_response_id is not None:
+            return self.capture_response_count
+        if not self.capture_listening_scope_open:
+            self.capture_listening_scope_count += 1
+            self.capture_listening_scope_open = True
+            if self.actions is not None:
+                self.actions.open_listening_scope(
+                    -self.capture_listening_scope_count, epoch=self.epoch, turn_id=self.turn_id
+                )
+        return -self.capture_listening_scope_count
 
     def pop_ended_response_stage_metrics(self, response_id: object) -> dict[str, dict[str, object]] | None:
         if not isinstance(response_id, str):
@@ -1713,6 +1771,7 @@ class DuplexEngineSession:
         commit_text: bool = True,
         playback_commit_policy: str | None = None,
         preserve_request: bool = False,
+        seal_status: str = STATUS_COMPLETED,
     ) -> dict[str, object] | None:
         self._log_response_aggregator()
         response_id = self._response.active_response_id
@@ -1722,6 +1781,15 @@ class DuplexEngineSession:
                 self._ended_response_stage_metrics[response_id] = ended_metrics
         if self.perf is not None and response_id is not None:
             self.perf.end_response(response_id)
+        if self.actions is not None and response_id is not None:
+            # The response boundary seals with the terminating funnel's status;
+            # another response's open scope seals nothing and needs no room.
+            try:
+                if self.actions.open_scope_response_id == response_id:
+                    self.ensure_capture_retention_room()
+                self.actions.seal_active_response(response_id, seal_status)
+            except ActionLedgerError as exc:
+                self._defer_capture_failure(exc)
         response_input_commit_seq = self._response.active_response_input_commit_seq
         if response_input_commit_seq is None:
             response_input_commit_seq = self.input_commit_seq
@@ -2180,10 +2248,53 @@ class DuplexEngineSession:
             return None
         return self._playback.by_response.get(item_id.removeprefix("item_"))
 
+    def _defer_capture_failure(self, exc: ActionLedgerError) -> None:
+        """Record a capture-ledger failure for the runner to fail the session with."""
+        if self.capture_pending_error is None:
+            self.capture_pending_error = str(exc)
+            self.capture_pending_error_code = exc.code
+
+    def ensure_capture_retention_room(self) -> None:
+        """Spill sealed sets past the retention window into the terminal cache.
+
+        A live episode seals the next scope before any client collect can
+        land, so the engine — not the client — makes room before every
+        non-forced seal. Without a manager-installed sink the ledger's loud
+        ``action_capture_retention_overflow`` stays the contract.
+        """
+        actions = self.actions
+        sink = self.capture_retention_sink
+        if actions is None or sink is None:
+            return
+        while True:
+            oldest = actions.pop_oldest_sealed()
+            if oldest is None:
+                return
+            sink(oldest)
+
     def barge_in(self) -> int:
         self._log_response_aggregator()
         if self.perf is not None:
             self.perf.cancel_epoch(self.epoch)
+        if self.actions is not None:
+            self.capture_listening_scope_open = False
+            # Seal before the epoch bump — stale-epoch outputs are dropped below.
+            cause = self.capture_epoch_cause
+            self.capture_epoch_cause = None
+            try:
+                # A seal only happens when a scope is open; make retention room first.
+                if self.actions.has_open_scope:
+                    self.ensure_capture_retention_room()
+                if cause is not None:
+                    (
+                        self.actions.seal_for_cancel()
+                        if cause == "truncated_cancel"
+                        else self.actions.seal_for_interruption()
+                    )
+                else:
+                    self.actions.seal_for_interruption()
+            except ActionLedgerError as exc:
+                self._defer_capture_failure(exc)
         self.epoch += 1
         self.sync_fence()
         self._response.assistant_text_buffer.clear()
@@ -2209,6 +2320,12 @@ class DuplexEngineSession:
         self._log_response_aggregator()
         if self.perf is not None:
             self.perf.close_all()
+        if self.actions is not None:
+            # Close bypasses the retention guard: the terminal cache drains all.
+            try:
+                self.actions.seal_for_close()
+            except ActionLedgerError as exc:
+                self._defer_capture_failure(exc)
         self.state = DuplexSessionState.CLOSED
         self.release_buffered_input_bytes()
         self._input.queued_input_bytes = 0
