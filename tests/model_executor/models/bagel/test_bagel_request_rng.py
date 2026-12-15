@@ -20,7 +20,8 @@ import torch
 from PIL import Image
 from vllm.exceptions import VLLMValidationError
 from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem, PlaceholderRange
-from vllm.multimodal.utils import strip_covered_mm_data
+from vllm.multimodal.utils import group_and_batch_mm_kwargs, strip_covered_mm_data
+from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
 from vllm_omni.diffusion.models.bagel.autoencoder import AutoEncoderParams
 from vllm_omni.model_executor.mm_request_rng import MM_RNG_ITEM_KEY, RequestRNGProvider, supports_mm_request_rng
@@ -257,6 +258,52 @@ def test_rng_items_must_accompany_seeds():
         model._img2img_rng_items({VAE_GENERATOR_SEED: seeds}, 1)
     with pytest.raises(ValueError, match="explicit processor seed"):
         model._img2img_rng_items({MM_RNG_ITEM_KEY: torch.tensor([[3, 0]])}, 1)
+
+
+class _StopAfterVAEError(Exception):
+    pass
+
+
+@torch.inference_mode()
+def test_runner_tagged_request_reaches_the_seeded_vae_draw(monkeypatch):
+    model = _model()
+    model.latent_patch_size = 2
+    processor = _mm_processor([])
+    out = processor._apply_hf_processor_main(_img2img_items(), {VAE_GENERATOR_SEED: 42, "modalities": ["img2img"]})
+    fields = processor._get_mm_fields_config(out, {})
+    item = MultiModalKwargsItem(
+        {key: field.build_elems(key, out[key])[0] for key, field in fields.items() if field.modality == "img2img"}
+    )
+    feature = MultiModalFeatureSpec(
+        data=item, modality="img2img", identifier="img", mm_position=PlaceholderRange(offset=0, length=1)
+    )
+    state = MMRequestRNGState(model)
+    state.add_request("req", [feature])
+    cache = EncoderCache()
+    cache.mm_features["req"] = [feature]
+
+    drawn = []
+    encode_vae = model._encode_vae
+
+    def spy(pixels, rng_item):
+        drawn.append(encode_vae(pixels, rng_item))
+        raise _StopAfterVAEError
+
+    monkeypatch.setattr(model, "_encode_vae", spy)
+    torch.manual_seed(3)
+    with state.tagged_inputs({"req": [0]}, cache):
+        tagged = cache.mm_features["req"][0].data
+        for _, _, kwargs in group_and_batch_mm_kwargs([("img2img", tagged)]):
+            with pytest.raises(_StopAfterVAEError):
+                model.embed_multimodal(**kwargs)
+
+    pixels = out["pixel_values_img2img"][0].unsqueeze(0)
+    moments = model.vae.encoder(pixels)
+    mean, logvar = moments.chunk(2, dim=1)
+    noise = torch.randn(mean.shape, generator=torch.Generator().manual_seed(42))
+    expected = TINY_AE.scale_factor * (mean + torch.exp(0.5 * logvar) * noise - TINY_AE.shift_factor)
+    assert len(drawn) == 1
+    torch.testing.assert_close(drawn[0], expected, rtol=0, atol=0)
 
 
 def _readmitted(feature: MultiModalFeatureSpec) -> list[MultiModalFeatureSpec]:

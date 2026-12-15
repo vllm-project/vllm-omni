@@ -1587,7 +1587,7 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
     def get_mm_rng_specs(self, features: list[MultiModalFeatureSpec], seed: int) -> dict[int, RandomDrawSpec]:
         specs = {}
         for index, feature in enumerate(features):
-            if feature.modality != "image":
+            if feature.modality not in ("image", "img2img"):
                 continue
             data = feature.data
             if data is None or "vae_token_grid_hw" not in data or "vae_generator_seed" not in data:

@@ -82,11 +82,13 @@ stripped with the inputs, and takes the seeded plan when a later admission
 carries the data again. A different seed or plan with data present is still rejected.
 
 `/v1/chat/completions` and `/v1/images/edits` both set `vae_generator_seed` for img2img.
+The chat path sends it for every img2img model, so Hunyuan also plans draws for
+`img2img` references, not only `image` ones.
 The `__cfg_text` and think-mode `__cfg_img` companions that carry the source image
 inherit it. Each companion is a separate request whose stream starts at the
 same seed, so all CFG branches are built from the same latent.
 
-This covers the two-stage deployment (`bagel.yaml`). The single-stage pipeline
+This covers the two-stage deployments (`bagel.yaml`, `bagel_think.yaml`). The single-stage pipeline
 (`bagel_single_stage.yaml`) encodes the source image in the DiT worker and does not
 use this runner path.
 
