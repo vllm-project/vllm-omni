@@ -1213,6 +1213,8 @@ class OmniServeCommand(CLISubcommand):
             default=None,
             help="MiniMax-H3 reference-KV cache as JSON: mode=on, "
             "kv_refresh_interval (default 2), kv_host_quantization=none|fp8|int8. "
+            "kv_packet_io enables A5 Ulysses packet reuse. kv_packet_resident keeps "
+            "unquantized packets on device. Both default to false. "
             "Reference projections are skipped on reuse steps. "
             "Omit to keep the existing attention path.",
         )
