@@ -1887,6 +1887,56 @@ async def test_async_chunk_raw_terminal_error_multi_final_stage_fails_fast(orche
 
 
 @pytest.mark.asyncio
+async def test_async_chunk_empty_turn_completes_as_success(orchestrator_factory) -> None:
+    """Thinker -> Talker -> Code2Wav, where the Thinker reply is empty: the
+    Talker finishes without running (zero-token STOP) and Code2Wav retires its
+    placeholder. The request completes once, as a successful stop with empty
+    audio, and nothing is forwarded past the prewarmed stages."""
+    request_id = "req-empty-turn"
+    thinker = FakeStageClient(stage_type="llm", final_output=False)
+    talker = FakeStageClient(stage_type="llm", final_output=False)
+    code2wav = FakeStageClient(stage_type="llm", final_output=True, final_output_type="audio")
+    orchestrator_fixture = orchestrator_factory(
+        [thinker, talker, code2wav],
+        output_processors=[FakeOutputProcessor(), FakeOutputProcessor(), FakeOutputProcessor()],
+        async_chunk=True,
+    )
+    request = FakePromptRequest(request_id=request_id, prompt_token_ids=[1, 2, 3, 4])
+
+    try:
+        await _enqueue_add_request(
+            orchestrator_fixture,
+            request_id=request_id,
+            prompt=request,
+            original_prompt={"prompt": "say nothing"},
+            sampling_params_list=[_sampling_params(), _sampling_params(), _sampling_params()],
+            final_stage_id=2,
+        )
+        await _wait_for(lambda: len(talker.add_request_calls) == 1 and len(code2wav.add_request_calls) == 1)
+
+        for stage in (thinker, talker, code2wav):
+            stage.push_engine_core_outputs(_terminal_engine_core_outputs(request_id))
+
+        terminal_msg = await _get_output_message(orchestrator_fixture)
+
+        assert terminal_msg.request_id == request_id
+        assert terminal_msg.stage_id == 2
+        assert terminal_msg.finished is True
+        engine_output = terminal_msg.engine_outputs
+        assert getattr(engine_output, "error", None) is None
+        assert engine_output.outputs[0].finish_reason == "stop"
+        assert engine_output.outputs[0].multimodal_output["audio"].numel() == 0
+        await _wait_for(lambda: request_id not in orchestrator_fixture.orchestrator.request_states)
+        assert len(talker.add_request_calls) == 1
+        assert len(code2wav.add_request_calls) == 1
+        await asyncio.sleep(0.05)
+        with pytest.raises(queue.Empty):
+            orchestrator_fixture.output_sync_q.get_nowait()
+    finally:
+        await _shutdown_orchestrator(orchestrator_fixture)
+
+
+@pytest.mark.asyncio
 async def test_async_chunk_raw_terminal_length_keeps_empty_fallback(orchestrator_factory) -> None:
     """Non-ERROR raw terminals keep the existing empty-output fallback."""
     request_id = "req-stream-length-terminal"

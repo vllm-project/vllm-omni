@@ -43,7 +43,7 @@ from vllm_omni.engine.serialization import deserialize_additional_information, s
 from vllm_omni.engine.stage_engine_core_proc import StageEngineCoreProc
 from vllm_omni.engine.messages import TextInputUpdate
 from vllm_omni.config.model import OmniModelConfig
-from vllm_omni.outputs import OmniConnectorOutput
+from vllm_omni.outputs import OmniConnectorOutput, SchedulingMetadataUpdate
 from vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_talker import Qwen3TTSTalkerForConditionalGeneration as Talker
 from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import (
     PRECOMPUTED_TEXT_IDS_KEY,
@@ -197,113 +197,105 @@ def test_ordinary_native_talker_prefills_when_first_chunk_and_terminal_coalesce(
     assert sched.input_coordinator.finished_requests == {req_id}
 
 
-class _InMemoryConnector:
-    def __init__(self, stage_id: int):
-        self.stage_id = stage_id
-        self.store: dict[str, object] = {}
-
-    def put(self, from_stage, to_stage, put_key, data):
-        self.store[f"{from_stage}_{to_stage}_{put_key}"] = data
-        return True, 0, None
-
-    def get(self, from_stage, to_stage, get_key, metadata=None):
-        data = self.store.pop(f"{from_stage}_{to_stage}_{get_key}", None)
-        return None if data is None else (data, 0)
-
-    def close(self):
-        pass
-
-
-def _receive_first_talker_chunk(payload: dict) -> OmniConnectorOutput:
-    from vllm_omni.worker.omni_connector_model_runner_mixin import OmniConnectorModelRunnerMixin
-
-    host = type("_TalkerReceiver", (OmniConnectorModelRunnerMixin,), {})()
-    host.init_omni_connectors(
-        model_config=SimpleNamespace(
-            stage_connector_config=None,
-            async_chunk=True,
-            worker_type="ar",
-            custom_process_next_stage_input_func=None,
-            scheduling_metadata_adapter=None,
-        )
-    )
-    host._omni_connector = _InMemoryConnector(stage_id=1)
-    host._stage_id = 1
-    req = SimpleNamespace(
-        request_id="req-talker",
-        external_req_id="ext-turn",
-        payload_sender_info=None,
-        additional_information=None,
-        prompt_token_ids=[],
-        num_computed_tokens=0,
-    )
-    host._omni_connector.put("0", "1", "ext-turn_0_0", payload)
-    host.register_chunk_recv(req)
-    try:
-        assert host._poll_single_request(req.request_id)
-        return host.get_omni_connector_output()
-    finally:
-        host.shutdown_omni_connectors()
-
-
-def _make_prewarmed_talker_scheduler(output: OmniConnectorOutput):
+def _make_native_talker(*, native_resumable: bool, resumable: bool, waiting_for_prompt: bool = False):
+    """A prewarmed Talker placeholder on the native data plane, with the real
+    finish path (``finish_requests`` and ``update_from_output`` are not mocked).
+    ``native_resumable`` is the deployment (turn: True, duplex: False);
+    ``resumable`` is this request."""
     from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
 
-    sched = _make_scheduler(stage_id=1)
-    req = Request(
-        request_id="req-talker",
-        prompt_token_ids=[0] * 129,
-        sampling_params=SamplingParams(max_tokens=8),
-        pooling_params=None,
-        arrival_time=100.0,
-        block_hasher=None,
-    )
-    sched._native_data_plane = True
-    sched._native_resumable = False
-    sched.requests = {req.request_id: req}
-    sched.waiting = create_request_queue(SchedulingPolicy.FCFS)
-    sched.waiting.add_request(req)
+    sched = _make_live_session_scheduler(max_model_len=4096)
+    sched._pause_state = PauseState.UNPAUSED
     sched.skipped_waiting = create_request_queue(SchedulingPolicy.FCFS)
-    sched.running = []
+    sched._native_data_plane = True
+    sched._native_resumable = native_resumable
     sched._pending_data_plane_terminal_req_ids = set()
+    sched._resume_chunk_receivers = set()
     sched.input_coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True)
-    sched.finish_requests = MagicMock()
-    sched._latest_omni_connector_output = output
+    req = _make_request()
+    req.resumable = resumable
+    if waiting_for_prompt:
+        req._omni_waiting_native_prompt = True
+        req.num_computed_tokens = 4
+    sched.requests[req.request_id] = req
+    sched.waiting.add_request(req)
     return sched, req
 
 
-@pytest.mark.parametrize("max_model_len", [0, 129])
-def test_talker_finishes_turn_whose_first_chunk_is_only_the_finish_marker(max_model_len):
-    output = _receive_first_talker_chunk({"meta": {"finished": torch.tensor(True)}})
-    sched, req = _make_prewarmed_talker_scheduler(output)
-    sched.max_model_len = max_model_len
-    sched._finish_oversized_prompt = MagicMock()
-
-    sched._consume_pending_connector_output("ar")
-
-    sched._finish_oversized_prompt.assert_not_called()
-    sched.finish_requests.assert_called_once_with(req.request_id, RequestStatus.FINISHED_STOPPED)
-    assert sched._pending_data_plane_terminal_req_ids == {req.request_id}
-    assert req.request_id not in sched.input_coordinator.requests_with_ready_chunks
-    assert req.request_id not in sched.input_coordinator.finished_requests
-
-
-def test_talker_still_prefills_when_first_chunk_carries_conditioning_and_finish():
-    output = _receive_first_talker_chunk(
-        {
-            "meta": {"finished": torch.tensor(True)},
-            "embed": {"prefill": torch.zeros(4, 8)},
-            "hidden_states": {"output": torch.zeros(4, 8)},
-            "ids": {"all": [1, 2, 3, 4], "prompt": [1, 2, 3]},
-        }
+def _deliver(sched: OmniARScheduler, req: Request, update, *, chunk_ready: bool) -> None:
+    req_id = req.request_id
+    sched._latest_omni_connector_output = OmniConnectorOutput(
+        chunk_ready_req_ids={req_id} if chunk_ready else set(),
+        chunk_finished_req_ids={req_id} if update.input_terminal else set(),
+        request_metadata={req_id: update},
     )
-    sched, req = _make_prewarmed_talker_scheduler(output)
-
     sched._consume_pending_connector_output("ar")
 
-    sched.finish_requests.assert_not_called()
-    assert list(sched.waiting) == [req]
-    assert sched.input_coordinator.finished_requests == {req.request_id}
+
+@pytest.mark.parametrize(
+    ("native_resumable", "resumable", "waiting_for_prompt", "stop_reason"),
+    [
+        (False, False, False, "upstream finished without input"),
+        (True, False, False, "upstream finished without input"),
+        (True, True, True, None),
+    ],
+    ids=["duplex-ordinary", "turn-ordinary", "turn-session-empty-final-segment"],
+)
+def test_talker_with_empty_upstream_finishes_as_a_normal_stop(
+    native_resumable, resumable, waiting_for_prompt, stop_reason
+):
+    """The upstream request ended without giving the Talker any input (an empty
+    Thinker reply). The Talker must not run its placeholder prompt, and its
+    lifecycle must end like any successful request: FINISHED_STOPPED, one
+    zero-token STOP output, never a synthesized ABORT, and a data-plane
+    terminal so Code2Wav is released."""
+    sched, req = _make_native_talker(
+        native_resumable=native_resumable, resumable=resumable, waiting_for_prompt=waiting_for_prompt
+    )
+    req_id = req.request_id
+    update = SchedulingMetadataUpdate(input_terminal=True, terminal_without_input=not waiting_for_prompt)
+
+    _deliver(sched, req, update, chunk_ready=waiting_for_prompt)
+
+    assert req.status == RequestStatus.FINISHED_STOPPED
+    assert req.resumable is False
+    assert req_id not in sched.requests
+    assert len(sched.waiting) == 0
+    assert sched._pending_data_plane_terminal_req_ids == {req_id}
+    assert req_id not in sched.input_coordinator.requests_with_ready_chunks
+    assert sched.has_requests()
+
+    engine_core_outputs = _run_idle_step(sched)
+
+    (output,) = engine_core_outputs[req.client_index].outputs
+    assert output.request_id == req_id
+    assert output.finish_reason == FinishReason.STOP
+    assert output.stop_reason == stop_reason
+    assert output.new_token_ids == []
+    assert engine_core_outputs[req.client_index].finished_requests == {req_id}
+    assert _run_idle_step(sched) == {}
+
+
+@pytest.mark.parametrize(
+    ("resumable", "waiting_for_prompt", "update"),
+    [
+        (False, False, SchedulingMetadataUpdate(input_terminal=True)),
+        (True, True, SchedulingMetadataUpdate(segment_finished=True)),
+    ],
+    ids=["ordinary-input-and-finish-coalesced", "session-empty-middle-segment"],
+)
+def test_talker_with_input_or_open_session_is_not_finished(resumable, waiting_for_prompt, update):
+    """Neither case may end the request: a first chunk that arrives together
+    with the finish marker still has to be prefilled, and an empty middle
+    segment leaves the session open for its next prompt."""
+    sched, req = _make_native_talker(native_resumable=True, resumable=resumable, waiting_for_prompt=waiting_for_prompt)
+
+    _deliver(sched, req, update, chunk_ready=True)
+
+    assert not req.is_finished()
+    assert req.request_id in sched.requests
+    assert not sched._pending_data_plane_terminal_req_ids
+    assert _run_idle_step(sched) == {}
 
 
 @pytest.mark.parametrize(

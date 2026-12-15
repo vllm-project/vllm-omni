@@ -1243,6 +1243,44 @@ def test_mm_only_outputs_update_iteration_stats():
     assert finished.num_generation_tokens == 2
 
 
+def test_zero_token_stop_from_a_stage_that_never_ran_is_a_normal_completion():
+    """A Talker whose upstream ended empty finishes without running: one
+    zero-token STOP with no scheduling events or prefill stats. The stage
+    output must be a finished "stop", counted as a STOP completion."""
+    processor = MultimodalOutputProcessor(
+        tokenizer=None,
+        log_stats=True,
+        engine_core_output_type=AUDIO,
+    )
+    state = _make_no_detok_state(RequestOutputKind.DELTA)
+    processor.request_states[state.request_id] = state
+    processor.external_req_ids[state.external_req_id].append(state.request_id)
+    iteration_stats = IterationStats()
+
+    result = processor.process_outputs(
+        [
+            OmniEngineCoreOutput(
+                request_id=state.request_id,
+                new_token_ids=[],
+                finish_reason=FinishReason.STOP,
+                stop_reason="upstream finished without input",
+            )
+        ],
+        engine_core_timestamp=1.0,
+        iteration_stats=iteration_stats,
+    )
+
+    (request_output,) = result.request_outputs
+    assert request_output.finished
+    (completion,) = request_output.outputs
+    assert completion.finish_reason == "stop"
+    assert completion.stop_reason == "upstream finished without input"
+    assert state.request_id not in processor.request_states
+    (finished,) = iteration_stats.finished_requests
+    assert finished.finish_reason == FinishReason.STOP
+    assert finished.num_generation_tokens == 0
+
+
 _PHASE_KEYS = ("vllm_queued_ms", "vllm_prefill_ms", "vllm_decode_ms", "vllm_num_preemptions")
 
 

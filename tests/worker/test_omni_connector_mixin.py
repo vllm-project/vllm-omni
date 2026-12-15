@@ -2454,67 +2454,41 @@ def test_full_payload_poll_uses_recv_deadline_for_every_pending_request(monkeypa
         host.shutdown_omni_connectors()
 
 
+_FINISH = {"meta": {"finished": torch.tensor(True)}}
+_INPUT = {"embed": {"prefill": torch.zeros(2, 4)}, "meta": {}}
+
+
+@pytest.mark.parametrize("native_resumable", [False, True], ids=["duplex", "turn"])
 @pytest.mark.parametrize(
-    ("worker_type", "payload", "expected_empty"),
+    ("worker_type", "chunks", "expected"),
     [
-        ("ar", {"meta": {"finished": torch.tensor(True)}}, True),
-        ("ar", {"meta": {"finished": torch.tensor(True)}, "embed": {"prefill": torch.zeros(2, 4)}}, False),
-        ("generation", {"meta": {"finished": torch.tensor(True)}}, False),
+        ("ar", [_FINISH], True),
+        ("ar", [{"meta": {"next_stage_prompt_len": 8}}, _FINISH], True),
+        ("ar", [_INPUT, _FINISH], False),
+        ("ar", [{**_INPUT, **_FINISH}], False),
+        ("generation", [_FINISH], False),
     ],
+    ids=["finish-only", "metadata-then-finish", "input-then-finish", "input-and-finish", "generation"],
 )
-def test_finish_only_first_chunk_is_terminal_without_input(worker_type, payload, expected_empty):
+def test_receiver_reports_terminal_without_input(native_resumable, worker_type, chunks, expected):
+    """An AR receiver reports, as a plain fact, that its stream finished before
+    any consumable input. The deployment does not change the fact: whether to
+    finish the request is the scheduler's per-request decision."""
     host = MixinHost()
     host.init_omni_connectors(model_config=_make_model_config(stage_id=1, async_chunk=True, worker_type=worker_type))
     host._omni_connector = MockConnector(stage_id=1)
     host._stage_id = 1
+    host._native_resumable = native_resumable
     req = _make_request("req-1", "ext-req-1")
-    host._omni_connector.put("0", "1", "ext-req-1_0_0", payload)
-    host.register_chunk_recv(req)
+    for chunk_id, chunk in enumerate(chunks):
+        host._omni_connector.put("0", "1", f"ext-req-1_0_{chunk_id}", chunk)
     try:
-        assert host._poll_single_request("req-1")
+        for _ in chunks:
+            host.register_chunk_recv(req)
+            host._poll_single_request("req-1")
         update = host.get_local_request_metadata("req-1")
         assert update is not None and update.input_terminal
-        assert update.terminal_without_input is expected_empty
-    finally:
-        host.shutdown_omni_connectors()
-
-
-def test_finish_only_marker_after_input_is_not_terminal_without_input():
-    host = MixinHost()
-    host.init_omni_connectors(model_config=_make_model_config(stage_id=1, async_chunk=True, worker_type="ar"))
-    host._omni_connector = MockConnector(stage_id=1)
-    host._stage_id = 1
-    req = _make_request("req-1", "ext-req-1")
-    host._omni_connector.put("0", "1", "ext-req-1_0_0", {"embed": {"prefill": torch.zeros(2, 4)}, "meta": {}})
-    host._omni_connector.put("0", "1", "ext-req-1_0_1", {"meta": {"finished": torch.tensor(True)}})
-    host.register_chunk_recv(req)
-    try:
-        assert host._poll_single_request("req-1")
-        host.register_chunk_recv(req)
-        assert host._poll_single_request("req-1")
-        update = host.get_local_request_metadata("req-1")
-        assert update is not None and update.input_terminal
-        assert not update.terminal_without_input
-    finally:
-        host.shutdown_omni_connectors()
-
-
-def test_finish_after_metadata_only_chunk_is_terminal_without_input():
-    host = MixinHost()
-    host.init_omni_connectors(model_config=_make_model_config(stage_id=1, async_chunk=True, worker_type="ar"))
-    host._omni_connector = MockConnector(stage_id=1)
-    host._stage_id = 1
-    req = _make_request("req-1", "ext-req-1")
-    host._omni_connector.put("0", "1", "ext-req-1_0_0", {"meta": {"next_stage_prompt_len": 8}})
-    host._omni_connector.put("0", "1", "ext-req-1_0_1", {"meta": {"finished": torch.tensor(True)}})
-    host.register_chunk_recv(req)
-    try:
-        host._poll_single_request("req-1")
-        host.register_chunk_recv(req)
-        assert host._poll_single_request("req-1")
-        update = host.get_local_request_metadata("req-1")
-        assert update is not None and update.input_terminal
-        assert update.terminal_without_input
+        assert update.terminal_without_input is expected
     finally:
         host.shutdown_omni_connectors()
 
