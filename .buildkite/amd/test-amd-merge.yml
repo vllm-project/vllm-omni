@@ -495,7 +495,7 @@ steps:
             tests/e2e/online_serving/minimax_h3/test_minimax_h3_dlo_dp2_fl2va_ref2va.py::test_minimax_h3_dlo_dp2_ref2va \
             tests/e2e/online_serving/minimax_h3/test_minimax_h3_turbo_lora.py \
             tests/e2e/online_serving/minimax_h3/test_minimax_h3.py \
-            -m 'advanced_model and diffusion and rocm and MI325 and cards_2'
+            -m '(advanced_model or full_model) and diffusion and rocm and MI325 and cards_2'
 
     # CUDA runs FastH3 LoRA (HSDP2/USP2) in its own process: a DLO teardown can
     # strand the next collective. Its HSDP load holds about 180 GiB of host
