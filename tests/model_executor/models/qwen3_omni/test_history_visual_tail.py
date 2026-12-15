@@ -150,7 +150,27 @@ async def test_partial_and_damaged_camera_inputs_keep_their_markers():
     request = await owner.prepare(state)
     assert owner.apply(state, request, completion("A blue object."))
     prompt = owner.build_foreground(owner.foreground(state, {}), {}, 64)
+    assert not state.visual.covered_image(0, 1)  # Undecodable.
+    assert not state.visual.covered_image(1, 0)  # Timestamp.
+    assert state.visual.covered_image(1, 1)
+    assert not state.visual.covered_image(1, 2)  # Pending in the same message.
+    assert not state.visual.covered_image(4, 1)
     assert "image decoding failed" in prompt["prompt"]
     assert "<1.000 seconds>" in prompt["prompt"]
     assert "Original image from source message 2 omitted" in prompt["prompt"]
     assert len(prompt["multi_modal_data"]["image"]) == 4
+
+
+@pytest.mark.asyncio
+async def test_deleting_later_text_restores_a_covered_camera_as_the_latest_input():
+    owner = runtime(recent_tokens=220, visual_tail_tokens=1, chunk_tokens=200)
+    state = owner.create_state()
+    first = camera(0)
+    sync_history(state, [first, *text_history(12)])
+    request = await owner.prepare(state)
+    assert owner.apply(state, request, completion("The first frame was red."))
+    sync_history(state, [first])
+    assert state.visual.covered == 1
+    prompt = owner.build_foreground(owner.foreground(state, {}), {}, 64)
+    assert len(prompt["multi_modal_data"]["image"]) == 1
+    assert "<0.000 seconds>" in prompt["prompt"]

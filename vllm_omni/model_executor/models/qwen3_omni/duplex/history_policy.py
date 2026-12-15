@@ -131,6 +131,7 @@ _COMPRESSION_ECHO_LINES = frozenset(
         "END_MEMORY",  # Observed in model completions, although not emitted by this prompt.
     }
 )
+_CAMERA_TIMESTAMP = re.compile(r"<[0-9]+(?:\.[0-9]+)? seconds>")
 _COMPRESSION_SOURCE_LABEL = re.compile(
     r"(?:Source role:\s*(?:system|user|assistant)\s*)?"
     r"(?:Visual source messages?\s+\d+(?:[–-]\d+)?:\s*)?"
@@ -267,8 +268,8 @@ def is_camera_observation(message: Message, *, require_timestamp: bool = False) 
             return False
         if part.get("type") in {"image_url", "input_image"}:
             image = True
-        elif part.get("type") in {"text", "input_text"} and re.fullmatch(
-            r"<[0-9]+(?:\.[0-9]+)? seconds>", str(part.get("text", "")).strip()
+        elif part.get("type") in {"text", "input_text"} and _CAMERA_TIMESTAMP.fullmatch(
+            str(part.get("text", "")).strip()
         ):
             timestamp = True
         else:

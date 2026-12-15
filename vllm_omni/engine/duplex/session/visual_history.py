@@ -6,8 +6,10 @@ Models supply decoded batches, token budgets and prompt formatting. Published
 visual evidence depends on public source IDs/revisions, not history positions.
 """
 
+from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from operator import attrgetter
 
 from vllm_omni.engine.duplex.session.context_ledger import (
     DuplexContextLedger,
@@ -17,6 +19,8 @@ from vllm_omni.engine.duplex.session.context_ledger import (
 )
 from vllm_omni.engine.duplex.session.history_snapshot import DuplexHistorySnapshot
 from vllm_omni.engine.duplex.visual_memory import VisualMemory, VisualMemorySource, VisualSummary
+
+_IMAGE_POSITION = attrgetter("message_index", "part_index")
 
 
 @dataclass(frozen=True)
@@ -88,10 +92,11 @@ class SessionVisualHistory:
         )
 
     def covered_image(self, message_index: int, part_index: int) -> bool:
-        return not self.omitted_image(message_index, part_index) and any(
-            item.message_index == message_index and item.part_index == part_index
-            for item in self.inputs[: self.covered]
-        )
+        # reconcile() records images in message and part order. Avoid copying
+        # and scanning the entire covered prefix for each incoming frame.
+        position = (message_index, part_index)
+        index = bisect_left(self.inputs, position, hi=self.covered, key=_IMAGE_POSITION)
+        return index < self.covered and index not in self.omitted and _IMAGE_POSITION(self.inputs[index]) == position
 
     def plan(self, *, required_end: int, completed_end: int, max_images: int) -> VisualWork | None:
         memory = self.memory

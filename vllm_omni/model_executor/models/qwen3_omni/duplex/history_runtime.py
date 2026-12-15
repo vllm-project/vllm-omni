@@ -343,6 +343,10 @@ class QwenHistoryRuntime:
                 sources,
                 preserve_images=is_current,
             )
+            if group is not None and not group.messages and end == len(state.history):
+                # Removing later dialogue can make a covered observation
+                # the only current input to a camera-only response.
+                group = self.group(state, start, end, sources, preserve_images=True)
             if group is None and is_current:
                 raise DuplexRuntimeConfigError("Current input contains unavailable audio without a transcript")
             if group is not None and group.messages:
