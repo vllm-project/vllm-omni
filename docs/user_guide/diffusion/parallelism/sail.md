@@ -9,7 +9,16 @@ log-sum-exp across ranks.
 - A [SAIL environment](https://github.com/vllm-project/vllm-sail/blob/main/docs/getting_started/installation.md)
   with the vLLM SAIL plugin active and the matching PPU FA3 package installed.
 - A diffusion model configured for [Ring sequence parallelism](sequence_parallel.md).
-  Set `ring_degree > 1` and select the `FLASH_ATTN` backend.
+  Set `ring_degree > 1` (for example `--ring 2`) and select the `FLASH_ATTN`
+  backend with `--diffusion-attention-backend FLASH_ATTN` or
+  `DIFFUSION_ATTENTION_BACKEND=FLASH_ATTN`; see
+  [Attention Backends](../attention_backends.md).
+
+The SDK's `flash_attn_interface` module must provide `flash_attn_func` and
+`flash_attn_varlen_func` for dense `FLASH_ATTN`, and `_flash_attn_forward` and
+`flash_attn_func` for Ring. Dense and Ring attention probe these symbols
+separately, so one can fall back to Torch SDPA while the other uses FA3. Each
+probe logs a warning when FA3 is unusable.
 
 ## Backend selection
 
