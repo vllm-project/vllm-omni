@@ -44,7 +44,17 @@ def test_single_device_latency_job(platform, resource, key, image_key):
     (params,) = case["benchmark_params"]
     assert (params["max_concurrency"], params["num_prompts"], params["num_warmups"]) == ([1], [20], 2)
     assert "audio_icl" in params["percentile-metrics"].split(",")
-    assert params["baseline"][resource]
+    baseline = params["baseline"][resource]
+    assert {
+        "median_audio_ttfp_ms",
+        "mean_audio_ttfp_ms",
+        "median_audio_rtf",
+        "mean_audio_rtf",
+        "request_throughput",
+        "audio_throughput",
+        "mean_e2el_ms",
+    } <= baseline.keys()
+    assert all(len(values) == 1 and values[0] > 0 for values in baseline.values())
 
 
 def test_a3_two_device_selector_preserves_other_tts_cases():

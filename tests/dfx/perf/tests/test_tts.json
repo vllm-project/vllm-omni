@@ -336,25 +336,25 @@
           },
           "A3": {
             "median_audio_ttfp_ms": [
-              153.2067
+              154.6561
             ],
             "median_audio_rtf": [
-              0.2301
+              0.2275
             ],
             "request_throughput": [
-              0.9085
+              0.9248
             ],
             "mean_e2el_ms": [
-              1100.2351
+              1081.1159
             ],
             "mean_audio_ttfp_ms": [
-              149.8961
+              150.2158
             ],
             "mean_audio_rtf": [
-              0.2331
+              0.2295
             ],
             "audio_throughput": [
-              4.3318
+              4.4093
             ]
           }
         }
