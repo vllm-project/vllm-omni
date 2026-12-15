@@ -16,7 +16,10 @@ from types import SimpleNamespace
 import pytest
 from vllm.sampling_params import SamplingParams
 
+from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
+from vllm_omni.engine.duplex.config import DuplexSessionConfig
 from vllm_omni.engine.duplex.contracts import DuplexOutputAction, DuplexOutputDecision
+from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import (
     MiniCPMO45DuplexPlugin,
     duplex_scheduler_token_budget,
@@ -45,6 +48,44 @@ def _decide(
         segment_output_metadata=segment_output_metadata or {},
         output=output,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("options", "temperature", "expected"),
+    [
+        ({}, None, 0.7),
+        ({"thinker_temperature": 0.0}, None, 0.0),
+        ({"thinker_temperature": 0.0}, 0.8, 0.8),
+        ({"thinker_temperature": 0.3}, 0.0, 0.0),
+    ],
+)
+async def test_thinker_temperature_at_creation_and_update(options, temperature, expected):
+    plugin = _plugin()
+    plugin.configure_server(DuplexSessionRuntimeConfig(model_custom_options=options))
+    config = DuplexSessionConfig(modalities=("text",), temperature=temperature)
+    runtime = await plugin.prepare_runtime_config(config, model_config=None)
+    for current in (runtime, plugin.runtime_config_for_update(config, runtime)):
+        thinker, talker = plugin.configure_sampling_params(
+            runtime_config=current, defaults=(SamplingParams(), SamplingParams(temperature=0.85))
+        )
+        assert thinker.temperature == expected
+        assert talker.temperature == 0.85
+    config.temperature = 0.5
+    updated = plugin.runtime_config_for_update(config, runtime)
+    assert updated["duplex_stage_sampling_params"]["0"]["temperature"] == 0.5
+    assert runtime["duplex_stage_sampling_params"]["0"]["temperature"] == expected
+
+
+@pytest.mark.parametrize("value", [True, -0.1, "0", None, float("nan"), float("inf")])
+def test_invalid_thinker_temperature(value):
+    with pytest.raises(DuplexRuntimeConfigError, match="thinker_temperature"):
+        _plugin().configure_server(DuplexSessionRuntimeConfig(model_custom_options={"thinker_temperature": value}))
+
+
+def test_unknown_server_option():
+    with pytest.raises(DuplexRuntimeConfigError, match="model_custom_options"):
+        _plugin().configure_server(DuplexSessionRuntimeConfig(model_custom_options={"unknown": 1}))
 
 
 def test_plugin_owns_stage_sampling_overrides_without_mutating_defaults() -> None:

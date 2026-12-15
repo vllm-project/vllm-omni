@@ -1831,11 +1831,20 @@ bypass the automatic selection. On a single host,
 For a single FP8-capable CUDA GPU with at least 80 GiB free,
 `--deploy-config vllm_omni/deploy/minicpmo_4_5_duplex_c64.yaml` explicitly
 selects 64 sessions. This profile uses online FP8 for the Thinker language
-projections and enables SigLIP SDPA and fused vision layers. The KV cache,
+projections with per-channel weight scales and per-token activation
+scales. It enables SigLIP SDPA and fused vision layers. The KV cache,
 token embeddings and language head retain the checkpoint precision.
 Talker and Code2Wav use the standard CUDA settings. The explicit profile
 bypasses automatic memory sizing. Check free memory, scene recognition
 and speech quality on your workload before using it.
+
+The explicit C64 profile sets
+`duplex_session.model_custom_options.thinker_temperature` to `0.0` to
+prefer the highest-scoring text token. This reduces response variation
+and can produce shorter answers. The default deployment keeps `0.7`.
+An explicit session temperature takes precedence at startup and on
+updates. This setting leaves Talker sampling unchanged. Batch composition,
+floating-point rounding and speech synthesis can still affect the result.
 
 For Omni-DuplexEval video at one frame per second the 64-session setting
 reserves 26 GiB for Thinker KV. The admission limit and `max_num_seqs` alone
@@ -1843,11 +1852,12 @@ do not guarantee space for all active histories. Duplex sessions retain KV
 between appends. Check the stage-0 KV utilization, running requests and
 capacity waiters together when sizing the pool for a different workload.
 
-At 64 sessions the Thinker admits up to two new appends per step
-with zero or one running row, and one append with two or more running
-rows. This keeps camera and audio batching available alongside a single
-decoder. The 320-token budget accommodates two typical first appends
-including their session prefixes. Longer prompts can still span steps.
+With no running rows, the explicit C64 profile admits up to four
+appends per step with a 640-token budget. The automatic 64-session
+profile admits two with a 320-token budget. Both budgets include
+space for typical session prefixes. Longer prompts can span steps.
+Both profiles admit up to two appends alongside one running row and
+one append with two or more running rows to limit decode delays.
 Parked sessions keep their slots without consuming the prefill budget.
 The scheduler alternates resumable new streams with KV holders below
 80% KV usage to prevent starvation.

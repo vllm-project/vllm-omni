@@ -1435,7 +1435,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             # latency while still admitting at least one append.
             prioritize_turns = getattr(self, "_prioritize_streaming_turns", False)
             running = len(self.running)
-            allowance = max_prefill_rows if prioritize_turns and running == 1 else max(1, max_prefill_rows - running)
+            if prioritize_turns and running:
+                allowance = min(max_prefill_rows, 2 if running == 1 else 1)
+            else:
+                allowance = max(1, max_prefill_rows - running)
             limit = min(limit, occupied + allowance)
             # A continuous supply of streaming continuations otherwise
             # starves new sessions when only one append fits per step.

@@ -651,10 +651,10 @@ def test_prefill_row_cap_allows_new_streams_to_progress(rows, usage, resumable, 
         assert original.peek_request().request_id == "resume"
 
 
-def _continuation_scheduler(*requests, enabled=True):
+def _continuation_scheduler(*requests, enabled=True, rows=2):
     scheduler = _make_scheduler(parked=0, waiting=[], kv_holding=requests)
     scheduler._init_prefill_admission_policy(
-        {"ar_max_prefill_rows_per_step": 2, "ar_prioritize_streaming_turns": enabled}
+        {"ar_max_prefill_rows_per_step": rows, "ar_prioritize_streaming_turns": enabled}
     )
     scheduler._pause_state = ar_sched_mod.PauseState.UNPAUSED
     scheduler._window_policy = SimpleNamespace(continuation_priority=lambda request: request.rank)
@@ -703,10 +703,21 @@ def test_turn_priority_serves_oldest_after_partial_admission():
 
 
 @pytest.mark.parametrize(
-    ("priority", "running", "allowance"),
-    [(False, 1, 1), (True, 0, 2), (True, 1, 2), (True, 2, 1), (True, 4, 1)],
+    ("priority", "rows", "running", "allowance"),
+    [
+        (False, 2, 1, 1),
+        (False, 4, 1, 3),
+        (True, 1, 1, 1),
+        (True, 2, 0, 2),
+        (True, 2, 1, 2),
+        (True, 2, 2, 1),
+        (True, 2, 4, 1),
+        (True, 4, 0, 4),
+        (True, 4, 1, 2),
+        (True, 4, 2, 1),
+    ],
 )
-def test_streaming_turns_keep_a_pair_of_appends_alongside_one_decoder(priority, running, allowance):
-    scheduler = _continuation_scheduler(_StubRequest("a"), _StubRequest("b"), enabled=priority)
+def test_streaming_turns_limit_mixed_prefill(priority, rows, running, allowance):
+    scheduler = _continuation_scheduler(*[_StubRequest(str(i)) for i in range(4)], enabled=priority, rows=rows)
     scheduler.running = [_StubRequest(str(i), status=RequestStatus.RUNNING) for i in range(running)]
     assert scheduler._begin_seeded_isolation().limit == running + allowance

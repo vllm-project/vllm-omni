@@ -3,18 +3,20 @@
 base_config: minicpmo_4_5.yaml
 duplex_session:
   max_sessions: 64
+  model_custom_options:
+    thinker_temperature: 0.0
 
 platforms:
   cuda:
     stages:
       - stage_id: 0
-        quantization: fp8_per_tensor
+        quantization: fp8_per_channel
         kv_cache_memory_bytes: 27917287424
-        max_num_batched_tokens: 320
+        max_num_batched_tokens: 640
         async_scheduling: false
         additional_config:
           generation_min_batch_size: 1
-          ar_max_prefill_rows_per_step: 2
+          ar_max_prefill_rows_per_step: 4
           ar_prioritize_streaming_turns: true
         hf_overrides_defaults:
           vision_cuda_graph: true
@@ -26,5 +28,5 @@ platforms:
           duplex_bf16_vision_input: true
           duplex_vision_cpu_prefetch_batches: 4096
           duplex_audio_encoder_pinned_h2d: true
-          duplex_audio_encoder_cuda_graph_batch_sizes: [1, 2]
+          duplex_audio_encoder_cuda_graph_batch_sizes: [1, 2, 4]
           duplex_audio_encoder_cuda_graph_cache_buckets: [250, 500, 750, 900, 1200, 1450]
