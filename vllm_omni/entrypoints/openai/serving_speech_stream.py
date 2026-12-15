@@ -308,8 +308,8 @@ class OmniStreamingSpeechHandler:
                             base_len = len(base_message)
                             raw_max = self._speech_service.request_logger.max_log_len
                             cap = raw_max if isinstance(raw_max, int) else 200
-                            msg = debug_message[: max(cap - base_len, 0)]
-                            logger.debug(base_message + msg)
+                            debug_msg = debug_message[: max(cap - base_len, 0)]
+                            logger.debug(base_message + debug_msg)
 
                     config = new_config
                     splitter = SpeechTextSplitter(config.split_granularity)

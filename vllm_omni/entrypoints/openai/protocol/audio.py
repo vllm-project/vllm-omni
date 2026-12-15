@@ -906,7 +906,7 @@ class StreamingSpeechSessionConfig(BaseModel):
 
         return str(safe_fields)
 
-    def debug(self):
+    def debug(self) -> str:
         # String function to call during debugging when it is safe to call sensitive config fields
         pretty_dict = {}
         for k, v in self.__dict__.items():

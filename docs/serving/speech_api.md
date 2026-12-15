@@ -768,7 +768,7 @@ The ```tts-streaming-idle-timeout``` flag specifies the maximum length of time i
 
 **Usage Example:**
 
-```
+```bash
 vllm serve Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice \
 --omni \
 --port 8091 \
