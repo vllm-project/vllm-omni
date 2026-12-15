@@ -491,6 +491,83 @@ def test_auto_fast_profile_survives_cleared_or_disabled_offload(tmp_path, monkey
     assert stage.diffusion_offload_config is None
 
 
+_STAGE_MODEL = "stages:\n  - stage_id: 0\n    model_config:\n"
+_STAGE_HEIGHT = _STAGE_MODEL + "      ar_diffusion_height: 464\n"
+_CUDA_MODEL = _CUDA_STAGE + "        model_config:\n"
+
+
+@pytest.mark.parametrize(
+    ("body", "cli", "kept"),
+    [
+        (_STAGE_HEIGHT, {}, {"ar_diffusion_height": 464}),
+        (_STAGE_MODEL + "      ar_diffusion_width: 816\n", {}, {"ar_diffusion_width": 816}),
+        (_STAGE_MODEL + "      lingbot_reuse_last_step_kv: true\n", {}, {"lingbot_reuse_last_step_kv": True}),
+        (_STAGE_MODEL + "      lingbot_share_first_block_kv: true\n", {}, {"lingbot_share_first_block_kv": True}),
+        (_CUDA_MODEL + "          ar_diffusion_height: 464\n", {}, {"ar_diffusion_height": 464}),
+        (
+            _CUDA_STAGE
+            + "        engine_extras:\n          model_config:\n            lingbot_reuse_last_step_kv: true\n",
+            {},
+            {"lingbot_reuse_last_step_kv": True, "ar_diffusion_width": 832},
+        ),
+        ("", {"stage_0_model_config": {"ar_diffusion_height": 464}}, {"ar_diffusion_width": 832}),
+        ("", {"model_config": {"lingbot_reuse_last_step_kv": True}}, {"ar_diffusion_height": 480}),
+    ],
+    ids=[
+        "stage-height",
+        "stage-width",
+        "stage-reuse",
+        "stage-first-block-sharing",
+        "platform-height",
+        "platform-extras-reuse",
+        "stage-cli-partial-height",
+        "cli-partial-reuse",
+    ],
+)
+def test_auto_keeps_baseline_and_user_geometry_or_kv_reuse(tmp_path, monkeypatch, body, cli, kept):
+    from vllm_omni.config import lingbot_world
+
+    def unexpected():
+        pytest.fail("Geometry or KV reuse the SM90 profile would replace must not probe CUDA.")
+
+    monkeypatch.setattr(lingbot_world, "_compatible_cuda_count", unexpected)
+    (stage,) = _apply_platform_overrides(_overlay(tmp_path, body), "cuda", cli_overrides=dict(cli)).stages
+    model = stage.engine_extras["model_config"]
+    assert stage.devices == "0"
+    assert stage.enforce_eager is True
+    assert not model.get("lingbot_sp_fast_path")
+    assert kept.items() <= model.items()
+
+
+@pytest.mark.parametrize(
+    ("body", "cli"),
+    [
+        (_STAGE_MODEL + "      ar_diffusion_height: 480\n      lingbot_reuse_last_step_kv: false\n", {}),
+        (_STAGE_HEIGHT + _CUDA_MODEL + "          ar_diffusion_height: 480\n", {}),
+        (_STAGE_HEIGHT, {"stage_0_model_config": {"ar_diffusion_height": 480}}),
+        ("", {"model_config": {"lingbot_reuse_last_step_kv": False}}),
+    ],
+    ids=["stage-defaults", "platform-restores-height", "stage-cli-restores-height", "cli-partial-defaults"],
+)
+def test_auto_fast_profile_survives_default_geometry_with_kv_reuse_off(tmp_path, monkeypatch, body, cli):
+    from vllm_omni.config import lingbot_world
+
+    monkeypatch.setattr(lingbot_world, "_compatible_cuda_count", lambda: 2)
+    (stage,) = _apply_platform_overrides(_overlay(tmp_path, body), "cuda", cli_overrides=dict(cli)).stages
+    model = stage.engine_extras["model_config"]
+    assert stage.devices == "0,1"
+    assert model["lingbot_sp_fast_path"] is True
+    assert model["lingbot_reuse_last_step_kv"] is False
+    assert (model["ar_diffusion_height"], model["ar_diffusion_width"]) == (480, 832)
+
+
+def test_explicit_fast_profile_still_applies_over_user_geometry(tmp_path):
+    cli = {"stage_0_lingbot_profile": "sm90_sp2"}
+    (stage,) = _apply_platform_overrides(_overlay(tmp_path, _STAGE_HEIGHT), "cuda", cli_overrides=cli).stages
+    assert stage.devices == "0,1"
+    assert stage.engine_extras["model_config"]["lingbot_sp_fast_path"] is True
+
+
 def test_fast_path_rejection_leaves_other_automatic_profiles(tmp_path, monkeypatch):
     from vllm_omni.platforms import current_omni_platform
 

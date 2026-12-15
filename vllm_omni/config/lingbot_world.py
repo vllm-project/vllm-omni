@@ -35,6 +35,7 @@ _LEGACY_OFFLOAD_FLAGS = (
     "enable_submodule_offload",
 )
 _SM90_HEAD_SIZE = 128
+_SM90_SIZE = (480, 832)
 
 
 def declares_topology(sections: Any) -> bool:
@@ -53,13 +54,7 @@ def rejects_fast_path(
     platform_overrides: list[dict[str, Any]],
     cli_overrides: dict[str, Any] | None,
 ) -> bool:
-    """Whether stage 0 resolves to a LoRA adapter, weight transfer or CPU offload.
-
-    The SP fast path refuses the first two and needs resident weights, so an
-    offload request keeps the baseline. Offload counts once every layer is
-    merged: a cleared ``diffusion_offload_config`` or a false legacy flag does
-    not.
-    """
+    """Whether stage 0 resolves to settings the SM90 fast profile would override or reject."""
     cli = cli_overrides if cli_overrides is not None else {}
     stage = next((stage for stage in deploy.stages if stage.stage_id == 0), None)
 
@@ -76,6 +71,22 @@ def rejects_fast_path(
                 value = cli[key]
         return value
 
+    def merged(model: dict[str, Any], update: Any) -> dict[str, Any]:
+        return {**model, **update} if isinstance(update, dict) else {}
+
+    model = merged({}, stage.engine_extras.get("model_config") if stage is not None else None)
+    for overrides in platform_overrides:
+        extras = overrides.get("engine_extras")
+        if isinstance(extras, dict) and "model_config" in extras:
+            model = merged(model, extras["model_config"])
+        if "model_config" in overrides:
+            model = merged({}, overrides["model_config"])
+    cli_model = cli.get("stage_0_model_config")
+    if cli_model is None:
+        cli_model = cli.get("model_config")
+    if cli_model is not None:
+        model = merged(model, cli_model)
+
     transfer = effective("weight_transfer_config")
     if transfer is None:
         transfer = deploy.weight_transfer_config
@@ -84,6 +95,8 @@ def rejects_fast_path(
         or transfer is not None
         or effective("diffusion_offload_config") is not None
         or any(effective(flag) for flag in _LEGACY_OFFLOAD_FLAGS)
+        or (model.get("ar_diffusion_height", 480), model.get("ar_diffusion_width", 832)) != _SM90_SIZE
+        or any(model.get(key) for key in ("lingbot_reuse_last_step_kv", "lingbot_share_first_block_kv"))
     )
 
 
