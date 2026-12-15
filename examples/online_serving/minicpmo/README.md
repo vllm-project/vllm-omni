@@ -68,6 +68,14 @@ For eight concurrent duplex sessions on one L20X, pass
 same command. This profile enables CPU packing for BF16 camera inputs,
 incremental audio features and FP8 Thinker language projections.
 
+For 64 duplex sessions on one RTX 6000D, use
+`--deploy-config vllm_omni/deploy/minicpmo_4_5_duplex_rtx6000d_c64.yaml`.
+This profile targets the Omni-DuplexEval PR_correction workload at 1 FPS.
+It retains the L20X profile's model precision and reserves 26 GiB of Thinker
+KV cache. Size the cache for the combined active history when changing the
+workload. Increasing the session limit alone can leave every stream waiting
+for free KV blocks.
+
 For local ModelScope checkpoints, replace `openbmb/MiniCPM-o-4_5` with the
 checkpoint path. For native full-duplex, connect `/v1/realtime?duplex=1` on
 this same server.

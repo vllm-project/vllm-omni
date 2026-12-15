@@ -578,6 +578,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
     def _init_prefill_admission_policy(self, extra: Mapping[str, Any]) -> None:
         """Initialize optional prefill admission."""
+        self._max_prefill_rows = int(extra.get("ar_max_prefill_rows_per_step", 0) or 0)
+        if self._max_prefill_rows < 0:
+            raise ValueError("ar_max_prefill_rows_per_step must be >= 0")
         self._prefill_admission_min_batch = int(extra.get("ar_prefill_admission_min_batch", 0) or 0)
         self._prefill_admission_max_wait_s = float(extra.get("ar_prefill_admission_max_wait_ms", 0) or 0) / 1000
         self._prefill_admission_min_running = int(extra.get("ar_prefill_admission_min_running", 0) or 0)
@@ -1385,6 +1388,34 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             if seeded_solo and not drain_kv and not seeded_defer
             else original_max_num_active_reqs
         )
+        # Streaming media costs a full encoder invocation even if the token
+        # budget happens to fit only the first few tokens of the append. Bound
+        # newly scheduled rows without splitting units or capping live sessions.
+        # Preserve atomic admissions (e.g. a seeded CFG pair) and drain steps.
+        max_prefill_rows = getattr(self, "_max_prefill_rows", 0)
+        if max_prefill_rows and not (seeded_solo or deferred or drain_kv):
+            occupied = len(self.running) + parked_streaming_sessions
+            # Let pure prefill steps use the entire budget. Each decoding
+            # row reduces the remaining allowance, but keep at least one
+            # append moving even during a long continuous response.
+            allowance = max(1, max_prefill_rows - len(self.running))
+            limit = min(limit, occupied + allowance)
+            # A continuous supply of streaming continuations otherwise
+            # starves new sessions when only one append fits per step.
+            # Keep upstream's KV-first policy under memory pressure.
+            if (
+                occupied < limit
+                and self.waiting
+                and self.kv_holding_waiting
+                and getattr(self.waiting.peek_request(), "resumable", False)
+                and self.waiting.peek_request().status == RequestStatus.WAITING
+                and self._pause_state == PauseState.UNPAUSED
+                and self.kv_cache_manager.usage < 0.8
+            ):
+                self._prefer_new_stream = not getattr(self, "_prefer_new_stream", False)
+                if self._prefer_new_stream:
+                    original_wait_queues = self.waiting, self.kv_holding_waiting
+                    self.kv_holding_waiting = create_request_queue(self.policy)
         async_chunk_transport = self._async_chunk_transport_enabled()
         reserved_running_slots = self._get_async_chunk_reserved_running_slots() if async_chunk_transport else 0
         if reserved_running_slots:

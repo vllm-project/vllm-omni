@@ -113,6 +113,30 @@ def test_duplex_l20x_c8_profile(monkeypatch) -> None:
     assert all(stage.yaml_engine_args.get("quantization") is None for stage in stages[1:])
 
 
+def test_duplex_rtx6000d_c64_profile(monkeypatch) -> None:
+    config, stages = _resolve_stages(monkeypatch, "cuda", "minicpmo_4_5_duplex_rtx6000d_c64.yaml")
+    assert config.duplex_session.max_sessions == 64
+    assert all(stage.yaml_engine_args["duplex_max_sessions"] == 64 for stage in stages)
+    assert all(stage.yaml_engine_args["max_num_seqs"] == 64 for stage in stages)
+    thinker = stages[0].yaml_engine_args
+    assert thinker["kv_cache_memory_bytes"] == 26 * 1024**3
+    assert thinker["max_num_batched_tokens"] == 256
+    assert thinker["additional_config"]["ar_max_prefill_rows_per_step"] == 2
+    assert thinker["additional_config"]["generation_min_batch_size"] == 1
+    assert thinker["async_scheduling"] is False
+    assert stages[1].yaml_engine_args["kv_cache_memory_bytes"] == 4 * 1024**3
+    assert thinker["quantization"] == "fp8_per_tensor"
+    assert all(stage.yaml_engine_args.get("quantization") is None for stage in stages[1:])
+    assert thinker["hf_overrides"]["duplex_bf16_vision_input"] is True
+    assert thinker["hf_overrides"]["duplex_incremental_fbank"] is True
+    assert thinker["hf_overrides"]["duplex_overlap_encoders"] is True
+    assert thinker["hf_overrides"]["vision_cuda_graph"] is True
+    assert thinker["hf_overrides"]["duplex_vision_cpu_prefetch_batches"] == 4096
+    assert thinker["hf_overrides"]["duplex_audio_encoder_pinned_h2d"] is True
+    assert thinker["hf_overrides"]["duplex_audio_encoder_cuda_graph_batch_sizes"] == [1, 2]
+    assert max(thinker["hf_overrides"]["duplex_audio_encoder_cuda_graph_cache_buckets"]) == 1450
+
+
 @pytest.mark.parametrize("platform", ["cpu", "cuda", "npu", "rocm", "xpu", "musa"])
 @pytest.mark.parametrize("path", sorted(Path(get_deploy_config_path(_DEPLOY)).parent.glob("minicpmo_4_5*.yaml")))
 def test_platform_hf_overrides_replace_the_shared_map(path, platform):

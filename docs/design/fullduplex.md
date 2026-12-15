@@ -1814,6 +1814,31 @@ unsupported processor, a different tower dtype, or a mismatched layout uses
 the checkpoint path. The single-L20X C8 profile pairs this with incremental
 audio feature extraction and FP8 language projections in the Thinker.
 
+The single-RTX 6000D C64 profile inherits the L20X precision settings and
+reserves 26 GiB for Thinker KV. The admission limit and `max_num_seqs` alone
+do not guarantee space for all active histories. Duplex sessions retain KV
+between appends. Check the stage-0 KV utilization, running requests and
+capacity waiters together when sizing the pool for a different workload.
+
+The C64 profile limits new rows to two per Thinker step with
+`ar_max_prefill_rows_per_step`. Each running row reduces the allowance
+by one, with a floor of one append. Parked sessions keep their slots
+without consuming the prefill budget. With a row limit, the scheduler
+alternates resumable new streams with KV holders below 80% KV usage
+to prevent starvation. The 256-token budget covers two standard 1 FPS
+appends. Longer prompts may require multiple prefill steps.
+
+With a positive `duplex_vision_cpu_prefetch_batches`, a CUDA Thinker with BF16 input packing
+and a supported processor can decode and pack incoming frames on CPU before
+scheduling. The single-process executor reuses the bounded prefetch and
+scheduled worker pools described below. This option bounds the number
+of queued or prepared appends. C64 retains up to 4096 batches, which can
+require several GiB of host RAM at one frame per append. Unfinished work and mismatched
+payloads fall back to normal frame preparation. C64 also uses pinned audio
+copies and CUDA graph buckets through 1450 cached audio positions. The graph
+batch cap of two matches the admission limit. Larger batches replay in groups
+and the encoder keeps its original context reset and eager fallback.
+
 On Ascend, the default MiniCPM-o 4.5 duplex deployment prepares compatible
 camera frames in an affinity-aware CPU pool when the three native MRv2 stages
 share one 910B1 device and each stage has one replica. The two CPU pools share a

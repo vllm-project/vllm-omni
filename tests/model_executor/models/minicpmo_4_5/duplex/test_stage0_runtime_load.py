@@ -33,20 +33,24 @@ class _StageModel(torch.nn.Module):
         ("tts", "duplex", 0),
     ],
 )
+@pytest.mark.parametrize("prefetch", [True, False])
 def test_init_builds_duplex_runtime_only_for_duplex_thinker(
     monkeypatch: pytest.MonkeyPatch,
     model_stage: str,
     session_mode: str,
     expected_builds: int,
+    prefetch: bool,
 ) -> None:
     monkeypatch.setattr(minicpmo_4_5_omni, "init_vllm_registered_model", lambda **kwargs: _StageModel())
     monkeypatch.setattr(model_config, "patch_minicpmo_remote_config", lambda config: None)
     build_devices: list[torch.device] = []
-    monkeypatch.setattr(
-        MiniCPMO45OmniForConditionalGeneration,
-        "_duplex_data_plane_helper",
-        lambda self: build_devices.append(torch.get_default_device()),
-    )
+    helper = SimpleNamespace(vision_cpu_prefetch_enabled=prefetch, prefetch_vision_cpu=object())
+
+    def build_helper(self):
+        build_devices.append(torch.get_default_device())
+        return helper
+
+    monkeypatch.setattr(MiniCPMO45OmniForConditionalGeneration, "_duplex_data_plane_helper", build_helper)
     vllm_config = SimpleNamespace(
         additional_config={},
         model_config=SimpleNamespace(
@@ -59,6 +63,8 @@ def test_init_builds_duplex_runtime_only_for_duplex_thinker(
 
     # The loader constructs the model under the target-device context.
     with torch.device("meta"):
-        MiniCPMO45OmniForConditionalGeneration(vllm_config=vllm_config)
+        model = MiniCPMO45OmniForConditionalGeneration(vllm_config=vllm_config)
 
     assert build_devices == [torch.device("cpu")] * expected_builds
+    expected_hook = helper.prefetch_vision_cpu if expected_builds and prefetch else None
+    assert getattr(model, "early_input_prefetch", None) is expected_hook

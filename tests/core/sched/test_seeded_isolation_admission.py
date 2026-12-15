@@ -56,6 +56,7 @@ class _StubRequest:
     ) -> None:
         self.request_id = request_id
         self.status = status
+        self.resumable = False
         self.num_computed_tokens = num_computed_tokens
         self.priority = 0
         self.arrival_time = 0.0
@@ -602,3 +603,48 @@ def test_restore_uses_current_kv_ownership(monkeypatch) -> None:
 
     assert [request.request_id for request in scheduler.kv_holding_waiting] == ["seeded"]
     assert [request.request_id for request in scheduler.waiting] == []
+
+
+@pytest.mark.parametrize(
+    "parked, running, rows, limit",
+    [(0, 0, 1, 1), (3, 2, 1, 6), (3, 0, 2, 5), (3, 1, 2, 5), (3, 2, 2, 6), (0, 1, 4, 4), (5, 2, 4, 8), (2, 2, 0, 8)],
+)
+def test_bound_new_prefill_rows_preserves_parked_and_decoding_requests(monkeypatch, parked, running, rows, limit):
+    scheduler = _make_scheduler(parked=parked, waiting=[_StubRequest("next")])
+    scheduler.running = [_StubRequest(f"r{i}", status=RequestStatus.RUNNING) for i in range(running)]
+    scheduler._init_prefill_admission_policy({"ar_max_prefill_rows_per_step": rows})
+    assert _run_schedule(scheduler, monkeypatch)["limit"] == limit
+    assert scheduler.max_num_active_reqs == 8
+
+
+def test_prefill_row_cap_rejects_negative_values():
+    scheduler = _make_scheduler(parked=0, waiting=[])
+    with pytest.raises(ValueError, match="ar_max_prefill_rows_per_step"):
+        scheduler._init_prefill_admission_policy({"ar_max_prefill_rows_per_step": -1})
+
+
+@pytest.mark.parametrize(
+    "rows,usage,resumable,expected",
+    [
+        (1, 0.1, True, [0, 1, 0, 1]),
+        (1, 0.8, True, [1] * 4),
+        (0, 0.1, True, [1] * 4),
+        (1, 0.1, False, [1] * 4),
+    ],
+)
+def test_prefill_row_cap_allows_new_streams_to_progress(rows, usage, resumable, expected):
+    from types import SimpleNamespace
+
+    newcomer = _StubRequest("new")
+    newcomer.resumable = resumable
+    scheduler = _make_scheduler(parked=0, waiting=[newcomer], kv_holding=[_StubRequest("resume")])
+    scheduler._init_prefill_admission_policy({"ar_max_prefill_rows_per_step": rows})
+    scheduler._pause_state = ar_sched_mod.PauseState.UNPAUSED
+    scheduler.kv_cache_manager = SimpleNamespace(usage=usage)
+    original = scheduler.kv_holding_waiting
+    for count in expected:
+        step = scheduler._begin_seeded_isolation()
+        assert len(scheduler.kv_holding_waiting) == count
+        scheduler._finish_seeded_isolation(step, scheduled_any=True)
+        assert scheduler.kv_holding_waiting is original
+        assert original.peek_request().request_id == "resume"

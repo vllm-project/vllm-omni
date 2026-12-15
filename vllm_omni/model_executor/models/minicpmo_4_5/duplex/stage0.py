@@ -354,11 +354,16 @@ class MiniCPMO45Stage0DuplexRuntime:
             from .vision_bf16 import BF16VisionFrameProcessor
 
             self._bf16_vision_processor = BF16VisionFrameProcessor.try_create(self.processor)
-        if colocated_npu_duplex:
+        batches = getattr(config, "duplex_vision_cpu_prefetch_batches", 0)
+        cuda_prefetch = (
+            cuda_bf16_frames and self._bf16_vision_processor is not None and type(batches) is int and batches > 0
+        )
+        self._early_vision_capacity = batches if cuda_prefetch else _MAX_EARLY_FRAME_BATCHES
+        if colocated_npu_duplex or cuda_prefetch:
             total_workers = _vision_cpu_budget()
             self._vision_prefetch_workers = total_workers // 2 if total_workers >= 4 else 0
             self._vision_cpu_workers = total_workers - self._vision_prefetch_workers
-        self._early_vision_slots = BoundedSemaphore(_MAX_EARLY_FRAME_BATCHES)
+        self._early_vision_slots = BoundedSemaphore(self._early_vision_capacity)
         self._early_vision_frames_lock = Lock()
         self._early_vision_frames: dict[
             tuple[str, int | None, int], tuple[tuple[object, ...], Future[list[Any] | None], Event]
@@ -2115,6 +2120,10 @@ class MiniCPMO45Stage0DuplexRuntime:
         session_id, seq = str(duplex.get("session_id") or ""), _optional_int(duplex.get("seq"))
         return (session_id, _optional_int(duplex.get("epoch")), seq) if session_id and seq is not None else None
 
+    @property
+    def vision_cpu_prefetch_enabled(self) -> bool:
+        return self._vision_prefetch_workers > 0
+
     def prefetch_vision_cpu(self, buffer: dict[str, Any]) -> None:
         """Queue only CPU frame work when a native append reaches the stage socket."""
         duplex = buffer.get("duplex")
@@ -2132,7 +2141,7 @@ class MiniCPMO45Stage0DuplexRuntime:
             pending = self._early_vision_frames
             if self._vision_prefetch_workers == 0 or key in pending:
                 return
-            if len(pending) >= _MAX_EARLY_FRAME_BATCHES:
+            if len(pending) >= getattr(self, "_early_vision_capacity", _MAX_EARLY_FRAME_BATCHES):
                 completed = next((old for old, (_, work, _) in pending.items() if work.done()), None)
                 if completed is None:
                     return

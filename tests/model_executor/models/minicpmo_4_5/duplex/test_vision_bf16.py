@@ -41,6 +41,66 @@ def test_cuda_frame_packing_respects_config_and_tower_dtype(enabled, device, dty
     assert packed.process.call_count == int(use_fast)
 
 
+@pytest.mark.parametrize(
+    "device,packing,prefetch,compatible,budget,workers",
+    [
+        ("cuda:0", True, True, True, 8, (4, 4)),
+        ("cuda:0", True, True, True, 3, (0, 3)),
+        ("cuda:0", True, False, True, 8, (0, None)),
+        ("cuda:0", False, True, True, 8, (0, None)),
+        ("cuda:0", True, True, False, 8, (0, None)),
+        ("cpu", True, True, True, 8, (0, None)),
+    ],
+)
+def test_cuda_vision_prefetch_budget(device, packing, prefetch, compatible, budget, workers):
+    stage = SimpleNamespace(
+        processor=SimpleNamespace(),
+        config=SimpleNamespace(
+            duplex_bf16_vision_input=packing, duplex_vision_cpu_prefetch_batches=4096 if prefetch else 0
+        ),
+    )
+    with (
+        patch.object(BF16VisionFrameProcessor, "try_create", return_value=object() if compatible else None),
+        patch("vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0._vision_cpu_budget", return_value=budget),
+    ):
+        runtime = MiniCPMO45Stage0DuplexRuntime(stage, device=device)
+    assert (runtime._vision_prefetch_workers, runtime._vision_cpu_workers) == workers
+    assert runtime.vision_cpu_prefetch_enabled is (workers[0] > 0)
+    assert runtime._early_vision_capacity == (4096 if workers[1] is not None else 32)
+
+
+def test_ready_frame_prefetch_retains_a_full_c64_wave(monkeypatch):
+    from concurrent.futures import Future
+
+    stage = SimpleNamespace(
+        processor=SimpleNamespace(),
+        config=SimpleNamespace(duplex_bf16_vision_input=True, duplex_vision_cpu_prefetch_batches=64),
+    )
+    with (
+        patch.object(BF16VisionFrameProcessor, "try_create", return_value=object()),
+        patch("vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0._vision_cpu_budget", return_value=8),
+    ):
+        runtime = MiniCPMO45Stage0DuplexRuntime(stage, device="cuda:0")
+
+    def submit(fn, frames, discarded):
+        ready: Future[list[str]] = Future()
+        ready.set_result(list(frames))
+        return ready
+
+    monkeypatch.setattr(
+        "vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0._frame_preprocess_pool",
+        lambda *a, **kw: SimpleNamespace(submit=submit),
+    )
+    for i in range(64):
+        runtime.prefetch_vision_cpu(
+            {"duplex": {"session_id": str(i), "seq": 0, "data_plane": True, "payload": {"video_frames": [str(i)]}}}
+        )
+    for i in range(64):
+        ready = runtime._take_early_vision_frames((str(i), None, 0), (str(i),))
+        assert ready is not None and ready.result() == [str(i)]
+    assert not runtime._early_vision_frames
+
+
 class MiniCPMVImageProcessor:
     patch_size = 2
     mean = (0.5, 0.25, 0.75)
