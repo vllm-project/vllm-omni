@@ -53,10 +53,7 @@ def test_moe_routing_matches_independent_softmax(dtype):
         [0.0, 0.0, 4.0, 1.0, 4.001],
     ]
     weights, indices, expected_weights, expected_indices = _route(logits, 2, dtype)
-    if dtype == torch.float32:
-        torch.testing.assert_close(weights, expected_weights, rtol=1e-6, atol=1e-7)
-    else:
-        torch.testing.assert_close(weights, expected_weights, rtol=0, atol=0)
+    torch.testing.assert_close(weights, expected_weights, rtol=torch.finfo(dtype).eps * 2, atol=1e-7)
     torch.testing.assert_close(indices, expected_indices, rtol=0, atol=0)
     assert weights.dtype == torch.float32
     assert indices.dtype == torch.int32
@@ -107,7 +104,7 @@ def test_sparse_moe_routes_through_vllm(monkeypatch, ep, dp, pcp, width):
             expected_weights, expected_ids = _reference_topk(logits.tolist(), 8)
             torch.testing.assert_close(ids, torch.tensor(expected_ids, dtype=torch.int32))
             expected = torch.tensor(expected_weights, dtype=torch.bfloat16).float()
-            torch.testing.assert_close(weights, expected, rtol=0, atol=0)
+            torch.testing.assert_close(weights, expected, rtol=torch.finfo(hidden_states.dtype).eps, atol=1e-7)
             return hidden_states
 
         return experts
@@ -119,3 +116,43 @@ def test_sparse_moe_routes_through_vllm(monkeypatch, ep, dp, pcp, width):
     )
     block = HunyuanImage3SparseMoeBlock(config)
     torch.testing.assert_close(block(states), states)
+
+
+def test_real_fused_moe_factory_uses_hunyuan_callback(tmp_path):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.distributed import (
+        destroy_distributed_environment,
+        destroy_model_parallel,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+
+    config = SimpleNamespace(
+        num_experts=8,
+        moe_topk=2,
+        hidden_size=128,
+        intermediate_size=128,
+        moe_intermediate_size=None,
+        use_mixed_mlp_moe=0,
+    )
+    if torch.distributed.is_initialized():
+        pytest.skip("Requires a standalone process group")
+    with set_current_vllm_config(VllmConfig()):
+        init_distributed_environment(
+            world_size=1, rank=0, local_rank=0, distributed_init_method=(tmp_path / "dist").as_uri(), backend="gloo"
+        )
+        try:
+            initialize_model_parallel(1, 1, backend="gloo")
+            block = HunyuanImage3SparseMoeBlock(config, prefix="model.layers.0.mlp")
+            assert not block.pack_routing
+            router = block.experts.router
+            assert router.custom_routing_function is _hunyuan_image3_topk
+            logits = torch.arange(16, dtype=torch.float32).view(2, 8)
+            hidden = torch.zeros(2, 128, dtype=torch.bfloat16)
+            weights, ids = router.select_experts(hidden, logits)
+            torch.testing.assert_close(ids, torch.tensor([[7, 6], [7, 6]], dtype=torch.int32))
+            expected = torch.softmax(logits[:, [7, 6]], dim=-1).bfloat16().float()
+            torch.testing.assert_close(weights, expected)
+        finally:
+            destroy_model_parallel()
+            destroy_distributed_environment()

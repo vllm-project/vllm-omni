@@ -1324,11 +1324,13 @@ def _hunyuan_image3_topk(
     topk: int,
     renormalize: bool,
     num_experts: int | None = None,
+    *,
+    indices_dtype: torch.dtype = torch.int32,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     gates = torch.softmax(gating_output, dim=-1, dtype=torch.float32)
     weights, indices = torch.topk(gates, topk, dim=-1)
     weights = weights / weights.sum(dim=-1, keepdim=True).clamp(min=1e-8)
-    return weights.to(hidden_states.dtype).float(), indices.to(torch.int32)
+    return weights.to(hidden_states.dtype).float(), indices.to(indices_dtype)
 
 
 class HunyuanImage3SparseMoeBlock(HunYuanSparseMoeBlock):
@@ -1464,8 +1466,10 @@ class HunyuanImage3SparseMoeBlock(HunYuanSparseMoeBlock):
         # ReplicatedLinear matmul runs in fp32 once we cast the input.
         router_logits, _ = self.gate(hidden_states.float())
         if self.pack_routing:
-            weights, indices = _hunyuan_image3_topk(hidden_states, router_logits, self.top_k, False)
-            router_logits = torch.cat((weights, indices.float()), dim=-1)
+            weights, indices = _hunyuan_image3_topk(
+                hidden_states, router_logits, self.top_k, False, indices_dtype=torch.float32
+            )
+            router_logits = torch.cat((weights, indices), dim=-1)
 
         # vllm 0.20+ FusedMoE merges shared-experts internally and runs the
         # TP all-reduce inside its forward (we no longer pass
