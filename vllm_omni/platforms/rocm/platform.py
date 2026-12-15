@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -135,6 +136,13 @@ class RocmOmniPlatform(OmniPlatform, RocmPlatform):
                 )
                 backend_upper = "FLASH_ATTN"
 
+            if (
+                backend_upper == "FLASH_ATTN"
+                and not aiter_supported
+                and os.environ.get("VLLM_OMNI_ROCM_TRITON_FA") == "1"
+            ):
+                os.environ.setdefault("FLASH_ATTENTION_TRITON_AMD_ENABLE", "TRUE")
+                return DiffusionAttentionBackendEnum.FLASH_ATTN.get_path()
             if backend_upper == "FLASH_ATTN" and not aiter_supported:
                 logger.warning(
                     "Flash Attention requires `aiter` library which is only supported "
