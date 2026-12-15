@@ -13,6 +13,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
@@ -306,6 +307,42 @@ def test_inherited_yaml_topology_preserves_named_profile(tmp_path):
     assert stage.engine_extras["model_config"]["lingbot_sp_fast_path"] is True
 
 
+@pytest.mark.parametrize("inherited", [False, True], ids=["standalone", "inherited"])
+@pytest.mark.parametrize(
+    ("stage_placement", "platform_stages", "devices"),
+    [
+        ({"devices": "0"}, [], "0"),
+        ({"devices": "1"}, [], "1"),
+        ({"runtime": {"devices": "3"}}, [], "3"),
+        ({}, [{"stage_id": 0, "devices": "2,3"}], "2,3"),
+        ({}, [], "0,1"),
+    ],
+    ids=["bundled-devices-copied", "stage-devices", "runtime-devices", "platform-devices", "no-devices-keeps-auto"],
+)
+def test_user_copy_of_bundled_yaml_keeps_its_devices(
+    tmp_path, monkeypatch, inherited, stage_placement, platform_stages, devices
+):
+    from vllm_omni.config import lingbot_world
+
+    with open(get_deploy_config_path(_DEPLOY), encoding="utf-8") as f:
+        raw = yaml.safe_load(f)
+    del raw["stages"][0]["devices"]
+    raw["stages"][0].update(stage_placement)
+    raw["platforms"]["cuda"]["stages"] = platform_stages
+    path = tmp_path / "standalone.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    if inherited:
+        path = tmp_path / "leaf.yaml"
+        path.write_text("base_config: standalone.yaml\nstages:\n  - stage_id: 0\n    max_num_seqs: 1\n")
+    monkeypatch.setattr(lingbot_world, "_compatible_cuda_count", lambda: 2)
+    (stage,) = _apply_platform_overrides(load_deploy_config(path), "cuda").stages
+    assert stage.devices == devices
+    assert bool(stage.engine_extras["model_config"].get("lingbot_sp_fast_path")) is (devices == "0,1")
+    cli = {"stage_0_lingbot_profile": "sm90_sp4"}
+    (stage,) = _apply_platform_overrides(load_deploy_config(path), "cuda", cli_overrides=cli).stages
+    assert stage.devices == "0,1,2,3"
+
+
 _STAGE_LORA = "stages:\n  - stage_id: 0\n    lora_path: /adapters/a\n"
 _PIPELINE_TRANSFER = "weight_transfer_config:\n  backend: nccl\n"
 _FAST_PATH_REJECTED = [
@@ -328,9 +365,33 @@ _FAST_PATH_REJECTED_IDS = [
     "stage-cli-transfer",
     "cli-transfer",
 ]
+_MODULE_OFFLOAD = {"mode": "module", "components": ["text_encoder"]}
+_STAGE_OFFLOAD = (
+    "stages:\n  - stage_id: 0\n    diffusion_offload_config:\n      mode: module\n      components: [text_encoder]\n"
+)
+_STAGE_CPU_OFFLOAD = "stages:\n  - stage_id: 0\n    enable_cpu_offload: true\n"
+_CUDA_STAGE = "platforms:\n  cuda:\n    stages:\n      - stage_id: 0\n"
+_LEGACY_OFFLOAD_FLAGS = [
+    "enable_cpu_offload",
+    "enable_layerwise_offload",
+    "enable_distributed_layerwise_offload",
+    "enable_submodule_offload",
+]
+_OFFLOAD_REQUESTED = [
+    (_STAGE_OFFLOAD, {}),
+    *((f"stages:\n  - stage_id: 0\n    {flag}: true\n", {}) for flag in _LEGACY_OFFLOAD_FLAGS),
+    (_CUDA_STAGE + "        enable_cpu_offload: true\n", {}),
+    ("", {"stage_0_diffusion_offload_config": _MODULE_OFFLOAD}),
+    ("", {"enable_layerwise_offload": True}),
+]
+_OFFLOAD_REQUESTED_IDS = ["stage-config", *_LEGACY_OFFLOAD_FLAGS, "platform-flag", "stage-cli-config", "cli-flag"]
 
 
-@pytest.mark.parametrize(("body", "cli"), _FAST_PATH_REJECTED, ids=_FAST_PATH_REJECTED_IDS)
+@pytest.mark.parametrize(
+    ("body", "cli"),
+    _FAST_PATH_REJECTED + _OFFLOAD_REQUESTED,
+    ids=_FAST_PATH_REJECTED_IDS + _OFFLOAD_REQUESTED_IDS,
+)
 def test_auto_keeps_baseline_when_fast_path_would_reject_the_stage(tmp_path, monkeypatch, body, cli):
     from vllm_omni.config import lingbot_world
 
@@ -394,12 +455,50 @@ def test_auto_fast_profile_survives_cleared_or_empty_lora(tmp_path, monkeypatch,
     assert deploy.weight_transfer_config is None
 
 
+@pytest.mark.parametrize(
+    ("body", "field", "value"),
+    [
+        (_STAGE_OFFLOAD, "diffusion_offload_config", _MODULE_OFFLOAD),
+        (_STAGE_CPU_OFFLOAD, "enable_cpu_offload", True),
+    ],
+    ids=["offload-config", "legacy-flag"],
+)
+def test_explicit_fast_profile_keeps_the_offload_request_for_startup_validation(tmp_path, body, field, value):
+    cli = {"stage_0_lingbot_profile": "sm90_sp2"}
+    (stage,) = _apply_platform_overrides(_overlay(tmp_path, body), "cuda", cli_overrides=cli).stages
+    assert stage.devices == "0,1"
+    assert stage.engine_extras["model_config"]["lingbot_sp_fast_path"] is True
+    assert getattr(stage, field) == value
+
+
+@pytest.mark.parametrize(
+    ("body", "cli"),
+    [
+        (_STAGE_OFFLOAD + _CUDA_STAGE + "        diffusion_offload_config: null\n", {}),
+        ("stages:\n  - stage_id: 0\n" + "".join(f"    {flag}: false\n" for flag in _LEGACY_OFFLOAD_FLAGS), {}),
+        (_STAGE_CPU_OFFLOAD + _CUDA_STAGE + "        enable_cpu_offload: false\n", {}),
+        (_STAGE_CPU_OFFLOAD, {"stage_0_enable_cpu_offload": False}),
+    ],
+    ids=["platform-clears-config", "false-flags", "platform-disables-flag", "stage-cli-disables-flag"],
+)
+def test_auto_fast_profile_survives_cleared_or_disabled_offload(tmp_path, monkeypatch, body, cli):
+    from vllm_omni.config import lingbot_world
+
+    monkeypatch.setattr(lingbot_world, "_compatible_cuda_count", lambda: 2)
+    (stage,) = _apply_platform_overrides(_overlay(tmp_path, body), "cuda", cli_overrides=dict(cli)).stages
+    assert stage.devices == "0,1"
+    assert stage.engine_extras["model_config"]["lingbot_sp_fast_path"] is True
+    assert stage.diffusion_offload_config is None
+
+
 def test_fast_path_rejection_leaves_other_automatic_profiles(tmp_path, monkeypatch):
     from vllm_omni.platforms import current_omni_platform
 
     monkeypatch.setattr(current_omni_platform, "get_device_count", lambda: 2)
-    (stage,) = _apply_platform_overrides(_overlay(tmp_path, _STAGE_LORA + _PIPELINE_TRANSFER), "rocm").stages
+    body = _STAGE_LORA + "    enable_cpu_offload: true\n" + _PIPELINE_TRANSFER
+    (stage,) = _apply_platform_overrides(_overlay(tmp_path, body), "rocm").stages
     assert stage.devices == "0,1"
+    assert stage.enable_cpu_offload is True
     assert stage.lora_path == "/adapters/a"
     assert stage.engine_extras["parallel_config"]["sequence_parallel_size"] == 2
 
