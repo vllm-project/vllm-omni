@@ -802,7 +802,6 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
     supports_input_clock = True
     input_clock_input_modalities = frozenset({"audio"})
     silence_continuation_samples = 16000
-    pace_committed_audio = True
 
     def interruption_payload(self) -> dict[str, object] | None:
         # Stage0 places EOS before the previous unit's deferred closure, then
