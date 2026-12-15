@@ -1265,7 +1265,8 @@ class MiniMaxH3Pipeline(
             isinstance(spec, AttentionSpec)
             and spec.rocm_h3_grouped_fmha is not None
             and spec.rocm_h3_grouped_fmha.enabled
-            for config in (od_config.diffusion_attention_config, *profiles)
+            for config in (getattr(od_config, "diffusion_attention_config", None), *profiles)
+            if config is not None
             for spec in (config.default, *config.per_role.values())
         )
         additional_config = od_config.additional_config or {}
