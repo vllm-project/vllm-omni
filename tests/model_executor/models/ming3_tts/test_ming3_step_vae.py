@@ -32,6 +32,7 @@ def _reference(vae, latents: torch.Tensor) -> torch.Tensor:
     return torch.cat(outputs)
 
 
+@pytest.mark.nvidia_only
 @cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("graphs", [False, True])
@@ -95,6 +96,7 @@ def test_step_decode_matches_streaming_reference(graphs):
         assert (got - want).abs().max().item() <= tolerance
 
 
+@pytest.mark.nvidia_only
 @cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("graphs", [False, True])
@@ -146,6 +148,7 @@ def test_invalid_step_rows_keep_kv_length_and_resume(graphs):
         positions = expected
 
 
+@pytest.mark.nvidia_only
 @cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("graphs", [False, True])
@@ -237,6 +240,7 @@ def test_side_stream_matches_serial_decode_with_slot_reuse(graphs):
     torch.testing.assert_close(state._vae_positions.cpu(), torch.from_numpy(positions))
 
 
+@pytest.mark.nvidia_only
 @cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 def test_side_stream_exception_restores_caller_stream(monkeypatch):
