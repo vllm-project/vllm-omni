@@ -105,6 +105,7 @@ class OmniGPUWorkerBase(GPUWorker):
     use_v2_model_runner = True
     _weight_update_id: str | None
 
+    requested_memory: int
     # Set by profile_in_quiescent_window, consumed by the next profiling.
     _quiescent_profiling_window: bool = False
 
@@ -505,23 +506,26 @@ class OmniGPUWorkerBase(GPUWorker):
         # The auxiliary pools persist once warmup captures them, so the
         # --kv-cache-memory suggestion counts them here. Its device-level
         # non-torch part gets the same correction as the budget below.
-        self.total_consumed = (
-            profile_result.total_consumed
-            - profile_result.non_torch_increase
-            + non_torch_increase
-            + auxiliary_graph_memory
-        )
-
         weights_memory = int(self.model_runner.model_memory_usage)
         preprofile_buffers = max(0, profile_result.before_profile.torch_allocated - weights_memory)
-        profiled_usage = (
-            weights_memory
-            + preprofile_buffers
-            + profile_result.torch_peak_increase
-            + non_torch_increase
-            + cudagraph_memory_estimate
-            + auxiliary_graph_memory
+        # Under pluggable allocators (e.g. CuMemAllocator for sleep mode), weights
+        # bypass torch.memory_reserved() and land in non_torch_memory, so subtracting
+        # profile_result.non_torch_increase would drop them; keep weights + pre-profile
+        # buffers as a floor for this stage's torch consumption.
+        torch_consumed = max(
+            profile_result.total_consumed - profile_result.non_torch_increase,
+            weights_memory + preprofile_buffers,
         )
+        self.total_consumed = torch_consumed + non_torch_increase + auxiliary_graph_memory
+
+        post_profile_reserve = profile_result.torch_peak_increase + cudagraph_memory_estimate + auxiliary_graph_memory
+        profiled_usage = weights_memory + preprofile_buffers + non_torch_increase + post_profile_reserve
+        if quiescent_window:
+            self._restore_quiescent_requested_memory(
+                profile_result,
+                profiled_usage=profiled_usage,
+                post_profile_reserve=post_profile_reserve,
+            )
         self.available_kv_cache_memory_bytes = max(0, self.requested_memory - profiled_usage)
         logger.debug(
             "Profiling KV budget (PID %d, GPU %d): requested=%s, profiled=%s, available=%s",
@@ -574,6 +578,44 @@ class OmniGPUWorkerBase(GPUWorker):
                 format_gib(-increase),
             )
         return max(0, int(increase))
+
+    def _restore_quiescent_requested_memory(
+        self,
+        profile_result: MemoryProfilingResult,
+        *,
+        profiled_usage: int,
+        post_profile_reserve: int,
+    ) -> None:
+        """Undo a transient startup cap once the exclusive profiling window is quiescent.
+
+        Under ``parallel_stage_init``, ``init_device`` runs under ``LOCK_SH`` while
+        co-located peers may hold transient warmup/capture peaks, so
+        ``request_memory_tolerant`` can cap ``self.requested_memory`` below this
+        stage's admitted ``gpu_memory_utilization`` share. Inside the ``LOCK_EX``
+        profiling window peers are quiescent; restore ``self.requested_memory`` up
+        to the admitted share while remaining bounded by the physical free memory
+        available after profiling.
+        """
+        init_free: int | None = getattr(self.init_snapshot, "free_memory", None)
+        init_total: int | None = getattr(self.init_snapshot, "total_memory", None)
+        free_after: int | None = getattr(profile_result.after_profile, "free_memory", None)
+        utilization: float | None = getattr(self.cache_config, "resolved_gpu_memory_utilization", None)
+        if init_free is None or init_total is None or free_after is None or utilization is None:
+            return
+        desired = math.ceil(init_total * utilization)
+        if init_free >= desired or self.requested_memory >= desired:
+            return
+        quiescent_ceiling = profiled_usage + max(0, free_after - post_profile_reserve)
+        restored = min(desired, quiescent_ceiling)
+        if restored > self.requested_memory:
+            logger.info(
+                "Restoring requested memory from %s GiB (capped during concurrent startup) "
+                "to %s GiB under the quiescent profiling window (desired=%s GiB).",
+                format_gib(self.requested_memory),
+                format_gib(restored),
+                format_gib(desired),
+            )
+            self.requested_memory = restored
 
     def _log_cudagraph_reserve(self, cudagraph_memory_estimate: int) -> None:
         """Tell the operator how the graph reserve moved their KV budget.

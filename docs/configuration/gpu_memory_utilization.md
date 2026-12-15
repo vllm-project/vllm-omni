@@ -145,11 +145,14 @@ to the deployment, `vllm serve --omni --parallel-stage-init` (or
   stages share a GPU.
 - Each stage measures its KV cache budget under an exclusive device lock, over
   that profiling window only, so memory its peers allocate before or after the
-  window is not charged to it. Neither is non-torch memory the stage itself
-  allocated before the window, such as kernel modules loaded by its first
-  kernel launches (about 0.2 GiB per stage for Qwen3-Omni). Like the CUDA
-  context, it sits outside the stage's `gpu_memory_utilization` share, so a
-  stage gets slightly more KV cache than when stages start one after another.
+  window is not charged to it. If a peer's concurrent warmup temporarily capped
+  this stage's `requested_memory` at `init_device`, the exclusive window
+  restores it up to the stage's admitted share (bounded by quiescent free
+  memory). Non-torch memory the stage itself allocated before the window, such
+  as kernel modules loaded by its first kernel launches (about 0.2 GiB per
+  stage for Qwen3-Omni), is not charged either; like the CUDA context, it sits
+  outside the stage's `gpu_memory_utilization` share, so a stage gets slightly
+  more KV cache than when stages start one after another.
 - LLM stages that share a GPU with other LLM stages do not use vLLM's extensible
   KV cache, which is sized after warmup from the device's free memory and would
   count the peers' memory. Their KV cache is sized from the profiling above.
