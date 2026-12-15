@@ -1565,7 +1565,12 @@ async def test_session_output_names_the_chunk_of_the_step_that_produced_it() -> 
         assert (await _open(orchestrator, rpc_q)).ok
         runner = orchestrator.session_manager.runners[SESSION_ID]
         contexts = []
-        runner.on_stage_output = lambda *args, context, **kwargs: contexts.append(context) or True
+
+        def on_stage_output(*args, context, **kwargs) -> bool:
+            contexts.append(context)
+            return True
+
+        runner.on_stage_output = on_stage_output
         request_id = _stage0_request_id()
         state = orchestrator.request_states[request_id]
         await orchestrator._intercept_stage_output(1, 0, _tts_output(request_id), state, None, None)
