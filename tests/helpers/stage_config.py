@@ -490,11 +490,6 @@ _CI_OVERLAYS: dict[str, dict[str, Any]] = {
     "qwen3_omni_moe_multi_replicas_4gpu": {
         "base_config": "qwen3_omni_moe.yaml",
         "async_chunk": True,
-        # CUDA platform settings override top-level stages. Keep each decoder
-        # with its Talker replica even when the two-card default uses GPU 0.
-        "platforms": {
-            "cuda": {"stages": [{"stage_id": 2, "devices": "1,2,3", "gpu_memory_utilization": 0.1}]},
-        },
         "stages": [
             {
                 "stage_id": 0,

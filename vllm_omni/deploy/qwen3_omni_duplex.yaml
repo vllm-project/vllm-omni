@@ -11,6 +11,11 @@ session_mode: duplex
 stages:
   - stage_id: 0
     enable_prefix_caching: false
+  - stage_id: 1
+    compilation_config: null
+  - stage_id: 2
+    devices: "1"
+    gpu_memory_utilization: 0.10
 
 platforms:
   cuda:
@@ -20,11 +25,6 @@ platforms:
         block_size: null
         compilation_config:
           custom_ops: ["+rotary_embedding"]
-      - stage_id: 1
-        compilation_config: null
-      - stage_id: 2
-        devices: "1"
-        gpu_memory_utilization: 0.10
     connectors:
       connector_of_shared_memory:
         extra:

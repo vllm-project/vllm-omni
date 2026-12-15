@@ -46,8 +46,9 @@ from 34.34 to 43.95 requests/s. Mean client text TTFT rose from 75.18 to
 
 The default launch captures prefill graphs through 1,024 tokens for the
 Thinker and 224 for the Talker. Deployments using `qwen3_omni_moe.yaml` as
-their `base_config` inherit its `platforms.cuda` settings. Override stage
-placement and memory fractions under `platforms.cuda.stages`.
+their `base_config` inherit these defaults. A child can replace the Talker
+compilation block or Code2Wav placement and memory budget under `stages`.
+Explicit `platforms.cuda.stages` overrides still take precedence.
 The CUDA chunk boundaries and left context stay the same.
 
 Once a non-resumable stream has finished, emitted EOS and drained its text

@@ -162,12 +162,9 @@ stages:
     devices: "1"
     gpu_memory_utilization: 0.3  # 24GB on GPU 1
 
-platforms:
-  cuda:
-    stages:
-      - stage_id: 2
-        devices: "0"
-        gpu_memory_utilization: 0.1  # 8GB on GPU 0
+  - stage_id: 2  # Code2Wav stage
+    devices: "0"
+    gpu_memory_utilization: 0.1  # 8GB on GPU 0
 ```
 
 **Note:** Stage 0 uses GPUs 0 and 1, so the combined utilization is `0.7` on

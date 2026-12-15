@@ -1663,7 +1663,11 @@ def test_qwen3_omni_cuda_projects_one_replica_per_stage(monkeypatch, tmp_path, i
             assert runtime[flag] is True
 
 
-def test_qwen3_omni_cuda_talker_compilation_overlay(monkeypatch, tmp_path):
+@pytest.mark.parametrize("profile", ["moe", "moe_h200", "duplex"])
+@pytest.mark.parametrize("platform_override", [False, True], ids=["top-level", "cuda"])
+def test_qwen3_omni_cuda_stage_overlays(monkeypatch, tmp_path, profile, platform_override):
+    from textwrap import indent
+
     from vllm.config import CUDAGraphMode
 
     from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config
@@ -1671,16 +1675,19 @@ def test_qwen3_omni_cuda_talker_compilation_overlay(monkeypatch, tmp_path):
 
     monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
     overlay = tmp_path / "overlay.yaml"
-    overlay.write_text(
-        f"base_config: {(_DEPLOY_DIR / 'qwen3_omni_moe.yaml').as_posix()}\n"
-        "platforms:\n"
-        "  cuda:\n"
-        "    stages:\n"
-        "      - stage_id: 1\n"
-        "        compilation_config:\n"
-        "          cudagraph_mode: NONE\n"
-        '          custom_ops: ["+rotary_embedding"]\n'
-    )
+    base = _DEPLOY_DIR / f"qwen3_omni_{profile}.yaml"
+    stages = """stages:
+  - stage_id: 1
+    compilation_config:
+      cudagraph_mode: NONE
+      custom_ops: ["+rotary_embedding"]
+  - stage_id: 2
+    devices: "2"
+    gpu_memory_utilization: 0.15
+"""
+    if platform_override:
+        stages = "platforms:\n  cuda:\n" + indent(stages, "    ")
+    overlay.write_text(f"base_config: {base.as_posix()}\n{stages}")
     config = VllmOmniConfig.from_pipeline_config(_qwen3_omni_pipeline(), deploy_config_path=str(overlay))
     thinker, talker = (
         build_engine_args_dict_from_omni_stage_config(stage, model=str(tmp_path))["compilation_config"]
@@ -1690,7 +1697,10 @@ def test_qwen3_omni_cuda_talker_compilation_overlay(monkeypatch, tmp_path):
     assert talker.custom_ops == ["+rotary_embedding"]
     assert not talker.prefill_cudagraph_capture_token_sizes
     assert thinker.custom_ops == ["+rotary_embedding"]
-    assert max(thinker.prefill_cudagraph_capture_token_sizes) == 1024
+    assert max(thinker.prefill_cudagraph_capture_token_sizes or [], default=0) == (0 if profile == "duplex" else 1024)
+    decoder = config.stage_configs[2]
+    assert decoder.runtime_config.devices == "2"
+    assert decoder.cache_config.gpu_memory_utilization == 0.15
 
 
 def test_qwen3_omni_cuda_connector_overlay(tmp_path):
@@ -1720,6 +1730,8 @@ def test_qwen3_omni_default_keeps_throughput_settings_cuda_only(platform):
     extra = deploy.connectors["connector_of_shared_memory"]["extra"]
     assert extra["codec_chunk_ramp"] == [1, 2, 4, 8, 16, 25]
     assert extra["talker_first_audio"] is True
+    expected = {"npu": ("2", 0.3), "xpu": ("4", 0.3)}.get(platform, ("1", 0.1))
+    assert (deploy.stages[2].devices, deploy.stages[2].gpu_memory_utilization) == expected
     assert not deploy.cuda_mps
     assert "codec_state_slots" not in extra
     assert not any(extra.get(flag) for flag in ("atomic_chunk_shm", "inline_short_text", "talker_compact_frames"))

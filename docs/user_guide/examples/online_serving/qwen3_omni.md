@@ -20,30 +20,25 @@ The Thinker uses a 0.92 memory fraction. The decoder keeps 64 streams of
 codec history. All stages need a shared Linux `/dev/shm` tmpfs with
 `O_TMPFILE` support and access to `/proc/self/fd`.
 
-An overlay with `base_config: qwen3_omni_moe.yaml` inherits these CUDA settings.
-To move Code2Wav to GPU 1, set `devices: "1"` and the desired memory fraction
-for stage 2 under `platforms.cuda.stages`. Platform overrides take precedence
-over the top-level stage settings.
-
-The CUDA default for the Talker (stage 1) replaces the entire
-`compilation_config` from top-level `stages`. If your overlay sets
-`cudagraph_mode: NONE` or `custom_ops` there, CUDA ignores those settings.
-Move the full block to `platforms.cuda.stages`, as in this example:
+An overlay can set the Talker's `compilation_config` and Code2Wav's device
+and memory budget directly under `stages`. For example, this overlay disables
+Talker graphs and moves Code2Wav to GPU 1.
 
 ```yaml
 base_config: /absolute/path/to/vllm_omni/deploy/qwen3_omni_moe.yaml
-platforms:
-  cuda:
-    stages:
-      - stage_id: 1
-        compilation_config:
-          cudagraph_mode: NONE
-          custom_ops: ["+rotary_embedding"]
+stages:
+  - stage_id: 1
+    compilation_config:
+      cudagraph_mode: NONE
+      custom_ops: ["+rotary_embedding"]
+  - stage_id: 2
+    devices: "1"
+    gpu_memory_utilization: 0.10
 ```
 
-This replacement also drops the Talker's default
-`prefill_cudagraph_capture_token_sizes`. Include that list in the block if
-you want to keep it when using CUDA graphs.
+An explicit Talker compilation block replaces its default prefill sizes.
+Use `platforms.cuda.stages` for CUDA-only overrides. If you raise the Thinker
+budget, account for Code2Wav's 0.06 on GPU 0 unless you also move it.
 
 For a single H200, use `--deploy-config vllm_omni/deploy/qwen3_omni_moe_h200.yaml`
 with an external MPS daemon. The CUDA memory fractions are 0.60 for the
