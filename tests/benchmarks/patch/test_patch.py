@@ -1650,11 +1650,11 @@ def test_streaming_riff_walk_matches_the_buffered_walk():
     metadata = metadata[:4] + (len(metadata) - 8).to_bytes(4, "little") + metadata[8:]
     placeholder = bytearray(clean[:44])
     placeholder[40:44] = (0xFFFFFFFF).to_bytes(4, "little")
-    placeholder = bytes(placeholder) + clean[44:] + metadata[44:]
+    placeholder_wav = bytes(placeholder) + clean[44:] + metadata[44:]
     fixtures = (
         ("finalized", clean),
         ("finalized-with-metadata", metadata),
-        ("streaming-placeholder-with-metadata", placeholder),
+        ("streaming-placeholder-with-metadata", placeholder_wav),
         ("truncated-finalized", clean[:49]),
     )
     for name, stream in fixtures:
