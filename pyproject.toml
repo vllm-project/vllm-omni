@@ -34,6 +34,7 @@ classifiers = [
 # without requiring extras like [cuda]. See requirements/ directory for platform-specific dependencies.
 
 [project.optional-dependencies]
+magenta-realtime = ["magenta-rt==3.0.0", "ai-edge-litert>=2.4", "resampy", "sentencepiece"]
 
 tracing = [
     "opentelemetry-sdk==1.45.2",
@@ -445,6 +446,8 @@ TBE = "TBE"
 # (e.g. "</" + "thi" + "nk>"). The fragment "thi" appears literally in its
 # parser logic and tests and is not a typo of "the"/"this".
 thi = "thi"
+# ROCm runtime (Heterogeneous System Architecture) environment prefix, `HSA_*`.
+HSA = "HSA"
 ND = "ND"
 byt5 = "byt5"
 # "seeked" is the standard HTML media element DOM event name (fires when a
