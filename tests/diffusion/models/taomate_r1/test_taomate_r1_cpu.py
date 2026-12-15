@@ -154,6 +154,55 @@ def test_media_layout_keeps_the_full_layouts_media_rows_and_positions() -> None:
         assert media["video_spans"][0]["start"] == full["video_spans"][0]["start"] - conditions
 
 
+@pytest.mark.parametrize("failure", ["register", "stream"])
+def test_condition_kv_cache_retries_failed_host_allocation(monkeypatch, failure):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.models.taomate_r1 import condition_kv
+
+    cache = condition_kv.R1ConditionKVCache(
+        phases=1,
+        num_layers=1,
+        capacity_rows=8,
+        heads=1,
+        head_dim=2,
+        dtype=torch.float32,
+        device="cuda",
+        host_quantization="int8",
+    )
+    # Exercise CUDA pool ownership with small CPU tensors.
+    empty = torch.empty
+    monkeypatch.setattr(
+        condition_kv,
+        "torch",
+        SimpleNamespace(
+            empty=lambda shape, *, dtype, **kwargs: empty(shape, dtype=dtype), float32=torch.float32, int8=torch.int8
+        ),
+    )
+    register, unregister, stream = Mock(), Mock(), Mock()
+    monkeypatch.setattr(condition_kv, "_register_host_memory", register)
+    monkeypatch.setattr(condition_kv, "_unregister_host_memory", unregister)
+    monkeypatch.setattr(condition_kv, "current_omni_platform", SimpleNamespace(Stream=stream))
+    failing = register if failure == "register" else stream
+    failing.side_effect = RuntimeError("injected failure")
+    with pytest.raises(RuntimeError, match="injected failure"):
+        cache.claim("first", 4)
+    assert not cache.owns("first")
+    assert cache._storage is cache._ring is cache._scales is cache._copy_stream is None
+    if failure == "stream":
+        unregister.assert_called_once_with(register.call_args.args[0])
+    else:
+        unregister.assert_not_called()
+
+    failing.side_effect = None
+    assert cache.claim("retry", 4)
+    assert register.call_count == 2
+    assert cache._storage is register.call_args.args[0]
+    assert cache._scales is not None and cache._ring is not None
+    assert cache._copy_stream is stream.return_value
+
+
 def test_condition_kv_cache_refuses_sessions_past_its_capacity() -> None:
     from vllm_omni.diffusion.models.taomate_r1.condition_kv import R1ConditionKVCache
 

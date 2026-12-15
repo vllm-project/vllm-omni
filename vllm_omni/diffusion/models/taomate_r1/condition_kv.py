@@ -244,25 +244,36 @@ class R1ConditionKVCache:
             return
         pin = self.device.type != "cpu"
         storage_dtype = _storage_dtype(self.dtype, self.host_quantization)
-        if self.device.type == "cuda":
-            self._storage = torch.empty(shape, dtype=storage_dtype, device="cpu")
-            _register_host_memory(self._storage)
-            # The finalizer holds the pool, so it is unregistered before it is freed.
-            weakref.finalize(self, _unregister_host_memory, self._storage)
-        else:
-            self._storage = torch.empty(shape, dtype=storage_dtype, device="cpu", pin_memory=pin)
-        if self.host_quantization == "int8":
-            self._scales = torch.empty(
-                (self.phases, self.num_layers, 2, self.heads), dtype=torch.float32, device="cpu", pin_memory=pin
-            )
-        if self.host_quantization != "none":
-            self._ring = torch.empty(
-                (_RING_SLOTS, 2, self.capacity_rows, self.heads, self.head_dim),
-                dtype=storage_dtype,
-                device=self.device,
-            )
-        if self.device.type != "cpu":
-            self._copy_stream = current_omni_platform.Stream()
+        register = self.device.type == "cuda"
+        storage = torch.empty(shape, dtype=storage_dtype, device="cpu", pin_memory=pin and not register)
+        if register:
+            _register_host_memory(storage)
+        scales = ring = copy_stream = None
+        try:
+            if self.host_quantization == "int8":
+                scales = torch.empty(
+                    (self.phases, self.num_layers, 2, self.heads), dtype=torch.float32, device="cpu", pin_memory=pin
+                )
+            if self.host_quantization != "none":
+                ring = torch.empty(
+                    (_RING_SLOTS, 2, self.capacity_rows, self.heads, self.head_dim),
+                    dtype=storage_dtype,
+                    device=self.device,
+                )
+            if self.device.type != "cpu":
+                copy_stream = current_omni_platform.Stream()
+            if register:
+                weakref.finalize(self, _unregister_host_memory, storage)
+        except BaseException:
+            if register:
+                _unregister_host_memory(storage)
+            raise
+
+        # claim() treats non-null storage as a fully initialized pool.
+        self._scales = scales
+        self._ring = ring
+        self._copy_stream = copy_stream
+        self._storage = storage
         logger.info(
             "TaoMate-R1 condition K/V host tier: %.2f GiB pinned (%s), device ring %.2f GiB",
             self._storage.numel() * self._storage.element_size() / 2**30,

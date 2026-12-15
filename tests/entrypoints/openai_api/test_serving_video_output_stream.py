@@ -2041,6 +2041,18 @@ class TestStreamingOrderedImageReferences:
         assert images[0].getpixel((0, 0))[:3] == (255, 0, 0)
         assert images[1].getpixel((0, 0))[:3] == (0, 0, 255)
 
+    @pytest.mark.parametrize("modality", ["video", "audio"])
+    async def test_r1_rejects_mixed_references(self, modality):
+        request = VideoGenerationRequest(
+            prompt="p",
+            image_reference={"image_url": _image_url(4, 4, (0, 0, 0))},
+            **{f"{modality}_reference": {f"{modality}_url": "https://example.com/media"}},
+        )
+        with pytest.raises(HTTPException) as excinfo:
+            await self._handler("TaoMateR1Pipeline")._build_prompt_and_sampling_params(request)
+        assert excinfo.value.status_code == HTTPStatus.BAD_REQUEST.value
+        assert "only image references" in excinfo.value.detail
+
     async def test_single_image_model_rejects_a_list(self):
         request = VideoGenerationRequest(prompt="p", image_reference=[{"image_url": _image_url(4, 4, (0, 0, 0))}] * 2)
         with pytest.raises(HTTPException) as excinfo:

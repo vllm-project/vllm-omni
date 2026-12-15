@@ -1177,7 +1177,7 @@ class OmniStreamingVideoOutputHandler:
             gen_params.streaming_max_output_bytes = request.streaming_pacing.max_output_bytes
             gen_params.streaming_idle_timeout_s = request.streaming_pacing.idle_timeout_s
         vp = request.resolve_video_params()
-        input_image = await self._decode_image_reference(request, max_images=self._max_image_references())
+        input_image = await self._decode_image_reference(request, max_images=self._validate_reference_limits(request))
         if input_image is not None:
             prompt["multi_modal_data"] = {"image": input_image}
 
@@ -1227,8 +1227,8 @@ class OmniStreamingVideoOutputHandler:
         self._apply_lora(request.lora, gen_params)
         return prompt, gen_params, vp
 
-    def _max_image_references(self) -> int:
-        """Largest ordered ``image_reference`` list the served diffusion model accepts (1 if unknown)."""
+    def _validate_reference_limits(self, request: VideoGenerationRequest) -> int:
+        """Validate reference types and return the maximum ordered image count."""
         from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
         from vllm_omni.entrypoints.openai.serving_video import _stage_diffusion_model_class_name
 
@@ -1237,6 +1237,10 @@ class OmniStreamingVideoOutputHandler:
         od_config = get_od_config() if callable(get_od_config) else getattr(engine_client, "od_config", None)
         names = [getattr(od_config, "model_class_name", None)]
         names.extend(_stage_diffusion_model_class_name(stage) for stage in getattr(self, "_stage_configs", None) or ())
+        if "TaoMateR1Pipeline" in names and (
+            request.video_reference is not None or request.audio_reference is not None
+        ):
+            raise HTTPException(HTTPStatus.BAD_REQUEST.value, detail="TaoMate-R1 supports only image references.")
         limits = [
             metadata.max_multimodal_image_inputs
             for metadata in (get_diffusion_model_metadata(name) for name in names if name)
