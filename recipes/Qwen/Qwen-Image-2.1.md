@@ -108,11 +108,6 @@ diagnosis; its GPU synchronization adds overhead to the end-to-end measurement.
 The profile retains the default regional compilation with dynamic shapes.
 Disabling decode CUDA Graph capture does not disable `torch.compile`.
 
-On SM90 with PyTorch 2.14 and Triton, compiled BF16 decode can normalize
-and rotate Q/K while appending the target K/V to the cached prefix. The
-kernel handles one unpadded sequence with 32 heads of width 128 and a shared
-two-dimensional frequency table. Prefill, per-request frequency tables,
-FP8 prefix caches and sequence-parallel decode retain their existing paths.
 For CUDA BF16 RGBA output, PIL conversion rounds the normalized pixels in
 FP32 on the GPU and transfers one byte per channel to the host.
 

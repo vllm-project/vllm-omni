@@ -48,7 +48,6 @@ from vllm_omni.diffusion.layers.exact_bf16_pointwise import residual, rotary, si
 from vllm_omni.diffusion.layers.exact_bf16_qk_norm_rope import qk_rotary
 from vllm_omni.diffusion.layers.exact_bf16_rope_musa import musa_qk_rotary, musa_rotary
 from vllm_omni.diffusion.models.qwen_image_21.decode_graph import QwenImage21DecodeGraphManager
-from vllm_omni.diffusion.models.qwen_image_21.decode_qkv import maybe_decode_qkv
 from vllm_omni.diffusion.models.qwen_image_21.npu_attention import QwenImage21SDPAImpl
 from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload_strategy
 
@@ -709,32 +708,6 @@ class QwenImage21Attention(nn.Module):
         batch_size, seq_len, _ = hidden_states.shape
 
         qkv, _ = self.to_qkv(hidden_states)
-        if (
-            torch.compiler.is_compiling()
-            and self.head_dim == 128
-            and self.num_heads == self.num_kv_heads == 32
-            and kv_cache is not None
-            and cache_write_len is None
-            and attn_metadata is None
-            and not sp_decode
-            and not sp_prefix_len
-            and self.prefix_kv_cache_dtype is None
-            and type(self.norm_q) is RMSNorm
-            and type(self.norm_k) is RMSNorm
-            and not (self.norm_q._forward_hooks or self.norm_k._forward_hooks)
-            and not (self.norm_q._forward_pre_hooks or self.norm_k._forward_pre_hooks)
-            and self.norm_q.bias is None
-            and self.norm_k.bias is None
-            and self.norm_q.eps == self.norm_k.eps
-        ):
-            branch = kv_cache[cache_branch]
-            packed = maybe_decode_qkv(
-                qkv, self.norm_q.weight, self.norm_k.weight, freqs, branch["key"], branch["value"], self.norm_q.eps
-            )
-            if packed is not None:
-                attn_output = self.attn(*packed, None)
-                return self.to_out(attn_output.flatten(2, 3).type_as(hidden_states))
-
         q_size = self.num_heads * self.head_dim
         kv_size = self.num_kv_heads * self.head_dim
         query, key, value = qkv.split([q_size, kv_size, kv_size], dim=-1)
