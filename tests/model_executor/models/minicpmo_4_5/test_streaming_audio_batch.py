@@ -359,15 +359,17 @@ def test_camera_and_audio_append_matches_serial_eager_on_cuda(monkeypatch):
 
     runtime.processor.process_image = process_image
     rng = np.random.default_rng(17)
-    appends = [
-        (rng.normal(size=samples).astype(np.float32), Image.fromarray(rng.integers(0, 256, (4, 4, 3), dtype=np.uint8)))
-        for _ in range(4)
-    ]
 
-    # An audio-only unit between camera units reuses the same graph on the owner stream.
-    appends.insert(3, (rng.normal(size=samples).astype(np.float32), None))
+    def make_appends():
+        return [
+            (
+                rng.normal(size=samples).astype(np.float32),
+                None if i == 3 else Image.fromarray(rng.integers(0, 256, (4, 4, 3), dtype=np.uint8)),
+            )
+            for i in range(5)
+        ]
 
-    def run(*, prepared=False):
+    def run(appends, *, prepared=False):
         state = _MiniCPMO45Stage0SessionState(session_id="camera")
         results = []
         for pcm, frame in appends:
@@ -382,7 +384,9 @@ def test_camera_and_audio_append_matches_serial_eager_on_cuda(monkeypatch):
             results.append((out["input_token_ids"], out["inputs_embeds"], cache.history(cache.length).clone()))
         return results
 
-    expected = run()
+    inputs = [make_appends(), make_appends()]
+    references = [run(appends) for appends in inputs]
+    assert not torch.allclose(references[0][0][2], references[1][0][2])
     thinker._enforce_eager = False
     thinker.config.duplex_overlap_encoders = thinker.vision_cuda_graph = True
     vision_graph = thinker._vision_graph_encoder = VisionGraphEncoder(thinker.vpm, thinker.resampler)
@@ -398,32 +402,33 @@ def test_camera_and_audio_append_matches_serial_eager_on_cuda(monkeypatch):
         return replay(*args)
 
     monkeypatch.setattr(graph, "_replay", observe_replay)
-    actual = run(prepared=True)
+    actual = run(inputs[0], prepared=True)
     assert vision_graph._managers
     side, owner = runtime._audio_side_stream, torch.accelerator.current_stream(graph.device)
     assert side != owner
     assert replay_streams == [side, side, owner, side]
-    for (ids, embeds, kv), (want_ids, want_embeds, want_kv) in zip(actual, expected, strict=True):
+    for (ids, embeds, kv), (want_ids, want_embeds, want_kv) in zip(actual, references[0], strict=True):
         assert ids == want_ids
         torch.testing.assert_close(embeds, want_embeds, rtol=1e-4, atol=1e-5)
         torch.testing.assert_close(kv, want_kv, rtol=1e-4, atol=1e-5)
 
-    # Match two independent sessions against the same serial reference,
-    # including their individual KV histories and an audio-only owner step.
     replay_streams.clear()
     states = [_MiniCPMO45Stage0SessionState(session_id=str(i)) for i in range(2)]
-    for seq, (pcm, frame) in enumerate(appends):
-        streams = runtime.begin_audio_overlap() if frame is not None else None
+    for seq, rows in enumerate(zip(*inputs, strict=True)):
+        has_frames = rows[0][1] is not None
+        streams = runtime.begin_audio_overlap() if has_frames else None
         encoded = (
-            runtime._encode_processed_vision_batch([process_image([frame])] * 2) if frame is not None else [[], []]
+            runtime._encode_processed_vision_batch([process_image([frame]) for _, frame in rows])
+            if has_frames
+            else [[], []]
         )
         batch = [
-            (state, pcm, {"seq": seq, "encoded_frames": [blocks] if frame is not None else []})
-            for state, blocks in zip(states, encoded, strict=True)
+            (state, pcm, {"seq": seq, "encoded_frames": [blocks] if has_frames else []})
+            for state, (pcm, _), blocks in zip(states, rows, encoded, strict=True)
         ]
         runtime.stage_prefill_batch(batch, streams=streams)
-        want_ids, want_embeds, want_kv = expected[seq]
-        for state in states:
+        for state, reference in zip(states, references, strict=True):
+            want_ids, want_embeds, want_kv = reference[seq]
             out = runtime.take_staged_prefill(state, None, seq)
             assert out["input_token_ids"] == want_ids
             torch.testing.assert_close(out["inputs_embeds"], want_embeds, rtol=1e-4, atol=1e-5)

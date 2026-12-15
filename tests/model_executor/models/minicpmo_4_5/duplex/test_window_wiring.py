@@ -1548,7 +1548,8 @@ def test_flattened_layout_preflight_preserves_storage():
 def test_continuation_priority_only_reads_received_speech_in_order():
     def update(speech):
         return SimpleNamespace(
-            model_intermediate_buffer={"duplex": {"data_plane": True, "payload": {"is_speech": speech}}}
+            arrival_time=10.0,
+            model_intermediate_buffer={"duplex": {"data_plane": True, "payload": {"is_speech": speech}}},
         )
 
     rank = MiniCPMO45SchedulerWindowPolicy.continuation_priority
@@ -1558,9 +1559,11 @@ def test_continuation_priority_only_reads_received_speech_in_order():
     assert request.streaming_queue == [silent, spoken, None]
     assert rank(spoken) == (1, 0)
     request.streaming_queue = [silent] * 32 + [spoken]
-    assert rank(request) == (2, -33)
+    assert rank(request) == (2, 10.0)
+    silent.arrival_time = 9.5
+    assert rank(silent) == (2, 9.5)
     request.streaming_queue = [None, spoken]
-    assert rank(request) == (2, -2)
+    assert rank(request) == (2, 10.0)
     turn = SimpleNamespace(current_turn_ended=True, pending_speech_context=True)
     request._minicpmo45_settled = {"turn": turn}
     assert rank(request) == (1, 0)

@@ -837,6 +837,8 @@ async def build_async_omni_from_stage_config(
                 kwargs["duplex_engine_backend_as_process"] = True
             async_omni = DuplexOmni(model=model, **kwargs)
         else:
+            if kwargs.get("duplex_collect_stats"):
+                raise ValueError("--duplex-collect-stats requires a session_mode: duplex deployment")
             if backend_as_process:
                 raise ValueError("--duplex-engine-backend-as-process requires a session_mode: duplex deployment")
             async_omni = AsyncOmni(model=model, **kwargs)

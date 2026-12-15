@@ -1807,20 +1807,32 @@ vision CUDA graphs and the fused scaled softmax remain enabled in that profile.
 Selecting SDPA explicitly allows fused encoder layers, but can change BF16 vision
 outputs and requires rechecking long-video recognition for the workload.
 
+### MiniCPM-o CUDA duplex capacity
+
 On CUDA, `duplex_bf16_vision_input` opts a BF16 vision tower into CPU frame
 packing. The processor uses the checkpoint's slicing and checks packed BF16
 patches and grids against the checkpoint processor for each new layout. An
 unsupported processor, a different tower dtype, or a mismatched layout uses
-the checkpoint path. The single-L20X C8 profile pairs this with incremental
-audio feature extraction and FP8 language projections in the Thinker.
+the checkpoint path.
 
-The single-RTX 6000D C64 profile inherits the L20X precision settings and
+The built-in `minicpmo_4_5.yaml` supports a higher session limit for a
+local, single-GPU duplex service. The engine checks free memory on the
+first visible CUDA device before starting workers. With at least 80 GiB
+free it sets the frontend and all three stages to 64 sessions and
+enables incremental audio features and BF16 camera packing. It keeps
+the checkpoint weight precision. Smaller devices and failed memory
+queries retain 16 sessions and 8 GiB of Thinker KV. Derived deploy
+files, distributed stages, explicit stage or strategy overrides and
+custom parallelism bypass the automatic selection. On a single host,
+`--duplex-collect-stats` enables the session statistics used for busy RTF.
+
+For Omni-DuplexEval video at one frame per second the 64-session setting
 reserves 26 GiB for Thinker KV. The admission limit and `max_num_seqs` alone
 do not guarantee space for all active histories. Duplex sessions retain KV
 between appends. Check the stage-0 KV utilization, running requests and
 capacity waiters together when sizing the pool for a different workload.
 
-The C64 profile limits new rows to two per Thinker step with
+At 64 sessions the scheduler limits new rows to two per Thinker step with
 `ar_max_prefill_rows_per_step`. Each running row reduces the allowance
 by one, with a floor of one append. Parked sessions keep their slots
 without consuming the prefill budget. With a row limit, the scheduler
@@ -1828,13 +1840,18 @@ alternates resumable new streams with KV holders below 80% KV usage
 to prevent starvation. The 256-token budget covers two standard 1 FPS
 appends. Longer prompts may require multiple prefill steps.
 
+With `ar_prioritize_streaming_turns`, the Thinker serves active replies
+first, followed by queued speech. Among quiet inputs it chooses the
+oldest pending append, including the last frame of a committed clip.
+Every fourth contested step retains FIFO order.
+
 With a positive `duplex_vision_cpu_prefetch_batches`, a CUDA Thinker with BF16 input packing
 and a supported processor can decode and pack incoming frames on CPU before
 scheduling. The single-process executor reuses the bounded prefetch and
 scheduled worker pools described below. This option bounds the number
-of queued or prepared appends. C64 retains up to 4096 batches, which can
+of queued or prepared appends. The 64-session setting retains up to 4096 batches, which can
 require several GiB of host RAM at one frame per append. Unfinished work and mismatched
-payloads fall back to normal frame preparation. C64 also uses pinned audio
+payloads fall back to normal frame preparation. The encoder also uses pinned audio
 copies and CUDA graph buckets through 1450 cached audio positions. The graph
 batch cap of two matches the admission limit. Larger batches replay in groups
 and the encoder keeps its original context reset and eager fallback.

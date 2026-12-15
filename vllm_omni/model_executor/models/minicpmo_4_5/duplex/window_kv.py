@@ -888,7 +888,7 @@ class MiniCPMO45SchedulerWindowPolicy:
         self.carry: MiniCPMO45CarriedWindows | None = None
 
     @staticmethod
-    def continuation_priority(request: Request) -> tuple[int, int] | None:
+    def continuation_priority(request: Request) -> tuple[int, float] | None:
         """Rank live replies, then the shortest queued path to already received speech."""
         settled = getattr(request, "_minicpmo45_settled", None)
         if settled is not None:
@@ -910,9 +910,7 @@ class MiniCPMO45SchedulerWindowPolicy:
             payload = duplex.get("payload")
             if isinstance(payload, dict) and payload.get("is_speech") is True:
                 return (1, distance)
-        # Spend spare capacity on the longest input backlogs. Otherwise,
-        # quiet tails can be stranded behind fresh, real-time listeners.
-        return (2, -len(pending)) if pending else None
+        return (2, request.arrival_time)
 
     @staticmethod
     def observe_progress(request: Request) -> None:

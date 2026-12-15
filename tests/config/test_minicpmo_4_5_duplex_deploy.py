@@ -100,34 +100,51 @@ def test_duplex_cuda_profile(monkeypatch, deploy_name) -> None:
         }
 
 
-def test_duplex_l20x_c8_profile(monkeypatch) -> None:
-    config, stages = _resolve_stages(monkeypatch, "cuda", "minicpmo_4_5_duplex_l20x_c8.yaml")
-    assert config.duplex_session.max_sessions == 8
-    assert all(stage.yaml_engine_args["duplex_max_sessions"] == 8 for stage in stages)
-    thinker = stages[0].yaml_engine_args
-    assert thinker["quantization"] == "fp8_per_tensor"
-    assert thinker["hf_overrides"]["duplex_bf16_vision_input"] is True
-    assert thinker["hf_overrides"]["duplex_incremental_fbank"] is True
-    assert thinker["compilation_config"]["cudagraph_mode"] == "FULL"
-    assert thinker["speculative_config"]["method"] == "ngram"
-    assert all(stage.yaml_engine_args.get("quantization") is None for stage in stages[1:])
-
-
-def test_duplex_rtx6000d_c64_profile(monkeypatch) -> None:
-    config, stages = _resolve_stages(monkeypatch, "cuda", "minicpmo_4_5_duplex_rtx6000d_c64.yaml")
-    assert config.duplex_session.max_sessions == 64
-    assert all(stage.yaml_engine_args["duplex_max_sessions"] == 64 for stage in stages)
-    assert all(stage.yaml_engine_args["max_num_seqs"] == 64 for stage in stages)
-    thinker = stages[0].yaml_engine_args
+@pytest.mark.parametrize(
+    ("deploy_name", "free_gib", "override", "capacity"),
+    [
+        (_DEPLOY, 80, False, 64),
+        (_DEPLOY, 79, False, 16),
+        (_DEPLOY, 80, True, 16),
+        ("minicpmo_4_5_duplex_h200.yaml", 140, False, 16),
+    ],
+)
+def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, override, capacity) -> None:
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    monkeypatch.setattr("vllm_omni.engine.duplex_omni_engine._free_cuda_memory", lambda: free_gib * 1024**3)
+    (tmp_path / "config.json").write_text('{"model_type":"minicpmo_4_5"}')
+    path = str(get_deploy_config_path(deploy_name))
+    engine = DuplexOmniEngine.__new__(DuplexOmniEngine)
+    engine.model = str(tmp_path)
+    engine.pipeline_config = MINICPMO_4_5_PIPELINE
+    engine.deploy_config = load_deploy_config(path)
+    engine._deploy_config_source = path
+    engine._audio_encoder = lambda *_: None
+    engine._collect_stats = True
+    engine._client_config = None
+    engine._single_stage_id_filter = None
+    engine.single_stage_mode = False
+    engine._validate_deployment()
+    kwargs: dict[str, object] = {"deploy_config": path}
+    if override:
+        kwargs["stage_overrides"] = {"0": {"kv_cache_memory_bytes": 12 * 1024**3}}
+    config_path, stages = engine._resolve_stage_configs(str(tmp_path), kwargs, trust_remote_code=True)
+    engine._set_pipeline_runtime_config(engine.pipeline_config, config_path)
+    assert engine.duplex_session_config.collect_stats
+    assert engine.duplex_session_config.max_sessions == capacity
+    assert all(s.model_config.duplex_max_sessions == capacity for s in stages)
+    assert all(_project_omni_stage_engine_args(s).get("quantization") is None for s in stages)
+    thinker = _project_omni_stage_engine_args(stages[0])
+    if capacity == 16:
+        assert thinker["kv_cache_memory_bytes"] == (12 if override else 8) * 1024**3
+        return
     assert thinker["kv_cache_memory_bytes"] == 26 * 1024**3
     assert thinker["max_num_batched_tokens"] == 256
     assert thinker["additional_config"]["ar_max_prefill_rows_per_step"] == 2
     assert thinker["additional_config"]["ar_prioritize_streaming_turns"] is True
     assert thinker["additional_config"]["generation_min_batch_size"] == 1
     assert thinker["async_scheduling"] is False
-    assert stages[1].yaml_engine_args["kv_cache_memory_bytes"] == 4 * 1024**3
-    assert thinker["quantization"] == "fp8_per_tensor"
-    assert all(stage.yaml_engine_args.get("quantization") is None for stage in stages[1:])
+    assert stages[1].cache_config.kv_cache_memory_bytes == 4 * 1024**3
     assert thinker["hf_overrides"]["duplex_bf16_vision_input"] is True
     assert thinker["hf_overrides"]["duplex_incremental_fbank"] is True
     assert thinker["hf_overrides"]["duplex_overlap_encoders"] is True

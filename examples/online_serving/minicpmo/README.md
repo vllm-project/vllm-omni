@@ -63,18 +63,13 @@ vllm serve openbmb/MiniCPM-o-4_5 \
     --host 0.0.0.0 --port 8099
 ```
 
-For eight concurrent duplex sessions on one L20X, pass
-`--deploy-config vllm_omni/deploy/minicpmo_4_5_duplex_l20x_c8.yaml` to the
-same command. This profile enables CPU packing for BF16 camera inputs,
-incremental audio features and FP8 Thinker language projections.
-
-For 64 duplex sessions on one RTX 6000D, use
-`--deploy-config vllm_omni/deploy/minicpmo_4_5_duplex_rtx6000d_c64.yaml`.
-This profile targets the Omni-DuplexEval PR_correction workload at 1 FPS.
-It retains the L20X profile's model precision and reserves 26 GiB of Thinker
-KV cache. Size the cache for the combined active history when changing the
-workload. Increasing the session limit alone can leave every stream waiting
-for free KV blocks.
+The default single-GPU CUDA deployment uses 64 duplex sessions when at
+least 80 GiB is free at startup. It reserves 26 GiB for Thinker KV and
+keeps the checkpoint precision. With less free memory or an unavailable
+memory reading, it keeps 16 sessions and 8 GiB of Thinker KV.
+To measure busy RTF on a single host, add `--duplex-collect-stats`.
+See [duplex capacity](../../../docs/design/fullduplex.md#minicpm-o-cuda-duplex-capacity)
+for the sizing and override rules.
 
 For local ModelScope checkpoints, replace `openbmb/MiniCPM-o-4_5` with the
 checkpoint path. For native full-duplex, connect `/v1/realtime?duplex=1` on

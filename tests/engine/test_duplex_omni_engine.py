@@ -27,7 +27,7 @@ from vllm_omni.engine.duplex.messages import (
     TouchDuplexSessionMessage,
 )
 from vllm_omni.engine.duplex.plugin import DuplexModelPlugin, validate_duplex_replica_policy
-from vllm_omni.engine.duplex_omni_engine import DuplexOmniEngine
+from vllm_omni.engine.duplex_omni_engine import DuplexOmniEngine, _free_cuda_memory
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -294,6 +294,27 @@ def test_orchestrator_receives_real_frontend_identity_and_exposes_warmup_budget(
     assert engine._client_config["client_count"] == count and engine._client_config["client_index"] == index
     assert engine.duplex_frontend_group_count == 2
     assert engine.duplex_frontend_max_sessions == 16
+
+
+def test_cuda_memory_probe_uses_visible_device_and_falls_back_on_error(monkeypatch) -> None:
+    from vllm_omni.platforms import current_omni_platform
+
+    nvml = Mock(NVMLError=RuntimeError)
+    nvml.nvmlDeviceGetMemoryInfo.return_value.free = 81 * 1024**3
+    monkeypatch.setattr("vllm.utils.import_utils.import_pynvml", lambda: nvml)
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    monkeypatch.setattr(current_omni_platform, "device_control_env_var", "CUDA_VISIBLE_DEVICES")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,0")
+    assert _free_cuda_memory() == 81 * 1024**3
+    nvml.nvmlDeviceGetHandleByIndex.assert_called_once_with(3)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-abc")
+    nvml.nvmlDeviceGetMemoryInfo.side_effect = RuntimeError("not available")
+    assert _free_cuda_memory() == 0
+    nvml.nvmlDeviceGetHandleByUUID.assert_called_once_with("GPU-abc")
+    assert nvml.nvmlShutdown.call_count == 2
+    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
+    assert _free_cuda_memory() == 0
+    assert nvml.nvmlInit.call_count == 2
 
 
 def test_validate_deployment_requires_a_plugin_and_duplex_session_mode() -> None:
