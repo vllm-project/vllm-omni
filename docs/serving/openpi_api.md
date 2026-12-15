@@ -140,7 +140,9 @@ frames are not observation messages.
 - Maximum inbound payload size is 64 MiB. For robot-policy servers, the
   WebSocket transport defaults to the same limit so camera-history messages
   above 16 MiB reach the handler. Explicit server transport limits are preserved.
-- The server closes an idle connection after 30 seconds.
+- The server closes an idle connection after 30 seconds
+  (`--robot-openpi-idle-timeout`; 0 disables it). Any frame counts as activity;
+  empty frames get no reply, so clients can send them as keepalives.
 - Invalid binary input returns a MessagePack
   `{"type":"error","message":"Invalid request payload"}` response.
 - Inference failures return a generic `Internal inference error` without

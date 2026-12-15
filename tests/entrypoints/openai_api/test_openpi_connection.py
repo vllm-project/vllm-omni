@@ -335,6 +335,24 @@ def test_handle_connection_closes_websocket_on_idle_timeout(monkeypatch):
     serving.infer.assert_not_called()
 
 
+def test_handle_connection_skips_empty_frames_without_replying(monkeypatch):
+    monkeypatch.setattr(openpi_connection, "_pack", lambda obj: obj)
+    websocket = FakeWebSocket(
+        [
+            {"type": "websocket.receive", "bytes": b""},
+            {"type": "websocket.receive", "text": ""},
+            {"type": "websocket.disconnect"},
+        ]
+    )
+    serving = _serving_mock()
+
+    asyncio.run(openpi_connection.RobotRealtimeConnection(websocket, serving).handle_connection())
+
+    assert len(websocket.sent_bytes) == 1, "only the handshake"
+    assert websocket.closed is False
+    serving.infer.assert_not_called()
+
+
 def test_handle_connection_can_disable_idle_timeout(monkeypatch):
     monkeypatch.setattr(openpi_connection, "_pack", lambda obj: obj)
 
