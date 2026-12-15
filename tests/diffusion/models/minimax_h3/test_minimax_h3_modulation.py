@@ -11,6 +11,7 @@ from vllm.triton_utils import HAS_TRITON
 
 from tests.helpers.device import DEVICE_MODULE, DEVICE_TYPE, NVIDIA_CUDA_OR_XPU
 from tests.helpers.mark import hardware_marks, hardware_test
+from vllm_omni.diffusion.layers import indexed_modulation
 from vllm_omni.diffusion.layers.indexed_modulation import (
     _MAX_1D_GRID_SIZE,
     _indexed_gate_impl,
@@ -233,15 +234,16 @@ def test_indexed_gate_returns_mindiesd_output(mocker):
 @hardware_test(res={"npu": "A2"}, num_cards=1)
 @hardware_test(res={"npu": "A5"}, num_cards=1)
 @pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires Ascend NPU")
-def test_indexed_gate_rms_norm_scale_shift_dispatches_eagle(mocker):
+@pytest.mark.parametrize(("hidden_size", "expect_eagle"), [(5376, True), (7168, True), (8192, False)])
+def test_indexed_gate_rms_norm_scale_shift_dispatches_eagle(mocker, hidden_size, expect_eagle):
     soc = current_omni_platform.get_device_name(torch.npu.current_device()).lower()
     if not soc.startswith(("ascend910b", "ascend950")):
         pytest.skip("Eagle indexed modulation requires Ascend A2 or A5")
 
     fused_ops = pytest.importorskip("mindiesd.fused_ops", exc_type=ImportError)
     sdk_eagle = mocker.spy(fused_ops, "eagle_indexed_gate_norm_modulate")
+    triton_launch = mocker.spy(indexed_modulation, "_launch_row_chunks")
     device = current_omni_platform.get_torch_device()
-    hidden_size = 5376
     eps = 1e-5
     torch.manual_seed(0)
     residual = torch.randn(3, hidden_size, device=device, dtype=torch.bfloat16)
@@ -255,8 +257,14 @@ def test_indexed_gate_rms_norm_scale_shift_dispatches_eagle(mocker):
         residual, gate, branch, weight, shift, scale, indices, eps
     )
 
-    sdk_eagle.assert_called_once()
-    assert sdk_eagle.call_args.kwargs == {"weight": weight, "norm_type": 0, "epsilon": eps}
+    if expect_eagle:
+        sdk_eagle.assert_called_once()
+        assert sdk_eagle.call_args.kwargs == {"weight": weight, "norm_type": 0, "epsilon": eps}
+        triton_launch.assert_not_called()
+    else:
+        sdk_eagle.assert_not_called()
+        triton_launch.assert_called_once()
+        assert triton_launch.call_args.args[0] is indexed_modulation._indexed_gate_rms_norm_scale_shift_kernel
 
     idx_cpu = indices.cpu()
     updated = residual.cpu().float() + gate.cpu().index_select(0, idx_cpu).float() * branch.cpu().float()

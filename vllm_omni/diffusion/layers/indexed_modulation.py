@@ -18,10 +18,11 @@ logger = init_logger(__name__)
 _MAX_1D_GRID_SIZE = 65535
 _GATE_BLOCK_N = 2048
 _EAGLE_INDEXED_GATE_SUPPORTED_SOC_PREFIXES = ("ascend910b", "ascend950")
+_EAGLE_INDEXED_GATE_MAX_HIDDEN_SIZE = 7168
 
 
-def _supports_eagle_indexed_gate_norm_modulate(device: torch.device) -> bool:
-    if not current_omni_platform.is_npu():
+def _supports_eagle_indexed_gate_norm_modulate(device: torch.device, hidden_size: int) -> bool:
+    if not current_omni_platform.is_npu() or not 1 <= hidden_size <= _EAGLE_INDEXED_GATE_MAX_HIDDEN_SIZE:
         return False
     device_name = current_omni_platform.get_device_name(device.index or 0).lower()
     return device_name.startswith(_EAGLE_INDEXED_GATE_SUPPORTED_SOC_PREFIXES)
@@ -590,8 +591,9 @@ def _indexed_gate_rms_norm_scale_shift_impl(
             input_dtype
         )
         return residual_out, modulated_out
-    if _supports_eagle_indexed_gate_norm_modulate(residual.device):
-        if residual.shape[0] == 0:
+    rows, hidden_size = residual.shape
+    if _supports_eagle_indexed_gate_norm_modulate(residual.device, hidden_size):
+        if rows == 0:
             return torch.empty_like(residual), torch.empty_like(residual)
         try:
             from mindiesd.fused_ops import eagle_indexed_gate_norm_modulate
@@ -611,7 +613,6 @@ def _indexed_gate_rms_norm_scale_shift_impl(
             )
     residual_out = torch.empty_like(residual)
     modulated_out = torch.empty_like(residual)
-    rows, hidden_size = residual.shape
     args = (
         residual_out,
         modulated_out,
