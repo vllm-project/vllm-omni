@@ -67,7 +67,7 @@ Pass **`--test-config-file`** to load one JSON file, or omit it for the bulk sca
 | mark               | No        | Pytest marks; see **`mark` field** below                                                 |
 | server_params      | Yes       | Server-side configuration parameters                                                     |
 | benchmark_params   | Yes       | Benchmark running parameters                                                             |
-| server_type        | No        | Omit. The removed diffusion script was the only reader                                  |
+| server_type        | No        | Omit. The removed diffusion script was the only reader                                   |
 | benchmark_endpoint | No        | Omit. Set `benchmark_params[].endpoint` instead                                          |
 
 Omit `mark` only for configs not meant to be filtered by `-m`. Cases that call `/v1/images/edits`, `/v1/images/generations`, or `/v1/videos` use the same `benchmark_params` schema as Omni/TTS (`dataset_name`, `endpoint`, `extra_body`) and are executed by `run_benchmark.py` — do not set `server_type` or `task` on those cases.
