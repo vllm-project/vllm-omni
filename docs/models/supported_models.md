@@ -11,7 +11,7 @@ For deployment recipes (TTS and multimodal), see [recipes.vllm.ai](https://recip
 ## List of Supported Models
 
 With vLLM 0.34, the Drama 3 / Fish-Omni profile resolves both stages to Model
-Runner V2. End-to-end serving on this profile is unvalidated. See the
+Runner V2. CUDA Weekly includes end-to-end tests for this profile. See the
 [Model Runner V2 coverage notes](../configuration/stage_configs.md#model-runner-v2).
 
 <style>
@@ -143,7 +143,7 @@ th {
 | `MiMoV2ASRForCausalLM` | MiMo-V2.5-ASR | `XiaomiMiMo/MiMo-V2.5-ASR` | ✅︎ | ✅︎ | | | — |
 | `Flux2Pipeline` | FLUX.2-dev | `black-forest-labs/FLUX.2-dev` | ✅︎ | ✅︎ | | ✅︎ | — |
 | `FishSpeechSlowARForConditionalGeneration` | Fish Speech S2 Pro | `fishaudio/s2-pro` | ✅︎ | ✅︎ | | ✅︎ | — |
-| `FishOmniForConditionalGeneration` | Fish Audio Drama 3 (V2 serving unvalidated) | `fishaudio/drama-3` | | | | | [Repository](https://github.com/vllm-project/vllm-omni/blob/main/recipes/fishaudio/Drama-3.md) |
+| `FishOmniForConditionalGeneration` | Fish Audio Drama 3 (CUDA Weekly) | `fishaudio/drama-3` | | | | | [Repository](https://github.com/vllm-project/vllm-omni/blob/main/recipes/fishaudio/Drama-3.md) |
 | `Audio8TTSSlowARForConditionalGeneration` | Audio8 TTS Preview | `Audio8/Audio8-TTS-Preview-0.6b` | ✅︎ | | | ✅︎ | — |
 | `SenseNovaU1Pipeline` | SenseNova-U1 (DiT-only), SenseNova-U1.5 | `SenseNova/SenseNova-U1-8B-MoT`, `sensenova/SenseNova-U1.5-8B-MoT` | ✅︎ | ✅︎ (U1.5, MI325X) | | ✅︎ | [Repository](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SenseNova/SenseNova-U1.5.md), [AMD](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SenseNova/SenseNova-U1.5-AMD.md) |
 | `SenseNovaU1Pipeline` | SenseNova-U1-A3B (MoE) | `sensenova/SenseNova-U1-A3B-MoT` | ✅︎ | | | | [Repository](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SenseNova/SenseNova-U1.md#a3b-moe-variant) |
