@@ -911,7 +911,7 @@ def test_multiview_postprocess_preserves_camera_order_lidar_and_metadata(output_
 def test_multiview_postprocess_releases_converted_view_before_next_camera(monkeypatch, output_type: str) -> None:
     from vllm_omni.diffusion.models.cosmos3 import pipeline_cosmos3_multiview as pipeline_module
 
-    converted_views: list[weakref.ReferenceType] = []
+    converted_views: list[weakref.ReferenceType[np.ndarray | torch.Tensor]] = []
 
     class TrackingVideoProcessor(pipeline_module.VideoProcessor):
         def postprocess_video(self, video, output_type="np"):
