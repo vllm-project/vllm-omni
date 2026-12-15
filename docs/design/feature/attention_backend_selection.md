@@ -87,16 +87,24 @@ execution path. Scheduling must preserve that distinction; see the
 Backend-specific settings remain typed fields on `AttentionSpec` rather than
 unstructured keyword dictionaries:
 
-- `quant` is consumed by FlashInfer and TRTLLM with backend-specific value
-  validation;
+- `quant` is consumed by FlashInfer, TRTLLM and FLASH_ATTN with backend-specific
+  value validation;
 - `skip_softmax` is consumed by TRTLLM; and
 - `block_sparse` is consumed by block-sparse backends such as RainFusion; and
 - `fastvideo_vsa_topk` is consumed by FastVideo VSA; and
 - `sparge` is consumed by the XPU SPARGE INT8 sparse attention backend.
+- `sla` is consumed by MindIE-SD SLA on MiniMax-H3 main DiT blocks.
 
 A backend reads only the fields it owns and rejects incompatible values. New
 options should be added to a shared typed spec only when more than one backend
 shares their semantics; otherwise add a dedicated typed block.
+
+For FLASH_ATTN MindIE execution options, configuration validation resolves
+`quant.precision` or the global `diffusion_kv_cache_dtype` before checking option
+compatibility. FP8 modes require FP8, and MXFP4 options require MXFP4. Options
+without a matching selected precision are rejected for default, per-role and
+scheduled specs. Skip-step, skip-layer and model opt-outs do not change this
+configuration contract; they may still select native attention at execution.
 
 ## Model integration contract
 
@@ -186,6 +194,33 @@ projection values to such a path. The model can query
 `Attention.prepared_qkv_world_size()` before choosing its producer. The initial
 producer is the opt-in MiniMax-H3 SP8 BF16 norm/RoPE fusion described in the
 [MiniMax-H3 recipe](gh-file:recipes/MiniMaxAI/MiniMax-H3.md#experimental-mi350x-sp8-qkv-fusion-and-attention).
+
+## MiniMax-H3 SLA
+
+`SLA_ATTN` is an NPU-only provider contract for MiniMax-H3. Its implementation
+owns the MindIE-SD call, while each H3 attention block registers that same
+provider module as `sla_module` so checkpoint loading and offload include
+`proj_l`. Projection weights are required unless explicit `sla.zero_init`
+permits zero defaults. The text refiner must resolve to a dense backend.
+The default sparse branch is BF16. Explicit `sla.precision=fp8` uses
+block-scaled E4M3 Q/K/V and MindIE-SD quantized BlockSparseAttention, while
+retaining BF16 inputs and the existing linear correction. Missing provider
+FP8 support is an error.
+Both precision modes require a head dimension of 64 or 128. They accept one
+square request with BF16 Q/K/V and structural suffix padding. Padding is removed
+before block selection, quantization and linear reduction.
+Optional `sla.protect_prefix_kv` uses validated H3 layout
+metadata for a single target video tail. The sparse branch retains the prefix
+KV blocks for every query and applies top-k to the remaining video blocks.
+The BF16 protected path uses the existing A5 sparse-attention kernel and
+preserves `sla_module.proj_l` ownership. Pure Ulysses uses the shared dispatcher.
+Ring, AllGather-KV, reference isolation/reuse,
+and attention schedules are rejected. No dense fallback or training-specific
+token routing is introduced. See the [SLA guide](../../user_guide/diffusion/attention_backends/sla_attn.md).
+
+## MindIE-SD benchmarking
+
+The shared diffusion `Attention` layer dispatches eligible RainFusion self-attention to SD. H3 can relabel tokens before sharding; SD owns both A2A directions and the SP coordinator drains its state before teardown. Reference isolation declines delegation before allocation and rejects hoisting; incompatible reordered calls raise. See the [configuration contract](../../user_guide/diffusion/parallelism/mindiesd.md). Record hot synchronized DiT/E2E samples, inputs, topology, revisions and SDK path evidence; CPU tests do not qualify NPU numerics or performance.
 
 ## Adding or changing a backend
 
