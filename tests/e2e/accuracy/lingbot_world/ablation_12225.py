@@ -207,7 +207,7 @@ def main() -> int:
     if args.dry_run:
         incomplete = [mode for mode, arm in arms.items() if "error" in arm]
     else:
-        first = arms.get("post") or next(iter(arms.values()), {})
+        first = arms.get("post", {}) or next(iter(arms.values()), {})
         reference = first.get("visible_devices")
         incomplete = [
             mode
