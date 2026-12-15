@@ -228,6 +228,25 @@ def normalize_pipeline_cli_overrides(
                     combined = {**options, **(global_options if explicit is None else explicit)}
                     normalized[stage_key] = _normalize_stage_deploy_options(combined, pipeline, stage_id)
     selected_stage_id = normalized.get("stage_id") if normalized.get(SERVE_CLI_SCOPE_KEY) else None
+    startup_merge = normalized.get("lora_application") == "startup-merge"
+    if startup_merge and isinstance(selected_stage_id, int) and selected_stage_id < 0:
+        raise ValueError(
+            "--lora-application startup-merge cannot be used with --stage-id none. "
+            "Use the LoRA flags on the DiT process or configure them in its stage's deploy YAML or --stage-overrides."
+        )
+    startup_lora_stage_id = pipeline.startup_lora_stage_id
+    if startup_merge and startup_lora_stage_id is not None:
+        if isinstance(selected_stage_id, int) and selected_stage_id != startup_lora_stage_id:
+            raise ValueError(
+                f"--lora-application startup-merge is not used by stage {selected_stage_id} of "
+                f"pipeline {pipeline.model_type!r}. Use the LoRA flags on stage {startup_lora_stage_id} "
+                "or configure them in that stage's deploy YAML or --stage-overrides."
+            )
+        for name in ("lora_application", "lora_backend", "lora_path", "lora_scale"):
+            value = normalized.pop(name, None)
+            stage_key = f"stage_{startup_lora_stage_id}_{name}"
+            if value is not None and normalized.get(stage_key) is None:
+                normalized[stage_key] = value
     for source, (stage_id, target) in pipeline.stage_cli_aliases.items():
         invalid_stage_keys = [
             key
@@ -617,6 +636,7 @@ class PipelineConfig:
     stage_cli_aliases: dict[str, tuple[int, str]] = field(default_factory=dict)
     deploy_config_key_aliases: dict[str, str] = field(default_factory=dict)
     stage_deploy_config_key_aliases: dict[int, dict[str, str]] = field(default_factory=dict)
+    startup_lora_stage_id: int | None = None
 
     def __post_init__(self) -> None:
         errors = self.get_validation_errors()
@@ -642,6 +662,10 @@ class PipelineConfig:
         if not self.stages:
             errors.append("Pipeline has no stages defined")
             return errors
+        if self.startup_lora_stage_id is not None:
+            owner = self.get_stage(self.startup_lora_stage_id)
+            if owner is None or owner.execution_type != StageExecutionType.DIFFUSION:
+                errors.append("startup_lora_stage_id must identify a diffusion stage")
         stage_ids = [s.stage_id for s in self.stages]
         if len(stage_ids) != len(set(stage_ids)):
             errors.append("Duplicate stage IDs found")
@@ -805,6 +829,7 @@ class StageDeployConfig:
     diffusion_kv_cache_skip_layers: str | None = None
 
     # Runtime optimizations used by diffusion loading/execution.
+    weight_backend: str | None = None
     hsdp_weight_load_strategy: str | None = None
     enable_multithread_weight_load: bool | None = None
     enable_broadcast_weight_load: bool | None = None
