@@ -53,7 +53,9 @@ vllm-omni serve <model> --num-gpus 4 --usp 4 --ring 1 \
 
 The dedicated `rocm_h3_grouped_fmha` block accepts a boolean `enabled` field,
 which defaults to `false`. It is valid only with `FLASH_ATTN`. Omitting the
-block or setting `enabled` to `false` keeps ordinary attention.
+block or setting `enabled` to `false` keeps ordinary attention. If it is enabled
+on a non-ROCm platform, without AITER FlashAttention, or on a GPU other than
+gfx950, vLLM-Omni logs a warning and uses ordinary attention.
 
 The option covers the two-segment 37,760-row H3 video layouts with 128-wide
 heads. It changes the workgroup traversal of AITER's grouped BF16 kernel and

@@ -177,6 +177,35 @@ def test_h3_registers_grouped_override_only_when_enabled_for_role(monkeypatch, s
     assert "FASTVIDEO_VSA" in overrides
 
 
+@pytest.mark.parametrize(
+    ("scenario", "reason"),
+    [
+        ("usable", None),
+        ("not_requested", None),
+        ("cuda", "not ROCm"),
+        ("rocm_without_aiter", "not backed by AITER"),
+    ],
+)
+def test_h3_grouped_option_warns_when_unusable(monkeypatch, mocker, scenario, reason):
+    monkeypatch.setattr(fa, "IS_AITER", scenario != "rocm_without_aiter")
+    monkeypatch.setattr(fa, "IS_FLASH_ATTN_4", False)
+    monkeypatch.setattr(flash_h3.current_omni_platform, "is_rocm", lambda: scenario != "cuda")
+    monkeypatch.setattr(flash_attn, "get_current_diffusion_config_or_none", lambda: None)
+    warning = mocker.patch.object(flash_h3.logger, "warning_once")
+    impl = MiniMaxH3FlashAttentionImpl(
+        num_heads=56,
+        head_size=128,
+        softmax_scale=128**-0.5,
+        backend_kwargs={"rocm_h3_grouped_fmha": scenario != "not_requested"},
+    )
+    assert impl.rocm_h3_grouped_fmha is (scenario == "usable")
+    if reason is None:
+        warning.assert_not_called()
+    else:
+        warning.assert_called_once()
+        assert reason in warning.call_args.args[1]
+
+
 def test_h3_grouped_bound_provenance(monkeypatch):
     monkeypatch.setattr(torch.version, "hip", "test")
     cpu = torch.device("cpu")

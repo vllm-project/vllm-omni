@@ -12,8 +12,11 @@ from importlib import resources
 from threading import Lock
 
 import torch
+from vllm.logger import init_logger
 
 from .rocm_h3_bounds import GROUPED_CUTS
+
+logger = init_logger(__name__)
 
 SHAPE = (1, 37760, 14, 128)
 _STOCK_SHA = "c64e27c2a14a22eac8d841dc16ea67d29a7bedfd674e4cfc81a67c5c892294c1"
@@ -163,6 +166,15 @@ def try_grouped_fmha(
                 if key not in _PLANS:
                     arch = device_module.get_device_properties(q.device).gcnArchName.split(":")[0]
                     _PLANS[key] = _load() if arch == "gfx950" else None
+                    if _PLANS[key] is None:
+                        logger.warning_once(
+                            "rocm_h3_grouped_fmha is enabled but unavailable on %s: %s; "
+                            "using the standard FlashAttention path.",
+                            arch,
+                            "it requires gfx950"
+                            if arch != "gfx950"
+                            else "the qualified AITER grouped BF16 code object or HIP module could not be loaded",
+                        )
         plan = _PLANS[key]
         if plan is None:
             return None

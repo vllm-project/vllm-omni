@@ -236,7 +236,9 @@ calls are shared through `attention/ops/block_sparse.py`.
 When `rocm_h3_grouped_fmha.enabled` is true for an H3 attention role, in the
 baseline config or any schedule profile, the H3 layer also supplies
 `MiniMaxH3FlashAttentionImpl` for `FLASH_ATTN`; otherwise `FLASH_ATTN` keeps its
-stock implementation.
+stock implementation. If the option is enabled on a non-ROCm platform, without
+AITER FlashAttention, on a device other than gfx950, or without the qualified
+AITER code object, the override logs one warning and keeps the standard path.
 The layer resolves the active baseline or scheduled implementation
 before publishing the strided Ulysses receive capability. The H3 override
 validates the document boundaries again at dispatch and can return to the

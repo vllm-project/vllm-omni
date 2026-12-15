@@ -3,12 +3,15 @@
 """MiniMax-H3 grouped ROCm FlashAttention for the packed Ulysses head shard."""
 
 import torch
+from vllm.logger import init_logger
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionImpl
 from vllm_omni.diffusion.attention.backends.utils.rocm_h3_bounds import has_packed_fmha_bounds
 from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 from vllm_omni.platforms import current_omni_platform
+
+logger = init_logger(__name__)
 
 _GROUPED_KEYS = frozenset(
     {
@@ -60,14 +63,24 @@ class MiniMaxH3FlashAttentionImpl(FlashAttentionImpl):
         options = dict(backend_kwargs or {})
         grouped = options.pop("rocm_h3_grouped_fmha", False)
         super().__init__(num_heads, head_size, softmax_scale, backend_kwargs=options, **kwargs)
-        self.rocm_h3_grouped_fmha = (
-            grouped
-            and current_omni_platform.is_rocm()
-            and self._kernel_variant == "aiter"
-            and not (self.causal or self.is_cross_attn or self.fa_deterministic)
-            and head_size == 128
-            and softmax_scale == 128**-0.5
-        )
+        unusable = self._grouped_fmha_unusable_reason(head_size, softmax_scale) if grouped else None
+        if unusable is not None:
+            logger.warning_once(
+                "rocm_h3_grouped_fmha is enabled but %s; this layer uses the standard FlashAttention path.",
+                unusable,
+            )
+        self.rocm_h3_grouped_fmha = bool(grouped) and unusable is None
+
+    def _grouped_fmha_unusable_reason(self, head_size: int, softmax_scale: float) -> str | None:
+        if not current_omni_platform.is_rocm():
+            return "the current platform is not ROCm"
+        if self._kernel_variant != "aiter":
+            return "FlashAttention is not backed by AITER"
+        if self.causal or self.is_cross_attn or self.fa_deterministic:
+            return "it requires non-causal, non-deterministic self-attention"
+        if head_size != 128 or softmax_scale != 128**-0.5:
+            return "it requires 128-wide heads with the default softmax scale"
+        return None
 
     def forward_hip(
         self,
