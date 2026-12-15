@@ -130,7 +130,6 @@ _CODEC_PENALTY_WINDOW = 16
 # without it a request that never samples codec EOS keeps emitting frames for
 # twice as long as upstream would, which is audible as a long silent tail.
 _OFFLINE_CODEC_MAX_NEW_TOKENS = 2048
-# TTSStreamingGenerator.generate_with_buffer's per-block max_new_token.
 _TURN_CHUNK_CODEC_MAX_NEW_TOKENS = 500
 # Native duplex Talker must finish after one MiniCPMTTS.generate_chunk:
 # 25 codec frames (``codec_chunk_frames``) plus the terminating sample.
@@ -1577,8 +1576,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         audio_bos = self.emb_text(index_to_device([self._tts_bos_id], device))
         condition = text_embeds + hidden_embeds
         if (native_duplex and not close_text) or open_condition:
-            # Match MiniCPMTTS.generate_chunk's streaming condition, also the
-            # blocks before the last one in TTSStreamingGenerator.generate_with_buffer.
+            # Match MiniCPMTTS.generate_chunk's streaming condition.
             return torch.cat([condition, audio_bos], dim=0)
         # Offline, and the turn-end condition of a native-duplex turn whose text
         # ends a sentence: <text_eos> tells the Talker no more text follows, as
@@ -1586,19 +1584,20 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         return torch.cat([condition, self._boundary_embeddings()], dim=0)
 
     def _turn_chunk_recent_codes(self, request_id: str, info_dict: Mapping[str, Any], condition_seq: int) -> list[int]:
-        """The last penalty window of codes the request confirmed before its next turn-chunk condition."""
+        """The last penalty window of codes the request confirmed before its next turn-chunk condition.
+
+        K-step confirms 0/1 control rows in the token stream, so the codes come
+        from the frames the model recorded. Single-frame decoding keeps them in
+        the runner, and the scheduler hands over the previous block's
+        (``_update_native_talker_prompt``), which follow the window that block
+        started from. A later chunk of the same condition's split prefill
+        reuses the window its first chunk built.
+        """
         if self._k_step_frames > 0:
-            # K-step confirms 0/1 control rows in the token stream; the model
-            # records the codec frames it confirmed.
             history = getattr(self, "_request_codec_history", {}).get(request_id) or []
             return [int(code_id) for code_id in history[-_CODEC_PENALTY_WINDOW:]]
-        # Single-frame decoding keeps the sampled codes in the runner. The
-        # scheduler hands over the previous block's (_update_native_talker_prompt);
-        # they follow the window that block started from.
         previous = getattr(self, "_request_audio_states", {}).get(request_id)
         if isinstance(previous, dict) and previous.get("host_condition_seq") == condition_seq:
-            # A later chunk of this condition's split prefill: the window was
-            # built on the first chunk and already holds the handed-over codes.
             return [int(code_id) for code_id in previous.get("recent_codes") or ()]
         ids = info_dict.get("ids")
         confirmed = ids.get("streaming_prompt_previous_codes") if isinstance(ids, Mapping) else None
@@ -1850,8 +1849,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                         info_dict.get("request_id"),
                     )
                 drain_kind = _turn_end_drain_kind(native_duplex, meta if isinstance(meta, Mapping) else None)
-                # Turn-chunked serving (llm2tts_chunked): one resumable request
-                # takes the reply a block of Thinker tokens at a time.
                 turn_chunk = not native_duplex and isinstance(meta, Mapping) and meta.get("turn_chunk") is True
                 if speech_flush:
                     full_embeds = self.emb_text(index_to_device([self._tts_bos_id], self.emb_text.weight.device))
@@ -1883,8 +1880,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                     base_recent_codes if isinstance(base_recent_codes, torch.Tensor) else list(base_recent_codes)
                 )
             elif turn_chunk and condition_seq:
-                # generate_with_buffer keeps the repetition-penalty window
-                # across blocks: seed it with the codes confirmed so far.
                 retained_codes = self._turn_chunk_recent_codes(request_id, info_dict, condition_seq)
             offset = max(0, int(info_dict.get("_omni_num_computed_tokens", 0) or 0))
             # The handoff rebuilds only the tail-aligned Talker condition.
@@ -1950,11 +1945,11 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 self._request_audio_states = request_states
             request_states[request_id] = state
             if native_duplex or turn_chunk or live_budget is not None:
-                # A new duplex condition, turn-chunk block or Live unit's
-                # re-prefill starts a fresh codec segment: drop the sampler's
-                # device-side caches for this request so the next decode
-                # rebuilds them from this condition's state (step, EOS floor,
-                # limits) instead of resuming the previous segment's.
+                # A new duplex condition, or a new Live unit's re-prefill,
+                # starts a fresh codec segment: drop the sampler's device-side
+                # caches for this request so the next decode rebuilds them from
+                # this condition's state (step, EOS floor, limits) instead of
+                # resuming the previous segment's.
                 # The repetition-penalty window is carried through the state
                 # and ``codes`` above, so only the counters and the cached
                 # input tensors reset.
@@ -2282,8 +2277,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             limit = torch.clamp(remaining, min=1, max=_OFFLINE_CODEC_MAX_NEW_TOKENS) - 1
             block_caps = [_turn_chunk_open_block_cap(info) for info in model_intermediate_buffer[:num_reqs]]
             if any(cap is not None for cap in block_caps):
-                # Open turn-chunked blocks stop at the cap the bridge charged,
-                # as on the K-step path.
                 caps = [_OFFLINE_CODEC_MAX_NEW_TOKENS if cap is None else cap for cap in block_caps]
                 caps += [_OFFLINE_CODEC_MAX_NEW_TOKENS] * (num_reqs - len(caps))
                 row_caps = index_to_device(caps, device, dtype=torch.long)

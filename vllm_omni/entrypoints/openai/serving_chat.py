@@ -454,8 +454,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             model_arch, model_stage = self._stage_model_metadata(stage)
             if model_arch == "MiniCPMO45OmniForConditionalGeneration":
                 if model_stage == "llm":
-                    # The Talker takes the running token stream only when its
-                    # bridge opts into partial outputs (turn-chunked profile).
                     next_stage = stage_configs[idx + 1] if idx + 1 < len(stage_configs) else None
                     model_config = getattr(self.engine_client, "model_config", None)
                     if self._stage_takes_partial_source_outputs(next_stage) or (

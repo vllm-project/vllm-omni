@@ -478,8 +478,6 @@ def test_turn_chunk_next_block_resumes_with_the_confirmed_penalty_window() -> No
     }
     token_ids = torch.tensor([2, 3])
     hidden_states = torch.ones(2, 2)
-    # The scheduler kept the previous prompt and confirmed codes (40 tokens)
-    # and appended this block's three condition slots.
     _, embeds, updates = talker.preprocess(
         torch.zeros(3, dtype=torch.long),
         None,
@@ -502,8 +500,6 @@ def test_turn_chunk_next_block_resumes_with_the_confirmed_penalty_window() -> No
     assert state["host_condition_seq"] == 1
     assert "req-chunk" not in talker._request_codec_device_states
     assert "req-chunk" not in talker._request_codec_device_inputs
-    # A block inside the same reply is not a new turn: the host sampler keeps
-    # its penalty history and only restarts the segment.
     assert talker._request_host_codec_states["req-chunk"] == {
         "finished": False,
         "condition_seq": 1,
@@ -520,7 +516,6 @@ def _finished_block(prompt_len: int, codes: list[int]):
 
     session = Request("req-chunk", [0] * prompt_len, SamplingParams(max_tokens=600), None)
     session.append_output_token_ids([*codes, 7])
-    # The sampled EOS is never forwarded.
     session.num_computed_tokens = prompt_len + len(codes)
     return session
 

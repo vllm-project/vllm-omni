@@ -187,7 +187,6 @@ def test_mrv2_open_turn_chunk_cap_maps_to_each_requests_draft_rows() -> None:
     talker = _talker()
     prompt_lens = {0: 50, 1: 60}
     rows = [
-        # Rows at steps 198, 199 and 200: the last two pass the 200-code cap.
         dict(slot=0, prompt_len=50, computed=50 + 197, span=[5, 6, 7], prefill=False, drafts=2),
         dict(slot=1, prompt_len=60, computed=60 + 198, span=[5], prefill=False),
     ]

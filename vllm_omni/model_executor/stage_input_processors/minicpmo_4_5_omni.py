@@ -1605,20 +1605,10 @@ def llm2tts(
     return tts_inputs
 
 
-#: Reply tokens per Talker condition in turn-chunked serving, as HF
-#: ``streaming_generate`` (``generate_chunk_size``).
 MINICPMO45_TURN_CHUNK_TOKENS = 10
-#: Codes an open block may take per reply token: 0.8 s of speech at 25 Hz,
-#: about 2.7x the rate measured on MiniCPM-o 4.5 replies. The Talker stops an
-#: open block there, so the bridge holds an upper bound on the Talker context.
 MINICPMO45_TURN_CHUNK_CODES_PER_TOKEN = 20
-#: Talker positions kept free on top of the prompt for one step's samples
-#: (a CUDA K-step samples 16), with margin.
 _TURN_CHUNK_SAMPLE_RESERVE = 32
-#: Positions a block may take past its condition and codes: the step that
-#: samples its EOS.
 _TURN_CHUNK_BLOCK_SLACK = 16
-#: Room kept for the closing block: two blocks of text and their codes.
 _TURN_CHUNK_CLOSE_RESERVE = 2 * MINICPMO45_TURN_CHUNK_TOKENS * (1 + MINICPMO45_TURN_CHUNK_CODES_PER_TOKEN) + 2
 _TURN_CHUNK_STATE = "minicpmo45_turn_chunks"
 
@@ -1688,6 +1678,11 @@ def _next_turn_chunk(
 ):
     """Build the next Talker condition for one turn request, or None while a block is incomplete.
 
+    The newest sampled token has no Thinker row until the next step, so an open
+    block waits for it and the closing block is never empty. Blocks start after
+    ``<|tts_bos|>``; a reply without it goes out when the Thinker finishes,
+    since a template may still emit the marker after a preamble.
+
     ``state["context"]`` bounds the Talker context the blocks sent so far can
     take: each open block's condition, its code cap and the step that samples
     its EOS. An open block goes out only while the bound leaves room for it and
@@ -1713,7 +1708,6 @@ def _next_turn_chunk(
     output_ids = list(getattr(output, "token_ids", None) or ())
     cumulative_output_ids = getattr(output, "cumulative_token_ids", None)
     if cumulative_output_ids is not None and len(cumulative_output_ids) > len(output_ids):
-        # DELTA outputs carry only the newest tokens.
         output_ids = list(cumulative_output_ids)
     full_token_ids = prompt_token_ids + output_ids
 
@@ -1721,20 +1715,15 @@ def _next_turn_chunk(
     tts_bos_id = special_token_ids.get("tts_bos_token_id")
     tts_end_ids = _native_tts_boundary_token_ids(special_token_ids)
     if tts_bos_id is None:
-        # Same fixed MiniCPM-o 4.5 boundaries as llm2tts.
         tts_bos_id = 151703
         tts_end_ids = set(tts_end_ids) | {151704, 151645}
     start = state.get("start")
     if start is None:
-        # Only the ids not searched on an earlier output.
         for index in range(int(state.get("searched", 0)), len(full_token_ids)):
             if full_token_ids[index] == tts_bos_id:
                 start = index + 1
         state["searched"] = len(full_token_ids)
         if start is None and finished and output_ids:
-            # Plain chat templates carry no <|tts_bos|>: speak the reply. A
-            # template may still emit the marker after a preamble, so no block
-            # goes out before it shows up or the Thinker finishes.
             start = len(prompt_token_ids)
         if start is not None:
             state["start"] = start
@@ -1750,9 +1739,6 @@ def _next_turn_chunk(
     open_codes = MINICPMO45_TURN_CHUNK_TOKENS * MINICPMO45_TURN_CHUNK_CODES_PER_TOKEN
     open_cost = MINICPMO45_TURN_CHUNK_TOKENS + 1 + open_codes + _TURN_CHUNK_BLOCK_SLACK
     if not finished:
-        # Wait for a full block of tokens with Thinker rows. The newest sampled
-        # token has no row yet, and holding it back keeps the closing block
-        # non-empty.
         if start is None or end - block_start <= MINICPMO45_TURN_CHUNK_TOKENS:
             return None
         if talker_context is not None and (
@@ -1763,8 +1749,6 @@ def _next_turn_chunk(
     else:
         block_end = end
         if talker_context is not None:
-            # The closing condition must fit; its codes take whatever the
-            # Talker context still holds, as with a whole-reply condition.
             room = talker_context - context - _TURN_CHUNK_SAMPLE_RESERVE - 2
             if block_end - block_start > max(room, 0):
                 logger.warning(
@@ -1797,8 +1781,6 @@ def _next_turn_chunk(
     if state["ref_audio"] is not None:
         set_ref_audio(buffer, *state["ref_audio"])
     set_tts_handoff(buffer, block_ids, pack_handoff_tensor(rows.to(torch.float32)))
-    # Blocks before the last end in <audio_bos>, the last one (and an empty
-    # reply) in <text_eos><audio_bos>.
     condition_length = len(block_ids) + (2 if finished or not block_ids else 1)
     condition_seq = int(state["condition_seq"])
     meta = buffer.setdefault("meta", {})
@@ -1816,7 +1798,6 @@ def _next_turn_chunk(
             prompt.get("multi_modal_data") if isinstance(prompt, Mapping) else getattr(prompt, "multi_modal_data", None)
         )
     tts_input = OmniTokensPrompt(
-        # Dummy ids reserve the condition's scheduler slots, as in llm2tts.
         prompt_token_ids=[0] * condition_length,
         model_intermediate_buffer=buffer,
         multi_modal_data=multi_modal_data,
@@ -1853,7 +1834,6 @@ def llm2tts_chunked(
         raise ValueError("source_outputs cannot be empty")
     bridge_states = getattr(_streaming_context, "bridge_states", None)
     if not isinstance(bridge_states, dict):
-        # No request-local state to track blocks: hand over whole replies.
         if all(getattr(llm_output, "finished", False) for llm_output in source_outputs):
             return llm2tts(source_outputs, prompt, requires_multimodal_data, _streaming_context)
         return []
@@ -1870,8 +1850,6 @@ def llm2tts_chunked(
     for llm_output, prompt_item in zip(source_outputs, prompts):
         state = chunk_states.setdefault(str(llm_output.request_id), {"sent": 0, "condition_seq": 0, "closed": None})
         if state["closed"] is not None:
-            # The terminal update after the last block ends the resumable
-            # Talker request; vLLM ignores its prompt.
             tts_inputs.append(state["closed"])
             continue
         tts_input = _next_turn_chunk(llm_output, prompt_item, requires_multimodal_data, state, talker_context)
@@ -1898,10 +1876,6 @@ def _update_native_talker_prompt(model_config: Any, session: Any, payload: dict[
     meta = payload.get("meta")
     if payload.get("native_duplex") is not True and isinstance(meta, Mapping) and meta.get("turn_chunk") is True:
         if int(meta.get("streaming_condition_seq") or 0) > 0:
-            # A turn-chunked block extends the request (llm2tts_chunked). Hand
-            # the Talker the codes the previous block confirmed, never its
-            # uncomputed EOS: they move into the prompt, out of the 16-code
-            # penalty window, unless the next condition seeds it with them.
             payload.setdefault("ids", {})["streaming_prompt_previous_codes"] = list(
                 session._all_token_ids[session.num_prompt_tokens : session.num_computed_tokens]
             )

@@ -2824,11 +2824,6 @@ class OrchestratorBase:
             ):
                 self._cfg_tracker.defer_parent(req_id, output, stage_id)
             elif partial_handoff:
-                # The next stage takes this stage's output as it grows: its
-                # request stays resumable, and the finish sends the last
-                # input followed by the terminal (resumable=False) update.
-                # Each forward rewrites the next stage's stage_submit_ts, so the
-                # next stage's metrics start at the last input's submit time.
                 await self._forward_to_next_stage(
                     req_id, stage_id, output, req_state, src_replica_id=replica_id, is_streaming_session=True
                 )

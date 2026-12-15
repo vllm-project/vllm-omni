@@ -497,7 +497,6 @@ class TestTurnChunkedProfile:
         assert default.get_stage(1).custom_process_input_func.endswith(".llm2tts")
         assert variant.get_stage(0) == default.get_stage(0)
         assert variant.get_stage(2) == default.get_stage(2)
-        # Selected by its deploy profile only, never by architecture inference.
         assert variant.hf_architectures == ()
         assert variant.duplex_plugin is None
         assert variant.default_deploy_config_name == "minicpmo_4_5_turn_chunked.yaml"

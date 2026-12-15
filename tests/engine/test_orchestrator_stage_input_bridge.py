@@ -430,9 +430,7 @@ def test_partial_handoff_needs_an_opted_in_bridge_and_a_streamed_stage() -> None
     session = _partial_handoff_request(orchestrator)
     session.session_owned = True
     assert not orchestrator._forwards_partial_outputs(0, session)
-    # The last stage has no next stage to hand off to.
     assert not orchestrator._forwards_partial_outputs(1, _partial_handoff_request(orchestrator))
-    # A next stage fed by its async-chunk connector takes its inputs there.
     orchestrator._stage_receives_async_chunks = lambda _stage_id: True
     assert not orchestrator._forwards_partial_outputs(0, _partial_handoff_request(orchestrator))
 
@@ -449,7 +447,6 @@ async def test_partial_handoff_forwards_each_output_resumably_then_ends_the_requ
 
     calls = orchestrator._forward_to_next_stage.await_args_list
     assert [call.kwargs.get("is_streaming_session") for call in calls] == [True, True, True, True]
-    # Only the finish sends the terminal (resumable=False) update, after its last input.
     assert [call.kwargs.get("is_final_update", False) for call in calls] == [False, False, False, True]
 
 
@@ -534,7 +531,6 @@ async def test_partial_handoff_submits_a_resumable_request_and_ends_it_on_finish
     )
     output = SimpleNamespace(request_id="req-chunked", finished=False)
 
-    # The bridge has no block yet: nothing is submitted and no submit time is recorded.
     await orchestrator._route_output(0, 0, output, req_state, None)
     assert submits == []
     assert 1 not in req_state.stage_submit_ts
@@ -565,6 +561,5 @@ async def test_partial_handoff_short_reply_whose_first_forward_is_the_finish(mon
 
     await orchestrator._route_output(0, 0, SimpleNamespace(request_id="req-chunked", finished=True), req_state, None)
 
-    # Admitted resumable, then the terminal update ends the Talker request.
     assert submits == [("submit_initial", True), ("submit_update", False)]
     assert 1 in req_state.stage_submit_ts

@@ -25,7 +25,6 @@ TTS_EOS = 151704
 
 
 def _row(position: int, token_id: int) -> torch.Tensor:
-    # Each Thinker row records the position and token it was computed for.
     return torch.tensor([[float(position), float(token_id)]])
 
 
@@ -109,7 +108,6 @@ def test_reply_goes_out_in_ten_token_blocks_and_closes_on_finish() -> None:
     blocks = [_handoff(tts_input) for tts_input in emitted]
     assert [ids for ids, _, _ in blocks] == [reply[:10], reply[10:20], reply[20:]]
     for ids, hidden, _ in blocks:
-        # One Thinker row per token, taken at that token's position.
         positions = [3 + reply.index(token_id) for token_id in ids]
         assert hidden[:, 0].tolist() == positions
         assert hidden[:, 1].tolist() == ids
@@ -117,11 +115,9 @@ def test_reply_goes_out_in_ten_token_blocks_and_closes_on_finish() -> None:
     assert [meta["turn_chunk_close"] for _, _, meta in blocks] == [False, False, True]
     assert [meta.get("replace_streaming_prompt", False) for _, _, meta in blocks] == [True, False, False]
     assert all(meta["turn_chunk"] is True for _, _, meta in blocks)
-    # <audio_bos> closes open blocks; <text_eos><audio_bos> the last one.
     assert [meta["next_stage_prompt_len"] for _, _, meta in blocks] == [11, 11, 7]
     assert [len(tts_input["prompt_token_ids"]) for tts_input in emitted] == [11, 11, 7]
 
-    # The terminal update after the last block reuses it; vLLM ignores its prompt.
     terminal = llm2tts_chunked([final], None, False, context)
     assert len(terminal) == 1 and terminal[0] is emitted[-1]
 
@@ -131,7 +127,6 @@ def test_block_waits_for_the_row_of_its_last_token() -> None:
     context = _context()
     for token_id in range(100, 110):
         assert llm2tts_chunked([thinker.step([token_id])], None, False, context) == []
-    # Ten tokens are sampled, but the tenth has no Thinker row until the next step.
     emitted = llm2tts_chunked([thinker.step([110])], None, False, context)
     assert [_handoff(tts_input)[0] for tts_input in emitted] == [list(range(100, 110))]
 
@@ -140,7 +135,6 @@ def test_multi_token_step_takes_accepted_rows_not_rejected_drafts() -> None:
     thinker = _Thinker([5, TTS_BOS])
     context = _context()
     thinker.step([100])
-    # Verifying drafts [101, 999]: 101 is accepted, 999 rejected, 102 is the bonus token.
     llm2tts_chunked([thinker.step([101, 102], rows=[(2, 100), (3, 101), (4, 999)])], None, False, context)
     emitted = []
     for token_id in range(103, 113):
@@ -148,7 +142,6 @@ def test_multi_token_step_takes_accepted_rows_not_rejected_drafts() -> None:
 
     ids, hidden, _ = _handoff(emitted[0])
     assert ids == list(range(100, 110))
-    # Position 4 was re-forwarded with the accepted token after the rejected draft.
     assert hidden[:, 1].tolist() == ids
     assert hidden[:, 0].tolist() == list(range(2, 12))
 
@@ -159,7 +152,6 @@ def test_rejected_draft_row_holds_the_block_until_the_accepted_row_arrives() -> 
     thinker.step([100])
     for token_id in range(101, 110):
         llm2tts_chunked([thinker.step([token_id])], None, False, context)
-    # The step that sampled 110 and 111 forwarded a rejected draft at 109's position.
     stuck = thinker.step([110, 111], rows=[(10, 777)])
     assert llm2tts_chunked([stuck], None, False, context) == []
     emitted = llm2tts_chunked([thinker.step([112], rows=[(10, 109), (11, 110), (12, 111)])], None, False, context)
@@ -177,8 +169,6 @@ def test_length_stop_closes_with_the_rows_the_thinker_returned(terminal_step: bo
     for token_id in reply[:-1]:
         emitted.extend(llm2tts_chunked([thinker.step([token_id])], None, False, context))
     if terminal_step:
-        # The scheduler holds the length stop open for one draft-free forward
-        # of the final token, which returns that token's own row.
         emitted.extend(llm2tts_chunked([thinker.step([reply[-1]])], None, False, context))
         final = thinker.step([], finished=True)
     else:
@@ -218,12 +208,10 @@ def test_empty_reply_hands_over_an_empty_closing_condition() -> None:
     assert ids == []
     assert hidden.numel() == 0
     assert meta["turn_chunk_close"] is True
-    # The Talker conditions an empty reply on its two boundary embeddings.
     assert meta["next_stage_prompt_len"] == 2
 
 
 def test_reply_without_tts_bos_is_spoken_whole_from_its_first_token() -> None:
-    # The marker could still come later, so the reply waits for the finish.
     thinker = _Thinker([5, 6])
     context = _context()
     reply = list(range(100, 125))
@@ -322,9 +310,6 @@ def test_long_reply_keeps_the_resumable_talker_within_its_context(max_model_len)
     *opened, (closing_ids, _, closing_meta) = blocks
     assert closing_meta["turn_chunk_close"] is True
     assert all(not meta["turn_chunk_close"] for _, _, meta in opened)
-    # Worst case per open block: its condition, its code cap (the Talker's
-    # default ceiling without one) and the step that samples its EOS; then
-    # the closing condition and one CUDA K-step of samples on top.
     worst = sum(meta["next_stage_prompt_len"] + meta.get("turn_chunk_max_codes", 500) + 16 for _, _, meta in opened)
     worst += closing_meta["next_stage_prompt_len"] + 16
     assert worst <= max_model_len
@@ -367,7 +352,6 @@ def test_blocks_concatenate_only_the_steps_that_forwarded_their_rows(monkeypatch
     emitted, _ = _speak(thinker, context, list(range(100, 125)))
 
     assert len(emitted) == 3
-    # The 301 prompt rows are never concatenated; each block reads its own steps.
     assert len(prompt) not in seen
     assert sum(seen) == 25
     assert _handoff(emitted[1])[1][:, 0].tolist() == list(range(len(prompt) + 10, len(prompt) + 20))
@@ -384,10 +368,8 @@ def test_talker_prompt_hook_extends_turn_blocks_and_hands_over_only_confirmed_co
     session = SimpleNamespace(_all_token_ids=[0, 0, 0, 4, 5, 6, 99], num_prompt_tokens=3, num_computed_tokens=6)
     payload = {"meta": {"turn_chunk": True, "turn_chunk_close": False, "streaming_condition_seq": seq}}
 
-    # No window config is read for turn blocks, so the model config is not needed.
     assert _update_native_talker_prompt(None, session, payload) is None
     if seq == 0:
         assert "ids" not in payload
     else:
-        # 99 is the sampled EOS, which was never forwarded.
         assert payload["ids"]["streaming_prompt_previous_codes"] == [4, 5, 6]
