@@ -1663,6 +1663,36 @@ def test_qwen3_omni_cuda_projects_one_replica_per_stage(monkeypatch, tmp_path, i
             assert runtime[flag] is True
 
 
+def test_qwen3_omni_cuda_talker_compilation_overlay(monkeypatch, tmp_path):
+    from vllm.config import CUDAGraphMode
+
+    from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    overlay = tmp_path / "overlay.yaml"
+    overlay.write_text(
+        f"base_config: {(_DEPLOY_DIR / 'qwen3_omni_moe.yaml').as_posix()}\n"
+        "platforms:\n"
+        "  cuda:\n"
+        "    stages:\n"
+        "      - stage_id: 1\n"
+        "        compilation_config:\n"
+        "          cudagraph_mode: NONE\n"
+        '          custom_ops: ["+rotary_embedding"]\n'
+    )
+    config = VllmOmniConfig.from_pipeline_config(_qwen3_omni_pipeline(), deploy_config_path=str(overlay))
+    thinker, talker = (
+        build_engine_args_dict_from_omni_stage_config(stage, model=str(tmp_path))["compilation_config"]
+        for stage in config.stage_configs[:2]
+    )
+    assert talker.cudagraph_mode == CUDAGraphMode.NONE
+    assert talker.custom_ops == ["+rotary_embedding"]
+    assert not talker.prefill_cudagraph_capture_token_sizes
+    assert thinker.custom_ops == ["+rotary_embedding"]
+    assert max(thinker.prefill_cudagraph_capture_token_sizes) == 1024
+
+
 def test_qwen3_omni_cuda_connector_overlay(tmp_path):
     overlay = tmp_path / "overlay.yaml"
     overlay.write_text(

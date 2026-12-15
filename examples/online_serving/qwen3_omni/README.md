@@ -25,6 +25,26 @@ To move Code2Wav to GPU 1, set `devices: "1"` and the desired memory fraction
 for stage 2 under `platforms.cuda.stages`. Platform overrides take precedence
 over the top-level stage settings.
 
+The CUDA default for the Talker (stage 1) replaces the entire
+`compilation_config` from top-level `stages`. If your overlay sets
+`cudagraph_mode: NONE` or `custom_ops` there, CUDA ignores those settings.
+Move the full block to `platforms.cuda.stages`, as in this example:
+
+```yaml
+base_config: /absolute/path/to/vllm_omni/deploy/qwen3_omni_moe.yaml
+platforms:
+  cuda:
+    stages:
+      - stage_id: 1
+        compilation_config:
+          cudagraph_mode: NONE
+          custom_ops: ["+rotary_embedding"]
+```
+
+This replacement also drops the Talker's default
+`prefill_cudagraph_capture_token_sizes`. Include that list in the block if
+you want to keep it when using CUDA graphs.
+
 For a single H200, use `--deploy-config vllm_omni/deploy/qwen3_omni_moe_h200.yaml`
 with an external MPS daemon. The CUDA memory fractions are 0.60 for the
 Thinker, 0.22 for the Talker and 0.06 for Code2Wav.
