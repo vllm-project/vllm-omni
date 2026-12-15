@@ -440,9 +440,10 @@ closes scheduler state and worker resources before returning the error.
 
 When supported by the selected pipeline, `diffusion_graph_warmup_profiles` in
 `additional_config` requests up to two text-to-image profiles after the dummy
-run. Each profile goes through the normal request path before readiness; the
-engine checks that every worker retains a graph and fails startup if capture
-falls back to eager. Profiles require graph mode and graph retention. Input
+run. The engine validates them before starting workers. Each profile goes
+through the normal request path before readiness; the engine checks that every
+worker retains a graph and fails startup if capture falls back to eager.
+Profiles require graph mode and graph retention. Input
 shapes and prompt tokenization determine graph keys, and later unprofiled
 shapes can evict warmed graphs from the bounded cache.
 

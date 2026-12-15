@@ -68,10 +68,15 @@ token length; use representative prompts and check the graph-capture logs.
 Changing the number of denoising steps does not itself require another graph.
 Other request shapes capture lazily and can evict a warmed graph from the
 two-entry LRU. Startup profiles need `diffusion_use_graph`, non-eager execution,
-and graph retention (`diffusion_graph_release_after_denoise` disabled). The server fails startup if capture fails on any worker. Each
-captured graph uses device memory and increases startup time. FLUX.3
-image-conditioned requests, non-flow-map variants, and raw LoRA adapters run
-eager in this initial integration.
+and graph retention (`diffusion_graph_release_after_denoise` disabled); an
+invalid profile is rejected before the model loads. The server fails startup if
+capture fails on any worker. Each captured graph uses device memory and
+increases startup time. Sleep level 2 drops every graph; profiles are not
+replayed on wake, so the next request of each shape captures again.
+
+FLUX.3 image-conditioned requests and non-flow-map variants run eager in this
+initial integration. Once a raw (non-PEFT) LoRA adapter has been loaded,
+FLUX.3 denoising stays eager for every later request in that process.
 
 ## When graphs are refused
 
