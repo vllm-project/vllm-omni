@@ -221,6 +221,8 @@ def test_append_layer_installs_formal_client_packages():
     assert "torchaudio==2.11.0+cpu" in text[force : force + 80]
     assert "--force-reinstall --no-deps" in text[client_install:force]
     assert text[client_install:force].count("--index-url https://download.pytorch.org/whl/cpu") == 1
+    assert "--extra-index-url https://download.pytorch.org/whl/cpu" not in client_block
+    assert text[venv_create:client_install].count("--index-url https://download.pytorch.org/whl/cpu") == 1
     help_gate = '"${VLLM_OMNI_VENV}/bin/vllm" bench serve --omni --help'
     assert force < text.index(help_gate)
     assert venv_create < text.index("VLLM_OMNI_TARGET_DEVICE=cpu") < client_install

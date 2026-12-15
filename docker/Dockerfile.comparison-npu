@@ -50,9 +50,11 @@ RUN --mount=from=release-files,source=/artifacts,target=/artifacts \
     && cp /artifacts/vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl /tmp/vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl \
     && mkdir -p /opt/vllm-omni/vllm_omni \
     && python -m venv "${VLLM_OMNI_VENV}" \
+    && PIP_EXTRA_INDEX_URL= "${VLLM_OMNI_VENV}/bin/python" -m pip install --no-deps \
+        --index-url https://download.pytorch.org/whl/cpu \
+        "torch==2.14.0+cpu" \
     && VLLM_OMNI_TARGET_DEVICE=cpu VLLM_OMNI_VERSION_OVERRIDE=0.0.0 \
         "${VLLM_OMNI_VENV}/bin/python" -m pip install --upgrade-strategy only-if-needed \
-        --extra-index-url https://download.pytorch.org/whl/cpu \
         "torch==2.14.0+cpu" \
         /tmp/vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl \
         -e /opt/vllm-omni \
@@ -65,7 +67,7 @@ RUN --mount=from=release-files,source=/artifacts,target=/artifacts \
         "openai-whisper==20250625" \
         "aenum==3.1.16" \
         "einops==0.8.1" \
-    && "${VLLM_OMNI_VENV}/bin/python" -m pip install --force-reinstall --no-deps \
+    && PIP_EXTRA_INDEX_URL= "${VLLM_OMNI_VENV}/bin/python" -m pip install --force-reinstall --no-deps \
         --index-url https://download.pytorch.org/whl/cpu \
         "torchvision==0.29.0+cpu" \
         "torchaudio==2.11.0+cpu" \
