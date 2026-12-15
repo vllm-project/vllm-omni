@@ -826,17 +826,18 @@ class Flux3Pipeline(
         """Run single-branch Euler sampling with the target time embedded by the DiT."""
         ctx, ctx_ids, vector, timesteps_ctx = text
         compute_dtype = self.od_config.dtype
+        # Image-conditioned requests and raw LoRA adapters stay eager.
+        runner = (
+            getattr(self, "_denoise_graph_runner", None)
+            if not cond_kwargs and not getattr(self, "_raw_lora_adapter_ids", set())
+            else None
+        )
+        predict = runner if runner is not None else self.predict_noise
         with self.progress_bar(total=len(timesteps) - 1) as pbar:
             for t_curr, t_next in zip(timesteps[:-1], timesteps[1:], strict=True):
                 x_in = latents.to(compute_dtype)
                 ts = t_curr.to(device=x_in.device, dtype=x_in.dtype).expand(x_in.shape[:2])
                 ts_ref = t_next.to(device=x_in.device, dtype=x_in.dtype).expand(x_in.shape[0])
-                runner = (
-                    getattr(self, "_denoise_graph_runner", None)
-                    if not cond_kwargs and not getattr(self, "_raw_lora_adapter_ids", set())
-                    else None
-                )
-                predict = runner if runner is not None else self.predict_noise
                 prediction = predict(
                     x_image=x_in,
                     x_image_ids=latent_ids,
