@@ -464,7 +464,14 @@ compiled BF16 settings through the shared `bf16_sp2` profile
 and speed gate. The 8x Ascend 910B3 baseline comes from Buildkite NPU build
 13872 at `90551671b`. Throughput and FPS use a factor of 0.90, and latency,
 interval and RTF use 1.10 except for mean TTFC and P95 interval. Those use
-1.25, with the worse of the two attempts supplying the P95 interval.
+1.25, with the worse of the two attempts supplying the P95 interval. These A2
+values are limits that already include their margin, so the case sets
+`baseline_tolerance` to 0 and the runner compares against them directly instead
+of adding its default 10%. The comparison is inclusive, so a value equal to the
+limit passes and anything beyond it fails. The eight-card nightly job currently runs without
+`--assert-baseline` and only records measurements, pending an 8x910B3 run on
+the landed eight-card runtime. Launch, session and missing-measurement failures
+still fail that job.
 
 `devices` is the rank-to-card map inside the reserved set, so it stays
 `0,...,N-1` whichever physical cards are visible. The LingBot pipeline requires

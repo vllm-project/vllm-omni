@@ -1565,6 +1565,8 @@ def pytest_addoption(parser: pytest.Parser) -> None:
             "Fail a perf case when a metric is more than 10% worse than the baseline for this hardware. "
             "Throughput and QPS fail when they fall below 90% of the baseline. "
             "Latency, memory, and real-time factor fail when they rise above 110% of the baseline. "
+            "A benchmark_params entry may set baseline_tolerance to replace the default 10% for that entry, "
+            "with 0 for explicit limits that already include their margin. "
             "Missing or unmatched hardware logs a warning and skips baseline validation (default: off)."
         ),
     )
@@ -1574,6 +1576,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=False,
         help=(
             "Enforce the same 10% performance tolerance as --assert-baseline, "
+            "including any per-entry baseline_tolerance (default 10%, 0 for explicit limits), "
             "and fail when the runtime hardware has no matching baseline (default: off)."
         ),
     )

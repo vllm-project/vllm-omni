@@ -2395,32 +2395,150 @@ def test_lingbot_clean_kv_requires_matching_h100_baseline(monkeypatch, cards, ou
         )
 
 
-def test_lingbot_npu_usp8_gates_on_a2_baseline(monkeypatch):
-    from tests.dfx.conftest import load_benchmark_configs, resolve_baseline_for_sweep
-    from tests.dfx.perf.scripts import run_benchmark as runner
+_LINGBOT_USP8 = "test_lingbot_world_realtime_npu_a2_usp8"
+_LINGBOT_DEVICES = {
+    _LINGBOT_USP8: ("Ascend910B3", "910B", "A2"),
+    "test_lingbot_world_realtime_npu": ("Ascend910B4", "910B4", "A2"),
+    "test_lingbot_world_realtime_cuda": ("NVIDIA H100 80GB HBM3", "H100", "H100"),
+    "test_lingbot_world_realtime_cuda_usp4_fast_clean_kv": ("NVIDIA H100 80GB HBM3", "H100", "H100"),
+}
+
+
+def _lingbot_limits(test_name: str) -> dict[str, float]:
+    from tests.dfx.conftest import load_benchmark_configs
 
     configs = load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json")))
+    (params,) = next(row for row in configs if row["test_name"] == test_name)["benchmark_params"]
+    (bucket,) = params["baseline"].values()
+    return dict(bucket)
+
+
+def _run_lingbot_perf_case(monkeypatch, test_name, measured, options=PytestOptions(), record=None):
+    """Run the real runner and gate for a recorded case, labelling hardware from its device name."""
+    from tests.dfx.conftest import hardware_json_value, load_benchmark_configs, resolve_baseline_for_sweep
+    from tests.dfx.perf.scripts import run_benchmark as runner
+
+    device_name, label, bucket = _LINGBOT_DEVICES[test_name]
+    configs = load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json")))
     monkeypatch.setattr(runner, "BENCHMARK_CONFIGS", configs)
-    test_name = "test_lingbot_world_realtime_npu_a2_usp8"
-    case = next(row for row in configs if row["test_name"] == test_name)
-    (params,) = case["benchmark_params"]
+    (params,) = next(row for row in configs if row["test_name"] == test_name)["benchmark_params"]
+    assert set(params["baseline"]) == {bucket}
 
     def benchmark(**kwargs):
-        result = {**_realtime_video_perf_record(), "Hardware": kwargs["resource_label"]}
-        baseline = kwargs["baseline_config"]
-        assert baseline == params["baseline"]
-        assert set(baseline) == {"A2"}
-        result.update(params["baseline"]["A2"])
-        result["baseline"] = resolve_baseline_for_sweep(baseline, sweep_index=kwargs["sweep_index"])
+        assert kwargs["resource_label"] == label
+        assert kwargs["baseline_config"] == params["baseline"]
+        assert not any("tolerance" in str(arg) for arg in kwargs["args"])
+        result = {**_realtime_video_perf_record(), **measured, **(record or {})}
+        result["Hardware"] = hardware_json_value(kwargs["resource_label"])
+        result["baseline"] = resolve_baseline_for_sweep(kwargs["baseline_config"], sweep_index=kwargs["sweep_index"])
         return result
 
     monkeypatch.setattr(runner, "run_benchmark", benchmark)
-    monkeypatch.setattr(runner, "get_runtime_resource_label", lambda: "910B")
+    monkeypatch.setattr("tests.helpers.hardware._read_runtime_device_name", lambda *, device_id=0: device_name)
+    monkeypatch.setattr("tests.helpers.hardware._RUNTIME_RESOURCE_LABEL", None)
     runner.test_performance_benchmark(
         SimpleNamespace(host="localhost", port=8000, model="fixture-model"),
         {"test_name": test_name, "params": params},
-        pytestconfig=PytestOptions(),
+        pytestconfig=options,
     )
+
+
+def test_only_lingbot_usp8_overrides_the_baseline_tolerance():
+    overrides = {
+        (case["test_name"], params["baseline_tolerance"])
+        for path in sorted(Path(__file__).parent.glob("*.json"))
+        for case in json.loads(path.read_text(encoding="utf-8"))
+        for params in case.get("benchmark_params", [])
+        if "baseline_tolerance" in params
+    }
+    assert overrides == {(_LINGBOT_USP8, 0)}
+
+
+def test_lingbot_npu_usp8_accepts_the_recorded_a2_limits_on_910b3(monkeypatch, capsys):
+    limits = _lingbot_limits(_LINGBOT_USP8)
+    assert len(limits) == 7
+    _run_lingbot_perf_case(monkeypatch, _LINGBOT_USP8, limits)
+    output = capsys.readouterr().out
+    assert "[baseline-check] START hardware=910B baseline_hardware=A2 tolerance=0% metrics=7" in output
+    assert "[baseline-check] PASS hardware=910B: all 7 metrics passed" in output
+
+
+@pytest.mark.parametrize(
+    "metric",
+    [
+        "request_throughput",
+        "mean_e2el_ms",
+        "mean_video_ttfc_ms",
+        "min_video_fps",
+        "mean_video_rtf",
+        "mean_video_steady_interval_ms",
+        "p95_video_steady_interval_ms",
+    ],
+)
+def test_lingbot_npu_usp8_rejects_a_value_just_beyond_its_limit(monkeypatch, metric):
+    from tests.dfx.conftest import PerformanceBaselineRegressionError, metric_lower_is_better
+
+    limits = _lingbot_limits(_LINGBOT_USP8)
+    step = 0.0001  # one unit of the recorded four-decimal precision
+    worse = limits[metric] + step if metric_lower_is_better(metric) else limits[metric] - step
+    with pytest.raises(PerformanceBaselineRegressionError) as caught:
+        _run_lingbot_perf_case(monkeypatch, _LINGBOT_USP8, {**limits, metric: worse})
+    assert caught.value.failed_metrics == {metric} and caught.value.is_threshold_regression
+
+
+def test_lingbot_npu_usp8_rejects_ttfc_inside_the_former_second_margin(monkeypatch):
+    from tests.dfx.conftest import PerformanceBaselineRegressionError
+
+    limits = _lingbot_limits(_LINGBOT_USP8)
+    assert limits["mean_video_ttfc_ms"] < 6200.0 < limits["mean_video_ttfc_ms"] * 1.10
+    with pytest.raises(PerformanceBaselineRegressionError, match="mean_video_ttfc_ms: measured 6200.0") as caught:
+        _run_lingbot_perf_case(monkeypatch, _LINGBOT_USP8, {**limits, "mean_video_ttfc_ms": 6200.0})
+    assert caught.value.failed_metrics == {"mean_video_ttfc_ms"}
+
+
+@pytest.mark.parametrize(
+    ("record", "error"),
+    [
+        ({"mean_video_ttfc_ms": 6200.0}, None),
+        ({"completed": 2}, "Request failures exist"),
+        ({"realtime_video": {"passed": False}}, "Realtime video measurement is incomplete"),
+        ({"mean_video_ttfc_ms": None}, "no valid mean_video_ttfc_ms measurement"),
+    ],
+)
+def test_lingbot_npu_usp8_measurement_only_run_still_fails_on_execution_errors(monkeypatch, record, error):
+    """Without --assert-baseline the limits are not compared; every other check stays blocking."""
+    limits = _lingbot_limits(_LINGBOT_USP8)
+    with nullcontext() if error is None else pytest.raises(AssertionError, match=error):
+        _run_lingbot_perf_case(
+            monkeypatch,
+            _LINGBOT_USP8,
+            limits,
+            options=PytestOptions(assert_baseline=False),
+            record=record,
+        )
+
+
+@pytest.mark.parametrize("test_name", [name for name in _LINGBOT_DEVICES if name != _LINGBOT_USP8])
+@pytest.mark.parametrize("metric", ["mean_video_ttfc_ms", "min_video_fps"])
+def test_other_lingbot_cases_keep_the_default_10_percent_tolerance(monkeypatch, capsys, test_name, metric):
+    from tests.dfx.conftest import PerformanceBaselineRegressionError, metric_lower_is_better
+
+    baseline = _lingbot_limits(test_name)
+    boundary = {name: value * (1.10 if metric_lower_is_better(name) else 0.90) for name, value in baseline.items()}
+    _run_lingbot_perf_case(monkeypatch, test_name, boundary)
+    assert "tolerance=10% metrics=7" in capsys.readouterr().out
+    beyond = baseline[metric] * (1.1001 if metric_lower_is_better(metric) else 0.8999)
+    with pytest.raises(PerformanceBaselineRegressionError) as caught:
+        _run_lingbot_perf_case(monkeypatch, test_name, {**boundary, metric: beyond})
+    assert caught.value.failed_metrics == {metric}
+
+
+@pytest.mark.parametrize("tolerance", [-0.1, 1, True, "0", None, float("nan")])
+def test_invalid_baseline_tolerance_is_rejected(tolerance):
+    from tests.dfx.perf.scripts.run_benchmark import assert_result
+
+    with pytest.raises(ValueError, match="baseline_tolerance"):
+        assert_result({"completed": 1}, {"baseline_tolerance": tolerance}, 1)
 
 
 def test_result_record_is_opt_in_and_derives_typed_fields(tmp_path):

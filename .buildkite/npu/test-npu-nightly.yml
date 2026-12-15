@@ -622,7 +622,10 @@ steps:
         commands:
           - export BENCHMARK_DIR=tests/dfx/perf/results
           - HF_HUB_OFFLINE=0 hf download robbyant/lingbot-world-v2-14b-causal-fast-diffusers --revision 59cccf49f2d2dd27418ae7a04b82b10868d455c2 --quiet
-          - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_lingbot_world_realtime.json -m "full_model and diffusion and npu and A2 and cards_8" --run-level full_model
+          # Measurement only: the recorded A2 limits are compared again once the eight-card
+          # runtime lands and an 8x910B3 run validates them; restore --assert-baseline then
+          # (#11842). Failed launches, sessions and missing measurements still fail this step.
+          - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/tests/test_lingbot_world_realtime.json -m "full_model and diffusion and npu and A2 and cards_8" --run-level full_model
       - label: "Build CUDA test image for LingBot NPU accuracy"
         key: lingbot-npu-accuracy-ci-image
         if: build.pull_request.id == null || build.pull_request.labels includes "npu-test"
