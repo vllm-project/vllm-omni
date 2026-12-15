@@ -958,10 +958,13 @@ class ModelChannel:
 
     async def on_stage_output_item(self, item: StageOutput) -> CommittedInputContinuation | None:
         perf = self._ctx.session.perf
+        if perf is not None:
+            perf.begin_output(item.context.output_chunk)
         try:
             return await self._on_stage_output_item(item)
         finally:
             if perf is not None:
+                perf.begin_output(None)
                 # A chunk's turn cannot be final before its outputs are handled.
                 perf.mark_handled(item.context.perf_chunks)
 

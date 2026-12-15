@@ -1558,6 +1558,26 @@ async def test_stage_work_reaches_the_ledger_before_any_session_output() -> None
 
 
 @pytest.mark.asyncio
+async def test_session_output_names_the_chunk_of_the_step_that_produced_it() -> None:
+    """A poll can carry spans of an earlier chunk's tail ahead of the producing step's."""
+    orchestrator, _, rpc_q, _ = _build(stages=2, runtime_config=DuplexSessionRuntimeConfig(collect_stats=True))
+    try:
+        assert (await _open(orchestrator, rpc_q)).ok
+        runner = orchestrator.session_manager.runners[SESSION_ID]
+        contexts = []
+        runner.on_stage_output = lambda *args, context, **kwargs: contexts.append(context) or True
+        request_id = _stage0_request_id()
+        state = orchestrator.request_states[request_id]
+        await orchestrator._intercept_stage_output(1, 0, _tts_output(request_id), state, None, None)
+        orchestrator._collect_duplex_stage_work(1, SimpleNamespace(stage_work=[[0, 1, 5, 10], [0, 2, 20, 10]]), state)
+        await orchestrator._intercept_stage_output(1, 0, _tts_output(request_id), state, None, None)
+        assert [context.output_chunk for context in contexts] == [None, (0, 2)]
+        assert contexts[1].perf_chunks == {(0, 1), (0, 2)}
+    finally:
+        await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("buffer", [None, {"payload": [1]}, {"duplex": {"epoch": 0, "seq": 1}}])
 async def test_stage_work_chunk_reaches_forwarded_prompts_without_a_duplex_envelope(buffer) -> None:
     from copy import deepcopy

@@ -347,6 +347,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             segment_token_ids=tuple(segment.token_ids),
             segment_output_metadata=segment.output_metadata,
             perf_chunks=self._take_perf_chunks(req_state, stage_id),
+            output_chunk=req_state.stage_output_chunks.get(stage_id),
             model_turn_id=model_turn_id if stage_id == 0 and isinstance(model_turn_id, int) else None,
         )
         return runner.on_stage_output(

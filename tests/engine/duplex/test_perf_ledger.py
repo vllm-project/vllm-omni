@@ -4,7 +4,10 @@
 
 import pytest
 
-from vllm_omni.benchmarks.duplex_session_metrics import session_stats_turn_metrics
+from vllm_omni.benchmarks.duplex_session_metrics import (
+    session_stats_speak_open_ttfp_ms,
+    session_stats_turn_metrics,
+)
 from vllm_omni.engine.duplex.session.perf_ledger import SessionPerfLedger, with_perf_chunk
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -60,7 +63,9 @@ def test_snapshot_is_session_relative_and_final_after_turn_and_responses_end() -
         {"stage_id": 0, "spans": [[6 * MS, 4 * MS]]},
         {"stage_id": 1, "spans": [[8 * MS, 10 * MS]]},
     ]
-    assert turn["audio"] == [{"response_id": "resp-1", "emitted_ns": 20 * MS, "duration_ms": 480.0}]
+    assert turn["audio"] == [
+        {"response_id": "resp-1", "emitted_ns": 20 * MS, "duration_ms": 480.0, "submitted_ns": None}
+    ]
     assert (chunk["complete"], chunk["done_ns"]) == (False, None)
 
     ledger.close_turns(epoch=0, up_to_turn_id=0)
@@ -276,6 +281,36 @@ def test_span_cap_marks_the_chunk_truncated_and_the_turn_never_final() -> None:
     assert stats["dropped_spans"] == 1
     assert stats["turns"][0]["chunks"][0]["truncated"] is True
     assert stats["turns"][0]["final"] is False
+
+
+def test_audio_keeps_the_append_time_of_a_chunk_in_a_final_and_later_evicted_turn() -> None:
+    """Under backlog the chunk that opens resp-2 joined turn 0, which is final when its vocoder work arrives."""
+    ledger, clock = _ledger(max_turns=2)
+    _open(ledger, seq=1, turn_id=0, at=0)
+    _open(ledger, seq=2, turn_id=0, at=1000 * MS)
+    ledger.mark_handled([(0, 1), (0, 2)])
+    ledger.close_turns(epoch=0, up_to_turn_id=0)
+    assert _turn(ledger)["final"] is True
+    _open(ledger, seq=3, turn_id=1, at=2000 * MS)
+    ledger.bind_response(epoch=0, turn_id=1, response_id="resp-2")
+    ledger.record_stage_work([(1, 0, 2, ledger.opened_at_ns + 2300 * MS, 50 * MS)])
+
+    clock.now = ledger.opened_at_ns + 2400 * MS
+    ledger.begin_output((0, 2))
+    ledger.record_audio(response_id="resp-2", duration_ms=100.0)
+    ledger.begin_output((0, 3))
+    ledger.record_audio(response_id="resp-2", duration_ms=100.0)
+    ledger.begin_output(None)
+    ledger.record_audio(response_id="resp-2", duration_ms=100.0)
+    _open(ledger, seq=4, turn_id=2, at=3000 * MS)
+    ledger.begin_output((0, 1))
+    ledger.record_audio(response_id="resp-2", duration_ms=100.0)
+
+    stats = ledger.snapshot()
+    assert ([turn["turn_id"] for turn in stats["turns"]], stats["dropped_turns"]) == ([1, 2], 1)
+    pieces = _turn(ledger, turn_id=1)["audio"]
+    assert [piece["submitted_ns"] for piece in pieces] == [1000 * MS, 2000 * MS, None, None]
+    assert session_stats_speak_open_ttfp_ms(_turn(ledger, turn_id=1), "resp-2") == 1400.0
 
 
 def test_retention_evicts_the_oldest_finished_turn_first() -> None:

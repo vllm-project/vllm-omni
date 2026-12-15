@@ -1183,9 +1183,10 @@ for queue updates and the final validity check before delivery.
   session as it collects them. `DuplexEngineSession.perf`
   (`SessionPerfLedger`) groups chunks by turn with their acceptance times and
   spans (a chunk is done at its last span end), and records each turn's emitted audio through the
-  response it belongs to; turns close on model-turn completion, barge-in or
+  response it belongs to, with the acceptance time of the chunk whose step produced the output
+  (`DuplexOutputContext.output_chunk`); turns close on model-turn completion, barge-in or
   close. The runner answers `session.stats.get` from the ledger on
-  the ordered mailbox; clients derive busy RTF and stall ratio
+  the ordered mailbox; clients derive busy RTF, stall ratio and the speak-open TTFP
   (`vllm_omni.benchmarks.duplex_session_metrics`). A turn is reported final
   only after the model turn completed, its responses ended and every chunk was
   handled; cancelled turns never become final, and later spans are counted in

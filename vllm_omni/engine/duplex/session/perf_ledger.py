@@ -44,6 +44,7 @@ class AudioPiece:
     response_id: str | None
     emitted_ns: int
     duration_ms: float
+    submitted_ns: int | None = None
 
 
 @dataclass
@@ -123,6 +124,7 @@ class SessionPerfLedger:
         self.max_turns = max(1, int(max_turns))
         self.max_spans_per_chunk = max(1, int(max_spans_per_chunk))
         self.dropped_turns = 0
+        self._output_submitted_ns: int | None = None
         self.dropped_spans = 0
         # Insertion order is turn order; eviction takes the oldest final or cancelled turn.
         self._turns: dict[tuple[int, int], TurnPerfRecord] = {}
@@ -202,13 +204,29 @@ class SessionPerfLedger:
             if chunk.handled_ns is None or now > chunk.handled_ns:
                 chunk.handled_ns = now
 
+    def begin_output(self, chunk: tuple[int, int] | None) -> None:
+        """Name the chunk whose step produced the stage output now being handled, or None after it.
+
+        ``record_audio`` keeps that chunk's submission time with the audio the output emits. The chunk
+        can sit in an earlier turn than the response: it joined the turn open when its append arrived.
+        """
+        found = None if chunk is None else self._chunk(*chunk)
+        self._output_submitted_ns = None if found is None else found[1].submitted_ns
+
     def record_audio(self, *, response_id: str, duration_ms: float) -> None:
         """Add one emitted audio delta to the turn its response belongs to."""
         turn_key = self._response_turns.get(response_id)
         turn = self._turns.get(turn_key) if turn_key is not None else None
         if turn is None or turn.final or duration_ms <= 0:
             return
-        turn.audio.append(AudioPiece(response_id=response_id, emitted_ns=self._clock(), duration_ms=float(duration_ms)))
+        turn.audio.append(
+            AudioPiece(
+                response_id=response_id,
+                emitted_ns=self._clock(),
+                duration_ms=float(duration_ms),
+                submitted_ns=self._output_submitted_ns,
+            )
+        )
 
     def bind_response(self, *, epoch: int, turn_id: int, response_id: str) -> None:
         turn = self._turn(epoch, turn_id)
@@ -329,6 +347,7 @@ def _turn_document(turn: TurnPerfRecord, origin: int) -> dict[str, object]:
                 "response_id": piece.response_id,
                 "emitted_ns": piece.emitted_ns - origin,
                 "duration_ms": piece.duration_ms,
+                "submitted_ns": None if piece.submitted_ns is None else piece.submitted_ns - origin,
             }
             for piece in turn.audio
         ],

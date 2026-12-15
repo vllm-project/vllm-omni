@@ -16,7 +16,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from vllm_omni.metrics.definitions import compute_audio_rtf
 
@@ -160,118 +160,24 @@ def session_stats_turn_metrics(
     }
 
 
-def session_stats_speak_open_ttfp_ms(
-    turns: Sequence[object],
-    response_id: str,
-    *,
-    audio_stage_id: int | None,
-    dropped_turns: int = 0,
-) -> float | None:
-    """Milliseconds from ``response_id``'s speak-open chunk to its first audio piece.
+def session_stats_speak_open_ttfp_ms(turn: Mapping[str, object], response_id: str) -> float | None:
+    """Milliseconds from the append that opened ``response_id`` to its first audio piece (RFC #8283, origin 2).
 
-    The speak-open chunk is the epoch's earliest chunk whose work on ``audio_stage_id`` starts after
-    the previous response's audio and before this response's first audio piece. None unless the
-    response is listed in exactly one turn, which is final and bound to it alone. Chunks are handled
-    in order, so a chunk submitted before the last one that worked for earlier audio cannot open this
-    response: the key is also None when the candidate itself worked for earlier audio, or when the
-    real speak-open chunk's work may have been dropped as a late span (see ``_late_spans_may_hold``).
-    ``dropped_turns`` is the ledger's count of evicted turns: once it evicted any, the key is None too
-    unless a kept chunk worked for earlier audio, since the speak-open chunk may be in an evicted turn.
+    The server records with each audio piece when it took up the append whose chunk produced the piece.
+    None when the response emitted no audio or the server does not report that time.
     """
-    bound = [t for t in turns if isinstance(t, Mapping) and response_id in (t.get("response_ids") or ())]
-    turn = bound[0] if len(bound) == 1 else None
-    if audio_stage_id is None or turn is None or not turn_is_final(turn) or turn.get("response_ids") != [response_id]:
-        return None
-    epoch_turns = [t for t in turns if isinstance(t, Mapping) and t.get("epoch") == turn.get("epoch")]
+    audio = turn.get("audio")
     pieces = [
-        (piece.get("response_id"), int(piece["emitted_ns"]))
-        for t in epoch_turns
-        for piece in t.get("audio") or ()
-        if isinstance(piece, Mapping) and isinstance(piece.get("emitted_ns"), int)
+        piece
+        for piece in (audio if isinstance(audio, list) else ())
+        if isinstance(piece, Mapping)
+        and piece.get("response_id") == response_id
+        and isinstance(piece.get("emitted_ns"), int)
     ]
-    first = min((ns for rid, ns in pieces if rid == response_id), default=None)
-    if first is None:
+    first = min(pieces, key=lambda piece: piece["emitted_ns"], default=None)
+    if first is None or not isinstance(first.get("submitted_ns"), int):
         return None
-    previous = max((ns for rid, ns in pieces if rid != response_id and ns < first), default=None)
-    chunks = [
-        (int(chunk["submitted_ns"]), _stage_work_starts(chunk, audio_stage_id))
-        for t in epoch_turns
-        for chunk in t.get("chunks") or ()
-        if isinstance(chunk, Mapping) and isinstance(chunk.get("submitted_ns"), int)
-    ]
-    opened = [
-        submitted
-        for submitted, starts in chunks
-        if any((previous is None or start > previous) and start < first for start in starts)
-    ]
-    last_earlier_audio_chunk_ns = max(
-        (submitted for submitted, starts in chunks if previous is not None and any(s <= previous for s in starts)),
-        default=None,
-    )
-    if dropped_turns > 0 and last_earlier_audio_chunk_ns is None:
-        return None
-    if not opened or (last_earlier_audio_chunk_ns is not None and min(opened) <= last_earlier_audio_chunk_ns):
-        return None
-    if any(
-        _late_spans_may_hold(t, audio_stage_id, after_ns=last_earlier_audio_chunk_ns, before_ns=min(opened))
-        for t in epoch_turns
-    ):
-        return None
-    return round((first - min(opened)) / 1e6, 3)
-
-
-def _speech_only_last_stage(turns: Sequence[object], stage_ids: Sequence[int]) -> int | None:
-    """The last stage, if some chunk shows it idle while the model listens.
-
-    None for a pipeline that runs it on every chunk: its work there does not mark where a reply opens.
-    """
-    last_stage_id = max(stage_ids, default=None)
-    if last_stage_id is None:
-        return None
-    chunks = (
-        chunk
-        for turn in turns
-        if isinstance(turn, Mapping)
-        for chunk in turn.get("chunks") or ()
-        if isinstance(chunk, Mapping)
-    )
-    for chunk in chunks:
-        worked = any(work.get("spans") for work in chunk.get("stage_work") or () if isinstance(work, Mapping))
-        if worked and not _stage_work_starts(chunk, last_stage_id):
-            return last_stage_id
-    return None
-
-
-def _stage_work_starts(chunk: Mapping[str, Any], stage_id: int) -> list[int]:
-    """Start times of ``chunk``'s spans on ``stage_id``."""
-    return [
-        int(span[0])
-        for work in chunk.get("stage_work") or ()
-        if isinstance(work, Mapping) and work.get("stage_id") == stage_id
-        for span in work.get("spans") or ()
-    ]
-
-
-def _late_spans_may_hold(turn: Mapping[str, Any], audio_stage_id: int, *, after_ns: int | None, before_ns: int) -> bool:
-    """Whether ``turn`` dropped spans that could be the speak-open work of a chunk submitted in between.
-
-    A final turn counts spans that arrive after it became final in ``late_spans`` instead of keeping
-    them. Its chunks after the last one with ``audio_stage_id`` work show no such work; one submitted
-    after ``after_ns`` and before the candidate (``before_ns``) may be the real speak-open chunk.
-    """
-    late = turn.get("late_spans")
-    if not turn.get("final") or not isinstance(late, int) or late <= 0:
-        return False
-    chunks = sorted(
-        (c for c in turn.get("chunks") or () if isinstance(c, Mapping) and isinstance(c.get("submitted_ns"), int)),
-        key=lambda c: int(c["submitted_ns"]),
-    )
-    worked = [index for index, chunk in enumerate(chunks) if _stage_work_starts(chunk, audio_stage_id)]
-    trailing = chunks[worked[-1] + 1 :] if worked else chunks
-    return any(
-        (after_ns is None or int(chunk["submitted_ns"]) > after_ns) and int(chunk["submitted_ns"]) < before_ns
-        for chunk in trailing
-    )
+    return round((first["emitted_ns"] - first["submitted_ns"]) / 1e6, 3)
 
 
 def apply_session_stats_to_request_metrics(
@@ -280,10 +186,8 @@ def apply_session_stats_to_request_metrics(
 ) -> None:
     """Copy RFC #8325 turn fields onto request rows that share a ``response_id``.
 
-    ``stats_ttfp_ms`` is derived from every turn of the response's epoch.
-
     No-op when ``session_stats`` is omitted (server did not collect, or the
-    client never asked).
+    client never asked). Same keys as the Seed-TTS probe's ``turn_session_stats``, plus ``stats_ttfp_ms``.
     """
     if session_stats is None:
         return
@@ -294,8 +198,6 @@ def apply_session_stats_to_request_metrics(
     stage_ids = (
         [stage["stage_id"] for stage in stages if isinstance(stage, Mapping)] if isinstance(stages, list) else None
     )
-    dropped_turns = session_stats.get("dropped_turns")
-    speech_stage_id = _speech_only_last_stage(turns, stage_ids or ())
     by_response: dict[str, Mapping[str, object]] = {}
     for turn in turns:
         if not isinstance(turn, Mapping):
@@ -330,12 +232,7 @@ def apply_session_stats_to_request_metrics(
                 "server_stats_final": bool(derived.get("final")),
                 "server_missing_stage_ids": derived.get("missing_stage_ids", []),
                 "server_stage_ids": reported_stage_ids,
-                "stats_ttfp_ms": session_stats_speak_open_ttfp_ms(
-                    turns,
-                    response_id,
-                    audio_stage_id=speech_stage_id,
-                    dropped_turns=dropped_turns if isinstance(dropped_turns, int) else 0,
-                ),
+                "stats_ttfp_ms": None if turn is None else session_stats_speak_open_ttfp_ms(turn, response_id),
             }
         )
 

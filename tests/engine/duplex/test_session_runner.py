@@ -264,6 +264,7 @@ class Harness:
             segment_token_ids=tuple(segment_token_ids),
             segment_output_metadata=dict(segment_output_metadata or {}),
             perf_chunks={(row[1], row[2]) for row in stage_work} | ({output_chunk} if output_chunk else set()),
+            output_chunk=output_chunk,
             model_turn_id=model_turn_id,
         )
         # The orchestrator hands spans over with the raw output, before the session output.
@@ -434,6 +435,27 @@ async def test_an_output_without_spans_still_marks_its_chunk_handled() -> None:
         first = ledger._chunk(0, 1)[1].handled_ns
         await h.deliver_and_settle(tts_output(request_id, samples=24000, text="hi"), output_chunk=(0, 1))
         assert ledger._chunk(0, 1)[1].handled_ns > first
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_session_stats_time_audio_from_the_append_whose_chunk_produced_it() -> None:
+    h = await open_harness(runtime_config=DuplexSessionRuntimeConfig(collect_stats=True))
+    try:
+        ledger = h.session.perf
+        assert ledger is not None
+        await h.run(append_audio())
+        await h.run(append_audio())
+        request_id = h.stage0_request_id()
+        await h.deliver_and_settle(tts_output(request_id, samples=24000, text="hi"), output_chunk=(0, 1))
+        turns = ledger.snapshot()["turns"]
+        submitted = {chunk["seq"]: chunk["submitted_ns"] for turn in turns for chunk in turn["chunks"]}
+        (piece,) = [piece for turn in turns for piece in turn["audio"]]
+        assert submitted[1] < submitted[2]
+        assert piece["submitted_ns"] == submitted[1]
+        ledger.record_audio(response_id=piece["response_id"], duration_ms=1.0)
+        assert [p["submitted_ns"] for turn in ledger.snapshot()["turns"] for p in turn["audio"]][-1] is None
     finally:
         await close_harness(h)
 
