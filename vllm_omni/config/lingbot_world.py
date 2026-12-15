@@ -35,7 +35,7 @@ _LEGACY_OFFLOAD_FLAGS = (
     "enable_submodule_offload",
 )
 _SM90_HEAD_SIZE = 128
-_SM90_SIZE = (480, 832)
+_PROFILE_SIZE = (480, 832)
 
 
 def declares_topology(sections: Any) -> bool:
@@ -53,8 +53,9 @@ def rejects_fast_path(
     deploy: DeployConfig,
     platform_overrides: list[dict[str, Any]],
     cli_overrides: dict[str, Any] | None,
+    platform: str | None,
 ) -> bool:
-    """Whether stage 0 resolves to settings the SM90 fast profile would override or reject."""
+    """Whether stage 0 resolves to settings the platform's automatic profile would override or reject."""
     cli = cli_overrides if cli_overrides is not None else {}
     stage = next((stage for stage in deploy.stages if stage.stage_id == 0), None)
 
@@ -87,6 +88,12 @@ def rejects_fast_path(
     if cli_model is not None:
         model = merged(model, cli_model)
 
+    if (model.get("ar_diffusion_height", 480), model.get("ar_diffusion_width", 832)) != _PROFILE_SIZE:
+        return True
+    if platform in ("cuda", "rocm") and model.get("lingbot_share_first_block_kv"):
+        return True
+    if platform != "cuda":
+        return False
     transfer = effective("weight_transfer_config")
     if transfer is None:
         transfer = deploy.weight_transfer_config
@@ -95,8 +102,7 @@ def rejects_fast_path(
         or transfer is not None
         or effective("diffusion_offload_config") is not None
         or any(effective(flag) for flag in _LEGACY_OFFLOAD_FLAGS)
-        or (model.get("ar_diffusion_height", 480), model.get("ar_diffusion_width", 832)) != _SM90_SIZE
-        or any(model.get(key) for key in ("lingbot_reuse_last_step_kv", "lingbot_share_first_block_kv"))
+        or bool(model.get("lingbot_reuse_last_step_kv"))
     )
 
 

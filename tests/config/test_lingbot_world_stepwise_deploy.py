@@ -561,18 +561,53 @@ def test_auto_fast_profile_survives_default_geometry_with_kv_reuse_off(tmp_path,
     assert (model["ar_diffusion_height"], model["ar_diffusion_width"]) == (480, 832)
 
 
-def test_explicit_fast_profile_still_applies_over_user_geometry(tmp_path):
-    cli = {"stage_0_lingbot_profile": "sm90_sp2"}
-    (stage,) = _apply_platform_overrides(_overlay(tmp_path, _STAGE_HEIGHT), "cuda", cli_overrides=cli).stages
-    assert stage.devices == "0,1"
-    assert stage.engine_extras["model_config"]["lingbot_sp_fast_path"] is True
+@pytest.mark.parametrize(
+    ("platform", "body", "cli", "kept"),
+    [
+        ("rocm", _STAGE_HEIGHT, {}, {"ar_diffusion_height": 464}),
+        ("npu", _STAGE_HEIGHT, {}, {"ar_diffusion_height": 464}),
+        ("rocm", "", {"stage_0_model_config": {"ar_diffusion_height": 464}}, {"ar_diffusion_width": 832}),
+        ("npu", "", {"model_config": {"ar_diffusion_width": 816}}, {"ar_diffusion_height": 480}),
+        (
+            "rocm",
+            _STAGE_MODEL + "      lingbot_share_first_block_kv: true\n",
+            {},
+            {"lingbot_share_first_block_kv": True},
+        ),
+    ],
+    ids=["rocm-height", "npu-height", "rocm-cli-height", "npu-cli-width", "rocm-first-block-sharing"],
+)
+def test_other_automatic_profiles_keep_baseline_and_user_geometry(tmp_path, monkeypatch, platform, body, cli, kept):
+    from vllm_omni.config import lingbot_world
+    from vllm_omni.platforms import current_omni_platform
+
+    def unexpected():
+        pytest.fail("Geometry the automatic profile would replace must not probe devices.")
+
+    monkeypatch.setattr(current_omni_platform, "get_device_count", unexpected)
+    monkeypatch.setattr(lingbot_world, "_compatible_npu_count", unexpected)
+    (stage,) = _apply_platform_overrides(_overlay(tmp_path, body), platform, cli_overrides=dict(cli)).stages
+    assert stage.devices == "0"
+    assert "parallel_config" not in stage.engine_extras
+    assert kept.items() <= stage.engine_extras["model_config"].items()
+
+
+@pytest.mark.parametrize(
+    ("platform", "profile", "devices"),
+    [("cuda", "sm90_sp2", "0,1"), ("rocm", "bf16_sp2", "0,1"), ("npu", "a2_sp4", "0,1,2,3")],
+)
+def test_explicit_profile_still_applies_over_user_geometry(tmp_path, platform, profile, devices):
+    cli = {"stage_0_lingbot_profile": profile}
+    (stage,) = _apply_platform_overrides(_overlay(tmp_path, _STAGE_HEIGHT), platform, cli_overrides=cli).stages
+    assert stage.devices == devices
+    assert stage.engine_extras["model_config"].get("lingbot_sp_fast_path", False) is (platform == "cuda")
     assert stage.engine_extras["model_config"]["ar_diffusion_height"] == 480
 
 
 _STAGE_ACTION_ROOT = (
     _STAGE_MODEL
     + "      lingbot_action_root: /actions\n"
-    + "      ar_diffusion_kv_config:\n        gpu_memory_fraction: 0.5\n        block_size: 16\n"
+    + "      ar_diffusion_kv_config:\n        gpu_memory_fraction: 0.5\n        sink_chunks: 1\n"
 )
 
 
@@ -582,9 +617,9 @@ _STAGE_ACTION_ROOT = (
         ("cuda", "sm90_sp2", False, 0.6),
         ("cuda", "sm90_sp4", True, 0.6),
         ("rocm", "bf16_sp2", False, 0.6),
-        ("npu", "a2_sp4", True, 0.1),
+        ("npu", "a2_sp4", False, 0.1),
     ],
-    ids=["sm90-auto", "sm90-named", "rocm-auto", "a2-named"],
+    ids=["sm90-auto", "sm90-named", "rocm-auto", "a2-auto"],
 )
 def test_selected_profile_keeps_inherited_action_root_and_nested_keys(
     tmp_path, monkeypatch, platform, profile, named, fraction
@@ -592,18 +627,23 @@ def test_selected_profile_keeps_inherited_action_root_and_nested_keys(
     from vllm_omni.config import lingbot_world
     from vllm_omni.platforms import current_omni_platform
 
-    monkeypatch.setattr(lingbot_world, "_compatible_cuda_count", lambda: 2)
-    monkeypatch.setattr(current_omni_platform, "get_device_count", lambda: 2)
+    degree = int(profile[-1])
+    monkeypatch.setattr(lingbot_world, "_compatible_cuda_count", lambda: degree)
+    monkeypatch.setattr(current_omni_platform, "get_device_count", lambda: degree)
+    monkeypatch.setitem(
+        sys.modules, "torch_npu", SimpleNamespace(npu=SimpleNamespace(get_device_name=lambda device: "Ascend910B3"))
+    )
     deploy = _overlay(tmp_path, _STAGE_ACTION_ROOT)
     cli = {"stage_0_lingbot_profile": profile} if named else {}
     (stage,) = _apply_platform_overrides(deploy, platform, cli_overrides=cli).stages
     model = stage.engine_extras["model_config"]
-    assert stage.engine_extras["parallel_config"]["sequence_parallel_size"] == int(profile[-1])
+    assert stage.engine_extras["parallel_config"]["sequence_parallel_size"] == degree
     assert model["lingbot_action_root"] == "/actions"
-    assert model["ar_diffusion_kv_config"]["block_size"] == 16
+    assert model["ar_diffusion_kv_config"]["sink_chunks"] == 1
     assert model["ar_diffusion_kv_config"]["gpu_memory_fraction"] == fraction
     assert (model["ar_diffusion_height"], model["ar_diffusion_width"]) == (480, 832)
     assert model.get("lingbot_sp_fast_path", False) is (platform == "cuda")
+    assert (stage.diffusion_offload_config is not None) is (platform == "npu")
     (profile_stage,) = deploy.platforms[platform]["lingbot_profiles"][profile]["stages"]
     assert "lingbot_action_root" not in profile_stage["model_config"]
 
@@ -618,10 +658,12 @@ def test_fast_path_rejection_leaves_other_automatic_profiles(tmp_path, monkeypat
     from vllm_omni.platforms import current_omni_platform
 
     monkeypatch.setattr(current_omni_platform, "get_device_count", lambda: 2)
-    body = _STAGE_LORA + "    enable_cpu_offload: true\n" + _PIPELINE_TRANSFER
+    reuse = "    model_config:\n      lingbot_reuse_last_step_kv: true\n"
+    body = _STAGE_LORA + "    enable_cpu_offload: true\n" + reuse + _PIPELINE_TRANSFER
     (stage,) = _apply_platform_overrides(_overlay(tmp_path, body), "rocm").stages
     assert stage.devices == "0,1"
     assert stage.enable_cpu_offload is True
+    assert stage.engine_extras["model_config"]["lingbot_reuse_last_step_kv"] is True
     assert stage.lora_path == "/adapters/a"
     assert stage.engine_extras["parallel_config"]["sequence_parallel_size"] == 2
 

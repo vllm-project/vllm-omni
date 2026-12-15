@@ -1635,7 +1635,7 @@ def _apply_platform_overrides(
         allow_auto = allow_auto_lingbot_profile and not (
             deploy.lingbot_explicit_topology
             or declares_topology(platform_stages)
-            or (platform == "cuda" and rejects_fast_path(deploy, stage_0_overrides, cli_overrides))
+            or rejects_fast_path(deploy, stage_0_overrides, cli_overrides, platform)
         )
         platform_stages = [
             *platform_stages,
