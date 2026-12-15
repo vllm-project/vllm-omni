@@ -2019,6 +2019,123 @@ def test_refiner_graph_pipeline_flags_and_residency(tmp_path, monkeypatch):
     )
 
 
+@pytest.mark.parametrize(
+    ("variant", "cuda", "gib", "residency", "expand", "expected_residency", "expected_events"),
+    [
+        ("pro", True, 64, "auto", True, "resident", ["expand", "warm"]),
+        ("pro", True, 63, "auto", True, "cpu_offload", ["warm"]),
+        ("pro", True, 80, "cpu_offload", True, "cpu_offload", ["warm"]),
+        ("pro", True, 80, "resident", False, "resident", ["warm"]),
+        ("pro", False, 80, "resident", True, "resident", []),
+        ("mini", True, 80, "resident", True, "resident", []),
+    ],
+)
+def test_realtime_backbone_gemm_policy(
+    tmp_path, monkeypatch, variant, cuda, gib, residency, expand, expected_residency, expected_events
+):
+    """Resolve residency before constructing the backbone and warm only CUDA Pro."""
+    from vllm_omni.diffusion.models.vidu_s3 import dense_backbone, moe_backbone
+
+    parallel = DiffusionParallelConfig(tensor_parallel_size=4 if variant == "pro" else 1)
+    config = _config_for(tmp_path, f"avatar-{variant}", parallel)
+    config.step_execution = config.streaming_output = True
+    config.engine_backend = pipeline_vidu_s3.AR_ENGINE
+    config.model_config.update(stage_residency=residency, ar_diffusion_max_grid_tokens=768)
+    if not expand:
+        config.model_config["expert_int8_weights"] = False
+    monkeypatch.setattr(pipeline_vidu_s3, "get_local_device", lambda: torch.device("cuda"))
+    pipe = ViduS3Pipeline(od_config=config)
+    events: list[str] = []
+
+    class Backbone(torch.nn.Module):
+        def __init__(self, **kwargs):
+            super().__init__()
+            assert pipe.stage_residency == expected_residency
+
+        def use_int8_expert_weights(self):
+            events.append("expand")
+
+        def warm_up_gemm_tiles(self, *, dense_rows, expert_tokens):
+            assert (dense_rows, expert_tokens) == (4096, 3072)
+            events.append("warm")
+
+    platform = SimpleNamespace(
+        is_cuda=lambda: cuda, get_device_memory=lambda device: (0, gib << 30), empty_cache=lambda: None
+    )
+    group = SimpleNamespace(device_group=None, world_size=1)
+    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", platform)
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: group)
+    monkeypatch.setattr(pipeline_vidu_s3, "get_sp_group", lambda: group)
+    monkeypatch.setattr(moe_backbone, "ViduS3MoEBackbone", Backbone)
+    monkeypatch.setattr(dense_backbone, "ViduS3DenseBackbone", Backbone)
+    monkeypatch.setattr(pipe, "ensure_loaded", lambda: None)
+    monkeypatch.setattr(pipe, "load_vae", torch.nn.Identity)
+    monkeypatch.setattr(pipe, "load_refiner", torch.nn.Identity)
+    monkeypatch.setattr(pipe, "release", lambda: None)
+    pipe.load_weights([])
+    assert isinstance(pipe.backbone, Backbone)
+    assert events == expected_events
+
+
+@pytest.mark.parametrize("residency", ["auto", "resident"])
+def test_offline_expert_expansion_requires_explicit_residency(tmp_path, monkeypatch, residency):
+    from vllm_omni.diffusion.models.vidu_s3 import moe_backbone
+
+    config = _config_for(tmp_path, "avatar-pro", DiffusionParallelConfig(tensor_parallel_size=4))
+    config.model_config.update(stage_residency=residency, keep_models_resident=True)
+    pipe = ViduS3Pipeline(od_config=config)
+    platform = SimpleNamespace(is_cuda=lambda: True, empty_cache=lambda: None)
+    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", platform)
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: SimpleNamespace(device_group=None))
+    monkeypatch.setattr(pipe, "ensure_loaded", lambda: None)
+    backbone = moe_backbone.ViduS3MoEBackbone.__new__(moe_backbone.ViduS3MoEBackbone)
+    torch.nn.Module.__init__(backbone)
+    moe = moe_backbone.MoE(hidden=128, experts=2, expert_hidden=128, top_k=1)
+    backbone.add_module("moe", moe)
+    monkeypatch.setattr(moe_backbone, "ViduS3MoEBackbone", lambda **kwargs: backbone)
+    pipe.load_weights([])
+    assert pipe.stage_model("backbone") is backbone
+    assert pipe.stage_residency == residency
+    for linear in (moe.experts.linear_fc1, moe.experts.linear_fc2):
+        assert linear.weight.dtype == (torch.int8 if residency == "resident" else torch.uint8)
+        assert (linear.group_scale is None) == (residency == "resident")
+
+
+@pytest.mark.parametrize(("variant", "cuda"), [("mini", True), ("pro", False), ("mini", False), ("pro", True)])
+def test_refiner_autotune_is_local_to_cuda_pro(tmp_path, monkeypatch, variant, cuda):
+    """ROCm also reports device.type == 'cuda'. Select by platform and pipeline variant."""
+    from vllm_omni.diffusion.models.vidu_s3 import dense_refiner, layers
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    refiner = dense_refiner.ViduS3DenseRefiner.__new__(dense_refiner.ViduS3DenseRefiner)
+    torch.nn.Module.__init__(refiner)
+    refiner.mlp = layers.GatedMLP(128, 128, quantized=True)
+    monkeypatch.setattr(dense_refiner, "ViduS3DenseRefiner", lambda **kwargs: refiner)
+    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", SimpleNamespace(is_cuda=lambda: cuda))
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: SimpleNamespace(device_group=None))
+    pipe = object.__new__(ViduS3Pipeline)
+    pipe.od_config = OmniDiffusionConfig(model=str(tmp_path))
+    pipe.variant = variant
+    pipe.task = "avatar"
+    pipe.device = torch.device("cuda")
+    pipe.checkpoint = SimpleNamespace(refiner="ref")
+    calls = []
+
+    def record(x, weight, scale, *, autotune, **kwargs):
+        calls.append(autotune)
+        return x.new_empty((len(x), weight.shape[0]))
+
+    monkeypatch.setattr(layers, "is_gpu_tensor", lambda x: True)
+    monkeypatch.setattr(gemm, "int8_linear", record)
+    monkeypatch.setattr(gemm, "swiglu_int8_linear", record)
+    x = torch.empty(128, 128)
+    pipe.load_refiner().mlp(x)
+    # A separate Mini MLP in the same process must still use fixed tiles.
+    layers.GatedMLP(128, 128, quantized=True)(x)
+    enabled = variant == "pro" and cuda
+    assert calls == [enabled, enabled, False, False]
+
+
 def test_int8_linear_enable_fp8_linear_and_validation():
     from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
 
@@ -2710,8 +2827,13 @@ def test_load_vae_keeps_fast_path_opt_in_for_pro_and_realtime(
     monkeypatch.setattr(pipe, "wan_vae_path", lambda: tmp_path / "Wan2.2_VAE.pth")
 
     if step_execution and variant == "pro" and override is None:
+
+        class StubBackbone(torch.nn.Module):
+            def warm_up_gemm_tiles(self, *, dense_rows: int, expert_tokens: int) -> None:
+                pass
+
         monkeypatch.setattr(pipe, "ensure_loaded", lambda: None)
-        monkeypatch.setattr(pipe, "load_backbone", lambda: torch.nn.Identity())
+        monkeypatch.setattr(pipe, "load_backbone", StubBackbone)
         monkeypatch.setattr(pipe, "load_refiner", lambda: torch.nn.Identity())
         monkeypatch.setattr(
             pipeline_vidu_s3.current_omni_platform,
