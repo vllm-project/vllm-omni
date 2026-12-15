@@ -112,7 +112,9 @@ These commands can run on the host before the container starts; the
 HF-cache mount below makes them visible to `vllm serve`.
 
 `vllm serve` resolves the public model ID from the standard HF cache or
-downloads it when online.
+downloads it when online. If `HF_HUB_OFFLINE=1`, the cache must already
+contain the pinned revision; otherwise unset it or pre-download the model
+first.
 
 ### Environment
 
@@ -130,8 +132,11 @@ docker run --rm --name vllm-omni-npu --shm-size=64g \
   -v /data:/data -p 8091:8091 -it "$IMAGE" bash
 ```
 
-The HF-cache mount makes host downloads visible to `vllm serve`; add
-the selected `--device /dev/davinciN` entries for TP2/SP2/SP4.
+The HF-cache mount makes host downloads visible to `vllm serve`. For
+TP2/SP2/SP4, recreate the container with the matching
+`--device /dev/davinciN` flags; SP4 needs `davinci0` through `davinci3`.
+The `/data` mount is an optional workspace; the public-ID quickstart does
+not read models from it.
 
 ### Start the server (TP1)
 
@@ -162,10 +167,11 @@ with `Qwen/Qwen-Image-2.1-Turbo`, use revision
 | TP1 | `0` | 1 | — |
 | TP2 | `0,1` | 2 | `--tensor-parallel-size 2` |
 | SP2 | `0,1` | 2 | `--ulysses-degree 2 --ulysses-mode strict` |
-| SP4 | `0-3` | 4 | `--ulysses-degree 4 --ulysses-mode strict` |
+| SP4 | `0,1,2,3` | 4 | `--ulysses-degree 4 --ulysses-mode strict` |
 
 Use `npu-smi` to pick free dies; set `ASCEND_RT_VISIBLE_DEVICES` to those
-visible dies and add the matching `--device /dev/davinciN` flags.
+visible dies and recreate the container with the matching
+`--device /dev/davinciN` flags.
 
 ## Verification
 
@@ -173,7 +179,18 @@ visible dies and add the matching `--device /dev/davinciN` flags.
 set -euo pipefail
 
 # Wait for the server, then check the health endpoint.
-until curl -sf http://127.0.0.1:8091/health; do sleep 5; done
+healthy=0
+for i in $(seq 1 60); do
+  if curl -sf --max-time 3 http://127.0.0.1:8091/health; then
+    healthy=1
+    break
+  fi
+  sleep 5
+done
+if [ "$healthy" -ne 1 ]; then
+  echo "server did not become healthy" >&2
+  exit 1
+fi
 
 resp=$(curl -fsS -X POST http://127.0.0.1:8091/v1/images/generations \
   -H 'Content-Type: application/json' \
@@ -199,8 +216,11 @@ test -s edit.png
 ```
 
 Place `ref1.png`/`ref2.png` in the current directory (or adjust the paths).
-results: `out.png` and `edit.png` are non-empty PNG files; HTTP errors,
-a missing `data[0].b64_json`, or an empty output make the commands fail.
+Use any two local PNG images; the measured run used fixed reference images
+from the evidence bundle.
+Expected results: `out.png` and `edit.png` are non-empty PNG files; HTTP
+errors, a missing `data[0].b64_json`, or an empty output make the commands
+fail.
 
 ## Reproducibility
 
@@ -232,10 +252,11 @@ resolution and the condition-image count affect latency.
 
 **Method**: prompts and condition images are fixed. Each workload sends one
 warmup request (dropped; it absorbs first-use kernel compilation), then N
-measured requests at concurrency 1. Client-side end-to-end latency (median as
-the primary metric, plus P95/P99), QPS, and peak memory are recorded. The server
-is started separately for TP1, TP2, SP2, and SP4; table values are medians for
-that configuration.
+measured requests at concurrency 1. Client-side end-to-end latency is recorded
+with the median as the primary metric; P95/P99 and QPS are retained in the
+evidence bundle, and peak memory is summarized below. The server is started
+separately for TP1, TP2, SP2, and SP4; table values are medians for that
+configuration.
 
 **Steps**:
 
@@ -363,12 +384,12 @@ Only rows with collected `npu-smi` evidence are listed.
 - **Memory**: the NPU response does not provide `usage.peak_memory_mb`; memory is
   not taken from the response. Use the per-die `npu-smi` peak described above.
 - **Memory table**: `Peak HBM/die` is the mean per-die `npu-smi` maximum across the dies used by one test; `NPU dies` is the die count. On shared cards the peak includes baseline/neighbour memory.
-- **Base vs Turbo memory**: the two checkpoints share the same
-  DiT/VAE/text-encoder footprint and input shapes. Changing the inference
-  schedule changes compute, not peak resident HBM; the table also averages
-  per-die peaks and rounds to 0.1 GB, so base and Turbo rows can round to
-  the same value. The TP1 edit rows are backed by separate run receipts in
-  the evidence supplement.
+- **Base vs Turbo memory**: measured peaks were close in most rows and can
+  round to the same 0.1 GB. The checkpoints share the same architecture and
+  input shapes, but this measurement does not isolate the inference schedule
+  as the cause; for example, 2048² SP4 reports 58.2 GB for base and 57.2 GB
+  for Turbo. The TP1 edit rows are backed by separate run receipts in the
+  evidence supplement.
 - **Memory vs parallelism**: Ulysses (SP) shards the sequence/tokens, not the weights; every rank still holds the full text encoder/DiT/VAE. At batch 1 the activation share is small, so SP4's per-die peak HBM is close to TP1, while TP2 is clearly lower because it shards weights. SP4 buys latency, not per-die memory.
 - **2048² extreme tier**: run separately. SP4 remains the fastest tier at 2048²; memory is reported from the per-die `npu-smi` peak.
 - **Quality scope**: this recipe covers latency, speedup, and memory only;
