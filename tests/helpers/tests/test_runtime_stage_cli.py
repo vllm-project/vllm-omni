@@ -86,24 +86,22 @@ def test_stage_cli_loads_stage_ids_and_replica_counts(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("job_id", "args", "env", "prefetch"),
+    ("args", "env", "prefetch"),
     [
-        ("job", [], None, True),
-        ("", [], None, False),
-        ("job", ["--revision", "pinned"], None, False),
-        ("job", ["--revision=pinned"], None, False),
-        ("job", [], {"HF_HOME": "/custom-cache"}, False),
+        ([], None, True),
+        (["--revision", "pinned"], None, False),
+        (["--revision=pinned"], None, False),
+        ([], {"HF_HOME": "/custom-cache"}, False),
     ],
 )
 def test_stage_cli_fixture_prepares_model_before_launch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    job_id: str,
     args: list[str],
     env: dict[str, str] | None,
     prefetch: bool,
 ) -> None:
-    monkeypatch.setenv("BUILDKITE_JOB_ID", job_id)
+    monkeypatch.delenv("BUILDKITE_JOB_ID", raising=False)
     monkeypatch.delenv("MODEL_PREFIX", raising=False)
     download = MagicMock(return_value="/cache/snapshot")
     monkeypatch.setattr("vllm_omni.entrypoints.omni_base.omni_snapshot_download", download)

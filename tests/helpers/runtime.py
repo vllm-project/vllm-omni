@@ -1510,11 +1510,7 @@ def iter_omni_server(
             if stage_config_path is None:
                 raise ValueError("omni_server with use_stage_cli=True requires a stage_config_path")
 
-            if (
-                os.environ.get("BUILDKITE_JOB_ID")
-                and not params.env_dict
-                and not any(arg.partition("=")[0] == "--revision" for arg in server_args)
-            ):
+            if not params.env_dict and not any(arg.partition("=")[0] == "--revision" for arg in server_args):
                 from vllm_omni.entrypoints.omni_base import omni_snapshot_download
 
                 print(f"Prefetching {model} before Stage CLI launch", flush=True)
