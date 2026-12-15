@@ -174,3 +174,30 @@ def test_multiplex_video_runs_the_multiplex_segmenter_with_the_pipeline_cap(monk
     assert result["objects"] == {3: "cat", 5: "cat"}
     assert result["num_frames"] == 3 and result["fps"] == 24.0
     assert result["frames"][0]["object_ids"] == [3, 5]
+
+
+def test_rocm_ck_flash_attention_is_scoped_to_the_call(monkeypatch):
+    state = {"backend": "aotriton"}
+    monkeypatch.setattr(torch.version, "hip", "7.0", raising=False)
+
+    def preferred(backend=None):
+        if backend is not None:
+            state["backend"] = backend
+        return state["backend"]
+
+    monkeypatch.setattr(torch.backends.cuda, "preferred_rocm_fa_library", preferred)
+    with pipeline_module._rocm_ck_flash_attention():
+        assert state["backend"] == "ck"
+    assert state["backend"] == "aotriton"
+    with pytest.raises(RuntimeError, match="boom"), pipeline_module._rocm_ck_flash_attention():
+        raise RuntimeError("boom")
+    assert state["backend"] == "aotriton", "restored after an error"
+
+
+def test_rocm_ck_flash_attention_is_a_no_op_without_rocm(monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    monkeypatch.setattr(
+        torch.backends.cuda, "preferred_rocm_fa_library", lambda *a: pytest.fail("must not touch the ROCm backend")
+    )
+    with pipeline_module._rocm_ck_flash_attention():
+        pass

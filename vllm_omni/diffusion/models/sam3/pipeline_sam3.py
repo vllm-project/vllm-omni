@@ -19,6 +19,7 @@ masks, ``xyxy`` pixel boxes and scores.
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import os
 import sys
@@ -62,6 +63,20 @@ from vllm_omni.diffusion.models.sam3.sam3_video import Sam3VideoConfig, Sam3Vide
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 
 logger = init_logger(__name__)
+
+
+@contextlib.contextmanager
+def _rocm_ck_flash_attention():
+    if torch.version.hip is None:
+        yield
+        return
+    previous = torch.backends.cuda.preferred_rocm_fa_library()
+    torch.backends.cuda.preferred_rocm_fa_library("ck")
+    try:
+        yield
+    finally:
+        torch.backends.cuda.preferred_rocm_fa_library(previous)
+
 
 IMAGE_MEAN = (0.5, 0.5, 0.5)
 IMAGE_STD = (0.5, 0.5, 0.5)
@@ -428,7 +443,8 @@ class Sam3Pipeline(nn.Module, SupportImageInput):
             segmenter = Sam3VideoSegmenter(self.video_config, self.detector, self.tracker, self.tracker_neck)
         pixel_frames = (self._pixel_values(frame) for frame in itertools.chain(head, frames))
         results = []
-        with torch.autocast(self._device.type, dtype=torch.bfloat16, enabled=use_autocast):
+        ck = _rocm_ck_flash_attention() if multiplex else contextlib.nullcontext()
+        with ck, torch.autocast(self._device.type, dtype=torch.bfloat16, enabled=use_autocast):
             for out in segmenter.propagate(state, pixel_frames):
                 post = segmenter.postprocess(state, out)
                 results.append(
