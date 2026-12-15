@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""CUDA parity for PixelUMM's fused split QK norm/MRoPE and packed local attention.
+"""CUDA/ROCm parity for PixelUMM's fused split QK norm/MRoPE and packed local attention.
 
 Every QK fusion tier (Triton, then exact torch.compile) must equal the callers' eager math bit for bit.
 """
@@ -24,11 +24,6 @@ pytestmark = [
     pytest.mark.diffusion,
     *hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1),
 ]
-# On MI325X the split QK norm/RoPE Triton tier falls back ("square left the Triton
-# tier") and the compile tier and the int32-offset case differ from eager.
-rocm_split_norm_rope_defect = pytest.mark.skipif(
-    current_omni_platform.is_rocm(), reason="ROCm defect: split QK norm/RoPE tiers do not match eager"
-)
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available() or not HAS_TRITON, reason="CUDA and Triton required")
 
 
@@ -73,7 +68,6 @@ def eager_qk(x, cos, sin, norm_t, norm_hw):
         ("compile", 1, 8, 128, torch.float16, True),
     ],
 )
-@rocm_split_norm_rope_defect
 @torch.inference_mode()
 def test_decoder_split_qk_norm_rope_exact(tier, batch, heads, dim, dtype, stacked, monkeypatch):
     torch.manual_seed(42)
@@ -111,7 +105,6 @@ def _free_gib():
 
 
 @requires_cuda
-@rocm_split_norm_rope_defect
 @pytest.mark.skipif(_free_gib() < 10, reason="needs about 10 GiB of free GPU memory")
 @torch.inference_mode()
 def test_decoder_triton_offsets_past_int32(monkeypatch):
