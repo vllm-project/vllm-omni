@@ -1,0 +1,18 @@
+base_config: minicpmo_4_5_turn.yaml
+
+platforms:
+  cuda:
+    stages:
+      - stage_id: 0
+        additional_config:
+          generation_min_batch_size: 8
+          generation_max_wait_ms: 10
+          generation_always_wait_target_batch: true
+      - stage_id: 1
+        additional_config:
+          ar_prefill_admission_min_batch: 12
+          ar_prefill_admission_max_wait_ms: 150
+          ar_prefill_admission_min_running: 32
+      - stage_id: 2
+        env:
+          CUDA_MPS_ACTIVE_THREAD_PERCENTAGE: "50"

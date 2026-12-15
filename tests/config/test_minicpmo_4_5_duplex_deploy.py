@@ -55,6 +55,32 @@ def _resolve_stages(monkeypatch, platform: str, deploy_name: str = _DEPLOY):
     return config, merge_pipeline_deploy(MINICPMO_4_5_PIPELINE, config)
 
 
+def test_turn_c64_scheduling_is_cuda_only(monkeypatch):
+    profile = "minicpmo_4_5_turn_c64.yaml"
+    config, (thinker, talker, vocoder) = _resolve_stages(monkeypatch, "cuda", profile)
+    assert config.session_mode == "turn"
+    assert config.cuda_mps
+    assert thinker.yaml_engine_args["additional_config"] == {
+        "generation_min_batch_size": 8,
+        "generation_max_wait_ms": 10,
+        "generation_always_wait_target_batch": True,
+    }
+    assert talker.yaml_engine_args["additional_config"] == {
+        "ar_prefill_admission_min_batch": 12,
+        "ar_prefill_admission_max_wait_ms": 150,
+        "ar_prefill_admission_min_running": 32,
+    }
+    key = "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"
+    assert vocoder.yaml_runtime["env"][key] == "50"
+    assert vocoder.yaml_runtime["num_replicas"] == 2
+    _, default = _resolve_stages(monkeypatch, "cuda", "minicpmo_4_5_turn.yaml")
+    assert all(key not in stage.yaml_runtime.get("env", {}) for stage in [thinker, talker, *default])
+    for platform in ("npu", "rocm"):
+        base, _ = _resolve_stages(monkeypatch, platform, "minicpmo_4_5_turn.yaml")
+        other, _ = _resolve_stages(monkeypatch, platform, profile)
+        assert other.stages == base.stages
+
+
 @pytest.mark.parametrize("deploy_name", [_DEPLOY, "minicpmo_4_5_duplex_h200.yaml"])
 def test_duplex_cuda_profile(monkeypatch, deploy_name) -> None:
     config, stages = _resolve_stages(monkeypatch, "cuda", deploy_name)
