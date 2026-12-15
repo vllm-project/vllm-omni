@@ -2619,8 +2619,9 @@ def test_pro_cuda_graph_pipeline_flags_and_lifecycle(tmp_path, monkeypatch):
         ({"model_variant": "editing-mini", "pro_cuda_graph": True}, "pro variant"),
         ({"model_variant": "avatar-mini", "pro_cuda_graph": True}, "pro variant"),
     ]:
-        task = "avatar" if "avatar" in bad_cfg["model_variant"] else "editing"
-        tp_size = 4 if "pro" in bad_cfg["model_variant"] else 1
+        bad_variant = str(bad_cfg["model_variant"])
+        task = "avatar" if "avatar" in bad_variant else "editing"
+        tp_size = 4 if "pro" in bad_variant else 1
         with pytest.raises(ValueError, match=match):
             ViduS3Pipeline(
                 od_config=OmniDiffusionConfig(
@@ -2775,11 +2776,12 @@ def test_pro_cuda_graph_pipeline_flags_and_lifecycle(tmp_path, monkeypatch):
     seen_kw: list[dict] = []
     vae_path = root / "vae.pth"
     vae_path.write_bytes(b"\x00")
-    monkeypatch.setattr(
-        pipeline_vidu_s3,
-        "models_fit_resident",
-        lambda checkpoint, device, vae, **kwargs: (seen_kw.append(kwargs), True)[1],
-    )
+
+    def fake_models_fit_resident(checkpoint, device, vae, **kwargs):
+        seen_kw.append(kwargs)
+        return True
+
+    monkeypatch.setattr(pipeline_vidu_s3, "models_fit_resident", fake_models_fit_resident)
     monkeypatch.setattr(pipeline_vidu_s3.ViduS3Pipeline, "wan_vae_path", lambda self: vae_path)
     pro_pipe.device = torch.device("cuda", 0)
     assert pro_pipe.agree_on_residency(SimpleNamespace(world_size=1)) is True

@@ -859,7 +859,12 @@ def test_pro_cuda_graph_avatar_and_editing_parity_reset_and_resize(task: str):
     gen_before = graphed._kv_buf_gen
     clear_sizes: list[int] = []
     orig_clear = graphed.pro_graph.clear
-    graphed.pro_graph.clear = lambda: (clear_sizes.append(graphed.pro_graph.num_graphs), orig_clear())
+
+    def counting_clear() -> None:
+        clear_sizes.append(graphed.pro_graph.num_graphs)
+        orig_clear()
+
+    graphed.pro_graph.clear = counting_clear
     if avatar:
         head_48 = torch.randn((1, channels, 1, 3, 3), generator=inp, dtype=torch.float32)
         reqs_48 = [
