@@ -2569,6 +2569,10 @@ def test_qwen3_omni_async_perf_uses_default_deploy_and_preserves_cold_start_time
 @pytest.mark.parametrize("extra", [("--revision", "a" * 40), (f"--revision={'a' * 40}",), ()])
 def test_offline_model_resolution_uses_the_pinned_revision(monkeypatch, extra):
     import huggingface_hub
+    from vllm import envs
+
+    envs.disable_envs_cache()
+    monkeypatch.setenv("VLLM_USE_MODELSCOPE", "false")
 
     from tests.dfx.perf.scripts import run_benchmark as runner
     from vllm_omni.transformers_utils import repo_utils
@@ -2585,6 +2589,106 @@ def test_offline_model_resolution_uses_the_pinned_revision(monkeypatch, extra):
     revision = runner._cli_flag_value(extra, "--revision")
     assert runner._resolve_offline_model("org/model", revision=revision) == "/cache/snapshot"
     assert calls == [("org/model", {"revision": "a" * 40 if extra else None, "local_files_only": True})]
+
+
+@pytest.fixture
+def modelscope_snapshot(monkeypatch, mocker, tmp_path):
+    import sys
+    from types import ModuleType
+
+    from vllm import envs
+
+    envs.disable_envs_cache()
+    monkeypatch.setenv("VLLM_USE_MODELSCOPE", "true")
+    cached_model = tmp_path / "modelscope-cache" / "snapshot"
+    cached_model.mkdir(parents=True)
+    download = mocker.Mock(return_value=str(cached_model))
+    snapshot_module = ModuleType("modelscope.hub.snapshot_download")
+    setattr(snapshot_module, "snapshot_download", download)
+    hub_module = ModuleType("modelscope.hub")
+    setattr(hub_module, "snapshot_download", snapshot_module)
+    root_module = ModuleType("modelscope")
+    setattr(root_module, "hub", hub_module)
+    for name, module in (
+        ("modelscope", root_module),
+        ("modelscope.hub", hub_module),
+        ("modelscope.hub.snapshot_download", snapshot_module),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+    return download
+
+
+@pytest.mark.parametrize("offline", [False, True])
+@pytest.mark.parametrize("revision", [None, "a" * 40])
+@pytest.mark.parametrize("subfolder", [None, "FL2VA"])
+def test_offline_model_resolution_uses_modelscope_cache(
+    monkeypatch, mocker, modelscope_snapshot, offline, revision, subfolder
+):
+    import huggingface_hub
+
+    from tests.dfx.perf.scripts import run_benchmark as runner
+    from vllm_omni.transformers_utils import repo_utils
+
+    hf_download = mocker.Mock(side_effect=AssertionError("ModelScope resolution must not query the HF cache"))
+    monkeypatch.setattr(repo_utils, "hf_api", hf_download)
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", offline)
+    model = "Eco-Tech/Wan2.2-T2V-A14B-Diffusers-w8a8"
+    model_path = f"{model}/{subfolder}" if subfolder else model
+    resolved = runner._resolve_offline_model(model_path, revision=revision)
+    expected = Path(modelscope_snapshot.return_value)
+    if subfolder:
+        expected /= subfolder
+    assert resolved == str(expected)
+    modelscope_snapshot.assert_called_once_with(
+        model,
+        revision=revision,
+        local_files_only=offline,
+        allow_file_pattern=[f"{subfolder}/**"] if subfolder else None,
+    )
+    hf_download.assert_not_called()
+
+
+@pytest.mark.parametrize("value", [None, "0", "false", "off"])
+def test_offline_model_resolution_modelscope_opt_out(monkeypatch, modelscope_snapshot, value):
+    import huggingface_hub
+
+    from tests.dfx.perf.scripts import run_benchmark as runner
+
+    if value is None:
+        monkeypatch.delenv("VLLM_USE_MODELSCOPE", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_USE_MODELSCOPE", value)
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", False)
+    assert runner._resolve_offline_model("org/model") == "org/model"
+    modelscope_snapshot.assert_not_called()
+
+
+def test_offline_model_resolution_modelscope_cache_error_propagates(monkeypatch, modelscope_snapshot):
+    import huggingface_hub
+
+    from tests.dfx.perf.scripts import run_benchmark as runner
+
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", True)
+    modelscope_snapshot.side_effect = ValueError("ModelScope cache is missing")
+    with pytest.raises(ValueError, match="ModelScope cache is missing"):
+        runner._resolve_offline_model("org/model")
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_offline_model_resolution_keeps_local_paths(monkeypatch, modelscope_snapshot, tmp_path, local):
+    from tests.dfx.perf.scripts import run_benchmark as runner
+
+    model = str(tmp_path) if local else ""
+    assert runner._resolve_offline_model(model) == model
+    modelscope_snapshot.assert_not_called()
+
+
+def test_offline_model_resolution_keeps_explicit_model_override(monkeypatch, modelscope_snapshot, tmp_path):
+    from tests.dfx.perf.scripts import run_benchmark as runner
+
+    monkeypatch.setenv("VLLM_TEST_MINIMAX_H3_FL2VA_MODEL", str(tmp_path))
+    assert runner._resolve_offline_model("MiniMaxAI/MiniMax-H3/FL2VA") == str(tmp_path)
+    modelscope_snapshot.assert_not_called()
 
 
 @pytest.mark.parametrize("mode", ["duplex", "turn"])
