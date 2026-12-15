@@ -465,6 +465,23 @@ class DuplexSessionRunner:
             )
         )
 
+    def on_turn_controller_output(
+        self,
+        stage_id: int,
+        output: RequestOutput,
+        *,
+        request_id: str,
+    ) -> bool:
+        """Consume one decoupled control-plane sidecar output (never forwarded to data plane)."""
+        del stage_id
+        handler = getattr(self.plugin, "on_turn_controller_output", None)
+        if callable(handler):
+            try:
+                handler(self.model_state, output, request_id=request_id)
+            except TypeError:
+                handler(self.model_state, output)
+        return True
+
     def on_stage_output(
         self,
         stage_id: int,
@@ -945,6 +962,10 @@ class DuplexSessionRunner:
         await self._cancel_active_response(self.tasks.active_response_task, reason=reason, notify=False)
         self.tasks.active_response_task = None
         self._cleanup_duplex_session_state()
+        tc_req_id = getattr(self.model_state, "turn_controller_request_id", None)
+        if isinstance(tc_req_id, str) and tc_req_id:
+            await self.stage_port.close_turn_controller(tc_req_id, abort=True)
+            setattr(self.model_state, "turn_controller_request_id", None)
         if not self.run.closed_emitted and not self.run.closed_deferred:
             self.run.close_reason = self.run.close_reason or reason
             if emit_closed:
@@ -2122,6 +2143,34 @@ class DuplexSessionRunner:
         payload["is_speech"] = (
             False if video_only else overlap_policy.input_looks_like_speech(self.session, event, payload)
         )
+        # Decoupled control-plane sidecar (e.g. Fish ATD): feed live reverse
+        # assistant_playing feedback and annotate turn_controller_event before
+        # overlap_policy.decide() runs.
+        step_cp = getattr(self.plugin, "step_control_plane_audio", None)
+        if not video_only and callable(step_cp):
+            cp_playing = helpers.response_in_progress(self.session, self.tasks)
+            cp_event = await step_cp(
+                self.model_state,
+                self.stage_port,
+                event,
+                assistant_playing=cp_playing,
+                session=self.session,
+            )
+            if isinstance(cp_event, Mapping):
+                event = {**event, **cp_event}
+                if "turn_controller_event" in cp_event:
+                    payload["turn_controller_event"] = cp_event["turn_controller_event"]
+                cp_payload = cp_event.get("control_plane_payload")
+                if isinstance(cp_payload, Mapping):
+                    payload.update(cp_payload)
+                promoted_events = cp_event.get("promoted_model_events")
+                if isinstance(promoted_events, list) and promoted_events:
+                    for promoted_ev in promoted_events:
+                        if isinstance(promoted_ev, dict):
+                            await self.model._send_one_model_output_event(
+                                promoted_ev,
+                                expected_epoch=self.session.epoch,
+                            )
         auto_responds = self._session_auto_responds()
         defer_append = False
         buffer_overlap_audio = True
@@ -2131,8 +2180,13 @@ class DuplexSessionRunner:
             or (
                 session.capabilities.supports_barge_in
                 and (
-                    session.config.overlap_policy == DuplexOverlapPolicy.BARGE_IN_ON_SPEECH.value
+                    session.config.overlap_policy
+                    in (
+                        DuplexOverlapPolicy.BARGE_IN_ON_SPEECH.value,
+                        DuplexOverlapPolicy.TURN_CONTROLLER.value,
+                    )
                     or overlap_policy.event_requests_barge_in(event)
+                    or bool(event.get("turn_controller_event") or payload.get("turn_controller_event"))
                 )
             )
         )
@@ -2141,6 +2195,11 @@ class DuplexSessionRunner:
             self._emit_events([helpers.overlap_decision_event(self.session, decision)])
             action = decision.get("action")
             if action == "drop":
+                duration_ms = overlap_policy.input_audio_duration_ms(event, payload)
+                self._emit_events(discard_pending_input_audio(projector, duration_ms))
+                await self._maybe_commit_vad_turn(vad_result)
+                return
+            if action == "continue_output":
                 duration_ms = overlap_policy.input_audio_duration_ms(event, payload)
                 self._emit_events(discard_pending_input_audio(projector, duration_ms))
                 await self._maybe_commit_vad_turn(vad_result)
@@ -3101,6 +3160,7 @@ class DuplexSessionRunner:
             # reply only owes the client its acknowledgement.
             self._emit_events([OutputAudioCleared(response_id=session.last_response_id)])
             return True
+        active_req_id = self.run.stream_request_id or session.active_request_id
         self.run.pending_interruptions += 1
         self.model_state.clear_continuation()
         self._deferred_silence = None
@@ -3108,6 +3168,22 @@ class DuplexSessionRunner:
         cancelled = await self._cancel_active_response(
             self.tasks.active_response_task, reason=reason, preserve_request=True
         )
+        # Abort any turn-scoped downstream stages (e.g. Talker / DAC) declared by
+        # the plugin so late audio from the cancelled turn cannot stream under a
+        # newly minted response ID after the resident Stage 0 barrier completes.
+        declare_draining = getattr(self.plugin, "draining_stage_ids", None)
+        abort_downstream = getattr(self.stage_port, "abort_downstream_stages", None)
+        if active_req_id and callable(declare_draining) and callable(abort_downstream):
+            stage_count = int(getattr(self.stage_port, "stage_count", 0) or 0)
+            draining = declare_draining(stage_count=stage_count)
+            if draining:
+                try:
+                    await abort_downstream(active_req_id, from_stage_id=min(draining))
+                except Exception:
+                    # No barrier will complete this interruption. Retire the
+                    # resident stream through the existing epoch-fenced path.
+                    self._mailbox.put_nowait(_Internal("interruption_submit_failed", {"epoch": session.epoch}))
+                    raise
         if not cancelled and reason == "output_audio_buffer_clear":
             # Input can still be in flight after the failed response released its binding.
             self._emit_events([OutputAudioCleared(response_id=session.last_response_id)])
