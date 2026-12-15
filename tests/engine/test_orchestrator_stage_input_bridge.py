@@ -410,7 +410,7 @@ def _bridge(accepts_partial: bool):
         return []
 
     if accepts_partial:
-        bridge.accepts_partial_source_outputs = True
+        setattr(bridge, "accepts_partial_source_outputs", True)
     return bridge
 
 
@@ -473,7 +473,7 @@ class ScriptedBridgeStageClient(FakeStageClient):
         def bridge(*_args, **_kwargs):
             return self.script.pop(0)
 
-        bridge.accepts_partial_source_outputs = True
+        setattr(bridge, "accepts_partial_source_outputs", True)
         self.custom_process_input_func = bridge
 
 

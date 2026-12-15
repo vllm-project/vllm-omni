@@ -1641,9 +1641,13 @@ def _turn_chunk_rows(
     position at or past ``start`` can hold the block's rows, so the prompt's
     rows and earlier blocks' rows are not concatenated again for every block.
     """
-    steps = [mm_output.get(key) for key in ("latent", "latent_input_ids", "latent_positions")]
-    if all(isinstance(value, (list, tuple)) and value for value in steps) and len({len(value) for value in steps}) == 1:
-        latent, row_ids, row_positions = steps
+    steps = [
+        value
+        for key in ("latent", "latent_input_ids", "latent_positions")
+        if isinstance(value := mm_output.get(key), (list, tuple)) and value
+    ]
+    if len(steps) == 3 and len({len(value) for value in steps}) == 1:
+        step_rows, row_ids, row_positions = steps
         if all(isinstance(item, torch.Tensor) for value in steps for item in value):
             maxima = state.setdefault("step_max_position", [])
             if len(maxima) > len(row_positions):
@@ -1656,7 +1660,7 @@ def _turn_chunk_rows(
                 "latent_input_ids": torch.cat([row_ids[index].reshape(-1) for index in used]),
                 "latent_positions": torch.cat([row_positions[index].reshape(-1) for index in used]),
             }
-            rows = torch.cat([_row_tensor(latent[index]) for index in used], dim=0)
+            rows = torch.cat([_row_tensor(step_rows[index]) for index in used], dim=0)
             return _turn_hidden_rows(ledger, rows.detach(), full_token_ids, start, end, request_id)
     latent = _stacked_rows(mm_output.get("latent"))
     if latent is None:
@@ -1858,7 +1862,7 @@ def llm2tts_chunked(
     return tts_inputs
 
 
-llm2tts_chunked.accepts_partial_source_outputs = True
+setattr(llm2tts_chunked, "accepts_partial_source_outputs", True)
 
 
 def _update_native_talker_prompt(model_config: Any, session: Any, payload: dict[str, Any]) -> bool | None:
