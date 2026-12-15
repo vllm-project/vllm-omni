@@ -647,7 +647,8 @@ class Flux3Pipeline(
         ``text_conditioning`` contains separate [uncond, cond] branches, fused into
         a B=2 forward unless ``batch_cfg`` is off. Branches of different text length
         keep their prompt-local padding: the shorter one is zero-padded and attends
-        only to its own tokens.
+        only to its own tokens. Cache-DiT and sequence parallelism run branches of
+        different text length as two B=1 forwards.
         """
         compute_dtype = self.od_config.dtype
         latent_key = "x_image"
@@ -664,7 +665,8 @@ class Flux3Pipeline(
         # Cache-DiT's two-stream wrapper has no per-sample attention lengths, so it keeps
         # two B=1 forwards for unequal lengths.
         cache_dit = getattr(self.transformer, "_is_cached", False)
-        pad_cfg_text = self.batch_cfg and text_len_neg != text_len_pos and not cache_dit
+        sequence_parallel = self.od_config.parallel_config.sequence_parallel_size > 1
+        pad_cfg_text = self.batch_cfg and text_len_neg != text_len_pos and not cache_dit and not sequence_parallel
         batch_cfg = self.batch_cfg and (text_len_neg == text_len_pos or pad_cfg_text)
 
         use_cfg = guidance_scale != 1.0

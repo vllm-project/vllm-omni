@@ -681,6 +681,88 @@ class TestActiveInactiveModalities:
             assert out[mod].shape == kwargs[mod].shape
 
 
+def _fake_two_rank_shard(tensor, dim, validate=True):
+    return tensor.chunk(2, dim=dim)[0]
+
+
+@require_gpu
+class TestSequenceParallelPlan:
+    _MODULE = "vllm_omni.diffusion.models.flux3.flux3_transformer"
+
+    @pytest.fixture(scope="class")
+    @classmethod
+    def dit(cls):
+        dit = _make_tiny_dit().eval()
+        generator = torch.Generator(device=DEVICE).manual_seed(0)
+        with torch.no_grad():
+            for param in dit.parameters():
+                param.normal_(0.0, 0.02, generator=generator)
+        return dit
+
+    @staticmethod
+    def _precompute(dit, ctx_len, image_tokens):
+        ctx, ctx_ids, vector, ts_ctx, kwargs = _make_inputs(ctx_len=ctx_len, token_counts={"x_image": image_tokens})
+        return dit.precompute_static_conditioning(
+            ctx, ctx_ids, vector, ts_ctx, ids_by_mod={"x_image": kwargs["x_image_ids"]}
+        )
+
+    @classmethod
+    def _plan_and_prepare_on_two_ranks(cls, dit, precomputed, image_tokens, ctx_len):
+        with (
+            mock.patch.object(dit.parallel_config, "sequence_parallel_size", 2),
+            mock.patch(f"{cls._MODULE}.sp_shard", side_effect=_fake_two_rank_shard),
+            mock.patch(f"{cls._MODULE}.logger") as logger,
+        ):
+            plan = dit._sp_shard_plan([image_tokens], ctx_len, padded_text=False)
+            return plan, dit._prepare_static_conditioning(precomputed, ["x_image"], *plan), logger
+
+    @pytest.mark.parametrize("ctx_len, text_sharded", [(4, True), (5, False)])
+    @torch.no_grad()
+    def test_prepare_shards_image_and_even_text(self, dit, ctx_len, text_sharded):
+        precomputed = self._precompute(dit, ctx_len, image_tokens=8)
+        plan, prepared, logger = self._plan_and_prepare_on_two_ranks(dit, precomputed, 8, ctx_len)
+
+        local_ctx_len = ctx_len // 2 if text_sharded else ctx_len
+        assert plan == (True, text_sharded)
+        logger.warning_once.assert_not_called()
+        assert prepared["pe_by_mod"]["x_image"].shape[1] == 4
+        assert prepared["ctx_emb"].shape[1] == local_ctx_len
+        assert prepared["pe_ctx"].shape[1] == local_ctx_len
+
+    @torch.no_grad()
+    def test_prepare_keeps_full_sequence_when_image_does_not_split(self, dit):
+        precomputed = self._precompute(dit, ctx_len=4, image_tokens=5)
+        plan, prepared, logger = self._plan_and_prepare_on_two_ranks(dit, precomputed, 5, 4)
+
+        assert plan == (False, False)
+        logger.warning_once.assert_called_once()
+        assert prepared["pe_by_mod"]["x_image"].shape[1] == 5
+        assert prepared["ctx_emb"].shape[1] == 4
+
+    @pytest.mark.parametrize(
+        "stream_lens, padded_text, cached, cause",
+        [
+            ([8, 5], False, False, "does not divide by 2"),
+            ([8, 8], True, False, "CFG text is padded"),
+            ([8, 8], False, True, "Cache-DiT"),
+        ],
+    )
+    def test_unsharded_request_warns_with_cause(self, dit, stream_lens, padded_text, cached, cause):
+        with (
+            mock.patch.object(dit.parallel_config, "sequence_parallel_size", 2),
+            mock.patch.object(dit, "_is_cached", cached, create=True),
+            mock.patch(f"{self._MODULE}.logger") as logger,
+        ):
+            assert dit._sp_shard_plan(stream_lens, 4, padded_text) == (False, False)
+        logger.warning_once.assert_called_once()
+        assert cause in logger.warning_once.call_args.args[1]
+
+    def test_single_rank_does_not_shard_or_warn(self, dit):
+        with mock.patch(f"{self._MODULE}.logger") as logger:
+            assert dit._sp_shard_plan([5], 5, padded_text=False) == (False, False)
+        logger.warning_once.assert_not_called()
+
+
 # ---------------------------------------------------------------------------
 # PAG (perturbed-attention guidance) (GPU required)
 # ---------------------------------------------------------------------------
