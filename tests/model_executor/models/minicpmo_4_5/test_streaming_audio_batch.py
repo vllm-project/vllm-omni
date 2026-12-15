@@ -367,11 +367,16 @@ def test_camera_and_audio_append_matches_serial_eager_on_cuda(monkeypatch):
     # An audio-only unit between camera units reuses the same graph on the owner stream.
     appends.insert(3, (rng.normal(size=samples).astype(np.float32), None))
 
-    def run():
+    def run(*, prepared=False):
         state = _MiniCPMO45Stage0SessionState(session_id="camera")
         results = []
         for pcm, frame in appends:
-            out = runtime._stage_prefill_embeddings_only(state, pcm, video_frames=[frame] if frame is not None else [])
+            if prepared and frame is not None:
+                out = runtime._stage_prefill_embeddings_only(state, pcm, prepared_frames=[process_image([frame])])
+            else:
+                out = runtime._stage_prefill_embeddings_only(
+                    state, pcm, video_frames=[frame] if frame is not None else []
+                )
             assert out["success"], out
             cache = state.audio_past_key_values
             results.append((out["input_token_ids"], out["inputs_embeds"], cache.history(cache.length).clone()))
@@ -382,7 +387,7 @@ def test_camera_and_audio_append_matches_serial_eager_on_cuda(monkeypatch):
     thinker.config.duplex_overlap_encoders = thinker.vision_cuda_graph = True
     vision_graph = thinker._vision_graph_encoder = VisionGraphEncoder(thinker.vpm, thinker.resampler)
     thinker.config.duplex_audio_encoder_cuda_graph_cache_buckets = [32]
-    thinker.config.duplex_audio_encoder_cuda_graph_batch_sizes = [1]
+    thinker.config.duplex_audio_encoder_cuda_graph_batch_sizes = [1, 2]
     assert thinker.build_streaming_audio_graph_encoder(unit_frames=24)
     graph = thinker._duplex_audio_cuda_graph_encoder
     replay = graph._replay
@@ -393,7 +398,7 @@ def test_camera_and_audio_append_matches_serial_eager_on_cuda(monkeypatch):
         return replay(*args)
 
     monkeypatch.setattr(graph, "_replay", observe_replay)
-    actual = run()
+    actual = run(prepared=True)
     assert vision_graph._managers
     side, owner = runtime._audio_side_stream, torch.accelerator.current_stream(graph.device)
     assert side != owner
@@ -402,6 +407,29 @@ def test_camera_and_audio_append_matches_serial_eager_on_cuda(monkeypatch):
         assert ids == want_ids
         torch.testing.assert_close(embeds, want_embeds, rtol=1e-4, atol=1e-5)
         torch.testing.assert_close(kv, want_kv, rtol=1e-4, atol=1e-5)
+
+    # Match two independent sessions against the same serial reference,
+    # including their individual KV histories and an audio-only owner step.
+    replay_streams.clear()
+    states = [_MiniCPMO45Stage0SessionState(session_id=str(i)) for i in range(2)]
+    for seq, (pcm, frame) in enumerate(appends):
+        streams = runtime.begin_audio_overlap() if frame is not None else None
+        encoded = (
+            runtime._encode_processed_vision_batch([process_image([frame])] * 2) if frame is not None else [[], []]
+        )
+        batch = [
+            (state, pcm, {"seq": seq, "encoded_frames": [blocks] if frame is not None else []})
+            for state, blocks in zip(states, encoded, strict=True)
+        ]
+        runtime.stage_prefill_batch(batch, streams=streams)
+        want_ids, want_embeds, want_kv = expected[seq]
+        for state in states:
+            out = runtime.take_staged_prefill(state, None, seq)
+            assert out["input_token_ids"] == want_ids
+            torch.testing.assert_close(out["inputs_embeds"], want_embeds, rtol=1e-4, atol=1e-5)
+            cache = state.audio_past_key_values
+            torch.testing.assert_close(cache.history(cache.length), want_kv, rtol=1e-4, atol=1e-5)
+    assert replay_streams == [side, side, owner, side]
 
 
 @pytest.mark.cpu

@@ -57,6 +57,7 @@ class _StubRequest:
         self.request_id = request_id
         self.status = status
         self.resumable = False
+        self.rank: int | None = None
         self.num_computed_tokens = num_computed_tokens
         self.priority = 0
         self.arrival_time = 0.0
@@ -648,3 +649,38 @@ def test_prefill_row_cap_allows_new_streams_to_progress(rows, usage, resumable, 
         scheduler._finish_seeded_isolation(step, scheduled_any=True)
         assert scheduler.kv_holding_waiting is original
         assert original.peek_request().request_id == "resume"
+
+
+def _continuation_scheduler(*requests, enabled=True):
+    scheduler = _make_scheduler(parked=0, waiting=[], kv_holding=requests)
+    scheduler._init_prefill_admission_policy(
+        {"ar_max_prefill_rows_per_step": 2, "ar_prioritize_streaming_turns": enabled}
+    )
+    scheduler._pause_state = ar_sched_mod.PauseState.UNPAUSED
+    scheduler._window_policy = SimpleNamespace(continuation_priority=lambda request: request.rank)
+    for request in requests:
+        request.resumable = True
+    return scheduler
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_turn_priority_is_opt_in_stable_and_scoped_to_continuations(enabled):
+    requests = [_StubRequest(str(i)) for i in range(5)]
+    for req, rank in zip(requests, [None, 3, 1, 0, 0], strict=True):
+        req.rank = rank
+    scheduler = _continuation_scheduler(*requests, enabled=enabled)
+    requests[3].resumable = False
+    scheduler._begin_seeded_isolation()
+    expected = [4, 2, 0, 1, 3] if enabled else range(5)
+    assert list(scheduler.kv_holding_waiting) == [requests[i] for i in expected]
+
+
+def test_turn_priority_keeps_fifo_progress_under_continuous_speech():
+    listener, reply = _StubRequest("listen"), _StubRequest("reply")
+    listener.rank, reply.rank = None, 0
+    scheduler = _continuation_scheduler(listener, reply)
+    queue = scheduler.kv_holding_waiting
+    for expected in (reply, reply, reply, listener):
+        scheduler._prioritize_continuations(1)
+        assert queue.pop_request() is expected
+        queue.add_request(expected)

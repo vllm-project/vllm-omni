@@ -122,6 +122,7 @@ def test_duplex_rtx6000d_c64_profile(monkeypatch) -> None:
     assert thinker["kv_cache_memory_bytes"] == 26 * 1024**3
     assert thinker["max_num_batched_tokens"] == 256
     assert thinker["additional_config"]["ar_max_prefill_rows_per_step"] == 2
+    assert thinker["additional_config"]["ar_prioritize_streaming_turns"] is True
     assert thinker["additional_config"]["generation_min_batch_size"] == 1
     assert thinker["async_scheduling"] is False
     assert stages[1].yaml_engine_args["kv_cache_memory_bytes"] == 4 * 1024**3

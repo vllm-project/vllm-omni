@@ -694,28 +694,32 @@ class MiniCPMO45Stage0DuplexRuntime:
             state.current_turn_ended = False
             state.pending_speech_response_open = True
 
+    def begin_audio_overlap(self) -> tuple[torch.Stream, torch.Stream] | None:
+        """Fence prior cache writes before submitting this step's camera work."""
+        graphs = getattr(getattr(self, "thinker", None), "_duplex_audio_cuda_graph_encoder", None)
+        if getattr(graphs, "isolated_pool", False) is not True:
+            return None
+        import torch
+
+        stream = getattr(self, "_audio_side_stream", None)
+        if stream is None:
+            self._audio_side_stream = stream = torch.Stream(device=graphs.device)
+        owner = torch.accelerator.current_stream(graphs.device)
+        stream.wait_stream(owner)
+        return stream, owner
+
     def _stage_prefill_embeddings_only(self, state, audio_waveform, **kwargs: Any) -> dict[str, object]:
         """Run :meth:`_stage_prefill_steps` for one append, encoding its units one at a time."""
         steps = [self._stage_prefill_steps(state, audio_waveform, **kwargs)]
-        graphs = getattr(getattr(self, "thinker", None), "_duplex_audio_cuda_graph_encoder", None)
+        streams = None
         if (
-            getattr(graphs, "isolated_pool", False) is True
-            and kwargs.get("video_frames")
+            (kwargs.get("video_frames") or kwargs.get("prepared_frames"))
             and kwargs.get("encoded_frames") is None
             and audio_waveform is not None
             and len(audio_waveform)
         ):
-            import torch
-
-            stream = getattr(self, "_audio_side_stream", None)
-            if stream is None:
-                self._audio_side_stream = stream = torch.Stream(device=graphs.device)
-            # At this point no camera work for this append has been launched.
-            # Prior audio caches or weights used by the singleton can come from the main stream.
-            owner = torch.accelerator.current_stream(graphs.device)
-            stream.wait_stream(owner)
-            return self._run_prefill_steps(steps, streams=(stream, owner))[0]
-        return self._run_prefill_steps(steps)[0]
+            streams = self.begin_audio_overlap()
+        return self._run_prefill_steps(steps, streams=streams)[0]
 
     @staticmethod
     def take_staged_prefill(
@@ -744,6 +748,8 @@ class MiniCPMO45Stage0DuplexRuntime:
     def stage_prefill_batch(
         self,
         appends: list[tuple[_MiniCPMO45Stage0SessionState, NDArray[np.float32] | None, dict[str, Any]]],
+        *,
+        streams: tuple[torch.Stream, torch.Stream] | None = None,
     ) -> None:
         """Build distinct sessions' appends (each with a ``seq``), batching their ``k``-th unit encodes.
 
@@ -752,7 +758,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         if len({id(state) for state, _, _ in appends}) != len(appends):
             raise ValueError("stage_prefill_batch needs one append per session")
         steps = [self._stage_prefill_steps(state, audio, **kwargs) for state, audio, kwargs in appends]
-        for (state, _, kwargs), result in zip(appends, self._run_prefill_steps(steps), strict=True):
+        for (state, _, kwargs), result in zip(appends, self._run_prefill_steps(steps, streams=streams), strict=True):
             state.staged_prefill = ((kwargs.get("epoch"), kwargs["seq"]), result)
 
     def _run_prefill_steps(
@@ -1638,7 +1644,7 @@ class MiniCPMO45Stage0DuplexRuntime:
             if encoder is not None and (not native_cache or len(group) == 2):
                 chunks = [chunk for _, _, chunk in group]
                 try:
-                    if streams is not None and len(requests) == 1 and chunks[0].features.device.type == "cpu":
+                    if streams is not None and all(chunk.features.device.type == "cpu" for chunk in chunks):
                         audio_stream, owner = streams
                         try:
                             with audio_stream:
@@ -2032,7 +2038,13 @@ class MiniCPMO45Stage0DuplexRuntime:
                     num_slices = 0
                     for image_slices, image_tgt in zip(frame["pixel_values"], frame["tgt_sizes"]):
                         for slice_pixels in image_slices:
-                            flat_pixels.append(slice_pixels.to(device=device, dtype=dtype))
+                            flat_pixels.append(
+                                slice_pixels.to(
+                                    device=device,
+                                    dtype=dtype,
+                                    non_blocking=device.type == "cuda" and slice_pixels.dtype == dtype,
+                                )
+                            )
                             num_slices += 1
                         tgt_tensor = image_tgt if hasattr(image_tgt, "reshape") else torch.tensor(image_tgt)
                         flat_tgt.append(torch.as_tensor(tgt_tensor).reshape(-1, 2))

@@ -16,6 +16,8 @@ platforms:
           generation_min_batch_size: 1
           # Two media rows on prefill-only steps, one alongside decode.
           ar_max_prefill_rows_per_step: 2
+          # Give active turns a head start over backlogged silence.
+          ar_prioritize_streaming_turns: true
         async_scheduling: false
         hf_overrides_defaults:
           vision_cuda_graph: true

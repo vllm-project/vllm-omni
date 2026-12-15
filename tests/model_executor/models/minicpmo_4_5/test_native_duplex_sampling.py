@@ -66,6 +66,7 @@ def _setup(
     states = {row: SimpleNamespace(generated_tokens=[], current_turn_ended=True) for row in range(6)}
     states[1].current_turn_ended, states[5].generated_tokens = not turns_open, [11, 11, 12]
     model = Model.__new__(Model)
+    torch.nn.Module.__init__(model)
     model.model_stage, model.max_new_speak_tokens_per_chunk, model.max_speak_chars_per_chunk = "llm", 5, max_chars
     model._minicpmo45_native_duplex_token_ids_cache = dict(TOKEN_IDS)
     model._minicpmo45_tokenizer_cache, model._minicpmo45_duplex_state_for_row = _CharTokenizer(), states.get
@@ -420,6 +421,7 @@ def test_discarded_async_text_cannot_suppress_next_unit_eos(monkeypatch, deferre
 def _policy_model_with_state(state):
     """A bare LLM-stage model whose session ``s0`` resolves to ``state``."""
     model = Model.__new__(Model)
+    torch.nn.Module.__init__(model)
     model.model_stage = "llm"
     model._minicpmo45_native_duplex_token_ids_cache = dict(TOKEN_IDS)
     model._minicpmo45_duplex_data_plane_helper = SimpleNamespace(sessions={"s0": state})
@@ -849,3 +851,23 @@ def test_early_listen_leaves_the_reference_rng_for_the_next_stochastic_step(seed
     _reference(second, ref_md, ref_states, params, payloads=payloads)
     # The generator states still match after the stochastic step.
     assert all(torch.equal(md.generators[r].get_state(), ref_md.generators[r].get_state()) for r in range(6))
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_forced_listen_skips_candidate_sort_preserving_rng(monkeypatch, early):
+    payloads: dict[int, dict[str, object]] | None = {0: {"listen_top_k": 1}} if early else None
+    reference, expected_states, expected_md, inputs = _setup(42, payloads=payloads)
+    model, states, md, _ = _setup(42, payloads=payloads)
+    logits = inputs[0].fill_(float("-inf"))
+    logits[:, LISTEN] = 0.0
+    expected = _run(reference, expected_md, [logits])
+    model._minicpmo45_duplex_pinned_rows = dict.fromkeys(range(6), "force_listen")
+    with monkeypatch.context() as mp:
+        mp.setattr(model, "_duplex_top_k_top_p_candidates", lambda *a, **kw: pytest.fail("sorted a forced listen"))
+        assert _run(model, md, [logits]) == expected
+    assert all(torch.equal(md.generators[r].get_state(), expected_md.generators[r].get_state()) for r in range(6))
+    assert {r: vars(s) for r, s in states.items()} == {r: vars(s) for r, s in expected_states.items()}
+    model._minicpmo45_duplex_pinned_rows.clear()
+    md.output_token_ids = [[] for _ in range(6)]
+    expected_md.output_token_ids = [[] for _ in range(6)]
+    assert _run(model, md, inputs[1:]) == _run(reference, expected_md, inputs[1:])

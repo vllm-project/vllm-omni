@@ -1543,3 +1543,26 @@ def test_flattened_layout_preflight_preserves_storage():
     view = validate(key, 16, 8, 8)
     assert view.data_ptr() == key.data_ptr()
     torch.testing.assert_close(storage, before)
+
+
+def test_continuation_priority_only_reads_received_speech_in_order():
+    def update(speech):
+        return SimpleNamespace(
+            model_intermediate_buffer={"duplex": {"data_plane": True, "payload": {"is_speech": speech}}}
+        )
+
+    rank = MiniCPMO45SchedulerWindowPolicy.continuation_priority
+    request, silent, spoken = update(False), update(False), update(True)
+    request.streaming_queue = [silent, spoken, None]
+    assert rank(request) == (1, 2)
+    assert request.streaming_queue == [silent, spoken, None]
+    assert rank(spoken) == (1, 0)
+    request.streaming_queue = [silent] * 32 + [spoken]
+    assert rank(request) == (2, -33)
+    request.streaming_queue = [None, spoken]
+    assert rank(request) == (2, -2)
+    turn = SimpleNamespace(current_turn_ended=True, pending_speech_context=True)
+    request._minicpmo45_settled = {"turn": turn}
+    assert rank(request) == (1, 0)
+    turn.current_turn_ended = False
+    assert rank(request) == (0, 0)

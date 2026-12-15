@@ -866,9 +866,14 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         appends = [duplex for duplex in duplexes if isinstance(duplex, dict) and duplex.get("data_plane") is True]
         helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
         frame_appends = [d for d in appends if isinstance(d.get("payload"), dict) and d["payload"].get("video_frames")]
+        streams = None
         if len(frame_appends) >= 2:
             try:
                 helper = self._duplex_data_plane_helper()
+                # Only existing sessions have all prior cache writes on the
+                # owner stream before this fence (new ones may encode a prefix).
+                if all(str(d.get("session_id") or "") in helper.sessions for d in appends):
+                    streams = helper.begin_audio_overlap()
                 helper.prefetch_vision(frame_appends)
             except Exception:  # noqa: BLE001 - preprocess encodes each append itself instead
                 logger.warning("MiniCPM-o duplex frame prefetch failed; encoding per request", exc_info=True)
@@ -900,7 +905,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 continue
             staged.append((self._minicpmo45_duplex_session_state(helper, session_id, duplex), audio_waveform, kwargs))
         if len(staged) >= 2:
-            helper.stage_prefill_batch(staged)
+            helper.stage_prefill_batch(staged, streams=streams)
 
     def _preprocess_batch_mrv2(self, *, req_infos: list[dict[str, Any]], device: torch.device) -> None:
         """MRv2 ``preprocess_batch_mrv2`` hook (prefill rows only): ``preprocess_batch``'s cross-session batching.
@@ -1729,7 +1734,23 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         if drawn:
             temps = torch.tensor([float(row_params[row_idx][0]) for row_idx in rows], dtype=stage2_logits.dtype)
             temps = to_device_nonblocking(temps, device).view(-1, 1)
+            pinned = getattr(self, "_minicpmo45_duplex_pinned_rows", None) or {}
             for (top_k, top_p), members in groups.items():
+                # The force-listen mask leaves exactly one finite logit. Skip
+                # full-vocabulary sorting and tie scans, keeping the draws and
+                # rewinds above so subsequent stochastic answers are unchanged.
+                if (
+                    pinned
+                    and logprobs_out is None
+                    and raw_out is None
+                    and all(pinned.get(rows[i]) == "force_listen" for i in members)
+                    and 0 <= listen_id < vocab
+                    and listen_id not in self._minicpmo45_native_forbidden_token_ids(token_ids)
+                ):
+                    listen = torch.full((1,), listen_id, device=device, dtype=torch.long)
+                    for i in members:
+                        samples[i] = listen
+                    continue
                 # Device-side row gathers: a python-list index would stage a
                 # pageable host copy and block the host on queued GPU work.
                 members_t = index_to_device(members, device)

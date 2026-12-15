@@ -114,6 +114,7 @@ import time
 from collections.abc import Iterable, Mapping
 from dataclasses import fields as dataclass_fields
 from dataclasses import replace
+from itertools import chain, islice
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -885,6 +886,33 @@ class MiniCPMO45SchedulerWindowPolicy:
 
     def __init__(self) -> None:
         self.carry: MiniCPMO45CarriedWindows | None = None
+
+    @staticmethod
+    def continuation_priority(request: Request) -> tuple[int, int] | None:
+        """Rank live replies, then the shortest queued path to already received speech."""
+        settled = getattr(request, "_minicpmo45_settled", None)
+        if settled is not None:
+            turn = settled["turn"]
+            if not turn.current_turn_ended:
+                return (0, 0)
+            if turn.pending_speech_context:
+                return (1, 0)
+        # Limit work per scheduler tick even if a peer has sent a very long
+        # backlog. Only read speech flags, never decode audio in the scheduler.
+        pending = getattr(request, "streaming_queue", None) or ()
+        for distance, update in enumerate(chain((request,), islice(pending, 32))):
+            info = getattr(update, "model_intermediate_buffer", None)
+            duplex = info.get("duplex") if isinstance(info, dict) else None
+            if not isinstance(duplex, dict) or not duplex.get("data_plane"):
+                if not distance:
+                    return None
+                break
+            payload = duplex.get("payload")
+            if isinstance(payload, dict) and payload.get("is_speech") is True:
+                return (1, distance)
+        # Spend spare capacity on the longest input backlogs. Otherwise,
+        # quiet tails can be stranded behind fresh, real-time listeners.
+        return (2, -len(pending)) if pending else None
 
     @staticmethod
     def observe_progress(request: Request) -> None:

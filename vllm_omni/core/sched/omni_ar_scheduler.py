@@ -19,7 +19,7 @@ from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler as AsyncVLLMScheduler
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.sched.request_queue import RequestQueue, create_request_queue
+from vllm.v1.core.sched.request_queue import RequestQueue, SchedulingPolicy, create_request_queue
 from vllm.v1.core.sched.scheduler import Scheduler as VLLMScheduler
 from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs, FinishReason
 from vllm.v1.metrics.perf import PerfStats
@@ -578,6 +578,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
     def _init_prefill_admission_policy(self, extra: Mapping[str, Any]) -> None:
         """Initialize optional prefill admission."""
+        self._prioritize_streaming_turns = extra.get("ar_prioritize_streaming_turns") is True
+        self._priority_steps = 0
         self._max_prefill_rows = int(extra.get("ar_max_prefill_rows_per_step", 0) or 0)
         if self._max_prefill_rows < 0:
             raise ValueError("ar_max_prefill_rows_per_step must be >= 0")
@@ -1263,6 +1265,33 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         unit = self._isolation_unit(request)
         return None if unit is None else len(unit)
 
+    def _prioritize_continuations(self, slots: int) -> None:
+        """Prefer a model's latency-sensitive continuations, retaining FIFO service under load."""
+        queue = self.kv_holding_waiting
+        if slots <= 0 or len(queue) <= 1 or self.policy != SchedulingPolicy.FCFS:
+            return
+        priority = getattr(self._window_policy, "continuation_priority", None)
+        if priority is None or self._pause_state != PauseState.UNPAUSED:
+            return
+        # Leave at least one in four contested steps in original queue order.
+        if self._priority_steps >= 3:
+            self._priority_steps = 0
+            return
+        ranked = []
+        for request in queue:
+            if request.status == RequestStatus.WAITING and request.resumable:
+                rank = priority(request)
+                if rank is not None:
+                    ranked.append((rank, request))
+        if ranked:
+            self._priority_steps += 1
+            # Stable sort preserves arrival order within each rank. Never
+            # dequeue an update from a session or change its append order.
+            selected = [r for _, r in sorted(ranked, key=lambda item: item[0])[:slots]]
+            queue.remove_requests(selected)
+            for request in reversed(selected):
+                queue.prepend_request(request)
+
     def _begin_seeded_isolation(
         self,
         *,
@@ -1416,6 +1445,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 if self._prefer_new_stream:
                     original_wait_queues = self.waiting, self.kv_holding_waiting
                     self.kv_holding_waiting = create_request_queue(self.policy)
+            if getattr(self, "_prioritize_streaming_turns", False):
+                self._prioritize_continuations(limit - occupied)
         async_chunk_transport = self._async_chunk_transport_enabled()
         reserved_running_slots = self._get_async_chunk_reserved_running_slots() if async_chunk_transport else 0
         if reserved_running_slots:
