@@ -53,6 +53,7 @@ platforms:
         gpu_memory_utilization: 0.80
       - stage_id: 1
         enforce_eager: true
+        diffusion_compile_dynamic: false
         diffusion_attention_config:
           default:
             backend: TORCH_SDPA

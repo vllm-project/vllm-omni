@@ -2,12 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 from vllm.multimodal.processing import ProcessorInputs
 
+import vllm_omni
+from vllm_omni.config.stage_config import load_deploy_config, merge_pipeline_deploy
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.models.ming_flash_omni import condition_encoder
 from vllm_omni.diffusion.models.ming_image.pipeline import (
@@ -16,6 +19,8 @@ from vllm_omni.diffusion.models.ming_image.pipeline import (
 )
 from vllm_omni.diffusion.models.z_image.pipeline_z_image import ZImagePipeline
 from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.diffusion.worker import diffusion_model_runner as model_runner_module
+from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
 from vllm_omni.errors import OmniClientError
@@ -35,6 +40,7 @@ from vllm_omni.model_extras import (
     get_extra_body_params,
     should_init_extra_args_for_non_diffusion_stages,
 )
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.transformers_utils.configs.ming_flash_omni import (
     BailingMM2Config,
     MingImageGenConfig,
@@ -84,8 +90,6 @@ def test_query_connector_mask_keeps_all_tokens_visible(monkeypatch, is_npu, use_
     assert mask.dtype == (torch.bool if is_npu else hidden.dtype)
     assert mask.all()
     if is_npu:
-        # Match the Transformers NPU SDPA adapter: float ones would become
-        # all False here, while a boolean allow-mask passes through unchanged.
         effective_mask = mask if mask.dtype == torch.bool else torch.logical_not(mask.bool())
         assert effective_mask.all()
 
@@ -369,11 +373,107 @@ def test_stage1_compile_uses_configured_dynamic_regional_cuda_graph(monkeypatch)
     assert pipeline._uses_cudagraph_trees
 
 
+def test_npu_deploy_overlay_enforces_eager_and_skips_stage1_compile(monkeypatch):
+    deploy_path = Path(vllm_omni.__file__).resolve().parent / "deploy" / "ming_image.yaml"
+    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
+    stages = merge_pipeline_deploy(MING_IMAGE_PIPELINE, load_deploy_config(deploy_path))
+
+    assert stages[0].yaml_engine_args["enforce_eager"] is True
+    assert stages[0].yaml_engine_args["gpu_memory_utilization"] == 0.80
+    assert stages[1].yaml_engine_args["enforce_eager"] is True
+    assert stages[1].yaml_engine_args["diffusion_compile_dynamic"] is False
+    assert stages[1].yaml_engine_args["diffusion_attention_config"] == {"default": {"backend": "TORCH_SDPA"}}
+
+    pipeline = MingImageDiffusionPipeline.__new__(MingImageDiffusionPipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline._uses_cudagraph_trees = False
+    compile_calls = 0
+
+    def _fail_setup_compile() -> None:
+        nonlocal compile_calls
+        compile_calls += 1
+
+    monkeypatch.setattr(pipeline, "setup_compile", _fail_setup_compile)
+
+    class _FakeLoader:
+        def __init__(self, _load_config: object, od_config: OmniDiffusionConfig) -> None:
+            self.od_config = od_config
+
+        def load_model(
+            self,
+            load_device: str,
+            load_format: str,
+            custom_pipeline_name: str | None,
+            device: torch.device,
+            weight_sharing_backend: object,
+        ) -> MingImageDiffusionPipeline:
+            del load_device, load_format, custom_pipeline_name, device, weight_sharing_backend
+            return pipeline
+
+    class _FakeProfiler:
+        consumed_memory = 0
+
+        def __enter__(self) -> "_FakeProfiler":
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+            del exc_type, exc, tb
+
+    def _noop_init_runtime(vllm_config: object, od_config: object, device: object) -> None:
+        del vllm_config, od_config, device
+
+    def _noop_offload(
+        config: object,
+        loaded_pipeline: MingImageDiffusionPipeline,
+        device: object,
+    ) -> tuple[MingImageDiffusionPipeline, None]:
+        del config, device
+        return loaded_pipeline, None
+
+    def _noop_cache(cache_backend: object, cache_config: object) -> None:
+        del cache_backend, cache_config
+
+    runner = object.__new__(DiffusionModelRunner)
+    runner.vllm_config = None
+    runner.od_config = OmniDiffusionConfig(
+        model="org/model",
+        model_class_name="MingImageDiffusionPipeline",
+        enforce_eager=stages[1].yaml_engine_args["enforce_eager"],
+        diffusion_compile_granularity=stages[1].yaml_engine_args["diffusion_compile_granularity"],
+        diffusion_compile_dynamic=stages[1].yaml_engine_args["diffusion_compile_dynamic"],
+    )
+    runner.device = torch.device("cpu")
+    runner.cache_backend = None
+    runner.offload_backend = None
+
+    monkeypatch.setattr(model_runner_module, "DiffusersPipelineLoader", _FakeLoader)
+    monkeypatch.setattr(model_runner_module, "DeviceMemoryProfiler", _FakeProfiler)
+    monkeypatch.setattr(
+        model_runner_module.current_omni_platform,
+        "init_diffusion_model_runner_runtime",
+        _noop_init_runtime,
+    )
+    monkeypatch.setattr(model_runner_module.current_omni_platform, "supports_torch_inductor", lambda: True)
+    monkeypatch.setattr(model_runner_module, "enable_offload_backend", _noop_offload)
+    monkeypatch.setattr(model_runner_module, "get_cache_backend", _noop_cache)
+    monkeypatch.setattr(model_runner_module.InteractionCoordinator, "build", lambda _p, _c: None)
+
+    DiffusionModelRunner.load_model(runner)
+
+    assert compile_calls == 0
+    assert pipeline._uses_cudagraph_trees is False
+    assert runner.pipeline is pipeline
+
+
+@pytest.mark.parametrize(
+    "model_class_name",
+    ["MingImageDiffusionPipeline", "MingImageLayeredDiffusionPipeline"],
+)
 @pytest.mark.parametrize(
     "root_config",
     [None, {"architectures": ["BailingMM2NativeForConditionalGeneration"], "model_type": "bailingmm_moe_v2_lite"}],
 )
-def test_explicit_pipeline_loads_component_config_without_model_index(monkeypatch, root_config):
+def test_explicit_pipeline_loads_component_config_without_model_index(monkeypatch, model_class_name, root_config):
     transformer_config = {
         "_class_name": "DiffusionTransformer",
         "alignment_padding_mode": "zero_masked",
@@ -397,11 +497,11 @@ def test_explicit_pipeline_loads_component_config_without_model_index(monkeypatc
 
     config = OmniDiffusionConfig(
         model="org/model",
-        model_class_name="MingImageDiffusionPipeline",
+        model_class_name=model_class_name,
     )
     config.enrich_config()
 
-    assert config.model_class_name == "MingImageDiffusionPipeline"
+    assert config.model_class_name == model_class_name
     assert config.tf_model_config.alignment_padding_mode == "zero_masked"
     assert config.tf_model_config.multi_frame_output is False
 

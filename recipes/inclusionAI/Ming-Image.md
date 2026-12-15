@@ -98,11 +98,15 @@ Set `MING_IMAGE_TEST_MODEL` to use a local copy of the pinned checkpoint.
 The prompt (`A clean editorial botanical poster`), revision, seed (`42`),
 resolution (`1024x1024`), guidance scale (`1.0`), and 12 denoising steps
 matched on both platforms. Each median covers three sequential requests after
-one warmup. The H100 NVL baseline ran co-located stages on vLLM 0.32.0
-(`5917730a`); the A3 run used the default two-device `ming_image.yaml` profile
-on the vLLM 0.34.0 stack above.
+one warmup.
 
-| Median | H100 NVL | Ascend A3 |
+> **Comparison caveat:** This table is a cross-platform reference check, not a
+> pure hardware-only delta. The H100 NVL baseline ran co-located stages on a
+> single GPU with vLLM 0.32.0 (`5917730a`) and a compatibility
+> `model_index.json`; the Ascend A3 run used the default two-device
+> `ming_image.yaml` profile on vLLM 0.34.0 with the native checkpoint layout.
+
+| Median | H100 NVL (vLLM 0.32.0, 1x co-located) | Ascend A3 (vLLM 0.34.0, 2-device) |
 | --- | ---: | ---: |
 | Client end-to-end latency (s) | 3.083 | 4.169 |
 | Stage 0 generation (ms) | 85.843 | 116.734 |
