@@ -1293,6 +1293,31 @@ class HunyuanImage3MultiModalProcessor(OmniMultiModalProcessor[HunyuanImage3Proc
         return super()._maybe_apply_prompt_updates(mm_items, mm_res)
 
 
+def _hunyuan_image3_unpack_packed_topk(
+    hidden_states: torch.Tensor,
+    gating_output: torch.Tensor,
+    topk: int,
+    renormalize: bool,
+    num_experts: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Unpack pre-computed ``(topk_weights, topk_indices)`` packed by
+    :class:`HunyuanImage3SparseMoeBlock` into ``gating_output``.
+
+    Used as ``custom_routing_function`` for the underlying ``SharedFusedMoE``,
+    bypassing its bf16 ``topk_softmax`` CUDA op so the routing decision can
+    be made in fp32 (matching the reference implementation).
+
+    Layout of ``gating_output`` (shape ``[num_tokens, top_k * 2]``)::
+
+        [:, :top_k]  -> topk_weights (already softmax'd + renormalized in fp32,
+                                      stored as fp32 for transport)
+        [:, top_k:]  -> topk_indices (cast to fp32 for transport, restored to int32)
+    """
+    topk_weights = gating_output[:, :topk].contiguous()
+    topk_indices = gating_output[:, topk:]
+    return topk_weights.to(torch.float32), topk_indices.to(torch.int32)
+
+
 def _hunyuan_image3_topk(
     hidden_states: torch.Tensor,
     gating_output: torch.Tensor,
@@ -1300,7 +1325,6 @@ def _hunyuan_image3_topk(
     renormalize: bool,
     num_experts: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Select experts in FP32, preserving Hunyuan's rounding of the combine weights."""
     gates = torch.softmax(gating_output, dim=-1, dtype=torch.float32)
     weights, indices = torch.topk(gates, topk, dim=-1)
     weights = weights / weights.sum(dim=-1, keepdim=True).clamp(min=1e-8)
@@ -1328,12 +1352,6 @@ class HunyuanImage3SparseMoeBlock(HunYuanSparseMoeBlock):
     ``top_k=8`` per layer × 32 MoE layers, even a small per-token flip rate
     cascades into divergent expert outputs and KV-cache state, eventually
     flipping the top-1 decoded token.
-
-    This subclass:
-
-    1. Replaces ``self.gate`` with a fp32 ``ReplicatedLinear``.
-    2. Replaces ``self.experts`` with a ``SharedFusedMoE`` whose custom
-       router performs the reference softmax, top-k, and renormalization.
     """
 
     def __init__(
@@ -1379,7 +1397,13 @@ class HunyuanImage3SparseMoeBlock(HunYuanSparseMoeBlock):
             )
 
         vllm_config = get_current_vllm_config()
-        eplb_config = vllm_config.parallel_config.eplb_config
+        parallel = vllm_config.parallel_config
+        self.pack_routing = (
+            parallel.enable_expert_parallel
+            or parallel.data_parallel_size > 1
+            or parallel.prefill_context_parallel_size > 1
+        )
+        eplb_config = parallel.eplb_config
         self.enable_eplb = enable_eplb
         self.n_logical_experts = self.n_routed_experts
         self.n_redundant_experts = eplb_config.num_redundant_experts
@@ -1426,7 +1450,7 @@ class HunyuanImage3SparseMoeBlock(HunYuanSparseMoeBlock):
             prefix=f"{prefix}.experts",
             enable_eplb=self.enable_eplb,
             num_redundant_experts=self.n_redundant_experts,
-            custom_routing_function=_hunyuan_image3_topk,
+            custom_routing_function=_hunyuan_image3_unpack_packed_topk if self.pack_routing else _hunyuan_image3_topk,
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -1439,6 +1463,9 @@ class HunyuanImage3SparseMoeBlock(HunYuanSparseMoeBlock):
         # ``self.gate.weight`` is fp32 (params_dtype=torch.float32), so the
         # ReplicatedLinear matmul runs in fp32 once we cast the input.
         router_logits, _ = self.gate(hidden_states.float())
+        if self.pack_routing:
+            weights, indices = _hunyuan_image3_topk(hidden_states, router_logits, self.top_k, False)
+            router_logits = torch.cat((weights, indices.float()), dim=-1)
 
         # vllm 0.20+ FusedMoE merges shared-experts internally and runs the
         # TP all-reduce inside its forward (we no longer pass
