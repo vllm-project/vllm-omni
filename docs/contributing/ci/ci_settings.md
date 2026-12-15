@@ -105,8 +105,7 @@ Canonical layout (prefer these paths for new changes):
 │   ├── test-ready.yml               # L2
 │   ├── test-merge.yml               # L3
 │   ├── test-nightly.yml             # L4
-│   ├── test-weekly.yml              # L5
-│   └── rebase-pipeline.yml
+│   └── test-weekly.yml              # L5
 ├── npu/
 │   ├── pipeline-npu.yml             # Bootstrap entry (hook upload)
 │   ├── bootstrap-upload-steps.yml   # Bootstrap child steps (upload_pipeline --upload)
