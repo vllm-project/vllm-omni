@@ -100,8 +100,6 @@ class EncoderNPUGraph:
             or torch.npu.is_current_stream_capturing()
         ):
             return 0
-        if self.min_free_bytes and current_omni_platform.get_free_memory(weight.device) < self.min_free_bytes:
-            return 0
         before = self._graph_runners.captures
         for batch, patches in shapes:
             if self._graph_runners.captures >= self.max_graphs:

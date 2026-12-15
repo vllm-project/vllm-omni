@@ -322,6 +322,46 @@ def test_whole_euler_npugraph_matches_eager_and_owns_outputs(
 
 
 @torch.inference_mode()
+def test_ragged_terminal_reuses_only_finished_flow_history(monkeypatch):
+    from types import SimpleNamespace
+
+    from tests.model_executor.models.minicpmo_4_5.test_code2wav_batching import _model
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import PromptFeatures
+
+    model, token2wav = _model()
+    token2wav.flow.npu()
+    token2wav.speech_window = token2wav.speech_window.npu()
+    speech, _, speaker, mel, _ = token2wav._prepare_prompt(None)
+    prompt = PromptFeatures(("test", "test"), speech.npu(), speaker.npu(), mel.npu())
+    adapter = model.backend
+    states = adapter.setup_batch(prompt, 2)
+    items = [
+        SimpleNamespace(tokens=torch.tensor(codes, device="npu"), last_chunk=final)
+        for codes, final in (([10, 11, 12], False), ([20, 21], True))
+    ]
+    decode = adapter._decode_cfm
+    discards = []
+
+    def observe(*args, **kwargs):
+        discards.append((kwargs.get("discard_att_rows"), kwargs.get("discard_history")))
+        return decode(*args, **kwargs)
+
+    with monkeypatch.context() as flags:
+        flags.setattr(adapter, "_decode_cfm", observe)
+        audio, updated = model._decode_rows(items, states, prompt, ragged=True)
+    assert discards == [([False, True], None)]
+    assert updated[1].flow_cache is states[1].flow_cache
+    assert updated[0].flow_cache is not states[0].flow_cache
+    for row, item in enumerate(items):
+        expected, next_states = adapter.decode_batch(
+            item.tokens.unsqueeze(0), prompt, [states[row]], last_chunk=item.last_chunk
+        )
+        torch.testing.assert_close(audio[row], expected[0])
+        if not item.last_chunk:
+            torch.testing.assert_close(updated[row].flow_cache, next_states[0].flow_cache)
+
+
+@torch.inference_mode()
 def test_singleton_terminal_chunk_discards_kv_only_after_last_window(monkeypatch):
     from tests.model_executor.models.minicpmo_4_5.test_code2wav_batching import _FakeToken2Wav
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import PromptFeatures

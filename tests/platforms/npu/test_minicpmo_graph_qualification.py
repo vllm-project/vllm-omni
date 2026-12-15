@@ -27,7 +27,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"np
 
 
 @torch.inference_mode()
-def test_npu_precapture_unmasked_real_free_memory_and_replay():
+def test_npu_precapture_unmasked_real_free_memory_and_replay(monkeypatch):
     from vllm_omni.model_executor.models.minicpmo_4_5.encoder_graph import EncoderNPUGraph
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
         MiniCPMO45OmniForConditionalGeneration,
@@ -66,6 +66,16 @@ def test_npu_precapture_unmasked_real_free_memory_and_replay():
     vision._encoder_graph = EncoderNPUGraph(lambda x, mask: x + 1, max_graphs=2, min_free_bytes=1 << 62)
     worker._capture_auxiliary_graphs()
     assert vision._encoder_graph._graph_runners.captures == 0
+
+    from vllm_omni.platforms import current_omni_platform
+
+    vision._encoder_graph = EncoderNPUGraph(lambda x, mask: x + 1, max_graphs=2)
+    available = Mock(side_effect=[1 << 30, (1 << 30) - 1])
+    monkeypatch.setattr(current_omni_platform, "get_free_memory", available)
+    worker._capture_auxiliary_graphs()
+    assert vision._encoder_graph._graph_runners.captures == 1
+    device = vision.embeddings.patch_embedding.weight.device
+    assert [call.args for call in available.call_args_list] == [(device,), (device,)]
 
 
 def test_prefill_rejects_flash_attention_v3_metadata():
