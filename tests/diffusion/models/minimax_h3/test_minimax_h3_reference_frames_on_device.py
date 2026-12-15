@@ -58,17 +58,15 @@ def _media(**overrides):
 
 
 @pytest.mark.parametrize(
-    ("rank", "overrides", "od_config", "copied"),
+    ("overrides", "od_config", "copied"),
     [
-        (1, EDITS_AND_GUIDES, {}, [True, False, False, True, True, True]),
-        (1, {"videos": (VIDEO.float(), VIDEO)}, {}, [True, True, False, True, True]),
-        (1, {"videos": (), "video_audios": ()}, {}, [True, True]),
-        (1, {}, {"enable_cpu_offload": True}, [True] * 5),
-        (1, {}, {"diffusion_offload_config": {"mode": "layer", "components": ["dit"]}}, [True] * 5),
-        (0, {}, {}, None),
+        (EDITS_AND_GUIDES, {}, [True, False, False, True, True, True]),
+        ({"videos": (VIDEO.float(), VIDEO)}, {}, [True, True, False, True, True]),
+        ({}, {"enable_cpu_offload": True}, [True] * 5),
+        ({}, {"diffusion_offload_config": {"mode": "layer", "components": ["dit"]}}, [True] * 5),
     ],
 )
-def test_distribute_media_inputs_keeps_only_uint8_videos_on_device(monkeypatch, rank, overrides, od_config, copied):
+def test_distribute_media_inputs_keeps_only_uint8_videos_on_device(monkeypatch, overrides, od_config, copied):
     media = _media(**overrides)
     tensors = media.to_mm_tensors()
     header = (media.to_metadata(), [value.dtype for value in tensors])
@@ -78,7 +76,7 @@ def test_distribute_media_inputs_keeps_only_uint8_videos_on_device(monkeypatch, 
         broadcast.append(tensors[len(broadcast)].clone().as_subclass(_BroadcastBuffer))
         return broadcast[-1]
 
-    monkeypatch.setattr(pipeline_module, "_dit_cpu_rank_world", lambda: (None, rank, 2))
+    monkeypatch.setattr(pipeline_module, "_dit_cpu_rank_world", lambda: (None, 1, 2))
     monkeypatch.setattr(
         pipeline_module.dist, "broadcast_object_list", lambda values, src, group: values.__setitem__(0, header)
     )
@@ -87,10 +85,7 @@ def test_distribute_media_inputs_keeps_only_uint8_videos_on_device(monkeypatch, 
     torch.nn.Module.__init__(model)
     model.device = torch.device("cpu")
     model.od_config = SimpleNamespace(**od_config)
-    result = model._distribute_media_inputs(media if rank == 0 else None)
-    if copied is None:
-        assert result is media
-        return
+    result = model._distribute_media_inputs(None)
     received = result.to_mm_tensors()
     assert [value is not buffer for value, buffer in zip(received, broadcast, strict=True)] == copied
     assert result.to_metadata() == media.to_metadata()

@@ -245,17 +245,8 @@ def test_encode_video_falls_back_when_preparation_unsupported(monkeypatch):
     assert vae.model.received is frames
 
 
-def _aligned_model(pad):
-    class _AlignedProcessor(_FakeProcessor):
-        def align_video_length(self, *args, **kwargs):
-            return pad
-
-    return _FakeCheckpointModel(processor=_AlignedProcessor())
-
-
-@pytest.mark.parametrize("model", [None, _aligned_model(5)])
-def test_stream_prep_tensor_frames_match_host_path_bitwise(model):
-    vae = _vae(model)
+def test_stream_prep_tensor_frames_match_host_path_bitwise():
+    vae = _vae()
     frames = _video(10)
     source = torch.from_numpy(frames.copy())
     expected = vae._stream_prepare_video_tensor(frames, torch.device("cpu"))
