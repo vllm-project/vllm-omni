@@ -312,11 +312,17 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.moe_parallel_mode = cfg.get("moe_parallel_mode", "tp")
         if self.moe_parallel_mode not in ("tp", "ep"):
             raise ValueError("Vidu S3 moe_parallel_mode must be 'tp' or 'ep'")
-        if "moe_parallel_mode" in cfg and not variant_str.endswith("-pro"):
-            raise ValueError("Vidu S3 moe_parallel_mode is only supported by Pro")
-        if self.moe_parallel_mode == "ep":
+        if ("moe_parallel_mode" in cfg or "moe_backend" in cfg) and not variant_str.endswith("-pro"):
+            raise ValueError("Vidu S3 MoE configuration is only supported by Pro")
+        default_backend = "mindiesd" if self.moe_parallel_mode == "ep" else "native"
+        self.moe_backend = cfg.get("moe_backend", default_backend)
+        if self.moe_backend not in ("native", "mindiesd"):
+            raise ValueError("Vidu S3 moe_backend must be 'native' or 'mindiesd'")
+        if self.moe_parallel_mode == "ep" and self.moe_backend != "mindiesd":
+            raise ValueError("Vidu S3 EP requires moe_backend='mindiesd'")
+        if self.moe_backend == "mindiesd":
             if backbone_precision not in (None, "bf16"):
-                raise ValueError("MindIE-SD EP requires backbone_precision='bf16'")
+                raise ValueError("MindIE-SD FusedMoE requires backbone_precision='bf16'")
             backbone_precision = "bf16"
         if self.backbone_quant_config is not None:
             from vllm_omni.platforms.npu import is_a5
@@ -345,8 +351,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.task = self.checkpoint.task  # "avatar" | "editing"
         self.variant = self.checkpoint.variant  # "pro" | "mini"
         validate_parallelism(od_config, self.variant)
-        if self.moe_parallel_mode == "ep" and not current_omni_platform.is_npu():
-            raise ValueError("Vidu S3 MindIE-SD EP requires Ascend NPUs")
+        if self.moe_backend == "mindiesd" and not current_omni_platform.is_npu():
+            raise ValueError("Vidu S3 MindIE-SD FusedMoE requires Ascend NPUs")
 
         attn_cfg = od_config.diffusion_attention_config
         if (
@@ -612,6 +618,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                     task=self.task,
                     tp_group=get_world_group().device_group,
                     moe_parallel_mode=self.moe_parallel_mode,
+                    use_mindiesd=self.moe_backend == "mindiesd",
                 )
             if (
                 getattr(self, "expert_int8_weights", False)

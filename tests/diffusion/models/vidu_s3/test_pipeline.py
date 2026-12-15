@@ -371,13 +371,19 @@ def test_pipeline_accepts_supported_parallel_layouts(tmp_path, variant, parallel
 
 
 @pytest.mark.parametrize("variant", ["avatar-pro", "editing-pro"])
-def test_pro_ep_keeps_tp4_attention(tmp_path, monkeypatch, variant):
+@pytest.mark.parametrize(
+    "mode,backend,expected",
+    [("tp", None, False), ("tp", "mindiesd", True), ("ep", None, True), ("ep", "mindiesd", True)],
+)
+def test_pro_moe_keeps_tp4_attention(tmp_path, monkeypatch, variant, mode, backend, expected):
     from types import SimpleNamespace
 
     from vllm_omni.diffusion.models.vidu_s3 import moe_backbone
 
     config = _config_for(tmp_path, variant, DiffusionParallelConfig(tensor_parallel_size=4))
-    config.model_config["moe_parallel_mode"] = "ep"
+    config.model_config["moe_parallel_mode"] = mode
+    if backend is not None:
+        config.model_config["moe_backend"] = backend
     monkeypatch.setattr(pipeline_vidu_s3.current_omni_platform, "is_npu", lambda: True)
     pipeline = ViduS3Pipeline(od_config=config)
     group = object()
@@ -385,10 +391,30 @@ def test_pro_ep_keeps_tp4_attention(tmp_path, monkeypatch, variant):
     monkeypatch.setattr(moe_backbone, "ViduS3MoEBackbone", lambda **kwargs: kwargs)
     kwargs = pipeline.load_backbone()
     assert kwargs["tp_group"] is group
-    assert kwargs["moe_parallel_mode"] == "ep"
+    assert kwargs["moe_parallel_mode"] == mode
+    assert kwargs["use_mindiesd"] is expected
     assert "attention_ulysses" not in kwargs
     assert pipeline.text_encoder_sharded
-    assert pipeline.checkpoint.backbone_precision == "bf16"
+    if expected:
+        assert pipeline.checkpoint.backbone_precision == "bf16"
+
+
+@pytest.mark.parametrize(
+    "variant,settings,error",
+    [
+        ("avatar-mini", {}, "only supported by Pro"),
+        ("avatar-pro", {"moe_backend": "unknown"}, "moe_backend"),
+        ("avatar-pro", {"moe_parallel_mode": "ep", "moe_backend": "native"}, "EP requires"),
+        ("editing-pro", {"backbone_precision": "w4a8"}, "requires backbone_precision"),
+        ("avatar-pro", {}, "requires Ascend"),
+    ],
+)
+def test_pro_moe_rejects_incompatible_backend(tmp_path, monkeypatch, variant, settings, error):
+    config = _config_for(tmp_path, variant, DiffusionParallelConfig(tensor_parallel_size=4))
+    config.model_config.update({"moe_backend": "mindiesd", **settings})
+    monkeypatch.setattr(pipeline_vidu_s3.current_omni_platform, "is_npu", lambda: False)
+    with pytest.raises(ValueError, match=error):
+        ViduS3Pipeline(od_config=config)
 
 
 @pytest.mark.parametrize(
@@ -1512,6 +1538,7 @@ def test_vidu_s3_lazy_loaders_propagate_diffusion_config(tmp_path, monkeypatch):
     pipe.load_refiner()
     pipe.variant = "pro"
     pipe.moe_parallel_mode = "tp"
+    pipe.moe_backend = "native"
     pipe.load_backbone()
     assert seen == [od_config, od_config, od_config]
 
