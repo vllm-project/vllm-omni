@@ -57,13 +57,9 @@ def _collective_worker(rank, rendezvous, backend):
 
         class VisualCodec:
             fail = False
-            device_prep = True
 
             def is_distributed_enabled(self):
                 return True
-
-            def prepares_video_on_device(self):
-                return self.device_prep
 
             def collective(self):
                 value = torch.ones(1, device=device)
@@ -180,9 +176,6 @@ def _collective_worker(rank, rendezvous, backend):
             model._prepare_local_conditioning({"prompt": ""}, sampling)
         model.video_vae.fail = False
         assert model._encode_local_media(media).visual_condition_shapes == ((1, 2, 2), (1, 2, 2))
-        model.video_vae.device_prep = False
-        model._encode_local_media(media)
-        assert isinstance(model.video_vae.received, np.ndarray)
     finally:
         dist.destroy_process_group()
 

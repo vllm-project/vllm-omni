@@ -32,14 +32,8 @@ class _BroadcastBuffer(torch.Tensor):
 
 
 class _VideoVAE:
-    def __init__(self, prepares_on_device=True):
-        self.prepares_on_device = prepares_on_device
-        self.queries = 0
+    def __init__(self):
         self.received = []
-
-    def prepares_video_on_device(self):
-        self.queries += 1
-        return self.prepares_on_device
 
     def encode_video(self, frames):
         self.received.append(frames)
@@ -63,16 +57,15 @@ def _media(**overrides):
 
 
 @pytest.mark.parametrize(
-    ("rank", "prepares", "overrides", "copied"),
+    ("rank", "overrides", "copied"),
     [
-        (1, True, EDITS_AND_GUIDES, [True, False, False, True, True, True]),
-        (1, True, {"videos": (VIDEO.float(), VIDEO)}, [True, True, False, True, True]),
-        (1, False, {}, [True] * 5),
-        (1, True, {"videos": (), "video_audios": ()}, [True, True]),
-        (0, True, {}, None),
+        (1, EDITS_AND_GUIDES, [True, False, False, True, True, True]),
+        (1, {"videos": (VIDEO.float(), VIDEO)}, [True, True, False, True, True]),
+        (1, {"videos": (), "video_audios": ()}, [True, True]),
+        (0, {}, None),
     ],
 )
-def test_distribute_media_inputs_keeps_only_uint8_videos_on_device(monkeypatch, rank, prepares, overrides, copied):
+def test_distribute_media_inputs_keeps_only_uint8_videos_on_device(monkeypatch, rank, overrides, copied):
     media = _media(**overrides)
     tensors = media.to_mm_tensors()
     header = (media.to_metadata(), [value.dtype for value in tensors])
@@ -90,9 +83,7 @@ def test_distribute_media_inputs_keeps_only_uint8_videos_on_device(monkeypatch, 
     model = object.__new__(pipeline_module.MiniMaxH3Pipeline)
     torch.nn.Module.__init__(model)
     model.device = torch.device("cpu")
-    model.video_vae = _VideoVAE(prepares)
     result = model._distribute_media_inputs(media if rank == 0 else None)
-    assert model.video_vae.queries == (rank != 0 and bool(media.videos))
     if copied is None:
         assert result is media
         return
