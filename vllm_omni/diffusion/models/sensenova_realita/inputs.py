@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-# Ported verbatim from OpenSenseNova/SenseNova-Realita (Apache-2.0) at a1441c2c15a4f2fae312bacb2f58ed23d1605ebc:
+# Ported from OpenSenseNova/SenseNova-Realita (Apache-2.0) at a1441c2c15a4f2fae312bacb2f58ed23d1605ebc:
 # the segment schedule and audio reader of sensenova_realita/data.py, and sensenova_realita/models/reference_image.py.
 from __future__ import annotations
 
@@ -21,9 +21,7 @@ MAX_ASPECT_RATIO = 4.0
 PAD_COLOR = (0, 0, 0)
 
 
-def build_segment_schedule(
-    segment_ends: list[int], source_fps: float
-) -> tuple[list[int], list[int], int]:
+def build_segment_schedule(segment_ends: list[int], source_fps: float) -> tuple[list[int], list[int], int]:
     if not math.isfinite(source_fps) or source_fps <= 0:
         raise ValueError("source fps must be finite and positive")
     if not segment_ends:
@@ -34,10 +32,7 @@ def build_segment_schedule(
     previous_end = -1
     for index, end in enumerate(segment_ends):
         if type(end) is not int or end <= previous_end:
-            raise ValueError(
-                f"segment {index} end_frame must be an integer greater than "
-                f"{previous_end}"
-            )
+            raise ValueError(f"segment {index} end_frame must be an integer greater than {previous_end}")
         start = previous_end + 1
         available = math.floor((end - start + 1) * FPS / source_fps)
         tail = TAIL_FRAMES if index == len(segment_ends) - 1 else 0
@@ -112,40 +107,24 @@ def _pad_extreme_aspect(image: Image.Image) -> Image.Image:
     )
 
 
-def _match_canvas(
-    width: int, height: int, target_width: int, target_height: int
-) -> tuple[int, int]:
+def _match_canvas(width: int, height: int, target_width: int, target_height: int) -> tuple[int, int]:
     _positive(width, height)
     _positive(target_width, target_height)
     scale = min(1.0, math.sqrt((target_width * target_height) / (width * height)))
-    resized_height = max(
-        CANVAS_MULTIPLE, round(height * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE
-    )
-    resized_width = max(
-        CANVAS_MULTIPLE, round(width * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE
-    )
+    resized_height = max(CANVAS_MULTIPLE, round(height * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+    resized_width = max(CANVAS_MULTIPLE, round(width * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
     if resized_width > MAX_ASPECT_RATIO * resized_height:
-        resized_height = (
-            math.ceil(resized_width / MAX_ASPECT_RATIO / CANVAS_MULTIPLE)
-            * CANVAS_MULTIPLE
-        )
+        resized_height = math.ceil(resized_width / MAX_ASPECT_RATIO / CANVAS_MULTIPLE) * CANVAS_MULTIPLE
     elif resized_height > MAX_ASPECT_RATIO * resized_width:
-        resized_width = (
-            math.ceil(resized_height / MAX_ASPECT_RATIO / CANVAS_MULTIPLE)
-            * CANVAS_MULTIPLE
-        )
+        resized_width = math.ceil(resized_height / MAX_ASPECT_RATIO / CANVAS_MULTIPLE) * CANVAS_MULTIPLE
     return resized_width, resized_height
 
 
-def prepare_reference_image(
-    image: Image.Image, target_width: int, target_height: int
-) -> Image.Image:
+def prepare_reference_image(image: Image.Image, target_width: int, target_height: int) -> Image.Image:
     """Apply the sole public resize policy: aspect-safe ``match``."""
     image = ImageOps.exif_transpose(image).convert("RGB")
     image = _pad_extreme_aspect(image)
-    width, height = _match_canvas(
-        image.width, image.height, target_width, target_height
-    )
+    width, height = _match_canvas(image.width, image.height, target_width, target_height)
     if image.size == (width, height):
         return image
     scale = min(width / image.width, height / image.height)
@@ -153,7 +132,5 @@ def prepare_reference_image(
     resized_height = min(height, max(1, round(image.height * scale)))
     resized = image.resize((resized_width, resized_height), Image.Resampling.LANCZOS)
     canvas = Image.new("RGB", (width, height), PAD_COLOR)
-    canvas.paste(
-        resized, ((width - resized_width) // 2, (height - resized_height) // 2)
-    )
+    canvas.paste(resized, ((width - resized_width) // 2, (height - resized_height) // 2))
     return canvas

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-# Ported verbatim from OpenSenseNova/SenseNova-Realita (Apache-2.0) at a1441c2c15a4f2fae312bacb2f58ed23d1605ebc,
-# sensenova_realita/streaming.py; only the imports differ.
+# Ported from OpenSenseNova/SenseNova-Realita (Apache-2.0) at a1441c2c15a4f2fae312bacb2f58ed23d1605ebc,
+# sensenova_realita/streaming.py; only the imports and formatting differ.
 from __future__ import annotations
 
 import math
@@ -9,7 +9,6 @@ from dataclasses import dataclass
 
 import torch
 
-from vllm_omni.diffusion.models.sensenova_realita.policy import AttentionConfig
 from vllm_omni.diffusion.models.sensenova_realita.packing import (
     AUDIO_CHANNELS,
     AUDIO_TAG,
@@ -19,6 +18,7 @@ from vllm_omni.diffusion.models.sensenova_realita.packing import (
     frame_position_grid,
     temporal_position_grid,
 )
+from vllm_omni.diffusion.models.sensenova_realita.policy import AttentionConfig
 
 CacheKey = tuple[str, int]
 GLOBAL_KEY: CacheKey = ("global", -1)
@@ -39,11 +39,7 @@ def audio_chunk_key(index: int) -> CacheKey:
 
 def _ceil_boundary(value: float) -> int:
     nearest = round(value)
-    return (
-        nearest
-        if math.isclose(value, nearest, rel_tol=0.0, abs_tol=1e-9)
-        else math.ceil(value)
-    )
+    return nearest if math.isclose(value, nearest, rel_tol=0.0, abs_tol=1e-9) else math.ceil(value)
 
 
 def build_chunk_specs(
@@ -103,22 +99,16 @@ class StreamingPlan:
             raise ValueError("motion segments must be unique, sorted, and start at 0")
         if len(starts) != len(self.prompt_position_ids):
             raise ValueError("one prompt is required per motion segment")
-        max_sinks = max(
-            len(self.segment_sink_indices(index)) for index in range(len(starts))
-        )
+        max_sinks = max(len(self.segment_sink_indices(index)) for index in range(len(starts)))
         required = max_sinks + self.policy.audio_latest_chunk_num - 1
         if self.policy.media_rope_max_chunk_offset < required:
             raise ValueError(
-                "media_rope_max_chunk_offset="
-                f"{self.policy.media_rope_max_chunk_offset} "
-                f"must be at least {required}"
+                f"media_rope_max_chunk_offset={self.policy.media_rope_max_chunk_offset} must be at least {required}"
             )
 
     @property
     def rows_per_frame(self) -> int:
-        return (self.latent_height // self.patch_size[1]) * (
-            self.latent_width // self.patch_size[2]
-        )
+        return (self.latent_height // self.patch_size[1]) * (self.latent_width // self.patch_size[2])
 
     @property
     def num_chunks(self) -> int:
@@ -127,17 +117,10 @@ class StreamingPlan:
     def segment_index(self, chunk_index: int) -> int:
         if not 0 <= chunk_index < self.num_chunks:
             raise IndexError(f"invalid chunk {chunk_index}")
-        return int(
-            torch.searchsorted(
-                self.segment_starts, torch.tensor(chunk_index), right=True
-            ).item()
-            - 1
-        )
+        return int(torch.searchsorted(self.segment_starts, torch.tensor(chunk_index), right=True).item() - 1)
 
     def chunk_slices(self, chunk_index: int) -> tuple[slice, slice]:
-        frame_start, frame_end, audio_start, audio_end = map(
-            int, self.chunk_specs[chunk_index].tolist()
-        )
+        frame_start, frame_end, audio_start, audio_end = map(int, self.chunk_specs[chunk_index].tolist())
         return (
             slice(frame_start * self.rows_per_frame, frame_end * self.rows_per_frame),
             slice(audio_start, audio_end),
@@ -245,11 +228,7 @@ class StreamingPlan:
         count = self.policy.sink_chunk_num
         start = int(self.segment_starts[segment])
         if segment == 0:
-            end = (
-                int(self.segment_starts[1])
-                if self.segment_starts.numel() > 1
-                else self.num_chunks
-            )
+            end = int(self.segment_starts[1]) if self.segment_starts.numel() > 1 else self.num_chunks
             return tuple(range(min(count, end)))
         return tuple(range(start - count, start))
 
@@ -260,13 +239,9 @@ class StreamingPlan:
         origin = sinks[0] if sinks else segment_start
         return sinks, origin, current - origin
 
-    def chunk_position_ids(
-        self, chunk: int, current: int, *, audio_only: bool = False
-    ) -> torch.Tensor:
+    def chunk_position_ids(self, chunk: int, current: int, *, audio_only: bool = False) -> torch.Tensor:
         if not 0 <= chunk <= current < self.num_chunks:
-            raise ValueError(
-                f"invalid rolling chunks: chunk={chunk}, current={current}"
-            )
+            raise ValueError(f"invalid rolling chunks: chunk={chunk}, current={current}")
         key = audio_chunk_key(chunk) if audio_only else chunk_key(chunk)
         positions = self.entry_position_ids(key)
         sinks, origin, current_local = self._rope_window(current)
@@ -277,9 +252,7 @@ class StreamingPlan:
             shift = segment_shift
         else:
             max_slot_chunk = origin + self.policy.media_rope_max_chunk_offset
-            max_time = (
-                self.entry_position_ids(chunk_key(max_slot_chunk))[0, 0] + segment_shift
-            )
+            max_time = self.entry_position_ids(chunk_key(max_slot_chunk))[0, 0] + segment_shift
             current_time = self.entry_position_ids(chunk_key(current))[0, 0]
             shift = max_time - current_time
         if not bool(shift):
@@ -288,26 +261,18 @@ class StreamingPlan:
         shifted[:, 0] += shift
         return shifted
 
-    def prefix_position_ids(
-        self, keys: tuple[CacheKey, ...], current: int
-    ) -> torch.Tensor:
+    def prefix_position_ids(self, keys: tuple[CacheKey, ...], current: int) -> torch.Tensor:
         positions = [
             self.chunk_position_ids(index, current, audio_only=kind == "audio_chunk")
             if kind in {"chunk", "audio_chunk"}
             else self.entry_position_ids((kind, index))
             for kind, index in keys
         ]
-        return (
-            torch.cat(positions)
-            if positions
-            else self.global_position_ids.new_empty((0, 3))
-        )
+        return torch.cat(positions) if positions else self.global_position_ids.new_empty((0, 3))
 
     def clean_history_indices(self, chunk: int) -> tuple[int, ...]:
         segment = self.segment_index(chunk)
-        history = {
-            index for index in self.segment_sink_indices(segment) if index < chunk
-        }
+        history = {index for index in self.segment_sink_indices(segment) if index < chunk}
         history.update(range(max(0, chunk - self.policy.latest_chunk_num + 1), chunk))
         return tuple(sorted(history))
 
@@ -317,11 +282,7 @@ class StreamingPlan:
 
     def _history_keys(self, chunk: int, segment: int) -> tuple[CacheKey, ...]:
         if chunk == int(self.segment_starts[segment]):
-            return tuple(
-                chunk_key(index)
-                for index in self.segment_sink_indices(segment)
-                if index < chunk
-            )
+            return tuple(chunk_key(index) for index in self.segment_sink_indices(segment) if index < chunk)
         full = set(self.clean_history_indices(chunk))
         return tuple(
             chunk_key(index) if index in full else audio_chunk_key(index)
@@ -332,11 +293,7 @@ class StreamingPlan:
         history = set(self.clean_history_indices(next_chunk))
         segment = self.segment_index(next_chunk)
         if segment + 1 < self.segment_starts.numel():
-            history.update(
-                index
-                for index in self.segment_sink_indices(segment + 1)
-                if index < next_chunk
-            )
+            history.update(index for index in self.segment_sink_indices(segment + 1) if index < next_chunk)
         return tuple(sorted(history))
 
     def clean_prefix_keys(self, chunk: int) -> tuple[CacheKey, ...]:
@@ -344,11 +301,7 @@ class StreamingPlan:
 
     def noisy_prefix_keys(self, chunk: int) -> tuple[CacheKey, ...]:
         segment = self.segment_index(chunk)
-        return (
-            self.fixed_keys()
-            + (prompt_key(segment),)
-            + self._history_keys(chunk, segment)
-        )
+        return self.fixed_keys() + (prompt_key(segment),) + self._history_keys(chunk, segment)
 
 
 def build_streaming_plan(
@@ -388,9 +341,7 @@ def build_streaming_plan(
     if any(start < policy.sink_chunk_num for start in segment_starts[1:]):
         raise ValueError("each prompt switch must fit the sink window")
 
-    frame_grid, width_grid = frame_position_grid(
-        latent_height, latent_width, patch_h, patch_w
-    )
+    frame_grid, width_grid = frame_position_grid(latent_height, latent_width, patch_h, patch_w)
     global_tags = text_token_tags[0].long().cpu()
     global_count = global_tags.numel()
     global_positions = torch.zeros(global_count, 3, dtype=torch.float64)
@@ -416,15 +367,9 @@ def build_streaming_plan(
     audio_rows = num_reference_audio_latents * AUDIO_CHANNELS
     if audio_rows:
         positions = torch.zeros(audio_rows, 3, dtype=torch.float64)
-        times = (
-            global_count
-            + len(references)
-            + torch.arange(num_reference_audio_latents, dtype=torch.float64)
-        )
+        times = global_count + len(references) + torch.arange(num_reference_audio_latents, dtype=torch.float64)
         positions[:, 0] = times.repeat(AUDIO_CHANNELS)
-        positions[:, 2] = width_grid[[0, -1]].repeat_interleave(
-            num_reference_audio_latents
-        )
+        positions[:, 2] = width_grid[[0, -1]].repeat_interleave(num_reference_audio_latents)
         reference_positions.append(positions)
         reference_tags.append(torch.full((audio_rows,), AUDIO_TAG, dtype=torch.long))
 
@@ -455,17 +400,13 @@ def build_streaming_plan(
             3,
             dtype=torch.float64,
         )
-        video_positions[:, 0] = frame_times[frame_start:frame_end].repeat_interleave(
-            frame_grid.shape[0]
-        )
+        video_positions[:, 0] = frame_times[frame_start:frame_end].repeat_interleave(frame_grid.shape[0])
         video_positions[:, 1:] = frame_grid.repeat(frame_end - frame_start, 1)
         audio_count = audio_end - audio_start
-        audio_positions = torch.zeros(
-            AUDIO_CHANNELS * audio_count, 3, dtype=torch.float64
+        audio_positions = torch.zeros(AUDIO_CHANNELS * audio_count, 3, dtype=torch.float64)
+        audio_positions[:, 0] = (media_origin + torch.arange(audio_start, audio_end, dtype=torch.float64)).repeat(
+            AUDIO_CHANNELS
         )
-        audio_positions[:, 0] = (
-            media_origin + torch.arange(audio_start, audio_end, dtype=torch.float64)
-        ).repeat(AUDIO_CHANNELS)
         audio_positions[:, 2] = width_grid[[0, -1]].repeat_interleave(audio_count)
         target_positions.extend((video_positions, audio_positions))
         target_tags.extend(

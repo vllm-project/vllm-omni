@@ -319,7 +319,13 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
         reference_noise = []
         for reference in prepared.references:
             noise = torch.randn(
-                (1, VIDEO_LATENT_CHANNELS, reference.num_latent_frames, reference.latent_height, reference.latent_width),
+                (
+                    1,
+                    VIDEO_LATENT_CHANNELS,
+                    reference.num_latent_frames,
+                    reference.latent_height,
+                    reference.latent_width,
+                ),
                 generator=generator,
                 device=self.device,
             )

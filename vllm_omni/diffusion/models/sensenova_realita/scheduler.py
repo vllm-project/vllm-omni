@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-# Ported verbatim from OpenSenseNova/SenseNova-Realita (Apache-2.0) at a1441c2c15a4f2fae312bacb2f58ed23d1605ebc,
+# Ported from OpenSenseNova/SenseNova-Realita (Apache-2.0) at a1441c2c15a4f2fae312bacb2f58ed23d1605ebc,
 # sensenova_realita/scheduler.py.
 from dataclasses import dataclass
 
@@ -43,9 +43,7 @@ class RenoiseScheduler:
     video_shift: float = 5.0
     audio_shift: float = 3.0
 
-    def set_timesteps(
-        self, num_model_evals: int, device: torch.device | str | int
-    ) -> "RenoiseScheduler":
+    def set_timesteps(self, num_model_evals: int, device: torch.device | str | int) -> "RenoiseScheduler":
         if num_model_evals < 1:
             raise ValueError("num_model_evals must be positive")
         base = torch.linspace(1.0, 0.0, num_model_evals + 1, device=device)
@@ -80,9 +78,7 @@ class RenoiseScheduler:
         def mix(x: torch.Tensor, n: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
             dtype = torch.promote_types(x.dtype, torch.float32)
             scale = s.to(x.device, dtype).reshape((-1,) + (1,) * (x.ndim - 1))
-            return ((1 - scale) * x.to(dtype) + scale * n.to(x.device, dtype)).to(
-                x.dtype
-            )
+            return ((1 - scale) * x.to(dtype) + scale * n.to(x.device, dtype)).to(x.dtype)
 
         return H3State(
             video=mix(clean.video, noise.video, target.video),

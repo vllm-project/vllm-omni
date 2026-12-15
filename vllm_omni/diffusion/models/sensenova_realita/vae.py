@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-# Ported verbatim from OpenSenseNova/SenseNova-Realita (Apache-2.0) at a1441c2c15a4f2fae312bacb2f58ed23d1605ebc,
+# Ported from OpenSenseNova/SenseNova-Realita (Apache-2.0) at a1441c2c15a4f2fae312bacb2f58ed23d1605ebc,
 # sensenova_realita/models/vae.py; the imports differ, the VAEs load from a local directory only, and the
 # RefA2VA reference-audio encoder is omitted.
 from __future__ import annotations
@@ -44,15 +44,9 @@ class VAEHandler:
         latent_height: int,
         latent_width: int,
     ) -> torch.Tensor:
-        latents = unpatchify_video_tokens(
-            rows, num_latent_frames, latent_height, latent_width
-        )
-        mean = torch.tensor(self.vae.config.latents_mean, device=rows.device).view(
-            1, -1, 1, 1, 1
-        )
-        std = torch.tensor(self.vae.config.latents_std, device=rows.device).view(
-            1, -1, 1, 1, 1
-        )
+        latents = unpatchify_video_tokens(rows, num_latent_frames, latent_height, latent_width)
+        mean = torch.tensor(self.vae.config.latents_mean, device=rows.device).view(1, -1, 1, 1, 1)
+        std = torch.tensor(self.vae.config.latents_std, device=rows.device).view(1, -1, 1, 1, 1)
         return latents * std + mean
 
     @staticmethod
@@ -61,30 +55,22 @@ class VAEHandler:
         std = torch.tensor(PIXEL_STD, device=video.device).view(1, -1, 1, 1, 1)
         return (video.float() * std + mean).clamp(0, 1)
 
-    def audio_latents_from_rows(
-        self, rows: torch.Tensor, num_audio_latents: int
-    ) -> torch.Tensor:
+    def audio_latents_from_rows(self, rows: torch.Tensor, num_audio_latents: int) -> torch.Tensor:
         if rows.ndim != 3 or rows.shape[:2] != (1, 2 * num_audio_latents):
             raise ValueError(f"audio rows must be [1,2*T,C], got {tuple(rows.shape)}")
         latents = unpack_audio_tokens(rows[0], num_audio_latents)
-        mean = torch.tensor(
-            self.audio_vae.config.latents_mean, device=rows.device
-        ).view(1, -1, 1)
-        std = torch.tensor(self.audio_vae.config.latents_std, device=rows.device).view(
-            1, -1, 1
-        )
+        mean = torch.tensor(self.audio_vae.config.latents_mean, device=rows.device).view(1, -1, 1)
+        std = torch.tensor(self.audio_vae.config.latents_std, device=rows.device).view(1, -1, 1)
         return latents * std + mean
 
     def decode_audio_latents(self, latents: torch.Tensor) -> torch.Tensor:
         audio = self.audio_vae.decode(latents, return_dict=False)[0]
         return audio.float().permute(1, 0, 2)
 
-    def create_audio_decoder(self, num_audio_latents: int) -> "AudioDecoder":
+    def create_audio_decoder(self, num_audio_latents: int) -> AudioDecoder:
         return AudioDecoder(self, num_audio_latents=num_audio_latents)
 
-    def create_video_decoder(
-        self, geometry: torch.Tensor, num_frames: int
-    ) -> "VideoDecoder":
+    def create_video_decoder(self, geometry: torch.Tensor, num_frames: int) -> VideoDecoder:
         return VideoDecoder(self, geometry, num_frames=num_frames)
 
 
@@ -93,17 +79,13 @@ class CausalAudioEncoder:
 
     def __init__(self, audio_vae, waveform: torch.Tensor):
         if waveform.ndim != 3 or waveform.shape[:2] != (2, 1):
-            raise ValueError(
-                f"audio waveform must be [2,1,S], got {tuple(waveform.shape)}"
-            )
+            raise ValueError(f"audio waveform must be [2,1,S], got {tuple(waveform.shape)}")
         self.audio_vae = audio_vae
         self.waveform = waveform
         sample_rate = int(audio_vae.config.sampling_rate)
         if sample_rate <= 0 or audio_vae.hop_length <= 0:
             raise ValueError("audio VAE sample rate and hop length must be positive")
-        self.max_window_latents = (
-            self.MAX_WINDOW_SECONDS * sample_rate // audio_vae.hop_length
-        )
+        self.max_window_latents = self.MAX_WINDOW_SECONDS * sample_rate // audio_vae.hop_length
         self.committed_latents = 0
 
     @torch.no_grad()
@@ -117,9 +99,7 @@ class CausalAudioEncoder:
         sample_end = audio_end * self.audio_vae.hop_length
         if sample_end > self.waveform.shape[-1]:
             raise ValueError("audio prefix exceeds normalized waveform")
-        posterior = self.audio_vae.encode(
-            self.waveform[..., sample_start:sample_end], return_dict=False
-        )[0]
+        posterior = self.audio_vae.encode(self.waveform[..., sample_start:sample_end], return_dict=False)[0]
         latents = posterior.mode().float()
         mean = torch.tensor(
             self.audio_vae.config.latents_mean,
@@ -230,11 +210,7 @@ class AudioDecoder:
         if length < 1 or self._received + length > self.num_audio_latents:
             raise ValueError("invalid audio chunk length")
         latents = self.handler.audio_latents_from_rows(rows, length)
-        self._latents = (
-            latents
-            if self._latents is None
-            else torch.cat((self._latents, latents), dim=-1)
-        )
+        self._latents = latents if self._latents is None else torch.cat((self._latents, latents), dim=-1)
         self._received += length
         stable_end = max(0, self._received - self.context_latents)
         return [] if stable_end <= self._emitted else [self._decode_until(stable_end)]
@@ -250,9 +226,7 @@ class AudioDecoder:
 
 
 class VideoDecoder:
-    def __init__(
-        self, handler: VAEHandler, geometry: torch.Tensor, *, num_frames: int
-    ) -> None:
+    def __init__(self, handler: VAEHandler, geometry: torch.Tensor, *, num_frames: int) -> None:
         nlf, self.latent_height, self.latent_width, _ = map(int, geometry.tolist())
         if nlf < 7:
             raise ValueError("streaming video decode requires at least 7 latents")
@@ -266,9 +240,7 @@ class VideoDecoder:
         self.emitted_frames = 0
 
     def _decode_window(self, rows: torch.Tensor) -> torch.Tensor:
-        latents = self.handler.video_latents_from_rows(
-            rows, 7, self.latent_height, self.latent_width
-        )
+        latents = self.handler.video_latents_from_rows(rows, 7, self.latent_height, self.latent_width)
         vae = self.handler.vae
         parameter = next(vae.parameters())
         with torch.autocast(device_type="cuda", dtype=torch.float16):
@@ -293,9 +265,7 @@ class VideoDecoder:
             primary = decoded[:, :, 3:20]
             tail = decoded[:, :, 23:28]
             if self.pending_overlap is not None:
-                primary = self.handler.vae._blend(
-                    self.pending_overlap, primary, 5, dim=-3
-                )
+                primary = self.handler.vae._blend(self.pending_overlap, primary, 5, dim=-3)
             outputs.append(self.handler.postprocess_video(primary))
             self.pending_overlap = tail
             self.rows = self.rows[:, stride_rows:]
@@ -314,8 +284,6 @@ class VideoDecoder:
         tail = self.handler.postprocess_video(self.pending_overlap)
         self.emitted_frames += tail.shape[2]
         if self.emitted_frames != self.num_frames:
-            raise RuntimeError(
-                f"emitted {self.emitted_frames} frames, expected {self.num_frames}"
-            )
+            raise RuntimeError(f"emitted {self.emitted_frames} frames, expected {self.num_frames}")
         self.pending_overlap = None
         return tail

@@ -71,8 +71,11 @@ def test_matches_official_plan():
     official_config = pytest.importorskip("sensenova_realita.config")
     official_packing = pytest.importorskip("sensenova_realita.packing")
     ours = _plan()
-    theirs = _plan(official_streaming.build_streaming_plan, official_config.AttentionConfig(),
-                   official_packing.ImageReferenceGeometry)
+    theirs = _plan(
+        official_streaming.build_streaming_plan,
+        official_config.AttentionConfig(),
+        official_packing.ImageReferenceGeometry,
+    )
     for chunk in range(ours.num_chunks):
         assert ours.noisy_prefix_keys(chunk) == theirs.noisy_prefix_keys(chunk)
         assert ours.clean_prefix_keys(chunk) == theirs.clean_prefix_keys(chunk)

@@ -13,8 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Ported verbatim from OpenSenseNova/SenseNova-Realita (Apache-2.0) at a1441c2c15a4f2fae312bacb2f58ed23d1605ebc,
-# sensenova_realita/packing.py; only the imports differ.
+# Ported from OpenSenseNova/SenseNova-Realita (Apache-2.0) at a1441c2c15a4f2fae312bacb2f58ed23d1605ebc,
+# sensenova_realita/packing.py; only the imports and formatting differ.
 
 from __future__ import annotations
 
@@ -59,12 +59,7 @@ class ImageReferenceGeometry:
 
     def num_video_rows(self, patch_size: tuple[int, int, int]) -> int:
         patch_t, patch_h, patch_w = patch_size
-        return (
-            self.num_latent_frames
-            // patch_t
-            * (self.latent_height // patch_h)
-            * (self.latent_width // patch_w)
-        )
+        return self.num_latent_frames // patch_t * (self.latent_height // patch_h) * (self.latent_width // patch_w)
 
 
 def video_latent_num_frames(num_frames: int) -> int:
@@ -77,15 +72,11 @@ def audio_latent_num_frames(num_frames: int) -> int:
     return int(round(num_frames / FPS * AUDIO_LATENTS_PER_SECOND))
 
 
-def patchify_video_latents(
-    latents: torch.Tensor, patch_size: tuple[int, int, int] = (1, 2, 2)
-) -> torch.Tensor:
+def patchify_video_latents(latents: torch.Tensor, patch_size: tuple[int, int, int] = (1, 2, 2)) -> torch.Tensor:
     patch_t, patch_h, patch_w = patch_size
     batch, channels, frames, height, width = latents.shape
     if frames % patch_t or height % patch_h or width % patch_w:
-        raise ValueError(
-            f"latent shape {tuple(latents.shape)} is not divisible by {patch_size}"
-        )
+        raise ValueError(f"latent shape {tuple(latents.shape)} is not divisible by {patch_size}")
     latents = latents.reshape(
         batch,
         channels,
@@ -120,9 +111,7 @@ def unpatchify_video_tokens(
         patch_w,
     )
     rows = rows.permute(0, 4, 1, 5, 2, 6, 3, 7)
-    return rows.reshape(
-        -1, channels, num_latent_frames, latent_height, latent_width
-    ).contiguous()
+    return rows.reshape(-1, channels, num_latent_frames, latent_height, latent_width).contiguous()
 
 
 def unpack_audio_tokens(rows: torch.Tensor, num_audio_latents: int) -> torch.Tensor:
@@ -140,15 +129,12 @@ def spatial_position_grid(dim: int, patch: int, sqrt_area: float) -> torch.Tenso
 def temporal_position_grid(num_latent_frames: int, origin: float) -> torch.Tensor:
     spans = torch.tensor(
         [
-            _ROPE_FRAME_RESCALE
-            * _ROPE_FRAMES_PER_LATENT[index % len(_ROPE_FRAMES_PER_LATENT)]
+            _ROPE_FRAME_RESCALE * _ROPE_FRAMES_PER_LATENT[index % len(_ROPE_FRAMES_PER_LATENT)]
             for index in range(num_latent_frames)
         ],
         dtype=torch.float64,
     )
-    return origin + torch.cat(
-        [torch.zeros(1, dtype=torch.float64), spans[:-1].cumsum(0)]
-    )
+    return origin + torch.cat([torch.zeros(1, dtype=torch.float64), spans[:-1].cumsum(0)])
 
 
 def frame_position_grid(
@@ -169,19 +155,11 @@ def build_row_timesteps(
     condition_video_timestep: float = 0.999,
     condition_audio_timestep: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    row_timesteps = torch.full(
-        (layout.sequence_length,), video_timestep, dtype=torch.float32
-    )
-    row_timesteps[layout.video_indices[: layout.num_condition_video_rows]] = (
-        condition_video_timestep
-    )
-    row_timesteps[layout.audio_indices[layout.num_condition_audio_rows :]] = (
-        audio_timestep
-    )
+    row_timesteps = torch.full((layout.sequence_length,), video_timestep, dtype=torch.float32)
+    row_timesteps[layout.video_indices[: layout.num_condition_video_rows]] = condition_video_timestep
+    row_timesteps[layout.audio_indices[layout.num_condition_audio_rows :]] = audio_timestep
     if layout.num_condition_audio_rows:
-        row_timesteps[layout.audio_indices[: layout.num_condition_audio_rows]] = (
-            condition_audio_timestep
-        )
+        row_timesteps[layout.audio_indices[: layout.num_condition_audio_rows]] = condition_audio_timestep
     return torch.unique(row_timesteps, sorted=True, return_inverse=True)
 
 

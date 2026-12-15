@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-# Ported verbatim from OpenSenseNova/SenseNova-Realita (Apache-2.0) at a1441c2c15a4f2fae312bacb2f58ed23d1605ebc,
-# sensenova_realita/models/kv_cache.py; only the imports differ.
+# Ported from OpenSenseNova/SenseNova-Realita (Apache-2.0) at a1441c2c15a4f2fae312bacb2f58ed23d1605ebc,
+# sensenova_realita/models/kv_cache.py; only the imports and formatting differ.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
@@ -22,22 +22,20 @@ class KVCache:
     Run attention calls sequentially.
     """
 
-    def __init__(self, *, num_blocks: int, plan: "StreamingPlan") -> None:
+    def __init__(self, *, num_blocks: int, plan: StreamingPlan) -> None:
         self.plan = plan
         self.num_blocks = num_blocks
-        self._buffers: list[dict["CacheKey", tuple[torch.Tensor, torch.Tensor]]] = [
-            {} for _ in range(num_blocks)
-        ]
-        self._prefix_keys: tuple["CacheKey", ...] = ()
-        self._entry_key: "CacheKey" | None = None
+        self._buffers: list[dict[CacheKey, tuple[torch.Tensor, torch.Tensor]]] = [{} for _ in range(num_blocks)]
+        self._prefix_keys: tuple[CacheKey, ...] = ()
+        self._entry_key: CacheKey | None = None
         self._persist = False
         self._key_workspace: torch.Tensor | None = None
         self._value_workspace: torch.Tensor | None = None
 
     def prepare(
         self,
-        entry_key: "CacheKey",
-        prefix_keys: tuple["CacheKey", ...],
+        entry_key: CacheKey,
+        prefix_keys: tuple[CacheKey, ...],
         *,
         persist: bool,
     ) -> None:
@@ -76,11 +74,7 @@ class KVCache:
 
     def condition_prefix_position_ids(self) -> torch.Tensor:
         positions = [self.plan.entry_position_ids(key) for key in self._prefix_keys]
-        return (
-            torch.cat(positions)
-            if positions
-            else self.plan.global_position_ids.new_empty((0, 3))
-        )
+        return torch.cat(positions) if positions else self.plan.global_position_ids.new_empty((0, 3))
 
     def get_and_update_kv_cache(
         self,
@@ -114,12 +108,8 @@ class KVCache:
         end = start + key.shape[1]
         if not self._prefix_keys:
             return key, value, start, end
-        self._key_workspace, joined_key = self._concatenate(
-            [*prefix_key, stable_key], self._key_workspace
-        )
-        self._value_workspace, joined_value = self._concatenate(
-            [*prefix_value, stable_value], self._value_workspace
-        )
+        self._key_workspace, joined_key = self._concatenate([*prefix_key, stable_key], self._key_workspace)
+        self._value_workspace, joined_value = self._concatenate([*prefix_value, stable_value], self._value_workspace)
         return joined_key, joined_value, start, end
 
     def _independent_input(self, tensor: torch.Tensor) -> torch.Tensor:
@@ -127,16 +117,13 @@ class KVCache:
             if (
                 workspace is not None
                 and tensor.device == workspace.device
-                and tensor.untyped_storage().data_ptr()
-                == workspace.untyped_storage().data_ptr()
+                and tensor.untyped_storage().data_ptr() == workspace.untyped_storage().data_ptr()
             ):
                 return tensor.clone()
         return tensor
 
     @staticmethod
-    def _concatenate(
-        tensors: list[torch.Tensor], workspace: torch.Tensor | None
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def _concatenate(tensors: list[torch.Tensor], workspace: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
         current = tensors[-1]
         batch, _, heads, channels = current.shape
         dtype = current.dtype
@@ -153,14 +140,8 @@ class KVCache:
             and (workspace.shape[0], *workspace.shape[2:]) == (batch, heads, channels)
         )
         if workspace is None or not compatible or workspace.shape[1] < length:
-            capacity = (
-                max(length, workspace.shape[1] * 2)
-                if compatible and workspace is not None
-                else length
-            )
-            workspace = torch.empty(
-                (batch, capacity, heads, channels), device=current.device, dtype=dtype
-            )
+            capacity = max(length, workspace.shape[1] * 2) if compatible and workspace is not None else length
+            workspace = torch.empty((batch, capacity, heads, channels), device=current.device, dtype=dtype)
         offset = 0
         for tensor in tensors:
             end = offset + tensor.shape[1]
