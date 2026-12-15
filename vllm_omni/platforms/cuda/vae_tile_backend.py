@@ -260,7 +260,11 @@ class CudaVaeTileBackend:
         stream: torch.cuda.Stream,
     ) -> _CudaGraphReplica:
         with torch.inference_mode(), torch.cuda.stream(stream):
-            static_input = torch.empty_strided(example.shape, example.stride(), dtype=example.dtype, device=self.device)
+            # Replay can update this buffer outside the capture-time inference context.
+            with torch.inference_mode(False):
+                static_input = torch.empty_strided(
+                    example.shape, example.stride(), dtype=example.dtype, device=self.device
+                )
             static_input.copy_(example)
             for _ in range(self.warmup_iters):
                 warm = decode(static_input)
