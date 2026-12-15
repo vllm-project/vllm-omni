@@ -388,7 +388,20 @@ def test_the_documented_server_vad_fields_are_all_accepted() -> None:
     )
 
 
-def test_turn_based_server_vad_resolves_non_interrupting_defaults() -> None:
+@pytest.mark.parametrize("speech_probability", [0.5, 0.9])
+def test_resumed_speech_cancels_pending_silence(speech_probability):
+    config = SileroVADConfig(threshold=0.5, prefix_padding_ms=0, silence_duration_ms=96, min_speech_duration_ms=32)
+    scores = [0.9, 0.1, speech_probability, speech_probability, 0.1, 0.1, 0.1]
+    assert _drive(config, scores) == [("start", 0), ("stop", 224)]
+
+
+def test_short_pauses_do_not_split_continuous_speech_into_repeated_turns():
+    config = SileroVADConfig(threshold=0.5, prefix_padding_ms=0, silence_duration_ms=500, min_speech_duration_ms=32)
+    scores = [0.9] + [0.1, 0.9, 0.9, 0.9] * 20
+    assert _drive(config, scores) == [("start", 0)]
+
+
+def test_chat_fallback_server_vad_resolves_non_interrupting_defaults() -> None:
     payload: dict[str, object] = {
         "audio": {"input": {"turn_detection": {"type": "server_vad"}}},
     }

@@ -380,7 +380,7 @@ def test_process_worker_rejects_chat_fallback_before_starting_stages(monkeypatch
         pytest.fail("The fallback worker reached stage startup")
 
     monkeypatch.setattr(AsyncOmniEngine, "__init__", bootstrap)
-    monkeypatch.setattr("vllm_omni.entrypoints.omni_base.omni_snapshot_download", lambda model: model)
+    monkeypatch.setattr("vllm_omni.entrypoints.omni_base.omni_snapshot_download", lambda model, **kwargs: model)
     monkeypatch.setattr("vllm.plugins.load_general_plugins", lambda: None)
     with pytest.raises(ValueError, match="chat fallback requires the in-process duplex backend"):
         _ProcessWorkerRuntime("demo-qwen-model", {})
@@ -405,6 +405,22 @@ def test_duplex_model_probe_uses_the_effective_deploy_session_mode(monkeypatch) 
         api_server._should_serve_duplex("demo-qwen-model", {"deploy_config": "qwen3_omni_chat_fallback.yaml"}) is True
     )
     assert api_server._should_serve_duplex("demo-qwen-model", {"deploy_config": "qwen3_omni_moe.yaml"}) is False
+
+
+@pytest.mark.parametrize(
+    "deploy_name,expected",
+    [
+        (None, True),
+        ("realtime_venus_omni.yaml", True),
+        ("realtime_venus_omni_turn.yaml", False),
+    ],
+)
+def test_realtime_venus_serving_profiles(monkeypatch, deploy_name, expected):
+    from vllm_omni.model_executor.models.realtime_venus.pipeline import REALTIME_VENUS_OMNI_PIPELINE
+
+    monkeypatch.setattr(StageConfigFactory, "get_pipeline_config", lambda **_: REALTIME_VENUS_OMNI_PIPELINE)
+    kwargs = {} if deploy_name is None else {"deploy_config": deploy_name}
+    assert api_server._should_serve_duplex("Realtime-Venus-Omni", kwargs) is expected
 
 
 @pytest.mark.parametrize("asr", [False, True])

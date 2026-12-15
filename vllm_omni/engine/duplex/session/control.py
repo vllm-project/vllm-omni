@@ -44,6 +44,7 @@ from vllm_omni.engine.duplex.turn_detection import (
     TurnDetectionResult,
     TurnDetector,
     apply_turn_detection_result,
+    configured_realtime_turn_detection,
     validate_realtime_turn_detection,
 )
 from vllm_omni.protocol.duplex.events import error_event
@@ -197,6 +198,15 @@ class SessionControl:
     # Control events                                                     #
     # ------------------------------------------------------------------ #
 
+    def check_audio_truncate_support(self, *, event_id: object | None = None) -> bool:
+        """Use the same capability gate for native and typed truncation commands."""
+        if self._ctx.session.capabilities.supports_audio_truncate:
+            return True
+        self._out.emit_error(
+            "unsupported_operation", "This deployment does not support audio truncation", event_id=event_id
+        )
+        return False
+
     async def on_turn_signal(self, event: dict[str, object]) -> None:
         session = self._ctx.session
         turn_event = event.get("event")
@@ -236,6 +246,8 @@ class SessionControl:
             )
             return
         if turn_event == "conversation.item.truncate":
+            if not self.check_audio_truncate_support(event_id=realtime_event_id):
+                return
             payload = event.get("payload")
             item_id = payload.get("item_id") if isinstance(payload, dict) else None
             audio_end_ms = payload.get("audio_end_ms") if isinstance(payload, dict) else None
@@ -276,19 +288,20 @@ class SessionControl:
         pending_turn_detection: PendingTurnDetectionUpdate | None = None
 
         supports_native_turn_policy = session.capabilities.supports_model_native_turn_policy
+        default_interrupt_response = not session.capabilities.supports_chat_fallback
         turn_detection_error = validate_realtime_turn_detection(
             payload,
             allow_interrupt_response_false=not supports_native_turn_policy,
-            default_interrupt_response=supports_native_turn_policy,
+            default_interrupt_response=default_interrupt_response,
         )
-        if turn_detection_error is not None:
+        if turn_detection_error is not None and configured_realtime_turn_detection(payload)[0] is not None:
             self._out.emit_error("unsupported_turn_detection", turn_detection_error, event_id=realtime_event_id)
             return
         try:
             pending_turn_detection = PendingTurnDetectionUpdate.prepare(
                 payload,
                 backend_provider=self._vad_backend_provider(),
-                default_interrupt_response=supports_native_turn_policy,
+                default_interrupt_response=default_interrupt_response,
                 semantic_backend_provider=self._semantic_vad_backend_provider(),
             )
         except Exception as exc:
@@ -336,6 +349,7 @@ class SessionControl:
                 session_id=session.session_id,
                 audio_started=audio_started,
             )
+            candidate_config = candidate_config.with_output_capabilities(session.capabilities)
         except DuplexConfigError as exc:
             self._out.emit_error(exc.code, str(exc) or "session.update was rejected", event_id=realtime_event_id)
             return
@@ -374,7 +388,7 @@ class SessionControl:
                 event_id=realtime_event_id,
             )
             return
-        requests_audio = any(str(modality).lower() == "audio" for modality in candidate_config.modalities)
+        requests_audio = "audio" in candidate_config.resolved_modalities
         if (
             requests_audio
             and "ref_audio_data" not in session.runtime_config

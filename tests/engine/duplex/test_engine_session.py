@@ -860,19 +860,21 @@ def test_from_realtime_validates_turn_detection():
     assert model_owned.extra_body["realtime_turn_detection"] is None
 
 
-def test_from_realtime_can_normalize_turn_based_server_vad_defaults():
+@pytest.mark.parametrize("vad_type", ["server_vad", "semantic_vad"])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_from_realtime_turn_based_vad_defaults(vad_type, fallback):
     config = DuplexSessionConfig.from_realtime(
         {
-            "audio": {"input": {"turn_detection": {"type": "server_vad"}}},
+            "audio": {"input": {"turn_detection": {"type": vad_type}}},
         },
         supports_model_native_turn_policy=False,
+        supports_chat_fallback=fallback,
     )
 
-    assert config.overlap_policy == DuplexOverlapPolicy.LISTEN_ONLY.value
-    assert config.extra_body["realtime_turn_detection"]["interrupt_response"] is False
-    assert (
-        config.extra_body["realtime_session_payload"]["audio"]["input"]["turn_detection"]["interrupt_response"] is False
-    )
+    assert config.overlap_policy == ("listen_only" if fallback else "barge_in_on_speech")
+    assert config.extra_body["realtime_turn_detection"]["interrupt_response"] is (not fallback)
+    nested = config.extra_body["realtime_session_payload"]["audio"]["input"]["turn_detection"]
+    assert nested["interrupt_response"] is (not fallback)
 
 
 def test_from_realtime_maps_wire_fields_and_stores_realtime_keys_in_extra_body():
@@ -898,7 +900,8 @@ def test_from_realtime_maps_wire_fields_and_stores_realtime_keys_in_extra_body()
     assert config.speed == 1.25
     assert config.max_tokens is None
     assert config.response_format == "pcm"
-    assert config.modalities == ["text", "audio"]
+    assert config.modalities is None
+    assert config.with_output_capabilities(DuplexCapabilities()).modalities == ["text", "audio"]
     assert config.extra_body["custom"] is True
     assert config.extra_body["realtime_tools"] == [{"type": "function", "name": "lookup"}]
     assert config.extra_body["realtime_tool_choice"] == "auto"
@@ -1144,6 +1147,13 @@ def test_overlap_policy_defaults_and_invalid_values_to_listen_only():
     assert DuplexSessionConfig.from_event({"session": {"overlap_policy": "bogus"}}).overlap_policy == "listen_only"
 
 
+@pytest.mark.parametrize("barge_in", [True, False])
+def test_positional_plugin_capabilities_preserve_barge_in(barge_in):
+    caps = DuplexCapabilities(True, frozenset({"text"}), ("text",), False, True, True, barge_in)
+    assert caps.supports_barge_in is barge_in
+    assert caps.supports_input_processing_ack is False
+
+
 def test_capabilities_as_dict_reports_declared_implementation():
     caps = DuplexCapabilities().as_dict()
 
@@ -1160,7 +1170,7 @@ def test_minicpmo_native_capabilities_separate_model_state_from_core_kv_lease():
 
     assert caps["implementation_level"] == "model_native_duplex"
     assert caps["supports_input_append"] is True
-    assert caps["input_modes"] == ["append_audio_chunk"]
+    assert caps["input_modes"] == ["append_audio_chunk", "append_text"]
     assert caps["adapter_patterns"] == ["scheduler_data_plane"]
     assert caps["supports_model_internal_state"] is True
     assert caps["requires_model_runner_kv"] is True

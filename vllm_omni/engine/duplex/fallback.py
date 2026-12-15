@@ -11,6 +11,39 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 FALLBACK_AUDIO_PAYLOAD_KEY = "_duplex_fallback_audio"
+MAX_PROMPT_AUDIO = 4
+MAX_HISTORY_AUDIO_BYTES = 8 * 1024 * 1024
+
+
+def fallback_audio_size(payload: Mapping[str, object]) -> int:
+    audio = payload.get("audio", payload.get("data"))
+    return len(audio) if isinstance(audio, str) else 0
+
+
+def strip_unbacked_audio(message: dict[str, object]) -> bool:
+    """Remove unavailable input audio from a prompt copy; return whether to keep it."""
+    content = message.get("content")
+    if not isinstance(content, list) or FALLBACK_AUDIO_PAYLOAD_KEY in message:
+        return True
+    parts = [
+        part
+        for part in content
+        if not (
+            isinstance(part, Mapping)
+            and part.get("type") == "audio_url"
+            and part.get("audio_url") == {"url": "native-duplex:input-audio"}
+        )
+    ]
+    if len(parts) == len(content):
+        return True
+    if parts:
+        message["content"] = parts
+        return True
+    transcript = message.get("transcript")
+    if isinstance(transcript, str) and transcript:
+        message["content"] = transcript
+        return True
+    return False
 
 
 def _freeze(value: object) -> object:
@@ -57,4 +90,11 @@ class DuplexFallbackRequest:
         object.__setattr__(self, "policy_messages", tuple(_freeze_mapping(item) for item in self.policy_messages))
 
 
-__all__ = ["DuplexFallbackRequest", "FALLBACK_AUDIO_PAYLOAD_KEY"]
+__all__ = [
+    "DuplexFallbackRequest",
+    "FALLBACK_AUDIO_PAYLOAD_KEY",
+    "MAX_HISTORY_AUDIO_BYTES",
+    "MAX_PROMPT_AUDIO",
+    "fallback_audio_size",
+    "strip_unbacked_audio",
+]

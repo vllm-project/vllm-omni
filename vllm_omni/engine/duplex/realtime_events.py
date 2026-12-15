@@ -75,6 +75,8 @@ from vllm_omni.engine.duplex.events import (
     Speak,
     SpeechStarted,
     SpeechStopped,
+    TextDelta,
+    TextDone,
     TranscriptDelta,
     TranscriptDone,
     error_event,
@@ -127,6 +129,7 @@ class _ResponseProjection:
     output_item_done: bool = False
     conversation_item_done: bool = False
     speak_emitted: bool = False
+    function_call_items: list[dict[str, object]] = field(default_factory=list)
 
     @property
     def transcript(self) -> str:
@@ -148,6 +151,7 @@ class RealtimeProjectionState:
     defaults: RealtimeInputDefaults = field(default_factory=RealtimeInputDefaults)
     #: The first ``session.created`` also emits ``session.updated`` (client sent session.update to open).
     initial_session_update: bool = False
+    chat_fallback: bool = False
     # ---- response / item projection ----
     # Only responses between response.created and their terminal retain buffers.
     response_states: dict[str, _ResponseProjection] = field(default_factory=dict)
@@ -634,6 +638,8 @@ def _realtime_response_done_event(
     status_details: dict[str, object] | None = None,
 ) -> ResponseDone:
     response_id = event.get("response_id")
+    projection = _response_state(state, response_id)
+    calls = [dict(item) for item in projection.function_call_items] if projection is not None else []
     return ResponseDone(
         response_id=_str_or_none(response_id),
         response={
@@ -641,7 +647,7 @@ def _realtime_response_done_event(
             "object": "realtime.response",
             "status": status,
             "status_details": status_details,
-            "output": [_response_done_output_item(state, response_id, status=status)],
+            "output": [_response_done_output_item(state, response_id, status=status), *calls],
             # Audio was delivered by output_audio.delta. Copying the waveform
             # into the terminal doubles queue usage and defeats its reserve.
             "metadata": {key: value for key, value in event.items() if key != "audio"},
@@ -670,7 +676,7 @@ def _realtime_response_terminal_events(
     if projection is not None and projection.text_parts and not projection.output_text_done:
         projection.output_text_done = True
         events.append(
-            ResponseTextDone(
+            (ResponseTextDone if state.chat_fallback else TextDone)(
                 response_id=rid,
                 item_id=item_id,
                 content_index=1 if projection.audio_part_added else 0,
@@ -972,11 +978,12 @@ def _project(state: RealtimeProjectionState, event: dict[str, object]) -> list[D
             projection.text_parts.append(text)
         events = _ensure_response_text_part_added(state, response_id)
         events.append(
-            ResponseTextDelta(
+            (ResponseTextDelta if state.chat_fallback else TextDelta)(
                 response_id=_str_or_none(response_id),
                 item_id=_response_item_id(state, response_id),
                 content_index=1 if projection is not None and projection.audio_part_added else 0,
                 delta=str(text) if isinstance(text, str) else "",
+                metadata=_response_speak_metadata(event) or None,
             )
         )
         return events
@@ -1202,22 +1209,34 @@ def _function_call_done_events(state: RealtimeProjectionState, event: dict[str, 
         "arguments": arguments,
     }
     state.conversation_items[item_id] = item
-    response = {
-        "id": response_id,
-        "object": "realtime.response",
-        "status": "completed",
-        "status_details": {"type": "completed", "reason": "completed"},
-        "output": [dict(item)],
-        "metadata": {},
-    }
-    return [
-        ResponseCreated(response_id=response_id, response={**response, "status": "in_progress", "output": []}),
+    item_events: list[DuplexEvent] = [
         *_conversation_item_added_events(state, item),
         OutputItemAdded(response_id=response_id, item=_item_snapshot(item)),
         FunctionCallArgumentsDelta(response_id=response_id, item_id=item_id, call_id=call_id, delta=arguments),
         FunctionCallArgumentsDone(response_id=response_id, item_id=item_id, call_id=call_id, arguments=arguments),
         OutputItemDone(response_id=response_id, item=_item_snapshot(item)),
         _conversation_item_done_event(state, item),
+    ]
+    # A call published into a response that is still open belongs to it; that
+    # response's own response.done then carries the call in its output.
+    open_response = _response_state(state, response_id)
+    if open_response is not None:
+        open_response.function_call_items.append(dict(item))
+        return item_events
+    metadata = {}
+    if isinstance(event.get("model_turn_id"), int) and isinstance(event.get("epoch"), int):
+        metadata["duplex_event"] = {"epoch": event["epoch"], "model_turn_id": event["model_turn_id"]}
+    response = {
+        "id": response_id,
+        "object": "realtime.response",
+        "status": "completed",
+        "status_details": {"type": "completed", "reason": "completed"},
+        "output": [dict(item)],
+        "metadata": metadata,
+    }
+    return [
+        ResponseCreated(response_id=response_id, response={**response, "status": "in_progress", "output": []}),
+        *item_events,
         ResponseDone(response_id=response_id, response=response),
     ]
 

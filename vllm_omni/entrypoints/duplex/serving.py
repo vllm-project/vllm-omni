@@ -20,7 +20,6 @@ Everything about a duplex *session* lives inside the engine (see
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
@@ -43,6 +42,7 @@ from vllm_omni.engine.duplex.events import (
     new_event_id,
 )
 from vllm_omni.engine.duplex.fallback import DuplexFallbackRequest
+from vllm_omni.engine.duplex.json_utils import json_loads
 from vllm_omni.engine.duplex.messages import (
     DuplexSessionError,
     DuplexSessionFallbackCancelMessage,
@@ -76,6 +76,7 @@ from vllm_omni.entrypoints.duplex.websocket import (
     receive_text_with_timeout,
 )
 from vllm_omni.entrypoints.duplex_omni import DuplexOmni, DuplexSessionHandle
+from vllm_omni.entrypoints.websocket import WebSocketTransport
 
 logger = init_logger(__name__)
 
@@ -426,20 +427,22 @@ class OmniDuplexSessionHandler:
         await wait_for_duplex_warmup(websocket)
         envelope = RealtimeEnvelope.from_query_params(websocket.query_params)
 
+        transport = WebSocketTransport(websocket)
+
         async def send_json(payload: Mapping[str, object]) -> None:
-            await websocket.send_json(dict(payload))
+            await transport.send_json(dict(payload))
 
         attachment: _Attachment | None = None
         pending_command: dict[str, object] | None = None
         try:
             open_payload = envelope.initial_open_payload()
             if open_payload is None:
-                first = await self._receive_first_message(websocket, envelope, send_json)
+                first = await self._receive_first_message(transport, envelope, send_json)
                 if first is None:
                     return
                 handshake = envelope.first_message(first)
                 if handshake.kind == "resume":
-                    attachment = await self._resume(websocket, envelope, handshake.resume_payload, send_json)
+                    attachment = await self._resume(transport, envelope, handshake.resume_payload, send_json)
                     if attachment is None:
                         return
                 else:
@@ -447,12 +450,12 @@ class OmniDuplexSessionHandler:
                     pending_command = handshake.pending_command_payload
             if attachment is None:
                 assert open_payload is not None
-                attachment = await self._open(websocket, envelope, open_payload, send_json)
+                attachment = await self._open(transport, envelope, open_payload, send_json)
                 if attachment is None:
                     return
             if pending_command is not None:
                 await self._submit_wire_event(attachment, envelope, pending_command, send_json)
-            await self._read_loop(websocket, envelope, attachment, send_json)
+            await self._read_loop(transport, envelope, attachment, send_json)
             await self._drain_terminal_pump(attachment)
         except WebSocketDisconnect:
             if attachment is not None:
@@ -470,15 +473,15 @@ class OmniDuplexSessionHandler:
                 await send_json(envelope.error_payload("realtime_input_failed", str(exc)))
 
     async def _receive_first_message(
-        self, websocket: WebSocket, envelope: RealtimeEnvelope, send_json: SendJson
+        self, websocket: WebSocketTransport, envelope: RealtimeEnvelope, send_json: SendJson
     ) -> dict[str, object] | None:
         raw = await receive_text_with_timeout(websocket, self._config_timeout_s)
         if raw is None:
             await send_json(envelope.error_payload("config_timeout", "Timeout waiting for session.update"))
             return None
         try:
-            first = json.loads(raw)
-        except json.JSONDecodeError:
+            first = json_loads(raw)
+        except ValueError:
             await send_json(envelope.error_payload("invalid_json", "Invalid JSON in session.update"))
             return None
         if not isinstance(first, dict):
@@ -492,7 +495,7 @@ class OmniDuplexSessionHandler:
 
     async def _open(
         self,
-        websocket: WebSocket,
+        websocket: WebSocketTransport,
         envelope: RealtimeEnvelope,
         session_payload: Mapping[str, object],
         send_json: SendJson,
@@ -533,7 +536,7 @@ class OmniDuplexSessionHandler:
 
     async def _resume(
         self,
-        websocket: WebSocket,
+        websocket: WebSocketTransport,
         envelope: RealtimeEnvelope,
         event: Mapping[str, object],
         send_json: SendJson,
@@ -587,7 +590,7 @@ class OmniDuplexSessionHandler:
 
     async def _resume_claimed(
         self,
-        websocket: WebSocket,
+        websocket: WebSocketTransport,
         envelope: RealtimeEnvelope,
         request: ResumeRequest,
         handle: DuplexSessionHandle,
@@ -935,7 +938,7 @@ class OmniDuplexSessionHandler:
 
     async def _read_loop(
         self,
-        websocket: WebSocket,
+        websocket: WebSocketTransport,
         envelope: RealtimeEnvelope,
         attachment: _Attachment,
         send_json: SendJson,
@@ -956,12 +959,14 @@ class OmniDuplexSessionHandler:
                 # lease decides whether the session itself expires.
                 await self._on_disconnect(attachment)
                 return
-            if len(raw.encode("utf-8")) > MAX_EVENT_BYTES:
+            if len(raw) > MAX_EVENT_BYTES or (
+                len(raw) * 4 > MAX_EVENT_BYTES and len(raw.encode("utf-8")) > MAX_EVENT_BYTES
+            ):
                 await send_json(envelope.error_payload("event_too_large", "Duplex event too large"))
                 continue
             try:
-                payload = json.loads(raw)
-            except json.JSONDecodeError:
+                payload = json_loads(raw)
+            except ValueError:
                 await send_json(envelope.error_payload("invalid_json", "Invalid JSON event"))
                 continue
             if not isinstance(payload, dict) or not isinstance(payload.get("type"), str):

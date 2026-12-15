@@ -15,6 +15,7 @@ import base64
 import json
 import struct
 import wave
+from argparse import Namespace
 from collections.abc import Callable, Mapping
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -35,6 +36,7 @@ from vllm_omni.clients.duplex import (
     SessionConfig,
     SessionResumed,
     SessionUpdated,
+    acknowledge_collected_playback,
     build_realtime_url,
     chunk_period_ms,
     duplex_unit_boundary_ms,
@@ -109,6 +111,41 @@ def make_client(*sockets: FakeSocket, **kwargs) -> tuple[DuplexClient, list[str]
     kwargs.setdefault("handshake_timeout_s", 5.0)
     client = DuplexClient("ws://test-host:8099", model="test-model", connect=connect, **kwargs)
     return client, calls
+
+
+@pytest.mark.asyncio
+async def test_barge_in_generic_preset_leaves_both_commits_to_auto_response(monkeypatch, tmp_path):
+    from examples.online_serving import barge_in_client
+
+    class SmokeSocket(FakeSocket):
+        async def send(self, raw: str) -> None:
+            await super().send(raw)
+            if self.sent[-1]["type"] == "input_audio_buffer.commit":
+                response = {"id": f"resp-{len(self.sent)}"}
+                self.feed({"type": "response.created", "response": response})
+                self.feed({"type": "response.done", "response": response})
+            elif self.sent[-1]["type"] == "session.close":
+                self.feed(SESSION_CLOSED)
+
+    socket = SmokeSocket()
+    socket.feed(SESSION_CREATED)
+    monkeypatch.setattr(barge_in_client, "_make_client", lambda args, config: make_client(socket, config=config)[0])
+    wav = tmp_path / "input.wav"
+    write_pcm16_wav(wav, bytes(320), sample_rate_hz=16000)
+    args = Namespace(
+        preset="none",
+        ref_audio=None,
+        question_wav=wav,
+        interrupt_wav=wav,
+        output_dir=tmp_path,
+        chunk_ms=None,
+        listen_s=0,
+        timeout_s=2,
+    )
+    assert await barge_in_client.run(args) == 0
+    commits = [event for event in socket.sent if event["type"] == "input_audio_buffer.commit"]
+    assert len(commits) == 2
+    assert all("response_create" not in event for event in commits)
 
 
 # ---------------------------------------------------------------------------
@@ -260,6 +297,11 @@ def test_session_config_payload_defaults():
     assert payload["extra_body"] == {"auto_response": True}
     assert "voice" not in payload
     assert "ref_audio" not in payload
+
+
+def test_session_config_payload_omits_unset_modalities():
+    payload = SessionConfig(modalities=None).to_session_payload(model="m")
+    assert "modalities" not in payload
 
 
 def test_session_config_payload_carries_preset_rates():
@@ -465,6 +507,25 @@ async def test_resync_required_drops_resume_credential():
 
 # ---------------------------------------------------------------------------
 # Input events (websocket wire shape)
+
+
+@pytest.mark.asyncio
+async def test_append_text_interleaves_with_audio_without_advancing_audio_clock():
+    sock = FakeSocket()
+    sock.feed(SESSION_CREATED)
+    client, _ = make_client(sock)
+    async with client:
+        await client.append_audio(b"\x00\x10" * 1600)
+        await client.append_text("hello", force_listen=True)
+        await client.append_audio(b"\x00\x10" * 1600)
+        await client.append_text("world")
+        appends = [e for e in sock.sent if e.get("type") in {"input.text.append", "input_audio_buffer.append"}]
+        assert [e.get("audio_end_ms") for e in appends] == [100, None, 200, None]
+        assert appends[1]["text"] == "hello" and appends[1]["force_listen"] is True
+        assert appends[3]["text"] == "world" and appends[3]["force_listen"] is False
+        with pytest.raises(ValueError, match="non-empty"):
+            await client.append_text("")
+        sock.feed(SESSION_CLOSED)
 
 
 @pytest.mark.asyncio
@@ -866,6 +927,66 @@ async def test_aexit_sends_session_close_on_error_path():
     # The server must not be left holding the session for the disconnect
     # grace period; the error path still announces the close.
     assert "session.close" in sock.sent_types()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expires_first", ["handshake", "request"])
+async def test_handshake_deadline_aborts_before_transport_close(monkeypatch, expires_first):
+    from types import SimpleNamespace
+
+    sock = FakeSocket()
+    client, _ = make_client(sock, handshake_timeout_s=0.05 if expires_first == "handshake" else 5)
+    aborted = asyncio.Event()
+    closing = asyncio.Event()
+    release = asyncio.Event()
+    monkeypatch.setattr(sock, "transport", SimpleNamespace(abort=aborted.set), raising=False)
+
+    async def close():
+        closing.set()
+        if not aborted.is_set():
+            await release.wait()
+
+    monkeypatch.setattr(sock, "close", close)
+    timeout = 0.05 if expires_first == "request" else 5
+    task = asyncio.create_task(asyncio.wait_for(client.__aenter__(), timeout))
+    try:
+        await asyncio.wait_for(closing.wait(), timeout=2)
+        assert aborted.is_set()
+        with pytest.raises(TimeoutError):
+            await task
+        assert sock.sent_types() == ["session.update"]
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_graceful_close_aborts_websocket(monkeypatch):
+    from types import SimpleNamespace
+
+    sock = FakeSocket()
+    sock.feed(SESSION_CREATED)
+    client, _ = make_client(sock)
+    closing = asyncio.Event()
+    aborted = asyncio.Event()
+    monkeypatch.setattr(sock, "transport", SimpleNamespace(abort=aborted.set), raising=False)
+
+    async def stalled_close():
+        closing.set()
+        await aborted.wait()
+
+    monkeypatch.setattr(sock, "close", stalled_close)
+
+    async def session():
+        async with client:
+            sock.feed({"type": "session.closed"})
+
+    task = asyncio.create_task(session())
+    await asyncio.wait_for(closing.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert aborted.is_set()
 
 
 def test_target_url_forces_autostart_off():
@@ -1937,3 +2058,91 @@ def test_timing_summary_omits_stage_metrics_when_the_server_sent_none():
 
     assert "stage_metrics" not in timing
     assert "stage0_tokens" not in timing
+
+
+def _text_only_collector(*, server_ttft_ms: float | None = None) -> EventCollector:
+    collector = EventCollector()
+    created: dict[str, object] = {"type": "response.created", "response": {"id": "resp-a"}}
+    if server_ttft_ms is not None:
+        created["response_request_metrics"] = {
+            "source": "server_monotonic_request_start",
+            "measurement_origin": {"ttft": "native request start to first text output"},
+            "ttft_ms": server_ttft_ms,
+        }
+    collector.add(created, received_at_s=10.1)
+    for received_at_s, delta in ((10.3, "Hello"), (11.3, " there"), (12.5, ".")):
+        collector.add(
+            {"type": "response.output_text.delta", "response_id": "resp-a", "delta": delta},
+            received_at_s=received_at_s,
+        )
+    collector.add({"type": "response.done", "response": {"id": "resp-a"}}, received_at_s=12.6)
+    return collector
+
+
+def test_text_only_response_reports_text_timing_without_audio_fields():
+    timing = _text_only_collector().timing_summary(after_s=10.0, response_id="resp-a")
+
+    assert "audio_output" not in timing
+    assert timing["request_metrics"] == {
+        "source": "client_monotonic_receive",
+        "output_modality": "text",
+        "measurement_origin": {"ttft": "response.created client receive to first non-empty text delta"},
+        "ttft_ms": 200.0,
+    }
+
+
+def test_text_only_response_prefers_server_ttft():
+    timing = _text_only_collector(server_ttft_ms=420.0).timing_summary(after_s=10.0, response_id="resp-a")
+
+    assert timing["request_metrics"]["source"] == "server_request_start_and_client_receive"
+    assert timing["request_metrics"]["ttft_ms"] == 420.0
+    assert timing["request_metrics"]["measurement_origin"]["ttft"] == "native request start to first text output"
+    assert "ttfp_ms" not in timing["request_metrics"]
+
+
+@pytest.mark.parametrize(
+    ("response", "output_modality"),
+    [
+        ({"output_modalities": ["text"]}, "text"),
+        ({"modalities": ["text"]}, "text"),
+        ({"modalities": ["text", "audio"]}, None),
+        ({}, None),
+    ],
+)
+def test_textless_response_modality_comes_from_response_created(response, output_modality):
+    collector = EventCollector()
+    collector.add({"type": "response.created", "response": {"id": "resp-a", **response}}, received_at_s=10.1)
+    collector.add({"type": "response.done", "response": {"id": "resp-a"}}, received_at_s=10.2)
+
+    timing = collector.timing_summary(after_s=10.0, response_id="resp-a")
+
+    assert timing.get("output_modality") == output_modality
+
+
+def test_session_summary_counts_text_turns_apart_from_audio_turns():
+    summary = summarize_session_request_metrics(
+        [{"ttft_ms": 100.0, "output_modality": "text"}, {"ttft_ms": 300.0, "ttfp_ms": 400.0, "rtf": 0.5}],
+        session_id="sess-1",
+    )
+
+    assert (summary["audio_turn_count"], summary["text_turn_count"]) == (1, 1)
+    assert summary["ttft_ms"]["count"] == 2
+    assert summary["ttfp_ms"]["count"] == 1
+
+
+@pytest.mark.parametrize("supports_playback_ack", [True, False])
+def test_collected_playback_ack_follows_session_capability(supports_playback_ack):
+    sent: list[float] = []
+
+    class _Client:
+        session_info = {"capabilities": {"supports_playback_ack": supports_playback_ack}}
+
+        async def ack_playback(self, played_ms, **_):
+            sent.append(played_ms)
+
+    collector = EventCollector()
+    collector.add({"type": "response.created", "response": {"id": "resp-a"}}, received_at_s=1.0)
+
+    asyncio.run(acknowledge_collected_playback(_Client(), collector))
+
+    assert sent == ([0] if supports_playback_ack else [])

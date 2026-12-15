@@ -11,6 +11,15 @@ API](image_generation_api.md) or [Image Edit API](image_edit_api.md) for
 task-specific clients; their request fields and response contracts are more
 direct.
 
+Generated images are returned as PNG data URLs with Pillow's default compression
+when `output_compression` is omitted. To control PNG compression, pass an integer
+from 0 to 100, where higher values mean less compression. The mapping matches
+the Images API. For example, 33 maps to PNG level 6 and 100 maps to level 0.
+At level 0, the server writes eligible 8-bit grayscale, RGB, and RGBA images
+without metadata directly. This reduces encoding time and can increase response
+size. Images with metadata or other pixel formats use Pillow at the requested
+level. With the OpenAI Python SDK, pass `extra_body={"output_compression": 100}`.
+
 ## Basic Request
 
 ```bash
@@ -44,6 +53,13 @@ preserved. When the model declares no discoverable speaker list, nested
 The top-level vLLM `voice` and `speaker` fields take precedence over
 `audio.voice` and are validated against a declared speaker list. An unsupported
 top-level name returns a `400` error.
+
+## Audio output speed
+
+Set `audio.speed` to a number from `0.25` to `4.0` (default `1.0`).
+Non-default speeds post-process the generated audio for every chat-audio
+model, including each chunk of a streamed response. For example, `1.5`
+plays the audio at one and a half times the original speed.
 
 ## vLLM Extension Parameters
 

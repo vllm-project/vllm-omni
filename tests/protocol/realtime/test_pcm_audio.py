@@ -10,9 +10,36 @@ import numpy as np
 import pybase64 as base64
 import pytest
 
-from vllm_omni.protocol.duplex import convert_input_audio_with_rate, pcm_f32le_payload_to_wav
+from vllm_omni.protocol.duplex import InputAudioStream, convert_input_audio_with_rate, pcm_f32le_payload_to_wav
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.mark.parametrize("source, target", [(24_000, 16_000), (16_000, 24_000)])
+def test_float_pcm_stream_matches_joined_capture(source, target):
+    samples = np.linspace(-0.75, 0.5, 960, dtype="<f4")
+
+    def convert(chunk, stream=None):
+        encoded, _, _ = convert_input_audio_with_rate(
+            base64.b64encode(chunk.tobytes()).decode("ascii"),
+            "pcm_f32le",
+            sample_rate_hz=source,
+            target_sample_rate_hz=target,
+            stream=stream,
+        )
+        return base64.b64decode(encoded)
+
+    stream = InputAudioStream()
+    expected = convert(samples)
+    first, second = np.split(samples, [481])
+    assert convert(first) + convert(second) != expected
+    output = convert(first, stream) + convert(second, stream)
+    assert output + base64.b64decode(stream.flush()) == expected
+    assert stream.flush() == ""
+
+    convert(first, stream)
+    stream.reset()
+    assert convert(samples, stream) + base64.b64decode(stream.flush()) == expected
 
 
 @pytest.mark.parametrize("source_rate_hz", [16_000, 24_000, 48_000])

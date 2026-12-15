@@ -56,6 +56,7 @@ from vllm_omni.entrypoints.openai.protocol.videos import (
     VideoGenerationRequest,
     VideoGenerationStatus,
     VideoLidarArtifact,
+    VideoParams,
     VideoResponse,
 )
 from vllm_omni.entrypoints.openai.serving_video import (
@@ -84,6 +85,8 @@ from vllm_omni.model_extras.cosmos3 import admit_multiview_uploads, has_multivie
 logger = init_logger(__name__)
 
 
+# These are model-specific upload limits and intentionally do not follow the
+# process-wide vLLM remote-media configuration.
 MINIMAX_H3_MAX_REFERENCE_IMAGE_BYTES = 30 * 1024 * 1024
 
 MINIMAX_H3_MAX_REFERENCE_VIDEO_BYTES = 50 * 1024 * 1024
@@ -105,7 +108,7 @@ CONTROL_REFERENCE_MAX_BYTES = 512 * 1024 * 1024
 TIMELINE_GUIDE_MAX_ENTRIES = 8
 TIMELINE_GUIDE_MAX_FILES = 16
 TIMELINE_GUIDE_AUDIO_SUFFIXES = frozenset({".wav", ".mp3", ".flac"})
-_TIMELINE_GUIDES_ADAPTER = TypeAdapter(list[TimelineGuide])
+_TIMELINE_GUIDES_ADAPTER: TypeAdapter[list[TimelineGuide]] = TypeAdapter(list[TimelineGuide])
 
 LATENT_EDIT_SOURCE_MAX_BYTES = 512 * 1024 * 1024
 LATENT_EDIT_MASK_FILE_MAX_BYTES = 8 * 1024 * 1024
@@ -292,8 +295,9 @@ def _reference_video_decode_spec(
     return ReferenceVideoDecodeSpec(max_frames=video_params.num_frames, keep="first")
 
 
-def video_response_from_request(model_name: str, req: VideoGenerationRequest) -> VideoResponse:
-    video_params = req.resolve_video_params()
+def video_response_from_request(
+    model_name: str, req: VideoGenerationRequest, video_params: VideoParams
+) -> VideoResponse:
     duration_s = None
     if req.seconds is not None:
         duration_s = float(req.seconds)
@@ -303,7 +307,7 @@ def video_response_from_request(model_name: str, req: VideoGenerationRequest) ->
     resp = VideoResponse(
         model=model_name,
         status=VideoGenerationStatus.QUEUED,
-        size=req.size,
+        size=req.output_size or req.size,
         prompt=req.prompt,
         quality=req.quality or "default",
         fps=video_params.fps,
@@ -635,12 +639,21 @@ def _validate_latent_edit_inputs(
     video_noise_mask: Any | None,
     audio_noise_mask: Any | None,
     regenerate: bool = False,
+    refinement: bool = False,
 ) -> bool:
     """Validate cross-field latent-edit requirements before persisting files.
 
     A MiniMax H3 ``regenerate`` request carries its draft as ``source_video``
     without masks; the encoder supplies the all-keep mask itself.
     """
+    if refinement:
+        if source_video is None or any(
+            value is not None for value in (source_audio, video_noise_mask, audio_noise_mask)
+        ):
+            raise HTTPException(
+                400, detail="Video refinement requires source_video without source_audio or noise masks."
+            )
+        return True
     has_any_input = any(value is not None for value in (source_video, source_audio, video_noise_mask, audio_noise_mask))
     if not has_any_input:
         return False
@@ -1131,6 +1144,7 @@ async def _parse_video_form(
     model: str | None = Form(default=None),
     seconds: SecondStr | None = Form(default=None),
     size: SizeStr | None = Form(default=None),
+    output_size: SizeStr | None = Form(default=None),
     user: str | None = Form(default=None),
     width: int | None = Form(default=None),
     height: int | None = Form(default=None),
@@ -1226,6 +1240,7 @@ async def _parse_video_form(
         "model": model,
         "seconds": seconds,
         "size": size,
+        "output_size": output_size,
         "image_reference": parsed_image_reference,
         "video_reference": parsed_video_reference,
         "audio_reference": parsed_audio_reference,
@@ -1288,6 +1303,29 @@ async def _parse_video_form(
             detail=f"Video generation setup failed: {str(e)}",
         )
 
+    stage_configs = (
+        handler.stage_configs
+        or app_stage_configs
+        or getattr(getattr(handler, "_engine_client", None), "stage_configs", None)
+    )
+    for stage in stage_configs or ():
+        if _stage_diffusion_model_class_name(stage) == "ViduS3Pipeline":
+            raise HTTPException(
+                status_code=HTTPStatus.BAD_REQUEST.value,
+                detail="Vidu S3 does not support HTTP /v1/videos; use /v1/realtime/video or offline Omni.",
+            )
+
+    metadata = handler._resolve_diffusion_metadata()[1] if isinstance(handler, OmniOpenAIServingVideo) else ()
+    sizes = next((m.refinement_output_sizes for m in metadata if m.refinement_output_sizes), ())
+    if sizes:
+        extra = request.extra_params or {}
+        if "output_size" in extra or "latent_upscale" in extra or (output_size and output_size not in sizes):
+            raise HTTPException(400, detail=f"Use the output_size form field with one of {', '.join(sizes)}.")
+        request.output_size = output_size or sizes[0]
+        request.extra_params = {**extra, "output_size": request.output_size}
+    elif output_size is not None:
+        raise HTTPException(400, detail="output_size requires a source-video refinement model.")
+
     resources = VideoRequestResources()
     parsed_timeline_guides = _parse_timeline_guides(handler, timeline_guides, guide_files or [])
 
@@ -1298,6 +1336,7 @@ async def _parse_video_form(
         video_noise_mask=parsed_video_noise_mask,
         audio_noise_mask=parsed_audio_noise_mask,
         regenerate=(request.extra_params or {}).get("regenerate") is True,
+        refinement=bool(sizes),
     )
 
     try:
@@ -1378,11 +1417,6 @@ async def _parse_video_form(
 
         decode_spec = ReferenceVideoDecodeSpec()
         if not input_references and (parsed_video_reference is not None or input_reference_bytes is not None):
-            stage_configs = (
-                handler.stage_configs
-                or app_stage_configs
-                or getattr(getattr(handler, "_engine_client", None), "stage_configs", None)
-            )
             decode_spec = _reference_video_decode_spec(request, stage_configs)
         reference_image = None
         reference_video = None
@@ -1390,7 +1424,8 @@ async def _parse_video_form(
         if input_references:
             if not supports_mixed_reference_inputs:
                 video_paths = await _persist_uploaded_video_references(input_references, resources)
-                images, audio_paths = [], []
+                images: list[Image.Image] = []
+                audio_paths: list[str] = []
             else:
                 images, video_paths, audio_paths = await _persist_uploaded_media_references(input_references, resources)
             if images:
@@ -1400,7 +1435,7 @@ async def _parse_video_form(
             if audio_paths:
                 reference_audio = ReferenceAudio(path=audio_paths)
         else:
-            video_paths: list[str] = []
+            video_paths = []
             try:
                 image_items = _reference_list(request.image_reference)
                 video_items = _reference_list(request.video_reference)
@@ -1461,8 +1496,8 @@ async def _parse_video_form(
         audio_paths = [] if reference_audio is None else list(_reference_list(reference_audio.path))
         if request.audio_reference is not None:
             try:
-                for audio_reference in _reference_list(request.audio_reference):
-                    audio_path = await decode_audio_url(audio_reference.audio_url)
+                for audio_item in _reference_list(request.audio_reference):
+                    audio_path = await decode_audio_url(audio_item.audio_url)
                     resources.add(audio_path)
                     audio_paths.append(audio_path)
             except InvalidInputReferenceError as exc:
