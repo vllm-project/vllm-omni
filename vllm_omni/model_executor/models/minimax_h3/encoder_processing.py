@@ -49,6 +49,7 @@ from vllm_omni.model_executor.models.minimax_h3.reference_video import (
     load_video_frames,
     prepare_edit_video,
     prepare_reference_videos,
+    reference_frame_workers,
     sample_reference_video_frames,
     validate_reference_audio_files,
     validate_reference_audio_waveforms,
@@ -757,26 +758,19 @@ def prepare_encoder_inputs(
     video_audio_inputs: list[tuple[torch.Tensor, int] | None] = []
 
     def append_qwen_video(path: str, full_frames: np.ndarray) -> None:
-        sampled = sample_reference_video_frames(
-            path,
-            decoded_frames=full_frames,
-        )
+        sampled = sample_reference_video_frames(path, decoded_frames=full_frames)
         video_timestamps.append(sampled["block_timestamps"])
         frames = np.stack(sampled["frames"])
-        frame_count = int(frames.shape[0])
-        qwen_video_inputs.append(
-            (
-                frames,
-                {
-                    "total_num_frames": frame_count,
-                    "fps": MINIMAX_H3_QWEN_VIDEO_SAMPLE_FPS,
-                    "duration": frame_count / MINIMAX_H3_QWEN_VIDEO_SAMPLE_FPS,
-                    "video_backend": "minimax_h3",
-                    "frames_indices": list(range(frame_count)),
-                    "do_sample_frames": False,
-                },
-            )
-        )
+        frame_count = len(frames)
+        metadata = {
+            "total_num_frames": frame_count,
+            "fps": MINIMAX_H3_QWEN_VIDEO_SAMPLE_FPS,
+            "duration": frame_count / MINIMAX_H3_QWEN_VIDEO_SAMPLE_FPS,
+            "video_backend": "minimax_h3",
+            "frames_indices": list(range(frame_count)),
+            "do_sample_frames": False,
+        }
+        qwen_video_inputs.append((frames, metadata))
 
     refinement_frames = source_video if refine_source_video and isinstance(source_video, np.ndarray) else None
     if task == "fl2va":
@@ -800,6 +794,7 @@ def prepare_encoder_inputs(
                         target_frame_count=num_frames,
                         workdir=workdir,
                         start_time_seconds=extra_args.get("start_time_seconds"),
+                        frame_workers=reference_frame_workers(),
                     )
                 audio_pool = ThreadPoolExecutor(max_workers=1)
                 try:
@@ -818,16 +813,24 @@ def prepare_encoder_inputs(
                         for item in prepared_videos
                     ]
                     for item, audio_future in zip(prepared_videos, audio_futures):
-                        full_frames = load_video_frames(item["prepared_path"])
+                        if "frames" in item:
+                            video = item["frames"].result()
+                            full_frames = video.numpy()
+                        else:
+                            full_frames = load_video_frames(item["prepared_path"])
+                            video = None
                         if not refine_source_video:
-                            encoded_video_inputs.append(_frames_to_tensor(full_frames))
-                        append_qwen_video(item["prepared_path"], full_frames)
+                            encoded_video_inputs.append(video if video is not None else _frames_to_tensor(full_frames))
+                        append_qwen_video(item["prepared_path"] or item["original_path"], full_frames)
                         if audio_future is not None:
                             waveform, sample_rate = audio_future.result()
                             video_audio_inputs.append((waveform.float().contiguous(), int(sample_rate)))
                         else:
                             video_audio_inputs.append(None)
                 finally:
+                    for item in prepared_videos:
+                        if "frames" in item:
+                            item["frames"].cancel()
                     audio_pool.shutdown(wait=True, cancel_futures=True)
         audio_index = 0
         for video_index, soundtrack in enumerate(video_audio_inputs, start=1):

@@ -20,15 +20,8 @@ from vllm_omni.model_executor.model_loader.weight_utils import download_weights_
 from vllm_omni.model_extras.regenerate_ic import IC_MODEL_ID, IC_REVISION, resolve_ic_output_size
 from vllm_omni.platforms import current_omni_platform
 
-from ..minimax_h3.pipeline_minimax_h3 import (
-    MiniMaxH3Pipeline,
-    _broadcast_rank0_result,
-    _dit_cpu_rank_world,
-    _minimax_h3_execution_facts,
-    _MiniMaxH3EncodedOutput,
-    _resolve_minimax_h3_num_outputs,
-    get_minimax_h3_post_process_func,
-)
+from ..minimax_h3 import pipeline_minimax_h3 as h3
+from ..minimax_h3.pipeline_minimax_h3 import get_minimax_h3_post_process_func
 from . import adapter as ic
 from . import windowed
 
@@ -37,7 +30,7 @@ IC_BASE_REVISION = "42ed227ee7df40d41602854ae760620d6eb651fe"
 __all__ = ["RegenerateH3Pipeline", "get_minimax_h3_post_process_func"]
 
 
-class RegenerateH3Pipeline(MiniMaxH3Pipeline):
+class RegenerateH3Pipeline(h3.MiniMaxH3Pipeline):
     diffusion_lora_fixed_adapter: ClassVar[bool] = True
     default_num_inference_steps: ClassVar[int] = 3
 
@@ -110,7 +103,7 @@ class RegenerateH3Pipeline(MiniMaxH3Pipeline):
             raise OmniClientError("IC requires a local source_video")
         source = Path(source)
         check_request_cancellation()
-        _, rank, world_size = _dit_cpu_rank_world()
+        _, rank, world_size = h3._dit_cpu_rank_world()
         count = 0
         error = None
         if rank == 0:
@@ -118,14 +111,14 @@ class RegenerateH3Pipeline(MiniMaxH3Pipeline):
                 count = windowed.source_frame_count(source)
             except (OSError, ValueError) as exc:
                 error = exc
-        count = _broadcast_rank0_result(count, error)
+        count = h3._broadcast_rank0_result(count, error)
         if count == windowed.WINDOW:
             return super().forward(request)
         sampling = copy.copy(request.sampling_params)
         if (
             world_size != 1
             or not self.load_vae_decoder
-            or _resolve_minimax_h3_num_outputs(sampling.num_outputs_per_prompt) != 1
+            or h3._resolve_minimax_h3_num_outputs(sampling.num_outputs_per_prompt) != 1
         ):
             raise OmniClientError("Windowed IC requires one GPU, local decoding and a single output")
         input_width, input_height = windowed.SOURCE_SIZE
@@ -180,10 +173,10 @@ class RegenerateH3Pipeline(MiniMaxH3Pipeline):
             self._release_stage_cache()
         video = windowed.copy_soundtrack(video, source, frames)
         return DiffusionOutput(
-            output=_MiniMaxH3EncodedOutput(video=video, frame_counts=[frames]),
+            output=h3._MiniMaxH3EncodedOutput(video=video, frame_counts=[frames]),
             post_process_func=get_minimax_h3_post_process_func(self.od_config),
             stage_durations=(self.stage_durations if hasattr(self, "_stage_durations") else {}),
-            execution_facts=_minimax_h3_execution_facts(
+            execution_facts=h3._minimax_h3_execution_facts(
                 height,
                 width,
                 {"video_shift": self._regenerate.video_shift, "audio_shift": self.default_audio_shift},
