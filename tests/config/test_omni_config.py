@@ -151,7 +151,24 @@ def test_hunyuan_ar_platform_runner_defaults(platform, deploy_name, pipeline_key
 
 
 @pytest.mark.parametrize("platform", ["npu", "cuda", "xpu"])
-def test_hunyuan_ar_a2_graph_profile(platform):
+def test_hunyuan_ar_a2_graph_profile(platform, monkeypatch, tmp_path):
+    from vllm.config import CompilationMode, CUDAGraphMode
+
+    from vllm_omni import platforms
+    from vllm_omni.engine.arg_utils import OmniEngineArgs
+    from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config
+    from vllm_omni.entrypoints.utils import filter_dataclass_kwargs
+
+    monkeypatch.setattr(platforms.current_omni_platform, "device_name", platform)
+    monkeypatch.setattr(platforms.current_omni_platform, "device_type", platform)
+
+    def resolve(filename):
+        config = _from_pipeline_key("hunyuan_image3_ar", deploy_config_path=str(_DEPLOY_DIR / filename))
+        args = build_engine_args_dict_from_omni_stage_config(config.stage_by_id(0), model=str(tmp_path))
+        return OmniEngineArgs(**filter_dataclass_kwargs(OmniEngineArgs, args))
+
+    default = resolve("hunyuan_image3_ar.yaml")
+    resolved = resolve("hunyuan_image3_ar_a2_graph.yaml")
     base = _apply_platform_overrides(
         load_deploy_config(_DEPLOY_DIR / "hunyuan_image3_ar.yaml"),
         platform=platform,
@@ -160,17 +177,14 @@ def test_hunyuan_ar_a2_graph_profile(platform):
         load_deploy_config(_DEPLOY_DIR / "hunyuan_image3_ar_a2_graph.yaml"),
         platform=platform,
     )
-    pipeline = _resolve_pipeline_or_skip("hunyuan_image3_ar")
-    args = merge_pipeline_deploy(pipeline, graph)[0].yaml_engine_args
-    base_args = merge_pipeline_deploy(pipeline, base)[0].yaml_engine_args
     if platform != "npu":
         assert graph.stages == base.stages
-        assert args == base_args
+        assert resolved.enforce_eager == default.enforce_eager
+        assert asdict(resolved.compilation_config) == asdict(default.compilation_config)
+        assert resolved.additional_config == default.additional_config
         return
-    assert base.stages[0].enforce_eager is True
+    assert default.enforce_eager is True
     assert base.stages[0].compilation_config is None
-    assert base_args["enforce_eager"] is True
-    assert base_args.get("compilation_config") is None
     stage = graph.stages[0]
     assert stage.enforce_eager is False
     assert stage.devices == "0,1,2,3"
@@ -180,16 +194,13 @@ def test_hunyuan_ar_a2_graph_profile(platform):
     assert stage.max_num_batched_tokens == 2048
     assert stage.gpu_memory_utilization == 0.90
     assert stage.skip_mm_profiling is True
-    assert stage.compilation_config == {
-        "mode": "VLLM_COMPILE",
-        "cudagraph_mode": "FULL",
-        "cudagraph_capture_sizes": [1, 2, 4, 8],
-    }
-    assert args["enforce_eager"] is False
-    assert args["compilation_config"] == stage.compilation_config
-    assert args["additional_config"] == stage.engine_extras["additional_config"]
-    assert args["limit_mm_per_prompt"] == {"image": 0}
-    assert stage.engine_extras["additional_config"]["ascend_compilation_config"] == {
+    assert resolved.enforce_eager is False
+    assert resolved.tensor_parallel_size == 4
+    assert resolved.compilation_config.mode == CompilationMode.VLLM_COMPILE
+    assert resolved.compilation_config.cudagraph_mode == CUDAGraphMode.FULL
+    assert resolved.compilation_config.cudagraph_capture_sizes == [1, 2, 4, 8]
+    assert resolved.limit_mm_per_prompt == {"image": 0}
+    assert resolved.additional_config["ascend_compilation_config"] == {
         "enable_npugraph_ex": False,
         "enable_static_kernel": False,
         "enable_super_kernel": False,
