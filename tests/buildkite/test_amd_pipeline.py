@@ -1718,6 +1718,18 @@ def test_diffusion_perf_nightly_jobs_mirror_cuda_perf(
     ) in command
 
 
+def test_lingbot_world_accuracy_runs_the_cuda_tests_with_the_rocm_profile() -> None:
+    step = _find_step("LingBot World Accuracy · 2-GPU", AMD_NIGHTLY_PIPELINE)
+    assert (step["agent_pool"], step["grade"]) == ("mi300_2", "Blocking")
+    command = step["commands"][-1]
+    for test in ("test_precision", "test_wbench", "test_vbench"):
+        assert f"tests/e2e/accuracy/lingbot_world/{test}.py" in command
+    assert "--lingbot-profile=tests/e2e/accuracy/lingbot_world/configs/rocm.json" in command
+    assert "--lingbot-output=tests/e2e/accuracy/results/lingbot_world/rocm" in command
+    assert "tests/e2e/accuracy/results/lingbot_world/rocm/**/*" in step["artifact_paths"]
+    assert "requirements/video-quality-rocm.txt" in AMD_SOURCE_DEPENDENCIES.read_text(encoding="utf-8")
+
+
 def test_lingbot_video_perf_job_is_removed() -> None:
     label = "Diffusion X2V · Perf · LingBot-Video Dense · 1-GPU"
     for pipeline_path in (AMD_NIGHTLY_PIPELINE, AMD_WEEKLY_PIPELINE, AMD_READY_PIPELINE, AMD_MERGE_PIPELINE):
