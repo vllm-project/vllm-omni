@@ -1450,8 +1450,8 @@ class DiffusionEngine:
             # Detach output state before finalization permits request-id reuse.
             # Waiting on final packing must never pop a newly admitted stream.
             chunk_state = self._request_chunk_states.pop(request_id, None)
-        out = self._finalize_finished_request(request_id, runner_output, missing_result_error)
-        out = self._finish_request_stream(chunk_state, out)
+        final_output = self._finalize_finished_request(request_id, runner_output, missing_result_error)
+        out = self._finish_request_stream(chunk_state, final_output)
         if out is None:
             return
         self._put_stream_output(stream, out)
