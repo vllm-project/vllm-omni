@@ -161,7 +161,6 @@ class HiggsAudioRMSNorm(nn.Module):
         return self.weight * hidden_states.to(input_dtype)
 
 
-# Flattened text and audio row indices. None selects the all-audio fast path.
 _RoutingIndices = tuple[torch.Tensor, torch.Tensor]
 
 
@@ -958,7 +957,6 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
             # ``self._audio_state[req_id]`` by :meth:`sample`).
             hidden_states = self._maybe_apply_audio_feedback(hidden_states, input_ids)
 
-        # Every norm and MLP uses the same partition throughout this forward.
         routing = None
         if input_ids is not None:
             mask = self.audio_token_mask(input_ids).reshape(-1)

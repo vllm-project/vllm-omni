@@ -59,8 +59,6 @@ def test_reuse_routing_indices_across_layers(token_ids):
     positions = torch.arange(len(token_ids))
     embeddings = torch.arange(len(token_ids) * 4, dtype=torch.float32).reshape(-1, 4)
     mask = model.audio_token_mask(input_ids)
-    # Match the original boolean indexing and the per-expert batch shapes.
-    # The test attention is the identity, and the final norm only adds the residual.
     expected = embeddings.clone()
     for layer in model.layers:
         for selected, pre, post, mlp in (
