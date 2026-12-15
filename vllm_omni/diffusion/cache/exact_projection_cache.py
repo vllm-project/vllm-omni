@@ -158,7 +158,7 @@ class ExactProjectionCache:
             if cpu_group is not None:
                 # Vote on the CPU (Gloo) group to avoid a per-layer device
                 # all_reduce + .item() stream synchronization stall.
-                vote = torch.tensor([int(hit)], dtype=torch.int32)
+                vote = torch.tensor([int(hit)], device="cpu", dtype=torch.int32)
                 torch.distributed.all_reduce(vote, group=cpu_group)
                 hit = int(vote.item()) == world_size
             else:
