@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
@@ -24,7 +25,11 @@ from vllm_omni.diffusion.vae_tile_serving import (
     setup_hunyuan_vae_tile_runner,
     vae_tile_runner_requested,
 )
-from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker, _vae_tile_runtime_of
+from vllm_omni.diffusion.worker.diffusion_worker import (
+    CustomPipelineWorkerExtension,
+    DiffusionWorker,
+    _vae_tile_runtime_of,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -434,3 +439,69 @@ def test_platform_can_supply_its_own_backend(mocker: MockerFixture):
     mocker.patch("vllm_omni.diffusion.vae_tile_backend.current_omni_platform", platform)
     assert create_vae_tile_backend("privateuseone:0", max_streams=2) is factory.return_value
     factory.assert_called_once_with(torch.device("privateuseone:0"), max_streams=2, enable_graph=False)
+
+
+def test_worker_shutdown_retires_both_runners_before_teardown(image_vae, mocker):
+    worker = _image_worker(image_vae, mocker)
+    setup_hunyuan_vae_tile_runner(worker)
+    runtime = _vae_tile_runtime_of(worker)
+    runners = image_vae.vae_tile_runner, image_vae.vae_tile_encode_runner
+    releases = [mocker.spy(r.backend, "release") for r in runners]
+    teardown = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.destroy_distributed_env")
+    mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.shutdown_kv_connector")
+    drain = mocker.patch.object(worker, "_drain_vae_tile_outputs", side_effect=TimeoutError("still busy"))
+
+    with pytest.raises(TimeoutError, match="still busy"):
+        worker.shutdown()
+    teardown.assert_not_called()
+    assert worker.model_runner.pipeline.vae is image_vae and runtime.has_runners
+    drain.side_effect = None
+    worker.shutdown()
+    worker.shutdown()
+    assert not runtime.has_runners and worker.model_runner is None
+    assert "_vae_tile_runtime" not in vars(worker)
+    for release in releases:
+        release.assert_called_once_with("close")
+    teardown.assert_called_once()
+
+
+def test_replace_pipeline_reregisters_both_operations_after_weight_change(image_vae, mocker):
+    replacement = deepcopy(image_vae)
+    worker = _image_worker(image_vae, mocker)
+    setup_hunyuan_vae_tile_runner(worker)
+    old = _vae_tile_runtime_of(worker)
+    with old.weight_mutation("reload"):
+        pass
+    worker._weight_update_active = False
+    worker.weight_transfer_engine = None
+    mocker.patch("torch.accelerator.empty_cache")
+    mocker.patch.object(worker, "_init_weight_transfer_engine")
+    mocker.patch.object(worker, "init_lora_manager")
+
+    def load(**kwargs):
+        assert not old.has_runners
+        worker.model_runner.pipeline = SimpleNamespace(vae=replacement)
+        report = setup_hunyuan_vae_tile_runner(worker)
+        assert report and len(report["prepared"]) == 2
+
+    mocker.patch.object(worker, "load_model", side_effect=load)
+    CustomPipelineWorkerExtension.re_init_pipeline(worker, {"pipeline_class": "HunyuanImage3Pipeline"})
+    current = _vae_tile_runtime_of(worker)
+    assert current is not old and current.has_runners
+    assert replacement.vae_tile_runner.generation == replacement.vae_tile_encode_runner.generation == current.generation
+    current.close()
+
+
+def test_shutdown_aborts_open_tile_weight_session(image_vae, mocker):
+    worker = _image_worker(image_vae, mocker)
+    setup_hunyuan_vae_tile_runner(worker)
+    runtime = _vae_tile_runtime_of(worker)
+    worker._weight_update_active = True
+    worker.weight_transfer_engine = mocker.Mock()
+    runtime.begin_weight_mutation("weight_update")
+    mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.destroy_distributed_env")
+    mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.shutdown_kv_connector")
+    engine = worker.weight_transfer_engine
+    worker.shutdown()
+    engine.abort_weight_update.assert_called_once()
+    assert not runtime.mutation_open and not runtime.has_runners

@@ -455,6 +455,16 @@ def _vae_tile_runtime_of(worker: Any) -> VaeTileRuntime:
     return runtime
 
 
+def _close_vae_tile_runtime(worker: Any) -> None:
+    runtime = vars(worker).get("_vae_tile_runtime")
+    if runtime is None:
+        return
+    if runtime.mutation_open and getattr(worker, "_weight_update_active", False):
+        worker.abort_weight_update()
+    runtime.close()
+    del vars(worker)["_vae_tile_runtime"]
+
+
 def _leases_vae_tile_submission(fn: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(fn)
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
@@ -1798,6 +1808,7 @@ class DiffusionWorker:
         """Shutdown the worker and release process-global resources."""
         if getattr(self, "_shutdown_complete", False):
             return
+        _close_vae_tile_runtime(self)
         self._shutdown_complete = True
 
         # Detach every model-owned reference before releasing the CuMem pools.
@@ -1919,6 +1930,7 @@ class CustomPipelineWorkerExtension:
         worker = cast(DiffusionWorker, self)
         if worker._weight_update_active:
             raise RuntimeError("Cannot replace the pipeline during an active weight update.")
+        _close_vae_tile_runtime(worker)
         # Release the engine's reference to the old pipeline before replacing it.
         if worker.weight_transfer_engine is not None:
             # Upstream shutdown drops the packed consumer without closing it; release
