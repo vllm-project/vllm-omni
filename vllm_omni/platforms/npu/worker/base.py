@@ -5,12 +5,20 @@
 
 import time
 
+import torch
+from vllm import envs
+from vllm.config import CUDAGraphMode, set_current_vllm_config
+from vllm.logger import init_logger
+
 from vllm_omni.platforms.npu._310p import is_310p
 
 if is_310p():
     from vllm_ascend._310p.worker_310p import NPUWorker310 as NPUWorker
 else:
     from vllm_ascend.worker.worker import NPUWorker
+
+
+logger = init_logger(__name__)
 
 
 class OmniNPUWorkerBase(NPUWorker):
@@ -41,6 +49,49 @@ class OmniNPUWorkerBase(NPUWorker):
     def get_stage_post_warmup_memory_stats(self) -> None:
         """NPU workers do not provide the optional CUDA warmup snapshot."""
         return None
+
+    def determine_available_memory(self) -> int:
+        available = super().determine_available_memory()
+        self.encoder_cudagraph_memory_estimate = 0
+        if (
+            envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS
+            and self.vllm_config.compilation_config.cudagraph_mm_encoder
+            and self.vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+            and not self.cache_config.kv_cache_memory_bytes
+        ):
+            if not getattr(self.model_runner.get_model(), "encoder_cudagraph_single_replay", False):
+                return available
+            self.encoder_cudagraph_memory_estimate = self._profile_encoder_cudagraph_memory()
+            logger.info("Reserved %.2f GiB for encoder NPU graphs", self.encoder_cudagraph_memory_estimate / (1 << 30))
+            available = max(0, available - self.encoder_cudagraph_memory_estimate)
+            self.available_kv_cache_memory_bytes = available
+        return available
+
+    @torch.inference_mode()
+    def _profile_encoder_cudagraph_memory(self) -> int:
+        """Measure the V2 encoder graph pool before the Ascend worker budgets KV."""
+        import gc
+
+        from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
+        from vllm_ascend.worker.v2.utils import communicator_switch, torch_cuda_wrapper
+
+        encoder = getattr(self.model_runner.model_state, "encoder_runner", None)
+        if encoder is None or not encoder.has_cudagraph():
+            return 0
+        torch.accelerator.synchronize()
+        torch.accelerator.empty_cache()
+        free_before = torch.accelerator.get_memory_info()[0]
+        try:
+            # Match the upstream NPUModelRunner.capture_model communicator
+            # and stream context, and use the installed model-state manager.
+            with set_current_vllm_config(self.vllm_config), freeze_gc_for_cudagraph_capture():
+                with torch_cuda_wrapper(), communicator_switch():
+                    encoder.capture()
+            return max(0, free_before - torch.accelerator.get_memory_info()[0])
+        finally:
+            encoder.clear()
+            gc.collect()
+            torch.accelerator.empty_cache()
 
     def compile_or_warm_up_model(self):
         result = super().compile_or_warm_up_model()

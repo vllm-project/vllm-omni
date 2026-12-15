@@ -11,7 +11,7 @@ from torch import nn
 from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import Qwen3OmniMoeConfig
 from vllm.model_executor.models.interfaces import supports_encoder_cudagraph
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.worker.encoder_cudagraph import BudgetGraphMetadata, EncoderCudaGraphManager
+from vllm.v1.worker.encoder_cudagraph import BudgetGraphMetadata
 
 import vllm_omni.model_executor.models.qwen3_omni.qwen3_omni as outer_module
 import vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker as thinker_module
@@ -20,6 +20,10 @@ from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker import (
     Qwen3Omni_VisionTransformer,
     Qwen3OmniMoeThinkerForConditionalGeneration,
 )
+from vllm_omni.worker.encoder_cudagraph import (
+    SingleReplayEncoderCudaGraphManager,
+    install_single_replay_encoder_manager,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -27,6 +31,9 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 @pytest.fixture(autouse=True)
 def _first_pipeline_rank(monkeypatch):
     monkeypatch.setattr(graph_module, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True))
+    # CPU contracts must not follow the host: an NPU host skips the CUDA
+    # attention-backend gate and builds NPU audio graphs.
+    monkeypatch.setattr(graph_module, "supports_npu_encoder_graphs", lambda: False)
 
 
 class _PatchEmbed(nn.Module):
@@ -85,9 +92,7 @@ def _config(stage="thinker", *, embeds=False):
     )
     hf = Qwen3OmniMoeConfig(tts_bos_token_id=1, tts_eos_token_id=2, tts_pad_token_id=3)
     cfg = SimpleNamespace(
-        model_config=SimpleNamespace(
-            hf_config=hf, multimodal_config=mm, model_stage=stage, max_model_len=32, use_v2_model_runner=False
-        ),
+        model_config=SimpleNamespace(hf_config=hf, multimodal_config=mm, model_stage=stage, max_model_len=32),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
         compilation_config=SimpleNamespace(
             cudagraph_mm_encoder=True,
@@ -132,9 +137,35 @@ def _combined(monkeypatch, stage, *, embeds=False):
     return cls(vllm_config=cfg), cfg
 
 
+@pytest.mark.parametrize("runner", [None, False])
+def test_encoder_graphs_require_omni_v2(runner):
+    cfg = _config()
+    if runner is not None:
+        cfg.model_config.use_v2_model_runner = runner
+    with pytest.raises(ValueError, match="Model Runner V2"):
+        Qwen3OmniMoeThinkerForConditionalGeneration(vllm_config=cfg)
+
+
+def test_mrv2_installs_the_single_replay_manager():
+    model = _thinker()
+    runner = SimpleNamespace(cudagraph_manager=object())
+    install_single_replay_encoder_manager(model, model.vllm_config, torch.device("cpu"), torch.float32, runner)
+    assert type(runner.cudagraph_manager) is SingleReplayEncoderCudaGraphManager
+
+
+def test_mrv2_keeps_the_generic_manager_without_the_opt_in():
+    model = _thinker()
+    model.encoder_cudagraph_single_replay = False
+    generic = object()
+    runner = SimpleNamespace(cudagraph_manager=generic)
+    install_single_replay_encoder_manager(model, model.vllm_config, torch.device("cpu"), torch.float32, runner)
+    assert runner.cudagraph_manager is generic
+
+
 def test_thinker_construction_enables_the_image_graph(monkeypatch):
     cfg = _config()
     cfg.quant_config = None
+    cfg.model_config.use_v2_model_runner = True
     thinker_config = cfg.model_config.hf_config.thinker_config
     thinker_config.architectures = ["Qwen3OmniMoeThinkerForConditionalGeneration"]
     thinker_config.vision_config.deepstack_visual_indexes = [0, 1]
@@ -152,13 +183,13 @@ def test_thinker_construction_enables_the_image_graph(monkeypatch):
     assert supports_encoder_cudagraph(cls(vllm_config=cfg))
 
 
-@pytest.mark.parametrize("change", ["no_image_limit", "sdpa_backend", "fp8_attention", "later_pipeline_rank", None])
+@pytest.mark.parametrize("change", ["no_vision_limit", "sdpa_backend", "fp8_attention", "later_pipeline_rank", None])
 def test_image_graph_gate(monkeypatch, change):
     model = _thinker()
     del model.supports_encoder_cudagraph
     mm = model.multimodal_config
-    if change == "no_image_limit":
-        mm.get_limit_per_prompt = lambda modality: 0 if modality == "image" else 4
+    if change == "no_vision_limit":
+        mm.get_limit_per_prompt = lambda modality: 0 if modality in ("image", "video") else 4
     elif change == "sdpa_backend":
         model.visual.attn_backend = AttentionBackendEnum.TORCH_SDPA
     elif change == "fp8_attention":
@@ -178,7 +209,8 @@ def _images(grids, offset=0):
 
 
 def _cpu_manager(model):
-    manager = EncoderCudaGraphManager(model.vllm_config, torch.device("cpu"), torch.float32, model)
+    manager = SingleReplayEncoderCudaGraphManager(model.vllm_config, torch.device("cpu"), torch.float32, model)
+    manager.graph_pool = (0, 0)  # Stand in for the pool handle installed by capture().
     # Replace only CUDA launch/capture; keep production packing, selectors,
     # metadata copy, output slicing and ownership behavior.
     for budget in manager.token_budgets:
@@ -201,6 +233,28 @@ def _cpu_manager(model):
     return manager
 
 
+def test_single_replay_model_without_chunk_support_falls_back_to_eager():
+    model = _thinker()
+    manager = _cpu_manager(model)
+    manager.model = SimpleNamespace(get_encoder_cudagraph_item_specs=model.get_encoder_cudagraph_item_specs)
+    assert manager.execute(_images([[1, 8, 8]])) is None
+    assert manager.graph_misses == 1
+
+
+def test_chunked_video_replay_preserves_pixels_for_each_video():
+    model = _thinker()
+    manager = _cpu_manager(model)
+    manager.max_frames_per_batch = 2
+    grids = [[6, 2, 2], [1, 2, 2]]
+    pixels = torch.arange(28 * 4).reshape(28, 4)
+    inputs = {"video_grid_thw": grids, "pixel_values_videos": pixels}
+    chunks, owners = model.get_encoder_cudagraph_replay_chunks(inputs, manager._get_item_specs(inputs), 4, 2)
+    assert owners == [0, 0, 0, 1]
+    for index, expected in enumerate(pixels.split([24, 4])):
+        parts = [chunk["pixel_values_videos"] for chunk, owner in zip(chunks, owners) if owner == index]
+        torch.testing.assert_close(torch.cat(parts), expected)
+
+
 def test_manager_preserves_item_order_deepstack_and_previous_outputs():
     model = _thinker()
     manager = _cpu_manager(model)
@@ -220,6 +274,21 @@ def test_manager_preserves_item_order_deepstack_and_previous_outputs():
         torch.testing.assert_close(output, reference)
     for output, reference in zip(outputs, saved):
         torch.testing.assert_close(output, reference)
+
+
+@pytest.mark.parametrize(
+    "grids",
+    [
+        [[1, 2, 10]],  # one image above the largest budget
+        [[1, 2, 4], [1, 2, 6]],  # 2 + 3 tokens exceed the largest budget
+        [[1, 2, 2]] * 3,  # more images than one replay holds
+    ],
+)
+def test_group_that_does_not_fit_one_replay_goes_back_to_the_runner(grids):
+    model = _thinker()
+    manager = _cpu_manager(model)
+    assert manager.execute(_images(grids)) is None
+    assert manager.graph_hits == 0 and manager.graph_misses == len(grids)
 
 
 def test_empty_shard_is_valid():
@@ -261,6 +330,17 @@ def test_capture_has_full_budget_and_replay_keeps_scalar_bound():
     assert values["cu_seqlens"].tolist() == [0, 4, 4]
 
 
+def test_frame_patch_bound_applies_only_when_video_caps_max_seqlen():
+    model = _thinker()
+    side = int(graph_module.MAX_GRAPH_FRAME_PATCHES**0.5) + 2
+    large = {"image_grid_thw": [[1, side, side]]}
+    # Image-only graphs bake the whole budget as max_seqlen.
+    assert model.encoder_cudagraph_replay_supported(large, 0)
+    assert model.encoder_cudagraph_replay_supported(large, 1)
+    # Video capture caps max_seqlen per frame, so a larger image stays eager.
+    assert not model.encoder_cudagraph_replay_supported(large, 128)
+
+
 def test_graph_entry_preserves_vision_module_hooks():
     model = _thinker()
     values = model.prepare_encoder_cudagraph_capture_inputs(2, 2, 0, torch.device("cpu"), torch.float32).values
@@ -271,6 +351,58 @@ def test_graph_entry_preserves_vision_module_hooks():
     finally:
         hook.remove()
     assert len(calls) == 1 and calls[0] is values["pixel_values"]
+
+
+def _run_encoder_step(monkeypatch, model, manager, batches):
+    from vllm.multimodal.inputs import MultiModalKwargsItem
+    from vllm.v1.worker.gpu.mm import encoder_runner
+
+    monkeypatch.setattr(
+        encoder_runner, "group_and_batch_mm_kwargs", lambda *args, **kwargs: iter(sorted(batches, key=lambda b: b[0]))
+    )
+    runner = SimpleNamespace(model=model, cudagraph_manager=manager, device=torch.device("cpu"))
+    inputs = [(modality, MultiModalKwargsItem()) for modality, count, _ in batches for _ in range(count)]
+    return encoder_runner.EncoderRunner.execute_mm_encoder(runner, inputs)
+
+
+def test_actual_runner_dispatch_keeps_uncaptured_video_and_audio_eager(monkeypatch):
+    cfg = _config()
+    cfg.model_config.multimodal_config.get_limit_per_prompt = lambda modality: 0 if modality == "video" else 4
+    model = _thinker(cfg)
+    manager = _cpu_manager(model)
+    eager_modalities = []
+
+    def embed_multimodal(**kwargs):
+        eager_modalities.append(kwargs["kind"])
+        return [torch.zeros(1, 12)]
+
+    model.embed_multimodal = embed_multimodal
+    image = _images([[1, 2, 2]])
+    expected = model.encoder_eager_forward(image)
+    batches = [("image", 1, image), ("video", 1, {"kind": "video"}), ("audio", 1, {"kind": "audio"})]
+    cached = _run_encoder_step(monkeypatch, model, manager, batches)
+    assert eager_modalities == ["audio", "video"]
+    assert len(cached) == 3
+    torch.testing.assert_close(cached[0], expected)
+    assert manager.graph_hits == 1
+
+
+def test_runner_encodes_a_group_beyond_one_replay_in_one_eager_call(monkeypatch):
+    model = _thinker()
+    manager = _cpu_manager(model)
+    calls = []
+
+    def embed_multimodal(**kwargs):
+        calls.append(kwargs["image_grid_thw"].tolist())
+        return list(model.encoder_eager_forward(kwargs).split([2, 3]))
+
+    model.embed_multimodal = embed_multimodal
+    images = _images([[1, 2, 4], [1, 2, 6]])
+    cached = _run_encoder_step(monkeypatch, model, manager, [("image", 2, images)])
+    assert calls == [[[1, 2, 4], [1, 2, 6]]]
+    for output, reference in zip(cached, model.encoder_eager_forward(images).split([2, 3])):
+        torch.testing.assert_close(output, reference)
+    assert manager.graph_hits == 0 and manager.graph_misses == 2
 
 
 def test_eager_vision_chunks_follow_frame_boundaries():
