@@ -51,8 +51,10 @@ change the generation attention only, set
 
 The output differs from the default kernel. GPUs without a SageAttention 2.2
 kernel, such as B200 and GB200, fail at load time with this setting. The
-Triton multiview backend ignores it with a warning, as are other backends
-selected for `cosmos3.gen`.
+Triton multiview backend ignores `SAGE_ATTN` with a warning; any other backend
+selected for `cosmos3.gen` is also ignored with a warning. The long-first
+ordering and last-layer query trim of the FlashAttention 3 same-view pass do
+not apply to the SageAttention pass.
 
 ## `SAGE_ATTN_3`
 
