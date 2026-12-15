@@ -19,7 +19,7 @@ from vllm_omni.diffusion.layers.mhc import (
     sinkhorn_knopp,
 )
 
-from ...common_layers import MHCTensorTuple
+from ...common_layers import MHCFusedPre, MHCTensorTuple
 from ..native.mhc import MHCHandler as NativeMHCHandler
 from .swiglu7 import is_contiguous_nd, triton_ascend_ready
 
@@ -330,8 +330,205 @@ def try_mhc_post_residual_split(
     return post.to(out_dtype), sinkhorn_knopp(gated, iterations, epsilon).to(out_dtype)
 
 
+_MHC_PRE_DUMP_COUNT = 0
+
+
+def try_mhc_pre_op(
+    streams: torch.Tensor,
+    phi: torch.Tensor,
+    alpha: torch.Tensor,
+    bias: torch.Tensor,
+    gamma: torch.Tensor,
+    *,
+    norm_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Run RMSNorm + mHC projection + all three gate stages via ``torch_npu.mhc_pre``.
+
+    Replaces 18 eager device kernels per branch (the "mHC Pre" block plus the
+    post/residual gate slices of "Post 系数和指数矩阵"): the op consumes the same
+    single ``[T, 24]`` projection internally and emits
+
+    - ``hin``  ``[T, H]``       bf16, pre-gated stream mix (``apply_pre`` result)
+    - ``hpost`` ``[T, 4]``      fp32, post coefficients (``2*sigmoid`` gating applied)
+    - ``hres``  ``[T, 4, 4]``   fp32, gated residual logits (linear gating applied,
+      direct ``try_mhc_sinkhorn`` input)
+
+    Calibration (2026-12-11, random data, NPU6): the op's gate formulas match the
+    native math bitwise (hpre 1.8e-7, hpost 3.6e-7, hres 7.2e-7) when ``alpha`` is
+    pre-multiplied by ``matmul_scale`` — the op does NOT apply the scale itself.
+    ``bias`` is passed unscaled, matching the native formula. ``hc_eps`` uses 0.0
+    for the same reason ``npu_mhc_sinkhorn`` requires eps=0 (the op applies eps as
+    an entry clamp; the native gating math has no epsilon at all).
+
+    Returns ``None`` when ineligible (caller falls back to the eager chain).
+    """
+    if (
+        streams.device.type != "npu"
+        or torch.compiler.is_compiling()
+        or torch.is_autocast_enabled(streams.device.type)
+        or (torch.is_grad_enabled() and any(t.requires_grad for t in (streams, phi, alpha, bias, gamma)))
+        or streams.ndim != 3
+        or streams.shape[1:] != (4, gamma.shape[1])
+        or streams.shape[0] == 0
+        or streams.dtype != torch.bfloat16
+        or phi.dtype != torch.float32
+        or phi.shape != (bias.shape[0], streams.shape[1] * streams.shape[2])
+        or alpha.shape != (3,)
+        or bias.shape != (streams.shape[1] * 2 + streams.shape[1] ** 2,)
+        or gamma.dtype != torch.float32
+        or gamma.shape != (streams.shape[1], streams.shape[2])
+        or not is_contiguous_nd(streams)
+        or not is_contiguous_nd(phi)
+        or not all(is_contiguous_nd(t) for t in (alpha, bias, gamma))
+    ):
+        return None
+
+    failure_key = _mhc_kernel_key(streams, "magi2_npu_op_mhc_pre")
+    if failure_key in _FAILED_MHC_KERNELS:
+        return None
+
+    # Real-input calibration hook (mirrors MAGI2_DUMP_SINKHORN_DIR): random-data
+    # calibration missed both the sinkhorn transpose/eps semantics and may hide
+    # pre-op quirks (the hmix debug output carries a systematic ~0.7 scaling).
+    # Gate everything on real dumps before trusting the fusion numerically.
+    dump_dir = os.environ.get("MAGI2_DUMP_MHC_PRE_DIR")
+    if dump_dir:
+        global _MHC_PRE_DUMP_COUNT
+        if _MHC_PRE_DUMP_COUNT < int(os.environ.get("MAGI2_DUMP_MHC_PRE_MAX", "32")):
+            os.makedirs(dump_dir, exist_ok=True)
+            torch.save(
+                {
+                    "streams": streams.detach().clone(),
+                    "phi_t": phi.detach().clone(),
+                    "alpha": alpha.detach().clone(),
+                    "bias": bias.detach().clone(),
+                    "gamma": gamma.detach().clone(),
+                    "norm_eps": norm_eps,
+                },
+                os.path.join(dump_dir, f"pre_{os.getpid()}_{_MHC_PRE_DUMP_COUNT:04d}.pt"),
+            )
+            _MHC_PRE_DUMP_COUNT += 1
+
+    try:
+        result = torch_npu.npu_mhc_pre(
+            streams,
+            phi,
+            alpha,
+            bias,
+            gamma=gamma,
+            norm_eps=norm_eps,
+            hc_eps=0.0,
+            out_flag=0,
+        )
+        # out_flag=0 populates (hin, hpost, hres); the op may return the full
+        # 6-tuple with the debug slots set to None depending on the build.
+        hin, hpost, hres = result[0], result[1], result[2]
+    except Exception as error:
+        if _is_mhc_oom_error(error):
+            raise
+        _cache_mhc_kernel_failure(failure_key, error)
+        return None
+    return hin, hpost, hres
+
+
 class MHCHandler(NativeMHCHandler):
     """Dispatch MAGI-2 PostResidual to opt-in Ascend kernels or torch_npu mHC ops."""
+
+    def compute_logits_fused(
+        self,
+        x1: torch.Tensor,
+        x2: torch.Tensor,
+        phi_scaled: torch.Tensor,
+        eps: float,
+        ones: torch.Tensor,
+    ) -> tuple[MHCTensorTuple, torch.Tensor]:
+        """NPU fused add+RMSNorm+cast.
+
+        ``npu_add_rms_norm_cast`` computes ``rms_norm(x1 + x2)`` with a unit
+        gamma in one op (fp32 internally), replacing the eager square/mean/rsqrt
+        chain in ``NativeMHCHandler.compute_logits_fused``. Gated by
+        ``MAGI2_NPU_ADD_RMS_NORM_CAST`` (opt-in, default off; set ``1`` to
+        enable, otherwise fall back to the native eager chain).
+        """
+        if (
+            x1.device.type != "npu"
+            or os.environ.get("MAGI2_NPU_ADD_RMS_NORM_CAST", "0").strip().lower()
+            not in ("1", "true", "yes", "on")
+        ):
+            return super().compute_logits_fused(x1, x2, phi_scaled, eps, ones)
+        self._check_fused_operands(x1, x2, phi_scaled)
+        flat1 = x1.reshape(x1.shape[0], -1)
+        flat2 = x2.reshape(x2.shape[0], -1)
+        y1, _, _, x_sum = torch_npu.npu_add_rms_norm_cast(flat1, flat2, ones, eps)
+        fused = y1.to(self.dtype) @ phi_scaled
+        return self._split_logits(fused), x_sum.view(x1.shape)
+
+    def try_pre_op(
+        self,
+        streams: torch.Tensor,
+        *,
+        phi: torch.Tensor,
+        alphas: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        biases: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        gamma: torch.Tensor,
+        norm_eps: float,
+    ) -> MHCFusedPre | None:
+        """Fused mHC pre stage (``MAGI2_NPU_MHC_PRE=1``), only for single-gamma layers.
+
+        ``alphas`` are the raw ``mhc_alpha_{pre,post,res}`` parameters; the
+        ``matmul_scale`` fold happens here so the op's unscaled gate math matches
+        the native ``alpha * scale * logits + bias`` formulas.
+        """
+        if os.environ.get("MAGI2_NPU_MHC_PRE", "0").lower() not in ("1", "true"):
+            return None
+        # The bmm stream-contraction path reorders the GEMM reduction; the op
+        # only replicates the plain `normed @ phi` formulation.
+        if self.fp32_stream_contractions:
+            return None
+        alpha_pre, alpha_post, alpha_res = alphas
+        bias_pre, bias_post, bias_res = biases
+        streams_dim = streams.shape[2]
+        alpha_scaled = torch.cat([alpha_pre.reshape(1), alpha_post.reshape(1), alpha_res.reshape(1)])
+        alpha_scaled = alpha_scaled * self.matmul_scale
+        bias24 = torch.cat([bias_pre.reshape(-1), bias_post.reshape(-1), bias_res.reshape(-1)])
+        output = try_mhc_pre_op(
+            streams,
+            phi,
+            alpha_scaled.contiguous(),
+            bias24.contiguous(),
+            gamma,
+            norm_eps=norm_eps,
+        )
+        if output is None:
+            return None
+        hin, hpost, hres = output
+        return MHCFusedPre(branch_input=hin, post_coefficients=hpost, gated_residual=hres)
+
+    def compute_post_residual_from_gates(
+        self,
+        post_coefficients: torch.Tensor,
+        gated_residual: torch.Tensor,
+        *,
+        out_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Assemble the post/residual pair from ``npu_mhc_pre`` outputs.
+
+        Both arrive with gating already applied by the op, so only the Sinkhorn
+        projection remains. Honors ``MAGI2_MHC_SINKHORN_IMPL`` like the split
+        path; the Triton gate stage is moot here (the op gated already).
+        """
+        residual = None
+        if not torch.compiler.is_compiling():
+            sinkhorn_impl = os.environ.get("MAGI2_MHC_SINKHORN_IMPL", "native").strip().lower()
+            if sinkhorn_impl in ("op", "npu", "npu_op"):
+                residual = try_mhc_sinkhorn(
+                    gated_residual,
+                    iterations=self.sinkhorn_iterations,
+                    epsilon=self.sinkhorn_epsilon,
+                )
+        if residual is None:
+            residual = sinkhorn_knopp(gated_residual, self.sinkhorn_iterations, self.sinkhorn_epsilon)
+        return post_coefficients.to(out_dtype), residual.to(out_dtype)
 
     def compute_post_residual(
         self,

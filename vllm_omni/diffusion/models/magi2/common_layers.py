@@ -12,6 +12,7 @@ MagiCompiler and external Triton runtime dependencies.
 from __future__ import annotations
 
 import os
+from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -297,8 +298,24 @@ class ElementWiseFourierEmbed(nn.Module):
 MHCTensorTuple = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 
 
+class MHCFusedPre(NamedTuple):
+    """One-call ``torch_npu.npu_mhc_pre`` result, replacing the logits chain.
+
+    ``branch_input`` is the pre-gated stream mix that feeds the attention/MLP
+    projection. ``post_coefficients`` (fp32 ``[T, streams]``) and
+    ``gated_residual`` (fp32 ``[T, streams, streams]``, pre-Sinkhorn) carry the
+    post/residual gates computed by the same op call, so the eager gating stage
+    in ``compute_post_residual`` can be skipped.
+    """
+
+    branch_input: torch.Tensor
+    post_coefficients: torch.Tensor
+    gated_residual: torch.Tensor
+
+
 __all__ = [
     "ElementWiseFourierEmbed",
+    "MHCFusedPre",
     "Magi2GroupedLinear",
     "ModalityDispatcher",
     "make_grouped_linear",
