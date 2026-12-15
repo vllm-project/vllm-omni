@@ -210,9 +210,13 @@ def test_late_tool_result_after_expired_list_rollover_still_retires_on_source_de
     }
     reconciled = plugin.reconcile_submitted_runtime(runtime, updated) or updated
     assert not reconciled.get("qwen_call_anchors")
-    assert "old-0" not in reconciled["qwen_expired_call_ids"]
-    assert "dropped" not in reconciled[CONTEXT_TOOL_SOURCES]
-    assert reconciled[CONTEXT_TOOL_SOURCES]["old-0"] == refs
+    expired = reconciled["qwen_expired_call_ids"]
+    assert isinstance(expired, list)
+    assert "old-0" not in expired
+    tool_sources = reconciled[CONTEXT_TOOL_SOURCES]
+    assert isinstance(tool_sources, dict)
+    assert "dropped" not in tool_sources
+    assert tool_sources["old-0"] == refs
 
     late = plugin.runtime_config_for_function_output(
         config,

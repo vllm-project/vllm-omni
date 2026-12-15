@@ -344,7 +344,8 @@ async def test_invalidating_active_summary_requests_bounded_rebuild_until_settle
     assert rebuild.model_source.sources == (DuplexSourceRef(2, 0), DuplexSourceRef(3, 0))
     assert plugin.apply_auxiliary_result(request=rebuild, output=output("desk is teal"), state=state)
     assert not state.context_memory.rebuild_required
-    assert state.context_memory.summary.text == "desk is teal"
+    rebuilt = state.context_memory.summary
+    assert rebuilt is not None and rebuilt.text == "desk is teal"
     assert policy(plugin, state) is None
 
     edited = DuplexHistorySnapshot(
