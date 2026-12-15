@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 
 logger = init_logger(__name__)
+_HAS_TRITON_ASCEND = HAS_TRITON and "ascend" in triton.backends.backends
 
 
 def supports_avatar_acceleration(device: torch.device) -> bool:
@@ -69,19 +70,6 @@ def _quantize_int8(values: Tensor, scales: Tensor) -> Tensor:
     return midpoint.add_(residual).round_().clamp_(-127, 127).to(torch.int8)
 
 
-def use_npu_triton_int8(device: torch.device, group_size: int) -> bool:
-    from vllm_omni.diffusion import envs
-
-    return (
-        device.type == "npu"
-        and group_size in (64, 128)
-        and envs.VLLM_OMNI_VIDU_S3_TRITON_MATMUL
-        and HAS_TRITON
-        and "ascend" in triton.backends.backends
-        and torch.npu.get_device_name(device).startswith("Ascend950")
-    )
-
-
 def groupwise_int8_linear(
     flat: Tensor,
     grouped_weights: Tensor,
@@ -104,7 +92,11 @@ def groupwise_int8_linear(
     quantized = _quantize_int8(rows, row_scales)
     del rows
 
-    if m and n and use_npu_triton_int8(flat.device, group_width):
+    if (
+        _HAS_TRITON_ASCEND
+        and group_width in (64, 128)
+        and torch.npu.get_device_name(flat.device).startswith("Ascend950")
+    ):
         from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import _grouped_matmul
 
         output = flat.new_empty((m, n))

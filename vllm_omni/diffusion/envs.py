@@ -15,7 +15,6 @@ if TYPE_CHECKING:
     MASTER_PORT: int | None = None
     CUDA_HOME: str | None = None
     LOCAL_RANK: int = 0
-    VLLM_OMNI_VIDU_S3_TRITON_MATMUL: bool = True
     VLLM_OMNI_PACKED_QKV: bool = False
     VLLM_OMNI_ROCM_FUSED_QKV_PACK: bool = False
     VLLM_OMNI_FUSED_QK_NORM_ROPE_MIN_TOKENS: str | None = None
@@ -33,7 +32,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # local rank of the process in the distributed setting, used to determine
     # the GPU device id
     "LOCAL_RANK": lambda: int(os.environ.get("LOCAL_RANK", "0")),
-    "VLLM_OMNI_VIDU_S3_TRITON_MATMUL": lambda: os.getenv("VLLM_OMNI_VIDU_S3_TRITON_MATMUL", "1") == "1",
     # Opt-in portable packed QKV/O exchanges for strict Ulysses. Read
     # when the attention strategy is constructed; all ranks must agree.
     "VLLM_OMNI_PACKED_QKV": lambda: os.environ.get("VLLM_OMNI_PACKED_QKV", "0") == "1",

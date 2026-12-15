@@ -15,7 +15,6 @@ _ASCEND = pytest.param("npu", marks=hardware_marks(res={"npu": "A2"}, num_cards=
 _CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1))
 # SM90 CUTLASS INT8 and SM89+ FP8 kernels have no ROCm implementation.
 _NVIDIA_CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1))
-_TRITON_FLAG = "VLLM_OMNI_VIDU_S3_TRITON_MATMUL"
 _A5 = pytest.param("npu", marks=hardware_marks(res={"npu": "A5"}, num_cards=1))
 _shared_devices = pytest.mark.parametrize("device", [_ASCEND, _CUDA], indirect=True)
 
@@ -52,7 +51,7 @@ def test_vidu_int8_group_scales(device: torch.device, rows: int, groups: int, gr
 
 
 @pytest.mark.parametrize("device", [_A5], indirect=True)
-def test_vidu_npu_triton_int8_mlp(device: torch.device, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_vidu_npu_triton_int8_mlp(device: torch.device) -> None:
     import torch_npu
 
     from vllm_omni.diffusion.models.vidu_s3.layers import GatedMLP
@@ -63,8 +62,6 @@ def test_vidu_npu_triton_int8_mlp(device: torch.device, monkeypatch: pytest.Monk
     if not vidu_s3.HAS_TRITON or "ascend" not in vidu_s3.triton.backends.backends:
         pytest.skip("Requires Triton-Ascend")
 
-    monkeypatch.setenv(_TRITON_FLAG, "0")
-    assert not vidu_s3.use_npu_triton_int8(device, 64)
     generator = torch.Generator().manual_seed(42)
     mlp = GatedMLP(384, 192, quantized=True)
     for layer in (mlp.linear_fc1, mlp.linear_fc2):
@@ -72,11 +69,8 @@ def test_vidu_npu_triton_int8_mlp(device: torch.device, monkeypatch: pytest.Monk
         layer.weight_scale.uniform_(0.0001, 0.001, generator=generator)
     mlp.to(device)
     x = torch.randn(1, 17, 384, dtype=torch.bfloat16, generator=generator).to(device)
-    expected = mlp(x)
-    monkeypatch.delenv(_TRITON_FLAG)
-    assert vidu_s3.use_npu_triton_int8(device, 64)
-    assert vidu_s3.use_npu_triton_int8(device, 128)
-    assert not vidu_s3.use_npu_triton_int8(device, 32)
+    with patch.object(vidu_s3, "_HAS_TRITON_ASCEND", False):
+        expected = mlp(x)
     with (
         patch.object(torch_npu, "npu_quant_matmul", side_effect=AssertionError("unexpected tiled fallback")),
         patch.object(vidu_s3, "_quantize_int8", wraps=vidu_s3._quantize_int8) as quantize,
