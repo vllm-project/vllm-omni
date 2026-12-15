@@ -732,7 +732,11 @@ class NemotronVoiceChatTalkerForConditionalGeneration(nn.Module):
         """Sample already-ready requests with the existing fixed-shape MoG graphs."""
         guidance_rows = 2 if self._native_guidance else 1
         rows = hidden.shape[0] // guidance_rows
-        bucket = next(size for size in self._mog_graphs if size >= rows)
+        bucket = next((size for size in self._mog_graphs if size >= rows), None)
+        if bucket is None:
+            raise RuntimeError(
+                f"VoiceChat MoG received {rows} ready rows, but warmed batch sizes are {tuple(self._mog_graphs)}"
+            )
         if bucket != rows:
             padding = (0, 0, 0, 0, 0, bucket - rows)
             if self._native_guidance:
@@ -1151,4 +1155,7 @@ class NemotronVoiceChatTalkerForConditionalGeneration(nn.Module):
                 )
                 graph.ensure_captured(torch.zeros(mog_batch, 1, self._hidden, dtype=self._dtype, device=device))
                 self._mog_graphs[rows] = graph
+            logger.info(
+                "NemotronVoiceChat warmed MoG batch sizes: %s (guidance=%s)", batch_sizes, self._native_guidance
+            )
         return {name for name, _ in self.named_parameters()}

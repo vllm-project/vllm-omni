@@ -99,6 +99,7 @@ except ImportError:
 # message, which is the very degradation --simulate-stt exists to avoid -- and
 # it also misses the CJK extensions outside the BMP.
 _CJK_RE = regex.compile(r"[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]")
+_DEFAULT_PCM_SAMPLE_RATE = 24000
 
 
 def frame_basename(msg: dict) -> str:
@@ -111,7 +112,15 @@ def frame_basename(msg: dict) -> str:
     return f"utterance_{msg['utterance_index']:03d}_sentence_{msg['sentence_index']:03d}"
 
 
-def save_audio_file(output_dir: str, basename: str, response_format: str, chunks: list[bytes]) -> str:
+def save_audio_file(
+    output_dir: str,
+    basename: str,
+    response_format: str,
+    chunks: list[bytes],
+    *,
+    sample_rate: int = _DEFAULT_PCM_SAMPLE_RATE,
+    channels: int = 1,
+) -> str:
     audio_bytes = b"".join(chunks)
     if response_format == "pcm":
         raw_path = os.path.join(output_dir, f"{basename}.pcm")
@@ -119,7 +128,7 @@ def save_audio_file(output_dir: str, basename: str, response_format: str, chunks
             f.write(audio_bytes)
 
         wav_path = os.path.join(output_dir, f"{basename}.wav")
-        save_pcm_wav(wav_path, audio_bytes)
+        save_pcm_wav(wav_path, audio_bytes, sample_rate, channels)
         return wav_path
 
     if response_format == "wav":
@@ -148,9 +157,9 @@ def finalize_streaming_wav(audio_bytes: bytes) -> bytes:
     return output.getvalue()
 
 
-def save_pcm_wav(path: str, audio_bytes: bytes, sample_rate: int = 24000) -> None:
+def save_pcm_wav(path: str, audio_bytes: bytes, sample_rate: int = _DEFAULT_PCM_SAMPLE_RATE, channels: int = 1) -> None:
     with wave.open(path, "wb") as wf:
-        wf.setnchannels(1)
+        wf.setnchannels(channels)
         wf.setsampwidth(2)
         wf.setframerate(sample_rate)
         wf.writeframes(audio_bytes)
@@ -239,6 +248,8 @@ async def receive_utterance(
     current_sentence_text = ""
     current_chunks: list[bytes] = []
     current_timestamps: list[dict] = []
+    sample_rate = _DEFAULT_PCM_SAMPLE_RATE
+    channels = 1
     # Distinguish `null` (aligner failed) from `[]` (silence / no tokens):
     # the sentence is a failure only if no frame ever carried timestamps.
     alignment_frame_seen = False
@@ -257,12 +268,17 @@ async def receive_utterance(
             if msg_type == "audio.start":
                 current_label = f"utterance {msg['utterance_index']}"
                 current_sentence_text = msg.get("sentence_text", "")
+                sample_rate = int(msg.get("sample_rate", _DEFAULT_PCM_SAMPLE_RATE))
+                channels = int(msg.get("channels", 1))
                 current_chunks = []
                 current_timestamps = []
                 alignment_frame_seen = False
                 print(f"  [{current_label}] Generating: {current_sentence_text!r}")
             elif msg_type == "audio.chunk":
                 audio = base64.b64decode(msg["audio_b64"])
+                if audio:
+                    sample_rate = int(msg.get("sample_rate", sample_rate))
+                    channels = int(msg.get("channels", channels))
                 current_chunks.append(audio)
                 chunk_timestamps = msg.get("timestamps")
                 # Sentence-level alignment sends a trailing timestamp-only
@@ -277,7 +293,7 @@ async def receive_utterance(
                     chunk_json = f"{chunk_base}_timestamps.json"
                     with open(chunk_pcm, "wb") as f:
                         f.write(audio)
-                    save_pcm_wav(chunk_wav, audio, int(msg.get("sample_rate", 24000)))
+                    save_pcm_wav(chunk_wav, audio, sample_rate, channels)
                     with open(chunk_json, "w", encoding="utf-8") as f:
                         json.dump(
                             {
@@ -311,6 +327,8 @@ async def receive_utterance(
                     frame_basename(msg),
                     response_format,
                     current_chunks,
+                    sample_rate=sample_rate,
+                    channels=channels,
                 )
                 if word_timestamps:
                     # `null` on failure, else the accumulated list (`[]` for silence).

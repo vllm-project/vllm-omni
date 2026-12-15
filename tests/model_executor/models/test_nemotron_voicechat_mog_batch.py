@@ -91,6 +91,17 @@ def test_padding_keeps_cfg_halves_aligned_and_returns_only_active_rows(guidance)
     assert packed[:, 0, 0].tolist() == expected
 
 
+@pytest.mark.parametrize("guidance", [False, True])
+@pytest.mark.parametrize("widths, rows", [((), 1), ((1, 2, 4), 5)])
+def test_missing_bucket_reports_requested_and_warmed_widths(guidance, widths, rows) -> None:
+    model = _talker(guidance)
+    model._mog_graphs = {width: model._mog_graphs[width] for width in widths}
+    hidden = torch.zeros(rows * (2 if guidance else 1), 1, 3)
+    with pytest.raises(RuntimeError, match=rf"{rows} ready rows.*{widths}"):
+        model._sample_native_mog(hidden)
+    assert all(not sampler.inputs for sampler in model._mog_graphs.values())
+
+
 def test_prefill_history_does_not_join_live_sampling_or_advance() -> None:
     model = _talker()
     prefill = _session(pending=None)
