@@ -1,10 +1,10 @@
-# Vidu S3 on Ascend
+# Vidu S3 on Ascend 910B4
 
 ## Summary
 
 [`GensPI/Vidu-S3`](https://modelscope.cn/models/GensPI/Vidu-S3) provides
 Avatar for audio-driven character video and Editing for reference-guided
-editing of a source video. The offline profiles below use four Ascend 910B4 devices
+editing of a source video. The profiles below use four Ascend 910B4 devices
 with 32 GiB each and run one offline request at a time through `Omni`.
 
 | Variants | Backbone | Parallelism | T5Gemma text encoder |
@@ -125,7 +125,7 @@ ffprobe -v error -count_frames \
 ffmpeg -v error -xerror -i editing.mp4 -f null -
 ```
 
-## Validated 910B4 offline output
+## Validated output
 
 The Mini and Pro smoke tests used real quantized checkpoints, the `384`
 backbone preset, and seed `42`. Each run produced a decodable MP4 with 25
@@ -180,85 +180,5 @@ validate the completed MP4 with both commands above. The resulting
 
 ## Streaming on Ascend 950DT (A5)
 
-Mini uses one 950DT. Pro uses four 950DT devices with tensor parallelism.
-Both Avatar and Editing use the released quantized weights. The A5 path uses
-`npu_quant_matmul` for INT8 dot products with INT32 accumulation. Mini and
-the shared refiners apply the checkpoint scales in A5-specific K-group tiles.
-The Pro backbone unpacks its W4A8 weights before the dense and routed expert
-projections.
-
-To load a BF16 backbone, set `stages[0].model_config.backbone_precision` to
-`bf16` in a copy of the deployment YAML. Offline callers can pass the same
-field in `Omni(model_config=...)`. This selects `<variant>/backbone/bf16/`.
-The refiner defaults to the released INT8 checkpoint. Set
-`model_config.refiner_precision` to `bf16` only with a complete BF16 export
-in `refiner/<task>/bf16/`.
-
-### Start the server
-
-Run one of the following commands from the repository root. Replace
-`/path/to/Vidu-S3` with your checkpoint directory and put the
-[official sample inputs](https://github.com/shengshu-ai/Vidu-S3/tree/8bbc0e7fa769264212d85b4ab2eb1d3572b6bf85/assets)
-in `/media`. Both servers use the alias `vidu-s3` on port 8000.
-
-For Avatar Mini on one device, run
-
-```bash
-ASCEND_RT_VISIBLE_DEVICES=0 vllm serve /path/to/Vidu-S3 --omni \
-  --served-model-name vidu-s3 --host 127.0.0.1 \
-  --deploy-config vllm_omni/deploy/vidu_s3_mini_realtime.yaml \
-  --allowed-local-media-path /media
-```
-
-For Avatar Pro on four devices, run
-
-```bash
-ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 vllm serve /path/to/Vidu-S3 --omni \
-  --served-model-name vidu-s3 --host 127.0.0.1 \
-  --deploy-config vllm_omni/deploy/vidu_s3_pro_realtime.yaml \
-  --allowed-local-media-path /media
-```
-
-For Editing, copy the corresponding deployment YAML and change
-`stages[0].model_config.model_variant` to `editing-mini` or `editing-pro`.
-Start the server with that copy as `--deploy-config` and keep the same
-`--served-model-name vidu-s3`. Editing requires FFmpeg on `PATH`.
-
-### Send a WebSocket request
-
-In a second terminal on the same host, run the client from the repository
-root. Use the same request for Mini and Pro of the selected task.
-
-For Avatar, run
-
-```bash
-python examples/online_serving/streaming_video_generation/streaming_video_client.py \
-  --model vidu-s3 --no-helios-distilled-preset \
-  --fps 24 --num-frames 37 --width 768 --height 1376 --seed 42 \
-  --prompt 'The person looks toward the camera and speaks naturally with small head movements.' \
-  --extra-params '{"image_path":"/media/avatar_example_image.png",
-                   "audio_path":"/media/avatar_example_audio.wav","backbone_resolution":"512"}' \
-  --output avatar.mp4
-```
-
-For Editing, run
-
-```bash
-python examples/online_serving/streaming_video_generation/streaming_video_client.py \
-  --model vidu-s3 --no-helios-distilled-preset \
-  --fps 24 --num-frames 37 --width 832 --height 1248 --seed 42 \
-  --prompt "$(cat /media/editing_example_prompt.txt)" \
-  --extra-params '{"video_path":"/media/editing_example_source.mp4",
-                   "reference_image_paths":["/media/editing_example_subject.webp",
-                                            "/media/editing_example_background.png"],
-                   "backbone_resolution":"512"}' \
-  --output editing.mp4
-```
-
-### Validated 950DT streaming output
-
-In the original 950DT validation at `3a7b8f1`, with CANN 9.3.0,
-PyTorch 2.10.0 and TorchNPU 2.10.0.post7, all four variants completed a
-37-frame WebSocket request with seed 42 and backbone
-preset 512. Full decoding produced 768 × 1376 H.264 video with 48 kHz AAC
-for Avatar and 832 × 1248 H.264 video for Editing, both at 24 fps.
+For Avatar and Editing over WebSocket, see the
+[Ascend 950DT streaming recipe](./Vidu-S3-NPU-950DT.md).
