@@ -254,7 +254,6 @@ class TorchVaeTileBackend:
         stream: Any,
     ) -> _GraphReplica:
         with torch.inference_mode(), self.api.stream(stream):
-            # Replay can update this buffer outside the capture-time inference context.
             with torch.inference_mode(False):
                 static_input = torch.empty_strided(
                     example.shape, example.stride(), dtype=example.dtype, device=self.device

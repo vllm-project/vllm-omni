@@ -1150,8 +1150,6 @@ class OmniDiffusionConfig:
     vae_use_slicing: bool = False
     vae_use_tiling: bool = False
     vae_stack_tiles: bool = True
-    # Shared VaeTileRunner (RFC #10537). Defaults keep the native tile loop.
-    # N is never public: the Worker derives it during authorized preparation.
     vae_tile_batch_size: int = 1
     vae_tile_graph: bool = False
     # Wan VAE decoder fast path. ``"lossless"`` installs the bit-exact fused

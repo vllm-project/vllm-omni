@@ -77,7 +77,6 @@ def test_setup_hunyuan_vae_tile_runner_cuda(batch_size: int, graph: bool, mocker
 
     z = torch.randn(1, 16, 1, 8, 8, device=device, dtype=torch.float32)
     with torch.inference_mode():
-        # Detach for native comparison (setup attached runner).
         runner = vae.vae_tile_runner
         tasks, grid = vae.tile_split(z)
         run_out = dict(runner.run(tasks))

@@ -28,11 +28,8 @@ from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
 
-# Hold back a slice of free memory for denoise activations / other resident work
-# that is not yet subtracted from the free-memory snapshot after model load.
-DEFAULT_BUDGET_RESERVE_BYTES = 1 * 1024 * 1024 * 1024  # 1 GiB
-# Downstream packing / gather / merge headroom included in M_bound (RFC probe).
-DEFAULT_PEAK_HEADROOM_BYTES = 1 * 1024 * 1024 * 1024  # 1 GiB
+DEFAULT_BUDGET_RESERVE_BYTES = 1 * 1024 * 1024 * 1024
+DEFAULT_PEAK_HEADROOM_BYTES = 1 * 1024 * 1024 * 1024
 
 
 def vae_tile_runner_requested(od_config: Any) -> bool:
@@ -59,8 +56,6 @@ def _example_latent_hw(od_config: Any, vae: DistributedAutoencoderKLHunyuan) -> 
         h = additional.get("diffusion_kv_profile_height")
         w = additional.get("diffusion_kv_profile_width")
         if isinstance(h, int) and isinstance(w, int) and h > 0 and w > 0:
-            # Image size → latent size for Hunyuan ffactor_spatial=16 typical; fall
-            # back to treating the values as already-latent if they look small.
             ffactor = int(getattr(getattr(vae, "config", None), "ffactor_spatial", 16) or 16)
             if h >= 64 and w >= 64:
                 return max(1, h // ffactor), max(1, w // ffactor)
@@ -72,7 +67,6 @@ def _example_latent_hw(od_config: Any, vae: DistributedAutoencoderKLHunyuan) -> 
         side = max(1, max_px // ffactor)
         return side, side
 
-    # Match the component-test latent that produces mixed edge/full tiles.
     tile = int(getattr(vae, "tile_latent_min_size", 8) or 8)
     return tile * 2, tile * 2
 
@@ -90,7 +84,6 @@ def build_hunyuan_example_tiles(
     """One bounded example: local tiles after the same rank assignment as serving."""
     h, w = _example_latent_hw(od_config, vae)
     if operation == "encode":
-        # Keep the RGB input single-frame. encode_image_tile restores the temporal view.
         factor = vae.ffactor_spatial
         channels = vae.config.in_channels
         dtype = input_dtype or next(vae.encoder.parameters()).dtype
@@ -101,7 +94,6 @@ def build_hunyuan_example_tiles(
         z = torch.zeros(1, _latent_channels(vae), 1, h, w, device=device, dtype=dtype)
         tasks, _grid = vae.tile_split(z)
     if world_size > 1 and hasattr(vae, "distributed_executor") and vae.distributed_executor is not None:
-        # Prefer the executor's balance so local_work_cap matches P>1 serving.
         balance = getattr(vae.distributed_executor, "_balance_tasks", None)
         if callable(balance):
             assigned = balance(tasks, world_size)
@@ -140,7 +132,6 @@ def _make_runner(
         if batch_size == 1:
             return None
     concurrent = backend.max_streams > 1 and (batch_size == 1 or getattr(backend, "allow_batch_and_streams", False))
-    # Preserve the original decoder identity for Worker diagnostics.
     identity = "hunyuan-image3" if operation == "decode" else "hunyuan-image3-encode"
     execute: Callable[[torch.Tensor], torch.Tensor]
     if operation == "encode":
@@ -191,7 +182,6 @@ def setup_hunyuan_vae_tile_runner(worker: Any) -> dict[str, Any] | None:
     if executor is not None and vae.is_distributed_enabled():
         world_size = min(executor.parallel_size, executor.world_size)
 
-    # A worker's budget and gate cover a single device. Avoid offloaded modules.
     runners: list[VaeTileRunner] = []
     device = None
     operations: tuple[Literal["decode", "encode"], ...] = ("decode", "encode")
@@ -221,7 +211,6 @@ def setup_hunyuan_vae_tile_runner(worker: Any) -> dict[str, Any] | None:
     registered: list[VaeTileRunner] = []
     try:
         for runner in runners:
-            # Hunyuan conditioning images enter the pipeline in float32 before autocast.
             encode = runner.contract.operation == "encode"
             examples = partial(
                 build_hunyuan_example_tiles,

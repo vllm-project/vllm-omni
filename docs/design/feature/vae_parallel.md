@@ -452,6 +452,10 @@ The worker prepares the decoder first and then the encoder under one device memo
 budget. Each operation has its own shape profiles, streams and graph buffers. A missing
 module needs no preparation. If one operation does not fit, it keeps native tiling.
 The worker derives the stream count from local work, backend limits and available memory.
+The default budget reserves 1 GiB for other pipeline work and includes 1 GiB of
+headroom for packing, gather and merge. Serial accelerator batching also profiles
+activation memory and retained outputs. Graph inputs remain writable across
+inference contexts so each replay can copy in fresh data.
 
 For distributed execution, `exec_many` receives only the tiles assigned to the local rank.
 A batch contains compatible tiles from one request and one operation. Edge tiles and

@@ -149,7 +149,6 @@ def test_wire_register_prepare_contract(mocker: MockerFixture):
     assert runner.selected_n >= 1
     assert "prepared" in report
     assert _vae_tile_runtime_of(worker).has_runners
-    # Rank-local dispatch path: exec_many is runner.run once attached.
     assert runner.run is not None
     outs = runner.run(build_hunyuan_example_tiles(vae, worker.od_config, device=torch.device("cpu"))[0])
     assert len(outs) == 4
@@ -238,7 +237,6 @@ def test_setup_detaches_and_unregisters_on_admission_failure(mocker: MockerFixtu
     worker, vae = _setup_worker_with_fake_cuda_vae(
         mocker, OmniDiffusionConfig(model="x", vae_use_tiling=True, vae_tile_batch_size=2)
     )
-    # Zero free memory -> admission fails even for N=1.
     mocker.patch(
         "vllm_omni.diffusion.vae_tile_serving.current_omni_platform.get_free_memory",
         return_value=0,
@@ -289,7 +287,6 @@ def test_setup_honors_explicit_graph_under_enforce_eager(mocker: MockerFixture):
 
 @pytest.fixture
 def image_vae(mocker: MockerFixture):
-    # Use the native ResNet block even on hosts with a CUDA build of PyTorch.
     from vllm_omni.diffusion.models.hunyuan_image3.layers.native import ResnetBlock
 
     mocker.patch("vllm_omni.diffusion.models.hunyuan_image3.autoencoder.ResnetBlock", ResnetBlock)
@@ -338,7 +335,7 @@ def test_hunyuan_image_roundtrip_and_owned_outputs(image_vae, mocker, distribute
     assert (enc.contract.operation, dec.contract.operation) == ("encode", "decode")
     calls = []
     if distributed:
-        # Dispatch a rank-local list through the actual operator supplied to the executor.
+
         def execute(tensor, operator, broadcast_result):
             tasks, grid = operator.split(tensor)
             calls.append(operator.exec_many)
@@ -394,7 +391,6 @@ def test_single_operation_vae(image_vae, mocker, missing):
 
 def test_shared_budget_keeps_admitted_operation(image_vae, mocker):
     worker = _image_worker(image_vae, mocker)
-    # Leave enough for one operation, including its headroom, but not two.
     mocker.patch("vllm_omni.diffusion.vae_tile_serving.derive_vae_tile_budget", return_value=(1600 * 2**20, 2**30))
     report = setup_hunyuan_vae_tile_runner(worker)
     assert report and set(report["failed"]) == {"hunyuan-image3-encode-rank0"}

@@ -119,14 +119,12 @@ class DistributedAutoencoderKLHunyuan(AutoencoderKLConv3D, DistributedVaeMixin):
         return self.tile_merge(coord_tensor_map, grid_spec)
 
     def encode_image_tile(self, tile: torch.Tensor) -> torch.Tensor:
-        # AutoencoderKLConv3D.encode expands a single frame before tiling.
-        # Recreate the view inside the forward, after packing the images.
         return self.encoder(tile.expand(-1, -1, self.ffactor_temporal, -1, -1))
 
     def spatial_tiled_encode(self, x: torch.Tensor):
         runner = getattr(self, "vae_tile_encode_runner", None)
         if x.shape[2] != self.ffactor_temporal or (x.shape[2] > 1 and x.stride(2) != 0):
-            runner = None  # Temporal chunks keep the original encoder and ordering.
+            runner = None
         if runner is not None:
             x = x[:, :, :1]
         if not self.is_distributed_enabled():

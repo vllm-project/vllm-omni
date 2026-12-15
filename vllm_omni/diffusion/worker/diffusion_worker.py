@@ -919,7 +919,6 @@ class DiffusionWorker:
             detach=detach_shared_model,
         )
 
-        # RFC #10537 PR4: optional Hunyuan VaeTileRunner after weights are on-device.
         if load_format != "dummy":
             from vllm_omni.diffusion.vae_tile_serving import setup_hunyuan_vae_tile_runner
 

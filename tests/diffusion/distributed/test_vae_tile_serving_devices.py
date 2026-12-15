@@ -55,7 +55,6 @@ def test_image_tile_serving(batch_size: int, graph: bool):
         pytest.skip("Graph API unavailable")
     torch.manual_seed(7)
     vae = _tiny_hunyuan_vae(device)
-    # Exercise the pipeline's conditioning input, latent and autocast dtypes together.
     mixed = graph and batch_size > 1
     if mixed:
         vae.to(dtype=torch.bfloat16)

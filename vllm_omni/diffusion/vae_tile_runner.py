@@ -134,8 +134,6 @@ class EagerTileBackend:
         decode: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> VaeTileCostProfile:
         authorization.require_active()
-        # A platform without a stream/graph backend still pays for K-way
-        # activations and for retaining an independent output during unpack.
         signatures = {}
         for sig, example in representatives.items():
             cost = 0
