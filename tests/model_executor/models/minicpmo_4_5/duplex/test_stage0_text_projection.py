@@ -163,6 +163,35 @@ def test_full_pipeline_stage0_observes_first_text_without_encoding_latent() -> N
     assert encoded == []
 
 
+def test_full_pipeline_observes_first_text_per_turn_on_a_resident_request() -> None:
+    session, encoded = _session(thinker_only=False)
+    first = _snapshot([SPEAK, A, CHUNK_EOS], "一")
+    first.stage_id = 0
+    first.multimodal_output["duplex_turn_id"] = 0
+    first_results = _project(session, first, modalities=("text", "audio"), turn_id=0)
+    assert [result.get("observes_first_text") for result in first_results] == [True]
+    assert first_results[0]["text"] == "一"
+    assert first_results[0]["model_turn_id"] == 0
+    assert session.has_observed_first_text(REQUEST_ID, turn_id=0)
+    assert not session.has_observed_first_text(REQUEST_ID, turn_id=1)
+
+    second = _snapshot([SPEAK, A, CHUNK_EOS, SPEAK, B, CHUNK_EOS], "一二")
+    second.stage_id = 0
+    second.multimodal_output["duplex_turn_id"] = 1
+    second_results = _project(
+        session,
+        second,
+        modalities=("text", "audio"),
+        turn_id=1,
+        active_response_turn_id=1,
+    )
+    assert encoded == []
+    assert [result.get("observes_first_text") for result in second_results] == [True]
+    assert second_results[0]["text"] == "二"
+    assert second_results[0]["model_turn_id"] == 1
+    assert session.has_observed_first_text(REQUEST_ID, turn_id=1)
+
+
 def test_full_pipeline_text_input_keeps_handoff_and_observes_first_text() -> None:
     session, encoded = _session(thinker_only=False)
     output = _snapshot([SPEAK, A], "一")

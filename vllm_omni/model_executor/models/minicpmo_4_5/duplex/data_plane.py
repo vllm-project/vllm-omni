@@ -68,7 +68,10 @@ class _RequestState:
     stage0_decoder: DecodeStream | None = None
     #: A skipped stale snapshot ended inside a unit; drop the rest of it up to its terminator.
     stage0_skip_open_unit: bool = False
-    observed_first_text: bool = False
+    #: Producer turns whose first speakable Thinker text was already stamped.
+    #: Resident Stage-0 requests span auto-response replies; a request-level
+    #: latch would skip later speech and mix protocol-packet TTFT into the session.
+    observed_first_text_turns: set[int] = field(default_factory=set)
     eos_cursors: dict[int | None, _EOSCursor] = field(default_factory=dict)
 
     def eos_cursor(self, stage_id: int | None) -> _EOSCursor:
@@ -177,11 +180,15 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
     def close_request(self, request_id: str) -> None:
         self._requests.pop(request_id, None)
 
-    def has_observed_first_text(self, request_id: str | None) -> bool:
+    def has_observed_first_text(self, request_id: str | None, *, turn_id: int | None = None) -> bool:
         if not isinstance(request_id, str):
             return False
         state = self._requests.get(request_id)
-        return state is not None and state.observed_first_text
+        if state is None:
+            return False
+        if turn_id is None:
+            return bool(state.observed_first_text_turns)
+        return turn_id in state.observed_first_text_turns
 
     def close_session(self, session_id: str, *, active_request_id: str | None = None) -> None:
         if active_request_id is not None:
@@ -702,7 +709,7 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
         runtime_result: Callable[..., dict[str, object]],
         output_turn_id: int | None,
     ) -> dict[str, object] | None:
-        if request_state is None or request_state.observed_first_text or self.tokenizer is None:
+        if request_state is None or self.tokenizer is None:
             return None
         first_text: str | None = None
         model_turn_id = output_turn_id
@@ -724,7 +731,13 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                     model_turn_id = turn_id
         if first_text is None:
             return None
-        request_state.observed_first_text = True
+        if model_turn_id is None:
+            model_turn_id = (
+                context.active_response_turn_id if context.active_response_turn_id is not None else context.turn_id
+            )
+        if model_turn_id in request_state.observed_first_text_turns:
+            return None
+        request_state.observed_first_text_turns.add(model_turn_id)
         return runtime_result(
             observes_first_text=True,
             requires_stage_handoff=True,
