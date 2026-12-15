@@ -2750,6 +2750,54 @@ def test_vidu_s3_vae_spatial_sharding_matches_single_rank(monkeypatch, size: int
     assert torch.equal(sharded_pixels, ref_pixels)
 
 
+@pytest.mark.parametrize(
+    ("size", "expected_path"),
+    [(1, "encode_tiles"), (2, "encode_tiles"), (4, "encode_tile"), (8, "encode_tile")],
+)
+def test_vidu_s3_video_encode_tile_path_per_rank_count(monkeypatch, size: int, expected_path: str) -> None:
+    # A 768x768 Editing source video crosses the seam-blended tiling threshold
+    # (1376 * 224 pixels) on one rank and on a 2-way shard (416-pixel-wide halo
+    # shards), but 4- and 8-way shards (224 and 128 pixels wide) fall below it
+    # and encode each shard in one untiled call. Output seams therefore differ
+    # between 1/2 ranks and 4/8 ranks; this pins which path each count takes.
+    from vllm_omni.diffusion.models.vidu_s3 import vae as vae_mod
+
+    codec = object.__new__(vae_mod.ViduS3VideoCodec)
+    torch.nn.Module.__init__(codec)
+    codec.vae = SimpleNamespace(_feat_map=None)
+    codec.register_buffer("mean", torch.zeros(1, 48, 1, 1, 1, dtype=torch.float32), persistent=False)
+    codec.register_buffer("inv_std", torch.ones(1, 48, 1, 1, 1, dtype=torch.float32), persistent=False)
+    calls: list[str] = []
+
+    def _stub(name: str):
+        def _encode(pixels: torch.Tensor) -> torch.Tensor:
+            calls.append(name)
+            return pixels[:, :1, :, ::16, ::16].expand(-1, 48, -1, -1, -1).contiguous()
+
+        return _encode
+
+    monkeypatch.setattr(codec, "encode_tile", _stub("encode_tile"))
+    monkeypatch.setattr(codec, "encode_tiles", _stub("encode_tiles"))
+    pixels = torch.zeros((1, 3, 1, 768, 768), dtype=torch.float32)
+
+    if size == 1:
+        codec.group = None
+        assert codec.encode(pixels).shape == (1, 48, 1, 48, 48)
+    else:
+        codec.group = "fake_group"
+        monkeypatch.setattr(vae_mod.dist, "get_world_size", lambda g: size)
+
+        def _all_gather(parts, tensor, group=None):
+            for dst in parts:
+                dst.copy_(tensor)
+
+        monkeypatch.setattr(vae_mod.dist, "all_gather", _all_gather)
+        for rank in range(size):
+            monkeypatch.setattr(vae_mod.dist, "get_rank", lambda g, r=rank: r)
+            assert codec.encode(pixels).shape == (1, 48, 1, 48, 48)
+    assert calls == [expected_path] * size
+
+
 def test_vidu_s3_mini_ulysses8_short_caption_and_kv_spec(tmp_path, monkeypatch) -> None:
     from vllm.platforms.interface import DeviceCapability
 
