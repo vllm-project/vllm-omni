@@ -287,6 +287,15 @@ class TestAttentionSpec:
             "skip_layers": [0, 1, 2, 38],
         }
 
+    def test_rainfusion_image_sparsity(self):
+        from vllm_omni.diffusion.attention.backends.rainfusion_attn import RainFusionConfig
+
+        spec = AttentionSpec(backend="RAINFUSION_ATTN", block_sparse={"image_sparsity": 0.9})
+        assert RainFusionConfig.from_backend_kwargs(spec.backend_kwargs()).image_sparsity == 0.9
+        assert "image_sparsity" not in AttentionSpec(backend="RAINFUSION_ATTN").backend_kwargs()
+        with pytest.raises(ValueError, match="image_sparsity"):
+            AttentionSpec(backend="RAINFUSION_ATTN", block_sparse={"image_sparsity": 1.1})
+
     def test_block_sparse_rejected_on_dense_backend(self):
         with pytest.raises(ValueError, match="block_sparse is only supported by"):
             AttentionSpec(backend="FLASH_ATTN", block_sparse={"sparsity": 0.8})
