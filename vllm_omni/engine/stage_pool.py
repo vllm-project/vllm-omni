@@ -309,8 +309,15 @@ class StagePool:
         options = getattr(stage_vllm_config, "additional_config", None)
         if not isinstance(options, Mapping):
             options = {}
-        self._balance_talker_replicas = stage_id == 1 and options.get("minicpmo_talker_replica_route") == "half"
         routing_policy = options.get("replica_routing_policy")
+        self._balance_talker_replicas = stage_id == 1 and (
+            routing_policy in ("alternate", "half")
+            or (routing_policy is None and options.get("minicpmo_talker_replica_route") == "half")
+        )
+        # The legacy vocoder spelling predates replica_routing_policy. Every value
+        # it ever carried was a vocoder policy, so it stays a fallback for both
+        # the load-balanced and the reference routes. Resolved after the talker
+        # decision above, which owns the stage-1 spelling.
         if routing_policy is None:
             routing_policy = options.get("minicpmo_vocoder_replica_route")
         self._route_code2wav_by_load = stage_id == 2 and routing_policy == "adaptive_secondary"
@@ -384,6 +391,10 @@ class StagePool:
         # Kept separate from the legacy ``_request_bindings`` so the two
         # binding shapes do not collide.
         self._affinity: dict[str, str] = {}
+        # An owner may restart a pipeline suffix while keeping its logical
+        # request open. Each physical admission then has its own worker and
+        # connector namespace, independent of the stable replica binding.
+        self._worker_request_ids: dict[str, str] = {}
 
     # ---- Stage-level properties ----
 
@@ -932,8 +943,29 @@ class StagePool:
             inflight = sum(1 for bound_replica_id in self._request_bindings.values() if bound_replica_id == replica_id)
         return (outputs_qsize, inflight)
 
+    def bind_worker_request_id(self, request_id: str, worker_id: str) -> None:
+        if request_id in self._worker_request_ids:
+            raise RuntimeError(f"Stage {self.stage_id} already has a worker request for {request_id}")
+        self._worker_request_ids[request_id] = worker_id
+
+    def retire_worker_request_id(self, request_id: str) -> None:
+        worker_id = self._worker_request_ids.pop(request_id, None)
+        if worker_id is not None:
+            self.schedule_release_request_resources([worker_id])
+
+    def _worker_request(self, request: Any) -> Any:
+        worker_id = self._worker_request_ids.get(request.request_id)
+        if worker_id is None:
+            return request
+        # OutputProcessor owns the logical request. Only the wire copy is
+        # renamed; chunk send and receive both use external_req_id.
+        wire = copy(request)
+        wire.request_id = wire.external_req_id = worker_id
+        return wire
+
     def release_binding(self, request_id: str) -> None:
         """Drop the route binding for *request_id* in this stage."""
+        self.retire_worker_request_id(request_id)
         self._request_bindings.pop(request_id, None)
         self._affinity.pop(request_id, None)
         self._requested_replica_ids.pop(request_id, None)
@@ -1807,7 +1839,7 @@ class StagePool:
 
         try:
             for engine_request in engine_requests:
-                await self._llm_client(replica_id).add_request_async(engine_request)
+                await self._llm_client(replica_id).add_request_async(self._worker_request(engine_request))
         except BaseException:
             # Sending can fail or be cancelled after the engine accepted the
             # request. Abort while its replica binding is still available.
@@ -1891,7 +1923,7 @@ class StagePool:
                     request_index=0,
                     queue=None,
                 )
-                await self._llm_client(replica_id).add_request_async(request)
+                await self._llm_client(replica_id).add_request_async(self._worker_request(request))
             except Exception:
                 rollback = getattr(self.output_processor, "remove_request", None)
                 if callable(rollback):
@@ -2016,7 +2048,7 @@ class StagePool:
         self.record_output_timestamps(processed.request_outputs, output_ts=_time.time())
 
         if processed.reqs_to_abort:
-            await client.abort_requests_async(processed.reqs_to_abort)
+            await client.abort_requests_async([self._worker_request_ids.get(r, r) for r in processed.reqs_to_abort])
             if self._watermarkers:
                 async with self._watermark_lock:
                     self._discard_watermark_state(processed.reqs_to_abort)
@@ -2252,7 +2284,7 @@ class StagePool:
             watermark_abort_ids.extend(engine_abort_ids)
             client = self.clients[replica_id]
             if client is not None:
-                await client.abort_requests_async(engine_abort_ids)
+                await client.abort_requests_async([self._worker_request_ids.get(r, r) for r in engine_abort_ids])
             # An evicted engine cannot produce further output. Release its
             # retained processor state without sending another abort RPC.
             if not is_diffusion and self._output_processor is not None:

@@ -64,7 +64,7 @@ def _mapping(value, fields, label):
 
 
 class AttentionStrategy:
-    def __init__(self, presets, layout, layouts, schedule, small_request=None):
+    def __init__(self, presets, layout, layouts, schedule, small_request=None, additional_schedules=None):
         if not presets:
             raise ValueError("An attention strategy requires presets")
         self.presets = deepcopy(dict(presets))
@@ -82,9 +82,19 @@ class AttentionStrategy:
             raise ValueError("Layout names must be nonempty strings")
         self.layouts = {name: self._parse_layout(raw) for name, raw in raw_layouts.items()}
         self.coordinate, self.phases = self._parse_schedule(schedule)
+        self.additional_schedules = {}
+        if additional_schedules is not None:
+            if not isinstance(additional_schedules, Mapping) or (additional_schedules and not self.phases):
+                raise ValueError("additional_schedules requires a mapping and a default schedule")
+            for name, raw in additional_schedules.items():
+                if not isinstance(name, str) or not name or raw is None:
+                    raise ValueError("Each named schedule needs a nonempty name and a schedule")
+                self.additional_schedules[name] = self._parse_schedule(raw)
         self.small_request = self._parse_small_request(small_request)
         if self.phases:
             reachable = {name for _, name in self.phases}
+            for _, phases in self.additional_schedules.values():
+                reachable.update(name for _, name in phases)
             if self.small_request is not None:
                 reachable.add(self.small_request[1])
             self.layouts = {name: layout for name, layout in self.layouts.items() if name in reachable}
@@ -235,6 +245,9 @@ def validate_pipeline_attention_strategy(pipeline, config):
     components = getattr(pipeline, "attention_strategy_components", None)
     if not components:
         raise ValueError("Pipeline must declare its attention_strategy_components contract")
+    unsupported = strategy.additional_schedules.keys() - set(getattr(pipeline, "attention_schedule_modes", ()))
+    if unsupported:
+        raise ValueError(f"Unsupported attention schedule modes for {type(pipeline).__name__}: {sorted(unsupported)}")
     operations = []
     found = set()
     for name, runner in iter_attention_strategy_runners(pipeline):
@@ -298,13 +311,18 @@ class ForwardStrategyPlan:
     small_request: tuple[int, int] | None = None
 
     @classmethod
-    def from_strategy(cls, strategy, *, operations=()):
+    def from_strategy(cls, strategy, *, operations=(), schedule_name=None):
         names = tuple(strategy.layouts)
         small = getattr(strategy, "small_request", None)
+        coordinate, phases = (
+            (strategy.coordinate, strategy.phases)
+            if schedule_name is None
+            else strategy.additional_schedules[schedule_name]
+        )
         return cls(
             names,
-            strategy.coordinate,
-            tuple((until, names.index(name)) for until, name in strategy.phases),
+            coordinate,
+            tuple((until, names.index(name)) for until, name in phases),
             operations,
             None if small is None else (small[0], names.index(small[1])),
         )
@@ -331,6 +349,8 @@ class ForwardStrategyPlan:
         if not is_forward_context_available():
             raise ValueError("Scheduled attention requires logical denoising progress")
         context = get_forward_context()
+        if context.attention_layout is not None:
+            return context.attention_layout
         tokens = context.generation_tokens
         if self.small_request is not None and tokens is not None and tokens < self.small_request[0]:
             return self.small_request[1]
