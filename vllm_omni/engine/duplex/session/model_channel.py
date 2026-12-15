@@ -1781,6 +1781,14 @@ class ModelChannel:
         if model_result.get("continue_with_partial_input") is True and model_turn_id is not None:
             self._ctx.run.partial_input_continuation_turn = (session.epoch, model_turn_id)
         if model_result.get("requires_stage_handoff") is True or model_result.get("requires_tts_stage") is True:
+            # MiniCPM-o may observe Thinker text here without opening a response.
+            if model_result.get("observes_first_text") is True:
+                text = model_result.get("text")
+                if isinstance(text, str) and text:
+                    session.mark_turn_first_text(
+                        coerce_int(model_result.get("model_turn_id")),
+                        observed_at_s=session._clock(),
+                    )
             # Reserve the protocol response only when Stage1 emits text/audio.
             return close_reason, False
         is_listen = model_result.get("is_listen")

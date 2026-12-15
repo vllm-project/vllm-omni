@@ -68,6 +68,7 @@ class _RequestState:
     stage0_decoder: DecodeStream | None = None
     #: A skipped stale snapshot ended inside a unit; drop the rest of it up to its terminator.
     stage0_skip_open_unit: bool = False
+    observed_first_text: bool = False
     eos_cursors: dict[int | None, _EOSCursor] = field(default_factory=dict)
 
     def eos_cursor(self, stage_id: int | None) -> _EOSCursor:
@@ -175,6 +176,12 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
 
     def close_request(self, request_id: str) -> None:
         self._requests.pop(request_id, None)
+
+    def has_observed_first_text(self, request_id: str | None) -> bool:
+        if not isinstance(request_id, str):
+            return False
+        state = self._requests.get(request_id)
+        return state is not None and state.observed_first_text
 
     def close_session(self, session_id: str, *, active_request_id: str | None = None) -> None:
         if active_request_id is not None:
@@ -355,6 +362,31 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
             if output_turn_id is not None:
                 listen_result["model_turn_id"] = output_turn_id
             yield listen_result
+            return
+
+        if not self.thinker_only and stage_id == 0:
+            # Observe first speakable Thinker text for server TTFT. Do not emit
+            # it on the wire or encode Stage 0 hidden states as PCM.
+            observed = self._observe_stage0_first_text(
+                request_id=request_id,
+                request_state=request_state,
+                completion=completion,
+                mm_output=mm_output,
+                finished=finished,
+                text_input=text_input,
+                context=context,
+                runtime_result=runtime_result,
+                output_turn_id=output_turn_id,
+            )
+            if observed is not None:
+                yield observed
+            if text_input:
+                yield runtime_result(
+                    requires_stage_handoff=True,
+                    data_plane_request_id=request_id,
+                    model_turn_id=output_turn_id,
+                    continue_with_partial_input=True,
+                )
             return
 
         if text_input:
@@ -655,6 +687,51 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
             text=text if isinstance(text, str) else "",
             audio_data="",
             end_of_turn=unit_end_of_turn,
+        )
+
+    def _observe_stage0_first_text(
+        self,
+        *,
+        request_id: str | None,
+        request_state: _RequestState | None,
+        completion: object,
+        mm_output: dict[str, object],
+        finished: bool,
+        text_input: bool,
+        context: DuplexDataPlaneContext,
+        runtime_result: Callable[..., dict[str, object]],
+        output_turn_id: int | None,
+    ) -> dict[str, object] | None:
+        if request_state is None or request_state.observed_first_text or self.tokenizer is None:
+            return None
+        first_text: str | None = None
+        model_turn_id = output_turn_id
+        for result in self._project_stage0_text(
+            request_id=request_id,
+            request_state=request_state,
+            completion=completion,
+            mm_output=mm_output,
+            finished=finished,
+            text_input=text_input,
+            context=context,
+            runtime_result=runtime_result,
+        ):
+            text = result.get("text")
+            if first_text is None and isinstance(text, str) and text:
+                first_text = text
+                turn_id = result.get("model_turn_id")
+                if isinstance(turn_id, int) and not isinstance(turn_id, bool):
+                    model_turn_id = turn_id
+        if first_text is None:
+            return None
+        request_state.observed_first_text = True
+        return runtime_result(
+            observes_first_text=True,
+            requires_stage_handoff=True,
+            text=first_text,
+            audio_data="",
+            data_plane_request_id=request_id,
+            model_turn_id=model_turn_id,
         )
 
     def _project_stage0_text(

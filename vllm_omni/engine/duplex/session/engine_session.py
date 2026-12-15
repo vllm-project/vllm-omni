@@ -116,9 +116,11 @@ class ResponseState:
     #: Running sums behind each interval mean, keyed by (stage id, list field).
     stage_metric_interval_sums: dict[tuple[str, str], float] = field(default_factory=dict)
     request_started_at_s_by_turn: dict[int, float] = field(default_factory=dict)
+    ttft_ms_by_turn: dict[int, float] = field(default_factory=dict)
     active_response_request_started_at_s: float | None = None
     active_response_ttft_ms: float | None = None
     active_response_ttfp_ms: float | None = None
+    active_response_ttft_observed_before_protocol: bool = False
 
 
 RESPONSE_REQUEST_MEASUREMENT_ORIGIN: dict[str, str] = {
@@ -131,6 +133,12 @@ RESPONSE_REQUEST_MEASUREMENT_ORIGIN: dict[str, str] = {
         "pending turns keep the latest append before first output, so overlapping user speech shortens TTFP"
     ),
 }
+
+THINKER_FIRST_TEXT_TTFT_ORIGIN = (
+    "accepted native-append start to first non-empty Thinker text "
+    "(before protocol emission); pending turns keep the latest append before first output, "
+    "so overlapping user speech shortens TTFT"
+)
 
 
 @dataclass
@@ -1086,6 +1094,11 @@ class DuplexEngineSession:
             for pending_turn_id, started_at_s in self._response.request_started_at_s_by_turn.items()
             if pending_turn_id > completed_turn_id
         }
+        self._response.ttft_ms_by_turn = {
+            pending_turn_id: ttft_ms
+            for pending_turn_id, ttft_ms in self._response.ttft_ms_by_turn.items()
+            if pending_turn_id > completed_turn_id
+        }
         if completed_turn_id >= self.turn_id:
             self.turn_id = completed_turn_id + 1
             if advance_input_fence:
@@ -1181,11 +1194,15 @@ class DuplexEngineSession:
         response_id = f"resp-{self.session_id}-{self.epoch}-{uuid4().hex[:8]}"
         self._response.active_response_id = response_id
         self._response.active_response_turn_id = self.turn_id if turn_id is None else int(turn_id)
+        pending_ttft_ms = self._response.ttft_ms_by_turn.pop(self._response.active_response_turn_id, None)
         self._clear_response_request_timing()
         self._response.active_response_request_started_at_s = self._response.request_started_at_s_by_turn.pop(
             self._response.active_response_turn_id,
             None,
         )
+        if pending_ttft_ms is not None:
+            self._response.active_response_ttft_ms = pending_ttft_ms
+            self._response.active_response_ttft_observed_before_protocol = True
         self._response.active_response_input_commit_seq = self.input_commit_seq
         self._response.active_response_awaits_input_commit = self.turn_state == DuplexTurnState.USER_SPEAKING
         self._response.last_response_id = response_id
@@ -1322,12 +1339,16 @@ class DuplexEngineSession:
         self._response.active_response_request_started_at_s = None
         self._response.active_response_ttft_ms = None
         self._response.active_response_ttfp_ms = None
+        self._response.active_response_ttft_observed_before_protocol = False
 
     def mark_model_turn_request_started(self, turn_id: int, started_at_s: float) -> None:
         """Record the native request start that can own one model turn.
 
         Pending turns keep the latest accepted append. After ``begin_response``
         the first accepted append wins; later appends must not rebind.
+        First Thinker text on a pending turn also freezes that origin so
+        overlapping speech after the model has started generating does not
+        move TTFT/TTFP.
         """
         turn_id = int(turn_id)
         started_at_s = float(started_at_s)
@@ -1335,7 +1356,40 @@ class DuplexEngineSession:
             if self._response.active_response_request_started_at_s is None:
                 self._response.active_response_request_started_at_s = started_at_s
             return
+        if turn_id in self._response.ttft_ms_by_turn:
+            return
         self._response.request_started_at_s_by_turn[turn_id] = started_at_s
+
+    def mark_turn_first_text(self, turn_id: int | None, *, observed_at_s: float) -> dict[str, object]:
+        """Stamp TTFT from Thinker text that is not yet on the protocol wire.
+
+        MiniCPM-o holds transcript until Code2Wav. This records the Thinker
+        observation against the pending turn clock so ``begin_response`` can
+        attach it without emitting a text delta.
+        """
+        if turn_id is None:
+            turn_id = self.active_response_turn_id
+        if turn_id is None:
+            turn_id = self.turn_id
+        turn_id = int(turn_id)
+        if (
+            self.active_response_turn_id == turn_id
+            and self._response.active_response_request_started_at_s is not None
+        ):
+            if self._response.active_response_ttft_ms is None:
+                self._response.active_response_ttft_observed_before_protocol = True
+            return self.mark_response_first_outputs(
+                observed_at_s=observed_at_s,
+                has_text=True,
+                has_audio=False,
+            )
+        if turn_id in self._response.ttft_ms_by_turn:
+            return {}
+        started_at_s = self._response.request_started_at_s_by_turn.get(turn_id)
+        if started_at_s is None:
+            return {}
+        self._response.ttft_ms_by_turn[turn_id] = max(0.0, (float(observed_at_s) - started_at_s) * 1000.0)
+        return {}
 
     def mark_response_first_outputs(
         self,
@@ -1358,9 +1412,15 @@ class DuplexEngineSession:
             newly_observed = True
         if not newly_observed:
             return {}
+        return self._response_request_metrics()
+
+    def _response_request_metrics(self) -> dict[str, object]:
+        origin = dict(RESPONSE_REQUEST_MEASUREMENT_ORIGIN)
+        if self._response.active_response_ttft_observed_before_protocol:
+            origin["ttft"] = THINKER_FIRST_TEXT_TTFT_ORIGIN
         metrics: dict[str, object] = {
             "source": "server_monotonic_request_start",
-            "measurement_origin": dict(RESPONSE_REQUEST_MEASUREMENT_ORIGIN),
+            "measurement_origin": origin,
         }
         if self._response.active_response_ttft_ms is not None:
             metrics["ttft_ms"] = self._response.active_response_ttft_ms
@@ -2303,6 +2363,7 @@ class DuplexEngineSession:
         self._response.active_response_id = None
         self._response.active_response_turn_id = None
         self._response.request_started_at_s_by_turn.clear()
+        self._response.ttft_ms_by_turn.clear()
         self._clear_response_request_timing()
         self._response.active_response_input_commit_seq = None
         self._response.active_response_awaits_input_commit = False
@@ -2332,6 +2393,7 @@ class DuplexEngineSession:
         self.turn_state = DuplexTurnState.IDLE
         self._response.active_response_turn_id = None
         self._response.request_started_at_s_by_turn.clear()
+        self._response.ttft_ms_by_turn.clear()
         self._clear_response_request_timing()
         self._response.active_response_input_commit_seq = None
         self._response.active_response_awaits_input_commit = False

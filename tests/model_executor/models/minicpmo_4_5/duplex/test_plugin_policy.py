@@ -11,12 +11,15 @@ the scheduler slots one PCM append reserves.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 
 import pytest
+from tokenizers import Tokenizer, decoders, models
 from vllm.sampling_params import SamplingParams
 
 from vllm_omni.engine.duplex.contracts import DuplexOutputAction, DuplexOutputDecision
+from vllm_omni.engine.duplex.plugin import DuplexDataPlaneContext
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import (
     MiniCPMO45DuplexPlugin,
     duplex_scheduler_token_budget,
@@ -127,3 +130,90 @@ def test_scheduler_token_budget_ignores_client_budget_fields() -> None:
         )
         == 16
     )
+
+
+_SPEAK_TOKEN_ID = 8
+_TEXT_TOKEN_ID = 100
+
+
+@dataclass(frozen=True)
+class _Stage0Completion:
+    text: str
+    token_ids: tuple[int, ...] = (1,)
+    multimodal_output: dict[str, object] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _Stage0Output:
+    request_id: str
+    outputs: list[_Stage0Completion]
+    multimodal_output: dict[str, object]
+    stage_id: int = 0
+
+
+def _stage0_tokenizer() -> Tokenizer:
+    vocabulary = {f"unused_{index}": index for index in range(_TEXT_TOKEN_ID + 1)}
+    del vocabulary[f"unused_{_SPEAK_TOKEN_ID}"]
+    del vocabulary[f"unused_{_TEXT_TOKEN_ID}"]
+    vocabulary["<|speak|>"] = _SPEAK_TOKEN_ID
+    vocabulary["一"] = _TEXT_TOKEN_ID
+    backend = Tokenizer(models.WordLevel(vocabulary, unk_token="unused_0"))
+    backend.decoder = decoders.Fuse()
+    backend.add_special_tokens(["<|speak|>"])
+    return backend
+
+
+def _stage0_output(
+    *,
+    text: str,
+    request_id: str = "req",
+    text_input: bool = False,
+    token_ids: tuple[int, ...] | None = None,
+) -> _Stage0Output:
+    mm_output: dict[str, object] = {"duplex_text_input": 1} if text_input else {}
+    return _Stage0Output(
+        request_id=request_id,
+        outputs=[_Stage0Completion(text=text, token_ids=(1,) if token_ids is None else token_ids)],
+        multimodal_output=mm_output,
+    )
+
+
+def test_project_intermediate_output_text_input_still_projects() -> None:
+    plugin = _plugin()
+    assert plugin.project_intermediate_output(
+        stage_id=0, output=_stage0_output(text="", text_input=True), context=None
+    )
+    assert not plugin.project_intermediate_output(
+        stage_id=1, output=_stage0_output(text="hi", text_input=True), context=None
+    )
+
+
+def test_project_intermediate_output_speech_hops_on_token_ids_without_text() -> None:
+    plugin = _plugin()
+    assert plugin.project_intermediate_output(
+        stage_id=0,
+        output=_stage0_output(text="", token_ids=(_SPEAK_TOKEN_ID, _TEXT_TOKEN_ID)),
+        context=None,
+    )
+    assert not plugin.project_intermediate_output(
+        stage_id=0, output=_stage0_output(text="", token_ids=()), context=None
+    )
+
+
+def test_project_intermediate_output_speech_text_until_first_observation() -> None:
+    plugin = _plugin()
+    plugin.data_plane.tokenizer = _stage0_tokenizer()
+    output = _stage0_output(text="一", token_ids=(_SPEAK_TOKEN_ID, _TEXT_TOKEN_ID))
+    assert plugin.project_intermediate_output(stage_id=0, output=output, context=None)
+    assert not plugin.data_plane.has_observed_first_text(output.request_id)
+
+    results = list(
+        plugin.data_plane.project_output(
+            output,
+            context=DuplexDataPlaneContext(modalities=("text", "audio")),
+        )
+    )
+    assert any(result.get("observes_first_text") is True for result in results)
+    assert plugin.data_plane.has_observed_first_text(output.request_id)
+    assert not plugin.project_intermediate_output(stage_id=0, output=output, context=None)
+    assert not plugin.project_intermediate_output(stage_id=0, output=_stage0_output(text=""), context=None)

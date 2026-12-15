@@ -135,6 +135,47 @@ def test_latent_is_never_encoded_as_audio() -> None:
     assert _texts(results) == "一"
 
 
+def test_full_pipeline_stage0_without_tokenizer_does_not_observe_first_text() -> None:
+    session, encoded = _session(thinker_only=False, tokenizer=None)
+    output = _snapshot([SPEAK, A], "一")
+    output.stage_id = 0
+    assert _project(session, output, modalities=("text", "audio")) == []
+    assert encoded == []
+    assert not session.has_observed_first_text(REQUEST_ID)
+
+
+def test_full_pipeline_stage0_observes_first_text_without_encoding_latent() -> None:
+    session, encoded = _session(thinker_only=False)
+    output = _snapshot([SPEAK, A], "一")
+    output.stage_id = 0
+    results = _project(session, output, modalities=("text", "audio"))
+    assert encoded == []
+    assert len(results) == 1
+    assert results[0]["observes_first_text"] is True
+    assert results[0]["requires_stage_handoff"] is True
+    assert results[0]["text"] == "一"
+    assert not results[0].get("audio_data")
+    assert session.has_observed_first_text(REQUEST_ID)
+
+    later = _snapshot([SPEAK, A, B], "一二")
+    later.stage_id = 0
+    assert _project(session, later, modalities=("text", "audio")) == []
+    assert encoded == []
+
+
+def test_full_pipeline_text_input_keeps_handoff_and_observes_first_text() -> None:
+    session, encoded = _session(thinker_only=False)
+    output = _snapshot([SPEAK, A], "一")
+    output.stage_id = 0
+    output.multimodal_output["duplex_text_input"] = 1
+    results = _project(session, output, modalities=("text", "audio"))
+    assert encoded == []
+    assert [result.get("observes_first_text") for result in results] == [True, None]
+    assert results[0]["text"] == "一"
+    assert results[1]["requires_stage_handoff"] is True
+    assert results[1]["continue_with_partial_input"] is True
+
+
 def test_listen_only_units_are_listen_decisions_without_text() -> None:
     session, _ = _session()
     first = _project(session, _snapshot([LISTEN], "", stop=True))
