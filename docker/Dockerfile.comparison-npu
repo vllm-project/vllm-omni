@@ -80,6 +80,7 @@ COPY --from=vllm-omni . /opt/vllm-omni
 RUN VLLM_OMNI_TARGET_DEVICE=cpu VLLM_OMNI_VERSION_OVERRIDE=0.0.0 \
     "${VLLM_OMNI_VENV}/bin/python" -m pip install --no-deps --force-reinstall -e /opt/vllm-omni \
     && "${VLLM_OMNI_VENV}/bin/vllm" bench serve --omni --help
+RUN python /opt/vllm-omni/docker/scripts/add_minicpm_session_diagnostics.py
 RUN --mount=from=comparison-evidence,target=/run/comparison \
     python -I /run/comparison/comparison_image.py --installed
 ENV PATH="${VLLM_OMNI_VENV}/bin:${PATH}"

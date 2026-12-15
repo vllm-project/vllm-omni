@@ -1084,6 +1084,7 @@ async def generate_sample(
     if close_timeout and (session_client is not None or not response_done):
         errors.append(close_timeout)
     finished = set()
+    failed_responses = []
     for event in events:
         response = event.get("response")
         if event.get("type") == "response.done" and isinstance(response, dict):
@@ -1097,7 +1098,18 @@ async def generate_sample(
                 status == "incomplete" and isinstance(details, dict) and details.get("reason") == "continuation_limit"
             )
             if status not in {"completed", "cancelled"} and not at_limit:
-                errors.append(f"Response did not complete: {response}")
+                failure = {
+                    "sample_id": sample.id,
+                    "protocol": protocol,
+                    "response_id": response.get("id"),
+                    "status": status,
+                    "reason": details.get("reason") if isinstance(details, dict) else None,
+                    "usage": response.get("usage"),
+                }
+                failed_responses.append(failure)
+                errors.append(f"Response did not complete: {failure}")
+    if failed_responses:
+        meta["failed_responses"] = failed_responses
     # A turn may be created while closing the continuous session. Record this
     # boundary in metadata; drain/close timeouts and server errors above still
     # fail the sample instead of silently publishing a broken session.
