@@ -30,6 +30,8 @@ inputs, execution modes, and devices retain the original implementation.
 The encoder installer (`install_h3_vae_encoder_fusion`, SM90 only) fuses the layout copy,
 SiLU, and reflect/causal padding in front of each padded encoder convolution into one
 bit-exact Triton kernel; `VLLM_OMNI_H3_VAE_ENCODER_FUSION=0` keeps the checkpoint forwards.
+That switch is a temporary rollback (Deprecate/remove in the environment-variable inventory),
+to be removed once the fused encoder has shipped in a release without regression reports.
 On H200 the first `encode_video` of a process JIT-compiles its 10 kernel variants: about
 +2.9 s with an empty Triton cache and +0.7 s with a populated one (checkpoint encoder: +0.3 s).
 
