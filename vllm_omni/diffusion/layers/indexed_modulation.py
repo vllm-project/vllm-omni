@@ -385,7 +385,7 @@ def _indexed_gate_rms_norm_scale_shift_npu_kernel(
 
 _NPU_TILED_BLOCK = 1792
 
-_NPU_TILED_VERIFIED_SOC_PREFIXES = ("ascend910_9382",)
+_NPU_TILED_VERIFIED_SOC_PREFIXES = ("ascend910_9382", "ascend910b4")
 _NPU_TILED_SOC_VERIFIED: dict[int, bool] = {}
 
 
