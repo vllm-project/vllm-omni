@@ -742,14 +742,18 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         if model_mode == "ar" and getattr(self, "_native_data_plane", False) and input_coordinator.receives_chunks:
             for req_id, update in list(request_metadata.items()):
                 request = self.requests.get(req_id)
-                if request is None or not update.terminal_without_input or request.num_computed_tokens > 0:
+                if (
+                    request is None
+                    or not update.terminal_without_input
+                    or request.resumable
+                    or request.num_computed_tokens > 0
+                ):
                     continue
                 request_metadata.pop(req_id)
                 chunk_ready_req_ids.discard(req_id)
                 chunk_finished_req_ids.discard(req_id)
                 stage_recv_req_ids.discard(req_id)
-                self._pending_data_plane_terminal_req_ids.add(req_id)
-                self.finish_requests(req_id, RequestStatus.FINISHED_STOPPED)
+                self._finish_without_input(request, "upstream finished without input")
         max_model_len = getattr(self, "max_model_len", 0)
         if model_mode == "ar" and max_model_len:
             for req_id in chunk_ready_req_ids | stage_recv_req_ids:
@@ -791,9 +795,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
                     chunk_ready_req_ids.discard(req_id)
                     chunk_finished_req_ids.discard(req_id)
                     if update.input_terminal:
-                        self._pending_data_plane_terminal_req_ids.add(req_id)
-                        request.resumable = False
-                        self.finish_requests(req_id, RequestStatus.FINISHED_STOPPED)
+                        self._finish_without_input(request)
                     else:
                         self._resume_chunk_receivers.add(req_id)
                     continue
@@ -984,6 +986,26 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
                 ),
             )
         self.finish_requests(request_ids, RequestStatus.FINISHED_ERROR)
+
+    def _finish_without_input(self, request: Request, stop_reason: str | None = None) -> None:
+        """Finish a request that never ran with one zero-token STOP output."""
+        pending = getattr(self, "_pending_input_timeout_outputs", None)
+        if pending is None:
+            pending = self._pending_input_timeout_outputs = {}
+        if stop_reason is not None:
+            request.stop_reason = stop_reason
+        pending[request.request_id] = (
+            request.client_index,
+            OmniEngineCoreOutput(
+                request_id=request.request_id,
+                new_token_ids=[],
+                finish_reason=FinishReason.STOP,
+                stop_reason=stop_reason,
+            ),
+        )
+        self._pending_data_plane_terminal_req_ids.add(request.request_id)
+        request.resumable = False
+        self.finish_requests(request.request_id, RequestStatus.FINISHED_STOPPED)
 
     def reset_prefix_cache(self, reset_running_requests: bool = False, reset_connector: bool = False) -> bool:
         # Upstream uses drop_stale_output for both reset and KV-delivery

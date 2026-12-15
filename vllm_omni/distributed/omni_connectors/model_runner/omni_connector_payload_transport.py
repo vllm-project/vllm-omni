@@ -1620,12 +1620,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 ):
                     # A boundary-only message must retire without decoding a dummy codec frame.
                     update = replace(update or SchedulingMetadataUpdate(), prompt_token_ids=())
-                if (
-                    self._model_mode == "ar"
-                    and is_finished
-                    and req_id not in self._recv_input_req_ids
-                    and not getattr(self, "_native_resumable", False)
-                ):
+                if self._model_mode == "ar" and is_finished and req_id not in self._recv_input_req_ids:
                     update = replace(update or SchedulingMetadataUpdate(), terminal_without_input=True)
                 if update is not None:
                     previous = self._local_request_metadata.get(req_id)

@@ -585,7 +585,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
 
     def register_receivers(self, handles: list[Any]) -> None:
         for handle in handles:
-            if getattr(self, "_native_resumable", False) or self._async_chunk:
+            if self._async_chunk:
                 self._chunk_receiver_handles[handle.request_id] = handle
             self.register_chunk_recv(handle)
 
