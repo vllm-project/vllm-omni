@@ -244,6 +244,42 @@ def test_step_execution_matches_request_mode_denoise_loop(num_steps, sampler, mo
     torch.testing.assert_close(state.extra[mod._STEP_AUDIO_ROWS], reference_audio)
 
 
+def test_file_backed_offload_plans_once_per_heun_step(mocker):
+    model = _SegmentMeanModel()
+    pipeline = _step_pipeline(model)
+    pipeline._cache_dit_runtime.refresh = mocker.Mock()
+    events = []
+    pipeline._file_backed_dit = SimpleNamespace(
+        activate=lambda: events.append("activate"),
+        begin_step=lambda step, remaining: events.append((step, remaining, len(model.calls))),
+        deactivate=lambda: events.append("deactivate"),
+    )
+
+    pipeline.diffuse(
+        task="t2va",
+        text_embeddings=torch.zeros(2, _HIDDEN),
+        text_tags=torch.ones(2, dtype=torch.long),
+        seed=5,
+        latent_t=2,
+        latent_h=4,
+        latent_w=6,
+        audio_t=3,
+        num_frames=5,
+        num_steps=3,
+        video_shift=12.0,
+        audio_shift=3.0,
+        base_schedule=None,
+        visual_condition=None,
+        visual_condition_shape=None,
+        audio_condition=None,
+        ref_audio_t=None,
+        sampler="heun",
+    )
+
+    # Each non-final Heun step evaluates both the predictor and the corrector.
+    assert events == ["activate", (0, 3, 0), (1, 2, 2), (2, 1, 4), "deactivate"]
+
+
 def test_request_mode_cancellation_stops_before_next_denoise_step(monkeypatch):
     from vllm_omni.diffusion.cancellation import RequestCancellationRegistry, request_cancellation_scope
     from vllm_omni.diffusion.data import DiffusionRequestAbortedError

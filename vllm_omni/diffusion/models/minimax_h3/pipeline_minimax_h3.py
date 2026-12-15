@@ -2556,7 +2556,7 @@ class MiniMaxH3Pipeline(
         if offloader is not None and enabled:
             try:
                 offloader.activate()
-                yield
+                yield offloader
             finally:
                 offloader.deactivate()
             return
@@ -3053,7 +3053,7 @@ class MiniMaxH3Pipeline(
         cache_runtime = getattr(self, "_cache_dit_runtime", None)
         if cache_runtime is not None:
             cache_runtime.refresh(len(inputs["sigmas_video"]) - 1)
-        with self._resident_dit_layers_on_device(enabled=transformer is self.transformer):
+        with self._resident_dit_layers_on_device(enabled=transformer is self.transformer) as offloader:
             with self.progress_bar(total=len(inputs["sigmas_video"]) - 1) as progress:
                 video_rows, audio_rows = minimax_h3_denoise_loop(
                     sampler=inputs["sampler"],
@@ -3073,6 +3073,7 @@ class MiniMaxH3Pipeline(
                     base=inputs.get("base_branch"),
                     keep_steps=inputs.get("keep_steps"),
                     base_cond_rows=inputs.get("base_cond_rows"),
+                    begin_step=offloader.begin_step if offloader is not None else None,
                     update_progress=lambda step, video, audio: progress.update(),
                 )
 
