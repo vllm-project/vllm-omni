@@ -91,7 +91,7 @@ COSMOS3_MULTIVIEW_EXTRA_BODY_PARAMS = frozenset(
     }
 )
 
-COSMOS3_MULTIVIEW_ASPECT_RATIOS = ("1,1", "4,3", "3,4", "16,9", "9,16")
+COSMOS3_MULTIVIEW_ASPECT_RATIOS = ("1,1", "4,3", "3,4", "16,9", "9,16", "2,1")
 
 # Per-camera captions replace the shared negative prompt. The only negative
 # control is per_view_negative_prompt, whose metadata always matches the
