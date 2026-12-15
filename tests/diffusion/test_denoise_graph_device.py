@@ -76,8 +76,6 @@ def test_flux3_flow_map_replays_changed_inputs_and_reuses_shapes():
     assert (stats["captures"], stats["eager_calls"]) == (2, 0)
     assert stats["replays"] >= 10
 
-    # Sleep level 2 reaches the pipeline via the model runner. Reusing the
-    # same shape after wake must capture against the new model allocations.
     model_runner = object.__new__(DiffusionModelRunner)
     model_runner.pipeline = pipe
     model_runner.release_captured_graphs()
