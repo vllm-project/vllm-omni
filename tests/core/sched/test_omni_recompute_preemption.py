@@ -532,9 +532,12 @@ def test_reserve_counts_async_speculative_headroom_once(monkeypatch, num_blocks,
 
 @pytest.mark.parametrize("mode", ["fail", "allow"])
 @pytest.mark.parametrize("received_before_abort", [True, False])
-def test_aborting_parked_load_releases_reservation_for_next_load(mode, received_before_abort):
+@pytest.mark.parametrize("load_limit", [None, 1])
+def test_aborting_parked_load_releases_reservation_for_next_load(mode, received_before_abort, load_limit):
     scheduler = _scheduler(mode=mode, num_blocks=8, max_model_len=128)
     scheduler.connector = _async_load_connector(lambda request, _: (16 if request.request_id == "a" else 32, True))
+    scheduler.scheduler_config.max_num_inflight_kv_loads = load_limit
+    scheduler._kv_fetch_stages = {}
     a, b = _request("a", 112, 1), _request("b", 48, 16, first_token=1000)
     scheduler.add_request(a)
     scheduler.schedule()
@@ -548,10 +551,15 @@ def test_aborting_parked_load_releases_reservation_for_next_load(mode, received_
     assert pool.get_num_free_blocks() == (7 if received_before_abort else 6)
     scheduler.add_request(b)
     scheduler.schedule()
+    if load_limit == 1 and not received_before_abort:
+        assert b.status == RequestStatus.WAITING
+        scheduler._update_from_kv_xfer_finished(received)
+        scheduler.schedule()
     assert b.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     assert a not in scheduler._parked_reservations
+    assert a not in scheduler._kv_fetch_stages
     assert scheduler._parked_reserved_blocks == 1
-    if not received_before_abort:
+    if load_limit is None and not received_before_abort:
         scheduler._update_from_kv_xfer_finished(received)
     assert a.request_id not in scheduler.requests
     assert pool.get_num_free_blocks() == 5

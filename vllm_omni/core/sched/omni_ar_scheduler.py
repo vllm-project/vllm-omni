@@ -3330,6 +3330,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             self._preemption_reserve.on_free(request)
         if getattr(self, "_parked_reservations", None):
             self._unreserve_parked(request)
+        if getattr(self, "_kv_fetch_stages", None):
+            self._set_kv_fetch_stage(request, None)
 
         # [Upstream compat] Discard request from in-flight prefills set added
         # upstream for routed-experts in-flight reservation tracking.

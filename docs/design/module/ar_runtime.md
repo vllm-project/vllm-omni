@@ -188,8 +188,9 @@ admission again. Replaying an existing output does not increase its output cap.
 For an in-flight prefill or parked async KV load, the scheduler counts the
 larger of two overlapping reservations once. An incoming load also gets credit
 for the speculative step vLLM already reserves. In both preemption modes,
-aborting a load releases its future reservation immediately. Blocks still
-being written stay allocated until the connector reports completion.
+aborting a load releases its future reservation immediately. A transfer still
+in progress keeps its blocks and counts once toward the in-flight load limit
+until the connector reports completion.
 
 ## Candidate invariants
 
