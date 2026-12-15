@@ -295,6 +295,7 @@ class DuplexSessionRunner:
         # too, even before it reaches the PCM buffer. Continuations must not
         # insert a synthetic frame ahead of that already-received audio.
         self._pending_input_appends = 0
+        self._committed_audio_anchor: float | None = None
         # Set when a continuation bails because of that counter, and replayed
         # only if the append then submits nothing (overlap drop / ack /
         # continue_output). A real submission clears it.
@@ -2365,6 +2366,9 @@ class DuplexSessionRunner:
                 # chain: its submission becomes the anchor and the stored
                 # deadline is cleared until the next continuation sets one.
                 def _reanchor_chain(submit_time: float) -> None:
+                    self._committed_audio_anchor = (
+                        submit_time if final and retained_committed_payload is not None else None
+                    )
                     model_state.last_native_submit_monotonic = submit_time
                     model_state.silence_deadline_monotonic = None
 
@@ -2726,12 +2730,25 @@ class DuplexSessionRunner:
             # sleep only the remaining budget. The deadline is stored by the
             # acceptance callback when the append actually submits, so skipped or
             # stale continuations never advance the clock.
+            now = time.monotonic()
             delay_s, next_silence_deadline = compute_silence_continuation_deadline(
                 chunk_period_s=chunk_period_s,
-                now=time.monotonic(),
+                now=now,
                 last_submit=anchor,
                 current_deadline=model_state.silence_deadline_monotonic,
             )
+            # After a committed turn, pace the first continuation against the
+            # audio already sent. Real appends still supersede pending silence.
+            if (
+                response_owned
+                and anchor is not None
+                and anchor == self._committed_audio_anchor
+                and model_state.silence_deadline_monotonic is None
+                and 0 < session.playback.sent_ms < chunk_period_s * 1000
+                and getattr(self.plugin, "pace_committed_audio", False)
+            ):
+                delay_s = min(delay_s, max(0.0, anchor + session.playback.sent_ms / 1000 - now))
+                next_silence_deadline = now + delay_s + chunk_period_s
         if delay_s > 0:
             await asyncio.sleep(delay_s)
         # A session.update may have turned continuation off while this one waited.

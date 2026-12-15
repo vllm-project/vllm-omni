@@ -367,3 +367,29 @@ async def test_failed_append_leaves_timing_unchanged(monkeypatch: pytest.MonkeyP
         assert state.silence_deadline_monotonic == before_deadline
     finally:
         await close_harness(h)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "committed_anchor, sent_ms, due",
+    [(100.0, 600, 100.6), (100.0, 40, 100.4), (99.0, 40, 101.25), (100.0, 0, 101.25)],
+)
+async def test_first_continuation_after_committed_audio(monkeypatch, committed_anchor, sent_ms, due):
+    clock = FakeClock(start=100.0)
+    _install_fake_clock(monkeypatch, clock=clock, real_sleep=asyncio.sleep)
+    h = await _active_response_harness()
+    try:
+        monkeypatch.setattr(type(h.runner.plugin), "pace_committed_audio", True, raising=False)
+        h.runner.model_state.last_native_submit_monotonic = 100.0
+        h.runner._committed_audio_anchor = committed_anchor
+        h.session.clear_playback_cursor()
+        h.session.mark_audio_sent(sent_ms)
+        clock.value = 100.4
+        assert await h.runner._schedule_silence_continuation(
+            h.runner.model.silence_unit_payload(), **_continuation_kwargs(h)
+        )
+        assert await h.runner.tasks.append_tail
+        assert h.runner.model_state.last_native_submit_monotonic == pytest.approx(due)
+        assert h.runner.model_state.silence_deadline_monotonic == pytest.approx(due + 1.0)
+    finally:
+        await close_harness(h)
