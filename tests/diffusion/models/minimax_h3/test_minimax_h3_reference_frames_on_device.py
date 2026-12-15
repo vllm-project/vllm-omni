@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -57,15 +58,17 @@ def _media(**overrides):
 
 
 @pytest.mark.parametrize(
-    ("rank", "overrides", "copied"),
+    ("rank", "overrides", "od_config", "copied"),
     [
-        (1, EDITS_AND_GUIDES, [True, False, False, True, True, True]),
-        (1, {"videos": (VIDEO.float(), VIDEO)}, [True, True, False, True, True]),
-        (1, {"videos": (), "video_audios": ()}, [True, True]),
-        (0, {}, None),
+        (1, EDITS_AND_GUIDES, {}, [True, False, False, True, True, True]),
+        (1, {"videos": (VIDEO.float(), VIDEO)}, {}, [True, True, False, True, True]),
+        (1, {"videos": (), "video_audios": ()}, {}, [True, True]),
+        (1, {}, {"enable_cpu_offload": True}, [True] * 5),
+        (1, {}, {"diffusion_offload_config": {"mode": "layer", "components": ["dit"]}}, [True] * 5),
+        (0, {}, {}, None),
     ],
 )
-def test_distribute_media_inputs_keeps_only_uint8_videos_on_device(monkeypatch, rank, overrides, copied):
+def test_distribute_media_inputs_keeps_only_uint8_videos_on_device(monkeypatch, rank, overrides, od_config, copied):
     media = _media(**overrides)
     tensors = media.to_mm_tensors()
     header = (media.to_metadata(), [value.dtype for value in tensors])
@@ -83,6 +86,7 @@ def test_distribute_media_inputs_keeps_only_uint8_videos_on_device(monkeypatch, 
     model = object.__new__(pipeline_module.MiniMaxH3Pipeline)
     torch.nn.Module.__init__(model)
     model.device = torch.device("cpu")
+    model.od_config = SimpleNamespace(**od_config)
     result = model._distribute_media_inputs(media if rank == 0 else None)
     if copied is None:
         assert result is media
