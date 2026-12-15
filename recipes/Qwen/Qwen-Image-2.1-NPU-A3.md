@@ -226,12 +226,16 @@ fail.
 
 - **Image and versions**: tag `quay.io/ascend/vllm-omni:v0.34.0-a3`, digest in the
   measured-environment table; vLLM-Omni is the upstream `v0.34.0` tag
-  (`06a28821a`), vLLM 0.34.0. Collect the digest with:
+  (`06a28821a`), vLLM 0.34.0. Collect the pullable manifest digest with:
 
   ```bash
   docker image inspect quay.io/ascend/vllm-omni:v0.34.0-a3 \
-    --format '{{.Id}} {{index .RepoDigests 0}}'
+    --format '{{index .RepoDigests 0}}'
   ```
+
+  `RepoDigests` is the immutable registry digest; use it to confirm the image
+  matches the one used for the measurements. Docker's `.Id` is a local config
+  hash and is not comparable across machines.
 
 - **Model revisions**: the quickstart uses public IDs. Pin
   `Qwen/Qwen-Image-2.1@b3179ad355be050328e483a9dfdd9e60cd62adfa` and
