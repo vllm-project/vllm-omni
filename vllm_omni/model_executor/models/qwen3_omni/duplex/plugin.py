@@ -54,7 +54,7 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.tools_utils import (
     chat_template_tools,
 )
 from vllm_omni.utils.speakers import (
-    get_supported_speakers_from_hf_config,
+    get_supported_speakers,
     validate_requested_speaker,
 )
 
@@ -565,7 +565,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         try:
             # The stage-0 config carries the full Omni hf_config; the speaker
             # names live in ``talker_config.speaker_id``.
-            self._supported_speakers = get_supported_speakers_from_hf_config(model_config.hf_config)
+            self._supported_speakers = get_supported_speakers(model_config)
         except Exception:
             logger.warning("Qwen duplex could not read the checkpoint's speaker list", exc_info=True)
             self._supported_speakers = set()
@@ -1149,18 +1149,13 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         if self._history_runtime.behavior.audio_retention == "original":
             return current_is_in_history
         has_audio = bool(payload.get("audio"))
-        # Reserve one of the four audio slots for the actual submitted input,
+        # Reserve one cache slot for the actual submitted input,
         # including when deferred input has no trailing user history entry.
-        history_limit = self._history_runtime.behavior.audio_cache_items
-        assert history_limit is not None
+        history_limit = self._history_runtime.behavior.audio_cache_items or self._history_runtime.limits.max_audio_items
         history_limit -= int(has_audio and not current_is_in_history)
         retained = state.audio_history[-history_limit:] if history_limit else []
-        byte_limit = self._history_runtime.behavior.audio_cache_bytes
-        while (
-            byte_limit is not None
-            and len(retained) > 1
-            and sum(len(value.get("audio", "")) for _, value in retained) > byte_limit
-        ):
+        byte_limit = self._history_runtime.behavior.audio_cache_bytes or self._history_runtime.limits.max_audio_bytes
+        while len(retained) > 1 and sum(len(value.get("audio", "")) for _, value in retained) > byte_limit:
             retained.pop(0)
         state.audio_history = retained
         return current_is_in_history

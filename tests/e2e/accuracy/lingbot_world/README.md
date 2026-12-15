@@ -1,6 +1,6 @@
 # LingBot World accuracy
 
-Each profile carries WBench and VBench `score_floors`: every recorded score
+Each blocking profile carries WBench and VBench `score_floors`: every recorded score
 minus 0.05, rounded down to four decimals. Binary `dynamic_degree` is reported
 but has no floor. The semantic suites report `comparison_status: score_floor`
 and fail when any listed score is missing or below its floor. A profile without
@@ -12,6 +12,23 @@ floors is rejected.
 - NPU (`configs/npu.json`): vllm-omni-npu-ci build 11412 at
   `49a7059849dd235e26ce43221bf33c06ea2f7ba7` (A2 generation, H100 scoring).
   The largest per-dimension difference against CUDA build 19532 was 0.0499.
+- ROCm (`configs/rocm.json`): vllm-omni-amd-ci builds 18874 and 18782 (MI300X
+  generation, MI325X scoring), the lower of the two scores minus 0.05. The
+  largest per-dimension spread across these and two MI325X captures was 0.0339.
+
+## ROCm scoring
+
+AMD NIGHTLY runs the same three tests on two MI300-family GPUs, generation and
+scoring in one step. The evaluator lock `requirements/video-quality-rocm.txt`
+is the CUDA lock with the PyTorch 2.4.0 ROCm 6.1 stack in place of the CUDA
+one; provisioning selects it from the inference PyTorch build. The evaluator
+subprocess drops the inference image's ROCm runtime settings (`HIP_*`,
+`HSA_*`, `MIOPEN_*`, `ROCM_*`, `ROCBLAS_*`, `HIPBLASLT_*`, `PYTORCH_ROCM_*`,
+`LD_LIBRARY_PATH`, `PYTHONPATH`), which target the image's own ROCm and
+PyTorch and crash or misconfigure the older evaluator stack. WBench turns off
+the memory-efficient and flash SDPA kernels on ROCm: with them, HPSv3's BF16
+Qwen2-VL returns NaN rewards. The ROCm precision baseline comes from build
+18874's `precision.npz`; all four ROCm captures reproduce its samples exactly.
 
 The numerical profiles contain recorded `precision_baseline` values from
 successful CUDA build [19900](https://buildkite.com/vllm/vllm-omni/builds/19900)
@@ -73,8 +90,8 @@ videos from the semantic
 tests. Server/cleanup failures remain failures. Generation hardware, source,
 model and workload are separate from the CUDA evaluator hardware.
 
-CUDA capture requires released vLLM 0.34.0 and Torch 2.14.0. NPU capture keeps
-its existing vLLM-Ascend 0.33.0 image and is not qualified for vLLM 0.34.0.
+Capture records the installed vLLM and PyTorch versions in `model.json` and
+`generation.json`. NPU capture also records `torch-npu` and `vllm-ascend`.
 
 CUDA generation uses two H100 GPUs with Ulysses/SP=2. NPU uses the existing
 four-device A2 configuration, followed by the same scorers on a CUDA worker.

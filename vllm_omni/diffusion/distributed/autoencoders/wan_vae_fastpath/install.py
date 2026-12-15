@@ -42,6 +42,7 @@ REPORT_ATTR = "_vllm_omni_wan_fastpath_report"
 _UNDO_ATTR = "_vllm_omni_wan_fastpath_undo"
 ENCODER_REPORT_ATTR = "_vllm_omni_wan_encode_fastpath_report"
 _ENCODER_UNDO_ATTR = "_vllm_omni_wan_encode_fastpath_undo"
+SPATIAL_LEVEL_ATTR = "_vllm_omni_wan_spatial_fastpath_level"
 
 _ROLE_FORWARDS: dict[str, Callable[..., torch.Tensor]] = {
     "decoder": forwards.decoder_forward,
@@ -146,6 +147,27 @@ def _restore_module_layouts(
             restore(grad, strides)
 
 
+def _is_xpu(device: torch.device) -> bool:
+    """Whether the component lives on XPU: the one platform check of the XPU-only decoder tuning."""
+    return device.type == "xpu"
+
+
+def _channels_first_tail(component: nn.Module, family: fam.WanVaeFamily) -> frozenset[nn.Module]:
+    """Modules of the last up block and output head that stay channels-first, or an empty set.
+
+    Called only for the XPU channels_last decoder (not under multi-GPU spatial decode, whose wrappers keep one
+    input memory format per convolution), and only for families that opt in.
+    """
+    if not family.xpu_channels_first_tail:
+        return frozenset()
+    up_blocks = getattr(component, "up_blocks", None)
+    norm_out = getattr(component, "norm_out", None)
+    conv_out = getattr(component, "conv_out", None)
+    if not up_blocks or norm_out is None or conv_out is None:
+        return frozenset()
+    return frozenset((*up_blocks[-1].modules(), *norm_out.modules(), *conv_out.modules()))
+
+
 def install_wan_vae_fastpath(vae: nn.Module, *, level: str = "lossless") -> WanVaeFastPathReport:
     """Install the decoder fast path on one loaded Wan-family VAE (see :mod:`.families`). Idempotent.
 
@@ -154,10 +176,10 @@ def install_wan_vae_fastpath(vae: nn.Module, *, level: str = "lossless") -> WanV
       * ``"lossless"``: bind the bit-exact replacement forwards (Tier 1).
       * ``"channels_last"``: Tier 1 plus channels-last conv weights (not bit-exact).
 
-    The installer refuses (and reports why) when the VAE is not a registered
-    Wan-family VAE, or when spatially-sharded decode is configured or already installed:
-    ``wan_spatial_shard`` rebinds the same forwards and replaces the causal
-    convolutions with halo-exchanging variants.
+    The installer refuses unregistered Wan-family VAEs.
+    Active multi-GPU spatial decode defers installation until its halo wrappers
+    exist. Local block forwards retain the distributed convolution calls; the decoder
+    wrapper that owns splitting and gathering is never replaced.
     """
     if level not in VAE_FAST_PATH_LEVELS:
         raise ValueError(f"vae_fast_path must be one of {list(VAE_FAST_PATH_LEVELS)}, got {level!r}")
@@ -171,6 +193,7 @@ def install_wan_vae_fastpath(vae: nn.Module, *, level: str = "lossless") -> WanV
             )
         return existing
     if level == "off":
+        vae.__dict__.pop(SPATIAL_LEVEL_ATTR, None)
         return WanVaeFastPathReport(level=level, installed=False, reason="disabled")
     family = fam.find_family(vae)
     if family is None:
@@ -178,11 +201,22 @@ def install_wan_vae_fastpath(vae: nn.Module, *, level: str = "lossless") -> WanV
     decoder = getattr(vae, "decoder", None)
     if type(decoder) is not family.decoder:
         return _skip(level, f"decoder is {type(decoder).__name__}, not {family.decoder.__name__}")
-    if getattr(vae, "_vllm_omni_wan_spatial_shard_installed", False):
-        return _skip(level, "spatial-shard decode is already installed on this VAE")
-    parallel_mode = getattr(getattr(vae, "distributed_executor", None), "parallel_mode", "tile")
-    if isinstance(parallel_mode, str) and parallel_mode.startswith("spatial_shard"):
-        return _skip(level, f"vae_parallel_mode={parallel_mode!r} is not supported")
+    spatial = getattr(vae, "_vllm_omni_wan_spatial_shard_installed", False)
+    executor = getattr(vae, "distributed_executor", None)
+    parallel_mode = getattr(executor, "parallel_mode", "tile")
+    distributed_enabled = getattr(vae, "is_distributed_enabled", None)
+    if (
+        not spatial
+        and executor is not None
+        and isinstance(parallel_mode, str)
+        and parallel_mode.startswith("spatial_shard")
+        and getattr(executor, "parallel_size", 1) > 1
+        and (distributed_enabled is None or distributed_enabled())
+        and torch.distributed.is_initialized()
+        and executor.parallel_size == torch.distributed.get_world_size(getattr(executor, "group", None))
+    ):
+        setattr(vae, SPATIAL_LEVEL_ATTR, level)
+        return _skip(level, "deferred until spatial-shard wrappers are installed")
 
     modules = [(f"decoder.{name}" if name else "decoder", module) for name, module in decoder.named_modules()]
     post_quant_conv = getattr(vae, "post_quant_conv", None)
@@ -194,6 +228,8 @@ def install_wan_vae_fastpath(vae: nn.Module, *, level: str = "lossless") -> WanV
     bypassed: set[nn.Module] = set()
     for _, module in modules:
         replacement = replacements.get(type(module))
+        if spatial and module is decoder:
+            replacement = None  # Preserve the split/halo/gather execution boundary.
         if forwards.is_diffusers_rms_norm(module):
             replacement = forwards.rms_norm_forward
             bypassed.add(module)
@@ -224,7 +260,7 @@ def install_wan_vae_fastpath(vae: nn.Module, *, level: str = "lossless") -> WanV
     # Forward hooks need no check here: every inlined call site checks them at
     # runtime and then calls the module normally.
 
-    return _install_bindings(vae, decoder, bindings, convs, level=level, family=family)
+    return _install_bindings(vae, decoder, bindings, convs, level=level, family=family, spatial_shard=spatial)
 
 
 def _install_bindings(
@@ -237,6 +273,7 @@ def _install_bindings(
     family: fam.WanVaeFamily = fam.WAN,
     encoder: bool = False,
     clone_encoder_shortcuts: bool = False,
+    spatial_shard: bool = False,
 ) -> WanVaeFastPathReport:
     """Commit one component independently, with allocation-free installation rollback."""
     report_attr = ENCODER_REPORT_ATTR if encoder else REPORT_ATTR
@@ -246,7 +283,9 @@ def _install_bindings(
     fused_silu_dtypes: frozenset[torch.dtype] = frozenset()
     if device.type in KERNEL_DEVICE_TYPES:
         fused_silu_dtypes = frozenset(
-            dtype for dtype in (torch.bfloat16, torch.float16) if rn.silu_epilogue_is_exact(device, dtype)
+            dtype
+            for dtype in (torch.bfloat16, torch.float16)
+            if rn.silu_epilogue_is_exact(device, dtype, spatial_shard=spatial_shard)
         )
     cfg = forwards.FastPathConfig(
         fused_silu_dtypes=fused_silu_dtypes,
@@ -259,34 +298,61 @@ def _install_bindings(
         probe_norm_reduction=family.rms_norm_upcasts,
         keep_channels_last=not encoder,
     )
+    xpu_decoder = cfg.channels_last and not encoder and not spatial_shard and _is_xpu(device)
+    tail = _channels_first_tail(component, family) if xpu_decoder else frozenset()
+    if xpu_decoder and family.causal_conv_kind == "conv2d_single_frame":
+        cfg = replace(cfg, fuse_conv_residual=True)
+    tail_cfg = cfg
+    if tail:
+        tail_cfg = replace(cfg, channels_first_activations=True)
+        cfg = replace(cfg, channels_first_tail=True)
+        convs = [module for module in convs if module not in tail]
     # Preserve the output projection's validated formulation. Internal decoder
     # convolutions can use implicit padding under the channels-last tolerance
     # contract without allocating full-size first-use equivalence probes.
-    output_cfg = replace(cfg, verify_spatial_padding=True)
+    output_cfg = replace(tail_cfg if tail else cfg, verify_spatial_padding=True)
 
     with ExitStack() as rollback:
         undo: list[Callable[[], None]] = []
         patched: dict[str, int] = {}
 
-        def bind(module: nn.Module, forward: Callable[..., Any]) -> None:
-            original = {
-                name: module.__dict__[name] for name in ("forward", forwards.CFG_ATTR) if name in module.__dict__
-            }
+        def bind(module: nn.Module, forward: Callable[..., Any] | None = None) -> None:
+            attributes = ("forward", forwards.CFG_ATTR, "input_memory_format")
+            original = {name: module.__dict__[name] for name in attributes if name in module.__dict__}
 
             def restore() -> None:
-                module.__dict__.pop("forward", None)
-                module.__dict__.pop(forwards.CFG_ATTR, None)
+                for name in attributes:
+                    module.__dict__.pop(name, None)
                 module.__dict__.update(original)
+                if hasattr(module, "_input_buf"):
+                    module._input_buf = None
 
             rollback.callback(restore)
             undo.append(restore)
-            module.forward = MethodType(forward, module)
-            module_cfg = output_cfg if module is getattr(component, "conv_out", None) else cfg
+            if forward is not None:
+                module.forward = MethodType(forward, module)
+            if module is getattr(component, "conv_out", None):
+                module_cfg = output_cfg
+            else:
+                module_cfg = tail_cfg if module in tail else cfg
             setattr(module, forwards.CFG_ATTR, module_cfg)
             patched[type(module).__name__] = patched.get(type(module).__name__, 0) + 1
 
         for module, replacement in bindings:
             bind(module, replacement)
+
+        if not encoder and getattr(vae, "_vllm_omni_wan_spatial_shard_installed", False):
+            from ..wan_spatial_shard import WanDistCausalConv3d, WanDistConv2d
+
+            for module in component.modules():
+                if isinstance(module, (WanDistCausalConv3d, WanDistConv2d)):
+                    bind(module)
+                    if cfg.channels_last:
+                        module.input_memory_format = (
+                            torch.channels_last_3d if isinstance(module, WanDistCausalConv3d) else torch.channels_last
+                        )
+                elif getattr(module, "_vllm_omni_spatial_shard_attention", False):
+                    bind(module)
 
         if cfg.channels_last:
             # Keep the original storage only until installation commits. An OOM
@@ -527,6 +593,7 @@ def uninstall_wan_vae_encoder_fastpath(vae: nn.Module) -> None:
 
 def uninstall_wan_vae_fastpath(vae: nn.Module) -> None:
     """Restore original forwards and tensor layouts, retaining current weight values."""
+    vae.__dict__.pop(SPATIAL_LEVEL_ATTR, None)
     undo = vae.__dict__.pop(_UNDO_ATTR, None)
     vae.__dict__.pop(REPORT_ATTR, None)
     for restore in reversed(undo or []):

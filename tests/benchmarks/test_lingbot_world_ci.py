@@ -27,34 +27,112 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.mark.parametrize(
-    "platform,vllm_version,torch_version,error",
+    "platform,packages",
     [
-        pytest.param("cuda", "0.34.0", "2.14.0+cu130", None, id="cuda-final034"),
-        pytest.param("cuda", "0.34.0+cu130", "2.14.0", None, id="cuda-local034"),
-        pytest.param("cuda", "0.33.0", "2.14.0", "vLLM", id="cuda-legacy033-rejected"),
-        pytest.param("cuda", "0.34.0rc1", "2.14.0", "vLLM", id="cuda-rc-rejected"),
-        pytest.param("cuda", "0.34.0.dev1", "2.14.0", "vLLM", id="cuda-dev-rejected"),
-        pytest.param("cuda", "0.35.0", "2.14.0", "vLLM", id="cuda-future-rejected"),
-        pytest.param("cuda", "0.34.0", "2.13.0", "Torch", id="cuda-wrong-torch"),
-        pytest.param("npu", "0.33.0", "2.14.0", None, id="npu-legacy033"),
-        pytest.param("npu", "0.34.0", "2.14.0", "vLLM", id="npu-final034-rejected"),
-        pytest.param("npu", "0.33.0rc1", "2.14.0", "vLLM", id="npu-rc033-rejected"),
-        pytest.param("npu", "0.33.0.dev1", "2.14.0", "vLLM", id="npu-dev033-rejected"),
-        pytest.param("rocm", "0.33.0", "2.14.0", "Unsupported platform", id="unsupported-platform"),
+        pytest.param("cuda", {"vllm": "0.35.0.dev1", "torch": "2.15.0+cu130"}, id="cuda"),
+        pytest.param("rocm", {"vllm": "0.35.0", "torch": "2.13.0+rocm"}, id="rocm"),
+        pytest.param(
+            "npu",
+            {"vllm": "0.35.0+empty", "torch": "2.11.0", "torch-npu": "2.11.0.post1", "vllm-ascend": "0.35.0rc1"},
+            id="npu",
+        ),
     ],
 )
-def test_capture_runtime_matches_platform_release(monkeypatch, platform, vllm_version, torch_version, error):
+def test_capture_records_installed_package_versions(monkeypatch, platform, packages):
     from tests.e2e.accuracy.lingbot_world import prepare
 
-    versions = {"vllm": vllm_version, "torch": torch_version}
-    if platform == "npu":
-        versions.update({"torch-npu": torch_version, "vllm-ascend": vllm_version})
-    monkeypatch.setattr(prepare.importlib.metadata, "version", versions.__getitem__)
-    if error is not None:
-        with pytest.raises(RegressionError, match=error):
-            prepare.verify_inference_runtime(platform)
+    monkeypatch.setattr(prepare.importlib.metadata, "version", packages.__getitem__)
+    assert prepare.inference_runtime_metadata(platform) == {"packages": packages}
+
+
+def test_rocm_profile_reuses_cuda_capture_workload():
+    profiles = ROOT / "tests/e2e/accuracy/lingbot_world/configs"
+    cuda = json.loads((profiles / "cuda.json").read_text())
+    rocm = json.loads((profiles / "rocm.json").read_text())
+    recorded = ("precision_baseline", "score_floors")
+    assert {key: value for key, value in rocm.items() if key not in recorded} == {
+        **{key: value for key, value in cuda.items() if key not in recorded},
+        "platform": "rocm",
+        "hardware": "MI300",
+    }
+    # ROCm verdicts use ROCm-recorded values, never the CUDA ones.
+    source = rocm["precision_baseline"]["source"]
+    assert (source["generation_platform"], source["hardware"]) == ("rocm", "MI300")
+    assert source["model_revision"] == rocm["model_revision"]
+    for suite in ("wbench", "vbench"):
+        assert rocm["score_floors"][suite].keys() == cuda["score_floors"][suite].keys()
+        assert rocm["score_floors"][suite] != cuda["score_floors"][suite]
+
+
+@pytest.mark.parametrize(
+    "backend,count,device,accepted",
+    [(True, 2, "MI300X", True), (True, 1, "MI325X", False), (False, 2, "H100", False), (True, 2, "MI250", False)],
+)
+def test_rocm_capture_checks_allocation_without_remapping(tmp_path, monkeypatch, backend, count, device, accepted):
+    from tests.e2e.accuracy.lingbot_world.prepare import check_rocm_allocation
+    from vllm_omni import platforms
+
+    platform = SimpleNamespace(
+        is_rocm=lambda: backend, get_device_count=lambda: count, get_device_name=lambda _: device
+    )
+    monkeypatch.setattr(platforms, "current_omni_platform", platform)
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "GPU-a,GPU-b")
+    path = tmp_path / "allocation.json"
+    if accepted:
+        check_rocm_allocation({"dies": 2, "cards": 2}, path)
+        assert json.loads(path.read_text())["devices"] == [device, device]
     else:
-        assert prepare.verify_inference_runtime(platform) == {"packages": versions}
+        with pytest.raises(RegressionError):
+            check_rocm_allocation({"dies": 2, "cards": 2}, path)
+    assert os.environ["ROCR_VISIBLE_DEVICES"] == "GPU-a,GPU-b"
+
+
+@pytest.mark.parametrize("failed_suite", [None, "wbench"])
+def test_measure_capture_checks_all_three_reports(tmp_path, monkeypatch, failed_suite):
+    from tests.e2e.accuracy.lingbot_world import prepare, runner
+    from vllm_omni.benchmarks.realtime_video import eval as accuracy_eval
+
+    capture, output = tmp_path / "generation", tmp_path / "measurement"
+    profile = ROOT / "tests/e2e/accuracy/lingbot_world/configs/rocm.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "prepare",
+            "measure",
+            "--profile",
+            str(profile),
+            "--output",
+            str(output),
+            "--generation",
+            str(capture),
+            "--root",
+            str(tmp_path / "evaluator"),
+        ],
+    )
+    monkeypatch.setattr(runner, "measurement_data", lambda settings: (settings["generation"], {}))
+    monkeypatch.setattr(prepare, "prepare_evaluators", lambda root: root / "bin/python")
+    calls = []
+
+    def measure(path, *, suite, output_dir, **_):
+        assert path == capture / "generation.json" and output_dir == output / suite
+        calls.append(suite)
+        return {"passed": suite != failed_suite}
+
+    monkeypatch.setattr(accuracy_eval, "evaluate_saved", measure)
+    if failed_suite:
+        with pytest.raises(SystemExit, match=failed_suite):
+            prepare.main()
+    else:
+        prepare.main()
+    assert calls == ["precision", "wbench", "vbench"]
+
+
+def test_capture_rejects_unsupported_platform():
+    from tests.e2e.accuracy.lingbot_world.prepare import inference_runtime_metadata
+
+    with pytest.raises(RegressionError, match="Unsupported platform: xpu"):
+        inference_runtime_metadata("xpu")
 
 
 class _DeviceProperties(NamedTuple):
@@ -282,6 +360,7 @@ def evaluator_repository(root: Path):
     (directory / "prepare.py").write_text("# evaluator provisioning\n")
     (root / "requirements").mkdir()
     (root / "requirements/video-quality.txt").write_text("example==1\n")
+    (root / "requirements/video-quality-rocm.txt").write_text("example==1\n")
 
 
 @pytest.mark.parametrize("broken", [False, True])
@@ -306,13 +385,14 @@ def test_source_import_preflight_uses_only_the_candidate(tmp_path, monkeypatch, 
 
 
 def test_evaluator_cache_isolated_by_code_weights_and_dependencies(tmp_path: Path):
-    from tests.e2e.accuracy.lingbot_world.prepare import evaluator_cache_key
+    from tests.e2e.accuracy.lingbot_world.prepare import evaluator_cache_key, evaluator_requirements
 
     evaluator_repository(tmp_path)
     initial = evaluator_cache_key(tmp_path)
-    (tmp_path / "requirements/video-quality.txt").write_text("example==2\n")
+    requirements = evaluator_requirements(tmp_path)
+    requirements.write_text("example==2\n")
     assert evaluator_cache_key(tmp_path) != initial
-    (tmp_path / "requirements/video-quality.txt").write_text("example==1\n")
+    requirements.write_text("example==1\n")
     (tmp_path / "vllm_omni/benchmarks/realtime_video/evaluators.lock.json").write_text('{"revision": "different"}')
     assert evaluator_cache_key(tmp_path) != initial
     (tmp_path / "vllm_omni/benchmarks/realtime_video/evaluators.lock.json").write_text(
@@ -326,6 +406,59 @@ def test_evaluator_cache_isolated_by_code_weights_and_dependencies(tmp_path: Pat
     assert evaluator_cache_key(tmp_path) == initial
     (tmp_path / "tests/e2e/accuracy/lingbot_world/prepare.py").write_text("# changed evaluator provisioning\n")
     assert evaluator_cache_key(tmp_path) != initial
+
+
+@pytest.mark.parametrize(
+    ("hip", "lock", "index"), [(None, "video-quality.txt", "cu124"), ("6.1", "video-quality-rocm.txt", "rocm6.1")]
+)
+def test_evaluator_lock_and_wheels_follow_the_torch_build(tmp_path, monkeypatch, hip, lock, index):
+    import torch
+
+    from tests.e2e.accuracy.lingbot_world import prepare
+
+    monkeypatch.setattr(torch.version, "hip", hip)
+    assert prepare.evaluator_requirements(tmp_path) == tmp_path / "requirements" / lock
+    assert prepare._evaluator_torch_index().endswith("/" + index)
+
+
+def test_rocm_lock_differs_from_cuda_only_in_the_torch_stack():
+    def pins(name):
+        lines = (Path("requirements") / name).read_text().splitlines()
+        return dict(line.split("==", 1) for line in lines if line and not line.startswith((" ", "#")))
+
+    cuda, rocm = pins("video-quality.txt"), pins("video-quality-rocm.txt")
+    torch_stack = {"torch", "torchvision", "triton", "pytorch-triton-rocm"}
+    assert {
+        name: version for name, version in cuda.items() if name not in torch_stack and not name.startswith("nvidia-")
+    } == {name: version for name, version in rocm.items() if name not in torch_stack}
+    assert (rocm["torch"], rocm["torchvision"], rocm["pytorch-triton-rocm"]) == (
+        "2.4.0+rocm6.1",
+        "0.19.0+rocm6.1",
+        "3.0.0",
+    )
+
+
+@pytest.mark.parametrize("hip", [None, "6.1"])
+def test_evaluator_environment_drops_the_host_rocm_stack_on_rocm(tmp_path, monkeypatch, hip):
+    import torch
+
+    from vllm_omni.benchmarks.realtime_video.eval import _evaluator_environment
+
+    monkeypatch.setattr(torch.version, "hip", hip)
+    host = {
+        "HIP_FORCE_DEV_KERNARG": "1",
+        "MIOPEN_DEBUG_CONV_GEMM": "0",
+        "ROCM_PATH": "/host/rocm",
+        "LD_LIBRARY_PATH": "/host/rocm/lib",
+        "PYTHONPATH": "/host/rocm/share/amd_smi",
+    }
+    for name, value in {**host, "HIP_VISIBLE_DEVICES": "3", "CUDA_VISIBLE_DEVICES": "0"}.items():
+        monkeypatch.setenv(name, value)
+    with _evaluator_environment(tmp_path):
+        for name in host:
+            assert (name in os.environ) is (hip is None)
+        assert os.environ["HIP_VISIBLE_DEVICES"] == "3" and os.environ["CUDA_VISIBLE_DEVICES"] == "0"
+    assert all(os.environ[name] == value for name, value in host.items())
 
 
 @pytest.mark.parametrize("cached", [False, True])
@@ -426,7 +559,7 @@ def test_ready_evaluator_is_never_resynced(tmp_path: Path, monkeypatch: pytest.M
     prepare._prepare_evaluators(root)
     assert sum(command[:3] == ["uv", "pip", "sync"] for command in calls) == 1
     assert sum(command[:3] == ["uv", "pip", "install"] for command in calls) == 1
-    (repository / "requirements/video-quality.txt").write_text("example==2\n")
+    prepare.evaluator_requirements(repository).write_text("example==2\n")
     with pytest.raises(RegressionError, match="fresh evaluator root"):
         prepare._prepare_evaluators(root)
     assert sum(command[:3] == ["uv", "pip", "sync"] for command in calls) == 1
