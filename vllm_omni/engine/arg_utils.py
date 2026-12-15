@@ -202,6 +202,7 @@ def register_omni_models_to_vllm():
     )
 
     register_speculative_method(HIGGS_AUDIO_SPEC_METHOD, HiggsAudioSpeculatorConfig)
+    register_speculative_method("yue2_dspark", "vllm_omni.model_executor.models.yue2.spec_config.Yue2DSparkConfig")
 
     # Register omni-specific reasoning parsers (e.g., step_audio).
     import vllm_omni.reasoning  # noqa: F401
