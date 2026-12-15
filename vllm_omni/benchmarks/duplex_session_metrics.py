@@ -220,6 +220,28 @@ def session_stats_speak_open_ttfp_ms(
     return round((first - min(opened)) / 1e6, 3)
 
 
+def _speech_only_last_stage(turns: Sequence[object], stage_ids: Sequence[int]) -> int | None:
+    """The last stage, if some chunk shows it idle while the model listens.
+
+    None for a pipeline that runs it on every chunk: its work there does not mark where a reply opens.
+    """
+    last_stage_id = max(stage_ids, default=None)
+    if last_stage_id is None:
+        return None
+    chunks = (
+        chunk
+        for turn in turns
+        if isinstance(turn, Mapping)
+        for chunk in turn.get("chunks") or ()
+        if isinstance(chunk, Mapping)
+    )
+    for chunk in chunks:
+        worked = any(work.get("spans") for work in chunk.get("stage_work") or () if isinstance(work, Mapping))
+        if worked and not _stage_work_starts(chunk, last_stage_id):
+            return last_stage_id
+    return None
+
+
 def _stage_work_starts(chunk: Mapping[str, Any], stage_id: int) -> list[int]:
     """Start times of ``chunk``'s spans on ``stage_id``."""
     return [
@@ -273,6 +295,7 @@ def apply_session_stats_to_request_metrics(
         [stage["stage_id"] for stage in stages if isinstance(stage, Mapping)] if isinstance(stages, list) else None
     )
     dropped_turns = session_stats.get("dropped_turns")
+    speech_stage_id = _speech_only_last_stage(turns, stage_ids or ())
     by_response: dict[str, Mapping[str, object]] = {}
     for turn in turns:
         if not isinstance(turn, Mapping):
@@ -310,7 +333,7 @@ def apply_session_stats_to_request_metrics(
                 "stats_ttfp_ms": session_stats_speak_open_ttfp_ms(
                     turns,
                     response_id,
-                    audio_stage_id=max(stage_ids or (), default=None),
+                    audio_stage_id=speech_stage_id,
                     dropped_turns=dropped_turns if isinstance(dropped_turns, int) else 0,
                 ),
             }
@@ -396,9 +419,8 @@ def collect_duplex_session_metrics(
     )
     from vllm_omni.clients.duplex import distribution_summary
 
-    for field in ("client_ttfp_ms", "stats_ttfp_ms"):
-        if (summary := distribution_summary(_finite_nonnegative(request_metrics, field))) is not None:
-            session_metrics[field] = summary
+    if (summary := distribution_summary(_finite_nonnegative(request_metrics, "client_ttfp_ms"))) is not None:
+        session_metrics["client_ttfp_ms"] = summary
     stream_metrics = collector.global_timing_summary(
         after_s=stream_start,
         window_started_at_s=stream_start,

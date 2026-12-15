@@ -2210,8 +2210,9 @@ def summarize_session_request_metrics(
     if (client_rtf := distribution_summary(_finite_metric_values(request_metrics, "client_rtf"), digits=6)) is not None:
         summary["client_rtf"] = client_rtf
     # Server-side session stats (RFC #8325), present when the server collects them.
-    for name in ("busy_rtf", "stall_ratio"):
-        if (distribution := distribution_summary(_finite_metric_values(request_metrics, name), digits=6)) is not None:
+    for name, digits in (("busy_rtf", 6), ("stall_ratio", 6), ("stats_ttfp_ms", 3)):
+        values = _finite_metric_values(request_metrics, name)
+        if (distribution := distribution_summary(values, digits=digits)) is not None:
             summary[name] = distribution
     if any("server_stats_final" in metrics for metrics in request_metrics):
         # Those means cover final turns only; report how many of the audio turns that is.

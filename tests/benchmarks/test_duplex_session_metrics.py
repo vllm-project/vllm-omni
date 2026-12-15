@@ -420,6 +420,20 @@ def test_stats_ttfp_finds_a_speak_open_chunk_that_the_ledger_put_in_the_previous
     assert [row["stats_ttfp_ms"] for row in rows] == [600.0, 7030.0]
 
 
+@pytest.mark.parametrize("stage_ids", [[0], [0, 2]], ids=["single_stage", "vocoder_on_every_chunk"])
+def test_stats_ttfp_is_withheld_when_the_last_stage_works_on_every_chunk(stage_ids) -> None:
+    """Without a chunk that leaves the last stage idle, its work does not say where the reply opens."""
+    chunks = [
+        _stats_chunk(seq, seq * 1000, seq * 1000 + 90, {sid: [(seq * 1000 + 10 + sid, 20)] for sid in stage_ids})
+        for seq in range(5)
+    ]
+    rows: list[dict[str, object]] = [{"response_id": "r1"}]
+    stats = {"stages": [{"stage_id": sid} for sid in stage_ids], "turns": [_speaking_turn(chunks=chunks)]}
+    apply_session_stats_to_request_metrics(rows, stats)
+    assert rows[0]["busy_rtf"] is not None
+    assert rows[0]["stats_ttfp_ms"] is None
+
+
 def test_stats_ttfp_is_absent_without_the_snapshot_stages() -> None:
     rows: list[dict[str, object]] = [{"response_id": "r1"}]
     apply_session_stats_to_request_metrics(rows, {"turns": [_speaking_turn()]})
@@ -441,15 +455,17 @@ def test_stats_ttfp_with_the_speak_open_span_reaching_a_finalized_previous_turn(
 
     ledger = SessionPerfLedger(stages=[(0, "llm"), (1, "tts"), (2, "code2wav")], opened_at_ns=0, clock=lambda: now[0])
     ledger.bind_response(epoch=0, turn_id=0, response_id="r0")
-    c1 = ledger.open_chunk(epoch=0, seq=1, turn_id=0, turn_seq=0, submitted_ns=0)
+    listening = ledger.open_chunk(epoch=0, seq=0, turn_id=0, turn_seq=0, submitted_ns=0)
+    ledger.record_stage_work([(0, *listening, 1 * _MS, 5 * _MS)])
+    c1 = ledger.open_chunk(epoch=0, seq=1, turn_id=0, turn_seq=1, submitted_ns=0)
     ledger.record_stage_work(
         [(0, *c1, 10 * _MS, 100 * _MS), (1, *c1, 120 * _MS, 100 * _MS), (2, *c1, 230 * _MS, 40 * _MS)]
     )
     at(280)
-    ledger.mark_handled([c1])
+    ledger.mark_handled([listening, c1])
     at(300)
     ledger.record_audio(response_id="r0", duration_ms=1000.0)
-    c2 = ledger.open_chunk(epoch=0, seq=2, turn_id=0, turn_seq=1, submitted_ns=1000 * _MS)
+    c2 = ledger.open_chunk(epoch=0, seq=2, turn_id=0, turn_seq=2, submitted_ns=1000 * _MS)
     ledger.record_stage_work([(0, *c2, 1010 * _MS, 100 * _MS)])
     at(1110)
     ledger.mark_handled([c2])
@@ -533,8 +549,9 @@ def test_stats_ttfp_is_withheld_when_the_ledger_evicted_the_speak_open_chunk(tur
     ledger.bind_response(epoch=0, turn_id=last, response_id=f"r{last}")
     append(last, 0)
     vocode(chunks[-1], 5000 + last * 1000)
+    append(last, 1)
     speak(last)
-    ledger.mark_handled(chunks[-1:])
+    ledger.mark_handled(chunks[-2:])
     ledger.close_turns(epoch=0, up_to_turn_id=last)
     ledger.end_response(f"r{last}")
     stats = ledger.snapshot()
@@ -606,7 +623,7 @@ def test_stats_ttfp_is_withheld_when_the_candidate_also_worked_for_the_previous_
         "status": "done",
         "final": True,
         "response_ids": ["r1"],
-        "chunks": [_stats_chunk(3, 2000, 2350, {2: [(2300, 40)]})],
+        "chunks": [_stats_chunk(3, 2000, 2350, {2: [(2300, 40)]}), _stats_chunk(4, 3000, 3050, {0: [(3010, 40)]})],
         "audio": [{"response_id": "r1", "emitted_ns": 1600 * _MS, "duration_ms": 100.0}],
     }
     rows: list[dict[str, object]] = [{"response_id": "r0"}, {"response_id": "r1"}]
@@ -633,7 +650,7 @@ def test_stats_ttfp_looks_only_at_the_response_epoch() -> None:
         "status": "done",
         "final": True,
         "response_ids": ["r_new"],
-        "chunks": [_stats_chunk(3, 3000, 3550, {2: [(3500, 40)]})],
+        "chunks": [_stats_chunk(3, 3000, 3550, {2: [(3500, 40)]}), _stats_chunk(4, 4000, 4050, {0: [(4010, 40)]})],
         "audio": [{"response_id": "r_new", "emitted_ns": 3600 * _MS, "duration_ms": 100.0}],
     }
     rows: list[dict[str, object]] = [{"response_id": "r_old"}, {"response_id": "r_new"}]

@@ -786,9 +786,10 @@ after its last last-stage work that were submitted before the candidate chunk an
 earlier audio, the speak-open chunk's work may be among the dropped spans, so the key is withheld rather than started
 later. A session's stats keep its latest 256 turns; once older ones are evicted (`dropped_turns`), a response gets the
 key only if a kept chunk of its epoch worked for earlier audio. `num_duplex_stats_ttfp_ms_samples` against
-`num_duplex_response_ttfp_ms_samples` shows how many responses lack the key for any of the reasons above. It assumes the
-last stage works only while the model speaks, as on MiniCPM-o 4.5; on a pipeline whose last stage runs on every chunk it
-would count listening time. OmniInteract and Omni-DuplexEval report it; the Seed-TTS per-turn stats do not.
+`num_duplex_response_ttfp_ms_samples` shows how many responses lack the key for any of the reasons above. The last
+stage's work marks the start only if that stage is idle while the model listens, as on MiniCPM-o 4.5, so a session
+without a chunk that leaves it idle (a pipeline that runs it on every chunk, or one chunk per turn as on Qwen3-Omni)
+gets no key. OmniInteract and Omni-DuplexEval report it; the Seed-TTS per-turn stats do not.
 Qwen3-Omni duplex reports no per-token timing, so TPOT and ITL are unavailable. A turn-based model acknowledges a proactive request right away but does not speak again when the
 event later happens, so proactive and 1QnA scenarios score low by construction.
 
