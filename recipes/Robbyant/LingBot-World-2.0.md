@@ -115,6 +115,7 @@ resident immutable weights, width-sharded VAE decoding and 160-token pages.
 An SM90 profile requires FA3 or FA4 and effective 160-token KV pages at
 startup. It fails with an explicit error if either is incompatible, instead of
 reducing the page size or changing profile.
+Automatic selection keeps `single` on CUDA when a LoRA adapter or weight transfer is configured.
 Startup rejects a configured LoRA adapter, and requests with LoRA fail before
 generation. The deployment uses online FP8 projections with BF16 camera injectors and C2WS layers.
 Persistent KV stays BF16. Steady attention packs fresh temporary INT8 Q/K

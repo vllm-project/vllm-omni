@@ -1623,10 +1623,13 @@ def _apply_platform_overrides(
         _warn_retired_model_runner(f"platforms.{platform}")
     platform_stages = platform_section.get("stages", []) if platform_section else []
     if deploy.pipeline == "lingbot_world" and deploy.platforms:
-        from vllm_omni.config.lingbot_world import declares_topology, select_profile
+        from vllm_omni.config.lingbot_world import declares_topology, rejects_fast_path, select_profile
 
+        stage_0_overrides = [_extract_platform_overrides(ps).overrides for ps in platform_stages if ps["stage_id"] == 0]
         allow_auto = allow_auto_lingbot_profile and not (
-            deploy.lingbot_explicit_topology or declares_topology(platform_stages)
+            deploy.lingbot_explicit_topology
+            or declares_topology(platform_stages)
+            or (platform == "cuda" and rejects_fast_path(deploy, stage_0_overrides, cli_overrides))
         )
         platform_stages = [
             *platform_stages,
