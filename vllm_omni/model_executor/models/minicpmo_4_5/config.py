@@ -5,17 +5,27 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any
 
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+MINICPMO_NPU_AR_WORKER = "vllm_omni.platforms.npu.models.minicpmo_worker.MiniCPMONPUARWorker"
+MINICPMO_NATIVE_ROPE_CONTEXT = 10240
+DEFAULT_VISION_BATCH_SIZE = 16
+
+
+def resolve_vision_resampler_max_frames(extra: Mapping[str, Any], vision_batch_size: int, *, is_npu: bool) -> int:
+    default = vision_batch_size if is_npu and vision_batch_size == DEFAULT_VISION_BATCH_SIZE else 0
+    value = extra.get("vision_resampler_max_frames")
+    if value is None:
+        value = extra.get("minicpmo_resampler_max_frames")
+    return default if value is None else int(value)
+
 
 COLOCATED_NPU_DUPLEX_KEY = "_minicpmo_colocated_npu_duplex"
 COLOCATED_NPU_DUPLEX_PLACEMENT_KEY = "_minicpmo_duplex_placement"
@@ -82,51 +92,12 @@ def parse_bool_flag(value: Any, key: str) -> bool:
 def read_bool_flag(extra: Mapping[str, Any], key: str, default: bool) -> bool:
     """Read ``extra[key]`` strictly, keeping ``default`` when the key is unset.
 
-    An explicit ``null`` (``key: ~`` in a YAML override) means "not set" and
-    falls back to ``default`` rather than flipping the feature off, so dropping
-    a key from a stage config never changes behaviour silently.
+    An absent or null value falls back to the default.
     """
-    value = extra.get(key, default)
+    value = extra.get(key)
     if value is None:
         return default
     return parse_bool_flag(value, key)
-
-
-@contextmanager
-def npu_prefill_startup_environment(deploy_config: str | Path) -> Iterator[None]:
-    """Share private startup markers with this service's local stage workers."""
-    from vllm_omni.config.stage_config import _DEPLOY_DIR, resolve_deploy_yaml
-
-    path = Path(deploy_config)
-    if path.parent == Path(".") and not path.exists():
-        path = _DEPLOY_DIR / path
-    deploy = resolve_deploy_yaml(path)
-    if deploy.get("pipeline") != "minicpmo_4_5":
-        yield
-        return
-
-    stage_names = {0: "THINKER", 1: "TALKER"}
-    markers = []
-    for stage in deploy.get("platforms", {}).get("npu", {}).get("stages", ()):
-        role = stage_names.get(stage["stage_id"])
-        if role is not None and read_bool_flag(
-            stage.get("additional_config") or {}, "minicpmo_prefill_precapture", False
-        ):
-            key = f"MINICPMO_NPU_{role}_PREFILL_STARTUP"
-            if key not in os.environ:
-                markers.append((key, role.lower()))
-    if not markers:
-        yield
-        return
-
-    with TemporaryDirectory(prefix="minicpmo-prefill-") as directory:
-        for key, role in markers:
-            os.environ[key] = str(Path(directory) / role)
-        try:
-            yield
-        finally:
-            for key, _ in markers:
-                os.environ.pop(key, None)
 
 
 # Legacy environment switches for the Token2Wav TensorRT path (#6232). Each one
