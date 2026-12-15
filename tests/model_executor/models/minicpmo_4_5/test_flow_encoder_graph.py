@@ -1122,16 +1122,14 @@ def test_side_stream_and_non_cuda_capture_pause_gc(monkeypatch):
         return ids.float(), ids.float(), ids.float()
 
     non_cuda_gc: list[bool] = []
+    weight = torch.randn(_HIDDEN, _HIDDEN, generator=torch.Generator().manual_seed(0))
     graphs = FlowEncoderGraphs(
-        lambda tokens, *, cnn_cache, att_cache: _encode(
-            tokens, cnn_cache=cnn_cache, att_cache=att_cache, weight=weight
-        ),
+        functools.partial(_encode, weight=weight),
         rows=(1,),
         token_widths=[6],
         lookahead=_LOOKAHEAD,
         upsample=2,
     )
-    weight = torch.randn(_HIDDEN, _HIDDEN, generator=torch.Generator().manual_seed(0))
 
     def record_non_cuda(views):
         non_cuda_gc.append(gc.isenabled())
