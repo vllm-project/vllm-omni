@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -84,6 +85,16 @@ def groupwise_int8_linear(
 
     m = flat.shape[0]
     n, groups, group_width = grouped_weights.shape
+    if (
+        os.environ.get("VLLM_OMNI_VIDU_S3_TRITON_MATMUL") == "1"
+        and group_width in (64, 128)
+        and flat.is_contiguous()
+        and grouped_weights.is_contiguous()
+        and weight_scale.is_contiguous()
+    ):
+        from .vidu_s3_triton import groupwise_int8_linear as triton_groupwise_int8_linear
+
+        return triton_groupwise_int8_linear(flat, grouped_weights, weight_scale, min_amax=min_amax)
     rows = flat.reshape(m, groups, group_width).float()
     activation_scale = rows.abs().amax(dim=-1).clamp_min(min_amax) * (1.0 / 127.0)
     row_scales = activation_scale.unsqueeze(-1)
