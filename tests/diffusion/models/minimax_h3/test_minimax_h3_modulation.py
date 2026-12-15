@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import sys
+from importlib.util import find_spec
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -25,6 +26,10 @@ from vllm_omni.diffusion.layers.indexed_modulation import (
     rms_norm_indexed_scale_shift,
 )
 from vllm_omni.platforms import current_omni_platform
+
+# Register MindIE-SD before earlier tests initialize the CANN custom-op registry.
+if current_omni_platform.is_npu() and find_spec("mindiesd") is not None:
+    import mindiesd  # noqa: F401
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
