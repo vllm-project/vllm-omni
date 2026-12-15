@@ -113,6 +113,12 @@ from vllm.multimodal.processing import (
 )
 from vllm.sequence import IntermediateTensors
 
+from vllm_omni.model_executor.models.minicpmo_4_5.config import (
+    DEFAULT_VISION_BATCH_SIZE,
+    MINICPMO_NATIVE_ROPE_CONTEXT,
+    MINICPMO_NPU_AR_WORKER,
+    resolve_vision_resampler_max_frames,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.encoder_graph import make_encoder_graph
 
 
@@ -333,7 +339,7 @@ class MiniCPMOConfig(Qwen2Config):
         audio_config=None,
         tts_config=None,
         use_image_id=True,
-        vision_batch_size=16,
+        vision_batch_size=DEFAULT_VISION_BATCH_SIZE,
         audio_pool_step=5,
         audio_chunk_length=1.0,
         stream_input=False,
@@ -3441,10 +3447,10 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             architectures=[llm_arch],
         )
 
-        extra = vllm_config.additional_config or {}
-        per_request_rope = extra.get("enable_per_request_rope", extra.get("minicpmo_request_rope", False))
+        options = vllm_config.additional_config or {}
+        is_npu = current_omni_platform.is_npu()
         self.rope_row_offsets: torch.Tensor | None
-        if current_omni_platform.is_npu() and per_request_rope is True:
+        if is_npu and self._use_request_rope(vllm_config, options):
             self._init_request_rope(vllm_config)
         else:
             self.rope_row_offsets = None
@@ -3452,7 +3458,9 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         embed_dim = self.llm.config.hidden_size
 
         # Initialize 3D Resampler
-        self.resampler_max_frames = int(extra.get("minicpmo_resampler_max_frames", 0))
+        self.resampler_max_frames = resolve_vision_resampler_max_frames(
+            options, config.vision_batch_size, is_npu=is_npu
+        )
         if self.vpm is not None:
             vision_dim = self.vpm.embed_dim
             self.resampler = Resampler(
@@ -3490,18 +3498,45 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         self._audio_encoder_graph = make_encoder_graph(audio_forward, vllm_config)
         self.make_empty_intermediate_tensors = self.llm.make_empty_intermediate_tensors
 
-    def _init_request_rope(self, vllm_config) -> None:
+    def _use_request_rope(self, vllm_config: VllmConfig, options: Mapping[str, Any]) -> bool:
+        configured = options.get("per_request_rope")
+        if configured is None:
+            configured = options.get("enable_per_request_rope")
+        if configured is None:
+            configured = options.get("minicpmo_request_rope")
+        worker_cls = vllm_config.parallel_config.worker_cls
+        if configured is not None:
+            if configured is True and worker_cls != MINICPMO_NPU_AR_WORKER:
+                raise ValueError(
+                    f"Per-request MiniCPM-o RoPE requires worker_cls={MINICPMO_NPU_AR_WORKER}; "
+                    f"got {worker_cls!r}. Use that worker or set per_request_rope: false."
+                )
+            return configured is True
+        rope = getattr(self.llm.config, "rope_parameters", None) or {}
+        return (
+            worker_cls == MINICPMO_NPU_AR_WORKER
+            and rope.get("original_max_position_embeddings") == MINICPMO_NATIVE_ROPE_CONTEXT
+            and self._request_rope_incompatibility(vllm_config) is None
+        )
+
+    def _request_rope_incompatibility(self, vllm_config: VllmConfig) -> str | None:
+        if (getattr(self.llm.config, "rope_parameters", None) or {}).get("rope_type") != "yarn":
+            return "Per-request MiniCPM-o RoPE requires the long-context YaRN configuration"
+        if vllm_config.cache_config.enable_prefix_caching:
+            return "Per-request MiniCPM-o RoPE requires prefix caching to be disabled"
+        layers = self.llm.model.layers
+        if not layers or any(layer.self_attn.rotary_emb is not layers[0].self_attn.rotary_emb for layer in layers):
+            return "Per-request MiniCPM-o RoPE requires one shared rotary embedding"
+        return None
+
+    def _init_request_rope(self, vllm_config: VllmConfig) -> None:
         from copy import copy
 
-        if self.llm.config.rope_parameters.get("rope_type") != "yarn":
-            raise ValueError("Per-request MiniCPM-o RoPE requires the long-context YaRN configuration")
-        if vllm_config.cache_config.enable_prefix_caching:
-            raise ValueError("Per-request MiniCPM-o RoPE requires prefix caching to be disabled")
+        if error := self._request_rope_incompatibility(vllm_config):
+            raise ValueError(error)
         layers = self.llm.model.layers
         rotary = layers[0].self_attn.rotary_emb
-        if any(layer.self_attn.rotary_emb is not rotary for layer in layers):
-            raise ValueError("Per-request MiniCPM-o RoPE requires one shared rotary embedding")
-        length = 10240
+        length = MINICPMO_NATIVE_ROPE_CONTEXT
         yarn = rotary.cos_sin_cache
         freq = 1.0 / (
             rotary.base

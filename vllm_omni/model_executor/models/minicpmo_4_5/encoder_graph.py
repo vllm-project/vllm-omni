@@ -12,9 +12,13 @@ def make_encoder_graph(forward, vllm_config):
         return None
     if current_omni_platform.is_npu():
         extra = vllm_config.additional_config or {}
-        if not extra.get("encoder_enable_npu_graph", False):
+        # Honor the legacy opt-out for existing deployments.
+        if extra.get("encoder_enable_npu_graph") is False:
             return None
-        return EncoderNPUGraph(forward, max_graphs=int(extra.get("encoder_max_npu_graphs", 4)))
+        max_graphs = int(extra.get("encoder_max_npu_graphs", 4))
+        if max_graphs <= 0:
+            return None
+        return EncoderNPUGraph(forward, max_graphs=max_graphs)
     config = vllm_config.model_config.hf_config
     if not getattr(config, "encoder_cuda_graph", True):
         return None
@@ -75,7 +79,7 @@ class EncoderNPUGraph:
         self._graph_runners = NPUEncoderGraphRunners(
             max_graphs=self.max_graphs,
             component_name="MiniCPM encoder",
-            disable_config_hint="set encoder_enable_npu_graph=false in stage-0 additional_config",
+            disable_config_hint="set encoder_max_npu_graphs=0 in stage-0 additional_config",
         )
 
     def __call__(self, *inputs):

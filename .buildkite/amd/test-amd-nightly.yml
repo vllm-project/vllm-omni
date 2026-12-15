@@ -51,7 +51,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 120
-        source_file_dependencies: diffusion_wan22_accuracy
+        source_file_dependencies: [diffusion_wan22_accuracy, ci_rocm]
         env:
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
         artifact_paths:
@@ -163,7 +163,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 180
-        source_file_dependencies: [diffusion_qwen_image_21_perf, rocm_diffusion_nightly_runner]
+        source_file_dependencies: [diffusion_qwen_image_21_perf, rocm_diffusion_nightly_runner, ci_rocm]
         env:
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
         artifact_paths:
@@ -184,7 +184,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: [diffusion_minimax_h3_image_perf, rocm_diffusion_nightly_runner]
+        source_file_dependencies: [diffusion_minimax_h3_image_perf, rocm_diffusion_nightly_runner, ci_rocm]
         artifact_paths:
           - artifacts/rocm-perf-minimax-h3-image-4gpu/**/*
         commands:
@@ -206,7 +206,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 195
-        source_file_dependencies: [diffusion_minimax_h3_image_perf, rocm_aiter_mha_prewarm, rocm_diffusion_nightly_runner]
+        source_file_dependencies: [diffusion_minimax_h3_image_perf, rocm_aiter_mha_prewarm, rocm_diffusion_nightly_runner, ci_rocm]
         artifact_paths:
           - artifacts/rocm-perf-minimax-h3-image-1gpu/**/*
         commands:
@@ -228,7 +228,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 180
-        source_file_dependencies: [diffusion_wan22_perf, rocm_diffusion_nightly_runner]
+        source_file_dependencies: [diffusion_wan22_perf, rocm_diffusion_nightly_runner, ci_rocm]
         artifact_paths:
           - artifacts/rocm-perf-wan22-i2v-1gpu/**/*
         commands:
@@ -247,7 +247,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 180
-        source_file_dependencies: [diffusion_wan22_perf, rocm_diffusion_nightly_runner]
+        source_file_dependencies: [diffusion_wan22_perf, rocm_diffusion_nightly_runner, ci_rocm]
         artifact_paths:
           - artifacts/rocm-perf-wan22-i2v-2gpu/**/*
         commands:
@@ -266,7 +266,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 180
-        source_file_dependencies: [diffusion_minimax_h3_perf, rocm_diffusion_nightly_runner]
+        source_file_dependencies: [diffusion_minimax_h3_perf, rocm_diffusion_nightly_runner, ci_rocm]
         artifact_paths:
           - artifacts/rocm-perf-minimax-h3-4gpu/**/*
         commands:
@@ -410,7 +410,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: [omni_qwen3_omni_accuracy, ci_rocm]
+        source_file_dependencies: [omni_qwen3_omni_accuracy, ci_rocm, omni_gpu_workers]
         env:
           VLLM_CI_PREWARM_HF_MODELS: "Qwen/Qwen3-Omni-30B-A3B-Instruct"
         artifact_paths:
@@ -538,7 +538,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 300
-        source_file_dependencies: [omni_qwen3_omni_perf, ci_rocm]
+        source_file_dependencies: [omni_qwen3_omni_perf, ci_rocm, omni_gpu_workers]
         env:
           # Avoid solver searches on new codec shapes and oversized host pools.
           MIOPEN_FIND_MODE: "FAST"
@@ -565,7 +565,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 180
-        source_file_dependencies: [omni_qwen3_omni_perf, ci_rocm]
+        source_file_dependencies: [omni_qwen3_omni_perf, ci_rocm, omni_gpu_workers]
         retry:
           automatic:
             - exit_status: 42
@@ -781,21 +781,26 @@ steps:
 
   - group: ":full_moon: LingBot World MI300 Nightly"
     steps:
-      - label: "LingBot World Accuracy Capture · 2-GPU"
-        key: rocm-lingbot-world-capture
+      # CUDA NIGHTLY "Diffusion X2V · LingBot World Accuracy Test". Scoring
+      # uses requirements/video-quality-rocm.txt on the same two GPUs.
+      - label: "LingBot World Accuracy · 2-GPU"
+        key: rocm-lingbot-world-accuracy
         agent_pool: mi300_2
         depends_on: amd-build
         mirror_hardwares: [amdproduction]
-        grade: NonBlocking
-        source_file_dependencies: lingbot_world_accuracy
+        grade: Blocking
+        source_file_dependencies: [lingbot_world_accuracy, ci_rocm]
         timeout_in_minutes: 120
         artifact_paths:
-          - artifacts/rocm-lingbot-world-capture/**/*
+          - "tests/e2e/accuracy/results/result_acc_*.json"
+          - "tests/e2e/accuracy/results/lingbot_world/rocm/**/*"
         commands:
+          - export ACC_BENCH_RESULT_DIR=tests/e2e/accuracy/results
           - >-
-            python -m tests.e2e.accuracy.lingbot_world.prepare capture
-            --profile tests/e2e/accuracy/lingbot_world/configs/rocm.json
-            --output "$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-lingbot-world-capture"
+            pytest -sv tests/e2e/accuracy/lingbot_world/test_precision.py
+            tests/e2e/accuracy/lingbot_world/test_wbench.py tests/e2e/accuracy/lingbot_world/test_vbench.py
+            --lingbot-profile=tests/e2e/accuracy/lingbot_world/configs/rocm.json
+            --lingbot-output=tests/e2e/accuracy/results/lingbot_world/rocm --run-level full_model
 
   - group: ":full_moon: LingBot-Video MI300 Nightly"
     steps:
@@ -1219,7 +1224,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: diffusion_qwen_image_accuracy
+        source_file_dependencies: [diffusion_qwen_image_accuracy, ci_rocm]
         env:
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
         artifact_paths:
@@ -1278,7 +1283,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: omni_minicpmo_4_5_accuracy
+        source_file_dependencies: [omni_minicpmo_4_5_accuracy, ci_rocm, omni_gpu_workers]
         env:
           VLLM_CI_PREWARM_HF_MODELS: "openbmb/MiniCPM-o-4_5"
           ROCM_E2E_TIMEOUT_MINUTES: "165"
@@ -1313,7 +1318,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: omni_minicpmo_4_5_accuracy
+        source_file_dependencies: [omni_minicpmo_4_5_accuracy, ci_rocm, omni_gpu_workers]
         env:
           VLLM_CI_PREWARM_HF_MODELS: "openbmb/MiniCPM-o-4_5"
           ROCM_E2E_TIMEOUT_MINUTES: "165"
@@ -1345,7 +1350,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: diffusion_wan22_accuracy
+        source_file_dependencies: [diffusion_wan22_accuracy, ci_rocm]
         env:
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
         artifact_paths:
@@ -1421,7 +1426,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: diffusion_hunyuan_image3_accuracy
+        source_file_dependencies: [diffusion_hunyuan_image3_accuracy, ci_rocm]
         env:
           HUNYUAN_IMAGE3_MODEL: "tencent/HunyuanImage-3.0-Instruct"
           HUNYUAN_IMAGE3_DEVICES: "0,1,2,3"
@@ -1482,7 +1487,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: diffusion_hunyuan_video_accuracy
+        source_file_dependencies: [diffusion_hunyuan_video_accuracy, ci_rocm]
         env:
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
         artifact_paths:
@@ -1563,7 +1568,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 90
-        source_file_dependencies: diffusion_minimax_h3_image_diffusers_accuracy
+        source_file_dependencies: [diffusion_minimax_h3_image_diffusers_accuracy, ci_rocm]
         env:
           H3_IMAGE_CALIBRATE: "1"
         artifact_paths:
@@ -1603,7 +1608,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: diffusion_minimax_h3_accuracy
+        source_file_dependencies: [diffusion_minimax_h3_accuracy, ci_rocm]
         env:
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
         artifact_paths:
@@ -1660,7 +1665,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: diffusion_minimax_h3_accuracy
+        source_file_dependencies: [diffusion_minimax_h3_accuracy, ci_rocm]
         env:
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
         artifact_paths:
@@ -1690,7 +1695,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: diffusion_qwen_image_21_accuracy
+        source_file_dependencies: [diffusion_qwen_image_21_accuracy, ci_rocm]
         env:
           QWEN_IMAGE_21_CALIBRATE: "0"
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
@@ -1720,7 +1725,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 180
-        source_file_dependencies: diffusion_qwen_image_21_accuracy
+        source_file_dependencies: [diffusion_qwen_image_21_accuracy, ci_rocm]
         env:
           QWEN_IMAGE_21_CALIBRATE: "0"
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
@@ -1778,7 +1783,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 180
-        source_file_dependencies: [tts_qwen3_tts_perf, rocm_tts_perf_runner]
+        source_file_dependencies: [tts_qwen3_tts_perf, rocm_tts_perf_runner, ci_rocm, omni_gpu_workers]
         retry: &tts_perf_retry
           automatic:
             - exit_status: 42
@@ -1807,7 +1812,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 180
-        source_file_dependencies: [tts_qwen3_tts_perf, rocm_tts_perf_runner]
+        source_file_dependencies: [tts_qwen3_tts_perf, rocm_tts_perf_runner, ci_rocm, omni_gpu_workers]
         retry: *tts_perf_retry
         env:
           # Use cached/immediate solvers instead of searching during decoding.
@@ -2103,7 +2108,7 @@ steps:
         # The guarded runner also fails the job if a worker survives teardown.
         grade: Blocking
         timeout_in_minutes: 240
-        source_file_dependencies: [omni_duplex_eval_ci, ci_rocm, rocm_diffusion_nightly_runner]
+        source_file_dependencies: [omni_duplex_eval_ci, ci_rocm, rocm_diffusion_nightly_runner, omni_gpu_workers]
         env:
           BENCHMARK_DIR: "$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-omni-duplex-eval/benchmark-results"
           ACC_BENCH_RESULT_DIR: "$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-omni-duplex-eval/accuracy"
@@ -2125,7 +2130,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: diffusion_qwen_image_accuracy
+        source_file_dependencies: [diffusion_qwen_image_accuracy, ci_rocm]
         env:
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
         artifact_paths:
@@ -2744,7 +2749,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: [omni_minicpmo_4_5_duplex_function, ci_rocm]
+        source_file_dependencies: [omni_minicpmo_4_5_duplex_function, ci_rocm, omni_gpu_workers]
         artifact_paths:
           - artifacts/rocm-minicpmo-duplex/**/*
         commands:
@@ -2837,7 +2842,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 240
-        source_file_dependencies: [omni_minicpmo_4_5_perf, rocm_diffusion_nightly_runner]
+        source_file_dependencies: [omni_minicpmo_4_5_turn_perf, omni_minicpmo_4_5_duplex_perf, rocm_diffusion_nightly_runner, ci_rocm, omni_gpu_workers]
         env:
           SEED_TTS_WER_EVAL: "1"
           SEED_TTS_SIM_EVAL: "1"
@@ -2861,7 +2866,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 240
-        source_file_dependencies: [omni_qwen3_omni_perf, rocm_diffusion_nightly_runner]
+        source_file_dependencies: [omni_qwen3_omni_perf, rocm_diffusion_nightly_runner, ci_rocm, omni_gpu_workers]
         artifact_paths:
           - artifacts/rocm-perf-qwen3-omni-async-prefix-2gpu/**/*
         commands:
@@ -2879,7 +2884,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 240
-        source_file_dependencies: [omni_qwen3_omni_duplex_perf, rocm_diffusion_nightly_runner]
+        source_file_dependencies: [omni_qwen3_omni_duplex_perf, rocm_diffusion_nightly_runner, ci_rocm, omni_gpu_workers]
         artifact_paths:
           - artifacts/rocm-perf-qwen3-omni-duplex-eval-4gpu/**/*
         commands:
@@ -2897,7 +2902,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 310
-        source_file_dependencies: [diffusion_hunyuan_image3_perf_cuda, rocm_aiter_mha_prewarm, rocm_diffusion_nightly_runner]
+        source_file_dependencies: [diffusion_hunyuan_image3_perf_cuda, rocm_aiter_mha_prewarm, rocm_diffusion_nightly_runner, ci_rocm, omni_gpu_workers]
         artifact_paths:
           - artifacts/rocm-perf-hunyuan-image3-distil-ar-tp2-4gpu/**/*
         commands:
@@ -2923,7 +2928,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 310
-        source_file_dependencies: [diffusion_hunyuan_image3_perf_cuda, rocm_aiter_mha_prewarm, rocm_diffusion_nightly_runner]
+        source_file_dependencies: [diffusion_hunyuan_image3_perf_cuda, rocm_aiter_mha_prewarm, rocm_diffusion_nightly_runner, ci_rocm, omni_gpu_workers]
         artifact_paths:
           - artifacts/rocm-perf-hunyuan-image3-distil-dit-sp4-4gpu/**/*
         commands:
@@ -2949,7 +2954,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 150
-        source_file_dependencies: [lingbot_world_perf, rocm_aiter_mha_prewarm, rocm_diffusion_nightly_runner]
+        source_file_dependencies: [lingbot_world_perf, rocm_aiter_mha_prewarm, rocm_diffusion_nightly_runner, ci_rocm]
         artifact_paths:
           - artifacts/rocm-perf-lingbot-world-realtime-2gpu/**/*
         commands:
@@ -2973,7 +2978,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 190
-        source_file_dependencies: [diffusion_qwen_image_21_turbo_perf, rocm_aiter_mha_prewarm, rocm_diffusion_nightly_runner]
+        source_file_dependencies: [diffusion_qwen_image_21_turbo_perf, rocm_aiter_mha_prewarm, rocm_diffusion_nightly_runner, ci_rocm]
         artifact_paths:
           - artifacts/rocm-perf-qwen-image-21-turbo-1gpu/**/*
         commands:
@@ -3002,7 +3007,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: [diffusion_hunyuan_image3_accuracy, rocm_diffusion_nightly_runner]
+        source_file_dependencies: [diffusion_hunyuan_image3_accuracy, rocm_diffusion_nightly_runner, ci_rocm]
         artifact_paths:
           - artifacts/rocm-hunyuan-image3-accuracy-4gpu/**/*
         commands:
