@@ -5,7 +5,7 @@ meta:
   provider: "MiniMax"
   description: "Open-weight text-to-image and reference-image editing on the MiniMax-H3 DiT — six CFG-distilled steps per image, up to 16 reference images, 2K-class canvases, served via vLLM-Omni"
   date_added: 2026-11-10
-  date_updated: 2026-11-13
+  date_updated: 2026-12-15
   tasks:
     - omni
   performance_headline: "A 2720×1536 image in about 0.8 s and a 2048² edit in 1.35 s end to end on 4×H200"
@@ -271,11 +271,8 @@ guide: |
   ## AMD Instinct
 
   Use `vllm/vllm-omni:minimax-h3-image-rocm` (vLLM 0.33.0+rocm100, kernels for
-  `gfx942` and `gfx950`) with the default command. VAE tile graphs are enabled
-  by default; ROCm replays one graph replica while the DiT remains eager.
-  Do not add `--enforce-eager` when using VAE graphs. If an older image lacks
-  the ROCm single-replica fix, update its vLLM-Omni source before enabling
-  graphs. `--no-enable-cuda-graph-decode` remains the eager fallback.
+  `gfx942` and `gfx950`) with the default command. The VAE tile decode runs
+  eagerly on ROCm (#12161, tracking #12022), so no extra flag is needed.
   MI325X and MI350X are verified; MI300X and MI355X share their architectures
   but were not measured.
 
