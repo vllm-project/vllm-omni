@@ -20,7 +20,8 @@ from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
 from vllm_omni.platforms import current_omni_platform
 
-from .kernels.moe_gemm import ExpertRouting, dispatch
+from .kernels.gemm import dense_bucket_splits
+from .kernels.moe_gemm import ExpertRouting, dispatch, expert_tuning_rows
 from .kernels.rope import RotaryPhases, apply_rotary, temporal_rotary, video_rotary
 from .kernels.shuffle_weighted_sum import shuffle_weighted_sum
 from .kv_history import BODY_FRAMES, CACHE_FRAME_LIMITS, ViduS3PagedHistory
@@ -207,6 +208,12 @@ class ViduS3MoEBackbone(nn.Module):
             self.final_layer.precompute_adaln(embeddings)
         self.timestep_embed = None
         self.to(self.device, non_blocking=precompute_device.type == "npu").eval().requires_grad_(False)
+        if backend == "w4a8" and current_omni_platform.is_cuda():
+            # The video-stream projections are the large dense products; a
+            # cuBLAS INT8 product on the expanded weight gives the same bits.
+            for block in self.vidu_blocks:
+                block.self_attention.x_qkv.use_int8_weight()
+                block.self_attention.x_proj.use_int8_weight()
         self.reset()
 
     def reset(self) -> None:
@@ -218,6 +225,60 @@ class ViduS3MoEBackbone(nn.Module):
         self.avatar_reference_cache: list[AvatarReferenceKV] = []
         self.references = ()
         self.static_conditions = ()
+
+    @torch.inference_mode()
+    def use_int8_expert_weights(self) -> None:
+        """Expand every expert matrix to INT8 so the grouped products skip the nibble decode; same bits."""
+        for module in self.modules():
+            if isinstance(module, MoE):
+                module.experts.linear_fc1.use_int8_weight()
+                module.experts.linear_fc2.use_int8_weight()
+
+    @torch.inference_mode()
+    def warm_up_gemm_tiles(self, *, dense_rows: int, expert_tokens: int) -> None:
+        """Autotune the W4A8 tiles before the first request instead of during it.
+
+        The tuned kernels key on a bucket of their rows, so one
+        product per bucket tunes every layer of the same shape. ``dense_rows``
+        bounds the dense products and ``expert_tokens`` the tokens routed to
+        the experts; larger shapes still tune on first use.
+        """
+        if self.device.type != "cuda":
+            return
+        dense: dict[tuple[int, int], W4A8Linear] = {}
+        grouped: dict[tuple[int, int, int], GroupedW4A8Linear] = {}
+        top_k = 1
+        for module in self.modules():
+            # x_qkv and x_proj hold an INT8 weight for cuBLAS and are not tuned.
+            if isinstance(module, W4A8Linear) and module.weight.dtype == torch.uint8:
+                dense.setdefault((module.weight.shape[0], module.in_features), module)
+            elif isinstance(module, MoE):
+                top_k = max(top_k, module.router.top_k)
+                for linear in (module.experts.linear_fc1, module.experts.linear_fc2):
+                    if linear.weight.dtype != torch.uint8:
+                        continue
+                    experts, out_features, _ = linear.weight.shape
+                    grouped.setdefault((experts, out_features, linear.in_features), linear)
+        for linear in dense.values():
+            buckets = [1 << i for i in range((dense_rows - 1).bit_length() + 1)]
+            splits = dense_bucket_splits(linear.inv_smooth.shape[0], self.device)
+            for bucket in sorted(buckets + [s for s in splits if s < buckets[-1]]):
+                # The dense kernel takes the row count as a plain argument, and
+                # Triton compiles multiples of 16 apart from other counts. One
+                # row fewer stays in the bucket, so it compiles the tuned tile
+                # for the other counts without tuning again.
+                if bucket >= 16:
+                    row_counts = (bucket, bucket - 1)
+                else:
+                    row_counts = (bucket,)
+                for rows in row_counts:
+                    linear(torch.randn(rows, linear.in_features, device=self.device, dtype=self.dtype))
+        for linear in grouped.values():
+            experts = linear.weight.shape[0]
+            for rows in expert_tuning_rows(expert_tokens * top_k, experts):
+                indices = torch.randint(experts, (rows, 1), device=self.device, dtype=torch.int32)
+                x = torch.randn(rows, linear.in_features, device=self.device, dtype=self.dtype)
+                linear(x, dispatch(indices, experts))
 
     @torch.inference_mode()
     def infer(
@@ -1049,16 +1110,31 @@ class MoEAttention(nn.Module):
         else:
             ck, cv = caption_kv
         identity = self.r_embed.weight[0].to(q.dtype)
-        q = apply_rotary(self.q_layernorm(q), pos.video) + identity
-        k = apply_rotary(self.k_layernorm(raw_k), pos.video) + identity
-        aq = apply_rotary(self.a_q_layernorm(aq), pos.audio)
-        ak = apply_rotary(self.a_k_layernorm(raw_ak), pos.audio)
+        q = (
+            apply_rotary(q, pos.video, norm_weight=self.q_layernorm.weight, apply_norm=True, norm_bf16_gain=True)
+            + identity
+        )
+        k = (
+            apply_rotary(raw_k, pos.video, norm_weight=self.k_layernorm.weight, apply_norm=True, norm_bf16_gain=True)
+            + identity
+        )
+        aq = apply_rotary(aq, pos.audio, norm_weight=self.a_q_layernorm.weight, apply_norm=True, norm_bf16_gain=True)
+        ak = apply_rotary(
+            raw_ak, pos.audio, norm_weight=self.a_k_layernorm.weight, apply_norm=True, norm_bf16_gain=True
+        )
         video_keys, video_values, audio_keys, audio_values = [], [], [], []
         if history:
             hk, hv, hak, history_audio_value = (torch.cat(parts) for parts in zip(*history))
-            video_keys.append(apply_rotary(self.k_layernorm(hk), pos.history_video) + identity)
+            video_keys.append(
+                apply_rotary(
+                    hk, pos.history_video, norm_weight=self.k_layernorm.weight, apply_norm=True, norm_bf16_gain=True
+                )
+                + identity
+            )
             video_values.append(hv)
-            hak = apply_rotary(self.a_k_layernorm(hak), pos.history_audio)
+            hak = apply_rotary(
+                hak, pos.history_audio, norm_weight=self.a_k_layernorm.weight, apply_norm=True, norm_bf16_gain=True
+            )
             video_keys.append(hak)
             video_values.append(history_audio_value)
             audio_keys.append(hak)
@@ -1074,13 +1150,23 @@ class MoEAttention(nn.Module):
             refs = gather_sequence(refs, ref_counts, self.tp_group)
             rq, rk, rv = (x.contiguous() for x in self.x_qkv(refs).unflatten(-1, shape).unbind(-2))
             identity = self.r_embed(pos.reference_ids).to(rk.dtype).unsqueeze(1)
-            rk = apply_rotary(self.k_layernorm(rk), pos.references) + identity
+            rk = (
+                apply_rotary(
+                    rk, pos.references, norm_weight=self.k_layernorm.weight, apply_norm=True, norm_bf16_gain=True
+                )
+                + identity
+            )
             if reference_pending is not None:
                 reference_pending.append((rk, rv))
             video_keys.append(rk)
             video_values.append(rv)
             if self.c_proj is not None:
-                rq = apply_rotary(self.q_layernorm(rq), pos.references) + identity
+                rq = (
+                    apply_rotary(
+                        rq, pos.references, norm_weight=self.q_layernorm.weight, apply_norm=True, norm_bf16_gain=True
+                    )
+                    + identity
+                )
                 # Keep each image's Q quantization boundary, as in RIST2V.
                 outputs = [self.attend(query[None], rk[None], rv[None])[0] for query in rq.split(pos.reference_sizes)]
                 ref_out = self.x_proj(heads_to_sequence(torch.cat(outputs), ref_counts, self.tp_group).flatten(1))
@@ -1112,8 +1198,12 @@ class MoEAttention(nn.Module):
                 self.tp_group,
             )
             rq, rk, rv = (x.contiguous() for x in rqkv.unbind(-2))
-            rq = apply_rotary(self.q_layernorm(rq), rope, fused=True)
-            rk = apply_rotary(self.k_layernorm(rk), rope, fused=True)
+            rq = apply_rotary(
+                rq, rope, norm_weight=self.q_layernorm.weight, apply_norm=True, norm_bf16_gain=True, fused=True
+            )
+            rk = apply_rotary(
+                rk, rope, norm_weight=self.k_layernorm.weight, apply_norm=True, norm_bf16_gain=True, fused=True
+            )
             # Segment rotations intentionally happen in BF16 after spatial RoPE.
             ref_queries.append(apply_rotary(rq, reference_segment, low_precision=True))
             ref_keys.append(apply_rotary(rk, reference_segment, low_precision=True))
@@ -1162,14 +1252,20 @@ class MoEAttention(nn.Module):
         q, k, v = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))
         del qkv
         normalized_k = self.k_layernorm(k)
-        q = apply_rotary(self.q_layernorm(q), pos.video, fused=True)
+        q = apply_rotary(
+            q, pos.video, norm_weight=self.q_layernorm.weight, apply_norm=True, norm_bf16_gain=True, fused=True
+        )
         k = apply_rotary(normalized_k, pos.video, fused=True)
         if source is not None:
             qkv = self.x_qkv(gather_sequence(source, counts, self.tp_group))
             sq, sk, sv = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))
             del qkv
-            sq = apply_rotary(self.q_layernorm(sq), pos.video, fused=True)
-            sk = apply_rotary(self.k_layernorm(sk), pos.video, fused=True)
+            sq = apply_rotary(
+                sq, pos.video, norm_weight=self.q_layernorm.weight, apply_norm=True, norm_bf16_gain=True, fused=True
+            )
+            sk = apply_rotary(
+                sk, pos.video, norm_weight=self.k_layernorm.weight, apply_norm=True, norm_bf16_gain=True, fused=True
+            )
             sq = apply_rotary(sq, pos.source_segment, low_precision=True)
             sk = apply_rotary(sk, pos.source_segment, low_precision=True)
         if source is None:

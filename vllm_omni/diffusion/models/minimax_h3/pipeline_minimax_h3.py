@@ -131,6 +131,9 @@ from vllm_omni.quantization import (
     resolve_component_quant_config as _resolve_component_quant_config,
 )
 from vllm_omni.quantization.component_config import (
+    ComponentQuantizationConfig,
+)
+from vllm_omni.quantization.component_config import (
     resolve_encoder_quant_config as _resolve_encoder_quant_config,
 )
 
@@ -875,6 +878,8 @@ class MiniMaxH3Pipeline(
     supports_request_cancellation: ClassVar[bool] = True
     supports_cpu_load_with_online_quantization = staticmethod(supports_h3_vae_mxfp8_cpu_load)
 
+    attention_strategy_components = ("transformer", "transformers_ref")
+
     _dit_modules: ClassVar[list[str]] = ["transformer", "transformers_ref"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _vae_modules: ClassVar[list[str]] = ["video_vae", "audio_vae"]
@@ -915,6 +920,15 @@ class MiniMaxH3Pipeline(
     # Set from --lora-path when it names an Open-H3-Regenerate release.
     _regenerate: MiniMaxH3RegenerateAdapter | None = None
 
+    def _validate_diffusion_lora_load(self) -> None:
+        """Reject adapters before file/tensor loading or adapter-state mutation."""
+        if getattr(self, "_transformer_checkpoint", None) is not None:
+            raise OmniClientError("transformer_checkpoint contains merged adapters; remove runtime LoRA options")
+        for name in ("transformer", "transformers_ref"):
+            error = getattr(getattr(self, name, None), "_quantization_lora_error", None)
+            if error is not None:
+                raise OmniClientError(error)
+
     def _load_diffusion_lora_adapter(
         self,
         *,
@@ -922,6 +936,7 @@ class MiniMaxH3Pipeline(
         lora_path: str | Path,
         dtype: torch.dtype,
     ) -> tuple[LoRAModel, PEFTHelper] | None:
+        self._validate_diffusion_lora_load()
         # A cache eviction may be followed by a different adapter reusing the
         # same client-supplied ID. Every real load replaces the classification.
         self._clear_adaln_caches()
@@ -1403,6 +1418,27 @@ class MiniMaxH3Pipeline(
         if partition != expected_partition:
             raise ValueError(f"invalid MiniMax-H3 {expected_partition} partition at {model_path}")
 
+        from .qat import (
+            h3_quantization_lora_error,
+            read_transformer_quant_metadata,
+            resolve_h3_transformer_checkpoint,
+            resolve_h3_transformer_quant_config,
+            validate_h3_transformer_offload,
+        )
+
+        tf_config = od_config.tf_model_config
+        self._transformer_checkpoint = resolve_h3_transformer_checkpoint(
+            additional_config.get("transformer_checkpoint"),
+            partition=self.partition,
+            modular=modular,
+            runtime_lora=bool(od_config.lora_path),
+            base_config=tf_config.to_dict() if hasattr(tf_config, "to_dict") else dict(tf_config),
+        )
+        if self._transformer_checkpoint is not None:
+            if control_path:
+                raise ValueError("transformer_checkpoint does not support H3 control adapters")
+            release = self._transformer_checkpoint.release
+
         supported_tasks = {str(task).lower() for task in release.get("tasks", [])}
         if not supported_tasks:
             supported_tasks = {"ref2va"} if partition == "ref2va" else {"t2va", "fl2va"}
@@ -1437,11 +1473,16 @@ class MiniMaxH3Pipeline(
             else model_path
         )
         transformer_component = self._fasth3_checkpoint.transformer_component if modular else "transformer"
+        transformer_path = (
+            self._transformer_checkpoint.path
+            if self._transformer_checkpoint is not None
+            else model_path / transformer_component
+        )
         self.weights_sources = [
             DiffusersPipelineLoader.ComponentSource(
-                model_or_path=str(model_path),
-                subfolder=transformer_component,
-                revision=od_config.revision,
+                model_or_path=str(transformer_path if self._transformer_checkpoint is not None else model_path),
+                subfolder=None if self._transformer_checkpoint is not None else transformer_component,
+                revision=None if self._transformer_checkpoint is not None else od_config.revision,
                 prefix="transformer.",
                 fall_back_to_pt=False,
             )
@@ -1469,10 +1510,35 @@ class MiniMaxH3Pipeline(
                 )
             )
             self._dit_modules.append("transformers_ref")
-        transformer_quant_config = _resolve_component_quant_config(
-            od_config.quantization_config,
-            "transformer",
+        requested_quant_config = _resolve_component_quant_config(od_config.quantization_config, "transformer")
+        quantization_disabled = (
+            isinstance(od_config.quantization_config, ComponentQuantizationConfig) and requested_quant_config is None
         )
+        transformer_quant_config = resolve_h3_transformer_quant_config(
+            requested_quant_config,
+            read_transformer_quant_metadata(transformer_path),
+            diffusers_weights=modular,
+            runtime_lora=bool(od_config.lora_path),
+            require_dense=bool(control_path),
+        )
+        ref_quant_config = None
+        if ref2va_model_path is not None:
+            ref_quant_config = resolve_h3_transformer_quant_config(
+                requested_quant_config,
+                read_transformer_quant_metadata(ref2va_model_path / "transformer"),
+                diffusers_weights=modular,
+                runtime_lora=bool(od_config.lora_path),
+                require_dense=bool(control_path),
+            )
+        if quantization_disabled and (transformer_quant_config is not None or ref_quant_config is not None):
+            raise ValueError(
+                "Quantization is disabled for MiniMax-H3 transformer components, "
+                "but a checkpoint declares quantization. "
+                "Use BF16 checkpoints or enable the matching quantization method."
+            )
+        resolved_offload = resolve_offload(od_config)
+        for quant_config in (transformer_quant_config, ref_quant_config):
+            validate_h3_transformer_offload(quant_config, resolved_offload)
         from vllm_omni.quantization.fp8_config import SerializedPerChannelFp8Config
 
         if isinstance(transformer_quant_config, SerializedPerChannelFp8Config):
@@ -1501,6 +1567,8 @@ class MiniMaxH3Pipeline(
                     allow_patterns_overrides=["nvfp4_weights.safetensors"],
                 ),
             )
+        if control_path and (transformer_quant_config is not None or ref_quant_config is not None):
+            raise ValueError("H3 control requires dense weights; checkpoint quantization is not supported")
         transformer_cls = type(self)._transformer_cls or MiniMaxH3DiTModel
         with torch.device("meta") if file_backed else nullcontext():
             self.transformer = transformer_cls(
@@ -1508,6 +1576,7 @@ class MiniMaxH3Pipeline(
                 quant_config=self._record_component_quantization("transformer", transformer_quant_config),
                 diffusers_weights=modular,
             )
+        self.transformer._quantization_lora_error = h3_quantization_lora_error(transformer_quant_config)
         if self._fasth3_checkpoint is not None:
             spec = self._fasth3_checkpoint
             if isinstance(spec, FastH3OmniCheckpointSpec) and self.transformer.arch.pdd_steps != 32:
@@ -1528,9 +1597,11 @@ class MiniMaxH3Pipeline(
         if ref2va_model_path is not None:
             self.transformers_ref = MiniMaxH3DiTModel(
                 od_config,
-                quant_config=transformer_quant_config,
+                quant_config=ref_quant_config,
                 diffusers_weights=modular,
+                attention_component="transformers_ref",
             )
+            self.transformers_ref._quantization_lora_error = h3_quantization_lora_error(ref_quant_config)
 
         self._vdn = VDNCheckpoint.from_od_config(od_config, self.transformer)
         if self._vdn is not None:
@@ -1546,13 +1617,6 @@ class MiniMaxH3Pipeline(
             if self._vdn is None and self._regenerate is None
             else None
         )
-        if self._fasth3 is not None and self._fasth3.requires_vsa:
-            # The artifact assigns a compression gate per DiT block, so those
-            # modules have to exist before load_weights streams them in. Only
-            # the ``transformer.`` stream is fused, and ``check_task`` admits
-            # T2VA only, so the Ref2VA DiT would carry 50 gates that nothing
-            # ever fills or reads.
-            self.transformer.enable_vsa_gates()
         if self._fasth3 is not None:
             self._fasth3.check_serving_contract(
                 partition=self.partition,
@@ -1560,6 +1624,13 @@ class MiniMaxH3Pipeline(
                 video_shift=self.default_video_shift,
                 audio_shift=self.default_audio_shift,
             )
+        if self._fasth3 is not None and self._fasth3.requires_vsa:
+            # The artifact assigns a compression gate per DiT block, so those
+            # modules have to exist before load_weights streams them in. Only
+            # the ``transformer.`` stream is fused, and ``check_task`` admits
+            # T2VA only, so the Ref2VA DiT would carry 50 gates that nothing
+            # ever fills or reads.
+            self.transformer.enable_vsa_gates()
 
         self._configure_adaln_sidecar(
             self.transformer,
@@ -1577,7 +1648,7 @@ class MiniMaxH3Pipeline(
                 "minimax_h3_ref_adaln_cache_path",
                 "ref2va",
                 None,
-                eligible=transformer_quant_config is None and not modular,
+                eligible=ref_quant_config is None and not modular,
             )
 
         if self.load_text_encoder:
@@ -3186,7 +3257,10 @@ class MiniMaxH3Pipeline(
             except BaseException:
                 logger.exception("Failed to release retained allocator cache at stage boundary")
             return
-        current_omni_platform.empty_cache()
+        empty_cache = getattr(current_omni_platform, "empty_cache", None)
+        if empty_cache is None and current_omni_platform.device_type == "cpu":
+            return
+        empty_cache()
 
     def decode(
         self,
@@ -4430,6 +4504,12 @@ class MiniMaxH3Pipeline(
             )
         if sampler == "heun" and quality_plan.cache_dit is not None:
             raise OmniClientError("Heun requires uncached model runs; set quality=lossless")
+        attention_config = getattr(self.od_config, "diffusion_attention_config", None)
+        if quality_plan.cache_dit is not None and getattr(attention_config, "strategy", None) is not None:
+            raise OmniClientError(
+                "MiniMax H3 attention strategies do not support request cache acceleration; "
+                "use quality=lossless or omit quality with cache_backend=none"
+            )
         if continuation is not None and quality_plan.cache_dit is not None:
             raise OmniClientError("MiniMax H3 continuation requires uncached denoising; set quality=lossless")
         if keep_steps is not None and quality_plan.cache_dit is not None:

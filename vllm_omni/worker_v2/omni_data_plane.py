@@ -403,6 +403,25 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 segment_generation=segment_generation,
             )
 
+    def reset_request_checkpoint(self, req_id: str, target_tokens: int) -> None:
+        """Align native resumable tracking after a hybrid checkpoint rollback.
+
+        Drops any uncommitted draft payloads for ``req_id`` and rewinds
+        ``num_computed_tokens`` to ``target_tokens`` so subsequent prefills
+        continue cleanly from the restored boundary.
+        """
+        with self._native_output_lock:
+            pending = self._uncommitted_payloads.get(req_id)
+            if pending is not None:
+                while pending:
+                    pending.popleft()
+                    self._release_output_reservation(req_id)
+            self._native_terminal_pending.discard(req_id)
+            state = self._native_requests.get(req_id)
+            if state is not None:
+                state.num_computed_tokens = int(target_tokens)
+                state.output_token_ids.clear()
+
     def commit_resumable_outputs(self, commits: list[OmniChunkCommit]) -> None:
         """Deliver pending spans in scheduler order, before registering the next prompt."""
         self._raise_output_error()
@@ -731,6 +750,9 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         }
         entries: list[tuple[Any, Any | None]] = []
         finished_req_ids: list[str] = []
+        builder = getattr(self, "_custom_process_func", None)
+        token_only_producer = bool(getattr(builder, "_requires_full_token_history", False))
+        defer = getattr(builder, "_defer_frame", None)
         for req_id in dict.fromkeys([*req_ids, *sorted(terminal_req_ids)]):
             state = self._native_requests.get(req_id)
             if state is None:
@@ -772,10 +794,16 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 self._drop_full_payload_token_end(req_id)
                 payload = self._materialize_full_payload_entry(accumulated)[0] if accumulated is not None else None
             if self._async_chunk and isinstance(payload, dict):
+                if (
+                    defer is not None
+                    and not state.finished
+                    and not state.resumable
+                    and not perf_chunks
+                    and not self._native_send_lock.locked()
+                    and defer(self, state.external_req_id, payload)
+                ):
+                    continue
                 payload = unflatten_payload(payload)
-            token_only_producer = bool(
-                getattr(getattr(self, "_custom_process_func", None), "_requires_full_token_history", False)
-            )
             if payload is None and not state.finished and not token_only_producer:
                 continue
             include_token_history = bool(

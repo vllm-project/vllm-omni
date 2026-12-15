@@ -40,6 +40,11 @@ turn-based stack free of duplex code, and exposes the same session to three
 consumers: the OpenAI Realtime WebSocket route, the in-process Python API and
 the model plugins.
 
+Frame-locked plugins may declare `input_audio_channels` when their engine-side
+PCM is interleaved multi-channel audio. The input clock counts scalar samples
+per channel, while the model's append buffer validates complete channel frames;
+the default remains mono for existing speech plugins.
+
 ## Runtime process placement
 
 The optional process runtime isolates the orchestrator from the frontend GIL
@@ -1817,6 +1822,11 @@ An unfinished prefetch falls back to ordinary frame preparation.
 The frame path qualifies BF16 preprocessing per layout against the checkpoint processor.
 The same deployment encodes compatible, ready audio units in pairs through Whisper SDPA.
 It keeps each session's native KV cache so a unit can go back to the single-session path at any time.
+
+The stock Thinker profile on this 910B1 placement uses FULL graphs and prefill
+buckets of 80, 96, 160, 240, 320 and 400 tokens. Explicit CLI compilation
+overrides, eager execution, custom prefill buckets, and turn deployments keep
+their resolved graph settings.
 
 Entirely zero PCM windows use the guarded log-mel shortcut, with
 nonzero windows still processed by the checkpoint. The Thinker can pass prompt

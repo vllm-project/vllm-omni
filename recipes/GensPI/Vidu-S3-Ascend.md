@@ -1,10 +1,10 @@
-# Vidu S3 on Ascend
+# Vidu S3 on Ascend 910B4
 
 ## Summary
 
 [`GensPI/Vidu-S3`](https://modelscope.cn/models/GensPI/Vidu-S3) provides
 Avatar for audio-driven character video and Editing for reference-guided
-editing of a source video. The offline profiles below use four Ascend 910B4 devices
+editing of a source video. The profiles below use four Ascend 910B4 devices
 with 32 GiB each and run one offline request at a time through `Omni`.
 
 | Variants | Backbone | Parallelism | T5Gemma text encoder |
@@ -125,7 +125,7 @@ ffprobe -v error -count_frames \
 ffmpeg -v error -xerror -i editing.mp4 -f null -
 ```
 
-## Validated 910B4 offline output
+## Validated output
 
 The Mini and Pro smoke tests used real quantized checkpoints, the `384`
 backbone preset, and seed `42`. Each run produced a decodable MP4 with 25
@@ -180,90 +180,5 @@ validate the completed MP4 with both commands above. The resulting
 
 ## Streaming on Ascend 950DT (A5)
 
-Mini uses one 950DT. Pro uses four 950DT devices with TP4 by default.
-Both Avatar and Editing use the released quantized weights. The A5 path uses
-`npu_quant_matmul` for INT8 dot products with INT32 accumulation. Mini and
-the shared refiners apply the checkpoint scales in A5-specific K-group tiles.
-The Pro backbone unpacks its W4A8 weights before the dense and routed expert
-projections.
-
-To load a BF16 backbone, set `stages[0].model_config.backbone_precision` to
-`bf16` in a copy of the deployment YAML. Offline callers can pass the same
-field in `Omni(model_config=...)`. This selects `<variant>/backbone/bf16/`.
-The refiner defaults to the released INT8 checkpoint. Set
-`model_config.refiner_precision` to `bf16` only with a complete BF16 export
-in `refiner/<task>/bf16/`.
-
-To quantize the BF16 backbone at load time, add this block to the Vidu
-stage in a copy of the Mini or Pro deployment YAML:
-
-```yaml
-engine_extras:
-  diffusion_quantization_config:
-    transformer:
-      method: mxfp8
-```
-
-This selects `<variant>/backbone/bf16/` for both Avatar and Editing.
-`mxfp8` quantizes the attention and dense MLP projections and the Pro
-routed experts. The refiner uses its configured checkpoint precision
-(INT8 by default). For offline inference, pass
-`quantization_config={"transformer": {"method": "mxfp8"}}` to `Omni`.
-
-### MindIE-SD expert parallelism for Pro
-
-Avatar Pro and Editing Pro keep TP4 for attention and the text encoder.
-The default expert layout is TP. To distribute complete experts over the
-same four Ascend ranks, install [MindIE-SD with non-gated GELU support](https://gitcode.com/Ascend/MindIE-SD/merge_requests/1108)
-and set these fields on the Pro stage, keeping the other model settings:
-
-```yaml
-tensor_parallel_size: 4
-model_config:
-  model_variant: avatar-pro
-  moe_parallel_mode: ep
-  backbone_precision: bf16
-```
-
-Use `editing-pro` for Editing. EP selects BF16 source weights by default
-and rejects W4A8. Each rank loads its quarter of the experts, joining
-the four FFN shards per expert. MindIE-SD uses Vidu's top-k scores and
-non-gated GELU. Vidu performs the output reduction once.
-
-With online MXFP8 enabled in EP mode, only the experts are quantized.
-Attention and dense projections stay in BF16. Keep FC1 and FC2 at the
-same precision. On A5, `VIDU_MOE_NZ=1` optionally packs the 4096 × 1920
-MXFP8 FC1 weights in NZ format and selects the tanh approximation to
-GELU. Leave it unset for exact GELU.
-
-### Realtime serving
-
-For Avatar Mini, start the service from the repository root:
-
-```bash
-ASCEND_RT_VISIBLE_DEVICES=0 vllm serve /path/to/Vidu-S3 --omni \
-  --deploy-config vllm_omni/deploy/vidu_s3_mini_realtime.yaml \
-  --allowed-local-media-path /media
-```
-
-For Avatar Pro, use the four-device deploy config:
-
-```bash
-ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
-  vllm serve /path/to/Vidu-S3 --omni \
-  --deploy-config vllm_omni/deploy/vidu_s3_pro_realtime.yaml \
-  --allowed-local-media-path /media
-```
-
-For Editing, copy the corresponding YAML and change
-`stages[0].model_config.model_variant` to `editing-mini` or `editing-pro`.
-The server needs FFmpeg on its executable search path to read the source video.
-Place the sample inputs under the configured local media directory.
-Use the [WebSocket request examples](Vidu-S3-H200.md#avatar-mini)
-to supply the task's media and request a frame count.
-
-In the original 950DT validation at `3a7b8f1`, with CANN 9.3.0,
-PyTorch 2.10.0 and TorchNPU 2.10.0.post7, all four variants completed a
-37-frame WebSocket request with seed 42 and backbone
-preset 512. Full decoding produced 768 × 1376 H.264 video with 48 kHz AAC
-for Avatar and 832 × 1248 H.264 video for Editing, both at 24 fps.
+For Avatar and Editing over WebSocket, see the
+[Ascend 950DT streaming recipe](./Vidu-S3-NPU-950DT.md).
