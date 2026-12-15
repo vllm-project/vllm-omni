@@ -149,7 +149,7 @@ def test_flash_npu_uses_only_valid_window_keys(monkeypatch, frames):
     impl = VDNAttentionImpl(num_heads=2, head_size=128, softmax_scale=0.125)
     window = VDNLayout(7 + frames * 2, 2, 5, frames, 1, 2, 5, 1)
     q, k, v = [torch.randn(1, window.used + 3, 2, 128).bfloat16() for _ in range(3)]
-    actual = impl.forward(q, k, v, AttentionMetadata(extra={"vdn_window": window}))
+    actual = impl.forward_npu(q, k, v, AttentionMetadata(extra={"vdn_window": window}))
     expected = (
         F.scaled_dot_product_attention(
             *(t[:, : window.used].transpose(1, 2).float() for t in (q, k, v)),

@@ -122,11 +122,12 @@ class OmniVDNAttention(VDNAttention):
         self._prefix = old._prefix
         self.local_heads = old.num_heads
         self.head_dim = old.head_dim
-        # The VDN-only check supersedes both bound checks. Keeping either
-        # would retain the replaced module after its projections are moved.
-        attention.remove_schedule_candidate_check(old._sla_candidate_check)
-        attention.remove_schedule_candidate_check(old._vsa_candidate_needs_gate)
-        attention.add_schedule_candidate_check(_vdn_requires_vdnh3_candidate)
+        self._replace_schedule_checks(old)
+
+    def _replace_schedule_checks(self, old: MiniMaxH3Attention) -> None:
+        self.attention.remove_schedule_candidate_check(old._sla_candidate_check)
+        self.attention.remove_schedule_candidate_check(old._vsa_candidate_needs_gate)
+        self.attention.add_schedule_candidate_check(_vdn_requires_vdnh3_candidate)
 
     def forward(
         self,
