@@ -1443,7 +1443,10 @@ class OmniDiffusionConfig:
 
     # Supplementary model specific parameters
     extras: dict[str, Any] = field(default_factory=dict)
-    weight_sharing: "SharedWeightGroupConfig | None" = field(default=None, init=False, repr=False, compare=False)
+    # The TYPE_CHECKING declaration above narrows this for readers after startup.
+    weight_sharing: "SharedWeightGroupConfig | None" = field(  # type: ignore[no-redef]
+        default=None, init=False, repr=False, compare=False
+    )
 
     @property
     def is_moe(self) -> bool:
