@@ -861,6 +861,28 @@ def atomic_directory(monkeypatch):
         assert not list(Path(root).glob("*_chunks"))
 
 
+def test_shm_leak_check_detects_unread_chunks_only_in_its_scope(atomic_directory):
+    from contextlib import closing
+    from pathlib import Path
+
+    from tests.helpers.shm import atomic_chunk_entries
+
+    root = Path(SharedMemoryConnector.shm_directory)
+    config = {"atomic_chunk_shm": True, "wakeup_scope": "test"}
+    with (
+        closing(SharedMemoryConnector(config)) as sender,
+        closing(SharedMemoryConnector({**config, "wakeup_scope": "other"})) as other,
+    ):
+        key = "chatcmpl-request-suffix_0_0"
+        assert other.put("0", "1", key, {"value": 1})[0]
+        assert atomic_chunk_entries(root, "test") == []
+        assert sender.put("0", "1", key, {"value": 2})[0]
+        assert atomic_chunk_entries(root, "test") == [sender._shm_name(key)]
+        assert sender.cleanup(key)
+        assert atomic_chunk_entries(root, "test") == []
+        assert other.cleanup(key)
+
+
 def test_atomic_chunks_are_scoped_and_single_use(atomic_directory):
     import multiprocessing
 

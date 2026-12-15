@@ -3474,6 +3474,18 @@ class TestPlatformOverrides:
             assert [stage.devices for stage in deploy.stages] == ["0", "0", "0"]
             assert [stage.gpu_memory_utilization for stage in deploy.stages[1:]] == [0.22, 0.06]
 
+    def test_qwen3_omni_cuda_four_gpu_replica_layout(self):
+        from vllm_omni.engine.stage_init_utils import compute_replica_layout
+
+        path = get_deploy_config_path("ci/qwen3_omni_moe_multi_replicas_4gpu.yaml")
+        deploy = _apply_platform_overrides(load_deploy_config(path), "cuda")
+        pipeline = resolve_pipeline_config("qwen3_omni_moe", Q3_OMNI_ALL_STAGES_HF_CONFIG)
+        assert isinstance(pipeline, PipelineConfig)
+        stages = [stage.to_omegaconf() for stage in merge_pipeline_deploy(pipeline, deploy)]
+        assert stages[0].runtime.devices == "0"
+        assert stages[2].engine_args.gpu_memory_utilization == 0.1
+        assert compute_replica_layout(stages) == ([1, 3, 3], {1: ["1", "2", "3"], 2: ["1", "2", "3"]})
+
     def test_qwen3_omni_musa_clears_parent_quantization_for_audio_stages(self):
         pipeline = resolve_pipeline_config(
             "qwen3_omni_moe",
