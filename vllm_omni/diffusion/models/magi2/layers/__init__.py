@@ -19,13 +19,7 @@ if current_omni_platform.is_cuda():
 elif current_omni_platform.is_musa():
     from .musa import Magi2MultiHeadMoE, MHCHandler, varlen_attention_with_sink
 elif current_omni_platform.is_npu():
-    from .npu import (
-        MHCHandler,
-        Magi2MultiHeadMoE,
-        MultiModalityRMSNorm,
-        apply_rotary_emb,
-        varlen_attention_with_sink,
-    )
+    from .npu import MHCHandler, Magi2MultiHeadMoE, MultiModalityRMSNorm, apply_rotary_emb, varlen_attention_with_sink
 
 __all__ = [
     "MHCHandler",

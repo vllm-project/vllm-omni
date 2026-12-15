@@ -89,9 +89,9 @@ def _mhc_post_residual_kernel(
 
 
 @triton.jit
-def _mhc_mix_kernel(streams_ptr, branch_ptr, post_ptr, matrix_ptr, out_ptr, hidden, block_size: tl.constexpr):
-    token = tl.program_id(0).to(tl.int64)
-    channels = tl.program_id(1).to(tl.int64) * block_size + tl.arange(0, block_size)
+def _mhc_mix_tile(
+    streams_ptr, branch_ptr, post_ptr, matrix_ptr, out_ptr, hidden, token, channels, block_size: tl.constexpr
+):
     valid = channels < hidden
     stream_ids = tl.arange(0, 4)
     mixed = tl.zeros((4, block_size), tl.float32)
@@ -108,6 +108,13 @@ def _mhc_mix_kernel(streams_ptr, branch_ptr, post_ptr, matrix_ptr, out_ptr, hidd
     tl.store(
         out_ptr + (token * 4 + stream_ids[:, None]) * hidden + channels[None, :], mixed + branch, mask=valid[None, :]
     )
+
+
+@triton.jit
+def _mhc_mix_kernel(streams_ptr, branch_ptr, post_ptr, matrix_ptr, out_ptr, hidden, block_size: tl.constexpr):
+    token = tl.program_id(0).to(tl.int64)
+    channels = tl.program_id(1).to(tl.int64) * block_size + tl.arange(0, block_size)
+    _mhc_mix_tile(streams_ptr, branch_ptr, post_ptr, matrix_ptr, out_ptr, hidden, token, channels, block_size)
 
 
 def _native_required(tensors: tuple[torch.Tensor, ...]) -> bool:
