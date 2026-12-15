@@ -2045,7 +2045,7 @@ class DiffusionEngine:
             if output.error:
                 raise RuntimeError(f"Denoise graph warmup failed: {output.error}")
             statuses = self.collective_rpc(method="get_denoise_graph_warmup_status")
-            if not statuses or any(not status["enabled"] or status["graphs"] < 1 for status in statuses):
+            if not statuses or not all(statuses):
                 raise RuntimeError(f"Denoise graph warmup did not leave a graph on every rank: {statuses}")
 
     def _make_dummy_request(

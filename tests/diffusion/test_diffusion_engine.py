@@ -1564,7 +1564,7 @@ def test_denoise_graph_warmup_profiles_submit_text_only_requests(monkeypatch):
         return SimpleNamespace(error=None)
 
     engine.add_req_and_wait_for_response = submit
-    engine.collective_rpc = lambda **_: [{"enabled": True, "graphs": 1}]
+    engine.collective_rpc = lambda **_: [True]
 
     engine._warmup_denoise_graph_profiles(
         [{"height": 512, "width": 512, "prompt": "a fox"}, {"height": 768, "width": 768}]
@@ -1600,7 +1600,7 @@ def test_denoise_graph_warmup_rejects_capture_fallback(monkeypatch):
     )
     monkeypatch.setattr(diffusion_engine_module, "pipeline_supports", lambda *_: True)
     engine.add_req_and_wait_for_response = lambda _: SimpleNamespace(error=None)
-    engine.collective_rpc = lambda **_: [{"enabled": False, "graphs": 0}]
+    engine.collective_rpc = lambda **_: [False]
     with pytest.raises(RuntimeError, match="did not leave a graph"):
         engine._warmup_denoise_graph_profiles([{"height": 512, "width": 512}])
 

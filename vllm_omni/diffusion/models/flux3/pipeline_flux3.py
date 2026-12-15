@@ -512,6 +512,12 @@ class Flux3Pipeline(
         if od_config.additional_config.get("diffusion_graph_warmup_profiles") and self._denoise_graph_runner is None:
             raise ValueError("FLUX.3 graph warmup requires an enabled flow-map denoise graph runner")
 
+    def release_captured_graphs(self) -> None:
+        """Release graphs before sleep discards the model allocations they reference."""
+        runner = getattr(self, "_denoise_graph_runner", None)
+        if runner is not None:
+            runner.clear()
+
     def _denoise_graph_forward(self, **kwargs: Any) -> torch.Tensor:
         return self.transformer(**kwargs)["x_image"]
 

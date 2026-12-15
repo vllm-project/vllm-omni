@@ -904,12 +904,12 @@ class DiffusionWorker:
             "MixFusion capability discovery", lambda: inspect_mixfusion_capability(pipeline)
         )
 
-    def get_denoise_graph_warmup_status(self) -> dict[str, int | bool]:
-        """Report rank-local graph state after a startup profile."""
+    def get_denoise_graph_warmup_status(self) -> bool:
+        """Report whether this rank retained a graph after a startup profile."""
         if self.model_runner is None or self.model_runner.pipeline is None:
             raise RuntimeError("Model runner must be initialized before graph warmup")
         runner = getattr(self.model_runner.pipeline, "_denoise_graph_runner", None)
-        return {"enabled": bool(runner and runner.enabled), "graphs": runner.num_graphs if runner else 0}
+        return bool(runner and runner.enabled and runner.num_graphs > 0)
 
     def run_helios_vae_warmup(self) -> None:
         """Run the optional, model-owned warmup once startup dummy work completes."""

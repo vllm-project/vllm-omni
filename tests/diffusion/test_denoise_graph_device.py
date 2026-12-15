@@ -14,6 +14,7 @@ from vllm_omni.diffusion.data import AttentionConfig
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.graph import build_denoise_graph_runner, invalidate_denoise_graphs
 from vllm_omni.diffusion.models.flux3.pipeline_flux3 import Flux3Pipeline
+from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
@@ -74,6 +75,17 @@ def test_flux3_flow_map_replays_changed_inputs_and_reuses_shapes():
     assert runner.enabled
     assert (stats["captures"], stats["eager_calls"]) == (2, 0)
     assert stats["replays"] >= 10
+
+    # Sleep level 2 reaches the pipeline via the model runner. Reusing the
+    # same shape after wake must capture against the new model allocations.
+    model_runner = object.__new__(DiffusionModelRunner)
+    model_runner.pipeline = pipe
+    model_runner.release_captured_graphs()
+    assert runner.num_graphs == 0
+    captures_before = runner.stats()["captures"]
+    pipe._diffuse_flow_map(x, ids, text=text, timesteps=steps)
+    assert runner.num_graphs == 1
+    assert runner.stats()["captures"] == captures_before + 1
 
 
 @hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"})
