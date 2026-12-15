@@ -248,5 +248,4 @@ def test_runner_sp_fast_path_requires_effective_160_page(monkeypatch, key, page,
     else:
         with pytest.raises(RuntimeError, match="requires 160-token KV superpages.*FA3/FA4.*lingbot_profile"):
             runner._preallocate_kv_cache(available_bytes=1 << 30)
-        # Rejected before the pools are allocated.
         assert runner.kv_cache is None

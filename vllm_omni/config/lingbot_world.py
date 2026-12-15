@@ -25,7 +25,6 @@ _EXPLICIT_TOPOLOGY = {
     "vae_patch_parallel_size",
     "num_replicas",
 }
-# Self-attention head size of the SM90 profiles (paged_attention._SAGE_HEAD_SHAPES).
 _SM90_HEAD_SIZE = 128
 
 
@@ -66,7 +65,6 @@ def _compatible_cuda_count() -> int:
     try:
         from vllm.utils.import_utils import import_pynvml
 
-        # vLLM's vendored pynvml raises NVMLError, which is a plain Exception.
         nvml_error = import_pynvml().NVMLError
     except (ImportError, AttributeError, OSError):
         return 0

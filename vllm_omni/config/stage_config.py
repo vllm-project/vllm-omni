@@ -1071,9 +1071,6 @@ class DeployConfig:
     pipeline_parallel_size: int | None = None
     custom_voice_dir: str | None = None
     weight_transfer_config: dict[str, Any] | None = None
-    # A base_config overlay set devices, replicas or a parallel layout itself,
-    # so LingBot must not replace them with an automatic profile. Kept last so
-    # positional construction stays stable.
     lingbot_explicit_topology: bool = False
 
 
@@ -1426,8 +1423,6 @@ def resolve_deploy_yaml(path: str | Path) -> dict[str, Any]:
     if merged.get("pipeline") == "lingbot_world":
         from vllm_omni.config.lingbot_world import declares_topology
 
-        # The base file's own topology is the default; only an overlay's is a
-        # user choice. Platform stages are checked when the platform is known.
         if declares_topology([raw_dict, *(raw_dict.get("stages") or ())]):
             merged["lingbot_explicit_topology"] = True
 
@@ -1630,8 +1625,6 @@ def _apply_platform_overrides(
     if deploy.pipeline == "lingbot_world" and deploy.platforms:
         from vllm_omni.config.lingbot_world import declares_topology, select_profile
 
-        # A named profile still applies; only automatic selection yields to
-        # topology the user wrote in YAML.
         allow_auto = allow_auto_lingbot_profile and not (
             deploy.lingbot_explicit_topology or declares_topology(platform_stages)
         )
