@@ -135,6 +135,6 @@ def test_model_observations_through_openpi(model, invalid_horizon):
             if index == 0:
                 engine_session_id = session_id
             assert session_id == engine_session_id
-            assert params.extra_args["reset"] is (index == 0)
+            assert params.extra_args["reset"] is (index == 0 or invalid_horizon)
         websocket.send_bytes(_pack({"endpoint": "reset"}))
         assert _unpack(websocket.receive_bytes()) == {"status": "reset successful"}
