@@ -130,7 +130,7 @@ def test_first_prefill_through_runner_preserves_parent_eager_contract(monkeypatc
     device = torch.device("cpu")
     template = _state(MossLocalModelState, device)
     model = template.model
-    model.config = SimpleNamespace(mrv2_eager_mtp=True)
+    model.config = SimpleNamespace(local_eager_mtp=True)
 
     def initialize_parent(state, *args):
         state.__dict__.update(template.__dict__)
