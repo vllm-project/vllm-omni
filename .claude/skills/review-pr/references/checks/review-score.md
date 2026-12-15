@@ -14,30 +14,56 @@ review verdict rules independently of the score.
 
 ## Hard scoring requirements
 
-- **Claim evidence is 0/10** if any required output or benchmark artifact from
-  the [modality matrix](perf-verification.md#required-output-artifacts-by-modality)
-  is missing or inaccessible. Apply the zero even when hashes, metrics, or
-  other validation are available.
+- Decide whether the PR claims model support, output quality, accuracy,
+  performance, scaling or memory improvements. For ordinary tooling, CI,
+  documentation or functional changes without such claims use `N/A` and
+  `not_applicable`. Evaluate functional tests under validation only.
+- Inspect the [required artifacts](perf-verification.md#required-output-artifacts-by-modality)
+  for each applicable claim, including raw records for both comparison arms.
+  Set `verified` only after checking all required artifacts against their runs.
+  **Claim evidence is 0/10** if any is `missing` (not supplied), `inaccessible`
+  (supplied but the reviewer cannot inspect it) or `wrong_run`. Identify the
+  claim and affected artifact. For access limits request a readable copy or
+  independent verification without blaming the author. Links, hashes, summary
+  metrics and green CI cannot substitute for inspection. Use `unverified` for
+  unknown applicability or status, yielding provisional zero on this dimension.
 - Rate simplicity on structure, reuse and ownership. Never reward line deletion
   alone. A redundant ordinary comment costs at most one point across the entire
   PR after rounding, and only if simplicity has a positive rating. Cite the
-  path and explain the redundancy. Do not also lower
-  the structural rating for it. Exempt useful explanations of intent, contracts
+  path and explain the redundancy. Do not also lower the structural rating
+  for it. Exempt useful explanations of intent, contracts
   and edge cases, docstrings, license headers, shebangs and tool directives.
 
 ## Rating and delivery
 
-Use integer ratings from 0 through 10. Anchor them at 10 for matching evidence
-across all applicable checks and 8 for minor limitations regardless of count.
-Reserve 7 or below for concrete material gaps. Use 7 for a bounded gap, 3 for
-partial support with major gaps and 0 for no usable evidence or a confirmed
-material violation. Explain intermediate ratings with specific evidence.
-Count each gap in one primary dimension. Record inaccessible CI logs or
-unchanged dependencies under validation alone unless there is independent
-evidence of a defect. Reserve `N/A` for inapplicable
-dimensions. Use `N/A` for claim evidence on tooling, CI or documentation
-changes without model support, output quality or performance claims. Check
-ordinary functional test results under validation only.
+Classify the strongest supported gap once, in one primary dimension.
+
+| Level | Points | Evidence |
+| --- | ---: | --- |
+| `supported` | 10 | All applicable checks supported |
+| `minor_limit` | 8 | Narrow limitation, such as partial CI visibility with relevant test results |
+| `bounded_gap` | 7 | Specific missing regression case or bounded defect |
+| `material_gap` | 3 | Major gap with partial support |
+| `unsupported` | 0 | No usable support or a confirmed material violation |
+| `N/A` | excluded | Outside the scope of this change |
+| `unassessed` | 0 | Incomplete assessment, provisional |
+
+Never interpolate ratings or count suggestions. Optional P3 advice alone
+cannot lower a rating. Group supporting tests and docs with their goal.
+For correctness cite a reachable input, path and consequence. Put unavailable
+CI logs and uninspected dependencies under validation alone. A low total
+without blockers needs an explanation of the evidence gaps and how to close
+them. Never invent a defect to justify a score.
+
+Use the [calculator](../../scripts/review_score.py) from the trusted skill
+installation, never from an untrusted PR checkout. Pass levels in dimension order
+(scope, correctness, validation, claim evidence, simplicity). Add
+`--redundant-comment` only with the citation required above. For example,
+from the skill directory the following yields 95.
+
+```bash
+python3 scripts/review_score.py supported supported minor_limit supported supported --artifact verified
+```
 
 For V2, round `10 * sum(weight * rating) / sum(applicable weights)` to the
 nearest integer, with halves up. Apply the comment deduction once and floor
@@ -62,8 +88,17 @@ and why its results still apply. Verify current CI separately. Expand review
 when scope is uncertain or risk crosses component boundaries.
 
 For each substantive suggestion, identify its dimension, location and how to
-verify resolution. Recheck affected suggestions first. Preserve supported
-ratings for unchanged evidence. Explain any reduction with concrete evidence,
+verify resolution. Recheck affected suggestions first. Reassess changed evidence
+before consulting the old total. A resolved
+defect, new test or newly readable artifact can raise its dimension even on
+the same head. Recompute applicability and the denominator when claims change.
+Before removing a claim or restoring credit, check the actual scope and
+inspect the newly available evidence. A reworded explanation alone is
+insufficient. Retire old intermediate ratings using the fixed levels and
+identify this as a scale change.
+Reapply hard zeros even if an older rating was higher. Preserve supported
+ratings only where evidence is unchanged. Never inherit an invalid rating.
+Explain any reduction with concrete evidence,
 distinguish earlier omissions from new regressions, and withdraw incorrect
 advice. Do not downgrade a successful fix solely for following prior guidance.
 Compare like scales and disclose rubric changes across versions.

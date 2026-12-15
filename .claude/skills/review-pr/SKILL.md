@@ -138,6 +138,10 @@ and NUL-safe in-scope untracked contents. Follow
 [review-execution.md](references/process/review-execution.md) for trust gates,
 state fingerprints, and byte-for-byte staleness checks.
 
+For repeat requests, including description-only updates, follow
+[re-review safely](references/process/review-execution.md#re-review-safely)
+even on the same head. Recheck changed evidence before inheriting any rating.
+
 ### 2. Build the diff census
 
 Group files into production code, tests, docs, configuration, build/CI, and
