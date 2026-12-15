@@ -13,9 +13,7 @@ from http import HTTPStatus
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
-import numpy as np
 import pybase64 as base64
-import torch
 from fastapi import HTTPException
 from PIL import Image
 from vllm.engine.protocol import EngineClient
@@ -244,22 +242,17 @@ class OmniOpenAIServingVideo:
             return {"enable_borrowed_frames": True}
         return {}
 
-    def resolve_video_generation_defaults(
+    def _resolve_video_generation_defaults(
         self,
         request: VideoGenerationRequest,
     ) -> VideoGenerationDefaults | None:
         """Resolve defaults owned by the active diffusion pipeline."""
-        extra = request.extra_params
-        if request.output_size is not None:
-            if not self.supports_source_video_refinement:
-                raise HTTPException(400, detail="output_size requires a source-video refinement model.")
-            extra = {**(extra or {}), "output_size": request.output_size}
         od_config = self._resolve_diffusion_od_config()
         model_class_name = None if od_config is None else getattr(od_config, "model_class_name", None)
         try:
             return get_video_generation_defaults(
                 model_class_name,
-                extra,
+                request.extra_params,
                 model=getattr(od_config, "model", None),
                 revision=getattr(od_config, "revision", None),
             )
@@ -330,11 +323,6 @@ class OmniOpenAIServingVideo:
         """Return whether the configured diffusion model accepts latent edits."""
         _, metadata = self._resolve_diffusion_metadata()
         return any(item.supports_latent_mask_editing for item in metadata)
-
-    @property
-    def supports_source_video_refinement(self) -> bool:
-        _, metadata = self._resolve_diffusion_metadata()
-        return any(item.supports_source_video_refinement for item in metadata)
 
     @property
     def supports_multiview_reference_inputs(self) -> bool:
@@ -468,7 +456,7 @@ class OmniOpenAIServingVideo:
         provided_fields = request.model_fields_set
         fps_provided = self._request_fps_provided(request)
         num_frames_provided = self._request_num_frames_provided(request)
-        video_defaults = self.resolve_video_generation_defaults(request)
+        video_defaults = self._resolve_video_generation_defaults(request)
         if video_defaults is None:
             vp = self.resolve_video_params(request)
         else:
@@ -569,8 +557,6 @@ class OmniOpenAIServingVideo:
         if vp.num_frames is not None:
             gen_params.num_frames = vp.num_frames
         gen_params.num_outputs_per_prompt = request.num_outputs_per_prompt
-        if request.output_size is not None:
-            gen_params.extra_args["output_size"] = request.output_size
         if request.aspect_ratio is not None:
             gen_params.extra_args["aspect_ratio"] = request.aspect_ratio
         if request.short_edge is not None:
@@ -718,9 +704,7 @@ class OmniOpenAIServingVideo:
         metadata = multimodal_output.get("metadata") if isinstance(multimodal_output, dict) else {}
         common_metadata = metadata.get("common") if isinstance(metadata, dict) else {}
         action_only = bool(isinstance(common_metadata, dict) and common_metadata.get("action_only_output"))
-        videos: list[DiffusionPayloadValue] = (
-            [{"action_only_output": True}] if action_only else self._extract_video_outputs(result)
-        )
+        videos = [{"action_only_output": True}] if action_only else self._extract_video_outputs(result)
         audios = self._extract_audio_outputs(result, expected_count=len(videos))
         actions = self._extract_action_outputs(result, expected_count=len(videos))
         audio_sample_rate = self._resolve_audio_sample_rate(result)
@@ -735,7 +719,7 @@ class OmniOpenAIServingVideo:
         lidar_metadata = metadata.get("lidar", {}) if isinstance(metadata, Mapping) else {}
         video_metadata = metadata.get("video") if isinstance(metadata, Mapping) else None
         frame_counts = video_metadata.get("frame_counts") if isinstance(video_metadata, Mapping) else None
-        if not valid_frame_counts(frame_counts, len(videos)):
+        if not valid_frame_counts(frame_counts, len(cast(list[DiffusionPayloadValue], videos))):
             frame_counts = None
         return VideoGenerationArtifacts(
             videos=videos,
@@ -921,7 +905,7 @@ class OmniOpenAIServingVideo:
                 detail=str(e),
             ) from e
 
-        if not lora_requests or lora_scales is None:
+        if not lora_requests:
             return
 
         gen_params.lora_request = lora_requests
@@ -986,7 +970,7 @@ class OmniOpenAIServingVideo:
     def _normalize_video_outputs(videos: DiffusionPayloadValue | None) -> list[DiffusionPayloadValue]:
         if videos is None:
             return []
-        if isinstance(videos, (torch.Tensor, np.ndarray)) and videos.ndim == 5:
+        if hasattr(videos, "ndim") and videos.ndim == 5:
             return [videos[i] for i in range(videos.shape[0])]
         if isinstance(videos, list):
             if not videos:
@@ -1145,8 +1129,6 @@ class OmniOpenAIServingVideo:
 
     @staticmethod
     def _index_action(action: DiffusionPayloadValue, index: int) -> DiffusionPayloadValue | None:
-        if not isinstance(action, (list, tuple, torch.Tensor, np.ndarray)):
-            return None
         try:
             return action[index]
         except (IndexError, KeyError, TypeError):
@@ -1154,16 +1136,17 @@ class OmniOpenAIServingVideo:
 
     @classmethod
     def _to_jsonable(cls, value: DiffusionPayloadValue) -> DiffusionPayloadValue:
-        if isinstance(value, torch.Tensor):
-            return value.detach().cpu().tolist()
-        if isinstance(value, np.ndarray):
+        if hasattr(value, "detach"):
+            value = value.detach()
+        if hasattr(value, "cpu"):
+            value = value.cpu()
+        if hasattr(value, "tolist"):
             return cls._to_jsonable(value.tolist())
         if isinstance(value, (list, tuple)):
             return [cls._to_jsonable(item) for item in value]
-        item = getattr(value, "item", None)
-        if callable(item):
+        if hasattr(value, "item"):
             try:
-                return item()
+                return value.item()
             except (TypeError, ValueError):
                 pass
         return value
@@ -1193,7 +1176,7 @@ class OmniOpenAIServingVideo:
             return None
         try:
             value = value.item() if hasattr(value, "item") else value
-            return int(value) if isinstance(value, (str, bytes, int, float)) else None
+            return int(value)
         except (TypeError, ValueError):
             return None
 

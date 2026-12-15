@@ -639,13 +639,14 @@ def _validate_latent_edit_inputs(
     video_noise_mask: Any | None,
     audio_noise_mask: Any | None,
     regenerate: bool = False,
+    refinement: bool = False,
 ) -> bool:
     """Validate cross-field latent-edit requirements before persisting files.
 
     A MiniMax H3 ``regenerate`` request carries its draft as ``source_video``
     without masks; the encoder supplies the all-keep mask itself.
     """
-    if getattr(handler, "supports_source_video_refinement", False) is True:
+    if refinement:
         if source_video is None or any(
             value is not None for value in (source_audio, video_noise_mask, audio_noise_mask)
         ):
@@ -1314,12 +1315,16 @@ async def _parse_video_form(
                 detail="Vidu S3 does not support HTTP /v1/videos; use /v1/realtime/video or offline Omni.",
             )
 
-    if getattr(handler, "supports_source_video_refinement", False) is True or output_size is not None:
-        if "output_size" in (request.extra_params or {}):
-            raise HTTPException(400, detail="Send output_size as a multipart form field.")
-        defaults = handler.resolve_video_generation_defaults(request)
-        if defaults is not None:
-            request.output_size = defaults.output_size
+    metadata = handler._resolve_diffusion_metadata()[1] if isinstance(handler, OmniOpenAIServingVideo) else ()
+    sizes = next((m.refinement_output_sizes for m in metadata if m.refinement_output_sizes), ())
+    if sizes:
+        extra = request.extra_params or {}
+        if "output_size" in extra or "latent_upscale" in extra or (output_size and output_size not in sizes):
+            raise HTTPException(400, detail=f"Use the output_size form field with one of {', '.join(sizes)}.")
+        request.output_size = output_size or sizes[0]
+        request.extra_params = {**extra, "output_size": request.output_size}
+    elif output_size is not None:
+        raise HTTPException(400, detail="output_size requires a source-video refinement model.")
 
     resources = VideoRequestResources()
     parsed_timeline_guides = _parse_timeline_guides(handler, timeline_guides, guide_files or [])
@@ -1331,6 +1336,7 @@ async def _parse_video_form(
         video_noise_mask=parsed_video_noise_mask,
         audio_noise_mask=parsed_audio_noise_mask,
         regenerate=(request.extra_params or {}).get("regenerate") is True,
+        refinement=bool(sizes),
     )
 
     try:

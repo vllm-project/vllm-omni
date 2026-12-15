@@ -117,7 +117,6 @@ from vllm_omni.model_extras.qwen_image_21 import (
 from vllm_omni.model_extras.qwen_image_21 import (
     build_image_to_image_prompt as build_qwen_image_21_image_to_image_prompt,
 )
-from vllm_omni.model_extras.regenerate_ic import get_regenerate_ic_video_generation_defaults
 from vllm_omni.model_extras.sana_video import SANA_VIDEO_EXTRA_BODY_PARAMS
 from vllm_omni.model_extras.sensenova_u1 import (
     SENSENOVA_U1_EXTRA_BODY_PARAMS,
@@ -327,7 +326,19 @@ _EXTRA_SPECS: dict[str, dict[str, Any]] = {
             "MiniMaxH3ModularPipeline",
         )
     },
-    "RegenerateH3Pipeline": {"video_generation_defaults_builder": get_regenerate_ic_video_generation_defaults},
+    "RegenerateH3Pipeline": {
+        "video_generation_defaults_builder": lambda _: VideoGenerationDefaults(
+            width=1344,
+            height=768,
+            num_frames=124,
+            num_inference_steps=3,
+            fps=24.0,
+            flow_shift=12.0,
+            dimension_multiple=32,
+            output="regenerate-ic.mp4",
+            default_negative_prompt=None,
+        ),
+    },
     # PAN 2 scales and center crops the first frame to the requested size itself.
     "PAN2ModularPipeline": {
         "reference_image_size_resolver": _always_preserve_reference_image_size,

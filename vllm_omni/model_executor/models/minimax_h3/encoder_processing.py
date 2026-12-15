@@ -757,38 +757,25 @@ def prepare_encoder_inputs(
     encoded_video_inputs: list[torch.Tensor] = []
     video_audio_inputs: list[tuple[torch.Tensor, int] | None] = []
 
-    def append_qwen_video(path: str, full_frames: np.ndarray) -> None:
-        sampled = sample_reference_video_frames(path, decoded_frames=full_frames)
-        video_timestamps.append(sampled["block_timestamps"])
-        frames = np.stack(sampled["frames"])
-        frame_count = len(frames)
-        metadata = {
-            "total_num_frames": frame_count,
-            "fps": MINIMAX_H3_QWEN_VIDEO_SAMPLE_FPS,
-            "duration": frame_count / MINIMAX_H3_QWEN_VIDEO_SAMPLE_FPS,
-            "video_backend": "minimax_h3",
-            "frames_indices": list(range(frame_count)),
-            "do_sample_frames": False,
-        }
-        qwen_video_inputs.append((frames, metadata))
-
     refinement_frames = source_video if refine_source_video and isinstance(source_video, np.ndarray) else None
     if task == "fl2va":
         condition_labels.extend(("image", index) for index in range(1, len(images) + 1))
     elif task == "ref2va":
         condition_labels.extend(("image", index) for index in range(1, len(images) + 1))
         prepared_videos: list[dict[str, Any]] = []
-        if refinement_frames is not None:
-            if refinement_frames.shape != (output_frames, height, width, 3) or refinement_frames.dtype != np.uint8:
-                raise OmniClientError("Refinement frame shape does not match the source canvas")
-            append_qwen_video("source_video", refinement_frames)
-            video_audio_inputs.append(None)
-        elif videos:
+        if videos:
             with tempfile.TemporaryDirectory(prefix="minimax_h3_encoder_") as workdir:
                 prepared_videos = _reuse_prepared_reference_videos(
                     prepared_reference_videos, expected_count=len(videos)
                 )
-                if prepared_videos is None:
+                if refinement_frames is not None:
+                    if (
+                        refinement_frames.shape != (output_frames, height, width, 3)
+                        or refinement_frames.dtype != np.uint8
+                    ):
+                        raise OmniClientError("Refinement frame shape does not match the source canvas")
+                    prepared_videos = [{"prepared_path": "source_video", "input_has_audio": False}]
+                elif prepared_videos is None:
                     prepared_videos = prepare_reference_videos(
                         videos,
                         target_frame_count=num_frames,
@@ -813,7 +800,10 @@ def prepare_encoder_inputs(
                         for item in prepared_videos
                     ]
                     for item, audio_future in zip(prepared_videos, audio_futures):
-                        if "frames" in item:
+                        if refinement_frames is not None:
+                            full_frames = refinement_frames
+                            video = None
+                        elif "frames" in item:
                             video = item["frames"].result()
                             full_frames = video.numpy()
                         else:
@@ -821,7 +811,26 @@ def prepare_encoder_inputs(
                             video = None
                         if not refine_source_video:
                             encoded_video_inputs.append(video if video is not None else _frames_to_tensor(full_frames))
-                        append_qwen_video(item["prepared_path"] or item["original_path"], full_frames)
+                        sampled = sample_reference_video_frames(
+                            item["prepared_path"] or item["original_path"],
+                            decoded_frames=full_frames,
+                        )
+                        video_timestamps.append(sampled["block_timestamps"])
+                        frames = np.stack(sampled["frames"])
+                        frame_count = int(frames.shape[0])
+                        qwen_video_inputs.append(
+                            (
+                                frames,
+                                {
+                                    "total_num_frames": frame_count,
+                                    "fps": MINIMAX_H3_QWEN_VIDEO_SAMPLE_FPS,
+                                    "duration": frame_count / MINIMAX_H3_QWEN_VIDEO_SAMPLE_FPS,
+                                    "video_backend": "minimax_h3",
+                                    "frames_indices": list(range(frame_count)),
+                                    "do_sample_frames": False,
+                                },
+                            )
+                        )
                         if audio_future is not None:
                             waveform, sample_rate = audio_future.result()
                             video_audio_inputs.append((waveform.float().contiguous(), int(sample_rate)))
@@ -833,8 +842,8 @@ def prepare_encoder_inputs(
                             item["frames"].cancel()
                     audio_pool.shutdown(wait=True, cancel_futures=True)
         audio_index = 0
-        for video_index, soundtrack in enumerate(video_audio_inputs, start=1):
-            if soundtrack is not None:
+        for video_index, item in enumerate(prepared_videos, start=1):
+            if item["input_has_audio"] and not refine_source_video:
                 audio_index += 1
                 condition_labels.append(("audio", audio_index))
             condition_labels.append(("video", video_index))

@@ -14,11 +14,11 @@ from vllm_omni.diffusion.data import resolve_model_class_name
 from vllm_omni.diffusion.models.minimax_h3.denoise_loop import minimax_h3_denoise_loop
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import _minimax_h3_output_canvas
 from vllm_omni.diffusion.models.regenerate_ic import adapter as ic
+from vllm_omni.diffusion.models.regenerate_ic.config import IC_DEFAULT_OUTPUT_SIZE, IC_MODEL_ID
 from vllm_omni.diffusion.models.regenerate_ic.pipeline import RegenerateH3Pipeline
 from vllm_omni.diffusion.registry import DiffusionModelRegistry
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_extras import get_video_generation_defaults
-from vllm_omni.model_extras.regenerate_ic import IC_DEFAULT_OUTPUT_SIZE, IC_MODEL_ID
 
 from .test_minimax_h3_regenerate import _draft_conditioning, _sampling, _write_bundle
 from .test_minimax_h3_step_execution import _SegmentMeanModel

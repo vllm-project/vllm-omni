@@ -3,6 +3,8 @@
 
 from dataclasses import dataclass
 
+from vllm_omni.diffusion.models.regenerate_ic.config import IC_OUTPUT_SIZES
+
 
 @dataclass(frozen=True)
 class DiffusionModelMetadata:
@@ -28,7 +30,7 @@ class DiffusionModelMetadata:
     # noise masks for latent initialization. Unknown pipelines must remain
     # opted out so uploaded files never reach a model that cannot consume them.
     supports_latent_mask_editing: bool = False
-    supports_source_video_refinement: bool = False
+    refinement_output_sizes: tuple[str, ...] = ()
     # Whether ``/v1/videos`` accepts the ``timeline_guides`` manifest plus
     # ``guide_files`` uploads, forwarded as ``multi_modal_data["timeline_guides"]``.
     supports_timeline_guides: bool = False
@@ -143,7 +145,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     "RegenerateH3Pipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,
         max_multimodal_image_inputs=0,
-        supports_source_video_refinement=True,
+        refinement_output_sizes=tuple(IC_OUTPUT_SIZES),
         final_output_type="video",
         attention_mask_free=True,
     ),

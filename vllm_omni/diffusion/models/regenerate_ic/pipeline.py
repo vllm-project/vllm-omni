@@ -12,12 +12,12 @@ import torch
 
 from vllm_omni.diffusion.cancellation import check_request_cancellation
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig, TransformerConfig
+from vllm_omni.diffusion.models.regenerate_ic.config import IC_MODEL_ID, IC_REVISION, resolve_ic_output_size
 from vllm_omni.diffusion.utils.chunked_video import ChunkedVideoMP4Session
 from vllm_omni.diffusion.utils.media_utils import normalize_preencode_batch_frames, normalize_video_codec_options
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
-from vllm_omni.model_extras.regenerate_ic import IC_MODEL_ID, IC_REVISION, resolve_ic_output_size
 from vllm_omni.platforms import current_omni_platform
 
 from ..minimax_h3 import pipeline_minimax_h3 as h3

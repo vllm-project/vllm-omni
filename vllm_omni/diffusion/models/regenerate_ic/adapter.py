@@ -16,7 +16,7 @@ from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, OffloadStrategy,
 from vllm_omni.diffusion.sched.sigma_schedule import DMD2SigmaSchedule
 from vllm_omni.errors import OmniClientError
 
-from ..minimax_h3.fasth3 import MiniMaxH3WeightFusion, _ParamPatch, _resolve_native_target, _split_adapter_key
+from ..minimax_h3.fasth3 import MiniMaxH3WeightFusion, _ParamPatch, _resolve_native_target
 from ..minimax_h3.regenerate import REGENERATE_UPSCALER_FILE as IC_UPSCALER_FILE
 from ..minimax_h3.regenerate import MiniMaxH3RegenerateError as RegenerateICError
 from ..minimax_h3.regenerate import _read_lora_patches
@@ -25,11 +25,12 @@ IC_LORA_FILE = "lora/open_h3_regenerate_2k_ic_lora.safetensors"
 IC_HYPERFLOW_FILE = "lora/minimax_h3_hyperflow_8step_v1.0.safetensors"
 IC_SHARP_FILE = "lora/minimax_h3_lms_v1.0_r64.safetensors"
 IC_SILENCE_FILE = "assets/silence_audio_124f.safetensors"
+IC_GATE = 0.25
 IC_RAW_SIGMAS = (1.0, 0.931506, 0.839236, 0.703462, 0.5, 0.296538, 0.160764, 0.068494, 0.0)
 
 
 def ic_schedule(steps: int) -> DMD2SigmaSchedule:
-    if steps not in (3, 4, 8):
+    if type(steps) is not int or steps not in (3, 4, 8):
         raise OmniClientError("Regenerate-2K-IC requires 3 (up3), 4 (up4), or 8 (hf8) steps")
     return DMD2SigmaSchedule.from_positions(IC_RAW_SIGMAS[-steps - 1 :])
 
@@ -47,109 +48,84 @@ def ic_initial_noise(reference: torch.Tensor, *, rows: int, seed: int, device: t
     return anchor, target[0]
 
 
-def _insert(patches: dict[str, _ParamPatch], module: str, a: torch.Tensor, b: torch.Tensor) -> None:
-    endpoint = module.startswith("endpoint_time_embedder.")
-    public = module.replace("endpoint_time_embedder.", "time_embedder.", 1) if endpoint else module
-    target = _resolve_native_target(public)
-    if target is None:
-        raise RegenerateICError(f"Unknown IC/HyperFlow projection: {module}")
-    name, layout, _ = target
-    if endpoint:
-        name = name.replace("time_embedder.", "hyperflow_endpoint.", 1)
-    if a.ndim != 2 or b.ndim != 2 or a.shape[0] != b.shape[1]:
-        raise RegenerateICError(f"Invalid IC/HyperFlow factors for {module}")
-    patch = patches.setdefault(name + ".weight", _ParamPatch(layout=layout))
-    if layout in patch.low_rank:
-        raise RegenerateICError(f"Duplicate IC/HyperFlow projection: {module}")
-    patch.low_rank[layout] = a, b
-
-
-def _read_hyperflow(path: Path) -> tuple[dict[str, _ParamPatch], float]:
-    patches: dict[str, _ParamPatch] = {}
+def _read_factors(path: Path, rank: int):
+    """The two auxiliary adapters ship only A/B pairs at unit scale."""
     with safe_open(path, framework="pt", device="cpu") as f:
-        metadata = f.metadata() or {}
-        expected = {
-            "hyperflow": "true",
-            "hyperflow_version": "1.0",
-            "hyperflow_video_shift": "12.0",
-            "time_embedder_dtype": "fp32",
-        }
-        if any(metadata.get(k) != v for k, v in expected.items()):
-            raise RegenerateICError("IC needs the released HyperFlow v1.0 FP32 time embedder")
-        if json.loads(metadata.get("hyperflow_sigmas", "[]")) != list(IC_RAW_SIGMAS):
-            raise RegenerateICError("Unsupported IC HyperFlow sigma grid")
-        rank, alpha = int(metadata["lora_rank"]), float(metadata["lora_alpha"])
-        gate = float(metadata["hyperflow_gate"])
-        if rank != 256 or alpha != 256 or gate != 0.25:
-            raise RegenerateICError("Invalid IC HyperFlow rank, alpha or gate")
         keys = set(f.keys())
-        consumed = set()
-        for key in sorted(keys):
-            if not key.endswith(".lora_A.weight"):
-                continue
-            split = _split_adapter_key(key.removeprefix("transformer."))
-            other = key.removesuffix(".lora_A.weight") + ".lora_B.weight"
-            if split is None or other not in keys:
-                raise RegenerateICError(f"Unpaired IC HyperFlow factor: {key}")
-            a, b = f.get_tensor(key), f.get_tensor(other)
-            if a.shape[0] != rank:
-                raise RegenerateICError(f"Wrong IC HyperFlow rank: {key}")
-            _insert(patches, split[0], a, b.float() * (alpha / rank))
-            consumed.update((key, other))
-        if keys != consumed:
-            raise RegenerateICError("Unexpected IC HyperFlow tensors")
-    required = {
-        f"{root}.{linear}.weight"
-        for root in ("time_embedder", "hyperflow_endpoint")
-        for linear in ("proj_in", "proj_out")
+        modules = {key.removesuffix(".lora_A.weight") for key in keys if key.endswith(".lora_A.weight")}
+        if keys != {f"{name}.lora_{side}.weight" for name in modules for side in "AB"}:
+            raise RegenerateICError(f"Expected paired LoRA factors in {path}")
+        for name in sorted(modules):
+            a, b = (f.get_tensor(f"{name}.lora_{side}.weight") for side in "AB")
+            if a.ndim != 2 or b.ndim != 2 or a.shape[0] != rank or b.shape[1] != rank:
+                raise RegenerateICError(f"Invalid rank-{rank} LoRA factors for {name}")
+            yield name, a, b
+
+
+def _read_hyperflow(path: Path, ic: dict[str, _ParamPatch]) -> dict[str, _ParamPatch]:
+    with safe_open(path, framework="pt", device="cpu") as f:
+        meta = f.metadata() or {}
+    expected = {
+        "hyperflow": "true",
+        "hyperflow_version": "1.0",
+        "hyperflow_video_shift": "12.0",
+        "time_embedder_dtype": "fp32",
+        "lora_rank": "256",
     }
-    if not required <= patches.keys():
-        raise RegenerateICError("IC HyperFlow must carry both time embedders")
-    return patches, gate
-
-
-def _read_sharp(path: Path, *, blocks: int) -> dict[str, _ParamPatch]:
+    if (
+        not expected.items() <= meta.items()
+        or float(meta.get("lora_alpha", 0)) != 256
+        or float(meta.get("hyperflow_gate", 0)) != IC_GATE
+        or json.loads(meta.get("hyperflow_sigmas", "[]")) != list(IC_RAW_SIGMAS)
+    ):
+        raise RegenerateICError("IC requires the released HyperFlow v1.0 grid, gate and rank-256 weights")
     patches: dict[str, _ParamPatch] = {}
-    curves = set()
-    with safe_open(path, framework="pt", device="cpu") as f:
-        keys = set(f.keys())
-        consumed = set()
-        for key in sorted(keys):
-            if not key.endswith(".lora_A.weight"):
-                continue
-            source = key.removeprefix("diffusion_model.").removesuffix(".lora_A.weight")
-            other = key.removesuffix(".lora_A.weight") + ".lora_B.weight"
-            if other not in keys:
-                raise RegenerateICError(f"Unpaired LMS Sharp factor: {key}")
-            a, b = f.get_tensor(key).float(), f.get_tensor(other).float()
-            if a.ndim != 2 or b.ndim != 2 or a.shape[0] != 64 or b.shape[1] != 64:
-                raise RegenerateICError(f"LMS Sharp requires paired rank-64 factors: {source}")
-            consumed.update((key, other))
-            if source.endswith(".adaln_proj.linear") and a.shape[1] == 8:
-                index = source.removeprefix("blocks.").split(".", 1)[0]
-                if not index.isdigit() or a.ndim != 2 or b.shape != (b.shape[0], a.shape[0]):
-                    raise RegenerateICError(f"Invalid LMS Sharp curve branch: {source}")
-                if bool(b.any()):
-                    raise RegenerateICError("IC supports the released LMS Sharp with inert curve branches only")
-                curves.add(int(index))
-                continue
-            module = source.replace("token_refiner.blocks.", "token_refiner.refiner_blocks.")
-            if module.startswith("blocks."):
-                module = "transformer_blocks." + module.removeprefix("blocks.")
-            module = module.replace("final_layer.adaln_proj.linear", "norm_out.linear")
-            if module.endswith(".attn.qkv_proj"):
-                if b.shape[0] % 3:
-                    raise RegenerateICError("LMS Sharp QKV must contain three complete projections")
-                for part, value in zip(("q", "k", "v"), b.chunk(3), strict=True):
-                    _insert(patches, module.removesuffix("qkv_proj") + "to_" + part, a, value)
-            elif module.endswith(".mlp.fc1"):
-                gate, up = b.chunk(2)
-                _insert(patches, module.removesuffix(".mlp.fc1") + ".ff.net.0.proj", a, torch.cat((up, gate)))
-            else:
-                module = module.replace(".attn.out_proj", ".attn.to_out.0").replace(".mlp.fc2", ".ff.net.2")
-                _insert(patches, module, a, b)
-        if consumed != keys or curves != set(range(blocks)):
-            raise RegenerateICError("IC LMS Sharp must contain all block curves and only paired factors")
+    for name, a, b in _read_factors(path, 256):
+        module = name.removeprefix("transformer.")
+        endpoint = module.startswith("endpoint_time_embedder.")
+        target = _resolve_native_target(module.removeprefix("endpoint_") if endpoint else module)
+        if target is None:
+            raise RegenerateICError(f"Unknown HyperFlow projection: {name}")
+        native, layout, _ = target
+        if endpoint:
+            native = native.replace("time_embedder.", "hyperflow_endpoint.")
+        patch = patches.setdefault(native + ".weight", _ParamPatch(layout=layout))
+        if layout in patch.low_rank:
+            raise RegenerateICError(f"Duplicate HyperFlow projection: {name}")
+        patch.low_rank[layout] = a, b
+    times = {
+        f"{root}.{proj}.weight" for root in ("time_embedder", "hyperflow_endpoint") for proj in ("proj_in", "proj_out")
+    }
+    if patches.keys() != ic.keys() | times or any(
+        patches[k].low_rank.keys() != v.low_rank.keys() for k, v in ic.items()
+    ):
+        raise RegenerateICError("HyperFlow must cover the IC projections and both time embedders")
+    return patches
+
+
+def _read_sharp(path: Path, ic: dict[str, _ParamPatch], blocks: int) -> dict[str, _ParamPatch]:
+    """Sharp stores gate-first FC1 in native layout and QKV as three contiguous projections."""
+    patches = {}
+    curves = {f"blocks.{i}.adaln_proj.linear" for i in range(blocks)}
+    for name, a, b in _read_factors(path, 64):
+        module = name.removeprefix("diffusion_model.")
+        key = module + ".weight"
+        if module in curves:
+            if a.shape[1] != 8 or bool(b.any()):
+                raise RegenerateICError("IC requires inert 8-D LMS Sharp curve branches")
+            curves.remove(module)
+        elif key not in ic or key in patches:
+            raise RegenerateICError(f"Unknown or duplicate LMS Sharp projection: {name}")
+        elif module.endswith(".attn.qkv_proj"):
+            if b.shape[0] % 3:
+                raise RegenerateICError("LMS Sharp QKV must contain three complete projections")
+            patches[key] = _ParamPatch(
+                {slot: (a, part) for slot, part in zip("qkv", b.chunk(3), strict=True)}, layout="q"
+            )
+        else:
+            patches[key] = _ParamPatch({"plain": (a, b)})
+    if curves:
+        raise RegenerateICError("IC LMS Sharp must contain all block curves")
     return patches
 
 
@@ -159,7 +135,7 @@ class MiniMaxH3RegenerateICAdapter:
     fusion: MiniMaxH3WeightFusion
     hyperflow: MiniMaxH3WeightFusion
     sharp: MiniMaxH3WeightFusion
-    gate: float = 0.25
+    schedule = staticmethod(ic_schedule)
     video_shift: ClassVar[float] = 12.0
 
     @property
@@ -176,8 +152,6 @@ class MiniMaxH3RegenerateICAdapter:
             raise RegenerateICError("IC bundle must identify the original Ref2VA transformer")
         if not (root / IC_UPSCALER_FILE).is_file() or not (root / IC_SILENCE_FILE).is_file():
             raise RegenerateICError("IC bundle needs its latent upscaler and released silence latent")
-        patches, gate = _read_hyperflow(root / IC_HYPERFLOW_FILE)
-        sharp = _read_sharp(root / IC_SHARP_FILE, blocks=num_blocks)
         ic = _read_lora_patches(root / IC_LORA_FILE, num_blocks=num_blocks, num_refiner_blocks=num_refiner_blocks)
         if sum(len(p.low_rank) for p in ic.values()) != 6 * (num_blocks + num_refiner_blocks):
             raise RegenerateICError("IC must cover all six projections of every block and token refiner")
@@ -187,17 +161,13 @@ class MiniMaxH3RegenerateICAdapter:
             for a, b in patch.low_rank.values()
         ):
             raise RegenerateICError("IC requires the released FP32 rank-384 factors")
-        ordinary = set(patches) - {
-            name for name in patches if name.startswith(("time_embedder.", "hyperflow_endpoint."))
-        }
-        if ordinary != set(ic):
-            raise RegenerateICError("HyperFlow and IC must cover the same transformer projections")
+        patches = _read_hyperflow(root / IC_HYPERFLOW_FILE, ic)
+        sharp = _read_sharp(root / IC_SHARP_FILE, ic, num_blocks)
         return cls(
             source=root,
             fusion=MiniMaxH3WeightFusion(source=root / IC_LORA_FILE, patches=ic, head_dim=head_dim),
             hyperflow=MiniMaxH3WeightFusion(source=root / IC_HYPERFLOW_FILE, patches=patches, head_dim=head_dim),
             sharp=MiniMaxH3WeightFusion(source=root / IC_SHARP_FILE, patches=sharp, head_dim=head_dim),
-            gate=gate,
         )
 
     def install(self, model) -> None:
@@ -205,15 +175,21 @@ class MiniMaxH3RegenerateICAdapter:
 
         device = next(model.time_embedder.parameters()).device
         model.hyperflow_endpoint = MiniMaxH3TimeEmbedder(model.arch, prefix="hyperflow_endpoint").to(device)
-        model.hyperflow_gate = self.gate
+        model.hyperflow_gate = IC_GATE
         model._mark_missing_params_required()
 
-    def apply(self, weights):
+    @staticmethod
+    def _with_endpoint(weights):
+        """Start both time embedders from the original base weights and biases."""
         for name, value in weights:
             if name.startswith("time_embedder."):
-                endpoint = name.replace("time_embedder.", "hyperflow_endpoint.", 1)
-                yield endpoint, self.hyperflow.fuse(endpoint, value)
-            yield name, self.fusion.fuse(name, self.sharp.fuse(name, self.hyperflow.fuse(name, value)))
+                yield name.replace("time_embedder.", "hyperflow_endpoint.", 1), value
+            yield name, value
+
+    def apply(self, weights):
+        """Round back to the checkpoint dtype after each adapter, in release order."""
+        stream = self.hyperflow.apply(self._with_endpoint(weights))
+        return self.fusion.apply(self.sharp.apply(stream))
 
     def validate_fully_applied(self, loaded=None) -> None:
         required = {
@@ -244,8 +220,6 @@ class MiniMaxH3RegenerateICAdapter:
         if any(getattr(sampling, key, None) not in (None, 1.0) for key in ("guidance_scale", "true_cfg_scale")):
             raise OmniClientError("IC requires CFG 1")
         steps = sampling.num_inference_steps if sampling.num_inference_steps is not None else 3
-        if type(steps) is not int:
-            raise OmniClientError("IC step count must be an integer")
         ic_schedule(steps)
         extra = sampling.extra_args or {}
         for key, expected in (("flow_shift", 12.0), ("sampler", "euler")):
@@ -254,9 +228,6 @@ class MiniMaxH3RegenerateICAdapter:
         if extra.get("latent_refine") not in (None, False):
             raise OmniClientError("IC selects its own refinement schedule")
         return steps
-
-    def schedule(self, steps: int) -> DMD2SigmaSchedule:
-        return ic_schedule(steps)
 
     def silence_rows(self, *, num_frames: int, audio_t: int) -> torch.Tensor:
         from ..minimax_h3.packed_tokens import minimax_h3_pack_audio_latent

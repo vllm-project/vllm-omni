@@ -135,9 +135,9 @@ def resolve_native_diffusion_model_class(model_name: str) -> str | None:
     """Resolve native checkpoints whose root has no HF or Diffusers config that names their pipeline."""
     from vllm_omni.diffusion.models.depth_anything_3.checkpoints import resolve_variant
     from vllm_omni.diffusion.models.kyutai_aura.config import resolve_kyutai_aura_config, unsupported_kyutai_aura
+    from vllm_omni.diffusion.models.regenerate_ic.config import is_regenerate_ic_model
     from vllm_omni.diffusion.models.sam3d_body.checkpoints import is_sam3d_body_checkpoint
     from vllm_omni.diffusion.models.video_depth_anything.checkpoints import resolve_checkpoint
-    from vllm_omni.model_extras.regenerate_ic import is_regenerate_ic_model
 
     if is_regenerate_ic_model(model_name):
         return "RegenerateH3Pipeline"
