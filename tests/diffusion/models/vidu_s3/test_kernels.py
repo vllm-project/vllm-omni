@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from itertools import accumulate
-from unittest.mock import patch
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -31,9 +31,19 @@ def device(request: pytest.FixtureRequest) -> torch.device:
 
 
 @pytest.mark.parametrize(("rows", "groups", "group_size"), [(17, 3, 64), (5, 9, 128), (1, 1, 128)])
-@_shared_devices
-def test_vidu_int8_group_scales(device: torch.device, rows: int, groups: int, group_size: int) -> None:
+@pytest.mark.parametrize("device", [_ASCEND, _A5, _CUDA], indirect=True)
+def test_vidu_int8_group_scales(
+    device: torch.device, rows: int, groups: int, group_size: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear
+    from vllm_omni.platforms.npu import is_a5
+
+    if is_a5(device):
+        import torch_npu
+        from vllm.triton_utils import HAS_TRITON, triton
+
+        if HAS_TRITON and "ascend" in triton.backends.backends:
+            monkeypatch.setattr(torch_npu, "npu_quant_matmul", Mock(side_effect=AssertionError("unexpected fallback")))
 
     generator = torch.Generator().manual_seed(9)
     columns = 128
@@ -48,37 +58,6 @@ def test_vidu_int8_group_scales(device: torch.device, rows: int, groups: int, gr
 
     actual = int8_linear(x.to(device), weights.to(device), scales.to(device)).cpu()
     torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.008)
-
-
-@pytest.mark.parametrize("device", [_A5], indirect=True)
-def test_vidu_npu_triton_int8_mlp(device: torch.device) -> None:
-    import torch_npu
-
-    from vllm_omni.diffusion.models.vidu_s3.layers import GatedMLP
-    from vllm_omni.platforms.npu.models import vidu_s3
-
-    if not torch.npu.get_device_name(device).startswith("Ascend950"):
-        pytest.skip("Requires Ascend 950")
-    if not vidu_s3.HAS_TRITON or "ascend" not in vidu_s3.triton.backends.backends:
-        pytest.skip("Requires Triton-Ascend")
-
-    generator = torch.Generator().manual_seed(42)
-    mlp = GatedMLP(384, 192, quantized=True)
-    for layer in (mlp.linear_fc1, mlp.linear_fc2):
-        layer.weight.random_(-127, 128, generator=generator)
-        layer.weight_scale.uniform_(0.0001, 0.001, generator=generator)
-    mlp.to(device)
-    x = torch.randn(1, 17, 384, dtype=torch.bfloat16, generator=generator).to(device)
-    with patch.object(vidu_s3, "_HAS_TRITON_ASCEND", False):
-        expected = mlp(x)
-    with (
-        patch.object(torch_npu, "npu_quant_matmul", side_effect=AssertionError("unexpected tiled fallback")),
-        patch.object(vidu_s3, "_quantize_int8", wraps=vidu_s3._quantize_int8) as quantize,
-    ):
-        actual = mlp(x)
-    assert quantize.call_count == 2
-    torch.testing.assert_close(actual.cpu(), expected.cpu(), atol=0.02, rtol=0.008)
-    assert mlp(x[:, :0]).shape == (1, 0, 384)
 
 
 @_shared_devices
@@ -473,7 +452,7 @@ def test_vidu_fused_norm_rotary_variants(device: torch.device) -> None:
 
 
 @pytest.mark.parametrize(("rows", "groups", "group_size"), [(17, 3, 64), (5, 4, 128)])
-@_shared_devices
+@pytest.mark.parametrize("device", [_ASCEND, _A5, _CUDA], indirect=True)
 def test_vidu_swiglu_int8_linear(device: torch.device, rows: int, groups: int, group_size: int) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear, swiglu_int8_linear
 

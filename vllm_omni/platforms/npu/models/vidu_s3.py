@@ -18,6 +18,8 @@ from torch import Tensor, nn
 from vllm.logger import init_logger
 from vllm.triton_utils import HAS_TRITON, triton
 
+from vllm_omni.platforms.npu import is_a5
+
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import ExpertRouting
 
@@ -92,11 +94,7 @@ def groupwise_int8_linear(
     quantized = _quantize_int8(rows, row_scales)
     del rows
 
-    if (
-        _HAS_TRITON_ASCEND
-        and group_width in (64, 128)
-        and torch.npu.get_device_name(flat.device).startswith("Ascend950")
-    ):
+    if _HAS_TRITON_ASCEND and group_width in (64, 128) and is_a5(flat.device):
         from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import _grouped_matmul
 
         output = flat.new_empty((m, n))
