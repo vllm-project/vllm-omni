@@ -86,9 +86,9 @@ The `__cfg_text` and think-mode `__cfg_img` companions that carry the source ima
 inherit it. Each companion is a separate request whose stream starts at the
 same seed, so all CFG branches are built from the same latent.
 
-The single-stage pipeline (`bagel_single_stage.yaml`) does not use this runner
-path. It seeds the global RNG with the request seed before the source-image VAE
-encode, and again before the initial noise as before.
+This covers the two-stage deployment (`bagel.yaml`). The single-stage pipeline
+(`bagel_single_stage.yaml`) encodes the source image in the DiT worker and does not
+use this runner path.
 
 ## Separate DiT questions
 

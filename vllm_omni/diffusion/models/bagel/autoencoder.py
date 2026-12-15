@@ -1,7 +1,6 @@
 # Copyright (c) 2024 Black Forest Labs.
 # Copyright (c) 2025 Bytedance Ltd. and/or its affiliates.
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 #
 # This file has been modified by ByteDance Ltd. and/or its affiliates. on 2025-05-20.
 #
@@ -288,15 +287,11 @@ class DiagonalGaussian(nn.Module):
         self.sample = sample
         self.chunk_dim = chunk_dim
 
-    def forward(self, z: Tensor, generator: torch.Generator | None = None) -> Tensor:
+    def forward(self, z: Tensor) -> Tensor:
         mean, logvar = torch.chunk(z, 2, dim=self.chunk_dim)
         if self.sample:
             std = torch.exp(0.5 * logvar)
-            if generator is None:
-                noise = torch.randn_like(mean)
-            else:
-                noise = torch.randn(mean.shape, generator=generator, dtype=mean.dtype, device=mean.device)
-            return mean + std * noise
+            return mean + std * torch.randn_like(mean)
         else:
             return mean
 

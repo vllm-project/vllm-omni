@@ -53,12 +53,11 @@ def frame_prompt(prompt: dict[str, Any] | str, sampling_params_list: Any) -> dic
     return framed
 
 
-def _with_source_image(companion: dict[str, Any], prompt: dict[str, Any], mm_data: Any) -> dict[str, Any]:
+def _with_source_image(companion: dict[str, Any], prompt: dict[str, Any], mm_data: Any) -> None:
     companion["multi_modal_data"] = mm_data
     seed = (prompt.get("mm_processor_kwargs") or {}).get("vae_generator_seed")
     if seed is not None:
         companion["mm_processor_kwargs"] = {"vae_generator_seed": seed}
-    return companion
 
 
 @dataclass

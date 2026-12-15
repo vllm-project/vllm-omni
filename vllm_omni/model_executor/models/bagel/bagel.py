@@ -452,11 +452,15 @@ class VAEEncoder(nn.Module):
         self.scale_factor = params.scale_factor
         self.shift_factor = params.shift_factor
 
-    def encode(self, x: torch.Tensor, generator: torch.Generator | None = None) -> torch.Tensor:
-        return self.sample_latent(self.encoder(x), generator=generator)
+    def encode(self, x: torch.Tensor) -> torch.Tensor:
+        z = self.reg(self.encoder(x))
+        z = self.scale_factor * (z - self.shift_factor)
+        return z
 
-    def sample_latent(self, moments: torch.Tensor, generator: torch.Generator | None = None) -> torch.Tensor:
-        z = self.reg(moments, generator=generator)
+    def sample_latent(self, moments: torch.Tensor, generator: torch.Generator) -> torch.Tensor:
+        mean, logvar = moments.chunk(2, dim=self.reg.chunk_dim)
+        noise = torch.randn(mean.shape, generator=generator, dtype=mean.dtype, device=mean.device)
+        z = mean + torch.exp(0.5 * logvar) * noise
         return self.scale_factor * (z - self.shift_factor)
 
 
