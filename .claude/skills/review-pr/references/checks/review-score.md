@@ -27,11 +27,19 @@ review verdict rules independently of the score.
   independent verification without blaming the author. Links, hashes, summary
   metrics and green CI cannot substitute for inspection. Use `unverified` for
   unknown applicability or status, yielding provisional zero on this dimension.
+- Verify the claims themselves separately from artifact access. If some claims
+  remain unverified, cap claim evidence at 7/10 (`--unverified-claims some`).
+  If none of the applicable claims could be verified, use
+  `--unverified-claims all` and mark the total provisional. Hard zeros still
+  apply. With several artifact gaps report each and select `missing` before
+  `wrong_run` before `inaccessible`.
 - Rate simplicity on structure, reuse and ownership. Never reward line deletion
-  alone. A redundant ordinary comment costs at most one point across the entire
-  PR after rounding, and only if simplicity has a positive rating. Cite the
-  path and explain the redundancy. Do not also lower the structural rating
-  for it. Exempt useful explanations of intent, contracts
+  alone. Deduct one point after rounding only for redundant ordinary comments
+  added or rewritten in changed code, tests, scripts or configuration. Exclude
+  unchanged lines and prose files such as Markdown, reStructuredText and plain
+  text. Cite `path:line`, quote the added line and explain why it is redundant.
+  Deduct once per PR only when simplicity is positive. Keep the structural
+  rating independent. Exempt useful explanations of intent, contracts
   and edge cases, docstrings, license headers, shebangs and tool directives.
 
 ## Rating and delivery
@@ -51,7 +59,8 @@ Classify the strongest supported gap once, in one primary dimension.
 Never interpolate ratings or count suggestions. Optional P3 advice alone
 cannot lower a rating. Group supporting tests and docs with their goal.
 For correctness cite a reachable input, path and consequence. Put unavailable
-CI logs and uninspected dependencies under validation alone. A low total
+ordinary CI logs and uninspected dependencies under validation alone.
+A CI log serving as a required claim record follows the artifact rule. A low total
 without blockers needs an explanation of the evidence gaps and how to close
 them. Never invent a defect to justify a score.
 
@@ -70,10 +79,11 @@ nearest integer, with halves up. Apply the comment deduction once and floor
 the result at zero. For example, all tens except validation at 8 with all
 dimensions applicable yield 95 before any comment deduction.
 
-Report the frozen base and head, total, dimension ratings, evidence sources
-and highest-priority remaining action. Mark incomplete assessments provisional,
-identify unassessed dimensions and count them as zero until verified. If no
-weight applies, report provisional zero and explain the missing assessment.
+Report V2, frozen base and head, total, applicable weight, ratings with
+evidence sources, comment deduction and highest-priority action. Mark an
+incomplete assessment or stale snapshot (`--stale`) provisional and explain
+why. Count unassessed dimensions as zero with their full weights. When all
+dimensions are `N/A`, report provisional zero and explain why none apply.
 A provisional score cannot satisfy the independent pre-submission score gate.
 Do not present a stale snapshot as a review of the latest head. Follow the
 normal review authorization and delivery rules.
@@ -89,8 +99,7 @@ when scope is uncertain or risk crosses component boundaries.
 
 For each substantive suggestion, identify its dimension, location and how to
 verify resolution. Recheck affected suggestions first. Reassess changed evidence
-before consulting the old total. A resolved
-defect, new test or newly readable artifact can raise its dimension even on
+before consulting the old total. A resolved defect, new test or newly readable artifact can raise its dimension even on
 the same head. Recompute applicability and the denominator when claims change.
 Before removing a claim or restoring credit, check the actual scope and
 inspect the newly available evidence. A reworded explanation alone is

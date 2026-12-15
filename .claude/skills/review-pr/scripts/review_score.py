@@ -10,7 +10,14 @@ POINTS = {"supported": 10, "minor_limit": 8, "bounded_gap": 7, "material_gap": 3
 ARTIFACTS = ("not_applicable", "verified", "missing", "inaccessible", "wrong_run", "unverified")
 
 
-def score(levels: dict[str, str], artifact: str, redundant_comment: bool = False) -> dict:
+def score(
+    levels: dict[str, str],
+    artifact: str,
+    redundant_comment: bool = False,
+    *,
+    unverified_claims: str = "none",
+    stale: bool = False,
+) -> dict:
     """Apply the artifact rule before rounding and deduct at most one comment point.
 
     >>> levels = dict.fromkeys(WEIGHTS, "supported")
@@ -20,6 +27,17 @@ def score(levels: dict[str, str], artifact: str, redundant_comment: bool = False
     100
     >>> score(levels, "not_applicable")["provisional"]
     True
+    >>> score(levels, "verified", unverified_claims="some")["total"]
+    94
+    >>> score(levels, "verified", unverified_claims="all")["provisional"]
+    True
+    >>> score(levels, "wrong_run", unverified_claims="some")["total"]
+    80
+    >>> score(levels, "verified", stale=True)["provisional"]
+    True
+    >>> incomplete = score({**levels, "claim_evidence": "unassessed"}, "missing")
+    >>> incomplete["total"], incomplete["provisional"]
+    (80, True)
     >>> levels.update(claim_evidence="N/A", validation="minor_limit")
     >>> score(levels, "not_applicable", redundant_comment=True)["total"]
     93
@@ -27,25 +45,38 @@ def score(levels: dict[str, str], artifact: str, redundant_comment: bool = False
     True
     """
     ratings = {}
-    provisional = False
+    provisional = stale or unverified_claims == "all" or "unassessed" in levels.values()
     for name in WEIGHTS:
         level = levels[name]
         if name == "claim_evidence":
             if artifact in ("missing", "inaccessible", "wrong_run"):
                 level = "unsupported"
-            elif artifact == "unverified" or (artifact == "not_applicable") != (level == "N/A"):
+            elif (
+                artifact == "unverified"
+                or (artifact == "not_applicable") != (level == "N/A")
+                or (level == "N/A" and unverified_claims != "none")
+            ):
                 level = "unassessed"
         if level == "unassessed":
             provisional = True
             level = "unsupported"
         ratings[name] = None if level == "N/A" else POINTS[level]
 
+    claim = ratings["claim_evidence"]
+    if claim is not None and unverified_claims != "none":
+        ratings["claim_evidence"] = min(claim, 7)
     weight = sum(w for name, w in WEIGHTS.items() if ratings[name] is not None)
     points = sum(w * (ratings[name] or 0) for name, w in WEIGHTS.items())
     total = (20 * points + weight) // (2 * weight) if weight else 0
-    if redundant_comment and ratings["simplicity"] and total:
-        total -= 1
-    return {"ratings": ratings, "total": total, "provisional": provisional or not weight}
+    penalty = int(bool(redundant_comment and ratings["simplicity"] and total))
+    return {
+        "score_version": 2,
+        "ratings": {k: "N/A" if v is None else v for k, v in ratings.items()},
+        "applicable_weight": weight,
+        "comment_penalty": penalty,
+        "total": total - penalty,
+        "provisional": provisional or not weight,
+    }
 
 
 def main() -> None:
@@ -54,9 +85,18 @@ def main() -> None:
         parser.add_argument(name, choices=(*POINTS, "N/A", "unassessed"))
     parser.add_argument("--artifact", required=True, choices=ARTIFACTS)
     parser.add_argument("--redundant-comment", action="store_true")
+    parser.add_argument("--unverified-claims", choices=("none", "some", "all"), default="none")
+    parser.add_argument("--stale", action="store_true")
     args = parser.parse_args()
     levels = {name: getattr(args, name) for name in WEIGHTS}
-    print(json.dumps(score(levels, args.artifact, args.redundant_comment)))
+    result = score(
+        levels,
+        args.artifact,
+        args.redundant_comment,
+        unverified_claims=args.unverified_claims,
+        stale=args.stale,
+    )
+    print(json.dumps(result))
 
 
 if __name__ == "__main__":

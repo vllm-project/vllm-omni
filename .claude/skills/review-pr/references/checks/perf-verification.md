@@ -72,8 +72,8 @@ representative cases, and list untested combinations.
 
 Give the reviewer access to the actual artifacts through attachments or stable
 links. Open the media or response and confirm its run identity. Hashes, metric
-summaries, and screenshots can supplement the required files. A missing or
-inaccessible required artifact triggers the zero-score rule in
+summaries, and screenshots can supplement the required files. A required artifact that is missing,
+inaccessible or tied to the wrong run or revision triggers the zero-score rule in
 [review-score.md](review-score.md#hard-scoring-requirements).
 
 ## E2e stage-attribution table
