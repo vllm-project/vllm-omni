@@ -11,6 +11,7 @@ from vllm.logger import init_logger
 from vllm.utils import random_uuid
 
 from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin
+from vllm_omni.entrypoints.openai.generation_jobs import MediaJobContext
 from vllm_omni.entrypoints.openai.protocol.audio import (
     AudioResponse,
     CreateAudio,
@@ -44,10 +45,27 @@ class OmniOpenAIServingAudioGenerate(OpenAIServing, AudioMixin):
     def _is_stable_audio_model(self) -> bool:
         return self.engine_client.model_type == "StableAudioPipeline"
 
+    def validate_generation_params(self, request: OpenAICreateAudioGenerateRequest) -> None:
+        if not request.extra_params:
+            return
+        explicit: set[str] = set()
+        if request.audio_length is not None:
+            explicit.update(("audio_length", "audio_start_in_s", "audio_end_in_s"))
+        if request.num_frames is not None:
+            explicit.add("num_frames")
+        conflicts = request.extra_params.keys() & explicit
+        if conflicts:
+            raise ValueError(f"Audio parameters were provided more than once: {', '.join(sorted(conflicts))}")
+        unsupported = request.extra_params.keys() - get_extra_body_params(self.engine_client.model_type)
+        if unsupported:
+            raise ValueError(f"Unsupported model-specific audio parameters: {', '.join(sorted(unsupported))}")
+
     async def create_audio_generate(
         self,
         request: OpenAICreateAudioGenerateRequest,
         raw_request: Request | None = None,
+        *,
+        job_context: MediaJobContext | None = None,
     ):
         """
         Generate audio using diffusion-based models (e.g. Stable Audio).
@@ -64,9 +82,10 @@ class OmniOpenAIServingAudioGenerate(OpenAIServing, AudioMixin):
         if self.engine_client.errored:
             raise self.engine_client.dead_error
 
-        request_id = f"audiogen-{random_uuid()}"
+        request_id = job_context.job_id if job_context is not None else f"audiogen-{random_uuid()}"
 
         try:
+            self.validate_generation_params(request)
             default_sr = 44100  # Default sample rate for Stable Audio
 
             # Build prompt for diffusion audio generation
@@ -111,19 +130,14 @@ class OmniOpenAIServingAudioGenerate(OpenAIServing, AudioMixin):
             if request.num_frames is not None:
                 audio_extra_args["num_frames"] = request.num_frames
             if request.extra_params:
-                conflicts = request.extra_params.keys() & audio_extra_args.keys()
-                if conflicts:
-                    names = ", ".join(sorted(conflicts))
-                    raise ValueError(f"Audio parameters were provided more than once: {names}")
-                registered = get_extra_body_params(self.engine_client.model_type)
-                unsupported = request.extra_params.keys() - registered
-                if unsupported:
-                    names = ", ".join(sorted(unsupported))
-                    raise ValueError(f"Unsupported model-specific audio parameters: {names}")
                 audio_extra_args.update(request.extra_params)
             sampling_params_list[0].extra_args = {**sampling_params_list[0].extra_args, **audio_extra_args}
             if request.frame_rate is not None:
                 sampling_params_list[0].frame_rate = request.frame_rate
+
+            if job_context is not None:
+                sampling_params_list[0].emit_request_lifecycle = True
+                await job_context.set_request_id(request_id)
 
             logger.info("Audio generation request %s", request_id)
             _rl = getattr(self, "request_logger", None)
@@ -144,6 +158,8 @@ class OmniOpenAIServingAudioGenerate(OpenAIServing, AudioMixin):
 
             final_output: OmniRequestOutput | None = None
             async for res in generator:
+                if job_context is not None and await job_context.consume_lifecycle(res):
+                    continue
                 final_output = res
 
             if final_output is None:
@@ -190,9 +206,13 @@ class OmniOpenAIServingAudioGenerate(OpenAIServing, AudioMixin):
             return Response(content=audio_response.audio_data, media_type=audio_response.media_type)
 
         except asyncio.CancelledError:
+            if job_context is not None:
+                raise
             return self.create_error_response("Client disconnected")
         except ValueError as e:
             return self.create_error_response(e)
         except Exception as e:
+            if job_context is not None:
+                raise
             logger.exception("Audio generation failed: %s", e)
             return self.create_error_response(f"Audio generation failed: {e}")

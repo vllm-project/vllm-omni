@@ -95,7 +95,7 @@ def test_app(monkeypatch):
 
     original_fn = server.create_audio_generate
     sig = signature(original_fn)
-    new_params = [p for name, p in sig.parameters.items() if name != "raw_request"]
+    new_params = [p for name, p in sig.parameters.items() if name not in {"raw_request", "job_context"}]
     new_sig = Signature(parameters=new_params, return_annotation=sig.return_annotation)
 
     async def patched_create_audio_generate(*args, **kwargs):
@@ -735,3 +735,148 @@ def test_audio_generation_inherits_engine_defaults(explicit: bool) -> None:
         assert params.extra_args["stage_default"] == "keep"
         params.extra_args["stage_default"] = "mutated"
     assert defaults.extra_args == {"stage_default": "keep"}
+
+
+@pytest.fixture
+def audio_jobs_client(tmp_path, monkeypatch):
+    from vllm_omni.entrypoints.openai import generation_jobs, stores
+    from vllm_omni.entrypoints.openai.storage import LocalStorageManager
+    from vllm_omni.entrypoints.openai.stores import AsyncDictStore, TaskRegistry
+
+    store = AsyncDictStore()
+    monkeypatch.setattr(stores, "JOB_STORE", store)
+    monkeypatch.setattr(stores, "JOB_TASKS", TaskRegistry())
+    monkeypatch.setattr(generation_jobs, "STORAGE_MANAGER", LocalStorageManager(str(tmp_path)))
+    server = _make_server()
+    server.engine_client.abort = AsyncMock()
+    app = FastAPI()
+    app.include_router(api_server_module.router)
+    app.state.api_server_count = 1
+    app.state.openai_serving_audio_generate = server
+    app.state.engine_client = server.engine_client
+    app.state.openai_serving_models = SimpleNamespace(base_model_paths=[SimpleNamespace(name="test")])
+    with TestClient(app) as client:
+        yield client
+
+
+def test_audio_generate_jobs_http_flow(audio_jobs_client):
+    import io
+    import time
+    import wave
+
+    client = audio_jobs_client
+    base = "/v1/audio/generate/jobs"
+    submitted = client.post(base, json={"input": "rain", "response_format": "wav"})
+    assert submitted.status_code == 200
+    job_id = submitted.json()["id"]
+    assert submitted.json()["object"] == "audio"
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        result = client.get(f"{base}/{job_id}")
+        if result.json()["status"] in {"completed", "failed"}:
+            break
+        time.sleep(0.01)
+    assert result.json()["status"] == "completed", result.text
+    assert result.json()["file_name"] == f"{job_id}.wav"
+    generated = client.get(f"{base}/{job_id}/content")
+    assert generated.status_code == 200
+    with wave.open(io.BytesIO(generated.content)) as audio:
+        assert audio.getnframes() > 0
+    assert client.get(base).json()["data"][0]["id"] == job_id
+    assert client.get("/v1/audio/speech/jobs").json()["data"] == []
+    assert client.get(f"/v1/audio/speech/jobs/{job_id}").status_code == 404
+    assert client.delete(f"{base}/{job_id}").json() == {
+        "id": job_id,
+        "object": "audio.deleted",
+        "deleted": True,
+    }
+    assert client.get(f"{base}/{job_id}").status_code == 404
+    assert client.get(f"{base}/{job_id}/content").status_code == 404
+
+
+def test_audio_job_parameter_errors_do_not_register_jobs(audio_jobs_client):
+    base = "/v1/audio/generate/jobs"
+    response = audio_jobs_client.post(
+        base,
+        json={
+            "input": "rain",
+            "audio_length": 1,
+            "extra_params": {"audio_length": 2},
+        },
+    )
+    assert response.status_code == 400
+    assert audio_jobs_client.get(base).json()["data"] == []
+
+
+@pytest.mark.asyncio
+async def test_audio_job_lifecycle_request_id_and_cancellation():
+    from vllm_omni.entrypoints.openai.generation_jobs import MediaJobContext
+
+    server = _make_server()
+    context = MediaJobContext("audio-test")
+    context.set_request_id = AsyncMock()
+    context.mark_started = AsyncMock()
+
+    async def generate(**kwargs):
+        assert kwargs["request_id"] == context.job_id
+        assert kwargs["sampling_params_list"][0].emit_request_lifecycle
+        yield SimpleNamespace(custom_output={"_diffusion_request_lifecycle": "started"})
+        raise asyncio.CancelledError
+
+    server.engine_client.generate = generate
+    with pytest.raises(asyncio.CancelledError):
+        await server.create_audio_generate(OpenAICreateAudioGenerateRequest(input="rain"), job_context=context)
+    context.set_request_id.assert_awaited_once_with("audio-test")
+    context.mark_started.assert_awaited_once()
+
+
+def test_deleting_running_audio_job_aborts_and_cancels(audio_jobs_client):
+    import threading
+
+    client = audio_jobs_client
+    handler = client.app.state.openai_serving_audio_generate
+    started = threading.Event()
+    cancelled = threading.Event()
+
+    async def generate(**kwargs):
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        yield  # Make this an async generator.
+
+    handler.engine_client.generate = generate
+    base = "/v1/audio/generate/jobs"
+    submitted = client.post(base, json={"input": "rain"})
+    job_id = submitted.json()["id"]
+    assert started.wait(2)
+    assert client.delete(f"{base}/{job_id}").status_code == 200
+    assert cancelled.is_set()
+    handler.engine_client.abort.assert_awaited_once_with(job_id, timeout=api_server_module.VIDEO_ABORT_TIMEOUT_S)
+    assert client.get(f"{base}/{job_id}").status_code == 404
+
+
+def test_audio_job_failure_retains_error_record(audio_jobs_client):
+    import time
+
+    client = audio_jobs_client
+
+    async def generate(**kwargs):
+        raise ValueError("Audio generation rejected")
+        yield
+
+    client.app.state.engine_client.generate = generate
+    base = "/v1/audio/generate/jobs"
+    job_id = client.post(base, json={"input": "rain"}).json()["id"]
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        response = client.get(f"{base}/{job_id}")
+        if response.json()["status"] == "failed":
+            break
+        time.sleep(0.01)
+    assert response.json()["status"] == "failed"
+    assert "Audio generation rejected" in response.json()["error"]["message"]
+    assert client.get(f"{base}/{job_id}/content").status_code == 422
+    assert client.delete(f"{base}/{job_id}").status_code == 200

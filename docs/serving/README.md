@@ -92,14 +92,17 @@ the default wrapper for every generation task.
 | ------ | ---------- | --------- | ---------- | --------- |
 | Conversation or multimodal understanding/generation | `POST /v1/chat/completions` | JSON | OpenAI-style JSON or SSE | [Chat Completions](chat_completions_api.md) |
 | Text-to-speech | `POST /v1/audio/speech` | JSON | Audio bytes or SSE | [Speech](speech_api.md) |
+| Text-to-speech (async) | `POST /v1/audio/speech/jobs` | JSON | Asynchronous job JSON | [Speech jobs](speech_api.md#asynchronous-jobs) |
+| General audio generation (async) | `POST /v1/audio/generate/jobs` | JSON | Asynchronous job JSON | [Audio jobs](audio_generate_api.md#asynchronous-jobs) |
 | Sound, music, or ambient audio generation | `POST /v1/audio/generate` | JSON | Audio bytes | [Audio Generation](audio_generate_api.md) |
 | Text-to-image | `POST /v1/images/generations` | JSON | Base64 JSON or an image file | [Image Generation](image_generation_api.md) |
+| Text-to-image (async) | `POST /v1/images/jobs` | JSON | Asynchronous job JSON | [Image jobs](image_generation_api.md#asynchronous-jobs) |
 | Image editing | `POST /v1/images/edits` | Multipart form | Base64 JSON or SSE | [Image Edit](image_edit_api.md) |
 | Promptable image segmentation | `POST /v1/images/segmentations` | Multipart form | Instance masks, boxes, scores (JSON) | [Image Segmentation](image_segmentation_api.md) |
 | Video concept segmentation and tracking | `POST /v1/videos/segmentations` | Multipart form | Per-frame tracked instance masks, boxes, scores (JSON); optional mask videos | [Video Segmentation](video_segmentation_api.md) |
 | Video depth estimation | `POST /v1/videos/depth` | Multipart form | Per-frame depth as a rendered MP4; optional raw float16 depth (NPZ); camera intrinsics and extrinsics from multi-view models | [Video Depth](video_depth_api.md) |
 | 3D human body estimation | `POST /v1/videos/bodies` | Multipart form | Per person and frame: 3D keypoints, camera-frame position, body rig parameters (JSON); optional meshes (NPZ) | [Video Bodies](video_bodies_api.md) |
-| Video generation (recommended) | `POST /v1/videos` | Multipart form | Asynchronous job JSON | [Videos](videos_api.md) |
+| Video generation (recommended) | `POST /v1/videos/jobs` | Multipart form | Asynchronous job JSON | [Videos](videos_api.md) |
 | Video generation (blocking) | `POST /v1/videos/sync` | Multipart form | Video bytes | [Videos](videos_api.md#synchronous-response) |
 
 `POST /v1/videos/sync` is intended for tests and simple scripts. Use the
@@ -172,7 +175,7 @@ media inputs, generation controls, and output capabilities vary by model.
 === "Video"
 
     ```bash
-    curl "$VLLM_OMNI_BASE_URL/v1/videos" \
+    curl "$VLLM_OMNI_BASE_URL/v1/videos/jobs" \
       -F "prompt=A cinematic tracking shot of a mountain lake at sunrise" \
       -F "size=1280x720" \
       -F "seconds=5"
@@ -181,8 +184,8 @@ media inputs, generation controls, and output capabilities vary by model.
     The response contains a video job `id`. Poll and download it with:
 
     ```bash
-    curl "$VLLM_OMNI_BASE_URL/v1/videos/<video_id>"
-    curl -L "$VLLM_OMNI_BASE_URL/v1/videos/<video_id>/content" --output video.mp4
+    curl "$VLLM_OMNI_BASE_URL/v1/videos/jobs/<job_id>"
+    curl -L "$VLLM_OMNI_BASE_URL/v1/videos/jobs/<job_id>/content" --output video.mp4
     ```
 
 ## Choose a Streaming or Realtime Endpoint
@@ -223,7 +226,7 @@ the other protocol.
 | Batched conversations | `POST /v1/chat/completions/batch` | [Batch requests](chat_completions_api.md#batch-requests) |
 | Batched speech | `POST /v1/audio/speech/batch` | [Batch speech generation](speech_api.md#batch-speech-generation) |
 | TTS voice management | `GET/POST /v1/audio/voices`, `DELETE /v1/audio/voices/{name}` | [Voices](speech_api.md#voices-endpoint) |
-| Video job lifecycle | `GET /v1/videos`, `GET/DELETE /v1/videos/{video_id}`, `GET /v1/videos/{video_id}/content` | [Video endpoints](videos_api.md#endpoints) |
+| Video job lifecycle | `GET /v1/videos/jobs`, `GET/DELETE /v1/videos/jobs/{job_id}`, `GET /v1/videos/jobs/{job_id}/content` | [Video endpoints](videos_api.md#endpoints) |
 | Release and restore stage memory | `POST /v1/omni/sleep`, `POST /v1/omni/wakeup` | [Sleep Mode](../features/sleep_mode.md) |
 | Run one stage per call (experimental) | `POST /v1/run` | [Independent Stage Execution](../features/independent_stage_execution.md) |
 

@@ -1,8 +1,6 @@
 # Videos API
 
-vLLM-Omni provides an OpenAI-compatible video generation API for diffusion
-video models. The API supports asynchronous video jobs through `/v1/videos` and
-a synchronous benchmark-oriented endpoint through `/v1/videos/sync`.
+vLLM-Omni provides an OpenAI-compatible video generation API for diffusion video models. The API supports asynchronous video jobs through `/v1/videos/jobs` and a synchronous benchmark-oriented endpoint through `/v1/videos/sync`.
 
 Each server instance runs a single model specified at startup with
 `vllm serve <model> --omni`.
@@ -18,7 +16,7 @@ vllm serve Wan-AI/Wan2.2-T2V-A14B-Diffusers --omni --port 8091
 ### Create a Video Job
 
 ```bash
-create_response=$(curl -s http://localhost:8091/v1/videos \
+create_response=$(curl -s http://localhost:8091/v1/videos/jobs \
   -F "prompt=A cinematic tracking shot of a mountain lake at sunrise" \
   -F "width=1280" \
   -F "height=720" \
@@ -32,8 +30,8 @@ video_id=$(echo "${create_response}" | jq -r '.id')
 ### Poll and Download
 
 ```bash
-curl -s "http://localhost:8091/v1/videos/${video_id}" | jq .
-curl -L "http://localhost:8091/v1/videos/${video_id}/content" -o output.mp4
+curl -s "http://localhost:8091/v1/videos/jobs/${video_id}" | jq .
+curl -L "http://localhost:8091/v1/videos/jobs/${video_id}/content" -o output.mp4
 ```
 
 ## API Reference
@@ -42,16 +40,18 @@ curl -L "http://localhost:8091/v1/videos/${video_id}/content" -o output.mp4
 
 | Endpoint | Method | Description |
 | ---------- | -------- | ------------- |
-| `/v1/videos` | `POST` | Create an asynchronous video generation job |
+| `/v1/videos/jobs` | `POST` | Create an asynchronous video generation job |
 | `/v1/videos/sync` | `POST` | Generate a video synchronously and return raw video bytes |
-| `/v1/videos/{video_id}` | `GET` | Retrieve job status and metadata |
-| `/v1/videos` | `GET` | List stored video jobs |
-| `/v1/videos/{video_id}/content` | `GET` | Download generated content; `variant=video` (default) returns the MP4, `variant=lidar` returns a job's numeric LiDAR file when its record carries a `lidar` descriptor |
-| `/v1/videos/{video_id}` | `DELETE` | Delete a video job and stored output |
+| `/v1/videos/jobs/{job_id}` | `GET` | Retrieve job status and metadata |
+| `/v1/videos/jobs` | `GET` | List stored video jobs |
+| `/v1/videos/jobs/{job_id}/content` | `GET` | Download generated content; `variant=video` (default) returns the MP4, `variant=lidar` returns a job's numeric LiDAR file when its record carries a `lidar` descriptor |
+| `/v1/videos/jobs/{job_id}` | `DELETE` | Delete a video job and stored output |
+
+The previous `/v1/videos`, `/v1/videos/{video_id}`, and `/v1/videos/{video_id}/content` routes remain supported as compatibility aliases. New and old routes access the same jobs and share their handlers. New routes use the path parameter `job_id`; compatibility routes retain `video_id`. Both refer to the response's `id` field.
 
 ### Request Parameters
 
-`POST /v1/videos` and `POST /v1/videos/sync` accept `multipart/form-data`.
+`POST /v1/videos/jobs` and `POST /v1/videos/sync` accept `multipart/form-data`.
 
 #### OpenAI-style fields
 
@@ -105,7 +105,7 @@ curl -L "http://localhost:8091/v1/videos/${video_id}/content" -o output.mp4
 
 ### Create Response
 
-`POST /v1/videos` returns a job record:
+`POST /v1/videos/jobs` returns a job record:
 
 ```json
 {
@@ -115,29 +115,13 @@ curl -L "http://localhost:8091/v1/videos/${video_id}/content" -o output.mp4
 }
 ```
 
-The final content is available from `/v1/videos/{video_id}/content` after the
-job status becomes `completed`.
+The final content is available from `/v1/videos/jobs/{job_id}/content` after the job status becomes `completed`.
 
 `queued` means the request is still waiting for diffusion scheduler admission.
 The status changes to `in_progress` when the scheduler first selects the
 request for execution.
 
-`DELETE /v1/videos/{video_id}` issues a bounded engine abort
-(`VLLM_OMNI_ABORT_TIMEOUT`, default 2s), then cancels the frontend
-task. Cancellation cleanup is also bounded and best-effort: it confirms
-the abort was submitted. In request execution mode, MiniMax-H3 checks
-cancellation at model boundaries,
-including before and after input preparation, after each denoising step, and
-before decode, and skips the remaining generation when cancelled. Input
-preparation or decoding already in progress may finish before the next boundary.
-Successful steps do not force device synchronization for cancellation.
-Parallel ranks agree before stopping; independent requests sharing a distributed
-AllGather offload wave can stop that wave early only when all its requests are
-cancelled, so a cancelled request cannot strand its live peers in a collective.
-In step execution mode, cancellation is handled by the scheduler between steps;
-the request-mode component-boundary checks do not apply within an active step.
-Other pipelines may still drain their current request batch.
-The job is then re-read so a completed save is not orphaned.
+`DELETE /v1/videos/jobs/{job_id}` issues a bounded engine abort (`VLLM_OMNI_ABORT_TIMEOUT`, default 2s), then cancels the frontend task. Cancellation cleanup is also bounded and best-effort: it confirms the abort was submitted. In request execution mode, MiniMax-H3 checks cancellation at model boundaries, including before and after input preparation, after each denoising step, and before decode, and skips the remaining generation when cancelled. Input preparation or decoding already in progress may finish before the next boundary. Successful steps do not force device synchronization for cancellation. Parallel ranks agree before stopping; independent requests sharing a distributed AllGather offload wave can stop that wave early only when all its requests are cancelled, so a cancelled request cannot strand its live peers in a collective. In step execution mode, cancellation is handled by the scheduler between steps; the request-mode component-boundary checks do not apply within an active step. Other pipelines may still drain their current request batch. The job is then re-read so a completed save is not orphaned.
 
 ### Synchronous Response
 
@@ -151,18 +135,14 @@ Set `VLLM_OMNI_SERVER_STORAGE__FILE_TTL` to enable expiration of locally stored
 videos. `VLLM_OMNI_SERVER_STORAGE__TTL_SWEEP_INTERVAL` controls how often expired
 files are swept (default: 300 seconds).
 
-When a sweep successfully deletes a video file, it also removes the matching
-job record. The job then disappears from `GET /v1/videos`, and both its metadata
-and content endpoints return 404. A record may remain visible between its
-`expires_at` timestamp and the next sweep. If file deletion fails, its metadata
-is retained and deletion is retried on a later sweep.
+When a sweep successfully deletes a video file, it also removes the matching job record. The job then disappears from `GET /v1/videos/jobs`, and both its metadata and content endpoints return 404. A record may remain visible between its `expires_at` timestamp and the next sweep. If file deletion fails, its metadata is retained and deletion is retried on a later sweep.
 
 ## Examples
 
 ### Image-to-Video
 
 ```bash
-curl -s http://localhost:8091/v1/videos \
+curl -s http://localhost:8091/v1/videos/jobs \
   -F "prompt=animate this image with subtle camera movement" \
   -F "input_reference=@input.png" \
   -F "width=1280" \
@@ -177,7 +157,7 @@ For models that support video conditioning, upload the reference video with
 `input_reference`:
 
 ```bash
-curl -s http://localhost:8091/v1/videos \
+curl -s http://localhost:8091/v1/videos/jobs \
   -F "prompt=continue this motion with consistent subjects and lighting" \
   -F "input_reference=@input.mp4;type=video/mp4" \
   -F "width=1280" \
@@ -191,7 +171,7 @@ through `video_reference`. Do not send `video_reference` together with
 `input_reference` or `image_reference`.
 
 ```bash
-curl -s http://localhost:8091/v1/videos \
+curl -s http://localhost:8091/v1/videos/jobs \
   -F "prompt=continue this motion with consistent subjects and lighting" \
   -F 'video_reference={"video_url":"https://example.com/input.mp4"}' \
   -F "width=1280" \
@@ -292,7 +272,7 @@ latent-mask editing and continuation are rejected with control.
 Use the original MiniMax H3 Fun ControlNet Union checkpoint. The checkpoint
 is loaded at startup; requests cannot select or download weights.
 
-Both `POST /v1/videos` and `POST /v1/videos/sync` accept these multipart fields:
+Both `POST /v1/videos/jobs` and `POST /v1/videos/sync` accept these multipart fields:
 
 | Field | Meaning |
 | --- | --- |
@@ -529,11 +509,11 @@ without `continue_from`:
   clip: frame 0 is its first new frame, and negative indices count from its end.
 
 ```bash
-first=$(curl -s http://localhost:8091/v1/videos \
+first=$(curl -s http://localhost:8091/v1/videos/jobs \
   -F 'prompt=A lighthouse keeper climbs the stairs at dusk.' \
   -F 'input_reference=@keeper.png;type=image/png' -F 'num_frames=124' | jq -r .id)
 # ...poll until completed...
-curl -s http://localhost:8091/v1/videos \
+curl -s http://localhost:8091/v1/videos/jobs \
   -F 'prompt=At the top, the keeper lights the lamp and the beam sweeps the sea.' \
   -F 'num_frames=124' \
   -F "extra_params={\"continue_from\":\"$first\"}"
@@ -633,7 +613,7 @@ an image reference and an audio reference. The `audio_reference` field accepts a
 JSON string with `audio_url` pointing to an HTTP(s) URL or base64 data URL.
 
 ```bash
-curl -s http://localhost:8091/v1/videos \
+curl -s http://localhost:8091/v1/videos/jobs \
   -F "prompt=A person singing" \
   -F 'image_reference={"image_url": "https://example.com/face.png"}' \
   -F 'audio_reference={"audio_url": "https://example.com/speech.mp3"}' \

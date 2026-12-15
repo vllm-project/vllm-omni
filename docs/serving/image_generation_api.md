@@ -165,6 +165,40 @@ Content-Type: application/json
 }
 ```
 
+## Asynchronous Jobs
+
+Use `POST /v1/images/jobs` to submit generation and receive an `id` with `status: queued` immediately. It accepts the same [generation parameters](#request-parameters) as the synchronous endpoint. `response_format` follows the synchronous API: the default `b64_json` saves a JSON response with one Base64 image per entry in `data`; `file` saves one image file, or a ZIP containing every generated image when there are multiple outputs. `output_format` selects the image encoding in either mode.
+
+```bash
+curl http://localhost:8000/v1/images/jobs \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"A small robot reading beside a window","n":2,"response_format":"file"}'
+
+curl http://localhost:8000/v1/images/jobs/IMAGE_ID
+curl -L http://localhost:8000/v1/images/jobs/IMAGE_ID/content -o images.zip
+```
+
+To receive the synchronous API's JSON structure for multiple images, omit `response_format` or set it to `b64_json`:
+
+```bash
+curl http://localhost:8000/v1/images/jobs \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"A small robot reading beside a window","n":2,"response_format":"b64_json"}'
+
+# After polling IMAGE_ID until completed:
+curl -L http://localhost:8000/v1/images/jobs/IMAGE_ID/content -o images.json
+jq -r '.data[0].b64_json' images.json | base64 -d > image_0.png
+jq -r '.data[1].b64_json' images.json | base64 -d > image_1.png
+```
+
+JSON results download as `application/json` with a `.json` filename. Status queries and job lists contain only metadata, never the Base64 payload. JSON outputs use the same storage, deletion, cancellation cleanup, and TTL as image files and ZIPs.
+
+Poll until `status` is `completed` before downloading. Status values follow the video API: `queued`, `in_progress`, `completed`, and `failed`. Diffusion scheduler admission changes a job to `in_progress`. Image pipelines without a diffusion admission event mark the serving-to-generation handoff instead. `progress` is best effort and is set to 100 after the file has been saved; intermediate percentages are unavailable. A failed status query returns the stored error's HTTP status with the job record. Downloading an unfinished or missing job returns 404; downloading a failed job returns 422.
+
+`GET /v1/images/jobs` lists jobs with the video's `after`, `limit`, and `order` pagination. `DELETE /v1/images/jobs/IMAGE_ID` aborts active generation and removes the record and output. Cancellation still pending after the bounded wait returns 409 and can be retried.
+
+Jobs continue after the submitting client disconnects. Like video jobs, metadata and task handles are process-local, so these routes require a single API process. Restarting the server loses the records; old IDs return 404 even if output files remain. The existing `VLLM_OMNI_SERVER_STORAGE__PATH`, `FILE_TTL`, and `TTL_SWEEP_INTERVAL` storage settings also apply to image outputs. Successful expiration removes the file and its task record.
+
 ## Examples
 
 ### Multiple Images

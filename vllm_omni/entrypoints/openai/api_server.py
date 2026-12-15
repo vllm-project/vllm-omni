@@ -18,18 +18,19 @@ import random
 import signal
 import socket
 import time
+import uuid
 from argparse import Namespace
 from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager
 from http import HTTPStatus
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
 import torch
 import uvloop
 import vllm.envs as envs
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, WebSocket
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from PIL import Image
 from starlette.datastructures import State
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -113,6 +114,7 @@ from vllm_omni.entrypoints.duplex.warmup import (
 )
 from vllm_omni.entrypoints.duplex_omni import DuplexOmni
 from vllm_omni.entrypoints.openai import app_state as openai_app_state
+from vllm_omni.entrypoints.openai import stores
 from vllm_omni.entrypoints.openai.app_state import (
     ENDPOINT_LOAD_METRICS_FORMAT_HEADER_LABEL,
     OmniAudioGenerate,
@@ -132,6 +134,16 @@ from vllm_omni.entrypoints.openai.errors import (
     InvalidVoiceReferenceError,
     _create_speech_error_json_response,
     _error_response_to_json_response,
+)
+from vllm_omni.entrypoints.openai.generation_jobs import (
+    JobOutput,
+    MediaJobContext,
+    delete_media_job,
+    download_media_job,
+    list_media_jobs,
+    register_job,
+    retrieve_media_job,
+    submit_media_job,
 )
 from vllm_omni.entrypoints.openai.image_api_utils import (
     SUPPORTED_LAYERED_RESOLUTIONS,
@@ -172,6 +184,12 @@ from vllm_omni.entrypoints.openai.protocol.images import (
     SegmentationMaskFormat,
     stream_image_file_response,
 )
+from vllm_omni.entrypoints.openai.protocol.jobs import (
+    ImageJobRequest,
+    MediaJobDeleteResponse,
+    MediaJobListResponse,
+    MediaJobResponse,
+)
 from vllm_omni.entrypoints.openai.protocol.rollout import (
     CreateSessionRequest,
     RolloutStepRequest,
@@ -211,8 +229,7 @@ from vllm_omni.entrypoints.openai.stage_params import (
     get_default_sampling_params_list,
     resolve_diffusion_sampling_params,
 )
-from vllm_omni.entrypoints.openai.storage import STORAGE_MANAGER, FileStorageHandle
-from vllm_omni.entrypoints.openai.stores import VIDEO_STORE, VIDEO_TASKS
+from vllm_omni.entrypoints.openai.storage import STORAGE_MANAGER
 from vllm_omni.entrypoints.openai.utils import get_stage_type
 from vllm_omni.entrypoints.openai.video.bodies.helpers import (
     VIDEO_BODIES_MAX_BYTES,
@@ -238,7 +255,6 @@ from vllm_omni.entrypoints.openai.video.generation.helpers import (
     _parse_video_form,
     _persist_uploaded_reference,
     _run_video_generation_job,
-    _status_code_for_video_failure,
     validate_latent_continuation_source,
     video_response_from_request,
 )
@@ -533,7 +549,7 @@ async def omni_run_server_worker(
         shutdown_unsupported_routes(app, run_endpoint_restrictions())
 
         # Start background processes
-        await STORAGE_MANAGER.start(on_expire=VIDEO_STORE.remove_many)
+        await STORAGE_MANAGER.start(on_expire=stores.JOB_STORE.remove_many)
         server_lifecycle.push_async_callback(STORAGE_MANAGER.stop)
 
         # Conditionally register profiler endpoints based on stage YAML configs
@@ -1906,10 +1922,14 @@ def _reject_process_local_state_with_multiple_api_workers(raw_request: Request, 
 
 
 async def _require_single_api_video_store(raw_request: Request) -> None:
-    # VIDEO_STORE and VIDEO_TASKS are process-local, including reads and
+    # stores.JOB_STORE and stores.JOB_TASKS are process-local, including reads and
     # cancellation. Keep this independent of the temporary diffusion launch
     # restriction: enabling multi-API diffusion alone cannot make jobs shared.
     _reject_process_local_state_with_multiple_api_workers(raw_request, "Asynchronous video jobs")
+
+
+async def _require_single_api_media_store(raw_request: Request) -> None:
+    _reject_process_local_state_with_multiple_api_workers(raw_request, "Asynchronous image, speech, and audio jobs")
 
 
 @router.post(
@@ -2457,6 +2477,26 @@ def _build_image_generation_response(
 async def generate_images(
     request: ImageGenerationRequest, raw_request: Request
 ) -> ImageGenerationResponse | StreamingResponse:
+    """Generate images synchronously using the shared generation path."""
+    return await _generate_images(request, raw_request)
+
+
+def _validate_image_generation_request(request: ImageGenerationRequest, raw_request: Request):
+    if "x2i" not in raw_request.app.state.supported_tasks:
+        raise HTTPException(503, "The model does not support image generation")
+    engine_client, model_name, stage_configs = _get_engine_and_model(raw_request)
+    if request.model == "auto":
+        request.model = None
+    if request.model is not None and request.model != model_name:
+        raise HTTPException(
+            400, f"Model mismatch: request specifies '{request.model}' but server is running '{model_name}'."
+        )
+    return engine_client, model_name, stage_configs
+
+
+async def _generate_images(
+    request: ImageGenerationRequest, raw_request: Request, job_context: MediaJobContext | None = None
+) -> ImageGenerationResponse | StreamingResponse:
     """Generate images from text prompts using diffusion models.
 
     OpenAI DALL-E compatible endpoint for text-to-image generation.
@@ -2472,23 +2512,8 @@ async def generate_images(
     Raises:
         HTTPException: For validation errors, missing engine, or generation failures
     """
-    if "x2i" not in raw_request.app.state.supported_tasks:
-        raise HTTPException(
-            status_code=HTTPStatus.SERVICE_UNAVAILABLE.value, detail="The model does not support image generation"
-        )
-
+    engine_client, model_name, stage_configs = _validate_image_generation_request(request, raw_request)
     request_timestamp = float(getattr(raw_request.state, "request_timestamp", time.time()))
-    # Get engine client (AsyncOmni) from app state
-    engine_client, model_name, stage_configs = _get_engine_and_model(raw_request)
-
-    if request.model == "auto":
-        request.model = None
-
-    if request.model is not None and request.model != model_name:
-        raise HTTPException(
-            status_code=HTTPStatus.BAD_REQUEST.value,
-            detail=(f"Model mismatch: request specifies '{request.model}' but server is running '{model_name}'."),
-        )
 
     try:
         width: int | None = None
@@ -2550,9 +2575,10 @@ async def generate_images(
             generation_result = await chat_handler.generate_diffusion_images(
                 prompt=request.prompt,
                 extra_body=extra_body,
-                request_id=f"img_gen-{random_uuid()}",
+                request_id=job_context.job_id if job_context is not None else f"img_gen-{random_uuid()}",
                 raw_request=raw_request,
                 arrival_time=request_timestamp,
+                **({"job_context": job_context} if job_context is not None else {}),
             )
             if isinstance(generation_result, ErrorResponse):
                 return JSONResponse(
@@ -2635,7 +2661,7 @@ async def generate_images(
         _update_if_not_none(gen_params, "generator_device", request.generator_device)
         _update_if_not_none(gen_params, "layers", request.layers)
 
-        request_id = f"img_gen-{random_uuid()}"
+        request_id = job_context.job_id if job_context is not None else f"img_gen-{random_uuid()}"
         raw_request.state.request_metadata = RequestResponseMetadata(request_id=request_id)
 
         logger.debug(f"Generating {request.n} image(s) {size_str}")
@@ -2648,6 +2674,7 @@ async def generate_images(
             prompt=prompt,
             request_id=request_id,
             arrival_time=request_timestamp,
+            **({"job_context": job_context} if job_context is not None else {}),
         )
 
         if result is None:
@@ -2689,6 +2716,171 @@ async def generate_images(
         raise HTTPException(
             status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=f"Image generation failed: {str(e)}"
         )
+
+
+@router.post(
+    "/v1/images/jobs",
+    response_model=None,
+    responses={HTTPStatus.OK.value: {"model": MediaJobResponse}},
+    dependencies=[Depends(validate_json_request), Depends(_require_single_api_media_store)],
+)
+async def create_image_job(request: ImageJobRequest, raw_request: Request):
+    _, model_name, stage_configs = _validate_image_generation_request(request, raw_request)
+    try:
+        if request.size is not None:
+            width, height = parse_size(request.size)
+            _check_max_generated_image_size(getattr(raw_request.app.state, "args", None), width, height)
+        _parse_lora_requests(request.lora)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if len(stage_configs) > 1 and getattr(raw_request.app.state, "openai_serving_chat", None) is None:
+        raise HTTPException(503, "openai_serving_chat is not initialized for multi-stage image generation.")
+    request = request.model_copy(deep=True)
+    job = MediaJobResponse(id=f"image-{uuid.uuid4().hex}", object="image", model=model_name)
+    context = MediaJobContext(job.id)
+    detached_request = _media_job_request(raw_request)
+
+    async def generate():
+        result = await _generate_images(request, detached_request, context)
+        # Without orjson, the synchronous handler leaves serialization to FastAPI.
+        if isinstance(result, ImageGenerationResponse):
+            return JSONResponse(content=result.model_dump(mode="json"))
+        return result
+
+    return await submit_media_job(job, generate, raw_request.app.state)
+
+
+@router.post(
+    "/v1/audio/speech/jobs",
+    response_model=None,
+    responses={HTTPStatus.OK.value: {"model": MediaJobResponse}},
+    dependencies=[Depends(validate_json_request), Depends(_require_single_api_media_store)],
+)
+async def create_speech_job(request: OpenAICreateSpeechRequest, raw_request: Request):
+    handler = Omnispeech(raw_request)
+    if handler is None:
+        return _unsupported_api_response(raw_request, "Speech API")
+    if request.is_streaming():
+        raise HTTPException(400, "Asynchronous speech jobs require a non-streaming request.")
+    if request.model == "auto":
+        request.model = None
+    if handler._diffusion_mode:
+        if request.model is not None and request.model not in handler._diffusion_model_names:
+            raise HTTPException(404, f"The model `{request.model}` does not exist.")
+        model_name = handler._diffusion_model_name
+    else:
+        error = await handler._check_model(request)
+        if error is not None:
+            return _error_response_to_json_response(error)
+        model_name = raw_request.app.state.openai_serving_models.base_model_paths[0].name
+    sample_rate_error = handler._validate_speech_sample_rate(request)
+    if sample_rate_error is not None:
+        raise HTTPException(400, sample_rate_error)
+    job = MediaJobResponse(
+        id=f"speech-{uuid.uuid4().hex}", object="speech", model=model_name, output_format=request.response_format
+    )
+    context = MediaJobContext(job.id)
+    request = request.model_copy(deep=True)
+    detached_request = _media_job_request(raw_request)
+
+    async def generate():
+        return await handler.create_speech(request, detached_request, job_context=context)
+
+    return await submit_media_job(job, generate, raw_request.app.state)
+
+
+@router.post(
+    "/v1/audio/generate/jobs",
+    response_model=None,
+    responses={HTTPStatus.OK.value: {"model": MediaJobResponse}},
+    dependencies=[Depends(validate_json_request), Depends(_require_single_api_media_store)],
+)
+async def create_audio_job(request: OpenAICreateAudioGenerateRequest, raw_request: Request):
+    handler = OmniAudioGenerate(raw_request)
+    if handler is None:
+        return _unsupported_api_response(raw_request, "Audio Generate API")
+    if request.model == "auto":
+        request.model = None
+    error = await handler._check_model(request)
+    if error is not None:
+        return _error_response_to_json_response(error)
+    try:
+        handler.validate_generation_params(request)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    model_name = raw_request.app.state.openai_serving_models.base_model_paths[0].name
+    job = MediaJobResponse(
+        id=f"audio-{uuid.uuid4().hex}",
+        object="audio",
+        model=model_name,
+        output_format=request.response_format,
+    )
+    context = MediaJobContext(job.id)
+    request = request.model_copy(deep=True)
+    detached_request = _media_job_request(raw_request)
+
+    async def generate():
+        return await handler.create_audio_generate(request, detached_request, job_context=context)
+
+    return await submit_media_job(job, generate, raw_request.app.state)
+
+
+def _media_job_request(raw_request: Request) -> Request:
+    # Keep app context and arrival time, independently of the submitting connection.
+    scope = {**raw_request.scope, "state": dict(raw_request.scope.get("state", {}))}
+    return Request(scope)
+
+
+def _media_job_kind(raw_request: Request) -> Literal["image", "speech", "audio"]:
+    path = raw_request.scope["route"].path
+    if path.startswith("/v1/images/"):
+        return "image"
+    return "speech" if path.startswith("/v1/audio/speech/") else "audio"
+
+
+@router.get("/v1/audio/generate/jobs", dependencies=[Depends(_require_single_api_media_store)])
+@router.get("/v1/images/jobs", dependencies=[Depends(_require_single_api_media_store)])
+@router.get("/v1/audio/speech/jobs", dependencies=[Depends(_require_single_api_media_store)])
+async def list_generation_jobs(
+    raw_request: Request,
+    after: str | None = None,
+    limit: int | None = Query(None, ge=0, le=100),
+    order: Literal["asc", "desc"] = "desc",
+) -> MediaJobListResponse:
+    result = await list_media_jobs(_media_job_kind(raw_request), after, limit, order)
+    return cast(MediaJobListResponse, result)
+
+
+@router.get(
+    "/v1/audio/generate/jobs/{job_id}", response_model=None, dependencies=[Depends(_require_single_api_media_store)]
+)
+@router.get("/v1/images/jobs/{job_id}", response_model=None, dependencies=[Depends(_require_single_api_media_store)])
+@router.get(
+    "/v1/audio/speech/jobs/{job_id}", response_model=None, dependencies=[Depends(_require_single_api_media_store)]
+)
+async def retrieve_generation_job(job_id: str, raw_request: Request):
+    return await retrieve_media_job(job_id, _media_job_kind(raw_request))
+
+
+@router.get("/v1/audio/generate/jobs/{job_id}/content", dependencies=[Depends(_require_single_api_media_store)])
+@router.get("/v1/images/jobs/{job_id}/content", dependencies=[Depends(_require_single_api_media_store)])
+@router.get("/v1/audio/speech/jobs/{job_id}/content", dependencies=[Depends(_require_single_api_media_store)])
+async def download_generation_job(job_id: str, raw_request: Request) -> Response:
+    return await download_media_job(job_id, _media_job_kind(raw_request))
+
+
+@router.delete("/v1/audio/generate/jobs/{job_id}", dependencies=[Depends(_require_single_api_media_store)])
+@router.delete("/v1/images/jobs/{job_id}", dependencies=[Depends(_require_single_api_media_store)])
+@router.delete("/v1/audio/speech/jobs/{job_id}", dependencies=[Depends(_require_single_api_media_store)])
+async def delete_generation_job(job_id: str, raw_request: Request) -> MediaJobDeleteResponse:
+    kind = _media_job_kind(raw_request)
+    engine = raw_request.app.state.engine_client
+    if kind == "speech":
+        handler = Omnispeech(raw_request)
+        if handler is not None and handler._diffusion_mode:
+            engine = handler._diffusion_engine
+    result = await delete_media_job(job_id, kind, engine, abort_timeout=VIDEO_ABORT_TIMEOUT_S)
+    return cast(MediaJobDeleteResponse, result)
 
 
 @router.post(
@@ -3420,6 +3612,11 @@ async def estimate_video_bodies(
 
 
 @router.post(
+    "/v1/videos/jobs",
+    response_model=VideoResponse,
+    dependencies=[Depends(_require_single_api_video_store)],
+)
+@router.post(
     "/v1/videos",
     dependencies=[Depends(_require_single_api_video_store)],
     responses={
@@ -3458,15 +3655,13 @@ async def create_video(
         latent_edit_input,
     ) = ctx
 
-    task: asyncio.Task[None] | None = None
-    ref = None
     try:
         continue_from = await validate_latent_continuation_source(handler, request)
         ref = video_response_from_request(effective_model_name, request, handler.resolve_video_params(request))
         ref.remixed_from_video_id = continue_from
-        await VIDEO_STORE.upsert(ref.id, ref)
-        task = asyncio.create_task(
-            _run_video_generation_job(
+        await register_job(
+            ref,
+            lambda: _run_video_generation_job(
                 handler,
                 request,
                 ref.id,
@@ -3476,19 +3671,12 @@ async def create_video(
                 resources=resources,
                 app_state=raw_request.app.state,
                 latent_edit_input=latent_edit_input,
-            )
+                content_prefix="/v1/videos/jobs" if raw_request.scope["route"].path.endswith("/jobs") else "/v1/videos",
+            ),
+            resources.cleanup,
         )
-        # A task cancelled before its first step never enters its finally block.
-        task.add_done_callback(lambda _: resources.cleanup())
-        await VIDEO_TASKS.upsert(ref.id, task)
     except BaseException:
-        if task is not None:
-            task.cancel()
-            with suppress(asyncio.CancelledError, Exception):
-                await task
         resources.cleanup()
-        if ref is not None:
-            await VIDEO_STORE.pop(ref.id)
         raise
     return ref
 
@@ -3586,6 +3774,9 @@ async def create_video_sync(
     )
 
 
+@router.get(
+    "/v1/videos/jobs", response_model=VideoListResponse, dependencies=[Depends(_require_single_api_video_store)]
+)
 @router.get("/v1/videos", response_model=VideoListResponse, dependencies=[Depends(_require_single_api_video_store)])
 async def list_videos(
     after: str | None = None,
@@ -3603,24 +3794,22 @@ async def list_videos(
         A ``VideoListResponse`` containing paginated job metadata and cursor
         information.
     """
-    jobs = await VIDEO_STORE.list_values()
-    jobs.sort(key=lambda j: j.created_at, reverse=order == "desc")
+    return await list_media_jobs("video", after, limit, order)
 
-    if after is not None:
-        idx = next((i for i, job in enumerate(jobs) if job.id == after), None)
-        jobs = [] if idx is None else jobs[idx + 1 :]
 
-    has_more = False
-    if limit is not None:
-        has_more = len(jobs) > limit
-        jobs = jobs[:limit]
+@router.get("/v1/videos/jobs/{job_id}", response_model=None, dependencies=[Depends(_require_single_api_video_store)])
+async def retrieve_video_job(job_id: str):
+    return await retrieve_video(job_id)
 
-    first_id, last_id = None, None
-    if len(jobs) > 0:
-        first_id = jobs[0].id
-        last_id = jobs[-1].id
 
-    return VideoListResponse(data=jobs, has_more=has_more, first_id=first_id, last_id=last_id)
+@router.delete("/v1/videos/jobs/{job_id}", dependencies=[Depends(_require_single_api_video_store)])
+async def delete_video_job(job_id: str, raw_request: Request) -> VideoDeleteResponse:
+    return await delete_video(job_id, raw_request)
+
+
+@router.get("/v1/videos/jobs/{job_id}/content", dependencies=[Depends(_require_single_api_video_store)])
+async def download_video_job(job_id: str, variant: Literal["video", "lidar"] = "video") -> Response:
+    return await download_video(job_id, variant)
 
 
 @router.get("/v1/videos/{video_id}", response_model=None, dependencies=[Depends(_require_single_api_video_store)])
@@ -3636,19 +3825,8 @@ async def retrieve_video(video_id: str) -> VideoResponse | JSONResponse:
     Raises:
         HTTPException: If the video job does not exist.
     """
-    job = await VIDEO_STORE.get(video_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="Video not found")
-    if job.status == VideoGenerationStatus.FAILED:
-        status_code = _status_code_for_video_failure(job.error)
-        content = job.model_dump(mode="json")
-        if content.get("error") is not None:
-            content["error"]["code"] = status_code
-        return JSONResponse(
-            content=content,
-            status_code=status_code,
-        )
-    return job
+    result = await retrieve_media_job(video_id, "video")
+    return cast(VideoResponse | JSONResponse, result)
 
 
 @router.delete("/v1/videos/{video_id}", dependencies=[Depends(_require_single_api_video_store)])
@@ -3668,56 +3846,35 @@ async def delete_video(video_id: str, raw_request: Request) -> VideoDeleteRespon
         HTTPException: If the video job does not exist, cancellation is still
         in progress, or output is not yet ready for a completed job.
     """
-    job = await VIDEO_STORE.get(video_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="Video not found")
 
-    if job.status in (VideoGenerationStatus.QUEUED, VideoGenerationStatus.IN_PROGRESS):
+    async def abort_request(request_id: str) -> None:
         handler = raw_request.app.state.openai_serving_video
-        try:
-            await asyncio.wait_for(handler.abort_request(video_id), timeout=VIDEO_ABORT_TIMEOUT_S)
-        except asyncio.TimeoutError:
-            logger.warning(
-                "Timed out aborting video request %s after %.1fs; "
-                "engine abort is best-effort until the current batch drains",
-                video_id,
-                VIDEO_ABORT_TIMEOUT_S,
-            )
-        except Exception:
-            logger.exception("Failed to abort in-flight video request %s", video_id)
-        task = await VIDEO_TASKS.get(video_id)
-        if task is not None:
-            task.cancel()
-            try:
-                # Allow the abort budget while shielding artifact cleanup from a second cancellation.
-                await asyncio.wait_for(asyncio.shield(task), timeout=VIDEO_ABORT_TIMEOUT_S + VIDEO_DELETE_TIMEOUT_S)
-            except asyncio.TimeoutError:
-                raise HTTPException(status_code=409, detail="Cancellation in progress. Please try again later.")
-            except asyncio.CancelledError:
-                if not task.cancelled():
-                    raise
+        await handler.abort_request(request_id)
 
-        job = await VIDEO_STORE.get(video_id)
-        if job is None:
-            return VideoDeleteResponse(id=video_id, deleted=True)
-        if job.status in (VideoGenerationStatus.QUEUED, VideoGenerationStatus.IN_PROGRESS):
-            await VIDEO_STORE.pop(video_id)
-            return VideoDeleteResponse(id=job.id, deleted=True)
+    result = await delete_media_job(
+        video_id,
+        "video",
+        abort_timeout=VIDEO_ABORT_TIMEOUT_S,
+        delete_timeout=VIDEO_DELETE_TIMEOUT_S,
+        abort_request=abort_request,
+        delete_output=_delete_video_output,
+    )
+    return cast(VideoDeleteResponse, result)
 
+
+async def _delete_video_output(job: VideoResponse) -> None:
+    """Keep the existing video state checks and sidecar cleanup on deletion."""
+    if job.status in (VideoGenerationStatus.QUEUED, VideoGenerationStatus.IN_PROGRESS):
+        return
     if job.status is VideoGenerationStatus.FAILED:
         # Partial artifacts may exist before their descriptors are published.
-        await _cleanup_video(video_id)
-        await VIDEO_STORE.pop(video_id)
-        return VideoDeleteResponse(id=job.id, deleted=True)
-
+        await _cleanup_video(job.id)
+        return
     if job.file_name is None:
         raise HTTPException(status_code=409, detail="Video output not yet available. Please try again later.")
-
     if job.lidar is not None:
-        await STORAGE_MANAGER.delete(_lidar_storage_key(video_id))
-    await STORAGE_MANAGER.delete(video_id)
-    await VIDEO_STORE.pop(video_id)
-    return VideoDeleteResponse(id=job.id, deleted=True)
+        await STORAGE_MANAGER.delete(_lidar_storage_key(job.id))
+    await STORAGE_MANAGER.delete(job.id)
 
 
 @router.get("/v1/videos/{video_id}/content", dependencies=[Depends(_require_single_api_video_store)])
@@ -3736,32 +3893,24 @@ async def download_video(video_id: str, variant: Literal["video", "lidar"] = "vi
         HTTPException: If the job does not exist, failed, is still in progress,
         has no asset of that variant, or the file is missing from disk.
     """
-    job = await VIDEO_STORE.get(video_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="Video not found")
 
-    if job.status == VideoGenerationStatus.FAILED:
-        raise HTTPException(status_code=422, detail="Video generation failed. Check job status for error details.")
-    if job.status != VideoGenerationStatus.COMPLETED:
-        raise HTTPException(status_code=404, detail="Generation is still in-progress")
+    def select_output(job: VideoResponse) -> JobOutput:
+        if variant == "lidar":
+            if job.lidar is None:
+                raise HTTPException(404, "This job has no LiDAR output")
+            output = JobOutput(_lidar_storage_key(video_id), job.lidar.media_type, job.lidar.file_name)
+        else:
+            output = JobOutput(video_id, job.media_type, job.file_name or f"{video_id}.{job.file_extension}")
+        output.missing_message = f"Generated {variant} file not found on disk"
+        output.unsupported_message = f"Server generated an unsupported file storage handle for file id {video_id}"
+        return output
 
-    media_type: str
-    if variant == "lidar":
-        if job.lidar is None:
-            raise HTTPException(status_code=404, detail="This job has no LiDAR output")
-        storage_key, media_type, file_name = _lidar_storage_key(video_id), job.lidar.media_type, job.lidar.file_name
-    else:
-        storage_key, media_type = video_id, job.media_type
-        file_name = job.file_name or f"{video_id}.{job.file_extension}"
-
-    file_handle = await STORAGE_MANAGER.open(storage_key)
-    if file_handle is None:
-        raise HTTPException(status_code=404, detail=f"Generated {variant} file not found on disk")
-    if not isinstance(file_handle, FileStorageHandle):
-        raise HTTPException(
-            status_code=500, detail=f"Server generated an unsupported file storage handle for file id {video_id}"
-        )
-    return FileResponse(path=file_handle.path, media_type=media_type, filename=file_name)
+    return await download_media_job(
+        video_id,
+        "video",
+        storage=STORAGE_MANAGER,
+        select_output=select_output,
+    )
 
 
 @profiler_router.post("/start_profile")
