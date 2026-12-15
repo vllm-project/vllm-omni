@@ -35,7 +35,7 @@ Before submission, verify that the human contributor has explicitly answered
 all four required questions to the self-review agent, and that the agent has
 recorded the answers and their source in the self-review report. Missing or
 ambiguous answers and agent-written guesses do not satisfy the gate and block
-submission and readiness for review; ask the human and wait. 
+submission and readiness for review; ask the human and wait.
 
 Once the answers are clear, ask whether achieving the outcome actually needs
 a PR. Prefer an existing capability, configuration change, documentation or
