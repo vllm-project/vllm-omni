@@ -182,6 +182,8 @@ def install_into_ascend_aclgraph() -> None:
             if _capture_bucket is None:
                 _fc = get_forward_context()
                 entry = self.concrete_aclgraph_entries.get(_fc.batch_descriptor)
+                # An explicitly disabled legacy flag keeps uncaptured steps eager.
+                # Without the flag, the stock Ascend wrapper owns capture and replay on vLLM 0.34.
                 if (
                     getattr(monitor, "cudagraph_capturing_enabled", None) is False
                     and _fc.cudagraph_runtime_mode == self.runtime_mode
