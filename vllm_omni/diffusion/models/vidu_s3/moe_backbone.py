@@ -45,7 +45,6 @@ from .utils import (
     reduce_scatter_sequence,
     resolve_gpu_device,
     sequence_counts,
-    sequence_to_heads,
     split_sequence,
 )
 from .weights import load_weights, resolve_checkpoint
@@ -73,7 +72,6 @@ class ViduS3MoEBackbone(nn.Module):
         sink_frame_num: int | None = None,
         kv_cache_max_frames: int | None = None,
         tp_group: dist.ProcessGroup | None = None,
-        attention_ulysses: bool = False,
         moe_parallel_mode: str = "tp",
     ) -> None:
         super().__init__()
@@ -120,9 +118,13 @@ class ViduS3MoEBackbone(nn.Module):
         self.num_heads = heads
         tp_size = dist.get_world_size(tp_group) if tp_group is not None else 1
         if tp_size not in (1, 4) or heads % tp_size:
-            raise ValueError("Pro requires evenly divided attention heads on one or four devices")
-        if attention_ulysses and tp_size != 4:
-            raise ValueError("Pro Ulysses requires a four-rank process group")
+            raise ValueError("Pro supports a single device or TP4 with evenly divided attention heads")
+        if moe_parallel_mode == "ep":
+            if tp_size != 4 or backend != "bf16" or self.device.type != "npu":
+                raise ValueError("Vidu S3 MindIE-SD EP requires TP4 on Ascend with BF16 weights")
+            from vllm_omni.platforms.npu.models.vidu_s3_ep import get_fused_moe
+
+            get_fused_moe()
         self.tp_group = tp_group = tp_group if tp_size > 1 else None
         self.dac_channels = config["dac_channels"] if avatar else 0
         self.speech_channels = config["speech_channels"] if avatar else 0
@@ -172,17 +174,21 @@ class ViduS3MoEBackbone(nn.Module):
                     quantized=backend == "w4a8",
                     first=i == 0,
                     last=i == depth - 1,
-                    projections=ViduProjections(quant_config, self.device, f"transformer.vidu_blocks.{i}"),
-                    tp_group=tp_group,
-                    attention_ulysses=attention_ulysses,
                     moe_parallel_mode=moe_parallel_mode,
+                    projections=ViduProjections(
+                        quant_config,
+                        self.device,
+                        f"transformer.vidu_blocks.{i}",
+                        experts_only=moe_parallel_mode == "ep",
+                    ),
+                    tp_group=tp_group,
                 )
                 for i in range(depth)
             )
             self.final_layer = FinalLayer(hidden, config["video_channels"])
         tp_rank = dist.get_rank(tp_group) if tp_group is not None else 0
         load_weights(self, self.path, tp_rank=tp_rank, tp_size=tp_size)
-        if ascend_fast_mode(self.device) and not attention_ulysses:
+        if ascend_fast_mode(self.device):
             from vllm_omni.platforms.npu.models.vidu_s3 import load_native_w4_cache
 
             load_native_w4_cache(self, self.path, tp_rank=tp_rank, tp_size=tp_size)
@@ -797,80 +803,36 @@ class MoE(nn.Module):
         self.tp_group = tp_group
         self.router = Router(hidden, experts, top_k, tp_group)
         self.expert_parallel = parallel_mode == "ep"
-        self.quantized = quantized
-        size = dist.get_world_size(tp_group) if tp_group is not None else 1
-        local_hidden = _local_ffn_width(expert_hidden, size, quantized) if size > 1 else expert_hidden
         if self.expert_parallel:
-            if size == 1 or experts % size:
-                raise ValueError("Vidu S3 EP requires experts evenly divisible over the sequence group")
-            self.local_experts = experts // size
-            self.expert_start = dist.get_rank(tp_group) * self.local_experts
             if quantized:
-                self.experts = nn.ModuleList(
-                    GroupedMLP(self.local_experts, hidden, local_hidden, quantized=True) for _ in range(size)
-                )
-                self.experts.checkpoint_expert_slice = (self.expert_start, experts)
-            else:
-                self.experts = GroupedMLP(
-                    self.local_experts, hidden, expert_hidden, quantized=False, projections=projections.child("experts")
-                )
-                self.experts.linear_fc1.checkpoint_expert_merge = (self.expert_start, experts, 2)
-                self.experts.linear_fc2.checkpoint_expert_merge = (self.expert_start, experts, 1)
-        else:
-            self.experts = GroupedMLP(
-                experts, hidden, local_hidden, quantized=quantized, projections=projections.child("experts")
-            )
-        if tp_group is not None and not self.expert_parallel:
+                raise ValueError("MindIE-SD EP requires BF16 source weights")
+            if tp_group is None or dist.get_world_size(tp_group) != 4 or experts % 4:
+                raise ValueError("MindIE-SD EP requires four ranks and evenly divisible experts")
+            experts //= 4
+        elif tp_group is not None:
+            size = dist.get_world_size(tp_group)
+            expert_hidden = _local_ffn_width(expert_hidden, size, quantized)
+        self.experts = GroupedMLP(
+            experts, hidden, expert_hidden, quantized=quantized, projections=projections.child("experts")
+        )
+        if self.expert_parallel:
+            if type(self.experts.linear_fc1) is not type(self.experts.linear_fc2):
+                raise ValueError("MindIE-SD EP requires matching FC1 and FC2 precision")
+            self.experts.linear_fc1.ep_merge_axis = 2
+            self.experts.linear_fc2.ep_merge_axis = 1
+        elif tp_group is not None:
             self.experts.linear_fc1.tp_partition = "column"
             self.experts.linear_fc2.tp_partition = "row"
 
     def run_experts(self, x: Tensor, weights: Tensor, indices: Tensor) -> Tensor:
-        if not self.quantized and x.device.type == "npu" and x.dtype == torch.bfloat16 and x.shape[0]:
-            from vllm_omni.platforms.npu.models.vidu_s3 import get_fused_experts
-
-            fused_experts = get_fused_experts()
-            fc1, fc2 = self.experts.linear_fc1, self.experts.linear_fc2
-            w1_scale, w2_scale = getattr(fc1, "scale", None), getattr(fc2, "scale", None)
-            if fused_experts is not None and (w1_scale is None) == (w2_scale is None):
-                return fused_experts(
-                    x,
-                    weights,
-                    indices,
-                    fc1.weight,
-                    fc2.weight,
-                    w1_scale=w1_scale,
-                    w2_scale=w2_scale,
-                    num_experts=self.router.gate.out_features,
-                    expert_start=self.expert_start if self.expert_parallel else 0,
-                )
-
         if self.expert_parallel:
-            return self.run_local_experts(x, weights, indices)
+            from vllm_omni.platforms.npu.models.vidu_s3_ep import run_ep_moe
+
+            return run_ep_moe(self, x, weights, indices)
         routing = dispatch(indices, self.router.gate.out_features)
         values = self.experts(x, routing)
         output = values.new_empty((x.shape[0], values.shape[1]))
         shuffle_weighted_sum(values, output, routing.reverse_indices, weights)
-        return output
-
-    def run_local_experts(self, x: Tensor, weights: Tensor, indices: Tensor) -> Tensor:
-        """Evaluate owned routes on gathered tokens, preserving each W4A8 shard's scales."""
-        local_ids = indices.flatten() - self.expert_start
-        owned = ((local_ids >= 0) & (local_ids < self.local_experts)).nonzero().flatten()
-        if not owned.numel():
-            return torch.zeros_like(x)
-        local_tokens = x.index_select(0, owned // indices.shape[1])
-        routing = dispatch(local_ids.index_select(0, owned).unsqueeze(1), self.local_experts)
-
-        if isinstance(self.experts, nn.ModuleList):
-            values = torch.zeros_like(local_tokens, dtype=torch.float32)
-            for shard in self.experts:
-                values.add_(shard(local_tokens, routing).float())
-        else:
-            values = self.experts(local_tokens, routing)
-        reverse = torch.full(indices.shape, -1, device=indices.device, dtype=torch.int32)
-        reverse.view(-1).index_copy_(0, owned, routing.reverse_indices.flatten().to(torch.int32))
-        output = torch.empty_like(x)
-        shuffle_weighted_sum(values, output, reverse, weights)
         return output
 
     def forward(self, x: Tensor, counts: tuple[int, ...] | None = None) -> Tensor:
@@ -988,16 +950,12 @@ class MoEAttention(nn.Module):
         last: bool,
         tp_group=None,
         quantized: bool = True,
-        attention_ulysses: bool = False,
         projections: ViduProjections = ViduProjections(),
     ):
         super().__init__()
         self.tp_group = tp_group
-        self.attention_ulysses = attention_ulysses
         size = dist.get_world_size(tp_group) if tp_group is not None else 1
         self.heads, self.head_dim = heads // size, hidden // heads
-        self.projection_heads = heads if attention_ulysses else self.heads
-        projection_width = self.projection_heads * self.head_dim * 3
         self.head_start = self.heads * (dist.get_rank(tp_group) if tp_group is not None else 0)
         self._attention = (
             None
@@ -1013,9 +971,9 @@ class MoEAttention(nn.Module):
             )
         )
         linear = W4A8Linear if quantized else nn.Linear
-        self.x_qkv = projections.linear("x_qkv", linear, hidden, projection_width, dtype=torch.bfloat16)
+        self.x_qkv = projections.linear("x_qkv", linear, hidden, 3 * hidden // size, dtype=torch.bfloat16)
         self.x_proj = projections.linear("x_proj", linear, hidden, hidden, dtype=torch.bfloat16)
-        self.c_qkv = projections.linear("c_qkv", linear, hidden, projection_width, dtype=torch.bfloat16)
+        self.c_qkv = projections.linear("c_qkv", linear, hidden, 3 * hidden // size, dtype=torch.bfloat16)
         self.c_proj = (
             None
             if last
@@ -1036,7 +994,7 @@ class MoEAttention(nn.Module):
             RMSNorm(self.head_dim),
         )
         if avatar:
-            self.a_qkv = projections.linear("a_qkv", linear, hidden, projection_width, dtype=torch.bfloat16)
+            self.a_qkv = projections.linear("a_qkv", linear, hidden, 3 * hidden // size, dtype=torch.bfloat16)
             self.a_proj = projections.linear("a_proj", linear, hidden // size, hidden, dtype=torch.bfloat16)
             self.a_q_layernorm, self.a_k_layernorm = (
                 RMSNorm(self.head_dim),
@@ -1045,20 +1003,10 @@ class MoEAttention(nn.Module):
             self.r_embed = nn.Embedding(reference_embeddings, self.head_dim, dtype=torch.bfloat16)
         if tp_group is not None:
             self.x_qkv.tp_partition = self.c_qkv.tp_partition = "column"
-            self.x_qkv.checkpoint_merge_tp = self.c_qkv.checkpoint_merge_tp = attention_ulysses
             if avatar:
                 self.a_qkv.tp_partition, self.a_proj.tp_partition = "column", "row"
-                self.a_qkv.checkpoint_merge_tp = attention_ulysses
                 if self.c_proj is not None:
                     self.c_proj.tp_partition = "row"
-
-    def project_qkv(self, projection: nn.Module, x: Tensor, counts: tuple[int, ...]) -> tuple[Tensor, ...]:
-        if not self.attention_ulysses:
-            x = gather_sequence(x, counts, self.tp_group)
-        qkv = projection(x).unflatten(-1, (self.projection_heads, 3, self.head_dim))
-        if self.attention_ulysses:
-            qkv = sequence_to_heads(qkv, counts, self.tp_group)
-        return tuple(part.contiguous() for part in qkv.unbind(-2))
 
     def attend(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
         """Attention over ``[batch, tokens, heads, head_dim]``."""
@@ -1081,13 +1029,20 @@ class MoEAttention(nn.Module):
         reference_kv: AvatarReferenceKV | None = None,
         reference_pending: list[AvatarReferenceKV] | None = None,
     ):
+        shape = (self.heads, 3, self.head_dim)
         video_counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
         audio_counts = sequence_counts(pos.audio.cos.shape[0], self.tp_group)
-        q, raw_k, v = self.project_qkv(self.x_qkv, video, video_counts)
-        aq, raw_ak, av = self.project_qkv(self.a_qkv, audio, audio_counts)
+        video = gather_sequence(video, video_counts, self.tp_group)
+        audio = gather_sequence(audio, audio_counts, self.tp_group)
         if caption_kv is None:
             caption_counts = sequence_counts(pos.caption_tokens, self.tp_group)
-            cq, ck, cv = self.project_qkv(self.c_qkv, caption, caption_counts)
+            caption = gather_sequence(caption, caption_counts, self.tp_group)
+        qkv = self.x_qkv(video)
+        q, raw_k, v = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))
+        del qkv
+        aq, raw_ak, av = (x.contiguous() for x in self.a_qkv(audio).unflatten(-1, shape).unbind(-2))
+        if caption_kv is None:
+            cq, ck, cv = (x.contiguous() for x in self.c_qkv(caption).unflatten(-1, shape).unbind(-2))
             cq, ck = self.c_q_layernorm(cq), self.c_k_layernorm(ck)
             if caption_pending is not None:
                 caption_pending.append((ck, cv))
@@ -1116,7 +1071,8 @@ class MoEAttention(nn.Module):
             video_values.append(rv)
         elif pos.references is not None:
             ref_counts = sequence_counts(sum(pos.reference_sizes), self.tp_group)
-            rq, rk, rv = self.project_qkv(self.x_qkv, refs, ref_counts)
+            refs = gather_sequence(refs, ref_counts, self.tp_group)
+            rq, rk, rv = (x.contiguous() for x in self.x_qkv(refs).unflatten(-1, shape).unbind(-2))
             identity = self.r_embed(pos.reference_ids).to(rk.dtype).unsqueeze(1)
             rk = apply_rotary(self.k_layernorm(rk), pos.references) + identity
             if reference_pending is not None:
@@ -1143,9 +1099,8 @@ class MoEAttention(nn.Module):
         return video_out, audio_out, ref_out, caption_out, (raw_k, v, raw_ak, av)
 
     def prefill_editing(self, refs, caption, reference_ropes, reference_segment):
-        shape = (self.projection_heads, 3, self.head_dim)
-        group = None if self.attention_ulysses else self.tp_group
-        cqkv = gather_heads(self.c_qkv(caption).unflatten(-1, shape), group)
+        shape = (self.heads, 3, self.head_dim)
+        cqkv = gather_heads(self.c_qkv(caption).unflatten(-1, shape), self.tp_group)
         cq, ck, cv = (x.contiguous() for x in cqkv.unbind(-2))
         cq, ck = self.c_q_layernorm(cq), self.c_k_layernorm(ck)
         ref_queries, ref_keys, ref_values = [], [], []
@@ -1154,7 +1109,7 @@ class MoEAttention(nn.Module):
             size = rope.cos.shape[0]
             rqkv = gather_heads(
                 self.x_qkv(refs[offset : offset + size]).unflatten(-1, shape),
-                group,
+                self.tp_group,
             )
             rq, rk, rv = (x.contiguous() for x in rqkv.unbind(-2))
             rq = apply_rotary(self.q_layernorm(rq), rope, fused=True)
@@ -1201,13 +1156,18 @@ class MoEAttention(nn.Module):
         *,
         workspace: EditingAttentionWorkspace | None = None,
     ):
+        shape = (self.heads, 3, self.head_dim)
         counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
-        q, k, v = self.project_qkv(self.x_qkv, video, counts)
+        qkv = self.x_qkv(gather_sequence(video, counts, self.tp_group))
+        q, k, v = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))
+        del qkv
         normalized_k = self.k_layernorm(k)
         q = apply_rotary(self.q_layernorm(q), pos.video, fused=True)
         k = apply_rotary(normalized_k, pos.video, fused=True)
         if source is not None:
-            sq, sk, sv = self.project_qkv(self.x_qkv, source, counts)
+            qkv = self.x_qkv(gather_sequence(source, counts, self.tp_group))
+            sq, sk, sv = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))
+            del qkv
             sq = apply_rotary(self.q_layernorm(sq), pos.video, fused=True)
             sk = apply_rotary(self.k_layernorm(sk), pos.video, fused=True)
             sq = apply_rotary(sq, pos.source_segment, low_precision=True)
@@ -1252,7 +1212,6 @@ class MoEBlock(ViduS3BackboneBlock):
         last: bool,
         tp_group=None,
         quantized: bool = True,
-        attention_ulysses: bool = False,
         moe_parallel_mode: str = "tp",
         projections: ViduProjections = ViduProjections(),
     ):
@@ -1272,7 +1231,6 @@ class MoEBlock(ViduS3BackboneBlock):
             last=last,
             tp_group=tp_group,
             quantized=quantized,
-            attention_ulysses=attention_ulysses,
             projections=projections.child("self_attention"),
         )
         if first:

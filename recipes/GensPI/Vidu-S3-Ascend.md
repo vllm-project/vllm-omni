@@ -194,11 +194,6 @@ The refiner defaults to the released INT8 checkpoint. Set
 `model_config.refiner_precision` to `bf16` only with a complete BF16 export
 in `refiner/<task>/bf16/`.
 
-Pro uses vLLM-Ascend's `fused_experts` by default for BF16 and online
-MXFP8 experts. Vidu preserves its top-k scores and non-gated GELU. If the
-required routing APIs are missing, Vidu logs a warning and uses native MoE.
-W4A8 and expert pairs with only one projection quantized use native MoE.
-
 To quantize the BF16 backbone at load time, add this block to the Vidu
 stage in a copy of the Mini or Pro deployment YAML:
 
@@ -215,12 +210,33 @@ routed experts. The refiner uses its configured checkpoint precision
 (INT8 by default). For offline inference, pass
 `quantization_config={"transformer": {"method": "mxfp8"}}` to `Omni`.
 
-For Pro with Ulysses SP4, set `tensor_parallel_size=1` and
-`ulysses_degree=4` in the parallel config. Set
-`model_config.moe_parallel_mode` to `tp` (default) or `ep`. To shard the text
-encoder across the same four devices, set `text_encoder_tp_size=4`. In EP
-mode each rank assembles its local experts from the BF16 checkpoint shards
-before quantizing FC1 and FC2.
+### MindIE-SD expert parallelism for Pro
+
+Avatar Pro and Editing Pro keep TP4 for attention and the text encoder.
+The default expert layout is TP. To distribute complete experts over the
+same four Ascend ranks, install [MindIE-SD with non-gated GELU support](https://gitcode.com/Ascend/MindIE-SD/merge_requests/1108)
+and set these fields on the Pro stage, keeping the other model settings:
+
+```yaml
+tensor_parallel_size: 4
+model_config:
+  model_variant: avatar-pro
+  moe_parallel_mode: ep
+  backbone_precision: bf16
+```
+
+Use `editing-pro` for Editing. EP selects BF16 source weights by default
+and rejects W4A8. Each rank loads its quarter of the experts, joining
+the four FFN shards per expert. MindIE-SD uses Vidu's top-k scores and
+non-gated GELU. Vidu performs the output reduction once.
+
+With online MXFP8 enabled in EP mode, only the experts are quantized.
+Attention and dense projections stay in BF16. Keep FC1 and FC2 at the
+same precision. On A5, `VIDU_MOE_NZ=1` optionally packs the 4096 × 1920
+MXFP8 FC1 weights in NZ format and selects the tanh approximation to
+GELU. Leave it unset for exact GELU.
+
+### Realtime serving
 
 For Avatar Mini, start the service from the repository root:
 

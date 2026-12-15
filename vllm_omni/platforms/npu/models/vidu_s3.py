@@ -7,9 +7,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Callable, Iterator
+import os
+from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -271,23 +271,6 @@ def w4a8_linear(
     return dot.float().mul_(row_scale).mul_(channel_scale.unsqueeze(-2)).to(flat.dtype)
 
 
-@cache
-def get_fused_experts() -> Callable[..., Tensor] | None:
-    """Resolve the optional Ascend MoE APIs once, without probing the device model."""
-    import torch_npu
-
-    for name in ("npu_moe_init_routing_v2", "npu_moe_token_unpermute"):
-        if not callable(getattr(torch_npu, name, None)):
-            logger.warning("Using native Vidu S3 MoE because torch_npu.%s is unavailable", name)
-            return None
-    try:
-        from .vidu_s3_moe import fused_experts
-    except ImportError as exc:
-        logger.warning("Using native Vidu S3 MoE because the Ascend FusedMoE API is unavailable: %s", exc)
-        return None
-    return fused_experts
-
-
 def grouped_bf16_linear(x: Tensor, weight: Tensor, row_offsets: Tensor) -> Tensor:
     """Multiply expert-major rows using cumulative end offsets for each expert."""
     import torch_npu
@@ -298,7 +281,7 @@ def grouped_bf16_linear(x: Tensor, weight: Tensor, row_offsets: Tensor) -> Tenso
 
 
 class ViduGroupedMXFP8Linear(nn.Module):
-    """Quantize the local [expert, input, output] bank one expert at a time and project routed rows."""
+    """MXFP8 grouped projection over Vidu's already-dispatched expert rows."""
 
     def __init__(self, experts: int, inputs: int, outputs: int, device: torch.device):
         super().__init__()
@@ -318,42 +301,41 @@ class ViduGroupedMXFP8Linear(nn.Module):
             q, scale = quantize_expert_weight(matrix.T.contiguous().to(self.load_device), "mxfp8")
             weight[expert].copy_(q.T)
             scales[expert].copy_(scale.reshape(outputs, -1, 2).transpose(0, 1))
+        self.gelu_nz = False
+        if (
+            getattr(self, "ep_merge_axis", None) == 2
+            and inputs == 4096
+            and outputs == 1920
+            and os.getenv("VIDU_MOE_NZ") == "1"
+            and is_a5(weight.device)
+        ):
+            import torch_npu
+
+            weight = torch_npu.npu_format_cast(weight, 29)
+            self.gelu_nz = True
         self.weight, self.scale = weight, scales
 
     def forward(self, x: Tensor, routing: ExpertRouting, *, gather: bool = False) -> Tensor:
+        import torch_npu
+
         if gather:
             x = x.index_select(0, routing.token_indices.long())
         if x.shape[0] == 0:
             return x.new_empty((0, self.weight.shape[-1]))
-        return grouped_mxfp8_linear(x, self.weight, self.scale, routing.row_offsets[1:].long(), 0)
-
-
-def grouped_mxfp8_linear(
-    x: Tensor,
-    weight: Tensor,
-    scale: Tensor,
-    group_list: Tensor,
-    group_list_type: int,
-    per_token_scale: Tensor | None = None,
-) -> Tensor:
-    """Reuse the dispatch quantization for FC1, or quantize BF16 rows locally."""
-    import torch_npu
-
-    if per_token_scale is None:
-        x, per_token_scale = torch_npu.npu_dynamic_mx_quant(x.contiguous(), dst_type=torch.float8_e4m3fn)
-    return torch_npu.npu_grouped_matmul(
-        [x],
-        [weight],
-        scale=[scale],
-        per_token_scale=[per_token_scale],
-        scale_dtype=torch_npu.float8_e8m0fnu,
-        per_token_scale_dtype=torch_npu.float8_e8m0fnu,
-        group_list=group_list,
-        group_list_type=group_list_type,
-        group_type=0,
-        split_item=2,
-        output_dtype=torch.bfloat16,
-    )[0]
+        q, per_token = torch_npu.npu_dynamic_mx_quant(x.contiguous(), dst_type=torch.float8_e4m3fn)
+        return torch_npu.npu_grouped_matmul(
+            [q],
+            [self.weight],
+            scale=[self.scale],
+            per_token_scale=[per_token],
+            scale_dtype=torch_npu.float8_e8m0fnu,
+            per_token_scale_dtype=torch_npu.float8_e8m0fnu,
+            group_list=routing.row_offsets[1:].long(),
+            group_list_type=0,
+            group_type=0,
+            split_item=2,
+            output_dtype=x.dtype,
+        )[0]
 
 
 def dispatch_expert_routes(

@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from itertools import accumulate
-from unittest.mock import Mock
 
 import pytest
 import torch
@@ -352,81 +351,6 @@ def test_vidu_bf16_expert_projections(device: torch.device) -> None:
         ]
     )
     torch.testing.assert_close(out.cpu(), expected.bfloat16(), rtol=0.01, atol=0.063)
-
-
-@pytest.mark.parametrize("device", _ASCEND, indirect=True)
-@pytest.mark.parametrize("api", ["npu_moe_init_routing_v2", "npu_moe_token_unpermute"])
-def test_vidu_fused_experts_missing_routing_api(
-    device: torch.device, monkeypatch: pytest.MonkeyPatch, api: str
-) -> None:
-    import torch_npu
-
-    from vllm_omni.platforms.npu.models.vidu_s3 import get_fused_experts
-
-    monkeypatch.setattr(torch_npu, api, None, raising=False)
-    assert get_fused_experts.__wrapped__() is None
-
-
-@pytest.mark.parametrize(
-    ("device", "mxfp8"),
-    [
-        pytest.param("a2", False, marks=hardware_marks(res={"npu": "A2"}, num_cards=1)),
-        pytest.param("a5", False, marks=hardware_marks(res={"npu": "A5"}, num_cards=1)),
-        pytest.param("a5", True, marks=hardware_marks(res={"npu": "A5"}, num_cards=1)),
-    ],
-    indirect=["device"],
-)
-@pytest.mark.parametrize("ep_rank", [None, 0, 1, 3])
-def test_vidu_fused_experts(
-    device: torch.device, monkeypatch: pytest.MonkeyPatch, ep_rank: int | None, mxfp8: bool
-) -> None:
-    from vllm.config import VllmConfig, set_current_vllm_config
-    from vllm.forward_context import ForwardContext, get_forward_context, override_forward_context
-    from vllm_ascend import ascend_config
-
-    from vllm_omni.diffusion.models.vidu_s3.layers import ViduProjections
-    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import MoE
-    from vllm_omni.platforms.npu.models import vidu_s3
-    from vllm_omni.quantization import build_quant_config
-
-    generator = torch.Generator().manual_seed(42)
-    quant = build_quant_config({"method": "mxfp8"}) if mxfp8 else None
-    projections = ViduProjections(quant, device, "transformer.vidu_blocks.1.x_mlp")
-    if ep_rank is None:
-        model = MoE(128, 16, 480, 8, quantized=False, projections=projections)
-    else:
-        with monkeypatch.context() as mp:
-            mp.setattr(torch.distributed, "get_world_size", lambda group: 4)
-            mp.setattr(torch.distributed, "get_rank", lambda group: ep_rank)
-            model = MoE(128, 16, 480, 8, object(), quantized=False, parallel_mode="ep", projections=projections)
-    if mxfp8:
-        for layer in (model.experts.linear_fc1, model.experts.linear_fc2):
-            source = (torch.randn(layer.weight.shape, generator=generator) * 0.1).bfloat16()
-            layer.load_weight(layer.weight, source)
-    model = model.to(device)
-    x = torch.randn(17, 128, generator=generator, dtype=torch.bfloat16).to(device)
-    scores = torch.rand(17, 12, generator=generator)
-    weights, indices = scores.topk(8)
-    weights = (weights / weights.sum(dim=1, keepdim=True)).to(device)
-    indices = indices.to(device)
-    outer = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
-    config = VllmConfig()
-    monkeypatch.setattr(ascend_config, "_ASCEND_CONFIG", None)
-    with torch.no_grad(), set_current_vllm_config(config), override_forward_context(outer):
-        ascend_config.init_ascend_config(config)
-        for param in model.experts.parameters():
-            param.copy_(torch.randn(param.shape, generator=generator) * 0.1)
-        impl = vidu_s3.get_fused_experts()
-        assert impl is not None
-        fused = Mock(wraps=impl)
-        monkeypatch.setattr(vidu_s3, "get_fused_experts", lambda: fused)
-        actual = model.run_experts(x, weights, indices)
-        assert get_forward_context() is outer
-        assert model(x[:0]).shape == (0, 128)
-        fused.assert_called_once()
-        monkeypatch.setattr(vidu_s3, "get_fused_experts", lambda: None)
-        reference = model.run_experts(x, weights, indices)
-    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("device", [_A5], indirect=True)

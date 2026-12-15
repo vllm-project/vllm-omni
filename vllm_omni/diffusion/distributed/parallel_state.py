@@ -31,8 +31,6 @@ If you only need to use the distributed environment without model parallelism,
 
 import inspect
 import sys
-from collections.abc import Iterator
-from contextlib import contextmanager
 from math import prod
 
 import torch
@@ -65,7 +63,7 @@ _CFG: GroupCoordinator | None = None
 _DP: GroupCoordinator | None = None
 _FS: GroupCoordinator | None = None  # Fully Sharded (HSDP shard dimension)
 _HSDP_REPLICATE: GroupCoordinator | None = None  # HSDP replica dimension
-_TEXT_ENCODER_TP: GroupCoordinator | None = None
+_TEXT_ENCODER_TP: GroupCoordinator | None = None  # generic HF text-encoder TP
 
 # Rank-layout metadata for expert parallelism. This is not a process group;
 # it is reused by platform-specific runtimes that must build companion groups
@@ -427,21 +425,6 @@ def get_text_encoder_tp_group(tp_size: int) -> GroupCoordinator:
         parallel_mode="tensor",
     )
     return _TEXT_ENCODER_TP
-
-
-@contextmanager
-def use_text_encoder_tp_group(group: GroupCoordinator) -> Iterator[None]:
-    """Bind vLLM parallel layers to the encoder group during load or forward.
-
-    The caller must serialize this scope with other work on the same worker,
-    because vLLM parallel layers read process-wide TP state.
-    """
-    previous_group = vllm_parallel_state.get_tp_group()
-    vllm_parallel_state._TP = group
-    try:
-        yield
-    finally:
-        vllm_parallel_state._TP = previous_group
 
 
 def init_world_group(ranks: list[int], local_rank: int, backend: str) -> GroupCoordinator:
