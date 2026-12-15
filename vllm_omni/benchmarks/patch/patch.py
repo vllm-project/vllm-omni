@@ -3529,6 +3529,8 @@ async def async_request_openai_audio_speech(
         output.error = traceback.format_exc()
         logger.error(f"ERROR: send request failed, reason is: {output.error}")
     finally:
+        if audio_dump is not None:
+            _release_audio_capture(audio_dump)
         if CAPTURE_AUDIO_STREAM_DETAILS.get():
             output.audio_stream_details = AudioStreamDetails(
                 sample_rate=sample_rate,

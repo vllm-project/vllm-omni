@@ -1682,7 +1682,66 @@ async def test_capture_and_pending_save_share_one_budget(mocker: MockerFixture, 
     assert "dropped" in caplog.text and "req-stream" in caplog.text
     wavs = list(Path(tmp_path).glob("**/*.wav"))
     assert len(wavs) == 1
-    assert wavs[0].read_bytes() == held
+    with wave.open(str(wavs[0]), "rb") as wav_file:
+        assert wav_file.getnframes() == len(held) // 2
+        assert wav_file.readframes(len(held) // 2) == held
+
+
+@pytest.mark.asyncio
+async def test_failed_stream_releases_its_reservation_for_the_next_export(
+    mocker: MockerFixture, monkeypatch, tmp_path, caplog
+):
+    from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
+
+    monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
+    patch._BENCH_AUDIO_SAVE_INDEX = count(1)
+    patch._BENCH_AUDIO_RUN_DIRS.clear()
+    monkeypatch.setattr(patch, "_BENCH_AUDIO_PENDING_BYTE_CAP", 32768)
+    header = bytearray(_create_wav_header(48000, 1, 16))
+    header[40:44] = (0xFFFFFFFF).to_bytes(4, "little")
+    stream = bytes(header) + _pcm_s16le_sine(0.5, 0.25)
+
+    class TransportResetResponse:
+        def __init__(self, chunks):
+            self.status, self.reason, self.headers = 200, "OK", {}
+            self.content, self._chunks = self, chunks
+
+        async def iter_any(self):
+            yield self._chunks[0]
+            raise RuntimeError("transport reset")
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return None
+
+    class TransportResetSession:
+        def __init__(self, chunks):
+            self._chunks = chunks
+
+        def post(self, **kw):
+            return TransportResetResponse(self._chunks)
+
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="reservation release check",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+        request_id="req-reset",
+    )
+    out = await async_request_openai_audio_speech(request_input, TransportResetSession([stream[:520], stream[520:]]))
+    assert out.success is False
+    assert patch._BENCH_AUDIO_PENDING_BYTES == 0
+    healthy = mocker.AsyncMock()
+    healthy.post = mocker.MagicMock(return_value=MockResponse(200, [stream[:100], stream[100:24060], stream[24060:]]))
+    out = await async_request_openai_audio_speech(request_input, healthy)
+    assert out.success is True
+    assert out.audio_frames == 12000
+    await patch._await_pending_audio_saves()
+    assert len(list(Path(tmp_path).glob("**/*.wav"))) == 1
 
 
 def test_streaming_riff_walk_matches_the_buffered_walk():
