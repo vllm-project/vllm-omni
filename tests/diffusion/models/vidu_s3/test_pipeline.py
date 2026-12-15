@@ -1083,6 +1083,60 @@ def test_ascend_stream_rejects_a_request_before_staging_and_keeps_resident_model
     assert len(built) == 3
 
 
+def _sync_ranks(monkeypatch, *errors: BaseException | None) -> list[BaseException | None]:
+    """Run one ``sync_stage_errors`` block per simulated rank and return what each rank raised."""
+    from vllm_omni.diffusion.distributed.utils import sync_stage_errors
+
+    barrier = threading.Barrier(len(errors), timeout=10)
+    statuses = [0] * len(errors)
+    rank = threading.local()
+
+    def all_reduce(tensor, op=None, group=None):
+        statuses[rank.index] = int(tensor.item())
+        barrier.wait()
+        tensor.fill_(max(statuses))
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    raised: list[BaseException | None] = [None] * len(errors)
+
+    def run(index: int, error: BaseException | None) -> None:
+        rank.index = index
+        try:
+            with sync_stage_errors("Vidu S3 portrait encoding", None, torch.zeros((), dtype=torch.int32)):
+                if error is not None:
+                    raise error
+        except BaseException as exc:
+            raised[index] = exc
+
+    threads = [threading.Thread(target=run, args=(index, error)) for index, error in enumerate(errors)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    return raised
+
+
+@pytest.mark.parametrize(
+    ("peer_error", "expected"),
+    [
+        (None, OmniClientError),
+        (torch.OutOfMemoryError("NPU out of memory"), OmniClientError),
+        (RuntimeError("HCCL timeout"), RuntimeError),
+    ],
+)
+def test_stage_sync_keeps_a_rejected_request_a_client_error_on_every_rank(monkeypatch, peer_error, expected):
+    rejected = OmniClientError("Invalid portrait", status_code=422)
+    leader, peer = _sync_ranks(monkeypatch, rejected, peer_error)
+    assert type(leader) is expected and type(peer) is expected
+    if expected is OmniClientError:
+        # The rejecting rank keeps its error, status code included.
+        assert leader is rejected
+        if peer_error is None:
+            assert str(peer) == "Vidu S3 portrait encoding failed: another rank rejected the request"
+    else:
+        assert str(peer) == "Vidu S3 portrait encoding failed: RuntimeError: HCCL timeout"
+
+
 def _vote(
     od_config, monkeypatch, world_size, peers_fit, fits, wan_vae_path=lambda: Path("vae.pth"), device_type="cuda"
 ):
