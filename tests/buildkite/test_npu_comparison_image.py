@@ -164,6 +164,7 @@ def test_assembled_dockerfile_overrides_libsndfile_before_install(builder):
 def test_append_layer_installs_formal_client_packages():
     text = (ROOT / "docker/Dockerfile.comparison-npu").read_text()
     installed = text.index("python -I /run/comparison/comparison_image.py --installed")
+    assert installed < text.index("python -I /opt/vllm-omni/docker/scripts/add_minicpm_session_diagnostics.py")
     server_install = text.index("python -m pip install --upgrade-strategy only-if-needed")
     client_install = text.index('"${VLLM_OMNI_VENV}/bin/python" -m pip install --upgrade-strategy only-if-needed')
     assert server_install < client_install < installed

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Install failure-only logs in the comparison image's MiniCPM Session runtime."""
 
+import hashlib
+import json
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -53,19 +55,21 @@ TALKER_LOG = '''        if payload.data["is_speech_cut"]:
 '''
 
 
-def install(directory: Path) -> None:
+def install(directory: Path) -> dict[str, dict[str, str]]:
     adapter = directory / "session_adapters.py"
     talker = directory / "talker_session.py"
     if not adapter.is_file() or not talker.is_file():
         print("MiniCPM Session diagnostics unavailable: expected source files are missing", flush=True)
-        return
+        return {}
     adapter_text = adapter.read_text(encoding="utf-8")
     talker_text = talker.read_text(encoding="utf-8")
     if "MiniCPM response incomplete: cause=tail_budget" in adapter_text and TALKER_LOG in talker_text:
-        return
+        return {}
     if any(adapter_text.count(anchor) != 1 for anchor, _ in ADAPTER_LOGS) or talker_text.count(TALKER_TRIGGER) != 1:
         print("MiniCPM Session diagnostics unavailable: upstream source has changed", flush=True)
-        return
+        return {}
+
+    original_hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (adapter, talker)}
 
     for anchor, log in ADAPTER_LOGS[:2]:
         adapter_text = adapter_text.replace(anchor, anchor + log, 1)
@@ -77,6 +81,13 @@ def install(directory: Path) -> None:
     adapter.write_text(adapter_text, encoding="utf-8")
     talker.write_text(talker_text, encoding="utf-8")
     print("Installed MiniCPM Session failure diagnostics", flush=True)
+    return {
+        p.name: {
+            "upstream_sha256": original_hashes[p.name],
+            "patched_sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+        }
+        for p in (adapter, talker)
+    }
 
 
 if __name__ == "__main__":
@@ -84,4 +95,9 @@ if __name__ == "__main__":
     if package is None or not package.submodule_search_locations:
         print("MiniCPM Session diagnostics unavailable: sglang_omni is missing", flush=True)
     else:
-        install(Path(package.submodule_search_locations[0]) / "models" / "minicpm_o")
+        evidence = Path("/opt/comparison-npu-installation.json")
+        data = json.loads(evidence.read_text(encoding="utf-8"))
+        patched = install(Path(package.submodule_search_locations[0]) / "models" / "minicpm_o")
+        if patched:
+            data["minicpm_session_diagnostic_patch"] = patched
+            evidence.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
