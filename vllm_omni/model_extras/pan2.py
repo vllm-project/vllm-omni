@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Mapping
 from typing import Any
 
@@ -30,4 +31,24 @@ def get_pan2_video_generation_defaults(
         dimension_multiple=32,
         # ``None`` lets the pipeline apply its own negative prompt default.
         default_negative_prompt=None,
+    )
+
+
+def get_pan2_checkpoint_video_generation_defaults(
+    extra_body: Mapping[str, Any] | None,
+    model: str,
+    revision: str | None,
+) -> VideoGenerationDefaults:
+    """PAN 2's defaults, or FastPAN2's for a checkpoint with ``fastvideo_inference.json``: 8 forwards and no CFG.
+
+    The serving layer and the shared examples fill omitted fields from these defaults before a request reaches the
+    pipeline, so a FastPAN2 server must not hand out PAN 2's 50 guided steps.
+    """
+    from vllm_omni.diffusion.models.pan2.fastpan2 import FASTPAN2_STEPS, load_fastpan2_contract
+
+    defaults = get_pan2_video_generation_defaults(extra_body)
+    if load_fastpan2_contract(model, revision) is None:
+        return defaults
+    return dataclasses.replace(
+        defaults, num_inference_steps=FASTPAN2_STEPS, guidance_scale=1.0, output="fastpan2_output.mp4"
     )

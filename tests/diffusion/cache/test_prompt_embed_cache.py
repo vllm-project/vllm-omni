@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """
 Unit tests for prompt-embedding cache for diffusion pipelines.
@@ -464,6 +464,23 @@ class TestInstallAndUninstall:
 
         pipe = Empty()
         uninstall_prompt_embed_cache(pipe)  # must not raise
+
+    def test_pipeline_managed_cache_installs_without_wrapping_and_uninstalls(self):
+        class ManagedPipeline(_FakePipeline):
+            manages_prompt_embed_cache = True
+            _prompt_embed_cache: PromptEmbedCache | None = None
+
+        pipe = ManagedPipeline()
+        original = pipe.encode_prompt
+        cache = install_prompt_embed_cache(pipe)
+        assert cache is not None
+        assert pipe._prompt_embed_cache is cache
+        assert pipe.encode_prompt == original
+
+        uninstall_prompt_embed_cache(pipe)
+        uninstall_prompt_embed_cache(pipe)
+        assert pipe._prompt_embed_cache is None
+        assert pipe.encode_prompt == original
 
 
 # ---------------------------------------------------------------------------

@@ -22,7 +22,7 @@ from vllm.logger import init_logger
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_omni.diffusion.compile import regionally_compile
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.data import ARDiffusionChunkMetadata, DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
 from vllm_omni.diffusion.distributed.ulysses_transport import require_default_ulysses_transport
 from vllm_omni.diffusion.distributed.utils import get_local_device
@@ -89,7 +89,7 @@ from vllm_omni.experimental.ar_diffusion.capability import (
     ARDiffusionSegmentedKVSpec,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
-from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionChunkMetadata, ARDiffusionTickRequest
+from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 
 logger = init_logger(__name__)
@@ -193,11 +193,16 @@ def validate_config(config: OmniDiffusionConfig) -> None:
     HyNomasARConfig.from_args(custom)
     if config.step_execution and not config.streaming_output:
         raise ValueError("Hy-Nomas step execution requires streaming_output=true.")
-    if config.step_execution and config.engine_backend not in (
-        "ar_diffusion",
-        "vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine",
-    ):
-        raise ValueError("Hy-Nomas step execution requires the ARDiffusionEngine backend.")
+    if config.step_execution:
+        from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
+        from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
+
+        runner_cls = DiffusionEngine.resolve_model_runner_class(
+            engine_backend=getattr(config, "engine_backend", None),
+            diffusion_model_runner_cls=getattr(config, "diffusion_model_runner_cls", None),
+        )
+        if not issubclass(runner_cls, ARDiffusionModelRunner):
+            raise ValueError("Hy-Nomas step execution requires ARDiffusionModelRunner.")
     text_encoder = custom.get("text_encoder")
     if "text_encoder" in custom and (not isinstance(text_encoder, str) or not text_encoder.strip()):
         raise ValueError("Hy-Nomas text_encoder must be a nonempty model ID or local path.")
