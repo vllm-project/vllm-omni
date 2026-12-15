@@ -123,6 +123,33 @@ steps:
     # Qwen3-Omni duplex-playback and /v1/realtime cases (23 + 9). CUDA runs them
     # in about 31 minutes on H100; MI300 also pays cold AITER compilation.
     # Blocking after 23 consecutive green main runs.
+    # CUDA MERGE "Entrypoint Test with L4 · 2-GPU": joint sleep/wake of a small
+    # AR stage and a small DiT stage on two GPUs.
+    - label: "MERGE · Advanced Entrypoint Sleep/Wake · 2-GPU"
+      agent_pool: mi300_2
+      depends_on: amd-build
+      mirror_hardwares: [amdproduction]
+      grade: Blocking
+      timeout_in_minutes: 45
+      source_file_dependencies:
+        - entrypoints_function
+        - engine_model_executor_worker_function
+        - tests/helpers/
+        - vllm_omni/deploy/
+        - vllm_omni/config/
+        - vllm_omni/diffusion/
+      env:
+        DIFFUSION_ATTENTION_BACKEND: "TORCH_SDPA"
+        ROCM_DIFFUSION_RUN_LEVEL: advanced_model
+      artifact_paths:
+        - "artifacts/rocm-merge-entrypoint-sleep-2gpu/**/*"
+      commands:
+        - >-
+          bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+          2 1 30m rocm-merge-entrypoint-sleep-2gpu
+          'tests/entrypoints/test_omni_sleep_mode.py::test_multistage_ar_diffusion_sleep_wake'
+          -m 'advanced_model and omni and rocm and MI325 and cards_2'
+
     - label: "MERGE · Qwen3-Omni Realtime and Duplex Entrypoints · 2-GPU"
       agent_pool: mi300_2
       depends_on: amd-build
@@ -448,12 +475,13 @@ steps:
 - group: ":test_tube: ROCm minimax-h3-dlo MERGE"
   steps:
     # CUDA MERGE "Diffusion · MiniMax-H3 L3 DLO DP2 and FastH3" and "Latent
-    # Upscale and Refine" cases that run on MI300. FastH3 LoRA is CUDA-only.
+    # Upscale and Refine" cases that run on MI300. FastH3 LoRA runs in its own
+    # step below.
     - label: "MERGE · MiniMax-H3 DLO DP2, Turbo LoRA and Latent Upscale · 2-GPU"
       agent_pool: mi300_2
       depends_on: amd-build
       mirror_hardwares: [amdproduction]
-      grade: NonBlocking
+      grade: Blocking
       timeout_in_minutes: 180
       env:
         ROCM_DIFFUSION_RUN_LEVEL: advanced_model
@@ -471,6 +499,29 @@ steps:
             tests/e2e/online_serving/minimax_h3/test_minimax_h3_dlo_dp2_fl2va_ref2va.py::test_minimax_h3_dlo_dp2_ref2va \
             tests/e2e/online_serving/minimax_h3/test_minimax_h3_turbo_lora.py \
             tests/e2e/online_serving/minimax_h3/test_minimax_h3.py \
+            -m 'advanced_model and diffusion and rocm and MI325 and cards_2'
+
+    # CUDA runs FastH3 LoRA (HSDP2/USP2) in its own process: a DLO teardown can
+    # strand the next collective. Its HSDP load holds about 180 GiB of host
+    # memory, within the mi300_2 pods (the DLO DP2 step above peaks near 211 GiB).
+    - label: "MERGE · MiniMax-H3 FastH3 LoRA · 2-GPU"
+      agent_pool: mi300_2
+      depends_on: amd-build
+      mirror_hardwares: [amdproduction]
+      grade: Blocking
+      timeout_in_minutes: 60
+      env:
+        ROCM_DIFFUSION_RUN_LEVEL: advanced_model
+      artifact_paths:
+        - "artifacts/rocm-merge-minimax-h3-fasth3/**/*"
+      commands:
+        - |
+          set -eu
+          VLLM_TEST_MINIMAX_H3_FASTH3_LORA=$$(python3 -c 'from huggingface_hub import hf_hub_download; print(hf_hub_download(repo_id="FastVideo/FastVideo-FastH3-4-step-Preview-v1-LoRA", filename="dense-datafree/adapter_model.safetensors"))')
+          export VLLM_TEST_MINIMAX_H3_FASTH3_LORA
+          bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh \
+            2 1 45m rocm-merge-minimax-h3-fasth3 \
+            tests/e2e/online_serving/minimax_h3/test_minimax_h3_fasth3_lora.py \
             -m 'advanced_model and diffusion and rocm and MI325 and cards_2'
 
 - group: ":card_index_dividers: Diffusion Test"
@@ -819,8 +870,7 @@ steps:
           -m 'advanced_model and rocm and MI325 and not nvidia_only'
           --run-level 'advanced_model'
 
-    # CUDA MERGE "Omni · Qwen3-Omni Test" Thinking cases. Long-audio analysis
-    # returns no text on MI300 and stays CUDA-only for now.
+    # CUDA MERGE "Omni · Qwen3-Omni Test" Thinking cases.
     - label: "MERGE · Qwen3-Omni Thinking · 2-GPU"
       agent_pool: mi300_2
       depends_on: amd-build
@@ -835,7 +885,7 @@ steps:
       commands:
         - >-
           bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-          2 4 60m rocm-qwen3-omni-thinking-merge
+          2 5 60m rocm-qwen3-omni-thinking-merge
           tests/e2e/online_serving/test_qwen3_omni_thinking.py
           -m 'advanced_model and rocm and MI325 and cards_2 and not nvidia_only'
 
@@ -1238,8 +1288,8 @@ steps:
 
 - group: ":test_tube: ROCm minicpmo-duplex-parity MERGE"
   steps:
-    # CUDA MERGE runs these MiniCPM-o 4.5 duplex, window and reference-audio
-    # cases on H100. The other MERGE MiniCPM-o steps own the remaining nodes.
+    # CUDA MERGE runs these MiniCPM-o 4.5 duplex, window, reference-audio and
+    # Talker DSpark cases on H100. The other MERGE MiniCPM-o steps own the remaining nodes.
     - label: "MERGE · MiniCPM-o 4.5 Duplex Parity"
       agent_pool: mi300_1
       depends_on: amd-build
@@ -1253,7 +1303,7 @@ steps:
       commands:
         - >-
           bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-          1 20 75m rocm-merge-minicpmo-duplex-parity
+          1 29 75m rocm-merge-minicpmo-duplex-parity
           tests/e2e/online_serving/test_minicpmo_4_5.py
           tests/e2e/online_serving/test_minicpmo_4_5_duplex.py
           tests/e2e/online_serving/test_minicpmo_4_5_duplex_concurrency.py
@@ -1262,7 +1312,10 @@ steps:
           -k 'seeded or sequential_sessions or single_session_response_required
           or single_session_still_image or single_session_video or streaming_text_input
           or text_only_response_create or video_only_units or thinker_only_recall
-          or window_buffered_flush or with_default_reference or with_reference_audio'
+          or window_buffered_flush or with_default_reference or with_reference_audio
+          or immediate_recall_after_interrupt or overlapping_turns
+          or new_session_during_long_response or answers_image_chat_from_the_image
+          or talker_dspark'
 
 - group: ":test_tube: ROCm minicpmo-duplex-window MERGE"
   steps:

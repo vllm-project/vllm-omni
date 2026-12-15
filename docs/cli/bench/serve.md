@@ -732,7 +732,6 @@ length because input is paced in real time.
 | Result key suffix | Starts at | Ends at |
 | --- | --- | --- |
 | `duplex_response_ttft_ms` / `duplex_response_ttfp_ms` | server: request accepted by the engine | first text / audio output |
-| `duplex_client_ttft_ms` | client: `response.created` received | first non-empty text delta |
 | `duplex_client_ttfp_ms` | client: last `input_audio_buffer.append` send before this `response.created` (after the previous `response.created` or stream start), when that send was recorded | first audio delta |
 | `duplex_client_rtf` | same append-send start as `duplex_client_ttfp_ms` | last audio delta, divided by emitted audio duration |
 | `duplex_stats_ttfp_ms` | server (`session.stats`): the speak-open chunk, the earliest chunk whose work on the last stage starts after the previous response's audio and before this response's first audio piece, when the server took up its append (before prompt preparation) | the response's first audio piece |
@@ -741,8 +740,8 @@ length because input is paced in real time.
 
 The server timer starts only after the model plugin prepared the prompt and the engine accepted it, so it leaves out
 prompt preparation; for Qwen3-Omni that is decoding the retained images, the chat template, and multimodal
-preprocessing. `duplex_client_ttft_ms` starts when `response.created` is received, after the server detects the end of
-the turn, so Qwen3-Omni's prompt preparation after that event is included. OmniInteract and Omni-DuplexEval record
+preprocessing. Created-to-first-text stays on `response_created_to_first_text_ms` as a client-envelope diagnostic and is
+not a flattened result key. OmniInteract and Omni-DuplexEval record
 append sends, so `duplex_client_ttfp_ms` starts at the last append in that turn window rather than at `response.created`.
 
 Omni-DuplexEval reports each sample's `admission_retry_count` and
@@ -761,8 +760,8 @@ default), so that last append is typically the chunk in which server VAD closed 
 scales with the adapter's chunk size: native OmniInteract uses 200 ms, native Omni-DuplexEval uses ~1 s units, and
 `server_vad` sends 32 ms detector frames. Proactive or silence-driven turns still use the last append in the window.
 Created-origin audio stays on `response_created_to_first_audio_ms` (and
-`audio_output.response_created_to_first_audio_ms`) and is not copied into `client_ttfp_ms`. Both client timers exclude
-VAD silence detection and any delay before the last recorded append / `response.created` arrives, so they do not
+`audio_output.response_created_to_first_audio_ms`) and is not copied into `client_ttfp_ms`. The client append timer
+excludes VAD silence detection and any delay before the last recorded append arrives, so it does not
 measure the full user-speech-end to first-output latency. Per-response `client_rtf` uses the same append-send start
 through the last audio packet, divided by emitted audio duration, when an append send was recorded. The server start
 point differs between model plugins, so compare server keys only within one model; client append keys are only
@@ -874,8 +873,8 @@ the first append of the model turn: with 200 ms chunks every pre-response silenc
 user speech that overlaps the reply shortens both. RTF
 continues to use client receipt of `response.created` through the last audio packet, divided by emitted audio duration.
 When the client recorded `input_audio_buffer.append` sends, `client_ttfp_ms` / `client_rtf` start at the last such send
-before this `response.created` (after the previous `response.created` or stream start). `client_ttft_ms` still starts at
-`response.created`. Created-origin audio is `response_created_to_first_audio_ms` and is not copied into `client_ttfp_ms`.
+before this `response.created` (after the previous `response.created` or stream start). Created-origin audio is
+`response_created_to_first_audio_ms` and is not copied into `client_ttfp_ms`.
 `busy_rtf` / `stall_ratio` are the RFC #8325 server-side ratios above, present when `duplex_session.collect_stats` is on.
 Global TTFT, TTFP, and RTF cover the complete input-stream window. TPOT/ITL use engine stage-0 timing; ITL is emitted only when every
 token interval is present within a continuous generation segment. Model-unit pacing and gaps between generation segments are
@@ -968,7 +967,7 @@ These are local observations, not an H100/B200 timeout guarantee.
 
 The generic summary also displays E2E latency and generated audio duration.
 E2E here spans a complete replayed session, including realtime input; it is not
-per-response generation latency. Client TTFT, append TTFP and append RTF appear
+per-response generation latency. Client append TTFP and append RTF appear
 in the separate duplex per-response summary. Server `busy_rtf` and `stall_ratio`
 are collected with `duplex_session.collect_stats: true`: the client fetches
 `session.stats` before closing each session and maps complete turn statistics to
@@ -1094,6 +1093,97 @@ Even with 32 requests, p99 is a diagnostic rather than a stable regression thres
 H100 nightly runs with this configuration, a follow-up can set a separate baseline for each trigger. B200 requires its own
 measurements. Results from before the capture-pacing fix could understate VAD latency by up to one 200 ms chunk and must
 not be used as the corrected workload's performance reference.
+
+### Continuous visual-session QA (OVO-Bench / Video-MME)
+
+`ovo-bench` and `videomme-streaming` replay local videos into one persistent
+Realtime session per question. They use a session that accepts video without
+mandatory audio, such as JoyAI. The default sampling target is 1 FPS. Selected
+frames are paced by their normalized source timestamps, including timestamp gaps;
+each observation finishes before the next is submitted. Pacing lag remains visible
+when inference takes longer than the input interval.
+
+Use the official [OVO annotations](https://github.com/JoeLeelyf/OVO-Bench/tree/main/data)
+and source videos, or the official
+[Video-MME parquet and videos](https://huggingface.co/datasets/lmms-lab/Video-MME).
+`--dataset-path` accepts a Hub ID, a local dataset directory, or an annotation
+file with `--long-video-media-root`. Hub sources use the Hugging Face cache;
+Video-MME reuses the existing Video-MME downloader and extraction layout.
+OVO downloads its pinned official annotations and source-video tar parts,
+then extracts them once under a file lock. Set `HF_HOME` to choose the cache
+and `HF_HUB_OFFLINE=1` to reuse a fully populated cache without downloading.
+All media is local during inference. OVO resolves each annotation's `video`
+relative to the media root. Video-MME resolves `<videoID>.mp4` in flat or
+nested video directories. `--long-video-annotation-sha256` pins the annotation file; each
+result also records the source video's SHA256.
+
+```bash
+vllm bench serve --omni \
+  --model jdopensource/JoyAI-VL-Interaction-Preview --trust-remote-code \
+  --backend openai-realtime-duplex --endpoint /v1/realtime \
+  --base-url http://127.0.0.1:8000 \
+  --dataset-name ovo-bench --dataset-path /data/OVO-Bench/ovo_bench_new.json \
+  --long-video-media-root /data/OVO-Bench/src_videos \
+  --long-video-ids 37 316 511 --long-video-fps 1 --long-video-max-edge 336 \
+  --num-prompts 0 --disable-shuffle --max-concurrency 1 \
+  --num-warmups 0 --ready-check-timeout-sec 0 --omni-request-timeout-s 3600 --save-result
+```
+
+For Video-MME, select `--dataset-name videomme-streaming`, point
+`--dataset-path` at its parquet, and choose question IDs such as `322-2`.
+OVO stops at the annotated `realtime` timestamp and supports its nine MCQ
+subtasks. Its forward-responding tasks require their own temporal protocol.
+Video-MME plays the full video. The question is then sent together with the
+last sampled frame. Every question starts a fresh session. This is an adapted,
+visual-only streaming QA protocol, with text answers and no subtitles or
+soundtrack; compare scores only under matching conditions.
+
+The saved benchmark JSON includes `long_video_qa`, shared duplex metrics and
+per-question results, including `input_frame_timestamps_s` for the selected frames.
+Optional session statistics are collected after the final answer completes.
+If the whole-request deadline expires after the final answer, the result retains
+the answer and its client timings and records `post_answer_timeout: true`.
+The optional `session_stats_error` field records failures or interruptions during
+statistics collection. A timeout while closing the session preserves any statistics
+already collected.
+Shared server timing fields remain unmeasured when the
+server supplies no timing snapshots for text-only observations.
+The standard serve-bench TTFT statistics aggregate each session's mean of
+available response timings, including per-frame observation responses.
+Use the saved `long_video_query_ttft_ms` and `long_video_query_completion_ms`
+distributions for final-question latency; their per-question values are
+`query_ttft_ms` and `query_completion_ms`.
+`query_ttft_ms` and `query_completion_ms` start when the
+question is submitted; session elapsed time includes real-time playback.
+`pacing_max_lag_s` reports accumulated observation delay.
+`--omni-request-timeout-s` bounds the entire replay, including preparation;
+`--long-video-timeout-s` covers frame encoding, WebSocket sends and the wait for
+`response.done` within each observation or question. Audio RTF is
+unmeasured in this text-output protocol. Answers must contain one option
+letter; failed requests and invalid answers count as wrong.
+
+The optional local regression runs the same command through DFX:
+
+```bash
+pytest tests/dfx/perf/scripts/run_benchmark.py \
+  --test-config-file tests/dfx/perf/tests/test_joyai_long_video_qa.json -m local_model
+```
+
+The JSON uses Hub IDs; local mirrors can be supplied through `dataset_path`.
+CLI default concurrency is 1, matching OmniInteract and Omni-DuplexEval.
+The local regression sets the client concurrency cap and server session capacity
+to 8. Its fixed subsets contain 3 OVO and 6 Video-MME questions, so their
+actual peak concurrency is bounded by those sample counts.
+Each run gets a fresh `run-*` directory containing `accuracy.json` and
+`<dataset>/<index>-<question-id>/result.json`, `events.json`, and a `.done` or
+`.failed.json` marker. Events retain response and commit diagnostics, including
+partial traces for failed sessions. The visual-only protocol produces text.
+Performance records go to `tests/dfx/perf/results/`; the same run writes the
+standard accuracy envelope, including `Hardware`, to
+`tests/e2e/accuracy/long_video_qa/results/`. The fixed questions report scores
+and check complete replay and valid answers. A held-out accuracy floor will be
+calibrated after expanding the sample set. Lifecycle fault-injection tests
+remain separately runnable from this accuracy comparison.
 
 ### Video-MME Benchmark
 
