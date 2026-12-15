@@ -603,11 +603,11 @@ def test_int8_linear_dynamic_m_odd_groups_and_swizzle_bit_exact(device: torch.de
         ws = (torch.rand((n, groups), generator=generator) * 0.02 + 1e-4).to(device, torch.float32)
 
         with monkeypatch.context() as mp:
-            mp.setattr(gemm, "_cuda_capability", lambda dev: (8, 0))
+            mp.setattr(gemm, "cuda_capability", lambda dev: (8, 0))
             baseline = gemm.int8_linear(x, w, ws)
 
         with monkeypatch.context() as mp:
-            mp.setattr(gemm, "_cuda_capability", lambda dev: (8, 9))
+            mp.setattr(gemm, "cuda_capability", lambda dev: (8, 9))
             candidate = gemm.int8_linear(x, w, ws)
 
         assert candidate.shape == baseline.shape
@@ -617,11 +617,11 @@ def test_int8_linear_dynamic_m_odd_groups_and_swizzle_bit_exact(device: torch.de
         gate_up = torch.randn((m, 2 * k), generator=generator).to(device, dtype)
         for cast_intermediate in (True, False):
             with monkeypatch.context() as mp:
-                mp.setattr(gemm, "_cuda_capability", lambda dev: (8, 0))
+                mp.setattr(gemm, "cuda_capability", lambda dev: (8, 0))
                 sw_baseline = gemm.swiglu_int8_linear(gate_up, w, ws, cast_intermediate=cast_intermediate)
 
             with monkeypatch.context() as mp:
-                mp.setattr(gemm, "_cuda_capability", lambda dev: (8, 9))
+                mp.setattr(gemm, "cuda_capability", lambda dev: (8, 9))
                 sw_candidate = gemm.swiglu_int8_linear(gate_up, w, ws, cast_intermediate=cast_intermediate)
 
             assert sw_candidate.shape == sw_baseline.shape
@@ -653,9 +653,9 @@ def test_int8_linear_dynamic_m_odd_groups_and_swizzle_bit_exact(device: torch.de
     s_bad = torch.ones((16, 4), device=device, dtype=torch.float32)
     out_bad = torch.empty((16, 192), device=device, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="transposed"):
-        gemm._int8_matmul(q_bad, s_bad, w_nc, ws_nc, out_bad)
+        gemm._int8_matmul(q_bad, s_bad, w_nc, ws_nc, out_bad, autotune=False)
     with pytest.raises(ValueError, match="transposed"):
-        gemm._int8_matmul(q_bad, s_bad.t(), w_nc, ws_nc, out_bad)
+        gemm._int8_matmul(q_bad, s_bad.t(), w_nc, ws_nc, out_bad, autotune=False)
 
     def _cache_size(fn) -> int:
         caches = getattr(fn, "device_caches", None)

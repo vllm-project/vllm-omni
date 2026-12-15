@@ -48,6 +48,7 @@ import json
 import os
 import subprocess
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
@@ -251,6 +252,15 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             hashes no media. Defaults to 4 for Mini and 0 for Pro; realtime
             keeps none. Under tensor parallelism the text encoder runs on every
             rank and is not cached, so on Pro the option covers media only.
+        expert_int8_weights (bool):
+            On NVIDIA CUDA, expand Pro MoE expert weights from packed W4 to
+            INT8 when stage_residency is "resident" (default: True). This
+            skips per-product unpacking and costs about 12 GiB per rank.
+            Realtime resolves "auto" before loading the backbone. Offline
+            leaves "auto" unresolved, so experts stay packed unless you set
+            stage_residency="resident" explicitly. "cpu_offload" always
+            keeps experts packed. This flag does not control the separate
+            INT8 expansion of the video projections x_qkv and x_proj.
         refiner_cuda_graph (bool):
             Capture and replay the refiner transformer blocks with
             GraphedForward; incompatible with stage_residency="cpu_offload"
@@ -346,6 +356,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 raise ValueError("model_config.avatar_cuda_graph is only supported for avatar-mini")
             if self.stage_residency == "cpu_offload":
                 raise ValueError("model_config.avatar_cuda_graph cannot be combined with stage_residency='cpu_offload'")
+        self.expert_int8_weights = cfg.get("expert_int8_weights", True)
+        if type(self.expert_int8_weights) is not bool:
+            raise ValueError("model_config.expert_int8_weights must be a boolean")
         self.refiner_cuda_graph = cfg.get("refiner_cuda_graph", False)
         if type(self.refiner_cuda_graph) is not bool:
             raise ValueError("model_config.refiner_cuda_graph must be a boolean")
@@ -551,12 +564,20 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             from .moe_backbone import ViduS3MoEBackbone
 
             with set_current_diffusion_config(self.od_config):
-                return ViduS3MoEBackbone(
+                backbone = ViduS3MoEBackbone(
                     path=self.checkpoint.backbone,
                     device=self.device,
                     task=self.task,
                     tp_group=get_world_group().device_group,
                 )
+            if (
+                getattr(self, "expert_int8_weights", False)
+                and current_omni_platform.is_cuda()
+                and getattr(self, "stage_residency", "auto") == "resident"
+            ):
+                backbone.use_int8_expert_weights()
+                current_omni_platform.empty_cache()
+            return backbone
         from .dense_backbone import ViduS3DenseBackbone
 
         sp_group = get_sp_group()
@@ -599,6 +620,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             current_omni_platform.empty_cache()
         elif getattr(self, "sm90_int8_kernel", False):
             refiner.enable_sm90_int8()
+        elif self.variant == "pro" and current_omni_platform.is_cuda():
+            refiner.enable_int8_autotune()
         if getattr(self, "refiner_cuda_graph", False):
             if getattr(self, "stage_residency", "auto") == "cpu_offload":
                 raise ValueError(
@@ -624,6 +647,16 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 )
             self.vae = self.load_vae()
             self.backbone = self.load_backbone()
+            if self.variant == "pro" and current_omni_platform.is_cuda():
+                # The first avatar chunk carries one latent frame more than the
+                # body chunks; editing chunks and conditions are smaller.
+                chunk_tokens = (BODY_FRAMES + 1) * self.ar_grid_tokens
+                started = time.perf_counter()
+                self.backbone.warm_up_gemm_tiles(
+                    dense_rows=max(chunk_tokens, MAX_TEXT_TOKENS),
+                    expert_tokens=chunk_tokens,
+                )
+                logger.info("Vidu S3 tuned the Pro W4A8 tiles in %.1f s", time.perf_counter() - started)
             if self.stage_residency == "cpu_offload":
                 self.backbone.to("cpu")
             self.refiner = self.load_refiner()
@@ -779,26 +812,36 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         return embeds[0], masks[0]
 
     def _encode_avatar_audio(self, wave: torch.Tensor, duration: float) -> torch.Tensor:
+        def encode() -> torch.Tensor:
+            return build_avatar_audio(wave, duration, self.audio_vae, self.speech_encoder, device=self.device).cpu()
+
         with self._audio_stage_lock:
-            stage_on_gpu = (
-                self.audio_vae is not None and is_gpu_device(self.device) and not is_gpu_device(self.audio_vae.device)
-            )
+            dac = self.audio_vae
+            if dac is None or dac.device.type != "cpu" or not is_gpu_device(self.device):
+                return encode()
+
             try:
-                if stage_on_gpu:
-                    self.audio_vae.to(self.device)
-                    self.audio_vae.device = self.device
-                return build_avatar_audio(
-                    wave,
-                    duration,
-                    self.audio_vae,
-                    self.speech_encoder,
-                    device=self.device,
-                ).cpu()
+                free_bytes = current_omni_platform.get_free_memory(self.device)
+            except (RuntimeError, OSError):
+                logger.warning("Vidu S3 could not query memory on %s, keeping DAC on CPU", self.device, exc_info=True)
+                free_bytes = 0
+            dac_bytes = sum(t.nbytes for t in (*dac.parameters(), *dac.buffers()))
+            if free_bytes < dac_bytes + DAC_WORKING_BYTES:
+                return encode()
+
+            try:
+                dac.to(self.device)
+                dac.device = self.device
+                return encode()
+            except RuntimeError as exc:
+                if not out_of_memory(exc):
+                    raise
+                logger.warning("Vidu S3 ran out of memory on %s, retrying with DAC on CPU", self.device)
             finally:
-                if stage_on_gpu:
-                    cpu = torch.device("cpu")
-                    self.audio_vae.to(cpu)
-                    self.audio_vae.device = cpu
+                cpu = torch.device("cpu")
+                dac.to(cpu)
+                dac.device = cpu
+            return encode()
 
     def _prepare_rollout(self, payload: dict, group) -> _ViduS3Rollout:
         task = payload["task"]
@@ -1149,7 +1192,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if frames.size(2) != expected_frames:
             raise RuntimeError(f"Vidu S3 decoded {frames.size(2)} frames; expected {expected_frames}")
         n = expected_frames if rollout.output_rank else 0
-        rgb = frames[0, :, :n].permute(1, 2, 3, 0).clamp(-1, 1).add(1).mul(127.5).round().byte().cpu().numpy()
+        rgb = frames_to_host_rgb(frames[0, :, :n])
         payload = {"video": rgb}
         metadata = {
             "video": {"fps": float(VIDEO_FPS)},
@@ -1206,6 +1249,7 @@ def validate_configuration(od_config: OmniDiffusionConfig) -> None:
 RESIDENT_WORKING_BYTES = 16 << 30
 AVATAR_GRAPH_POOL_BYTES = 12 << 30
 REFINER_GRAPH_POOL_BYTES = 4 << 30
+DAC_WORKING_BYTES = 1 << 30
 
 
 def out_of_memory(error: BaseException) -> bool:
@@ -1597,6 +1641,22 @@ def encode_portrait(
     low = load_request_image(portrait, (width, height)).to(device)
     high = load_request_image(portrait, (2 * width, 2 * height)).to(device)
     return vae.encode(low, image=True), vae.encode(high, image=True)
+
+
+def frames_to_host_rgb(frames: torch.Tensor) -> np.ndarray:
+    """Return ``[C, T, H, W]`` frames in ``[-1, 1]`` as a contiguous ``[T, H, W, C]`` uint8 host array.
+
+    The layout change happens on the device, so the host receives one dense
+    block it can hand on without another copy. On CUDA the copy lands in pinned
+    memory, which the device writes at full bus speed.
+    """
+    rgb = frames.permute(1, 2, 3, 0).clamp(-1, 1).add(1).mul(127.5).round().byte().contiguous()
+    if rgb.device.type != "cuda":
+        return rgb.cpu().numpy()
+    host = torch.empty(rgb.shape, dtype=torch.uint8, pin_memory=True)
+    host.copy_(rgb, non_blocking=True)
+    torch.accelerator.current_stream(rgb.device).synchronize()
+    return host.numpy()
 
 
 class ConditioningCache:

@@ -1,0 +1,148 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+# Fish Audio Realtime1-Mini Decoupled Full-Duplex with Fish Audio Drama 3 TTS
+# (Control-Plane ATD Sidecar || Streaming Resident Thinker -> Drama 3 AR + DAC).
+#
+# Optional all-Fish-Audio high-capacity deployment using Drama 3 (35B-A3B MoE TTS).
+# For 2x 96 GiB GPUs (e.g. RTX PRO 6000) or smaller footprints, use the default
+# fish_realtime_duplex_s2_pro.yaml (Fish Speech S2 Pro, 4B).
+#
+# Sizing:
+# - Default 3-GPU 96 GiB layout (3x RTX PRO 6000):
+#     GPU 0: Thinker BF16 (66.1 GiB, 0.88)
+#     GPU 1: ATD Sidecar BF16 (9.1 GiB, 0.25)
+#     GPU 2: Drama 3 AR (~70 GiB / block-FP8 ~38 GiB, 0.78) + DAC (~1 GiB, 0.10) via MPS
+# - 2-GPU 141/192 GiB layout (2x H200 / 2x B200):
+#     co-locate Stage 0 (0.68) + Stage 1 (0.18) on GPU 0 and Stage 2+3 on GPU 1.
+# - Drama 3 uses reference-bracket-v1 full-text prefill and disables generic
+#   token-id prefix caching (enable_prefix_caching: false) because reference
+#   audio rows carry 10 codebook channels invisible to token-id block hashes.
+# - Clauses are handed from Thinker -> Drama 3 via PartialStageForward, while
+#   Drama 3 -> DAC streams 21.5 Hz codec chunks over SharedMemoryConnector + MPS.
+pipeline: fish_realtime_duplex_drama3
+session_mode: duplex
+async_chunk: true
+trust_remote_code: false
+dtype: bfloat16
+enable_prefix_caching: false
+enable_chunked_prefill: true
+
+duplex_session:
+  max_sessions: 32
+  max_pending_output_bytes_per_session: 33554432
+
+connectors:
+  connector_of_shared_memory:
+    name: SharedMemoryConnector
+    extra:
+      codec_streaming: true
+      codec_chunk_ramp: "6,8,12,16,24,32"
+      codec_chunk_frames: 64
+      codec_left_context_frames: 32
+      fish_speech_dac_dtype: fp16
+      fish_speech_dac_cuda_graphs: true
+      fish_speech_dac_stateful: true
+
+stages:
+  - stage_id: 0
+    # Streaming Resident Thinker (FishOmniModel, Qwen3.5-35B-A3B MoE)
+    model: fishaudio/realtime1-mini-thinker
+    devices: "0"
+    tensor_parallel_size: 1
+    limit_mm_per_prompt:
+      audio: 256  # one clip per caller turn; a call of ten minutes has 40 and more
+    max_num_seqs: 32
+    max_model_len: 65536
+    max_num_batched_tokens: 8192
+    gpu_memory_utilization: 0.88
+    enforce_eager: false
+    async_scheduling: true
+    enable_prefix_caching: false
+    enable_chunked_prefill: true
+    mm_processor_cache_gb: 0
+    mamba_ssm_cache_dtype: bfloat16
+    compilation_config:
+      cudagraph_mode: FULL_AND_PIECEWISE
+    default_sampling_params:
+      temperature: 0.6
+      top_p: 0.9
+      top_k: 30
+      max_tokens: 2048
+      detokenize: true
+      skip_special_tokens: false
+      ignore_eos: false
+
+  - stage_id: 1
+    # Decoupled Control-Plane Sidecar (FishAtdForConditionalGeneration, 320 ms cadence)
+    model: fishaudio/realtime1-mini-atd
+    devices: "1"
+    tensor_parallel_size: 1
+    limit_mm_per_prompt:
+      audio: 32
+    max_num_seqs: 64
+    max_model_len: 16384
+    max_num_batched_tokens: 1024
+    gpu_memory_utilization: 0.25
+    enforce_eager: false
+    async_scheduling: true
+    enable_prefix_caching: false
+    enable_chunked_prefill: true
+    mm_processor_cache_gb: 0
+    mamba_ssm_cache_dtype: bfloat16
+    compilation_config:
+      cudagraph_mode: PIECEWISE
+    default_sampling_params:
+      temperature: 0.0
+      max_tokens: 1
+      detokenize: false
+      logprobs: 8
+
+  - stage_id: 2
+    # Drama 3 AR TTS (FishOmniForConditionalGeneration, clause-streamed)
+    model: fishaudio/drama-3
+    devices: "2"
+    tensor_parallel_size: 1
+    max_num_seqs: 64
+    max_model_len: 8192
+    max_num_batched_tokens: 4096
+    gpu_memory_utilization: 0.78
+    enforce_eager: false
+    async_scheduling: true
+    enable_prefix_caching: false
+    enable_chunked_prefill: true
+    mamba_ssm_cache_dtype: bfloat16
+    compilation_config:
+      cudagraph_mode: FULL_AND_PIECEWISE
+    output_connectors:
+      to_stage_3: connector_of_shared_memory
+    default_sampling_params:
+      temperature: 1.0
+      top_k: -1
+      top_p: 1.0
+      max_tokens: 500
+      repetition_penalty: 1.0
+
+  - stage_id: 3
+    # Drama 3 Stateful Streaming DAC Vocoder (44.1 kHz)
+    model: fishaudio/drama-3
+    devices: "2"
+    tensor_parallel_size: 1
+    max_num_seqs: 64
+    max_model_len: 65536
+    max_num_batched_tokens: 65536
+    gpu_memory_utilization: 0.10
+    enforce_eager: true
+    enable_prefix_caching: false
+    async_scheduling: true
+    input_connectors:
+      from_stage_2: connector_of_shared_memory
+    default_sampling_params:
+      temperature: 0.0
+      top_p: 1.0
+      top_k: -1
+      max_tokens: 65536
+      repetition_penalty: 1.0
+
+platforms:
+  cuda:
+    cuda_mps: true
