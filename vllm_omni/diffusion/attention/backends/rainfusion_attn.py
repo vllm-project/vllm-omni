@@ -6,7 +6,7 @@ from __future__ import annotations
 import functools
 import inspect
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
@@ -17,10 +17,13 @@ from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionBackend,
     AttentionImpl,
     AttentionMetadata,
+    PackedPaddingMetadata,
 )
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
 from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
+from vllm_omni.diffusion.data import MindIEParallelConfig, resolve_mindie_sparse_backend
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
+from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION_METRICS
 
 logger = init_logger(__name__)
 
@@ -104,16 +107,30 @@ class RainFusionConfig:
     start_step: int = 0
     end_step: int = 0
     precision: str = "bf16"
+    sparse_type: str = "rf_v2"
+    bsa_backend: str | None = None
+    parallel: MindIEParallelConfig | None = None
     skip_layers: frozenset[int] = frozenset()
 
     @classmethod
     def from_backend_kwargs(cls, backend_kwargs: dict | None) -> RainFusionConfig:
         bk = backend_kwargs or {}
+        sparse_type = bk.get("sparse_type", "rf_v2")
+        if sparse_type not in ("rf_v2", "rf_v3"):
+            raise ValueError("RainFusion sparse_type must be rf_v2 or rf_v3")
+        precision = str(bk.get("precision", "bf16"))
+        parallel = MindIEParallelConfig(**bk["parallel"]) if bk.get("parallel") is not None else None
+        backend = bk.get("bsa_backend")
+        if parallel is not None:
+            backend = resolve_mindie_sparse_backend(sparse_type, precision, backend)
         return cls(
             sparsity=float(bk.get("sparsity", 0.0)),
             start_step=int(bk.get("start_step", 0)),
             end_step=int(bk.get("end_step", 0)),
-            precision=str(bk.get("precision", "bf16")),
+            precision=precision,
+            sparse_type=sparse_type,
+            bsa_backend=backend,
+            parallel=parallel,
             skip_layers=frozenset(bk.get("skip_layers") or ()),
         )
 
@@ -199,7 +216,6 @@ class RainFusionAttentionImpl(AttentionImpl):
         self.causal = causal
         self.softmax_scale = softmax_scale
         self.qkv_layout = qkv_layout
-
         self.rainfusion = RainFusionConfig.from_backend_kwargs(backend_kwargs)
         self.layer_idx = _try_extract_layer_index(prefix)
 
@@ -231,8 +247,8 @@ class RainFusionAttentionImpl(AttentionImpl):
     def _validate_parallel_config(self) -> None:
         config = get_current_diffusion_config_or_none()
         parallel_config = getattr(config, "parallel_config", None)
-        if getattr(parallel_config, "allgather_degree", 1) > 1:
-            raise ValueError("RAINFUSION_ATTN requires full Q/K/V sequences; AllGather-KV SP is unsupported.")
+        if getattr(parallel_config, "allgather_degree", 1) > 1 and self.rainfusion.parallel is None:
+            raise ValueError("RAINFUSION_ATTN with AllGather-KV requires block_sparse.parallel")
         ring_degree = getattr(parallel_config, "ring_degree", 1)
         if ring_degree > 1:
             # Ring gives each rank a slice of the sequence, so block selection
@@ -270,12 +286,160 @@ class RainFusionAttentionImpl(AttentionImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
+        reference_rows = (
+            int(attn_metadata.extra.get("minimax_h3_compact_reference_rows", 0)) if attn_metadata is not None else 0
+        )
+        if reference_rows:
+            if self.qkv_layout != _INPUT_LAYOUT:
+                raise ValueError("RainFusion reference-KV reuse requires BSND layout")
+            if key.shape != value.shape or key.shape[1] != query.shape[1] + reference_rows:
+                raise ValueError("RainFusion cached KV must be a reference prefix followed by target KV")
+            layout = attn_metadata.video_layout
+            if layout is not None and layout.video_spans:
+                used_q = int(attn_metadata.extra["max_seqlen_q"])
+                if layout.used_len != used_q:
+                    raise ValueError("compact RainFusion video layout must match valid target Q length")
+                used_kv = int(attn_metadata.extra["max_seqlen_k"])
+                if used_kv != used_q + reference_rows:
+                    raise ValueError("compact RainFusion valid KV length must include the reference prefix")
+                kv_layout = attn_metadata.extra.get("minimax_h3_reference_kv_video_layout")
+                if kv_layout is None:
+                    kv_layout = replace(
+                        layout,
+                        used_len=used_kv,
+                        video_spans=tuple(
+                            replace(span, start=span.start + reference_rows) for span in layout.video_spans
+                        ),
+                    )
+                if kv_layout.used_len != used_kv:
+                    raise ValueError("RainFusion reference KV video layout must match valid KV length")
+                sparse_metadata = replace(
+                    attn_metadata,
+                    packed_padding=None,
+                    extra={**attn_metadata.extra, "max_seqlen_q": used_kv},
+                    video_layout=kv_layout,
+                )
+                plan = self._resolve_plan(sparse_metadata)
+                if plan is not None:
+                    if self._can_use_hybrid(query, attn_metadata):
+                        q_spans = tuple((span.start, tuple(span.latent_grid)) for span in layout.video_spans)
+                        return self._forward_hybrid_npu(
+                            query, key, value, attn_metadata, plan, reference_rows, q_spans=q_spans
+                        )
+                    # MindIE-SD's rf_v2 ABI requires equal Q/K/V sequence
+                    # lengths. Add dummy reference queries only after Ulysses;
+                    # their outputs are discarded, so no reference projection
+                    # or sequence-parallel exchange is reintroduced.
+                    logger.info_once(
+                        "RAINFUSION_ATTN reference-KV reuse active: reference_rows=%d, "
+                        "target_q_rows=%d, mode=padded_query; dummy reference outputs discarded.",
+                        reference_rows,
+                        used_q,
+                    )
+                    dummy_q = query.new_zeros((query.shape[0], reference_rows, *query.shape[2:]))
+                    full_q = torch.cat((dummy_q, query), dim=1)
+                    return self._forward_sparse_npu(full_q, key, value, plan, sparse_metadata)[:, reference_rows:]
+            else:
+                logger.warning_once(
+                    "RAINFUSION_ATTN reference-KV reuse staying dense: no compatible compact video geometry."
+                )
+            return self.dense_fallback.forward_npu(query, key, value, attn_metadata)
+
         plan = self._resolve_plan(attn_metadata)
         if plan is None:
             return self.dense_fallback.forward_npu(query, key, value, attn_metadata)
         if query.ndim != 4 or key.shape != query.shape or value.shape != query.shape or plan.used_len > query.shape[1]:
             raise ValueError("RainFusion video geometry must fit identical full-sequence BSND Q/K/V tensors.")
         return self._forward_sparse_npu(query, key, value, plan, attn_metadata)
+
+    def _can_use_hybrid(self, query: torch.Tensor, metadata: AttentionMetadata | None) -> bool:
+        if (
+            metadata is None
+            or not metadata.extra.get("minimax_h3_compact_reference_rows", 0)
+            or query.device.type != "npu"
+            or query.ndim != 4
+            or query.shape[0] != 1
+            or self.qkv_layout != _INPUT_LAYOUT
+            or self.rainfusion.precision != "bf16"
+            or metadata.attn_mask is not None
+            or metadata.extra.get("kv_cache_dtype", "bf16") not in ("float", "bf16")
+            or not metadata.extra.get("npu_attn_varlen", False)
+        ):
+            return False
+        try:
+            from mindiesd.utils.get_platform import is_a5_device
+        except ImportError:
+            return False
+        return not is_a5_device()
+
+    def _forward_hybrid_npu(self, query, key, value, metadata, sparse_plan, reference_rows, *, q_spans):
+        from vllm_omni.diffusion.attention.ops.rainfusion_hybrid import get_hybrid_plan, hybrid_attention
+
+        used_q = int(metadata.extra["max_seqlen_q"])
+        used_kv = int(metadata.extra["max_seqlen_k"])
+        if sparse_plan.video_spans is not None:
+            kv_spans = tuple((int(span["start"]), tuple(span["latent_shape"])) for span in sparse_plan.video_spans)
+        else:
+            kv_spans = ((sparse_plan.prefix_len, tuple(sparse_plan.latent_shape)),)
+        plan = get_hybrid_plan(used_q, used_kv, q_spans, kv_spans, str(query.device))
+
+        def dense_forward(q, k, v, geometry):
+            extra = {
+                **metadata.extra,
+                "npu_attn_varlen": True,
+                "cu_seqlens_q": geometry.dense_cu_q,
+                "cu_seqlens_k": geometry.dense_cu_k,
+                "max_seqlen_q": geometry.dense_query_rows,
+                "max_seqlen_k": geometry.key_rows,
+                "valid_kv_length": geometry.key_rows,
+            }
+            dense_metadata = AttentionMetadata(
+                extra=extra,
+                packed_padding=PackedPaddingMetadata(
+                    q_length=geometry.dense_query_rows,
+                    kv_length=geometry.key_rows,
+                    cu_seqlens_q=geometry.dense_cu_q,
+                    cu_seqlens_k=geometry.dense_cu_k,
+                ),
+            )
+            return self.dense_fallback.forward_npu(q, k, v, dense_metadata)
+
+        logger.info_once(
+            "RAINFUSION_ATTN hybrid active: dense_q_rows=%d, sparse_q_rows=%d, kv_rows=%d, kernel=%s, dtype=%s; "
+            "dense guards use Flash, geometry indices cached across layers.",
+            plan.dense_query_rows,
+            plan.sparse_query_rows,
+            plan.key_rows,
+            "bsa",
+            "fp16",
+        )
+        if reference_rows:
+            logger.info_once(
+                "RAINFUSION_ATTN reference-KV reuse active: reference_rows=%d, target_q_rows=%d, "
+                "mode=rectangular_hybrid, dummy_reference_q_rows=0.",
+                reference_rows,
+                used_q,
+            )
+        out = hybrid_attention(
+            query[:, :used_q],
+            key[:, :used_kv],
+            value[:, :used_kv],
+            plan,
+            dense_forward,
+            sparsity=self.rainfusion.sparsity,
+            scale=self.softmax_scale,
+            inner_precise=_INNER_PRECISE,
+            kernel_dtype="fp16",
+            input_scale=float(metadata.extra.get("laser_input_scale", 256.0)),
+        )
+        isolation = metadata.extra.get(REFERENCE_ISOLATION_METRICS)
+        if isolation is not None and plan.sparse_query_rows:
+            isolation.record_sparse_layer()
+        if used_q == query.shape[1]:
+            return out
+        padded = torch.zeros_like(query)
+        padded[:, :used_q] = out
+        return padded
 
     def _resolve_plan(self, attn_metadata: AttentionMetadata | None) -> RainFusionPlan | None:
         """Return the rf_v2 geometry, or None when this forward must stay dense."""
@@ -296,6 +460,11 @@ class RainFusionAttentionImpl(AttentionImpl):
             # Tail fallback: keep the last ``end_step`` denoise steps dense.
             if rf.end_step > 0 and total_steps is not None and step_idx >= total_steps - rf.end_step:
                 return None
+        return self._resolve_layout_plan(attn_metadata)
+
+    def _resolve_layout_plan(self, attn_metadata: AttentionMetadata | None) -> RainFusionPlan | None:
+        """Resolve geometry independently of the current denoising step or layer."""
+        rf = self.rainfusion
         if self.qkv_layout is None:
             # The sparse path reads the sequence off dim 1, which the tensors alone
             # do not establish, and the dense fallback resolves an absent layout its
@@ -482,6 +651,7 @@ class RainFusionAttentionImpl(AttentionImpl):
         plan: RainFusionPlan,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
+        """Use the legacy unquantized SDK selector with the requested floating QKV dtype."""
         try:
             from mindiesd import sparse_attention
         except ImportError:
@@ -490,17 +660,15 @@ class RainFusionAttentionImpl(AttentionImpl):
             raise ValueError(_INCOMPATIBLE_MINDIESD)
         extra = attn_metadata.extra if attn_metadata else {}
         requested = extra.get("kv_cache_dtype", self.rainfusion.precision)
+        if requested == "float" and self.rainfusion.precision == "fp16":
+            requested = "fp16"
         reason = None
         if requested in ("float", "bf16"):
             precision = "bf16"
         else:
             precision = requested
-            if requested not in ("fp8", "mxfp4", "mix"):
-                reason = f"sparse {requested} is not supported"
-            elif not _mindiesd_supports_precision():
+            if not _mindiesd_supports_precision():
                 reason = "MindIE-SD sparse_attention must explicitly support precision"
-            elif plan.video_spans is not None:
-                reason = "quantized multi-video RainFusion is not supported"
             elif requested in ("fp8", "mxfp4") and query.shape[0] != 1:
                 reason = "quantized Wan BSA requires batch size 1"
             elif requested in ("fp8", "mxfp4") and (query.shape[-1] < 64 or query.shape[-1] & (query.shape[-1] - 1)):
@@ -520,37 +688,46 @@ class RainFusionAttentionImpl(AttentionImpl):
         # empty tail when the sequence needs no padding.
         q, q_pad = torch.split(query, [used, query.shape[1] - used], dim=1)
         k, v = key[:, :used], value[:, :used]
+        cast_bf16 = precision == "bf16" and (
+            self.rainfusion.parallel is not None or extra.get("kv_cache_dtype") == "bf16"
+        )
+        if precision == "fp16" or cast_bf16:
+            dtype = torch.float16 if precision == "fp16" else torch.bfloat16
+            q, k, v = q.to(dtype), k.to(dtype), v.to(dtype)
         # Ulysses has already gathered the full sequence onto this rank and split
         # the heads, so read the head count off the tensor rather than num_heads.
         common_kwargs: dict[str, object] = {
+            # rf_v2 ignores precision on non-A5 devices. Route all quantized
+            # layouts through rf_v3 and let MindIE validate their block geometry.
+            "sparse_type": "rf_v3" if precision in ("mix", "fp8", "mxfp4", "mxfp8") else self.rainfusion.sparse_type,
             "scale": self.softmax_scale,
             "head_num": query.shape[-2],
             "input_layout": _INPUT_LAYOUT,
-            "inner_precise": 4 if precision != "bf16" else _INNER_PRECISE,
+            "inner_precise": 4 if precision in ("mix", "fp8", "mxfp4", "mxfp8") else _INNER_PRECISE,
             "block_size": _BLOCK_SIZE,
             "sparsity": self.rainfusion.sparsity,
-            "precision": precision,
+            "precision": "bf16" if precision == "fp16" else precision,
         }
+        if common_kwargs["sparse_type"] == "rf_v3" and self.rainfusion.bsa_backend is not None:
+            common_kwargs["bsa_backend"] = self.rainfusion.bsa_backend
         if plan.video_spans is not None:
             out = sparse_attention(
                 q,
                 k,
                 v,
-                sparse_type="rf_v2",
                 video_spans=plan.video_spans,
                 **common_kwargs,
             )
         else:
             assert plan.prefix_len is not None and plan.latent_shape is not None
             common_kwargs.update(
-                # rf_v2 ignores precision on non-A5 devices. Select the explicit
-                # quantized high-level path so mask/rearrangement remain in MindIE.
-                sparse_type="rf_v3" if precision != "bf16" else "rf_v2",
                 txt_len=plan.prefix_len,
                 latent_shape_q=plan.latent_shape,
                 latent_shape_k=plan.latent_shape,
             )
             out = sparse_attention(q, k, v, **common_kwargs)
+        if precision in ("bf16", "fp16"):
+            out = out.to(query.dtype)
         if used == query.shape[1]:
             return out
         # Only the first ``used`` rows are read back downstream, so the padding

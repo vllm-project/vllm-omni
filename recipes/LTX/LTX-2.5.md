@@ -31,6 +31,41 @@ with the model license before downloading or using the weights.
 | `LTX2DistilledOneStagePipeline` | Distilled one-stage | 960x544 | 8 steps |
 | `LTX2DistilledTwoStagePipeline` | Distilled two-stage | 1920x1088 | 8 + 3 steps |
 
+For text-to-audio, select `LTX2TextToAudioPipeline`. It emits stereo audio at
+48 kHz and is available through both the offline API and `/v1/audio/generate`.
+The audio pipeline does not require a video output or a `--task-type` flag.
+
+```bash
+python examples/offline_inference/text_to_audio/text_to_audio.py \
+  --model Lightricks/LTX-2.5-Diffusers \
+  --model-class-name LTX2TextToAudioPipeline \
+  --prompt "A close-up recording of a concert grand piano" \
+  --audio-length 2 \
+  --num-inference-steps 30 \
+  --sample-rate 48000 \
+  --output ltx25_audio.wav
+```
+
+To use the registered pipeline through the OpenAI-compatible endpoint:
+
+```bash
+vllm serve Lightricks/LTX-2.5-Diffusers \
+  --omni \
+  --model-class-name LTX2TextToAudioPipeline \
+  --port 8098
+
+curl http://localhost:8098/v1/audio/generate \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "Lightricks/LTX-2.5-Diffusers",
+    "input": "A close-up recording of a concert grand piano",
+    "audio_length": 2,
+    "num_inference_steps": 30,
+    "response_format": "wav"
+  }' \
+  --output ltx25_audio_api.wav
+```
+
 Both two-stage pipelines generate at half resolution, apply the official x2
 latent upsampler, and run a three-step refinement stage. Select the class with
 `--model-class-name`; no `--task-type` flag is required. Supplying one initial
@@ -41,9 +76,14 @@ image selects I2V, while omitting it selects T2V.
 LTX-2.5 uses the canonical Native Diffusion VAE decoder by default. To opt in
 to the legacy convolutional VAE, set the startup-only stage-0 model extra
 `ltx2_use_conv_vae: true`. The choice applies to all requests and all four
-pipeline classes above. DiffVAE loads its NATTEN kernel from Hugging Face Hub
-during startup. `decode_timestep` and `decode_noise_scale` condition only the
-legacy ConvVAE and have no effect when DiffVAE is selected.
+pipeline classes above. On CUDA, DiffVAE loads its NATTEN kernel from Hugging
+Face Hub during startup. Only the legacy ConvVAE uses `decode_timestep` and
+`decode_noise_scale`.
+
+> **CUDA compatibility.** With PyTorch `2.14.0+cu130`, the default DiffVAE
+> video pipelines fail to start when the Hub has no matching `shi-labs/natten`
+> build. To serve text-to-video or image-to-video in this environment, use the
+> ConvVAE override shown below. [NATTEN build request](https://github.com/SHI-Labs/NATTEN/issues/356)
 
 For offline Python usage:
 

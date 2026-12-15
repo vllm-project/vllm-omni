@@ -22,7 +22,7 @@ Make every finding:
 
 Do not report unrelated backlog, style already enforced by pre-commit, or a
 missing test that would not protect changed behavior. Do report new allowlist
-or budget entries in `check_forbidden_imports.py` / `check_torch_cuda.py` /
+or budget entries in `check_forbidden_imports.py` / `check_forbidden_api.py` /
 `check_tts_adapter.py` / `check_buildkite.py` unless the PR justifies them:
 those are policy changes, not lint noise.
 
@@ -41,6 +41,11 @@ Default to maintainer brevity. A detailed or audit request expands coverage and
 lists `path:line` findings, but keeps the same confidence and severity bar.
 
 ## Reference guide
+
+Before reviewing, read the relevant entries in
+[Review and issue lessons](../../../docs/contributing/ci/lessons.md). Verify their
+linked evidence against the current diff and revision; historical examples are
+not proof of a new defect.
 
 Load references in review order: process, one primary module contract, matching
 feature designs, evidence checks, then delivery. Every file is linked directly
@@ -97,6 +102,7 @@ If docs and live code disagree, verify the code/tests and report the drift.
 | --- | --- |
 | [model-addition-checklist.md](references/checks/model-addition-checklist.md) | A model, architecture, loader, processor, registry, pipeline config, or deploy config is added. |
 | [perf-verification.md](references/checks/perf-verification.md) | The PR makes a latency, throughput, memory, or quality claim. |
+| [review-score.md](references/checks/review-score.md) | The user requests a numerical score for the reviewed revision. |
 | [test-quality-evaluation.md](references/checks/test-quality-evaluation.md) | Tests change, are absent for risky code, or may not exercise production behavior. |
 | [tests-docs-checklist.md](references/checks/tests-docs-checklist.md) | Coverage, CI markers, examples, user docs, or PR evidence need review. |
 | [verification.md](references/checks/verification.md) | Hardware, a server, or a runnable affected path is available for active verification. |
@@ -225,9 +231,12 @@ and restart from the new snapshot.
 
 Return findings first. Use
 [maintainer-style-study.md](references/delivery/maintainer-style-study.md) to keep them
-direct and brief. Each finding must include an exact `path:line`, trigger or
-call path, current behavior, impact, and smallest fix direction. If there are
-no findings, say so briefly and name material validation gaps.
+direct and brief. For consolidated replies with multiple actions, use its short
+contributor-owned checklist; omit routine process and maintainer CI narration.
+Each finding must include an exact `path:line`, trigger or call path, current
+behavior, impact, and smallest fix direction. If there are no findings, say so
+briefly and name material validation gaps. When a score is requested, add the
+[advisory score](references/checks/review-score.md) after the findings.
 
 Keep the review read-only unless the user explicitly authorizes posting. Do not
 submit `APPROVE`, `COMMENT`, or `REQUEST_CHANGES`, add labels, edit code, or push

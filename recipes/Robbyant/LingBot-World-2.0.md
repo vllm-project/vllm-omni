@@ -1,13 +1,13 @@
 # LingBot-World 2.0
 
-> Offline and experimental realtime interactive world generation
+> Offline and streaming interactive world generation
 
 ## Summary
 
 - Vendor: Robbyant
 - Model: `robbyant/lingbot-world-v2-14b-causal-fast-diffusers`
 - Task: image-conditioned interactive world generation
-- Modes: offline trajectory replay, stepwise one-request streaming, and in-process realtime AR-Diffusion ticks (deprecated)
+- Modes: offline trajectory replay and stepwise one-request streaming
 - Hardware validated: NVIDIA H200 and B200
 - Maintainer: Community
 
@@ -16,7 +16,7 @@ non-commercial use. The vLLM-Omni integration code remains Apache-2.0.
 
 ## Which path to use
 
-There are three ways to drive this model, each documented in its own section
+There are two ways to drive this model, each documented in its own section
 below.
 
 - **Realtime stepwise** — see [Streaming video serving](#streaming-video-serving).
@@ -24,9 +24,6 @@ below.
   rollout, one video chunk per AR block. Mid-session camera control uses
   structural SE3 `session.interaction` payloads; optional
   `camera_action_script` remains for request-scoped WASD scripts.
-- **Realtime tick** *(deprecated)* — see
-  [Realtime in-process generation](#realtime-in-process-generation-deprecated).
-  Older one-block-per-`generate()` control plane with JSONL WASD frames; will be removed in the future.
 - **Offline** — see [Offline generation](#offline-generation). Replays a fixed
   pose/intrinsics trajectory in one request and writes an MP4. Use it when the
   camera path is known up front and streaming is not needed.
@@ -51,7 +48,16 @@ counts must be `9 + 12k` for a non-negative integer `k`; for example, 129 frames
 produce eleven AR blocks. Both camera files must contain the same number of
 source frames, at least as many as requested and at most 4096. The runtime
 consumes only the prefix needed by the request. Longer rollouts also require
-sufficient device memory.
+sufficient device memory. Finite requests have a 512 MiB limit per rank
+for the FP32 initial noise buffer. Reduce the frame count if the pipeline
+rejects a request over this limit. Conditioning and KV caches use additional
+memory.
+
+Finite offline and stepwise requests draw their complete initial noise
+before denoising and take one slice per chunk. Re-noising uses the same
+generator. The request owns a temporary FP32 buffer proportional to its
+latent frame count (about 18.8 MiB per rank for the 201-frame, 464×832
+Example 03 workload). The buffer is released after use or request cleanup.
 
 ## Experimental KV writeback reuse
 
@@ -73,41 +79,90 @@ This experimental mode stores the final noisy probe's KV rather than clean
 `x0` KV, so generated outputs can differ. The four denoising steps, chunk
 boundaries, and paged-context finalization remain the same.
 
-## Realtime in-process generation (deprecated)
+## NPU host lengths
 
-Prefer [Streaming video serving](#streaming-video-serving) for mid-session
-camera control. This tick example still works and emits no runtime warning;
-removal is tracked as B4 of the LingBot World 2.0 roadmap
-([#6672](https://github.com/vllm-project/vllm-omni/issues/6672)).
+LingBot paged attention on NPU uses the valid query and KV lengths already
+available to the forward, avoiding per-layer device reads.
 
-The realtime example keeps AR-Diffusion KV and model-owned state across
-requests. Each JSONL line describes the prompt and/or three latent-frame camera
-actions applied at the next chunk boundary:
+## Experimental Ascend SP8 output paths
 
-```json
-{"event_id":1,"prompt":"A road through a forest","frames":[["j"],[],[]]}
-{"event_id":2,"frames":[["w"],["w"],["w"]]}
-{"event_id":3,"prompt":"The road enters a snowy valley","frames":[[],[],[]]}
+Two independent, default-disabled options are available for the eight-rank
+streaming path. They are candidates for device validation and do not establish
+a measured speedup or realtime acceptance. A working NPU attention backend is
+a prerequisite; the NPU enablement work is tracked in
+[#8112](https://github.com/vllm-project/vllm-omni/pull/8112).
+
+Set these on the streaming stage's `model_config`, rather than per-request
+`extra_args`:
+
+```yaml
+model_config:
+  lingbot_npu_pixel_output_mode: native
+  lingbot_npu_leased_post_attention: false
 ```
 
-Run:
+`lingbot_npu_pixel_output_mode` accepts:
+
+| Mode | Final output behavior |
+| --- | --- |
+| `native` | Existing floating-point All-Gather and pixel conversion on every rank. |
+| `root_float` | Preserve the floating-point All-Gather; only group rank zero assembles, converts and copies pixels to CPU. |
+| `root_uint8_allgather` | Convert each spatial shard to uint8 before the final All-Gather; rank zero assembles and copies the result. |
+| `root_uint8_p2p` | Convert each shard to uint8, then use batched point-to-point send/receive to collect only on rank zero. |
+
+The non-native modes require eight-rank NPU width sharding, a streaming VAE
+with `patch_size: null`, and a request-owned decode cache. Unsupported geometry selects
+the native path before decoder execution. Every rank still runs the complete
+local decoder, halo exchange and temporal-cache update. Non-output ranks
+return chunk metadata without a video payload. VAE attention collectives,
+frame counts, encoding FPS and camera sampling stay on their existing paths.
+Pixel conversion retains the original clamp, decoder-precision arithmetic,
+FP32 scaling and rounding order.
+
+`lingbot_npu_leased_post_attention: true` requires SP8, TP1 and the native
+BF16 `self.o` projection. It captures projection, residual, camera affine and
+normalization using two independent buffer slots and graph pools. The reverse
+All-to-All reassembly writes the fixed projection input; cross-attention reads
+borrowed graph outputs until its residual has been submitted. Completion events
+prevent slot reuse while any consumer remains in flight. The graph does not
+capture communication, KV writeback or VAE-cache advancement.
+
+Changed parameter owners, callable code, LayerNorm backend settings, or an
+execution failure abort the candidate; there is no mid-execution fallback.
+After a submitted operation fails, failure handling retains active tensor owners
+until process teardown, and the caller propagates the original exception.
+
+Failure handling is local to the LingBot model implementation and requires no
+environment variables or file-reporting channel. The serving deployment remains
+responsible for terminating its eight-worker launch and starting fresh workers
+before admitting another request after an irrecoverable execution failure.
+Automatic worker restart is not part of these experimental output paths.
+
+These experimental modes require eight-rank correctness, paired model timing
+and lifecycle validation before enabling them in a serving deployment. CPU
+ownership tests alone do not provide that acceptance.
+
+Validate each pixel mode independently against `native`, with leased graphs
+disabled. Validate leased graphs separately with native pixel output before
+testing a combination. Use consecutive chunks and compare latent tensors,
+pre-encoding RGB bytes, frame counts, and PTS; also exercise cancellation,
+disconnect, close/reopen, window sliding, and prompt changes. All eight ranks
+must retain their decoder and temporal-cache work throughout these checks.
+
+The CPU contracts can be run without weights or NPU initialization:
 
 ```bash
-python examples/offline_inference/diffusion/lingbot_world_v2_realtime.py \
-  --image /path/to/first_frame.png \
-  --events /path/to/events.jsonl \
-  --output-dir /tmp/lingbot-realtime \
-  --gpu-memory-fraction 0.6
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 OMP_NUM_THREADS=1 python -m pytest \
+  --noconftest -c pyproject.toml -o addopts='' \
+  tests/diffusion/models/lingbot_world/test_lingbot_pixel_output.py \
+  tests/diffusion/models/lingbot_world/test_lingbot_leased_post_attention.py \
+  tests/diffusion/models/lingbot_world/test_lingbot_world_imports.py -q
 ```
 
-The example writes one latent tensor and one metadata JSON file per chunk. It
-exercises the same `ARDiffusionSessionManager -> ARDiffusionOmniTickConsumer
--> AsyncOmni -> ARDiffusionEngine` path used by a future HTTP or WebSocket
-transport.
-
-Realtime serving now goes through the generic `WS /v1/realtime/video`
-transport, which exposes no LingBot-specific event fields; the tick loop above
-stays available only for the older control plane.
+This isolated command omits the repository's integration fixtures. In a full
+development environment, run the same files with the normal fixtures and
+`-m "core_model and diffusion and cpu" --run-level=core_model` instead. Neither
+command establishes eight-rank HCCL or model-performance acceptance.
 
 ## Streaming video serving
 
@@ -129,8 +184,8 @@ vllm serve robbyant/lingbot-world-v2-14b-causal-fast-diffusers \
 ```
 
 `--deploy-config` is required: the `lingbot_world` pipeline deliberately
-registers no default deploy config, so offline replay and the tick example
-keep their request-mode topology when no deploy config is given, and the
+registers no default deploy config, so offline replay keeps its request-mode
+topology when no deploy config is given, and the
 stepwise serving topology is only ever an explicit choice.
 
 Clients then use the generic WebSocket protocol documented in
@@ -192,26 +247,19 @@ mid-session camera interaction.
 
 Requested `width`/`height` must match `ar_diffusion_width`/`ar_diffusion_height`
 in the deploy config, because the AR cache geometry is fixed at load time.
-Blocks are decoded independently, so seams between chunks are possible; a
-session-owned streaming decoder is tracked separately.
+`post_decode` reuses per-session causal VAE temporal state keyed by
+`state.request_id`, emitting 9 frames for the first chunk and 12 frames for
+each subsequent chunk by default. Independent per-chunk decoding is used only
+on the no-session or tiled-VAE fallback path.
 
-The deprecated tick example remains available for the older
-one-block-per-`generate()` control plane.
+## Chunk identity
 
-## Realtime identity and controls
-
-- `session_id` identifies the persistent world and its worker-owned state.
-- `event_id` identifies a prompt/control update and remains monotonic across reset.
-- `chunk_index` is contiguous from zero and restarts from zero after reset.
-- `request_id` correlates one chunk snapshot with its output metadata.
-- AsyncOmni uses a separate UUID-suffixed internal engine routing ID.
-
-The generic runtime transports controls as opaque snapshots. LingBot's adapter
-accepts:
-
-- `lingbot.camera_actions.v1` for per-latent-frame key states such as `w`, `a`,
-  `s`, `d`, `i`, `j`, `k`, and `l`;
-- `lingbot.camera_trajectory.v1` for explicit pose/intrinsics trajectories.
+Every streamed chunk carries engine output `metadata["ar_diffusion"]` with
+`session_id`, `request_id`, and `chunk_index`. The request is the session, so
+the two ids are equal and `chunk_index` is contiguous from zero for the whole
+rollout; `applied_event_ids` is always empty on this path. Over
+`WS /v1/realtime/video`, clients read `video.chunk_metadata.generation_chunk_index`
+for the corresponding chunk index.
 
 ## Online FP8 linear layers (experimental)
 
@@ -260,12 +308,11 @@ Real-checkpoint validation uses 480x832 output, four DMD steps, and seed 42.
 The exercised matrix includes:
 
 - TP=1 and TP=2 execution;
-- two interleaved resident sessions;
-- action input and prompt switching;
+- camera action scripts;
 - seven contiguous chunks crossing the sink plus recent rolling window;
 - direct versus paged replay;
 - CUDA Graph execution;
-- reset, close, failure cleanup, and exact metadata matching; and
+- abort cleanup and exact chunk metadata matching; and
 - nine-frame VAE decode.
 
 Official `generate.py` accuracy and performance numbers, together with
@@ -275,18 +322,14 @@ tested commit.
 ## Current limitations
 
 - Only the 14B causal-fast checkpoint is supported.
-- The tick control plane is internal; the public transport is the stepwise
-  `WS /v1/realtime/video` path with structural SE3 mid-session camera
-  interaction (WASD remains a client-side or `camera_action_script` convenience).
+- The public transport is the stepwise `WS /v1/realtime/video` path with structural SE3 mid-session camera interaction.
 - Stepwise serving requires an explicit
   `--deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise.yaml`; there is
   no default deploy config for this model.
 - AR-Diffusion stages currently require one replica because session-affine
   routing across replicas is not implemented.
-- Tick mode generates one AR block per request. Stepwise mode generates many
-  AR blocks in one request. `max_num_seqs` must be one in both cases.
-- Stateful streaming VAE decode is not implemented; the realtime example emits
-  latent chunks.
+- Stepwise mode generates many AR blocks in one request; `max_num_seqs` must
+  be one.
 - SP/USP, pipeline/CFG parallelism, HSDP, VAE parallelism, quantization methods other than online FP8,
   Cache-DiT, TeaCache, causal-pretrain, and the 1.3B checkpoint are not claimed.
 - No AMD GPU, Ascend NPU, or Intel GPU support is claimed.
@@ -299,4 +342,4 @@ tested commit.
 - Streaming serving client: [`examples/online_serving/streaming_video_generation/`](../../examples/online_serving/streaming_video_generation/README.md)
 - Streaming serving end-to-end test: [`tests/e2e/online_serving/test_lingbot_world_v2_stepwise.py`](../../tests/e2e/online_serving/test_lingbot_world_v2_stepwise.py)
 - Stepwise latent-level end-to-end test: [`tests/e2e/offline_inference/test_lingbot_world_v2_stepwise.py`](../../tests/e2e/offline_inference/test_lingbot_world_v2_stepwise.py)
-- Realtime design: [`docs/design/feature/realtime_ar_diffusion.md`](../../docs/design/feature/realtime_ar_diffusion.md)
+- AR-Diffusion pipeline contract: [`docs/design/ar_diffusion_pipeline_capability.md`](../../docs/design/ar_diffusion_pipeline_capability.md)

@@ -300,8 +300,8 @@ def test_forward_stops_peak_monitor_when_initial_synchronize_fails(monkeypatch):
     pipe.enable_diffusion_pipeline_profiler = True
     monitor = Mock(peak_bytes=0)
     monkeypatch.setattr(
-        "vllm_omni.diffusion.models.magi2.pipeline_magi2.current_omni_platform.is_cuda",
-        lambda: True,
+        "vllm_omni.diffusion.models.magi2.pipeline_magi2.current_omni_platform.device_type",
+        "cuda",
     )
     monkeypatch.setattr(
         "vllm_omni.diffusion.models.magi2.pipeline_magi2.current_omni_platform.is_available",
@@ -379,6 +379,10 @@ def _topology_config(**overrides):
 
 def test_native_topology_accepts_qualified_tensor_parallelism():
     _validate_native_topology(_topology_config(tensor_parallel_size=4))
+
+
+def test_native_topology_accepts_text_encoder_tensor_parallelism():
+    _validate_native_topology(_topology_config(text_encoder_tp_size=8))
 
 
 def test_native_topology_rejects_nondivisible_tensor_parallelism():

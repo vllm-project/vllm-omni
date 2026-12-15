@@ -1,13 +1,14 @@
 # CPU Offloading
 
 This document defines the shared architecture for diffusion CPU offloading.
-The three strategies have separate user and design pages:
+The offload strategies have separate user and design pages:
 
 | Strategy | User guide | Design contract |
 | --- | --- | --- |
 | Model-level | [Guide](../../../user_guide/diffusion/offloader/module_offload.md) | [Design](module_offload.md) |
 | Layerwise | [Guide](../../../user_guide/diffusion/offloader/layerwise_offload.md) | [Design](layerwise_offload.md) |
 | Distributed layerwise | [Guide](../../../user_guide/diffusion/offloader/distributed_layerwise_offload.md) | [Design](distributed_layerwise_offload.md) |
+| Submodule (MiniMax-H3 only) | [Guide](../../../user_guide/diffusion/offloader/submodule_offload.md) | Reuses the [DLO design](distributed_layerwise_offload.md) |
 
 ## Strategy selection
 
@@ -89,6 +90,41 @@ weights are safe for AllGather, and `offload_submodules` maps a DiT submodule
 that owns its residency to its own block container. DiTs absent from the plan
 fall back to `_layerwise_offload_blocks_attrs` (including the deprecated
 singular-name compatibility path).
+
+`independently_managed_submodules` declares CPU module roots whose model-owned
+staging remains outside rank-local DLO. The resolved tensor inventory excludes
+their parameters and buffers from block transport, resident storage, and
+non-block placement. Roots must contain materialized CPU tensors, must not
+overlap, and must not share tensor objects or storage with another owner.
+They require a selected streamable DiT and cannot sit under an opaque
+on-demand component. AllGather, HSDP, and loader-owned host plans cannot own
+the same independent roots.
+
+`retain_resident_storage` lets a qualified pipeline keep resident-core device
+backing after its denoise scope ends. It defaults to false and requires
+independent CPU staging plus positive DiT residency. Parameter bindings still
+become placeholders outside the scope. Disable restores CPU bindings and
+releases the retained backing before weights can change.
+
+Two component-agnostic declaration fields govern where a component's offloaded
+blocks live between GPU residency windows. `one_shot_component_paths` marks a
+component that runs one forward per prompt, so its weights only need to be
+streamed once in order; `component_backing` maps a component path to a
+`BackingKind` (`PINNED`, `CHECKPOINT_MMAP`, or the reserved `DISK`). The
+resolver intersects the declaration with the user configuration and the
+parallel / quantization constraints, and any disk-streaming backing a resolver
+cannot serve fails closed to `PINNED` with a `fallback_reason` before a backend
+touches the mmap path.
+
+The loader's host-weight plan expresses one runtime tensor per binding as either
+a single checkpoint entry (`TensorBinding`, optionally with a rank-local layout
+transform) or several entries fused while a bounded staging slot is packed
+(`FusedTensorBinding`, an ordered `checkpoint_keys`/`file_paths` pair plus a
+`fuse` callable). A component that fuses weights in its own loader — for
+example `q/k/v` into `qkv_proj` — declares those source suffixes through the
+direct-mmap adapter, so plan preflight can prove the fused runtime shape from
+tensor metadata alone and staging fuses exactly what the ordinary loader would
+have produced.
 
 An undeclared DiT submodule joins the plan only when it is large enough that
 keeping it resident would defeat streaming; its block container is then found
