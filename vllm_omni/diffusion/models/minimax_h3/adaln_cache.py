@@ -10,9 +10,13 @@ sidecars without weight identities are rejected.
 
 from __future__ import annotations
 
+import ctypes
+import gc
 import hashlib
 import json
 import math
+import os
+import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
@@ -46,6 +50,67 @@ MODES = {
     "ref2va-mixed": ("video", "audio", "image", "audio_ref"),
 }
 PAYLOAD_NAMES = frozenset({"plan_timesteps", "plan_lengths", "time_embeddings", "block_params", "final_params"})
+_MADV_DONTNEED = 4
+
+
+def reclaim_host_tensor_rss(tensor: torch.Tensor) -> int:
+    """Advise the Linux kernel to reclaim physical RSS pages backing a CPU tensor.
+
+    Only full OS pages strictly inside the tensor's contiguous byte range are
+    advised via ``madvise(MADV_DONTNEED)`` so adjacent heap allocations sharing
+    boundary pages are never touched. Returns the number of advised bytes.
+    """
+    if sys.platform != "linux" or tensor.device.type != "cpu" or tensor.numel() == 0:
+        return 0
+    try:
+        storage = tensor.untyped_storage()
+        nbytes = int(storage.nbytes())
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        if nbytes < page_size * 2:
+            return 0
+        ptr = int(storage.data_ptr())
+        start = (ptr + page_size - 1) & ~(page_size - 1)
+        end = (ptr + nbytes) & ~(page_size - 1)
+        if end <= start:
+            return 0
+        length = end - start
+        libc = ctypes.CDLL("libc.so.6")
+        if libc.madvise(ctypes.c_void_p(start), ctypes.c_size_t(length), ctypes.c_int(_MADV_DONTNEED)) == 0:
+            return length
+    except Exception:
+        return 0
+    return 0
+
+
+def trim_host_allocator() -> bool:
+    """Run GC and best-effort glibc ``malloc_trim(0)`` to return freed heap arenas to the OS."""
+    gc.collect()
+    if sys.platform != "linux":
+        return False
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        libc.malloc_trim(0)
+        return True
+    except Exception:
+        return False
+
+
+def release_offloaded_adaln_weights(modules: Sequence[nn.Module], *, trim_allocator: bool = True) -> int:
+    """Release CPU host storages of offloaded AdaLN projection modules and reclaim physical RSS.
+
+    Intended to be called after fixed-schedule AdaLN projections have been
+    precomputed into the accelerator cache in memory-constrained containers
+    (where 51 AdaLN layers occupy ~24.29 GiB of host RAM). Returns total
+    released parameter bytes.
+    """
+    freed_bytes = 0
+    for mod in modules:
+        release_fn = getattr(mod, "release_host_weights", None)
+        if callable(release_fn):
+            freed_bytes += int(release_fn())
+    if freed_bytes > 0 and trim_allocator:
+        trim_host_allocator()
+    return freed_bytes
 
 
 class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):

@@ -43,7 +43,7 @@ from vllm_omni.diffusion.layers.norm import RMSNorm
 from vllm_omni.diffusion.layers.rope import RotaryEmbedding
 from vllm_omni.diffusion.offloader.module_residency import BoundedAllocatorCache, PinnedModuleStager
 
-from .adaln_cache import MiniMaxH3RuntimeAdalnCache
+from .adaln_cache import MiniMaxH3RuntimeAdalnCache, reclaim_host_tensor_rss
 from .ops.fc1_swiglu import fc1_swiglu, fc1_swiglu_supported
 from .vdnh3 import VDNConfig, VDNH3HybridAttention
 
@@ -801,6 +801,32 @@ class MiniMaxH3AdalnProj(nn.Module):
         finally:
             if stager is not None:
                 stager.offload()
+
+    def release_host_weights(self) -> int:
+        """Release CPU-offloaded AdaLN linear storages and advise Linux to reclaim physical RSS.
+
+        Returns the number of parameter bytes released (0 if weights are not
+        CPU-offloaded or already released).
+        """
+        if not self._offload_weights or self.linear is None:
+            return 0
+        freed_bytes = 0
+        for attr in ("weight", "bias"):
+            param = getattr(self.linear, attr, None)
+            if param is None or param.device.type != "cpu" or param.numel() == 0:
+                continue
+            nbytes = int(param.numel()) * int(param.element_size())
+            reclaim_host_tensor_rss(param.data)
+            try:
+                param.data.untyped_storage().resize_(0)
+            except Exception:
+                pass
+            param.data = torch.empty(0, dtype=param.dtype)
+            freed_bytes += nbytes
+        if freed_bytes > 0:
+            self._weight_stager = None
+            self._host_signature = None
+        return freed_bytes
 
     def prefill_projections(self, embeddings: Mapping[str, torch.Tensor]) -> None:
         if not embeddings or self._adaln_cache is None or not self._offload_weights:
