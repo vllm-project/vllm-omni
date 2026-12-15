@@ -381,7 +381,9 @@ def _maskless_attention_impl(
             raise ValueError("Maskless key streams must share the query head size and one KV head count.")
     if kv_heads <= 0 or heads % kv_heads:
         raise ValueError("Maskless attention requires an integral GQA ratio.")
-    same_view_sage = bidirectional and kernel_name == "sage"
+    same_view_sage = kernel_name == "sage"
+    if same_view_sage and not bidirectional:
+        raise ValueError("The sage pass kernel serves only the same-view pass of Cosmos3 multiview attention.")
     if same_view_sage:
         kernel_name = resolve_maskless_kernel()
     kernel = get_pass_kernel(kernel_name)

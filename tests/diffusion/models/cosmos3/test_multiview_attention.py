@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from tests.helpers.mark import hardware_test
+from vllm_omni.diffusion.data import AttentionConfig
 from vllm_omni.diffusion.models.cosmos3.multiview_flex_attention import (
     MaskItem,
     MultiviewAttentionContext,
@@ -19,6 +20,8 @@ from vllm_omni.diffusion.models.cosmos3.multiview_flex_attention import (
     _make_pair_allowed,
     build_multiview_block_mask,
     build_multiview_flex_metadata,
+    generation_attention_backend,
+    maskless_kernel_override,
     padded_multiview_flex_attention,
     validate_multiview_backend,
 )
@@ -155,6 +158,50 @@ def test_backend_validation_accepts_runtime_backends() -> None:
     assert [validate_multiview_backend(name) for name in ("maskless", "triton")] == ["maskless", "triton"]
     with pytest.raises(RuntimeError, match="no sparse block geometry"):
         _ = _layout(backend="maskless").block_sizes
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("config", "backend", "source", "kernel"),
+    [
+        ({}, None, None, None),
+        ({"default": {"backend": "FLASH_ATTN"}}, "FLASH_ATTN", "attention_config.default", None),
+        ({"default": {"backend": "SAGE_ATTN"}}, "SAGE_ATTN", "attention_config.default", "sage"),
+        ({"default": {"backend": "sage_attn"}}, "SAGE_ATTN", "attention_config.default", "sage"),
+        (
+            {"per_role": {"self": {"backend": "SAGE_ATTN"}}},
+            "SAGE_ATTN",
+            "attention_config.per_role['self'] (role_category fallback)",
+            "sage",
+        ),
+        (
+            {"per_role": {"cosmos3.gen": {"backend": "SAGE_ATTN"}}},
+            "SAGE_ATTN",
+            "attention_config.per_role['cosmos3.gen']",
+            "sage",
+        ),
+        ({"per_role": {"cosmos3.und": {"backend": "SAGE_ATTN"}}}, None, None, None),
+        (
+            {"default": {"backend": "SAGE_ATTN"}, "per_role": {"cosmos3.gen": {"backend": "FLASH_ATTN"}}},
+            "FLASH_ATTN",
+            "attention_config.per_role['cosmos3.gen']",
+            None,
+        ),
+        ({"presets": {"sage": {"backend": "SAGE_ATTN"}}, "layout": {"default": "sage"}}, None, None, None),
+    ],
+)
+def test_generation_attention_backend_selects_the_maskless_kernel(
+    config: dict, backend: str | None, source: str | None, kernel: str | None
+) -> None:
+    attention_config = AttentionConfig(**config)
+    assert generation_attention_backend(attention_config) == (backend, source)
+    assert maskless_kernel_override(attention_config) == kernel
+
+
+@pytest.mark.cpu
+def test_generation_attention_backend_without_attention_config() -> None:
+    assert generation_attention_backend(None) == (None, None)
+    assert maskless_kernel_override(None) is None
 
 
 def _numerical_comparison(device: str, dtype: torch.dtype) -> None:

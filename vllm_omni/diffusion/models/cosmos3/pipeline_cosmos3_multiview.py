@@ -21,7 +21,7 @@ from diffusers.utils.torch_utils import randn_tensor
 from diffusers.video_processor import VideoProcessor
 from vllm.logger import init_logger
 
-from vllm_omni.diffusion.data import AttentionSpec, DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.model_extras.cosmos3 import (
     COSMOS3_MULTIVIEW_FRAME_RATE_FIELDS,
@@ -41,6 +41,7 @@ from .multiview_flex_attention import (
     DEFAULT_MAX_UND_TOKENS,
     MaskItem,
     MultiviewLayout,
+    generation_attention_backend,
     validate_multiview_backend,
 )
 from .multiview_packing import pack_state, patch_grid, unpack_state
@@ -416,14 +417,8 @@ def _validate_multiview_cache_backend(od_config: OmniDiffusionConfig) -> None:
 
 def _warn_ignored_generation_attention(od_config: OmniDiffusionConfig, multiview_backend: str) -> None:
     """Warn when the ``cosmos3.gen`` attention spec selects something the multiview generation attention ignores."""
-    attention_config = od_config.diffusion_attention_config
-    if attention_config.strategy is not None:
-        return
-    spec, source = attention_config.resolve_with_source("cosmos3.gen", "self")
-    if spec is None:
-        return
-    selected = spec.backend.upper() if isinstance(spec, AttentionSpec) else spec.name
-    if selected == "FLASH_ATTN" or (selected == "SAGE_ATTN" and multiview_backend == "maskless"):
+    selected, source = generation_attention_backend(od_config.diffusion_attention_config)
+    if selected in (None, "FLASH_ATTN") or (selected == "SAGE_ATTN" and multiview_backend == "maskless"):
         return
     if selected == "SAGE_ATTN":
         logger.warning(

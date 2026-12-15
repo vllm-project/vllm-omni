@@ -612,6 +612,16 @@ def test_sage_kernel_runs_only_the_same_view_pass(monkeypatch: pytest.MonkeyPatc
     torch.testing.assert_close(actual, dense_reference(spec, *qkv), atol=1e-6, rtol=1e-5)
 
 
+@pytest.mark.cpu
+def test_sage_kernel_is_rejected_outside_multiview_attention() -> None:
+    spec = layout(views=3)
+    num_und = sum(spec.caption_lengths)
+    q, k, v, k_und, v_und = tensors(spec, num_und)
+    runtime = prepared_context(spec, num_und, kernel="sage").maskless
+    with pytest.raises(ValueError, match="sage pass kernel serves only"):
+        m.maskless_attention_streams(q, [k[0], k_und[0]], [v[0], v_und[0]], runtime.plan, runtime.num_passes, "sage")
+
+
 @hardware_test(res={"cuda": ["L4", "H100"]}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and vLLM's bundled FlashAttention")
 def test_cuda_sage_same_view_pass_is_close_to_dense() -> None:
