@@ -4,6 +4,7 @@
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+from typing import Any
 
 import pytest
 import torch
@@ -193,3 +194,68 @@ def test_encoder_failure_cancels_pending_noise_and_joins_worker(pipeline, monkey
     finally:
         release.set()
         shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.parametrize("task", ["t2va", "fl2va"])
+def test_t2va_and_fl2va_precompute_initial_noise_in_background(pipeline, monkeypatch, task):
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as module
+
+    recorded: list[dict[str, Any]] = []
+    encoded: list[Any] = []
+    direct_initial_noise = pipeline._initial_noise
+
+    def recording_initial_noise(**kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        recorded.append(kwargs)
+        return direct_initial_noise(**kwargs)
+
+    def encode_local_media(media: Any) -> Any:
+        encoded.append(media)
+        shapes = ((1, media.height // 16, media.width // 16),) if task == "fl2va" else ()
+        rows = sum(t * (h // 2) * (w // 2) for t, h, w in shapes)
+        return module.MiniMaxH3EncoderMediaConditioning(
+            task=task,
+            height=media.height,
+            width=media.width,
+            num_frames=media.num_frames,
+            latent_t=media.latent_t,
+            audio_t=media.audio_t,
+            visual_condition=torch.zeros(rows, 96, dtype=torch.float32) if shapes else None,
+            visual_condition_shapes=shapes,
+        )
+
+    pipeline._fasth3 = None
+    pipeline.supported_tasks = ("t2va", "fl2va", "ref2va")
+    pipeline.od_config = OmniDiffusionConfig()
+    monkeypatch.setattr(pipeline, "_initial_noise", recording_initial_noise)
+    monkeypatch.setattr(
+        pipeline,
+        "encode_prompt",
+        lambda prepared: (torch.zeros(2, 5120, dtype=torch.bfloat16), torch.ones(2, dtype=torch.long)),
+    )
+    monkeypatch.setattr(pipeline, "_encode_local_media", encode_local_media)
+    sampling = OmniDiffusionSamplingParams(
+        height=64,
+        width=64,
+        seed=42,
+        extra_args={"task": task, "duration": 4.4, "aspect_ratio": "1:1"},
+    )
+    prompt: dict[str, Any] = {"prompt": "hello"}
+    if task == "fl2va":
+        prompt["multi_modal_data"] = {"image": Image.new("RGB", (256, 256))}
+    context: dict[str, Any] = {}
+    pipeline._prepare_local_conditioning(prompt, sampling, request_context=context)
+
+    assert len(recorded) == 1
+    assert len(encoded) == 1
+    assert recorded[0] == {
+        "seed": 42,
+        "latent_t": encoded[0].latent_t,
+        "latent_h": encoded[0].height // 16,
+        "latent_w": encoded[0].width // 16,
+        "audio_t": encoded[0].audio_t,
+    }
+    assert "precomputed_initial_noise" in context
+    assert "precomputed_visual_condition_noise" not in context
+    expected = direct_initial_noise(**recorded[0])
+    for actual_tensor, expected_tensor in zip(context["precomputed_initial_noise"], expected, strict=True):
+        assert torch.equal(actual_tensor.view(torch.int32), expected_tensor.view(torch.int32))

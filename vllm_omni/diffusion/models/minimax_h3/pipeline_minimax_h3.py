@@ -2497,6 +2497,8 @@ class MiniMaxH3Pipeline(
             generator=video_generator,
             dtype=torch.float32,
         )
+        if self.device.type not in ("cpu", "meta"):
+            video = video.to(device=self.device, dtype=torch.float32)
         video_rows = minimax_h3_patchify_video_latent(
             video,
             patch_size=(1, 2, 2),
@@ -2528,7 +2530,7 @@ class MiniMaxH3Pipeline(
         """
         video_latent, audio_latent = init_latents
         video_prior = minimax_h3_patchify_video_latent(
-            video_latent.detach().to(device="cpu", dtype=torch.float32),
+            video_latent.detach().to(device=noise_video.device, dtype=torch.float32),
             patch_size=(1, 2, 2),
         )
         audio_prior = minimax_h3_pack_audio_latent(audio_latent.detach().to(device="cpu", dtype=torch.float32))
@@ -2748,8 +2750,9 @@ class MiniMaxH3Pipeline(
                 branch.img_pos.shape[0],
                 96,
                 dtype=torch.float32,
+                device=initial_video.device,
             )
-            full_video[branch.update_mask] = initial_video
+            full_video[branch.update_mask_dev] = initial_video
             initial_video = full_video
 
         base_branch = None
@@ -2859,7 +2862,7 @@ class MiniMaxH3Pipeline(
             and video_edit_mask_rows is not None
             and video_edit_restore_mask_rows is not None
         ):
-            target_noise = initial_video[branch.update_mask].to(device=self.device, dtype=torch.float32)
+            target_noise = initial_video[branch.update_mask_dev].to(device=self.device, dtype=torch.float32)
             clean = video_edit_clean_rows.to(device=self.device, dtype=torch.float32)
             video_edit = MiniMaxH3LatentEdit.from_rows(
                 clean,
@@ -2890,7 +2893,7 @@ class MiniMaxH3Pipeline(
 
             video_sigmas, audio_sigmas = pdd_sigmas(video_shift), pdd_sigmas(audio_shift)
             # Only target rows are sampled from sigma_0 * N(0, I).
-            initial_video[branch.update_mask] *= video_sigmas[0]
+            initial_video[branch.update_mask_dev] *= video_sigmas[0]
             initial_audio[branch.audio_update_mask] *= audio_sigmas[0]
         return {
             "branch": branch,
@@ -3992,7 +3995,7 @@ class MiniMaxH3Pipeline(
                         text_only_windows = later_windows
                 if (
                     request_context is not None
-                    and task == "ref2va"
+                    and task in ("ref2va", "t2va", "fl2va")
                     and continuation is None
                     and resolve_continuation_request(sampling.extra_args or {}) is None
                 ):
@@ -4007,7 +4010,7 @@ class MiniMaxH3Pipeline(
                     # guide + reference rows, so only the target noise is reused.
                     condition_shapes = (
                         self._predict_visual_condition_shapes(prepared.media)
-                        if not prepared.media.timeline_guides
+                        if (task == "ref2va" and not prepared.media.timeline_guides)
                         else ()
                     )
                     if condition_shapes:
