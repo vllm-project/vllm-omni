@@ -646,7 +646,6 @@ class DuplexEngineSession:
             if message.get("role") == "user":
                 missing_user = False
             elif missing_user and message.get("role") == "assistant":
-                # Do not replay an answer whose only prompt was evicted PCM.
                 continue
             snapshot = copy.deepcopy(message)
             audio_payload = self._conversation.fallback_audio_payloads.get(id(message))
@@ -1076,8 +1075,6 @@ class DuplexEngineSession:
         if fallback_audio_payload is not None:
             payloads = self._conversation.fallback_audio_payloads
             payloads[id(message)] = copy.deepcopy(dict(fallback_audio_payload))
-            # Commit order is replay order. Keep the newest input even if it
-            # alone exceeds the byte budget, as in the chat prompt builder.
             size = sum(map(fallback_audio_size, payloads.values()))
             while len(payloads) > 1 and (len(payloads) > MAX_PROMPT_AUDIO or size > MAX_HISTORY_AUDIO_BYTES):
                 size -= fallback_audio_size(payloads.pop(next(iter(payloads))))

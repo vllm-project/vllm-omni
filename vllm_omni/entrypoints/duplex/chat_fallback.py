@@ -231,8 +231,6 @@ def build_chat_request(request: DuplexFallbackRequest, *, model: str) -> ChatCom
             )
 
     messages = _restore_history_audio(_bound_audio_history([m for m in messages if strip_unbacked_audio(m)]))
-    # The engine sends the seed separately. Inserting it before pruning would
-    # group it with the oldest user audio and evict both together.
     seed = response_config.get("initial_user_text")
     if isinstance(seed, str) and seed:
         index = next((i for i, m in enumerate(messages) if m.get("role") != "system"), len(messages))

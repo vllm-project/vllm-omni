@@ -1443,15 +1443,11 @@ class DuplexSessionRunner:
             await self._close_from_runtime(close_reason)
             return
         if finished and helpers.assistant_playback_active(self.session):
-            # Allow the remaining audio to play plus one idle interval. Heartbeats
-            # prove connectivity, not that any of the audio was heard.
             playback = self.session.playback
             remaining_s = (playback.sent_ms - playback.committed_ms) / 1000
             lease = self.session.lease
             deadline = lease.last_activity + remaining_s + (lease.config.idle_ttl_s or 300.0)
             self._fallback_ack_deadline = (message.epoch, message.response_id, deadline)
-        # A closing channel still needs this identity to cancel its producer
-        # (including a terminal packet rejected by output backpressure).
         terminal = message.output.get("end_of_turn") is True or isinstance(message.output.get("error_code"), str)
         if (finished or terminal) and not self.closing and self.run.fallback_request_id == message.request_id:
             self.run.fallback_request_identity = None
@@ -2121,8 +2117,6 @@ class DuplexSessionRunner:
         return True
 
     async def _flush_capture_stream(self) -> None:
-        # A client commit ends the capture. A VAD boundary, in contrast, can
-        # occur inside a packet and must not flush samples from its next turn.
         tail = self._capture_stream.flush()
         if tail:
             await self._append_detected_audio(

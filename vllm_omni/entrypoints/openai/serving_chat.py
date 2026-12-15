@@ -711,7 +711,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         request: ChatCompletionRequest,
         raw_request: Request | None = None,
     ) -> AsyncGenerator[str, None] | ChatCompletionResponse | ErrorResponse:
-        # Validate before dispatch: encoding may happen after streaming starts.
         try:
             self._resolve_audio_speed(request)
         except ValueError as exc:

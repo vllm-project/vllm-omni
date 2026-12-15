@@ -294,8 +294,6 @@ class SessionControl:
             allow_interrupt_response_false=not supports_native_turn_policy,
             default_interrupt_response=default_interrupt_response,
         )
-        # Direct engine clients can set overlap independently of server VAD.
-        # The Realtime transport already enforces its own policy-only rules.
         if turn_detection_error is not None and configured_realtime_turn_detection(payload)[0] is not None:
             self._out.emit_error("unsupported_turn_detection", turn_detection_error, event_id=realtime_event_id)
             return

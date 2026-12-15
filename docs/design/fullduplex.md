@@ -711,6 +711,13 @@ profile enables incremental chat output without changing commit-based input.
    event rendering and attachment/resume/replay bookkeeping. For a fallback
    plugin it also owns the provider task, while the engine remains the session,
    history, playback and response-identity authority.
+   The engine evicts old audio before taking a replay snapshot, retaining
+   transcripts and item IDs. It omits replies whose only prompt was evicted
+   audio. The adapter inserts the initial user text after pruning so that it
+   cannot disappear with the oldest turn. During output backpressure, the
+   engine retains the request identity until it cancels the provider.
+   A client commit drains buffered resampling output; a VAD boundary inside
+   a packet does not, since the packet may already contain the next turn.
 6. **No `typing.Protocol`** in the duplex surfaces: the plugin, data plane,
    session state, PCM buffer, stage port and client transport seams are ABCs.
 7. **The wire codec is not duplex, and a wire type is not a mailbox message.**

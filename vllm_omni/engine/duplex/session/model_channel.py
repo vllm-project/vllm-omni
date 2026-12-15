@@ -864,8 +864,6 @@ class ModelChannel:
         if session.epoch != expected_epoch or session.active_request_id != request_id:
             return None, False
         session.touch_lease(DuplexLeaseActivity.MODEL_OUTPUT)
-        # A provider can stream a call even without advertised tools. Reject it
-        # before legacy function-call recognition can register a pending result.
         if output.get("function_call") is True and session.capabilities.tool_mode == "none":
             self.fail_fallback_response(
                 request_id=request_id,

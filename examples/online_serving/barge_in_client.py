@@ -194,8 +194,6 @@ async def run(args: argparse.Namespace) -> int:
 
     collector = EventCollector()
     client = _make_client(args, config)
-    # Leave response_create unset for the generic preset: an explicit false
-    # defers chat fallback until a separate response.create.
     create_response = None if args.preset == "none" else False
     # GREET: open the voice session (handshake happens on enter).
     try:
