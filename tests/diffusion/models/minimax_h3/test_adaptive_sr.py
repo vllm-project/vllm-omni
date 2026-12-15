@@ -13,6 +13,7 @@ from vllm_omni.diffusion.models.minimax_h3.adaptive_sr import (
     apply_student,
     highband,
     paired_noise,
+    resolve_split,
 )
 from vllm_omni.diffusion.models.minimax_h3.hybrid_sr import upscale
 from vllm_omni.diffusion.models.minimax_h3.packed_tokens import minimax_h3_patchify_video_latent
@@ -36,21 +37,23 @@ def test_canvas_and_upscaler(target, low, high, branch):
     assert (canvas.output, canvas.low, canvas.high) == (target, low, high)
     video = torch.zeros(1, 24, 1, *(dim // 16 for dim in low))
     size = (1, *(dim // 16 for dim in high))
-    output = video.new_zeros(1, 24, *size)
-    two, three = Mock(return_value=output), Mock(return_value=output)
-    upscale(two, three, video, size, 0.0, 1.0, min(target))
-    if branch == "2d":
-        three.assert_not_called()
-        assert two.call_args.kwargs == dict(target_hw=size[1:], enable_chunking=False, tier=1)
-    else:
-        two.assert_not_called()
-        assert three.call_args.args[1] == size
+    two, three = Mock(), Mock()
+    upscale(two, three, video, size, min(target))
+    active, inactive = (two, three) if branch == "2d" else (three, two)
+    inactive.upscale.assert_not_called()
+    resolved = active.upscale.call_args.args[1]
+    assert (resolved.height, resolved.width) == high
 
 
 def test_invalid():
     for shape in ((721, 1280), (0, 720), (None, 768), (352, 1920)):
         with pytest.raises(ValueError):
             plan(*shape)
+    assert resolve_split(True, 8, 6) == 6
+    assert resolve_split({"lr_steps": 5, "refine_steps": 3}, 8, 6) == 5
+    for lr, hr in [(6, 3), (0, 8), (8, 0), (True, 7), (5.0, 3)]:
+        with pytest.raises(ValueError):
+            resolve_split({"lr_steps": lr, "refine_steps": hr}, 8, 6)
 
 
 def test_noise_and_frequency():
@@ -80,7 +83,8 @@ def test_student_cleanup():
     assert torch.equal(layer(x), base)
 
 
-def test_native_pipeline_schedules(monkeypatch):
+@pytest.mark.parametrize("lr,hr,shift", [(6, 2, 6.0), (5, 3, 6.0), (3, 1, 12.0)])
+def test_native_pipeline_schedules(monkeypatch, lr, hr, shift):
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as h3
     from vllm_omni.model_executor.models.minimax_h3.encoder_processing import resolve_minimax_h3_shape
 
@@ -121,8 +125,8 @@ def test_native_pipeline_schedules(monkeypatch):
         latent_w=54,
         audio_t=3,
         num_frames=22,
-        num_steps=8,
-        video_shift=6.0,
+        num_steps=lr + hr,
+        video_shift=shift,
         audio_shift=3.0,
         base_schedule=None,
         visual_condition=torch.zeros(6, 96),
@@ -131,9 +135,11 @@ def test_native_pipeline_schedules(monkeypatch):
         ref_audio_t=None,
         ref_blocks=[{"kind": "image", "latent_h": 4, "latent_w": 6}],
     )
-    v, a = runner.run(pipe, kwargs, (384, 672), lambda: None)
-    torch.testing.assert_close(v, highband(torch.zeros_like(video), video, (24, 42), 2 / 3))
-    torch.testing.assert_close(a, 0.5 * audio.reshape(2, 3, 32).transpose(1, 2))
-    assert [len(video) - 1 for video, _ in calls] == [6, 2]
-    assert calls[1][0] == pytest.approx([2 / 3, 6 / 13, 0])
-    assert calls[1][1] == pytest.approx([0.5, 0.3, 0])
+    v, a = runner.run(pipe, kwargs, (384, 672), lambda: None, requested_short=480, lr_steps=lr)
+    assert [len(sigmas) - 1 for sigmas, _ in calls] == [lr, hr]
+    for actual, factor in zip(calls[1], (shift, 3.0), strict=True):
+        expected = [factor * i / (lr + hr + (factor - 1) * i) for i in range(hr, -1, -1)]
+        assert actual == pytest.approx(expected)
+    sv, sa = (sigmas[0] for sigmas in calls[1])
+    torch.testing.assert_close(v, highband(torch.zeros_like(video), video, (24, 42), sv))
+    torch.testing.assert_close(a, sa * audio.reshape(2, 3, 32).transpose(1, 2))

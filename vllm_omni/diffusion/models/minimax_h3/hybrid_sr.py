@@ -8,6 +8,14 @@ from pathlib import Path
 
 import torch
 
+from .latent_upscaler import (
+    MiniMaxH3LatentResizer3D,
+    MiniMaxH3LatentUpscaler,
+    _read_state_dict,
+    detect_minimax_h3_upscaler_arch,
+    resolve_minimax_h3_latent_upscale_target,
+)
+
 POLICY = {
     "version": 1,
     "threshold_px": 768,
@@ -31,33 +39,33 @@ def verify(path, digest):
             raise ValueError(f"Unexpected frozen SR weights: {path}")
 
 
-def load_2d(loader, device):
-    path = os.environ.get("H3_SR_2D_PATH") or DEFAULT_2D
+def build_upscalers(state, stats, device):
+    from .lbh_upscale_2d import LatentResizer2D
+
+    path = Path(os.environ.get("H3_SR_2D_PATH") or DEFAULT_2D)
     verify(path, POLICY["sha256_2d"])
-    with torch.random.fork_rng(devices=[]):
-        net = loader(path, device)
-    if not net.resizer.use_dual_scale:
-        raise ValueError("Expected a dual-scale LBH 2D model")
-    return net.eval().requires_grad_(False)
+    with torch.device("meta"):
+        two = LatentResizer2D()
+        three = MiniMaxH3LatentResizer3D(detect_minimax_h3_upscaler_arch(state))
+    two.load_state_dict(_read_state_dict(path), strict=True, assign=True)
+    three.load_state_dict(state, strict=True, assign=True)
+    return tuple(
+        MiniMaxH3LatentUpscaler(
+            net, device=device, dtype=torch.bfloat16, latents_mean=stats[0], latents_std=stats[1], resident=True
+        )
+        for net in (two, three)
+    )
 
 
-def route(short_px):
-    if short_px <= 384:
-        raise ValueError("Short side <=384 uses the native sampler")
-    return "2d" if short_px < POLICY["threshold_px"] else "3d"
-
-
-def upscale(net2, net3, video, size, mean, std, short_px):
+def upscale(two, three, video, size, short_px):
     t, h, w = size
-    if t != video.shape[-3] or not (0 <= min(h, w) * 16 - short_px < 64):
+    if t != video.shape[-3] or short_px <= 384 or not 0 <= min(h, w) * 16 - short_px < 64:
         raise ValueError("Requested SR resolution and latent canvas differ")
-    normalized = (video.bfloat16() - mean) / std
-    if route(short_px) == "2d":
-        result = net2(normalized, target_hw=(h, w), enable_chunking=False, tier=POLICY["tier"])
-    else:
-        if (h, w) != tuple(2 * n for n in video.shape[-2:]):
-            raise ValueError("3D SR requires an exact spatial 2x canvas")
-        result = net3(normalized, (t, h, w))
-    if result.shape[-3:] != (t, h, w):
-        raise ValueError("SR failed to preserve the requested video geometry")
-    return (result * std + mean).float()
+    target = resolve_minimax_h3_latent_upscale_target(
+        latent_height=video.shape[-2], latent_width=video.shape[-1], height=h * 16, width=w * 16
+    )
+    if short_px < POLICY["threshold_px"]:
+        return two.upscale(video.float(), target)
+    if (h, w) != tuple(2 * n for n in video.shape[-2:]):
+        raise ValueError("3D SR requires an exact spatial 2x canvas")
+    return three.upscale(video.float(), target)

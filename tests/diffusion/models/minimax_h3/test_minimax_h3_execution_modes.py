@@ -76,21 +76,25 @@ def test_single_stage_encodes_without_stage_zero(pipeline, task):
     torch.testing.assert_close(audio, pipeline.decode.return_value[1])
 
 
-@pytest.mark.parametrize("height,width", [(384, 672), (720, 1280)])
-def test_adaptive_sr_routing_and_crop(pipeline, height, width):
+@pytest.mark.parametrize("height,width,total", [(384, 672, 8), (720, 1280, 8), (480, 864, 4)])
+def test_adaptive_sr_routing_and_crop(pipeline, height, width, total):
     from vllm_omni.diffusion.models.minimax_h3.lora import parse_turbo_filename
 
-    name = "minimax_h3_ref2v_turbo_8step_v1.1_768p_bf16.safetensors"
-    pipeline.default_video_shift = 6.0
+    version = "8step_v1.1_768p" if total == 8 else "4step_v0.1"
+    name = f"minimax_h3_ref2v_turbo_{version}_bf16.safetensors"
+    pipeline.default_video_shift = 6.0 if total == 8 else 12.0
     pipeline.parallel_config = SimpleNamespace(ulysses_degree=4)
     pipeline.od_config.additional_config["adaptive_sr_bundle"] = "test"
     pipeline._active_turbo_spec = Mock(return_value=parse_turbo_filename(name))
-    pipeline._adaptive_sr = SimpleNamespace(turbo=name, run=Mock(return_value=pipeline.diffuse.return_value))
+    pipeline._adaptive_sr = SimpleNamespace(
+        turbo=name, lr_steps=6 if total == 8 else 3, run=Mock(return_value=pipeline.diffuse.return_value)
+    )
     request = _request("ref2va")
     params = request.sampling_params
     params.height, params.width = height, width
-    params.num_inference_steps, params.quality = 8, "lossless"
-    params.extra_args.update(adaptive_sr=True, aspect_ratio="16:9")
+    params.num_inference_steps, params.quality = total, "lossless"
+    split = {"lr_steps": 5, "refine_steps": 3} if height == 720 else True
+    params.extra_args.update(adaptive_sr=split, aspect_ratio="16:9")
     pipeline.forward(request)
     assert pipeline.decode.call_args.kwargs == {"height": height, "width": width}
     if height == 384:
@@ -99,8 +103,9 @@ def test_adaptive_sr_routing_and_crop(pipeline, height, width):
     else:
         pipeline.diffuse.assert_not_called()
         _, kwargs, low, _ = pipeline._adaptive_sr.run.call_args.args
+        assert pipeline._adaptive_sr.run.call_args.kwargs["lr_steps"] == (5 if total == 8 else 3)
         assert low == (384, 672)
-        assert (kwargs["latent_h"], kwargs["latent_w"]) == (46, 80)
+        assert (kwargs["latent_h"], kwargs["latent_w"]) == ((46, 80) if height == 720 else (30, 54))
 
 
 def test_single_stage_reuses_legacy_text_but_encodes_media(pipeline):

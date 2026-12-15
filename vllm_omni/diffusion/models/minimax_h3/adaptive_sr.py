@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Request-mode Ref2VA 6+2 sampler. No train-time or global LoRA mutation."""
+"""Request-mode two-stage Ref2VA sampler. No train-time or global LoRA mutation."""
 
 from __future__ import annotations
 
 import math
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
@@ -13,17 +14,46 @@ import torch
 from torch import nn
 
 from . import hybrid_sr
-from .latent_upscaler import (
-    MiniMaxH3LatentResizer3D,
-    detect_minimax_h3_upscaler_arch,
-)
+from .latent_upscaler import MiniMaxH3LatentRefineSpec
 from .packed_tokens import (
     minimax_h3_pack_audio_latent,
     minimax_h3_patchify_video_latent,
     minimax_h3_unpack_audio_tokens,
     minimax_h3_unpatchify_video_tokens,
 )
-from .time_request import minimax_h3_time_shift_sigmas
+
+
+def resolve_split(value, total, trained_lr):
+    """Return the LR step count. An explicit split may redistribute the same Turbo budget."""
+    if value is True:
+        return trained_lr
+    if not isinstance(value, dict) or value.keys() != {"lr_steps", "refine_steps"}:
+        raise ValueError("adaptive_sr requires true or an object with lr_steps and refine_steps")
+    lr, hr = value["lr_steps"], value["refine_steps"]
+    if any(type(n) is not int or n < 1 for n in (lr, hr)) or lr + hr != total:
+        raise ValueError(f"lr_steps and refine_steps must be positive integers summing to {total}")
+    return lr
+
+
+@dataclass(frozen=True)
+class HighbandRefine(MiniMaxH3LatentRefineSpec):
+    """Use the native refine schedule but only re-noise the video high band."""
+
+    low_hw: tuple[int, int]
+
+    def renoise_rows(self, init_latents, *, noise_video, noise_audio, sigma_video, sigma_audio):
+        video, audio = init_latents
+        t, h, w = video.shape[-3:]
+        noise = minimax_h3_unpatchify_video_tokens(
+            noise_video, latent_shape=(t, h // 2, w // 2, 24), patch_size=(1, 2, 2)
+        ).to(video.device)
+        audio_noise = minimax_h3_unpack_audio_tokens(noise_audio, audio_t=audio.shape[-1] * 2, audio_channel=2).to(
+            audio.device
+        )
+        return (
+            minimax_h3_patchify_video_latent(highband(video, noise, self.low_hw, sigma_video), patch_size=(1, 2, 2)),
+            minimax_h3_pack_audio_latent((1 - sigma_audio) * audio + sigma_audio * audio_noise),
+        )
 
 
 def _basis(n, dtype):
@@ -134,27 +164,31 @@ def _adapter(state, name, conv, channels, device):
 class AdaptiveSR:
     """One immutable deployment bundle, loaded lazily on each SP rank."""
 
-    def __init__(self, path, device, stats, turbo_filename, allow_preview=False):
+    def __init__(self, path, device, stats, turbo, allow_preview=False):
         data = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
         cfg = data["config"]
         if data.get("contract") != "minimax-h3-sr-three-stage-v1" or not data.get("completed"):
             raise ValueError("Expected a completed FlashGen inference bundle")
-        if cfg["schedule"] != dict(lr_steps=6, hr_steps=8, bridge_step=6, video_shift=6.0, audio_shift=3.0):
-            raise ValueError("Incorrect training schedule")
+        schedule = cfg["schedule"]
+        self.lr_steps, total = schedule["lr_steps"], schedule["hr_steps"]
+        if (
+            any(type(schedule[k]) is not int for k in ("lr_steps", "hr_steps", "bridge_step"))
+            or not 0 < self.lr_steps == schedule["bridge_step"] < total
+            or (total, schedule["video_shift"], schedule["audio_shift"])
+            != (turbo.denoise_steps, turbo.video_shift, turbo.audio_shift)
+        ):
+            raise ValueError("Bundle schedule must match the Turbo steps, shifts and LR/HR boundary")
         geometry = cfg["unified_lr"]
         if (geometry["height"], geometry["width"]) != (384, 672) or cfg["model"]["upscaler_type"] != "3d":
             raise ValueError("Requires unified384 with 3D upscaler")
         if cfg.get("sr_policy", hybrid_sr.POLICY) != hybrid_sr.POLICY:
             raise ValueError("Incompatible SR policy in deployment bundle")
-        from .lbh_upscale_2d import load_model
-
-        self.sr2d = hybrid_sr.load_2d(load_model, device)
         self.turbo = Path(cfg["model"]["turbo_lora"]).name
-        if self.turbo != turbo_filename:
+        if self.turbo != turbo.filename:
             raise ValueError("Wrong Turbo adapter for this bundle")
-        self.preview = cfg["phase"] == "B" and data["objective"] == "clean_hr8_lr6_joint"
+        self.preview = cfg["phase"] == "B" and data["objective"] == f"clean_hr{total}_lr{self.lr_steps}_joint"
         if not (self.preview and allow_preview is True) and not (
-            cfg["phase"] == "C" and data["objective"] == "hr8_renoise_highband"
+            cfg["phase"] == "C" and data["objective"] == f"hr{total}_renoise_highband"
         ):
             raise ValueError("C checkpoint required. B preview requires adaptive_sr_allow_preview=true")
         rank = cfg["model"]["lora_rank"]
@@ -162,32 +196,26 @@ class AdaptiveSR:
         self.hr = {} if self.preview else student_weights(data["hr_lora"], device, rank)
         self.video = _adapter(data["adapter"], "video", nn.Conv3d, 24, device)
         self.audio = _adapter(data["adapter"], "audio", nn.Conv1d, 32, device)
-        self.sr = MiniMaxH3LatentResizer3D(detect_minimax_h3_upscaler_arch(data["sr"]))
-        self.sr.load_state_dict(data["sr"], strict=True)
-        self.sr.eval().requires_grad_(False).to(device=device, dtype=torch.bfloat16)
-        self.mean, self.std = [torch.tensor(x, device=device, dtype=torch.bfloat16).view(1, 24, 1, 1, 1) for x in stats]
+        self.sr2d, self.sr = hybrid_sr.build_upscalers(data["sr"], stats, device)
 
-    def bridge(self, video, audio, shape, requested_short=None):
-        def run3(x, size):
-            return self.sr(x, scale=2.0, target_size=size)
-
-        if requested_short is None:
-            requested_short = 16 * min(shape[-2:])
-        clean = hybrid_sr.upscale(self.sr2d, run3, video, shape, self.mean, self.std, requested_short)
+    def bridge(self, video, audio, shape, requested_short):
+        clean = hybrid_sr.upscale(self.sr2d, self.sr, video, shape, requested_short)
         return _residual(self.video, clean), _residual(self.audio, audio)
 
-    def run(self, pipe, kwargs, low, cancel, *, requested_short=None):
+    def run(self, pipe, kwargs, low, cancel, *, requested_short, lr_steps):
         transformer = pipe._transformer_for_task("ref2va")
         h, w, t = (kwargs[k] for k in ("latent_h", "latent_w", "latent_t"))
         lh, lw = (dim // 16 for dim in low)
         video_rows, audio_rows = pipe._initial_noise(
             seed=kwargs["seed"], latent_t=t, latent_h=h, latent_w=w, audio_t=kwargs["audio_t"]
         )
+        video_rows = video_rows.to(pipe.device)
         high = minimax_h3_unpatchify_video_tokens(
             video_rows, latent_shape=(t, h // 2, w // 2, 24), patch_size=(1, 2, 2)
-        ).to(pipe.device)
+        )
         initial = paired_noise(high, (lh, lw))
-        lr = dict(kwargs, latent_h=lh, latent_w=lw, num_steps=6, pad_seq_len=None)
+        del high
+        lr = dict(kwargs, latent_h=lh, latent_w=lw, num_steps=lr_steps, pad_seq_len=None)
         with apply_student(transformer, self.lr):
             video, audio = pipe.diffuse(
                 **lr,
@@ -200,17 +228,13 @@ class AdaptiveSR:
             )
         cancel()
         video, audio = self.bridge(video, audio, (t, h, w), requested_short)
-        sv, sa = (
-            minimax_h3_time_shift_sigmas(num_steps=8, shift_scale=kwargs[k])[6] for k in ("video_shift", "audio_shift")
-        )
-        audio_noise = minimax_h3_unpack_audio_tokens(audio_rows, audio_t=kwargs["audio_t"] * 2, audio_channel=2).to(
-            audio.device
-        )
-        noised = highband(video, high, (lh, lw), sv)
-        rows = (
-            minimax_h3_patchify_video_latent(noised, patch_size=(1, 2, 2)),
-            minimax_h3_pack_audio_latent((1 - sa) * audio + sa * audio_noise),
-        )
         cancel()
+        total = kwargs["num_steps"]
+        refine = HighbandRefine(strength=(total - lr_steps) / total, low_hw=(lh, lw))
         with apply_student(transformer, self.hr):
-            return pipe.diffuse(**kwargs, request_context={"precomputed_initial_noise": rows, "adaptive_hr": True})
+            return pipe.diffuse(
+                **kwargs,
+                init_latents=(video, audio),
+                refine=refine,
+                request_context={"precomputed_initial_noise": (video_rows, audio_rows)},
+            )
