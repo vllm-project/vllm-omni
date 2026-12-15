@@ -43,7 +43,7 @@ def test_h3_registers_provider_projection_and_executes_sla(monkeypatch, zero_ini
             return self.attention.forward_npu(q, k, v, metadata)
 
     monkeypatch.setattr(sla_attn, "_mindiesd_sla_cls", lambda: RecordingSLA)
-    monkeypatch.setattr(blocks, "Attention", CPUAttention)
+    monkeypatch.setattr(blocks, "build_attention", CPUAttention)
     monkeypatch.setattr(blocks, "QKVParallelLinear", _FakeLinear)
     monkeypatch.setattr(blocks, "RowParallelLinear", _FakeLinear)
     attn = blocks.MiniMaxH3Attention(
@@ -157,3 +157,10 @@ def test_sla_disallows_scheduled_backend():
     nn.Module.__init__(attn)
     attn.sla_module = nn.Module()
     assert "schedules" in attn._sla_candidate_check(Mock())
+
+
+def test_h3_rejects_sla_strategy_preset():
+    from vllm_omni.diffusion.data import AttentionConfig
+
+    with pytest.raises(ValueError, match="SLA_ATTN does not support attention strategies"):
+        AttentionConfig(presets={"sla": "SLA_ATTN"}, layout={"default": "sla"})
