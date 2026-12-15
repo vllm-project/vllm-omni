@@ -15,6 +15,7 @@ import pytest
 
 from tests.helpers import runtime
 from tests.helpers.runtime import OmniServerParams, OmniServerStageCli
+from vllm_omni.engine import stage_engine_startup
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -61,8 +62,11 @@ def test_stage_cli_omits_dp_size_local_for_single_replica_stage(tmp_path: Path) 
 def test_stage_cli_launches_one_process_per_stage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     server = OmniServerStageCli("fake-model", _write_stage_config(tmp_path), [])
     launched: list[tuple[int, bool]] = []
+    fetch = MagicMock(side_effect=[stage_engine_startup.DeploymentIdTimeoutError(), "ready"])
+    monkeypatch.setattr(stage_engine_startup, "fetch_deployment_id", fetch)
 
     def _fake_launch(stage_id: int, *, headless: bool) -> None:
+        assert fetch.call_count == (2 if headless else 0)
         launched.append((stage_id, headless))
 
     sock = MagicMock()
@@ -76,6 +80,22 @@ def test_stage_cli_launches_one_process_per_stage(tmp_path: Path, monkeypatch: p
     server._start_server()
 
     assert launched == [(0, False), (1, True)]
+    fetch.assert_called_with(omni_master_address=server.host, omni_master_port=server.master_port, stage_init_timeout=1)
+
+
+def test_stage_cli_master_timeout_stops_before_headless(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server = OmniServerStageCli("fake-model", _write_stage_config(tmp_path), startup_timeout=2)
+    launch = MagicMock()
+    monkeypatch.setattr(server, "_launch_stage", launch)
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=MagicMock(side_effect=[0, 0, 1, 2])))
+    fetch = MagicMock(side_effect=stage_engine_startup.DeploymentIdTimeoutError())
+    monkeypatch.setattr(stage_engine_startup, "fetch_deployment_id", fetch)
+
+    with pytest.raises(RuntimeError, match="OmniMasterServer failed to start within 2 seconds"):
+        server._start_server()
+
+    launch.assert_called_once_with(0, headless=False)
+    assert fetch.call_count == 2
 
 
 def test_stage_cli_loads_stage_ids_and_replica_counts(tmp_path: Path) -> None:
@@ -85,36 +105,12 @@ def test_stage_cli_loads_stage_ids_and_replica_counts(tmp_path: Path) -> None:
     assert server.stage_replica_counts == {0: 1, 1: 3}
 
 
-@pytest.mark.parametrize(
-    ("args", "env", "prefetch"),
-    [
-        ([], None, True),
-        (["--revision", "pinned"], None, False),
-        (["--revision=pinned"], None, False),
-        ([], {"HF_HOME": "/custom-cache"}, False),
-    ],
-)
-def test_stage_cli_fixture_prepares_model_before_launch(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    args: list[str],
-    env: dict[str, str] | None,
-    prefetch: bool,
-) -> None:
-    monkeypatch.delenv("BUILDKITE_JOB_ID", raising=False)
-    monkeypatch.delenv("MODEL_PREFIX", raising=False)
-    download = MagicMock(return_value="/cache/snapshot")
-    monkeypatch.setattr("vllm_omni.entrypoints.omni_base.omni_snapshot_download", download)
+def test_stage_cli_fixture_leaves_deploy_config_to_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     stage_config_path = _write_stage_config(tmp_path)
     captured_args: list[str] = []
 
     def fake_stage_cli(model, config_path, serve_args, **kwargs):
         del kwargs
-        assert model == "fake-model"
-        if prefetch:
-            download.assert_called_once_with(model)
-        else:
-            download.assert_not_called()
         assert config_path == stage_config_path
         captured_args.extend(serve_args)
         return nullcontext(SimpleNamespace(model=model))
@@ -131,8 +127,6 @@ def test_stage_cli_fixture_prepares_model_before_launch(
             model="fake-model",
             stage_config_path=stage_config_path,
             use_stage_cli=True,
-            server_args=args,
-            env_dict=env,
         ),
         node=SimpleNamespace(get_closest_marker=lambda _name: None),
     )
