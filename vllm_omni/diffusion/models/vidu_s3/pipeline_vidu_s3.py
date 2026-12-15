@@ -1327,10 +1327,10 @@ def validate_parallelism(od_config: OmniDiffusionConfig, variant: str) -> None:
                 f"tensor_parallel_size=4 on 4 devices, got tensor_parallel_size="
                 f"{parallel.tensor_parallel_size} over {parallel.world_size} devices"
             )
-        if parallel.vae_patch_parallel_size not in (1, parallel.world_size):
+        if parallel.vae_patch_parallel_size != 1:
             raise ValueError(
-                "Vidu S3 Pro supports vae_patch_parallel_size 1 or "
-                f"{parallel.world_size}, got {parallel.vae_patch_parallel_size}"
+                "Vidu S3 Pro always shards its VAE over its four TP ranks; leave vae_patch_parallel_size "
+                f"at 1, got {parallel.vae_patch_parallel_size}"
             )
         return
     if parallel.world_size != parallel.sequence_parallel_size:

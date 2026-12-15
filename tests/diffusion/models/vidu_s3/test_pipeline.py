@@ -339,10 +339,16 @@ def test_pipeline_rejects_a_task_type_that_does_not_match_the_variant(tmp_path):
             DiffusionParallelConfig(ulysses_degree=8, vae_patch_parallel_size=4),
             "vae_patch_parallel_size",
         ),
+        # Pro always shards its VAE over the four TP ranks; the knob is Mini only.
         (
             "editing-pro",
             DiffusionParallelConfig(tensor_parallel_size=4, vae_patch_parallel_size=2),
-            "vae_patch_parallel_size",
+            "leave vae_patch_parallel_size at 1",
+        ),
+        (
+            "avatar-pro",
+            DiffusionParallelConfig(tensor_parallel_size=4, vae_patch_parallel_size=4),
+            "leave vae_patch_parallel_size at 1",
         ),
     ],
 )
@@ -367,7 +373,6 @@ def test_pipeline_rejects_parallel_layouts(tmp_path, variant, parallel, message)
         ("avatar-mini", DiffusionParallelConfig(ulysses_degree=4, vae_patch_parallel_size=4)),
         ("avatar-mini", DiffusionParallelConfig(ulysses_degree=8, vae_patch_parallel_size=8)),
         ("avatar-pro", DiffusionParallelConfig(tensor_parallel_size=4)),
-        ("avatar-pro", DiffusionParallelConfig(tensor_parallel_size=4, vae_patch_parallel_size=4)),
     ],
 )
 def test_pipeline_accepts_supported_parallel_layouts(tmp_path, variant, parallel):
@@ -2642,8 +2647,9 @@ def test_dac_audio_vae_encode_disables_miopen_on_rocm(tmp_path, monkeypatch, roc
         ("avatar-mini", DiffusionParallelConfig(ulysses_degree=2, vae_patch_parallel_size=2), 2, True),
         ("editing-mini", DiffusionParallelConfig(ulysses_degree=4, vae_patch_parallel_size=4), 4, True),
         ("avatar-mini", DiffusionParallelConfig(ulysses_degree=8, vae_patch_parallel_size=8), 8, True),
+        # Pro shards its VAE over the TP group with vae_patch_parallel_size left at 1.
         ("avatar-pro", DiffusionParallelConfig(tensor_parallel_size=4), 4, True),
-        ("avatar-pro", DiffusionParallelConfig(tensor_parallel_size=4, vae_patch_parallel_size=4), 4, True),
+        ("editing-pro", DiffusionParallelConfig(tensor_parallel_size=4), 4, True),
     ],
 )
 def test_load_vae_selects_parallel_group_for_mini_and_pro(

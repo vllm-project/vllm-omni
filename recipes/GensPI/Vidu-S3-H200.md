@@ -111,7 +111,7 @@ window. A new connection then completed a 37-frame session.
 | `model_config.fp8_linear` | `off` | Opt-in W8A8 FP8 linear conversion on NVIDIA SM89+ GPUs (`off`, `refiner`, or `all` for Mini). Converting `Int8Linear` weights to per-channel FP8 reduces latency at the cost of quantization drift vs INT8. |
 | `model_config.sm90_int8_kernel` | `false` | Opt-in SM90 TMA+WGMMA groupwise INT8 GEMM extension compiled or loaded from the user vLLM cache at model load time (falls back to Triton when unavailable). |
 | `ulysses_degree` | `1` | Sequence-parallel degree for Mini (`1`, `2`, `4`, or `8`, dividing Mini's 32 attention heads across all GPUs). Pro uses `tensor_parallel_size: 4` across four devices. |
-| `vae_patch_parallel_size` | `1` | Set equal to `ulysses_degree` (`2`, `4`, or `8`) on multi-GPU Mini deployments to enable spatially-sharded VAE encode and decode across all ranks (Pro uses 4-rank sharded VAE by default). |
+| `vae_patch_parallel_size` | `1` | Mini only; Pro always shards the VAE over its four TP ranks and rejects any other value. On multi-GPU Mini, set it equal to `ulysses_degree` (`2`, `4`, or `8`) to shard VAE encode and decode spatially across all ranks. |
 
 Realtime resolves `stage_residency=auto` before loading the backbone. With
 `cpu_offload`, experts stay packed. Offline loading leaves `auto` unresolved,
