@@ -274,6 +274,15 @@ remain unsupported for this model.
 The same file enables `lingbot_sp_fast_path` for two or four visible SM90 GPUs
 with SageAttention and Gluon. CI pins `lingbot_profile` in the stage overrides
 so the runtime, accuracy capture and benchmark metadata use the same settings.
+
+Explicit topology takes precedence over automatic selection. Device assignments,
+parallel settings and parallel strategies set in the deploy YAML, including a
+`base_config` overlay, or on the command line are preserved as written. On CUDA,
+automatic selection falls back to eager BF16 if the NVML capability lookup
+fails or FlashAttention resolves to FA2. An SM90 profile requires FA3 or FA4
+and effective 160-token KV pages at startup. It fails with an explicit error if
+either is incompatible, instead of reducing the page size or changing profile.
+
 The optimized implementation uses Ulysses. It exchanges quantized hidden tokens before
 projecting each rank's QKV heads. The cache manager still owns the original
 BF16 pages and selects the full visible window. The compiled attention operator

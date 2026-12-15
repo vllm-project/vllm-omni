@@ -111,6 +111,33 @@ def resolve_ar_diffusion_kv_config(od_config: OmniDiffusionConfig) -> ARDiffusio
     return ARDiffusionKVConfig(enable=True)
 
 
+_SP_FAST_PATH_PAGE = 160
+
+
+def _require_sp_fast_path_page(od_config: OmniDiffusionConfig, *, block_size: int, superpage_tokens: int) -> None:
+    """Refuse to serve an SP fast path whose KV pages its kernel will not take.
+
+    The SM90 kernel is dispatched only on 160-token superpages; on any other
+    page the stage would run the FlashAttention path while configured, and
+    quantized, for the fast one. Takes the resolved values the cache is about
+    to be built with, so a mismatch fails before the pools are allocated.
+    """
+    model_config = getattr(od_config, "model_config", None)
+    if not isinstance(model_config, dict):
+        return
+    if model_config.get("lingbot_sp2_fast_path", model_config.get("lingbot_sp_fast_path", False)) is not True:
+        return
+    if superpage_tokens == block_size == _SP_FAST_PATH_PAGE:
+        return
+    raise RuntimeError(
+        f"model_config.lingbot_sp_fast_path requires {_SP_FAST_PATH_PAGE}-token KV superpages, but this worker "
+        f"resolved block_size={block_size} with superpage_tokens={superpage_tokens}. Set "
+        f"ar_diffusion_kv_config.superpage_tokens={_SP_FAST_PATH_PAGE} and use a vLLM build whose FlashAttention "
+        "resolves to FA3/FA4 on this GPU (FA2 disables superpages), or select a profile without the fast path, "
+        'e.g. --stage-overrides \'{"0":{"lingbot_profile":"bf16_sp2"}}\'.'
+    )
+
+
 class ARDiffusionModelRunner(DiffusionModelRunner):
     """Own AR KV pools and session lifetime for a capable diffusion pipeline.
 
@@ -310,6 +337,8 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 )
                 config = dataclasses.replace(config, superpage_tokens=0)
                 self.ar_diffusion_kv_config = config
+        # The cache takes exactly these two values as its page geometry.
+        _require_sp_fast_path_page(self.od_config, block_size=block_size, superpage_tokens=config.superpage_tokens)
         self.kv_cache = ARDiffusionKVCache(
             config,
             num_layers=spec.num_layers,

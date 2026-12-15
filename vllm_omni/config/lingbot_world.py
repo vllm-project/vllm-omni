@@ -25,6 +25,19 @@ _EXPLICIT_TOPOLOGY = {
     "vae_patch_parallel_size",
     "num_replicas",
 }
+# Self-attention head size of the SM90 profiles (paged_attention._SAGE_HEAD_SHAPES).
+_SM90_HEAD_SIZE = 128
+
+
+def declares_topology(sections: Any) -> bool:
+    """Whether deploy YAML sections set devices, replicas or a parallel layout."""
+    for section in sections or ():
+        if not isinstance(section, dict):
+            continue
+        for block in (section, section.get("runtime"), section.get("engine_args"), section.get("engine_extras")):
+            if isinstance(block, dict) and any(block.get(key) is not None for key in _EXPLICIT_TOPOLOGY):
+                return True
+    return False
 
 
 def _nvml_cuda_platform():
@@ -34,9 +47,28 @@ def _nvml_cuda_platform():
     return current_platform if isinstance(current_platform, NvmlCudaPlatform) else None
 
 
+def _paged_fa_version() -> int:
+    """FlashAttention version the worker's paged attention will resolve.
+
+    Only reached on an NVML-backed CUDA platform, whose capability query does
+    not initialize CUDA in this process. FA2 disables the 160-token superpages
+    that the SM90 profiles depend on.
+    """
+    from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import _resolve_fa_version
+
+    return _resolve_fa_version(_SM90_HEAD_SIZE)
+
+
 def _compatible_cuda_count() -> int:
     mask = os.environ.get("CUDA_VISIBLE_DEVICES")
     if mask is not None and "," not in mask:
+        return 0
+    try:
+        from vllm.utils.import_utils import import_pynvml
+
+        # vLLM's vendored pynvml raises NVMLError, which is a plain Exception.
+        nvml_error = import_pynvml().NVMLError
+    except (ImportError, AttributeError, OSError):
         return 0
     try:
         platform = _nvml_cuda_platform()
@@ -51,7 +83,9 @@ def _compatible_cuda_count() -> int:
         from vllm_omni.experimental.ar_diffusion.kv_cache.sage_sp2 import _sage_ops
 
         _sage_ops()
-    except (ImportError, OSError, RuntimeError, ValueError):
+        if _paged_fa_version() not in (3, 4):
+            return 0
+    except (nvml_error, ImportError, OSError, RuntimeError, ValueError):
         return 0
     return count
 

@@ -72,7 +72,12 @@ selects a profile from the visible devices. A single visible GPU uses eager BF16
 without SageAttention. On CUDA the optimized profiles require every selected
 device to be SM90 and the SageAttention and Gluon dependencies to be available.
 Automatic A2 selection requires every visible NPU to report an Ascend 910B model.
-Explicit device assignments and parallel strategies disable automatic selection.
+
+Explicit topology takes precedence over automatic selection. Device assignments,
+parallel settings and parallel strategies set in the deploy YAML, including a
+`base_config` overlay, or on the command line are preserved as written. On CUDA,
+automatic selection falls back to `single` (eager BF16) if the NVML capability
+lookup fails or FlashAttention resolves to FA2.
 
 | Visible devices | Automatic profile | Execution |
 | --- | --- | --- |
@@ -80,7 +85,7 @@ Explicit device assignments and parallel strategies disable automatic selection.
 | 2 ROCm GPUs | `bf16_sp2` | Compiled BF16 |
 | 4 Ascend A2 devices | `a2_sp4` | Eager BF16, text encoder offload |
 | 8 Ascend A2 devices | `a2_sp8` | Eager BF16, resident weights |
-| Other counts, unsupported devices or missing dependencies | `single` | One device, eager BF16 |
+| Other counts, unsupported devices, missing dependencies, failed NVML lookup or FA2 | `single` | One device, eager BF16 |
 
 Each three-latent block uses four denoising probes and a full clean KV
 writeback. The SM90 profiles reject last-step KV reuse.
@@ -107,6 +112,9 @@ control uses `bf16_sp2` on CUDA as well as ROCm.
 
 The optimized path requires local multiprocessing,
 resident immutable weights, width-sharded VAE decoding and 160-token pages.
+An SM90 profile requires FA3 or FA4 and effective 160-token KV pages at
+startup. It fails with an explicit error if either is incompatible, instead of
+reducing the page size or changing profile.
 Startup rejects a configured LoRA adapter, and requests with LoRA fail before
 generation. The deployment uses online FP8 projections with BF16 camera injectors and C2WS layers.
 Persistent KV stays BF16. Steady attention packs fresh temporary INT8 Q/K

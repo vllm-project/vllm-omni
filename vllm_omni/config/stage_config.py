@@ -1071,6 +1071,10 @@ class DeployConfig:
     pipeline_parallel_size: int | None = None
     custom_voice_dir: str | None = None
     weight_transfer_config: dict[str, Any] | None = None
+    # A base_config overlay set devices, replicas or a parallel layout itself,
+    # so LingBot must not replace them with an automatic profile. Kept last so
+    # positional construction stays stable.
+    lingbot_explicit_topology: bool = False
 
 
 _STAGE_RESERVED_KEYS = frozenset(
@@ -1419,6 +1423,13 @@ def resolve_deploy_yaml(path: str | Path) -> dict[str, Any]:
     merged_platforms = _merge_platforms(base_dict.get("platforms"), raw_dict.get("platforms"))
     if merged_platforms is not None:
         merged["platforms"] = merged_platforms
+    if merged.get("pipeline") == "lingbot_world":
+        from vllm_omni.config.lingbot_world import declares_topology
+
+        # The base file's own topology is the default; only an overlay's is a
+        # user choice. Platform stages are checked when the platform is known.
+        if declares_topology([raw_dict, *(raw_dict.get("stages") or ())]):
+            merged["lingbot_explicit_topology"] = True
 
     return merged
 
@@ -1460,6 +1471,7 @@ def load_deploy_config(path: str | Path) -> DeployConfig:
         "stages": stages,
         "platforms": raw_dict.get("platforms", None),
         "pipeline": raw_dict.get("pipeline", None),
+        "lingbot_explicit_topology": bool(raw_dict.get("lingbot_explicit_topology", False)),
     }
     # Pipeline-wide engine settings: only set if explicitly present in YAML
     # so the DeployConfig dataclass defaults take effect otherwise.
@@ -1616,11 +1628,16 @@ def _apply_platform_overrides(
         _warn_retired_model_runner(f"platforms.{platform}")
     platform_stages = platform_section.get("stages", []) if platform_section else []
     if deploy.pipeline == "lingbot_world" and deploy.platforms:
-        from vllm_omni.config.lingbot_world import select_profile
+        from vllm_omni.config.lingbot_world import declares_topology, select_profile
 
+        # A named profile still applies; only automatic selection yields to
+        # topology the user wrote in YAML.
+        allow_auto = allow_auto_lingbot_profile and not (
+            deploy.lingbot_explicit_topology or declares_topology(platform_stages)
+        )
         platform_stages = [
             *platform_stages,
-            *select_profile(deploy.platforms, platform, cli_overrides, allow_auto=allow_auto_lingbot_profile),
+            *select_profile(deploy.platforms, platform, cli_overrides, allow_auto=allow_auto),
         ]
     base_by_id = {s.stage_id: s for s in deploy.stages}
 
