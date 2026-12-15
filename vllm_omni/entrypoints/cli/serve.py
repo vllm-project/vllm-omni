@@ -1118,8 +1118,8 @@ class OmniServeCommand(CLISubcommand):
             type=int,
             default=1,
             help=(
-                "Shared VaeTileRunner local tile batch size K for Hunyuan image decode "
-                "(RFC #10537). Default 1 keeps the native per-tile loop. Requires "
+                "Shared VaeTileRunner local tile batch size K for Hunyuan image encode/decode "
+                "(RFC #10537). Default 1 keeps the native loop unless tile graphs are enabled. Requires "
                 "--vae-use-tiling. Stream count N is derived by the Worker, not exposed."
             ),
         )
@@ -1128,7 +1128,7 @@ class OmniServeCommand(CLISubcommand):
             action=argparse.BooleanOptionalAction,
             default=False,
             help=(
-                "Capture/replay Hunyuan VAE tile graphs via the shared runner (RFC #10537). "
+                "Capture/replay Hunyuan image encode and decode tile graphs on supported backends. "
                 "Requires --vae-use-tiling. Off by default. --no-vae-tile-graph forces eager."
             ),
         )

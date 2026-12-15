@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Lazy platform selection for ``VaeTileRunner`` backends (RFC #10537 PR3).
-
-Imports stay inside the branches so a CUDA-only install never pulls ``torch_npu``
-and an NPU-only install never requires a CUDA backend module.
-"""
+"""Select the active Omni platform's tile backend without importing other accelerators."""
 
 from __future__ import annotations
 
@@ -14,6 +10,7 @@ import torch
 
 from vllm_omni.diffusion.vae_tile_admission import DEFAULT_QUALIFIED_STREAM_CAP
 from vllm_omni.diffusion.vae_tile_runner import EagerTileBackend, VaeTileBackend
+from vllm_omni.platforms import current_omni_platform
 
 
 def create_vae_tile_backend(
@@ -25,12 +22,12 @@ def create_vae_tile_backend(
 ) -> VaeTileBackend:
     """Return the platform backend for ``device``, or the serial eager fallback."""
     device = torch.device(device)
-    if device.type == "cuda" and torch.version.hip is None:
-        from vllm_omni.platforms.cuda.vae_tile_backend import CudaVaeTileBackend
-
-        return CudaVaeTileBackend(device, max_streams=max_streams, enable_graph=enable_graph, **kwargs)
-    if device.type == "npu":
-        from vllm_omni.platforms.npu.vae_tile_backend import NpuVaeTileBackend
-
-        return NpuVaeTileBackend(device, max_streams=max_streams, enable_graph=enable_graph, **kwargs)
-    return EagerTileBackend(device)
+    if device.type != current_omni_platform.device_type:
+        return EagerTileBackend(device)
+    backend_cls = current_omni_platform.get_vae_tile_backend_cls()
+    if backend_cls is None:
+        return EagerTileBackend(device)
+    graph_supported = getattr(backend_cls, "graph_supported", None)
+    if enable_graph and graph_supported is not None and not graph_supported():
+        enable_graph = False
+    return backend_cls(device, max_streams=max_streams, enable_graph=enable_graph, **kwargs)

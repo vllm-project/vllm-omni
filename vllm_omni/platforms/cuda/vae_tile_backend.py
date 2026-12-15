@@ -44,6 +44,8 @@ class _CudaGraphReplica:
 class CudaVaeTileBackend:
     """Multi-stream eager CUDA backend with optional Graph replicas."""
 
+    allow_batch_and_streams = True
+
     def __init__(
         self,
         device: torch.device | str,
