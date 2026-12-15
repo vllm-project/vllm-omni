@@ -234,6 +234,10 @@ def test_indexed_gate_returns_mindiesd_output(mocker):
 @hardware_test(res={"npu": "A5"}, num_cards=1)
 @pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires Ascend NPU")
 def test_indexed_gate_rms_norm_scale_shift_dispatches_eagle(mocker):
+    soc = current_omni_platform.get_device_name(torch.npu.current_device()).lower()
+    if not soc.startswith(("ascend910b", "ascend950")):
+        pytest.skip("Eagle indexed modulation requires Ascend A2 or A5")
+
     fused_ops = pytest.importorskip("mindiesd.fused_ops", exc_type=ImportError)
     sdk_eagle = mocker.spy(fused_ops, "eagle_indexed_gate_norm_modulate")
     device = current_omni_platform.get_torch_device()
