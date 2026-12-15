@@ -16,12 +16,16 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 from vllm.logger import init_logger
+from vllm.triton_utils import HAS_TRITON, triton
+
+from vllm_omni.platforms.npu import is_a5
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import ExpertRouting
 
 
 logger = init_logger(__name__)
+_HAS_TRITON_ASCEND = HAS_TRITON and "ascend" in triton.backends.backends
 
 
 def supports_avatar_acceleration(device: torch.device) -> bool:
@@ -75,7 +79,7 @@ def groupwise_int8_linear(
     *,
     min_amax: float,
 ) -> Tensor:
-    """Accumulate INT8 dot products with FP32 scales in bounded group and row tiles.
+    """Apply the same split-scale activation quantization before either INT8 matmul.
 
     Splitting the scale preserves the residual near an INT8 rounding boundary.
     Limiting the midpoint to the last boundary keeps the residual products finite.
@@ -89,6 +93,31 @@ def groupwise_int8_linear(
     row_scales = activation_scale.unsqueeze(-1)
     quantized = _quantize_int8(rows, row_scales)
     del rows
+
+    if _HAS_TRITON_ASCEND and group_width in (64, 128) and is_a5(flat.device):
+        from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import _grouped_matmul
+
+        output = flat.new_empty((m, n))
+        block_m = block_n = 64
+        grid = (triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)
+        with torch.npu.device(flat.device):
+            _grouped_matmul[grid](
+                quantized,
+                activation_scale,
+                grouped_weights,
+                weight_scale,
+                output,
+                m,
+                n,
+                flat.shape[1],
+                groups,
+                group_width,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                BLOCK_K=group_width,
+                GROUP_M=4,
+            )
+        return output
 
     result = torch.zeros((m, n), dtype=torch.float32, device=flat.device)
     group_tile = min(8, groups)

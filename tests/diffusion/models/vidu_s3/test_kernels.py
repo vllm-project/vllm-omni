@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from itertools import accumulate
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -14,6 +15,7 @@ _ASCEND = pytest.param("npu", marks=hardware_marks(res={"npu": "A2"}, num_cards=
 _CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1))
 # SM90 CUTLASS INT8 and SM89+ FP8 kernels have no ROCm implementation.
 _NVIDIA_CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1))
+_A5 = pytest.param("npu", marks=hardware_marks(res={"npu": "A5"}, num_cards=1))
 _shared_devices = pytest.mark.parametrize("device", [_ASCEND, _CUDA], indirect=True)
 
 
@@ -29,9 +31,19 @@ def device(request: pytest.FixtureRequest) -> torch.device:
 
 
 @pytest.mark.parametrize(("rows", "groups", "group_size"), [(17, 3, 64), (5, 9, 128), (1, 1, 128)])
-@_shared_devices
-def test_vidu_int8_group_scales(device: torch.device, rows: int, groups: int, group_size: int) -> None:
+@pytest.mark.parametrize("device", [_ASCEND, _A5, _CUDA], indirect=True)
+def test_vidu_int8_group_scales(
+    device: torch.device, rows: int, groups: int, group_size: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear
+    from vllm_omni.platforms.npu import is_a5
+
+    if is_a5(device):
+        import torch_npu
+        from vllm.triton_utils import HAS_TRITON, triton
+
+        if HAS_TRITON and "ascend" in triton.backends.backends:
+            monkeypatch.setattr(torch_npu, "npu_quant_matmul", Mock(side_effect=AssertionError("unexpected fallback")))
 
     generator = torch.Generator().manual_seed(9)
     columns = 128
@@ -61,7 +73,7 @@ def test_vidu_attention_noncausal(device: torch.device) -> None:
     torch.testing.assert_close(actual, expected, atol=0.005, rtol=0.02)
 
 
-@pytest.mark.parametrize("device", [_ASCEND], indirect=True)
+@pytest.mark.parametrize("device", [_ASCEND, _A5], indirect=True)
 def test_vidu_int8_rounds_values_next_to_half_integer(device: torch.device) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear
 
@@ -440,7 +452,7 @@ def test_vidu_fused_norm_rotary_variants(device: torch.device) -> None:
 
 
 @pytest.mark.parametrize(("rows", "groups", "group_size"), [(17, 3, 64), (5, 4, 128)])
-@_shared_devices
+@pytest.mark.parametrize("device", [_ASCEND, _A5, _CUDA], indirect=True)
 def test_vidu_swiglu_int8_linear(device: torch.device, rows: int, groups: int, group_size: int) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear, swiglu_int8_linear
 
