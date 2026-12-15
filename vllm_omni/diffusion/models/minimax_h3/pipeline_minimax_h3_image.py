@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from itertools import groupby
@@ -323,6 +324,99 @@ def get_minimax_h3_image_post_process_func(od_config: OmniDiffusionConfig):
     return post_process_func
 
 
+class _NpuPinnedPixelTransfer:
+    """Reusable pre-touched pinned RGB host buffer for high-resolution NPU outputs.
+
+    On Ascend NPU, calling ``pixels.cpu().permute(0, 2, 3, 1).contiguous()`` on a
+    4096x4096 uint8 image (48 MiB) allocates fresh pageable memory, triggers host
+    page faults, forces synchronous ACL D2H bounce pinning, and allocates a second
+    48 MiB buffer for the host HWC transpose (observed 293-1,484 ms latency spikes
+    on Ascend A3).
+
+    This helper performs device-side HWC packing and copies asynchronously into a
+    bounded pre-touched pinned staging pool (falling back to pre-touched pageable
+    memory if pinning is unavailable under tight container memory limits). A slot
+    is only returned without cloning when no external reference holds it
+    (``sys.getrefcount(slot) == 2``), guaranteeing alias safety across requests.
+    """
+
+    def __init__(self, *, max_slots: int = 2, enabled: bool | None = None) -> None:
+        if enabled is None:
+            env = os.environ.get("VLLM_OMNI_MINIMAX_H3_PIN_RGB", "1").strip().lower()
+            enabled = env not in ("0", "false", "no", "off")
+        self.enabled = enabled
+        self.max_slots = max(1, int(max_slots))
+        self._shape: tuple[int, ...] | None = None
+        self._slots: list[torch.Tensor] = []
+        self._pinned = False
+
+    def _allocate_slot(self, shape: tuple[int, ...]) -> torch.Tensor:
+        try:
+            buf = torch.empty(shape, dtype=torch.uint8, pin_memory=True)
+            self._pinned = True
+        except RuntimeError:
+            logger.debug(
+                "Pinned RGB staging allocation failed for shape %s; falling back to pageable host memory",
+                shape,
+            )
+            buf = torch.empty(shape, dtype=torch.uint8)
+            self._pinned = False
+        buf.zero_()
+        return buf
+
+    def _acquire_slot(self, shape: tuple[int, ...]) -> tuple[torch.Tensor, bool]:
+        if self._shape != shape:
+            self._slots.clear()
+            self._shape = shape
+        for idx in range(len(self._slots)):
+            # Refcount == 2 means only ``self._slots[idx]`` and the temporary
+            # argument to ``sys.getrefcount`` reference this tensor, so reusing
+            # it cannot alias any caller output.
+            if sys.getrefcount(self._slots[idx]) == 2:
+                return self._slots[idx], False
+        if len(self._slots) < self.max_slots:
+            slot = self._allocate_slot(shape)
+            self._slots.append(slot)
+            return slot, False
+        # All slots are still retained by callers: signal caller to allocate an
+        # owned output without mutating any live slot.
+        return self._slots[0], True
+
+    def transfer(self, pixels: torch.Tensor) -> torch.Tensor:
+        """Copy uint8 NCHW pixels to contiguous host uint8 NHWC."""
+        if (
+            not self.enabled
+            or not current_omni_platform.is_npu()
+            or pixels.device.type != "npu"
+            or pixels.dtype != torch.uint8
+            or pixels.ndim != 4
+            or pixels.shape[1] != 3
+        ):
+            return pixels.cpu().permute(0, 2, 3, 1).contiguous()
+
+        hwc = pixels.permute(0, 2, 3, 1).contiguous()
+        slot, must_clone = self._acquire_slot(tuple(hwc.shape))
+        if must_clone:
+            # Transfer into a temporary staged copy without mutating slot 0 while
+            # callers still hold it.
+            out = torch.empty(hwc.shape, dtype=torch.uint8)
+            out.copy_(hwc, non_blocking=False)
+            return out
+        slot.copy_(hwc, non_blocking=self._pinned)
+        if self._pinned:
+            npu_mod = getattr(torch, "npu", None)
+            if npu_mod is not None and hasattr(npu_mod, "current_stream"):
+                npu_mod.current_stream(hwc.device).synchronize()
+            else:
+                current_omni_platform.synchronize()
+        return slot
+
+    def reset(self) -> None:
+        self._slots.clear()
+        self._shape = None
+        self._pinned = False
+
+
 # ---------------------------------------------------------------------------
 # Pipeline
 # ---------------------------------------------------------------------------
@@ -548,6 +642,7 @@ class MiniMaxH3ImagePipeline(
         self.text_encoder.cudnn_sdp = cudnn_sdp
         self.vae = MiniMaxH3ImageVAE.from_pretrained(root / "vae").to(self.device)
         self.vae.decode_tile_batch_size = decode_batch_size
+        self._pixel_transfer = _NpuPinnedPixelTransfer()
         if self._vae_group is not None and decode_batch_size > 1:
             self.vae.tile_error_group = _dit_cpu_rank_world()[0]
         self.setup_diffusion_pipeline_profiler(
@@ -912,9 +1007,14 @@ class MiniMaxH3ImagePipeline(
         pixels = minimax_h3_quantize_image(pixels)
         if (canvas_w, canvas_h) != (parsed["width"], parsed["height"]):
             pixels = minimax_h3_resize_image_output(pixels, parsed["width"], parsed["height"])
-        # Pack HWC on the host: device-side packing before the transfer can
-        # stall repeated native-4K requests on Rubin.
-        pixels = pixels.cpu().permute(0, 2, 3, 1).contiguous()
+        # On Ascend NPU, reuse a pre-touched pinned HWC staging buffer to avoid
+        # 48 MiB page-fault and bounce-pinning stalls on repeated 4K requests.
+        # On other platforms (e.g., Rubin/CUDA), keep host-side HWC packing.
+        transfer = getattr(self, "_pixel_transfer", None)
+        if transfer is not None:
+            pixels = transfer.transfer(pixels)
+        else:
+            pixels = pixels.cpu().permute(0, 2, 3, 1).contiguous()
         return DiffusionOutput(output=pixels)
 
 
