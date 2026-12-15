@@ -29,9 +29,11 @@ Usage examples:
 """
 
 import os
+import re
 import sys
 from pathlib import Path
 from typing import NamedTuple
+from urllib.parse import quote
 
 import librosa  # noqa: TID251
 import numpy as np
@@ -39,9 +41,11 @@ import soundfile as sf
 import torch
 from transformers import AutoTokenizer
 from vllm.assets.audio import AudioAsset
+from vllm.multimodal.media import MediaConnector
 from vllm.sampling_params import SamplingParams
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
+from vllm_omni.config.stage_config import resolve_deploy_yaml
 from vllm_omni.entrypoints.omni import Omni
 
 SEED = 42
@@ -61,11 +65,30 @@ DEFAULT_DEPLOY_CONFIGS = {
     "think": "step_audio_2_think.yaml",
 }
 
+DEFAULT_THINK_AUDIO_URL = "https://raw.githubusercontent.com/stepfun-ai/Step-Audio2/main/assets/" + quote(
+    "multi-turn-round1-听说荡口古镇从下个月开始取消门票了，你知道这事吗。.wav"
+)
+
 THINK_SYSTEM_PROMPT = (
     "你的名字叫小跃，你是由阶跃星辰(StepFun)公司训练出来的语音大模型，"
     "你能听见用户的声音特征并在思维过程中描述出来，"
     "请激活深度思考模式，通过逐步分析、逻辑推理来解决用户的问题。"
 )
+
+
+def _is_base_checkpoint(model_name: str, deploy_config: str | None = None) -> bool:
+    """Return True if the checkpoint name or explicit deploy config selects Base."""
+    checkpoint_name = Path(model_name.rstrip("/\\")).name.lower()
+    if "base" in re.split(r"[-_.]+", checkpoint_name):
+        return True
+    if deploy_config and os.path.isfile(deploy_config):
+        cfg = resolve_deploy_yaml(deploy_config)
+        return any(
+            (stage.get("hf_overrides") or {}).get("step_audio2_variant") == "base"
+            for stage in cfg.get("stages", [])
+            if isinstance(stage, dict)
+        )
+    return False
 
 
 class QueryResult(NamedTuple):
@@ -74,17 +97,19 @@ class QueryResult(NamedTuple):
 
 
 def _load_audio_16k(audio_path: str | None, sampling_rate: int = 16000) -> tuple[np.ndarray, int]:
-    if audio_path:
+    if audio_path and audio_path.startswith(("http://", "https://")):
+        audio_signal, sr = MediaConnector().fetch_audio(audio_path)
+    elif audio_path:
         if not os.path.exists(audio_path):
             raise FileNotFoundError(f"Audio file not found: {audio_path}")
         audio_signal, sr = librosa.load(audio_path, sr=sampling_rate)
         return (audio_signal.astype(np.float32), sr)
+    else:
+        audio_signal, sr = AudioAsset("mary_had_lamb").audio_and_sample_rate
 
-    audio_data = AudioAsset("mary_had_lamb").audio_and_sample_rate
-    if audio_data[1] != sampling_rate:
-        audio_signal = librosa.resample(audio_data[0], orig_sr=audio_data[1], target_sr=sampling_rate)
-        return (audio_signal.astype(np.float32), sampling_rate)
-    return audio_data
+    if sr != sampling_rate:
+        audio_signal = librosa.resample(audio_signal, orig_sr=sr, target_sr=sampling_rate)
+    return (np.asarray(audio_signal, dtype=np.float32), sampling_rate)
 
 
 def get_audio_to_text_query(
@@ -200,7 +225,7 @@ def get_think_query(
     """
     system_prompt = question or THINK_SYSTEM_PROMPT
     prompt = f"<|BOT|>system\n{system_prompt}<|EOT|><|BOT|>human\n<audio_patch><|EOT|><|BOT|>assistant\n\n<think>\n"
-    audio_data = _load_audio_16k(audio_path, sampling_rate=sampling_rate)
+    audio_data = _load_audio_16k(audio_path or DEFAULT_THINK_AUDIO_URL, sampling_rate=sampling_rate)
 
     return QueryResult(
         inputs={
@@ -322,6 +347,13 @@ def _save_outputs(omni_outputs, prompts: list[dict], output_dir: str) -> None:
 def main(args):
     model_name = args.model or DEFAULT_MODELS[args.query_type]
     max_tokens = args.max_tokens if args.max_tokens is not None else (2048 if args.query_type == "think" else 1024)
+
+    if args.query_type == "text_to_audio" and not _is_base_checkpoint(model_name, args.deploy_config):
+        raise ValueError(
+            f"Offline --query-type text_to_audio requires a Step-Audio-2-mini-Base checkpoint "
+            f"(got {model_name!r}). Pass --model stepfun-ai/Step-Audio-2-mini-Base (or omit --model), "
+            "or use stepfun-ai/Step-Audio-2-mini via online serving (/v1/audio/speech or /v1/chat/completions)."
+        )
 
     # Check if it's a local path
     if os.path.isdir(model_name):

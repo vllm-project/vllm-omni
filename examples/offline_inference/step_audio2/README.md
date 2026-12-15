@@ -180,7 +180,7 @@ python end2end.py --query-type audio_to_text \
 
 ### 2. Text to Audio (TTS - Speech Synthesis, Recommended: `Step-Audio-2-mini-Base`)
 
-Convert text to speech using upstream `examples-base.py`'s two-segment `prompt_token_ids` encoding:
+Convert text to speech using upstream `examples-base.py`'s two-segment `prompt_token_ids` encoding. Offline `--query-type text_to_audio` requires `Step-Audio-2-mini-Base` (or an explicit `--deploy-config` setting `step_audio2_variant: base`) and raises an error for non-Base checkpoints (for `Step-Audio-2-mini`, use online `/v1/audio/speech` or `/v1/chat/completions`):
 
 ```bash
 # Step-Audio-2-mini-Base (default for --query-type text_to_audio)

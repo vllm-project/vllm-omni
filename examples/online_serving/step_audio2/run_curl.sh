@@ -53,6 +53,10 @@ fi
 
 if [[ "$QUERY_TYPE" == "think" ]]; then
     MODEL="${MODEL:-stepfun-ai/Step-Audio-2-mini-Think}"
+    if [[ -z "${AUDIO_URL:-}" ]]; then
+        THINK_AUDIO_FILE="multi-turn-round1-听说荡口古镇从下个月开始取消门票了，你知道这事吗。.wav"
+        AUDIO_URL="https://raw.githubusercontent.com/stepfun-ai/Step-Audio2/main/assets/$(jq -rn --arg f "$THINK_AUDIO_FILE" '$f | @uri')"
+    fi
     SYSTEM_PROMPT="你的名字叫小跃，你是由阶跃星辰(StepFun)公司训练出来的语音大模型，你能听见用户的声音特征并在思维过程中描述出来，请激活深度思考模式，通过逐步分析、逻辑推理来解决用户的问题。"
     echo "Query type: think (2-pass /v1/chat/completions)"
     echo "Model: $MODEL"
@@ -62,7 +66,7 @@ if [[ "$QUERY_TYPE" == "think" ]]; then
     pass1_payload=$(jq -n \
         --arg model "$MODEL" \
         --arg sys "$SYSTEM_PROMPT" \
-        --arg url "$MARY_HAD_LAMB_URL" \
+        --arg url "$AUDIO_URL" \
         '{
           model: $model,
           modalities: ["text"],
@@ -92,17 +96,14 @@ if [[ "$QUERY_TYPE" == "think" ]]; then
         echo "Pass 1 Error: reasoning did not reach </think> (finish_reason=${pass1_finish}, stop_reason=${pass1_stop})"
         exit 1
     fi
-    think_text=$(echo "$pass1_output" | jq -r '.choices[0].message.content // empty')
-    echo "Reasoning: <think>${think_text}</think>"
+    jq -r '"Reasoning: <think>" + (.choices[0].message.content // "") + "</think>"' <<< "$pass1_output"
 
     echo ""
     echo "Sending Pass 2 (spoken response)..."
-    assistant_pass2="<think>${think_text}</think>"$'\n\n'"<tts_start>"
-    pass2_payload=$(jq -n \
+    pass2_payload=$(jq \
         --arg model "$MODEL" \
         --arg sys "$SYSTEM_PROMPT" \
-        --arg url "$MARY_HAD_LAMB_URL" \
-        --arg assistant "$assistant_pass2" \
+        --arg url "$AUDIO_URL" \
         '{
           model: $model,
           temperature: 0.7,
@@ -113,9 +114,9 @@ if [[ "$QUERY_TYPE" == "think" ]]; then
           messages: [
             {role: "system", content: $sys},
             {role: "user", content: [{type: "audio_url", audio_url: {url: $url}}]},
-            {role: "assistant", content: $assistant}
+            {role: "assistant", content: ("<think>" + (.choices[0].message.content // "") + "</think>\n\n<tts_start>")}
           ]
-        }')
+        }' <<< "$pass1_output")
     output=$(curl -sS -X POST "${API_BASE}/v1/chat/completions" \
         -H "Content-Type: application/json" \
         -d "$pass2_payload")

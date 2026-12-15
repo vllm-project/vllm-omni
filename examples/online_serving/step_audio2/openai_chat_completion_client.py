@@ -29,6 +29,7 @@ Usage examples:
 import base64
 import logging
 import os
+from urllib.parse import quote
 
 import requests
 from openai import OpenAI
@@ -46,6 +47,10 @@ DEFAULT_MODELS = {
     "audio_to_audio": "stepfun-ai/Step-Audio-2-mini",
     "think": "stepfun-ai/Step-Audio-2-mini-Think",
 }
+
+DEFAULT_THINK_AUDIO_URL = "https://raw.githubusercontent.com/stepfun-ai/Step-Audio2/main/assets/" + quote(
+    "multi-turn-round1-听说荡口古镇从下个月开始取消门票了，你知道这事吗。.wav"
+)
 
 THINK_SYSTEM_PROMPT = (
     "你的名字叫小跃，你是由阶跃星辰(StepFun)公司训练出来的语音大模型，"
@@ -171,7 +176,7 @@ def get_think_query(
     custom_prompt: str | None = None,
 ) -> dict:
     """Build one user turn for Step-Audio-2-mini-Think two-pass reasoning."""
-    audio_url = get_audio_url(audio_path)
+    audio_url = get_audio_url(audio_path or DEFAULT_THINK_AUDIO_URL)
 
     return {
         "role": "user",

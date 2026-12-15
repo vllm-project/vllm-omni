@@ -3,6 +3,10 @@
 
 import base64
 import importlib.util
+import json
+import os
+import shutil
+import subprocess
 import sys
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, call
@@ -58,6 +62,22 @@ def test_base_tts_and_think_offline_prompt_builders(tmp_path, monkeypatch):
     audio = np.linspace(-0.25, 0.25, 16000, dtype=np.float32)
     example, _ = _load_end2end(monkeypatch, audio)
 
+    assert example._is_base_checkpoint("stepfun-ai/Step-Audio-2-mini-Base") is True
+    assert example._is_base_checkpoint("./models/Step-Audio-2-mini-Base/") is True
+    assert example._is_base_checkpoint("stepfun-ai/Step-Audio-2-mini") is False
+    assert example._is_base_checkpoint("/data/base_models/Step-Audio-2-mini") is False
+    assert example._is_base_checkpoint("stepfun-ai/Step-Audio-2-mini-Think") is False
+
+    base_yaml = tmp_path / "base.yaml"
+    base_yaml.write_text("stages:\n  - stage_id: 0\n    hf_overrides:\n      step_audio2_variant: base\n")
+    overlay_yaml = tmp_path / "overlay.yaml"
+    overlay_yaml.write_text("base_config: base.yaml\nstages:\n  - stage_id: 0\n    tensor_parallel_size: 1\n")
+    mini_yaml = tmp_path / "mini.yaml"
+    mini_yaml.write_text("stages:\n  - stage_id: 0\n    tensor_parallel_size: 1\n")
+    assert example._is_base_checkpoint("/data/my_ckpt", str(base_yaml)) is True
+    assert example._is_base_checkpoint("/data/my_ckpt", str(overlay_yaml)) is True
+    assert example._is_base_checkpoint("/data/my_ckpt", str(mini_yaml)) is False
+
     tokenizer = Mock()
     tokenizer.encode.side_effect = [[10, 11], [20, 21], [10, 11], [30, 31]]
     tts_query = example.get_text_to_audio_query(text="hello", tokenizer=tokenizer)
@@ -71,6 +91,25 @@ def test_base_tts_and_think_offline_prompt_builders(tmp_path, monkeypatch):
         call("你好呀，我是你的AI助手，很高兴认识你！<tts_start>", add_special_tokens=False),
     ]
 
+    with pytest.raises(ValueError, match="Base TTS requires a tokenizer"):
+        example.get_text_to_audio_query(text="hello", tokenizer=None)
+
+    tokenizer_loader = Mock()
+    omni_cls = Mock()
+    monkeypatch.setattr(example.AutoTokenizer, "from_pretrained", tokenizer_loader)
+    monkeypatch.setattr(example, "Omni", omni_cls)
+    with pytest.raises(ValueError, match="requires a Step-Audio-2-mini-Base checkpoint"):
+        example.main(
+            SimpleNamespace(
+                model="stepfun-ai/Step-Audio-2-mini",
+                query_type="text_to_audio",
+                max_tokens=None,
+                deploy_config=None,
+            )
+        )
+    tokenizer_loader.assert_not_called()
+    omni_cls.assert_not_called()
+
     audio_path = tmp_path / "question.wav"
     audio_path.touch()
     think_query = example.get_think_query(str(audio_path))
@@ -79,6 +118,14 @@ def test_base_tts_and_think_offline_prompt_builders(tmp_path, monkeypatch):
         "<|EOT|><|BOT|>human\n<audio_patch><|EOT|><|BOT|>assistant\n\n<think>\n"
     )
     assert think_query.limit_mm_per_prompt == {"audio": 1}
+
+    connector_instance = Mock()
+    connector_instance.fetch_audio.return_value = (audio, 16000)
+    connector_cls = Mock(return_value=connector_instance)
+    monkeypatch.setattr(example, "MediaConnector", connector_cls)
+    default_think_query = example.get_think_query()
+    connector_instance.fetch_audio.assert_called_once_with(example.DEFAULT_THINK_AUDIO_URL)
+    assert default_think_query.limit_mm_per_prompt == {"audio": 1}
 
 
 def _load_online_client():
@@ -132,6 +179,10 @@ def test_online_client_defaults_and_think_validation(tmp_path):
     assert client_mod.DEFAULT_MODELS["think"] == "stepfun-ai/Step-Audio-2-mini-Think"
     tts_sys = client_mod.get_system_prompt("text_to_audio")
     assert tts_sys["content"][0]["text"] == "以自然的语速读出下面的文字。"
+    asr_query = client_mod.get_audio_to_text_query()
+    assert asr_query["content"][0]["audio_url"]["url"].endswith("mary_had_lamb.ogg")
+    think_query = client_mod.get_think_query()
+    assert think_query["content"][0]["audio_url"]["url"] == client_mod.DEFAULT_THINK_AUDIO_URL
 
     audio_path = tmp_path / "round1.wav"
     audio_path.write_bytes(b"RIFF")
@@ -200,3 +251,61 @@ def test_online_client_defaults_and_think_validation(tmp_path):
     assert recorded_messages[2][2] == {"role": "assistant", "content": "reply-2"}
     assert (tmp_path / "out/round_0_audio.wav").read_bytes() == audio_bytes
     assert (tmp_path / "out/round_1_audio.wav").read_bytes() == audio_bytes
+
+
+def test_run_curl_think_preserves_trailing_newlines_and_uses_default_question(tmp_path):
+    if shutil.which("jq") is None:
+        pytest.skip("jq is required to test run_curl.sh")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    payloads_dir = tmp_path / "payloads"
+    payloads_dir.mkdir()
+    counter_file = tmp_path / "count.txt"
+    counter_file.write_text("0", encoding="utf-8")
+
+    fake_curl = bin_dir / "curl"
+    fake_curl.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+payload=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -d)
+      payload="$2"
+      shift 2
+      ;;
+    -X|-H)
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+count=$(cat "{counter_file}")
+count=$((count + 1))
+echo "$count" > "{counter_file}"
+printf '%s' "$payload" > "{payloads_dir}/req_${{count}}.json"
+if [[ "$count" -eq 1 ]]; then
+  printf '%s\\n' '{{"choices":[{{"finish_reason":"stop","stop_reason":"</think>","message":{{"content":"reasoning line\\n\\n"}}}}]}}'
+else
+  printf '%s\\n' '{{"choices":[{{"finish_reason":"stop","stop_reason":null,"message":{{"content":"spoken reply","audio":{{"data":"UklGRg=="}}}}}}]}}'
+fi
+""",
+        encoding="utf-8",
+    )
+    fake_curl.chmod(0o755)
+
+    env = os.environ.copy()
+    env["PATH"] = f"{bin_dir}:{env['PATH']}"
+    script_path = EXAMPLES / "online_serving/step_audio2/run_curl.sh"
+    result = subprocess.run(["bash", str(script_path), "think"], capture_output=True, text=True, env=env)
+    assert result.returncode == 0, result.stderr
+
+    pass1_payload = json.loads((payloads_dir / "req_1.json").read_text(encoding="utf-8"))
+    pass2_payload = json.loads((payloads_dir / "req_2.json").read_text(encoding="utf-8"))
+    pass1_url = pass1_payload["messages"][1]["content"][0]["audio_url"]["url"]
+    assert "mary_had_lamb" not in pass1_url
+    assert pass1_url.startswith("https://raw.githubusercontent.com/stepfun-ai/Step-Audio2/main/assets/")
+    assert pass2_payload["messages"][2]["content"] == "<think>reasoning line\n\n</think>\n\n<tts_start>"
