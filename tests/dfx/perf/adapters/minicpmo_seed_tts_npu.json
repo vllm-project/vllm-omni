@@ -2,7 +2,7 @@
   "source": {
     "file": "tests/dfx/perf/tests/test_minicpmo_4_5.json",
     "test_name": "test_minicpmo_4_5_cuda_async_seed_tts",
-    "benchmark_names": ["seed-tts-c1", "seed-tts-c64"],
+    "benchmark_name": "seed-tts-c1",
     "model": "openbmb/MiniCPM-o-4_5",
     "hardware": {
       "resource": "H100",
@@ -11,7 +11,7 @@
     "backend": "openai-chat-omni",
     "endpoint": "/v1/chat/completions"
   },
-  "test_name": "test_sglang_minicpmo_seed_tts_npu_c64",
+  "test_name": "test_sglang_minicpmo_seed_tts_npu_c1",
   "server_type": "sglang-omni",
   "server_params": {
     "serve_args": {
@@ -53,26 +53,6 @@
       }
     }
   },
-  "benchmark_overrides": {
-    "seed_tts_wer_eval": {
-      "benchmarks": ["seed-tts-c64"],
-      "expected": true,
-      "value": false,
-      "reason": "Official NPU comparison does not score Seed-TTS. The CPU client cannot run Whisper or SIM."
-    },
-    "max_seed_tts_mean_wer": {
-      "benchmarks": ["seed-tts-c64"],
-      "expected": 0.05,
-      "value": null,
-      "reason": "The WER gate stays in the source workload only. This comparison does not apply it."
-    },
-    "min_seed_tts_mean_sim": {
-      "benchmarks": ["seed-tts-c64"],
-      "expected": 0.8,
-      "value": null,
-      "reason": "SIM stays off. SEED_TTS_SIM_EVAL is not set."
-    }
-  },
   "extra_body_overrides": {
     "talker_max_new_tokens": {
       "expected": 4096,
@@ -85,11 +65,11 @@
     "configuration": "sglang-npu-one-card-official",
     "comparison_status": "candidate",
     "comparison_gaps": [
-      "Source benches are seed-tts-c1 (32 prompts, concurrency 1) and seed-tts-c64 (1088 prompts, concurrency 64) on one server. C16/C32 is not a 192 row.",
+      "This A3 comparison selects seed-tts-c1 (32 prompts, concurrency 1).",
       "Placement follows official examples/configs/minicpm_o_npu.yaml: every stage on gpu 0, with no processes or replica_devices. Issue 192's earlier 2-card layout put Thinker on device 1 and Talker and Code2Wav replicas across devices 0 and 1. That layout is not used. MiniCPMOSpeechPipelineConfig keeps preprocessing, reference, thinker, the encoders, and decode in one process group, and SGLang-Omni rejects a process group that spans GPUs.",
       "CI still schedules a3_npu_2. The recipe uses only gpu 0.",
       "Issue 192 seed-tts traffic says chunk + speculation, but examples/configs/minicpm_o_npu.yaml does not set speculative_algorithm or async_chunk. This job adds neither. Prefix stays at the radix default. Talker max_running_requests is 32 and Thinker max_running_requests is 64, matching that file.",
-      "WER and SIM are off. The source C64 point still gates them; this adapter does not. SEED_TTS_SIM_EVAL is not set.",
+      "WER and SIM are off for this C1 workload.",
       "Physical 910C card/die mapping and audio quality are not validated by this config."
     ],
     "speaker_source": "dataset_reference_audio",

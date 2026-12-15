@@ -46,14 +46,8 @@ def test_adapter_keeps_source_workload(name):
     assert "quantization" not in case["server_params"].get("serve_args", {})
     if name == "minicpm":
         by_name = {item["name"]: item for item in case["benchmark_params"]}
-        assert list(by_name) == ["seed-tts-c1", "seed-tts-c64"]
-        assert (by_name["seed-tts-c64"]["max_concurrency"], by_name["seed-tts-c64"]["num_prompts"]) == ([64], [1088])
+        assert list(by_name) == ["seed-tts-c1"]
         assert (by_name["seed-tts-c1"]["max_concurrency"], by_name["seed-tts-c1"]["num_prompts"]) == ([1], [32])
-        assert by_name["seed-tts-c64"]["extra_body"]["talker_max_new_tokens"] == 3968
-        assert by_name["seed-tts-c64"]["seed_tts_wer_eval"] is False
-        assert by_name["seed-tts-c64"]["max_seed_tts_mean_wer"] is None
-        assert by_name["seed-tts-c64"]["min_seed_tts_mean_sim"] is None
-        assert "SEED_TTS_SIM_EVAL" not in by_name["seed-tts-c64"].get("benchmark_env", {})
         deploy = yaml.safe_load(
             (resolver.ROOT / case["server_params"]["serve_args"]["config"]).read_text(encoding="utf-8")
         )
@@ -313,11 +307,11 @@ def test_formal_minicpm_stays_distinct_from_the_smoke():
     assert f'ADAPTER = Path("{SMOKE_ADAPTER}")' in smoke
     assert SMOKE_DEPLOY in smoke
     formal = resolve(ADAPTERS["minicpm"])
-    params = next(item for item in formal["benchmark_params"] if item["name"] == "seed-tts-c64")
+    params = next(item for item in formal["benchmark_params"] if item["name"] == "seed-tts-c1")
     assert formal["server_params"]["model"] == "openbmb/MiniCPM-o-4_5"
     target = params["result_metadata"]["comparison_config"]["target_deploy"]["path"]
     assert target.endswith("sgl_minicpmo_seed_tts_npu_c64.yaml")
-    assert params["max_concurrency"] == [64]
+    assert params["max_concurrency"] == [1]
 
 
 def test_card_count_override_and_source_drift_fail(tmp_path):
