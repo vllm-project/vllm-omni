@@ -24,11 +24,12 @@ from torch import nn
 from transformers import AutoConfig, AutoModelForImageTextToText, Qwen3VLForConditionalGeneration, Qwen3VLProcessor
 from vllm.model_executor.models.utils import AutoWeightsLoader
 
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionOutput, DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_qwenimage21 import (
     DistributedAutoencoderKLQwenImage21,
 )
 from vllm_omni.diffusion.distributed.text_encoder_tp import maybe_shard_text_encoder
+from vllm_omni.diffusion.distributed.ulysses_transport import AUTO, NCCL
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.forward_context import (
     get_forward_context,
@@ -66,6 +67,7 @@ from vllm_omni.diffusion.utils.size_utils import (
 from vllm_omni.diffusion.utils.tf_utils import get_transformer_config_kwargs
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch, split_diffusion_output_by_request
 from vllm_omni.inputs.data import OmniTextPrompt
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.quantization import resolve_component_quant_config
 from vllm_omni.quantization.component_config import resolve_encoder_quant_config
 
@@ -88,6 +90,17 @@ OUTPUT_RESOLUTION = 1024
 # Re-export the shared metadata value locally so this pipeline keeps a nearby,
 # descriptive constant for validation without becoming the source of truth.
 MAX_QWEN_IMAGE_21_INPUT_IMAGES = QWEN_IMAGE_21_MAX_INPUT_IMAGES
+
+
+def _configure_ulysses_transport(parallel: DiffusionParallelConfig) -> None:
+    """Keep CUDA Ulysses on NCCL by default to avoid copy-engine overhead during short denoising steps."""
+    if (
+        parallel.ulysses_degree > 1
+        and parallel.ulysses_a2a_backend == AUTO
+        and parallel.ulysses_overlap_chunks == 0
+        and current_omni_platform.is_cuda()
+    ):
+        parallel.ulysses_a2a_backend = NCCL
 
 
 def _read_vae_scale_factor(od_config: OmniDiffusionConfig) -> int:
@@ -340,6 +353,7 @@ class QwenImage21Pipeline(
         super().__init__()
         self.od_config = od_config
         self.parallel_config = od_config.parallel_config
+        _configure_ulysses_transport(self.parallel_config)
         # Model-level sampling grid from model_index.json (diffusers PR
         # 14950): when the request carries no explicit sigmas, this grid
         # drives the schedule and its length decides the step count.

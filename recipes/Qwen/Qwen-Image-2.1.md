@@ -146,8 +146,8 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 vllm serve Qwen/Qwen-Image-2.1-Turbo \
   --diffusion-attention-backend FLASH_ATTN --port 8098
 ```
 
-The default communication backend remains the reference all-to-all. On a
-qualified CUDA installation, opt into symmetric-memory exchange with
+Qwen-Image-2.1 and Turbo default to NCCL for CUDA Ulysses at all image sizes.
+On a qualified CUDA installation, opt into symmetric-memory exchange with
 `--ulysses-a2a-backend copy_engine`. This requires a working CUDA compiler/toolkit and
 NCCL 2.28 or later with symmetric-memory device support, including the wheel
 library/header layout required by the current extension builder. Missing
@@ -155,8 +155,8 @@ requirements fail explicitly at initialization when opted in. No rank-local
 fallback is attempted after collectives have started.
 
 Eligible equal BF16 Q/K/V tensors then share one exchange; other layouts
-retain the separate exchanges. Backend selection uses the common parallel
-configuration; it does not depend on a model name or a hardware-name heuristic.
+retain the separate exchanges. Setting `--ulysses-overlap-chunks` above zero
+with `auto` keeps the shared transport selection so CUDA can use copy-engine overlap.
 
 Shared kernels live under `vllm_omni/diffusion/layers/`: pointwise fusion
 preserves BF16 intermediate roundings. Both standalone RoPE and full head128

@@ -11,13 +11,37 @@ import pytest
 import torch
 from torch import nn
 
-from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import (
     QwenImage21Pipeline,
+    _configure_ulysses_transport,
     get_qwen_image_21_post_process_func,
 )
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
+
+
+@pytest.mark.parametrize(
+    "cuda,degree,backend,chunks,expected",
+    [
+        (True, 4, "auto", 0, "nccl"),
+        (True, 4, "copy_engine", 0, "copy_engine"),
+        (True, 4, "nccl", 0, "nccl"),
+        (True, 4, "auto", 2, "auto"),
+        (True, 1, "auto", 0, "auto"),
+        (False, 4, "auto", 0, "auto"),
+    ],
+)
+def test_ulysses_transport_default(
+    monkeypatch: pytest.MonkeyPatch, cuda: bool, degree: int, backend: str, chunks: int, expected: str
+) -> None:
+    parallel = DiffusionParallelConfig(
+        ulysses_degree=degree, ulysses_a2a_backend=backend, ulysses_overlap_chunks=chunks
+    )
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: cuda)
+    _configure_ulysses_transport(parallel)
+    assert parallel.ulysses_a2a_backend == expected
 
 
 def _toy_pipeline() -> QwenImage21Pipeline:
