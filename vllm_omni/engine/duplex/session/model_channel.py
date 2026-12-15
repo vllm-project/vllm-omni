@@ -730,8 +730,15 @@ class ModelChannel:
                             "duplex": {**mib["duplex"], **window_playback},
                         }
                 runtime_patch = self._ctx.plugin.runtime_patch_for_submitted_prompt(prompt)
+                submit_context = request_context
+                if append_plan.sampling_params is not None and request_context.stage_id < len(
+                    request_context.sampling_params
+                ):
+                    sp_list = list(request_context.sampling_params)
+                    sp_list[request_context.stage_id] = append_plan.sampling_params
+                    submit_context = replace(request_context, sampling_params=tuple(sp_list))
                 submission = DuplexStageSubmission(
-                    context=request_context,
+                    context=submit_context,
                     prompt=prompt,
                     already_submitted=already_submitted,
                     resumable=resumable,

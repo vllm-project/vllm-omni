@@ -445,6 +445,10 @@ class StagePipelineConfig:
     # only meaningful when ``execution_type == DIFFUSION``. ``None`` falls back
     # to ``model_stage`` (legacy) and ultimately to ``FULL``.
     stage_role: DiffusionStageRole | None = None
+    # Control-plane vs data-plane role for duplex pipelines:
+    # ``"turn_controller"`` marks a GPU sidecar stage (e.g. Fish ATD) whose
+    # session state survives across data-plane ``DuplexFence.epoch`` resets.
+    duplex_plane_role: Literal["data", "turn_controller"] = "data"
     input_sources: tuple[int, ...] = ()
     final_output: bool = False
     final_output_type: str | None = None
