@@ -610,6 +610,46 @@ def test_wan_load_lora_weights_targets_both_transformers(mocker: MockerFixture):
     assert "adapter0" not in pipeline.lora_loaded
 
 
+def test_wan_load_diffusers_lora_applies_non_unit_alpha(mocker: MockerFixture):
+    pipeline = DummyWanPipeline(1, HEAD_DIM)
+    high_out = pipeline.transformer.blocks[0].attn.to_out
+    low_out = pipeline.transformer_2.blocks[0].attn.to_out
+    original_high = high_out.weight.detach().clone()
+    original_low = low_out.weight.detach().clone()
+
+    base_key = "transformer.blocks.0.attn.to_out.0"
+    high_a, high_b = torch.randn(RANK, HEAD_DIM), torch.randn(HEAD_DIM, RANK)
+    low_a, low_b = torch.randn(RANK, HEAD_DIM), torch.randn(HEAD_DIM, RANK)
+    high_alpha = torch.tensor(1.0)
+    low_alpha = torch.tensor(6.0)
+    high_sd = {
+        f"{base_key}.lora_A.weight": high_a,
+        f"{base_key}.lora_B.weight": high_b,
+        f"{base_key}.alpha": high_alpha,
+    }
+    low_sd = {
+        f"{base_key}.lora_A.weight": low_a,
+        f"{base_key}.lora_B.weight": low_b,
+        f"{base_key}.alpha": low_alpha,
+    }
+    mocker.patch(
+        "vllm_omni.diffusion.lora.loader._load_lora_state_dict",
+        side_effect=[high_sd, low_sd],
+    )
+
+    pipeline.load_lora_weights(["high.safetensors", "low.safetensors"], "adapter_alpha")
+
+    assert_close(high_out.weight, original_high + (high_b @ high_a) * (high_alpha.item() / RANK))
+    assert_close(low_out.weight, original_low + (low_b @ low_a) * (low_alpha.item() / RANK))
+    assert not any(k.endswith(".alpha") for k in pipeline.lora_loaded["adapter_alpha"]["transformer"])
+    assert not any(k.endswith(".alpha") for k in pipeline.lora_loaded["adapter_alpha"]["transformer_2"])
+
+    pipeline.unload_lora_weights("adapter_alpha")
+    assert_close(high_out.weight, original_high)
+    assert_close(low_out.weight, original_low)
+    assert "adapter_alpha" not in pipeline.lora_loaded
+
+
 def test_prepare_lora_delta_disambiguates_prefix_overlapping_stacked_names():
     """A fused name can be a prefix of another fused name.
 

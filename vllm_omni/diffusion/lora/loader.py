@@ -645,6 +645,8 @@ class WanLoraLoaderMixin(LoraLoaderMixin):
                     raise ValueError(f"Converter for Lora weights not found for {self.__class__.__name__}")
 
                 state_dict = converter(state_dict)
+            elif any(k.endswith(".alpha") for k in state_dict):
+                state_dict = _apply_diffusers_lora_alpha_scaling(state_dict)
 
             state_dict = _remap_state_dict_keys(
                 state_dict,
