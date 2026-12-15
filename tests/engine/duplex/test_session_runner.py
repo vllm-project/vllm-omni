@@ -441,7 +441,7 @@ async def test_an_output_without_spans_still_marks_its_chunk_handled() -> None:
 
 @pytest.mark.asyncio
 async def test_session_stats_time_first_audio_from_the_append_that_made_the_model_speak() -> None:
-    """Chunk 1's vocoder work precedes a listen, chunk 2's step speaks without audio, chunk 3's step emits it."""
+    """Chunk 2's step speaks without enough codec frames for audio, so chunk 3's step emits the first piece."""
     h = await open_harness(runtime_config=DuplexSessionRuntimeConfig(collect_stats=True))
     try:
         ledger = h.session.perf
@@ -450,8 +450,6 @@ async def test_session_stats_time_first_audio_from_the_append_that_made_the_mode
             await h.run(append_audio())
         request_id = h.stage0_request_id()
         last_stage = ledger.stages[-1][0]
-        h.runner.on_stage_work([(last_stage, 0, 1, ledger.now_ns(), 1)])
-        await h.deliver_and_settle(listen_output(request_id), stage_id=0, output_chunk=(0, 1))
         h.runner.on_stage_work([(last_stage, 0, 2, ledger.now_ns(), 1), (last_stage, 0, 3, ledger.now_ns(), 1)])
         await h.deliver_and_settle(tts_output(request_id, samples=24000, text="hi"), output_chunk=(0, 3))
         turns = ledger.snapshot()["turns"]

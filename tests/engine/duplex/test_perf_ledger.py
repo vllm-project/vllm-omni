@@ -313,8 +313,8 @@ def test_first_audio_keeps_the_append_whose_chunk_spoke_first() -> None:
     assert session_stats_speak_open_ttfp_ms(turn, "resp-1") == 1300.0
 
 
-def test_a_listen_decision_forgets_the_silent_tail_of_the_previous_reply() -> None:
-    """Chunk 2's last-stage work flushed no audio; chunk 4 is already vocoded when the listen of chunk 3 is handled."""
+def test_the_silent_tail_of_a_reply_does_not_open_the_next_one() -> None:
+    """Chunk 2's last-stage work flushed no audio; chunk 4 is already vocoded when resp-1 ends on chunk 2's output."""
     ledger, clock = _ledger()
     for seq in (1, 2, 3, 4):
         _open(ledger, seq=seq, turn_id=0 if seq < 4 else 1, at=seq * 1000 * MS)
@@ -323,8 +323,8 @@ def test_a_listen_decision_forgets_the_silent_tail_of_the_previous_reply() -> No
     _emit(ledger, clock, "resp-1", (0, 1), at=1300 * MS)
     _vocode(ledger, 2, at=2200 * MS)
     _vocode(ledger, 4, at=4200 * MS)
-    ledger.begin_output((0, 3))
-    ledger.mark_listen()
+    ledger.begin_output((0, 2))
+    ledger.end_response("resp-1")
     ledger.begin_output(None)
     ledger.bind_response(epoch=0, turn_id=1, response_id="resp-2")
     _emit(ledger, clock, "resp-2", (0, 4), at=4300 * MS)

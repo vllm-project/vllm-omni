@@ -211,10 +211,6 @@ class SessionPerfLedger:
         """Name the chunk whose step produced the stage output now being handled, or None after it."""
         self._output_chunk = chunk
 
-    def mark_listen(self) -> None:
-        """The output being handled decided to listen: work up to its chunk opened no reply."""
-        self._take_speaking_chunks()
-
     def _take_speaking_chunks(self) -> int | None:
         """Forget the chunks the last stage worked on up to the output's; return the first one's submission time.
 
@@ -229,7 +225,7 @@ class SessionPerfLedger:
         """Add one emitted audio delta to the turn its response belongs to.
 
         The delta keeps the submission time of the first chunk the last stage worked on since the previous
-        delta or listen decision. For a response's first delta that is the append that made the model speak:
+        delta or response end. For a response's first delta that is the append that made the model speak:
         its step may have produced too few codec frames for audio, and the chunk can sit in an earlier turn.
         """
         turn_key = self._response_turns.get(response_id)
@@ -253,7 +249,11 @@ class SessionPerfLedger:
             self._response_turns[response_id] = turn.key
 
     def end_response(self, response_id: str) -> None:
-        """The response finished (``response.done``); its turn may now become final."""
+        """The response finished (``response.done``); its turn may now become final.
+
+        Chunks the last stage worked on up to this output were its tail, not the next response's start.
+        """
+        self._take_speaking_chunks()
         turn_key = self._response_turns.get(response_id)
         turn = self._turns.get(turn_key) if turn_key is not None else None
         if turn is not None:
