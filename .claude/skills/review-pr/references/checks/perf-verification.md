@@ -31,7 +31,13 @@ report or a benchmark rerun. Assess each claim separately.
    registered input modes and launch overrides. Cite both revisions,
    paths and effective values when reporting a mismatch. When the old
    source or command is unavailable, record the comparison as unverified
-   and ask for existing configuration or logs first. For inaccessible links
+   and ask for existing configuration or logs first. Compare each YAML
+   against its own revision. A mode absent from the old registry and
+   capped at zero in the new one stays disabled in both. Applying the
+   old YAML to new code cannot establish a change to the actual run.
+   Classify records for the claimed run. A queued experiment alone adds
+   no requirement. Treat linked records you cannot open as inaccessible
+   even when there is no current-head run. For inaccessible links
    request access to the original records.
 4. Distinguish a microbenchmark claim from a service speedup. If the
    author disclaims the latter, extra service trials are optional and
