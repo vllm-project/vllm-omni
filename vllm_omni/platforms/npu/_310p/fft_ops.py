@@ -14,7 +14,7 @@
 
 本 PR 范围内的顶层 API（与 torch 语义对齐，支持 batch/多音频）：
     stft              —— 与 torch.stft 参数对齐（center/pad_mode/normalized/onesided）
-    hann_window / hamming_window / kaiser_window —— CPU 生成一次后缓存到 NPU
+    hann_window —— CPU 生成一次后缓存到 NPU
 
 通用 FFT wrapper（fft/ifft/rfft/irfft/istft/Bluestein 任意 N）不在本 PR
 scope 内（Qwen3-TTS mel 仅使用 stft），完整版本维护在
@@ -35,7 +35,7 @@ import math
 
 import torch
 
-__all__ = ["fft_pow2", "stft", "hann_window", "hamming_window", "kaiser_window"]
+__all__ = ["fft_pow2", "stft", "hann_window"]
 
 
 # ---------------------------------------------------------------- 蝶形基底
@@ -81,16 +81,12 @@ def _fft_pow2_re_im(re: torch.Tensor, im: torch.Tensor, inverse: bool):
     for s in range(log2n):
         m = 1 << (s + 1)
         mh = m // 2
-        # 蝶形索引: 对每组 block, re[..., j] 与 re[..., j+mh] 配对
-        # 用 reshape (..., n/m, m) 实现 in-place 风格（out-of-place 张量代数）
         re = re.view(*re.shape[:-1], n // m, m)
         im = im.view(*im.shape[:-1], n // m, m)
-        wr = cos_s[s][:mh]  # (mh,)
+        wr = cos_s[s][:mh]
         wi = sin_s[s][:mh] * sign
-        # 奇偶分半
-        xr, xi = re[..., :mh], im[..., :mh]  # 偶部
-        yr, yi = re[..., mh:], im[..., mh:]  # 奇部
-        # (yr + i·yi) * (wr + i·wi)
+        xr, xi = re[..., :mh], im[..., :mh]
+        yr, yi = re[..., mh:], im[..., mh:]
         tr = yr * wr - yi * wi
         ti = yr * wi + yi * wr
         re = torch.cat([xr + tr, xr - tr], dim=-1)
@@ -125,21 +121,6 @@ def hann_window(
     return w.to(device) if device is not None else w
 
 
-def hamming_window(
-    window_length: int, periodic: bool = True, dtype=None, device=None, requires_grad: bool = False
-) -> torch.Tensor:
-    w = torch.hamming_window(window_length, periodic=periodic, dtype=dtype or torch.float32, device="cpu")
-    return w.to(device) if device is not None else w
-
-
-def kaiser_window(
-    window_length: int, beta: float, periodic: bool = True, dtype=None, device=None, requires_grad: bool = False
-) -> torch.Tensor:
-    w = torch.kaiser_window(window_length, periodic=periodic, beta=beta, dtype=dtype or torch.float32, device="cpu")
-    return w.to(device) if device is not None else w
-
-
-# ---------------------------------------------------------------- STFT / ISTFT
 def stft(
     input: torch.Tensor,
     n_fft: int,

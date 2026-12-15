@@ -136,13 +136,9 @@ def test_310p_builder_mel_front_end_binding():
     assert "torch.hann_window =" not in patch_init
 
 
-def test_fft_pow2_batched_n_truncation():
-    """Regression: with batched input and n < input.shape[-1], the FFT length
-    must be truncated on the last axis, never the batch axis (FayeSpica
-    review finding). Padded input must match native torch on the same
-    shape.
-    """
-    # batched stft: batch axis untouched, last axis is the FFT length axis
+def test_stft_batched_parity():
+    """Batched STFT parity vs native torch: the batch axis is untouched and
+    the last axis is the FFT length axis."""
     wav = torch.randn(2, 5000)
     got_stft = fft_ops.stft(
         wav,
