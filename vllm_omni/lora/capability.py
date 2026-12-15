@@ -605,7 +605,10 @@ AR_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "CovoAudioForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "CovoAudioLLMModel": _not_capable(_PENDING_AR_MAPPING),
     "CovoAudioModel": _not_capable(_PENDING_AR_MAPPING),
+    "FishAtdForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "FishOmniForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
+    "FishOmniModel": _not_capable(_PENDING_AR_MAPPING),
+    "FishRealtimeThinkerMTP": _not_capable(_PENDING_AR_MAPPING),
     "FishSpeechDACDecoder": _not_capable(_NON_LLM_STAGE),
     "FishSpeechSlowARForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "GLMTTSForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
@@ -630,6 +633,9 @@ AR_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "Lfm3OmniCode2Wav": _not_capable(_NON_LLM_STAGE),
     "Lfm3OmniForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "LingV3TTSForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
+    "MagentaRT3ForConditionalGeneration": _not_capable(
+        "native MRT3 stage applies F.linear to bound weight tensors, with no LinearBase layers or SupportsMergedLoRA"
+    ),
     "MammothModa2ARForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "MammothModa2ForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "MammothModa2Qwen2ForCausalLM": _not_capable(_PENDING_AR_MAPPING),
