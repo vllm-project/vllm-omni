@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
+from vllm.config import CUDAGraphMode
 
 from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.config.omni_config import VllmOmniConfig
@@ -567,12 +568,43 @@ def test_two_card_deploy_accepts_single_vocoder_stage_override(monkeypatch) -> N
     ]
 
 
+@pytest.mark.parametrize("replica_id", ["0", "1"])
+def test_two_card_yaml_selects_segmented_kv_only_on_secondary(monkeypatch, replica_id):
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import MiniCPMO45Code2Wav
+
+    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setenv("VLLM_OMNI_REPLICA_ID", replica_id)
+    key = "MINICPMO_CODE2WAV_SECONDARY_TIGHT_MEMORY"
+    monkeypatch.delenv(key, raising=False)
+    path = Path(get_deploy_config_path("minicpmo_4_5_2device.yaml"))
+    if not path.is_file():
+        path = Path(get_deploy_config_path("minicpmo_4_5_2gpu.yaml"))
+    deploy = load_deploy_config(path)
+    config = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, user_deploy_config=deploy)
+    env = config.stage_by_id(2).runtime_config.env or {}
+    if key in env:
+        monkeypatch.setenv(key, str(env[key]))
+    transfer = load_omni_transfer_config(config_dict=resolve_deploy_yaml(path))
+    connector = get_stage_connector_spec(transfer, stage_id=2, async_chunk=True)
+    model = MiniCPMO45Code2Wav(
+        vllm_config=SimpleNamespace(model_config=SimpleNamespace(model="/fake/model", stage_connector_config=connector))
+    )
+    assert model._cfm_graph_config["segmented_att_copy_max_bytes"] == (64 * 2**20 if replica_id == "1" else 0)
+
+
 @pytest.mark.parametrize("deploy_name", [_DEPLOY, "minicpmo_4_5_turn.yaml"])
 @pytest.mark.parametrize("platform", ["cuda", "npu", "rocm", "xpu", "musa", "cpu"])
 def test_reference_optimizations_are_cuda_only(monkeypatch, deploy_name, platform):
     monkeypatch.setattr(current_omni_platform, "device_name", platform)
     path = get_deploy_config_path(deploy_name)
     deploy = _apply_platform_overrides(load_deploy_config(path), platform=platform)
+    if platform == "npu" and deploy_name == "minicpmo_4_5_turn.yaml":
+        assert deploy.session_mode == "turn"
+        config = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, user_deploy_config=deploy)
+        compilation = config.stage_by_id(0).compilation_config
+        assert compilation.cudagraph_mode is CUDAGraphMode.FULL_DECODE_ONLY
+        assert compilation.prefill_cudagraph_capture_token_sizes is None
     transfer = load_omni_transfer_config(config_dict=resolve_deploy_yaml(path))
     stage_extra = get_stage_connector_spec(transfer, stage_id=2, async_chunk=True)["extra"]
     resolved_extra = deploy.connectors["connector_of_shared_memory"]["extra"]
@@ -635,6 +667,18 @@ def test_platform_connector_overlay_preserves_inherited_options(tmp_path, monkey
     ("platform", "deploy_name", "cli_overrides", "deployment", "prepared"),
     [
         ("npu", _DEPLOY, {}, "default", True),
+        ("npu", _DEPLOY, {}, "unsupported", True),
+        ("npu", _DEPLOY, {}, "yaml_cap", True),
+        ("npu", _DEPLOY, {"stage_0_enforce_eager": True}, "explicit", True),
+        *[
+            ("npu", _DEPLOY, {"stage_0_compilation_config": profile}, "explicit", True)
+            for profile in (
+                {"cudagraph_mode": "FULL_DECODE_ONLY"},
+                {"cudagraph_mode": "NONE"},
+                {"cudagraph_mode": "FULL", "prefill_cudagraph_capture_token_sizes": [96]},
+                {"prefill_cudagraph_capture_token_sizes": list[int]()},
+            )
+        ],
         ("npu", _DEPLOY, {}, "filtered", False),
         ("npu", _DEPLOY, {}, "replicated", False),
         ("npu", _DEPLOY, {}, "mr1", False),
@@ -645,12 +689,23 @@ def test_platform_connector_overlay_preserves_inherited_options(tmp_path, monkey
     ],
 )
 def test_duplex_preparation_defaults_follow_resolved_placement(
-    monkeypatch, platform, deploy_name, cli_overrides, deployment, prepared
+    monkeypatch, tmp_path, platform, deploy_name, cli_overrides, deployment, prepared
 ) -> None:
     monkeypatch.setattr(current_omni_platform, "device_name", platform)
     monkeypatch.setattr(current_omni_platform, "is_npu", lambda: platform == "npu")
     monkeypatch.setattr(AsyncOmniEngine, "_initialize_stages", lambda self, stage_init_timeout: None)
-    deploy = load_deploy_config(get_deploy_config_path(deploy_name))
+    monkeypatch.setattr(
+        "vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin.supports_colocated_npu_duplex_preparation",
+        lambda device: device == 0 and deployment != "unsupported",
+    )
+    path = Path(get_deploy_config_path(deploy_name))
+    if deployment == "yaml_cap":
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        stage = next(s for s in raw["platforms"]["npu"]["stages"] if s["stage_id"] == 0)
+        stage["compilation_config"]["max_prefill_cudagraph_capture_tokens"] = 128
+        path = tmp_path / deploy_name
+        path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    deploy = load_deploy_config(path)
     config = VllmOmniConfig.from_pipeline_config(
         MINICPMO_4_5_PIPELINE, user_deploy_config=deploy, cli_overrides=cli_overrides
     )
@@ -668,6 +723,7 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
         thinker.runtime_config.additional_config = {COLOCATED_NPU_DUPLEX_KEY: True}
     if deployment == "mr1":
         code2wav.model_config.use_v2_model_runner = False
+    original_modes = {stage.stage_id: stage.compilation_config for stage in engine.stage_configs}
     engine._initialize_stages(stage_init_timeout=1)
 
     engine_args = _project_omni_stage_engine_args(thinker)
@@ -676,6 +732,20 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
     assert has_colocated_npu_duplex_placement(worker_config) is prepared
     if prepared:
         assert not engine_args.get("hf_overrides")
+    if deployment == "yaml_cap":
+        compilation = engine_args["compilation_config"]
+        assert compilation.max_prefill_cudagraph_capture_tokens == 128
+        assert compilation.cudagraph_mode is CUDAGraphMode.FULL_DECODE_ONLY
+        assert compilation.prefill_cudagraph_capture_token_sizes is None
+    use_full_profile = prepared and deployment == "default"
+    if use_full_profile:
+        assert engine_args["compilation_config"].cudagraph_mode is CUDAGraphMode.FULL
+        assert engine_args["compilation_config"].prefill_cudagraph_capture_token_sizes == [80, 96, 160, 240, 320, 400]
+    elif prepared:
+        assert thinker.compilation_config is not None and thinker.compilation_config is original_modes[thinker.stage_id]
+    for stage in engine.stage_configs:
+        if stage is not thinker or not use_full_profile:
+            assert stage.compilation_config == original_modes[stage.stage_id]
 
 
 @pytest.mark.parametrize("headless", [False, True], ids=["thinker-only", "headless-stage-0"])

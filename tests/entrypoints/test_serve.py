@@ -211,6 +211,33 @@ def _parse_serve_args(argv: list[str]) -> TrackingNamespace:
     return parser.parse_args(argv)
 
 
+def test_serve_parser_exposes_parallel_stage_init() -> None:
+    argv = ["serve", "fake-model", "--omni"]
+    assert _parse_serve_args(argv).parallel_stage_init is False
+    assert _parse_serve_args([*argv, "--parallel-stage-init"]).parallel_stage_init is True
+
+
+def test_serve_validate_accepts_parallel_stage_init_with_headless() -> None:
+    """Headless launch logs a warning and keeps serial init instead of failing validation."""
+    args = _parse_serve_args(
+        [
+            "serve",
+            "fake-model",
+            "--omni",
+            "--headless",
+            "--parallel-stage-init",
+            "--stage-id",
+            "1",
+            "--omni-master-address",
+            "127.0.0.1",
+            "--omni-master-port",
+            "20000",
+        ]
+    )
+    OmniServeCommand().validate(args)
+    assert args.parallel_stage_init is True
+
+
 def test_video_output_warmup_cli_options() -> None:
     argv = ["serve", "fake-model", "--omni"]
     args = _parse_serve_args(argv)
@@ -956,6 +983,24 @@ def test_run_headless_rejects_non_multiprocess_worker_backend() -> None:
     args = _make_headless_args(worker_backend="ray")
     with pytest.raises(ValueError, match="worker_backend=multi_process"):
         run_headless(args)
+
+
+def test_run_headless_warns_and_drops_parallel_stage_init(
+    mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+) -> None:
+    captured_kwargs: dict[str, object] = {}
+
+    def _capture_and_stop(model, kwargs, **_extra):
+        captured_kwargs.update(kwargs)
+        raise RuntimeError("captured")
+
+    mocker.patch("vllm_omni.entrypoints.cli.serve.prepare_stage_config_inputs", side_effect=_capture_and_stop)
+    args = _make_headless_args(parallel_stage_init=True)
+    with caplog.at_level("WARNING"), pytest.raises(RuntimeError, match="captured"):
+        run_headless(args)
+
+    assert "parallel_stage_init has no effect in single-stage mode" in caplog.text
+    assert "parallel_stage_init" not in captured_kwargs
 
 
 # ---------------------------------------------------------------------------

@@ -225,6 +225,7 @@ from .regenerate import (
     resolve_regenerate_adapter,
 )
 from .sampling import MiniMaxH3Model, MiniMaxH3ModelBatch
+from .startup_lora import MiniMaxH3StartupLoRA, load_startup_peft_adapter
 from .time_request import (
     MINIMAX_H3_DEFAULT_NUM_INFERENCE_STEPS,
     MINIMAX_H3_SHAPE_PLANNER,
@@ -867,6 +868,7 @@ class MiniMaxH3Pipeline(
     """CFG-distilled joint video/audio generation for MiniMax H3."""
 
     supports_step_execution: ClassVar[bool] = True
+    supports_startup_lora_fusion: ClassVar[bool] = True
     denoise_step_updates_state: ClassVar[bool] = True
     manages_prompt_embed_cache: ClassVar[bool] = True
     _prompt_embed_cache: PromptEmbedCache | None = None
@@ -877,6 +879,8 @@ class MiniMaxH3Pipeline(
     load_vae_decoder: bool = True
     supports_request_cancellation: ClassVar[bool] = True
     supports_cpu_load_with_online_quantization = staticmethod(supports_h3_vae_mxfp8_cpu_load)
+
+    attention_strategy_components = ("transformer", "transformers_ref")
 
     _dit_modules: ClassVar[list[str]] = ["transformer", "transformers_ref"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
@@ -917,6 +921,60 @@ class MiniMaxH3Pipeline(
     _fasth3_checkpoint: FastH3CheckpointSpec | None = None
     # Set from --lora-path when it names an Open-H3-Regenerate release.
     _regenerate: MiniMaxH3RegenerateAdapter | None = None
+
+    _fixed_startup_lora: tuple[LoRARequest, float] | None = None
+    _startup_lora_fusion: MiniMaxH3StartupLoRA | None = None
+
+    def prepare_startup_lora(self) -> None:
+        """Parse the fixed adapter before original floating weights are streamed."""
+        if self._fixed_startup_lora is not None:
+            return
+        if self.partition == "combined":
+            raise ValueError("startup-merge requires one MiniMax-H3 partition; set --task-type fl2va or ref2va")
+        if self.lora_is_fused or self._fasth3_checkpoint is not None:
+            raise ValueError("startup-merge cannot be combined with an already fused/distilled checkpoint")
+        from vllm.lora.utils import get_adapter_absolute_path
+
+        from vllm_omni.lora.request import LoRARequest
+        from vllm_omni.lora.utils import stable_lora_int_id
+
+        path = get_adapter_absolute_path(self.od_config.lora_path)
+        request = LoRARequest("startup", stable_lora_int_id(path), path)
+        loaded = self._load_diffusion_lora_adapter(lora_request=request, lora_path=path, dtype=torch.float32)
+        if loaded is None:
+            model = load_startup_peft_adapter(path, request)
+        else:
+            model, _ = loaded
+        scale = self.od_config.lora_scale
+        native_spec = self._native_lora_specs.get(request.lora_int_id)
+        if native_spec is not None and scale != 0.0:
+            if self._base_schedule_for_task(native_spec.task) is not None:
+                raise ValueError(
+                    f"startup-merge cannot activate a native LoRA because the {self.partition} checkpoint "
+                    "already pins base_schedule"
+                )
+            if native_spec.video_shift is not None and scale != 1.0:
+                raise ValueError("MiniMax-H3 native LoRA v2 requires lora_scale=1.0")
+        turbo_spec = self._turbo_lora_specs.get(request.lora_int_id)
+        if turbo_spec is not None and scale != 0.0:
+            checkpoint_schedule = self._base_schedule_for_task(self.partition)
+            if checkpoint_schedule is not None and checkpoint_schedule.num_inference_steps != turbo_spec.denoise_steps:
+                raise ValueError(
+                    f"startup-merge cannot activate {turbo_spec.filename}: the adapter requires "
+                    f"{turbo_spec.denoise_steps} steps, but the {self.partition} checkpoint pins "
+                    f"a {checkpoint_schedule.num_inference_steps}-step base_schedule"
+                )
+        self._startup_lora_fusion = MiniMaxH3StartupLoRA(model, scale)
+        self._fixed_startup_lora = request, scale
+        logger.info("MiniMax-H3 startup LoRA will be fused into floating checkpoint weights before TP/quantization")
+
+    def _active_lora_adapters(self, sampling: OmniDiffusionSamplingParams) -> tuple[tuple[LoRARequest, float], ...]:
+        fixed = self._fixed_startup_lora
+        if fixed is None:
+            return filter_active_lora_adapters(sampling.lora_request, getattr(sampling, "lora_scale", 1.0))
+        if sampling.lora_request is not None:
+            raise OmniClientError("startup-merge uses a fixed LoRA; omit the request lora field")
+        return filter_active_lora_adapters(*fixed)
 
     def _validate_diffusion_lora_load(self) -> None:
         """Reject adapters before file/tensor loading or adapter-state mutation."""
@@ -967,9 +1025,10 @@ class MiniMaxH3Pipeline(
         if getattr(od_config, "step_execution", False):
             # The heads are bound to the DiT for one request at a time.
             modes.append("step execution")
-        if getattr(od_config, "lora_application", "runtime") == "merged":
+        application = getattr(od_config, "lora_application", "runtime")
+        if application in ("merged", "startup-merge"):
             # A merged adapter has no request to bind its heads for.
-            modes.append("--lora-application merged")
+            modes.append(f"--lora-application {application}")
         cache_backend = str(getattr(od_config, "cache_backend", None) or "none").lower()
         if cache_backend not in ("none", "cache_dit"):
             # TeaCache replays the final layer without the step that selects a head.
@@ -1072,7 +1131,7 @@ class MiniMaxH3Pipeline(
         """
 
         self._prune_lora_specs()
-        adapters = filter_active_lora_adapters(sampling.lora_request, sampling.lora_scale)
+        adapters = self._active_lora_adapters(sampling)
         specs = [
             self._turbo_lora_specs[request.lora_int_id]
             for request, _ in adapters
@@ -1115,7 +1174,7 @@ class MiniMaxH3Pipeline(
 
     def _active_native_spec(self, sampling: Any) -> NativeDistilledLoRASpec | None:
         self._prune_lora_specs()
-        for request, _ in filter_active_lora_adapters(sampling.lora_request, sampling.lora_scale):
+        for request, _ in self._active_lora_adapters(sampling):
             if (spec := self._native_lora_specs.get(request.lora_int_id)) is not None:
                 return spec
         return None
@@ -1129,7 +1188,7 @@ class MiniMaxH3Pipeline(
                 f"MiniMax-H3 native LoRA task mismatch: active adapter requires task={spec.task!r}, got task={task!r}"
             )
         if spec.video_shift is not None and spec.audio_shift is not None:
-            for request, scale in filter_active_lora_adapters(sampling.lora_request, sampling.lora_scale):
+            for request, scale in self._active_lora_adapters(sampling):
                 if self._native_lora_specs.get(request.lora_int_id) is spec and scale != 1.0:
                     raise OmniClientError("MiniMax-H3 native LoRA v2 requires lora_scale=1.0")
             extra = sampling.extra_args or {}
@@ -1597,6 +1656,7 @@ class MiniMaxH3Pipeline(
                 od_config,
                 quant_config=ref_quant_config,
                 diffusers_weights=modular,
+                attention_component="transformers_ref",
             )
             self.transformers_ref._quantization_lora_error = h3_quantization_lora_error(ref_quant_config)
 
@@ -1614,13 +1674,6 @@ class MiniMaxH3Pipeline(
             if self._vdn is None and self._regenerate is None
             else None
         )
-        if self._fasth3 is not None and self._fasth3.requires_vsa:
-            # The artifact assigns a compression gate per DiT block, so those
-            # modules have to exist before load_weights streams them in. Only
-            # the ``transformer.`` stream is fused, and ``check_task`` admits
-            # T2VA only, so the Ref2VA DiT would carry 50 gates that nothing
-            # ever fills or reads.
-            self.transformer.enable_vsa_gates()
         if self._fasth3 is not None:
             self._fasth3.check_serving_contract(
                 partition=self.partition,
@@ -1628,6 +1681,13 @@ class MiniMaxH3Pipeline(
                 video_shift=self.default_video_shift,
                 audio_shift=self.default_audio_shift,
             )
+        if self._fasth3 is not None and self._fasth3.requires_vsa:
+            # The artifact assigns a compression gate per DiT block, so those
+            # modules have to exist before load_weights streams them in. Only
+            # the ``transformer.`` stream is fused, and ``check_task`` admits
+            # T2VA only, so the Ref2VA DiT would carry 50 gates that nothing
+            # ever fills or reads.
+            self.transformer.enable_vsa_gates()
 
         self._configure_adaln_sidecar(
             self.transformer,
@@ -1916,7 +1976,12 @@ class MiniMaxH3Pipeline(
                 stream = self._fasth3.apply(stream)
             if getattr(component, "_adaln_sidecar_candidate", None) is not None:
                 stream = self._verify_adaln_weights(component, stream)
-            loaded = component.load_weights(stream)
+            if prefix == "transformer." and self._startup_lora_fusion is not None:
+                loaded = component.load_weights(stream, startup_lora=self._startup_lora_fusion)
+                self._startup_lora_fusion.validate()
+                self._startup_lora_fusion = None
+            else:
+                loaded = component.load_weights(stream)
             if prefix == "transformer.":
                 transformer_loaded = set(loaded)
             if prefix not in {"text_encoder.", "controlnet."}:
@@ -1963,7 +2028,12 @@ class MiniMaxH3Pipeline(
     @property
     def lora_is_fused(self) -> bool:
         """True when --lora-path was consumed as a load-time weight fusion."""
-        return self._fasth3 is not None or self._vdn is not None or self._regenerate is not None
+        return (
+            self._fixed_startup_lora is not None
+            or self._fasth3 is not None
+            or self._vdn is not None
+            or self._regenerate is not None
+        )
 
     def _configure_adaln_sidecar(
         self,
@@ -1979,6 +2049,8 @@ class MiniMaxH3Pipeline(
 
         from .adaln_cache import MiniMaxH3AdalnCache, file_digest
 
+        if getattr(self.od_config, "lora_application", "runtime") == "startup-merge":
+            return
         config = self.od_config.cache_config
         path = config.get(key) if isinstance(config, Mapping) else getattr(config, key, None)
         if path is None or not transformer.adaln_cache.max_bytes:
@@ -2037,8 +2109,7 @@ class MiniMaxH3Pipeline(
 
     def _prepare_adaln_adapter(self, sampling: OmniDiffusionSamplingParams) -> None:
         identity = tuple(
-            (request.lora_int_id, request.lora_path, scale)
-            for request, scale in filter_active_lora_adapters(sampling.lora_request, sampling.lora_scale)
+            (request.lora_int_id, request.lora_path, scale) for request, scale in self._active_lora_adapters(sampling)
         )
         if identity != getattr(self, "_adaln_adapter_identity", None):
             self._clear_adaln_caches()
@@ -4501,6 +4572,12 @@ class MiniMaxH3Pipeline(
             )
         if sampler == "heun" and quality_plan.cache_dit is not None:
             raise OmniClientError("Heun requires uncached model runs; set quality=lossless")
+        attention_config = getattr(self.od_config, "diffusion_attention_config", None)
+        if quality_plan.cache_dit is not None and getattr(attention_config, "strategy", None) is not None:
+            raise OmniClientError(
+                "MiniMax H3 attention strategies do not support request cache acceleration; "
+                "use quality=lossless or omit quality with cache_backend=none"
+            )
         if continuation is not None and quality_plan.cache_dit is not None:
             raise OmniClientError("MiniMax H3 continuation requires uncached denoising; set quality=lossless")
         if keep_steps is not None and quality_plan.cache_dit is not None:
@@ -4881,6 +4958,8 @@ class MiniMaxH3Pipeline(
             raise OmniClientError("MiniMax H3 timeline guides do not support cache acceleration")
         if variant.guides_unsupported is not None:
             raise OmniClientError(variant.guides_unsupported)
+        if self._fixed_startup_lora is not None and self._active_lora_adapters(sampling):
+            raise OmniClientError("MiniMax H3 timeline guides do not support active LoRA with startup-merge")
 
     def _merge_timeline_guides(
         self,
