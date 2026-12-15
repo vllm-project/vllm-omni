@@ -633,13 +633,12 @@ def test_real_upstream_empty_step_preserves_tokens_and_emits_finished_ids(
     cache.allocate_slots.assert_called_once()
 
 
-def test_turn_cuda_profile_clears_inherited_thinker_wait():
+def test_turn_cuda_thinker_waits_only_for_registered_requests():
     path = get_deploy_config_path("minicpmo_4_5_turn.yaml")
     deploy = _apply_platform_overrides(load_deploy_config(path), "cuda")
     settings = deploy.stages[0].engine_extras["additional_config"]
-    assert settings == {}
-    s = scheduler(extras=settings, population=2)
-    assert not s._should_defer_ar_generation({"0"})
+    assert not scheduler(extras=settings, population=1)._should_defer_ar_generation({"0"})
+    assert scheduler(extras=settings, population=2)._should_defer_ar_generation({"0"})
 
 
 @pytest.mark.parametrize("cuda_override", [False, True])

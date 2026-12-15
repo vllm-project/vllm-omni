@@ -1804,10 +1804,14 @@ class TestDeployConfigLoading:
         assert stages[0].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == (
             15 if mode == "turn" else 7
         )
-        assert stages[1].yaml_engine_args["additional_config"] == {
+        admission: dict[str, object] = {
             "ar_prefill_admission_min_batch": 4,
             "ar_prefill_admission_max_wait_ms": 100,
         }
+        if mode == "turn":
+            assert stages[2].yaml_runtime["env"]["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"] == "50"
+            admission["ar_prefill_admission_high_load"] = {"min_running": 32, "min_batch": 12, "max_wait_ms": 150}
+        assert stages[1].yaml_engine_args["additional_config"] == admission
         assert stages[2].yaml_engine_args["additional_config"] == {
             "generation_min_batch_size": "auto",
             "generation_max_wait_ms": 12,

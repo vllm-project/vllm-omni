@@ -64,8 +64,8 @@ def _render(changed_files: list[str]) -> str:
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda :email: Nightly Collection & Email", None, None),
         (
             CUDA_BOOTSTRAP_STEPS,
-            "/ci-cuda nightly-omni-minicpmo-4-5-async-seed-tts",
-            "nightly-omni-minicpmo-4-5-async-seed-tts",
+            "/ci-cuda nightly-omni-minicpmo-4-5-turn-seed-tts",
+            "nightly-omni-minicpmo-4-5-turn-seed-tts",
             "image-build",
         ),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda unknown-job", None, None),
@@ -301,7 +301,7 @@ def test_comment_tier_upload(monkeypatch, bootstrap, body, tier, image_keys, for
         assert ":card_index_dividers: E2E Tests" not in uploaded_groups
 
 
-def _leaf_labels(steps: list) -> list[str]:
+def _leaf_labels(steps: list | None) -> list[str]:
     labels: list[str] = []
     for step in steps or []:
         if not isinstance(step, dict):
@@ -316,7 +316,7 @@ def _leaf_labels(steps: list) -> list[str]:
 
 
 def test_comment_ready_keeps_ready_label_group():
-    steps = [
+    steps: list[dict] = [
         {"group": "Ready", "if": 'build.pull_request.labels includes "ready"', "steps": [{"command": "pytest"}]},
         {"group": "Scheduled", "if": 'build.env("WEEKLY") == "1"', "steps": [{"command": "pytest"}]},
         {"group": "Different label", "if": 'build.pull_request.labels includes "ready-test"', "steps": []},

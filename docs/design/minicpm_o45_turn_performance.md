@@ -30,24 +30,6 @@ and passes the learned relative-position bias and padding mask to PyTorch
 scaled dot-product attention. Set `flow_cuda_relative_sdpa: false` in the
 CUDA connector options to use the checkpoint's original attention path.
 
-## Optional CUDA turn profile for high concurrency
-
-Use `--deploy-config vllm_omni/deploy/minicpmo_4_5_turn_c64.yaml` to test
-single-GPU throughput with two Code2Wav replicas. This profile inherits
-`minicpmo_4_5_turn.yaml` and changes only the CUDA stages.
-
-The Thinker targets eight ready requests with a 10 ms wait threshold.
-With at least 32 requests running, the Talker can defer new prefills until
-12 are waiting or the oldest reaches 150 ms. These scheduling thresholds
-can increase latency for individual arrivals. Each Code2Wav worker sets
-`CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=50` to limit competition with the other
-stages. This does not reserve half the GPU for each worker.
-
-Verify that MPS is active and validate the generated waveform and speech
-quality on the target system before deployment. Other percentages produced
-constant audio despite successful HTTP responses during testing. If speech
-is distorted or silent, revert to `minicpmo_4_5_turn.yaml`.
-
 ## Ascend profiles
 
 On Ascend MRv2, the MiniCPM-o Talker selects fused or compact decode graphs,
@@ -898,8 +880,19 @@ Speaker replay also checks the selected backend, so CPU ONNX Runtime and
 TensorRT overrides remain usable. The development runs used private CUDA MPS
 on one L20X; the CUDA tuning is not qualified for other platforms.
 
-CUDA stages admit up to 64 sequences each. Talker admits fresh prefills in
-groups of four, waiting at most 100 ms while another request is running.
+CUDA stages admit up to 64 sequences each. While decoding, Talker can
+defer new prefills until four requests are waiting or the oldest has
+waited 100 ms. CUDA Turn switches to 12 requests or 150 ms when at least
+32 requests are running (`ar_prefill_admission_high_load`). Each scheduling
+decision uses the current load and original arrival times. Larger batches
+can improve throughput at the cost of higher first-packet latency.
+
+CUDA Turn targets batches of eight for Thinker generation, with a 10 ms
+wait threshold. Each Code2Wav worker sets
+`CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=50` to limit its active threads.
+Validate the generated waveform and WER before deployment. Some other
+percentages produced constant PCM samples despite successful responses.
+
 Code2Wav waits up to 12 ms for four ready requests without an additional
 regular-batch cap; sequence and token budgets still apply.
 Refill coalescing keeps its disabled backend default. These existing controls
