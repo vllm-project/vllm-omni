@@ -306,6 +306,104 @@ def test_inherited_yaml_topology_preserves_named_profile(tmp_path):
     assert stage.engine_extras["model_config"]["lingbot_sp_fast_path"] is True
 
 
+_STAGE_LORA = "stages:\n  - stage_id: 0\n    lora_path: /adapters/a\n"
+_PIPELINE_TRANSFER = "weight_transfer_config:\n  backend: nccl\n"
+_FAST_PATH_REJECTED = [
+    (_STAGE_LORA, {}),
+    ("stages:\n  - stage_id: 0\n    weight_transfer_config:\n      backend: nccl\n", {}),
+    (_PIPELINE_TRANSFER, {}),
+    ("platforms:\n  cuda:\n    stages:\n      - stage_id: 0\n        lora_path: /adapters/a\n", {}),
+    ("", {"stage_0_lora_path": "/adapters/a"}),
+    ("", {"lora_path": "/adapters/a"}),
+    ("", {"stage_0_weight_transfer_config": {"backend": "nccl"}}),
+    ("", {"weight_transfer_config": {"backend": "nccl"}}),
+]
+_FAST_PATH_REJECTED_IDS = [
+    "stage-lora",
+    "stage-transfer",
+    "pipeline-transfer",
+    "platform-stage-lora",
+    "stage-cli-lora",
+    "cli-lora",
+    "stage-cli-transfer",
+    "cli-transfer",
+]
+
+
+@pytest.mark.parametrize(("body", "cli"), _FAST_PATH_REJECTED, ids=_FAST_PATH_REJECTED_IDS)
+def test_auto_keeps_baseline_when_fast_path_would_reject_the_stage(tmp_path, monkeypatch, body, cli):
+    from vllm_omni.config import lingbot_world
+
+    def unexpected():
+        pytest.fail("A stage the fast path rejects must not probe CUDA.")
+
+    monkeypatch.setattr(lingbot_world, "_compatible_cuda_count", unexpected)
+    cli = dict(cli)
+    (stage,) = _apply_platform_overrides(_overlay(tmp_path, body), "cuda", cli_overrides=cli).stages
+    assert stage.devices == "0"
+    assert stage.enforce_eager is True
+    assert stage.engine_extras.get("quantization_config") is None
+    assert not stage.engine_extras["model_config"].get("lingbot_sp_fast_path")
+
+
+@pytest.mark.parametrize(("body", "cli"), _FAST_PATH_REJECTED, ids=_FAST_PATH_REJECTED_IDS)
+def test_explicit_fast_profile_keeps_the_rejected_option_for_startup_validation(tmp_path, monkeypatch, body, cli):
+    from vllm_omni.config import lingbot_world
+
+    def unexpected():
+        pytest.fail("An explicit profile must not probe CUDA.")
+
+    monkeypatch.setattr(lingbot_world, "_compatible_cuda_count", unexpected)
+    cli = {**cli, "stage_0_lingbot_profile": "sm90_sp2"}
+    deploy = _overlay(tmp_path, body)
+    (stage,) = _apply_platform_overrides(deploy, "cuda", cli_overrides=cli).stages
+    assert stage.devices == "0,1"
+    assert stage.engine_extras["model_config"]["lingbot_sp_fast_path"] is True
+    assert "stage_0_lingbot_profile" not in cli
+    lora = cli.get("stage_0_lora_path") or cli.get("lora_path") or stage.lora_path
+    transfers = (
+        cli.get("stage_0_weight_transfer_config"),
+        cli.get("weight_transfer_config"),
+        stage.engine_extras.get("weight_transfer_config"),
+        deploy.weight_transfer_config,
+    )
+    assert lora == "/adapters/a" or {"backend": "nccl"} in transfers
+
+
+@pytest.mark.parametrize(
+    ("body", "cli", "lora"),
+    [
+        (_STAGE_LORA + "platforms:\n  cuda:\n    stages:\n      - stage_id: 0\n        lora_path: null\n", {}, None),
+        ('stages:\n  - stage_id: 0\n    lora_path: ""\n', {}, ""),
+        ("stages:\n  - stage_id: 0\n    lora_path: []\n", {}, []),
+        ("", {"stage_0_lora_path": ""}, None),
+        ("", {"lora_path": []}, None),
+    ],
+    ids=["platform-clears-inherited", "empty-string", "empty-list", "stage-cli-empty", "cli-empty"],
+)
+def test_auto_fast_profile_survives_cleared_or_empty_lora(tmp_path, monkeypatch, body, cli, lora):
+    from vllm_omni.config import lingbot_world
+
+    monkeypatch.setattr(lingbot_world, "_compatible_cuda_count", lambda: 2)
+    deploy = _overlay(tmp_path, body)
+    (stage,) = _apply_platform_overrides(deploy, "cuda", cli_overrides=dict(cli)).stages
+    assert stage.devices == "0,1"
+    assert stage.engine_extras["model_config"]["lingbot_sp_fast_path"] is True
+    assert stage.lora_path == lora
+    assert stage.engine_extras.get("weight_transfer_config") is None
+    assert deploy.weight_transfer_config is None
+
+
+def test_fast_path_rejection_leaves_other_automatic_profiles(tmp_path, monkeypatch):
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "get_device_count", lambda: 2)
+    (stage,) = _apply_platform_overrides(_overlay(tmp_path, _STAGE_LORA + _PIPELINE_TRANSFER), "rocm").stages
+    assert stage.devices == "0,1"
+    assert stage.lora_path == "/adapters/a"
+    assert stage.engine_extras["parallel_config"]["sequence_parallel_size"] == 2
+
+
 def test_one_cuda_device_skips_nvml_probe(deploy, monkeypatch):
     from vllm_omni.config import lingbot_world
 

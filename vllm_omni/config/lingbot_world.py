@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import os
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from vllm_omni.config.stage_config import DeployConfig
 
 _PROFILE_KEY = "stage_0_lingbot_profile"
 _AUTOMATIC_PROFILES = {
@@ -37,6 +40,34 @@ def declares_topology(sections: Any) -> bool:
             if isinstance(block, dict) and any(block.get(key) is not None for key in _EXPLICIT_TOPOLOGY):
                 return True
     return False
+
+
+def rejects_fast_path(
+    deploy: DeployConfig,
+    platform_overrides: list[dict[str, Any]],
+    cli_overrides: dict[str, Any] | None,
+) -> bool:
+    """Whether stage 0 resolves to a LoRA adapter or weight transfer that the SP fast path refuses."""
+    cli = cli_overrides if cli_overrides is not None else {}
+    stage = next((stage for stage in deploy.stages if stage.stage_id == 0), None)
+
+    def effective(field: str) -> Any:
+        value = getattr(stage, field, None)
+        if value is None and stage is not None:
+            value = stage.engine_extras.get(field)
+        for overrides in platform_overrides:
+            for layer in (overrides.get("engine_extras"), overrides):
+                if isinstance(layer, dict) and field in layer:
+                    value = layer[field]
+        for key in (field, f"stage_0_{field}"):
+            if cli.get(key) is not None:
+                value = cli[key]
+        return value
+
+    transfer = effective("weight_transfer_config")
+    if transfer is None:
+        transfer = deploy.weight_transfer_config
+    return bool(effective("lora_path")) or transfer is not None
 
 
 def _nvml_cuda_platform():
