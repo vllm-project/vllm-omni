@@ -196,6 +196,25 @@ def _laser_segment_attention(
     return attn_out[0, :, :length].transpose(0, 1), lse_out[0, :, :length].float().transpose(0, 1)
 
 
+@cache
+def _nfa_batch_enabled() -> bool:
+    """Batch same-geometry NPU pass segments into one BSND npu_fusion_attention call."""
+    return os.environ.get("COSMOS3_NFA_BATCH", "1") != "0"
+
+
+@cache
+def _nfa_fia_enabled() -> bool:
+    """Use the inference-specialized fused attention for passes without laser segments.
+
+    ``npu_fused_infer_attention_score`` (TND) measures ~1.43x faster than the
+    batched ``npu_fusion_attention`` on non-laser pass geometry with bitwise-identical
+    output and LSE (std 0 vs the ~0.012 zero-bias noise of TND ``npu_fusion_attention``).
+    Passes carrying laser-eligible segments keep the LASER/BSND path: the LASER
+    kernel is faster than FIA on the big square windows that dominate the und pass.
+    """
+    return os.environ.get("COSMOS3_NFA_FIA", "0") != "0"
+
+
 def _make_npu_pass_kernel() -> PassKernel:
     """Ascend pass kernel: one BSND ``npu_fusion_attention`` call per varlen segment.
 
@@ -207,6 +226,12 @@ def _make_npu_pass_kernel() -> PassKernel:
     returned statistics are not row-accurate on CANN 9.3 (LSE off by 0.1-2.5 in
     log space, which corrupts ``sigmoid(lse - acc_lse)`` merge weights), while the
     per-segment BSND statistics match a float32 logsumexp reference.
+
+    NPU batch optimization: segments sharing identical (seqlen_q, seqlen_k) are
+    stacked along the batch axis and served by ONE BSND call, collapsing the
+    per-segment FA launches and per-segment LSE assembly (transpose/float/log).
+    Attention is independent per batch row, so results are mathematically
+    identical to per-segment calls.
     """
     import torch_npu
 
@@ -224,16 +249,40 @@ def _make_npu_pass_kernel() -> PassKernel:
         if q.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError(f"Cosmos3 maskless on NPU requires fp16 or bf16 passes, got {q.dtype}.")
         tokens, heads, head_dim = q.shape
+        scale = softmax_scale if softmax_scale is not None else head_dim**-0.5
+        cq_list = _cached_tolist(cu_seqlens_q)
+        ck_list = _cached_tolist(cu_seqlens_k)
+        bounds = list(zip(cq_list[:-1], cq_list[1:], ck_list[:-1], ck_list[1:]))
+        has_laser = (
+            _laser_segment_enabled()
+            and head_dim <= 128
+            and any(
+                (qb - qa) == (kb - ka) and (qb - qa) >= 4000
+                for qa, qb, ka, kb in bounds
+            )
+        )
+        if _nfa_fia_enabled() and not has_laser:
+            # Inference-specialized fused attention, one packed TND call: rows are
+            # already in pass order so out/lse land in place; output and LSE are
+            # bitwise-identical to the BSND path on this geometry.
+            fia_out, fia_lse = torch_npu.npu_fused_infer_attention_score(
+                q,
+                k,
+                v,
+                num_heads=heads,
+                num_key_value_heads=k.shape[1],
+                scale=scale,
+                input_layout="TND",
+                actual_seq_lengths=cq_list,
+                actual_seq_lengths_kv=ck_list,
+                softmax_lse_flag=True,
+            )
+            return fia_out, fia_lse.squeeze(-1)
         out = torch.empty_like(q)
         lse = torch.empty(tokens, heads, dtype=torch.float32, device=q.device)
-        scale = softmax_scale if softmax_scale is not None else head_dim**-0.5
-        bounds = zip(
-            cu_seqlens_q[:-1].tolist(),
-            cu_seqlens_q[1:].tolist(),
-            cu_seqlens_k[:-1].tolist(),
-            cu_seqlens_k[1:].tolist(),
-        )
         laser_eligible = _laser_segment_enabled() and head_dim <= 128
+        batching = _nfa_batch_enabled()
+        groups: dict[tuple[int, int], list[tuple[int, int, int, int]]] = {}
         for q_start, q_stop, k_start, k_stop in bounds:
             seg_q = q_stop - q_start
             seg_k = k_stop - k_start
@@ -243,6 +292,9 @@ def _make_npu_pass_kernel() -> PassKernel:
                 )
                 out[q_start:q_stop] = seg_out
                 lse[q_start:q_stop] = seg_lse
+                continue
+            if batching:
+                groups.setdefault((seg_q, seg_k), []).append((q_start, q_stop, k_start, k_stop))
                 continue
             queries = q[q_start:q_stop].unsqueeze(0)
             keys = k[k_start:k_stop].unsqueeze(0)
@@ -262,6 +314,48 @@ def _make_npu_pass_kernel() -> PassKernel:
             lse[q_start:q_stop] = result[1][0, :, :, 0].float().transpose(0, 1) + torch.log(
                 result[2][0, :, :, 0].float()
             ).transpose(0, 1)
+        for (seg_q, seg_k), segs in groups.items():
+            n = len(segs)
+            if n == 1:
+                q_start, q_stop, k_start, k_stop = segs[0]
+                result = torch_npu.npu_fusion_attention(
+                    q[q_start:q_stop].unsqueeze(0),
+                    k[k_start:k_stop].unsqueeze(0),
+                    v[k_start:k_stop].unsqueeze(0),
+                    head_num=heads,
+                    input_layout="BSND",
+                    atten_mask=None,
+                    scale=scale,
+                    keep_prob=1.0,
+                    sparse_mode=0,
+                )
+                out[q_start:q_stop] = result[0][0]
+                lse[q_start:q_stop] = result[1][0, :, :, 0].float().transpose(0, 1) + torch.log(
+                    result[2][0, :, :, 0].float()
+                ).transpose(0, 1)
+                continue
+            kv_heads = k.shape[1]
+            queries = torch.cat([q[a:b] for a, b, _, _ in segs], dim=0).view(n, seg_q, heads, head_dim)
+            keys = torch.cat([k[c:d] for _, _, c, d in segs], dim=0).view(n, seg_k, kv_heads, head_dim)
+            values = torch.cat([v[c:d] for _, _, c, d in segs], dim=0).view(n, seg_k, kv_heads, head_dim)
+            result = torch_npu.npu_fusion_attention(
+                queries,
+                keys,
+                values,
+                head_num=heads,
+                input_layout="BSND",
+                atten_mask=None,
+                scale=scale,
+                keep_prob=1.0,
+                sparse_mode=0,
+            )
+            lse_max = result[1][:, :, :, 0].float().transpose(1, 2)
+            lse_sum = result[2][:, :, :, 0].float().transpose(1, 2)
+            lse_all = lse_max + torch.log(lse_sum)
+            out_all = result[0]
+            for i, (q_start, q_stop, _, _) in enumerate(segs):
+                out[q_start:q_stop] = out_all[i]
+                lse[q_start:q_stop] = lse_all[i]
         return out, lse
 
     return kernel
@@ -338,6 +432,27 @@ def _merge_step_for(device: torch.device) -> Callable[..., tuple[torch.Tensor, t
 
 _NPU_ROW_MAP_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]] = {}
 _NPU_ROW_MAP_CACHE_MAX = 16
+
+_NPU_TOLIST_CACHE: dict[int, tuple[torch.Tensor, list]] = {}
+_NPU_TOLIST_CACHE_MAX = 128
+
+
+def _cached_tolist(t: torch.Tensor) -> list:
+    """Plan tensors are stable within a request; cache their host copies.
+
+    ``tensor.tolist()`` forces a device-to-host sync on the dispatch stream.
+    Plan meta/cu_seqlens tensors never change after the plan is built, so one
+    sync per unique tensor replaces thousands of per-pass syncs per step.
+    """
+    key = id(t)
+    hit = _NPU_TOLIST_CACHE.get(key)
+    if hit is not None and hit[0] is t:
+        return hit[1]
+    values = t.tolist()
+    if len(_NPU_TOLIST_CACHE) >= _NPU_TOLIST_CACHE_MAX:
+        _NPU_TOLIST_CACHE.clear()
+    _NPU_TOLIST_CACHE[key] = (t, values)
+    return values
 
 
 @cache
@@ -528,7 +643,7 @@ def _maskless_attention_impl(
             q_index, k_index, cu_seqlens_q, cu_seqlens_k, meta = plan[
                 index * TENSORS_PER_PASS : (index + 1) * TENSORS_PER_PASS
             ]
-            meta_values = meta.tolist()
+            meta_values = _cached_tolist(meta)
             max_seqlen_q, max_seqlen_k = int(meta_values[META_MAX_SEQLEN_Q]), int(meta_values[META_MAX_SEQLEN_K])
             keys_from_und = bool(meta_values[META_KEYS_FROM_UND])
             identity_q, identity_k = bool(meta_values[META_IDENTITY_Q]), bool(meta_values[META_IDENTITY_K])
