@@ -142,6 +142,18 @@ class RocmOmniPlatform(OmniPlatform, RocmPlatform):
                 and os.environ.get("VLLM_OMNI_ROCM_TRITON_FA") == "1"
             ):
                 os.environ.setdefault("FLASH_ATTENTION_TRITON_AMD_ENABLE", "TRUE")
+                try:
+                    from flash_attn import flash_attn_func as _fa_func  # noqa: F401
+                    from flash_attn import (  # noqa: F401
+                        flash_attn_varlen_func as _fa_varlen,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "VLLM_OMNI_ROCM_TRITON_FA=1 was set, but `flash_attn` "
+                        "could not be imported (%s). Falling back to TORCH_SDPA.",
+                        exc,
+                    )
+                    return DiffusionAttentionBackendEnum.TORCH_SDPA.get_path()
                 return DiffusionAttentionBackendEnum.FLASH_ATTN.get_path()
             if backend_upper == "FLASH_ATTN" and not aiter_supported:
                 logger.warning(

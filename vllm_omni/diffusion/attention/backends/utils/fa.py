@@ -129,8 +129,11 @@ if current_omni_platform.is_rocm():
 
             flash_attn_func = _fa_func
             flash_attn_varlen_func = _fa_varlen
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(
+                "VLLM_OMNI_ROCM_TRITON_FA=1 was set, but failed to import `flash_attn`: %s",
+                exc,
+            )
 elif current_omni_platform.is_xpu():
     try:
         from vllm._xpu_ops import xpu_ops  # noqa: F401
