@@ -49,7 +49,7 @@ import os
 import subprocess
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import ClassVar
@@ -65,13 +65,7 @@ from vllm.logger import init_logger
 
 from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
-from vllm_omni.diffusion.distributed.group_coordinator import GroupCoordinator
-from vllm_omni.diffusion.distributed.parallel_state import (
-    get_sp_group,
-    get_text_encoder_tp_group,
-    get_world_group,
-    use_text_encoder_tp_group,
-)
+from vllm_omni.diffusion.distributed.parallel_state import get_sp_group, get_world_group
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.interaction.mixin import InteractionMixin
 from vllm_omni.diffusion.interaction.modality_handlers.prompt import PromptSession
@@ -230,10 +224,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             "avatar-pro" | "avatar-mini" | "editing-pro" | "editing-mini"
             (default: "avatar-pro")
         text_encoder_device (str | torch.device):
-            Device for the unsharded T5Gemma encoder on rank 0. Defaults to
-            CPU for Pro with Ulysses and to rank 0's device otherwise.
-            "cpu", or a GPU that no rank uses, keeps it off the video GPUs.
-            The option is rejected when the encoder is TP-sharded.
+            Where rank 0 keeps the 17 GiB T5Gemma encoder when
+            tensor_parallel_size=1; defaults to rank 0's device. "cpu", or a GPU
+            that no rank uses, keeps it off the video GPUs. With TP every rank
+            keeps its shard on its own device, so the option is rejected.
         keep_models_resident (bool):
             Keep the VAE, backbone and refiner loaded between stages and
             requests. Mini defaults to whether every rank's device has room for
@@ -253,10 +247,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             Capture and replay the refiner transformer blocks with
             GraphedForward; incompatible with stage_residency="cpu_offload"
             (default: False).
-
-    ``parallel_config.text_encoder_tp_size`` can shard T5Gemma independently
-    of the video backbone. Each encoder TP rank holds its shard on its local
-    device. The default uses the global TP group when global TP is enabled.
     """
 
     supports_request_batch: ClassVar[bool] = False
@@ -282,17 +272,25 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         expected_task = variant_str.split("-", 1)[0]
         if od_config.task_type is not None and od_config.task_type != expected_task:
             raise ValueError(f"task_type={od_config.task_type!r} does not match model_variant={variant_str!r}")
-        parallel = od_config.parallel_config
-        self.text_encoder_tp_size = parallel.text_encoder_tp_size
-        self.text_encoder_tp_group: GroupCoordinator | None = None
-        self.text_encoder_sharded = self.text_encoder_tp_size > 1 or parallel.tensor_parallel_size > 1
+        # T5Gemma splits only over TP ranks. With TP every rank keeps its shard on
+        # its own device; one shared device would stack every shard on one card.
+        # Without TP it is a single 17 GiB copy on rank 0, which does not fit
+        # beside the Mini backbone on a 32 GiB card and may move elsewhere.
+        self.text_encoder_sharded = od_config.parallel_config.tensor_parallel_size > 1
         if self.text_encoder_sharded and cfg.get("text_encoder_device") is not None:
-            raise ValueError("text_encoder_device requires tensor_parallel_size=1 and text_encoder_tp_size=1")
-        self.pro_ulysses = variant_str.endswith("-pro") and parallel.ulysses_degree > 1
-        self.moe_parallel_mode = cfg.get("moe_parallel_mode", "tp")
-        default_encoder_device = "cpu" if self.pro_ulysses and not self.text_encoder_sharded else get_local_device()
-        self.text_encoder_device = torch.device(cfg.get("text_encoder_device") or default_encoder_device)
+            raise ValueError("text_encoder_device requires tensor_parallel_size=1")
+        self.text_encoder_device = torch.device(cfg.get("text_encoder_device") or get_local_device())
         self.revision = od_config.revision
+        backbone_precision = cfg.get("backbone_precision")
+        self.moe_parallel_mode = cfg.get("moe_parallel_mode", "tp")
+        if self.moe_parallel_mode not in ("tp", "ep"):
+            raise ValueError("Vidu S3 moe_parallel_mode must be 'tp' or 'ep'")
+        if "moe_parallel_mode" in cfg and not variant_str.endswith("-pro"):
+            raise ValueError("Vidu S3 moe_parallel_mode is only supported by Pro")
+        if self.moe_parallel_mode == "ep":
+            if backbone_precision not in (None, "bf16"):
+                raise ValueError("MindIE-SD EP requires backbone_precision='bf16'")
+            backbone_precision = "bf16"
         self.model_root = resolve_model_root(str(od_config.model), self.revision, variant_str)
 
         # Cheap metadata read (no tensor load) so task/variant are available
@@ -300,13 +298,15 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.checkpoint = ViduS3Checkpoint.from_snapshot(
             self.model_root,
             variant_str,
-            backbone_precision=cfg.get("backbone_precision"),
+            backbone_precision=backbone_precision,
             refiner_precision=cfg.get("refiner_precision", "int8"),
             validate=False,
         )
         self.task = self.checkpoint.task  # "avatar" | "editing"
         self.variant = self.checkpoint.variant  # "pro" | "mini"
         validate_parallelism(od_config, self.variant)
+        if self.moe_parallel_mode == "ep" and not current_omni_platform.is_npu():
+            raise ValueError("Vidu S3 MindIE-SD EP requires Ascend NPUs")
 
         self.device = get_local_device()
         attn_cfg = od_config.diffusion_attention_config
@@ -439,9 +439,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.checkpoint.validate()  # check shard files now that we need them
         conditioning_rank = get_world_group().rank_in_group == 0
 
-        if self.text_encoder_tp_size > 1:
-            self.text_encoder_tp_group = get_text_encoder_tp_group(self.text_encoder_tp_size)
-
         # ── text encoder (T5Gemma-9B, reuses vllm_omni t5_gemma_encoder) ──────
         if self.text_encoder_sharded or conditioning_rank:
             te_path = text_encoder_path(self.model_root)
@@ -451,14 +448,13 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             # T5Gemma ships an encoder/decoder pair; only the encoder sub-config
             # describes the stack we build.
             te_config = AutoConfig.from_pretrained(te_path).encoder
-            with self._text_encoder_tp_scope():
-                self.text_encoder = (
-                    T5GemmaEncoderModelTP(te_config)
-                    .to(device=self.text_encoder_device, dtype=torch.bfloat16)
-                    .eval()
-                    .requires_grad_(False)
-                )
-                load_t5gemma_weights(self.text_encoder, te_path)
+            self.text_encoder = (
+                T5GemmaEncoderModelTP(te_config)
+                .to(device=self.text_encoder_device, dtype=torch.bfloat16)
+                .eval()
+                .requires_grad_(False)
+            )
+            load_t5gemma_weights(self.text_encoder, te_path)
 
         # ── audio components (Avatar only) ────────────────────────────────────
         if self.task == "avatar" and conditioning_rank:
@@ -516,16 +512,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if self.variant == "pro":
             from .moe_backbone import ViduS3MoEBackbone
 
-            # Ulysses owns the rank layout. Pro's existing sharded projections
-            # and either MoE mode use those same ranks.
-            group = get_sp_group().ulysses_group if self.pro_ulysses else get_world_group().device_group
             with set_current_diffusion_config(self.od_config):
                 return ViduS3MoEBackbone(
                     path=self.checkpoint.backbone,
                     device=self.device,
                     task=self.task,
-                    tp_group=group,
-                    attention_ulysses=self.pro_ulysses,
+                    tp_group=get_world_group().device_group,
                     moe_parallel_mode=self.moe_parallel_mode,
                 )
         from .dense_backbone import ViduS3DenseBackbone
@@ -605,7 +597,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         head_size = config["hidden_size"] // heads
         heads //= (
             self.od_config.parallel_config.ulysses_degree
-            if self.variant == "mini" or self.pro_ulysses
+            if self.variant == "mini"
             else self.od_config.parallel_config.tensor_parallel_size
         )
         layers = config["num_layers"]
@@ -722,14 +714,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
     # ── inference ────────────────────────────────────────────────────────────
 
-    def _text_encoder_tp_scope(self):
-        group = self.text_encoder_tp_group
-        return nullcontext() if group is None else use_text_encoder_tp_group(group)
-
     def _encode_text(self, prompts: list[str], group) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         if self.text_encoder_sharded:
-            with self._text_encoder_tp_scope():
-                return encode_prompts(self.tokenizer, self.text_encoder, prompts)
+            return encode_prompts(self.tokenizer, self.text_encoder, prompts)
         return run_on_rank_zero(
             group,
             lambda: self.conditioning.get(
@@ -1204,32 +1191,23 @@ def resolve_model_root(model: str, revision: str | None, model_variant: str) -> 
 
 
 def validate_parallelism(od_config: OmniDiffusionConfig, variant: str) -> None:
-    """Require one whole-world group for each clip and its checkpoint shards."""
+    """Reject a launch whose world group is not the group this variant shards over.
+
+    Every request spreads one clip across all ranks: Mini over the sequence
+    group, Pro over the tensor-parallel group. A launch that adds another axis
+    (TP beside Ulysses, CFG, pipeline or data parallelism) leaves those groups
+    smaller than the world, so ranks would shard over a group the pipeline does
+    not use and the backbone would reject the size mid-request.
+    """
     parallel = od_config.parallel_config
-    config = od_config.model_config or {}
-    moe_mode = config.get("moe_parallel_mode", "tp")
-    if moe_mode not in ("tp", "ep"):
-        raise ValueError("Vidu S3 moe_parallel_mode must be 'tp' or 'ep'")
     if variant == "pro":
-        if (
-            parallel.tensor_parallel_size == 1
-            and parallel.world_size == 4
-            and parallel.ulysses_degree == 4
-            and parallel.sequence_parallel_size == 4
-            and parallel.ring_degree == parallel.allgather_degree == 1
-        ):
-            return
-        if moe_mode == "ep":
-            raise ValueError("Vidu S3 Pro expert parallelism requires TP1 and Ulysses SP4 on four devices")
         if parallel.tensor_parallel_size != 4 or parallel.world_size != 4:
             raise ValueError(
-                "Vidu S3 Pro requires tensor_parallel_size=4 or tensor_parallel_size=1 with "
-                f"ulysses_degree=4 on 4 devices, got tensor_parallel_size="
+                "Vidu S3 Pro shards a request over its tensor-parallel group: run it with "
+                f"tensor_parallel_size=4 on 4 devices, got tensor_parallel_size="
                 f"{parallel.tensor_parallel_size} over {parallel.world_size} devices"
             )
         return
-    if "moe_parallel_mode" in config:
-        raise ValueError("Vidu S3 moe_parallel_mode is only supported by Pro")
     if parallel.world_size != parallel.sequence_parallel_size:
         raise ValueError(
             "Vidu S3 Mini shards a request over its sequence-parallel group: keep tensor_parallel_size, "

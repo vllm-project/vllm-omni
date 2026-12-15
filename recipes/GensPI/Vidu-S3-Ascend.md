@@ -194,10 +194,27 @@ The refiner defaults to the released INT8 checkpoint. Set
 `model_config.refiner_precision` to `bf16` only with a complete BF16 export
 in `refiner/<task>/bf16/`.
 
-On Ascend NPUs, Pro BF16 experts use vLLM-Ascend's `fused_experts` by
-default with either TP or EP. Vidu keeps its top-k scores and non-gated
-GELU. If the required Ascend routing APIs are missing, Vidu logs a warning
-and uses native MoE. W4A8 experts keep the native path.
+### MindIE-SD expert parallelism for Pro
+
+Avatar Pro and Editing Pro keep TP4 for attention and the text encoder.
+The default expert layout is TP. To distribute complete experts over the
+same four Ascend ranks, install [MindIE-SD with non-gated GELU support](https://gitcode.com/Ascend/MindIE-SD/merge_requests/1108)
+and set these fields on the Pro stage, keeping the other model settings:
+
+```yaml
+tensor_parallel_size: 4
+model_config:
+  model_variant: avatar-pro
+  moe_parallel_mode: ep
+  backbone_precision: bf16
+```
+
+Use `editing-pro` for Editing. EP selects BF16 source weights by default
+and rejects W4A8. Each rank loads its quarter of the experts, joining
+the four FFN shards per expert. MindIE-SD uses Vidu's top-k scores and
+non-gated GELU. Vidu performs the output reduction once.
+
+### Realtime serving
 
 For Avatar Mini, start the service from the repository root:
 

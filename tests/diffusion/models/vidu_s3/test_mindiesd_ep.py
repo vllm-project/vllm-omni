@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+
+from vllm_omni.diffusion.models.vidu_s3 import moe_backbone
+from vllm_omni.platforms.npu.models import vidu_s3_ep
+
+pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
+
+
+def test_ep_requires_non_gated_gelu(monkeypatch):
+    monkeypatch.setitem(sys.modules, "mindiesd", SimpleNamespace(fused_moe=lambda hidden_states: hidden_states))
+    with pytest.raises(RuntimeError, match="GELU"):
+        vidu_s3_ep.get_fused_moe.__wrapped__()
+
+
+@pytest.mark.parametrize("size,experts,quantized", [(1, 8, False), (2, 8, False), (4, 6, False), (4, 8, True)])
+def test_ep_rejects_invalid_layout(monkeypatch, size, experts, quantized):
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: size)
+    with pytest.raises(ValueError, match="MindIE-SD EP"):
+        moe_backbone.MoE(8, experts, 16, 2, object(), quantized=quantized, parallel_mode="ep")
+
+
+@pytest.mark.parametrize("sharded", [True, False])
+def test_ep_reuses_routes_and_reduces_once(monkeypatch, sharded):
+    group = object()
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 4)
+    model = moe_backbone.MoE(8, 8, 16, 2, group, quantized=False, parallel_mode="ep")
+    x = torch.randn(4, 8, dtype=torch.bfloat16)
+    ids = torch.tensor([[0, 4], [7, 1], [3, 5], [1, 0]])
+    scores = torch.rand(4, 2)
+    partial = torch.randn_like(x)
+    fused = Mock(return_value=partial)
+    monkeypatch.setattr(vidu_s3_ep, "get_fused_moe", lambda: fused)
+    monkeypatch.setattr(model.router, "forward", lambda hidden: (scores, ids))
+    monkeypatch.setattr(moe_backbone, "gather_sequence", lambda *args: x)
+    scatter, reduce = Mock(return_value=partial[:1]), Mock()
+    monkeypatch.setattr(moe_backbone, "reduce_scatter_sequence", scatter)
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    counts = (1, 1, 1, 1) if sharded else None
+    result = model(x[:1] if sharded else x, counts)
+    assert fused.call_count == 1
+    args = fused.call_args.kwargs
+    assert args["hidden_states"] is x and args["router_logits"].shape == (4, 8)
+    assert args["activation"] == "gelu"
+    assert args["num_experts"] == 8 and args["top_k"] == 2
+    assert args["w13_weight"].shape == (2, 8, 16)
+    assert args["w2_weight"].shape == (2, 16, 8)
+    assert args["dispatcher_type"] == "static" and args["ep_group"] is group
+    assert not args["inputs_sharded"] and not args["reduce_routed_out"]
+    weights, indices = args["custom_routing_function"](gating_output=args["router_logits"])
+    assert weights is scores and indices is ids
+    if sharded:
+        scatter.assert_called_once_with(partial, counts, group)
+        reduce.assert_not_called()
+        torch.testing.assert_close(result, partial[:1])
+    else:
+        reduce.assert_called_once_with(partial, group=group)
+        scatter.assert_not_called()
+        assert result is partial
+
+
+def test_tp_experts_keep_ffn_shards(monkeypatch):
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 4)
+    model = moe_backbone.MoE(8, 8, 16, 2, object(), quantized=False)
+    assert not model.expert_parallel
+    assert model.experts.linear_fc1.weight.shape == (8, 8, 4)
+    assert model.experts.linear_fc2.weight.shape == (8, 4, 8)

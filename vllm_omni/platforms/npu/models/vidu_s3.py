@@ -7,9 +7,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -270,24 +269,6 @@ def w4a8_linear(
     unit_scale = torch.ones(weight.shape[-2], dtype=torch.float32, device=flat.device)
     dot = torch_npu.npu_quant_matmul(quantized, unpacked.transpose(-1, -2), unit_scale, output_dtype=torch.int32)
     return dot.float().mul_(row_scale).mul_(channel_scale.unsqueeze(-2)).to(flat.dtype)
-
-
-@cache
-def get_fused_bf16_experts() -> Callable[..., Tensor] | None:
-    """Resolve the optional Ascend MoE APIs once, without probing the device model."""
-    import torch_npu
-
-    # Both paths require grouped matmul. Only routing and combine are optional.
-    for name in ("npu_moe_init_routing_v2", "npu_moe_token_unpermute"):
-        if not callable(getattr(torch_npu, name, None)):
-            logger.warning("Using native Vidu S3 MoE because torch_npu.%s is unavailable", name)
-            return None
-    try:
-        from .vidu_s3_moe import fused_bf16_experts
-    except ImportError as exc:
-        logger.warning("Using native Vidu S3 MoE because the Ascend FusedMoE API is unavailable: %s", exc)
-        return None
-    return fused_bf16_experts
 
 
 def grouped_bf16_linear(x: Tensor, weight: Tensor, row_offsets: Tensor) -> Tensor:
