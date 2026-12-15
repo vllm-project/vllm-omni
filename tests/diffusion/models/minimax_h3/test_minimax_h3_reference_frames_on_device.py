@@ -97,6 +97,15 @@ def test_distribute_media_inputs_keeps_only_uint8_videos_on_device(monkeypatch, 
     assert all(a.dtype == b.dtype and torch.equal(a, b) for a, b in zip(received, tensors, strict=True))
 
 
+def test_video_slots_follow_the_images_in_both_serializers():
+    media = _media(**EDITS_AND_GUIDES)
+    tensors, metadata = media.to_mm_tensors(), media.to_metadata()
+    slots = tensors[metadata["image_count"] : metadata["image_count"] + metadata["video_count"]]
+    parsed = MiniMaxH3EncoderMediaInput.from_mm_tensors(tensors, metadata)
+    assert [id(value) for value in slots] == [id(value) for value in media.videos]
+    assert [id(value) for value in parsed.videos] == [id(value) for value in media.videos]
+
+
 def test_encode_media_hands_device_videos_to_the_vae_as_tensors():
     resident = torch.empty(4, 32, 32, 3, dtype=torch.uint8, device="meta")
     media = _media(images=(), videos=(resident, VIDEO), video_audios=(None, None), audios=())
