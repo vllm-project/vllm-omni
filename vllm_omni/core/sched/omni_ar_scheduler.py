@@ -1369,22 +1369,22 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         priority = getattr(self._window_policy, "continuation_priority", None)
         if priority is None or self._pause_state != PauseState.UNPAUSED:
             return
+        eligible = (r for r in queue if r.status == RequestStatus.WAITING and r.resumable)
         # Give speech a bounded burst to catch up through queued media.
         # A promoted append that did not fit the previous token budget can
         # still be at the head. Serve the oldest input explicitly on step 16.
         if self._priority_steps >= 15:
             self._priority_steps = 0
-            oldest = min(queue, key=lambda request: request.arrival_time)
-            if oldest is not queue.peek_request():
+            oldest = min(eligible, key=lambda request: request.arrival_time, default=None)
+            if oldest is not None and oldest is not queue.peek_request():
                 queue.remove_requests([oldest])
                 queue.prepend_request(oldest)
             return
         ranked = []
-        for request in queue:
-            if request.status == RequestStatus.WAITING and request.resumable:
-                rank = priority(request)
-                if rank is not None:
-                    ranked.append((rank, request))
+        for request in eligible:
+            rank = priority(request)
+            if rank is not None:
+                ranked.append((rank, request))
         if ranked:
             self._priority_steps += 1
             # Stable sort preserves arrival order within each rank. Never

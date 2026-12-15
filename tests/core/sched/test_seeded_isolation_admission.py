@@ -686,11 +686,17 @@ def test_turn_priority_keeps_oldest_append_moving_under_continuous_speech():
         queue.add_request(expected)
 
 
-def test_turn_priority_serves_oldest_after_partial_admission():
+@pytest.mark.parametrize("parked", [False, True])
+def test_turn_priority_serves_oldest_after_partial_admission(parked):
     listener, reply, spoken = (_StubRequest(name) for name in ("listener", "reply", "spoken"))
     listener.rank, reply.rank, spoken.rank = 2, 0, 1
     listener.arrival_time, reply.arrival_time, spoken.arrival_time = 1.0, 2.0, 3.0
-    scheduler = _continuation_scheduler(listener, reply, spoken)
+    idle = _StubRequest("idle", status=RequestStatus.WAITING_FOR_STREAMING_REQ)
+    idle.arrival_time = 0.0
+    requests = [listener, reply, spoken]
+    if parked:
+        requests.insert(0, idle)
+    scheduler = _continuation_scheduler(*requests)
     scheduler._priority_steps = 14
     queue = scheduler.kv_holding_waiting
     scheduler._prioritize_continuations(2)
@@ -700,6 +706,17 @@ def test_turn_priority_serves_oldest_after_partial_admission():
     scheduler._prioritize_continuations(1)
     assert queue.pop_request() is listener
     assert queue.pop_request() is spoken
+    if parked:
+        assert queue.pop_request() is idle
+
+
+def test_turn_priority_keeps_order_when_all_streams_are_parked():
+    parked = [_StubRequest(name, status=RequestStatus.WAITING_FOR_STREAMING_REQ) for name in ("a", "b")]
+    parked[0].arrival_time, parked[1].arrival_time = 2.0, 1.0
+    scheduler = _continuation_scheduler(*parked)
+    scheduler._priority_steps = 15
+    scheduler._prioritize_continuations(1)
+    assert list(scheduler.kv_holding_waiting) == parked
 
 
 @pytest.mark.parametrize(

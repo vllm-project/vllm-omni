@@ -1858,7 +1858,7 @@ profile admits two with a 320-token budget. Both budgets include
 space for typical session prefixes. Longer prompts can span steps.
 Both profiles admit up to two appends alongside one running row and
 one append with two or more running rows to limit decode delays.
-Parked sessions keep their slots without consuming the prefill budget.
+Parked sessions retain their KV blocks but release their runner rows.
 The scheduler alternates resumable new streams with KV holders below
 80% KV usage to prevent starvation.
 
@@ -1866,7 +1866,7 @@ With `ar_prioritize_streaming_turns`, active replies come first, followed
 by the shortest queued path to speech. The policy reads the current
 append and up to 64 already received updates, stopping at a stream
 boundary. Quiet inputs are ranked by arrival time. Every sixteenth
-contested step gives the oldest append the first slot, even if a
+contested step gives the oldest ready append the first slot, even if a
 previously promoted row could not fit in the previous step. Listeners
 can wait longer under sustained speech. No input is dropped or
 reordered within a session.
