@@ -78,7 +78,7 @@ def _path_arg(args: dict[str, Any], keys: tuple[str, ...]) -> str | None:
         if not value:
             continue
         if not isinstance(value, str | os.PathLike):
-            raise TypeError(f"custom_pipeline_args[{key!r}] must be a path string, got {type(value).__name__}.")
+            raise TypeError(f"custom_pipeline_args[{key!r}] must be a path string or Path, got {type(value).__name__}.")
         return os.fspath(value)
     return None
 
