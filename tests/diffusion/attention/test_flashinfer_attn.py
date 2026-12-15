@@ -222,6 +222,7 @@ def test_dense_tokens_copies_token_strided_view_exactly(tokens, heads, head_dim)
     assert torch.equal(dense, value)
 
 
+@pytest.mark.cpu
 @pytest.mark.parametrize(
     ("backend", "dtype_qk", "dtype_vo"),
     [
