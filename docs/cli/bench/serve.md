@@ -734,7 +734,7 @@ length because input is paced in real time.
 | `duplex_response_ttft_ms` / `duplex_response_ttfp_ms` | server: request accepted by the engine | first text / audio output |
 | `duplex_client_ttfp_ms` | client: last `input_audio_buffer.append` send before this `response.created` (after the previous `response.created` or stream start), when that send was recorded | first audio delta |
 | `duplex_client_rtf` | same append-send start as `duplex_client_ttfp_ms` | last audio delta, divided by emitted audio duration |
-| `duplex_stats_ttfp_ms` | server (`session.stats`): when it took up the append whose chunk produced the response's first audio piece, before prompt preparation | that audio piece |
+| `duplex_stats_ttfp_ms` | server (`session.stats`): when it took up the append that made the model speak, before prompt preparation | the response's first audio piece |
 | `duplex_busy_rtf` | server: union of the turn's stage work spans (RFC #8325) | that union divided by the turn's emitted audio |
 | `duplex_stall_ratio` | server: the turn span minus that union | the stall time divided by the turn's emitted audio |
 

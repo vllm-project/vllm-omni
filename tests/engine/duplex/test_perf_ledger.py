@@ -283,33 +283,69 @@ def test_span_cap_marks_the_chunk_truncated_and_the_turn_never_final() -> None:
     assert stats["turns"][0]["final"] is False
 
 
-def test_audio_keeps_the_append_time_of_a_chunk_in_a_final_and_later_evicted_turn() -> None:
-    """Under backlog the chunk that opens resp-2 joined turn 0, which is final when its vocoder work arrives."""
+def _vocode(ledger: SessionPerfLedger, seq: int, *, at: int) -> None:
+    ledger.record_stage_work([(1, 0, seq, ledger.opened_at_ns + at, MS)])
+
+
+def _emit(
+    ledger: SessionPerfLedger, clock: _Clock, response_id: str, chunk: tuple[int, int] | None, *, at: int
+) -> None:
+    clock.now = ledger.opened_at_ns + at
+    ledger.begin_output(chunk)
+    ledger.record_audio(response_id=response_id, duration_ms=100.0)
+    ledger.begin_output(None)
+
+
+def test_first_audio_keeps_the_append_whose_chunk_spoke_first() -> None:
+    """Chunk 2 speaks with too few codec frames for audio, so chunk 3's step produces the first piece."""
+    ledger, clock = _ledger()
+    for seq in (1, 2, 3, 4):
+        _open(ledger, seq=seq, at=seq * 1000 * MS)
+    ledger.bind_response(epoch=0, turn_id=0, response_id="resp-1")
+    _vocode(ledger, 2, at=2200 * MS)
+    _vocode(ledger, 3, at=3200 * MS)
+    _vocode(ledger, 4, at=3250 * MS)
+    _emit(ledger, clock, "resp-1", (0, 3), at=3300 * MS)
+    _emit(ledger, clock, "resp-1", (0, 4), at=4300 * MS)
+    _emit(ledger, clock, "resp-1", None, at=4400 * MS)
+    turn = _turn(ledger)
+    assert [piece["submitted_ns"] for piece in turn["audio"]] == [2000 * MS, 4000 * MS, None]
+    assert session_stats_speak_open_ttfp_ms(turn, "resp-1") == 1300.0
+
+
+def test_a_listen_decision_forgets_the_silent_tail_of_the_previous_reply() -> None:
+    """Chunk 2's last-stage work flushed no audio; chunk 4 is already vocoded when the listen of chunk 3 is handled."""
+    ledger, clock = _ledger()
+    for seq in (1, 2, 3, 4):
+        _open(ledger, seq=seq, turn_id=0 if seq < 4 else 1, at=seq * 1000 * MS)
+    ledger.bind_response(epoch=0, turn_id=0, response_id="resp-1")
+    _vocode(ledger, 1, at=1200 * MS)
+    _emit(ledger, clock, "resp-1", (0, 1), at=1300 * MS)
+    _vocode(ledger, 2, at=2200 * MS)
+    _vocode(ledger, 4, at=4200 * MS)
+    ledger.begin_output((0, 3))
+    ledger.mark_listen()
+    ledger.begin_output(None)
+    ledger.bind_response(epoch=0, turn_id=1, response_id="resp-2")
+    _emit(ledger, clock, "resp-2", (0, 4), at=4300 * MS)
+    assert session_stats_speak_open_ttfp_ms(_turn(ledger, turn_id=1), "resp-2") == 300.0
+
+
+def test_a_chunk_in_a_final_and_later_evicted_turn_still_times_the_next_reply() -> None:
+    """Under backlog the chunk that opens resp-2 joined turn 0, which is final when its last-stage work arrives."""
     ledger, clock = _ledger(max_turns=2)
-    _open(ledger, seq=1, turn_id=0, at=0)
-    _open(ledger, seq=2, turn_id=0, at=1000 * MS)
+    _open(ledger, seq=1, at=0)
+    _open(ledger, seq=2, at=1000 * MS)
     ledger.mark_handled([(0, 1), (0, 2)])
     ledger.close_turns(epoch=0, up_to_turn_id=0)
     assert _turn(ledger)["final"] is True
+    _vocode(ledger, 2, at=2300 * MS)
+    assert _turn(ledger)["late_spans"] == 1
     _open(ledger, seq=3, turn_id=1, at=2000 * MS)
     ledger.bind_response(epoch=0, turn_id=1, response_id="resp-2")
-    ledger.record_stage_work([(1, 0, 2, ledger.opened_at_ns + 2300 * MS, 50 * MS)])
-
-    clock.now = ledger.opened_at_ns + 2400 * MS
-    ledger.begin_output((0, 2))
-    ledger.record_audio(response_id="resp-2", duration_ms=100.0)
-    ledger.begin_output((0, 3))
-    ledger.record_audio(response_id="resp-2", duration_ms=100.0)
-    ledger.begin_output(None)
-    ledger.record_audio(response_id="resp-2", duration_ms=100.0)
     _open(ledger, seq=4, turn_id=2, at=3000 * MS)
-    ledger.begin_output((0, 1))
-    ledger.record_audio(response_id="resp-2", duration_ms=100.0)
-
-    stats = ledger.snapshot()
-    assert ([turn["turn_id"] for turn in stats["turns"]], stats["dropped_turns"]) == ([1, 2], 1)
-    pieces = _turn(ledger, turn_id=1)["audio"]
-    assert [piece["submitted_ns"] for piece in pieces] == [1000 * MS, 2000 * MS, None, None]
+    assert [turn["turn_id"] for turn in ledger.snapshot()["turns"]] == [1, 2]
+    _emit(ledger, clock, "resp-2", (0, 2), at=2400 * MS)
     assert session_stats_speak_open_ttfp_ms(_turn(ledger, turn_id=1), "resp-2") == 1400.0
 
 

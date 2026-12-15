@@ -124,7 +124,8 @@ class SessionPerfLedger:
         self.max_turns = max(1, int(max_turns))
         self.max_spans_per_chunk = max(1, int(max_spans_per_chunk))
         self.dropped_turns = 0
-        self._output_submitted_ns: int | None = None
+        self._output_chunk: tuple[int, int] | None = None
+        self._speaking_chunks: dict[tuple[int, int], int] = {}
         self.dropped_spans = 0
         # Insertion order is turn order; eviction takes the oldest final or cancelled turn.
         self._turns: dict[tuple[int, int], TurnPerfRecord] = {}
@@ -180,6 +181,8 @@ class SessionPerfLedger:
             if found is None:
                 continue
             turn, chunk = found
+            if self.stages and int(stage_id) == self.stages[-1][0]:
+                self._speaking_chunks.setdefault((int(epoch), int(seq)), chunk.submitted_ns)
             if turn.final:
                 # Reported numbers must not move; count the span instead.
                 turn.late_spans += 1
@@ -205,16 +208,30 @@ class SessionPerfLedger:
                 chunk.handled_ns = now
 
     def begin_output(self, chunk: tuple[int, int] | None) -> None:
-        """Name the chunk whose step produced the stage output now being handled, or None after it.
+        """Name the chunk whose step produced the stage output now being handled, or None after it."""
+        self._output_chunk = chunk
 
-        ``record_audio`` keeps that chunk's submission time with the audio the output emits. The chunk
-        can sit in an earlier turn than the response: it joined the turn open when its append arrived.
+    def mark_listen(self) -> None:
+        """The output being handled decided to listen: work up to its chunk opened no reply."""
+        self._take_speaking_chunks()
+
+    def _take_speaking_chunks(self) -> int | None:
+        """Forget the chunks the last stage worked on up to the output's; return the first one's submission time.
+
+        Outputs are handled in chunk order but spans arrive as steps finish, so later chunks stay.
         """
-        found = None if chunk is None else self._chunk(*chunk)
-        self._output_submitted_ns = None if found is None else found[1].submitted_ns
+        if self._output_chunk is None:
+            return None
+        taken = [chunk for chunk in self._speaking_chunks if chunk <= self._output_chunk]
+        return min((self._speaking_chunks.pop(chunk) for chunk in taken), default=None)
 
     def record_audio(self, *, response_id: str, duration_ms: float) -> None:
-        """Add one emitted audio delta to the turn its response belongs to."""
+        """Add one emitted audio delta to the turn its response belongs to.
+
+        The delta keeps the submission time of the first chunk the last stage worked on since the previous
+        delta or listen decision. For a response's first delta that is the append that made the model speak:
+        its step may have produced too few codec frames for audio, and the chunk can sit in an earlier turn.
+        """
         turn_key = self._response_turns.get(response_id)
         turn = self._turns.get(turn_key) if turn_key is not None else None
         if turn is None or turn.final or duration_ms <= 0:
@@ -224,7 +241,7 @@ class SessionPerfLedger:
                 response_id=response_id,
                 emitted_ns=self._clock(),
                 duration_ms=float(duration_ms),
-                submitted_ns=self._output_submitted_ns,
+                submitted_ns=self._take_speaking_chunks(),
             )
         )
 

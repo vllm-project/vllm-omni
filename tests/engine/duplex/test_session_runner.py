@@ -440,22 +440,25 @@ async def test_an_output_without_spans_still_marks_its_chunk_handled() -> None:
 
 
 @pytest.mark.asyncio
-async def test_session_stats_time_audio_from_the_append_whose_chunk_produced_it() -> None:
+async def test_session_stats_time_first_audio_from_the_append_that_made_the_model_speak() -> None:
+    """Chunk 1's vocoder work precedes a listen, chunk 2's step speaks without audio, chunk 3's step emits it."""
     h = await open_harness(runtime_config=DuplexSessionRuntimeConfig(collect_stats=True))
     try:
         ledger = h.session.perf
         assert ledger is not None
-        await h.run(append_audio())
-        await h.run(append_audio())
+        for _ in range(3):
+            await h.run(append_audio())
         request_id = h.stage0_request_id()
-        await h.deliver_and_settle(tts_output(request_id, samples=24000, text="hi"), output_chunk=(0, 1))
+        last_stage = ledger.stages[-1][0]
+        h.runner.on_stage_work([(last_stage, 0, 1, ledger.now_ns(), 1)])
+        await h.deliver_and_settle(listen_output(request_id), stage_id=0, output_chunk=(0, 1))
+        h.runner.on_stage_work([(last_stage, 0, 2, ledger.now_ns(), 1), (last_stage, 0, 3, ledger.now_ns(), 1)])
+        await h.deliver_and_settle(tts_output(request_id, samples=24000, text="hi"), output_chunk=(0, 3))
         turns = ledger.snapshot()["turns"]
         submitted = {chunk["seq"]: chunk["submitted_ns"] for turn in turns for chunk in turn["chunks"]}
         (piece,) = [piece for turn in turns for piece in turn["audio"]]
-        assert submitted[1] < submitted[2]
-        assert piece["submitted_ns"] == submitted[1]
-        ledger.record_audio(response_id=piece["response_id"], duration_ms=1.0)
-        assert [p["submitted_ns"] for turn in ledger.snapshot()["turns"] for p in turn["audio"]][-1] is None
+        assert submitted[1] < submitted[2] < submitted[3]
+        assert piece["submitted_ns"] == submitted[2]
     finally:
         await close_harness(h)
 

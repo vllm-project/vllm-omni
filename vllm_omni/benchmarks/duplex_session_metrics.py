@@ -163,8 +163,8 @@ def session_stats_turn_metrics(
 def session_stats_speak_open_ttfp_ms(turn: Mapping[str, object], response_id: str) -> float | None:
     """Milliseconds from the append that opened ``response_id`` to its first audio piece (RFC #8283, origin 2).
 
-    The server records with each audio piece when it took up the append whose chunk produced the piece.
-    None when the response emitted no audio or the server does not report that time.
+    The server records that append's time with the piece (``submitted_ns``). None when the response
+    emitted no audio or the server does not report it.
     """
     audio = turn.get("audio")
     pieces = [

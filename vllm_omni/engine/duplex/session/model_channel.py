@@ -1380,6 +1380,8 @@ class ModelChannel:
             # token does not mean the model is listening, and the step is
             # already scheduled by the output handler.
             return close_reason, emitted_response
+        if session.perf is not None:
+            session.perf.mark_listen()
         if (
             auto_response
             and model_result.get("continue_with_partial_input") is True

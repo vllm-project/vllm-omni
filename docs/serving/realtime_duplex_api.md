@@ -1951,7 +1951,7 @@ formats (`pcm16`, `pcm_s16le`, `s16le`, `pcm_f32le`, `g711_ulaw`,
 | `session.created` | 2 | Session opened. OpenAI name; adds `attachment_generation`, `resume_token` and vLLM-Omni keys inside `session` (`id` is the server-allocated session id, `epoch`, `turn_id`, `playback`, `capabilities`, ...). |
 | `session.updated` | 2 | Echo of the effective session config after every `session.update` (same extended `session` object). |
 | `session.heartbeat_ack` | 3 | Reply to `session.heartbeat`. |
-| `session.stats` | 3 | Reply to `session.stats.get`: `request_event_id` and a raw `stats` document (per turn: `status`, `final`, `late_spans`, chunks with `submitted_ns`, `done_ns`, `complete` and per-stage `[start_ns, duration_ns]` spans, plus the turn's audio pieces, each with the `submitted_ns` of the chunk that produced it; times relative to the session open). Not journaled, so never replayed on resume. |
+| `session.stats` | 3 | Reply to `session.stats.get`: `request_event_id` and a raw `stats` document (per turn: `status`, `final`, `late_spans`, chunks with `submitted_ns`, `done_ns`, `complete` and per-stage `[start_ns, duration_ns]` spans, plus the turn's audio pieces, each with the `submitted_ns` of the append it answers; times relative to the session open). Not journaled, so never replayed on resume. |
 | `session.closed` | 3 | Last event on the socket, emitted once the engine released the session; `reason` ∈ `client_close`, `disconnect`, `timeout`, `transport_error`, `shutdown`, `output_backpressure`, `close_details_exceed_output_limit`, ... |
 | `session.resumed` | 3 | Resume accepted; carries the new `attachment_generation` and rotated `resume_token`; journaled events are replayed after it. |
 | `session.replaced` | 3 | Sent to the superseded socket when another socket resumes the session. |
@@ -2115,9 +2115,12 @@ counts only once the server marks it `final` (RFC #8325): the model turn complet
 every response bound to it ended (a draining TTS response included) and every
 chunk was handled. A cancelled turn (barge-in, session close) never becomes final,
 and spans that arrive after a turn is final are counted in `late_spans` instead of
-changing it. An audio piece's `submitted_ns` is when the server took up the append whose
-chunk produced the piece; that chunk can belong to an earlier turn, and the field is null
-when the producing step carried no chunk. A chunk's `done_ns` is the end of its last stage span: the wait for
+changing it. An audio piece's `submitted_ns` is when the server took up the
+first append whose chunk the last stage worked on since the previous piece or
+listen decision. For a response's first piece that is the append that made the
+model speak; its chunk can belong to an earlier turn, and the field is null when
+no such chunk was recorded.
+A chunk's `done_ns` is the end of its last stage span: the wait for
 the next input is not engine time. Given the snapshot's `stages`, the helper also
 withholds numbers for a turn that emitted audio but has no spans from some stage
 (`missing_stage_ids`). The server still answers while the session closes. Times are
