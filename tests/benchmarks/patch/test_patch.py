@@ -7,6 +7,7 @@ Unit tests for patch.py
 
 import asyncio
 import base64
+import contextlib
 import io
 import json
 import time
@@ -1741,6 +1742,73 @@ async def test_failed_stream_releases_its_reservation_for_the_next_export(
     assert out.success is True
     assert out.audio_frames == 12000
     await patch._await_pending_audio_saves()
+    assert len(list(Path(tmp_path).glob("**/*.wav"))) == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_stream_releases_the_budget_for_the_next_export(
+    mocker: MockerFixture, monkeypatch, tmp_path
+):
+    from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
+
+    monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
+    patch._BENCH_AUDIO_SAVE_INDEX = count(1)
+    patch._BENCH_AUDIO_RUN_DIRS.clear()
+    monkeypatch.setattr(patch, "_BENCH_AUDIO_PENDING_BYTE_CAP", 32768)
+    header = bytearray(_create_wav_header(48000, 1, 16))
+    header[40:44] = (0xFFFFFFFF).to_bytes(4, "little")
+    stream = bytes(header) + _pcm_s16le_sine(0.5, 0.25)
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="cancellation release check",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+        request_id="req-cancel",
+    )
+
+    class HangingResponse:
+        def __init__(self, chunks):
+            self.status, self.reason, self.headers = 200, "OK", {}
+            self.content, self._chunks = self, chunks
+
+        async def iter_any(self):
+            yield self._chunks[0]
+            await asyncio.sleep(3600)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return None
+
+    class HangingSession:
+        def __init__(self, chunks):
+            self._chunks = chunks
+
+        def post(self, **kw):
+            return HangingResponse(self._chunks)
+
+    task = asyncio.create_task(
+        async_request_openai_audio_speech(request_input, HangingSession([stream[:520], stream[520:]]))
+    )
+    while patch._BENCH_AUDIO_PENDING_BYTES == 0:
+        await asyncio.sleep(0.01)
+    assert patch._BENCH_AUDIO_PENDING_BYTES == 520
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+    assert patch._BENCH_AUDIO_PENDING_BYTES == 0
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(
+        return_value=MockResponse(200, [stream[:100], stream[100:24060], stream[24060:]])
+    )
+    out = await async_request_openai_audio_speech(request_input, mock_session)
+    assert out.success is True
+    assert out.audio_frames == 12000
+    await patch._await_pending_audio_saves()
+    assert patch._BENCH_AUDIO_PENDING_BYTES == 0
     assert len(list(Path(tmp_path).glob("**/*.wav"))) == 1
 
 
