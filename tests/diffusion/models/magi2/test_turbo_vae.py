@@ -9,6 +9,7 @@ import torch.nn as nn
 
 from vllm_omni.diffusion.models.magi2.turbo_vae import (
     Magi2TurboVAEDecoder,
+    _RMSNorm,
     extract_turbo_decoder_state_dict,
     turbo_unpatchify,
 )
@@ -64,3 +65,18 @@ def test_turbo_temporal_tiles_preserve_chunk_overlap_contract():
     decoder.latent_std = torch.ones(1, device="meta")
     prepared, _ = decoder._prepare_latent(latent)
     assert prepared.device.type == "meta"
+
+
+@pytest.mark.parametrize("enabled", ["0", "1"])
+@pytest.mark.parametrize("activation", [None, nn.SiLU(), nn.ReLU()])
+def test_turbo_norm_cpu_fallback(monkeypatch, enabled, activation):
+    monkeypatch.setenv("VLLM_OMNI_MAGI2_TURBO_VAE_TRITON", enabled)
+    eps = 1e-6 if activation is None else 1e-8
+    norm = _RMSNorm(eps)
+    x = torch.randn(2, 64, 2, 3, 5, dtype=torch.bfloat16).transpose(-1, -2)
+    with torch.inference_mode():
+        expected = (x * torch.rsqrt(x.float().pow(2).mean(1, keepdim=True) + eps)).to(x.dtype)
+        if activation is not None:
+            expected = activation(expected)
+        torch.testing.assert_close(norm(x, activation), expected, rtol=0, atol=0)
+    assert not norm.state_dict()
