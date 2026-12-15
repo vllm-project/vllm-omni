@@ -189,9 +189,9 @@ def _raise_if_native_sam31_checkpoint(model: str, revision: str | None) -> None:
         if os.path.isdir(model):
             names = os.listdir(model)
         else:
-            from huggingface_hub import snapshot_download
+            from vllm_omni.transformers_utils.repo_utils import hf_api
 
-            names = os.listdir(snapshot_download(model, revision=revision, local_files_only=True))
+            names = os.listdir(hf_api().snapshot_download(model, revision=revision, local_files_only=True))
     except Exception:  # best effort only; the normal loader reports real problems
         return
     if "sam3.1_multiplex.pt" in names and not any(name.endswith(".safetensors") for name in names):
