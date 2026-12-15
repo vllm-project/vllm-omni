@@ -18,7 +18,9 @@ import regex as re
 
 SOVBENCH_O_FAIL_MSG = "Failed to obtain answer via API."
 
-_ANSWER_TAG_RE = re.compile(r"<\s*answer\s*>(.*?)<\s*/\s*answer\s*>", re.IGNORECASE | re.DOTALL)
+_ANSWER_TAG_RE = re.compile(
+    r"<\s*answer\s*>(.*?)<\s*/\s*answer\s*>", re.IGNORECASE | re.DOTALL
+)
 _ANSWER_JSON_RE = re.compile(r'"answer"\s*:\s*"([ABCDE])"', re.IGNORECASE)
 _BOXED_LETTER_PATTERNS = (
     re.compile(r"\\boxed\s*\{\s*([ABCDE])\s*\}", re.IGNORECASE),
@@ -120,7 +122,9 @@ def _mean(scores: list[int]) -> float:
     return sum(valid) / len(valid)
 
 
-def _category_stats(records: list[dict[str, Any]], key: str) -> dict[str, dict[str, Any]]:
+def _category_stats(
+    records: list[dict[str, Any]], key: str
+) -> dict[str, dict[str, Any]]:
     """Per-value accuracy plus correct/valid/total counts for ``key``.
 
     Every value that occurs is kept even when none of its predictions parse,
@@ -129,14 +133,18 @@ def _category_stats(records: list[dict[str, Any]], key: str) -> dict[str, dict[s
     """
     counts: dict[str, dict[str, int]] = {}
     for record in records:
-        bucket = counts.setdefault(_safe_str(record.get(key)), {"correct": 0, "valid": 0, "total": 0})
+        bucket = counts.setdefault(
+            _safe_str(record.get(key)), {"correct": 0, "valid": 0, "total": 0}
+        )
         bucket["total"] += 1
         if record["score"] >= 0:
             bucket["valid"] += 1
             bucket["correct"] += int(record["score"])
     return {
         value: {
-            "accuracy": (bucket["correct"] / bucket["valid"]) if bucket["valid"] else None,
+            "accuracy": (bucket["correct"] / bucket["valid"])
+            if bucket["valid"]
+            else None,
             "correct": bucket["correct"],
             "valid": bucket["valid"],
             "total": bucket["total"],
@@ -158,7 +166,9 @@ def compute_sovbench_o_accuracy_metrics(
     excluded from every accuracy denominator, matching the reference scorer.
     """
     # Imported here to keep the eval module importable without the dataset stack.
-    from vllm_omni.benchmarks.data_modules.sovbench_o_dataset import SOVBenchOSampleRequest
+    from vllm_omni.benchmarks.data_modules.sovbench_o_dataset import (
+        SOVBenchOSampleRequest,
+    )
 
     if not input_requests or len(input_requests) != len(outputs):
         return None
@@ -170,7 +180,11 @@ def compute_sovbench_o_accuracy_metrics(
         session = request.sovbench_session
         predictions = list(session.turn_predictions)
         for turn in session.turns:
-            prediction = predictions[turn.session_turn_id] if turn.session_turn_id < len(predictions) else ""
+            prediction = (
+                predictions[turn.session_turn_id]
+                if turn.session_turn_id < len(predictions)
+                else ""
+            )
             pred_letter = extract_sovbench_choice_letter(prediction)
             records.append(
                 {
@@ -183,7 +197,9 @@ def compute_sovbench_o_accuracy_metrics(
                     "answer": turn.answer,
                     "prediction": prediction,
                     "pred_letter": pred_letter,
-                    "score": -1 if not pred_letter else int(pred_letter == turn.answer.strip().upper()),
+                    "score": -1
+                    if not pred_letter
+                    else int(pred_letter == turn.answer.strip().upper()),
                 }
             )
 
@@ -206,7 +222,9 @@ def print_sovbench_o_accuracy_summary(metrics: dict[str, Any]) -> None:
     accuracy = metrics.get("sovbench_o_accuracy")
     accuracy_text = "nan" if accuracy != accuracy else f"{accuracy:.4f}"
     print("\nSOVBench-O accuracy:")
-    print(f"  overall: {accuracy_text} (valid {metrics.get('sovbench_o_valid')}/{metrics.get('sovbench_o_total')})")
+    print(
+        f"  overall: {accuracy_text} (valid {metrics.get('sovbench_o_valid')}/{metrics.get('sovbench_o_total')})"
+    )
     for label, key in (
         ("by turn type", "sovbench_o_by_turn_type"),
         ("by group size", "sovbench_o_by_group_size"),
