@@ -890,6 +890,11 @@ async def test_calibrated_playback_cutoff_controls_summary_source(played_ms, ack
         request = await _wait_auxiliary(h)
         prompt = request.prompt["prompt"]
         assert "MARKER_ALPHA the access code" in prompt
+        assert (
+            "assistant [interrupted mid-reply; nothing spoken, do not complete]"
+            if played_ms == 0
+            else "assistant [interrupted mid-reply; spoken prefix only, do not complete]:"
+        ) in prompt
         assert (first in prompt) is (played_ms >= 1000)
         assert (second in prompt) is (played_ms == 2000)
     finally:

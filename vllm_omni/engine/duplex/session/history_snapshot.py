@@ -37,3 +37,4 @@ class DuplexHistorySnapshot:
     source_ids: tuple[int, ...]
     source_revisions: tuple[int, ...]
     history_revision: int
+    truncated_source_ids: frozenset[int] = frozenset()

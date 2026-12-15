@@ -551,12 +551,24 @@ class DuplexEngineSession:
         """Capture content and identities together, without yielding ownership."""
         messages = self._visible_history_messages()
         sources = tuple(self._history_source(message) for message in messages)
+        truncated_source_ids = frozenset(
+            source.source_id
+            for source in sources
+            if source.hard_cutoff_ms is not None
+            or (
+                source.item_id is not None
+                and source.item_id in self._conversation.heard_prefixes
+                and self._conversation.heard_prefixes[source.item_id][1]
+                < len(self._conversation.heard_prefixes[source.item_id][0])
+            )
+        )
         return DuplexHistorySnapshot(
             messages=tuple(copy_history_message(message) for message in messages),
             item_ids=tuple(source.item_id for source in sources),
             source_ids=tuple(source.source_id for source in sources),
             source_revisions=tuple(source.revision for source in sources),
             history_revision=self.history_revision,
+            truncated_source_ids=truncated_source_ids,
         )
 
     @property

@@ -395,3 +395,54 @@ async def test_multipass_rebuild_keeps_rebuild_required_until_all_remaining_turn
     assert plugin.apply_auxiliary_result(request=pass_two, output=output("second and third"), state=state)
     assert not state.context_memory.rebuild_required
     assert policy(plugin, state) is None
+
+
+@pytest.mark.parametrize(
+    ("assistant_text", "expected_marker"),
+    [
+        (
+            "The first access word is crimson.",
+            "assistant [interrupted mid-reply; spoken prefix only, do not complete]:",
+        ),
+        ("", "assistant [interrupted mid-reply; nothing spoken, do not complete]"),
+    ],
+    ids=["spoken-prefix", "nothing-spoken"],
+)
+@pytest.mark.asyncio
+async def test_truncated_assistant_turn_annotates_prompt_and_allows_paraphrased_summary(
+    assistant_text, expected_marker
+):
+    plugin, state = Plugin(), Qwen3OmniDuplexPlugin(lambda *args: "").create_session_state()
+    snap = DuplexHistorySnapshot(
+        messages=(
+            {"role": "user", "content": "Invent two access words: a color then an animal."},
+            {"role": "assistant", "content": assistant_text},
+        ),
+        item_ids=("u0", "a0"),
+        source_ids=(0, 1),
+        source_revisions=(0, 3),
+        history_revision=1,
+        truncated_source_ids=frozenset({1}),
+    )
+    observe(plugin, state, snap)
+    request = await prepare(plugin, state)
+    assert request is not None
+    prompt = request.prompt["prompt"]
+    assert expected_marker in prompt
+    assert "never complete missing parts." in prompt
+    assert plugin.apply_auxiliary_result(
+        request=request,
+        output=output("Assistant stated the first access word is crimson."),
+        state=state,
+    )
+    assert state.context_memory.summary.text == "Assistant stated the first access word is crimson."
+
+
+@pytest.mark.asyncio
+async def test_complete_assistant_turn_omits_interrupted_annotation():
+    plugin, state = Plugin(), Qwen3OmniDuplexPlugin(lambda *args: "").create_session_state()
+    observe(plugin, state, snapshot("What is the code?", "The code is 4271."))
+    request = await prepare(plugin, state)
+    assert request is not None
+    assert "[interrupted mid-reply;" not in request.prompt["prompt"]
+    assert "never complete missing parts." not in request.prompt["prompt"]
