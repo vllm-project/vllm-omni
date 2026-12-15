@@ -1,5 +1,9 @@
 # Vidu S3 Avatar Mini streaming on Ascend 910B2C
 
+> Experimental: this profile has not yet been validated end to end on the
+> current branch. Treat its output and real-time factor as unverified until a
+> clean 721-frame playable run is recorded.
+
 ## Hardware and operating mode
 
 Use eight Ascend 910B2C devices with 64 GiB each for a single

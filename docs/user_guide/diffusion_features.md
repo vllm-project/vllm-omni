@@ -273,8 +273,9 @@ The following tables show which models support each feature:
 > generated window through `/v1/realtime/video`. See the
 > [H200 realtime recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-H200.md)
 > and the [RTX 5090 offline recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-RTX-5090.md).
-> The [Ascend 910B2C Avatar Mini profile](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-Ascend-910B2C.md)
-> uses request-mode streaming with four Backbone ranks and four Refiner and LightVAE ranks.
+> The experimental [Ascend 910B2C Avatar Mini profile](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-Ascend-910B2C.md)
+> uses request-mode streaming with four Backbone ranks and four Refiner and LightVAE ranks;
+> it has not yet been validated end to end.
 
 > **Step execution note:** Helios supports single-request step execution only;
 > use `max_num_seqs=1`.
