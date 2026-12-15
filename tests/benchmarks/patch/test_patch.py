@@ -1768,6 +1768,8 @@ async def test_cancelling_a_stream_releases_the_budget_for_the_next_export(
         request_id="req-cancel",
     )
 
+    first_chunk_consumed = asyncio.Event()
+
     class HangingResponse:
         def __init__(self, chunks):
             self.status, self.reason, self.headers = 200, "OK", {}
@@ -1775,6 +1777,7 @@ async def test_cancelling_a_stream_releases_the_budget_for_the_next_export(
 
         async def iter_any(self):
             yield self._chunks[0]
+            first_chunk_consumed.set()
             await asyncio.sleep(3600)
 
         async def __aenter__(self):
@@ -1793,23 +1796,28 @@ async def test_cancelling_a_stream_releases_the_budget_for_the_next_export(
     task = asyncio.create_task(
         async_request_openai_audio_speech(request_input, HangingSession([stream[:520], stream[520:]]))
     )
-    while patch._BENCH_AUDIO_PENDING_BYTES == 0:
-        await asyncio.sleep(0.01)
-    assert patch._BENCH_AUDIO_PENDING_BYTES == 520
-    task.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await task
-    assert patch._BENCH_AUDIO_PENDING_BYTES == 0
-    mock_session = mocker.AsyncMock()
-    mock_session.post = mocker.MagicMock(
-        return_value=MockResponse(200, [stream[:100], stream[100:24060], stream[24060:]])
-    )
-    out = await async_request_openai_audio_speech(request_input, mock_session)
-    assert out.success is True
-    assert out.audio_frames == 12000
-    await patch._await_pending_audio_saves()
-    assert patch._BENCH_AUDIO_PENDING_BYTES == 0
-    assert len(list(Path(tmp_path).glob("**/*.wav"))) == 1
+    try:
+        await asyncio.wait_for(first_chunk_consumed.wait(), timeout=10)
+        assert patch._BENCH_AUDIO_PENDING_BYTES == 520
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        assert patch._BENCH_AUDIO_PENDING_BYTES == 0
+        mock_session = mocker.AsyncMock()
+        mock_session.post = mocker.MagicMock(
+            return_value=MockResponse(200, [stream[:100], stream[100:24060], stream[24060:]])
+        )
+        out = await async_request_openai_audio_speech(request_input, mock_session)
+        assert out.success is True
+        assert out.audio_frames == 12000
+        await patch._await_pending_audio_saves()
+        assert patch._BENCH_AUDIO_PENDING_BYTES == 0
+        assert len(list(Path(tmp_path).glob("**/*.wav"))) == 1
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
 
 def test_streaming_riff_walk_matches_the_buffered_walk():
