@@ -335,7 +335,7 @@ steps:
       - label: "Omni · MiniCPM-o 4.5 Perf Test"
         cancel_on_build_failing: true
         timeout_in_minutes: 60
-        source_file_dependencies: omni_minicpmo_4_5_perf
+        source_file_dependencies: [omni_minicpmo_4_5_perf, ci_cuda, omni_gpu_workers]
         commands:
           - export BENCHMARK_DIR=tests/dfx/perf/results
           - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_minicpmo_4_5_ready.json -m 'core_model and cuda'
