@@ -46,6 +46,7 @@ class DuplexInputCapacity:
 class DuplexAppendPlan:
     prompt: dict[str, object]
     input_capacity: DuplexInputCapacity | None = None
+    sampling_params: object | None = None
 
 
 @dataclass(frozen=True)
@@ -173,6 +174,24 @@ class DuplexStagePort(ABC):
     @abstractmethod
     async def abort_requests(self, request_ids: list[str]) -> None: ...
 
+    def turn_controller_stage_id(self) -> int | None:
+        """Stage id of the decoupled control-plane sidecar (``duplex_plane_role='turn_controller'``), or None."""
+        return None
+
+    async def submit_turn_controller(
+        self,
+        context: DuplexStageRequestContext,
+        prompt: Mapping[str, object],
+        *,
+        already_submitted: bool,
+    ) -> DuplexStageSubmissionResult:
+        """Submit one chunk to the persistent control-plane sidecar stage."""
+        raise NotImplementedError("This stage port does not host a control-plane turn_controller stage")
+
+    async def close_turn_controller(self, request_id: str, *, abort: bool = True) -> None:
+        """Explicitly tear down a control-plane sidecar request (session close or SessionResetPolicy reset)."""
+        del request_id, abort
+
 
 def duplex_data_plane_request_info(result: dict[str, object]) -> tuple[str | None, int | None]:
     stage_results = result.get("stage_results")
@@ -210,6 +229,17 @@ def duplex_ephemeral_stage_request_id(fence: DuplexFence, *, stage_id: int) -> s
 def duplex_is_auxiliary_request(request_id: str | None) -> bool:
     fields = _duplex_resource_request_fields(request_id)
     return fields is not None and fields[2].startswith("auxiliary-")
+
+
+def duplex_turn_controller_request_id(session_id: str) -> str:
+    """Epoch-independent persistent request id for a session's control-plane sidecar."""
+    return duplex_resource_request_id(DuplexFence(session_id=session_id, epoch=0, turn_id=0), "turn_controller")
+
+
+def duplex_is_turn_controller_request(request_id: str | None) -> bool:
+    """True when ``request_id`` belongs to a decoupled control-plane sidecar stage."""
+    fields = _duplex_resource_request_fields(request_id)
+    return fields is not None and fields[2] == "turn_controller"
 
 
 _EPHEMERAL_TURN_IN_REQUEST_ID = re.compile(r"\.r\.stage\d+-turn(\d+)$")

@@ -246,6 +246,10 @@ For LingBot World v2:
 - `lingbot_world/pipeline.py` constructs conditioning, owns small non-KV session state, and
   produces one block plus the standard metadata envelope.
 
+For finite LingBot requests, each rank checks the full FP32 initial noise
+shape against a 512 MiB per-request budget before encoding the prompt.
+Open-ended ticks draw one block at a time and do not allocate a rollout buffer.
+
 ## Ulysses sequence parallelism
 
 LingBot supports pure Ulysses sequence parallelism for both direct and
@@ -270,6 +274,10 @@ On NPU, LingBot passes the singleton forward's valid query and KV lengths
 from the CPU-owned forward context into paged attention after preparation.
 Direct replay uses the visible tensor shapes. The NPU custom op declares
 the KV pools as mutable inputs.
+
+LingBot preserves the input residual dtype after self-attention, camera
+modulation and the FFN on Ascend. This keeps BF16 residuals compatible with
+the cross-attention LayerNorm in both eager and leased execution.
 
 ## Non-goals
 

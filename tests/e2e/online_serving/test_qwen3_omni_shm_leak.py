@@ -14,15 +14,15 @@ request left a ``SharedMemoryConnector`` segment plus lockfile in ``/dev/shm``.
 Stage-0-final finishes now skip the ``put()`` and the orchestrator reclaims any
 undrained segment on request cleanup.
 
-This module starts the production async-chunk deploy and asserts the three
-text-only request ids leave no connector lockfile or POSIX segment in
-``/dev/shm``.
+Check for legacy segments and lockfiles by request ID, and for hashed
+atomic chunks in the private directory of this test's CUDA deployment.
 """
 
 from __future__ import annotations
 
 import os
 import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -34,6 +34,7 @@ from tests.helpers.runtime import (
     OmniServerParams,
     dummy_messages_from_mix_data,
 )
+from tests.helpers.shm import atomic_chunk_entries
 from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
 from vllm_omni.platforms import current_omni_platform
 
@@ -44,12 +45,16 @@ _MODEL = os.environ.get("VLLM_OMNI_TEST_MODEL", "Qwen/Qwen3-Omni-30B-A3B-Instruc
 _SHM_DIR = Path("/dev/shm")
 _NUM_TEXT_REQUESTS = 3
 _SETTLE_S = 15.0
+_SHM_SCOPE = uuid.uuid4().hex
 
 # CI overlay keeps seq/token limits small; flip async_chunk back on so stage-0
 # still uses SharedMemoryConnector. Production yaml is already async_chunk:true.
 _ASYNC_CHUNK_DEPLOY = modify_stage_config(
     get_deploy_config_path("ci/qwen3_omni_moe.yaml"),
-    updates={"async_chunk": True},
+    updates={
+        "async_chunk": True,
+        "connectors.connector_of_shared_memory.extra.wakeup_scope": _SHM_SCOPE,
+    },
 )
 
 test_params = [
@@ -99,7 +104,7 @@ def _is_entry_for_request(name: str, request_id: str) -> bool:
 def _entries_for_request_ids(request_ids: list[str]) -> list[str]:
     if not _SHM_DIR.is_dir():
         pytest.skip("/dev/shm is not available")
-    found: list[str] = []
+    found = atomic_chunk_entries(_SHM_DIR, _SHM_SCOPE) if current_omni_platform.is_cuda() else []
     with os.scandir(_SHM_DIR) as entries:
         for entry in entries:
             if any(_is_entry_for_request(entry.name, request_id) for request_id in request_ids):
