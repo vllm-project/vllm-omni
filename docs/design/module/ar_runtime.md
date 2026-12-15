@@ -160,11 +160,9 @@ ownership of chunk transfer and request updates.
 
 On a stage with `recompute_preemption: fail`, a preempted request ends with
 `FINISHED_ERROR`. For a single full-attention KV cache group, `OmniARScheduler`
-uses `reserved_blocks` in `allocate_slots` to leave room for unfinished prompts
-and expected growth. A new request waits if the free blocks cannot cover both
-its own needs and those of admitted requests. For an in-flight prefill or
-parked async KV load, the scheduler counts the larger of the two overlapping
-reservations once.
+uses `reserved_blocks` in `allocate_slots` to leave room for unfinished prompts,
+expected growth and any speculative decode slots. A new request waits if the
+free blocks cannot cover both its own needs and those of admitted requests.
 
 For example, with five usable blocks of 16 tokens each, three requests with
 16 prompt tokens and up to 32 output tokens each can all fit their prompts.
@@ -173,13 +171,25 @@ admits one and queues the other two because two requests would need six blocks.
 
 Until the first normal completion, each request's growth estimate is its
 `max_tokens`. After that, the stage uses the largest growth observed on normal
-completions, capped by each request's `max_tokens`. A longer request can still
-be preempted, and a large past request can delay shorter ones.
+completions, capped by each request's `max_tokens`. Draft and lookahead slots
+are added before rounding to blocks, subject to the model context limit.
+A longer request can still be preempted, and a large past request can delay
+shorter ones.
 
 The first tracked request can always try to allocate blocks so the queue can
 make progress. The reserve never delays an already admitted request. Resumable
 sessions remain untracked even after input ends, so their future growth can
 still put pressure on the pool. Stages with `allow` keep vLLM's admission policy.
+
+Resetting the prefix cache with `reset_running_requests=True` puts running
+requests back in the queue. They give up their reservations and go through
+admission again. Replaying an existing output does not increase its output cap.
+
+For an in-flight prefill or parked async KV load, the scheduler counts the
+larger of two overlapping reservations once. An incoming load also gets credit
+for the speculative step vLLM already reserves. In both preemption modes,
+aborting a load releases its future reservation immediately. Blocks still
+being written stay allocated until the connector reports completion.
 
 ## Candidate invariants
 

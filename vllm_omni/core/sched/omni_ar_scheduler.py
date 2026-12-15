@@ -35,7 +35,7 @@ from vllm_omni.core.sched.omni_scheduler_mixin import (
     _request_finishes_on_next_stop,
 )
 from vllm_omni.core.sched.output import OmniCachedRequestData, OmniChunkCommit, OmniNewRequestData
-from vllm_omni.core.sched.preemption_reserve import install_preemption_reserve
+from vllm_omni.core.sched.preemption_reserve import PreemptionReserve, install_preemption_reserve
 from vllm_omni.core.sched.seeded_isolation import isolation_plan, request_is_seeded
 from vllm_omni.core.sched.utils import (
     free_kv_blocks_in_physical_order,
@@ -266,9 +266,12 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 "completion or abort them before resetting the prefix cache."
             )
             return False
+        if reset_running_requests and self._preemption_reserve is not None:
+            self._preemption_reserve.on_reset(self.running)
         return super().reset_prefix_cache(reset_running_requests, reset_connector)
 
     _window_policy: SchedulerWindowPolicy | None = None
+    _preemption_reserve: PreemptionReserve | None = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -288,7 +291,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 np.zeros(2, dtype=np.int32), self._ngram_min, self._ngram_max, self.max_model_len, self.num_spec_tokens
             )
             logger.info("MiniCPM-o Thinker MRv2 uses scheduler-side Ngram.")
-        install_decode_allocate_fast_path(self.kv_cache_manager)
         self._dtps: DTPSScheduler | None = None
         self._init_dtps_scheduler()
         from vllm_omni.core.sched.hybrid_checkpoint import HybridCheckpointCoordinator
@@ -333,11 +335,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # _emit_kv_wait_output for the engine-core → orchestrator carry.
         self._kv_wait_start_ts: dict[str, float] = {}
         self._init_omni_io_scheduling_state()
-        self._preemption_reserve = (
-            install_preemption_reserve(self.kv_cache_manager, self._scheduler_reserved_blocks)
-            if self.recompute_preemption_fails
-            else None
-        )
+        if self.recompute_preemption_fails:
+            self._preemption_reserve = install_preemption_reserve(self)
+        install_decode_allocate_fast_path(self.kv_cache_manager)
         # Snapshot prompt length for each streaming input update
         self._new_prompt_len_snapshot: dict[str, int] = {}
         # Streaming sessions finished because their next prompt extension
@@ -1582,9 +1582,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             paused_ckpt_reqs = [r for r in self.running if r.request_id in paused_ids]
             if paused_ckpt_reqs:
                 self.running = [r for r in self.running if r.request_id not in paused_ids]
-        preemption_reserve = getattr(self, "_preemption_reserve", None)
-        if preemption_reserve is not None:
-            preemption_reserve.begin_step()
+        if self._preemption_reserve is not None:
+            self._preemption_reserve.begin_step()
         try:
             text_input_waits = self._prepare_text_input_waits(blocked_text_requests)
             defer_generation = False
@@ -3327,9 +3326,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         streams = getattr(self, "_model_input_streams", None)
         if streams is not None:
             streams.pop(request.request_id, None)
-        preemption_reserve = getattr(self, "_preemption_reserve", None)
-        if preemption_reserve is not None:
-            preemption_reserve.on_free(request)
+        if self._preemption_reserve is not None:
+            self._preemption_reserve.on_free(request)
+        if getattr(self, "_parked_reservations", None):
+            self._unreserve_parked(request)
 
         # [Upstream compat] Discard request from in-flight prefills set added
         # upstream for routed-experts in-flight reservation tracking.

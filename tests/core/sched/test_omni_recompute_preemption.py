@@ -19,7 +19,7 @@ from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.engine import FinishReason
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
@@ -41,6 +41,7 @@ def _scheduler(
     max_num_batched_tokens=64,
     enable_prefix_caching=False,
     sliding_window=None,
+    policy="fcfs",
 ):
     config = VllmConfig()
     # Avoid downloading model weights/config; all scheduler/cache objects are real.
@@ -60,6 +61,7 @@ def _scheduler(
         max_num_seqs=max_num_seqs,
         max_num_batched_tokens=max_num_batched_tokens,
         is_encoder_decoder=False,
+        policy=policy,
     )
     config.aux_output_config.enable_return_routed_experts = auxiliary
     config.cache_config = CacheConfig(block_size=block_size, enable_prefix_caching=enable_prefix_caching)
@@ -293,6 +295,38 @@ def test_reserve_admits_requests_that_fit_together_in_one_step(monkeypatch):
     assert set(scheduler.schedule().num_scheduled_tokens) == {"a", "b"}
 
 
+def test_reset_releases_admission_before_higher_priority_work(monkeypatch):
+    scheduler = _reserve_scheduler(monkeypatch, num_blocks=5, policy="priority")
+    old, urgent = _request("old", 16, 32), _request("urgent", 16, 16)
+    urgent.priority = -1
+    scheduler.add_request(old)
+    _step(scheduler, scheduler.schedule())
+    scheduler.add_request(urgent)
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    assert old.status == RequestStatus.PREEMPTED
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 4
+    scheduled = scheduler.schedule()
+    assert scheduled.num_scheduled_tokens == {"urgent": 16}
+    _step(scheduler, scheduled)
+    _run(scheduler, [])
+    assert [old.status, urgent.status] == [RequestStatus.FINISHED_LENGTH_CAPPED] * 2
+    assert scheduler._preemption_reserve.max_growth == 32
+
+
+@pytest.mark.parametrize("num_blocks, first_batch", [(5, {"a"}), (6, {"a"}), (7, {"a", "b"})])
+def test_reserve_covers_decode_lookahead_at_block_boundary(monkeypatch, num_blocks, first_batch):
+    monkeypatch.setattr(VllmConfig, "num_lookahead_tokens", property(lambda _: 4))
+    scheduler = _reserve_scheduler(monkeypatch, num_blocks=num_blocks)
+    requests = [_request(rid, 16, 16) for rid in ("a", "b")]
+    for request in requests:
+        scheduler.add_request(request)
+    first = scheduler.schedule()
+    assert set(first.num_scheduled_tokens) == first_batch
+    _step(scheduler, first)
+    _run(scheduler, [])
+    assert [r.status for r in requests] == [RequestStatus.FINISHED_LENGTH_CAPPED] * 2
+
+
 @pytest.mark.parametrize("num_blocks, scheduled", [(6, {"a", "b"}), (7, {"a", "b", "c"})])
 def test_reserve_counts_earlier_admissions_of_the_same_step(monkeypatch, num_blocks, scheduled):
     scheduler = _reserve_scheduler(monkeypatch, num_blocks=num_blocks)
@@ -479,6 +513,48 @@ def _async_load_connector(matched_tokens):
     connector.take_events.return_value = ()
     connector.get_kv_connector_stats.return_value = None
     return connector
+
+
+@pytest.mark.parametrize("num_blocks, admitted", [(8, False), (9, True)])
+def test_reserve_counts_async_speculative_headroom_once(monkeypatch, num_blocks, admitted):
+    monkeypatch.setattr(VllmConfig, "num_scheduled_spec_tokens", property(lambda _: 2))
+    monkeypatch.setattr(VllmConfig, "num_lookahead_tokens", property(lambda _: 4))
+    scheduler = _reserve_scheduler(monkeypatch, num_blocks=num_blocks)
+    scheduler.connector = _async_load_connector(lambda request, _: (16, True))
+    a, b = _request("a", 32, 12), _request("b", 32, 12, first_token=1000)
+    scheduler.add_request(a)
+    scheduler.add_request(b)
+    scheduler.schedule()
+    assert scheduler._spec_decode_step_blocks == 1
+    assert a.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert b.status == (RequestStatus.WAITING_FOR_REMOTE_KVS if admitted else RequestStatus.WAITING)
+
+
+@pytest.mark.parametrize("mode", ["fail", "allow"])
+@pytest.mark.parametrize("received_before_abort", [True, False])
+def test_aborting_parked_load_releases_reservation_for_next_load(mode, received_before_abort):
+    scheduler = _scheduler(mode=mode, num_blocks=8, max_model_len=128)
+    scheduler.connector = _async_load_connector(lambda request, _: (16 if request.request_id == "a" else 32, True))
+    a, b = _request("a", 112, 1), _request("b", 48, 16, first_token=1000)
+    scheduler.add_request(a)
+    scheduler.schedule()
+    assert a.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert scheduler._parked_reserved_blocks == 6
+    received = KVConnectorOutput(finished_recving={a.request_id})
+    if received_before_abort:
+        scheduler._update_from_kv_xfer_finished(received)
+    scheduler.finish_requests([a.request_id], RequestStatus.FINISHED_ABORTED)
+    pool = scheduler.kv_cache_manager.block_pool
+    assert pool.get_num_free_blocks() == (7 if received_before_abort else 6)
+    scheduler.add_request(b)
+    scheduler.schedule()
+    assert b.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert a not in scheduler._parked_reservations
+    assert scheduler._parked_reserved_blocks == 1
+    if not received_before_abort:
+        scheduler._update_from_kv_xfer_finished(received)
+    assert a.request_id not in scheduler.requests
+    assert pool.get_num_free_blocks() == 5
 
 
 @pytest.mark.parametrize("num_blocks, admitted", [(25, True), (24, False)])

@@ -1,26 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Hold back admissions that would likely force a preemption on a stage that cannot replay.
+"""Reserve KV capacity on stages that cannot replay a preempted request.
 
-A stage declared with ``recompute_preemption: fail`` finishes a request with an
-error when the scheduler has to preempt it (#9249). The upstream scheduler still
-admits a waiting request as soon as its next prefill chunk fits, so under load
-the admitted requests later outgrow the pool and the newest are dropped.
-
-This wraps ``kv_cache_manager.allocate_slots`` so that a request which is not yet
-admitted gets blocks only if the free pool also covers what every admitted
-request is still expected to need (rest of its prompt and its expected growth)
-plus its own. It reuses ``reserved_blocks``, the argument the upstream scheduler
-passes for async KV loads to avoid predictable preemptions. Requests that do not
-fit stay waiting.
-
-Expected growth (tokens added after admission) is an estimate: the largest
-growth seen on a request that finished normally, capped by the request's
-``max_tokens``; ``max_tokens`` until a request finishes. A request that grows
-more than that can still be preempted and fails as before. Not covered:
-resumable streaming sessions (passed through untracked for their whole life,
-also after their input ends), and KV layouts other than a single full-attention
-group (not installed).
+``install_preemption_reserve`` adds the outstanding demand tracked by
+``PreemptionReserve`` to the allocator's existing admission check. Growth
+estimates are best effort. Resumable sessions are exempt until terminal
+cleanup, even if the input ends while the request is still running.
 """
 
 from __future__ import annotations
@@ -33,11 +18,13 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
     from vllm.v1.request import Request
+
+    from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
 
 logger = init_logger(__name__)
 
@@ -48,7 +35,7 @@ _LOG_INTERVAL_S = 30.0
 class PreemptionReserve:
     """Track outstanding KV demand for one stage.
 
-    Each admitted entry holds the request and its token count at admission.
+    Each entry holds the request and its prompt length at admission.
     Read the manager's block lists because computed token counts lag allocations
     made earlier in the step. Cache one sum per step, add new admissions to it,
     and invalidate it on repeat allocations and frees.
@@ -60,11 +47,13 @@ class PreemptionReserve:
         max_model_len: int,
         req_to_blocks: dict[str, list[KVCacheBlock]],
         scheduler_reserved: Callable[[Request], int],
+        decode_headroom: int = 0,
     ):
         self.block_size = block_size
         self.max_model_len = max_model_len
         self.req_to_blocks = req_to_blocks
         self.scheduler_reserved = scheduler_reserved
+        self.decode_headroom = decode_headroom
         self.admitted: dict[str, tuple[Request, int]] = {}
         self.sessions: set[str] = set()
         self.max_growth: int | None = None
@@ -75,16 +64,23 @@ class PreemptionReserve:
         """Forget the cached total; token counts change between scheduling steps."""
         self._total_need = None
 
+    def on_reset(self, running: Iterable[Request]) -> None:
+        """Requeued requests must compete for admission again after their KV is released."""
+        for request in running:
+            self.admitted.pop(request.request_id, None)
+        self._total_need = None
+
     def blocks(self, tokens: int) -> int:
         return -(-max(0, tokens) // self.block_size)
 
     def growth(self, request: Request) -> int:
+        """Use the output cap until the first normal completion sets a stage high-water mark."""
         return request.max_tokens if self.max_growth is None else min(request.max_tokens, self.max_growth)
 
     def final_blocks(self, request: Request, num_tokens_at_admission: int) -> int:
-        """Blocks ``request`` is expected to hold when it finishes."""
+        """Peak expected blocks, including draft tokens and the drafter's lookahead slots."""
         target = max(num_tokens_at_admission + self.growth(request), request.num_tokens)
-        return self.blocks(min(target, self.max_model_len))
+        return self.blocks(min(target + self.decode_headroom, self.max_model_len))
 
     def _need(self, request_id: str, request: Request, num_tokens_at_admission: int) -> int:
         """Blocks an admitted request may still need beyond what it holds."""
@@ -110,26 +106,29 @@ class PreemptionReserve:
         return total - min(overlap, caller_reserved)
 
     def on_free(self, request: Request) -> None:
+        """Forget terminal requests and learn growth only from normal completions."""
         self.sessions.discard(request.request_id)
         entry = self.admitted.pop(request.request_id, None)
-        if entry is not None:
-            self._total_need = None
-        if entry is not None and request.status in _NORMAL_FINISH:
+        if entry is None:
+            return
+        self._total_need = None
+        if request.status in _NORMAL_FINISH:
             grown = request.num_tokens - entry[1]
             self.max_growth = grown if self.max_growth is None else max(self.max_growth, grown)
 
-    def admission_blocks(self, request: Request, covered_tokens: int, caller_reserved: int) -> int:
+    def admission_blocks(self, request: Request, covered_tokens: int, caller_reserved: int, load_reserved: int) -> int:
         """Blocks to reserve on top of ``caller_reserved`` before ``request`` gets blocks.
 
         Zero for requests that are not held back: admitted ones, resumable sessions
         (also once their input has ended) and the first admission into an empty
-        stage. ``covered_tokens`` are the tokens this allocation will cover.
+        stage. An async load already reserves ``load_reserved`` blocks for its
+        own speculative step, separate from other requests' reservations.
         """
         rid = request.request_id
         if rid in self.admitted or rid in self.sessions or request.resumable or not self.admitted:
             return 0
-        own = max(0, self.final_blocks(request, request.num_tokens) - self.blocks(covered_tokens))
-        return self.reserved_blocks(caller_reserved) + own
+        own = self.final_blocks(request, request.num_prompt_tokens) - self.blocks(covered_tokens)
+        return self.reserved_blocks(caller_reserved - load_reserved) + max(0, own - load_reserved)
 
     def record(self, request: Request, allocated: bool, held: int) -> None:
         """Track a newly admitted request, or log (rate-limited) that ``held`` blocks kept it waiting."""
@@ -142,9 +141,9 @@ class PreemptionReserve:
             elif request.resumable:
                 self.sessions.add(rid)
             else:
-                self.admitted[rid] = (request, request.num_tokens)
+                self.admitted[rid] = (request, request.num_prompt_tokens)
                 if self._total_need is not None:
-                    self._total_need += self._need(rid, request, request.num_tokens)
+                    self._total_need += self._need(rid, request, request.num_prompt_tokens)
             return
         now = time.monotonic()
         if held and now - self._last_log >= _LOG_INTERVAL_S:
@@ -157,18 +156,9 @@ class PreemptionReserve:
             )
 
 
-def install_preemption_reserve(
-    kv_cache_manager: KVCacheManager,
-    scheduler_reserved: Callable[[Request], int],
-) -> PreemptionReserve | None:
-    """Wrap ``kv_cache_manager.allocate_slots`` on this instance; return the bookkeeping object.
-
-    ``scheduler_reserved(request)`` gives the blocks the caller's own
-    ``reserved_blocks`` counts for ``request``, so a request reserved by both is
-    counted once. Only for a single full-attention KV cache group, where one
-    token takes one slot of one block; otherwise the block estimate would be
-    wrong, so nothing is installed.
-    """
+def install_preemption_reserve(scheduler: OmniARScheduler) -> PreemptionReserve | None:
+    """Wrap the stage allocator only when one full-attention group owns all tokens."""
+    kv_cache_manager = scheduler.kv_cache_manager
     managers = getattr(getattr(kv_cache_manager, "coordinator", None), "single_type_managers", None)
     if managers is None or len(managers) != 1 or type(managers[0]) is not FullAttentionManager:
         logger.warning("Preemption reserve not enabled: it supports a single full-attention KV cache group only")
@@ -177,7 +167,8 @@ def install_preemption_reserve(
         int(managers[0].block_size),
         int(kv_cache_manager.max_model_len),
         managers[0].req_to_blocks,
-        scheduler_reserved,
+        scheduler._scheduler_reserved_blocks,
+        scheduler.num_spec_tokens + scheduler.num_lookahead_tokens,
     )
     original = kv_cache_manager.allocate_slots
 
@@ -202,7 +193,8 @@ def install_preemption_reserve(
             + num_new_tokens
             + num_lookahead_tokens
         )
-        held = reserve.admission_blocks(request, covered, reserved_blocks)
+        load_reserved = min(reserved_blocks, scheduler._spec_decode_step_blocks) if delay_cache_blocks else 0
+        held = reserve.admission_blocks(request, covered, reserved_blocks, load_reserved)
         result = original(
             request,
             num_new_tokens,
