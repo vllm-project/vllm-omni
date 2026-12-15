@@ -15,7 +15,7 @@ from vllm_omni.diffusion.models.wan2_2.wan2_2_animate_transformer import (
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
 
-def _make_tiny_model(num_layers: int = 2, slg_layer_idx: int = 1) -> WanAnimate2Transformer3DModel:
+def _make_tiny_model(num_layers: int = 2, slg_layer_idx: int | None = 1) -> WanAnimate2Transformer3DModel:
     return WanAnimate2Transformer3DModel(
         patch_size=(1, 2, 2),
         text_len=8,
@@ -133,6 +133,57 @@ def test_slg_skips_target_layer_on_uncond() -> None:
         )
 
     assert not torch.allclose(out_cond, out_uncond)
+
+
+def test_slg_disabled_when_none() -> None:
+    torch.manual_seed(1)
+    device = torch.device("cpu")
+    model = _make_tiny_model(num_layers=2, slg_layer_idx=None)
+    x_ref, x_gen, grid_sizes, context, clip_fea, t = _make_inputs(device, torch.float32)
+
+    with torch.no_grad():
+        cache = WanAnimate2KVCache()
+        model.forward_ref(x_ref, grid_sizes, cache, context, t, clip_fea_ref=clip_fea)
+        out_cond = model.forward_gen(
+            x_gen,
+            cache,
+            context,
+            t,
+            origin_len=4,
+            origin_area=(32, 32),
+            clip_fea=clip_fea,
+            is_uncondition=False,
+        )
+        out_uncond = model.forward_gen(
+            x_gen,
+            cache,
+            context,
+            t,
+            origin_len=4,
+            origin_area=(32, 32),
+            clip_fea=clip_fea,
+            is_uncondition=True,
+        )
+
+    torch.testing.assert_close(out_cond, out_uncond)
+
+
+def test_freqs_cache_lru_eviction() -> None:
+    model = _make_tiny_model()
+    device = torch.device("cpu")
+    limit = model._MAX_CACHE_ENTRIES
+
+    for i in range(limit):
+        model._get_freqs(device, offset_t=i)
+    assert len(model._freqs_cache) == limit
+
+    model._get_freqs(device, offset_t=0)
+    model._get_freqs(device, offset_t=limit)
+
+    assert len(model._freqs_cache) == limit
+    assert (device, 0, 0, 0) in model._freqs_cache
+    assert (device, 1, 0, 0) not in model._freqs_cache
+    assert (device, limit, 0, 0) in model._freqs_cache
 
 
 def test_default_14b_state_dict_key_count_and_structure() -> None:

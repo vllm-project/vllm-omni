@@ -33,8 +33,10 @@ from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import (
     get_wan22_post_process_func as get_wan22_animate_post_process_func,  # noqa: F401
 )
 from vllm_omni.diffusion.models.wan2_2.wan2_2_animate_transformer import (
+    _UNSET,
     WanAnimate2KVCache,
     WanAnimate2Transformer3DModel,
+    _UnsetType,
 )
 from vllm_omni.diffusion.request import OmniDiffusionRequest, resolve_video_num_frames
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
@@ -69,6 +71,8 @@ def create_wan_animate2_transformer_from_config(config: dict[str, Any]) -> WanAn
     for key, cast in key_map.items():
         if key in config and config[key] is not None:
             kwargs[key] = cast(config[key])
+    if "slg_layer_idx" in config:
+        kwargs["slg_layer_idx"] = None if config["slg_layer_idx"] is None else int(config["slg_layer_idx"])
     return WanAnimate2Transformer3DModel(**kwargs)
 
 
@@ -316,14 +320,8 @@ class Wan22AnimatePipeline(nn.Module, SupportImageInput, SupportsComponentDiscov
         self.reuse_workspace = True
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        params = dict(self.transformer.named_parameters())
-        loaded: set[str] = set()
-        for name, tensor in weights:
-            key = name.removeprefix("transformer.")
-            if key in params:
-                params[key].data.copy_(tensor.to(dtype=params[key].dtype))
-                loaded.add(f"transformer.{key}")
-        return loaded
+        stripped = ((name.removeprefix("transformer."), tensor) for name, tensor in weights)
+        return {f"transformer.{name}" for name in self.transformer.load_weights(stripped)}
 
     def encode_prompt(
         self,
@@ -408,6 +406,7 @@ class Wan22AnimatePipeline(nn.Module, SupportImageInput, SupportsComponentDiscov
         context_ref: torch.Tensor | None = None,
         context_uncond: torch.Tensor | None = None,
         guidance_scale: float = 1.0,
+        slg_layer_idx: int | None | _UnsetType = _UNSET,
         step_fn: Any = None,
     ) -> tuple[torch.Tensor, WanAnimate2KVCache]:
         """Run forward_ref once, then denoise over timesteps, clearing KV cache in finally."""
@@ -458,6 +457,7 @@ class Wan22AnimatePipeline(nn.Module, SupportImageInput, SupportsComponentDiscov
                         clip_fea=clip_fea,
                         is_uncondition=True,
                         reuse_workspace=self.reuse_workspace,
+                        slg_layer_idx=slg_layer_idx,
                     )
                     noise_pred = noise_uncond + guidance_scale * (noise_pred - noise_uncond)
 
@@ -504,6 +504,10 @@ class Wan22AnimatePipeline(nn.Module, SupportImageInput, SupportsComponentDiscov
         num_inference_steps = sp.num_inference_steps or self.default_num_inference_steps
         guidance_scale = sp.guidance_scale if sp.guidance_scale is not None else 1.0
         flow_shift = extra.get("flow_shift", self._flow_shift)
+        slg_layer_idx: int | None | _UnsetType = _UNSET
+        if "slg_layer_idx" in extra:
+            raw_slg = extra["slg_layer_idx"]
+            slg_layer_idx = None if raw_slg is None else int(raw_slg)
 
         reference_image = mm_data.get("image") or extra.get("reference_image")
         driving_video = mm_data.get("video") or extra.get("driving_video")
@@ -597,6 +601,7 @@ class Wan22AnimatePipeline(nn.Module, SupportImageInput, SupportsComponentDiscov
             context_ref=context_ref,
             context_uncond=context_uncond,
             guidance_scale=guidance_scale,
+            slg_layer_idx=slg_layer_idx,
         )
         video = self._decode_vae_latents(denoised)
         return DiffusionOutput(output=video)

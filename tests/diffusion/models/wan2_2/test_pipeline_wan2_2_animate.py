@@ -195,3 +195,65 @@ def test_pipeline_forward_request_batch_and_dummy_run() -> None:
     assert isinstance(dummy_outs, list)
     assert len(dummy_outs) == 1
     assert dummy_outs[0].output.shape == (1, 3, 1, 32, 32)
+
+
+def test_slg_layer_idx_config_and_request_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    default_model = create_wan_animate2_transformer_from_config(_tiny_config())
+    assert default_model.slg_layer_idx == 9
+
+    disabled_model = create_wan_animate2_transformer_from_config({**_tiny_config(), "slg_layer_idx": None})
+    assert disabled_model.slg_layer_idx is None
+
+    custom_model = create_wan_animate2_transformer_from_config({**_tiny_config(), "slg_layer_idx": 0})
+    assert custom_model.slg_layer_idx == 0
+
+    torch.manual_seed(0)
+    pipe = _make_fake_pipeline()
+    monkeypatch.setattr(pipe, "encode_prompt", lambda _prompt, **_kw: torch.ones(1, 8, 32))
+    monkeypatch.setattr(pipe.vae, "decode", lambda z, return_dict=False: (z,))
+    ref_img = PIL.Image.new("RGB", (32, 32), color=(128, 64, 32))
+    drv_vid = [PIL.Image.new("RGB", (32, 32), color=(i * 20, 40, 80)) for i in range(5)]
+
+    def _run(guidance_scale: float, extra_args: dict | None = None) -> torch.Tensor:
+        req = OmniDiffusionRequest(
+            request_id="req-slg",
+            prompt={
+                "prompt": "same",
+                "negative_prompt": "same",
+                "multi_modal_data": {"image": ref_img, "video": drv_vid},
+            },
+            sampling_params=OmniDiffusionSamplingParams(
+                height=32,
+                width=32,
+                num_frames=5,
+                num_inference_steps=2,
+                guidance_scale=guidance_scale,
+                seed=42,
+                extra_args=extra_args or {},
+            ),
+        )
+        out = pipe.forward(req)
+        assert isinstance(out, DiffusionOutput)
+        assert isinstance(out.output, torch.Tensor)
+        return out.output
+
+    out_no_cfg = _run(guidance_scale=1.0)
+    out_cfg_slg = _run(guidance_scale=3.0)
+    out_cfg_disabled = _run(guidance_scale=3.0, extra_args={"slg_layer_idx": None})
+
+    assert not torch.allclose(out_no_cfg, out_cfg_slg)
+    torch.testing.assert_close(out_no_cfg, out_cfg_disabled)
+    assert pipe.transformer.slg_layer_idx == 1
+
+
+def test_pipeline_load_weights_delegates_to_transformer() -> None:
+    pipe = _make_fake_pipeline()
+    weight = torch.full_like(pipe.transformer.patch_embedding.weight, 0.25)
+    loaded = pipe.load_weights(
+        [
+            ("transformer.patch_embedding.weight", weight),
+            ("unused.weight", torch.ones(1)),
+        ]
+    )
+    assert loaded == {"transformer.patch_embedding.weight"}
+    torch.testing.assert_close(pipe.transformer.patch_embedding.weight, weight)

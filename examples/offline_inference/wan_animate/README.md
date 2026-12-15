@@ -22,7 +22,7 @@ python wan_animate.py \
   --output wan_animate_480p.mp4
 ```
 
-Measured on one RTX 4090 with the command above: 17.10 GB peak VRAM, 184 s end to end.
+Measured on one RTX 4090 using the same parameters via a single-clip `DiffusionRequestBatch` (rather than the `wan_animate.py` CLI directly): 17.10 GB peak VRAM, 184 s end to end.
 
 ## Key Arguments
 

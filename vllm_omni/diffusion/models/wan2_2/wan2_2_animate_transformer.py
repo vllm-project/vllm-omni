@@ -13,6 +13,7 @@ of ``Wan-AI/Wan2.2-Animate-2-14B-Diffusers`` (``IncontextAttentionBlock`` with
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
@@ -617,8 +618,16 @@ class WanAnimate2MLPProj(nn.Module):
         return self.proj(image_embeds)
 
 
+class _UnsetType:
+    pass
+
+
+_UNSET = _UnsetType()
+
+
 class WanAnimate2Transformer3DModel(nn.Module):
     _layerwise_offload_blocks_attrs: ClassVar[list[str]] = ["blocks"]
+    _MAX_CACHE_ENTRIES: ClassVar[int] = 16
 
     """Wan-Animate-2 DiT compatible with Wan-AI/Wan2.2-Animate-2-14B-Diffusers."""
 
@@ -645,7 +654,7 @@ class WanAnimate2Transformer3DModel(nn.Module):
         refer_offset_w: int = -1,
         refer_stride: int = 1,
         log_scale: float = 0.0,
-        slg_layer_idx: int = 9,
+        slg_layer_idx: int | None = 9,
     ) -> None:
         super().__init__()
         self.patch_size = tuple(patch_size)
@@ -700,8 +709,8 @@ class WanAnimate2Transformer3DModel(nn.Module):
         if use_img_emb:
             self.img_emb = WanAnimate2MLPProj(img_emb_dim, dim)
 
-        self._freqs_cache: dict[tuple[torch.device, int, int, int], torch.Tensor] = {}
-        self._block_mask_cache: dict[tuple[int, int, int, torch.device], Any] = {}
+        self._freqs_cache: OrderedDict[tuple[torch.device, int, int, int], torch.Tensor] = OrderedDict()
+        self._block_mask_cache: OrderedDict[tuple[int, int, int, torch.device], Any] = OrderedDict()
 
     def _get_freqs(
         self,
@@ -711,17 +720,22 @@ class WanAnimate2Transformer3DModel(nn.Module):
         offset_w: int = 0,
     ) -> torch.Tensor:
         key = (device, offset_t, offset_h, offset_w)
-        if key not in self._freqs_cache:
-            d = self.dim // self.num_heads
-            self._freqs_cache[key] = torch.cat(
-                [
-                    compute_rope_params(512, d - 4 * (d // 6), offset=offset_t, device=device),
-                    compute_rope_params(512, 2 * (d // 6), offset=offset_h, device=device),
-                    compute_rope_params(512, 2 * (d // 6), offset=offset_w, device=device),
-                ],
-                dim=1,
-            )
-        return self._freqs_cache[key]
+        if key in self._freqs_cache:
+            self._freqs_cache.move_to_end(key)
+            return self._freqs_cache[key]
+        d = self.dim // self.num_heads
+        freqs = torch.cat(
+            [
+                compute_rope_params(512, d - 4 * (d // 6), offset=offset_t, device=device),
+                compute_rope_params(512, 2 * (d // 6), offset=offset_h, device=device),
+                compute_rope_params(512, 2 * (d // 6), offset=offset_w, device=device),
+            ],
+            dim=1,
+        )
+        self._freqs_cache[key] = freqs
+        while len(self._freqs_cache) > self._MAX_CACHE_ENTRIES:
+            self._freqs_cache.popitem(last=False)
+        return freqs
 
     def _resolve_ref_offsets(self, grid_sizes: torch.Tensor) -> tuple[int, int, int]:
         offset_t = self.refer_offset_t if self.refer_offset_t >= 0 else int(grid_sizes[0][0].item())
@@ -733,37 +747,42 @@ class WanAnimate2Transformer3DModel(nn.Module):
         if not (_HAS_FLEX_ATTENTION and device.type == "cuda"):
             return None
         key = (origin_len, origin_area[0], origin_area[1], device)
-        if key not in self._block_mask_cache:
-            origin_latent_f = origin_len // 4 + 1
-            hw = (origin_area[0] * origin_area[1]) // 256
-            q_limit = (origin_latent_f + 1) * hw
-            k_limit = origin_latent_f * hw
-            q_total = math.ceil(q_limit / 128) * 128
-            k_extra = math.ceil(k_limit / 128) * 128
+        if key in self._block_mask_cache:
+            self._block_mask_cache.move_to_end(key)
+            return self._block_mask_cache[key]
+        origin_latent_f = origin_len // 4 + 1
+        hw = (origin_area[0] * origin_area[1]) // 256
+        q_limit = (origin_latent_f + 1) * hw
+        k_limit = origin_latent_f * hw
+        q_total = math.ceil(q_limit / 128) * 128
+        k_extra = math.ceil(k_limit / 128) * 128
 
-            def mask_mod(b, h, q_idx, kv_idx):
-                q_valid = q_idx < q_limit
-                is_base = kv_idx < q_limit
-                q_frame = q_idx // hw
-                is_first = kv_idx < q_total
-                kv_frame_1 = kv_idx // hw
-                kv_valid_1 = kv_idx < q_limit
-                rel_kv = kv_idx - q_total
-                kv_frame_2 = (rel_kv // hw) + 1
-                kv_valid_2 = rel_kv < k_limit
-                kv_frame = torch.where(is_first, kv_frame_1, kv_frame_2)
-                kv_valid = torch.where(is_first, kv_valid_1, kv_valid_2)
-                return q_valid & (is_base | ((q_frame == kv_frame) & kv_valid))
+        def mask_mod(b, h, q_idx, kv_idx):
+            q_valid = q_idx < q_limit
+            is_base = kv_idx < q_limit
+            q_frame = q_idx // hw
+            is_first = kv_idx < q_total
+            kv_frame_1 = kv_idx // hw
+            kv_valid_1 = kv_idx < q_limit
+            rel_kv = kv_idx - q_total
+            kv_frame_2 = (rel_kv // hw) + 1
+            kv_valid_2 = rel_kv < k_limit
+            kv_frame = torch.where(is_first, kv_frame_1, kv_frame_2)
+            kv_valid = torch.where(is_first, kv_valid_1, kv_valid_2)
+            return q_valid & (is_base | ((q_frame == kv_frame) & kv_valid))
 
-            self._block_mask_cache[key] = create_block_mask(
-                mask_mod,
-                B=None,
-                H=None,
-                Q_LEN=q_total,
-                KV_LEN=q_total + k_extra,
-                device=device,
-            )
-        return self._block_mask_cache[key]
+        block_mask = create_block_mask(
+            mask_mod,
+            B=None,
+            H=None,
+            Q_LEN=q_total,
+            KV_LEN=q_total + k_extra,
+            device=device,
+        )
+        self._block_mask_cache[key] = block_mask
+        while len(self._block_mask_cache) > self._MAX_CACHE_ENTRIES:
+            self._block_mask_cache.popitem(last=False)
+        return block_mask
 
     def _encode_context(self, context: torch.Tensor, clip_fea: torch.Tensor | None) -> torch.Tensor:
         ctx = self.text_embedding(context)
@@ -824,6 +843,7 @@ class WanAnimate2Transformer3DModel(nn.Module):
         clip_fea: torch.Tensor | None = None,
         is_uncondition: bool = False,
         reuse_workspace: bool = True,
+        slg_layer_idx: int | None | _UnsetType = _UNSET,
     ) -> torch.Tensor:
         """Denoise one step using cached driving-video KV."""
         if kv_cache.grid_sizes_ref is None:
@@ -845,8 +865,9 @@ class WanAnimate2Transformer3DModel(nn.Module):
         e0 = self.time_projection(e).unflatten(1, (6, self.dim))
         ctx = self._encode_context(context, clip_fea)
 
+        active_slg_layer_idx = self.slg_layer_idx if isinstance(slg_layer_idx, _UnsetType) else slg_layer_idx
         for idx, block in enumerate(self.blocks):
-            if is_uncondition and idx == self.slg_layer_idx:
+            if is_uncondition and active_slg_layer_idx is not None and idx == active_slg_layer_idx:
                 continue
             tokens = block(
                 tokens,
