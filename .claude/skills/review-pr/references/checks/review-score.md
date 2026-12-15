@@ -121,8 +121,8 @@ distinguish earlier omissions from new regressions, and withdraw incorrect
 advice. Do not downgrade a successful fix solely for following prior guidance.
 Compare like scales and disclose rubric changes across versions.
 
-Treat optional investigations as P3 with zero deduction. For every drop
-over three points, list each reduced dimension, the evidence and the
+Treat optional investigations as P3 with zero deduction. For every score
+decrease, list each reduced dimension, the evidence and the
 smallest action that would resolve the gap. Distinguish a scale change
 from an author action. When only optional advice remains and there is no
 independent gap, preserve the prior supported ratings.
