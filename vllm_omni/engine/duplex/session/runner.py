@@ -1998,9 +1998,13 @@ class DuplexSessionRunner:
             event["audio"] = audio
             event["format"] = fmt
             event["sample_rate_hz"] = sample_rate_hz
+            if self.plugin.input_audio_channels > 1:
+                event["channels"] = self.plugin.input_audio_channels
             if clock is not None and ack is not None and isinstance(sample_rate_hz, int | float):
                 clock.note_input_audio(
-                    ack, samples=helpers.pcm_sample_count(audio, fmt), sample_rate_hz=int(sample_rate_hz)
+                    ack,
+                    samples=helpers.pcm_sample_count(audio, fmt),
+                    sample_rate_hz=int(sample_rate_hz) * self.plugin.input_audio_channels,
                 )
             try:
                 detected = await self.control.run_turn_detection(event)
@@ -2068,7 +2072,7 @@ class DuplexSessionRunner:
                     clock.note_input_handled(
                         ack,
                         samples=helpers.pcm_sample_count(segment_audio, segment.get("format")),
-                        sample_rate_hz=int(segment_rate),
+                        sample_rate_hz=int(segment_rate) * self.plugin.input_audio_channels,
                     )
 
     async def _append_detected_audio(
@@ -2112,6 +2116,7 @@ class DuplexSessionRunner:
             payload["audio"] = audio
             payload["format"] = fmt
             payload["sample_rate_hz"] = sample_rate_hz
+            payload["channels"] = self.plugin.input_audio_channels
         if video_frames:
             payload["video_frames"] = video_frames
         payload["is_speech"] = (
@@ -2515,7 +2520,10 @@ class DuplexSessionRunner:
             byte_count = model_state.committed_audio_reserved_bytes
         else:
             byte_count = helpers.audio_payload_size_bytes(retained_committed_payload or payload)
-        return Fraction(byte_count // helpers.pcm_bytes_per_sample(payload.get("format")) * 1_000_000, int(sample_rate))
+        return Fraction(
+            byte_count // helpers.pcm_bytes_per_sample(payload.get("format")) * 1_000_000,
+            int(sample_rate) * self.plugin.input_audio_channels,
+        )
 
     def _fail_session_from_append(self, reason: str) -> None:
         """An append task died: mark the session closing now, close it out next."""

@@ -268,7 +268,7 @@ async def _run_streaming_text_input(
 
 
 @pytest.mark.advanced_model
-@hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
 @pytest.mark.parametrize("with_audio", [False, True], ids=["text", "text-and-speech"])
 def test_duplex_streaming_text_input(omni_server, tmp_path: Path, with_audio: bool) -> None:
@@ -478,7 +478,7 @@ def test_duplex_websocket_protocol_smoke(omni_server) -> None:
 
 
 @pytest.mark.advanced_model
-@hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
 def test_duplex_single_session_response_required(omni_server, tmp_path: Path) -> None:
     args = demo_args(
@@ -537,7 +537,7 @@ def test_duplex_audio_is_watermarked_and_counted(omni_server, online_client, tmp
 
 
 @pytest.mark.advanced_model
-@hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
 def test_duplex_single_session_video_input(omni_server, tmp_path: Path) -> None:
     """Audio plus a 1 fps camera track, the omni-duplex video contract.
@@ -723,7 +723,7 @@ async def _run_video_only_then_audio(
 
 
 @pytest.mark.advanced_model
-@hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
 def test_duplex_video_only_units_then_audio_input(omni_server, tmp_path: Path) -> None:
     """Frame-only VISION units, then the speech turn the audio duplex test uses.
@@ -752,7 +752,7 @@ def test_duplex_video_only_units_then_audio_input(omni_server, tmp_path: Path) -
 
 
 @pytest.mark.advanced_model
-@hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
 @pytest.mark.parametrize(
     ("locale", "text"),
@@ -783,7 +783,7 @@ def test_duplex_seeded_text_to_audio(omni_server, locale: str, text: str) -> Non
 
 
 @pytest.mark.advanced_model
-@hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
 def test_duplex_seeded_text_to_audio_uses_model_default_reference_audio(omni_server) -> None:
     """Audio-output sessions can use the prompt bundled with the model."""
@@ -802,7 +802,7 @@ def test_duplex_seeded_text_to_audio_uses_model_default_reference_audio(omni_ser
 
 
 @pytest.mark.advanced_model
-@hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
 def test_duplex_seeded_text_to_text_needs_no_reference_voice(omni_server) -> None:
     """Text-only sessions do not need to load or send a reference voice.
@@ -827,7 +827,7 @@ def test_duplex_seeded_text_to_text_needs_no_reference_voice(omni_server) -> Non
 
 
 @pytest.mark.advanced_model
-@hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
 def test_duplex_seeded_text_to_long_audio_output(omni_server) -> None:
     """A longer answer, so Code2Wav runs across many frames rather than one.
@@ -855,7 +855,7 @@ def test_duplex_seeded_text_to_long_audio_output(omni_server) -> None:
 
 
 @pytest.mark.advanced_model
-@hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
 def test_duplex_seeded_long_form_generation(omni_server) -> None:
     """Long-form Chinese generation, replacing the deleted long-form case."""
@@ -876,7 +876,7 @@ def test_duplex_seeded_long_form_generation(omni_server) -> None:
 
 
 @pytest.mark.advanced_model
-@hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
 def test_duplex_sequential_sessions_are_independent(omni_server) -> None:
     """A second session must answer its own prompt, not replay the first one.
@@ -913,7 +913,7 @@ def test_duplex_sequential_sessions_are_independent(omni_server) -> None:
 
 
 @pytest.mark.advanced_model
-@hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
 def test_duplex_text_only_response_create_is_rejected(omni_server) -> None:
     """A duplex session generates from audio: a text-only prompt is refused, not ignored.
@@ -943,7 +943,7 @@ def test_duplex_text_only_response_create_is_rejected(omni_server) -> None:
 
 
 @pytest.mark.advanced_model
-@hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
 def test_duplex_single_session_still_image_input(omni_server, tmp_path: Path) -> None:
     """A spoken turn with one still image attached.
