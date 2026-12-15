@@ -179,7 +179,8 @@ class NativeFrameV5Serializer:
         # triplets; old processors require the surrounding markers.
         from vllm.model_executor.models.qwen3_vl import Qwen3VLMultiModalProcessor
 
-        bare = Qwen3VLMultiModalProcessor._expands_only_video_token(self.processor)
+        expansion = Qwen3VLMultiModalProcessor._expands_only_video_token
+        bare = expansion(self.processor) if callable(expansion) else expansion
         placeholder = "<|video_pad|>" if bare else "<|vision_start|><|video_pad|><|vision_end|>"
         prompt = dict(
             prompt_token_ids=list(prefix) + self.encode("<|im_start|>user\n" + placeholder) + suffix,
