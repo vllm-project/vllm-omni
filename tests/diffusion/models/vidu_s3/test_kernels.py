@@ -15,6 +15,12 @@ _ASCEND = pytest.param("npu", marks=hardware_marks(res={"npu": "A2"}, num_cards=
 _CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1))
 # SM90 CUTLASS INT8 and SM89+ FP8 kernels have no ROCm implementation.
 _NVIDIA_CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1))
+_TRITON_FLAG = "VLLM_OMNI_VIDU_S3_TRITON_MATMUL"
+_ascend_devices = pytest.mark.parametrize(
+    "device",
+    [_ASCEND, pytest.param("npu", marks=hardware_marks(res={"npu": "A5"}, num_cards=1))],
+    indirect=True,
+)
 _shared_devices = pytest.mark.parametrize("device", [_ASCEND, _CUDA], indirect=True)
 
 
@@ -49,20 +55,15 @@ def test_vidu_int8_group_scales(device: torch.device, rows: int, groups: int, gr
     torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.008)
 
 
-@pytest.mark.parametrize(
-    "device",
-    [_ASCEND, pytest.param("npu", marks=hardware_marks(res={"npu": "A5"}, num_cards=1))],
-    indirect=True,
-)
+@_ascend_devices
 def test_vidu_npu_triton_int8_mlp(device: torch.device, monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+    import torch_npu
+
     from vllm_omni.diffusion.models.vidu_s3.layers import GatedMLP
-    from vllm_omni.diffusion.models.vidu_s3.utils import use_npu_triton_int8
     from vllm_omni.platforms.npu.models import vidu_s3
 
-    flag = "VLLM_OMNI_VIDU_S3_TRITON_MATMUL"
-    monkeypatch.delenv(flag, raising=False)
-    assert not use_npu_triton_int8(device, 64)
+    monkeypatch.delenv(_TRITON_FLAG, raising=False)
+    assert not vidu_s3.use_npu_triton_int8(device, 64)
     generator = torch.Generator().manual_seed(42)
     mlp = GatedMLP(384, 192, quantized=True)
     for layer in (mlp.linear_fc1, mlp.linear_fc2):
@@ -71,20 +72,16 @@ def test_vidu_npu_triton_int8_mlp(device: torch.device, monkeypatch: pytest.Monk
     mlp.to(device)
     x = torch.randn(1, 17, 384, dtype=torch.bfloat16, generator=generator).to(device)
     expected = mlp(x)
-    monkeypatch.setenv(flag, "1")
-    if not use_npu_triton_int8(device, 64):
+    monkeypatch.setenv(_TRITON_FLAG, "1")
+    if not vidu_s3.use_npu_triton_int8(device, 64):
         pytest.skip("Requires Triton-Ascend on 910B or 950")
-    assert not use_npu_triton_int8(device, 32)
+    assert not vidu_s3.use_npu_triton_int8(device, 32)
     with (
-        patch.object(vidu_s3, "groupwise_int8_linear", side_effect=AssertionError("unexpected fallback")),
-        patch.object(gemm, "_quantize_rows", wraps=gemm._quantize_rows) as quantize,
-        patch.object(gemm, "_swiglu_quantize_rows", wraps=gemm._swiglu_quantize_rows) as swiglu,
-        patch.object(gemm, "_int8_matmul", wraps=gemm._int8_matmul) as matmul,
+        patch.object(torch_npu, "npu_quant_matmul", side_effect=AssertionError("unexpected tiled fallback")),
+        patch.object(vidu_s3, "_quantize_int8", wraps=vidu_s3._quantize_int8) as quantize,
     ):
         actual = mlp(x)
-    quantize.assert_called_once()
-    swiglu.assert_called_once()
-    assert matmul.call_count == 2
+    assert quantize.call_count == 2
     torch.testing.assert_close(actual.cpu(), expected.cpu(), atol=0.02, rtol=0.008)
     assert mlp(x[:, :0]).shape == (1, 0, 384)
 
@@ -102,9 +99,17 @@ def test_vidu_attention_noncausal(device: torch.device) -> None:
     torch.testing.assert_close(actual, expected, atol=0.005, rtol=0.02)
 
 
-@pytest.mark.parametrize("device", [_ASCEND], indirect=True)
-def test_vidu_int8_rounds_values_next_to_half_integer(device: torch.device) -> None:
+@_ascend_devices
+@pytest.mark.parametrize("enabled", [False, True], ids=["tiled", "triton"])
+def test_vidu_int8_rounds_values_next_to_half_integer(
+    device: torch.device, monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear
+    from vllm_omni.platforms.npu.models.vidu_s3 import use_npu_triton_int8
+
+    monkeypatch.setenv(_TRITON_FLAG, "1" if enabled else "0")
+    if enabled and not use_npu_triton_int8(device, 128):
+        pytest.skip("Requires Triton-Ascend on 910B or 950")
 
     x = torch.zeros(1, 128, dtype=torch.bfloat16)
     x[0, :3] = torch.tensor([2.328125, 1.1640625, -1.1640625])

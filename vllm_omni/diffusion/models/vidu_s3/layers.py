@@ -14,7 +14,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from .kernels.gemm import expand_w4a8_weight, int8_weight_linear, w4a8_linear
-from .utils import ascend_fast_mode, is_gpu_tensor, use_npu_triton_int8
+from .utils import ascend_fast_mode, is_gpu_tensor
 
 if TYPE_CHECKING:
     from .kernels.moe_gemm import ExpertRouting
@@ -153,16 +153,15 @@ class GatedMLP(nn.Module):
             and self.linear_fc2.bias is None
             and self.linear_fc2._native_weight_scale is None
             and self.linear_fc2._fp8_weight_t is None
-            and (is_gpu_tensor(projected) or use_npu_triton_int8(projected.device, self.linear_fc2.group_size))
+            and is_gpu_tensor(projected)
         ):
             from .kernels.gemm import swiglu_int8_linear
 
-            npu_tp = projected.device.type == "npu" and self.tp_group is not None
             result = swiglu_int8_linear(
                 projected,
                 self.linear_fc2.weight,
                 self.linear_fc2.weight_scale,
-                output_dtype=torch.float32 if npu_tp else x.dtype,
+                output_dtype=x.dtype,
                 cast_intermediate=True,
                 use_sm90=self.linear_fc2._use_sm90_int8,
                 autotune=self.linear_fc2.autotune_int8,
@@ -170,8 +169,6 @@ class GatedMLP(nn.Module):
             if self.tp_group is not None:
                 import torch.distributed as dist
 
-                if npu_tp:
-                    result = result.to(x.dtype)
                 dist.all_reduce(result, group=self.tp_group)
             return result
         elif is_gpu_tensor(projected):

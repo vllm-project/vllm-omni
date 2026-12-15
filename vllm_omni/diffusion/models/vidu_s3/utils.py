@@ -73,23 +73,6 @@ def ascend_fast_mode(device: torch.device) -> bool:
     return device.type == "npu" and _ASCEND_AVATAR_ACCELERATION.get()
 
 
-def use_npu_triton_int8(device: torch.device, group_size: int) -> bool:
-    """Select the optional Ascend backend for dense groupwise projections."""
-    if device.type != "npu" or group_size not in (64, 128):
-        return False
-
-    from vllm.triton_utils import HAS_TRITON, triton
-
-    from vllm_omni.diffusion import envs
-
-    return (
-        envs.VLLM_OMNI_VIDU_S3_TRITON_MATMUL
-        and HAS_TRITON
-        and "ascend" in triton.backends.backends
-        and torch.npu.get_device_name(device).startswith(("Ascend910B", "Ascend950"))
-    )
-
-
 def is_gpu_device(device: torch.device) -> bool:
     """Return True for supported Triton GPU accelerator devices (CUDA/ROCm and MUSA)."""
     return device.type in _GPU_DEVICE_TYPES
