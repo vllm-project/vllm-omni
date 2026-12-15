@@ -414,7 +414,7 @@ def test_shared_pools_are_isolated_by_encoder_and_replay_stream():
         torch.testing.assert_close(actual, expected)
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("gc_enabled", [True, False])
 @torch.inference_mode()
