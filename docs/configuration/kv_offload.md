@@ -128,18 +128,20 @@ Thinker prefix caching is disabled, so the two caches do not cooperate. The
 [design document](../design/feature/mooncake_kv_hs_cache.md) describes the
 request lifecycle and the deferred two-level mode.
 
-The adapter targets vLLM `0.33.0` at source revision
+The original adapter integration used vLLM `0.33.0` at source revision
 `4ba787ec9959e566d3b587a796dff07673324da5` and Mooncake `0.3.12.post1`.
-Its metadata and worker lookup integration must be rechecked before upgrading
-vLLM. CPU regression tests and native host-memory Store tests do not validate
-GPU transfers or the complete serving pipeline.
+This source checkout requires vLLM `0.34.0`; use the matching runtime from the
+[installation guide](../getting_started/installation/README.md). Revalidate the
+metadata and worker lookup integration when upgrading vLLM. CPU regression tests
+and native host-memory Store tests do not validate GPU transfers or the complete
+serving pipeline.
 
 ### Configuration
 
-Use an explicit Qwen3-Omni MRv2 deployment with CUDA and an unquantized
-Thinker at TP=1: `qwen3_omni_moe_mrv2.yaml` for turn serving or
-`qwen3_omni_duplex_mrv2.yaml` for duplex sessions. The V1 duplex profile,
-`qwen3_omni_duplex.yaml`, is not supported. Runtime quantization is rejected
+Use a Qwen3-Omni V2 deployment with CUDA and an unquantized
+Thinker at TP=1: `qwen3_omni_moe.yaml` for turn serving or
+`qwen3_omni_duplex.yaml` for duplex sessions. Both use the default V2 runner.
+Runtime quantization is rejected
 to prevent incompatible effective models from sharing cached KV and hidden
 states. Keep the deployment's normal async-chunk handoff and downstream stage
 settings. Set this on the Thinker stage:
@@ -147,7 +149,6 @@ settings. Set this on the Thinker stage:
 ```yaml
 stages:
   - stage_id: 0
-    model_runner: v2
     enable_prefix_caching: false
     omni_kv_config:
       kv_store_config:

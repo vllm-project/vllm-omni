@@ -38,6 +38,7 @@ from vllm_omni.model_executor.models.personaplex.duplex.plugin import (
     PersonaPlexSessionState,
 )
 from vllm_omni.model_executor.models.personaplex.pipeline import PERSONAPLEX_PIPELINE
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -108,18 +109,15 @@ def test_personaplex_deploy_is_duplex_and_propagates_capacity_to_all_model_stage
     assert "personaplex_codec_max_sessions" not in deploy.connectors["connector_of_shared_memory"]["extra"]
 
 
-def test_the_duplex_mrv2_deploy_carries_valid_stage0_perf_switches() -> None:
+def test_personaplex_cuda_deploy_uses_valid_config_parameters(monkeypatch) -> None:
     import inspect
 
-    stages = merge_pipeline_deploy(
-        PERSONAPLEX_PIPELINE, load_deploy_config(DEPLOY_PATH.with_name("personaplex_duplex_mrv2.yaml"))
-    )
-    overrides = stages[0].yaml_engine_args["hf_overrides"]
-
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
     # PersonaPlexConfig takes **kwargs, so a misspelled switch would be ignored silently.
-    assert set(overrides) <= set(inspect.signature(PersonaPlexConfig.__init__).parameters)
-    assert overrides["mimi_cuda_graphs"] is True
-    assert overrides["depformer_cuda_graphs"] is True
+    parameters = inspect.signature(PersonaPlexConfig.__init__).parameters.keys()
+    stages = merge_pipeline_deploy(PERSONAPLEX_PIPELINE, load_deploy_config(DEPLOY_PATH))
+    for stage in stages:
+        assert stage.yaml_engine_args["hf_overrides"].keys() <= parameters
 
 
 def test_personaplex_deploy_enables_mimi_cuda_graphs_on_both_stage_configs(tmp_path: Path) -> None:
@@ -152,21 +150,17 @@ def test_personaplex_deploy_enables_mimi_cuda_graphs_on_both_stage_configs(tmp_p
         assert resolve(model_arch, None).mimi_cuda_graphs is False
 
 
-@pytest.mark.parametrize("deploy", ["personaplex.yaml", "personaplex_duplex_mrv2.yaml"])
-def test_personaplex_deploy_serves_calls_past_the_sliding_window(tmp_path: Path, deploy: str) -> None:
-    """Stage 0's context and the temporal RoPE table both reach an hour of
-    80 ms frames, past the 3000-frame window Helium attends to. The MRv2
-    profile inherits that context but replaces hf_overrides, so it has to
-    restate the table."""
+def test_personaplex_deploy_config_keeps_context_past_the_sliding_window(tmp_path: Path) -> None:
+    """The default configures an hour of 80 ms frames, past Helium's 3000-frame window."""
     (tmp_path / "config.json").write_text("{}")
-    deploy_config = load_deploy_config(DEPLOY_PATH.with_name(deploy))
-    stage0 = merge_pipeline_deploy(PERSONAPLEX_PIPELINE, deploy_config)[0].yaml_engine_args
+    deploy_config = load_deploy_config(DEPLOY_PATH)
+    stage0 = deploy_config.stages[0]
 
     model_config = OmniEngineArgs(
         model=str(tmp_path),
-        model_arch=stage0["model_arch"],
-        hf_overrides=dict(stage0["hf_overrides"]),
-        max_model_len=stage0["max_model_len"],
+        model_arch=PERSONAPLEX_PIPELINE.stages[0].model_arch or PERSONAPLEX_PIPELINE.model_arch,
+        hf_overrides=dict(stage0.engine_extras["hf_overrides"]),
+        max_model_len=stage0.max_model_len,
         skip_tokenizer_init=True,
         trust_remote_code=True,
     ).create_model_config()

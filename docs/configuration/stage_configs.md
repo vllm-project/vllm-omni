@@ -37,6 +37,7 @@ Common `StagePipelineConfig` fields include:
 | `final_output` / `final_output_type` | Whether the stage produces a user-visible output and its modality. |
 | `owns_tokenizer` | Whether this stage owns the pipeline tokenizer. |
 | `model_arch`, `hf_config_name` | Stage-specific model architecture and nested HF config selector. |
+| `scheduler_window_policy` | Optional dotted class path implementing `SchedulerWindowPolicy`. The scheduler creates one instance for this stage to handle window admission, appends and request lifecycle events. Defaults to `None`; the MiniCPM-o duplex Thinker stage supplies a policy. |
 | `engine_output_type` | Canonical runtime output type: `text`, `image`, `audio`, `latent`, or `token_ids`. |
 | `custom_process_input_func` | Processor applied to this stage's incoming payload. |
 | `custom_process_next_stage_input_func` | Processor used for full-payload handoff to the next stage. |
@@ -105,7 +106,7 @@ The new deploy schema lives under `vllm_omni/deploy/` and is paired with a froze
 | `connectors` | dict | optional | `null` | Named connector specs (`{name, extra}`). Referenced by each stage's `input_connectors` / `output_connectors`. See [Connector schema](#connector-schema). |
 | `edges` | list | optional | `null` | Explicit edge list for the KV transfer graph. Auto-derived from stage inputs if omitted. |
 | `stages` | list | optional | `[]` | Per-stage runtime overrides matched by `stage_id`. Pipeline stages are still created from `PipelineConfig` when this list is empty. |
-| `platforms` | dict | optional | `null` | Keyed by platform (`cuda`, `npu`, `rocm`, `xpu`, etc.). Per-platform `stages:` and named `connectors:` overrides are applied on top of the shared defaults. |
+| `platforms` | dict | optional | `null` | Keyed by platform (`cuda`, `npu`, `rocm`, `xpu`, etc.). Each platform may provide `stages:` overrides, and named `connectors:` overrides deep-merged into the shared defaults. A platform stage can supply `additional_config_defaults` for missing settings. Explicit stage `additional_config` values take precedence over these defaults, and explicit platform-stage values have highest priority. An explicit empty platform-stage `additional_config: {}` clears the inherited settings. A platform stage can also supply `hf_overrides_defaults`. It supplies the entire HF overrides map only when neither the shared stage nor the platform stage defines `hf_overrides`. An explicit platform map takes precedence over a shared one, including when either map is empty. |
 | `pipeline` | str | optional | `null` | Override the auto-detected pipeline registry key (used for structural variants like `qwen2_5_omni_thinker_only` / `qwen3_omni_moe_thinker_only`). |
 | `trust_remote_code` | bool \| null | optional | `null` | **Pipeline-wide.** Trust HF remote code on model load; applies to every stage when specified. |
 | `distributed_executor_backend` | str \| null | optional | `null` | **Pipeline-wide.** Distributed executor backend forwarded to vLLM (`"mp"`, `"ray"`, `"external_launcher"`). If omitted, vLLM auto-selects backend from runtime topology. |
@@ -117,6 +118,12 @@ The new deploy schema lives under `vllm_omni/deploy/` and is paired with a froze
 | `pipeline_parallel_size` | int \| null | optional | `null` | **Pipeline-wide.** PP degree for every stage. |
 | `custom_voice_dir` | str \| null | optional | `null` | **Pipeline-wide.** Directory containing custom voice profiles for supported TTS models. |
 | `weight_transfer_config` | dict \| null | optional | `null` | **Pipeline-wide.** Weight transfer configuration for RL training. Enables dynamic model weight updates without engine restart. See [Weight Transfer](../user_guide/weight_transfer.md). |
+
+Within a platform stage, a child can clear inherited `hf_overrides` or
+`additional_config` with `{}`, whether the parent or child writes the option
+directly on the stage or under `engine_extras`. If one stage entry uses both
+forms, the direct HF map wins. For scheduler settings, the direct form wins
+on overlapping keys and an empty direct map clears all settings.
 
 ### Duplex replica placement
 
@@ -163,8 +170,17 @@ Placement selects an eligible group by its highest reserved-to-capacity ratio,
 then its total reserved count, with round-robin tie-breaking. Sessions keep
 their group across turns, cancellation, epochs and reconnects. Idle sessions
 hold their slots, and closing sessions release them after cleanup completes.
-When no group has capacity, opening a session fails with the retryable
-`resource_exhausted` error containing `replica_capacity_exhausted`.
+When a complete group is live and the frontend reaches its session limit, up
+to one open per closing session can wait up to 15 seconds for a slot. The
+server returns retryable `resource_exhausted` if no waiting position is
+available or the frontend is still full when the wait ends. It also returns
+this error if complete groups are live but none has enough replica capacity
+to admit the session.
+
+If replica failures leave this frontend with no complete group, opening a
+session returns `replica_unavailable`. A frontend that starts in this state
+logs a warning and skips duplex warmup. With multiple frontends, the client
+can reconnect to try another frontend.
 
 `least_sessions` supports replicas attached through distributed runtimes,
 including multiple runtimes serving the same stage across hosts. Declare the
@@ -308,21 +324,58 @@ their CPU lists and EngineCore retains its wider NUMA-node binding. Choose
 CPU sets away from competing workloads; affinity does not reserve CPUs
 exclusively.
 
-### Stage-level runner selection
+### Model Runner V2
 
-`model_runner: v1` or `v2` at the deploy level sets the default runner.
-A `model_runner` on an individual stage overrides that default, allowing
-one stage to migrate or roll back independently. This does not change
-`PipelineConfig` topology, input adapters, or the connector payload contract.
-An omitted stage override preserves the deploy-level selection.
+Every autoregressive and generation stage uses Model Runner V2. Diffusion stages
+use their own runner. Existing custom deploy files can omit `model_runner` at
+every level. Older pins are ignored, including in stage and platform overrides.
+When migrating a launch command or custom overlay that names a retired deployment
+file, update `--deploy-config` or `base_config` to the current filename.
+Relative `base_config` paths are resolved from the overlay's directory.
+
+Platform overrides still tune placement, memory, graphs and connectors. The same
+V2 startup path applies to Qwen3-Omni duplex on NPU and PersonaPlex on non-CUDA
+platforms. Model and hardware support still depends on the worker implementation.
+
+YuE2's `yue2.yaml` uses the shared V2 AR runner with a model-owned sampler and
+model-state lifecycle hooks. The sampler preserves phase-specific sampling and
+paired CFG; the hooks release AR slots while NAR/VAE jobs complete and deliver audio by
+request ID. Automatic ABC transitions reset the same request's phase state.
+The profile requires one GPU, synchronous scheduling, and disabled prefix
+caching and external KV transfer. See the [YuE2 recipe](gh-file:recipes/m-a-p/YuE2-3B.md).
+
+The default Drama 3 / Fish-Omni profile resolves both the AR and DAC stages
+to Model Runner V2. End-to-end speech generation on this profile is unvalidated.
+Its retired serving E2E tests covered speech generation, voice cloning,
+streaming, concurrency and request validation. Retained Fish AR component tests
+are not complete V2 serving replacements.
+
+The LFM3-Omni and LFM3-Audio serving E2E tests run in the CUDA Merge matrix.
+Drama jobs are removed from CUDA Weekly and AMD CI. The Merge matrix also
+excludes VibeVoice, whose offline decoder depends on V1 post-sampling hooks.
+These exclusions do not count as passing V2 model tests.
+
+Retiring V1 dispatch also reduces the following Weekly CI coverage:
+
+| Retired selection | Retained V2 CI selection | Remaining coverage limit |
+| --- | --- | --- |
+| Audex offline TTS, S2T and TTA on CUDA L4 and AMD MI325 | H100 selects Audex offline S2S and online TTA/TTS. | No effective V2 CI owner is established for the three offline files. Their L4/MI325 markers exclude them from the H100 aggregate. |
+| CUDA L4 Higgs V2/V3, IndexTTS2, and Ming/GLM online serving | AMD MI325 selects the corresponding offline/online files. H100 selects only the dedicated Higgs V3 full-response case. | These selections do not replace the retired L4 scenarios. |
+| CUDA L4 CosyVoice3 offline inference | AMD MI325 selects the same offline expansion file. H100 selects CosyVoice3 online expansion. | Online coverage and another hardware backend do not replace L4 offline coverage. |
+
+The existing Ming and GLM **offline L4** cases already use the default V2
+runner and remain selected. These are CI source selections, not new passing
+results or qualification of every model/platform combination. Retained test
+source or another backend's CI lane does not establish support for a retired
+workflow.
 
 MRv2 native downstream receivers accept turn-based requests. A pipeline that
-sets `supports_duplex_mrv2` also accepts duplex sessions on those stages.
-Qwen3-Omni and MiniCPM-o 4.5 set that flag. Resumable streaming input uses the
-V1 prompt-replacement path unless the pipeline implements the MRv2 equivalent.
-Selecting a runner does not add session capabilities the pipeline lacks.
-Platform fallbacks and stage overrides are validated after configuration
-resolution.
+sets `supports_duplex_mrv2` also accepts duplex sessions on those stages;
+Qwen3-Omni and MiniCPM-o 4.5 set that flag. Resumable streaming input without
+a model-owned V2 implementation is unsupported. Pipeline parallelism and
+prefill context parallelism greater than one remain unsupported by the Omni
+V2 runner. These are source-defined limits, not a claim that model or hardware
+validation has passed.
 
 ### Stage fields
 
@@ -391,20 +444,20 @@ Each entry under `stages:` accepts any `StageDeployConfig` field directly (no ne
 | ------- | ------ | ---------- | --------- | ------------- |
 | `stage_id` | int | required | — | Stage identity; matched against `PipelineConfig.stages[*].stage_id`. |
 | `max_num_seqs` | int \| null | optional | `null` | Max concurrent sequences per stage. |
-| `gpu_memory_utilization` | float \| null | optional | `null` | Per-stage total memory target; used for automatic KV-cache sizing. |
+| `gpu_memory_utilization` | float \| mapping \| null | optional | `null` | Per-stage total memory target for automatic KV-cache sizing. A mapping selects a budget by platform, with a fallback under `default`. |
 | `kv_cache_memory_bytes` | int \| null | optional | `null` | Explicit per-rank KV-cache budget in bytes; overrides automatic sizing. |
 | `tensor_parallel_size` | int \| null | optional | `null` | TP degree for this stage. |
 | `enforce_eager` | bool \| null | optional | `null` | Disable CUDA graphs. |
 | `max_num_batched_tokens` | int \| null | optional | `null` | Per-stage prefill/token budget; also contributes to the native maximum in-flight token limit. |
 | `max_model_len` | int \| null | optional | `null` | Per-sequence context or KV length; `-1` enables native cache-capacity auto-fitting, while values above the HF default auto-set `VLLM_ALLOW_LONG_MAX_MODEL_LEN=1`. |
 | `async_scheduling` | bool \| null | optional | `null` | Per-stage async scheduling toggle. |
-| `devices` | str \| null | optional | `null` | Device list assigned to this stage. The number of device ids must equal this stage's local world size (`tensor_parallel_size` × local data-parallel size × `pipeline_parallel_size`, or `num_replicas` × that product for a replica pool); a mismatch fails early — see the note below. |
+| `devices` | str \| dict \| null | optional | `null` | Device list assigned to this stage. The number of device ids must equal this stage's local world size (`tensor_parallel_size` × local data-parallel size × `pipeline_parallel_size`, or `num_replicas` × that product for a replica pool); a mismatch fails early — see the note below. |
 | `output_connectors` | dict \| null | optional | `null` | Keyed by `to_stage_<n>`; values are names registered under top-level `connectors:`. |
 | `input_connectors` | dict \| null | optional | `null` | Keyed by `from_stage_<n>`; values are names registered under top-level `connectors:`. |
 | `default_sampling_params` | dict \| null | optional | `null` | Baseline sampling params. Merged with pipeline `sampling_constraints`; scalar constraints win, while required `stop_token_ids` are appended and deduplicated. |
 | `engine_extras` | dict | optional | `{}` | Catch-all for engine fields not listed above; deep-merged across overlays and forwarded to the stage engine. |
 
-**Note:** a stage's `devices` count must equal its local world size (`tensor_parallel_size` × `data_parallel_size_local` × `pipeline_parallel_size`, falling back to global `data_parallel_size` when the local size is unset), or `num_replicas` × that product for a replica pool. A mismatch fails early and names the offending stage. A top-level `--tensor-parallel-size` is broadcast to every stage, so it can make a single-GPU stage violate this contract ([issue #5003](gh-issue:5003)); fix that case with `--stage-overrides` (set `tensor_parallel_size` and `devices` together per stage) or set TP only on the multi-GPU stage.
+**Note:** a stage's `devices` count must equal its local world size (`tensor_parallel_size` × `data_parallel_size_local` × `pipeline_parallel_size`, falling back to global `data_parallel_size` when the local size is unset), or `num_replicas` × that product for a replica pool. A mismatch fails early and names the offending stage. Use `--stage-overrides` or the stage's deploy entry to set `tensor_parallel_size` and `devices` together per stage.
 
 ### Connector schema
 
@@ -454,6 +507,22 @@ platform-specific value in a user overlay, use the same platform block.
 | `--stage-overrides JSON` | Per-stage JSON overrides, e.g. `'{"0":{"gpu_memory_utilization":0.5}}'`. Per-stage values always win over global flags. |
 | `--async-chunk` / `--no-async-chunk` | Flip the deploy YAML's `async_chunk:` bool. Unset (default) leaves the YAML value in force. |
 
+`--stage-overrides` logs a warning and ignores deploy-only fields such
+as `session_mode` and `connectors`. Set those fields in the deploy YAML.
+
+Stage-owned flags such as `--gpu-memory-utilization`, `--kv-cache-memory-bytes`,
+`--max-model-len`, and `--tensor-parallel-size` reject a flat value that would override
+multiple stages in `vllm serve --omni`. Use `--stage-overrides` or a
+deploy YAML to specify the value for each intended stage. A numeric
+`--stage-id` scopes these flags to the selected stage. Flat flags with a
+single eligible recipient and pipeline-wide flags such as `--dtype`
+continue to work.
+
+A nested `parallel_config` in `--stage-overrides` takes precedence for that
+stage. For example, `'{"1":{"parallel_config":{"tensor_parallel_size":1}}}'`
+sets stage 1's tensor parallel size and lets a flat `--tensor-parallel-size`
+apply to stage 0 in a two-stage pipeline.
+
 ### Stage-Based CLI Paradigm
 
 The stage-based CLI paradigm facilitates the execution of discrete pipeline stages within isolated processes:
@@ -463,7 +532,7 @@ The stage-based CLI paradigm facilitates the execution of discrete pipeline stag
 - **Worker Stages** operate without a distinct API server (i.e., using `--headless`), are assigned sequential `--stage-id` identifiers, and must reference the corresponding
   `--omni-master-address` and `--omni-master-port` parameters to successfully register with Stage 0.
 
-You may also explicitly pass `--stage-id none` to run only the API server and orchestrator if you want to run every stage as headless.
+You may also explicitly pass `--stage-id none` to run only the API server and orchestrator if you want to run every stage as headless, or pass `--stage-id N` with no `--omni-master-address` to start an API server that runs only stage N (for use in `/v1/run` calls only). See [Independent Stage Execution](../features/independent_stage_execution.md#one-server-per-stage).
 
 For migrated architectures, the system automatically resolves and loads the bundled deployment YAML. Consequently, the primary execution path
 does **not** necessitate the explicit definition of `--deploy-config`:
@@ -511,7 +580,7 @@ CUDA_VISIBLE_DEVICES=1 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
 From highest to lowest:
 
 1. Per-stage overrides (`--stage-overrides` JSON)
-2. Explicit global CLI flags (`--gpu-memory-utilization 0.85`, etc.)
+2. Explicit CLI flags for the pipeline or a single eligible stage
 3. Platform section (`platforms.npu.stages`, etc.) on top of the base `stages:`
 4. Overlay YAML (via `base_config:`) on top of the base YAML
 5. Parser defaults
@@ -556,7 +625,7 @@ Starting from the bundled `vllm_omni/deploy/qwen3_omni_moe.yaml`:
 async_chunk: true
 stages:
   - stage_id: 0
-    gpu_memory_utilization: 0.9
+    gpu_memory_utilization: {default: 0.9, cuda: 0.92}
     max_num_seqs: 32
   - stage_id: 1
     gpu_memory_utilization: 0.7
@@ -573,13 +642,12 @@ stages:
     gpu_memory_utilization: 0.5     # smaller GPU
 ```
 
-Launched with both an explicit global flag and a per-stage override:
+Launch with stage-specific overrides:
 
 ```bash
 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091 \
     --deploy-config my_overrides.yaml \
-    --max-model-len 16384 \
-    --stage-overrides '{"0": {"max_num_seqs": 8}}'
+    --stage-overrides '{"0": {"max_num_seqs": 8, "max_model_len": 16384}, "1": {"max_model_len": 16384}}'
 ```
 
 Within the stage-based CLI paradigm, equivalent configuration parameters can inherently be passed directly
@@ -597,13 +665,30 @@ Effective config per stage after the merge:
 
 | Stage | Field | Final value | Source |
 | ------- | ------- | ------------- | -------- |
-| 0 | `gpu_memory_utilization` | `0.9` | base YAML (overlay didn't touch stage 0) |
+| 0 | `gpu_memory_utilization` | `0.92` | base YAML on CUDA (overlay didn't touch stage 0) |
 | 0 | `max_num_seqs` | `8` | per-stage CLI (`--stage-overrides`) — wins over base `32` |
-| 0 | `max_model_len` | `16384` | global CLI |
+| 0 | `max_model_len` | `16384` | per-stage CLI |
 | 1 | `gpu_memory_utilization` | `0.5` | overlay YAML — wins over base `0.7` |
 | 1 | `max_num_seqs` | `16` | base YAML (overlay didn't touch this field) |
-| 1 | `max_model_len` | `16384` | global CLI |
+| 1 | `max_model_len` | `16384` | per-stage CLI |
 | 2 | (all defaults) | — | base YAML (no overrides apply) |
+
+The default CUDA deployment places the Thinker (0.92) and Code2Wav (0.06)
+on GPU 0. Budget for both stages when adjusting either fraction. The
+single-H200 profile sets its Thinker budget to `0.60`.
+
+Like memory fractions, stage `devices` and `compilation_config` can select
+platform defaults. A device map such as `{default: "1", cuda: "0"}` selects a
+device string. A compilation map such as
+`{default: null, cuda: {prefill_cudagraph_capture_token_sizes: [1, 2]}}`
+selects a complete compilation config. Both maps require a `default` key.
+A child stage's device string or ordinary compilation block replaces the
+corresponding map. Explicit platform overrides still win.
+
+A child stage can replace the inherited budget mapping with a scalar.
+An explicit `platforms.<platform>.stages` budget still takes precedence.
+If a mapping has neither a matching platform nor a `default` key, the engine
+chooses its normal default.
 
 Therefore, as a core part of vLLM-Omni, a model's pipeline and deployment configurations have several main functions:
 
@@ -635,53 +720,64 @@ vllm serve Qwen/Qwen2.5-Omni-7B --omni --port 8091 --deploy-config /path/to/depl
 !!! important
     We are actively iterating on the definition of deployment configurations, and we welcome feedback from users and developers.
 
-## Qwen3-TTS with Model Runner V2
+## Higgs-Audio V3 deployment
 
-Qwen3-TTS selects Model Runner V2 by default on CUDA and NPU. MRV2 remains
-experimental for this model; its scheduler and delivery paths are still being
-qualified. Set `model_runner: v1` in a copy of the deploy config
-to opt out; the `platforms:` sections of `qwen3_tts.yaml` keep V1 on XPU,
-ROCm and MUSA. On NPU, the V2 Talker uses `FULL_AND_PIECEWISE`; Code2Wav
-retains `PIECEWISE`. If opting out to V1 on NPU, set both `model_runner: v1`
-and stage 0 to `PIECEWISE` in the NPU platform section of the copied
-configuration. The NPU Talker rejects
-V1 with full decode graphs before loading weights; use `PIECEWISE`, `NONE` or
-eager execution for V1. Select one of these
-deployment profiles:
+The Higgs-Audio V3 Talker requires `async_scheduling: true`,
+`audio_async_payload` and `audio_async_prompt_mode`. Its six tuning switches
+are `audio_static_inputs`, `audio_slot_parameters`, `audio_direct_payload`,
+`audio_sample_graph_buckets`, `audio_async_state_indices` and `audio_fused_state`.
+Each defaults to enabled. Checkpoints and custom overrides using the former
+`audio_mrv2_*` names are still accepted.
+
+| Profile | Intended use |
+| --- | --- |
+| `higgs_multimodal_qwen3.yaml` | Default CUDA graph shape scaled to 16 sequences |
+| `higgs_multimodal_qwen3_h200.yaml` | Large-card tuning (64-sequence capacities, MPS) |
+
+The default CUDA connector uses 25-frame chunks, 8-frame left context, and an
+8-frame first chunk, matching the Stage-1 codec graph windows `[8, 33]`.
+Non-CUDA platform overrides retain eager execution, prefix caching and the
+previous connector geometry (25-frame context, 4-frame holdback, 1-frame first
+chunk). They keep async scheduling enabled and disable the six CUDA optimizations.
+NPU, XPU, ROCm and MUSA hardware validation remains separate.
+
+The `_high_throughput.yaml` and `_low_latency.yaml` names are retained for
+compatibility, but both files are V2 profiles on vLLM 0.34+. The former keeps
+the eager local MLP graph; the latter uses the external `FULL_DECODE_ONLY`
+graph. Use the default or H200 profile above.
+
+The V2 sampler supports `temperature`, `top_p`, `top_k` and `seed`. Non-neutral
+penalties, logprobs, min_tokens, min_p, allowed/bad token ids and logit_bias
+are rejected at startup when present in `default_sampling_params`, or before
+queue admission for individual requests. Remove unsupported parameters;
+there is no V1 fallback.
+
+## Qwen3-TTS deployment
+
+Qwen3-TTS selects Model Runner V2 by default on CUDA, ROCm, NPU and XPU. With
+vLLM 0.34+, V2 is the only supported model runner. MRV2 remains experimental for this model.
+ROCm keeps Code2Wav eager because its decoder convolutions are not safe inside
+the outer graph capture.
+On NPU, the V2 Talker uses `FULL_AND_PIECEWISE`; Code2Wav retains
+`PIECEWISE`. These settings do not establish hardware qualification.
+Select one of these deployment profiles:
 
 | Profile | Runner | Code2Wav graph batches | Intended use |
 | --- | --- | --- | --- |
-| `qwen3_tts.yaml` | V2 on CUDA/NPU; V1 on XPU/ROCm/MUSA | B1 | Shipped default; experimental |
-| `qwen3_tts_high_concurrency_mrv2.yaml` | V2 | B1, B2 | Opt-in throughput tuning |
-| `qwen3_tts_high_concurrency_mrv2_b4.yaml` | V2 | B1, B2, B3, B4 | Experimental throughput / buffered playback |
-| `qwen3_tts_high_concurrency_mrv2_single_gpu.yaml` | V2 | B1–B8 | Experimental two-stage deployment on one GPU, with MPS |
-| `qwen3_tts_high_concurrency.yaml` | V1 | Existing defaults | V1 high-concurrency control |
+| `qwen3_tts.yaml` | V2 | B1 | Shipped default; experimental |
+| `qwen3_tts_high_concurrency_b2.yaml` | V2 | B1, B2 | Opt-in throughput tuning |
+| `qwen3_tts_high_concurrency_b4.yaml` | V2 | B1, B2, B3, B4 | Experimental throughput / buffered playback |
+| `qwen3_tts_high_concurrency_single_gpu.yaml` | V2 | B1–B8 | Experimental two-stage deployment on one GPU, with MPS |
+| `qwen3_tts_high_concurrency.yaml` | V2 (default) | Existing defaults | Original high-concurrency tuning |
 | `qwen3_tts_fused_single_gpu.yaml` | V2 | N/A (in-Talker decoder) | Opt-in single-stage CUDA pipeline on one GPU |
 
-The former `qwen3_tts_mrv2.yaml` profile has been removed. Use
-`qwen3_tts.yaml` instead: their resolved settings were identical on CUDA,
-XPU, ROCm and MUSA. On NPU, the former profile selected V1 with `PIECEWISE`
-Talker graphs, while the default selects V2 with `FULL_AND_PIECEWISE`.
-To retain that NPU V1 behavior, use a custom overlay:
-
-```yaml
-# qwen3_tts_npu_v1.yaml; replace base_config with your installed file's path.
-base_config: /absolute/path/to/vllm_omni/deploy/qwen3_tts.yaml
-platforms:
-  npu:
-    model_runner: v1
-    stages:
-      - stage_id: 0
-        compilation_config:
-          cudagraph_mode: PIECEWISE
-```
-
-Relative `base_config` paths resolve from the overlay's directory.
+Use `qwen3_tts.yaml` for the default V2 deployment on CUDA, ROCm, NPU and XPU.
+The B2/B4 and single-GPU profiles retain their distinct tuning; they are not required to enable V2.
 
 ```bash
-# Use the overlay above to retain V1 on NPU.
+# Use the bundled V2 profile.
 vllm serve Qwen/Qwen3-TTS-12Hz-1.7B-Base --omni \
-  --deploy-config /path/to/qwen3_tts_npu_v1.yaml
+  --deploy-config vllm_omni/deploy/qwen3_tts.yaml
 ```
 
 The V2 profiles bound Talker prefill to 512 tokens per step and select the
@@ -689,8 +785,8 @@ Talker AR runner and the Code2Wav generation
 runner together. Native inter-stage delivery carries codec payloads directly;
 request-owned snapshots preserve buffers through asynchronous completion and
 CUDA graph reuse. Terminal completion waits for upstream stage metrics before
-releasing request state. Platform sections retain V1 on XPU, ROCm and MUSA;
-this change does not qualify MRV2 on those backends or enable other model families.
+releasing request state. Final-release XPU hardware qualification
+remains pending.
 Selecting V2 for a stage without `supports_native_mrv2_data_plane` emits a warning
 when pipeline and deployment settings are merged. That stage retains the legacy
 transport path; the warning does not establish support for that combination.
@@ -704,7 +800,10 @@ Its inputs are token IDs, embeddings, previous hidden states and per-row
 conditioning; it returns updated embeddings and prediction codes. Models may
 supply `mtp_sampling_params` and `get_mtp_seed(sampling_params)` for model-local explicit seeds, and declare
 `mtp_accepts_per_row_generators`, `mtp_accepts_req_infos`, or `mtp_sample_uniforms`
-(with `mtp_sample_steps` and `mtp_sample_vocab_size`) as needed. Qwen3-TTS retains
+(with `mtp_sample_steps` and `mtp_sample_vocab_size`) as needed. A model whose
+buffered noise must preserve eager per-step RNG call shapes can also declare
+`mtp_sample_uniforms_preserve_eager_stream`; graph-padding rows then use a
+constant and do not advance any generator. Qwen3-TTS retains
 its existing `talker_mtp` entry point for V1.
 
 ### Selecting one or two Qwen3-TTS stages
@@ -719,7 +818,7 @@ without a Code2Wav engine or stage connector.
 ```bash
 # Two stages on one GPU; the two-stage pipeline remains independently selectable.
 vllm serve Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice --omni \
-  --deploy-config vllm_omni/deploy/qwen3_tts_high_concurrency_mrv2_single_gpu.yaml
+  --deploy-config vllm_omni/deploy/qwen3_tts_high_concurrency_single_gpu.yaml
 
 # One stage on one GPU; no inter-stage transport or Code2Wav scheduling.
 vllm serve Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice --omni \
@@ -770,9 +869,9 @@ the shared worker does not select Qwen's context length or codebook layout.
 ### Qwen3-TTS first-frame delivery and rollback
 
 The standard `qwen3_tts.yaml`, `qwen3_tts_high_concurrency.yaml`
-and `qwen3_tts_high_concurrency_mrv2.yaml` profiles
+and `qwen3_tts_high_concurrency_b2.yaml` profiles
 enable the `talker_first_audio` connector option, as does the experimental
-two-stage `qwen3_tts_high_concurrency_mrv2_single_gpu.yaml` profile.
+two-stage `qwen3_tts_high_concurrency_single_gpu.yaml` profile.
 This changes the default CUDA MRV2 streaming path:
 residual prediction runs eagerly after the Talker sample, the Talker loads
 an additional first-frame decoder with its weights and CUDA graphs, and the
@@ -842,7 +941,7 @@ does not claim bitwise or quality equivalence.
 
 NVIDIA MPS lets colocated CUDA stage processes share GPU execution resources.
 It is disabled by default. The experimental
-`qwen3_tts_high_concurrency_mrv2_single_gpu.yaml` profile sets `cuda_mps: true`,
+`qwen3_tts_high_concurrency_single_gpu.yaml` profile sets `cuda_mps: true`,
 alongside cached residual prediction, fused sampling, time-major codec
 convolutions, first-frame delivery, and larger graph batches.
 
@@ -873,7 +972,7 @@ for that comparison; this switch only controls automatic MPS management.
 MPS does not reserve a GPU. Use only assigned GPUs, explicitly place stages on
 the intended GPU, and warm the complete pipeline before measuring performance.
 
-## MOSS-TTS Local 1.5 with Model Runner V2
+## MOSS-TTS Local 1.5 deployment
 
 `OpenMOSS-Team/MOSS-TTS-Local-Transformer-v1.5` uses one default deployment,
 `moss_tts_local.yaml`. Omitting `--deploy-config` selects the same file:
@@ -897,17 +996,15 @@ GPUs and services without MPS should provide deployment overrides for the
 capacities, capture sizes, KV budget and `platforms.cuda.cuda_mps`. The
 pipeline no longer changes configuration based on a GPU-memory or MPS probe.
 
-Other platforms use V1 in the same file; NPU keeps its codec graph override.
-On Ascend NPU, `moss_tts_local_npu_mrv2.yaml` is an opt-in profile that runs the
+On Ascend NPU, the default `moss_tts_local.yaml` runs the
 Talker (Stage0) and codec (Stage1) on MRV2. The Talker builds Ascend attention
-metadata, and the codec inherits the NPU streaming graph settings from
-`moss_tts_local.yaml`. The Stage0
+metadata, and the codec retains its NPU streaming graph settings. The Stage0
 first-frame direct decode is off on NPU because it needs CUDA-only kernels, so
 Stage1 delivers every chunk:
 
 ```bash
 vllm serve OpenMOSS-Team/MOSS-TTS-Local-Transformer-v1.5 --omni \
-  --deploy-config vllm_omni/deploy/moss_tts_local_npu_mrv2.yaml
+  --deploy-config vllm_omni/deploy/moss_tts_local.yaml
 ```
 
 The 2/3-NPU files retain their distinct multi-device topology. These changes
@@ -916,3 +1013,18 @@ stereo; benchmark raw PCM with `VLLM_OMNI_BENCH_AUDIO_SAMPLE_RATE=48000` and
 `VLLM_OMNI_BENCH_AUDIO_CHANNELS=2`. See the
 [MOSS recipe](gh-file:recipes/OpenMOSS/MOSS-TTS.md#local-15-unified-deployment-and-slot-attention)
 for the execution path and configuration overrides.
+
+## MiniMax-Music3 deployment
+
+`minimax_music3.yaml` and `minimax_music3_2gpu.yaml` inherit the vLLM 0.34+ MRV2
+default for both stages. The serving validation for these profiles used CUDA. The MRV2 model state passes the batch rows, counts and per-request
+arguments to the talker for CFG pairing, frame feedback and seeded sampling.
+Stage 0 uses `async_scheduling: false` so the two members of a CFG pair
+are sampled in the same engine step.
+
+Each window reaches stage 1 as its codes, 200 frames x 8 codebooks =
+1600 prompt tokens. A song's last window
+can be one frame longer: 201 frames, 1608 tokens. A window is never split, so
+in your own config keep stage 1's `max_num_batched_tokens` at least
+`max_num_seqs` x 1608 on MRV2. With less, a few requests take every step and
+the other streams wait.
