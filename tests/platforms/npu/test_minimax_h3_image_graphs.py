@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.models.minimax_h3 import image_vae
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_image import MiniMaxH3ImagePipeline
 from vllm_omni.platforms.npu.models import minimax_h3_image as adapter
 
@@ -25,6 +26,7 @@ class _VAE(torch.nn.Module):
         self.quant_conv = torch.nn.Linear(2, 2)
         self.encode_batches = []
         self.decode_batches = []
+        self._pack_decode_tiles = None
 
     def prepare_decoder_weights(self, dtype=torch.bfloat16):
         self.post_quant_conv.to(dtype)
@@ -224,6 +226,7 @@ def test_explicit_graphs_batch_decoder_and_fp16_encoder(graph_runtime):
     tiles = [torch.full((1, 2, 2), float(i)).as_subclass(_NpuTensor) for i in range(35)]
     decoded = model.vae._decode_tile.map(tiles)
     encoded = model.vae._encode_moments.map(tiles[:11])
+    assert model.vae._pack_decode_tiles is None
     assert model.vae.decode_batches == [32, 3]
     assert model.vae.encode_batches == [8, 3]
     assert len(decoded) == 35 and len(encoded) == 11
@@ -258,6 +261,83 @@ def test_explicit_streams_replace_default_decoder_batch(graph_runtime, monkeypat
     assert model.vae.decode_batches == [1, 1, 1]
     assert len(results) == 3 and all(torch.equal(result, tile * 2) for result, tile in zip(results, tiles))
     assert model.vae._encode_moments == original_encode
+
+
+@pytest.fixture
+def tile_replicas(graph_runtime, mocker):
+    npu, _ = graph_runtime
+    current = mocker.Mock()
+    npu.current_stream = lambda device: current
+    npu.stream = lambda stream: nullcontext()
+
+    def replica():
+        source = torch.empty(1, 2)
+        output = torch.empty_like(source)
+        graph = mocker.Mock()
+        graph.replay.side_effect = lambda: torch.mul(source, 2, out=output)
+        return graph, source, output, mocker.Mock()
+
+    replicas = [replica() for _ in range(8)]
+    mocker.patch.object(adapter._NPUTileGraphs, "_replicas", return_value=replicas)
+    model = _model()
+    adapter.apply_minimax_h3_image_graphs(model, _config(npu_vae_tile_streams=8))
+    return model.vae, replicas, current
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_multistream_decode_packs_request_owned_gather_slots(tile_replicas, monkeypatch, mocker, rank):
+    vae, replicas, current = tile_replicas
+    pack = mocker.spy(vae, "_pack_decode_tiles")
+    monkeypatch.setattr(image_vae, "_group_world", lambda group: (2, rank))
+    sent: list[torch.Tensor] = []
+
+    def gather(out, inp, group):
+        assert inp is pack.spy_return and inp.is_contiguous()
+        assert inp.shape == (221, 1, 2)
+        assert torch.equal(inp[: len(expected[rank::2])], expected[rank::2])
+        if rank == 1:
+            assert torch.count_nonzero(inp[-1]) == 0
+        for *_, stream in replicas:
+            stream.wait_stream.assert_called_with(current)
+            current.wait_stream.assert_any_call(stream)
+        sent.append(inp)
+        out[rank * 221 : (rank + 1) * 221].copy_(inp)
+        peer = expected[1 - rank :: 2]
+        start = (1 - rank) * 221
+        out[start : start + len(peer)].copy_(peer)
+
+    monkeypatch.setattr(image_vae.dist, "all_gather_into_tensor", gather)
+    for offset in (1, 1000):
+        values = torch.arange(882, dtype=torch.float32).view(441, 1, 2) + offset
+        expected = values * 2
+        tiles = list(values.as_subclass(_NpuTensor).unbind())
+        actual = image_vae._run_tiles(tiles, vae._decode_tile, object(), pack_tiles=vae._pack_decode_tiles)
+        assert torch.equal(torch.stack(actual), expected)
+    assert sent[0].data_ptr() != sent[1].data_ptr()
+    first = (torch.arange(882, dtype=torch.float32).view(441, 1, 2) + 1) * 2
+    assert torch.equal(sent[0][: len(first[rank::2])], first[rank::2])
+
+
+def test_multistream_decode_joins_writers_on_replay_failure(tile_replicas):
+    vae, replicas, current = tile_replicas
+    replicas[1][0].replay.side_effect = RuntimeError("replay failed")
+    tiles = [torch.ones(1, 2).as_subclass(_NpuTensor) for _ in range(8)]
+    with pytest.raises(RuntimeError, match="replay failed"):
+        vae._pack_decode_tiles(tiles, 8)
+    for *_, stream in replicas:
+        current.wait_stream.assert_any_call(stream)
+
+
+def test_multistream_decode_preserves_eager_fallback(graph_runtime, mocker):
+    model = _model()
+    adapter.apply_minimax_h3_image_graphs(model, _config(npu_vae_tile_streams=2))
+    replicas = mocker.patch.object(adapter._NPUTileGraphs, "_replicas", return_value=None)
+    tile = torch.ones(1, 2)
+    assert model.vae._pack_decode_tiles([tile], 1) is None
+    replicas.assert_not_called()
+    tiles = [tile.as_subclass(_NpuTensor)]
+    assert model.vae._pack_decode_tiles(tiles, 1) is None
+    assert torch.equal(model.vae._decode_tile.map(tiles)[0], tile * 2)
 
 
 def test_explicit_single_tile_batches_disable_default_batching(graph_runtime):
@@ -302,6 +382,7 @@ def test_defaults_preserve_native_encoder_and_single_tile_decoder(graph_runtime)
     adapter.apply_minimax_h3_image_graphs(model, _config())
     assert model.vae._encode_moments == original_encoder
     assert model.vae._decode_tile != original_decoder
+    assert model.vae._pack_decode_tiles is None
     assert not hasattr(model.vae._decode_tile, "map")
 
 
