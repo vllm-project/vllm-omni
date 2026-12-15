@@ -685,11 +685,10 @@ class _HookableRecordingEncoder(torch.nn.Module):
 
 
 def test_encode_text_triggers_sequential_offload_hook(monkeypatch):
-    from vllm_omni.diffusion.offloader import sequential_backend
+    from vllm_omni.diffusion.offloader import OffloadConfig, OffloadStrategy, sequential_backend
     from vllm_omni.diffusion.offloader.sequential_backend import (
+        ModelLevelOffloadBackend,
         SequentialOffloadHook,
-        apply_sequential_offload,
-        remove_sequential_offload,
     )
 
     pipe = h3i.MiniMaxH3ImagePipeline.__new__(h3i.MiniMaxH3ImagePipeline)
@@ -708,31 +707,45 @@ def test_encode_text_triggers_sequential_offload_hook(monkeypatch):
     monkeypatch.setattr(sequential_backend.current_omni_platform, "synchronize", lambda: None)
     monkeypatch.setattr(sequential_backend.current_omni_platform, "get_free_memory", lambda: 0)
 
-    apply_sequential_offload(
-        dit_modules=[pipe.transformer],
-        encoder_modules=[pipe.text_encoder],
+    backend = ModelLevelOffloadBackend(
+        config=OffloadConfig(strategy=OffloadStrategy.MODEL_LEVEL, pin_cpu_memory=False),
         device=torch.device("cpu"),
-        pin_memory=False,
     )
-    hook = pipe.text_encoder._hook_registry.get_hook(SequentialOffloadHook._HOOK_NAME)
-    assert hook is not None
-    orig_pre_forward = hook.pre_forward
+    backend.enable(pipe)
+    assert getattr(pipe, "_model_cpu_offload_modules", None) is None
+    assert pipe.text_encoder._hook_registry.get_hook(SequentialOffloadHook._HOOK_NAME) is not None
 
-    def _recording_pre_forward(module, *args, **kwargs):
-        pipe.text_encoder.calls.append("pre_forward")
-        return orig_pre_forward(module, *args, **kwargs)
+    events = pipe.text_encoder.calls
+    orig_to_cpu = SequentialOffloadHook._to_cpu
+    orig_to_gpu = SequentialOffloadHook._to_gpu
 
-    monkeypatch.setattr(hook, "pre_forward", _recording_pre_forward)
+    def _module_name(module: torch.nn.Module) -> str:
+        if module is pipe.transformer:
+            return "transformer"
+        if module is pipe.text_encoder:
+            return "text_encoder"
+        return type(module).__name__
+
+    def _recording_to_cpu(self, module: torch.nn.Module) -> None:
+        events.append(f"evict:{_module_name(module)}")
+        orig_to_cpu(self, module)
+
+    def _recording_to_gpu(self, module: torch.nn.Module) -> None:
+        events.append(f"load_to_device:{_module_name(module)}")
+        orig_to_gpu(self, module)
+
+    monkeypatch.setattr(SequentialOffloadHook, "_to_cpu", _recording_to_cpu)
+    monkeypatch.setattr(SequentialOffloadHook, "_to_gpu", _recording_to_gpu)
 
     hidden, _ = pipe._encode_text("a prompt", [])
     assert hidden.shape == (3, 4)
-    assert pipe.text_encoder.calls == ["pre_forward", "forward", "encode"]
+    assert events == ["evict:transformer", "load_to_device:text_encoder", "forward", "encode"]
 
-    remove_sequential_offload([pipe.transformer, pipe.text_encoder])
-    pipe.text_encoder.calls.clear()
+    backend.disable()
+    events.clear()
     hidden, _ = pipe._encode_text("a prompt", [])
     assert hidden.shape == (3, 4)
-    assert pipe.text_encoder.calls == ["load", "encode"]
+    assert events == ["load", "encode"]
 
 
 def test_reference_limit_matches_model_metadata():
