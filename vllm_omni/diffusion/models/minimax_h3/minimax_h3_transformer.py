@@ -1118,6 +1118,15 @@ class MiniMaxH3DiTModel(nn.Module):
             prefix="token_refiner",
             attention_component=attention_component,
         )
+        allow_laser_weight_fold = not (
+            conflicting_offload
+            or getattr(od_config, "host_weight_runtime_mode", "disabled") != "disabled"
+            or reference_isolation_enabled(od_config)
+            or getattr(od_config, "kv_offload_config", None) is not None
+            or getattr(self.parallel_config, "sequence_parallel_size", 1) > 1
+            or ulysses_degree > 1
+            or getattr(self.parallel_config, "ring_degree", 1) > 1
+        )
         self.blocks = nn.ModuleList(
             [
                 MiniMaxH3DiTBlock(
@@ -1127,6 +1136,7 @@ class MiniMaxH3DiTModel(nn.Module):
                     layer_index=i,
                     adaln_cache=self.adaln_cache,
                     attention_cls=attention_cls,
+                    allow_laser_weight_fold=allow_laser_weight_fold,
                     operation=AttentionOperation(
                         f"dit.{i}", i, "minimax_h3.dit", "self", component=attention_component
                     ),
