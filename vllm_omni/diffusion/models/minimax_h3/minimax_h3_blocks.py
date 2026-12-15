@@ -384,8 +384,8 @@ class MiniMaxH3Attention(nn.Module):
             or getattr(self, "sla_module", None) is not None
             or isinstance(self.qkv_proj, BaseLayerWithLoRA)
             or isinstance(self.out_proj, BaseLayerWithLoRA)
-            or type(getattr(self.qkv_proj, "quant_method", None)) is not UnquantizedLinearMethod
-            or type(getattr(self.out_proj, "quant_method", None)) is not UnquantizedLinearMethod
+            or not isinstance(getattr(self.qkv_proj, "quant_method", None), UnquantizedLinearMethod)
+            or not isinstance(getattr(self.out_proj, "quant_method", None), UnquantizedLinearMethod)
             or getattr(self.qkv_proj, "bias", None) is not None
             or getattr(self.out_proj, "bias", None) is not None
             or getattr(self.q_norm, "weight", None) is None
