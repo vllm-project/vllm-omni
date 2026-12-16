@@ -10,6 +10,7 @@ from vllm.logger import init_logger
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
 from vllm_omni.worker.omni_connector_model_runner_mixin import OmniConnectorModelRunnerMixin
 
 logger = init_logger(__name__)
@@ -71,34 +72,47 @@ class DiffusionStagePayloadMixin(OmniConnectorModelRunnerMixin):
         if not isinstance(prompt, dict):
             return
         handle = prompt.pop(self._STAGE_PAYLOAD_HANDLE_KEY, None)
+        if not isinstance(handle, dict):
+            handle = None
         expected_keys = tuple(getattr(self.od_config, "stage_input_payload_keys", ()) or ())
-        if not isinstance(handle, dict) and not expected_keys:
+        if handle is None and not expected_keys:
             return
-        from_stage, to_stage = self._kv_transfer_manager.recv_stages
-        if not isinstance(handle, dict) and (from_stage is None or to_stage is None):
-            raise RuntimeError(f"Stage {self.od_config.stage_id} expects a payload but has no incoming edge")
-        sender_info = getattr(req, "payload_sender_info", None) or getattr(req, "kv_sender_info", None)
-        if isinstance(sender_info, dict):
-            sender_stage = handle.get("from_stage", from_stage) if isinstance(handle, dict) else from_stage
-            sender_info = self._kv_transfer_manager._resolve_sender_info(sender_info, sender_stage)
-        payload = self.recv_stage_payload(
-            getattr(req, "external_req_id", None) or req.request_id,
-            str(from_stage),
-            str(to_stage),
-            sender_info=sender_info,
-            handle=handle if isinstance(handle, dict) else None,
-        )
-        additional = prompt.setdefault("additional_information", {})
-        if isinstance(payload, dict):
-            target_device = self._target_device or self.device
-            for name, value in payload.items():
-                if not expected_keys or name in expected_keys:
-                    additional[name] = _to_device(value, target_device)
-        required_keys = expected_keys or (handle.get("payload_keys", ()) if isinstance(handle, dict) else ())
+
+        payload_keys = expected_keys or (handle.get("payload_keys", ()) if handle is not None else ())
         optional_keys = set(self.od_config.stage_input_optional_payload_keys or ())
-        required_keys = tuple(name for name in required_keys if name not in optional_keys)
+        required_keys = tuple(name for name in payload_keys if name not in optional_keys)
+        # The generic handoff forwards inline outputs at the top level.
+        inline = {name: prompt.pop(name) for name in payload_keys if prompt.get(name) is not None}
+        complete_inline = handle is None and bool(inline) and all(name in inline for name in required_keys)
+
+        payload = None
+        if not complete_inline:
+            from_stage, to_stage = self._kv_transfer_manager.recv_stages
+            if handle is None and (from_stage is None or to_stage is None):
+                raise RuntimeError(f"Stage {self.od_config.stage_id} expects a payload but has no incoming edge")
+            sender_info = getattr(req, "payload_sender_info", None) or getattr(req, "kv_sender_info", None)
+            if isinstance(sender_info, dict):
+                sender_stage = handle.get("from_stage", from_stage) if handle is not None else from_stage
+                sender_info = self._kv_transfer_manager._resolve_sender_info(sender_info, sender_stage)
+            payload = self.recv_stage_payload(
+                getattr(req, "external_req_id", None) or req.request_id,
+                str(from_stage),
+                str(to_stage),
+                sender_info=sender_info,
+                handle=handle,
+            )
+        if isinstance(payload, dict):
+            inline.update(
+                (name, value) for name, value in payload.items() if not expected_keys or name in expected_keys
+            )
+        additional = prompt.get("additional_information")
+        if additional is None:
+            additional = {}
+            prompt["additional_information"] = additional
+        target_device = self._target_device or self.device
+        additional.update((name, _to_device(value, target_device)) for name, value in inline.items())
         missing = [name for name in required_keys if additional.get(name) is None]
-        if missing or (isinstance(handle, dict) and not required_keys and not isinstance(payload, dict)):
+        if missing or (handle is not None and not required_keys and not isinstance(payload, dict)):
             raise RuntimeError(f"Stage payload unavailable for {req.request_id}; missing keys: {missing}")
 
     def _maybe_send_stage_payload(
@@ -161,3 +175,13 @@ class DiffusionStagePayloadMixin(OmniConnectorModelRunnerMixin):
             custom[self._STAGE_PAYLOAD_HANDLE_KEY] = handle
             for name in handle["payload_keys"]:
                 custom.pop(name, None)
+
+    def release_stage_payloads(self, request_ids: list[str]) -> None:
+        """Reclaim unread shared-memory outputs after the request leaves the pipeline."""
+        from_stage, _ = self._kv_transfer_manager.send_stages
+        if from_stage is None or not self.od_config.stage_output_payload_keys or not self.is_data_transfer_rank():
+            return
+        connector = self._stage_payload_connector()
+        if isinstance(connector, SharedMemoryConnector):
+            for request_id in request_ids:
+                connector.cleanup_prefix(f"{request_id}_{from_stage}_")

@@ -103,10 +103,8 @@ The Stage 1 VAE patch-parallel options remain independent of offload and
 quantization. See [MiniMax-H3.md](MiniMax-H3.md) for memory requirements and
 hardware-qualified profiles before combining these options.
 
-Stage 1 sets `model_loaded.text_encoder: false` and
-`model_loaded.vae_encoder: false`. It loads only the VAE decoders and skips
-tokenizer, processor, and text-encoder downloads. It requires complete text and
-media conditioning from Stage 0, with no fallback to local encoding.
+Stage 1 has the `denoise_decode` role. It loads the DiT and VAE decoders and
+requires complete text and media conditioning from Stage 0.
 
 This H3 topology explicitly keeps its single-replica
 diffusion stage inline, avoiding serialization of decoded video through a
@@ -115,6 +113,34 @@ transport design can support remote endpoints, but **cross-node H3 execution
 has not been validated** here; these examples are not a tested multi-node
 launch procedure. CPU wiring and payload-contract tests do not establish native
 NIXL, GPU, Turbo-weight, or cross-node execution success.
+
+## Separate VAE decoder stage
+
+Select the three-stage deployment to run the DiT and VAE decoder on separate
+runners.
+
+```bash
+vllm-omni serve MiniMaxAI/MiniMax-H3 \
+  --omni \
+  --deploy-config vllm_omni/deploy/minimax_h3_disaggregated_decode.yaml
+```
+
+Stage 1 has the `denoise` role and sends paired video and audio latents with
+the canvas size, MP4 codec options, and continuation trim. Stage 2 has the
+`decode` role and loads the two native VAE decoders. Both edges use
+`SharedMemoryConnector` in the builtin deployment. When the stage 1 send
+fails, its output carries the same payload inline for stage 2.
+
+The preset uses request execution with distributed layerwise offload. On a
+placement with enough memory for the DiT, enable step execution only for
+stage 1 and disable distributed layerwise offload there.
+
+```bash
+--stage-overrides '{"1":{"step_execution":true,"enable_distributed_layerwise_offload":false}}'
+```
+
+Step execution supports one output per request. Request execution supports
+multiple output seeds.
 
 ## Optional NIXL configuration
 

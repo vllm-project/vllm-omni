@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Two-stage MiniMax H3 topology."""
+"""Disaggregated MiniMax H3 topologies."""
 
 from dataclasses import replace
 
 from vllm_omni.config.stage_config import (
+    DiffusionStageRole,
     PipelineConfig,
     StageExecutionType,
     StagePipelineConfig,
@@ -14,6 +15,8 @@ _PROCESSOR = "vllm_omni.model_executor.stage_input_processors.minimax_h3"
 _CHECKPOINT = "vllm_omni.model_executor.models.minimax_h3.checkpoint"
 _DIFFUSION_PIPELINE = "vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3"
 _DECODER_PIPELINE = "vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_decoder"
+_DIFFUSION_HANDOFF = "vllm_omni.model_executor.stage_input_processors.diffusion_disagg.diffusion_stage_handoff"
+_DECODE_PAYLOAD_KEYS = ("minimax_h3_decode",)
 
 MINIMAX_H3_PIPELINE = PipelineConfig(
     model_type="minimax_h3_disaggregated",
@@ -45,6 +48,7 @@ MINIMAX_H3_PIPELINE = PipelineConfig(
             stage_id=1,
             model_stage="dit",
             execution_type=StageExecutionType.DIFFUSION,
+            stage_role=DiffusionStageRole.DENOISE_DECODE,
             input_sources=(0,),
             final_output=True,
             final_output_type="video",
@@ -69,16 +73,25 @@ MINIMAX_H3_DECODE_PIPELINE = replace(
             MINIMAX_H3_PIPELINE.stages[0],
             prompt_transform_func=f"{_PROCESSOR}.prepare_encoder_prompt_with_decoder",
         ),
-        replace(MINIMAX_H3_PIPELINE.stages[1], final_output=False, final_output_type=None),
+        replace(
+            MINIMAX_H3_PIPELINE.stages[1],
+            stage_role=DiffusionStageRole.DENOISE,
+            stage_output_payload_keys=_DECODE_PAYLOAD_KEYS,
+            engine_output_type="custom",
+            final_output=False,
+            final_output_type=None,
+        ),
         StagePipelineConfig(
             stage_id=2,
             model_stage="vae_decode",
             execution_type=StageExecutionType.DIFFUSION,
+            stage_role=DiffusionStageRole.DECODE,
+            stage_input_payload_keys=_DECODE_PAYLOAD_KEYS,
             input_sources=(1,),
             final_output=True,
             final_output_type="video",
             model_arch="MiniMaxH3DecoderPipeline",
-            custom_process_input_func=f"{_PROCESSOR}.diffusion2decoder",
+            custom_process_input_func=_DIFFUSION_HANDOFF,
             model_path_resolver=f"{_DECODER_PIPELINE}.resolve_minimax_h3_decoder_model_path",
             inline_diffusion=True,
         ),

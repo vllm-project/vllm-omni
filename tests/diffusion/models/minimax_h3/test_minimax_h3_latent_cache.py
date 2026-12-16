@@ -8,6 +8,7 @@ import pytest
 import torch
 from PIL import Image
 
+from vllm_omni.config.stage_config import DiffusionStageRole
 from vllm_omni.diffusion.models.minimax_h3.continuation import (
     ContinuationWindow,
     _audio_t,
@@ -648,6 +649,7 @@ def test_preencoded_multi_output_and_decoder_stage_outputs_are_trimmed():
     assert pipeline._latent_clip_cache.get("b").video[0, 0, 7, 0, 0] == 200 + 7
 
     staged, _, _ = _pipeline(load_vae_decoder=False)
+    staged.stage_role = DiffusionStageRole.DENOISE
     staged._latent_clip_cache = pipeline._latent_clip_cache
     staged._prepare_request_inputs = lambda _p, _s: staged._prepare_encoder_conditioning_inputs(
         _conditioning("ref2va", 141), _s
@@ -667,7 +669,7 @@ def test_preencoded_multi_output_and_decoder_stage_outputs_are_trimmed():
             ),
         )
     )
-    assert output.output["metadata"]["minimax_h3_decode"]["trim"]["frames"] == 22
+    assert output.custom_output["minimax_h3_decode"]["trim"]["frames"] == 22
 
 
 def test_step_post_decode_keeps_the_real_tail_caches_and_trims():

@@ -29,6 +29,7 @@ from transformers import Qwen2TokenizerFast, Qwen3VLProcessor
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
+from vllm_omni.config.stage_config import DiffusionStageRole
 from vllm_omni.diffusion import envs
 from vllm_omni.diffusion.attention.schedule import (
     InvalidAttentionScheduleError,
@@ -58,6 +59,7 @@ from vllm_omni.diffusion.models.interface import (
     SupportsComponentDiscovery,
 )
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
+from vllm_omni.diffusion.models.stage_mixin import DiffusionStageMixin
 from vllm_omni.diffusion.offloader import (
     BoundedAllocatorCache,
     OffloadPlan,
@@ -855,6 +857,7 @@ class _SingleRankEncoderGroup:
 
 
 class MiniMaxH3Pipeline(
+    DiffusionStageMixin,
     nn.Module,
     DenoiseProgressMixin,
     ProgressBarMixin,
@@ -876,6 +879,7 @@ class MiniMaxH3Pipeline(
     # a derived pipeline may point this at a subclass.
     _transformer_cls: ClassVar[type[MiniMaxH3DiTModel] | None] = None
     load_vae_decoder: bool = True
+    stage_role: DiffusionStageRole = DiffusionStageRole.FULL
     supports_request_cancellation: ClassVar[bool] = True
     supports_cpu_load_with_online_quantization = staticmethod(supports_h3_vae_mxfp8_cpu_load)
 
@@ -1308,8 +1312,7 @@ class MiniMaxH3Pipeline(
         prefix: str = "",
     ) -> None:
         del prefix
-        super().__init__()
-        self.od_config = od_config
+        super().__init__(od_config=od_config)
         self.parallel_config = od_config.parallel_config
         if int(self.parallel_config.cfg_parallel_size) != 1:
             raise ValueError("MiniMax-H3 is CFG-distilled and has no negative branch; cfg_parallel_size must be 1")
@@ -1351,9 +1354,17 @@ class MiniMaxH3Pipeline(
                 or getattr(od_config, "weight_sharing", None) is not None
             ):
                 raise ValueError("MiniMax H3 file-backed offload cannot be combined with other weight management modes")
-        self.load_text_encoder = od_config.model_loaded.get("text_encoder", True)
-        self.load_vae_encoder = od_config.model_loaded.get("vae_encoder", True)
-        self.load_vae_decoder = od_config.model_loaded.get("vae_decoder", True)
+        stage_role = self.stage_role
+        if stage_role not in (DiffusionStageRole.FULL, DiffusionStageRole.DENOISE, DiffusionStageRole.DENOISE_DECODE):
+            raise ValueError(f"MiniMax H3 DiT pipeline does not implement role {stage_role.value!r}")
+        if stage_role is DiffusionStageRole.FULL:
+            self.load_text_encoder = od_config.model_loaded.get("text_encoder", True)
+            self.load_vae_encoder = od_config.model_loaded.get("vae_encoder", True)
+            self.load_vae_decoder = od_config.model_loaded.get("vae_decoder", True)
+        else:
+            self.load_text_encoder = False
+            self.load_vae_encoder = False
+            self.load_vae_decoder = stage_role is DiffusionStageRole.DENOISE_DECODE
         if not self.load_vae_decoder and self.load_vae_encoder:
             raise ValueError(
                 "MiniMax H3 external decoding requires vae_encoder=false and external encoder conditioning"
@@ -1858,6 +1869,14 @@ class MiniMaxH3Pipeline(
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=(od_config.enable_diffusion_pipeline_profiler)
         )
+
+    def diffuse_batch(self, request: DiffusionRequestBatch) -> list[DiffusionOutput]:
+        return [self.forward(request, denoise_only=True)]
+
+    def diffuse_decode_batch(self, request: DiffusionRequestBatch) -> list[DiffusionOutput]:
+        if not self.load_vae_decoder:
+            raise NotImplementedError("MiniMax H3 diffuse_decode requires a local VAE decoder")
+        return [self.forward(request)]
 
     def prepare_file_backed_offload(self) -> None:
         """Claim checkpoint sources after their manifests have been validated."""
@@ -5122,7 +5141,7 @@ class MiniMaxH3Pipeline(
         return facts
 
     @torch.no_grad()
-    def forward(self, request: DiffusionRequestBatch) -> DiffusionOutput:
+    def forward(self, request: DiffusionRequestBatch, *, denoise_only: bool = False) -> DiffusionOutput:
         if len(request.prompts) != 1:
             raise OmniClientError("MiniMax H3 supports one request at a time")
         check_request_cancellation()
@@ -5142,6 +5161,7 @@ class MiniMaxH3Pipeline(
         trim = _continuation_trim(latent_continuation)
         videos = []
         audios = []
+        decode_locally = self.load_vae_decoder and not denoise_only
         # Each seed appends one count on the output owner and none on peers;
         # decode_to_mp4 rejects multiple MP4 outputs for a single seed.
         frame_counts = []
@@ -5197,7 +5217,7 @@ class MiniMaxH3Pipeline(
                 self._cache_clip_latents(context, video_latent, audio_latent)
             if context.get("regenerate_output_audio") is not None:
                 audio_latent = context["regenerate_output_audio"]
-            if not self.load_vae_decoder:
+            if not decode_locally:
                 videos.append(video_latent)
                 audios.append(audio_latent)
                 continue
@@ -5242,9 +5262,9 @@ class MiniMaxH3Pipeline(
                     del video
                     self._release_stage_cache()
                     audios.append(audio)
-        if not self.load_vae_decoder:
+        if not decode_locally:
             return self._decoder_stage_output(
-                videos, audios, {**context, "height": height, "width": width, "trim": trim}
+                videos, audios, {**context, "height": height, "width": width, "trim": trim}, stage_payload=denoise_only
             )
         if videos and isinstance(videos[0], bytes):
             video = videos[0] if len(videos) == 1 else videos
@@ -5286,6 +5306,8 @@ class MiniMaxH3Pipeline(
         video_latents: list[torch.Tensor],
         audio_latents: list[torch.Tensor],
         shape: dict[str, Any],
+        *,
+        stage_payload: bool = False,
     ) -> DiffusionOutput:
         # Move latents to CPU at the process boundary; the decoder owns its parallel group.
         decode_options = {
@@ -5296,13 +5318,27 @@ class MiniMaxH3Pipeline(
             "preencode_batch_frames": shape.get("preencode_batch_frames", 17),
             "trim": shape.get("trim"),
         }
+        stage_durations = self.stage_durations if hasattr(self, "_stage_durations") else {}
+        if stage_payload or self.stage_role is DiffusionStageRole.DENOISE:
+            return DiffusionOutput(
+                custom_output={
+                    "minimax_h3_decode": {
+                        "video_latents": video_latents,
+                        "audio_latents": audio_latents,
+                        **decode_options,
+                    },
+                },
+                to_cpu=True,
+                stage_durations=stage_durations,
+            )
+        # Retain the standalone model_loaded.vae_decoder=false latent output.
         return DiffusionOutput(
             output={
                 "payload": {"trajectory": {"latents": {"video": video_latents, "audio": audio_latents}}},
                 "metadata": {"minimax_h3_decode": decode_options},
             },
             to_cpu=True,
-            stage_durations=(self.stage_durations if hasattr(self, "_stage_durations") else {}),
+            stage_durations=stage_durations,
         )
 
     # ------------------------------------------------------------------
@@ -5552,7 +5588,7 @@ class MiniMaxH3Pipeline(
             raise OmniClientError("Heun requires uncached model runs")
 
     def post_decode(self, state: StepRequestState, **kwargs: Any) -> DiffusionOutput:
-        """Unpack the denoised rows and run the joint video/audio VAE decode."""
+        """Unpack the denoised rows for local or disaggregated VAE decode."""
         del kwargs
         shape = state.extra[_STEP_SHAPE]
         video_latent, audio_latent = self._unpack_denoised_rows(
