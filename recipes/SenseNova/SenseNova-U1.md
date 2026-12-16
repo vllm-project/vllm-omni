@@ -184,7 +184,7 @@ python examples/offline_inference/text_to_image/text_to_image.py \
 
 ```bash
 pytest -s -v tests/e2e/offline_inference/test_sensenova_u1_text2img_expansion.py \
-    -m "advanced_model" --run-level "advanced_model"
+    -m "slow and diffusion and cuda and H100 and cards_1" --run-level full_model
 ```
 
 #### Notes
