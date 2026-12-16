@@ -4,9 +4,10 @@
 
 PR1: compatible-tile grouping and optional local batching (K).
 PR2: Worker-authorized preparation, budget-derived stream count N through a
-backend boundary, and an explicit weight-generation lifecycle. Real CUDA/NPU
-stream and Graph backends are PR3; this module only needs a backend that can
-submit work to numbered slots.
+backend boundary, and an explicit weight-generation lifecycle.
+PR3: CUDA/NPU backends implement streams, optional Graph capture/replay and
+cost measurement; the runner calls ``capture_replicas`` only inside an
+authorized window when ``capture_safe`` is set.
 
 ``run()`` completes all submitted local work before returning so
 ``DistributedVaeExecutor`` can enter error agreement before gather. N is never
@@ -19,7 +20,7 @@ from __future__ import annotations
 from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Lock
 from typing import Any, Protocol
 
@@ -30,6 +31,7 @@ from vllm_omni.diffusion.vae_tile_admission import (
     DEFAULT_QUALIFIED_STREAM_CAP,
     AdmissionReport,
     SignatureCost,
+    VaeTileAdmissionError,
     VaeTileBudget,
     VaeTileCostProfile,
     WorkShape,
@@ -88,7 +90,11 @@ class VaeTileBackend(Protocol):
     max_streams: int
 
     def measure_costs(
-        self, representatives: Mapping[Hashable, torch.Tensor], *, authorization: CaptureAuthorization
+        self,
+        representatives: Mapping[Hashable, torch.Tensor],
+        *,
+        authorization: CaptureAuthorization,
+        decode: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> VaeTileCostProfile:
         """Measure shared/replica costs. Only valid inside an authorized window."""
         ...
@@ -121,7 +127,11 @@ class EagerTileBackend:
         self.device = torch.device(device)
 
     def measure_costs(
-        self, representatives: Mapping[Hashable, torch.Tensor], *, authorization: CaptureAuthorization
+        self,
+        representatives: Mapping[Hashable, torch.Tensor],
+        *,
+        authorization: CaptureAuthorization,
+        decode: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> VaeTileCostProfile:
         authorization.require_active()
         return VaeTileCostProfile(
@@ -191,14 +201,15 @@ class VaeTileRunner:
         batch_axis: int = 0,
         backend: VaeTileBackend | None = None,
     ) -> None:
-        if contract.operation != "decode":
-            raise ValueError("The runner only supports image decode")
+        if contract.operation not in ("decode", "encode"):
+            raise ValueError(
+                f"Unqualified operation {contract.operation!r}; image encode/decode only "
+                "(each needs its own cost/concurrency qualification)"
+            )
         if contract.mutable_state != "none":
             raise ValueError("The runner requires mutable_state='none'")
         if not contract.resident_weights:
             raise ValueError("The runner requires resident weights")
-        if contract.capture_safe:
-            raise ValueError("capture_safe Graph execution is not enabled before the PR3 backends")
         if batch_axis != 0:
             raise ValueError("Concatenation packing only supports batch_axis=0")
 
@@ -217,11 +228,16 @@ class VaeTileRunner:
         self._gate: DeviceSubmissionGate | None = None
         self._prepared: _Prepared | None = None
         self.last_run: dict[str, Any] = {}
+        self.last_prepare_capture: dict[str, Any] = {}
 
         if self.limits.batch_size > 1 and not contract.batching_safe:
             raise ValueError("K>1 requires contract.batching_safe=True")
         if contract.concurrent_safe and self.backend.max_streams < 2:
             raise ValueError("concurrent_safe requires a backend with max_streams >= 2")
+        if contract.capture_safe and not callable(getattr(self.backend, "capture_replicas", None)):
+            raise ValueError("capture_safe requires a backend that implements capture_replicas()")
+        if contract.capture_safe and not getattr(self.backend, "enable_graph", False):
+            raise ValueError("capture_safe requires backend.enable_graph=True")
 
     def attach_gate(self, gate: DeviceSubmissionGate) -> None:
         """Route ``run()`` through the Worker's submission gate (see ``VaeTileRuntime``)."""
@@ -358,9 +374,14 @@ class VaeTileRunner:
             if not examples:
                 raise ValueError("prepare() needs at least one bounded example")
             work, representatives = self._derive_work(examples)
+            self.last_prepare_capture = {}
             self._release("prepare")
             try:
-                profile = self.backend.measure_costs(representatives, authorization=authorization)
+                profile = self.backend.measure_costs(
+                    representatives,
+                    authorization=authorization,
+                    decode=self._decode_tensor,
+                )
                 report = select_streams(
                     work,
                     profile,
@@ -370,7 +391,27 @@ class VaeTileRunner:
                     margin_ratio=margin_ratio,
                     margin_bytes=margin_bytes,
                 )
+                check = getattr(self.backend, "check_combination", None)
+                if callable(check):
+                    check(batch_size=self.limits.batch_size, streams=report.selected_n)
                 self.backend.open(report.selected_n)
+                if self.contract.capture_safe:
+                    capture = getattr(self.backend, "capture_replicas")
+                    capture_report = capture(
+                        representatives,
+                        self._decode_tensor,
+                        report.replicas,
+                        authorization=authorization,
+                    )
+                    observed_peak = (
+                        capture_report["capture_peak_bytes"] + profile.shared_bytes + budget.peak_headroom_bytes
+                    )
+                    if observed_peak > budget.limit_bytes:
+                        raise VaeTileAdmissionError(
+                            f"Measured graph peak with headroom {observed_peak} exceeds budget {budget.limit_bytes}"
+                        )
+                    report = replace(report, measured_peak_bytes=observed_peak)
+                    self.last_prepare_capture = capture_report
             except BaseException:
                 self._release("prepare_failed")
                 raise
@@ -411,13 +452,15 @@ class VaeTileRunner:
     def _run_locked(self, tasks: list[TileTask]) -> list[tuple[int, torch.Tensor]]:
         units = self._plan(tasks)
         active_slots, replica_caps, fallback_reason = self._admission_for(units)
+        if units and fallback_reason == "unprepared":
+            self.backend.open(1)
         k = self.limits.batch_size
 
         in_flight: deque[tuple[int, Any, _PackedBatch, Hashable]] = deque()
         free_slots = list(range(active_slots))
         per_signature: Counter[Hashable] = Counter()
         outputs: dict[int, torch.Tensor] = {}
-        stats = {"full": 0, "tail": 0, "max_in_flight": 0}
+        stats = {"full": 0, "tail": 0, "max_in_flight": 0, "graph": 0}
 
         def retire_oldest() -> None:
             slot, handle, packed, signature = in_flight.popleft()
@@ -445,6 +488,8 @@ class VaeTileRunner:
                 with torch.inference_mode():
                     handle = self.backend.submit(slot, self._decode_tensor, packed.tensor)
                 in_flight.append((slot, handle, packed, unit.signature))
+                if getattr(handle, "replica", None) is not None:
+                    stats["graph"] += 1
                 per_signature[unit.signature] += 1
                 stats["max_in_flight"] = max(stats["max_in_flight"], len(in_flight))
                 if len(unit.tasks) == k:
@@ -465,7 +510,8 @@ class VaeTileRunner:
             "batch_size": k,
             "full_batches": stats["full"],
             "tail_batches": stats["tail"],
-            "eager_batches": len(units),
+            "eager_batches": len(units) - stats["graph"],
+            "graph_batches": stats["graph"],
             "units": len(units),
             "selected_n": self.selected_n,
             "active_slots": active_slots,
@@ -473,7 +519,8 @@ class VaeTileRunner:
             "prepared": self._prepared is not None and self._prepared.generation == self.generation,
             "generation": self.generation,
             "fallback_reason": fallback_reason,
-            "mode": "eager",
+            "mode": ("mixed" if stats["graph"] < len(units) else "graph") if stats["graph"] else "eager",
+            "capture_peak_bytes": getattr(self.backend, "last_capture_peak_bytes", None),
         }
         return [(task.tile_id, outputs[task.tile_id]) for task in tasks]
 

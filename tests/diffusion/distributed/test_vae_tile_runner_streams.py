@@ -221,3 +221,19 @@ def test_default_eager_backend_is_single_stream_even_if_prepared():
     assert report.selected_n == 1
     tasks = _tiles(4)
     _assert_outputs(tasks, runner.run(tasks))
+
+
+def test_measured_capture_peak_must_leave_worker_headroom(monkeypatch):
+    backend = ControlledBackend(max_streams=2, shared_bytes=10, replica_cost=lambda _: SignatureCost(10, 10))
+    monkeypatch.setattr(backend, "enable_graph", True, raising=False)
+    monkeypatch.setattr(backend, "capture_replicas", lambda *args, **kwargs: {"capture_peak_bytes": 70}, raising=False)
+    runner = _runner(backend, capture_safe=True)
+    tasks = _tiles(2)
+    assert _prepare(runner, [tasks], limit=100, headroom=20).selected_n == 2
+    with pytest.raises(VaeTileAdmissionError, match="Measured graph peak"):
+        _prepare(runner, [tasks], limit=99, headroom=20)
+    assert backend.releases[-1] == "prepare_failed"
+    assert runner.prepared_report is None
+    assert runner.last_prepare_capture == {}
+    _assert_outputs(tasks, runner.run(tasks))
+    assert runner.last_run["fallback_reason"] == "unprepared"

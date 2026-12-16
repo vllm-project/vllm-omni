@@ -300,7 +300,7 @@ class VaeTileRuntime:
             with self._lock:
                 entries = dict(self._entries)
             reservations = {
-                name: report.predicted_peak_bytes
+                name: report.budget_charge_bytes
                 for name, entry in entries.items()
                 if (report := entry.runner.prepared_report) is not None
             }
@@ -318,7 +318,7 @@ class VaeTileRuntime:
                 except VaeTileAdmissionError as exc:
                     failed[name] = {"error": str(exc), "report": None if exc.report is None else exc.report.as_dict()}
                 else:
-                    reservations[name] = report.predicted_peak_bytes
+                    reservations[name] = report.budget_charge_bytes
                     prepared[name] = report.as_dict()
         self.last_prepare = {"generation": self.generation, "prepared": prepared, "failed": failed}
         return self.last_prepare

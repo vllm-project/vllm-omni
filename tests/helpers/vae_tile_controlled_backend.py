@@ -48,7 +48,11 @@ class ControlledBackend:
         self._lock = threading.Lock()
 
     def measure_costs(
-        self, representatives: Mapping[Hashable, torch.Tensor], *, authorization: CaptureAuthorization
+        self,
+        representatives: Mapping[Hashable, torch.Tensor],
+        *,
+        authorization: CaptureAuthorization,
+        decode=None,
     ) -> VaeTileCostProfile:
         authorization.require_active()
         self.measure_calls += 1
