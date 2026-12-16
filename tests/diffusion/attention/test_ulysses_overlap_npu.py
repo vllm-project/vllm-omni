@@ -8,6 +8,7 @@ helpers, and exercise the 3 MiB per-peer boundary, the graph-capture fallback, a
 the runner's buffer reuse across repeated calls with changing shapes.
 """
 
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -78,6 +79,31 @@ def test_npu_gate_falls_back_during_graph_capture(monkeypatch):
     assert _gate(attention, strategy, tensor, metadata) == 0
 
 
+@pytest.mark.parametrize(
+    "splits,expected",
+    [((2, 10, 2), 3), ((5, 4, 5), 3), ((1, 12, 1), 3), ((2, 9, 2), 0), ((7, 7), 0), (None, 0)],
+)
+def test_npu_explicit_widths_must_cover_each_rank(splits, expected):
+    attention, strategy, tensor, metadata = _case(9440, heads=56, head_dim=128, world=4, chunks=3)
+    strategy.ce_overlap_head_splits = splits
+    assert _gate(attention, strategy, tensor, metadata) == expected
+
+
+def test_small_equal_groups_require_explicit_widths():
+    attention, strategy, tensor, metadata = _case(4720, heads=56, head_dim=128, world=8, chunks=7)
+    assert _gate(attention, strategy, tensor, metadata) == 0
+    strategy.ce_overlap_head_splits = (1,) * 7
+    assert _gate(attention, strategy, tensor, metadata) == 7
+
+
+def test_explicit_narrow_edge_groups_keep_other_guards(monkeypatch):
+    attention, strategy, tensor, metadata = _case(4720, heads=56, head_dim=128, world=8, chunks=3)
+    strategy.ce_overlap_head_splits = (1, 5, 1)
+    assert _gate(attention, strategy, tensor, metadata) == 3
+    monkeypatch.setattr(layer, "_stream_capture_active", lambda device_type: True)
+    assert _gate(attention, strategy, tensor, metadata) == 0
+
+
 def _stub_npu(monkeypatch):
     stub = SimpleNamespace(
         Stream=lambda *args, **kwargs: SimpleNamespace(wait_stream=lambda *a, **k: None),
@@ -127,7 +153,71 @@ def test_runner_cache_reuses_one_instance_across_shape_changes(monkeypatch):
     assert npu_overlap.run_ulysses_overlap_npu(pg, q64, q64, q64, attn, chunks=2) is q64
     assert npu_overlap.run_ulysses_overlap_npu(pg, q128, q128, q128, attn, chunks=2) is q128
     assert configured == [
-        (64, 8, 64, 2, torch.bfloat16),
-        (128, 8, 64, 2, torch.bfloat16),
+        (64, 8, 64, 2, torch.bfloat16, None),
+        (128, 8, 64, 2, torch.bfloat16, None),
     ]
     assert npu_overlap._RUNNERS[(pg.group_name, torch.device("cpu"))] is fake
+
+
+def test_ordered_splits_control_buffers_and_wire_offsets(monkeypatch):
+    _stub_npu(monkeypatch)
+    compute = object()
+    active = compute
+
+    @contextmanager
+    def stream_context(stream):
+        nonlocal active
+        previous, active = active, stream
+        try:
+            yield
+        finally:
+            active = previous
+
+    torch.npu.current_stream = lambda device: active
+    torch.npu.stream = stream_context
+    runner = npu_overlap.NPUOverlapUlysses(SimpleNamespace(group_name="g"), device=torch.device("cpu"))
+    runner.stream.wait_event = lambda ev: None
+    runner._configure(3, 12, 2, 3, torch.float32, (1, 3, 2))
+    first = runner.fwd_in[0]
+    runner._configure(3, 12, 2, 3, torch.float32, (2, 3, 1))
+    assert first is not runner.fwd_in[0]
+    assert [buf.shape[-2] for buf in runner.rev_staging] == [2, 3, 1]
+    q, k, v = torch.arange(3 * 36 * 2, dtype=torch.float32).view(1, 3, 36, 2).chunk(3, dim=2)
+    sent = []
+    waits = []
+
+    def exchange(dst, src, *, group, async_op):
+        assert group is runner.group and async_op
+        assert active is runner.stream
+        sent.append(src)
+        dst.copy_(src)
+        return SimpleNamespace(wait=lambda: waits.append(1))
+
+    monkeypatch.setattr(npu_overlap.dist, "all_to_all_single", exchange)
+
+    calls: list[int] = []
+
+    def attention(q, k, v):
+        assert active is compute
+        assert len(sent) == 9 + len(calls)
+        calls.append(q.shape[2])
+        assert len(waits) == 3 * len(calls)
+        return q + k * 2 + v * 3
+
+    result = runner.run(q, k, v, attention)
+    assert calls == [2, 3, 1]
+    assert len(sent) == len(waits) == 12
+    for i, (start, end) in enumerate([(0, 2), (2, 5), (5, 6)]):
+        for j, x in enumerate((q, k, v)):
+            expected = torch.stack([x[0, :, start:end], x[0, :, 6 + start : 6 + end]])
+            assert torch.equal(sent[3 * i + j].squeeze(2), expected)
+    assert torch.equal(result, q + k * 2 + v * 3)
+
+
+@pytest.mark.parametrize("splits", [(2, 0, 4), (2, 3, 2), (3, 3), (True, 3, 2)])
+def test_invalid_layout_never_launches_an_exchange(monkeypatch, splits):
+    _stub_npu(monkeypatch)
+    runner = npu_overlap.NPUOverlapUlysses(SimpleNamespace(group_name="g"), device=torch.device("cpu"))
+    with pytest.raises(ValueError, match="positive widths"):
+        runner._configure(3, 12, 2, 3, torch.float32, splits)
+    assert runner.layout is None

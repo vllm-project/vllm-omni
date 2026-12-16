@@ -108,6 +108,7 @@ class CEOverlapUlysses:
         self.data_off = self._flag_bytes(self.max_chunks)
         self.out_off = self.data_off + chunks * chunk_bytes
         alloc = self.alloc
+        assert alloc is not None
         self.inputs = [
             alloc[self.data_off + c * chunk_bytes : self.data_off + (c + 1) * chunk_bytes]
             .view(dtype)
@@ -258,14 +259,25 @@ _RUNNERS: dict[tuple, CEOverlapUlysses] = {}
 VERDICTS: dict[tuple, bool] = {}
 
 
-def run_ulysses_ce_overlap(pg, query, key, value, attn_fn, *, chunks: int) -> torch.Tensor:
+def run_ulysses_ce_overlap(
+    pg,
+    query,
+    key,
+    value,
+    attn_fn,
+    *,
+    chunks: int,
+    head_splits: tuple[int, ...] | None = None,
+) -> torch.Tensor:
     """One runner per (group, device), grown to the largest shape seen; growth is collective and happens in lockstep
     on all ranks."""
     if query.device.type == "npu":
         # Ascend has no copy engines, so the same pipeline is built from asynchronous HCCL collectives.
         from vllm_omni.diffusion.attention.parallel.ulysses_overlap_npu import run_ulysses_overlap_npu
 
-        return run_ulysses_overlap_npu(pg, query, key, value, attn_fn, chunks=chunks)
+        return run_ulysses_overlap_npu(pg, query, key, value, attn_fn, chunks=chunks, head_splits=head_splits)
+    if head_splits is not None:
+        raise ValueError("explicit head splits require NPU HCCL overlap")
     _, s, h, d = query.shape
     cache_key = (pg.group_name, query.device)
     runner = _RUNNERS.get(cache_key)

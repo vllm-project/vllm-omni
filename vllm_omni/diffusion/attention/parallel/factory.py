@@ -30,6 +30,18 @@ from vllm_omni.platforms import current_omni_platform
 logger = init_logger(__name__)
 
 
+def _npu_head_splits(widths: object, chunks: int, degree: int) -> tuple[int, ...] | None:
+    if widths is None:
+        return None
+    if not current_omni_platform.is_npu():
+        raise ValueError("Explicit Ulysses head widths require NPU")
+    if degree <= 1 or chunks <= 0:
+        raise ValueError("Set ulysses_overlap_chunks and a Ulysses degree greater than one")
+    if not isinstance(widths, list) or len(widths) != chunks or any(type(w) is not int or w <= 0 for w in widths):
+        raise ValueError("ulysses_overlap_head_splits must have one positive integer per chunk")
+    return tuple(widths)
+
+
 def build_parallel_attention_strategy(
     *,
     scatter_idx: int,
@@ -58,6 +70,8 @@ def build_parallel_attention_strategy(
     ring_degree = getattr(p, "ring_degree", 1)
     allgather_degree = getattr(p, "allgather_degree", 1)
     ulysses_overlap_chunks = int(getattr(p, "ulysses_overlap_chunks", 0) or 0)
+    options = getattr(cfg, "additional_config", None) or {}
+    head_splits = _npu_head_splits(options.get("ulysses_overlap_head_splits"), ulysses_overlap_chunks, ulysses_degree)
     ulysses_a2a_backend = getattr(p, "ulysses_a2a_backend", AUTO)
     ulysses_a2a_permute = ulysses_a2a_backend == COPY_ENGINE
     if ulysses_a2a_permute:
@@ -150,6 +164,7 @@ def build_parallel_attention_strategy(
             ulysses_a2a_permute=ulysses_a2a_permute,
             # On CUDA the overlap runs on the copy-engine exchange only.
             ce_overlap_chunks=ulysses_overlap_chunks if (ulysses_a2a_permute or npu_overlap) else 0,
+            ce_overlap_head_splits=head_splits,
         )
 
     # Pure Ring Attention

@@ -1389,15 +1389,18 @@ class Attention(nn.Module):
             return 0
         if query.dim() != 4 or query.shape[0] != 1 or key.shape != query.shape or value.shape != query.shape:
             return 0
-        if query.shape[2] % (sp_group.ulysses_world_size * chunks):
+        splits = getattr(strategy, "ce_overlap_head_splits", None)
+        world = sp_group.ulysses_world_size
+        if splits is not None:
+            if query.device.type != "npu" or len(splits) != chunks or sum(splits) * world != query.shape[2]:
+                return 0
+        elif query.shape[2] % (world * chunks):
             return 0
         if query.device.type == "npu":
-            # Each extra chunk adds one collective per tensor, and HCCL charges ~0.2 ms of fixed cost
-            # per collective here. Splitting only pays when every chunk's per-peer slice is big enough
-            # to dominate that cost; below the crossover the overlap hides less than it adds.
-            per_peer = query.shape[1] * (query.shape[2] // (sp_group.ulysses_world_size * chunks)) * query.shape[3]
-            if per_peer * query.element_size() < _NPU_OVERLAP_MIN_CHUNK_BYTES:
-                return 0
+            if splits is None:
+                per_peer = query.shape[1] * (query.shape[2] // (world * chunks)) * query.shape[3]
+                if per_peer * query.element_size() < _NPU_OVERLAP_MIN_CHUNK_BYTES:
+                    return 0
         elif query.is_cuda and _is_nvidia_cuda():
             pass
         else:
@@ -1445,6 +1448,7 @@ class Attention(nn.Module):
             tuple(query.shape),
             query.dtype,
             chunks,
+            getattr(strategy, "ce_overlap_head_splits", None),
         )
         exact = VERDICTS.get(verdict_key)
         if exact is not None:
@@ -1491,6 +1495,7 @@ class Attention(nn.Module):
             value,
             lambda q, k, v: self._run_local_attention(q, k, v, attn_metadata),
             chunks=chunks,
+            head_splits=getattr(strategy, "ce_overlap_head_splits", None),
         )
         # The runner reuses its output buffer on the next call, so model code gets its own copy.
         return output.clone()
