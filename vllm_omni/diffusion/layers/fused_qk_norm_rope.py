@@ -40,15 +40,21 @@ per-stream fused path) keep the default.
 
 from __future__ import annotations
 
+import importlib
+from collections.abc import Callable
+
 import torch
 import torch.nn.functional as F
 from torch.library import Library
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_omni.diffusion import envs
 from vllm_omni.platforms import current_omni_platform
+
+logger = init_logger(__name__)
 
 _FUSED_HEAD_DIM = 128
 _FUSED_ROTARY_DIM = 96
@@ -737,6 +743,207 @@ def _npu_apply_rope_table(
     return torch.cat((x_rot, x_pass), dim=-1)
 
 
+if HAS_TRITON:
+
+    @triton.jit
+    def _npu_rms_norm_rope96_3chunk48_bt_kernel(
+        out_ptr,
+        x_ptr,
+        w_ptr,
+        rope_ptr,
+        total_toks,
+        tok_offset,
+        heads,
+        x_stride_t,
+        x_stride_h,
+        out_stride_t,
+        out_stride_h,
+        rope_stride_t,
+        bh: tl.constexpr,
+        has_h_mask: tl.constexpr,
+        bt: tl.constexpr,
+        eps: tl.constexpr,
+    ):
+        tb = tl.program_id(0).to(tl.int64) * bt + tok_offset
+        hg = tl.program_id(1).to(tl.int64)
+        h = hg * bh + tl.arange(0, bh)
+        if has_h_mask:
+            h_mask = (h < heads)[:, None]
+        d48 = tl.arange(0, 48)
+        d32 = tl.arange(0, 32)
+        w0 = tl.load(w_ptr + d48).to(tl.float32)[None, :]
+        w1 = tl.load(w_ptr + 48 + d48).to(tl.float32)[None, :]
+        w2 = tl.load(w_ptr + 96 + d32).to(tl.float32)[None, :]
+        for i in tl.static_range(bt):
+            tok = tb + i
+            if tok < total_toks:
+                xbase = x_ptr + tok * x_stride_t + h[:, None] * x_stride_h
+                if has_h_mask:
+                    x0 = tl.load(xbase + d48[None, :], mask=h_mask, other=0.0).to(tl.float32)
+                    x1 = tl.load(xbase + 48 + d48[None, :], mask=h_mask, other=0.0).to(tl.float32)
+                    x2 = tl.load(xbase + 96 + d32[None, :], mask=h_mask, other=0.0).to(tl.float32)
+                else:
+                    x0 = tl.load(xbase + d48[None, :]).to(tl.float32)
+                    x1 = tl.load(xbase + 48 + d48[None, :]).to(tl.float32)
+                    x2 = tl.load(xbase + 96 + d32[None, :]).to(tl.float32)
+                sq = tl.sum(x0 * x0, axis=1) + tl.sum(x1 * x1, axis=1) + tl.sum(x2 * x2, axis=1)
+                inv_rms = tl.rsqrt(sq / 128.0 + eps)
+                n0 = (x0 * inv_rms[:, None] * w0).to(tl.bfloat16).to(tl.float32)
+                n1 = (x1 * inv_rms[:, None] * w1).to(tl.bfloat16).to(tl.float32)
+                n2 = (x2 * inv_rms[:, None] * w2).to(tl.bfloat16)
+                rbase = rope_ptr + tok * rope_stride_t
+                cos = tl.load(rbase + d48).to(tl.float32)[None, :]
+                sin = tl.load(rbase + 48 + d48).to(tl.float32)[None, :]
+                obase = out_ptr + tok * out_stride_t + h[:, None] * out_stride_h
+                if has_h_mask:
+                    tl.store(obase + d48[None, :], (n0 * cos - n1 * sin).to(tl.bfloat16), mask=h_mask)
+                    tl.store(obase + 48 + d48[None, :], (n1 * cos + n0 * sin).to(tl.bfloat16), mask=h_mask)
+                    tl.store(obase + 96 + d32[None, :], n2, mask=h_mask)
+                else:
+                    tl.store(obase + d48[None, :], (n0 * cos - n1 * sin).to(tl.bfloat16))
+                    tl.store(obase + 48 + d48[None, :], (n1 * cos + n0 * sin).to(tl.bfloat16))
+                    tl.store(obase + 96 + d32[None, :], n2)
+
+
+_NPU_ROPE96_MAX_GRID_T = 65535
+_NPU_ROPE96_BT = 4
+_NPU_ROPE96_MAX_MASKED_BH = 64
+_NPU_TRITON_ROPE96_UNSUPPORTED_SHAPES: set[tuple[int, bool]] = set()
+
+
+def _is_triton_compile_rejection(exc: BaseException) -> bool:
+    """Return True only for expected Triton compile or arange-width rejections."""
+    if isinstance(exc, MemoryError):
+        return False
+    oom_type = getattr(torch, "OutOfMemoryError", None)
+    if oom_type is not None and isinstance(exc, oom_type):
+        return False
+    exc_types: list[type[BaseException]] = []
+    for mod_path, cls_name in (
+        ("triton.compiler.errors", "CompilationError"),
+        ("triton.compiler.errors", "CompileTimeAssertionFailure"),
+        ("triton.runtime.errors", "OutOfResources"),
+        ("triton.runtime.errors", "InterpreterError"),
+    ):
+        try:
+            mod = importlib.import_module(mod_path)
+            cls = getattr(mod, cls_name, None)
+            if isinstance(cls, type) and issubclass(cls, BaseException):
+                exc_types.append(cls)
+        except ImportError:
+            pass
+    if exc_types and isinstance(exc, tuple(exc_types)):
+        return True
+    if isinstance(exc, (ValueError, TypeError, RuntimeError)):
+        msg = str(exc).lower()
+        return "power of 2" in msg or "power of two" in msg or ("tt.make_range" in msg and "power" in msg)
+    return False
+
+
+def _npu_triton_rope96_enabled() -> bool:
+    return bool(HAS_TRITON and envs.VLLM_OMNI_NPU_TRITON_QK_ROPE)
+
+
+def _select_npu_rope96_head_block(heads: int) -> tuple[int, bool]:
+    for cand in (56, 32, 28, 16, 14, 8, 4):
+        if heads == cand or (cand >= 28 and heads % cand == 0):
+            return cand, False
+    return min(1 << (heads - 1).bit_length(), _NPU_ROPE96_MAX_MASKED_BH), True
+
+
+def _try_launch_npu_rope96_chunks(
+    tokens: int,
+    bt: int,
+    shape_key: tuple[int, bool],
+    launch_chunk: Callable[[int, int], None],
+) -> bool:
+    """Launch NPU Triton RoPE96 chunks, falling back to torch_npu only on chunk-0 compile rejection."""
+    max_toks_chunk = _NPU_ROPE96_MAX_GRID_T * bt
+    offsets = iter(range(0, tokens, max_toks_chunk))
+    first_off = next(offsets, None)
+    if first_off is None:
+        return True
+    try:
+        launch_chunk(first_off, min(max_toks_chunk, tokens - first_off))
+    except Exception as exc:
+        if not _is_triton_compile_rejection(exc):
+            raise
+        _NPU_TRITON_ROPE96_UNSUPPORTED_SHAPES.add(shape_key)
+        logger.warning(
+            "NPU Triton RMSNorm+RoPE96 kernel rejected shape=%s at compile time (%s); "
+            "falling back to torch_npu primitives.",
+            shape_key,
+            exc,
+        )
+        return False
+    for tok_off in offsets:
+        launch_chunk(tok_off, min(max_toks_chunk, tokens - tok_off))
+    return True
+
+
+def npu_fused_rms_norm_rope_single(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    rope_table: torch.Tensor,
+    eps: float,
+    rotary_dim: int = 96,
+) -> torch.Tensor:
+    """Single-tensor NPU fused RMSNorm + partial-96 RoPE for ``(S, H, 128)`` BF16 activations."""
+    tokens, heads, head_dim = x.shape
+    can_triton = (
+        _npu_triton_rope96_enabled()
+        and x.device.type == "npu"
+        and x.dtype == torch.bfloat16
+        and head_dim == _FUSED_HEAD_DIM
+        and rotary_dim == _FUSED_ROTARY_DIM
+        and heads > 0
+        and rope_table.ndim == 2
+        and rope_table.shape[-1] == rotary_dim
+        and x.stride(-1) == 1
+        and weight.stride(-1) == 1
+        and rope_table.stride(-1) == 1
+    )
+
+    if can_triton:
+        bh, has_h_mask = _select_npu_rope96_head_block(heads)
+        shape_key = (bh, has_h_mask)
+        if shape_key not in _NPU_TRITON_ROPE96_UNSUPPORTED_SHAPES:
+            out = torch.empty((tokens, heads, head_dim), dtype=x.dtype, device=x.device)
+            if tokens == 0:
+                return out
+            bt = _NPU_ROPE96_BT
+            n_hg = (heads + bh - 1) // bh
+
+            def _launch_chunk(tok_off: int, chunk_toks: int) -> None:
+                grid = ((chunk_toks + bt - 1) // bt, n_hg)
+                _npu_rms_norm_rope96_3chunk48_bt_kernel[grid](
+                    out,
+                    x,
+                    weight,
+                    rope_table,
+                    tokens,
+                    tok_off,
+                    heads,
+                    x.stride(0),
+                    x.stride(1),
+                    out.stride(0),
+                    out.stride(1),
+                    rope_table.stride(0),
+                    bh=bh,
+                    has_h_mask=has_h_mask,
+                    bt=bt,
+                    eps=eps,
+                )
+
+            if _try_launch_npu_rope96_chunks(tokens, bt, shape_key, _launch_chunk):
+                return out
+
+    import torch_npu
+
+    x_norm = torch_npu.npu_rms_norm(x, weight, epsilon=eps)[0]
+    return _npu_apply_rope_table(x_norm, rope_table, rotary_dim)
+
+
 def _npu_qk_norm_rope(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -746,7 +953,12 @@ def _npu_qk_norm_rope(
     eps: float,
     rotary_dim: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Use Ascend RMSNorm and RoPE fused primitives for MiniMax-H3 DiT."""
+    """Use opt-in Triton-Ascend RMSNorm+RoPE96 (or Ascend primitives by default) for MiniMax-H3 DiT."""
+    if _npu_triton_rope96_enabled():
+        return (
+            npu_fused_rms_norm_rope_single(q, q_weight, rope_table, eps, rotary_dim=rotary_dim),
+            npu_fused_rms_norm_rope_single(k, k_weight, rope_table, eps, rotary_dim=rotary_dim),
+        )
     import torch_npu
 
     q_norm = torch_npu.npu_rms_norm(q, q_weight, epsilon=eps)[0]
