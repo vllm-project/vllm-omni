@@ -406,6 +406,12 @@ class AttnProcessor:
     ) -> torch.Tensor:
         batch_size, sequence_length, _ = hidden_states.shape
 
+        if sequence_length == 0 or encoder_hidden_states.shape[1] == 0:
+            # CFG's default unconditional branch has zero text tokens. The varlen
+            # flash-attention fallback and upstream's flattening linear forward both
+            # reject empty sequences, so build the projected empty tensor directly.
+            return hidden_states.new_zeros(batch_size, sequence_length, attn.to_out[0].output_size)
+
         query = attn.to_q(hidden_states)
         key = attn.to_k(encoder_hidden_states)
         value = attn.to_v(encoder_hidden_states)
@@ -413,17 +419,6 @@ class AttnProcessor:
         head_dim = query.shape[-1] // attn.heads
         kv_heads = key.shape[-1] // head_dim
         dtype = query.dtype
-
-        if sequence_length == 0 or key.shape[1] == 0:
-            # The pipeline's default unconditional branch is a text stream with
-            # zero tokens (negative_prompt_embeds has no rows), so under CFG the
-            # context refiner attends over an empty sequence. SDPA returns an
-            # empty tensor for that; the flash-attention varlen fallback builds
-            # cu_seqlens with arange(step=seq_len) and rejects step 0. Nothing
-            # to attend to either way, so hand the projection an empty input.
-            empty = query.new_zeros(batch_size, sequence_length, attn.heads * head_dim)
-            empty = attn.to_out[0](empty)
-            return attn.to_out[1](empty)
 
         query = query.view(batch_size, -1, attn.heads, head_dim)
         key = key.view(batch_size, -1, kv_heads, head_dim)
@@ -572,6 +567,10 @@ class TransformerBlock(nn.Module):
         image_rotary_emb: RotaryEmbedding,
         temb: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if hidden_states.shape[1] == 0:
+            # CFG's unconditional branch carries zero text tokens: the block is a
+            # shape-preserving identity, and upstream linear cannot flatten empty input.
+            return hidden_states
         if self.modulation:
             if temb is None:
                 raise ValueError("temb must be provided when modulation is enabled")
