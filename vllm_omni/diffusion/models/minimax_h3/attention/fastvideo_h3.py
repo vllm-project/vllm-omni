@@ -319,8 +319,10 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
         provider_override: str | None = None,
     ) -> torch.Tensor:
         requires_tile128 = attn_metadata is not None and attn_metadata.extra.get("vsa_h3_tile_size", 64) == 128
-        requires_sparse = provider_override is not None or requires_tile128 or (
-            attn_metadata is not None and attn_metadata.extra.get("vsa_h3_sparsity") is not None
+        requires_sparse = (
+            provider_override is not None
+            or requires_tile128
+            or (attn_metadata is not None and attn_metadata.extra.get("vsa_h3_sparsity") is not None)
         )
         if _get_h3_layout(attn_metadata) is None:
             if requires_sparse:
@@ -370,7 +372,10 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
             )
 
     def forward_npu(
-        self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
         mode, _ = resolve_fasth3_ascend_attention()
@@ -388,7 +393,12 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
         if extra.get("vsa_h3_tile_size", 64) not in (64, 128):
             raise ValueError(f"unsupported VSA-H3 tile size: {extra['vsa_h3_tile_size']}")
         return self._forward_h3_device(
-            query, key, value, attn_metadata, fallback=super().forward_npu, provider_override=mode,
+            query,
+            key,
+            value,
+            attn_metadata,
+            fallback=super().forward_npu,
+            provider_override=mode,
         )
 
     def forward_cuda(

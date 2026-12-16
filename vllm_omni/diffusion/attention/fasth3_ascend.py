@@ -12,10 +12,19 @@ def require_mindie_vsa_attention(*, validate_signature: bool = False):
             raise TypeError("vsa_attention is not callable")
         if validate_signature:
             inspect.signature(vsa_attention).bind(
-                None, None, None,
-                prefix_segments=None, video_regions=None, tile_shape=None,
-                mode=None, precision=None, bsa_backend=None, scale=None,
-                sparsity=None, reference_keep_rate=None, gate_compress=None,
+                None,
+                None,
+                None,
+                prefix_segments=None,
+                video_regions=None,
+                tile_shape=None,
+                mode=None,
+                precision=None,
+                bsa_backend=None,
+                scale=None,
+                sparsity=None,
+                reference_keep_rate=None,
+                gate_compress=None,
             )
     except (ImportError, TypeError, ValueError) as exc:
         raise ImportError(

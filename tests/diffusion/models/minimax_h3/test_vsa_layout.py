@@ -586,7 +586,10 @@ def test_omni_sm120_missing_flashinfer_has_actionable_error(monkeypatch):
 @pytest.mark.parametrize("size, rate", [(64, 0.8), (128, 0.9)])
 @pytest.mark.parametrize("precision, backend", [(None, None), ("bf16", "cann"), ("fp16", "eagle")])
 def test_ascend_vsa_routes_checkpoint_geometry(monkeypatch, size, rate, precision, backend):
-    for name, option in (("VLLM_OMNI_FASTH3_ASCEND_PRECISION", precision), ("VLLM_OMNI_FASTH3_ASCEND_BSA_BACKEND", backend)):
+    for name, option in (
+        ("VLLM_OMNI_FASTH3_ASCEND_PRECISION", precision),
+        ("VLLM_OMNI_FASTH3_ASCEND_BSA_BACKEND", backend),
+    ):
         if option is None:
             monkeypatch.delenv(name, raising=False)
         else:
@@ -666,7 +669,7 @@ def test_ascend_explicit_mode_rejects_invalid_mindie_output(monkeypatch):
     monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "dense")
     monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", raising=False)
     module = types.ModuleType("mindiesd")
-    module.vsa_attention = lambda q, k, v, **kwargs: q[:, :1]
+    monkeypatch.setattr(module, "vsa_attention", lambda q, k, v, **kwargs: q[:, :1], raising=False)
     monkeypatch.setitem(sys.modules, "mindiesd", module)
     x = torch.ones(1, 67, 2, 8, dtype=torch.bfloat16)
     metadata = _h3_metadata((3,), (4, 4, 4))

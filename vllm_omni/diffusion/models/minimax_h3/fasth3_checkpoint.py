@@ -13,11 +13,11 @@ from typing import TYPE_CHECKING, ClassVar
 
 import torch
 
-from vllm_omni.diffusion.attention.ops.block_sparse import require_fastvideo_sparse, resolve_block_sparse_provider
 from vllm_omni.diffusion.attention.fasth3_ascend import (
     require_mindie_vsa_attention,
     resolve_fasth3_ascend_attention,
 )
+from vllm_omni.diffusion.attention.ops.block_sparse import require_fastvideo_sparse, resolve_block_sparse_provider
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.sched.sigma_schedule import DMD2SigmaSchedule
 from vllm_omni.errors import OmniClientError
