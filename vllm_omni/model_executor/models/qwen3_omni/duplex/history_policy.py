@@ -856,8 +856,6 @@ class IncrementalHistoryPolicy(QwenHistoryPolicy):
     def select(self, state: QwenHistoryState, limits: HistoryLimits) -> list[tuple[int, int]]:
         """Offer the unsummarized suffix or the latest camera input for a response."""
         turns = turn_ranges(state.history)
-        # A camera observation can be summarized while idle, then become the
-        # entire input to a later response.create without another user item.
         if turns and state.processed == len(state.history) and is_camera_observation(state.history[-1]):
             return [turns[-1]]
         return [(max(a, state.processed), b) for a, b in turns if b > state.processed]

@@ -873,8 +873,6 @@ class QwenHistoryRuntime:
                 break
             refs = state.sources[index : index + 1]
             view = self._cost_view(state, index, index + 1, group)
-            # A partially summarized multi-image message renders differently
-            # in the dialogue view. Fully original frames share one count.
             if state.visual.covered and state.visual.inputs[state.visual.covered - 1].message_index == index:
                 view = ("original_visual_tail", view)
             count = state.source_costs.get(refs, view)
@@ -1190,7 +1188,6 @@ class QwenHistoryRuntime:
         else:
             state.compression_retry = CompressionRetry(key, attempts, sources=work.sources)
         if attempts == MAX_COMPRESSION_ATTEMPTS:
-            # Reconsider independent visual pressure on the next wake.
             state.token_plan = None
             state.counts["stalled_summaries"] += 1
             logger.warning(
@@ -1254,8 +1251,6 @@ class QwenHistoryRuntime:
                         request.model_source,
                     )
                 return request
-            # Only charge the selected work. A stalled dialogue must still
-            # allow pending visual evidence and image pressure to make progress.
             if work is None or work.end <= work.start or self._retry_exhausted(state, work):
                 return None
             boundaries = [end for _, end in turn_ranges(state.history) if work.start < end <= work.end]
