@@ -691,11 +691,15 @@ def test_pin_budget_rejects_other_backends_and_disabled_pinning():
     config["layer_options"]["text_encoder"]["weight_transfer"] = "allgather"
     with pytest.raises(ValueError, match="ordinary layerwise"):
         _resolve_offload_config(config)
+    resident = _budget_config(512)
+    resident["layer_options"]["dit"]["resident_layers"] = 1
+    with pytest.raises(ValueError, match="ordinary layerwise"):
+        _resolve_offload_config(resident)
     with pytest.raises(ValueError, match="mode='layer'"):
         _resolve_offload_config(dict(_budget_config(0), mode="module"))
 
 
-@pytest.mark.parametrize("dit,encoder,count", [(0, 0, 0), (511, 0, 0), (512, 0, 1), (1024, 1536, 5)])
+@pytest.mark.parametrize("dit,encoder,count", [(0, 0, 0), (511, 0, 0), (512, 0, 1), (600, 0, 1), (1024, 1536, 5)])
 def test_pin_budget_charges_rounded_bytes_across_stacks_and_resets(pinned_requests, dit, encoder, count):
     pipeline = _ComponentPipeline()
     backend = LayerWiseOffloadBackend(_resolve_offload_config(_budget_config(dit, encoder)), torch.device("cpu"))

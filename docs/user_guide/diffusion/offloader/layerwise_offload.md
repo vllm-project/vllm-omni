@@ -91,8 +91,15 @@ allocations to reduce allocator rounding. The budget includes padding.
 Groups that do not fit stay pageable and may transfer more slowly.
 Zero keeps those block buffers pageable. Omit the field to preserve the
 existing single-buffer policy for that component.
-The budget excludes model-specific staging and non-block weights such as
-embeddings. A loaded component must have streamable blocks to use a budget.
+The budget limits the capacity requested by the hooks. The host allocator
+may round small allocations up further. A loaded component must have
+streamable blocks to use a budget.
+
+Model-specific staging for non-block weights such as embeddings is outside
+the budget. When MiniMax-H3-Image creates its encoder stager, a zero encoder
+budget disables new pinning there. Existing pinned storage can be reused.
+A positive budget can still allow the stager to pin memory even when no
+encoder block fits.
 
 Only ordinary layerwise offload supports this option. Positive budgets
 require pinning to be enabled. AllGather and resident layers use a different
