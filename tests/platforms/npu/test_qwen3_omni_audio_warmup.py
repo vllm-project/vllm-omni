@@ -17,7 +17,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 @pytest.mark.parametrize("case", ["enabled", "unset", "disabled", "talker", "other_model", "no_audio"])
 def test_audio_warmup_on_load(monkeypatch, case):
-    key = "QWEN3_OMNI_NPU_AUDIO_WARMUP"
+    key = "VLLM_OMNI_QWEN3_NPU_AUDIO_WARMUP"
     if case == "unset":
         monkeypatch.delenv(key, raising=False)
     else:

@@ -350,7 +350,7 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
                 "an NPU-compatible model state before enabling this stage."
             )
         if (
-            os.environ.get("QWEN3_OMNI_NPU_AUDIO_WARMUP") == "1"
+            os.environ.get("VLLM_OMNI_QWEN3_NPU_AUDIO_WARMUP") == "1"
             and self.model_config.model_stage == "thinker"
             and "Qwen3OmniMoeForConditionalGeneration" in self.model_config.architectures
         ):
