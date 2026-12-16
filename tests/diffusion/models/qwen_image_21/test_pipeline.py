@@ -6,15 +6,17 @@ order, KV-cache assembly across step phases, and the post-process func."""
 
 import json
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
 from torch import nn
 
 from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+from vllm_omni.diffusion.forward_context import get_forward_context, set_forward_context
+from vllm_omni.diffusion.models.qwen_image_21 import pipeline_qwen_image_21 as pipeline_module
 from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import (
     QwenImage21Pipeline,
-    _configure_ulysses_transport,
     get_qwen_image_21_post_process_func,
 )
 from vllm_omni.platforms import current_omni_platform
@@ -39,9 +41,28 @@ def test_ulysses_transport_default(
     parallel = DiffusionParallelConfig(
         ulysses_degree=degree, ulysses_a2a_backend=backend, ulysses_overlap_chunks=chunks
     )
+    config = OmniDiffusionConfig(model=".", parallel_config=parallel)
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: cuda)
-    _configure_ulysses_transport(parallel)
-    assert parallel.ulysses_a2a_backend == expected
+    monkeypatch.setattr(pipeline_module, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(pipeline_module, "prefetch_subfolders", MagicMock())
+    monkeypatch.setattr(pipeline_module.FlowMatchEulerDiscreteScheduler, "from_pretrained", MagicMock())
+    monkeypatch.setattr(pipeline_module, "from_pretrained_with_prefetch", MagicMock())
+
+    class TransportProbe(nn.Module):
+        def __init__(self, od_config: OmniDiffusionConfig, **kwargs: object) -> None:
+            super().__init__()
+            active = get_forward_context().omni_diffusion_config
+            assert active is not None
+            self.backend = active.parallel_config.ulysses_a2a_backend
+            assert od_config.parallel_config.ulysses_a2a_backend == self.backend
+
+    monkeypatch.setattr(pipeline_module, "QwenImage21Transformer2DModel", TransportProbe)
+    with set_forward_context(omni_diffusion_config=config):
+        pipeline = QwenImage21Pipeline(od_config=config)
+        assert pipeline.transformer.backend == expected
+        assert get_forward_context().omni_diffusion_config is config
+        replacement = TransportProbe(od_config=config)
+        assert replacement.backend == backend
 
 
 def _toy_pipeline() -> QwenImage21Pipeline:

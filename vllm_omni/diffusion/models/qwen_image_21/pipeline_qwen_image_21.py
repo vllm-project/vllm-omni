@@ -8,7 +8,8 @@ import json
 import logging
 import os
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
@@ -24,7 +25,7 @@ from torch import nn
 from transformers import AutoConfig, AutoModelForImageTextToText, Qwen3VLForConditionalGeneration, Qwen3VLProcessor
 from vllm.model_executor.models.utils import AutoWeightsLoader
 
-from vllm_omni.diffusion.data import DiffusionOutput, DiffusionParallelConfig, OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_qwenimage21 import (
     DistributedAutoencoderKLQwenImage21,
 )
@@ -34,6 +35,7 @@ from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.forward_context import (
     get_forward_context,
     is_forward_context_available,
+    override_forward_context,
     set_forward_context_denoise_step_idx,
 )
 from vllm_omni.diffusion.lora.loader import QwenImageLoraLoaderMixin
@@ -92,15 +94,26 @@ OUTPUT_RESOLUTION = 1024
 MAX_QWEN_IMAGE_21_INPUT_IMAGES = QWEN_IMAGE_21_MAX_INPUT_IMAGES
 
 
-def _configure_ulysses_transport(parallel: DiffusionParallelConfig) -> None:
-    """Keep CUDA Ulysses on NCCL by default to avoid copy-engine overhead during short denoising steps."""
+@contextmanager
+def _transformer_config(od_config: OmniDiffusionConfig) -> Iterator[OmniDiffusionConfig]:
+    """Default CUDA Ulysses to NCCL while building Qwen attention, preserving the worker's requested backend."""
+    parallel = od_config.parallel_config
     if (
         parallel.ulysses_degree > 1
         and parallel.ulysses_a2a_backend == AUTO
         and parallel.ulysses_overlap_chunks == 0
         and current_omni_platform.is_cuda()
+        and is_forward_context_available()
     ):
-        parallel.ulysses_a2a_backend = NCCL
+        local = copy.copy(od_config)
+        local.parallel_config = copy.copy(parallel)
+        local.parallel_config.ulysses_a2a_backend = NCCL
+        logger.info("Using NCCL for Qwen-Image-2.1 CUDA Ulysses (auto, overlap disabled)")
+        context = dataclasses.replace(get_forward_context(), omni_diffusion_config=local)
+        with override_forward_context(context):
+            yield local
+    else:
+        yield od_config
 
 
 def _read_vae_scale_factor(od_config: OmniDiffusionConfig) -> int:
@@ -353,7 +366,6 @@ class QwenImage21Pipeline(
         super().__init__()
         self.od_config = od_config
         self.parallel_config = od_config.parallel_config
-        _configure_ulysses_transport(self.parallel_config)
         # Model-level sampling grid from model_index.json (diffusers PR
         # 14950): when the request carries no explicit sigmas, this grid
         # drives the schedule and its length decides the step count.
@@ -437,11 +449,12 @@ class QwenImage21Pipeline(
             local_files_only=local_files_only,
         ).to(self.device)
         transformer_kwargs = get_transformer_config_kwargs(od_config.tf_model_config, QwenImage21Transformer2DModel)
-        self.transformer = QwenImage21Transformer2DModel(
-            od_config=od_config,
-            quant_config=resolve_component_quant_config(od_config.quantization_config, "transformer"),
-            **transformer_kwargs,
-        )
+        with _transformer_config(od_config) as transformer_config:
+            self.transformer = QwenImage21Transformer2DModel(
+                od_config=transformer_config,
+                quant_config=resolve_component_quant_config(od_config.quantization_config, "transformer"),
+                **transformer_kwargs,
+            )
         self.processor = from_pretrained_with_prefetch(
             Qwen3VLProcessor.from_pretrained,
             model,
