@@ -14,6 +14,7 @@ from vllm.logger import init_logger
 from vllm_omni.diffusion.compile import regionally_compile
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.utils import get_local_device
+from vllm_omni.diffusion.graph import build_denoise_graph_runner, release_denoise_graphs_after_denoise
 from vllm_omni.diffusion.models.gr00t.policy import Gr00tPolicy
 from vllm_omni.diffusion.request import DUMMY_DIFFUSION_REQUEST_ID
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
@@ -63,6 +64,12 @@ class Gr00tN1d7Pipeline(nn.Module):
             strict=self.strict,
         )
         self._validate_policy_server_config(model_config.get("policy_server_config"))
+        self._denoise_graph_runner = build_denoise_graph_runner(
+            od_config, self._denoise_graph_forward, "GR00T action head"
+        )
+
+    def _denoise_graph_forward(self, **kwargs: Any) -> torch.Tensor:
+        return self.policy.model.action_head.denoise_step(**kwargs)
 
     def _validate_policy_server_config(self, psc: Mapping[str, Any] | None) -> None:
         """Fail fast if the deploy handshake drifts from the loaded checkpoint.
@@ -160,7 +167,9 @@ class Gr00tN1d7Pipeline(nn.Module):
         """Run one policy call on a synthetic observation built from the embodiment config.
 
         Frames are black and the state is the dataset mean, so every processor step
-        sees valid input; the actions are discarded.
+        sees valid input; the actions are discarded. The denoise graph runner is left
+        out on purpose: replaying a graph captured while compiling one target would
+        skip the Python call that compiles the next.
         """
         policy = self.policy
         configs = policy.modality_configs
@@ -230,7 +239,13 @@ class Gr00tN1d7Pipeline(nn.Module):
 
         policy_obs = _normalize_observation(robot_obs, language_key=self.policy.language_key)
         generator = _noise_generator(req.sampling_params, self.device)
-        result = self.policy.get_action(policy_obs, {"generator": generator} if generator is not None else None)
+        options: dict[str, Any] = {}
+        if generator is not None:
+            options["generator"] = generator
+        if self._denoise_graph_runner is not None:
+            options["denoise_graph_runner"] = self._denoise_graph_runner
+        result = self.policy.get_action(policy_obs, options or None)
+        release_denoise_graphs_after_denoise(self.od_config, self._denoise_graph_runner)
         actions = result[0] if isinstance(result, tuple) else result
         if not isinstance(actions, Mapping):
             return DiffusionOutput(error=f"GR00T policy returned {type(actions).__name__}; expected dict actions.")
