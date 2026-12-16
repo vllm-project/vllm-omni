@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Numerical contract of the Ascend 910B MiniMax-H3-Image kernels."""
+
+import pytest
+import torch
+
+pytest.importorskip("torch_npu")
+
+from tests.helpers.mark import hardware_marks
+
+pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res={"npu": "A2"}, num_cards=1)]
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("shape", [(64, 96), (32, 32)])
+def test_vae_assembly_matches_unblended_neighbors(dtype, shape):
+    from vllm_omni.diffusion.models.minimax_h3.image_vae import _assemble_tiles
+    from vllm_omni.platforms.npu.models.minimax_h3_image_vae import assemble_image_vae_tiles
+
+    generator = torch.Generator().manual_seed(47)
+    tiles = torch.randn(2, 3, 1, 3, *shape, generator=generator).to("npu", dtype)
+    rows = [list(row) for row in tiles]
+    y_overlap, x_overlap = [9], [5, 12]
+    expected = _assemble_tiles(rows, y_overlap, x_overlap)
+    actual = assemble_image_vae_tiles(rows, y_overlap, x_overlap)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_packed_sdpa_keeps_padded_queries_and_excludes_padded_keys(mocker):
+    import torch_npu
+
+    from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, PackedPaddingMetadata
+    from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
+    from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import _MiniMaxH3ImageNPUSDPA
+
+    generator = torch.Generator().manual_seed(17)
+    q, k, v = torch.randn(3, 1, 4096, 2, 128, generator=generator).to("npu", torch.bfloat16)
+    length = 4091
+    v[:, length:] = 1000
+    cu = torch.tensor([0, length], device="npu", dtype=torch.int32)
+    metadata = AttentionMetadata(packed_padding=PackedPaddingMetadata(length, length, cu, cu))
+    expected = SDPAImpl(2, 128, 128**-0.5).forward_npu(q, k, v, metadata)
+    fusion = mocker.spy(torch_npu, "npu_fusion_attention")
+    actual = _MiniMaxH3ImageNPUSDPA(2, 128, 128**-0.5).forward_npu(q, k, v, metadata)
+    fusion.assert_called_once()
+    assert actual.shape == q.shape
+    torch.testing.assert_close(actual, expected, rtol=0.016, atol=0.001)
+
+
+def test_image_resize_matches_pillow():
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_image import minimax_h3_resize_image_output
+
+    pixels = torch.randint(0, 256, (1, 3, 192, 256), dtype=torch.uint8, generator=torch.Generator().manual_seed(42))
+    expected = minimax_h3_resize_image_output(pixels, 123, 85)
+    actual = minimax_h3_resize_image_output(pixels.to("npu"), 123, 85, resize_on_npu=True)
+    assert torch.equal(actual.cpu(), expected)
+
+
+def test_projection_layout_is_idempotent():
+    import torch_npu
+
+    from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import prepare_image_dit_weights
+
+    block = torch.nn.Module()
+    block.attn = torch.nn.Module()
+    block.mlp = torch.nn.Module()
+    block.attn.qkv_proj = torch.nn.Linear(128, 384, bias=False)
+    block.mlp.fc1 = torch.nn.Linear(128, 512, bias=False)
+    block.mlp.fc2 = torch.nn.Linear(512, 128, bias=False)
+    blocks = torch.nn.ModuleList([block]).to("npu", torch.bfloat16)
+    expected = [weight.detach().cpu() for weight in blocks.parameters()]
+    prepare_image_dit_weights(blocks)
+    pointers = [weight.data_ptr() for weight in blocks.parameters()]
+    prepare_image_dit_weights(blocks)
+    for weight, original, pointer in zip(blocks.parameters(), expected, pointers):
+        assert torch_npu.get_npu_format(weight) == 29
+        assert weight.data_ptr() == pointer
+        assert torch.equal(weight.detach().cpu(), original)

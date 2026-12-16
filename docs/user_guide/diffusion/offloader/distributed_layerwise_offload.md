@@ -191,15 +191,44 @@ The native image pipeline also offers exact request-local text refinement reuse:
 ```
 
 This option defaults to false. It requires unquantized native CUDA Flash
-Attention, TP2, USP1 and DP1. For text-to-image, one denoise invocation owns
-the full refined text activation. The first step computes it at the original
-point in the forward pass. Later steps reuse those rows before local slicing,
-while latent projections, timestep embeddings and every main DiT block still
-run. The activation is released with that invocation and is never reused for
-another prompt or adapter. Image editing and video keep their existing path.
-Execution must use eval and no-grad mode. This is exact activation reuse,
-not approximate cross-step denoising or a prompt cache across requests.
-When combining additional options, supply them in one JSON object.
+Attention, TP1, TP2, or TP4, with USP1 and DP1. For text-to-image and image
+editing, the first step computes the refined text activation at the original
+point in the forward pass. Later steps reuse those rows before local slicing.
+Latent projections, timestep embeddings, and every main DiT block still run
+at each step. The activation belongs to one denoise invocation. Requests with
+per-step attention schedules use the ordinary refinement path. Execution
+requires eval and no-grad mode.
+
+For the CUDA image VAE, set `minimax_h3_vae_decode_tile_batch_size` in
+`--additional-config` to batch decoder tiles per rank. The default is 1.
+Larger batches use eager decode and can increase peak activation memory.
+Reference image encoding keeps a batch size of 1 to preserve the reference
+latent. The single-GPU 2048×2048 profile on L20X uses these options together:
+
+```bash
+--additional-config '{"minimax_h3_vae_decode_tile_batch_size":128,"minimax_h3_reuse_refined_text":true}'
+```
+
+The four-GPU resident TP4 profile uses a decode tile batch size of 32 per rank.
+The CUDA Nightly case sets `minimax_h3_adaln_cache` to `false` in
+`--cache-config` for this profile. This runs the resident AdaLN projections
+directly and avoids the TP vote used to check each cache lookup.
+
+On single-GPU CUDA with rank-local DLO, you can also set
+`"minimax_h3_adaln_online": true` in `--additional-config` (with
+`"minimax_h3_adaln_cache": true` in `--cache-config`, without
+`minimax_h3_adaln_offload`) to omit the 24.3 GiB AdaLN projection weights from
+resident host memory and compute missing timestep plans directly from the
+native safetensors files on demand. Set `minimax_h3_dlo_pack_bf16` to `true` in
+`--additional-config` (with either AdaLN host staging or online AdaLN) to reduce
+the bytes transferred for BF16 DiT blocks. The option defaults to false.
+DLO packs suitable DiT weights once after model loading. Text and vision
+encoder blocks use their ordinary BF16 transfer path.
+The copy stream restores the original BF16 bits in the existing GPU slot before
+the block is used. Blocks that do not shrink use the ordinary pinned path.
+The GPU keeps one shared packed buffer sized to the largest encoded block.
+Enable this option for unquantized H3-Image with pinned CPU weights and sleep
+mode disabled.
 
 ## Host-weight loading
 

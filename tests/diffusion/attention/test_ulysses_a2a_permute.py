@@ -202,6 +202,7 @@ def test_qkv_views_survive_gate_exchange_and_output_is_copied_out(monkeypatch):
 
     heads = shape[2] // world_size
     for rank, outputs in enumerate(results):
+        assert outputs is not None
         for output, name in zip(outputs, ("query", "key", "value", "gate")):
             expected = torch.cat([x[name][:, :, rank * heads : (rank + 1) * heads] for x in inputs], dim=1)
             torch.testing.assert_close(output, expected, rtol=0, atol=0)

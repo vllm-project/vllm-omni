@@ -54,6 +54,7 @@ from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComp
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
 from vllm_omni.diffusion.offloader import OffloadPlan
 from vllm_omni.diffusion.offloader.config import TEXT_ENCODER_COMPONENT, offload_enabled
+from vllm_omni.diffusion.offloader.offload_plan import BackingKind
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
@@ -78,7 +79,7 @@ from .image_vae import MiniMaxH3ImageVAE
 from .minimax_h3_transformer import MiniMaxH3DiTModel, MiniMaxH3RefinedText
 from .packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
 from .packed_tokens import minimax_h3_patchify_video_latent, minimax_h3_unpatchify_video_tokens
-from .pipeline_minimax_h3 import MiniMaxH3Pipeline, _broadcast_tensor, _dit_rank_world
+from .pipeline_minimax_h3 import MiniMaxH3Pipeline, _broadcast_tensor, _dit_cpu_rank_world, _dit_rank_world
 from .reference_isolation import reference_isolation_enabled
 
 logger = init_logger(__name__)
@@ -351,7 +352,6 @@ def _can_use_ascend_image_fast_paths(device: torch.device, od_config: OmniDiffus
 
     from vllm.triton_utils import HAS_TRITON
 
-    # The captured workload and fused kernels were validated on Ascend 910B.
     return HAS_TRITON and torch.npu.get_device_name(device).startswith("Ascend910B")
 
 
@@ -470,7 +470,7 @@ class MiniMaxH3ImagePipeline(
                 or transformer_quant_config is not None
                 or self.transformer._diffusers_weights
                 or od_config.diffusion_kv_cache_dtype not in (None, "auto", "float")
-                or get_tensor_model_parallel_world_size() != 2
+                or get_tensor_model_parallel_world_size() not in (1, 2, 4)
                 or parallel.sequence_parallel_size != 1
                 or parallel.data_parallel_size != 1
                 or any(
@@ -479,8 +479,9 @@ class MiniMaxH3ImagePipeline(
                 )
             ):
                 raise ValueError(
-                    "Text reuse requires native unquantized CUDA Flash TP2/USP1/DP1",
+                    "Text reuse requires native unquantized CUDA Flash TP1, TP2, or TP4 with USP1/DP1",
                 )
+        self._online_adaln = self.transformer.adaln_cache.online_checkpoint
         independent = self.transformer.independently_managed_offload_paths()
         self._prefill_adaln = bool(independent) and get_tensor_model_parallel_world_size() == 1
         if retain:
@@ -488,30 +489,58 @@ class MiniMaxH3ImagePipeline(
 
             if not independent or resolve_offload(od_config).resident_layers <= 0:
                 raise ValueError("Retained cores need CPU AdaLN and resident DLO")
-        if independent:
-            paths = frozenset(f"transformer.{path}" for path in independent)
-            self._offload_plan = replace(
-                self._offload_plan,
-                independently_managed_submodules=paths,
-                retain_resident_storage=retain,
+        pack_bf16 = additional.get("minimax_h3_dlo_pack_bf16", False)
+        if type(pack_bf16) is not bool:
+            raise ValueError("minimax_h3_dlo_pack_bf16 must be a bool")
+        if pack_bf16 and (
+            not (self._prefill_adaln or self._online_adaln)
+            or get_tensor_model_parallel_world_size() != 1
+            or not current_omni_platform.is_cuda()
+            or transformer_quant_config is not None
+            or od_config.enable_sleep_mode
+        ):
+            raise ValueError(
+                "Packed BF16 weights require unquantized CUDA TP1 rank-local DLO "
+                "with AdaLN host staging or online AdaLN, and sleep mode disabled"
             )
+        plan_updates: dict[str, Any] = {}
+        if independent:
+            plan_updates["independently_managed_submodules"] = frozenset(f"transformer.{path}" for path in independent)
+            plan_updates["retain_resident_storage"] = retain
+        if pack_bf16:
+            plan_updates["pack_rank_local_bf16"] = True
+        if self._online_adaln and (
+            pack_bf16 or getattr(od_config, "host_weight_runtime_mode", "disabled") == "disabled"
+        ):
+            plan_updates["component_backing"] = {
+                **self._offload_plan.component_backing,
+                "transformer": BackingKind.PINNED,
+            }
+        if plan_updates:
+            self._offload_plan = replace(self._offload_plan, **plan_updates)
 
         self.tokenizer = Qwen2TokenizerFast.from_pretrained(str(root), subfolder="tokenizer", local_files_only=True)
         self.processor = Qwen3VLProcessor.from_pretrained(str(root), subfolder="processor", local_files_only=True)
 
         dit_group, rank, dit_world = _dit_rank_world()
         self._dit_rank = rank
-        self._dit_world = dit_world
-        # VAE tiles are spread over every DiT rank; each tile keeps its
-        # single-rank kernels, so outputs do not depend on the rank count.
         tile_parallel = (od_config.additional_config or {}).get("vae_tile_parallel", True)
         if type(tile_parallel) is not bool:
             raise ValueError(f"vae_tile_parallel must be a bool, got {tile_parallel!r}")
         self._vae_group = dit_group if dit_world > 1 and tile_parallel else None
-        # decode_latent only captures graphs on a cuda-like platform (CUDA,
-        # ROCm and MUSA); elsewhere (e.g. XPU) the tiles decode eagerly.
+        decode_batch_size = additional.get("minimax_h3_vae_decode_tile_batch_size", 1)
+        if type(decode_batch_size) is not int or decode_batch_size < 1:
+            raise ValueError("minimax_h3_vae_decode_tile_batch_size must be a positive integer")
+        if decode_batch_size > 1 and not current_omni_platform.is_cuda():
+            raise ValueError("MiniMax-H3-Image batched VAE decode requires CUDA")
+        # decode_latent only captures graphs on a cuda-like platform (CUDA and
+        # MUSA); elsewhere the tiles decode eagerly. ROCm decodes eagerly too: a
+        # resident one-GPU server stopped in CUDAGraph.replay of the tile graph
+        # with the GPU idle, after a few 2048x2048 requests (#12022).
         self._vae_cuda_graph = (
-            current_omni_platform.is_cuda_alike()
+            decode_batch_size == 1
+            and current_omni_platform.is_cuda_alike()
+            and not current_omni_platform.is_rocm()
             and bool(getattr(od_config, "enable_cuda_graph_decode", True))
             and not bool(getattr(od_config, "enforce_eager", False))
         )
@@ -561,6 +590,9 @@ class MiniMaxH3ImagePipeline(
 
             self.vae.assemble_tiles = assemble_image_vae_tiles
             logger.info("MiniMax-H3-Image Ascend optimizations enabled")
+        self.vae.decode_tile_batch_size = decode_batch_size
+        if self._vae_group is not None and decode_batch_size > 1:
+            self.vae.tile_error_group = _dit_cpu_rank_world()[0]
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=od_config.enable_diffusion_pipeline_profiler
         )
@@ -616,6 +648,35 @@ class MiniMaxH3ImagePipeline(
 
     # -- weights --------------------------------------------------------------
 
+    def on_weight_source_resolved(self, prefix: str, weights_dir: str, weight_files: tuple[str, ...] | None) -> None:
+        if prefix == "transformer." and self._online_adaln:
+            self.transformer.adaln_cache.bind_online_checkpoint(
+                weights_dir, num_layers=self.transformer.arch.num_layers, weight_files=weight_files
+            )
+
+    def post_load_weights(self) -> None:
+        self.transformer.post_load_weights()
+        if self._use_ascend_image_fast_paths:
+            from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import prepare_image_dit_weights
+
+            prepare_image_dit_weights(self.transformer.blocks)
+        if self._online_adaln and not self.transformer.adaln_cache._online_tensor_files:
+            self.transformer.adaln_cache.bind_online_checkpoint(
+                self.model_root / "transformer", num_layers=self.transformer.arch.num_layers
+            )
+        if self.transformer.final_layer.fused_pdd_heads is None:
+            steps = self.transformer.final_layer.load_fused_pdd_heads(str(self.pdd_heads_path))
+            if steps != self.num_steps:
+                raise ValueError(
+                    f"{self.pdd_heads_path} holds {steps} heads, but pdd_config.json lists {self.num_steps}"
+                )
+            logger.info("MiniMax-H3-Image: %d fused PDD output heads loaded from %s", steps, self.pdd_heads_path)
+        # Startup is done: serve with vLLM's runtime CPU-thread policy. Each
+        # rank otherwise keeps one OpenMP thread per core, and the per-request
+        # host work (noise, Qwen image preprocessing, VAE input) spends tens of
+        # milliseconds in spin-wait contention across the ranks.
+        set_torch_threads_for_runtime()
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         def component_of(item: tuple[str, torch.Tensor]) -> str:
             component = item[0].partition(".")[0]
@@ -633,21 +694,8 @@ class MiniMaxH3ImagePipeline(
                 (name[len(component) + 1 :], tensor) for name, tensor in group
             )
             loaded.update(f"{component}.{name}" for name in names)
-        self.transformer.post_load_weights()
-        if self._use_ascend_image_fast_paths:
-            from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import prepare_image_dit_weights
-
-            prepare_image_dit_weights(self.transformer.blocks)
-        steps = self.transformer.final_layer.load_fused_pdd_heads(str(self.pdd_heads_path))
-        if steps != self.num_steps:
-            raise ValueError(f"{self.pdd_heads_path} holds {steps} heads, but pdd_config.json lists {self.num_steps}")
-        logger.info("MiniMax-H3-Image: %d fused PDD output heads loaded from %s", steps, self.pdd_heads_path)
+        self.post_load_weights()
         loaded.update(f"vae.{name}" for name, _ in self.vae.named_parameters())
-        # Startup is done: serve with vLLM's runtime CPU-thread policy. Each
-        # rank otherwise keeps one OpenMP thread per core, and the per-request
-        # host work (noise, Qwen image preprocessing, VAE input) spends tens of
-        # milliseconds in spin-wait contention across the ranks.
-        set_torch_threads_for_runtime()
         return loaded
 
     # -- request parsing -------------------------------------------------------
@@ -765,12 +813,6 @@ class MiniMaxH3ImagePipeline(
         ids, tags, text_len, vision = self._prepare_text_inputs(prompt, references) if prepared is None else prepared
         hidden = None
         if self._dit_rank < self.text_encoder_tp_size:
-            if self._use_ascend_image_fast_paths and self.text_encoder_tp_size == self._dit_world:
-                # The full TP group has the same hidden states after its
-                # row-parallel reductions, so each rank retains its local result.
-                self.text_encoder.load_to_device()
-                resident = self.text_encoder.encode_ids(ids, return_on_device=True, **vision)[:text_len]
-                return resident.to(dtype=torch.bfloat16), tags
             if getattr(self, "_model_cpu_offload_modules", None):
                 hidden = self.text_encoder(ids, **vision)
             elif self._uses_manual_component_offload(self.text_encoder):
@@ -778,12 +820,10 @@ class MiniMaxH3ImagePipeline(
                     hidden = self.text_encoder.encode_ids(ids, **vision)
             else:
                 self.text_encoder.load_to_device()
-                hidden = self.text_encoder.encode_ids(ids, **vision)
+                hidden = self.text_encoder.encode_ids(ids, return_on_device=self._use_ascend_image_fast_paths, **vision)
             hidden = hidden[:text_len]
         hidden = _broadcast_tensor(hidden, dtype=torch.bfloat16, device=self.device)
-        if self._use_ascend_image_fast_paths:
-            return hidden, tags
-        return hidden.cpu(), tags
+        return (hidden if self._use_ascend_image_fast_paths else hidden.cpu()), tags
 
     def _encode_references(
         self, references: list[Image.Image], grids: list[tuple[int, int]], generator: torch.Generator
@@ -833,7 +873,7 @@ class MiniMaxH3ImagePipeline(
         sigma_values = torch.tensor(sigmas, dtype=torch.float32, device=self.device)
         deltas = sigma_values[:-1] - sigma_values[1:]
         adaln_steps = ()
-        if self._prefill_adaln and not reference_isolation_enabled(self.od_config):
+        if (self._prefill_adaln or self._online_adaln) and not reference_isolation_enabled(self.od_config):
             adaln_steps = self.transformer.prefill_adaln_projections(
                 branch.unique_step_timesteps(
                     t_video=1.0 - sigma,
@@ -844,14 +884,12 @@ class MiniMaxH3ImagePipeline(
                 for sigma in sigmas[:num_steps]
             )
         refined_text = None
-        reuse_refined_text = self._reuse_refined_text and not grids
-        if self._reuse_refined_text and self._use_ascend_image_fast_paths:
-            context = get_forward_context() if is_forward_context_available() else None
-            reuse_refined_text = context is None or not (context.attention_schedule or context.attention_sigma_schedule)
-        if reuse_refined_text:
+        if self._reuse_refined_text:
             if self.training or torch.is_grad_enabled():
                 raise ValueError("Refined text reuse requires eval and no_grad")
-            refined_text = MiniMaxH3RefinedText()
+            context = get_forward_context() if is_forward_context_available() else None
+            if context is None or not (context.attention_schedule or context.attention_sigma_schedule):
+                refined_text = MiniMaxH3RefinedText()
         try:
             with self.progress_bar(total=num_steps) as progress_bar:
                 for step in range(num_steps):
@@ -901,7 +939,6 @@ class MiniMaxH3ImagePipeline(
         anchor_noise = [self._noise_rows(generator, h, w) for h, w in grids]
         prepared_text = None
         if references and self._use_ascend_image_fast_paths:
-            # Vision preprocessing is CPU-only and does not use the request RNG.
             with ThreadPoolExecutor(max_workers=1) as executor:
                 pending_text = executor.submit(self._prepare_text_inputs, parsed["prompt"], references)
                 clean_rows = self._encode_references(vae_refs, grids, generator)
@@ -947,10 +984,10 @@ class MiniMaxH3ImagePipeline(
                 pixels, parsed["width"], parsed["height"], resize_on_npu=self._use_ascend_image_fast_paths
             )
         if self._use_ascend_image_fast_paths:
-            pixels = pixels.permute(0, 2, 3, 1).contiguous().cpu()
-        else:
-            # Device-side packing can stall repeated native-4K requests on Rubin.
-            pixels = pixels.cpu().permute(0, 2, 3, 1).contiguous()
+            return DiffusionOutput(output=pixels.permute(0, 2, 3, 1).contiguous().cpu())
+        # Pack HWC on the host: device-side packing before the transfer can
+        # stall repeated native-4K requests on Rubin.
+        pixels = pixels.cpu().permute(0, 2, 3, 1).contiguous()
         return DiffusionOutput(output=pixels)
 
 

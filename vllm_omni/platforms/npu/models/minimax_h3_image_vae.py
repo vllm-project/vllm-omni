@@ -100,7 +100,13 @@ def assemble_image_vae_tiles(
     first = rows[0][0]
     th, tw = first.shape[-2:]
     dtype, device = first.dtype, first.device
-    if device.type != "npu" or dtype not in (torch.bfloat16, torch.float32):
+    if len(rows) == len(rows[0]) == 1:
+        return first
+    if (
+        device.type != "npu"
+        or dtype not in (torch.bfloat16, torch.float32)
+        or any(tile.shape != first.shape for row in rows for tile in row)
+    ):
         from vllm_omni.diffusion.models.minimax_h3.image_vae import _assemble_tiles
 
         return _assemble_tiles(rows, y_overlap, x_overlap)

@@ -64,6 +64,8 @@ def prepare_image_dit_weights(blocks: nn.ModuleList) -> None:
                 weight = projection.weight
                 if weight.dtype != torch.bfloat16 or weight.device.type != "npu":
                     raise ValueError("Ascend NZ layout requires resident BF16 DiT projection weights")
+                if torch_npu.get_npu_format(weight) == _FRACTAL_NZ:
+                    continue
                 weight.data = torch_npu.npu_format_cast(weight.detach(), _FRACTAL_NZ)
                 if torch_npu.get_npu_format(weight) != _FRACTAL_NZ:
                     raise RuntimeError("Could not prepare the DiT projection in FRACTAL_NZ")

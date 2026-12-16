@@ -41,18 +41,24 @@ Ulysses4/TP1/DP1 configuration automatically keeps eligible text states on
 the device and uses Ascend kernels for selected DiT projections, tile
 assembly, and image resizing. It reuses refined text within a denoise
 invocation with fixed attention unless `minimax_h3_reuse_refined_text` is
-set to `false`. Text-encoder TP covering the DiT group avoids a separate
-broadcast of the replicated encoder result. Configurations outside this
-profile, with sleep mode enabled, or with internal formats disabled use
-the standard paths.
+set to `false`. Both generation and editing broadcast rank 0's encoder
+output on device. A step or sigma attention schedule disables reuse.
+Sleep mode, offload, or disabling internal formats keeps the standard paths.
 
-To use the existing symmetric-memory transport with VAE graph replay:
+The specialized BSND attention kernel requires the PyTorch SDPA backend,
+a single BF16 sample and 4096–8192 packed query rows. The pipeline respects
+the selected attention backend. Other shapes use the usual SDPA implementation.
+
+The DiT runs eagerly even with VAE tile graph replay enabled. This meets
+the copy engine's eager attention requirement without disabling VAE graphs.
+The following example selects the existing symmetric-memory transport.
 
 ```bash
-HCCL_DETERMINISTIC=true TASK_QUEUE_ENABLE=1 vllm serve "${MODEL_PATH:?Set the model directory}" \
+HCCL_DETERMINISTIC=true TASK_QUEUE_ENABLE=1 NPU_SHMEM_SYMMETRIC_SIZE=335544320 \
+  vllm serve "${MODEL_PATH:?Set the model directory}" \
   --omni --served-model-name MiniMaxAI/MiniMax-H3-Image \
   --num-gpus 4 --tensor-parallel-size 1 --usp 4 --text-encoder-tp-size 4 \
-  --ulysses-a2a-backend copy_engine \
+  --ulysses-a2a-backend copy_engine --diffusion-attention-backend TORCH_SDPA \
   --additional-config '{"npu_vae_tile_streams":8}'
 ```
 
