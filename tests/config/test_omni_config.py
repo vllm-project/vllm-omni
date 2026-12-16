@@ -150,6 +150,71 @@ def test_hunyuan_ar_platform_runner_defaults(platform, deploy_name, pipeline_key
     assert stages[0].yaml_engine_args["supports_native_mrv2_data_plane"] is True
 
 
+@pytest.mark.parametrize("platform", ["npu", "cuda", "xpu"])
+def test_hunyuan_ar_a2_graph_profile(platform, monkeypatch, tmp_path):
+    from vllm.config import CompilationMode, CUDAGraphMode
+
+    from vllm_omni import platforms
+    from vllm_omni.engine.arg_utils import OmniEngineArgs
+    from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config
+    from vllm_omni.entrypoints.utils import filter_dataclass_kwargs
+
+    monkeypatch.setattr(platforms.current_omni_platform, "device_name", platform)
+    monkeypatch.setattr(platforms.current_omni_platform, "device_type", platform)
+
+    def resolve(filename):
+        config = _from_pipeline_key("hunyuan_image3_ar", deploy_config_path=str(_DEPLOY_DIR / filename))
+        args = build_engine_args_dict_from_omni_stage_config(config.stage_by_id(0), model=str(tmp_path))
+        return OmniEngineArgs(**filter_dataclass_kwargs(OmniEngineArgs, args))
+
+    default = resolve("hunyuan_image3_ar.yaml")
+    resolved = resolve("hunyuan_image3_ar_a2_graph.yaml")
+    base = _apply_platform_overrides(
+        load_deploy_config(_DEPLOY_DIR / "hunyuan_image3_ar.yaml"),
+        platform=platform,
+    )
+    graph = _apply_platform_overrides(
+        load_deploy_config(_DEPLOY_DIR / "hunyuan_image3_ar_a2_graph.yaml"),
+        platform=platform,
+    )
+    if platform != "npu":
+        assert graph.stages == base.stages
+        assert resolved.enforce_eager == default.enforce_eager
+        assert asdict(resolved.compilation_config) == asdict(default.compilation_config)
+        assert resolved.additional_config == default.additional_config
+        return
+    assert default.enforce_eager is True
+    assert base.stages[0].compilation_config is None
+    pipeline = _resolve_pipeline_or_skip("hunyuan_image3_ar")
+    base_args = merge_pipeline_deploy(pipeline, base)[0].yaml_engine_args
+    graph_args = merge_pipeline_deploy(pipeline, graph)[0].yaml_engine_args
+    for key in ("use_v2_model_runner", "supports_native_mrv2_data_plane", "hf_overrides"):
+        assert graph_args[key] == base_args[key]
+    stage = graph.stages[0]
+    assert stage.enforce_eager is False
+    assert stage.devices == "0,1,2,3"
+    assert stage.tensor_parallel_size == 4
+    assert stage.max_num_seqs == 8
+    assert stage.max_model_len == 4096
+    assert stage.max_num_batched_tokens == 2048
+    assert stage.gpu_memory_utilization == 0.90
+    assert stage.skip_mm_profiling is True
+    assert resolved.enforce_eager is False
+    assert resolved.tensor_parallel_size == 4
+    assert resolved.compilation_config.mode == CompilationMode.VLLM_COMPILE
+    assert resolved.compilation_config.cudagraph_mode == CUDAGraphMode.FULL
+    assert resolved.compilation_config.cudagraph_capture_sizes == [1, 2, 4, 8]
+    assert resolved.limit_mm_per_prompt == {"image": 0, "img2img": 0}
+    assert resolved.additional_config["ascend_compilation_config"] == {
+        "enable_npugraph_ex": False,
+        "enable_static_kernel": False,
+        "enable_super_kernel": False,
+        "fuse_norm_quant": False,
+        "fuse_qknorm_rope": False,
+        "fuse_muls_add": False,
+    }
+
+
 def test_higgs_default_profile_enables_mrv2_async_audio_payload() -> None:
     from vllm_omni.transformers_utils.configs import HiggsAudioV3Config
 
@@ -929,6 +994,41 @@ stages:
     assert all(stage.lora_config is None for stage in config.stage_configs if stage.stage_id != 0)
     if model_type == "bagel":
         assert config.stage_by_id(1).diffusion_config.max_cpu_loras == 1
+
+
+@pytest.mark.parametrize(
+    "stage_value,cli_value,expected",
+    [
+        (None, None, False),
+        (False, None, False),
+        (True, None, True),
+        (None, True, True),
+        (True, False, False),
+        (False, True, True),
+    ],
+)
+def test_diffusion_moe_lora_opt_in_precedence_and_transport(tmp_path, stage_value, cli_value, expected):
+    import yaml
+
+    from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
+
+    stage_deploy = {"stage_id": 0}
+    if stage_value is not None:
+        stage_deploy["enable_moe_lora"] = stage_value
+    deploy_path = tmp_path / "moe_lora.yaml"
+    deploy_path.write_text(yaml.safe_dump({"pipeline": "hunyuan_image3_dit", "stages": [stage_deploy]}))
+    cli = {} if cli_value is None else {"enable_moe_lora": cli_value}
+    stage = _from_pipeline_key(
+        "hunyuan_image3_dit",
+        deploy_config_path=str(deploy_path),
+        cli_overrides=cli,
+    ).stage_by_id(0)
+
+    assert stage.diffusion_config.enable_moe_lora is expected
+    assert _project_omni_stage_engine_args(stage)["enable_moe_lora"] is expected
+    serialized = _serialize_stage_config(stage)
+    restored = omni_config_module._DiffusionConfigProjection.from_kwargs(**serialized["diffusion_config"])
+    assert restored.enable_moe_lora is expected
 
 
 def test_global_llm_lora_fields_apply_to_single_stage_pipeline():

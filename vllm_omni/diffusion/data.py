@@ -1122,9 +1122,6 @@ class OmniDiffusionConfig:
     # diffusion VllmConfig is built. ``None`` disables weight transfer.
     weight_transfer_config: dict[str, Any] | None = None
 
-    if TYPE_CHECKING:
-        weight_sharing: SharedWeightGroupConfig = field(init=False)
-
     # Engine backend selection, resolved by ``DiffusionEngine.resolve_engine_class``
     # (mirrors ``DiffusionExecutor.get_class``). Config files use a string:
     # "default" -> DiffusionEngine, or an import path (set e.g. by a deploy
@@ -1165,6 +1162,7 @@ class OmniDiffusionConfig:
     lora_scale: float | list[float] = 1.0
     lora_backend: LoRABackend = LoRABackend.PEFT  # available choices: ["peft", "distill"]
     lora_application: str = "runtime"
+    enable_moe_lora: bool = False
     max_cpu_loras: int | None = None
 
     output_type: str = "pil"

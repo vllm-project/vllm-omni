@@ -170,6 +170,11 @@ th {
 | `AnimaPipeline` | Anima | `circlestone-labs/Anima` | ✅︎ | ✅︎ | | ✅︎ | [Repository](https://github.com/vllm-project/vllm-omni/blob/main/recipes/circlestone-labs/Anima.md) |
 | `PhononTalkerForConditionalGeneration` | Phonon 31M EN (B=1, TP=1) | `gradium/phonon-31m-en` | ✅︎ | | | | [Repository](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Gradium/Phonon-31M-EN-RTX3090.md) |
 
+FLUX.3 supports multiple outputs for one prompt via `num_outputs_per_prompt`.
+With a supplied seed, outputs use consecutive seeds (`seed`, `seed + 1`, ...),
+wrapping to zero after `2**64 - 1`.
+Batching separate requests or prompts is not currently supported by this pipeline.
+
 The `Recipe` column links the corresponding deployment recipe. `Published` is
 preferred when a corresponding `recipes.vllm.ai` page exists; otherwise the
 link points to the repository recipe. `—` means that no recipe link has been
