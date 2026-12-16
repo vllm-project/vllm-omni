@@ -3,7 +3,7 @@
 """Resolve the MiniCPM-o top-k boundary ties with tiled integer counts."""
 
 import torch
-from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.triton_utils import tl, triton
 
 TILE = 1024
 
@@ -148,7 +148,7 @@ class DuplexSamplingGraph:
             use_shared_pool=False,
             disable_config_hint="disable the single-card Duplex fast path",
         )
-        if HAS_TRITON and self.runner.is_supported() and hasattr(torch.npu, "graph_pool_handle"):
+        if self.runner.is_supported() and hasattr(torch.npu, "graph_pool_handle"):
             for dtype in self.DTYPES:
                 for width in range(1, 9):
                     logits = torch.zeros((width, vocab), device=device, dtype=dtype)

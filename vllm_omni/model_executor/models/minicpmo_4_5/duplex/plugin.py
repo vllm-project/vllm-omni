@@ -660,7 +660,16 @@ def _apply_first_append_context_tokens(
     embeddings inside the model KV (surplus) or truncated context (deficit),
     so it is computed with the same template and pooling math the worker uses.
     """
-    if "duplex_first_append_context_tokens" in runtime_config or tokenizer is None:
+    if "duplex_first_append_context_tokens" in runtime_config:
+        return
+
+    def _assign_reserve() -> None:
+        reserve = duplex_first_append_context_reserve(runtime_config)
+        runtime_config["duplex_first_append_context_tokens"] = reserve
+        runtime_config["duplex_window_prefix_tokens"] = reserve
+
+    if tokenizer is None:
+        _assign_reserve()
         return
     prefix, suffix = MiniCPMO45DuplexPolicy.session_context_texts(
         instructions,
@@ -671,6 +680,7 @@ def _apply_first_append_context_tokens(
         prefix_ids = tokenizer.encode(prefix, add_special_tokens=False)
         suffix_ids = tokenizer.encode(suffix, add_special_tokens=False)
     except Exception:
+        _assign_reserve()
         return
     ref_tokens = MiniCPMO45DuplexPolicy.audio_token_count(ref_sample_count or 0)
     runtime_config["duplex_first_append_context_tokens"] = len(prefix_ids) + ref_tokens + len(suffix_ids)
