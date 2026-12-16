@@ -11,8 +11,20 @@ import torch
 
 if TYPE_CHECKING:
     from vllm_omni.platforms.npu.platform import NPUOmniPlatform
+    from vllm_omni.platforms.npu.sdma_ipc import (
+        AclSdmaIpcRuntime,
+        CrossDieSdmaIpcGroup,
+        DoubleBufferedSdmaWeightRing,
+    )
 
-__all__ = ["NPUOmniPlatform", "log_ascend_runtime_build", "npu_runtime_settings"]
+__all__ = [
+    "AclSdmaIpcRuntime",
+    "CrossDieSdmaIpcGroup",
+    "DoubleBufferedSdmaWeightRing",
+    "NPUOmniPlatform",
+    "log_ascend_runtime_build",
+    "npu_runtime_settings",
+]
 
 
 def log_ascend_runtime_build() -> None:
@@ -75,11 +87,25 @@ def npu_runtime_settings(*, disable_internal_format: bool, disable_jit_compile: 
         yield
 
 
+_LAZY_SDMA_EXPORTS = frozenset(
+    {
+        "AclSdmaIpcRuntime",
+        "CrossDieSdmaIpcGroup",
+        "DoubleBufferedSdmaWeightRing",
+    }
+)
+
+
 def __getattr__(name: str):
-    if name != "NPUOmniPlatform":
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    if name == "NPUOmniPlatform":
+        from vllm_omni.platforms.npu.platform import NPUOmniPlatform
 
-    from vllm_omni.platforms.npu.platform import NPUOmniPlatform
+        globals()[name] = NPUOmniPlatform
+        return NPUOmniPlatform
+    if name in _LAZY_SDMA_EXPORTS:
+        from vllm_omni.platforms.npu import sdma_ipc
 
-    globals()[name] = NPUOmniPlatform
-    return NPUOmniPlatform
+        value = getattr(sdma_ipc, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
