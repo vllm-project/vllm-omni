@@ -272,3 +272,43 @@ def test_graph_masks_match_transformers(length):
     ]:
         expected = create(**args)
         torch.testing.assert_close(actual[name].expand_as(expected), expected, rtol=0, atol=0)
+
+
+def test_replay_plan_pads_rows_and_frames_then_trims_owned_audio(monkeypatch):
+    decoder = _ShortDecoder()
+    wrapper, captured = _capturing_wrapper(monkeypatch, decoder)
+    plan = wrapper.plan_padded_shapes([(1, 2), (4, 8)], [[4, 8], [2, 5]])
+    wrapper.warmup(torch.device("cpu"), plan)
+    assert captured == [(2, 1, 5), (4, 1, 8)]
+    first = torch.arange(3).reshape(1, 1, 3)
+    audio = wrapper.decode(first)
+    for rows, frames in [(2, 4), (3, 7), (4, 8), (5, 3), (1, 9)]:
+        codes = torch.arange(rows * frames).reshape(rows, 1, frames) + 1
+        torch.testing.assert_close(wrapper.decode(codes), decoder(codes), rtol=0, atol=0)
+    torch.testing.assert_close(audio, decoder(first), rtol=0, atol=0)
+    assert wrapper.runner.stats == {"captures": 2, "failed": 0, "hits": 4}
+
+
+@pytest.mark.parametrize("targets", [[], [[1, 2]] * 33, [[1, 2], [1, 2]], [[True, 2]], [[0, 2]], [[5, 1]], [[1, 9]]])
+def test_replay_plan_rejects_invalid_shapes(targets):
+    wrapper = NPUGraphDecoderWrapper(_ShortDecoder(), 1)
+    with pytest.raises(ValueError):
+        wrapper.plan_padded_shapes([(4, 8)], targets)
+
+
+@pytest.mark.parametrize("stride", [2, 5, 8])
+@torch.inference_mode()
+def test_packed_upsampling_preserves_weights_and_trim(stride):
+    from types import SimpleNamespace
+
+    from vllm_omni.platforms.npu.layers.codec_upsample import TrimmedUpsampler
+
+    conv = torch.nn.ConvTranspose1d(8, 4, 2 * stride, stride=stride)
+    layer = TrimmedUpsampler(SimpleNamespace(conv=conv, left_pad=stride, right_pad=stride))
+    for _ in range(2):
+        conv.reset_parameters()
+        layer.pack_weights()
+        assert set(layer.state_dict()) == {"conv.weight", "conv.bias"}
+        for length in [1, 2, 17]:
+            x = torch.randn(3, 8, length)
+            torch.testing.assert_close(layer(x), conv(x)[..., stride:-stride])

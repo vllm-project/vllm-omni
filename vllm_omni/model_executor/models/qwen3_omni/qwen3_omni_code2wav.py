@@ -235,6 +235,12 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
         )
         if fused_snake:
             use_fused_snake(self.decoder)
+        self._npu_upsample = current_omni_platform.is_npu() and (extra or {}).get("codec_npu_upsample") is True
+        if self._npu_upsample:
+            from vllm_omni.platforms.npu.layers.codec_upsample import TrimmedUpsampler
+
+            for block in self.decoder[1:-2]:
+                block.block[1] = TrimmedUpsampler(block.block[1])
         self._time_major_conv = time_major_conv and fused_snake
         if time_major_conv and not fused_snake:
             logger.warning("codec_time_major_conv is CUDA-only; keeping the reference Code2Wav decoder")
@@ -283,6 +289,13 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
             capability.major,
             capability.minor,
         )
+
+    def pack_npu_upsamplers(self) -> None:
+        """Refresh matrices only after releasing graphs that hold the previous addresses."""
+        if self._npu_upsample:
+            for block in self.decoder[1:-2]:
+                block.block[1].pack_weights()
+            logger.info("Code2Wav NPU packed transposed convolutions")
 
     def precompute_snake_caches(self):
         """Precompute exp(alpha) and 1/(exp(beta)+eps) for all SnakeBeta modules."""
@@ -335,6 +348,7 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
         extra_capture_sizes: Iterable[int] = (),
         streaming_batch_sizes: Iterable[int] = (),
         npu_graph_shapes: Iterable[tuple[int, int]] = (),
+        npu_replay_shapes: list[list[int]] | None = None,
     ):
         """Enable CUDA graph acceleration (same pattern as Qwen3-TTS Code2Wav).
 
@@ -362,11 +376,14 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
             prepare_code2wav_graph_runtime()
             shapes = list(npu_graph_shapes)
             npu_wrapper = NPUGraphDecoderWrapper(self, self.config.num_quantizers)
+            if npu_replay_shapes is not None:
+                shapes = npu_wrapper.plan_padded_shapes(shapes, npu_replay_shapes)
+                logger.info("Code2Wav NPU replay plan: %s", npu_replay_shapes)
             npu_wrapper.warmup(device, shapes)
             self._cudagraph_wrapper = npu_wrapper
             self._cudagraph_enabled = True
             logger.info(
-                "Code2Wav NPUGraph captured %d exact shapes before serving: %s; other shapes run eagerly.",
+                "Code2Wav NPUGraph captured %d shapes before serving: %s; uncovered shapes run eagerly.",
                 len(shapes),
                 shapes,
             )

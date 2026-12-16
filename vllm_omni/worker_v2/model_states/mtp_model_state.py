@@ -22,7 +22,9 @@ from vllm_omni.utils.device_copy import DeviceStager, index_to_device
 from vllm_omni.worker_v2.streaming_audio import StreamingAudioBuffer, StreamingAudioOutput
 
 if TYPE_CHECKING:
+    from vllm_omni.platforms.npu.models.seeded_uniforms import SeededUniformCache
     from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker_v2.model_states.seeded_mtp_uniforms import SeededMTPUniforms
 
 logger = init_logger(__name__)
 _NO_SEED = object()
@@ -129,7 +131,7 @@ class MTPState:
         self._stage_offsets = DeviceStager()  # per-step MTP row offsets, read in place by the GPU
         self._mtp_sample_uniforms: torch.Tensor | None = None
         self._mtp_sample_uniforms_step: torch.Tensor | None = None
-        self._seeded_uniform_fuser = None
+        self._seeded_uniform_fuser: SeededMTPUniforms | SeededUniformCache | None = None
         self._mtp_runner: Any | None = None
         # Captured whole-MTP graph entry per batch size, once a replay through
         # the wrapper has resolved it: (padded rows, entry).
@@ -163,6 +165,10 @@ class MTPState:
                         dtype=torch.float32,
                         device=device,
                     )
+                    if getattr(model, "mtp_cache_seeded_uniforms", False) and device.type == "npu":
+                        from vllm_omni.platforms.npu.models.seeded_uniforms import SeededUniformCache
+
+                        self._seeded_uniform_fuser = SeededUniformCache()
                     if (
                         getattr(model, "mtp_fused_seeded_uniforms", False)
                         and self._mtp_sample_uniforms.is_cuda
@@ -1185,7 +1191,7 @@ class MTPState:
         if bool(getattr(self.owner.model, "mtp_sample_uniforms_preserve_eager_stream", False)):
             fuser = self._seeded_uniform_fuser
             if fuser is not None and fuser.draw(sample_uniforms[:num_tokens], generators):
-                logger.info_once("Talker MTP exact seeded uniforms: fused CUDA path")
+                logger.info_once("Talker MTP exact seeded uniforms: %s", type(fuser).__name__)
                 return sample_uniforms[:num_tokens]
             # Qwen3-Omni's eager predictor draws once per residual step. With
             # per-row generators it then draws each row separately; without

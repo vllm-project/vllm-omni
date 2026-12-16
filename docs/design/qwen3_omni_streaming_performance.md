@@ -298,6 +298,35 @@ streaming graph plan. Talker and Code2Wav share a device in the default NPU
 deployment, so graph-count limits alone do not provide a memory budget for
 these longer non-streaming windows (#10090).
 
+## Ascend streaming profile
+
+`qwen3_omni_moe_npu_optimized.yaml` targets BF16 SeedTTS streaming at
+concurrency 16 on Ascend 910B1. It inherits the three-device layout and
+`[1, 2, 4, 8, 16, 25]` codec ramp. It enables Thinker prefix caching and
+`FULL_AND_PIECEWISE` graphs for both Thinker and Talker. Extra captures
+increase startup work and memory usage. Recheck audio quality, first-packet
+latency and throughput for your own traffic.
+
+The NPU connector's `extra` settings control the speech stages.
+
+- `code_predictor_npu_frame_kv` reuses keys and values across residual
+  codebooks within one frame. Each frame starts with cleared state.
+  The BF16 predictor captures private graphs for buckets up to 16 rows.
+  Larger buckets, changed sampling settings and outer graph capture use
+  the incremental forward directly. Frame graphs require the static top-p
+  mask and implicitly enable `code_predictor_npu_static_mask`.
+- `code_predictor_npu_cache_uniforms` reuses FP32 draws for repeated
+  seed and offset pairs on the same stream. It advances each request's
+  generator and holds at most 30 MiB per Talker. Distinct seeds may yield
+  few hits. Unseeded requests follow the regular sampling path.
+- `codec_npu_upsample` packs the trimmed transposed convolutions after
+  weight loading and evaluates adjacent samples with matrix multiplication.
+- `codec_npu_replay_shapes` lists up to 32 unique `[rows, frames]` pairs.
+  The causal decoder zero-pads to the smallest covering area, then removes
+  extra rows and trailing samples. Uncovered windows run eagerly.
+  Omit this list for exact-shape capture. Adjust it when reducing the batch
+  or window limits. Changing BF16 execution shapes can change audio samples.
+
 ## Ascend prefix cache
 
 The default Thinker prefix cache is enabled on CUDA only. On NPU, cold/hit
