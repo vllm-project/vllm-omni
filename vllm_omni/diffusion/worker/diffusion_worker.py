@@ -711,10 +711,10 @@ class DiffusionWorker:
         enabled = self.__dict__.get("_flashinfer_autotune_on")
         if enabled is None:
             enabled = self._flashinfer_autotune_on = _flashinfer_autotune_wanted(od_config)
-        if not enabled:
+        if not enabled or od_config is None:
             return nullcontext()
         cache_path = self.__dict__.get("_flashinfer_autotune_cache_file") or _flashinfer_autotune_cache_path(
-            cast(OmniDiffusionConfig, od_config), self.rank
+            self.od_config, self.rank
         )
         cache_path = self._load_flashinfer_autotune_cache(cache_path)
         seen: set[tuple[str, ...]] = self.__dict__.setdefault("_flashinfer_tuned_signatures", set())
