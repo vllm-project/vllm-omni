@@ -296,7 +296,9 @@ def test_alignment_warns_on_unverified_diffusers_version(monkeypatch, installed_
     ("is_rocm", "on_gfx11_flag", "dtype", "head_dim", "expected"),
     [
         (True, True, torch.bfloat16, 384, True),
-        (True, True, torch.float16, 1024, True),
+        (True, True, torch.bfloat16, 1024, True),
+        (True, True, torch.float16, 384, False),
+        (True, True, torch.float16, 1024, False),
         (True, True, torch.bfloat16, 256, False),
         (True, True, torch.float32, 384, False),
         (True, False, torch.bfloat16, 384, False),
@@ -319,16 +321,15 @@ def test_rocm_chunked_attention_gate(
 
 
 @pytest.mark.parametrize("seq_len", [0, 32, 97])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_rocm_chunked_attention_matches_math_sdpa(monkeypatch, seq_len: int, dtype: torch.dtype) -> None:
+def test_rocm_chunked_attention_matches_math_sdpa(monkeypatch, seq_len: int) -> None:
     monkeypatch.setattr(wan_sdpa_alignment, "_ROCM_CHUNKED_ATTN_MAX_ROWS", 16)
     monkeypatch.setattr(wan_sdpa_alignment, "_ROCM_CHUNKED_ATTN_MAX_SCORE_ELEMS", 4096)
     g = torch.Generator().manual_seed(17)
-    q, k, v = (torch.randn((2, 1, seq_len, 384), generator=g).to(dtype) for _ in range(3))
+    q, k, v = (torch.randn((2, 1, seq_len, 384), generator=g).to(torch.bfloat16) for _ in range(3))
     with torch.no_grad():
         actual = rocm_chunked_attention(q, k, v)
-        expected = F.scaled_dot_product_attention(q.float(), k.float(), v.float()).to(dtype)
-    torch.testing.assert_close(actual, expected, atol=2e-2 if dtype == torch.bfloat16 else 5e-3, rtol=1e-2)
+        expected = F.scaled_dot_product_attention(q.float(), k.float(), v.float()).to(torch.bfloat16)
+    torch.testing.assert_close(actual, expected, atol=2e-2, rtol=1e-2)
 
 
 def test_install_skips_omni_owned_attention_blocks() -> None:
@@ -344,7 +345,10 @@ def test_install_skips_omni_owned_attention_blocks() -> None:
     assert block.forward == original_forward
 
 
-def test_wan_attention_sdpa_fp32_uses_math_kernel_on_rocm_gfx11(monkeypatch, mocker) -> None:
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_wan_attention_sdpa_fp16_and_fp32_use_math_kernel_on_rocm_gfx11(
+    monkeypatch, mocker, dtype: torch.dtype
+) -> None:
     rocm_stub = types.ModuleType("vllm.platforms.rocm")
     rocm_stub.on_gfx11 = lambda: True
     monkeypatch.setitem(sys.modules, "vllm.platforms.rocm", rocm_stub)
@@ -356,7 +360,22 @@ def test_wan_attention_sdpa_fp32_uses_math_kernel_on_rocm_gfx11(monkeypatch, moc
         return q
 
     monkeypatch.setattr(wan_sdpa_alignment.F, "scaled_dot_product_attention", fake_sdpa)
-    proxy = mocker.Mock(ndim=4, shape=(1, 1, 4, 384), device=torch.device("cuda", 0), dtype=torch.float32)
+    proxy = mocker.Mock(ndim=4, shape=(1, 1, 4, 384), device=torch.device("cuda", 0), dtype=dtype)
     with torch.no_grad():
         assert wan_sdpa_alignment.wan_attention_sdpa(proxy, proxy, proxy) is proxy
     assert seen_math_only == [True]
+
+
+def test_wan_attention_sdpa_high_magnitude_fp16_stays_finite(monkeypatch) -> None:
+    monkeypatch.setattr(wan_sdpa_alignment, "_is_rocm_gfx11_high_head_dim", lambda q: True)
+    q = torch.full((1, 1, 4, 384), 60.0, dtype=torch.float16)
+    scales = torch.tensor([60.0, 59.5, 59.0, 58.5], dtype=torch.float16).view(1, 1, 4, 1)
+    k = scales.expand(1, 1, 4, 384).contiguous()
+    g = torch.Generator().manual_seed(23)
+    v = torch.randn((1, 1, 4, 384), generator=g).to(torch.float16)
+    with torch.no_grad():
+        actual = wan_sdpa_alignment.wan_attention_sdpa(q, k, v)
+        with sdpa_kernel(SDPBackend.MATH):
+            expected = F.scaled_dot_product_attention(q, k, v)
+    assert torch.isfinite(actual).all()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

@@ -129,7 +129,7 @@ def _should_use_rocm_chunked_attention(
         and value.shape == query.shape
         and key.device == query.device
         and value.device == query.device
-        and query.dtype in (torch.bfloat16, torch.float16)
+        and query.dtype == torch.bfloat16
         and key.dtype == query.dtype
         and value.dtype == query.dtype
         and _is_rocm_gfx11_high_head_dim(query)
@@ -141,7 +141,7 @@ def rocm_chunked_attention(
     key: torch.Tensor,
     value: torch.Tensor,
 ) -> torch.Tensor:
-    """Row-chunked attention for head_dim > 256 on ROCm gfx11."""
+    """Row-chunked bf16 attention for head_dim > 256 on ROCm gfx11."""
     batch, heads, seq_len, head_dim = query.shape
     if seq_len == 0 or batch * heads == 0:
         return torch.empty_like(query)
@@ -164,7 +164,7 @@ def wan_attention_sdpa(
     key: torch.Tensor,
     value: torch.Tensor,
 ) -> torch.Tensor:
-    """Dispatch Wan-family VAE attention with row-chunked matmuls on ROCm gfx11 for head_dim > 256."""
+    """Dispatch Wan-family VAE attention with row-chunked bf16 matmuls on ROCm gfx11 for head_dim > 256."""
     if _should_use_rocm_chunked_attention(query, key, value):
         return rocm_chunked_attention(query, key, value)
     if _is_rocm_gfx11_high_head_dim(query):
