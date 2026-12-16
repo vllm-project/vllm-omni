@@ -21,5 +21,6 @@ platforms:
       connector_of_shared_memory:
         extra:
           cfm_npu_float16: true
+          cfm_attention_copy_max_bytes: 67108864
           flow_reference_max_codec_frames: 50
           flow_cache_suffix_frames: 50

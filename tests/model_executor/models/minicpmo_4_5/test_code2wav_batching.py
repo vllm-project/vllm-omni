@@ -307,7 +307,7 @@ def test_code2wav_tight_memory_is_configured_per_secondary_replica(monkeypatch, 
     assert extra["token2wav_setup_cache_size"] == (2 if expected else 64)
     assert extra["token2wav_setup_host_cache_size"] == (64 if expected else 512)
     assert extra["micro_batch_size"] == (4 if expected else 8)
-    assert model._cfm_graph_config["att_copy_max_bytes"] == 64 * 2**20
+    assert model._cfm_graph_config["att_copy_max_bytes"] == (64 * 2**20 if expected else 0)
     assert model._cfm_graph_config["segmented_att_copy_max_bytes"] == (64 * 2**20 if expected else 0)
 
 

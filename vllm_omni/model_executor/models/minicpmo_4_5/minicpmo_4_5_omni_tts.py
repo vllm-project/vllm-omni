@@ -2063,36 +2063,20 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         if width <= frame or first < 0 or first + (len(spans) - 1) * width >= inputs_embeds.shape[0]:
             return False
         sampled_ids = []
-        finished_rows = []
         for row, ((start, end), info) in enumerate(zip(spans, infos)):
             if int(start) + frame != first + row * width or int(end) - int(start) != width:
                 return False
             if not isinstance(info, dict) or info.get("_omni_is_prefill", False):
                 return False
             state = self._request_audio_states.get(_request_key(info, row))
-            if not isinstance(state, dict) or "_gpu_slot" in state:
+            if not isinstance(state, dict) or state.get("finished") or "_gpu_slot" in state:
                 return False
-            if state.get("finished"):
-                finished_rows.append(row)
-                sampled_ids.append(None)
-                continue
             code = state.get("_kstep_last_code")
             if not isinstance(code, torch.Tensor) or code.device != inputs_embeds.device or code.numel() != 1:
                 return False
             sampled_ids.append(code.reshape(1))
         last = first + (len(spans) - 1) * width
-        target = inputs_embeds[first : last + 1 : width]
-        if finished_rows:
-            live = next((code for code in sampled_ids if code is not None), None)
-            if live is None:
-                target.zero_()
-                return True
-            for row in finished_rows:
-                sampled_ids[row] = live
-        values = self.emb_code[0](torch.cat(sampled_ids))
-        for row in finished_rows:
-            values[row].zero_()
-        target.copy_(values)
+        inputs_embeds[first : last + 1 : width].copy_(self.emb_code[0](torch.cat(sampled_ids)))
         return True
 
     def mrv2_custom_sampler(self, sampler: Any) -> tuple[Any, Any]:

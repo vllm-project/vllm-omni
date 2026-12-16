@@ -346,6 +346,7 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch, deploy_name, 
     extra = config.connectors["connector_of_shared_memory"]["extra"]
     assert extra["token2wav_n_timesteps"] == 5
     assert extra["cfm_npu_float16"] is (mode == "turn")
+    assert extra.get("cfm_attention_copy_max_bytes", 0) == (64 * 2**20 if mode == "turn" else 0)
     assert extra.get("flow_reference_max_codec_frames", 0) == (50 if mode == "turn" else 0)
     assert extra.get("flow_cache_suffix_frames", 100) == (50 if mode == "turn" else 100)
     assert (extra["micro_batch_size"], extra["secondary_vocoder_micro_batch_size"]) == (8, 4)

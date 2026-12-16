@@ -225,9 +225,24 @@ def test_thinker_prefill_shapes_share_the_worker_pool(monkeypatch):
     assert [call.kwargs for call in capture.call_args_list] == [{"pool": pool, "stream": warmup}] * 2
 
 
+@pytest.mark.parametrize("first_finished", [False, True])
+def test_kstep_finished_rows_decline_batch_without_writing(first_finished):
+    from tests.model_executor.models.minicpmo_4_5.test_talker_kstep_feedback import _make_talker
+
+    model = _make_talker(k_step_frames=2, scripted_samples=[]).to("npu")
+    model._request_audio_states = {
+        "a": {"finished": first_finished, "_kstep_last_code": torch.tensor([3], device="npu")},
+        "b": {"finished": True},
+    }
+    target = torch.ones(4, 4, device="npu")
+    infos = [{"req_id": "a"}, {"req_id": "b"}]
+    assert not model.write_kstep_frame_embeddings(target, [(0, 2), (2, 4)], infos, 1)
+    torch.testing.assert_close(target, torch.ones_like(target))
+
+
 @pytest.mark.parametrize(
     ("mode", "route", "capacity"),
-    [("turn", None, 128), ("duplex", "alternate", 128), ("turn", "alternate", 256)],
+    [("turn", None, 128), ("duplex", "alternate", 128), ("turn", "alternate", 256), ("turn", "half", 256)],
 )
 @pytest.mark.parametrize("matches", [False, True])
 def test_fused_decode_checks_shadow_before_commit(monkeypatch, matches, mode, route, capacity):
@@ -295,6 +310,7 @@ def test_compact_projection_uses_wide_frame_positions(rows, frame):
         (8, 256, None, "turn", None),
         (12, 256, "alternate", "turn", None),
         (9, 256, "alternate", "turn", None),
+        (10, 256, "half", "turn", None),
         (15, 256, "alternate", "turn", "kv"),
         (13, 256, "alternate", "turn", None),
         (14, 256, None, "turn", None),
@@ -332,7 +348,7 @@ def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity,
         "positions": torch.arange(tokens),
     }
 
-    if 8 < rows < 16 and (replica_route != "alternate" or session_mode != "turn"):
+    if 8 < rows < 16 and (replica_route not in ("alternate", "half") or session_mode != "turn"):
         assert talker_batched_decode.prepare(runner, None, inputs, batch, 16) is None
         return
     if rows > 8 and wide_capacity == 256:

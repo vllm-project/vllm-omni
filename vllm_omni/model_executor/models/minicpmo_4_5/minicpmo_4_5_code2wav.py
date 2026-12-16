@@ -528,7 +528,7 @@ class MiniCPMO45Code2Wav(nn.Module):
             "max_serial_batch": max_serial_batch,
             "max_graph_batch": max_graph_batch,
             "micro_batch_size": micro_batch_size,
-            "att_copy_max_bytes": int(extra.get("cfm_attention_copy_max_bytes", 64 * 2**20))
+            "att_copy_max_bytes": int(extra.get("cfm_attention_copy_max_bytes", 0))
             if current_omni_platform.is_npu()
             else 0,
             "max_companions": max_companions,
@@ -550,7 +550,7 @@ class MiniCPMO45Code2Wav(nn.Module):
             ),
             "slot_pool": read_bool_flag(extra, "cfm_slot_pool", False),
             "row_offset_merge": read_bool_flag(extra, "cfm_row_offset_merge", False),
-            "segmented_att_copy_max_bytes": int(extra.get("cfm_attention_copy_max_bytes", 64 * 2**20))
+            "segmented_att_copy_max_bytes": int(extra.get("cfm_attention_copy_max_bytes", 0))
             if current_omni_platform.is_npu()
             and os.getenv("VLLM_OMNI_REPLICA_ID") == "1"
             and read_bool_flag(extra, "secondary_vocoder_tight_memory", False)
@@ -652,6 +652,7 @@ class MiniCPMO45Code2Wav(nn.Module):
     def _extra_config(self) -> dict[str, Any]:
         result = stage_connector_extra(self.vllm_config)
         if os.getenv("VLLM_OMNI_REPLICA_ID") == "1" and read_bool_flag(result, "secondary_vocoder_tight_memory", False):
+            result.setdefault("cfm_attention_copy_max_bytes", 64 * 2**20)
             result["token2wav_setup_cache_size"] = 2
             result["token2wav_setup_host_cache_size"] = 64
             result["micro_batch_size"] = int(result.get("secondary_vocoder_micro_batch_size", 2))
