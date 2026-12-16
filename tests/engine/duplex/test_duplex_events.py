@@ -306,14 +306,65 @@ def test_pcm16_applies_session_output_rate_to_each_delta(session_payload):
     assert not any(isinstance(e, AudioDelta) for e in done)
 
 
+@pytest.mark.parametrize(
+    "flat,expected_type,expected_rate",
+    [
+        ({"output_audio_format": "pcm16"}, "audio/pcm", 16_000),
+        ({"response_format": "pcm"}, "audio/pcm", 16_000),
+        ({"output_audio_format": "g711_ulaw"}, "audio/g711_ulaw", 8_000),
+        ({"output_audio_format": "g711_alaw"}, "audio/g711_alaw", 8_000),
+    ],
+)
+def test_flat_output_format_uses_only_a_matching_nested_rate(
+    flat: dict[str, str], expected_type: str, expected_rate: int
+) -> None:
+    payload = {**flat, "audio": {"output": {"format": {"type": "audio/pcm", "rate": 16_000}}}}
+    state = RealtimeProjectionState(session_id="s", default_payload=SessionConfig().to_session_payload(model="m"))
+    state.apply_session_defaults(payload)
+    assert state.output_sample_rate_hz == expected_rate
+    assert RealtimeInputDefaults().with_session_payload(payload).output_sample_rate_hz == expected_rate
+    session = realtime_session_payload(state, payload)
+    assert session["audio"]["output"]["format"] == {"type": expected_type, "rate": expected_rate}
+
+
+@pytest.mark.parametrize("flat", [{}, {"output_audio_format": "pcm16"}, {"response_format": "pcm"}])
+@pytest.mark.parametrize(
+    "format_rate,aliases,expected",
+    [
+        ({"rate": 16_000}, {"sample_rate_hz": 24_000, "sample_rate": 22_050}, 16_000),
+        ({}, {"sample_rate_hz": 24_000, "sample_rate": 22_050}, 24_000),
+        ({}, {"sample_rate": 22_050}, 22_050),
+        ({}, {}, 32_000),
+    ],
+)
+def test_pcm16_output_rate_precedence_and_session_echo(flat, format_rate, aliases, expected):
+    output = {"format": {"type": "audio/pcm", **format_rate}, "voice": "alloy", **aliases}
+    payload = {**flat, "audio": {"output": output}}
+    state = RealtimeProjectionState(session_id="s")
+    state.apply_session_defaults({"audio": {"output": {"sample_rate_hz": 32_000}}})
+    state.apply_session_defaults(payload)
+    assert state.output_sample_rate_hz == expected
+    session = realtime_session_payload(state, payload)
+    assert session["audio"]["output"] == {
+        "format": {"type": "audio/pcm", "rate": expected},
+        "voice": "alloy",
+        **dict.fromkeys(aliases, expected),
+    }
+    assert RealtimeInputDefaults().with_session_payload(session).output_sample_rate_hz == expected
+    assert output == {"format": {"type": "audio/pcm", **format_rate}, "voice": "alloy", **aliases}
+
+
 @pytest.mark.parametrize("rate", [16_000.5, 0, -1, 7_999, 192_001, True, "16000", None, float("inf"), float("nan")])
-@pytest.mark.parametrize("style", ["realtime", "sdk"])
+@pytest.mark.parametrize("style", ["realtime", "sdk", "mixed"])
 def test_pcm16_rejects_invalid_output_rate_without_changing_session(style: str, rate: object) -> None:
     state = RealtimeProjectionState(session_id="s", default_payload=SessionConfig().to_session_payload(model="m"))
     before = state.defaults
     patch: dict[str, object]
-    if style == "realtime":
-        patch = {"audio": {"output": {"format": {"type": "audio/pcm", "rate": rate}}}}
+    if style in {"realtime", "mixed"}:
+        output = {"format": {"type": "audio/pcm", "rate": rate}}
+        patch = {"audio": {"output": output}}
+        if style == "mixed":
+            patch = {"output_audio_format": "pcm16", "audio": {"output": {**output, "sample_rate_hz": 24_000}}}
         field = "audio.output.format.rate"
     else:
         patch = {"output_audio_format": "pcm16", "audio": {"output": {"sample_rate_hz": rate}}}

@@ -813,22 +813,28 @@ def realtime_session_payload(state: RealtimeProjectionState, session: object) ->
     payload.setdefault("output_audio_format", state.output_audio_format)
     payload.setdefault("modalities", payload.get("modalities") or ["text", "audio"])
     payload.setdefault("output_modalities", payload.get("output_modalities") or payload.get("modalities"))
-    payload.setdefault(
-        "audio",
-        {
+    audio = payload.get("audio")
+    if not isinstance(audio, Mapping):
+        audio = {
             "input": {
                 "format": realtime_audio_format_object(
                     state.input_audio_format, sample_rate_hz=state.input_sample_rate_hz
                 ),
                 "sample_rate_hz": state.input_sample_rate_hz,
             },
-            "output": {
-                "format": realtime_audio_format_object(
-                    state.output_audio_format, sample_rate_hz=state.output_sample_rate_hz
-                ),
-            },
-        },
-    )
+        }
+    raw_output = audio.get("output")
+    output = dict(raw_output) if isinstance(raw_output, Mapping) else {}
+    rate = state.output_sample_rate_hz
+    rate_keys = output.keys() & {"sample_rate_hz", "sample_rate"}
+    if "format" in output or not rate_keys:
+        output["format"] = realtime_audio_format_object(state.output_audio_format, sample_rate_hz=rate)
+    for key in rate_keys:
+        if rate is None:
+            del output[key]
+        else:
+            output[key] = rate
+    payload["audio"] = {**audio, "output": output}
     payload.setdefault("turn_detection", payload.get("turn_detection"))
     payload.setdefault("input_audio_transcription", payload.get("input_audio_transcription"))
     payload.setdefault("tracing", payload.get("tracing"))

@@ -109,8 +109,14 @@ def apply_realtime_session_defaults(
     audio_output = audio_config.get("output") if isinstance(audio_config, dict) else None
     if not isinstance(audio_output, dict):
         audio_output = {}
-    if output_format is None:
-        output_format = audio_output.get("format")
+    nested_output_format = audio_output.get("format")
+    if output_format is None or (
+        isinstance(output_format, str)
+        and isinstance(nested_output_format, dict)
+        and _is_pcm16_format(output_format)
+        and _is_pcm16_format(nested_output_format)
+    ):
+        output_format = nested_output_format
     if validate_output_rate:
         _validate_pcm16_output_rate(output_format, audio_output, defaults.output_audio_format)
     output_format, output_rate = parse_realtime_audio_format(output_format)
@@ -140,13 +146,16 @@ def apply_realtime_session_defaults(
     return replace(defaults, **updates) if updates else defaults
 
 
+def _is_pcm16_format(fmt: object, fallback: str | None = None) -> bool:
+    if isinstance(fmt, dict):
+        fmt = fmt.get("type") or fmt.get("format")
+    return parse_realtime_audio_format(fmt or fallback)[0] == "pcm16"
+
+
 def _validate_pcm16_output_rate(
     output_format: object, audio_output: Mapping[str, object], previous_format: str
 ) -> None:
-    fmt = output_format
-    if isinstance(fmt, dict):
-        fmt = fmt.get("type") or fmt.get("format")
-    if parse_realtime_audio_format(fmt or previous_format)[0] != "pcm16":
+    if not _is_pcm16_format(output_format, previous_format):
         return
     for source, path, keys in (
         (output_format, "audio.output.format", ("rate", "sample_rate_hz", "sample_rate")),
