@@ -664,27 +664,20 @@ Re-measured on vLLM-Omni 0.34.0 (`quay.io/ascend/vllm-omni:v0.34.0-a3`),
 8 dies on four cards. `NA` marks stages that do not run on the sync path:
 `Ref audio encode` is part of `Ref video encode`; `Ref preprocess` and
 `Post-process` only execute in the stepwise path. Ref2VA rows need
-`VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=7200` (the 600 s default times out). Peak
-memory is the per-die absolute process memory sampled at ~2 s, no baseline
-subtraction.
+`VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=7200` (the 600 s default times out). `Peak
+memory (GiB/die)` is the per-die absolute process-memory peak during the timed
+run (`memwatch.py`, `npu-smi info -t proc-mem`, ~2 s sampling, no baseline
+subtraction, divided by 1024), the maximum over the eight dies after excluding
+dies whose peak exceeds 1.2x the median as sampling outliers. The two
+t2va-lossless peaks come from dedicated reruns (the 15 s one needed
+`VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=7200`; 593.04 s steady-state vs 594.55 s in the
+table); the other columns are from the original runs.
 
-The two t2va-lossless `Peak memory` cells were measured in dedicated
-`memwatch.py` runs, separately from the table latency: the latency columns come
-from the original three-repeat runs, while the peaks come from the reruns. The
-15 s lossless rerun also needed `VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=7200`, because its
-warm-up took 628.6 s (>600 s); steady-state latency was unchanged (593.04 s
-median in the rerun vs 594.55 s in the table).
-
-Every row in this table has a playable sample in the measurement bundle
-(`samples/`, one file per row): `t2va-5s-lossless.mp4`,
-`t2va-15s-lossless.mp4`, `t2va-5s-lossy.mp4`, `t2va-15s-lossy.mp4`,
-`ref2va-5s-lossless.mp4` (a separate 406.45 s rerun), `ref2va-15s-lossless.mp4`,
-`ref2va-5s-lossy.mp4`, `ref2va-15s-lossy.mp4`. The four clips that were missing
-in the previous bundle were regenerated on 2026-12-16 with the same
-configuration as their rows. The raw per-request timings and these clips are in
-the [measurement record](https://github.com/DarkMatter9527/vllm-omni/releases/download/evidence-h3-video-a3-v0340-v3/minimax-h3-video-a3-v0340-evidence-v3.zip),
-which also keeps a summary CSV that tags the early failed attempts as
-`status=failed`.
+Every row has a playable sample and the raw per-request timings are in the
+[measurement record](https://github.com/DarkMatter9527/vllm-omni/releases/download/evidence-h3-video-a3-v0340-v3/minimax-h3-video-a3-v0340-evidence-v3.zip)
+(`samples/`, one clip per row; per-row unfiltered peaks and excluded dies in
+`mem-samples/peak-*.json` and `peak-memory-map.csv`; early failed attempts tagged
+`status=failed` in the summary CSV).
 
 | Task | Resolution | Frames | Duration (s) | Config | E2E (s) | DiT total (s) | DiT per-step (s) | DiT steps | Text encode (s) | Ref video encode (s) | Ref audio encode (s) | VAE decode (s) | Ref preprocess (s) | Post-process (s) | CPU MP4 (s) | Resident weights (GB) | Peak memory (GiB/die) |
 | ---- | ---- | ---- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -698,15 +691,6 @@ which also keeps a summary CSV that tags the early failed attempts as
 | ref2va | 1344x768 | 362 | 15 | lossy | 916.92 | 862.93 | 17.61 | 49 | 1.34 | 8.36 | NA | 18.48 | NA | NA | 25.80 | 4.89 | 22.22 |
 
 These numbers describe the validated shapes rather than a general throughput guarantee.
-
-`Peak memory (GiB/die)` is the per-die absolute process-memory peak recorded by
-`memwatch.py` (`npu-smi info -t proc-mem`, mode `proc_mem`, ~2 s sampling, no
-baseline subtraction) during the timed run, converted from MiB to GiB by
-dividing by 1024. The tabulated value is the maximum over the eight dies
-**after filtering**: a die whose peak exceeds 1.2x the median across the eight
-dies is excluded as a sampling outlier. The unfiltered per-die peaks are kept in
-`mem-samples/peak-*.json`; each row's excluded die(s) and conversion are in
-`peak-memory-map.csv`.
 
 ## Experimental reference-KV offload
 
