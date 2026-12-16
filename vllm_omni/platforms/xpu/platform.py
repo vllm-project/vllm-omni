@@ -77,6 +77,12 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
         return True
 
     @classmethod
+    def has_flash_attn_package(cls) -> bool:
+        from vllm_omni.diffusion.attention.backends.utils.fa import HAS_FLASH_ATTN
+
+        return HAS_FLASH_ATTN
+
+    @classmethod
     def get_default_stage_config_path(cls) -> str:
         return "vllm_omni/platforms/xpu/stage_configs"
 

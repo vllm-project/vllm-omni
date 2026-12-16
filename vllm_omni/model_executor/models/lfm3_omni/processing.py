@@ -145,7 +145,7 @@ class Lfm3OmniMultiModalProcessor(BaseMultiModalProcessor[Lfm3OmniProcessingInfo
     def _get_mm_fields_config(self, hf_inputs, hf_processor_mm_kwargs):
         fields = {
             "input_features": MultiModalFieldConfig.batched("audio"),
-            "feature_attention_mask": MultiModalFieldConfig.batched("audio"),
+            "feature_attention_mask": MultiModalFieldConfig.batched("audio", keep_on_cpu=True),
         }
         for modality, pixels, grid in (
             ("image", "pixel_values", "image_grid_thw"),

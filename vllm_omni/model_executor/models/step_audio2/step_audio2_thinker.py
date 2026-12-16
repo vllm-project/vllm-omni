@@ -506,7 +506,7 @@ class StepAudio2MultiModalProcessor(BaseMultiModalProcessor[StepAudio2Processing
         num_chunks = hf_inputs["audio_num_chunks"]
         return dict(
             audio_mels=MultiModalFieldConfig.flat_from_sizes("audio", num_chunks),
-            audio_lens=MultiModalFieldConfig.flat_from_sizes("audio", num_chunks),
+            audio_lens=MultiModalFieldConfig.flat_from_sizes("audio", num_chunks, keep_on_cpu=True),
             audio_num_chunks=MultiModalFieldConfig.batched("audio", keep_on_cpu=True),
         )
 
@@ -733,22 +733,25 @@ class StepAudio2ThinkerForConditionalGeneration(nn.Module, SupportsMultiModal, S
     def _process_audio_input(self, audio_input: StepAudio2AudioInputs) -> tuple[torch.Tensor, ...]:
         """Process audio mels through encoder and adapter"""
         audio_mels = audio_input["audio_mels"]
-        audio_lens = audio_input["audio_lens"]
-        if not isinstance(audio_lens, torch.Tensor):
-            audio_lens = torch.tensor(audio_lens, device=self.device)
+        audio_lens_raw = audio_input["audio_lens"]
+        if not isinstance(audio_lens_raw, torch.Tensor):
+            audio_lens_cpu = torch.tensor(audio_lens_raw, dtype=torch.long)
+        elif audio_lens_raw.device.type == "cpu":
+            audio_lens_cpu = audio_lens_raw
         else:
-            audio_lens = audio_lens.to(self.device)
+            audio_lens_cpu = None
+        audio_lens = audio_lens_cpu.to(self.device) if audio_lens_cpu is not None else audio_lens_raw.to(self.device)
 
         audio_features, audio_lens = self.encoder(audio_mels, audio_lens)
 
         audio_features = self.adapter(audio_features)
 
-        audio_feature_lens = (audio_lens - 1) // 2 + 1
-
-        # Single host sync; slicing with per-item 0-d cuda tensors syncs once per item.
-        # Safe: _process_audio_input runs in the eager multimodal-encoder prefill path,
-        # never inside a decode CUDA-graph capture, so this .tolist() host sync is fine.
-        audio_feature_lens_cpu = audio_feature_lens.tolist()
+        if audio_lens_cpu is not None:
+            enc_lens_cpu = (audio_lens_cpu + 1) // 2 // 2
+            audio_feature_lens_cpu = ((enc_lens_cpu - 1) // 2 + 1).tolist()
+        else:
+            audio_feature_lens = (audio_lens - 1) // 2 + 1
+            audio_feature_lens_cpu = audio_feature_lens.tolist()
         audio_feature_list = [audio_features[i, : audio_feature_lens_cpu[i]] for i in range(audio_features.size(0))]
 
         # Concatenate chunk embeddings in order for each original audio item.

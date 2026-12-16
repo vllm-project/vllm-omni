@@ -8,7 +8,6 @@ from typing import Any
 import torch
 from vllm.distributed import get_pp_group
 from vllm.model_executor.models.utils import scatter_output_slices
-from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.encoder_cudagraph_defs import (
     EncoderCudaGraphCaptureInputs,
     EncoderCudaGraphConfig,
@@ -17,11 +16,8 @@ from vllm.v1.worker.encoder_cudagraph_defs import (
     EncoderItemSpec,
 )
 
-_FLASH_BACKENDS = {
-    AttentionBackendEnum.FLASH_ATTN,
-    AttentionBackendEnum.ROCM_AITER_FA,
-    AttentionBackendEnum.TRITON_ATTN,
-}
+from vllm_omni.platforms import current_omni_platform
+
 _IMAGE_PATH = "default"
 
 
@@ -51,7 +47,10 @@ class Qwen3OmniVisionEncoderCudaGraphMixin:
             not self.multimodal_config.enable_mm_embeds
             and self.multimodal_config.mm_encoder_attn_dtype is None
             and self.multimodal_config.get_limit_per_prompt("image") > 0
-            and getattr(self.visual, "attn_backend", None) in _FLASH_BACKENDS
+            and current_omni_platform.supports_encoder_graph_capture(
+                attn_backend=getattr(self.visual, "attn_backend", None),
+                modality="image",
+            )
             and get_pp_group().is_first_rank
         ):
             self.supports_encoder_cudagraph = True

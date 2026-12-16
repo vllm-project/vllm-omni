@@ -782,25 +782,34 @@ class MossReferenceEncoder:
                 self._graphs_enabled = False
                 return False
             return hasattr(tokenizer, "_codec_inference_autocast")
-        if device is None or device.type != "cuda" or not hasattr(tokenizer, "_codec_inference_autocast"):
+        if device is None or device.type == "cpu" or not hasattr(tokenizer, "_codec_inference_autocast"):
             self._graphs_enabled = False
             return False
-        if not self._attention_installed and os.environ.get(_REF_ENCODE_ATTN_ENV, "flash") == "flash":
-            logger.info(
-                "MOSS reference encoder: %d attention layers use local-window flash attention",
-                install_windowed_attention(
-                    tokenizer,
-                    fa_version=int(os.environ.get("VLLM_OMNI_MOSS_REF_FA_VERSION", "2")),
-                    cache_rope=os.environ.get("VLLM_OMNI_MOSS_REF_CACHE_ROPE", "0") == "1",
-                    skip_padded_query_mask=os.environ.get("VLLM_OMNI_MOSS_REF_SKIP_PADDED_QUERY_MASK", "0") == "1",
-                ),
-            )
+        if (
+            device.type == "cuda"
+            and not self._attention_installed
+            and os.environ.get(_REF_ENCODE_ATTN_ENV, "flash") == "flash"
+        ):
+            from vllm_omni.platforms import current_omni_platform
+
+            if current_omni_platform.has_flash_attn_package():
+                logger.info(
+                    "MOSS reference encoder: %d attention layers use local-window flash attention",
+                    install_windowed_attention(
+                        tokenizer,
+                        fa_version=int(os.environ.get("VLLM_OMNI_MOSS_REF_FA_VERSION", "2")),
+                        cache_rope=os.environ.get("VLLM_OMNI_MOSS_REF_CACHE_ROPE", "0") == "1",
+                        skip_padded_query_mask=os.environ.get("VLLM_OMNI_MOSS_REF_SKIP_PADDED_QUERY_MASK", "0") == "1",
+                    ),
+                )
         self._attention_installed = True
         return True
 
     @staticmethod
     def _compile_graphs() -> bool:
-        return os.environ.get(_REF_ENCODE_COMPILE_ENV, "1") != "0"
+        from vllm_omni.platforms import current_omni_platform
+
+        return os.environ.get(_REF_ENCODE_COMPILE_ENV, "1") != "0" and current_omni_platform.supports_torch_inductor()
 
     @staticmethod
     def _singleton_bucket_seconds() -> tuple[float, ...] | None:

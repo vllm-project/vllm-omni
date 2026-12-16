@@ -17,6 +17,7 @@ from vllm.platforms.interface import PlatformEnum
 from vllm.utils.torch_utils import is_torch_equal_or_newer
 
 logger = init_logger(__name__)
+_UNSET_ATTN_BACKEND: Any = object()
 
 
 @contextmanager
@@ -280,6 +281,31 @@ class OmniPlatform(Platform):
         return True
 
     @classmethod
+    def supports_encoder_graph_capture(
+        cls,
+        attn_backend: Any = _UNSET_ATTN_BACKEND,
+        *,
+        modality: str | None = None,
+    ) -> bool:
+        """Whether the platform supports multimodal encoder graph capture/compilation.
+
+        Default preserves CUDA/ROCm behavior: when an encoder attention backend
+        is supplied, requires a varlen-capable FlashAttention or Triton backend;
+        otherwise returns ``True``. Out-of-tree platforms (such as TPU routing
+        ``TORCH_SDPA`` via ``CustomOp.register_oot``) can override this method.
+        """
+        del modality
+        if attn_backend is _UNSET_ATTN_BACKEND:
+            return True
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        return attn_backend in (
+            AttentionBackendEnum.FLASH_ATTN,
+            AttentionBackendEnum.ROCM_AITER_FA,
+            AttentionBackendEnum.TRITON_ATTN,
+        )
+
+    @classmethod
     def has_flash_attn_package(cls) -> bool:
         """Check if a Flash Attention package is available and usable on this platform."""
         return False
@@ -374,6 +400,16 @@ class OmniPlatform(Platform):
     @classmethod
     def get_torch_device(cls, local_rank: int | None = None) -> torch.device:
         raise NotImplementedError
+
+    @classmethod
+    def get_api_process_torch_device(cls, local_rank: int | None = None) -> torch.device:
+        """Return the torch device for encoders running in API/input-processor processes.
+
+        Defaults to ``get_torch_device(local_rank)`` so GPU platforms keep
+        their existing behavior. Platforms where non-worker processes must not
+        claim an accelerator (such as TPU) override this to return CPU.
+        """
+        return cls.get_torch_device(local_rank)
 
     @classmethod
     def get_device_count(cls) -> int:
@@ -572,3 +608,7 @@ class UnspecifiedOmniPlatform(OmniPlatform):
     @classmethod
     def get_device_count(cls) -> int:
         return 0
+
+    @classmethod
+    def supports_torch_inductor(cls) -> bool:
+        return False
