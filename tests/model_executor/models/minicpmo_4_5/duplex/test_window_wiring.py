@@ -1545,6 +1545,24 @@ def test_flattened_layout_preflight_preserves_storage():
     torch.testing.assert_close(storage, before)
 
 
+def test_prefer_decode_considers_only_pending_speech_turns():
+    def update(speech):
+        return SimpleNamespace(
+            arrival_time=1.0,
+            model_intermediate_buffer={"duplex": {"data_plane": True, "payload": {"is_speech": speech}}},
+        )
+
+    prefer = MiniCPMO45SchedulerWindowPolicy.prefer_decode
+    quiet = [update(False) for _ in range(7)]
+    speech = [update(True) for _ in range(4)]
+    assert prefer(1, quiet + speech[:3])
+    assert not prefer(1, quiet + speech)
+    assert not prefer(2, speech)
+    assert prefer(3, speech)
+    speech[0]._minicpmo45_settled = {"turn": SimpleNamespace(current_turn_ended=False)}
+    assert prefer(2, speech)
+
+
 def test_continuation_priority_only_reads_received_speech_in_order():
     def update(speech):
         return SimpleNamespace(
@@ -1561,6 +1579,20 @@ def test_continuation_priority_only_reads_received_speech_in_order():
     request.streaming_queue = [silent] * 63 + [spoken]
     assert rank(request) == (1, 64)
     request.streaming_queue = [silent] * 64 + [spoken]
+    assert rank(request) == (2, 70.0)
+    request.streaming_queue = [silent] * 6
+    assert rank(request) == (2, 10.0)
+    request.streaming_queue += [silent]
+    assert rank(request) == (2, 70.0)
+    newer = update(False)
+    newer.arrival_time = 69.0
+    assert rank(newer) < rank(request)
+    newer.arrival_time = 71.0
+    assert rank(request) < rank(newer)
+    assert request.arrival_time == 10.0
+    request.streaming_queue += [spoken]
+    assert rank(request) == (1, 8)
+    request.streaming_queue = [silent] * 6 + [None] + [silent] * 10
     assert rank(request) == (2, 10.0)
     silent.arrival_time = 9.5
     assert rank(silent) == (2, 9.5)

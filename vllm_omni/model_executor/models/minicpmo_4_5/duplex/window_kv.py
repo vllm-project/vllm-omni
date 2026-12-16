@@ -156,6 +156,8 @@ if TYPE_CHECKING:
 #: Default block size for sliding window on CUDA. Hardware like Ascend NPU may
 #: use larger page sizes (e.g. 128).
 DUPLEX_WINDOW_BLOCK_SIZE = 16
+_MAX_LIVE_LISTENER_BACKLOG = 6
+_MAX_LISTENER_HEAD_START_S = 60.0
 
 
 def duplex_stage0_session_id(request_id: str) -> str | None:
@@ -887,6 +889,20 @@ class MiniCPMO45SchedulerWindowPolicy:
     def __init__(self) -> None:
         self.carry: MiniCPMO45CarriedWindows | None = None
 
+    @classmethod
+    def prefer_decode(cls, running: int, ready: Iterable[Request]) -> bool:
+        """Protect streaming replies unless several speakers are waiting for prefill."""
+        if running >= 3:
+            return True
+        queued = 0
+        for request in ready:
+            rank = cls.continuation_priority(request)
+            if rank and rank[0] == 1:
+                queued += 1
+                if queued >= 4:
+                    return False
+        return True
+
     @staticmethod
     def continuation_priority(request: Request) -> tuple[int, float] | None:
         """Rank live replies, then the shortest queued path to already received speech."""
@@ -900,6 +916,7 @@ class MiniCPMO45SchedulerWindowPolicy:
         # Limit work per scheduler tick even if a peer has sent a very long
         # backlog. Only read speech flags, never decode audio in the scheduler.
         pending = getattr(request, "streaming_queue", None) or ()
+        backlog = 0
         for distance, update in enumerate(chain((request,), islice(pending, 64))):
             info = getattr(update, "model_intermediate_buffer", None)
             duplex = info.get("duplex") if isinstance(info, dict) else None
@@ -910,7 +927,11 @@ class MiniCPMO45SchedulerWindowPolicy:
             payload = duplex.get("payload")
             if isinstance(payload, dict) and payload.get("is_speech") is True:
                 return (1, distance)
-        return (2, request.arrival_time)
+            backlog = distance
+        # A separate priority class for delayed listeners can starve them
+        # indefinitely. Limit how far newer quiet appends can overtake them.
+        delay = _MAX_LISTENER_HEAD_START_S if backlog > _MAX_LIVE_LISTENER_BACKLOG else 0.0
+        return (2, request.arrival_time + delay)
 
     @staticmethod
     def observe_progress(request: Request) -> None:

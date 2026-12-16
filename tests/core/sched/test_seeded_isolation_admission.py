@@ -618,6 +618,75 @@ def test_bound_new_prefill_rows_preserves_parked_and_decoding_requests(monkeypat
     assert scheduler.max_num_active_reqs == 8
 
 
+@pytest.mark.parametrize(
+    "running,burst,prioritize,admissions",
+    [
+        (2, 0, True, [1] * 4),
+        (1, 3, True, [0, 0, 0, 2]),
+        (2, 3, True, [0, 0, 0, 2] * 2),
+        (3, 1, True, [0, 2] * 2),
+        (4, 1, True, [0, 1] * 2),
+        (2, 3, False, [1] * 4),
+    ],
+)
+def test_decode_burst_bounds_media_wait(monkeypatch, running, burst, prioritize, admissions):
+    scheduler = _make_scheduler(parked=1, waiting=[_StubRequest("next")])
+    scheduler.running = [_StubRequest(f"r{i}", status=RequestStatus.RUNNING) for i in range(running)]
+    scheduler._init_prefill_admission_policy(
+        {"ar_max_prefill_rows_per_step": 2, "ar_prioritize_streaming_turns": prioritize, "ar_decode_burst": burst}
+    )
+    scheduler._window_policy = SimpleNamespace(
+        prefer_decode=lambda running, ready: True, on_schedule=lambda requests, output: []
+    )
+    scheduler._pause_state = ar_sched_mod.PauseState.UNPAUSED
+    for allowed in admissions:
+        result = _run_schedule(scheduler, monkeypatch)
+        assert result["limit"] == 1 + running + allowed
+        assert result["admitted"] == ("next" if allowed else None)
+        if allowed:
+            # Restore the same queue depth for the next scheduler tick.
+            scheduler.waiting.add_request(scheduler.running.pop())
+    assert scheduler.max_num_active_reqs == 8
+
+
+def test_queued_media_resets_decode_burst_and_skips_ineligible_rows():
+    ready = _StubRequest("ready")
+    idle = _StubRequest("idle", status=RequestStatus.WAITING_FOR_STREAMING_REQ)
+    other = _StubRequest("other")
+    scheduler = _continuation_scheduler(ready, idle, other)
+    other.resumable = False
+    scheduler._init_prefill_admission_policy(
+        {"ar_max_prefill_rows_per_step": 2, "ar_prioritize_streaming_turns": True, "ar_decode_burst": 2}
+    )
+    scheduler.running = [_StubRequest("running", status=RequestStatus.RUNNING)]
+    calls = []
+
+    def prefer(running, requests):
+        calls.append((running, list(requests)))
+        return len(calls) != 2
+
+    scheduler._window_policy = SimpleNamespace(prefer_decode=prefer)
+    for expected in (1, 3, 1, 1, 3):
+        assert scheduler._begin_seeded_isolation().limit == expected
+    assert calls == [(1, [ready])] * 4
+
+
+def test_decode_burst_requires_a_model_policy():
+    scheduler = _continuation_scheduler()
+    scheduler._init_prefill_admission_policy(
+        {"ar_max_prefill_rows_per_step": 2, "ar_prioritize_streaming_turns": True, "ar_decode_burst": 2}
+    )
+    scheduler.running = [_StubRequest("running", status=RequestStatus.RUNNING)]
+    assert scheduler._begin_seeded_isolation().limit == 3
+
+
+@pytest.mark.parametrize("invalid", [-1, True, 1.5])
+def test_decode_burst_requires_nonnegative_integer(invalid):
+    scheduler = _make_scheduler(parked=0, waiting=[])
+    with pytest.raises(ValueError, match="ar_decode_burst"):
+        scheduler._init_prefill_admission_policy({"ar_decode_burst": invalid})
+
+
 def test_prefill_row_cap_rejects_negative_values():
     scheduler = _make_scheduler(parked=0, waiting=[])
     with pytest.raises(ValueError, match="ar_max_prefill_rows_per_step"):

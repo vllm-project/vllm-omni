@@ -676,6 +676,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         """Initialize optional prefill admission."""
         self._prioritize_streaming_turns = extra.get("ar_prioritize_streaming_turns") is True
         self._priority_steps = 0
+        self._decode_burst = extra.get("ar_decode_burst", 0)
+        if type(self._decode_burst) is not int or self._decode_burst < 0:
+            raise ValueError("ar_decode_burst must be a non-negative integer")
+        self._decode_steps = 0
         self._max_prefill_rows = int(extra.get("ar_max_prefill_rows_per_step", 0) or 0)
         if self._max_prefill_rows < 0:
             raise ValueError("ar_max_prefill_rows_per_step must be >= 0")
@@ -1361,6 +1365,13 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         unit = self._isolation_unit(request)
         return None if unit is None else len(unit)
 
+    def _prefer_decode(self, running: int) -> bool:
+        prefer = getattr(self._window_policy, "prefer_decode", None)
+        if prefer is None or self._pause_state != PauseState.UNPAUSED or self.policy != SchedulingPolicy.FCFS:
+            return False
+        ready = (r for r in self.kv_holding_waiting if r.status == RequestStatus.WAITING and r.resumable)
+        return prefer(running, ready)
+
     def _prioritize_continuations(self, slots: int) -> None:
         """Prefer a model's latency-sensitive continuations, retaining FIFO service under load."""
         queue = self.kv_holding_waiting
@@ -1528,15 +1539,19 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         max_prefill_rows = getattr(self, "_max_prefill_rows", 0)
         if max_prefill_rows and not (seeded_solo or deferred or drain_kv):
             occupied = len(self.running) + parked_streaming_sessions
-            # Keep the two-row media batch intact alongside a single
-            # streaming decoder. With several running rows, protect audio
-            # latency while still admitting at least one append.
             prioritize_turns = getattr(self, "_prioritize_streaming_turns", False)
             running = len(self.running)
-            if prioritize_turns and running:
-                allowance = min(max_prefill_rows, 2 if running == 1 else 1)
+            burst = prioritize_turns and running > 0 and self._decode_burst > 0
+            if burst and self._decode_steps < self._decode_burst and self._prefer_decode(running):
+                self._decode_steps += 1
+                allowance = 0
             else:
-                allowance = max(1, max_prefill_rows - running)
+                self._decode_steps = 0
+                if prioritize_turns and running:
+                    pair = running == 1 or (burst and running <= 3)
+                    allowance = min(max_prefill_rows, 2 if pair else 1)
+                else:
+                    allowance = max(1, max_prefill_rows - running)
             limit = min(limit, occupied + allowance)
             # A continuous supply of streaming continuations otherwise
             # starves new sessions when only one append fits per step.

@@ -185,6 +185,8 @@ platforms:
             generation_min_batch_size: 1
             ar_max_prefill_rows_per_step: 2
             ar_prioritize_streaming_turns: true
+            # Bound media deferral during streaming decode.
+            ar_decode_burst: 3
           hf_overrides:
             vision_cuda_graph: true
             duplex_overlap_encoders: true

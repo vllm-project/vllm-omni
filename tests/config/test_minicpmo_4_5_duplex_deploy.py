@@ -152,6 +152,7 @@ def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, over
     assert thinker["max_num_batched_tokens"] == 320
     assert thinker["additional_config"]["ar_max_prefill_rows_per_step"] == 2
     assert thinker["additional_config"]["ar_prioritize_streaming_turns"] is True
+    assert thinker["additional_config"]["ar_decode_burst"] == 3
     assert thinker["additional_config"]["generation_min_batch_size"] == 1
     assert thinker["async_scheduling"] is False
     assert stages[1].cache_config.kv_cache_memory_bytes == 4 * 1024**3

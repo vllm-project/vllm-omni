@@ -1838,9 +1838,14 @@ capacity waiters together when sizing the pool for a different workload.
 
 The 64-session setting admits up to two appends per step with a
 320-token budget, including space for typical session prefixes.
-Longer prompts can span steps. A single running row still allows
-two appends. With two or more running rows, the scheduler admits
-one append to limit decode delays.
+Longer prompts can span steps. During decode, `ar_decode_burst: 3`
+defers new media for up to three consecutive scheduler steps. When
+at least four sessions have pending speech and fewer than three rows
+are running, the scheduler admits media immediately to reduce first
+audio latency. With this policy, a media step admits up to two appends
+alongside one to three running rows, or one alongside more. A zero
+burst restores continuous admission. The option requires streaming
+turn priority, a positive prefill row cap and the model's decode policy.
 Parked sessions retain their KV blocks but release their runner rows.
 The scheduler alternates resumable new streams with KV holders below
 80% KV usage to prevent starvation.
@@ -1848,9 +1853,12 @@ The scheduler alternates resumable new streams with KV holders below
 With `ar_prioritize_streaming_turns`, active replies come first, followed
 by the shortest queued path to speech. The policy reads the current
 append and up to 64 already received updates, stopping at a stream
-boundary. Quiet inputs are ranked by arrival time. Every sixteenth
-contested step gives the oldest ready append the first slot, even if a
-previously promoted row could not fit in the previous step. Listeners
+boundary. Quiet appends with more than six queued updates are
+ranked with a 60-second offset to their arrival time. This caps how
+far newer quiet inputs can overtake a backlog. It adds no timer and
+does not alter the actual arrival time or hold idle GPU slots.
+Every sixteenth contested media step gives the oldest ready append the
+first slot, even if a promoted row could not fit earlier. Listeners
 can wait longer under sustained speech. No input is dropped or
 reordered within a session.
 
