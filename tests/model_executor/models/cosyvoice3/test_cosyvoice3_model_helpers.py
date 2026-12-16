@@ -915,11 +915,14 @@ def test_packed_flow_preserves_torch_estimator_when_speaker_trt_is_enabled(monke
 
 
 @pytest.mark.parametrize("compile_dit", [None, False, True], ids=["missing", "disabled", "enabled"])
-@pytest.mark.parametrize("bf16_attention", [False, True])
-def test_dit_compile_selection_controls_only_the_flow_trt_swap(monkeypatch, compile_dit, bf16_attention):
+@pytest.mark.parametrize(
+    "bf16_attention,expected_bf16", [(False, False), (True, True), ("false", False), ("true", False)]
+)
+def test_dit_compile_selection_controls_only_the_flow_trt_swap(monkeypatch, compile_dit, bf16_attention, expected_bf16):
     from vllm_omni.model_executor.models.cosyvoice3 import flow_estimator_trt
 
     model = _make_code2wav_model()
+    # hf_overrides can set a string after the config constructor validates the initial value.
     model.config.cosyvoice3_trt_bf16_attention = bf16_attention
     if compile_dit is not None:
         model.config.cosyvoice3_compile_dit = compile_dit
@@ -950,7 +953,7 @@ def test_dit_compile_selection_controls_only_the_flow_trt_swap(monkeypatch, comp
         assert decoder.estimator is wrapper
         resolver.assert_called_once_with()
         builder.assert_called_once_with(
-            "flow.decoder.estimator.fp32.onnx", device="cuda", max_cfg_batch=None, bf16_attention=bf16_attention
+            "flow.decoder.estimator.fp32.onnx", device="cuda", max_cfg_batch=None, bf16_attention=expected_bf16
         )
 
 
