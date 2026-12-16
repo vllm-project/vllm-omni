@@ -322,7 +322,7 @@ GROUPED_TILES = [
     )
 ]
 
-if current_omni_platform.is_cuda():
+if not current_omni_platform.is_musa():
     _grouped_matmul_tuned = triton.autotune(
         configs=GROUPED_TILES,
         key=["ROW_BUCKET", "EXPERTS", "N", "PADDED_K", "BLOCK_M"],

@@ -107,7 +107,8 @@ def _grouped_matmul(
     BLOCK_K: tl.constexpr,
     GROUP_M: tl.constexpr = 8,
     UNROLL: tl.constexpr = 1,
-    DOT_MODE: tl.constexpr = "int8",
+    FP16_DOT: tl.constexpr = False,
+    UNMASKED: tl.constexpr = False,
 ):
     if GROUP_M > 0:
         pid = tl.program_id(0)
@@ -123,8 +124,7 @@ def _grouped_matmul(
         pid_m = tl.program_id(0)
         pid_n = tl.program_id(1)
 
-    unmasked: tl.constexpr = DOT_MODE == "fp16_unmasked"
-    if not unmasked:
+    if not UNMASKED:
         pid_m = pid_m.to(tl.int64)
         pid_n = pid_n.to(tl.int64)
     rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -143,18 +143,18 @@ def _grouped_matmul(
     accumulator = tl.full((BLOCK_M, BLOCK_N), 0.0, tl.float32)
 
     for group in tl.range(GROUPS, loop_unroll_factor=UNROLL):
-        if unmasked:
+        if UNMASKED:
             act_scale = tl.load(sa_base + group * STRIDE_SA)
             weight_scale = tl.load(sb_base + group)
         else:
             act_scale = tl.load(sa_base + group * STRIDE_SA, mask_m, other=0.0)
             weight_scale = tl.load(sb_base + group, mask_n, other=0.0)
-        if DOT_MODE != "int8":
+        if FP16_DOT:
             scale = act_scale[:, None] * weight_scale[None, :]
             group_dot = tl.full((BLOCK_M, BLOCK_N), 0.0, tl.float32)
             for sub in tl.static_range(0, GROUP_SIZE, BLOCK_K):
                 k = group * GROUP_SIZE + sub + lanes
-                if unmasked:
+                if UNMASKED:
                     a = tl.load(a_base + k[None, :]).to(tl.float16)
                     b = tl.load(b_base + k[:, None]).to(tl.float16)
                 else:
@@ -164,7 +164,11 @@ def _grouped_matmul(
                 group_dot = tl.dot(a, b, group_dot)
             accumulator = tl.fma(group_dot, scale, accumulator)
         else:
-            if even_k:
+            if UNMASKED:
+                tl.static_assert(GROUP_SIZE == BLOCK_K)
+                a = tl.load(a_ptrs + group * GROUP_SIZE)
+                b = tl.load(b_ptrs + group * GROUP_SIZE)
+            elif even_k:
                 a = tl.load(a_ptrs + group * GROUP_SIZE, mask_m[:, None], other=0)
                 b = tl.load(b_ptrs + group * GROUP_SIZE, mask_n[None, :], other=0)
             else:
@@ -235,8 +239,8 @@ def bench_tile(kernel_call, quantiles):
     return triton.testing.do_bench(kernel_call, warmup=5, rep=20, quantiles=quantiles)
 
 
-# Only CUDA launches the autotuned kernels. Triton 3.2 on MUSA lacks cache_results.
-if current_omni_platform.is_cuda():
+# MUSA uses fixed tiles and its Triton 3.2 lacks the cache_results argument.
+if not current_omni_platform.is_musa():
     _grouped_matmul_tuned = triton.autotune(
         configs=[*INT8_TILES, _SM120_INT8_BASELINE],
         key=["M", "N", "K", "GROUPS"],
@@ -400,6 +404,7 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output, *, autotune: b
     if scales.ndim != 2 or scales.shape[0] != groups or scales.shape[1] < m or scales.stride(1) != 1:
         raise ValueError("INT8 activation scales must use the transposed [groups, padded_m] layout")
     group_size = k // groups
+    is_musa = quantized.device.type == "musa"
     pro = autotune and current_omni_platform.is_cuda()
     if pro:
         tile = _int8_tile(m, n, group_size, quantized.device, k)
@@ -426,6 +431,7 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output, *, autotune: b
             BLOCK_K=block_k,
             GROUP_M=8,
             UNROLL=1,
+            FP16_DOT=False,
             enable_fp_fusion=False,
         )
         return
@@ -435,12 +441,12 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output, *, autotune: b
     grid_m = triton.cdiv(m, block_m)
     grid_n = triton.cdiv(n, block_n)
     grid = (grid_m * grid_n,) if group_m > 0 else (grid_m, grid_n)
-    dot_mode = "int8"
-    if quantized.device.type == "musa":
-        # M and the transposed scale stride are dynamic. Specialize only on whether masks are needed.
+    unmasked = False
+    if is_musa:
+        # Unmasked loads also use 32-bit offsets, including the padded activation scale stride.
         full_tiles = m % block_m == 0 and n % block_n == 0 and group_size % block_k == 0
         small_offsets = max(m * k, n * k, m * n, groups * scales.stride(0)) < 2**31
-        dot_mode = "fp16_unmasked" if full_tiles and small_offsets else "fp16"
+        unmasked = full_tiles and small_offsets
     _grouped_matmul[grid](
         quantized,
         scales,
@@ -458,7 +464,8 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output, *, autotune: b
         block_k,
         group_m,
         unroll,
-        dot_mode,
+        FP16_DOT=is_musa,
+        UNMASKED=unmasked,
         num_warps=warps,
         num_stages=stages,
         enable_fp_fusion=False,
@@ -851,7 +858,7 @@ W4A8_TILES = [
 # The INT32 dot is exact and the FP32 epilogue is per element, so every
 # candidate returns the same bits: the tile only changes speed. The choices are
 # kept in Triton's disk cache, so a restarted server does not tune again.
-if current_omni_platform.is_cuda():
+if not current_omni_platform.is_musa():
     _packed_matmul_tuned = triton.autotune(
         configs=W4A8_TILES,
         key=["ROW_BUCKET", "N", "PADDED_K"],
