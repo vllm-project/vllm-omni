@@ -412,7 +412,7 @@ count, parallel topology, steps, cold/warm latency and peak memory.
 | HSDP | Configuration-only (`--use-hsdp --hsdp-shard-size N`); not with TP | [HSDP](../../docs/user_guide/diffusion/parallelism/hsdp.md) |
 | Regional compilation | ✅ static GEN layers; `--enforce-eager` disables it | [Regional compilation](../../docs/user_guide/diffusion/regional_compilation.md) |
 | SeaCache | Opt-in (`--cache-backend sea_cache`); the skip decision reads the camera target only | [Cosmos3-Nano](./Cosmos3-Nano.md) |
-| Layerwise offload | Opt-in (`--enable-layerwise-offload`); the camera VAE and the LiDAR encoder and decoder wait in host memory and are loaded only for their encode or decode tasks; not run with multi-GPU topologies | [Layerwise offload](../../docs/user_guide/diffusion/offloader/layerwise_offload.md) |
+| Layerwise offload | Opt-in (`--enable-layerwise-offload` or `--enable-distributed-layerwise-offload`); the camera VAE and the LiDAR encoder and decoder wait in host memory and are loaded only for their encode or decode tasks; measured on B200 (x86) with one GPU and with two GPUs under CFG parallel 2 or Ulysses 2, not run on GB200 | [Layerwise offload](../../docs/user_guide/diffusion/offloader/layerwise_offload.md) |
 | Cache-DiT / TeaCache | ❌ rejected at startup | [Cache-DiT](../../docs/user_guide/diffusion/cache_acceleration/cache_dit.md) |
 | Session state | ❌ rejected at load time | — |
 | LiDAR decoder parallelism | ❌ the decoder runs eager FP32 on every rank | — |
