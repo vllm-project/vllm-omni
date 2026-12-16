@@ -1537,6 +1537,17 @@ class LoRAManager:
                         # Adapter B contains global rows. The LoRA layer
                         # slices each packed segment for its TP rank below.
                         output_slices = base.output_sizes
+                    elif isinstance(base, QKVParallelLinear):
+                        if base.v_head_size != base.head_size:
+                            raise ValueError(
+                                f"LoRA adapter {lora_model.id} cannot bind {full_module_name}: "
+                                f"v_head_size={base.v_head_size} differs from head_size={base.head_size}"
+                            )
+                        output_slices = (
+                            base.total_num_heads * base.head_size,
+                            base.total_num_kv_heads * base.head_size,
+                            base.total_num_kv_heads * base.head_size,
+                        )
                     total = sum(output_slices)
                     if lora_weights.lora_b.shape[0] != total:
                         raise ValueError(
