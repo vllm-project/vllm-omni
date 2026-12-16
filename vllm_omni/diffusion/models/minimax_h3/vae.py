@@ -474,12 +474,15 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         if decoder_quant is not None:
             install_h3_vae_mxfp8(decoder, decoder_quant, device=device, load_device=initial_device)
             self.remote.to(device=initial_device)
-        if self.tae_decoder is None:
-            # Both decode entrypoints return through the tiny-decoder branch
-            # before reaching the checkpoint decoder, so with TAEH3 selected
-            # this patch is unreachable and only its success log would show up
-            # in triage.
-            install_temporal_stream_patches(self.remote.model, pixel_transform=self._pixel_transform)
+        # This installs two independent forks: the ``encode_temporal``
+        # tail-padding fork and the streaming uint8 decode fork. Only the
+        # decode fork becomes unreachable when TAEH3 is selected, because both
+        # decode entrypoints return through the tiny-decoder branch before
+        # reaching the checkpoint decoder. ``encode_temporal`` stays reachable
+        # either way: ``encode_control_latents`` calls it with no tiny-decoder
+        # guard. So the call is unconditional, and the only cost under TAEH3 is
+        # a success log for a decode patch that will not run.
+        install_temporal_stream_patches(self.remote.model, pixel_transform=self._pixel_transform)
         encoder = getattr(self.remote.model, "encoder", None)
         if encoder is not None:
             if not _encoder_fusion_enabled():

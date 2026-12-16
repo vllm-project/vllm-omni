@@ -271,21 +271,28 @@ def test_adapter_replaces_the_decode_half_with_the_tiny_decoder(monkeypatch, che
     assert low <= float(video.min()) and float(video.max()) <= high
 
 
-def test_adapter_skips_the_streaming_patch_it_could_never_call(monkeypatch, checkpoint_path):
-    # Both decode entrypoints return through the tiny-decoder branch before
-    # reaching the checkpoint decoder, so installing the uint8 streaming patch
-    # would leave dead code behind and log a success that misleads triage.
+@pytest.mark.parametrize("decode_only", [False, True])
+def test_adapter_installs_the_temporal_patches_even_under_the_tiny_decoder(monkeypatch, checkpoint_path, decode_only):
+    # install_temporal_stream_patches installs two independent forks. Only the
+    # uint8 streaming decode fork becomes unreachable under TAEH3, because both
+    # decode entrypoints return through the tiny-decoder branch. The
+    # encode_temporal tail-padding fork stays reachable: encode_control_latents
+    # calls it with no tiny-decoder guard. Skipping the whole call to avoid a
+    # misleading decode success log would drop the encode fork as well.
     remote = _patch_checkpoint(monkeypatch)
     monkeypatch.setattr(vae_module, "install_h3_vae_optimizations", Mock())
     install = Mock()
     monkeypatch.setattr(vae_module, "install_temporal_stream_patches", install)
 
-    vae = MiniMaxH3VideoVAE("unused", device=CPU, trust_remote_code=True, tae_decoder_path=str(checkpoint_path))
+    vae = MiniMaxH3VideoVAE(
+        "unused", device=CPU, decode_only=decode_only, trust_remote_code=True, tae_decoder_path=str(checkpoint_path)
+    )
 
     assert isinstance(vae.tae_decoder, TAEH3Decoder)
-    install.assert_not_called()
+    install.assert_called_once()
+    assert install.call_args.args[0] is vae.remote.model
 
-    # Without the option the patch is still installed on the checkpoint model.
+    # And unchanged on the checkpoint path.
     install.reset_mock()
     native = MiniMaxH3VideoVAE("unused", device=CPU, trust_remote_code=True)
     assert native.tae_decoder is None
