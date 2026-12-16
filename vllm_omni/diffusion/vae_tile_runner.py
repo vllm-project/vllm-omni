@@ -156,15 +156,10 @@ class VaeTileRunner:
             groups.setdefault(self.batch_key(task), []).append(task)
         return groups
 
-    def _batches_for_group(self, group: list[TileTask]) -> list[_PackedBatch]:
+    def _batches_for_group(self, group: list[TileTask]) -> Iterator[_PackedBatch]:
         k = self.limits.batch_size
-        if k == 1 or len(group) == 1:
-            return [self._pack([task]) for task in group]
-        full, tail = divmod(len(group), k)
-        batches = [self._pack(group[i * k : (i + 1) * k]) for i in range(full)]
-        if tail:
-            batches.append(self._pack(group[full * k :]))
-        return batches
+        for start in range(0, len(group), k):
+            yield self._pack(group[start : start + k])
 
     def _decode_batch(self, packed: _PackedBatch) -> torch.Tensor:
         if self.contract.autocast_dtype is None or self.device.type == "cpu":
@@ -214,6 +209,7 @@ class VaeTileRunner:
                             full_batches += 1
                         elif self.limits.batch_size > 1:
                             tail_batches += 1
+                        del packed, raw
             finally:
                 self._synchronize()
 
