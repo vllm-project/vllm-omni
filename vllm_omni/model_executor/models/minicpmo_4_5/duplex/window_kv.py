@@ -139,10 +139,16 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_plan import (
     CARRIED_WINDOW_OFFER_TTL_S,
     DuplexWindowGeometry,
     PositionReanchor,
+    TailRollbackPlan,
     align_up,
+    basic_window_eviction,
+    carried_unit_record,
     cdiv,
+    closed_unit_record,
     plan_position_reanchor,
+    plan_tail_rollback,
     prepare_stage0_window,
+    record_window_eviction,
     stage0_unit_closure_tokens,
 )
 
@@ -323,6 +329,28 @@ class MiniCPMO45DuplexWindowManager(ChunkWindowManager):
             sink_blocks=plan.sink_blocks,
             num_blocks=gap_blocks,
         )
+
+    def truncate_tail_blocks(self, request_id: str, *, keep_tokens: int) -> int:
+        """Free trailing KV pages beyond ``cdiv(keep_tokens, block_size)`` and return freed block count."""
+        if getattr(self, "enable_caching", False):
+            raise RuntimeError("duplex block-table truncation requires prefix caching to be disabled")
+        blocks = getattr(self, "req_to_blocks", {}).get(request_id)
+        if blocks is None:
+            return 0
+        block_size = int(getattr(self, "block_size", 16) or 16)
+        keep = max(0, int(keep_tokens))
+        keep_blocks = cdiv(keep, block_size)
+        full_blocks = keep // block_size
+        end = len(blocks)
+        if keep_blocks < end:
+            if hasattr(self, "_remove_blocks_in_range") and hasattr(self, "_null_block"):
+                self._remove_blocks_in_range(request_id, keep_blocks, end)
+                self.compact_block_table(request_id, sink_blocks=keep_blocks)
+            else:
+                raise RuntimeError("duplex block-table truncation requires block removal support")
+        if hasattr(self, "num_cached_block") and request_id in self.num_cached_block:
+            self.num_cached_block[request_id] = min(self.num_cached_block[request_id], full_blocks)
+        return max(0, end - keep_blocks)
 
 
 class MiniCPMO45DuplexWindowSpec(ChunkWindowSpec):
@@ -661,6 +689,13 @@ class MiniCPMO45DuplexWindowPolicy:
 
         base_len = int(getattr(session, "num_computed_tokens", 0) or 0)
         prefix_tokens = int(runtime_config.get("duplex_window_prefix_tokens", 96) or 96)
+        if segment_output_ids is not None:
+            physical_prefix = runtime_config.get("duplex_first_append_context_tokens")
+            if not isinstance(physical_prefix, int):
+                return None
+            prefix_tokens = physical_prefix
+            if prefix_tokens % block_size:
+                return None
         high_watermark = int(window.get("basic_window_high_tokens", 8000) or 8000)
         low_watermark = int(window.get("basic_window_low_tokens", 6000) or 6000)
 
@@ -681,11 +716,13 @@ class MiniCPMO45DuplexWindowPolicy:
         pending_tokens = len(getattr(update, "prompt_token_ids", []) or [])
 
         # Derive unit_tokens from session._minicpmo45_window_units if not explicitly given
-        if unit_tokens is None and hasattr(session, "_minicpmo45_window_units"):
+        if unit_tokens is None:
             raw_units = getattr(session, "_minicpmo45_window_units", ()) or ()
+            seq = int(duplex.get("seq", 0) or 0)
+            if seq > 1 and segment_output_ids is not None and not raw_units:
+                return None
             if raw_units:
                 unit_tokens = [int(u["length"]) for u in raw_units if isinstance(u, dict) and "length" in u]
-                seq = int(duplex.get("seq", 0) or 0)
                 if seq > 1 and segment_output_ids is not None:
                     preserve_len = int(runtime_config.get("duplex_first_append_context_tokens", 0) or 0)
                     old_prompt_tokens = int(getattr(session, "num_prompt_tokens", 0) or 0)
@@ -840,18 +877,25 @@ class MiniCPMO45SchedulerWindowPolicy:
         }
         units = list(getattr(session, "_minicpmo45_window_units", ()))
         if seq > 1 and unit_len > 0:
-            units.append(
-                {
-                    "length": unit_len,
-                    "generated_token_ids": [int(t) for t in generated_ids if t not in special_ids],
-                }
+            rec = closed_unit_record(
+                session=session,
+                current_duplex=duplex,
+                runtime_config=runtime_config,
+                open_start=open_start,
+                unit_len=unit_len,
+                generated_ids=generated_ids,
+                completed_terminator=completed_terminator,
+                special_ids=special_ids,
             )
+            rec["input_length"] = max(0, old_prompt_tokens - int(open_start))
+            units.append(rec)
 
         # Prune units dropped by compaction
         drop_start = max(0, plan.sink_end - preserve_len)
         drop_end = drop_start + freed_tokens
 
         new_units: list[dict[str, Any]] = []
+        evicted_units: list[dict[str, Any]] = []
         curr_offset = 0
         for u in units:
             u_len = int(u.get("length", 0))
@@ -865,18 +909,33 @@ class MiniCPMO45SchedulerWindowPolicy:
             if local_drop_start >= local_drop_end:
                 new_units.append(u)
             elif local_drop_start == 0 and local_drop_end == u_len:
-                continue
+                evicted_units.append(u)
             else:
                 new_len = u_len - (local_drop_end - local_drop_start)
                 gen_ids = u.get("generated_token_ids", [])
                 kept_gen_ids = gen_ids if local_drop_end < u_len else []
-                new_units.append(
-                    {
-                        "length": new_len,
-                        "generated_token_ids": kept_gen_ids,
-                    }
-                )
+                tail_dropped = local_drop_end == u_len
+                sliced_rec: dict[str, object] = {
+                    "length": new_len,
+                    "generated_token_ids": kept_gen_ids,
+                    "partial_fragment" if tail_dropped else "partial_head": True,
+                }
+                if isinstance(u.get("seq"), int):
+                    sliced_rec["seq"] = int(u["seq"])
+                if not tail_dropped:
+                    sliced_rec["turn_closed"] = bool(u.get("turn_closed", False))
+                    sliced_rec["is_interruption"] = bool(u.get("is_interruption", False))
+                new_units.append(sliced_rec)
+        floor = duplex.get("playback_rollback_floor_seq")
+        idle_ranges = duplex.get("playback_rollback_idle_ranges", [])
+        record_window_eviction(session, evicted_units, seq if floor is None else floor, idle_ranges)
+        if floor is not None:
+            duplex["stage0_reanchor"].update(
+                playback_rollback_floor_seq=floor,
+                playback_rollback_idle_ranges=idle_ranges,
+            )
         session._minicpmo45_window_units = new_units
+        session._minicpmo45_reanchor_sink_end = plan.sink_end
 
         # Rebase open_start into compacted coordinates
         if seq > 1:
@@ -980,6 +1039,10 @@ class MiniCPMO45SchedulerWindowPolicy:
         if settled >= request.num_prompt_tokens:
             if payload.get(INTERRUPTION_KEY) is True:
                 turn.interrupt()
+                stage0_window = duplex.get("stage0_window")
+                tail_rb = stage0_window.get("tail_rollback") if isinstance(stage0_window, dict) else None
+                if isinstance(tail_rb, dict) and tail_rb.get("replayed_has_speech_context") is True:
+                    turn.pending_speech_context = True
             elif payload.get("text_token_ids") or backend_text:
                 turn.observe_text_prefill(force_listen=payload.get("force_listen") is True, backend_result=backend_text)
         if accepted and payload.get("open_assistant_turn") is True and payload.get("is_speech") is not True:
@@ -1044,12 +1107,10 @@ class MiniCPMO45SchedulerWindowPolicy:
         duplex = info.get("duplex") if isinstance(info, dict) else None
         if not isinstance(duplex, dict) or duplex.get("seq") != 1:
             return None
-        if duplex.get("session_window_owned") is False:
-            return None
         cfg = duplex["runtime_config"]
         if "duplex_first_append_context_tokens" in cfg:
             duplex["open_input_start"] = cfg["duplex_first_append_context_tokens"]
-        if not window or "seq" not in window:
+        if duplex.get("session_window_owned") is False or not window or "seq" not in window:
             return None
         if _stage0_order(request.request_id)[1] <= _stage0_order(window["source"])[1]:
             return None
@@ -1100,7 +1161,7 @@ class MiniCPMO45SchedulerWindowPolicy:
         if close_before_text:
             units[-1] = {**units[-1], "length": units[-1]["length"] + 1}
             carried += 1
-        request._minicpmo45_window_units = units.copy()
+        request._minicpmo45_window_units = [carried_unit_record(unit) for unit in units]
         request._minicpmo45_window_previous_token_ids = list(previous)
         request._minicpmo45_window_previous_len = previous_len
         request._minicpmo45_window_open_start = cfg["duplex_first_append_context_tokens"] + carried + previous_len
@@ -1124,6 +1185,268 @@ class MiniCPMO45SchedulerWindowPolicy:
             duplex["payload"] = {**duplex["payload"], "force_listen": True}
         return None
 
+    @classmethod
+    def apply_tail_rollback(
+        cls,
+        scheduler: OmniARScheduler,
+        session: Request,
+        update: StreamingUpdate,
+        *,
+        segment_output_ids: list[int],
+        completed_terminator: int | None,
+    ) -> tuple[bool, int | None]:
+        """Truncate unplayed trailing units in place (or via prompt replace fallback)."""
+        info = getattr(update, "model_intermediate_buffer", None)
+        if not isinstance(info, dict):
+            return False, None
+        duplex = info.get("duplex")
+        if not isinstance(duplex, dict) or duplex.get("data_plane") is not True:
+            return False, None
+        payload = duplex.get("payload")
+        if not isinstance(payload, dict) or payload.get(INTERRUPTION_KEY) is not True:
+            return False, None
+        raw_keep_seq = payload.get("rollback_after_seq")
+        if isinstance(raw_keep_seq, bool) or not isinstance(raw_keep_seq, int):
+            return False, None
+
+        runtime_config = duplex.get("runtime_config")
+        runtime_config = runtime_config if isinstance(runtime_config, dict) else {}
+        window = runtime_config.get("duplex_window_config")
+        mode = window.get("sliding_window_mode", "off") if isinstance(window, dict) else "off"
+        if (
+            not isinstance(window, dict)
+            or duplex.get("session_window_replay") is False
+            or (
+                mode not in {"basic", "context"}
+                and (not runtime_config.get("duplex_boundary_token_ids") or duplex.get("session_window_owned") is False)
+            )
+        ):
+            return False, None
+
+        try:
+            cur_seq = int(duplex.get("seq", 0) or 0)
+            preserve_len = int(runtime_config.get("duplex_first_append_context_tokens", 0) or 0)
+        except (TypeError, ValueError):
+            return False, None
+        if cur_seq <= 1:
+            return False, None
+
+        generated_ids = list(segment_output_ids)
+        base_len = int(getattr(session, "num_prompt_tokens", 0) or 0) + len(generated_ids)
+        boundary = base_len + stage0_unit_closure_tokens(duplex)
+        recorded_open_start = getattr(session, "_minicpmo45_window_open_start", None)
+        open_start = preserve_len if recorded_open_start is None else int(recorded_open_start)
+        unit_len = boundary - open_start
+        if unit_len <= 0:
+            return False, None
+
+        special_ids = {
+            int(token_id)
+            for token_id in runtime_config.get("duplex_window_special_token_ids", ())
+            if isinstance(token_id, int)
+        }
+        closed_units = list(getattr(session, "_minicpmo45_window_units", ()))
+        open_unit = closed_unit_record(
+            session=session,
+            current_duplex=duplex,
+            runtime_config=runtime_config,
+            open_start=open_start,
+            unit_len=unit_len,
+            generated_ids=generated_ids,
+            completed_terminator=completed_terminator,
+            special_ids=special_ids,
+        )
+        first_unit_start = open_start - sum(int(u["length"]) for u in closed_units)
+        if first_unit_start < 0:
+            return False, None
+
+        carry = getattr(session, "_minicpmo45_carried_window", None) if mode in {"basic", "context"} else None
+        carried = [carried_unit_record(unit) for unit in carry["units"]] if carry else []
+        closed_units = [*carried, *closed_units]
+        min_cut_pos = int(getattr(session, "_minicpmo45_reanchor_sink_end", 0) or 0)
+        plan: TailRollbackPlan | None = plan_tail_rollback(
+            keep_seq=int(raw_keep_seq),
+            first_unit_start=first_unit_start,
+            closed_units=closed_units,
+            open_unit=open_unit,
+            min_cut_pos=min_cut_pos,
+        )
+        if plan is None:
+            return False, None
+
+        resulting_units = [dict(u) for u in plan.resulting_units]
+        previous_ids = list(getattr(session, "_minicpmo45_window_previous_token_ids", ()))
+        if carry and mode == "context":
+            previous_ids = list(carry.get("previous", ()))
+        checkpoints = getattr(session, "_minicpmo45_evicted_previous", {})
+        first_resident_seq = plan.rolled_unit_inputs[0][0]
+        evicted_seq = min((seq for seq in checkpoints if plan.keep_seq < seq < first_resident_seq), default=None)
+        if evicted_seq is not None and mode == "context":
+            previous_ids = list(checkpoints[evicted_seq])
+        marker_ids = [
+            int(token_id)
+            for token_id in runtime_config.get("duplex_window_previous_marker_token_ids", ())
+            if isinstance(token_id, int)
+        ]
+        drop_units = 0
+        post_rb_len = plan.new_open_start + 1
+        if mode == "basic":
+            eviction = basic_window_eviction(resulting_units, post_rb_len, window)
+            if eviction is None:
+                return False, None
+            drop_units, _ = eviction
+        elif mode == "context":
+            try:
+                max_units = int(window.get("context_max_units", 24))
+                previous_max = int(window.get("context_previous_max_tokens", 500))
+            except (TypeError, ValueError):
+                return False, None
+            if len(resulting_units) > max_units:
+                drop_units = len(resulting_units) - max_units
+                for unit in resulting_units[:drop_units]:
+                    gen = unit.get("generated_token_ids", ())
+                    if isinstance(gen, list | tuple):
+                        previous_ids.extend(int(t) for t in gen if isinstance(t, int))
+                previous_ids = previous_ids[-previous_max:] if previous_max > 0 else []
+
+        retained_units = resulting_units[drop_units:]
+        rebuild_prefix = (
+            bool(carry)
+            or drop_units > 0
+            or (
+                mode == "context"
+                and evicted_seq is not None
+                and previous_ids != getattr(session, "_minicpmo45_window_previous_token_ids", ())
+            )
+        )
+        if rebuild_prefix:
+            if mode == "context":
+                recorded_prefix_len = runtime_config.get("duplex_window_prefix_tokens")
+                prefix_len = preserve_len if recorded_prefix_len is None else int(recorded_prefix_len)
+                suffix_len = len(runtime_config.get("duplex_window_suffix_token_ids", ()) or ())
+                previous_with_marker = marker_ids + previous_ids if previous_ids else []
+                new_preserve_len = prefix_len + len(previous_with_marker) + suffix_len
+            else:
+                new_preserve_len = preserve_len
+            final_open_start = new_preserve_len + sum(int(u["length"]) for u in retained_units)
+        else:
+            final_open_start = plan.new_open_start
+        final_projected_len = final_open_start + 1
+
+        raw_max_len = getattr(scheduler, "max_model_len", None)
+        if raw_max_len is None:
+            vllm_cfg = getattr(scheduler, "vllm_config", None)
+            raw_max_len = getattr(getattr(vllm_cfg, "model_config", None), "max_model_len", None)
+        max_model_len = (
+            int(raw_max_len)
+            if not isinstance(raw_max_len, bool) and isinstance(raw_max_len, int) and raw_max_len > 0
+            else 0
+        )
+        sample_room_fn = getattr(scheduler, "_streaming_sample_room", None)
+        sample_room = int(sample_room_fn()) if callable(sample_room_fn) else 1
+        if max_model_len > 0 and final_projected_len + sample_room > max_model_len:
+            return True, final_projected_len
+
+        raw_sched_token = runtime_config.get("duplex_scheduler_token_id", 0)
+        try:
+            scheduler_token_id = max(0, int(raw_sched_token))
+        except (TypeError, ValueError):
+            scheduler_token_id = 0
+
+        duplex_mgr = cls.find_duplex_window_manager(scheduler)
+        coordinator = getattr(getattr(scheduler, "kv_cache_manager", None), "coordinator", None)
+        single_manager = coordinator is not None and len(getattr(coordinator, "single_type_managers", ())) == 1
+
+        rollback_count = int(getattr(session, "_minicpmo45_rollback_count", 0) or 0) + 1
+        session._minicpmo45_rollback_count = rollback_count
+        rollback_id = f"{session.request_id}-tb{rollback_count}-{plan.cut_pos}"
+
+        tail_rollback_spec: dict[str, object] = {
+            "rollback_id": rollback_id,
+            "mode": mode,
+            "keep_seq": plan.keep_seq,
+            "cut_pos": plan.cut_pos,
+            "kept_unit_count": plan.kept_unit_count,
+            "reclose_last_kept": plan.reclose_last_kept,
+            "rolled_unit_inputs": list(plan.rolled_unit_inputs),
+            "replayed_has_speech_context": plan.replayed_has_speech_context,
+            "new_tail_len": plan.new_tail_len,
+        }
+
+        if carried:
+            tail_rollback_spec["carried_unit_lengths"] = [unit["length"] for unit in carried]
+        if evicted_seq is not None:
+            tail_rollback_spec["first_rolled_evicted_seq"] = evicted_seq
+        replacement_len: int | None = None
+        raw_computed = getattr(session, "num_computed_tokens", None)
+        computed_enough = raw_computed is None or int(raw_computed) >= plan.cut_pos
+        can_truncate_in_place = (
+            duplex_mgr is not None
+            and single_manager
+            and not rebuild_prefix
+            and computed_enough
+            and plan.cut_pos > 0
+            and callable(getattr(duplex_mgr, "truncate_tail_blocks", None))
+            and getattr(duplex_mgr, "enable_caching", False) is not True
+            and (
+                not isinstance(getattr(duplex_mgr, "req_to_blocks", None), dict)
+                or (hasattr(duplex_mgr, "_remove_blocks_in_range") and hasattr(duplex_mgr, "_null_block"))
+            )
+        )
+        if can_truncate_in_place:
+            duplex_mgr.truncate_tail_blocks(session.request_id, keep_tokens=plan.cut_pos)
+            out_ids = getattr(session, "_output_token_ids", None)
+            if out_ids is not None and hasattr(out_ids, "clear"):
+                out_ids.clear()
+            all_ids = getattr(session, "_all_token_ids", None)
+            if all_ids is not None and len(all_ids) > plan.cut_pos:
+                del all_ids[plan.cut_pos :]
+            if getattr(session, "prompt_token_ids", None) is not None:
+                if all_ids is not None and len(all_ids) == plan.cut_pos:
+                    session.prompt_token_ids = list(all_ids)
+                else:
+                    session.prompt_token_ids = list(session.prompt_token_ids[: plan.cut_pos])
+            session.num_prompt_tokens = plan.cut_pos
+            session.num_computed_tokens = plan.cut_pos
+            block_size = int(getattr(getattr(scheduler, "cache_config", None), "block_size", 16) or 16)
+            block_hashes = getattr(session, "block_hashes", None)
+            if isinstance(block_hashes, list):
+                del block_hashes[plan.cut_pos // block_size :]
+
+            update.prompt_token_ids = [scheduler_token_id] * plan.new_tail_len
+            tail_rollback_spec["in_place"] = True
+        else:
+            session._minicpmo45_reanchor_sink_end = 0
+            if rebuild_prefix and mode == "context":
+                previous_with_marker = marker_ids + previous_ids if previous_ids else []
+                session._minicpmo45_window_previous_token_ids = previous_ids
+                session._minicpmo45_window_previous_len = len(previous_with_marker)
+            replacement_len = final_projected_len
+            update.prompt_token_ids = [scheduler_token_id] * replacement_len
+            meta = info.setdefault("meta", {})
+            if isinstance(meta, dict):
+                meta["replace_streaming_prompt"] = True
+            tail_rollback_spec["in_place"] = False
+            tail_rollback_spec["drop_units"] = drop_units
+            tail_rollback_spec["replacement_prompt_len"] = replacement_len
+            tail_rollback_spec["previous_token_ids"] = previous_ids
+            tail_rollback_spec["previous_marker_token_ids"] = marker_ids
+
+        stage0_window: dict[str, object] = {
+            "completed_token_ids": list(generated_ids),
+            "tail_rollback": tail_rollback_spec,
+        }
+        if completed_terminator is not None:
+            stage0_window["completed_terminator_token_id"] = int(completed_terminator)
+        duplex["stage0_window"] = stage0_window
+        session._minicpmo45_carried_window = None
+        checkpoints.clear()
+        session._minicpmo45_window_units = retained_units
+        session._minicpmo45_window_open_start = final_open_start
+        session._minicpmo45_window_planned = True
+        session._minicpmo45_clear_settled_on_book = True
+        return True, replacement_len
+
     def prepare_append(
         self,
         scheduler: OmniARScheduler,
@@ -1136,6 +1459,26 @@ class MiniCPMO45SchedulerWindowPolicy:
         info = getattr(update, "model_intermediate_buffer", None)
         duplex = info.get("duplex") if isinstance(info, dict) else None
         payload = duplex.get("payload") if isinstance(duplex, dict) else None
+        replay_enabled = duplex_window_replay_enabled(info)
+        if replay_enabled:
+            self.snapshot_window(request)
+        if isinstance(payload, dict) and payload.get(INTERRUPTION_KEY) is True and "rollback_after_seq" in payload:
+            rolled_back, rollback_replacement_len = self.apply_tail_rollback(
+                scheduler,
+                request,
+                update,
+                segment_output_ids=segment_output_ids,
+                completed_terminator=completed_terminator,
+            )
+            if rolled_back:
+                if (
+                    replay_enabled
+                    and isinstance(duplex, dict)
+                    and "stage0_window" in duplex
+                    and (start := getattr(request, "_minicpmo45_window_open_start", None)) is not None
+                ):
+                    duplex["open_input_start"] = start
+                return rollback_replacement_len
         if isinstance(payload, dict) and payload.get(INTERRUPTION_KEY) is True:
             # The prompt reserves an EOS before the previous unit's deferred LISTEN.
             # Release that row if the accepted KV already ends in EOS or the
@@ -1149,9 +1492,6 @@ class MiniCPMO45SchedulerWindowPolicy:
             ):
                 duplex["interruption_turn_closed"] = True
                 update.prompt_token_ids = update.prompt_token_ids[:-1]
-        replay_enabled = duplex_window_replay_enabled(info)
-        if replay_enabled:
-            self.snapshot_window(request)
         # A carried window must be placed by replacing the prompt, never by an in-place trim.
         reanchored = None
         if (
@@ -1229,6 +1569,9 @@ class MiniCPMO45SchedulerWindowPolicy:
             request = requests.get(request_id)
             if request is not None:
                 request._minicpmo45_window_snapshot = None
+                if getattr(request, "_minicpmo45_clear_settled_on_book", False):
+                    request._minicpmo45_clear_settled_on_book = False
+                    request._minicpmo45_settled = None
 
     def before_finish(self, requests: Mapping[str, Request], request_ids: Iterable[str], *, aborted: bool) -> None:
         """Note what finished duplex Stage-0 requests leave; the worker learns of them at the next step."""
@@ -1512,6 +1855,18 @@ class MiniCPMO45DuplexWorkerHelper:
             duplex = info.get("duplex")
             if not isinstance(duplex, dict):
                 continue
+            stage0_window = duplex.get("stage0_window")
+            tail_rb = stage0_window.get("tail_rollback") if isinstance(stage0_window, dict) else None
+            if isinstance(tail_rb, dict) and tail_rb.get("in_place") is True:
+                req_state = runner.requests.get(req_id) if hasattr(runner, "requests") else None
+                if req_state is not None:
+                    rb_id = str(tail_rb.get("rollback_id") or f"{req_id}:tb:{tail_rb.get('cut_pos')}")
+                    if getattr(req_state, "_last_applied_stage0_rollback_id", None) != rb_id:
+                        req_state._last_applied_stage0_rollback_id = rb_id
+                        cut_pos = int(tail_rb.get("cut_pos", 0) or 0)
+                        mrope_pos = getattr(req_state, "mrope_positions", None)
+                        if mrope_pos is not None and mrope_pos.shape[1] > cut_pos:
+                            req_state.mrope_positions = mrope_pos[:, :cut_pos]
             reanchor = duplex.pop("stage0_reanchor", None)
             if reanchor is None:
                 continue
