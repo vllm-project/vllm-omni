@@ -130,7 +130,11 @@ stages:
   `lossless` level only. `channels_last` is skipped because MIOpen convolutions
   do not preserve channels-last output layouts; single-frame causal
   convolutions without history still use NCHW `Conv2d` under `lossless` once a
-  runtime probe verifies bitwise equality with pre-padded `Conv3d`.
+  runtime probe verifies bitwise equality with pre-padded `Conv3d`. In the
+  measured `gfx1151` ROCm 10.1 setup (Qwen-Image-2.1-Turbo at 1024x1024), the
+  first decode in a fresh process paid a one-time Triton JIT and bitwise-probe
+  startup cost (~12.17 s vs ~1.59 s with the fast path off), which can outweigh
+  warm-decode savings for one-shot runs or frequently restarted workers.
 - The single-pass channels-last RMSNorm handles up to 2048 channels on every
   device, so the 1152-channel stages of Qwen-Image-2.1 also use it on CUDA.
 
