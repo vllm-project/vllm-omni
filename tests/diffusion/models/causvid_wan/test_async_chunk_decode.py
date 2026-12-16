@@ -191,15 +191,26 @@ def test_local_on_chunk_emits_each_chunk_and_join_returns_none(session_ids, expe
 
 
 def test_local_sidepath_does_not_decode_inside_on_finished():
-    vae = _FakeVae()
-    decoder = _FakeDecoder()
-    job = _start_local(vae=vae, decoder=decoder, session_id="req-1")
-    assert job.on_finished is not None
-    # on_finished must return without waiting on decode.
-    job.on_finished(0, torch.randn(1, 4, 2, 4, 4))
-    job.on_finished(1, torch.randn(1, 4, 2, 4, 4))
-    assert decoder.chunks == 0
-    video = job.join()
+    decode_started = threading.Event()
+    allow_decode = threading.Event()
+
+    class Decoder(_FakeDecoder):
+        def decode_chunk(self, latent, state):
+            decode_started.set()
+            assert allow_decode.wait(timeout=5), "on_finished blocked on decode"
+            return super().decode_chunk(latent, state)
+
+    decoder = Decoder()
+    latent = torch.randn(1, 4, 2, 4, 4)
+    job = _start_local(vae=_FakeVae(), decoder=decoder, session_id="req-1")
+    try:
+        assert job.on_finished is not None
+        job.on_finished(0, latent)
+        assert decode_started.wait(timeout=5), "consumer did not start decoding"
+        job.on_finished(1, latent)
+    finally:
+        allow_decode.set()
+        video = job.join()
     assert video is not None
     assert decoder.chunks == 2
     assert video.shape[1] == 3

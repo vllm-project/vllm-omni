@@ -22,7 +22,7 @@ Make every finding:
 
 Do not report unrelated backlog, style already enforced by pre-commit, or a
 missing test that would not protect changed behavior. Do report new allowlist
-or budget entries in `check_forbidden_imports.py` / `check_torch_cuda.py` /
+or budget entries in `check_forbidden_imports.py` / `check_forbidden_api.py` /
 `check_tts_adapter.py` / `check_buildkite.py` unless the PR justifies them:
 those are policy changes, not lint noise.
 

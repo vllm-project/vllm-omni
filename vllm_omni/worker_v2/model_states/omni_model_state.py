@@ -79,12 +79,16 @@ def _make_safe_get_rope(orig_get_rope):
     from vllm.v1.worker.gpu.mm.rope import RopeState
 
     def _safe_get_rope(model_config: Any, mdl: Any, **kwargs: Any) -> Any:
+        needs_mrope = bool(getattr(model_config, "uses_mrope", False))
+        if needs_mrope and getattr(mdl, "precomputed_mrope_decode", False) is True:
+            from vllm_omni.worker_v2.model_states.precomputed_rope import PrecomputedDecodeRopeState
+
+            return PrecomputedDecodeRopeState(num_dims=model_config.mrope_num_dims, **kwargs)
         try:
             result = orig_get_rope(model_config, mdl, **kwargs)
         except AssertionError:
             result = None
 
-        needs_mrope = bool(getattr(model_config, "uses_mrope", False))
         if result is not None and (not needs_mrope or getattr(result, "num_dims", 0) >= 3):
             return result
         if not needs_mrope:
@@ -122,6 +126,7 @@ class OmniModelState(DefaultModelState):
     preprocess_keeps_mm_inputs = False
     _supports_prefill_token_mask = False
     _forward_metadata_names: frozenset[str] | None = None
+    _preprocess_error: tuple[torch.Tensor, dict[str, str]] | None = None
 
     def get_request_lifecycle(self, scheduler_output: SchedulerOutput) -> RequestLifecycleUpdate | None:
         """Translate model-specific scheduling metadata without accessing the runner."""
@@ -247,9 +252,16 @@ class OmniModelState(DefaultModelState):
         self._mtp_state.set_first_audio_sink(sink)
 
     def close_first_audio_sender(self) -> None:
+        # An aborted request may still be decoding on the side stream.
+        stream = self._mtp_state.first_audio_stream
+        if stream is not None:
+            stream.synchronize()
+            self._mtp_state.first_audio_stream = None
         sender = self._mtp_state.first_audio_sender
         if sender is not None:
             sender.close()
+            self._mtp_state.first_audio_sender = None
+        self._mtp_state._first_audio_valid = None
 
     def post_sample(
         self,
@@ -273,13 +285,13 @@ class OmniModelState(DefaultModelState):
     ) -> StreamingAudioSnapshot | None:
         return self._mtp_state.prepare_audio_output(input_batch, req_states, outputs)
 
-    def get_request_errors(self) -> tuple[torch.Tensor, str] | None:
+    def get_request_errors(self) -> tuple[torch.Tensor, str | dict[str, str]] | None:
         """Optional owned per-row failure mask and reason for the current step.
 
         The runner copies the mask with its other outputs and only reads it
         after D2H completes. A failure terminates that request, not the batch.
         """
-        return getattr(self, "_preprocess_error", None)
+        return self._preprocess_error
 
     def on_requests_finished(self, req_ids: set[str]) -> None:
         self._mtp_state.finish_audio(req_ids)
@@ -340,7 +352,18 @@ class OmniModelState(DefaultModelState):
     # ------------------------------------------------------------------
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
-        super().add_request(req_index, new_req_data)
+        if getattr(self.model, "precomputed_mrope_decode", False) is True:
+            from vllm_omni.worker_v2.model_states.precomputed_rope import use_request_target_size
+
+            rope_req = new_req_data
+            prompt = new_req_data.prompt_token_ids
+            if prompt is not None and len(new_req_data.prefill_token_ids) > len(prompt):
+                # Replayed output tokens already have positions in the original decode grid.
+                rope_req = replace(new_req_data, prefill_token_ids=prompt)
+            with use_request_target_size(new_req_data.sampling_params):
+                super().add_request(req_index, rope_req)
+        else:
+            super().add_request(req_index, new_req_data)
         self.intermediate_buffer.add_request(req_index, new_req_data)
         self._mtp_state.resume_audio(new_req_data.req_id, req_index)
         self._initialize_upstream_warmup_buffer(req_index, new_req_data.req_id)
@@ -947,9 +970,10 @@ class OmniModelState(DefaultModelState):
                 if self._preprocess_error is None:
                     self._preprocess_error = (
                         torch.zeros(input_batch.num_reqs, dtype=torch.bool, device=input_ids.device),
-                        "Model prefill could not restore accepted session context",
+                        {},
                     )
                 self._preprocess_error[0][i] = True
+                self._preprocess_error[1][input_batch.req_ids[i]] = str(error)
                 logger.error("Request %s failed during prefill: %s", input_batch.req_ids[i], error)
 
             # Write back in-place
