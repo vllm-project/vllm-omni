@@ -56,6 +56,7 @@ from vllm_omni.quantization import build_quant_config
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig, ProfilerConfig
 
+    from vllm_omni.distributed.weight_sharing.session import SharedWeightGroupConfig
     from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
 
 # Import after TYPE_CHECKING to avoid circular imports at runtime
@@ -107,6 +108,63 @@ def _move_diffusion_alias(
         stacklevel=3,
     )
     normalized[canonical_name] = legacy_value
+
+
+_UNIFIED_UNSUPPORTED_FLAGS = (
+    "enable_cpu_offload",
+    "enable_submodule_offload",
+    "enable_prompt_embed_cache",
+    "enable_layerwise_offload",
+    "enable_distributed_layerwise_offload",
+)
+
+
+def _as_bool(value: object) -> bool:
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("0", "false", "no", "off", "n", "f", ""):
+            return False
+        if lowered in ("1", "true", "yes", "on", "y", "t"):
+            return True
+    return bool(value)
+
+
+def validate_weight_backend(config: object) -> str:
+    """Validate the selector and temporary unified admission limits (RFC 01-2)."""
+    from vllm_omni.diffusion.weight_management.errors import ConfigError
+    from vllm_omni.diffusion.weight_management.startup import WeightStack, parse_weight_stack
+
+    values = config if isinstance(config, Mapping) else vars(config)
+    stack = parse_weight_stack(values.get("weight_backend"))
+    if stack is WeightStack.UNIFIED:
+        unsupported = [name for name in _UNIFIED_UNSUPPORTED_FLAGS if _as_bool(values.get(name, False))]
+        if values.get("diffusion_offload_config", None) is not None:
+            unsupported.append("diffusion_offload_config")
+        limit = values.get("dlo_host_registration_limit_gib", 0)
+        if limit is not None:
+            try:
+                if float(limit) > 0:
+                    unsupported.append("dlo_host_registration_limit_gib")
+            except (TypeError, ValueError) as exc:
+                raise ConfigError(
+                    f"dlo_host_registration_limit_gib must be a number, got {limit!r}",
+                    fix="use --weight-backend legacy",
+                ) from exc
+        if values.get("host_weight_runtime_mode", "disabled") != "disabled":
+            unsupported.append("host_weight_runtime_mode")
+        if values.get("host_weight_runtime_root", None) is not None:
+            unsupported.append("host_weight_runtime_root")
+        unsupported.extend(
+            name
+            for name in ("OMNI_DIFFUSION_PROMPT_EMBED_CACHE", "OMNI_DIFFUSION_PROMPT_EMBED_CACHE_SIZE")
+            if name in os.environ
+        )
+        if unsupported:
+            raise ConfigError(
+                f"unified does not yet support {', '.join(unsupported)}",
+                fix="use --weight-backend legacy",
+            )
+    return stack.value
 
 
 def normalize_omni_diffusion_kwargs(
@@ -1064,6 +1122,9 @@ class OmniDiffusionConfig:
     # diffusion VllmConfig is built. ``None`` disables weight transfer.
     weight_transfer_config: dict[str, Any] | None = None
 
+    if TYPE_CHECKING:
+        weight_sharing: SharedWeightGroupConfig = field(init=False)
+
     # Engine backend selection, resolved by ``DiffusionEngine.resolve_engine_class``
     # (mirrors ``DiffusionExecutor.get_class``). Config files use a string:
     # "default" -> DiffusionEngine, or an import path (set e.g. by a deploy
@@ -1217,6 +1278,7 @@ class OmniDiffusionConfig:
     enable_broadcast_weight_load: bool = False
     num_weight_load_threads: int = 4
 
+    weight_backend: str = "legacy"
     # Read rank-local checkpoint slices into sharded storage.
     hsdp_weight_load_strategy: str = "full"
 
@@ -1381,6 +1443,7 @@ class OmniDiffusionConfig:
 
     # Supplementary model specific parameters
     extras: dict[str, Any] = field(default_factory=dict)
+    weight_sharing: "SharedWeightGroupConfig | None" = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def is_moe(self) -> bool:
@@ -1450,6 +1513,10 @@ class OmniDiffusionConfig:
         )
 
     def __post_init__(self):
+        self.weight_backend = validate_weight_backend(self)
+        if self.weight_backend == "unified":
+            for name in _UNIFIED_UNSUPPORTED_FLAGS:
+                setattr(self, name, False)
         from vllm_omni.diffusion.kv_offload_config import parse_reference_kv_config, validate_kv_isolate
 
         if type(self.dlo_chunk_size_mb) is not int or self.dlo_chunk_size_mb <= 0:
@@ -1463,8 +1530,10 @@ class OmniDiffusionConfig:
                 f"hsdp_weight_load_strategy must be 'full' or 'pre_sharded', got {self.hsdp_weight_load_strategy!r}"
             )
         from vllm_omni.diffusion.offloader.config import (
+            DIT_COMPONENT,
             OffloadStrategy,
             materialize_legacy_offload_flags,
+            resolve_offload,
         )
 
         self.stage_input_payload_keys = tuple(self.stage_input_payload_keys)
@@ -1618,7 +1687,9 @@ class OmniDiffusionConfig:
             )
         # Resolve offload only after DP/SP normalization so cached policy
         # validation observes the actual execution topology.
-        offload_strategy = materialize_legacy_offload_flags(self)
+        from vllm_omni.diffusion.weight_management.startup import is_unified
+
+        offload_strategy = OffloadStrategy.NONE if is_unified(self) else materialize_legacy_offload_flags(self)
         # Match vLLM's config flow: parse entrypoint shorthands before the
         # config object is built, and keep a single runtime truth source.
         self.diffusion_attention_config = build_attention_config(self.diffusion_attention_config)
@@ -1745,8 +1816,8 @@ class OmniDiffusionConfig:
         self.diffusion_kv_cache_skip_step_indices = parse_kv_cache_skip_selector(self.diffusion_kv_cache_skip_steps)
         self.diffusion_kv_cache_skip_layer_indices = parse_kv_cache_skip_selector(self.diffusion_kv_cache_skip_layers)
 
-        if self.lora_application not in ("runtime", "merged"):
-            raise ValueError("lora_application must be 'runtime' or 'merged'")
+        if self.lora_application not in ("runtime", "merged", "startup-merge"):
+            raise ValueError("lora_application must be runtime, merged, or startup-merge")
         if self.lora_application == "merged":
             if self.lora_backend != LoRABackend.PEFT:
                 raise ValueError("Merged LoRA requires lora_backend='peft'")
@@ -1763,6 +1834,31 @@ class OmniDiffusionConfig:
                 raise ValueError("Merged LoRA weight updates require backend='omni_lora_ipc'")
         elif self.weight_transfer_config is not None and self.weight_transfer_config.get("backend") == "omni_lora_ipc":
             raise ValueError("omni_lora_ipc requires lora_application='merged'")
+        if self.lora_application == "startup-merge":
+            if self.lora_backend != LoRABackend.PEFT:
+                raise ValueError("startup-merge requires lora_backend='peft'")
+            if isinstance(self.lora_path, list) and len(self.lora_path) == 1:
+                self.lora_path = self.lora_path[0]
+            if not isinstance(self.lora_path, str) or not self.lora_path:
+                raise ValueError("startup-merge requires exactly one startup lora_path")
+            if isinstance(self.lora_scale, list) and len(self.lora_scale) == 1:
+                self.lora_scale = self.lora_scale[0]
+            if isinstance(self.lora_scale, list) or not math.isfinite(self.lora_scale):
+                raise ValueError("startup-merge requires one finite lora_scale")
+            if self.parallel_config.use_hsdp or self.enable_sleep_mode:
+                raise ValueError("startup-merge does not support HSDP or sleep mode")
+            if offload_strategy in (
+                OffloadStrategy.MODEL_LEVEL,
+                OffloadStrategy.LAYER_WISE,
+                OffloadStrategy.SUBMODULE,
+            ) and resolve_offload(self).offloads(DIT_COMPONENT):
+                raise ValueError("startup-merge only supports distributed layerwise offload (DLO) for the DiT")
+            if offload_strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE and (
+                self.step_execution or self.streaming_output
+            ):
+                raise ValueError("startup-merge with DLO requires request-mode generation")
+            if self.weight_transfer_config is not None or self.host_weight_runtime_mode != "disabled":
+                raise ValueError("startup-merge does not support weight transfer or host weight artifacts")
         if self.max_cpu_loras is None:
             self.max_cpu_loras = 1
         elif self.max_cpu_loras < 1:
@@ -2181,7 +2277,7 @@ class OmniDiffusionConfig:
 
     @classmethod
     def normalize_init_kwargs(cls, raw_kwargs: Mapping[str, Any]) -> dict[str, Any]:
-        valid_fields = frozenset(f.name for f in fields(cls))
+        valid_fields = frozenset(f.name for f in fields(cls) if f.init)
         config_kwargs = normalize_omni_diffusion_kwargs(raw_kwargs)
         validate_omni_diffusion_kwargs(config_kwargs, valid_fields)
         # Remaining ``None`` values mean "unset" at the CLI/deploy boundary.
