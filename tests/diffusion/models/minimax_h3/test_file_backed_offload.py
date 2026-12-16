@@ -166,7 +166,7 @@ def test_step_failure_releases_cache_with_live_traceback(cpu_offloader, monkeypa
     monkeypatch.setattr(BlockCache, "budget", lambda self, ram, gpu: (0, 2 * n))
     usage = iter([0, n, n])
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda device: next(usage))
-    buffers = []
+    buffers: list[weakref.ReferenceType[torch.Tensor]] = []
     empty = torch.empty
 
     def allocate(*args, **kwargs):

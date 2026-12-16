@@ -248,7 +248,7 @@ def test_file_backed_offload_plans_once_per_heun_step(mocker):
     model = _SegmentMeanModel()
     pipeline = _step_pipeline(model)
     pipeline._cache_dit_runtime.refresh = mocker.Mock()
-    events = []
+    events: list[str | tuple[int, int, int]] = []
     pipeline._file_backed_dit = SimpleNamespace(
         activate=lambda: events.append("activate"),
         begin_step=lambda step, remaining: events.append((step, remaining, len(model.calls))),
