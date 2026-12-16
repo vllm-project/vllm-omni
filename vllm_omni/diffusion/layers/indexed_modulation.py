@@ -4,12 +4,15 @@
 
 from __future__ import annotations
 
+import importlib
+
 import torch
 from torch.library import Library
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from vllm_omni.diffusion import envs
 from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
@@ -55,15 +58,21 @@ def _indexed_scale_shift_kernel(
     stride_indices,
     row_offset,
     block_n: tl.constexpr,
+    use_mask: tl.constexpr = True,
 ):
     row = tl.program_id(0) + row_offset
     columns = tl.arange(0, block_n)
-    mask = columns < hidden_size
+    if use_mask:
+        mask = columns < hidden_size
+        pad = 0.0
+    else:
+        mask = None
+        pad = None
     index = tl.load(indices_ptr + row * stride_indices)
 
-    x = tl.load(x_ptr + row * stride_x_row + columns, mask=mask, other=0.0).to(tl.float32)
-    shift = tl.load(shift_ptr + index * stride_shift_row + columns, mask=mask, other=0.0).to(tl.float32)
-    scale = tl.load(scale_ptr + index * stride_scale_row + columns, mask=mask, other=0.0).to(tl.float32)
+    x = tl.load(x_ptr + row * stride_x_row + columns, mask=mask, other=pad).to(tl.float32)
+    shift = tl.load(shift_ptr + index * stride_shift_row + columns, mask=mask, other=pad).to(tl.float32)
+    scale = tl.load(scale_ptr + index * stride_scale_row + columns, mask=mask, other=pad).to(tl.float32)
 
     tl.store(
         output_ptr + row * stride_x_row + columns,
@@ -87,15 +96,21 @@ def _indexed_gate_kernel(
     stride_indices,
     row_offset,
     block_n: tl.constexpr,
+    use_mask: tl.constexpr = True,
 ):
     row = tl.program_id(0) + row_offset
     columns = tl.arange(0, block_n)
-    mask = columns < hidden_size
+    if use_mask:
+        mask = columns < hidden_size
+        pad = 0.0
+    else:
+        mask = None
+        pad = None
     index = tl.load(indices_ptr + row * stride_indices)
 
-    x = tl.load(x_ptr + row * stride_x_row + columns, mask=mask, other=0.0).to(tl.float32)
-    gate = tl.load(gate_ptr + index * stride_gate_row + columns, mask=mask, other=0.0).to(tl.float32)
-    other = tl.load(other_ptr + row * stride_other_row + columns, mask=mask, other=0.0).to(tl.float32)
+    x = tl.load(x_ptr + row * stride_x_row + columns, mask=mask, other=pad).to(tl.float32)
+    gate = tl.load(gate_ptr + index * stride_gate_row + columns, mask=mask, other=pad).to(tl.float32)
+    other = tl.load(other_ptr + row * stride_other_row + columns, mask=mask, other=pad).to(tl.float32)
 
     tl.store(
         output_ptr + row * stride_output_row + columns,
@@ -151,21 +166,27 @@ def _rms_norm_indexed_scale_shift_kernel(
     stride_indices,
     row_offset,
     block_n: tl.constexpr,
+    use_mask: tl.constexpr = True,
 ):
     row = tl.program_id(0) + row_offset
     columns = tl.arange(0, block_n)
-    mask = columns < hidden_size
+    if use_mask:
+        mask = columns < hidden_size
+        pad = 0.0
+    else:
+        mask = None
+        pad = None
     index = tl.load(indices_ptr + row * stride_indices)
 
-    x = tl.load(x_ptr + row * stride_x_row + columns, mask=mask, other=0.0).to(tl.float32)
-    weight = tl.load(weight_ptr + columns, mask=mask, other=0.0).to(tl.float32)
+    x = tl.load(x_ptr + row * stride_x_row + columns, mask=mask, other=pad).to(tl.float32)
+    weight = tl.load(weight_ptr + columns, mask=mask, other=pad).to(tl.float32)
     variance = tl.sum(x * x, axis=0) / hidden_size
     # Keep RMSNorm and AdaLN intermediates in FP32 on every architecture.
     # Rounding the normalized value to BF16 before the affine transform
     # changes the fused computation, including values at rounding boundaries.
     normalized = x * tl.rsqrt(variance + eps) * weight
-    shift = tl.load(shift_ptr + index * stride_shift_row + columns, mask=mask, other=0.0).to(tl.float32)
-    scale = tl.load(scale_ptr + index * stride_scale_row + columns, mask=mask, other=0.0).to(tl.float32)
+    shift = tl.load(shift_ptr + index * stride_shift_row + columns, mask=mask, other=pad).to(tl.float32)
+    scale = tl.load(scale_ptr + index * stride_scale_row + columns, mask=mask, other=pad).to(tl.float32)
     output = normalized * (1.0 + scale) + shift
     tl.store(
         output_ptr + row * hidden_size + columns,
@@ -195,24 +216,30 @@ def _indexed_gate_rms_norm_scale_shift_kernel(
     stride_indices,
     row_offset,
     block_n: tl.constexpr,
+    use_mask: tl.constexpr = True,
 ):
     row = tl.program_id(0) + row_offset
     columns = tl.arange(0, block_n)
-    mask = columns < hidden_size
+    if use_mask:
+        mask = columns < hidden_size
+        pad = 0.0
+    else:
+        mask = None
+        pad = None
     index = tl.load(indices_ptr + row * stride_indices)
 
-    residual = tl.load(residual_ptr + row * stride_residual_row + columns, mask=mask, other=0.0).to(tl.float32)
-    gate = tl.load(gate_ptr + index * stride_gate_row + columns, mask=mask, other=0.0).to(tl.float32)
-    branch = tl.load(branch_ptr + row * stride_branch_row + columns, mask=mask, other=0.0).to(tl.float32)
+    residual = tl.load(residual_ptr + row * stride_residual_row + columns, mask=mask, other=pad).to(tl.float32)
+    gate = tl.load(gate_ptr + index * stride_gate_row + columns, mask=mask, other=pad).to(tl.float32)
+    branch = tl.load(branch_ptr + row * stride_branch_row + columns, mask=mask, other=pad).to(tl.float32)
     # Match the BF16 residual value consumed by the unfused RMSNorm path.
     updated = (residual + gate * branch).to(tl.bfloat16).to(tl.float32)
     tl.store(residual_out_ptr + row * hidden_size + columns, updated, mask=mask)
 
-    weight = tl.load(weight_ptr + columns, mask=mask, other=0.0).to(tl.float32)
+    weight = tl.load(weight_ptr + columns, mask=mask, other=pad).to(tl.float32)
     variance = tl.sum(updated * updated, axis=0) / hidden_size
     normalized = updated * tl.rsqrt(variance + eps) * weight
-    shift = tl.load(shift_ptr + index * stride_shift_row + columns, mask=mask, other=0.0).to(tl.float32)
-    scale = tl.load(scale_ptr + index * stride_scale_row + columns, mask=mask, other=0.0).to(tl.float32)
+    shift = tl.load(shift_ptr + index * stride_shift_row + columns, mask=mask, other=pad).to(tl.float32)
+    scale = tl.load(scale_ptr + index * stride_scale_row + columns, mask=mask, other=pad).to(tl.float32)
     output = normalized * (1.0 + scale) + shift
     tl.store(
         modulated_out_ptr + row * hidden_size + columns,
@@ -424,6 +451,131 @@ def _npu_tiled_soc_verified(device: torch.device) -> bool:
     return verified
 
 
+_NPU_MASKLESS_MAX_HIDDEN_SIZE = 8192
+_NPU_MASKLESS_ALIGNMENT = 16
+_NPU_MASKLESS_UNSUPPORTED_KEYS: set[tuple[str, int, str, torch.dtype]] = set()
+_TRITON_COMPILE_ERROR_SPECS = (
+    ("triton.compiler.errors", "CompilationError"),
+    ("triton.compiler.errors", "CompileTimeAssertionFailure"),
+    ("triton.runtime.errors", "OutOfResources"),
+    ("triton.runtime.errors", "InterpreterError"),
+)
+_TRITON_RANGE_DIAGNOSTIC_TOKENS = ("arange", "tt.make_range", "make_range")
+_TRITON_POW2_DIAGNOSTIC_TOKENS = ("power of 2", "power of two", "power-of-2", "power-of-two")
+
+
+def _npu_maskless_cache_key(
+    kernel: object,
+    hidden_size: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[str, int, str, torch.dtype]:
+    kernel_name = getattr(kernel, "__name__", None)
+    if not isinstance(kernel_name, str) or not kernel_name:
+        kernel_name = type(kernel).__name__
+    return (kernel_name, hidden_size, str(device), dtype)
+
+
+def _is_triton_compile_rejection(exc: BaseException) -> bool:
+    """Return True only for Triton compile/resource rejections or known arange range diagnostics."""
+    if isinstance(exc, MemoryError):
+        return False
+    oom_type = getattr(torch, "OutOfMemoryError", None)
+    if oom_type is not None and isinstance(exc, oom_type):
+        return False
+    exc_types: list[type[BaseException]] = []
+    for mod_path, cls_name in _TRITON_COMPILE_ERROR_SPECS:
+        try:
+            mod = importlib.import_module(mod_path)
+            cls = getattr(mod, cls_name, None)
+            if isinstance(cls, type) and issubclass(cls, BaseException):
+                exc_types.append(cls)
+        except Exception:
+            pass
+    if exc_types and isinstance(exc, tuple(exc_types)):
+        return True
+    if isinstance(exc, (ValueError, TypeError, RuntimeError)):
+        msg = str(exc).lower()
+        has_range_token = any(token in msg for token in _TRITON_RANGE_DIAGNOSTIC_TOKENS)
+        has_pow2_token = any(token in msg for token in _TRITON_POW2_DIAGNOSTIC_TOKENS)
+        return has_range_token and has_pow2_token
+    return False
+
+
+def _npu_maskless_enabled(
+    kernel: object,
+    device: torch.device,
+    dtype: torch.dtype,
+    hidden_size: int,
+    *tensors: torch.Tensor,
+) -> bool:
+    """Return whether opt-in maskless Triton modulation should run on Ascend NPU.
+
+    Triton-Ascend supports non-power-of-two 16-aligned ``tl.arange(0, hidden_size)`` widths
+    (up to 8192 elements), eliminating ``columns < hidden_size`` predicate masks and power-of-two
+    padding waste on contiguous rows. If a Triton build rejects a specialization at chunk-0
+    compile time, ``_try_launch_npu_maskless`` records its ``(kernel, hidden_size, device, dtype)``
+    key in ``_NPU_MASKLESS_UNSUPPORTED_KEYS`` so subsequent calls for that specialization bypass
+    directly to the default masked kernel.
+    """
+    if device.type != "npu":
+        return False
+    if not envs.VLLM_OMNI_NPU_MOD_MASKLESS:
+        return False
+    if hidden_size <= 0 or hidden_size > _NPU_MASKLESS_MAX_HIDDEN_SIZE or hidden_size % _NPU_MASKLESS_ALIGNMENT != 0:
+        return False
+    if _npu_maskless_cache_key(kernel, hidden_size, device, dtype) in _NPU_MASKLESS_UNSUPPORTED_KEYS:
+        return False
+    return all(t.stride(-1) == 1 for t in tensors)
+
+
+def _launch_single_chunk(kernel, chunk_rows: int, row_offset: int, *args, **kwargs) -> None:
+    kernel[(chunk_rows,)](*args, row_offset, **kwargs)
+
+
+def _try_launch_npu_maskless(
+    kernel,
+    rows: int,
+    hidden_size: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    *args,
+    **kwargs,
+) -> bool:
+    """Launch a maskless NPU kernel, falling back to the default kernel only on chunk-0 compile rejection.
+
+    Chunk 0 executes under the narrow ``_is_triton_compile_rejection`` guard before any rows are
+    modified. Subsequent chunks (``chunk_idx >= 1``) execute unguarded so in-place ops such as
+    ``indexed_scale_shift_`` never re-run chunk 0 on a mid-op runtime error.
+    """
+    chunks = _iter_row_chunks(rows)
+    first = next(chunks, None)
+    if first is None:
+        return True
+    row_offset, chunk_rows = first
+    launch_kwargs = {"block_n": hidden_size, "use_mask": False, **kwargs}
+    try:
+        _launch_single_chunk(kernel, chunk_rows, row_offset, *args, **launch_kwargs)
+    except Exception as exc:
+        if not _is_triton_compile_rejection(exc):
+            raise
+        cache_key = _npu_maskless_cache_key(kernel, hidden_size, device, dtype)
+        _NPU_MASKLESS_UNSUPPORTED_KEYS.add(cache_key)
+        logger.warning(
+            "Maskless NPU Triton modulation kernel %s rejected hidden_size=%d on %s (%s): %s; "
+            "falling back to masked kernel for this specialization.",
+            cache_key[0],
+            hidden_size,
+            cache_key[2],
+            dtype,
+            exc,
+        )
+        return False
+    for row_offset, chunk_rows in chunks:
+        _launch_single_chunk(kernel, chunk_rows, row_offset, *args, **launch_kwargs)
+    return True
+
+
 def indexed_scale_shift_(
     x: torch.Tensor,
     shift: torch.Tensor,
@@ -437,10 +589,7 @@ def indexed_scale_shift_(
     rows, hidden_size = x.shape
     if rows == 0:
         return x
-    _launch_row_chunks(
-        _indexed_scale_shift_kernel,
-        rows,
-        x.device.type,
+    args = (
         x,
         x,
         shift,
@@ -451,6 +600,24 @@ def indexed_scale_shift_(
         shift.stride(0),
         scale.stride(0),
         indices.stride(0),
+    )
+    if _npu_maskless_enabled(
+        _indexed_scale_shift_kernel, x.device, x.dtype, hidden_size, x, shift, scale
+    ) and _try_launch_npu_maskless(
+        _indexed_scale_shift_kernel,
+        rows,
+        hidden_size,
+        x.device,
+        x.dtype,
+        *args,
+        num_warps=8,
+    ):
+        return x
+    _launch_row_chunks(
+        _indexed_scale_shift_kernel,
+        rows,
+        x.device.type,
+        *args,
         block_n=triton.next_power_of_2(hidden_size),
         num_warps=8,
     )
@@ -498,10 +665,7 @@ def _indexed_gate_impl(
             num_warps=4,
         )
         return output
-    _launch_row_chunks(
-        _indexed_gate_kernel,
-        rows,
-        x.device.type,
+    args = (
         output,
         x,
         gate,
@@ -513,6 +677,24 @@ def _indexed_gate_impl(
         gate.stride(0),
         other.stride(0),
         indices.stride(0),
+    )
+    if _npu_maskless_enabled(
+        _indexed_gate_kernel, x.device, x.dtype, hidden_size, output, x, gate, other
+    ) and _try_launch_npu_maskless(
+        _indexed_gate_kernel,
+        rows,
+        hidden_size,
+        x.device,
+        x.dtype,
+        *args,
+        num_warps=8,
+    ):
+        return output
+    _launch_row_chunks(
+        _indexed_gate_kernel,
+        rows,
+        x.device.type,
+        *args,
         block_n=triton.next_power_of_2(hidden_size),
         num_warps=8,
     )
@@ -547,10 +729,7 @@ def _rms_norm_indexed_scale_shift_impl(
     output = torch.empty_like(x)
     rows, hidden_size = x.shape
     if rows:
-        _launch_row_chunks(
-            _rms_norm_indexed_scale_shift_kernel,
-            rows,
-            x.device.type,
+        args = (
             output,
             x,
             weight,
@@ -563,6 +742,24 @@ def _rms_norm_indexed_scale_shift_impl(
             shift.stride(0),
             scale.stride(0),
             indices.stride(0),
+        )
+        if _npu_maskless_enabled(
+            _rms_norm_indexed_scale_shift_kernel, x.device, x.dtype, hidden_size, output, x, weight, shift, scale
+        ) and _try_launch_npu_maskless(
+            _rms_norm_indexed_scale_shift_kernel,
+            rows,
+            hidden_size,
+            x.device,
+            x.dtype,
+            *args,
+            num_warps=8,
+        ):
+            return output
+        _launch_row_chunks(
+            _rms_norm_indexed_scale_shift_kernel,
+            rows,
+            x.device.type,
+            *args,
             block_n=triton.next_power_of_2(hidden_size),
             num_warps=8,
         )
@@ -649,6 +846,29 @@ def _indexed_gate_rms_norm_scale_shift_impl(
                 num_warps=4,
                 num_stages=1,
             )
+        elif _npu_maskless_enabled(
+            _indexed_gate_rms_norm_scale_shift_kernel,
+            residual.device,
+            residual.dtype,
+            hidden_size,
+            residual_out,
+            modulated_out,
+            residual,
+            gate,
+            branch,
+            weight,
+            shift,
+            scale,
+        ) and _try_launch_npu_maskless(
+            _indexed_gate_rms_norm_scale_shift_kernel,
+            rows,
+            hidden_size,
+            residual.device,
+            residual.dtype,
+            *args,
+            num_warps=8,
+        ):
+            return residual_out, modulated_out
         else:
             _launch_row_chunks(
                 _indexed_gate_rms_norm_scale_shift_kernel,

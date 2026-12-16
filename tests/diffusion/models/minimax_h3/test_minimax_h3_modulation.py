@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import logging
 import sys
 from importlib.util import find_spec
 from types import SimpleNamespace
@@ -356,3 +357,511 @@ def test_fused_modulation_keeps_fp32_affine_intermediates(fused_gate: bool) -> N
     # and rounds down to 1.2265625. Premature BF16 rounding drops the epsilon
     # and instead rounds the tie up to 1.234375, changing every output row.
     assert torch.equal(actual, torch.full_like(x, 1.2265625))
+
+
+class _FakeNpuDevice:
+    def __init__(self, device_type: str = "npu", index: int | None = 0) -> None:
+        self.type = device_type
+        self.index = index
+
+    def __str__(self) -> str:
+        return f"{self.type}:{self.index}" if self.index is not None else self.type
+
+
+class _FakeNpuTensor:
+    is_cpu = False
+
+    def __init__(self, tensor: torch.Tensor, device_index: int = 0) -> None:
+        self._tensor = tensor
+        self.device = _FakeNpuDevice("npu", device_index)
+
+    def __getattr__(self, name: str):
+        return getattr(self._tensor, name)
+
+
+@pytest.mark.cpu
+def test_npu_maskless_modulation_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("VLLM_OMNI_NPU_MOD_MASKLESS", raising=False)
+    monkeypatch.setattr(indexed_modulation, "_NPU_MASKLESS_UNSUPPORTED_KEYS", set())
+    kernel_rms = indexed_modulation._rms_norm_indexed_scale_shift_kernel
+    kernel_ss = indexed_modulation._indexed_scale_shift_kernel
+    npu0 = _FakeNpuDevice("npu", 0)
+    npu1 = _FakeNpuDevice("npu", 1)
+    cpu_dev = torch.device("cpu")
+    cuda_dev = torch.device("cuda:0")
+    t_ok = torch.empty(4, 3584, dtype=torch.bfloat16)
+    t_strided = t_ok.transpose(0, 1)
+
+    assert indexed_modulation._npu_maskless_enabled(kernel_rms, npu0, torch.bfloat16, 3584, t_ok) is False
+
+    for disabled_val in ("", "0", "false", "False", "no", "off", " 0 ", "invalid"):
+        monkeypatch.setenv("VLLM_OMNI_NPU_MOD_MASKLESS", disabled_val)
+        assert indexed_modulation._npu_maskless_enabled(kernel_rms, npu0, torch.bfloat16, 3584, t_ok) is False
+
+    for enabled_val in ("1", "true", "True", "yes", "YES", "on", " ON "):
+        monkeypatch.setenv("VLLM_OMNI_NPU_MOD_MASKLESS", enabled_val)
+        assert indexed_modulation._npu_maskless_enabled(kernel_rms, npu0, torch.bfloat16, 3584, t_ok) is True
+
+    monkeypatch.setenv("VLLM_OMNI_NPU_MOD_MASKLESS", "1")
+    assert indexed_modulation._npu_maskless_enabled(kernel_rms, cpu_dev, torch.bfloat16, 3584, t_ok) is False
+    assert indexed_modulation._npu_maskless_enabled(kernel_rms, cuda_dev, torch.bfloat16, 3584, t_ok) is False
+    assert indexed_modulation._npu_maskless_enabled(kernel_rms, npu0, torch.bfloat16, 3584, t_ok, t_strided) is False
+    assert indexed_modulation._npu_maskless_enabled(kernel_rms, npu0, torch.bfloat16, 0, t_ok) is False
+    assert indexed_modulation._npu_maskless_enabled(kernel_rms, npu0, torch.bfloat16, 3585, t_ok) is False
+    assert indexed_modulation._npu_maskless_enabled(kernel_rms, npu0, torch.bfloat16, 8208, t_ok) is False
+    assert indexed_modulation._npu_maskless_enabled(kernel_rms, npu0, torch.bfloat16, 16, t_ok) is True
+    assert indexed_modulation._npu_maskless_enabled(kernel_rms, npu0, torch.bfloat16, 8192, t_ok) is True
+
+    blocked_key = indexed_modulation._npu_maskless_cache_key(kernel_rms, 3584, npu0, torch.bfloat16)
+    indexed_modulation._NPU_MASKLESS_UNSUPPORTED_KEYS.add(blocked_key)
+    assert indexed_modulation._npu_maskless_enabled(kernel_rms, npu0, torch.bfloat16, 3584, t_ok) is False
+    assert indexed_modulation._npu_maskless_enabled(kernel_ss, npu0, torch.bfloat16, 3584, t_ok) is True
+    assert indexed_modulation._npu_maskless_enabled(kernel_rms, npu1, torch.bfloat16, 3584, t_ok) is True
+    assert indexed_modulation._npu_maskless_enabled(kernel_rms, npu0, torch.float16, 3584, t_ok) is True
+
+
+@pytest.mark.cpu
+def test_npu_maskless_respects_mindiesd_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VLLM_OMNI_NPU_MOD_MASKLESS", "1")
+    monkeypatch.setattr(indexed_modulation, "_NPU_MASKLESS_UNSUPPORTED_KEYS", set())
+    monkeypatch.setattr(current_omni_platform, "is_npu", Mock(return_value=True))
+    monkeypatch.setattr(current_omni_platform, "get_device_name", Mock(return_value="Ascend910B"))
+
+    rows, hidden_size = 4, 3584
+    x = _FakeNpuTensor(torch.zeros(rows, hidden_size, dtype=torch.bfloat16))
+    branch = _FakeNpuTensor(torch.zeros(rows, hidden_size, dtype=torch.bfloat16))
+    weight = _FakeNpuTensor(torch.ones(hidden_size, dtype=torch.bfloat16))
+    table = _FakeNpuTensor(torch.zeros(2, hidden_size, dtype=torch.bfloat16))
+    indices = _FakeNpuTensor(torch.zeros(rows, dtype=torch.int64))
+
+    sdk_gate = Mock(return_value=x)
+    sdk_rms = Mock(return_value=x)
+    sdk_eagle = Mock(return_value=(x, x))
+    monkeypatch.setitem(
+        sys.modules,
+        "mindiesd.layers.index_modulation",
+        SimpleNamespace(indexed_gate=sdk_gate, rms_norm_indexed_scale_shift=sdk_rms),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "mindiesd.fused_ops",
+        SimpleNamespace(eagle_indexed_gate_norm_modulate=sdk_eagle),
+    )
+
+    maskless_calls: list[object] = []
+
+    def fake_try_launch(kernel, *_args, **_kwargs):
+        maskless_calls.append(kernel)
+        return True
+
+    monkeypatch.setattr(indexed_modulation, "_try_launch_npu_maskless", fake_try_launch)
+
+    assert _indexed_gate_impl(x, table, branch, indices) is x
+    assert _rms_norm_indexed_scale_shift_impl(x, weight, table, table, indices, 1e-6) is x
+    assert _indexed_gate_rms_norm_scale_shift_impl(x, table, branch, weight, table, table, indices, 1e-6) == (x, x)
+    sdk_gate.assert_called_once()
+    sdk_rms.assert_called_once()
+    sdk_eagle.assert_called_once()
+    assert maskless_calls == []
+
+    assert indexed_scale_shift_(x, table, table, indices) is x
+    assert maskless_calls == [indexed_modulation._indexed_scale_shift_kernel]
+
+
+@pytest.mark.cpu
+def test_npu_maskless_respects_tiled_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VLLM_OMNI_NPU_MOD_MASKLESS", "1")
+    monkeypatch.setattr(indexed_modulation, "_NPU_MASKLESS_UNSUPPORTED_KEYS", set())
+    monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", None)
+    monkeypatch.setattr(indexed_modulation, "_npu_tiled_soc_verified", Mock(return_value=True))
+
+    tiled_calls: list[object] = []
+    maskless_calls: list[object] = []
+
+    def fake_launch_row_chunks(kernel, *_args, **_kwargs):
+        tiled_calls.append(kernel)
+
+    def fake_try_launch(kernel, *_args, **_kwargs):
+        maskless_calls.append(kernel)
+        return True
+
+    monkeypatch.setattr(indexed_modulation, "_launch_row_chunks", fake_launch_row_chunks)
+    monkeypatch.setattr(indexed_modulation, "_try_launch_npu_maskless", fake_try_launch)
+
+    for hidden_size in (3 * indexed_modulation._NPU_TILED_BLOCK, 3584):
+        rows = 4
+        x = _FakeNpuTensor(torch.zeros(rows, hidden_size, dtype=torch.bfloat16))
+        branch = _FakeNpuTensor(torch.zeros(rows, hidden_size, dtype=torch.bfloat16))
+        weight = _FakeNpuTensor(torch.ones(hidden_size, dtype=torch.bfloat16))
+        table = _FakeNpuTensor(torch.zeros(2, hidden_size, dtype=torch.bfloat16))
+        indices = _FakeNpuTensor(torch.zeros(rows, dtype=torch.int64))
+        monkeypatch.setattr(
+            torch,
+            "empty_like",
+            lambda _t, r=rows, h=hidden_size: _FakeNpuTensor(torch.empty(r, h, dtype=torch.bfloat16)),
+        )
+        _indexed_gate_rms_norm_scale_shift_impl(x, table, branch, weight, table, table, indices, 1e-6)
+
+    assert tiled_calls == [indexed_modulation._indexed_gate_rms_norm_scale_shift_npu_kernel]
+    assert maskless_calls == [indexed_modulation._indexed_gate_rms_norm_scale_shift_kernel]
+
+
+@pytest.mark.cpu
+def test_npu_maskless_non_pow2_compile_error_falls_back_to_masked_kernel(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("VLLM_OMNI_NPU_MOD_MASKLESS", "1")
+    monkeypatch.setattr(indexed_modulation, "_NPU_MASKLESS_UNSUPPORTED_KEYS", set())
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.index_modulation", None)
+
+    rows, hidden_size = 4, 3072
+    x = _FakeNpuTensor(torch.zeros(rows, hidden_size, dtype=torch.bfloat16))
+    w = _FakeNpuTensor(torch.ones(hidden_size, dtype=torch.bfloat16))
+    shift = _FakeNpuTensor(torch.zeros(2, hidden_size, dtype=torch.bfloat16))
+    scale = _FakeNpuTensor(torch.zeros(2, hidden_size, dtype=torch.bfloat16))
+    indices = _FakeNpuTensor(torch.zeros(rows, dtype=torch.int64))
+    out_buf = _FakeNpuTensor(torch.empty(rows, hidden_size, dtype=torch.bfloat16))
+
+    monkeypatch.setattr(torch, "empty_like", lambda _t: out_buf)
+
+    launched: list[object] = []
+
+    def fake_launch_single_chunk(kernel, chunk_rows, row_offset, *args, **kwargs):
+        launched.append((kernel, row_offset, chunk_rows, kwargs.get("block_n"), kwargs.get("use_mask")))
+        raise ValueError("arange's range must be a power of 2")
+
+    def fake_launch_row_chunks(kernel, *args, **kwargs):
+        launched.append((kernel, kwargs.get("block_n"), kwargs.get("use_mask", True)))
+
+    monkeypatch.setattr(indexed_modulation, "_launch_single_chunk", fake_launch_single_chunk)
+    monkeypatch.setattr(indexed_modulation, "_launch_row_chunks", fake_launch_row_chunks)
+
+    with caplog.at_level(logging.WARNING, logger=indexed_modulation.__name__):
+        res1 = _rms_norm_indexed_scale_shift_impl(x, w, shift, scale, indices, 1e-6)
+    assert res1 is out_buf
+    expected_key = ("_rms_norm_indexed_scale_shift_kernel", 3072, "npu:0", torch.bfloat16)
+    assert indexed_modulation._NPU_MASKLESS_UNSUPPORTED_KEYS == {expected_key}
+    assert any("falling back to masked kernel" in rec.message for rec in caplog.records)
+    assert launched == [
+        (indexed_modulation._rms_norm_indexed_scale_shift_kernel, 0, rows, 3072, False),
+        (indexed_modulation._rms_norm_indexed_scale_shift_kernel, 4096, True),
+    ]
+
+    launched.clear()
+    res2 = _rms_norm_indexed_scale_shift_impl(x, w, shift, scale, indices, 1e-6)
+    assert res2 is out_buf
+    assert launched == [(indexed_modulation._rms_norm_indexed_scale_shift_kernel, 4096, True)]
+
+
+@pytest.mark.cpu
+def test_npu_maskless_out_of_resources_scoped_per_kernel_and_specialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeOutOfResourcesError(Exception):
+        pass
+
+    monkeypatch.setenv("VLLM_OMNI_NPU_MOD_MASKLESS", "1")
+    monkeypatch.setattr(indexed_modulation, "_NPU_MASKLESS_UNSUPPORTED_KEYS", set())
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.index_modulation", None)
+    monkeypatch.setitem(
+        sys.modules,
+        "triton.runtime.errors",
+        SimpleNamespace(OutOfResources=_FakeOutOfResourcesError),
+    )
+
+    rows, hidden_size = 4, 3584
+    x = _FakeNpuTensor(torch.zeros(rows, hidden_size, dtype=torch.bfloat16), device_index=0)
+    w = _FakeNpuTensor(torch.ones(hidden_size, dtype=torch.bfloat16), device_index=0)
+    shift = _FakeNpuTensor(torch.zeros(2, hidden_size, dtype=torch.bfloat16), device_index=0)
+    scale = _FakeNpuTensor(torch.zeros(2, hidden_size, dtype=torch.bfloat16), device_index=0)
+    indices = _FakeNpuTensor(torch.zeros(rows, dtype=torch.int64), device_index=0)
+
+    monkeypatch.setattr(
+        torch,
+        "empty_like",
+        lambda t: _FakeNpuTensor(torch.empty(t.shape, dtype=t.dtype), device_index=t.device.index),
+    )
+
+    maskless_launched: list[tuple[object, int | None, bool | None]] = []
+    masked_launched: list[tuple[object, int | None]] = []
+
+    def fake_launch_single_chunk(kernel, chunk_rows, row_offset, *args, **kwargs):
+        if (
+            kernel is indexed_modulation._rms_norm_indexed_scale_shift_kernel
+            and str(args[1].device) == "npu:0"
+            and args[1].dtype == torch.bfloat16
+        ):
+            raise _FakeOutOfResourcesError("out of ub memory")
+        maskless_launched.append((kernel, kwargs.get("block_n"), kwargs.get("use_mask")))
+
+    def fake_launch_row_chunks(kernel, *args, **kwargs):
+        masked_launched.append((kernel, kwargs.get("block_n")))
+
+    monkeypatch.setattr(indexed_modulation, "_launch_single_chunk", fake_launch_single_chunk)
+    monkeypatch.setattr(indexed_modulation, "_launch_row_chunks", fake_launch_row_chunks)
+
+    _rms_norm_indexed_scale_shift_impl(x, w, shift, scale, indices, 1e-6)
+    expected_key = ("_rms_norm_indexed_scale_shift_kernel", hidden_size, "npu:0", torch.bfloat16)
+    assert indexed_modulation._NPU_MASKLESS_UNSUPPORTED_KEYS == {expected_key}
+    assert masked_launched == [(indexed_modulation._rms_norm_indexed_scale_shift_kernel, 4096)]
+    assert maskless_launched == []
+
+    indexed_scale_shift_(x, shift, scale, indices)
+    assert maskless_launched == [(indexed_modulation._indexed_scale_shift_kernel, hidden_size, False)]
+    assert masked_launched == [(indexed_modulation._rms_norm_indexed_scale_shift_kernel, 4096)]
+
+    x_fp16 = _FakeNpuTensor(torch.zeros(rows, hidden_size, dtype=torch.float16), device_index=0)
+    w_fp16 = _FakeNpuTensor(torch.ones(hidden_size, dtype=torch.float16), device_index=0)
+    shift_fp16 = _FakeNpuTensor(torch.zeros(2, hidden_size, dtype=torch.float16), device_index=0)
+    scale_fp16 = _FakeNpuTensor(torch.zeros(2, hidden_size, dtype=torch.float16), device_index=0)
+    _rms_norm_indexed_scale_shift_impl(x_fp16, w_fp16, shift_fp16, scale_fp16, indices, 1e-6)
+
+    x_npu1 = _FakeNpuTensor(torch.zeros(rows, hidden_size, dtype=torch.bfloat16), device_index=1)
+    w_npu1 = _FakeNpuTensor(torch.ones(hidden_size, dtype=torch.bfloat16), device_index=1)
+    shift_npu1 = _FakeNpuTensor(torch.zeros(2, hidden_size, dtype=torch.bfloat16), device_index=1)
+    scale_npu1 = _FakeNpuTensor(torch.zeros(2, hidden_size, dtype=torch.bfloat16), device_index=1)
+    indices_npu1 = _FakeNpuTensor(torch.zeros(rows, dtype=torch.int64), device_index=1)
+    _rms_norm_indexed_scale_shift_impl(x_npu1, w_npu1, shift_npu1, scale_npu1, indices_npu1, 1e-6)
+
+    assert maskless_launched == [
+        (indexed_modulation._indexed_scale_shift_kernel, hidden_size, False),
+        (indexed_modulation._rms_norm_indexed_scale_shift_kernel, hidden_size, False),
+        (indexed_modulation._rms_norm_indexed_scale_shift_kernel, hidden_size, False),
+    ]
+    assert masked_launched == [(indexed_modulation._rms_norm_indexed_scale_shift_kernel, 4096)]
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    "exc",
+    [
+        RuntimeError("device power of two check failed"),
+        RuntimeError("unexpected power of two error"),
+        RuntimeError("power of 2 alignment mismatch"),
+    ],
+    ids=["device-pow2", "unexpected-pow2", "numeric-pow2"],
+)
+def test_npu_maskless_inplace_chunk0_unrelated_pow2_runtime_error_does_not_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    exc: RuntimeError,
+) -> None:
+    monkeypatch.setenv("VLLM_OMNI_NPU_MOD_MASKLESS", "1")
+    monkeypatch.setattr(indexed_modulation, "_NPU_MASKLESS_UNSUPPORTED_KEYS", set())
+
+    rows, hidden_size = 4, 3584
+    x = _FakeNpuTensor(torch.zeros(rows, hidden_size, dtype=torch.bfloat16))
+    shift = _FakeNpuTensor(torch.zeros(2, hidden_size, dtype=torch.bfloat16))
+    scale = _FakeNpuTensor(torch.zeros(2, hidden_size, dtype=torch.bfloat16))
+    indices = _FakeNpuTensor(torch.zeros(rows, dtype=torch.int64))
+
+    chunk_calls = 0
+    masked_called = False
+
+    def fake_launch_single_chunk(kernel, chunk_rows, row_offset, *args, **kwargs):
+        nonlocal chunk_calls
+        chunk_calls += 1
+        raise exc
+
+    def fake_launch_row_chunks(kernel, *args, **kwargs):
+        nonlocal masked_called
+        masked_called = True
+
+    monkeypatch.setattr(indexed_modulation, "_launch_single_chunk", fake_launch_single_chunk)
+    monkeypatch.setattr(indexed_modulation, "_launch_row_chunks", fake_launch_row_chunks)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        indexed_scale_shift_(x, shift, scale, indices)
+
+    assert exc_info.value is exc
+    assert chunk_calls == 1
+    assert masked_called is False
+    assert indexed_modulation._NPU_MASKLESS_UNSUPPORTED_KEYS == set()
+
+
+@pytest.mark.cpu
+def test_npu_maskless_multichunk_later_chunk_error_does_not_retry_inplace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLLM_OMNI_NPU_MOD_MASKLESS", "1")
+    monkeypatch.setattr(indexed_modulation, "_NPU_MASKLESS_UNSUPPORTED_KEYS", set())
+
+    rows = _MAX_1D_GRID_SIZE + 8
+    hidden_size = 16
+    x_raw = torch.zeros(rows, hidden_size, dtype=torch.bfloat16)
+    x = _FakeNpuTensor(x_raw)
+    shift = _FakeNpuTensor(torch.zeros(2, hidden_size, dtype=torch.bfloat16))
+    scale = _FakeNpuTensor(torch.zeros(2, hidden_size, dtype=torch.bfloat16))
+    indices = _FakeNpuTensor(torch.zeros(rows, dtype=torch.int64))
+
+    seen_offsets: list[int] = []
+    masked_called = False
+
+    def fake_launch_single_chunk(kernel, chunk_rows, row_offset, *args, **kwargs):
+        seen_offsets.append(row_offset)
+        if row_offset == 0:
+            x_raw[:1].add_(1.0)
+            return
+        raise ValueError("arange's range must be a power of 2")
+
+    def fake_launch_row_chunks(kernel, *args, **kwargs):
+        nonlocal masked_called
+        masked_called = True
+
+    monkeypatch.setattr(indexed_modulation, "_launch_single_chunk", fake_launch_single_chunk)
+    monkeypatch.setattr(indexed_modulation, "_launch_row_chunks", fake_launch_row_chunks)
+
+    with pytest.raises(ValueError, match="power of 2"):
+        indexed_scale_shift_(x, shift, scale, indices)
+
+    assert seen_offsets == [0, _MAX_1D_GRID_SIZE]
+    assert masked_called is False
+    assert indexed_modulation._NPU_MASKLESS_UNSUPPORTED_KEYS == set()
+    assert float(x_raw[0, 0]) == 1.0
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    "exc",
+    [
+        RuntimeError("NPU device error"),
+        RuntimeError("triton runtime ACL launch failure"),
+        RuntimeError("mlir runtime error"),
+        RuntimeError("device power of two check failed"),
+        ValueError("arange out of bounds"),
+        MemoryError("host OOM"),
+    ],
+    ids=["npu-runtime", "triton-acl", "mlir-runtime", "bare-pow2", "arange-value", "memory-error"],
+)
+def test_npu_maskless_non_compile_errors_propagate(
+    monkeypatch: pytest.MonkeyPatch,
+    exc: BaseException,
+) -> None:
+    monkeypatch.setenv("VLLM_OMNI_NPU_MOD_MASKLESS", "1")
+    monkeypatch.setattr(indexed_modulation, "_NPU_MASKLESS_UNSUPPORTED_KEYS", set())
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.index_modulation", None)
+
+    rows, hidden_size = 4, 3072
+    x = _FakeNpuTensor(torch.zeros(rows, hidden_size, dtype=torch.bfloat16))
+    w = _FakeNpuTensor(torch.ones(hidden_size, dtype=torch.bfloat16))
+    shift = _FakeNpuTensor(torch.zeros(2, hidden_size, dtype=torch.bfloat16))
+    scale = _FakeNpuTensor(torch.zeros(2, hidden_size, dtype=torch.bfloat16))
+    indices = _FakeNpuTensor(torch.zeros(rows, dtype=torch.int64))
+    out_buf = _FakeNpuTensor(torch.empty(rows, hidden_size, dtype=torch.bfloat16))
+
+    monkeypatch.setattr(torch, "empty_like", lambda _t: out_buf)
+
+    masked_called = False
+
+    def fake_launch_single_chunk(kernel, chunk_rows, row_offset, *args, **kwargs):
+        raise exc
+
+    def fake_launch_row_chunks(kernel, *args, **kwargs):
+        nonlocal masked_called
+        masked_called = True
+
+    monkeypatch.setattr(indexed_modulation, "_launch_single_chunk", fake_launch_single_chunk)
+    monkeypatch.setattr(indexed_modulation, "_launch_row_chunks", fake_launch_row_chunks)
+
+    with pytest.raises(type(exc)):
+        _rms_norm_indexed_scale_shift_impl(x, w, shift, scale, indices, 1e-6)
+
+    assert masked_called is False
+    assert indexed_modulation._NPU_MASKLESS_UNSUPPORTED_KEYS == set()
+
+
+@pytest.mark.cpu
+def test_is_triton_compile_rejection_classifier(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeCompilationError(Exception):
+        pass
+
+    class _FakeOutOfResourcesError(Exception):
+        pass
+
+    monkeypatch.setitem(
+        sys.modules,
+        "triton.compiler.errors",
+        SimpleNamespace(CompilationError=_FakeCompilationError),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "triton.runtime.errors",
+        SimpleNamespace(OutOfResources=_FakeOutOfResourcesError),
+    )
+
+    assert indexed_modulation._is_triton_compile_rejection(_FakeCompilationError("failed")) is True
+    assert indexed_modulation._is_triton_compile_rejection(_FakeOutOfResourcesError("out of ub")) is True
+    assert indexed_modulation._is_triton_compile_rejection(ValueError("arange's range must be a power of 2")) is True
+    assert indexed_modulation._is_triton_compile_rejection(TypeError("tl.arange range must be a power of two")) is True
+    assert (
+        indexed_modulation._is_triton_compile_rejection(RuntimeError("tt.make_range requires power-of-2 size")) is True
+    )
+    assert indexed_modulation._is_triton_compile_rejection(RuntimeError("make_range must be power-of-two")) is True
+
+    assert indexed_modulation._is_triton_compile_rejection(MemoryError("host OOM")) is False
+    oom_type = getattr(torch, "OutOfMemoryError", None)
+    if oom_type is not None:
+        assert indexed_modulation._is_triton_compile_rejection(oom_type("device OOM")) is False
+    assert indexed_modulation._is_triton_compile_rejection(RuntimeError("device power of two check failed")) is False
+    assert indexed_modulation._is_triton_compile_rejection(RuntimeError("unexpected power of 2 error")) is False
+    assert indexed_modulation._is_triton_compile_rejection(TypeError("range must be power of two")) is False
+    assert indexed_modulation._is_triton_compile_rejection(ValueError("power-of-two required")) is False
+    assert indexed_modulation._is_triton_compile_rejection(RuntimeError("tt.make_range failed")) is False
+    assert indexed_modulation._is_triton_compile_rejection(ValueError("arange out of bounds")) is False
+    assert indexed_modulation._is_triton_compile_rejection(RuntimeError("NPU device error")) is False
+    assert indexed_modulation._is_triton_compile_rejection(RuntimeError("triton ACL launch failure")) is False
+    assert indexed_modulation._is_triton_compile_rejection(KeyError("arange power of 2")) is False
+
+
+@hardware_test(res={"npu": "A3"}, num_cards=1)
+@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires Ascend NPU")
+@pytest.mark.parametrize("hidden_size", [3072, 3584, 5376])
+def test_npu_maskless_modulation_matches_masked(
+    monkeypatch: pytest.MonkeyPatch,
+    mocker,
+    hidden_size: int,
+) -> None:
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.index_modulation", None)
+    monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", None)
+    device = current_omni_platform.get_torch_device()
+    rows, num_conditions, eps = 37, 5, 1e-6
+    dtype = torch.bfloat16
+
+    torch.manual_seed(hidden_size)
+    x = torch.randn(rows, hidden_size, dtype=dtype, device=device)
+    residual = torch.randn_like(x)
+    branch = torch.randn_like(x)
+    weight = torch.randn(hidden_size, dtype=dtype, device=device)
+    shift = torch.randn(num_conditions, hidden_size, dtype=dtype, device=device)
+    scale = torch.randn_like(shift)
+    gate = torch.randn_like(shift)
+    indices = torch.arange(rows, device=device) % num_conditions
+
+    monkeypatch.setattr(indexed_modulation, "_NPU_MASKLESS_UNSUPPORTED_KEYS", set())
+    maskless_spy = mocker.spy(indexed_modulation, "_try_launch_npu_maskless")
+    monkeypatch.setenv("VLLM_OMNI_NPU_MOD_MASKLESS", "1")
+    maskless_scale_shift = indexed_scale_shift_(x.clone(), shift, scale, indices)
+    maskless_gate = indexed_gate(x, gate, branch, indices)
+    maskless_rms = rms_norm_indexed_scale_shift(x, weight, shift, scale, indices, eps)
+    maskless_res, maskless_mod = indexed_gate_rms_norm_scale_shift(
+        residual, gate, branch, weight, shift, scale, indices, eps
+    )
+    is_tiled_width = hidden_size == 3 * indexed_modulation._NPU_TILED_BLOCK
+    uses_tiled = is_tiled_width and indexed_modulation._npu_tiled_soc_verified(x.device)
+    expected_maskless_calls = 3 if uses_tiled else 4
+    assert maskless_spy.call_count == expected_maskless_calls
+    assert indexed_modulation._NPU_MASKLESS_UNSUPPORTED_KEYS == set()
+
+    monkeypatch.setenv("VLLM_OMNI_NPU_MOD_MASKLESS", "0")
+    masked_scale_shift = indexed_scale_shift_(x.clone(), shift, scale, indices)
+    masked_gate = indexed_gate(x, gate, branch, indices)
+    masked_rms = rms_norm_indexed_scale_shift(x, weight, shift, scale, indices, eps)
+    masked_res, masked_mod = indexed_gate_rms_norm_scale_shift(
+        residual, gate, branch, weight, shift, scale, indices, eps
+    )
+
+    assert torch.equal(maskless_scale_shift, masked_scale_shift)
+    assert torch.equal(maskless_gate, masked_gate)
+    assert torch.equal(maskless_res, masked_res)
+    torch.testing.assert_close(maskless_rms, masked_rms, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(maskless_mod, masked_mod, atol=1e-2, rtol=1e-2)
