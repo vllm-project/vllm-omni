@@ -92,7 +92,11 @@ def _install_talker_static_kernel_blacklist() -> None:
     static_kernel = _optional_import("vllm_ascend.compilation.static_kernel")
     blacklist = getattr(static_kernel, "STATIC_KERNEL_BLACKLIST", None)
     if not isinstance(blacklist, tuple):
-        logger.info_once("vllm_ascend exposes no static kernel blacklist hook; MiniCPM-o uses the stock kernels")
+        logger.warning_once(
+            "MiniCPM-o Talker cannot exclude ScatterPaKvCache: vLLM-Ascend provides neither "
+            "compiler_interface._set_static_kernel_blacklist nor a supported static_kernel.STATIC_KERNEL_BLACKLIST "
+            "tuple. Using stock kernels."
+        )
         return
     if "ScatterPaKvCache" in blacklist:
         return

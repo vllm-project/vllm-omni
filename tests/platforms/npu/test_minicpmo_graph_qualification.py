@@ -30,6 +30,40 @@ from vllm_omni.platforms.npu.worker import prefill_graph
 pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"npu": "A3"}, num_cards=1)]
 
 
+@torch.inference_mode()
+def test_npu_precapture_unmasked_real_free_memory_and_replay(monkeypatch):
+    from tests.model_executor.models.minicpmo_4_5.test_encoder_npu_graph import _vision_model
+    from vllm_omni.model_executor.models.minicpmo_4_5.encoder_graph import EncoderNPUGraph
+    from vllm_omni.platforms import current_omni_platform
+    from vllm_omni.platforms.npu.worker.base import OmniNPUWorkerBase
+
+    weight = torch.ones(1, device="npu", dtype=torch.bfloat16)
+    graph = EncoderNPUGraph(lambda x, mask: x + 1, max_graphs=2)
+    model = _vision_model(graph, weight)
+    vision = model.thinker.vpm
+    worker = object.__new__(OmniNPUWorkerBase)
+    worker.model_runner = SimpleNamespace(model=model)
+
+    worker._capture_auxiliary_graphs()
+    assert graph.min_free_bytes == 1 << 30
+    assert graph._graph_runners.captures == 2
+    for batch in (1, 2):
+        x = torch.randn(batch, 1032, 1152, device="npu", dtype=torch.bfloat16)
+        torch.testing.assert_close(graph(x, None), x + 1)
+    assert graph._graph_runners.captures == 2
+
+    vision._encoder_graph = EncoderNPUGraph(lambda x, mask: x + 1, max_graphs=2, min_free_bytes=1 << 62)
+    worker._capture_auxiliary_graphs()
+    assert vision._encoder_graph._graph_runners.captures == 0
+
+    vision._encoder_graph = EncoderNPUGraph(lambda x, mask: x + 1, max_graphs=2)
+    available = Mock(side_effect=[1 << 30, (1 << 30) - 1])
+    monkeypatch.setattr(current_omni_platform, "get_free_memory", available)
+    worker._capture_auxiliary_graphs()
+    assert vision._encoder_graph._graph_runners.captures == 1
+    assert [call.args for call in available.call_args_list] == [(weight.device,)] * 2
+
+
 def test_prefill_rejects_flash_attention_v3_metadata():
     # FA3 can have the same single-request shape without guaranteeing a fresh KV cache.
     metadata = SimpleNamespace(
