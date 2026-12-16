@@ -74,7 +74,8 @@ class SequentialOffloadHook(ModelHook):
         self._stager: PinnedModuleStager | None = None
 
     def initialize_hook(self, module: nn.Module) -> nn.Module:
-        if self.persistent_staging and not self.use_hsdp:
+        immutable = self.offload_after_context and getattr(module, "_omni_immutable_offload", False)
+        if (self.persistent_staging or immutable) and not self.use_hsdp:
             # Fixed staging storage keeps CUDA-graph-captured weight pointers
             # valid across offload/load swaps. HSDP keeps the plain move
             # semantics (decode graphs refuse HSDP anyway).
@@ -82,7 +83,7 @@ class SequentialOffloadHook(ModelHook):
                 module,
                 self.device,
                 pin_memory=self.pin_memory,
-                retain_device_storage=True,
+                retain_device_storage=self.persistent_staging,
             )
         return module
 
@@ -313,7 +314,8 @@ def sequential_offload_staging_active(module: nn.Module) -> bool:
     Fixed staging storage keeps CUDA-graph-captured weight pointers valid
     across offload/load swaps.
     """
-    return SequentialOffloadHook._module_stager(module) is not None
+    stager = SequentialOffloadHook._module_stager(module)
+    return stager is not None and stager.retain_device_storage
 
 
 @contextmanager

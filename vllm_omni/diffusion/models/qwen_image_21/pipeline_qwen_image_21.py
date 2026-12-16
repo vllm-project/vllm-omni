@@ -428,6 +428,19 @@ class QwenImage21Pipeline(
             quant_config=resolve_component_quant_config(od_config.quantization_config, "transformer"),
             **transformer_kwargs,
         )
+        if (
+            self.device.type == "npu"
+            and self.parallel_config.tensor_parallel_size == 1
+            and self.parallel_config.text_encoder_tp_size == 1
+            and self.parallel_config.sequence_parallel_size == 1
+            and od_config.quantization_config is None
+            and not od_config.lora_path
+            and od_config.lora_application == "runtime"
+            and not od_config.weight_transfer_config
+            and not od_config.enable_sleep_mode
+        ):
+            self.transformer._omni_immutable_offload = True
+            self.text_encoder._omni_immutable_offload = True
         self.processor = from_pretrained_with_prefetch(
             Qwen3VLProcessor.from_pretrained,
             model,
