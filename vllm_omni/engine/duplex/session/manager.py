@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any, TypeGuard
 from opentelemetry import trace
 from vllm.logger import init_logger
 
-from vllm_omni.engine.duplex.commands import AppendAudio, AppendText, Commit, DuplexCommand
+from vllm_omni.engine.duplex.commands import AppendAudio, AppendText, Commit, CreateResponse, DuplexCommand
 from vllm_omni.engine.duplex.config import (
     DuplexConfigError,
     apply_action_capture_capability,
@@ -75,6 +75,7 @@ from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession, 
 from vllm_omni.engine.duplex.session.input_clock import check_input_clock_supported
 from vllm_omni.engine.duplex.session.lease import DuplexLeaseActivity, DuplexLeaseConfig, DuplexLeaseState
 from vllm_omni.engine.duplex.session.perf_ledger import SessionPerfLedger
+from vllm_omni.engine.duplex.session.weight_sync_fence import DuplexWeightSyncFence
 from vllm_omni.engine.duplex.turn_detection import SileroVADBackendProvider, SmartTurnBackendProvider
 from vllm_omni.engine.duplex.vad_batcher import TurnDetectionBatcher
 from vllm_omni.inputs.data import disable_watermarking
@@ -200,6 +201,9 @@ class DuplexSessionManager:
         self.runners: dict[str, DuplexSessionRunner] = {}
         self._outputs: dict[str, DuplexOutputBuffer] = {}
         self._output_failed: set[str] = set()
+        #: Which sessions sampled under the current weights. The frontend reads and
+        #: arms it around a weight update, from its own thread.
+        self.weight_sync_fence = DuplexWeightSyncFence()
         #: Sessions whose close/expiry began but whose stage cleanup has not finalized;
         #: they keep their admission slot until finalized.
         self._closing: dict[str, _PendingSessionCleanup] = {}
@@ -367,7 +371,8 @@ class DuplexSessionManager:
         A command refused here is answered with an ``error``. The modality and
         backpressure refusals also call ``runner.input_refused``, which gives
         an input-clocked session's refused input its acknowledgement in input
-        order; a refusal because the session is closing does not.
+        order; a refusal because the session is closing does not. Input that
+        would submit to the model is refused while the weight-sync fence holds.
         """
         runner = self.runners.get(message.session_id)
         command = message.command
@@ -397,6 +402,12 @@ class DuplexSessionManager:
             # inputs that arrived before it began closing (its teardown
             # acknowledgement covers them).
             return
+        if isinstance(command, AppendAudio | AppendText | Commit | CreateResponse):
+            refusal = self.weight_sync_fence.refusal()
+            if refusal is not None:
+                self.emit(session, [self._error_event(refusal.code, str(refusal), command=command, retryable=True)])
+                runner.input_refused(command, refusal.code)
+                return
         if isinstance(command, AppendText):
             if not session.capabilities.accepts_input_modality("text"):
                 self.emit(
@@ -463,8 +474,15 @@ class DuplexSessionManager:
         runner.submit(command)
 
     @staticmethod
-    def _error_event(code: str, message: str, *, command: DuplexCommand | None = None) -> ErrorEvent:
-        return error_event(code, message, event_id=command.event_id if command is not None else None)
+    def _error_event(
+        code: str, message: str, *, command: DuplexCommand | None = None, retryable: bool | None = None
+    ) -> ErrorEvent:
+        return error_event(
+            code,
+            message,
+            event_id=command.event_id if command is not None else None,
+            extra=None if retryable is None else {"retryable": retryable},
+        )
 
     # ------------------------------------------------------------------ #
     # Emission                                                           #
@@ -694,6 +712,7 @@ class DuplexSessionManager:
 
     def _release_session_admission(self, session_id: str) -> None:
         self.stage_port.release_session(session_id)
+        self.weight_sync_fence.forget(session_id)
         self._closing.pop(session_id)
         self._notify_admission_change()
 
@@ -951,7 +970,7 @@ class DuplexSessionManager:
         """Fail replica owners, including idle sessions with no submitted request."""
         for session_id in session_ids:
             runner = self.runners.get(session_id)
-            if runner is None or runner.closing:
+            if runner is None or runner.run.closing:
                 continue
             # Fence every affected owner before awaiting any stage cleanup.
             runner.session.begin_close(reason=reason)
@@ -1005,6 +1024,10 @@ class DuplexSessionManager:
         wait briefly for the reaper to release the slot.
         """
         session = runner.session
+        if kind == "close":
+            await runner.flush_capture_before_close()
+            if self.runners.get(session.session_id) is not runner:
+                return
         submitted = tuple(session.resource_request_ids(submitted=True))
         reserved = tuple(session.resource_request_ids(submitted=False))
         session.begin_close(reason=reason)
@@ -1459,6 +1482,7 @@ class DuplexSessionManager:
         self.session_traces.clear()
         for session_id in session_ids:
             self.stage_port.release_session(session_id)
+            self.weight_sync_fence.forget(session_id)
         self._session_control_tails.clear()
         self._closing.clear()
         self._session_snapshots.clear()
