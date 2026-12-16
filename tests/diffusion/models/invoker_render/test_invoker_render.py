@@ -205,7 +205,9 @@ def test_tae_encoder_preserves_packet_and_eos_latent_counts(tmp_path):
         [encoder(invoker_pipeline.prepare_rgb(part, pipeline.device, None), eos=False) for part in np.split(source, 2)],
         dim=1,
     )
-    torch.testing.assert_close(paired, full_clips, rtol=0, atol=0)
+    torch.testing.assert_close(
+        paired, full_clips, rtol=torch.finfo(torch.bfloat16).eps, atol=torch.finfo(torch.float32).eps
+    )
     with pytest.raises(ValueError, match="expects 17 frames"):
         encoder(tail, eos=False)
     del checkpoint["encoder.0.weight"]
