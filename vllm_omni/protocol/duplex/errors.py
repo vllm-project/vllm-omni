@@ -89,6 +89,7 @@ REALTIME_ERROR_TYPES_BY_CODE: dict[str, str] = {
     "invalid_input_modality": "invalid_request_error",
     "invalid_image": "invalid_request_error",
     "portrait_locked": "invalid_request_error",
+    "references_locked": "invalid_request_error",
     "invalid_function_call": "invalid_request_error",
     "invalid_function_call_output": "invalid_request_error",
     "invalid_function_call_cancel": "invalid_request_error",

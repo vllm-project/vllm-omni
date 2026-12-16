@@ -5,6 +5,7 @@
 
 import io
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -271,13 +272,15 @@ def test_a_bad_avatar_unit_ends_the_request(tmp_path, monkeypatch, unit, message
     assert stage.free_pages == free and pipe._active_session is None
 
 
-def test_editing_units_take_one_then_four_frames_and_swap_conditions(tmp_path, monkeypatch):
+def test_editing_units_take_one_then_four_frames_with_fixed_conditions(tmp_path, monkeypatch):
     pipe, calls = _pipeline(tmp_path, monkeypatch, "editing")
     stage = _Stage(pipe)
     frames = [_png((i * 20, 0, 0)) for i in range(4)]
 
     stage.open("s/epoch0", "a talk", {UNIT_VIDEO_FRAMES_KEY: frames[:1], UNIT_REFERENCES_KEY: [_png(), _png()]})
-    (first,) = stage.run()
+    with patch.object(duplex_stream, "decode_images", wraps=duplex_stream.decode_images) as decode:
+        (first,) = stage.run()
+    assert decode.call_count == 2  # one reference set and one source unit
     assert first["video"].shape == (1, 32, 32, 3) and "audio" not in first
     assert calls[0].mode == "prefill" and len(calls[0].reference_latents) == 2
 
@@ -287,12 +290,16 @@ def test_editing_units_take_one_then_four_frames_and_swap_conditions(tmp_path, m
     assert calls[-1].prompt is None and calls[-1].reference_latents == ()
     assert [chunk.size(2) for chunk in pipe.vae.source_chunks] == [1, 4]
 
+    with pytest.raises(ValueError, match="mid-stream prompt updates"):
+        stage.send("s/epoch0", {UNIT_VIDEO_FRAMES_KEY: frames}, prompt="make it snow")
+    stage.send("s/epoch0", {UNIT_VIDEO_FRAMES_KEY: frames})
+    (third,) = stage.run()
+    assert third["video"].shape == (4, 32, 32, 3)
+    assert calls[-1].prompt is None and calls[-1].reference_latents == ()
+
     stage.send("s/epoch0", {UNIT_VIDEO_FRAMES_KEY: frames, UNIT_REFERENCES_KEY: [_png()]})
-    stage.run()
-    assert len(calls[-1].reference_latents) == 1
-    stage.send("s/epoch0", {UNIT_VIDEO_FRAMES_KEY: frames}, prompt="make it snow")
-    stage.run()
-    assert calls[-1].prompt is not None and calls[-1].prompt.size(-2) == 3
+    with pytest.raises(OmniClientError, match="references are fixed"):
+        stage.run()
 
 
 def test_a_restarted_editing_rollout_opens_from_the_newest_frame(tmp_path, monkeypatch):
@@ -355,7 +362,7 @@ def test_unit_audio_runs_the_dac_on_the_pipeline_device(tmp_path, monkeypatch):
 
     monkeypatch.setattr(duplex_stream, "StreamingAvatarAudioEncoder", Encoder)
     monkeypatch.setattr(duplex_stream, "run_on_rank_zero", stop_after_encode)
-    duplex = duplex_stream.ViduS3DuplexRollout(canvas=(16, 16), side=16.0)
+    duplex = duplex_stream.ViduS3DuplexRollout(canvas=(16, 16))
     with pytest.raises(OmniClientError, match="done"):
         pipe._encode_unit_audio(_speech_unit(), duplex, 0, None)
     assert seen == [(gpu, gpu)]

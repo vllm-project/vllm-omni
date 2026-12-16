@@ -34,7 +34,7 @@ class ViduS3PromptInteractionHandler(PromptInteractionHandler):
     def validate_payload(
         self, state: StepRequestState, *, event_id: str, payload: InteractionPayload, transition_chunks: int | None
     ) -> None:
-        if self.task != "avatar" and UNIT_KEY not in state.interaction_sessions:
+        if self.task != "avatar":
             raise ValueError("Vidu S3 Editing does not support mid-stream prompt updates")
         prompt = payload.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
@@ -113,10 +113,9 @@ class ViduS3UnitInteractionHandler(InteractionHandler):
         fps: float | None = None,
         num_latent_frames: int | None = None,
     ) -> InteractionChunkMetadata | None:
-        del chunk_index, num_media_frames, fps, num_latent_frames
+        del boundary_at, chunk_index, num_media_frames, fps, num_latent_frames
         session = state.interaction_sessions[UNIT_KEY]
         assert isinstance(session, ViduS3UnitSession)
-        session.last_boundary_at = boundary_at
         session.current = None
         if not session.pending:
             return None

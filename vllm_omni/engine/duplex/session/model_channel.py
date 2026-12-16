@@ -530,6 +530,7 @@ class ModelChannel:
                         stale_ids,
                         exc_info=True,
                     )
+        plan_pending = False
         try:
             session.begin_lease_operation(fence, lease_operation_id)
             operation_started = True
@@ -616,6 +617,7 @@ class ModelChannel:
                 final=final,
                 sampling_params=request_context.stage_sampling_params,
             )
+            plan_pending = True
             # Preparation may yield while cancellation or session teardown runs.
             # Never submit the worker's stale result to the model.
             if session.epoch != fence.epoch or session.state != DuplexSessionState.OPEN:
@@ -693,6 +695,7 @@ class ModelChannel:
                 update = session.commit_append(reservation)
                 session.bind_stage_request(stage_id, request_id, fence=fence)
                 self._ctx.plugin.commit_append_plan(request_id)
+                plan_pending = False
             except BaseException:
                 if input_note is not None and session.actions is not None:
                     session.actions.discard_input_annotation(fence.epoch, input_note)
@@ -753,6 +756,8 @@ class ModelChannel:
                 self._ctx.plugin.data_plane.close_stream(request_id)
             raise
         finally:
+            if plan_pending:
+                self._ctx.plugin.rollback_append_plan(request_id)
             if operation_started and lease_operation_id in session.lease.active_operations:
                 try:
                     session.end_lease_operation(lease_operation_id)

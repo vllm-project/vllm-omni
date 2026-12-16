@@ -257,7 +257,7 @@ async def test_session_must_be_input_clocked() -> None:
 
 
 @pytest.mark.asyncio
-async def test_editing_frames_and_reference_swap_ride_on_units() -> None:
+async def test_editing_locks_conditions_and_keeps_rendering_frames() -> None:
     orchestrator, client, rpc_q, output_q = _build(ViduS3EditingDuplexPlugin(_encode_audio))
     buffer = DuplexOutputBuffer(max_bytes=16 * 1024 * 1024, max_events=512)
     await _open(orchestrator, rpc_q, buffer)
@@ -274,17 +274,14 @@ async def test_editing_frames_and_reference_swap_ride_on_units() -> None:
     assert len(_unit(opening)[UNIT_REFERENCES_KEY]) == 2
     assert UNIT_REFERENCES_KEY not in _unit(second)
 
-    # A new image item is the new reference set; the next unit carries it.
     await _send(orchestrator, _image_item((90, 90, 90)))
-    await _send(orchestrator, _frames(2))
-    await _send(orchestrator, _frames(2))
-    assert len(_unit(client.prompts[2])[UNIT_REFERENCES_KEY]) == 1
-
-    # A prompt update goes with the next unit, once.
     await _send(orchestrator, commands.UpdateSession(patch={"instructions": "make it snow"}))
+    errors = _errors(await _drain_events(buffer, output_q))
+    assert [_field(error, "code") for error in errors] == ["references_locked", "instructions_update_unsupported"]
+    assert all("response.cancel" in str(error) for error in errors)
     await _send(orchestrator, _frames(4))
-    await _send(orchestrator, _frames(4))
-    assert [prompt.get("prompt") for prompt in client.prompts[1:]] == [None, None, "make it snow", None]
+    assert len(client.prompts) == 3
+    assert all("prompt" not in prompt and UNIT_REFERENCES_KEY not in _unit(prompt) for prompt in client.prompts[1:])
     assert len(client.add_request_calls) == 1
 
     await _render(orchestrator, 1, audio=False)
@@ -313,18 +310,16 @@ def _errors(events: list) -> list[object]:
 
 
 @pytest.mark.asyncio
-async def test_a_reference_can_be_swapped_more_often_than_the_default_image_limit() -> None:
+async def test_editing_can_choose_references_before_the_first_frame() -> None:
     orchestrator, client, rpc_q, output_q = _build(ViduS3EditingDuplexPlugin(_encode_audio))
     buffer = DuplexOutputBuffer(max_bytes=16 * 1024 * 1024, max_events=512)
     await _open(orchestrator, rpc_q, buffer)
     for swap in range(12):
         await _send(orchestrator, _image_item((10 * swap, 0, 0)))
-        await _send(orchestrator, _frames(1 if swap == 0 else 4))
-        if swap == 0:
-            await _start(orchestrator)
+    await _send(orchestrator, _frames(1))
     assert not _errors(await _drain_events(buffer, output_q))
-    assert len(client.prompts) == 12
-    assert all(UNIT_REFERENCES_KEY in _unit(prompt) for prompt in client.prompts)
+    assert len(client.prompts) == 1
+    assert _unit(client.prompts[0])[UNIT_REFERENCES_KEY] == [base64.b64decode(_jpeg((110, 0, 0)))]
     await orchestrator.session_manager.shutdown()
 
 
@@ -356,23 +351,34 @@ async def test_a_new_portrait_is_refused_once_speech_was_sent() -> None:
     errors = _errors(await _drain_events(buffer, output_q))
     assert len(errors) == 1 and "portrait is fixed" in str(errors[0])
     await _start(orchestrator)
+    await _send(orchestrator, commands.UpdateSession(patch={"instructions": "a person smiles"}))
     await _send(orchestrator, _speech())  # the rollout goes on
     assert len(client.prompts) == 2
+    assert client.prompts[1]["prompt"] == "a person smiles"
     await orchestrator.session_manager.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_a_request_that_fails_to_open_leaves_no_stream() -> None:
-    orchestrator, client, rpc_q, _ = _build(ViduS3AvatarDuplexPlugin(_encode_audio))
+@pytest.mark.parametrize(
+    ("plugin_cls", "command"), [(ViduS3AvatarDuplexPlugin, _speech()), (ViduS3EditingDuplexPlugin, _frames(1))]
+)
+async def test_a_request_that_fails_to_open_leaves_no_stream_or_conditions(plugin_cls, command) -> None:
+    plugin = plugin_cls(_encode_audio)
+    orchestrator, client, rpc_q, _ = _build(plugin)
     buffer = DuplexOutputBuffer(max_bytes=16 * 1024 * 1024, max_events=512)
     await _open(orchestrator, rpc_q, buffer)
     await _send(orchestrator, _image_item((200, 100, 50)))
 
     async def refuse(*args, **kwargs):
+        assert plugin._pending_conditions
+        refused.set()
         raise RuntimeError("stage refused the request")
 
+    refused = asyncio.Event()
     client.add_request_async = refuse
-    await _send(orchestrator, _speech())
+    await _send(orchestrator, command)
+    assert refused.is_set()
+    assert not plugin._pending_conditions
     assert not orchestrator._diffusion_streams.open_request_ids
     await orchestrator.session_manager.shutdown()
 
@@ -494,11 +500,17 @@ async def test_editing_restarted_by_a_cancel_opens_with_a_whole_unit() -> None:
     await _send(orchestrator, _frames(1))
     await _render(orchestrator, 1, audio=False)
     await _send(orchestrator, commands.CancelResponse())
+    await _send(orchestrator, commands.UpdateSession(patch={"instructions": "make it snow"}))
+    await _send(orchestrator, _image_item((90, 90, 90), (0, 0, 200)))
     await _send(orchestrator, _frames(4))
     await _send(orchestrator, _frames(4))
     assert not _errors(await _drain_events(buffer, output_q))
     await _start(orchestrator, epoch=1)
     assert [len(_unit(call[1])[UNIT_VIDEO_FRAMES_KEY]) for call in client.add_request_calls] == [1, 4]
+    restarted = client.add_request_calls[1][1]
+    assert restarted["prompt"] == "make it snow"
+    assert len(_unit(restarted)[UNIT_REFERENCES_KEY]) == 2
     ((target, event),) = client.interactions
+    assert "prompt" not in event and UNIT_REFERENCES_KEY not in _unit(event)
     assert target == _request_id(1) and len(_unit(event)[UNIT_VIDEO_FRAMES_KEY]) == 4
     await orchestrator.session_manager.shutdown()

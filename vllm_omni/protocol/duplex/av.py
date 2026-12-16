@@ -46,14 +46,6 @@ class AVChunkClock:
     def audio_stop_sample(self) -> int:
         return _frame_start_sample(self.frame_stop, fps=self.fps, sample_rate_hz=self.sample_rate_hz)
 
-    @property
-    def num_frames(self) -> int:
-        return self.frame_stop - self.frame_start
-
-    @property
-    def num_samples(self) -> int:
-        return self.audio_stop_sample - self.audio_start_sample
-
     def to_wire(self) -> dict[str, object]:
         return {
             "chunk_index": self.chunk_index,

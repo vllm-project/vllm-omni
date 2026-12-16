@@ -6,7 +6,7 @@ The first unit of a duplex session opens a streaming request and every later
 unit reaches it as an interaction (:mod:`.interaction`). The request renders
 with the pipeline's own backbone and refiner windows; this module holds what a
 duplex rollout adds to them: the open-ended rollout, the wait for the next
-unit, and the incremental encoding of its speech, camera frames and references.
+unit, and the incremental encoding of its speech and camera frames.
 """
 
 from __future__ import annotations
@@ -121,7 +121,6 @@ class ViduS3DuplexRollout:
     """What a duplex rollout keeps next to its :class:`ViduS3Rollout`."""
 
     canvas: tuple[int, int]
-    side: float
     audio_encoder: StreamingAvatarAudioEncoder | None = None
     #: Conditions and soundtrack of the Avatar chunk being rendered.
     audio_ref: torch.Tensor | None = None
@@ -202,10 +201,10 @@ class ViduS3DuplexMixin:
                 raise OmniClientError("An Editing unit needs camera frames")
             canvas = editing_canvas_size(side, *first[-1].size)
             self._check_duplex_grid([canvas])
-            # Every unit brings its own source latent; the rollout keeps no source video.
-            cond = torch.empty(0)
-            references = self._encode_unit_references(unit, side)
-        state.extra[DUPLEX_ROLLOUT_KEY] = ViduS3DuplexRollout(canvas=canvas, side=side)
+            references = self._encode_unit_references(images, side)
+            # A restarted rollout opens with a full unit. Only its newest frame drives prefill.
+            cond = self._encode_unit_source(first[-1:], canvas)
+        state.extra[DUPLEX_ROLLOUT_KEY] = ViduS3DuplexRollout(canvas=canvas)
         state.interaction_sessions[UNIT_KEY] = ViduS3UnitSession(current=unit)
         return ViduS3Rollout(
             seed=state.sampling.seed if state.sampling.seed is not None else 42,
@@ -238,16 +237,14 @@ class ViduS3DuplexMixin:
             return self._denoise_window(
                 rollout, index, live_prompt, audio=(duplex.audio_ref, speech_cond), head_audio=head_audio
             )
-        live_references: tuple[torch.Tensor, ...] = ()
-        if index and UNIT_REFERENCES_KEY in unit:
-            live_references = self._encode_unit_references(unit, duplex.side)
-        return self._denoise_window(
-            rollout,
-            index,
-            live_prompt,
-            live_references=live_references,
-            source_latent=self._encode_unit_source(unit, duplex, index),
-        )
+        if index:
+            if UNIT_REFERENCES_KEY in unit:
+                raise OmniClientError("Editing references are fixed until the rollout ends")
+            frames = decode_images(unit.get(UNIT_VIDEO_FRAMES_KEY))
+            if len(frames) != EDITING_UNIT_FRAMES:
+                raise OmniClientError(f"Editing chunk {index} needs {EDITING_UNIT_FRAMES} camera frames")
+            rollout.cond = self._encode_unit_source(frames, duplex.canvas)
+        return self._denoise_window(rollout, index)
 
     def _check_duplex_grid(self, sizes: list[tuple[int, int]]) -> None:
         if any((width // 16) * (height // 16) > self.ar_grid_tokens for width, height in sizes):
@@ -255,8 +252,7 @@ class ViduS3DuplexMixin:
                 "Vidu S3 canvas exceeds the deployed ar_diffusion_max_grid_tokens; use a smaller backbone_resolution"
             )
 
-    def _encode_unit_references(self, unit: InteractionPayload, side: float) -> tuple[torch.Tensor, ...]:
-        images = decode_images(unit.get(UNIT_REFERENCES_KEY))
+    def _encode_unit_references(self, images: list[Image.Image], side: float) -> tuple[torch.Tensor, ...]:
         if not 1 <= len(images) <= EDITING_MAX_REFERENCE_IMAGES:
             raise OmniClientError("Editing takes one or two reference images")
         sizes = [editing_canvas_size(side, *image.size) for image in images]
@@ -298,13 +294,6 @@ class ViduS3DuplexMixin:
             head = (head[0].to(self.device), head[1].to(self.device))
         return audio_ref.to(self.device), speech_cond.to(self.device), head
 
-    def _encode_unit_source(self, unit: InteractionPayload, duplex: ViduS3DuplexRollout, index: int) -> torch.Tensor:
-        """Causally encode the unit's source chunk: one head frame first, then four."""
-        frames = decode_images(unit.get(UNIT_VIDEO_FRAMES_KEY))
-        if index == 0:
-            # A rollout restarted mid-stream opens with a whole unit: start from its newest frame.
-            frames = frames[-1:]
-        elif len(frames) != EDITING_UNIT_FRAMES:
-            raise OmniClientError(f"Editing chunk {index} needs {EDITING_UNIT_FRAMES} camera frames")
-        pixels = [pil_to_tensor(frame, duplex.canvas, resample=Image.Resampling.BILINEAR) for frame in frames]
+    def _encode_unit_source(self, frames: list[Image.Image], canvas: tuple[int, int]) -> torch.Tensor:
+        pixels = [pil_to_tensor(frame, canvas, resample=Image.Resampling.BILINEAR) for frame in frames]
         return self.vae.encode_chunk(torch.cat(pixels, dim=2).to(self.device))

@@ -992,26 +992,23 @@ class ViduS3Pipeline(
         index: int,
         live_prompt: torch.Tensor | None = None,
         *,
-        live_references: tuple[torch.Tensor, ...] = (),
-        source_latent: torch.Tensor | None = None,
         audio: tuple[torch.Tensor, torch.Tensor] | None = None,
         head_audio: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Denoise backbone window ``index``.
 
-        The keyword inputs are a duplex unit's own conditions: its source latent
-        and swapped references (Editing), or its 0.5 s audio window and silent
-        head (Avatar).
+        Duplex Editing replaces rollout.cond with each unit's source latent.
+        Avatar supplies a 0.5 s audio window and a silent head on prefill.
         """
         if self.task == "editing":
-            # The prompt and references are static conditions: sent on prefill, then only when swapped.
+            # The prompt and references are static conditions: sent only on prefill.
             if index == 0:
                 prompt, mask, references = rollout.prompt_embeds[0], rollout.prompt_masks[0], rollout.ref_latents
             else:
-                prompt, mask, references = live_prompt, None, live_references
+                prompt, mask, references = None, None, ()
             return self.backbone.infer(
                 ViduS3EditingBackboneRequest(
-                    source_latent=rollout.cond if source_latent is None else source_latent,
+                    source_latent=rollout.cond,
                     reference_latents=references,
                     seed=rollout.seed,
                     mode="prefill" if index == 0 else "decode",

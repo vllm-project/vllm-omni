@@ -12,8 +12,8 @@ for as long as the client streams.
   latest ``input_image`` conversation item when the epoch starts, and another
   one is refused until the epoch ends.
 * Editing: one camera frame for the first unit, then four; the latest ``input_image`` item (one or
-  two images) is the reference set and is swapped in when it changes.
-* The session ``instructions`` are the prompt; ``session.update`` swaps it.
+  two images) and prompt are fixed for the epoch.
+* The session ``instructions`` are the prompt. Only Avatar accepts changes during a rollout.
 """
 
 from __future__ import annotations
@@ -68,7 +68,6 @@ PROMPT_KEY = "vidu_s3_prompt"
 #: Runtime-config keys the server derives from the session fields.
 PRIVATE_RUNTIME_CONFIG_KEYS = frozenset({PROMPT_KEY})
 #: Prompt-config keys ``prepare_prompt_config`` adds for ``plan_append``.
-REFERENCES_KEY = "vidu_s3_references"
 STATE_KEY = "vidu_s3_state"
 
 
@@ -87,15 +86,6 @@ class ViduS3SessionState(DefaultDuplexModelSessionState):
 
     audio_buffer: PcmAppendBuffer = field(default_factory=ViduS3PcmAppendBuffer)
     sent: SentConditions | None = None
-
-    @property
-    def context_locked(self) -> bool:
-        # The prompt is re-encoded at the next chunk, so instructions stay updatable all session.
-        return False
-
-    @context_locked.setter
-    def context_locked(self, value: bool) -> None:
-        del value
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,7 +175,6 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
     ) -> dict[str, object]:
         del payload
         config = dict(config)
-        config[REFERENCES_KEY] = latest_reference_urls(config.get("conversation"))
         config[STATE_KEY] = state
         return config
 
@@ -223,29 +212,27 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
                 raise ValueError(f"Vidu S3 Editing unit {seq} must carry {allowed[0]} video frames")
             unit[UNIT_VIDEO_FRAMES_KEY] = [base64.b64decode(frame, validate=True) for frame in frames]
 
-        # The first unit opens the request with every condition; later ones carry what changed.
         state = session_config.get(STATE_KEY)
         assert isinstance(state, ViduS3SessionState)
-        first = seq <= 1
-        urls = self._reference_urls(session_config, required=first)
-        sent = SentConditions(rollout_id(fence), str(runtime_config.get(PROMPT_KEY) or ""), reference_digest(urls))
-        if self.task == "avatar" and not first:
-            # The portrait anchors the whole rollout; ``validate_image_item`` refuses another one.
-            send_references = False
-        else:
-            send_references = first or state.sent is None or state.sent.references != sent.references
-        if send_references:
-            unit[UNIT_REFERENCES_KEY] = [base64.b64decode(url.split(",", 1)[1], validate=True) for url in urls]
         prompt: dict[str, object] = {"multi_modal_data": {UNIT_KEY: unit}}
-        if first or state.sent is None or state.sent.prompt != sent.prompt:
-            prompt["prompt"] = sent.prompt
+        if seq <= 1:
+            urls = self._reference_urls(session_config)
+            unit[UNIT_REFERENCES_KEY] = [base64.b64decode(url.split(",", 1)[1], validate=True) for url in urls]
+            sent = SentConditions(rollout_id(fence), str(runtime_config[PROMPT_KEY]), reference_digest(urls))
+        else:
+            sent = self._rollout_conditions(state, fence)
+            if sent is None:
+                raise ValueError("Vidu S3 needs an opening unit before continuing a rollout")
+            if self.task == "editing" or sent.prompt == runtime_config[PROMPT_KEY]:
+                return DuplexAppendPlan(prompt=prompt)
+            sent = SentConditions(sent.rollout, str(runtime_config[PROMPT_KEY]), sent.references)
+        prompt["prompt"] = sent.prompt
         self._pending_conditions[request_id] = _PendingConditions(state, sent)
         return DuplexAppendPlan(prompt=prompt)
 
-    def _reference_urls(self, session_config: Mapping[str, object], *, required: bool) -> list[str]:
-        urls = session_config.get(REFERENCES_KEY)
-        urls = list(urls) if isinstance(urls, list) else []
-        if required and not urls:
+    def _reference_urls(self, session_config: Mapping[str, object]) -> list[str]:
+        urls = latest_reference_urls(session_config.get("conversation"))
+        if not urls:
             what = "portrait" if self.task == "avatar" else "reference image"
             raise ValueError(f"Vidu S3 needs a {what}: send an input_image conversation item first")
         return urls[-1:] if self.task == "avatar" else urls
@@ -253,32 +240,52 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
     def image_history_limits(self) -> tuple[int, int]:
         return IMAGE_HISTORY_MAX_ITEMS, IMAGE_HISTORY_MAX_BYTES
 
+    def _rollout_conditions(self, state: DuplexModelSessionState, fence: DuplexFence) -> SentConditions | None:
+        assert isinstance(state, ViduS3SessionState)
+        rollout = rollout_id(fence)
+        # The opening unit may still be on its way to the stage.
+        for pending in reversed(self._pending_conditions.values()):
+            if pending.state is state and pending.sent.rollout == rollout:
+                return pending.sent
+        return state.sent if state.sent is not None and state.sent.rollout == rollout else None
+
+    def validate_instructions_update(self, *, state: DuplexModelSessionState, fence: DuplexFence) -> None:
+        if self.task == "editing" and self._rollout_conditions(state, fence) is not None:
+            raise DuplexRuntimeConfigError(
+                "Send response.cancel before changing Vidu S3 Editing instructions",
+                code="instructions_update_unsupported",
+            )
+
     def validate_image_item(
         self, *, state: DuplexModelSessionState, fence: DuplexFence, image_urls: Sequence[str]
     ) -> None:
-        if self.task == "editing":
-            if len(image_urls) > EDITING_MAX_REFERENCE_IMAGES:
-                raise DuplexRuntimeConfigError(
-                    f"Vidu S3 Editing takes at most {EDITING_MAX_REFERENCE_IMAGES} reference images",
-                    code="invalid_image",
-                )
+        if self.task == "editing" and len(image_urls) > EDITING_MAX_REFERENCE_IMAGES:
+            raise DuplexRuntimeConfigError(
+                f"Vidu S3 Editing takes at most {EDITING_MAX_REFERENCE_IMAGES} reference images",
+                code="invalid_image",
+            )
+        sent = self._rollout_conditions(state, fence)
+        urls = image_urls[-1:] if self.task == "avatar" else image_urls
+        if sent is None or sent.references == reference_digest(urls):
             return
-        assert isinstance(state, ViduS3SessionState)
-        # The first unit may still be on its way to the stage with the previous portrait.
-        planned = [pending.sent for pending in self._pending_conditions.values() if pending.state is state]
-        portrait = reference_digest(image_urls[-1:])
-        for sent in [state.sent, *planned]:
-            if sent is not None and sent.rollout == rollout_id(fence) and sent.references != portrait:
-                raise DuplexRuntimeConfigError(
-                    "The Vidu S3 Avatar portrait is fixed once speech was sent; "
-                    "cancel the response or open a new session to change it",
-                    code="portrait_locked",
-                )
+        if self.task == "avatar":
+            raise DuplexRuntimeConfigError(
+                "The Vidu S3 Avatar portrait is fixed once speech was sent; "
+                "cancel the response or open a new session to change it",
+                code="portrait_locked",
+            )
+        raise DuplexRuntimeConfigError(
+            "Send response.cancel before changing Vidu S3 Editing references",
+            code="references_locked",
+        )
 
     def commit_append_plan(self, request_id: str) -> None:
         pending = self._pending_conditions.pop(request_id, None)
         if pending is not None:
             pending.state.sent = pending.sent
+
+    def rollback_append_plan(self, request_id: str) -> None:
+        self._pending_conditions.pop(request_id, None)
 
     def decide_output(
         self,
@@ -324,7 +331,6 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
     ) -> dict[str, object]:
         self.validate_client_extra_body(config.extra_body)
         runtime_config = deepcopy(dict(current))
-        # The next unit carries the new prompt; the pipeline applies it at the chunk boundary.
         runtime_config[PROMPT_KEY] = prompt_text(config.instructions)
         return runtime_config
 

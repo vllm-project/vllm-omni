@@ -645,20 +645,23 @@ vllm serve GensPI/Vidu-S3 --omni \
 | Output per unit | 13 frames for the first unit, then 12 | 1 frame for the first unit, then 4 |
 | Audio in the delta | The input speech, after one frame of silence | Silence |
 | Reference | One portrait | One or two images |
-| Changing it mid-session | Refused with `portrait_locked`, unless a cancel restarts the rollout | The next unit uses the latest image item |
+| Changing it mid-session | Refused with `portrait_locked`, unless a cancel restarts the rollout | Refused with `references_locked` until cancellation |
 
 - The session must be input-clocked (`clock: "input"`, see
   [Input-clocked sessions](#input-clocked-sessions)); otherwise it is refused
   with `input_clock_required`. Each `input_audio_buffer.processed` acknowledges
   the rendered chunks, so a client paces itself on them.
-- `instructions` is the prompt and is required (`instructions_required`). A
-  `session.update` with new `instructions` applies from the next unit.
+- `instructions` is the prompt and is required (`instructions_required`). For
+  Avatar, new `instructions` apply from the next unit. Editing locks the prompt
+  and references together at the first unit. Changing the prompt during a
+  rollout returns `instructions_update_unsupported`. Both errors leave the
+  current rollout running.
 - Send the reference as a `conversation.item.create` with `input_image` content
   before the first append. An append without one fails, and the session has to
-  be reopened. One item carries the whole reference set: the latest item
-  replaces the previous one.
+  be reopened. The latest item at the start of each rollout supplies the
+  entire reference set.
 - A session keeps at most 64 images or 64 MiB of encoded data in its history.
-  Delete old items with `conversation.item.delete` to swap further.
+  Delete old items with `conversation.item.delete` to free space.
 - Appends need not match units: the server cuts units in order and keeps the
   remainder for the next append. One append carries at most two `video_frames`,
   so a four-frame Editing unit takes two appends of two. Send a single frame
@@ -700,6 +703,13 @@ asyncio.run(main())
 
 For Editing, send frames with `await client.append_audio(b"", video_frames=frames)`,
 where `frames` holds one or two base64 JPEG or PNG strings.
+
+To switch scenes in Editing, stop appending frames and send `response.cancel`.
+Wait for `response.done` with status `cancelled`, then update `instructions`
+with `session.update` or send a new reference set with `conversation.item.create`,
+or both. Resume on the same connection. The first four frames start a new
+rollout using only the newest frame. Repeat the desired opening frame four
+times to keep it as the first frame.
 
 ### Video on the audio delta
 

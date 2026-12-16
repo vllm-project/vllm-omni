@@ -769,6 +769,14 @@ class DuplexModelPlugin(ABC):
         """
         return DEFAULT_IMAGE_HISTORY_MAX_ITEMS, DEFAULT_IMAGE_HISTORY_MAX_BYTES
 
+    def validate_instructions_update(self, *, state: DuplexModelSessionState, fence: DuplexFence) -> None:
+        """Check a change of instructions before adopting the new session config."""
+        if state.context_locked:
+            raise DuplexRuntimeConfigError(
+                "session.update cannot change instructions after the native duplex context is initialized",
+                code="instructions_update_unsupported",
+            )
+
     def validate_image_item(
         self, *, state: DuplexModelSessionState, fence: DuplexFence, image_urls: Sequence[str]
     ) -> None:
@@ -833,6 +841,9 @@ class DuplexModelPlugin(ABC):
 
     def commit_append_plan(self, request_id: str) -> None:
         """Commit model-owned context after the stage accepts a fenced append."""
+
+    def rollback_append_plan(self, request_id: str) -> None:
+        """Discard model-owned changes if a prepared append could not commit."""
 
     @abstractmethod
     def plan_append(

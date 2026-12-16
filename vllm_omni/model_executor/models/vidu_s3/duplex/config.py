@@ -27,9 +27,7 @@ EDITING_CHUNK_PERIOD_MS = round(1000 * EDITING_UNIT_FRAMES / VIDEO_FPS)  # 167
 #: Editing references a conversation image item may carry.
 EDITING_MAX_REFERENCE_IMAGES = 2
 
-#: Images (and their encoded bytes) one session may keep in its history. Every
-#: reference swap adds an item, so the framework default of 8 images / 4 MiB
-#: would end swapping after a few; a client deletes old items past this limit.
+#: A session can accumulate reference items across multiple rollouts.
 IMAGE_HISTORY_MAX_ITEMS = 64
 IMAGE_HISTORY_MAX_BYTES = 64 * 1024 * 1024
 

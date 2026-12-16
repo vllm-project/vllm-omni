@@ -367,7 +367,7 @@ class ViduS3VideoCodec(nn.Module):
 
         Keeps encoder causal state in ``self._streaming_enc_feat_map``, isolated from
         both ``decode_chunk()`` (``self.vae._feat_map``) and single-image ``encode(image=True)``
-        calls (reference image hot-swap / tail-frame re-encode).
+        calls (tail-frame re-encode).
         """
         size = 1 if self.group is None else dist.get_world_size(self.group)
         if size == 1:
