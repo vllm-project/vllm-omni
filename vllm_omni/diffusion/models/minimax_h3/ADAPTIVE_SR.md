@@ -2,7 +2,8 @@
 
 Use the same code on the encoder and diffusion workers. Run in request
 mode with TP=1, eager execution, no AdaLN sidecar, no lossy cache or
-offloading, and a single Ref2VA Turbo LoRA at scale 1. Supply
+offloading, and a single Ref2VA Turbo LoRA at scale 1. Use
+`lora_application=runtime` so student projections run on every layer. Supply
 `adaptive_sr_bundle` in the worker additional config, pointing at a trusted
 FlashGen phase C inference bundle with the matching Turbo filename.
 Set `H3_SR_2D_PATH` on every worker to the dual-scale LBH 2D conv v1 BF16

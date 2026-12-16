@@ -76,6 +76,15 @@ def test_single_stage_encodes_without_stage_zero(pipeline, task):
     torch.testing.assert_close(audio, pipeline.decode.return_value[1])
 
 
+def test_adaptive_sr_rejects_merged_turbo(pipeline):
+    params = _request("ref2va").sampling_params
+    params.height, params.width, params.quality = 480, 864, "lossless"
+    params.extra_args["adaptive_sr"] = True
+    pipeline.od_config.lora_application = "startup-merge"
+    with pytest.raises(OmniClientError, match="lora_application=runtime"):
+        pipeline._adaptive_request(params, {"height": 480, "width": 864, "task": "ref2va"})
+
+
 @pytest.mark.parametrize("height,width,total", [(384, 672, 8), (720, 1280, 8), (480, 864, 4)])
 def test_adaptive_sr_routing_and_crop(pipeline, height, width, total):
     from vllm_omni.diffusion.models.minimax_h3.lora import parse_turbo_filename

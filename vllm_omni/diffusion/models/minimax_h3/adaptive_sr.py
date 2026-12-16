@@ -94,7 +94,6 @@ def _residual(layer, x):
 
 
 def _student(parts, module, args, result):
-    # The native QKV/gate-up projections are contiguous, already in FlashGen order.
     y = result[0] if isinstance(result, tuple) else result
     x = args[0].reshape(-1, args[0].shape[-1])
     chunks = y.reshape(-1, y.shape[-1]).split([b.shape[0] for a, b in parts], dim=-1)
@@ -109,7 +108,6 @@ def _student(parts, module, args, result):
 
 
 def student_weights(state, device, rank):
-    # Reject missing projections instead of silently falling back to Turbo.
     projections = {
         "attn.qkv_proj": (3, 5376, 7168),
         "attn.out_proj": (1, 7168, 5376),
@@ -236,7 +234,6 @@ class AdaptiveSR:
         cancel()
         total = kwargs["num_steps"]
         strength = (total - lr_steps) / total
-        # The native full-band bridge blends both modalities with the original CPU noise rows.
         refine: MiniMaxH3LatentRefineSpec
         if self.renoise_variant == "fullband":
             refine = MiniMaxH3LatentRefineSpec(strength=strength)

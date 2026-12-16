@@ -5161,8 +5161,12 @@ class MiniMaxH3Pipeline(
             )
         ):
             raise OmniClientError("adaptive_sr requires an unedited request without other SR or layout overrides")
+        if canvas.low is not None and (
+            self._fixed_startup_lora is not None or getattr(self.od_config, "lora_application", "runtime") != "runtime"
+        ):
+            raise OmniClientError("adaptive_sr requires lora_application=runtime")
         turbo = self._active_turbo_spec(sampling)
-        active = filter_active_lora_adapters(sampling.lora_request, sampling.lora_scale)
+        active = self._active_lora_adapters(sampling)
         if (
             turbo is None
             or isinstance(turbo, PDDSpec)

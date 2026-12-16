@@ -15,7 +15,6 @@ class ScaleEmbedding(nn.Module):
     def forward(self, height_scale, width_scale):
         weight = self.linear[0].weight
         freqs = 2.0 ** torch.arange(16, device=weight.device).float()
-        # Tier 1 is the zero phase. The checkpoint uses raw frequencies without pi.
         features = []
         for ratio in (height_scale, width_scale, 0.0):
             phase = torch.tensor([ratio], device=weight.device, dtype=torch.float32)[:, None] * freqs[None]
@@ -47,7 +46,6 @@ class TemporalConv(nn.Module):
         self.pwconv = nn.Conv3d(channels, channels, 1)
 
     def forward(self, x, batch):
-        # GroupNorm is per frame, unlike the 3D model.
         h = rearrange(self.norm(x), "(b t) c h w -> b c t h w", b=batch)
         delta = self.pwconv(self.dwconv(F.silu(h)))
         return x + rearrange(delta, "b c t h w -> (b t) c h w")

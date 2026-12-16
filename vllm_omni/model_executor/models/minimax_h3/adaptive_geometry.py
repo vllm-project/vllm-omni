@@ -26,7 +26,6 @@ def plan(height: int, width: int) -> Canvas:
         return Canvas(output, high, None)
     if short >= 768:
         return Canvas(output, high, (high[0] // 2, high[1] // 2))
-    # Preserve the two trained canvases, including the slightly wider 480p bucket.
     small, large = sorted(high)
     lr_long = 672 if (small, large) in ((480, 864), (768, 1344)) else 32 * round(12 * long / short)
     lr_long = min(large, max(384, lr_long, ((large + 63) // 64) * 32))
