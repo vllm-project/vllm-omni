@@ -78,7 +78,6 @@ def test_turbo_norm_compile_fallback(monkeypatch):
     monkeypatch.setenv("VLLM_OMNI_MAGI2_TURBO_VAE_TRITON", "1")
     norm = _RMSNorm()
     with patch.object(sd, "channel_rms_norm_act", wraps=sd.channel_rms_norm_act) as fused:
-        # Confirm the same input takes the fused path outside graph capture.
         norm(x, activation)
         fused.assert_called_once()
         fused.reset_mock()
