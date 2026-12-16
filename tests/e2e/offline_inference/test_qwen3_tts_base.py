@@ -35,8 +35,6 @@ def get_cuda_graph_config():
     return modify_stage_config(
         get_deploy_config_path("qwen3_tts.yaml"),
         updates={
-            # Exercise the legacy runner explicitly; the bundled default is V2.
-            "model_runner": "v1",
             "async_chunk": False,
             "stages": {
                 0: {
@@ -63,9 +61,9 @@ tts_server_params = [
         marks=hardware_marks(res={"rocm": "MI325"}, num_cards=1),
     ),
     pytest.param(
-        (MODEL, get_deploy_config_path("qwen3_tts_mrv2.yaml")),
-        id="async_chunk_mrv2",
-        marks=pytest.mark.skipif(not current_platform.is_cuda(), reason="MRV2 validation is CUDA-only"),
+        (MODEL, get_deploy_config_path("qwen3_tts.yaml")),
+        id="async_chunk",
+        marks=pytest.mark.skipif(not current_platform.is_cuda(), reason="This async chunk profile is tested on CUDA"),
     ),
 ]
 

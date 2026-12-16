@@ -2,14 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from collections.abc import Iterable, Iterator
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 from torch import nn
 
+from vllm_omni.model_executor.models.qwen3_omni.first_frame_decoder import Qwen3OmniFirstFrameDecoder
 from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import (
     Qwen3OmniMoeForConditionalGeneration,
 )
+from vllm_omni.worker.mixins import OmniWorkerMixin
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -86,3 +90,28 @@ def test_load_weights_preserves_talker_first_frame_decoder(monkeypatch, decoder_
     assert decoder_weight.data_ptr() != source_weight.data_ptr()
     torch.testing.assert_close(decoder_weight, source_weight)
     assert "first_frame_decoder.code2wav.layer.weight" in loaded
+
+
+def test_retired_talker_decoder_drops_parameters_and_skips_checkpoint_copies(monkeypatch):
+    model = object.__new__(Qwen3OmniMoeForConditionalGeneration)
+    nn.Module.__init__(model)
+    model.model_stage = "talker"
+    model.thinker = model.code2wav = None
+    model.talker = _WeightLoader([])
+    monkeypatch.setattr(model, "_init_special_tokens_embeddings", lambda: set())
+    codec = _WeightLoader([])
+    codec.config = SimpleNamespace(num_quantizers=1)
+    codec.weight = nn.Parameter(torch.ones(1))
+    model.first_frame_decoder = Qwen3OmniFirstFrameDecoder(codec, sample_rate=24000)
+    runner = SimpleNamespace(get_model=lambda: model, model_state=Mock())
+    worker = SimpleNamespace(model_runner=runner, parallel_config=SimpleNamespace(_api_process_count=1))
+    name = "first_frame_decoder.code2wav.weight"
+
+    assert name in dict(model.named_parameters())
+    OmniWorkerMixin.prepare_first_frame_weight_change(worker, False)
+    assert name not in dict(model.named_parameters())
+    assert model.retired_weight_names == {name}
+
+    # A meta tensor would raise if the Talker tried to materialize a CPU copy.
+    model.load_weights(iter([("code2wav.weight", torch.empty(1, device="meta")), ("talker.weight", torch.ones(1))]))
+    assert model.talker.names == ["talker.weight"]

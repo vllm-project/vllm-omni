@@ -3,18 +3,14 @@
 
 import pytest
 import torch
-import vllm.v1.core.single_type_kv_cache_manager as native_kv_managers
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import BlockHash, init_none_hash
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
-)
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.request import RequestStatus
 
+from tests.helpers.kv_groups import full_attention_group
 from tests.helpers.kv_layout import build_kv_cache_tensor
 from vllm_omni.diffusion.diffusion_kv.request import DiffusionKVContext, DiffusionKVRequest
 
@@ -154,16 +150,15 @@ def test_request_rejects_non_context_values() -> None:
 def _manager(*, enable_caching: bool) -> KVCacheManager:
     # vLLM 0.26 lazily registers its built-in KV specs. Another test may have
     # already registered an out-of-tree spec, making the registry non-empty
-    # before FullAttentionSpec is registered. Initialize the native mappings.
-    native_kv_managers.register_all_kvcache_specs(None)
+    # before AttentionSpec is registered. Initialize the native mappings.
 
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=BLOCK_SIZE,
         num_kv_heads=2,
         head_size=8,
         dtype=torch.bfloat16,
     )
-    group = KVCacheGroupSpec(layer_names=["layer0"], kv_cache_spec=spec)
+    group = full_attention_group(["layer0"], spec)
     config = KVCacheConfig(
         num_blocks=8,
         kv_cache_tensors=[build_kv_cache_tensor(spec, 8, ["layer0"])],

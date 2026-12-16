@@ -230,8 +230,20 @@ class BailingMoeV3AudioForConditionalGeneration(
         if audio_feats_lengths is None:
             raise ValueError("audio_feats_lengths is required with audio_feats")
         features, lengths = self._normalize_audio_inputs(audio_feats, audio_feats_lengths)
+        graphs = getattr(self, "_audio_graphs", None)
+        batched: dict[int, torch.Tensor] = {}
+        if graphs is not None and graphs.max_batch_frames and len(features) > 1:
+            short = [i for i, length in enumerate(lengths) if length <= graphs.max_batch_frames]
+            for start in range(0, len(short), graphs.max_clips_per_group):
+                indices = short[start : start + graphs.max_clips_per_group]
+                if len(indices) < 2:
+                    break
+                outputs = graphs.encode_batch([features[i][: lengths[i]] for i in indices])
+                if outputs is not None:
+                    batched.update(zip(indices, outputs, strict=True))
         return tuple(
-            self._encode_audio_item(feature, length) for feature, length in zip(features, lengths, strict=True)
+            batched[i] if i in batched else self._encode_audio_item(feature, lengths[i])
+            for i, feature in enumerate(features)
         )
 
     def embed_input_ids(
@@ -286,15 +298,26 @@ class BailingMoeV3AudioForConditionalGeneration(
             return
         if self.training:
             raise RuntimeError("Ming audio encoder graphs require eval mode")
+        options = self.vllm_config.additional_config.get("ming3_audio_encoder_graph", {})
+        if not isinstance(options, Mapping):
+            raise ValueError("additional_config.ming3_audio_encoder_graph must be a mapping")
         graphs = Ming3AudioEncoderGraphs(
             self.audio_encoder,
             self.audio_projector,
             max_frames=self.config.audio_config.whisper_chunk_size,
             normalize=bool(self.config.norm_query_embeds),
+            **options,
         )
         graphs.capture()
         self._audio_graphs = graphs
-        logger.info("Captured Ming-3 audio encoder graphs for mel frames %s", graphs.buckets)
+        logger.info(
+            "Captured Ming-3 audio encoder graphs for mel frames %s "
+            "(num_streams=%d, max_clips_per_group=%d, max_aux_graph_mel_frames=%d)",
+            graphs.buckets,
+            graphs.num_streams,
+            graphs.max_clips_per_group,
+            graphs.max_batch_frames,
+        )
 
     def release_auxiliary_graphs(self) -> None:
         """Release the worker's temporary memory-profiling captures."""

@@ -12,29 +12,24 @@ This guide will help you quickly get started with vLLM-Omni to perform:
 
 ## Installation
 
-For installation on GPU from source:
+Install the matching v0.34.0 packages in a fresh CUDA environment (Linux, CUDA 13.0):
 
 ```bash
 uv venv --python 3.12 --seed
 source .venv/bin/activate
-
-# On CUDA (Linux x86_64, CUDA 13.0)
-uv pip install --torch-backend=cu130 \
-  "vllm @ https://wheels.vllm.ai/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm-0.32.0-cp38-abi3-manylinux_2_28_x86_64.whl"
-
-git clone https://github.com/vllm-project/vllm-omni.git
-cd vllm-omni
-uv pip install -e .
+uv pip install vllm==0.34.0 --torch-backend=cu130
+uv pip install vllm-omni==0.34.0
+uv pip check
 ```
 
-These commands install the vLLM 0.32.0 release-branch wheel at the exact
-tested tag commit, with PyTorch 2.13.0 and CUDA 13.0. The
-[vLLM 0.32.0 release](https://github.com/vllm-project/vllm/releases/tag/v0.32.0),
-PyPI wheel and matching ROCm wheel are published. ROCm runtime validation
-with this checkout remains pending. A vLLM-Omni 0.32 wheel is not yet
-published; install Omni from source as shown above. For published
-vLLM-Omni wheels and additional installation methods, see the
-[installation guide](installation/README.md).
+These commands install the latest published release pair. A source checkout of
+`main` targets the vLLM 0.35.0 release instead, which is installed from
+a commit-scoped CUDA 13.2 (`cu132`) wheel index with a separately selected
+PyTorch backend; follow the
+[CUDA build-from-source instructions](installation/gpu.md#build-wheel-from-source).
+
+For Docker, source builds, other platforms, or upgrades from older releases,
+see the [installation guide](installation/README.md).
 
 !!! note
     It is important to install the same major & minor version of vLLM and vLLM Omni, otherwise things may not work as expected. If the versions are misaligned, you will see a warning when you import vLLM Omni.

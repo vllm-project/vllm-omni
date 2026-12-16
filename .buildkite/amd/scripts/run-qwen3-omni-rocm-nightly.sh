@@ -38,8 +38,9 @@ case "${QWEN3_OMNI_ARTIFACT_DIR}" in
 esac
 
 artifact_dir="${QWEN3_OMNI_ARTIFACT_DIR}"
-benchmark_dir="${artifact_dir}/benchmark-results"
-mkdir -p "${artifact_dir}" "${benchmark_dir}"
+benchmark_root="${artifact_dir}/benchmark-results"
+mkdir -p "${artifact_dir}" "${benchmark_root}"
+benchmark_dir=""
 
 baseline_ready=0
 test_started_epoch=0
@@ -66,37 +67,23 @@ capture_cleanup() {
             rocm-smi --showmeminfo vram
         } > "${artifact_dir}/resource-usage-after.txt" 2>&1 || true
 
-        awk '
-            NR == FNR {
-                if ($9 != "ps") {
-                    baseline[$1 "|" $3 "|" $4 "|" $5 "|" $6 "|" $7] = 1
-                }
-                next
-            }
-            $9 != "ps" {
-                identity = $1 "|" $3 "|" $4 "|" $5 "|" $6 "|" $7
-                if (!(identity in baseline)) {
-                    print
-                    leaked = 1
-                }
-            }
-            END {
-                if (leaked) {
-                    print "status=FAIL leaked_processes_detected=1"
-                    exit 1
-                }
-                print "status=PASS leaked_processes=0"
-            }
-        ' "${artifact_dir}/processes-before.txt" \
-            "${artifact_dir}/processes-after.txt" \
-            2>&1 | tee "${artifact_dir}/process-cleanup.txt"
-        cleanup_pipeline_status=("${PIPESTATUS[@]}")
-        for pipeline_code in "${cleanup_pipeline_status[@]}"; do
-            if ((pipeline_code != 0)); then
-                cleanup_status=${pipeline_code}
-                break
-            fi
-        done
+        python3 .buildkite/amd/scripts/check_process_cleanup.py snapshot \
+            > "${artifact_dir}/process-identities-after.json" 2> "${artifact_dir}/process-cleanup.txt"
+        cleanup_status=$?
+        if ((cleanup_status == 0)); then
+            python3 .buildkite/amd/scripts/check_process_cleanup.py check \
+                "${artifact_dir}/process-identities-before.json" "${artifact_dir}/process-identities-after.json" \
+                2>&1 | tee "${artifact_dir}/process-cleanup.txt"
+            cleanup_pipeline_status=("${PIPESTATUS[@]}")
+            for pipeline_code in "${cleanup_pipeline_status[@]}"; do
+                if ((pipeline_code != 0)); then
+                    cleanup_status=${pipeline_code}
+                    break
+                fi
+            done
+        else
+            cat "${artifact_dir}/process-cleanup.txt"
+        fi
     else
         echo "status=SKIP process_baseline_unavailable=1" > "${artifact_dir}/process-cleanup.txt"
     fi
@@ -151,13 +138,19 @@ PY
 } > "${artifact_dir}/runtime-inventory.txt" 2>&1
 python3 -m pip freeze > "${artifact_dir}/dependencies.txt"
 ps -eo pid=,ppid=,lstart=,stat=,comm=,args= > "${artifact_dir}/processes-before.txt"
+python3 .buildkite/amd/scripts/check_process_cleanup.py snapshot > "${artifact_dir}/process-identities-before.json"
 rocm-smi --showpids > "${artifact_dir}/gpu-holders-before.txt" 2>&1 || true
 baseline_ready=1
 
 pytest_args=("${QWEN3_OMNI_TEST_TARGET}")
 if [[ -n "${QWEN3_OMNI_CONFIG_FILE:-}" ]]; then
     pytest_args+=(--test-config-file "${QWEN3_OMNI_CONFIG_FILE}")
+    # A retry or a reused checkout must only count this invocation's measurements.
+    benchmark_dir="$(mktemp -d "${benchmark_root}/run-XXXXXX")"
     export BENCHMARK_DIR="${benchmark_dir}"
+fi
+if [[ "${QWEN3_OMNI_REQUIRE_BASELINE:-0}" == 1 ]]; then
+    pytest_args+=(--require-baseline)
 fi
 pytest_args+=(
     -m "${QWEN3_OMNI_MARK_EXPRESSION}"

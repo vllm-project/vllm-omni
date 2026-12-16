@@ -6,6 +6,7 @@ from __future__ import annotations
 import pytest
 
 from vllm_omni.benchmarks.duplex_session_metrics import (
+    apply_session_stats_to_request_metrics,
     build_duplex_metrics_report,
     collect_duplex_session_metrics,
     duplex_response_latency_metrics,
@@ -54,25 +55,6 @@ def _turn(collector: EventCollector, response_id: str, created_at_s: float, *, t
     collector.add({"type": "response.done", "response": {"id": response_id}}, received_at_s=created_at_s + 1.0)
 
 
-def test_client_latency_includes_what_the_server_ttft_leaves_out():
-    # The server stamps TTFT after it built the prompt and submitted it, so its
-    # 50 ms hides the 250 ms the client waited after response.created.
-    collector = EventCollector()
-    _turn(collector, "r1", 10.0, text_s=0.3, audio_s=0.4)
-
-    bundle = collect_duplex_session_metrics(collector, stream_start=9.0, session_id="s")
-
-    (metric,) = bundle.request_metrics
-    assert (metric["ttft_ms"], metric["ttfp_ms"]) == (50.0, 150.0)
-    assert metric["client_ttft_ms"] == 300.0
-    assert metric["response_created_to_first_audio_ms"] == 400.0
-    assert "client_ttfp_ms" not in metric
-    assert "prompt preparation" in metric["measurement_origin"]["client_ttft"]
-    assert metric["measurement_origin"]["ttft"] == "accepted native-append start"
-    assert bundle.session_metrics["client_ttft_ms"]["mean"] == 300.0
-    assert "client_ttfp_ms" not in bundle.session_metrics
-
-
 def test_client_append_ttfp_is_not_mixed_with_created_ttfp():
     collector = EventCollector()
     collector.note_client_append({"sent_at_s": 9.6, "event_id": "append-last"})
@@ -100,9 +82,9 @@ def test_client_latency_is_absent_for_a_response_without_output():
 def test_response_latency_counts_every_response_once_across_sessions():
     # One session has three responses, the other one. A mean of session means
     # would weigh the lone response like the other three together.
-    rows: list[dict[str, object]] = [{"ttft_ms": 10.0, "client_ttft_ms": 100.0}] * 3
-    rows.append({"ttft_ms": 50.0, "client_ttft_ms": 500.0})
-    rows.append({"ttft_ms": None, "client_ttft_ms": float("nan"), "ttfp_ms": True})
+    rows: list[dict[str, object]] = [{"ttft_ms": 10.0, "client_rtf": 0.5}] * 3
+    rows.append({"ttft_ms": 50.0, "client_rtf": 0.7})
+    rows.append({"ttft_ms": None, "ttfp_ms": True, "client_rtf": True})
 
     metrics = duplex_response_latency_metrics(rows)
 
@@ -111,12 +93,33 @@ def test_response_latency_counts_every_response_once_across_sessions():
         "mean_duplex_response_ttft_ms": 20.0,
         "median_duplex_response_ttft_ms": 10.0,
         "p99_duplex_response_ttft_ms": 50.0,
-        "num_duplex_client_ttft_ms_samples": 4,
-        "mean_duplex_client_ttft_ms": 200.0,
-        "median_duplex_client_ttft_ms": 100.0,
-        "p99_duplex_client_ttft_ms": 500.0,
+        "num_duplex_client_rtf_samples": 4,
+        "mean_duplex_client_rtf": 0.55,
+        "median_duplex_client_rtf": 0.5,
+        "p99_duplex_client_rtf": 0.7,
     }
     assert duplex_response_latency_metrics([]) == {}
+
+
+def test_response_latency_flattens_busy_rtf_and_stall_ratio():
+    rows: list[dict[str, object]] = [
+        {"busy_rtf": 0.2, "stall_ratio": 0.1},
+        {"busy_rtf": 0.2, "stall_ratio": 0.1},
+        {"busy_rtf": 0.2, "stall_ratio": 0.1},
+        {"busy_rtf": 0.4, "stall_ratio": 0.3},
+        {"busy_rtf": None, "stall_ratio": float("nan")},
+    ]
+
+    metrics = duplex_response_latency_metrics(rows)
+
+    assert metrics["num_duplex_busy_rtf_samples"] == 4
+    assert metrics["mean_duplex_busy_rtf"] == 0.25
+    assert metrics["median_duplex_busy_rtf"] == 0.2
+    assert metrics["p99_duplex_busy_rtf"] == 0.4
+    assert metrics["num_duplex_stall_ratio_samples"] == 4
+    assert metrics["mean_duplex_stall_ratio"] == 0.15
+    assert metrics["median_duplex_stall_ratio"] == 0.1
+    assert metrics["p99_duplex_stall_ratio"] == 0.3
 
 
 def test_report_and_console_expose_the_flat_latency_keys(capsys):
@@ -129,14 +132,18 @@ def test_report_and_console_expose_the_flat_latency_keys(capsys):
         session_metrics=[bundle.session_metrics],
     )
     assert "mean_duplex_client_ttfp_ms" not in report
+    assert "mean_duplex_client_rtf" not in report
+    assert "mean_duplex_busy_rtf" not in report
+    assert "mean_duplex_stall_ratio" not in report
     assert report["mean_duplex_response_ttfp_ms"] == 150.0
     assert bundle.request_metrics[0]["response_created_to_first_audio_ms"] == 400.0
 
     print_duplex_response_latency_metrics(duplex_response_latency_metrics(bundle.request_metrics))
     printed = capsys.readouterr().out
     assert "Duplex Per-Response Latency" in printed
-    assert "Mean client TTFT (ms):" in printed and "300.00" in printed
+    assert "Mean server TTFT (ms):" in printed and "50.00" in printed
     assert "Mean client append TTFP" not in printed
+    assert "Mean client append RTF" not in printed
     print_duplex_response_latency_metrics({})
     assert capsys.readouterr().out == ""
 
@@ -246,3 +253,85 @@ def test_an_audio_turn_missing_a_stages_spans_gets_no_numbers() -> None:
     # A listen turn needs no work from the speaking stages.
     listen = {**turn, "status": "listen", "audio": []}
     assert session_stats_turn_metrics(listen, stage_ids=[0, 1, 2])["final"] is True
+
+
+def test_apply_session_stats_is_skipped_without_a_snapshot() -> None:
+    rows: list[dict[str, object]] = [{"response_id": "r1"}]
+    apply_session_stats_to_request_metrics(rows, None)
+    assert "busy_rtf" not in rows[0]
+
+
+def test_collect_attaches_session_stats_and_flattens_busy_rtf(capsys) -> None:
+    collector = EventCollector()
+    _turn(collector, "r1", 10.0, text_s=0.3, audio_s=0.4)
+    stats = {
+        "stages": [{"stage_id": 0}, {"stage_id": 1}, {"stage_id": 2}],
+        "turns": [
+            {
+                "response_ids": ["r1"],
+                "final": True,
+                "status": "done",
+                "epoch": 0,
+                "turn_id": 0,
+                "chunks": [_stats_chunk(1, 0, 20, {0: [(0, 10)], 1: [(10, 5)], 2: [(15, 5)]})],
+                "audio": [_audio(100.0)],
+            }
+        ],
+    }
+
+    bundle = collect_duplex_session_metrics(collector, stream_start=9.0, session_id="s", session_stats=stats)
+    (metric,) = bundle.request_metrics
+    assert metric["busy_rtf"] == 0.2
+    assert metric["stall_ratio"] == 0.0
+    assert metric["server_stats_final"] is True
+    assert bundle.session_metrics["busy_rtf"]["mean"] == 0.2
+
+    report = build_duplex_metrics_report(
+        request_metrics=bundle.request_metrics,
+        session_metrics=[bundle.session_metrics],
+    )
+    assert report["mean_duplex_busy_rtf"] == 0.2
+    assert report["mean_duplex_stall_ratio"] == 0.0
+    print_duplex_response_latency_metrics(duplex_response_latency_metrics(bundle.request_metrics))
+    printed = capsys.readouterr().out
+    lines = [" ".join(line.split()) for line in printed.splitlines()]
+    assert "Mean busy RTF: 0.200000" in lines
+    assert "Mean stall ratio: 0.000000" in lines
+
+
+def _cancelled_before_output(*, modalities: list[str] | None) -> EventCollector:
+    collector = EventCollector()
+    response: dict[str, object] = {"id": "resp-a"}
+    if modalities is not None:
+        response["modalities"] = modalities
+    collector.add({"type": "response.created", "response": response}, received_at_s=10.1)
+    collector.add(
+        {
+            "type": "response.done",
+            "response": {
+                "id": "resp-a",
+                "status": "cancelled",
+                "metadata": {"vllm_omni": {"stage_metrics": {"0": {"num_tokens_out": 1}}}},
+            },
+        },
+        received_at_s=10.4,
+    )
+    return collector
+
+
+def test_text_response_without_any_output_is_a_text_turn():
+    bundle = collect_duplex_session_metrics(
+        _cancelled_before_output(modalities=["text"]), stream_start=10.0, session_id="sess-1"
+    )
+
+    assert bundle.session_metrics["text_turn_count"] == 1
+    assert bundle.session_metrics["audio_turn_count"] == 0
+
+
+def test_response_without_declared_modalities_keeps_the_audio_default():
+    bundle = collect_duplex_session_metrics(
+        _cancelled_before_output(modalities=None), stream_start=10.0, session_id="sess-1"
+    )
+
+    assert bundle.session_metrics["audio_turn_count"] == 1
+    assert "text_turn_count" not in bundle.session_metrics

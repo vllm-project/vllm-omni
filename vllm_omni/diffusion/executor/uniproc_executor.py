@@ -31,11 +31,11 @@ from vllm.v1.engine.exceptions import EngineDeadError
 
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
+from vllm_omni.diffusion.worker.utils import BaseRunnerOutput, BatchRunnerOutput, RunnerOutput
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput
-    from vllm_omni.diffusion.worker.utils import BaseRunnerOutput
 
 logger = init_logger(__name__)
 
@@ -102,6 +102,8 @@ class UniProcDiffusionExecutor(DiffusionExecutor):
         reply rank is named, a one-element list otherwise).
         """
         self._ensure_open()
+        worker = self.driver_worker
+        assert worker is not None  # _ensure_open raised otherwise
         if timeout is not None and not self._warned_about_timeout:
             self._warned_about_timeout = True
             logger.info(
@@ -109,7 +111,16 @@ class UniProcDiffusionExecutor(DiffusionExecutor):
                 "the worker runs on the calling thread, so a hung call blocks it."
             )
         try:
-            result = self.driver_worker.execute_method(method, *(args or ()), **(kwargs or {}))
+            result = worker.execute_method(method, *(args or ()), **(kwargs or {}))
+            if isinstance(result, DiffusionOutput):
+                result._record_device_ready()
+            elif isinstance(result, RunnerOutput):
+                if result.result is not None:
+                    result.result._record_device_ready()
+            elif isinstance(result, BatchRunnerOutput):
+                for output in result.runner_outputs:
+                    if output.result is not None:
+                        output.result._record_device_ready()
         except Exception:
             if not self._device_is_usable():
                 self._mark_failed()
@@ -118,7 +129,6 @@ class UniProcDiffusionExecutor(DiffusionExecutor):
 
     def execute_request(self, scheduler_output: DiffusionSchedulerOutput) -> BaseRunnerOutput:
         from vllm_omni.diffusion.sched.interface import validate_new_request_data_identity
-        from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, RunnerOutput
 
         self._ensure_open()
         runner_outputs: list[RunnerOutput] = []
@@ -158,8 +168,6 @@ class UniProcDiffusionExecutor(DiffusionExecutor):
         return BatchRunnerOutput.from_list(runner_outputs)
 
     def execute_batch(self, scheduler_output: DiffusionSchedulerOutput) -> BaseRunnerOutput:
-        from vllm_omni.diffusion.worker.utils import BatchRunnerOutput
-
         self._ensure_open()
         if len(scheduler_output.scheduled_new_reqs) <= 1:
             return self.execute_request(scheduler_output)
@@ -175,8 +183,6 @@ class UniProcDiffusionExecutor(DiffusionExecutor):
         return result
 
     def execute_step(self, scheduler_output: DiffusionSchedulerOutput) -> BaseRunnerOutput:
-        from vllm_omni.diffusion.worker.utils import BaseRunnerOutput
-
         self._ensure_open()
         result = self.collective_rpc(
             "execute_stepwise",
@@ -259,5 +265,13 @@ class UniProcDiffusionExecutor(DiffusionExecutor):
         try:
             if current_omni_platform.is_available():
                 current_omni_platform.empty_cache()
+                # CPU offload keeps the weights in pinned host memory. Freed pinned
+                # blocks stay in torch's host allocator cache, so the next engine in
+                # this process would load on top of the whole previous model.
+                empty_host_cache = getattr(torch.accelerator, "empty_host_cache", None) or getattr(
+                    torch._C, "_host_emptyCache", None
+                )
+                if callable(empty_host_cache):
+                    empty_host_cache()
         except Exception as exc:
             logger.warning("Failed to release accelerator cache during diffusion worker shutdown: %s", exc)

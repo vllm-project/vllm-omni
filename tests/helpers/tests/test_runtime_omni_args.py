@@ -35,7 +35,8 @@ def _capture_server_args(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     monkeypatch.setattr(runtime, "OmniServer", fake_omni_server)
     monkeypatch.setattr(runtime, "_whisper_device_free_around", nullcontext)
     monkeypatch.setattr(
-        "tests.helpers.stage_config.stage_config_path_for_run_level",
+        runtime,
+        "stage_config_path_for_run_level",
         lambda _config_path, _run_level: None,
     )
     return captured

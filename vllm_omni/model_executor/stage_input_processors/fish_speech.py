@@ -97,12 +97,18 @@ def _select_backlog_chunk_size(
 
 def _extract_last_frame(multimodal_output: dict[str, Any]) -> torch.Tensor | None:
     """Extract the last frame of audio codes from the multimodal output."""
-    audio_codes = multimodal_output.get("audio_codes")
+    codes = multimodal_output.get("codes")
+    meta = multimodal_output.get("meta")
+    if isinstance(codes, Mapping) and "audio" in codes:
+        audio_codes = codes["audio"]
+        valid = meta.get("codec_frame_valid") if isinstance(meta, Mapping) else None
+    else:
+        audio_codes = multimodal_output.get("audio_codes")
+        valid = multimodal_output.get("audio_code_valid")
     if not isinstance(audio_codes, torch.Tensor) or audio_codes.numel() == 0:
         return None
     if audio_codes.ndim == 2:
         frame = audio_codes[-1]
-        valid = multimodal_output.get("audio_code_valid")
         if isinstance(valid, torch.Tensor) and valid.numel() > 0:
             is_valid = bool(valid.reshape(-1)[-1].item())
         elif valid is not None:

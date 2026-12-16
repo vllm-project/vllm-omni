@@ -2,11 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Unit tests for OmniSchedulingCoordinator.
 
-These tests use mock request objects and mock queues.  They do not require
-GPU, vLLM runtime, or any connector.
-
-Native chunk waiting and full-payload waiting use the coordinator; legacy
-adapter coverage lives under tests/distributed/omni_connectors/.
+These CPU tests mostly use mock request objects and mock queues. They cover native
+chunk and full-payload waiting, including running-list partitioning in
+`process_pending_chunks`. Legacy adapter tests live under
+`tests/distributed/omni_connectors/`.
 """
 
 from __future__ import annotations
@@ -19,6 +18,7 @@ from vllm import SamplingParams
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
 
 import vllm_omni.core.sched.omni_scheduling_coordinator as coord_mod
+from vllm_omni.core.sched.duplex_stage_work import request_perf_chunk
 from vllm_omni.core.sched.omni_scheduling_coordinator import (
     OmniSchedulingCoordinator,
     uses_native_mrv2_data_plane,
@@ -105,12 +105,11 @@ class MockQueue:
 
 
 class TestNativeMRV2DataPlaneSelection(unittest.TestCase):
-    def test_native_plane_requires_v2_and_async_chunk_capability(self):
+    def test_native_plane_requires_async_chunk_capability(self):
         native = SimpleNamespace(async_chunk=True, supports_native_mrv2_data_plane=True)
 
-        self.assertTrue(uses_native_mrv2_data_plane(native, use_v2_model_runner=True))
-        self.assertFalse(uses_native_mrv2_data_plane(native, use_v2_model_runner=False))
-        self.assertFalse(uses_native_mrv2_data_plane(SimpleNamespace(async_chunk=False), use_v2_model_runner=True))
+        self.assertTrue(uses_native_mrv2_data_plane(native))
+        self.assertFalse(uses_native_mrv2_data_plane(SimpleNamespace(async_chunk=False)))
 
 
 @pytest.mark.parametrize("stage_id", [0, 1, 2])
@@ -154,6 +153,20 @@ def test_process_pending_chunks_uses_public_receive_gate(mocker, receives_chunks
     assert coordinator.requests_with_ready_chunks == set()
 
 
+@pytest.mark.parametrize("from_running", [False, True])
+def test_chunk_registration_preserves_selected_producer(from_running):
+    coordinator = OmniSchedulingCoordinator(scheduler_max_num_seqs=4, stage_id=2, async_chunk=True)
+    request = _make_request("receiver", status=RequestStatus.RUNNING if from_running else RequestStatus.WAITING)
+    request.payload_sender_info = {"host": "10.0.0.3", "zmq_port": 52099}
+    waiting = MockQueue([] if from_running else [request])
+    running = [request] if from_running else []
+
+    coordinator.process_pending_chunks(waiting, running, set(), set())
+
+    [handle] = coordinator.pending_chunk_registrations
+    assert handle.payload_sender_info == request.payload_sender_info
+
+
 def test_chunk_registration_ready_and_terminal_lifecycle():
     coord = OmniSchedulingCoordinator(scheduler_max_num_seqs=10, stage_id=1, async_chunk=True)
     req = _make_request("internal", status=RequestStatus.WAITING)
@@ -195,6 +208,93 @@ def test_chunk_waiting_removes_request_from_running_list():
     assert running == []
     assert req.status == RequestStatus.WAITING_FOR_CHUNK
     assert list(coord._waiting_for_chunk_running) == [req]
+
+
+def test_chunk_waiting_partitions_running_list_without_remove_scans(monkeypatch):
+    class CountingList(list):
+        def __init__(self, items):
+            super().__init__(items)
+            self.remove_calls = 0
+
+        def remove(self, item):
+            self.remove_calls += 1
+            super().remove(item)
+
+    queue_size = 128  # Former threshold for the list partition path.
+    coord = OmniSchedulingCoordinator(
+        scheduler_max_num_seqs=queue_size,
+        stage_id=1,
+        async_chunk=True,
+    )
+    # Only the clock is fixed, to distinguish new waits from existing waits.
+    monkeypatch.setattr(coord_mod.time, "monotonic", lambda: 100.0)
+    statuses = [
+        RequestStatus.RUNNING,  # newly parked
+        RequestStatus.RUNNING,  # ready
+        RequestStatus.WAITING_FOR_INPUT,  # owned by the input coordinator
+        RequestStatus.WAITING_FOR_CHUNK,  # already parked
+        RequestStatus.WAITING_FOR_CHUNK,  # restored by a ready chunk
+        RequestStatus.RUNNING,  # parked with an existing timeout timestamp
+    ]
+    requests = [_make_request(f"request-{i}", status=statuses[i % 6]) for i in range(queue_size)]
+    groups = [requests[offset::6] for offset in range(6)]
+    for request in requests:
+        request.external_req_id = f"external-{request.request_id}"
+    for request in groups[2] + groups[3] + groups[4] + groups[5]:
+        coord._waiting_since[request.request_id] = 90.0
+    ready_ids = {request.request_id for request in groups[1] + groups[4]}
+    running = CountingList(requests)
+    waiting = MockQueue()
+
+    coord.process_pending_chunks(waiting, running, ready_ids, set())
+
+    retained = [request for i, request in enumerate(requests) if i % 6 in (1, 2, 4)]
+    parked = [request for i, request in enumerate(requests) if i % 6 in (0, 3, 5)]
+    newly_registered = [request for i, request in enumerate(requests) if i % 6 in (0, 5)]
+    assert running == retained
+    assert list(coord._waiting_for_chunk_running) == parked
+    assert list(waiting) == []
+    assert running.remove_calls == 0
+    assert [request.status for request in requests] == [
+        RequestStatus.WAITING_FOR_INPUT
+        if i % 6 == 2
+        else RequestStatus.RUNNING
+        if i % 6 in (1, 4)
+        else RequestStatus.WAITING_FOR_CHUNK
+        for i in range(queue_size)
+    ]
+    assert [(handle.request_id, handle.external_req_id) for handle in coord.pending_chunk_registrations] == [
+        (request.request_id, request.external_req_id) for request in newly_registered
+    ]
+    assert coord.requests_with_ready_chunks == ready_ids
+    assert coord._waiting_since == {
+        request.request_id: 100.0 if i % 6 == 0 else 90.0 for i, request in enumerate(requests) if i % 6 in (0, 2, 3, 5)
+    }
+
+
+def test_chunk_waiting_overflow_reparks_waiting_request_and_requeues_ready_tail():
+    coord = OmniSchedulingCoordinator(scheduler_max_num_seqs=2, stage_id=1, async_chunk=True)
+    waiting = MockQueue()
+    parked = _make_request("parked", status=RequestStatus.RUNNING)
+    coord.process_pending_chunks(waiting, [parked], set(), set())
+    parked_since = coord._waiting_since[parked.request_id]
+
+    ready = [_make_request(f"request-{i}", status=RequestStatus.RUNNING) for i in range(4)]
+    running = list(ready)
+    ready_ids = {request.request_id for request in ready}
+    coord.restore_queues(waiting, running)
+
+    coord.process_pending_chunks(waiting, running, ready_ids, set())
+
+    assert running == ready[:2]
+    assert list(waiting) == ready[2:]
+    assert list(coord._waiting_for_chunk_running) == [parked]
+    assert [request.status for request in running] == [RequestStatus.RUNNING] * 2
+    assert [request.status for request in waiting] == [RequestStatus.WAITING] * 2
+    assert parked.status == RequestStatus.WAITING_FOR_CHUNK
+    assert coord.requests_with_ready_chunks == ready_ids
+    assert coord.pending_chunk_registrations == []
+    assert coord._waiting_since == {parked.request_id: parked_since}
 
 
 class TestChunkCoordinatorUpdateRequestMetadata(unittest.TestCase):
@@ -279,6 +379,25 @@ class TestChunkCoordinatorUpdateRequestMetadata(unittest.TestCase):
         self.assertEqual(req.num_prompt_tokens, 4)
         self.assertEqual(req._all_token_ids, [1, 2, 3, 4])
         self.assertEqual(req._output_token_ids, [])
+
+    def test_native_receive_stamps_duplex_perf_chunk(self):
+        coord = OmniSchedulingCoordinator(stage_id=2, async_chunk=True)
+        req = _make_request("r1")
+        requests = {"r1": req}
+
+        coord.update_request_metadata(
+            requests,
+            {"r1": SchedulingMetadataUpdate(prompt_token_ids=(1, 2), duplex_perf_chunk=(0, 2))},
+        )
+
+        self.assertEqual(request_perf_chunk(req), (0, 2))
+
+        coord.update_request_metadata(
+            requests,
+            {"r1": SchedulingMetadataUpdate(input_terminal=True)},
+        )
+
+        self.assertEqual(request_perf_chunk(req), (0, 2))
 
 
 class TestWaitingForInputTransition(unittest.TestCase):

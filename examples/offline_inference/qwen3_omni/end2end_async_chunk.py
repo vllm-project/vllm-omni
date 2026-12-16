@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Offline inference with async_chunk enabled via AsyncOmni.
 
 This script uses AsyncOmni (the async orchestrator) to run offline inference
@@ -20,163 +20,20 @@ See ``--help`` for all options.
 """
 
 import asyncio
-import logging
 import os
 import time
 import uuid
-from typing import NamedTuple
 
-import numpy as np
 import soundfile as sf
 import torch
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
-from PIL import Image
 from vllm import SamplingParams
-from vllm.assets.audio import AudioAsset
-from vllm.assets.image import ImageAsset
-from vllm.assets.video import VideoAsset, video_to_ndarrays
-from vllm.multimodal.image import convert_image_mode
-from vllm.multimodal.media.audio import load_audio
 
 from vllm_omni.entrypoints.async_omni import AsyncOmni
+from vllm_omni.entrypoints.offline_multimodal import build_prompts
 from vllm_omni.utils.tracking_parser import TrackingArgumentParser
-
-logger = logging.getLogger(__name__)
-
-# ---------------------------------------------------------------------------
-# Query builders (reuse the patterns from end2end.py)
-# ---------------------------------------------------------------------------
-
-default_system = (
-    "You are Qwen, a virtual human developed by the Qwen Team, Alibaba "
-    "Group, capable of perceiving auditory and visual inputs, as well as "
-    "generating text and speech."
-)
-
-
-class QueryResult(NamedTuple):
-    inputs: dict
-    limit_mm_per_prompt: dict[str, int]
-
-
-def get_text_query(question: str = None) -> QueryResult:
-    if question is None:
-        question = "Explain the system architecture for a scalable audio generation pipeline. Answer in 15 words."
-    prompt = (
-        f"<|im_start|>system\n{default_system}<|im_end|>\n"
-        "<|im_start|>user\n"
-        f"{question}<|im_end|>\n"
-        "<|im_start|>assistant\n"
-    )
-    return QueryResult(inputs={"prompt": prompt}, limit_mm_per_prompt={})
-
-
-def get_audio_query(
-    question: str = None,
-    audio_path: str | None = None,
-    sampling_rate: int = 16000,
-) -> QueryResult:
-    if question is None:
-        question = "What is the content of this audio?"
-    prompt = (
-        f"<|im_start|>system\n{default_system}<|im_end|>\n"
-        "<|im_start|>user\n<|audio_start|><|audio_pad|><|audio_end|>"
-        f"{question}<|im_end|>\n"
-        "<|im_start|>assistant\n"
-    )
-    if audio_path:
-        if not os.path.exists(audio_path):
-            raise FileNotFoundError(f"Audio file not found: {audio_path}")
-        audio_signal, sr = load_audio(audio_path, sr=sampling_rate)
-        audio_data = (audio_signal.astype(np.float32), sr)
-    else:
-        audio_data = AudioAsset("mary_had_lamb").audio_and_sample_rate
-    return QueryResult(
-        inputs={
-            "prompt": prompt,
-            "multi_modal_data": {"audio": audio_data},
-        },
-        limit_mm_per_prompt={"audio": 1},
-    )
-
-
-def get_image_query(question: str = None, image_path: str | None = None) -> QueryResult:
-    if question is None:
-        question = "What is the content of this image?"
-    prompt = (
-        f"<|im_start|>system\n{default_system}<|im_end|>\n"
-        "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>"
-        f"{question}<|im_end|>\n"
-        "<|im_start|>assistant\n"
-    )
-    if image_path:
-        if not os.path.exists(image_path):
-            raise FileNotFoundError(f"Image file not found: {image_path}")
-        pil_image = Image.open(image_path)
-        image_data = convert_image_mode(pil_image, "RGB")
-    else:
-        image_data = convert_image_mode(ImageAsset("cherry_blossom").pil_image, "RGB")
-    return QueryResult(
-        inputs={
-            "prompt": prompt,
-            "multi_modal_data": {"image": image_data},
-        },
-        limit_mm_per_prompt={"image": 1},
-    )
-
-
-def get_video_query(
-    question: str = None,
-    video_path: str | None = None,
-    num_frames: int = 16,
-) -> QueryResult:
-    if question is None:
-        question = "Why is this video funny?"
-    prompt = (
-        f"<|im_start|>system\n{default_system}<|im_end|>\n"
-        "<|im_start|>user\n<|vision_start|><|video_pad|><|vision_end|>"
-        f"{question}<|im_end|>\n"
-        "<|im_start|>assistant\n"
-    )
-    if video_path:
-        if not os.path.exists(video_path):
-            raise FileNotFoundError(f"Video file not found: {video_path}")
-        video_frames = video_to_ndarrays(video_path, num_frames=num_frames)
-    else:
-        video_frames = VideoAsset(name="baby_reading", num_frames=num_frames).np_ndarrays
-    return QueryResult(
-        inputs={
-            "prompt": prompt,
-            "multi_modal_data": {"video": video_frames},
-        },
-        limit_mm_per_prompt={"video": 1},
-    )
-
-
-query_map = {
-    "text": get_text_query,
-    "use_audio": get_audio_query,
-    "use_image": get_image_query,
-    "use_video": get_video_query,
-}
-
-# ---------------------------------------------------------------------------
-# Core async routine
-# ---------------------------------------------------------------------------
-
-
-def clone_prompt_for_request(template: dict) -> dict:
-    """Shallow-clone prompt dict so concurrent requests own independent containers."""
-    cloned = dict(template)
-    for key in ("multi_modal_data", "mm_processor_kwargs", "additional_information"):
-        value = template.get(key)
-        if isinstance(value, dict):
-            cloned[key] = dict(value)
-        elif isinstance(value, list):
-            cloned[key] = list(value)
-    return cloned
 
 
 def _default_deploy_config_path() -> str | None:
@@ -344,39 +201,7 @@ async def run_single_request(
 
 async def run_all(args):
     """Main async entry: build prompts, create AsyncOmni, run requests."""
-    # Build query
-    query_func = query_map[args.query_type]
-    if args.query_type == "use_video":
-        query_result = query_func(
-            video_path=getattr(args, "video_path", None),
-            num_frames=getattr(args, "num_frames", 16),
-        )
-    elif args.query_type == "use_image":
-        query_result = query_func(image_path=getattr(args, "image_path", None))
-    elif args.query_type == "use_audio":
-        query_result = query_func(
-            audio_path=getattr(args, "audio_path", None),
-            sampling_rate=getattr(args, "sampling_rate", 16000),
-        )
-    else:
-        query_result = query_func()
-
-    # Build prompt list
-    if args.txt_prompts is not None:
-        assert args.query_type == "text", "txt-prompts is only supported for text query type"
-        with open(args.txt_prompts, encoding="utf-8") as f:
-            lines = [ln.strip() for ln in f if ln.strip()]
-        prompts = [get_text_query(ln).inputs for ln in lines]
-        print(f"[Info] Loaded {len(prompts)} prompts from {args.txt_prompts}")
-    else:
-        prompts = [clone_prompt_for_request(query_result.inputs) for _ in range(args.num_prompts)]
-
-    # Inject output modalities if specified
-    output_modalities = None
-    if args.modalities is not None:
-        output_modalities = args.modalities.split(",")
-        for prompt in prompts:
-            prompt["modalities"] = output_modalities
+    prompts = build_prompts(args, "qwen3_omni_moe")
 
     # Create AsyncOmni
     print(f"[Info] Creating AsyncOmni with deploy_config={args.deploy_config}")
@@ -411,7 +236,7 @@ async def run_all(args):
                     request_id=request_id,
                     sampling_params_list=sampling_params_list,
                     output_dir=output_dir,
-                    output_modalities=output_modalities,
+                    output_modalities=prompt.get("modalities"),
                     stream_audio_to_disk=stream_audio,
                 )
                 if request_timeout and request_timeout > 0:
@@ -472,7 +297,7 @@ def parse_args():
         "-q",
         type=str,
         default="use_audio",
-        choices=query_map.keys(),
+        choices=("text", "use_audio", "use_image", "use_video"),
         help="Query type.",
     )
     parser.add_argument(

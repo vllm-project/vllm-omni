@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import pytest
 import torch
@@ -12,6 +12,42 @@ from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_hunyuan_video_1
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.mark.parametrize("benchmark", [False, True])
+@pytest.mark.parametrize("fail", [False, True])
+def test_cuda_vae_benchmark_is_scoped(monkeypatch, benchmark, fail):
+    from vllm_omni.diffusion.models.hunyuan_image3.layers.nvidia import autoencoder_blocks
+
+    def native_group_norm_silu(x, weight, bias, num_groups, eps):
+        return torch.nn.functional.silu(torch.nn.functional.group_norm(x, num_groups, weight, bias, eps))
+
+    monkeypatch.setattr(autoencoder_blocks, "fused_group_norm_silu", native_group_norm_silu)
+    monkeypatch.setattr(torch.backends.cudnn, "benchmark", not benchmark)
+    monkeypatch.setattr(torch.backends.cudnn, "deterministic", False)
+    before = (torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic)
+    block = autoencoder_blocks.ResnetBlock(32, 32)
+    assert block.cudnn_benchmark is False
+    block.cudnn_benchmark = benchmark
+    observed = []
+
+    def record_policy(module, inputs):
+        observed.append((torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic))
+
+    block.conv1.register_forward_pre_hook(record_policy)
+    block.conv2.register_forward_pre_hook(record_policy)
+    if fail:
+
+        def raise_on_conv(x):
+            raise RuntimeError("controlled convolution failure")
+
+        monkeypatch.setattr(block.conv1, "forward", raise_on_conv)
+        with pytest.raises(RuntimeError, match="controlled convolution failure"):
+            block(torch.randn(1, 32, 1, 2, 2))
+    else:
+        assert block(torch.randn(1, 32, 1, 2, 2)).shape == (1, 32, 1, 2, 2)
+    assert observed == [(benchmark, True)] * (1 if fail else 2)
+    assert (torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic) == before
 
 
 class _DummyDistributedAutoencoderKLHunyuan(DistributedAutoencoderKLHunyuan):

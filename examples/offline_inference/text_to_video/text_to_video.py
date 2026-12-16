@@ -149,7 +149,7 @@ def _detect_preset(
     model_lower = model.lower()
     resolved_model_class_name = model_class_name or resolve_model_class_name(model)
     class_lower = (resolved_model_class_name or "").lower()
-    video_defaults = get_video_generation_defaults(resolved_model_class_name, extra_body)
+    video_defaults = get_video_generation_defaults(resolved_model_class_name, extra_body, model=model)
     if video_defaults is not None:
         return video_defaults.cli_defaults()
     if "sana-video" in model_lower or "sana_video" in model_lower or "sanavideo" in class_lower:
@@ -535,7 +535,7 @@ def main():
     args = parse_args()
     model_class_name = args.model_class_name
     resolved_model_class_name = model_class_name or resolve_model_class_name(args.model)
-    video_defaults = get_video_generation_defaults(resolved_model_class_name, args.extra_body)
+    video_defaults = get_video_generation_defaults(resolved_model_class_name, args.extra_body, model=args.model)
 
     preset = _detect_preset(args.model, resolved_model_class_name, args.extra_body)
     for key, default_val in preset.items():

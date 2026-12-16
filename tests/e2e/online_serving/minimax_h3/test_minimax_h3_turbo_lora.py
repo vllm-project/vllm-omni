@@ -21,7 +21,7 @@ from ._common import (
 )
 
 pytestmark = [pytest.mark.advanced_model, pytest.mark.diffusion]
-TWO_CARD_MARKS = hardware_marks(res={"cuda": "H100", "npu": "A3"}, num_cards=2)
+TWO_CARD_MARKS = hardware_marks(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=2)
 
 
 @pytest.mark.skipif(

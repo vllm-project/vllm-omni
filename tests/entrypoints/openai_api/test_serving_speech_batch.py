@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """
 E2E tests for the /v1/audio/speech/batch endpoint.
 
@@ -33,7 +33,12 @@ default_server_params = [
         OmniServerParams(
             model=MODEL,
             stage_config_path=get_deploy_config_path("qwen3_tts.yaml"),
-            server_args=["--trust-remote-code", "--enforce-eager", "--disable-log-stats"],
+            server_args=[
+                "--trust-remote-code",
+                "--stage-overrides",
+                '{"0": {"enforce_eager": true}, "1": {"enforce_eager": true}}',
+                "--disable-log-stats",
+            ],
         ),
         id="qwen3-tts-batch-default",
     )
@@ -88,7 +93,7 @@ class TestSpeechBatchE2E:
 
     @pytest.mark.advanced_model
     @pytest.mark.tts
-    @hardware_test(res={"cuda": "L4"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
     @pytest.mark.parametrize("omni_server", default_server_params, indirect=True)
     def test_batch_basic_two_items(self, omni_server) -> None:
         """Batch with two items returns two successful base64-encoded results."""
@@ -125,7 +130,7 @@ class TestSpeechBatchE2E:
 
     @pytest.mark.advanced_model
     @pytest.mark.tts
-    @hardware_test(res={"cuda": "L4"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
     @pytest.mark.parametrize("omni_server", default_server_params, indirect=True)
     def test_batch_single_item(self, omni_server) -> None:
         """Batch with a single item works correctly."""
@@ -147,7 +152,7 @@ class TestSpeechBatchE2E:
 
     @pytest.mark.advanced_model
     @pytest.mark.tts
-    @hardware_test(res={"cuda": "L4"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
     @pytest.mark.parametrize("omni_server", default_server_params, indirect=True)
     def test_batch_per_item_voice_override(self, omni_server) -> None:
         """Per-item voice overrides the batch-level default."""
@@ -175,7 +180,7 @@ class TestSpeechBatchE2E:
 
     @pytest.mark.advanced_model
     @pytest.mark.tts
-    @hardware_test(res={"cuda": "L4"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
     @pytest.mark.parametrize("omni_server", default_server_params, indirect=True)
     def test_batch_multiple_languages(self, omni_server) -> None:
         """Batch items with different languages per item."""
@@ -200,7 +205,7 @@ class TestSpeechBatchE2E:
 
     @pytest.mark.advanced_model
     @pytest.mark.tts
-    @hardware_test(res={"cuda": "L4"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
     @pytest.mark.parametrize("omni_server", default_server_params, indirect=True)
     def test_batch_whisper_transcription(self, omni_server) -> None:
         """Whisper transcription of batch output matches input text."""
@@ -235,7 +240,7 @@ class TestSpeechBatchE2E:
 
     @pytest.mark.advanced_model
     @pytest.mark.tts
-    @hardware_test(res={"cuda": "L4"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
     @pytest.mark.parametrize("omni_server", default_server_params, indirect=True)
     def test_batch_result_indices_ordered(self, omni_server) -> None:
         """Result indices match the input item order."""
@@ -262,7 +267,7 @@ class TestSpeechBatchValidation:
 
     @pytest.mark.advanced_model
     @pytest.mark.tts
-    @hardware_test(res={"cuda": "L4"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
     @pytest.mark.parametrize("omni_server", default_server_params, indirect=True)
     def test_batch_empty_items_rejected(self, omni_server) -> None:
         """Empty items list returns a 4xx error."""
@@ -276,7 +281,7 @@ class TestSpeechBatchValidation:
 
     @pytest.mark.advanced_model
     @pytest.mark.tts
-    @hardware_test(res={"cuda": "L4"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
     @pytest.mark.parametrize("omni_server", default_server_params, indirect=True)
     def test_batch_exceeds_max_items(self, omni_server) -> None:
         """Batch exceeding 32 items returns 400 error."""
@@ -307,7 +312,12 @@ batch2_server_params = [
         OmniServerParams(
             model=MODEL,
             stage_config_path=BATCH2_STAGE_CONFIG_PATH,
-            server_args=["--trust-remote-code", "--enforce-eager", "--disable-log-stats"],
+            server_args=[
+                "--trust-remote-code",
+                "--stage-overrides",
+                '{"0": {"enforce_eager": true}, "1": {"enforce_eager": true}}',
+                "--disable-log-stats",
+            ],
         ),
         id="qwen3-tts-batch-max2",
     )
@@ -334,7 +344,7 @@ class TestSpeechBatchSize2:
 
     @pytest.mark.advanced_model
     @pytest.mark.tts
-    @hardware_test(res={"cuda": "L4"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
     @pytest.mark.parametrize("omni_server", batch2_server_params, indirect=True)
     def test_batch2_produces_valid_audio(self, omni_server) -> None:
         """Batch of 2 items with batched engine produces valid audio."""
@@ -371,7 +381,7 @@ class TestSpeechBatchSize2:
 
     @pytest.mark.advanced_model
     @pytest.mark.tts
-    @hardware_test(res={"cuda": "L4"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
     @pytest.mark.parametrize("omni_server", batch2_server_params, indirect=True)
     def test_batch2_vs_sequential_timing(self, omni_server) -> None:
         """Compare batch-of-2 vs 2 sequential single requests.

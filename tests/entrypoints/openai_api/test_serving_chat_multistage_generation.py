@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import asyncio
+from io import BytesIO
 from types import SimpleNamespace
 
+import pybase64 as base64
 import pytest
 from PIL import Image
 from vllm.sampling_params import SamplingParams
@@ -21,6 +23,61 @@ def serving_chat():
     from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
 
     return object.__new__(OmniOpenAIServingChat)
+
+
+def test_edit_references_accept_pil_and_base64_in_order(serving_chat):
+    serving_chat._diffusion_engine = SimpleNamespace(stage_configs=[None, None])
+    source = Image.new("RGB", (3, 2), color="red")
+    source.info["dpi"] = (72, 72)
+    encoded = BytesIO()
+    Image.new("L", (2, 1), 123).save(encoded, format="PNG")
+    _, prompt, _, images = serving_chat._prepare_diffusion_image_request(
+        prompt="edit",
+        reference_images=[source, "invalid base64", base64.b64encode(encoded.getvalue()).decode()],
+    )
+    source.close()
+    assert prompt["multi_modal_data"]["image"] == images
+    assert [(im.mode, im.size, im.getpixel((0, 0))) for im in images] == [
+        ("RGB", (3, 2), (255, 0, 0)),
+        ("L", (2, 1), 123),
+    ]
+    assert images[0].format == "PNG" and images[0].info == {}
+
+
+def test_static_webp_edit_reference_skips_png_save(serving_chat, monkeypatch):
+    pytest.importorskip("PIL._webp")
+    with BytesIO() as upload:
+        Image.new("RGB", (3, 2), (34, 56, 78)).save(upload, format="WEBP", lossless=True)
+        upload.seek(0)
+        with Image.open(upload) as source:
+            with BytesIO() as expected_png:
+                source.save(expected_png, format="PNG")
+                expected_png.seek(0)
+                with Image.open(expected_png) as expected:
+                    expected_pixels = expected.tobytes()
+                    expected_info = expected.info.copy()
+
+            def unexpected_save(*args, **kwargs):
+                pytest.fail("A plain WebP edit reference should pass directly to the engine")
+
+            monkeypatch.setattr(Image.Image, "save", unexpected_save)
+            frame = serving_chat._snapshot_edit_reference(source)
+
+    assert frame.format == "PNG"
+    assert frame.info == expected_info
+    assert frame.tobytes() == expected_pixels
+
+
+def test_edit_reference_preserves_palette_transparency(serving_chat):
+    source = Image.new("P", (2, 1))
+    source.putpalette([255, 0, 0, 0, 0, 255])
+    source.putdata([0, 1])
+    source.info["transparency"] = 0
+    frame = serving_chat._snapshot_edit_reference(source)
+    source.close()
+    assert frame.mode == "P"
+    assert frame.info["transparency"] == 0
+    assert frame.convert("RGBA").tobytes() == bytes((255, 0, 0, 0, 0, 0, 255, 255))
 
 
 def test_build_multistage_generation_inputs_applies_stage_specific_overrides(serving_chat):
@@ -41,6 +98,7 @@ def test_build_multistage_generation_inputs_applies_stage_specific_overrides(ser
     reference_image = Image.new("RGB", (24, 24), color="green")
     extra_body = {
         "negative_prompt": "blurry",
+        "num_outputs_per_prompt": 2,
         "num_inference_steps": 28,
         "guidance_scale": 7.5,
         "true_cfg_scale": 5.0,
@@ -63,7 +121,12 @@ def test_build_multistage_generation_inputs_applies_stage_specific_overrides(ser
     assert engine_prompt["prompt"] == "draw a robot"
     assert engine_prompt["modalities"] == ["img2img"]
     assert engine_prompt["negative_prompt"] == "blurry"
-    assert engine_prompt["mm_processor_kwargs"] == {"target_h": 768, "target_w": 1024, "vae_generator_seed": 0}
+    assert engine_prompt["mm_processor_kwargs"] == {
+        "target_h": 768,
+        "target_w": 1024,
+        "vae_generator_seed": 0,
+        "modalities": ["img2img"],
+    }
     assert engine_prompt["multi_modal_data"]["img2img"].size == (24, 24)
 
     assert len(sampling_params_list) == 3
@@ -93,6 +156,73 @@ def test_build_multistage_generation_inputs_applies_stage_specific_overrides(ser
     assert engine.default_sampling_params_list[1].lora_request is None
     assert engine.default_sampling_params_list[2].resolution == 640
     assert engine.default_sampling_params_list[2].lora_request is None
+
+
+@pytest.mark.parametrize(
+    ("gen_params", "expected"),
+    [
+        (
+            OmniDiffusionSamplingParams(height=1024, width=1024),
+            {"target_h": 1024, "target_w": 1024, "modalities": ["image"]},
+        ),
+        # /v1/images/generations without ``size``: no height/width/seed.
+        (OmniDiffusionSamplingParams(), {"modalities": ["image"]}),
+    ],
+)
+def test_build_multistage_generation_inputs_forwards_modalities_to_mm_processor(serving_chat, gen_params, expected):
+    """MM processors such as Ming-Image read ``modalities`` from mm_processor_kwargs.
+
+    The chat image-generation path already forwards them; /v1/images/generations
+    must too, with or without ``size``, or Ming-Image skips its image-generation
+    template and the thinker2image bridge rejects the prompt.
+    """
+    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+
+    engine = SimpleNamespace(
+        stage_configs=[
+            SimpleNamespace(stage_type="llm", is_comprehension=True),
+            SimpleNamespace(stage_type="diffusion", is_comprehension=False),
+        ],
+        default_sampling_params_list=[SamplingParams(temperature=0.0), OmniDiffusionSamplingParams()],
+    )
+
+    engine_prompt, _ = OmniOpenAIServingChat._build_multistage_generation_inputs(
+        serving_chat,
+        engine=engine,
+        prompt="a red apple",
+        extra_body={},
+        reference_images=[],
+        gen_params=gen_params,
+    )
+
+    assert engine_prompt["modalities"] == ["image"]
+    assert engine_prompt["mm_processor_kwargs"] == expected
+
+
+def test_build_multistage_generation_inputs_forwards_img2img_modalities_without_size(serving_chat):
+    """/v1/images/edits with the default ``size=auto`` and no seed sends no height/width/seed."""
+    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+
+    engine = SimpleNamespace(
+        stage_configs=[
+            SimpleNamespace(stage_type="llm", is_comprehension=True),
+            SimpleNamespace(stage_type="diffusion", is_comprehension=False),
+        ],
+        default_sampling_params_list=[SamplingParams(temperature=0.0), OmniDiffusionSamplingParams()],
+    )
+    reference = Image.new("RGB", (24, 24))
+
+    engine_prompt, _ = OmniOpenAIServingChat._build_multistage_generation_inputs(
+        serving_chat,
+        engine=engine,
+        prompt="make the apple green",
+        extra_body={},
+        reference_images=[reference],
+        gen_params=OmniDiffusionSamplingParams(),
+    )
+
+    assert engine_prompt["mm_processor_kwargs"] == {"modalities": ["img2img"]}
+    assert engine_prompt["multi_modal_data"] == {"img2img": reference}
 
 
 @pytest.mark.parametrize("extra_body", [{}, {"bot_task": "think"}])

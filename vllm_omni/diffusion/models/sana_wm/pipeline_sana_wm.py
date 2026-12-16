@@ -18,6 +18,7 @@ from typing import Any, ClassVar
 
 import torch
 import torch.nn.functional as F
+from diffusers import FlowMatchEulerDiscreteScheduler
 from torch import nn
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import AutoWeightsLoader
@@ -49,7 +50,7 @@ from vllm_omni.diffusion.models.sana_wm.sana_wm_transformer import (
     SANA_WM_STAGE1_PROMPT_CHANNELS,
     SanaWmTransformer3DModel,
 )
-from vllm_omni.diffusion.models.schedulers import FlowMatchEulerDiscreteScheduler
+from vllm_omni.diffusion.models.sana_wm.ucpe import _inductor_options_available
 from vllm_omni.diffusion.offloader.config import (
     OffloadStrategy,
     resolve_offload_strategy,
@@ -60,6 +61,7 @@ from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import (
 )
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
+from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
 
@@ -214,6 +216,24 @@ def build_sana_wm_output_envelope(
     return {"payload": {payload_key: output}, "metadata": {"sana_wm": metadata}}
 
 
+def _camprep_compile_requested(od_config: OmniDiffusionConfig | None) -> bool:
+    """Standalone compile of the camera-prep helper is explicitly opted in via
+    env, and skipped under enforce_eager so eager mode keeps its all-native
+    contract. Requires a platform with inductor support and the pinned
+    inductor options; anything else keeps the native path."""
+    if od_config is None or od_config.enforce_eager:
+        return False
+    if os.environ.get("VLLM_OMNI_SANA_WM_CAMPREP_COMPILE", "0") != "1":
+        return False
+    if not current_omni_platform.is_available() or not current_omni_platform.supports_torch_inductor():
+        logger.warning("Sana-WM camera prep compile: platform does not support inductor; keeping native.")
+        return False
+    if not _inductor_options_available():
+        logger.warning("Sana-WM camera prep compile: pinned inductor options unavailable; keeping native.")
+        return False
+    return True
+
+
 def get_sana_wm_pre_process_func(od_config: OmniDiffusionConfig):
     del od_config
 
@@ -318,6 +338,11 @@ class SanaWmPipeline(
             prefix=f"{prefix}.transformer" if prefix else "transformer",
         )
         self.device = get_local_device()
+        if _camprep_compile_requested(od_config):
+            # Instance-bound dispatch: the shared compiled callable is created
+            # lazily on first use; only this pipeline's transformer opts in.
+            self.transformer.set_cam_prep_use_compiled(True)
+            logger.info("Sana-WM camera prep: standalone compiled helper enabled.")
         if od_config is not None and od_config.model is not None:
             self._build_aux_components()
 
@@ -634,7 +659,7 @@ class SanaWmPipeline(
             )
         # Return RAW Gemma hidden states: the transformer's ``attention_y_norm``
         # RMSNorm does the normalisation, so normalising here double-normalises.
-        prompt_attention_mask = attention_mask.to(device=device, dtype=torch.float32)
+        prompt_attention_mask = attention_mask.to(device=device, dtype=torch.bool)
         # An all-ones mask carries no information. Keep it ``None`` so
         # cross-attention takes the mask-free attention path instead of handing
         # every block, on every step, a mask the backend must reshape to no
@@ -715,8 +740,8 @@ class SanaWmPipeline(
         )
 
         # Shared flow-matching Euler scheduler. NVlabs ``LTXFlowEuler`` drives
-        # diffusers' ``FlowMatchEulerDiscreteScheduler``; this is vLLM-Omni's
-        # vendored copy of it, including the ``per_token_timesteps`` step branch.
+        # diffusers' ``FlowMatchEulerDiscreteScheduler``, including the
+        # ``per_token_timesteps`` step branch.
         # The schedule applies the shift twice (once via the shifted ``sigma_min``
         # persisted by ``__init__``, once in ``set_timesteps``), which is what
         # reproduces the NVlabs timestep table (e.g. shift=9.8, N=3 ->

@@ -1,0 +1,63 @@
+[
+    {
+        "test_name": "test_image_minimax_h3_stability_sp4_dlo",
+        "mark": [
+            {
+                "hardware_marks": {
+                    "res": {
+                        "cuda": "H800",
+                        "npu": "A3"
+                    },
+                    "num_cards": 4
+                }
+            },
+            "full_model",
+            "diffusion"
+        ],
+        "description": "MiniMax-H3-Image text-to-image stability on 4 visible H800 GPUs or A3 NPU dies (2 physical A3 cards): USP4, text encoder TP4 and distributed DiT layer offload with AllGather; requires sufficient host RAM. Run for 24 hours at concurrency 1 with zero failed requests. The test_image prefix avoids the video-only FastH3 LoRA hook in the shared runner.",
+        "server_params": {
+            "model": "MiniMaxAI/MiniMax-H3-Image",
+            "serve_args": {
+                "num-gpus": 4,
+                "enforce-eager": true,
+                "usp": 4,
+                "text-encoder-tp-size": 4,
+                "diffusion-offload-config": {
+                    "mode": "layer",
+                    "components": [
+                        "dit"
+                    ],
+                    "layer_options": {
+                        "dit": {
+                            "weight_transfer": "allgather"
+                        }
+                    }
+                },
+                "stage-init-timeout": 1800,
+                "init-timeout": 1800
+            }
+        },
+        "benchmark_params": [
+            {
+                "dataset_name": "random",
+                "tokenizer": "gpt2",
+                "endpoint": "/v1/images/generations",
+                "num_warmups": 2,
+                "max_concurrency": 1,
+                "random_input_len": 32,
+                "random_output_len": 1,
+                "random_range_ratio": 0.0,
+                "percentile_metrics": "e2el",
+                "extra_body": {
+                    "size": "2048x2048",
+                    "num_inference_steps": 6,
+                    "guidance_scale": 1,
+                    "seed": 42,
+                    "generator_device": "cpu"
+                },
+                "duration_sec": 86400,
+                "num_prompts_per_batch": 50
+            }
+        ]
+    }
+]

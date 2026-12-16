@@ -12,11 +12,11 @@ if TYPE_CHECKING:
     from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, EngineCoreRequest
 
     from vllm_omni.engine import PayloadSenderInfo
+    from vllm_omni.engine.messages import TextInputUpdate
     from vllm_omni.inputs.data import (
         OmniDiffusionSamplingParams,
         OmniInteractionPrompt,
         OmniPromptType,
-        OmniTokensPrompt,
     )
     from vllm_omni.outputs import OmniRequestOutput
 
@@ -39,6 +39,7 @@ class StageClient(Protocol):
     final_output: bool
     final_output_type: FinalOutputModalityType | None
     default_sampling_params: OmniSamplingParams
+    mrv2_unsupported_sampling_params: tuple[str, ...]
     prompt_transform_func: Any | None
     prompt_expand_func: Any | None
     requires_multimodal_data: bool
@@ -80,16 +81,10 @@ class StagePoolLLMClient(StagePoolClient, Protocol):
 
     async def add_request_async(self, request: EngineCoreRequest) -> None: ...
 
+    async def append_text_async(self, update: TextInputUpdate) -> None: ...
     async def get_output_async(self) -> EngineCoreOutputs: ...
 
     def set_engine_outputs(self, engine_outputs: EngineCoreOutput) -> None: ...
-
-    def process_engine_inputs(
-        self,
-        source_outputs: list[Any],
-        prompt: Any = None,
-        streaming_context: Any | None = None,
-    ) -> list[OmniTokensPrompt]: ...
 
     def get_kv_sender_info(
         self,
@@ -130,3 +125,5 @@ class StagePoolDiffusionClient(StagePoolClient, Protocol):
         interaction: OmniInteractionPrompt,
         timeout: float | None = None,
     ) -> Any: ...
+
+    async def get_dit_load_async(self, *, timeout_s: float = 0.05) -> tuple[int, int, list[str], list[str]] | None: ...

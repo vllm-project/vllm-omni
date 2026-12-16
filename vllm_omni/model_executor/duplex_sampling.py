@@ -4,12 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    import torch
-    from vllm.v1.core.sched.output import SchedulerOutput
-    from vllm.v1.sample.metadata import SamplingMetadata
+from typing import Any
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,6 +21,10 @@ class DuplexSamplingRow:
     temperature: float | None = None
     top_k: int | None = None
     top_p: float | None = None
+    # The duplex envelope's epoch stamp (framework-owned fence epoch).
+    epoch: int | None = None
+    #: The engine's capture envelope, present only when the session has capture on.
+    action_capture: dict[str, object] | None = None
 
 
 def _host_value(values: Any, row_idx: int, cast: type) -> Any:
@@ -36,6 +35,22 @@ def _host_value(values: Any, row_idx: int, cast: type) -> Any:
         return cast(values[row_idx])
     except (IndexError, TypeError, ValueError):
         return None
+
+
+def _epoch_value(duplex: dict[str, Any]) -> int | None:
+    """The envelope's fence epoch, when the framework stamped one."""
+    epoch = duplex.get("epoch")
+    if isinstance(epoch, int) and not isinstance(epoch, bool):
+        return epoch
+    return None
+
+
+def _action_capture_value(duplex: dict[str, Any]) -> dict[str, Any] | None:
+    """The engine's capture envelope; None when capture is off."""
+    capture = duplex.get("action_capture")
+    if isinstance(capture, dict) and capture.get("enabled") is True:
+        return dict(capture)
+    return None
 
 
 class DuplexSamplingHelper:
@@ -115,6 +130,8 @@ class DuplexSamplingHelper:
                     temperature=_host_value(temperature_cpu, row_idx, float),
                     top_k=_host_value(top_k_cpu, row_idx, int),
                     top_p=_host_value(top_p_cpu, row_idx, float),
+                    epoch=_epoch_value(duplex),
+                    action_capture=_action_capture_value(duplex),
                 )
             )
         return tuple(rows)
@@ -124,56 +141,4 @@ class DuplexSamplingHelper:
         self.hook_active = False
 
 
-class DuplexSamplingRunnerMixin:
-    """Runner-side wiring for the experimental duplex sampling hook.
-
-    GPU and NPU AR runners are siblings, not parent and child, so neither
-    inherits the other's ``_sample``. Keep the hook here and have each runner
-    opt in, instead of copying the GPU ``_sample`` path and dropping the
-    ``prepare_duplex_sampling`` call.
-    """
-
-    def _init_duplex_sampling_state(self) -> None:
-        """Reset hook resolution. Call from ``__init__``, before ``load_model``."""
-        self._duplex_sampling_hook = None
-        self._duplex_sampling_hook_resolved = False
-
-    def _resolve_duplex_sampling_hook(self, *, force: bool = False):
-        """Bind ``model.prepare_duplex_sampling``. Call with ``force`` after load."""
-        if not force and getattr(self, "_duplex_sampling_hook_resolved", False):
-            return self._duplex_sampling_hook
-        candidate = getattr(getattr(self, "model", None), "prepare_duplex_sampling", None)
-        self._duplex_sampling_hook = candidate if callable(candidate) else None
-        self._duplex_sampling_hook_resolved = True
-        if self._duplex_sampling_hook is not None and not hasattr(self, "_duplex_sampling_helper"):
-            self._duplex_sampling_helper = DuplexSamplingHelper()
-        return self._duplex_sampling_hook
-
-    def _update_duplex_sampling_states(self, scheduler_output: SchedulerOutput) -> None:
-        """Refresh which batch rows are duplex rows. Call from ``_update_states``."""
-        if self._resolve_duplex_sampling_hook() is None:
-            return
-        helper = getattr(self, "_duplex_sampling_helper", None)
-        if helper is not None:
-            helper.update_states(self, scheduler_output)
-
-    def _apply_duplex_sampling(self, logits: torch.Tensor, prepared_sampling_metadata: SamplingMetadata) -> None:
-        """Hand the model its duplex rows. Call from ``_sample``, before the sampler."""
-        prepare_duplex_sampling = self._resolve_duplex_sampling_hook()
-        if prepare_duplex_sampling is None:
-            return
-        helper = getattr(self, "_duplex_sampling_helper", None)
-        rows = helper.rows(self) if helper is not None and helper.active_request_ids else ()
-        # Publish the row set even when empty, so the model skips its per-row
-        # prompt-token scan (a host sync per row) in turn-based serving.
-        prepare_duplex_sampling(logits, prepared_sampling_metadata, rows)
-        if helper is not None:
-            helper.hook_active = bool(rows)
-
-    def _clear_duplex_sampling(self) -> None:
-        helper = getattr(self, "_duplex_sampling_helper", None)
-        if helper is not None:
-            helper.clear()
-
-
-__all__ = ["DuplexSamplingHelper", "DuplexSamplingRow", "DuplexSamplingRunnerMixin"]
+__all__ = ["DuplexSamplingHelper", "DuplexSamplingRow"]

@@ -17,6 +17,18 @@ import pybase64 as base64
 PCM_F32LE_BYTES_PER_SAMPLE = 4
 
 
+def decode_pcm_f32le_bytes(
+    raw: bytes | bytearray | memoryview, *, model: str = "audio", check_finite: bool = True
+) -> bytes:
+    """Validate raw ``pcm_f32le`` bytes, refusing partial or non-finite samples."""
+    data = bytes(raw) if not isinstance(raw, bytes) else raw
+    if len(data) % PCM_F32LE_BYTES_PER_SAMPLE:
+        raise ValueError(f"{model} pcm_f32le byte length must be divisible by four")
+    if check_finite:
+        check_pcm_f32le_finite(np.frombuffer(data, dtype="<f4"), model=model)
+    return data
+
+
 def decode_pcm_f32le_base64(encoded: object, *, model: str = "audio", check_finite: bool = True) -> bytes:
     """Decode base64 ``pcm_f32le`` into raw bytes, refusing partial or non-finite samples.
 
@@ -30,11 +42,7 @@ def decode_pcm_f32le_base64(encoded: object, *, model: str = "audio", check_fini
         raw = base64.b64decode(encoded, validate=True)
     except (binascii.Error, ValueError) as exc:
         raise ValueError(f"{model} audio is not valid base64") from exc
-    if len(raw) % PCM_F32LE_BYTES_PER_SAMPLE:
-        raise ValueError(f"{model} pcm_f32le byte length must be divisible by four")
-    if check_finite:
-        check_pcm_f32le_finite(np.frombuffer(raw, dtype="<f4"), model=model)
-    return raw
+    return decode_pcm_f32le_bytes(raw, model=model, check_finite=check_finite)
 
 
 def check_pcm_f32le_finite(samples: np.ndarray, *, model: str = "audio") -> None:

@@ -26,13 +26,17 @@ Example::
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+import weakref
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, suppress
+from functools import partial
 from typing import Any
 from uuid import uuid4
 
 from vllm.logger import init_logger
+from vllm.lora.request import LoRARequest
 
+from vllm_omni.config.endpoint_policy import EndpointRestriction, OmniServingCapability
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.engine.duplex import commands as duplex_commands
 from vllm_omni.engine.duplex.commands import DuplexCommand
@@ -44,8 +48,12 @@ from vllm_omni.engine.duplex.messages import (
     DuplexSessionError,
     DuplexSessionEventMessage,
 )
+from vllm_omni.engine.duplex.process_engine import ProcessDuplexEngineClient
+from vllm_omni.engine.duplex.session.weight_sync_fence import DuplexWeightSyncFence
 from vllm_omni.engine.duplex_omni_engine import DuplexOmniEngine
 from vllm_omni.entrypoints.async_omni import AsyncOmni
+from vllm_omni.outputs import OmniRequestOutput
+from vllm_omni.protocol.duplex.action_records import DuplexActionRecordSet
 
 logger = init_logger(__name__)
 
@@ -53,6 +61,31 @@ _DEFAULT_CONTROL_TIMEOUT_S = 10.0
 # A cold engine can spend tens of seconds initializing per-session state before
 # the first open lands; control ops on a live session keep the short budget.
 _DEFAULT_OPEN_TIMEOUT_S = 60.0
+
+
+class _ProcessWorkerRuntime:
+    """Entrypoint-owned factory adapter; no frontend object is sent over IPC."""
+
+    def __init__(self, model: str, options: dict[str, Any]) -> None:
+        from vllm.plugins import load_general_plugins
+
+        from vllm_omni.entrypoints.duplex.warmup import warmup_silence_unit
+
+        load_general_plugins()
+        self.runtime = DuplexOmni(model=model, **options)
+        self.model = self.runtime.model
+        self.engine = self.runtime.engine
+        assert isinstance(self.engine, DuplexOmniEngine)
+        self.process_warmup_audio = warmup_silence_unit(self.engine.plugin)
+        factory = getattr(self.engine.plugin, "startup_warmup_turn", None)
+        turn = factory() if callable(factory) else None
+        self.process_warmup_turn = turn if isinstance(turn, dict) else {}
+
+    async def check_health(self) -> None:
+        await self.runtime.check_health()
+
+    def shutdown(self) -> None:
+        self.runtime.shutdown()
 
 
 class DuplexSessionHandle:
@@ -311,25 +344,66 @@ class DuplexOmni(AsyncOmni):
 
     Construct it like ``AsyncOmni``. The pipeline must declare
     ``duplex_plugin`` and the deploy config ``session_mode: duplex``; the
-    engine raises at startup otherwise. There is no ``generate()``: duplex
-    serving is session-only.
+    engine raises at startup otherwise. ``duplex_engine_backend_as_process=True``
+    isolates the runtime from the frontend GIL and restricts this deployment
+    to sessions. The default ``False`` also permits model-supported chat.
     """
 
-    engine: DuplexOmniEngine
+    session_only: bool = False
+    final_output_task: asyncio.Task[None] | None
+    engine: DuplexOmniEngine | ProcessDuplexEngineClient  # type: ignore[assignment]
 
     def _create_engine(self, **engine_kwargs: Any) -> DuplexOmniEngine:
         from vllm_omni.entrypoints.duplex.audio_encoding import encode_audio
 
         return DuplexOmniEngine(duplex_audio_encoder=encode_audio, **engine_kwargs)
 
-    def __init__(self, model: str = "", *args: Any, **kwargs: Any) -> None:
-        super().__init__(model, *args, **kwargs)
+    def __init__(
+        self,
+        model: str = "",
+        *args: Any,
+        duplex_engine_backend_as_process: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        self.session_only = duplex_engine_backend_as_process
+        if self.session_only:
+            if args:
+                raise TypeError("The process duplex backend accepts keyword engine options only")
+            self.engine = ProcessDuplexEngineClient(model, kwargs, factory=_ProcessWorkerRuntime)
+            self.model = self.engine.metadata.model
+            self._initialize_output_state()
+            self._initialize_async_frontend()
+            self.endpoint_restrictions += tuple(
+                EndpointRestriction(capability, "The process duplex backend serves sessions only")
+                for capability in OmniServingCapability
+                if capability.runs_inference
+            )
+            self._weak_finalizer = weakref.finalize(self, self.engine.shutdown)
+        else:
+            super().__init__(model, *args, **kwargs)
         self._handles: dict[str, DuplexSessionHandle] = {}
         #: Rollbacks of resumes whose caller was cancelled mid-RPC (see ``resume_session``).
         self._resume_compensations: set[asyncio.Task[None]] = set()
         #: Initial and maximum delay between replays of an abandoned resume
         #: whose answers keep timing out.
         self._resume_replay_backoff_s: tuple[float, float] = (0.5, 5.0)
+
+    async def generate(self, *args: Any, **kwargs: Any) -> AsyncGenerator[OmniRequestOutput, None]:
+        if self.session_only:
+            raise NotImplementedError("The process duplex backend serves sessions only; use open_session()")
+        async for output in super().generate(*args, **kwargs):
+            yield output
+
+    async def aclose(self) -> None:
+        """Release sessions and flush the process shutdown before joining it."""
+        try:
+            await self.close_all_sessions()
+        finally:
+            try:
+                if isinstance(self.engine, ProcessDuplexEngineClient):
+                    await self.engine.aclose()
+            finally:
+                self.shutdown()
 
     # ---- deployment facts ----
 
@@ -347,6 +421,193 @@ class DuplexOmni(AsyncOmni):
 
     def active_session_count(self) -> int:
         return sum(1 for handle in self._handles.values() if not handle.closed)
+
+    def collect_action_records(
+        self,
+        session_id: str,
+        response_id: str | None = None,
+        *,
+        timeout: float | None = _DEFAULT_CONTROL_TIMEOUT_S,
+    ) -> DuplexActionRecordSet:
+        """Pop one sealed record set of a closed session, most recent first.
+
+        Args:
+            session_id: The closed session.
+            response_id: Select one response's set; ``None`` takes the most recent.
+            timeout: Control-RPC timeout in seconds.
+
+        Returns:
+            The sealed ``DuplexActionRecordSet``.
+
+        Raises:
+            DuplexSessionError: ``action_capture_not_retained`` once nothing is
+                retained (drain until then); ``action_capture_unsupported`` on
+                the process duplex backend, which serves the wire frontend and
+                exposes no in-process retrieval.
+        """
+        if isinstance(self.engine, ProcessDuplexEngineClient):
+            raise DuplexSessionError(
+                "collect_action_records is an in-process surface; the process duplex backend does not expose it",
+                code="action_capture_unsupported",
+                session_id=session_id,
+            )
+        return self.engine.collect_terminal_action_records(session_id, response_id, timeout=timeout)
+
+    # ---- weight sync ----
+
+    def duplex_weight_sync_state(self) -> dict[str, Any]:
+        """Read the weight-sync fence: a check a driver consults, not a quiesce.
+
+        Returns:
+            ``{"armed": bool, "dirty": bool, "sessions": list[str]}``: whether
+            input is refused (an update session is open, a fenced call is in
+            flight, or the fence is dirty), whether a failed weight update left
+            the weights mixed, and the sorted ids of the sessions whose
+            appended stage requests are still live. Closing the named sessions
+            and waiting for the list to empty are the driver's job.
+
+        Raises:
+            DuplexSessionError: ``unsupported_operation`` on the process duplex
+                backend, which has no in-process fence.
+        """
+        fence = self._duplex_weight_sync_fence()
+        if fence is None:
+            raise DuplexSessionError(
+                "duplex_weight_sync_state needs the in-process duplex engine; the process duplex backend has no fence",
+                code="unsupported_operation",
+            )
+        return fence.state()
+
+    def _duplex_weight_sync_fence(self) -> DuplexWeightSyncFence | None:
+        """The in-process engine's fence; ``None`` on the process duplex backend, which has none."""
+        engine = self.engine
+        if isinstance(engine, ProcessDuplexEngineClient):
+            return None
+        return engine.duplex_weight_sync_fence
+
+    def _warn_unfenced_weight_sync(self) -> None:
+        logger.warning_once(
+            "The weight-sync fence needs the in-process duplex engine; on the %s backend weight updates proceed "
+            "unfenced while duplex sessions are open",
+            type(self.engine).__name__,
+        )
+
+    @staticmethod
+    def _refuse_sessions_open(fence: DuplexWeightSyncFence, operation: str) -> None:
+        """Raise ``weight_sync_sessions_open`` while an open session appended data under the current weights."""
+        sessions = fence.state()["sessions"]
+        if sessions:
+            raise DuplexSessionError(
+                f"{operation} refused: duplex sessions with appended data are still open ({', '.join(sessions)}); "
+                "close them before syncing weights",
+                code="weight_sync_sessions_open",
+                retryable=True,
+            )
+
+    @staticmethod
+    def _refuse_open_update(fence: DuplexWeightSyncFence, operation: str) -> None:
+        """Refuse ``operation`` while an update session is open or failed.
+
+        Raises ``weight_sync_dirty`` after a failed update write or finish,
+        else ``weight_sync_in_progress`` while an update session is open.
+        """
+        if fence.failed:
+            raise DuplexSessionError(
+                f"{operation} refused: a weight update failed and the weights are mixed; "
+                f"complete or restart the weight update through finish_weight_update before {operation}",
+                code="weight_sync_dirty",
+                retryable=True,
+            )
+        if fence.updating:
+            raise DuplexSessionError(
+                f"{operation} refused: a weight update is in progress; retry {operation} after finish_weight_update",
+                code="weight_sync_in_progress",
+                retryable=True,
+            )
+
+    async def start_weight_update(self, update_id: str | None = None) -> None:
+        """Start a weight update and keep input refused until ``finish_weight_update`` succeeds.
+
+        Raises:
+            DuplexSessionError: ``weight_sync_sessions_open`` while an open
+                session has appended data. Never refused for an open or failed
+                update session: a retry is allowed and the base validates call
+                order.
+        """
+        fence = self._duplex_weight_sync_fence()
+        if fence is None:
+            self._warn_unfenced_weight_sync()
+            await super().start_weight_update(update_id)
+            return
+        fence.arm()
+        try:
+            self._refuse_sessions_open(fence, "start_weight_update")
+            await super().start_weight_update(update_id)
+            fence.begin_update()
+        finally:
+            fence.disarm()
+
+    async def _run_weight_write(
+        self,
+        operation: str,
+        call: Callable[[], Awaitable[None]],
+        *,
+        finishes: bool = False,
+    ) -> None:
+        """Run ``update_weights`` or ``finish_weight_update`` behind the fence.
+
+        A raised error marks the fence failed; only a successful finish closes
+        the update session and clears any prior failure.
+        """
+        fence = self._duplex_weight_sync_fence()
+        if fence is None:
+            self._warn_unfenced_weight_sync()
+            await call()
+            return
+        fence.arm()
+        try:
+            self._refuse_sessions_open(fence, operation)
+            try:
+                await call()
+            except BaseException:
+                fence.mark_failed()
+                raise
+            if finishes:
+                fence.end_update()
+        finally:
+            fence.disarm()
+
+    async def _run_lora_update(self, operation: str, call: Callable[[], Awaitable[bool]]) -> bool:
+        """Run ``add_lora`` or ``remove_lora`` behind the fence; refused while a weight update is open or failed."""
+        fence = self._duplex_weight_sync_fence()
+        if fence is None:
+            self._warn_unfenced_weight_sync()
+            return await call()
+        fence.arm()
+        try:
+            self._refuse_sessions_open(fence, operation)
+            self._refuse_open_update(fence, operation)
+            return await call()
+        finally:
+            fence.disarm()
+
+    async def update_weights(self, update_info: dict) -> None:
+        """Send one weight chunk behind the fence; a failure marks the fence dirty."""
+        await self._run_weight_write("update_weights", partial(super().update_weights, update_info))
+
+    async def finish_weight_update(self, weight_version: str | None = None) -> None:
+        """Finish the weight update behind the fence, reopening input on success; a failure marks it dirty."""
+        await self._run_weight_write(
+            "finish_weight_update", partial(super().finish_weight_update, weight_version), finishes=True
+        )
+
+    async def add_lora(self, lora_request: LoRARequest) -> bool:
+        """Load a LoRA adapter behind the fence; refused while a weight update is open or failed."""
+        return await self._run_lora_update("add_lora", partial(super().add_lora, lora_request))
+
+    async def remove_lora(self, adapter_id: int) -> bool:
+        """Remove a LoRA adapter behind the fence; refused while a weight update is open or failed."""
+        return await self._run_lora_update("remove_lora", partial(super().remove_lora, adapter_id))
 
     # ---- session lifecycle ----
 
@@ -390,8 +651,8 @@ class DuplexOmni(AsyncOmni):
         session_id = f"duplex-{uuid4().hex}"
         session_config = self._resolve_session_config(config, model=self.model)
         handle = DuplexSessionHandle(self, session_id)
-        self._handles[session_id] = handle
         self._final_output_handler()
+        self._handles[session_id] = handle
         try:
             result = await self.engine.open_session_async(
                 session_id, session_config, output_buffer=handle._outbox, timeout=timeout
@@ -645,13 +906,22 @@ class DuplexOmni(AsyncOmni):
             handle._mark_closed(f"engine_dead: {error}")
         self._handles.clear()
 
-    def shutdown(self, timeout: float | None = None) -> None:
+    def _on_frontend_shutdown(self) -> None:
+        if not self.session_only:
+            super()._on_frontend_shutdown()
         for handle in list(self._handles.values()):
             handle._mark_closed("shutdown")
         self._handles.clear()
         for compensation in list(self._resume_compensations):
             compensation.cancel()
-        super().shutdown(timeout)
+
+    def shutdown(self, timeout: float | None = None) -> None:
+        if isinstance(self.engine, ProcessDuplexEngineClient):
+            self._close_async_frontend()
+            self.engine.shutdown(timeout)
+            self._weak_finalizer.detach()
+        else:
+            super().shutdown(timeout)
 
 
 __all__ = ["DuplexOmni", "DuplexSessionHandle"]

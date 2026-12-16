@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+# Fish Audio Realtime1-Mini-Thinker (35B-A3B MoE, speech-in -> text/tool-call-out)
+# Single-stage Model Runner V2 deploy tuned for 1x 96 GB GPU (e.g. RTX PRO 6000 Blackwell).
+pipeline: fish_omni_thinker
+async_chunk: false
+trust_remote_code: false
+dtype: bfloat16
+enable_prefix_caching: false
+enable_chunked_prefill: true
+
+stages:
+  - stage_id: 0
+    devices: "0"
+    tensor_parallel_size: 1
+    limit_mm_per_prompt:
+      audio: 256  # one clip per caller turn; a call of ten minutes has 40 and more
+    max_num_seqs: 16
+    max_model_len: 65536
+    max_num_batched_tokens: 8192
+    gpu_memory_utilization: 0.90
+    enforce_eager: false
+    async_scheduling: true
+    enable_prefix_caching: false
+    enable_chunked_prefill: true
+    mm_processor_cache_gb: 0
+    compilation_config:
+      cudagraph_mode: FULL_AND_PIECEWISE
+    default_sampling_params:
+      temperature: 0.6
+      top_p: 0.9
+      top_k: 30
+      max_tokens: 4096
+      detokenize: true
+      ignore_eos: false
+
+platforms: {}

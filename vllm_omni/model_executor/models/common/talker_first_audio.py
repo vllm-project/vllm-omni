@@ -15,8 +15,7 @@ def supports_talker_first_audio(vllm_config: Any) -> bool:
     Other configurations retain the regular codec path. These conditions do
     not enable the feature: model-specific options must also accept it.
     """
-    model = vllm_config.model_config
-    if not (getattr(model, "use_v2_model_runner", False) and getattr(model, "async_chunk", False)):
+    if not getattr(vllm_config.model_config, "async_chunk", False):
         return False
     parallel = vllm_config.parallel_config
     return (

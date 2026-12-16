@@ -66,6 +66,9 @@ stage 0 and 0.3 for stage 1. The A800 validation section below also shows a
 two-GPU placement with one stage per GPU for attributable timing and memory;
 the measured results are summarized below.
 
+For the Ascend 910B3 profile, see the separate
+[MammothModa2 NPU recipe](./MammothModa2-NPU.md).
+
 ## GPU
 
 ### Optional FP8 AR KV cache
@@ -135,6 +138,36 @@ With all 28 layers in FP8, most cat images become a framed print on a wall.
 Keeping layer 0 in BF16 restores them; keeping only layer 27, which has the
 largest key magnitude, does not. The H800 numbers above were measured with all 28
 layers in FP8; this preset has been run on A800 only.
+
+### CUDA graphs and AR MoE routing
+
+AR layers 14–27 route between understanding (`mlp`) and generation (`gen_mlp`)
+experts. Stock deploy configs keep stage-0 on `enforce_eager: true` so MoE
+runs a single expert.
+
+If CUDA-graph capture runs through MoE (`cudagraph_mode: FULL`, or
+`PIECEWISE` when MoE sits in a captured piece), the graph-safe path must
+record **both** experts and select per token with `torch.where` (see #9764 /
+#9851) unless a specialized FULL graph is replayed. `_is_graph_capturing()`
+is mode-agnostic: PIECEWISE does **not** avoid that dual-expert cost.
+Measured FULL overhead is ~+25% AR decode on H200 t2i **when every decode
+replays the blend graph**. That number has not been remeasured after replay
+selection.
+
+FULL replay now classifies the unpadded scheduled token ids and selects
+all-und, all-gen, or blend (#9865). Mixed batches still pay the blend cost.
+PIECEWISE capture does not grow those specialty keys.
+
+| Workload | Recommended stage-0 preset |
+| --- | --- |
+| Understanding / AR-only chat | [`mammoth_moda2_ar.yaml`](../../vllm_omni/deploy/mammoth_moda2_ar.yaml) (eager, default) |
+| Text-to-image (default) | [`mammoth_moda2.yaml`](../../vllm_omni/deploy/mammoth_moda2.yaml) (AR eager) |
+| Text-to-image with FULL AR graphs | [`mammoth_moda2_ar_graph_full.yaml`](../../vllm_omni/deploy/mammoth_moda2_ar_graph_full.yaml) (uniform steps select all-gen/all-und; mixed stays on blend) |
+
+Do not point und-only serving at graph-capture presets until FULL all-und
+replay is remeasured; keep the eager default. PIECEWISE still records both
+experts. Mask-keyed FULL graphs are selected on replay from the unpadded
+scheduled token ids (#9865).
 
 ### 1x L40S 48GB
 

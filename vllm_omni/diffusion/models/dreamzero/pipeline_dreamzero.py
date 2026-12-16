@@ -71,6 +71,7 @@ from vllm_omni.experimental.world_models.session_state import (
     resolve_session_state_config,
 )
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+from vllm_omni.quantization import resolve_component_quant_config
 from vllm_omni.transformers_utils.repo_utils import hf_api
 
 logger = logging.getLogger(__name__)
@@ -377,16 +378,19 @@ class DreamZeroPipeline(nn.Module, CFGParallelMixin):
         """
         super().__init__()
 
-        # DreamZero is engine-only: every KV access in forward() routes through
-        # the AR-Diffusion engine's pool-backed state. Fail fast here — a stale
-        # or programmatic config that leaves engine_backend="default" would
-        # otherwise only crash mid-forward on the first KV access.
-        engine_backend = str(getattr(od_config, "engine_backend", "") or "")
-        if "ar_diffusion" not in engine_backend.lower().replace("-", "_"):
+        from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
+        from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
+
+        # Every forward uses the AR runner's pool-backed KV state.
+        runner_cls = DiffusionEngine.resolve_model_runner_class(
+            engine_backend=getattr(od_config, "engine_backend", None),
+            diffusion_model_runner_cls=getattr(od_config, "diffusion_model_runner_cls", None),
+        )
+        if not issubclass(runner_cls, ARDiffusionModelRunner):
             raise ValueError(
-                "DreamZeroPipeline requires the AR-Diffusion engine; set "
-                "engine_backend: vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine "
-                f"in the deploy config (got engine_backend={engine_backend!r})."
+                "DreamZeroPipeline requires ARDiffusionModelRunner. Set "
+                "diffusion_model_runner_cls: vllm_omni.experimental.ar_diffusion.runner.ARDiffusionModelRunner "
+                f"in the deploy config (resolved runner: {runner_cls.__name__})."
             )
 
         model_path = od_config.model
@@ -461,6 +465,9 @@ class DreamZeroPipeline(nn.Module, CFGParallelMixin):
         transformer_kwargs["action_dim"] = ah_config["action_dim"]
         transformer_kwargs["max_state_dim"] = ah_config["max_state_dim"]
         transformer_kwargs["num_frame_per_block"] = ah_config["num_frame_per_block"]
+        transformer_kwargs["quant_config"] = resolve_component_quant_config(
+            od_config.quantization_config, "transformer"
+        )
         self.transformer = CausalWanModel(**transformer_kwargs)
 
         self.scheduler = FlowUniPCMultistepScheduler(

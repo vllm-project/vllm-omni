@@ -8,7 +8,8 @@
             "cuda": [
               "H100",
               "B200"
-            ]
+            ],
+            "rocm": "MI325"
           },
           "num_cards": 1
         }
@@ -56,7 +57,12 @@
           "H100": {
             "request_throughput": 0.0414,
             "mean_e2el_ms": 24166.28,
-            "mean_peak_memory_mb": 74032.6571
+            "mean_peak_memory_mb": 73337.2417
+          },
+          "MI300": {
+            "request_throughput": 0.0326,
+            "mean_e2el_ms": 30714.6255,
+            "mean_peak_memory_mb": 72700.0
           }
         }
       }
@@ -72,6 +78,7 @@
               "H100",
               "B200"
             ],
+            "rocm": "MI325",
             "npu": "A3"
           },
           "num_cards": 2
@@ -124,14 +131,19 @@
         },
         "baseline": {
           "H100": {
-            "request_throughput": 0.0547,
-            "mean_e2el_ms": 18296.7849,
-            "mean_peak_memory_mb": 47041.8
+            "request_throughput": 0.0598,
+            "mean_e2el_ms": 16757.4435,
+            "mean_peak_memory_mb": 46993.8957
           },
           "A3": {
-            "request_throughput": 0.0155,
-            "mean_e2el_ms": 64626.4676,
-            "mean_peak_memory_mb": 59763.64
+            "request_throughput": 0.0165,
+            "mean_e2el_ms": 60651.4724,
+            "mean_peak_memory_mb": 47511.864
+          },
+          "MI300": {
+            "request_throughput": 0.0412,
+            "mean_e2el_ms": 24264.8226,
+            "mean_peak_memory_mb": 46987.8
           }
         }
       },
@@ -165,14 +177,19 @@
         },
         "baseline": {
           "H100": {
-            "request_throughput": 0.0107,
-            "mean_e2el_ms": 93497.9734,
-            "mean_peak_memory_mb": 53625.1143
+            "request_throughput": 0.0108,
+            "mean_e2el_ms": 93058.8116,
+            "mean_peak_memory_mb": 52974.9391
           },
           "A3": {
-            "request_throughput": 0.0021,
-            "mean_e2el_ms": 467818.7769,
-            "mean_peak_memory_mb": 59792.0
+            "request_throughput": 0.0022,
+            "mean_e2el_ms": 456234.7035,
+            "mean_peak_memory_mb": 53662.984
+          },
+          "MI300": {
+            "request_throughput": 0.008,
+            "mean_e2el_ms": 125636.035,
+            "mean_peak_memory_mb": 53704.8
           }
         }
       }

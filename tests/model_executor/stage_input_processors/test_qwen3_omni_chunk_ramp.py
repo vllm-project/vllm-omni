@@ -58,6 +58,11 @@ def _stream(manager, num_frames, finish_after_last=True):
     return chunks
 
 
+def test_null_initial_width_emits_two_steady_packets():
+    chunks = _stream(_manager(initial_codec_chunk_frames=None), 50)
+    assert [len(window) - left for window, left, _ in chunks] == [25, 25]
+
+
 def test_ramp_decode_windows_include_left_context():
     assert ramp_decode_windows(_RAMP, 25) == [1, 3, 7, 15, 31, 50]
     assert ramp_decode_windows([1, 2], 0) == [1, 2]
@@ -105,6 +110,20 @@ def test_without_ramp_the_initial_chunk_setting_is_unchanged():
     assert [(len(window), left) for window, left, _finished in chunks] == [(4, 0), (29, 4), (28, 25)]
 
 
+def test_fixed_chunks_mark_segment_start_with_zero_context():
+    manager = _manager(codec_state_slots=32, codec_left_context_frames=0)
+    request = _request()
+    manager.put_req_chunk["req"] = 8
+    observed = []
+    for index in range(54):
+        payload = q3.talker2code2wav_async_chunk(manager, _frame(index), request)
+        if payload is not None:
+            observed.append((payload.meta.chunk_seq, payload.meta.is_segment_start, payload.meta.left_context_size))
+            manager.put_req_chunk["req"] += 1
+            manager.ramp_chunk_count["req"] += 1
+    assert observed == [(8, True, 0), (9, False, 4), (10, False, 0)]
+
+
 def test_first_audio_marker_only_reaches_initial_codec_chunk():
     manager = _manager(codec_chunk_ramp=[1, 1])
     for index in range(2):
@@ -114,3 +133,38 @@ def test_first_audio_marker_only_reaches_initial_codec_chunk():
         assert bool(payload.meta.first_audio) is (index == 0)
         manager.put_req_chunk["req"] += 1
         manager.ramp_chunk_count["req"] += 1
+
+
+@pytest.mark.parametrize("length", [1, 3, 4, 5, 28, 29, 30, 54, 64])
+def test_compact_frames_keep_packet_boundaries(length):
+    manager = _manager(talker_compact_frames=True)
+    request = _request()
+    rid = request.external_req_id
+    chunks = []
+    for i in range(length):
+        last = i == length - 1
+        frame = _frame(i)["codes"]["audio"]
+        flat = {"meta.owned_frame": True, "codes.audio": frame}
+        if not last and q3._defer_frame(manager, rid, flat):
+            continue
+        payload = {"codes": {"audio": frame}, "meta": {"owned_frame": True}}
+        chunk = q3.talker2code2wav_async_chunk(manager, payload, request, is_finished=last)
+        if chunk is not None:
+            chunks.append(
+                (
+                    chunk.codes.audio.reshape(_Q, -1)[0].tolist(),
+                    int(chunk.meta.left_context_size),
+                    bool(chunk.meta.finished),
+                )
+            )
+            manager.put_req_chunk[rid] += 1
+            manager.ramp_chunk_count[rid] += 1
+    assert chunks == _stream(_manager(), length)
+
+
+def test_compact_frames_leave_first_audio_and_ramps_to_chunk_builder():
+    flat = {"meta.owned_frame": True, "codes.audio": _frame(1)["codes"]["audio"]}
+    manager = _manager(talker_compact_frames=True, codec_chunk_ramp=_RAMP)
+    assert not q3._defer_frame(manager, "req", flat)
+    assert not q3._defer_frame(_manager(talker_compact_frames=True), "req", {**flat, "meta.first_audio": True})
+    assert not q3._defer_frame(_manager(), "req", flat)

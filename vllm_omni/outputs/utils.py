@@ -1,10 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Shared helpers for multimodal output handling."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import torch
+
+
+def audio_to_waveform(audio: Any) -> torch.Tensor:
+    """Flatten a waveform or its ordered chunks into a float32 tensor on CPU."""
+    chunks = audio if isinstance(audio, list) else [audio]
+    waveforms = [torch.as_tensor(chunk).float().cpu().reshape(-1) for chunk in chunks if chunk is not None]
+    if not waveforms:
+        raise ValueError("Audio list is empty or all elements are None.")
+    return torch.cat(waveforms) if len(waveforms) > 1 else waveforms[0]
+
+
+def extract_audio(multimodal_output: Mapping[str, Any]) -> torch.Tensor:
+    """Read a TTS waveform from model_outputs, falling back to the legacy audio key."""
+    audio = multimodal_output.get("model_outputs")
+    if audio is None:
+        audio = multimodal_output.get("audio")
+    if audio is None:
+        raise ValueError(f"No audio key in multimodal_output: {list(multimodal_output.keys())}")
+    return audio_to_waveform(audio)
 
 
 def _to_cpu(x: Any) -> Any:

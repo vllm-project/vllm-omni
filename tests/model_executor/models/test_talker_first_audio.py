@@ -5,27 +5,33 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm_omni.model_executor.models.qwen3_omni.first_frame_decoder import talker_first_audio_enabled
+from vllm_omni.model_executor.models.qwen3_omni.codec_config import (
+    FIRST_FRAME_DECODER_VERIFIED_KEY,
+    talker_first_audio_enabled,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 @pytest.mark.parametrize(
-    ("env", "extra", "async_chunk", "v2", "expected"),
+    ("env", "extra", "async_chunk", "expected"),
     [
-        (None, {}, True, True, False),
-        ("1", {}, True, True, False),
-        (None, {"talker_first_audio": True, "codec_chunk_ramp": [1, 2]}, True, True, True),
-        ("0", {"talker_first_audio": True, "codec_chunk_ramp": [1, 2]}, True, True, False),
-        (None, {"talker_first_audio": True, "codec_chunk_ramp": [4, 8]}, True, True, False),
-        (None, {"talker_first_audio": True, "initial_codec_chunk_frames": 1}, True, True, True),
-        (None, {"talker_first_audio": True, "initial_codec_chunk_frames": 4}, True, True, False),
-        (None, {"talker_first_audio": True, "codec_chunk_ramp": [1]}, True, True, False),
-        (None, {"talker_first_audio": True, "codec_chunk_ramp": [1, 2]}, False, True, False),
-        (None, {"talker_first_audio": True, "codec_chunk_ramp": [1, 2]}, True, False, False),
+        (None, {}, True, False),
+        ("1", {}, True, False),
+        (None, {"talker_first_audio": True, "codec_chunk_ramp": [1, 2]}, True, True),
+        ("1", {"talker_first_audio": True, "codec_chunk_ramp": [1, 2]}, True, True),
+        ("0", {"talker_first_audio": True, "codec_chunk_ramp": [1, 2]}, True, False),
+        (None, {"talker_first_audio": False, "codec_chunk_ramp": [1, 2]}, True, False),
+        (None, {"talker_first_audio": True, "codec_chunk_ramp": [4, 8]}, True, False),
+        (None, {"talker_first_audio": True, "initial_codec_chunk_frames": 1}, True, True),
+        (None, {"talker_first_audio": True, "initial_codec_chunk_frames": 4}, True, False),
+        (None, {"talker_first_audio": True, "codec_chunk_ramp": [1]}, True, False),
+        (None, {"talker_first_audio": True, "codec_chunk_ramp": [1, 2]}, False, False),
     ],
 )
-def test_talker_first_audio_default_and_conditions(monkeypatch, env, extra, async_chunk, v2, expected):
+def test_talker_first_audio_default_and_conditions(monkeypatch, env, extra, async_chunk, expected):
+    # The launcher's codec match marks the Talker spec it verified.
+    extra = {**extra, FIRST_FRAME_DECODER_VERIFIED_KEY: True}
     if env is None:
         monkeypatch.delenv("VLLM_OMNI_TALKER_FIRST_AUDIO", raising=False)
     else:
@@ -34,9 +40,7 @@ def test_talker_first_audio_default_and_conditions(monkeypatch, env, extra, asyn
 
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
     config = SimpleNamespace(
-        model_config=SimpleNamespace(
-            async_chunk=async_chunk, use_v2_model_runner=v2, stage_connector_config={"extra": extra}
-        ),
+        model_config=SimpleNamespace(async_chunk=async_chunk, stage_connector_config={"extra": extra}),
         device_config=SimpleNamespace(device="cuda"),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=1, pipeline_parallel_size=1, distributed_executor_backend=None
@@ -55,6 +59,9 @@ def test_talker_first_audio_default_and_conditions(monkeypatch, env, extra, asyn
             patch.setattr(getattr(config, section), field, value)
             assert not talker_first_audio_enabled(config)
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
+    assert not talker_first_audio_enabled(config)
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
+    del config.model_config.stage_connector_config["extra"][FIRST_FRAME_DECODER_VERIFIED_KEY]
     assert not talker_first_audio_enabled(config)
 
 

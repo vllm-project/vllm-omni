@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # Adopted from https://github.com/FunAudioLLM/CosyVoice/blob/main/cosyvoice/llm/llm.py
 from collections.abc import Callable
 
 import torch
 from torch import nn
 from vllm.config import VllmConfig
-from vllm.model_executor.models.qwen2 import Qwen2Model
+from vllm.model_executor.models.qwen3 import Qwen3Model, use_qwen2_attention
 
 
 class VLLMQwen2Encoder(torch.nn.Module):
-    """Qwen2 encoder using vLLM's Qwen2Model with external KV cache management.
+    """Qwen2 encoder using vLLM's Qwen3Model with external KV cache management.
 
     This replaces the HuggingFace Qwen2ForCausalLM with vLLM's optimized implementation
     that uses PagedAttention and external KV cache via ForwardContext.
@@ -18,10 +18,13 @@ class VLLMQwen2Encoder(torch.nn.Module):
 
     def __init__(self, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
-        self.model = Qwen2Model(vllm_config=vllm_config, prefix=prefix)
+        use_qwen2_attention(vllm_config.model_config.hf_config)
+        self.model = Qwen3Model(vllm_config=vllm_config, prefix=prefix)
         self.hidden_size = vllm_config.model_config.hf_config.hidden_size
 
-    def forward(self, inputs_embeds: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, inputs_embeds: torch.Tensor, positions: torch.Tensor
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Forward pass using vLLM's attention with external KV cache.
 
         Args:

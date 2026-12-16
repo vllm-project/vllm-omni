@@ -24,10 +24,13 @@ EOS = 151645
 
 
 class _Manager:
+    connector: SimpleNamespace | None = None
+
     def __init__(self) -> None:
         self.put_req_chunk: defaultdict[str, int] = defaultdict(int)
         self.request_payload: dict[str, dict] = {}
         self._pending_streaming_prefills: dict[str, dict] = {}
+        self.vllm_config = SimpleNamespace(weight_transfer_config=None, lora_config=None)
         self.config = SimpleNamespace(
             hf_config=SimpleNamespace(
                 im_start_token_id=151644,
@@ -132,6 +135,53 @@ def test_chunked_prefill_uses_sample_of_final_chunk_only():
     assert early == [11, 12] and chunks == 2
 
 
+@pytest.mark.parametrize("ids,tagged", [([12], True), ([11], False), ([], False), ([11, 12], False)])
+def test_plain_sample_cache_id_agrees_with_published_row(ids, tagged):
+    manager = _Manager()
+    manager.connector = SimpleNamespace(config={"extra": {"talker_text_projection_cache": True}})
+    manager.process(_output(PROMPT, sampled=_embed(11)), _request([11]))
+    request = _request([11, 12], history=False)
+    request.sampled_token_ids = ids
+    chunk = manager.process(_output([11], sampled=_embed(12)), request)
+    assert torch.equal(chunk.embed.decode, _embed(12))
+    assert (chunk.embed.decode_projection_keys is not None) == tagged
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("transfer", [None, {"backend": "nccl"}], ids=["stage-local", "weight-transfer"])
+def test_stage_zero_weight_update_changes_projection_for_same_token(transfer):
+    from vllm.model_executor.model_loader.reload.inplace import reload_weights
+
+    from tests.model_executor.models.qwen3_omni.test_qwen3_omni_talker_frames import _talker
+
+    manager = _Manager()
+    manager.connector = SimpleNamespace(config={"extra": {"talker_text_projection_cache": True}})
+    manager.vllm_config.weight_transfer_config = transfer
+    thinker = torch.nn.Embedding(16, HIDDEN)
+    talker = _talker()
+    talker.talker.text_projection = torch.nn.Linear(HIDDEN, 1, bias=False)
+    talker.talker.text_projection.weight.fill_(1)
+    talker._projected_text = {}
+    talker._text_cache_hits = talker._text_cache_misses = talker._text_cache_bytes = 0
+    talker._text_cache_max_bytes = 1024
+    manager.process(_output(PROMPT, sampled=_embed(11)), _request([11]))
+
+    config = SimpleNamespace(model_config=SimpleNamespace(quantization=None), load_config=None, lora_config=None)
+    for weight in (1.0, 1.0, 3.0):
+        reload_weights(config, thinker, [("weight", torch.full_like(thinker.weight, weight))], None, False)
+        request = _request([11, 12], history=False)
+        request.sampled_token_ids = [12]
+        embedding = thinker(torch.tensor([12]))
+        chunk = manager.process(_output([11], sampled=embedding), request)
+        payload = {
+            "embed": {"decode": chunk.embed.decode, "decode_projection_keys": chunk.embed.decode_projection_keys}
+        }
+        actual = talker._thinker_decode_to_talker_decode(payload, embedding.device, {})
+        torch.testing.assert_close(actual, talker.talker.text_projection(embedding))
+    assert talker._text_cache_hits == (1 if transfer is None else 0)
+    assert talker._text_cache_misses == (2 if transfer is None else 0)
+
+
 def test_terminal_first_token_keeps_captured_stream():
     manager = _Manager()
     assert manager.process(_output(PROMPT, sampled=_embed(EOS)), _request([EOS])) is None
@@ -207,6 +257,59 @@ def test_tool_call_as_the_first_token_forwards_no_speech(publish):
     # Prompt prefill goes out so chunk_id can advance. No generated token does.
     assert rows == []
     assert manager.request_payload["r"].get(q3._TOOL_SPEECH_CUT) is True
+
+
+@pytest.mark.parametrize("consumed", [False, True])
+@pytest.mark.parametrize("first_chunk", [False, True])
+@pytest.mark.parametrize("preface", [[], [11, 12]])
+def test_speculative_tool_span_keeps_only_spoken_rows(consumed, first_chunk, preface):
+    manager = _Manager()
+    if first_chunk:
+        assert manager.process(_output(PROMPT), _request([11])) is None
+    else:
+        manager.put_req_chunk["r"] = 1
+
+    span = preface + [TOOL_CALL_START_TOKEN_ID, 99]
+    history = ([] if first_chunk else [10]) + span + ([100] if consumed else [])
+    delta = span[1:] + [100] if consumed else span[int(first_chunk) :]
+    payload = {
+        "hidden_states": {"layers": {0: torch.cat([_embed(t) for t in span])}},
+        "ids": {"output": span},
+        "meta": {"decode_span": True, "consumed_input_span": consumed, "committed_token_count": len(span)},
+    }
+    output = q3.thinker2talker_async_chunk(manager, payload, _request(history), new_token_ids=delta)
+    assert manager.request_payload["r"].get(q3._TOOL_SPEECH_CUT) is True
+    if first_chunk:
+        assert output is not None
+        assert output.ids.all == PROMPT + preface[:1]
+        assert output.embed.prefill.shape[0] == len(PROMPT) + min(1, len(preface))
+        assert output.embed.decode.shape[0] == max(0, len(preface) - 1)
+        if preface:
+            assert torch.equal(output.embed.prefill[-1:], _embed(preface[0]))
+            assert torch.equal(output.embed.decode, _embed(preface[1]))
+        # The prompt's accept-hidden rows survive marking the speech cut.
+        assert output.hidden_states.output.shape[0] == len(PROMPT)
+    elif preface:
+        assert output.ids.output == preface
+        assert output.meta.committed_token_count == len(preface)
+        assert output.embed.decode_token_start == 1
+        assert output.embed.decode_token_end == 1 + len(preface)
+        assert torch.equal(output.embed.decode, torch.cat([_embed(t) for t in preface]))
+    else:
+        assert output is None
+
+    # Later chunks need not contain the marker: their JSON is still not speech.
+    following = {
+        "hidden_states": {"layers": {0: _embed(100)}},
+        "ids": {"output": [100]},
+        "meta": {"decode_span": True, "consumed_input_span": consumed, "committed_token_count": 1},
+    }
+    assert (
+        q3.thinker2talker_async_chunk(
+            manager, following, _request(history + [101]), is_finished=True, new_token_ids=[101]
+        )
+        is None
+    )
 
 
 def test_cleanup_lets_the_same_external_id_speak_again():

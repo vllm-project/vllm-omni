@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """ResnetBlock for the HunyuanImage3 autoencoder — NVIDIA CUDA + Triton implementation.
 
@@ -18,6 +18,7 @@ class ResnetBlock(nn.Module):
     def __init__(self, in_channels: int, out_channels: int):
         super().__init__()
         self.in_channels = in_channels
+        self.cudnn_benchmark = False
         out_channels = in_channels if out_channels is None else out_channels
         self.out_channels = out_channels
 
@@ -36,7 +37,7 @@ class ResnetBlock(nn.Module):
         # lowest-res mid, down/up-samplers, conv_in/out) whose activations are
         # negligible. A process-wide flag would instead silently change every
         # other model's conv behaviour in the same process.
-        with cudnn_settings(benchmark=True, deterministic=True):
+        with cudnn_settings(benchmark=self.cudnn_benchmark, deterministic=True):
             h = x
             h = fused_group_norm_silu(
                 h, self.norm1.weight, self.norm1.bias, num_groups=self.norm1.num_groups, eps=self.norm1.eps

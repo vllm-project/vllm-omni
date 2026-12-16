@@ -18,6 +18,8 @@ def startup_server(request, tmp_path, monkeypatch):
     monkeypatch.setattr(runtime, "cleanup_test_environment", lambda: None)
     proc = MagicMock(spec=runtime.subprocess.Popen)
     proc.poll.return_value = None
+    # Clock tests do not exercise stderr capture; omit the pipe.
+    proc.stderr = None
     monkeypatch.setattr(runtime.subprocess, "Popen", lambda *args, **kwargs: proc)
     if request.param == "server":
         # Exercise the wait-loop clock without reserving or inspecting real ports.
@@ -33,6 +35,7 @@ def startup_server(request, tmp_path, monkeypatch):
         server.stage_procs[stage_id] = proc
 
     monkeypatch.setattr(server, "_launch_stage", launch)
+    monkeypatch.setattr(server, "_wait_for_master", lambda deadline: runtime.time.sleep(10))
     return server
 
 
@@ -91,4 +94,7 @@ def test_startup_deadline_ignores_wall_clock_changes(
         with pytest.raises(RuntimeError, match=f"failed to start within {startup_timeout} seconds"):
             startup_server._start_server()
         assert first_probe_at is not None
-        assert elapsed - first_probe_at == startup_timeout
+        if isinstance(startup_server, runtime.OmniServerStageCli):
+            assert elapsed == startup_timeout
+        else:
+            assert elapsed - first_probe_at == startup_timeout

@@ -1,4 +1,7 @@
-"""NVML-based per-process GPU memory utilities.
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+"""Per-process GPU memory utilities (NVML, or KFD sysfs on ROCm).
 
 Shared across worker types (OmniGPUWorkerBase, DiffusionWorker, etc.)
 for process-scoped GPU memory accounting.
@@ -16,7 +19,11 @@ from vllm.third_party.pynvml import (
     nvmlShutdown,
 )
 
+from vllm_omni.platforms import current_omni_platform
+
 logger = init_logger(__name__)
+
+_KFD_PROC_DIR = "/sys/class/kfd/kfd/proc"
 
 
 def is_process_scoped_memory_available() -> bool:
@@ -67,7 +74,7 @@ def get_device_handle(device_id: str | int):
 
 
 def get_process_gpu_memory(local_rank: int) -> int | None:
-    """Get GPU memory used by current process via pynvml.
+    """Get GPU memory used by current process via pynvml, or KFD sysfs on ROCm.
 
     Supports CUDA_VISIBLE_DEVICES with integer indices, UUIDs, or MIG IDs.
 
@@ -85,6 +92,8 @@ def get_process_gpu_memory(local_rank: int) -> int | None:
     try:
         nvmlInit()
     except Exception as e:
+        if current_omni_platform.is_rocm():
+            return _get_process_gpu_memory_kfd(local_rank)
         logger.warning("NVML init failed, will use profiling fallback: %s", e)
         return None
 
@@ -120,5 +129,48 @@ def get_process_gpu_memory(local_rank: int) -> int | None:
     finally:
         try:
             nvmlShutdown()
+        except Exception:
+            pass
+
+
+def _get_process_gpu_memory_kfd(local_rank: int) -> int | None:
+    """ROCm counterpart of the NVML query: VRAM held by this process on ``local_rank``'s GPU.
+
+    amdsmi's process list omits the calling process, so read KFD's per-process
+    counter ``/sys/class/kfd/kfd/proc/<pid>/vram_<gpu_id>``. KFD names that
+    directory by the host PID; in a container with its own PID namespace it is
+    not found and this returns 0.
+    """
+    try:
+        import amdsmi
+        from vllm.platforms import current_platform
+
+        amdsmi.amdsmi_init()
+    except Exception as e:
+        logger.warning("amdsmi init failed, will use profiling fallback: %s", e)
+        return None
+
+    try:
+        handles = amdsmi.amdsmi_get_processor_handles()
+        physical_id = current_platform.device_id_to_physical_device_id(local_rank)
+        if physical_id >= len(handles):
+            raise RuntimeError(
+                f"Invalid GPU device {local_rank}. Only {len(handles)} GPU(s) available. "
+                f"Check HIP_VISIBLE_DEVICES/CUDA_VISIBLE_DEVICES or the deploy config `devices` setting."
+            )
+        gpu_id = amdsmi.amdsmi_get_gpu_kfd_info(handles[physical_id])["kfd_id"]
+        counter = os.path.join(_KFD_PROC_DIR, str(os.getpid()), f"vram_{gpu_id}")
+        if not os.path.exists(counter):
+            return 0
+        with open(counter) as f:
+            return int(f.read())
+    except RuntimeError:
+        raise
+    except Exception as e:
+        logger.warning("KFD memory query failed, will use profiling fallback: %s", e)
+        return None
+    finally:
+        try:
+            amdsmi.amdsmi_shut_down()
         except Exception:
             pass

@@ -24,7 +24,7 @@ from transformers.models.vibevoice_acoustic_tokenizer.modeling_vibevoice_acousti
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.models.interfaces import SupportsMultiModal
-from vllm.model_executor.models.qwen2 import Qwen2Model
+from vllm.model_executor.models.qwen3 import Qwen3Model, use_qwen2_attention
 from vllm.model_executor.models.utils import AutoWeightsLoader, maybe_prefix
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
@@ -112,7 +112,8 @@ class VibeVoiceModel(nn.Module):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model") -> None:
         super().__init__()
         self.config = config = vllm_config.model_config.hf_config
-        self.language_model = Qwen2Model(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "language_model"))
+        use_qwen2_attention(config.get_text_config())
+        self.language_model = Qwen3Model(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "language_model"))
         # All parameters are supplied by the checkpoint, not HF initialization.
         with no_init_weights():
             self.audio_tower = VibeVoiceAcousticTokenizerModel(config.audio_config)
@@ -237,7 +238,7 @@ class VibeVoiceForConditionalGeneration(nn.Module, SupportsMultiModal):
         self._kv_capacity_checked = False
         if not self.config.tie_word_embeddings:
             raise ValueError("VibeVoice requires the native checkpoint's tied embeddings.")
-        with self._mark_language_model(vllm_config, targets=Qwen2Model):
+        with self._mark_language_model(vllm_config, targets=Qwen3Model):
             self.model = VibeVoiceModel(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
         self.lm_head = self.model.language_model.embed_tokens
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
@@ -337,8 +338,9 @@ def _check_supported_config(vllm_config: VllmConfig) -> None:
     parallel = vllm_config.parallel_config
     unsupported = {
         "enforce_eager=False": not vllm_config.model_config.enforce_eager,
-        # The step loop relies on V1 runner sampling hooks; the negative pool is BF16.
-        "model runner V2": vllm_config.use_v2_model_runner,
+        "model runner V2 (VibeVoice requires V1 post-sampling hooks)": getattr(
+            vllm_config.model_config, "use_v2_model_runner", True
+        ),
         "a quantized KV cache": vllm_config.cache_config.cache_dtype not in ("auto", "bfloat16"),
         "async_scheduling": vllm_config.scheduler_config.async_scheduling,
         "enable_prefix_caching": vllm_config.cache_config.enable_prefix_caching,

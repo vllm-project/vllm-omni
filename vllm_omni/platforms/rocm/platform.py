@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from typing import TYPE_CHECKING
+
 import torch
+import torch.nn as nn
 from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.kernel import IrOpPriorityConfig
@@ -11,6 +14,9 @@ from vllm.platforms.rocm import RocmPlatform
 from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
 from vllm_omni.platforms.interface import OmniPlatform, OmniPlatformEnum
 from vllm_omni.platforms.rocm.patch import apply_patches
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
 
 logger = init_logger(__name__)
 
@@ -71,6 +77,23 @@ class RocmOmniPlatform(OmniPlatform, RocmPlatform):
         return is_flash_attn_installed()
 
     @classmethod
+    def apply_diffusion_model_patches(cls, model: nn.Module, od_config: "OmniDiffusionConfig") -> None:
+        from vllm_omni.platforms.rocm.patch.worker.patch_groupnorm import apply_aiter_groupnorm
+
+        apply_aiter_groupnorm(model, od_config.model_class_name)
+
+    @classmethod
+    def init_diffusion_worker_vllm_config(cls, vllm_config: VllmConfig) -> None:
+        import os
+
+        # MIOpen's ConvAsmImplicitGemmGTCDynamicFwdXdlopsNHWC solver returns
+        # different bf16 conv outputs for identical inputs, so the same seeded
+        # SDXL request produces different images on MI300. Disable only this
+        # solver before the worker runs its first conv; an explicit user
+        # setting wins.
+        os.environ.setdefault("MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_FWD_GTC_XDLOPS_NHWC", "0")
+
+    @classmethod
     def get_diffusion_attn_backend_cls(
         cls,
         selected_backend: str | None,
@@ -91,14 +114,15 @@ class RocmOmniPlatform(OmniPlatform, RocmPlatform):
             Fully qualified class path of the selected backend.
         """
         from vllm._aiter_ops import is_aiter_found_and_supported
+        from vllm.platforms.rocm import on_gfx1250
 
         # Check if aiter is available for Flash Attention support
-        # aiter currently only is supported on gfx942 and gfx950
+        # aiter currently only is supported on gfx942, gfx950 and gfx1250
         # https://github.com/vllm-project/vllm/blob/main/vllm/_aiter_ops.py
         compute_capability = torch.cuda.get_device_capability()
         major, minor = compute_capability
         capability = major * 10 + minor
-        aiter_supported = is_aiter_found_and_supported() and 90 < capability < 100
+        aiter_supported = is_aiter_found_and_supported() and (90 < capability < 100 or on_gfx1250())
 
         if selected_backend is not None:
             backend_upper = selected_backend.upper()
@@ -114,7 +138,7 @@ class RocmOmniPlatform(OmniPlatform, RocmPlatform):
             if backend_upper == "FLASH_ATTN" and not aiter_supported:
                 logger.warning(
                     "Flash Attention requires `aiter` library which is only supported "
-                    "on gfx942 and gfx950. Falling back to TORCH_SDPA backend."
+                    "on gfx942, gfx950 and gfx1250. Falling back to TORCH_SDPA backend."
                 )
                 logger.debug("Defaulting to diffusion attention backend SDPA")
                 return DiffusionAttentionBackendEnum.TORCH_SDPA.get_path()
@@ -208,6 +232,7 @@ class RocmOmniPlatform(OmniPlatform, RocmPlatform):
         Preserves omni-specific is_custom_op_enabled('rms_norm') check.
         """
         from vllm.config.compilation import CompilationMode
+        from vllm.platforms.rocm import on_gfx90a
 
         # TODO(luka/TJ) use aiter, vllm_c, native by default on ROCm
         cc = vllm_config.compilation_config
@@ -218,10 +243,32 @@ class RocmOmniPlatform(OmniPlatform, RocmPlatform):
         # Necessary on ROCm because it's common that users
         # enable rms_norm to use the aiter kernel.
         # TODO(luka/TJ) remove env vars completely
-        if cc.is_custom_op_enabled("rms_norm") and envs.VLLM_ROCM_USE_AITER and envs.VLLM_ROCM_USE_AITER_RMSNORM:
+        # AITER rmsnorm is not built for gfx90a and segfaults (upstream 2622ee21aa).
+        # Keep the Omni custom-op gate; do not switch to cudagraph_mode / on_rdna4.
+        if (
+            cc.is_custom_op_enabled("rms_norm")
+            and envs.VLLM_ROCM_USE_AITER
+            and envs.VLLM_ROCM_USE_AITER_RMSNORM
+            and not on_gfx90a()
+        ):
             rms_norm = ["aiter"] + default
         else:
             rms_norm = default
+
+        # Ported from upstream #58838 ([vLLM IR][RoPE] CUDA + ROCm/AITER): the
+        # aiter prepend must stay nested inside the `uses_rope_kernel()` gate.
+        from vllm._aiter_ops import rocm_aiter_ops
+
+        rotary_embedding_query_only = default
+        rotary_embedding = default
+        if cc.uses_rope_kernel():
+            rotary_embedding_query_only = [
+                "vllm_c",
+                *(p for p in default if p != "vllm_c"),
+            ]
+            rotary_embedding = rotary_embedding_query_only
+            if rocm_aiter_ops.is_triton_rotary_embed_enabled():
+                rotary_embedding = ["aiter", *rotary_embedding]
 
         # Mirrors upstream RocmPlatform defaults: `gelu_and_mul_sparse` has no
         # ROCm-specific provider, so it must not fall back to `default` (which
@@ -231,4 +278,6 @@ class RocmOmniPlatform(OmniPlatform, RocmPlatform):
             rms_norm=rms_norm,
             fused_add_rms_norm=rms_norm,
             gelu_and_mul_sparse=["native"],
+            rotary_embedding=rotary_embedding,
+            rotary_embedding_query_only=rotary_embedding_query_only,
         )

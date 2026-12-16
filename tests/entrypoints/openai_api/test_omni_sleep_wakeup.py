@@ -258,6 +258,16 @@ def test_wakeup_route_propagates_not_implemented_error(sleep_capable_engine, moc
     assert app.state.sleeping_stages == {0}
 
 
+@pytest.mark.parametrize("operation", ["sleep", "wakeup"])
+def test_manual_lifecycle_conflicts_with_auto_before_skipping(operation, sleep_capable_engine):
+    app = _make_app(sleep_capable_engine)
+    sleep_capable_engine._idle_timeout_s = 300
+    response = TestClient(app).post(f"/v1/omni/{operation}", json={"stage_ids": [0], "level": 1})
+    assert response.status_code == 409
+    sleep_capable_engine.sleep.assert_not_awaited()
+    sleep_capable_engine.wake_up.assert_not_awaited()
+
+
 def test_wakeup_removes_only_requested_stages(sleep_capable_engine):
     app = _make_app(sleep_capable_engine)
     app.state.sleeping_stages = {0, 1, 2}
@@ -294,6 +304,7 @@ def pure_diffusion_engine(mocker):
     engine.sleep = mocker.AsyncMock(return_value=[FakeAck(stage_id=0)])
     engine.wake_up = mocker.AsyncMock(return_value=[FakeAck(stage_id=0)])
     engine.is_sleeping = mocker.AsyncMock(return_value=True)
+    engine.get_supported_tasks = mocker.AsyncMock(return_value=("generate",))
     # Remove attributes that would make _get_vllm_config return a config
     del engine.get_vllm_config
     del engine.vllm_config

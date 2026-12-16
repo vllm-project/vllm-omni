@@ -116,6 +116,7 @@ def test_graph_safe_text_encode_reuses_text_model_forward_after_dtype_cast(monke
 
     model = MiniMaxH3Qwen3VLTextModel.__new__(MiniMaxH3Qwen3VLTextModel)
     torch.nn.Module.__init__(model)
+    model.block_offloader = None
     model.embed_tokens = MiniMaxH3Qwen3VLVocabParallelEmbedding(_Group(), 8, 16, torch.float32)
     model.embed_tokens.weight.data.copy_(torch.arange(128).reshape(8, 16) / 128)
     model.rotary_emb = MiniMaxH3Qwen3VLTextRotaryEmbedding(

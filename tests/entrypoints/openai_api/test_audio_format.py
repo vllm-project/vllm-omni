@@ -58,8 +58,18 @@ class TestCreateAudio:
     def audio_tensor(self):
         return np.sin(np.linspace(0, 2 * np.pi, 24000)).astype(np.float32)
 
-    @pytest.mark.parametrize("fmt", ["wav", "mp3", "flac", "opus", "pcm"])
-    def test_create_audio_supported_formats(self, mixin, audio_tensor, fmt):
+    @pytest.mark.parametrize(
+        ("fmt", "media_type", "magic_prefix", "forbidden_prefix"),
+        [
+            ("wav", "audio/wav", b"RIFF", None),
+            ("mp3", "audio/mpeg", None, b"RIFF"),
+            ("flac", "audio/flac", b"fLaC", None),
+            ("opus", None, None, None),
+            ("pcm", None, None, None),
+        ],
+        ids=["wav", "mp3", "flac", "opus", "pcm"],
+    )
+    def test_create_audio_supported_formats(self, mixin, audio_tensor, fmt, media_type, magic_prefix, forbidden_prefix):
         audio_obj = CreateAudio(
             audio_tensor=audio_tensor,
             sample_rate=24000,
@@ -77,41 +87,12 @@ class TestCreateAudio:
             "channels": 1,
         }
 
-    def test_wav_magic_bytes(self, mixin, audio_tensor):
-        audio_obj = CreateAudio(
-            audio_tensor=audio_tensor,
-            sample_rate=24000,
-            response_format="wav",
-            speed=1.0,
-            base64_encode=False,
-        )
-        response = mixin.create_audio(audio_obj)
-        assert response.audio_data[:4] == b"RIFF"
-        assert response.media_type == "audio/wav"
-
-    def test_mp3_encoding(self, mixin, audio_tensor):
-        audio_obj = CreateAudio(
-            audio_tensor=audio_tensor,
-            sample_rate=24000,
-            response_format="mp3",
-            speed=1.0,
-            base64_encode=False,
-        )
-        response = mixin.create_audio(audio_obj)
-        assert response.media_type == "audio/mpeg"
-        assert response.audio_data[:4] != b"RIFF"
-
-    def test_flac_magic_bytes(self, mixin, audio_tensor):
-        audio_obj = CreateAudio(
-            audio_tensor=audio_tensor,
-            sample_rate=24000,
-            response_format="flac",
-            speed=1.0,
-            base64_encode=False,
-        )
-        response = mixin.create_audio(audio_obj)
-        assert response.audio_data[:4] == b"fLaC"
-        assert response.media_type == "audio/flac"
+        if media_type is not None:
+            assert response.media_type == media_type
+        if magic_prefix is not None:
+            assert response.audio_data.startswith(magic_prefix)
+        if forbidden_prefix is not None:
+            assert not response.audio_data.startswith(forbidden_prefix)
 
     def test_unsupported_format_falls_back_to_default(self, mixin, audio_tensor):
         audio_obj = CreateAudio(
@@ -195,6 +176,17 @@ class TestStreamingAudioResampler:
 
         reference = torchaudio.functional.resample(torch.from_numpy(waveform), 24000, 8000).numpy()
         np.testing.assert_allclose(actual[100:-100], reference[100:-100], atol=2e-3, rtol=1e-3)
+
+    def test_integer_downsampling_with_single_sample_chunks_after_reset(self):
+        waveform = np.random.default_rng(0).standard_normal(257).astype(np.float32)
+        expected = self._resample(waveform)
+        resampler = StreamingAudioResampler(24000, 8000)
+        resampler.process(waveform[:19], final=True)
+        resampler.reset()
+
+        pieces = [resampler.process(chunk) for chunk in np.split(waveform, waveform.size)]
+        pieces.append(resampler.process(np.empty(0), final=True))
+        np.testing.assert_array_equal(np.concatenate(pieces), expected)
 
     def test_preserves_passband_signal(self):
         samples = np.arange(24000, dtype=np.float32)
@@ -389,3 +381,15 @@ def test_float32_pcm_path_matches_soundfile_across_scales():
             assert _float32_to_pcm16_bytes(audio) == reference(audio)
     stereo = rng.uniform(-1.1, 1.1, (2, 4096)).astype(np.float32).T  # non-contiguous view
     assert _float32_to_pcm16_bytes(stereo) == reference(stereo)
+
+
+@pytest.mark.parametrize("encoded", [False, True])
+def test_streamed_mono_wav_is_byte_identical_to_soundfile(encoded):
+    values = np.r_[np.linspace(-1.2, 1.2, 1024), np.nan, -np.inf, np.inf].astype(np.float32)
+    expected = BytesIO()
+    soundfile.write(expected, values, 24000, format="WAV")
+    response = AudioMixin().create_audio(
+        CreateAudio(audio_tensor=values, sample_rate=24000, response_format="wav", speed=1.0, base64_encode=encoded)
+    )
+    actual = base64.b64decode(response.audio_data) if encoded else response.audio_data
+    assert actual == expected.getvalue()

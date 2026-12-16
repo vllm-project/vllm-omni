@@ -1,15 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
+from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItems, PlaceholderRange
 
-from vllm_omni.model_executor.models.common.nucleus_ras_sampling import ras_sample_one
+from vllm_omni.model_executor.models.common.nucleus_ras_sampling import nucleus_sample_one, ras_sample_one
 from vllm_omni.model_executor.models.glm_tts import glm_tts as glm_tts_module
-from vllm_omni.model_executor.models.glm_tts.glm_tts import GLMTTSForConditionalGeneration
+from vllm_omni.model_executor.models.glm_tts.glm_tts import (
+    _GLM_TTS_CONDITIONING_KEYS,
+    _GLM_TTS_VOICE_CLONE_KEYS,
+    GLMTTSForConditionalGeneration,
+    GLMTTSMultiModalProcessor,
+    _glm_tts_allowed_token_ids,
+    _glm_tts_missing_conditioning_error,
+    _glm_tts_mrv2_cutoffs,
+    _glm_tts_mrv2_ras_supported,
+    _glm_tts_mrv2_sample,
+    _glm_tts_repeated_rows,
+)
 from vllm_omni.model_executor.models.glm_tts.text_frontend import GLMTTSTextFrontend
+from vllm_omni.utils.mm_outputs import to_payload_element
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -26,6 +40,164 @@ def test_glm_tts_ras_fallback_matches_official_random_resample() -> None:
     )
 
     assert sampled == 0
+
+
+def test_glm_tts_nucleus_normalizes_before_top_k(mocker) -> None:
+    sample = mocker.patch(
+        "vllm_omni.model_executor.models.common.nucleus_ras_sampling.multinomial_sample",
+        return_value=torch.tensor(0),
+    )
+    scores = torch.log(torch.tensor([0.4, 0.3, 0.2, 0.1]))
+
+    assert nucleus_sample_one(scores, top_p=0.8, top_k=2) == 0
+    assert sample.call_args.args[0].tolist() == pytest.approx([0.4, 0.3])
+
+
+def test_glm_tts_mrv2_allowed_vocabulary_is_audio_plus_eoa() -> None:
+    assert _glm_tts_allowed_token_ids(10, 12, 5, device=torch.device("cpu")).tolist() == [10, 11, 12, 5]
+    assert _glm_tts_allowed_token_ids(10, 12, 11, device=torch.device("cpu")).tolist() == [10, 11, 12]
+
+
+def test_glm_tts_mrv2_ras_excludes_prompt_history() -> None:
+    history = torch.tensor([[7, 7, 7], [7, 7, 7]])
+    sampled = torch.tensor([7, 7])
+    # Row 0 has only one generated occurrence; its two prompt occurrences do
+    # not count. Row 1 has three generated occurrences and is rejected.
+    output_mask = torch.tensor([[False, False, True], [True, True, True]])
+    rejected = _glm_tts_repeated_rows(
+        history,
+        sampled,
+        output_mask,
+        torch.ones(2),
+        win_size=3,
+        tau_r=0.5,
+        eps=1e-5,
+    )
+    assert rejected.tolist() == [False, True]
+
+
+def test_glm_tts_mrv2_ras_falls_back_for_logprobs_and_explicit_penalties(mocker) -> None:
+    sampler = mocker.Mock()
+    sampler.return_sampling_mask = False
+    sampler.penalties_state.frequency_penalty.np = np.zeros(2, dtype=np.float32)
+    sampler.penalties_state.presence_penalty.np = np.zeros(2, dtype=np.float32)
+    sampler.logits_processors = []
+    rows = np.array([0, 1])
+
+    assert _glm_tts_mrv2_ras_supported(sampler, rows, return_logprobs=False)
+    assert not _glm_tts_mrv2_ras_supported(sampler, rows, return_logprobs=True)
+    sampler.penalties_state.frequency_penalty.np[1] = 0.5
+    assert not _glm_tts_mrv2_ras_supported(sampler, rows, return_logprobs=False)
+
+
+def test_glm_tts_mrv2_cutoffs_are_batch_composition_independent(mocker) -> None:
+    states = mocker.Mock()
+    states.vocab_size = 100
+    states.top_k.gpu = torch.full((2,), 100, dtype=torch.int32)
+    states.top_p.gpu = torch.ones(2)
+    states.get_top_k_top_p.side_effect = [
+        (None, None, False),
+        (
+            torch.tensor([100, 2], dtype=torch.int32),
+            torch.tensor([1.0, 0.9]),
+            False,
+        ),
+    ]
+
+    alone = _glm_tts_mrv2_cutoffs(
+        states,
+        torch.tensor([0]),
+        np.array([0]),
+        4,
+        default_top_p=0.8,
+        default_top_k=3,
+    )
+    co_batched = _glm_tts_mrv2_cutoffs(
+        states,
+        torch.tensor([0, 1]),
+        np.array([0, 1]),
+        4,
+        default_top_p=0.8,
+        default_top_k=3,
+    )
+
+    assert alone[0].tolist() == [3]
+    assert alone[1].tolist() == pytest.approx([0.8])
+    assert co_batched[0].tolist() == [3, 2]
+    assert co_batched[1].tolist() == pytest.approx([0.8, 0.9])
+
+
+def test_glm_tts_mrv2_ras_uses_generated_history_and_official_nucleus_order(mocker) -> None:
+    sampler = mocker.Mock()
+    sampler.return_sampling_mask = False
+    sampler.penalties_state.frequency_penalty.np = np.zeros(1, dtype=np.float32)
+    sampler.penalties_state.presence_penalty.np = np.zeros(1, dtype=np.float32)
+    sampler.logits_processors = []
+    sampler.logit_bias_state = None
+    sampler.sampling_states.temperature.gpu = torch.tensor([1.0])
+    sampler.sampling_states.seeds.gpu = torch.tensor([123], dtype=torch.long)
+    sampler.sampling_states.vocab_size = 16
+    sampler.sampling_states.top_k.gpu = torch.tensor([2], dtype=torch.int32)
+    sampler.sampling_states.top_p.gpu = torch.tensor([0.3])
+    sampler.sampling_states.get_top_k_top_p.return_value = (
+        torch.tensor([2], dtype=torch.int32),
+        torch.tensor([0.3]),
+        None,
+    )
+    sampler.req_states.total_len.gpu = torch.tensor([3])
+    sampler.req_states.prompt_len.gpu = torch.tensor([2])
+    sampler.req_states.all_token_ids.gpu = torch.tensor([[10, 10, 10]])
+    gumbel_sample = mocker.patch(
+        "vllm.v1.worker.gpu.sample.gumbel.gumbel_sample",
+        side_effect=[torch.tensor([0]), torch.tensor([1])],
+    )
+    fallback_sample = mocker.Mock()
+
+    sampled, _ = _glm_tts_mrv2_sample(
+        sampler,
+        torch.zeros(1, 16),
+        torch.tensor([0]),
+        torch.tensor([0]),
+        np.array([0]),
+        torch.tensor([3]),
+        torch.tensor([10]),
+        torch.tensor([0]),
+        fallback_sample=fallback_sample,
+        ats=10,
+        ate=12,
+        eoa=5,
+        default_top_p=0.8,
+        default_top_k=25,
+        win_size=3,
+        tau_r=0.5,
+        eps=1e-5,
+    )
+
+    assert sampled.tolist() == [10]
+    fallback_sample.assert_not_called()
+    nucleus = gumbel_sample.call_args_list[0].args[0]
+    assert torch.isfinite(nucleus).sum().item() == 2
+
+
+def test_glm_tts_registers_mrv2_ras_sampler(mocker) -> None:
+    model = object.__new__(GLMTTSForConditionalGeneration)
+    model.model_stage = "glm_tts"
+    model._ats = 10
+    model._ate = 12
+    model._eoa = 5
+    model._ras_top_p = 0.8
+    model._ras_top_k = 25
+    model._ras_win_size = 10
+    model._ras_tau_r = 0.1
+    sampler = mocker.Mock()
+    sampler.sample = mocker.Mock()
+    original_sample = sampler.sample
+
+    registered = model.mrv2_custom_sampler(sampler)
+
+    assert registered == (sampler, None)
+    assert sampler.sample is not original_sample
+    assert isinstance(sampler.sample, type(model.mrv2_custom_sampler))
 
 
 def test_glm_tts_text_frontend_applies_official_symbol_replacements() -> None:
@@ -282,15 +454,19 @@ def test_glm_tts_embed_multimodal_treats_scalar_tensor_list_as_one_item() -> Non
     assert out[0].squeeze(-1).tolist() == [1001.0, 1002.0]
 
 
-def test_glm_tts_preprocess_treats_one_token_text_tail_as_prefill() -> None:
+@pytest.fixture
+def glm_tts_model() -> GLMTTSForConditionalGeneration:
     model = object.__new__(GLMTTSForConditionalGeneration)
     model._pad = 0
     model._ats = 1000
     model._ate = 2000
     model._eoa = 3000
     model._model_dtype = lambda: torch.float32
+    return model
 
-    input_ids, input_embeds, info = model.preprocess(
+
+def test_glm_tts_preprocess_treats_one_token_text_tail_as_prefill(glm_tts_model) -> None:
+    input_ids, input_embeds, info = glm_tts_model.preprocess(
         torch.tensor([123]),
         torch.tensor([[1.0, 2.0]]),
         glm_tts_mm_prefill_done=True,
@@ -302,16 +478,10 @@ def test_glm_tts_preprocess_treats_one_token_text_tail_as_prefill() -> None:
     assert info["speech_tokens"].tolist() == [[-1]]
 
 
-def test_glm_tts_preprocess_initializes_generation_bounds_before_sampling() -> None:
-    model = object.__new__(GLMTTSForConditionalGeneration)
-    model._pad = 0
-    model._ats = 1000
-    model._ate = 2000
-    model._eoa = 3000
-    model._model_dtype = lambda: torch.float32
-    model.config = SimpleNamespace(min_token_text_ratio=2.0, max_token_text_ratio=20.0)
+def test_glm_tts_preprocess_initializes_generation_bounds_before_sampling(glm_tts_model) -> None:
+    glm_tts_model.config = SimpleNamespace(min_token_text_ratio=2.0, max_token_text_ratio=20.0)
 
-    _, _, info = model.preprocess(
+    _, _, info = glm_tts_model.preprocess(
         torch.tensor([11, 12]),
         torch.tensor([[1.0], [2.0]]),
         glm_tts_text_token_len=[torch.tensor([27])],
@@ -322,17 +492,162 @@ def test_glm_tts_preprocess_initializes_generation_bounds_before_sampling() -> N
 
 def test_glm_tts_make_omni_output_emits_prompt_speech_len_once() -> None:
     model = object.__new__(GLMTTSForConditionalGeneration)
+    row = {
+        "prompt_speech_token_len": torch.tensor([9]),
+        "glm_tts_text_token_len": torch.tensor([5]),
+    }
 
-    out = model.make_omni_output(
-        torch.randn(2, 4),
-        model_intermediate_buffer=[{}],
-        prompt_speech_token_len=[torch.tensor([9])],
-        glm_tts_text_token_len=[torch.tensor([5])],
-    )
+    out = model.make_omni_output(torch.randn(2, 4), model_intermediate_buffer=[row])
 
     assert out.multimodal_outputs is not None
     assert out.multimodal_outputs["prompt_speech_token_len"][0].item() == 9
     assert out.multimodal_outputs["glm_tts_text_token_len"][0].item() == 5
+
+    row.update(prompt_speech_token=torch.tensor([1, 2]), prompt_feat=torch.ones(3, 4), embedding=torch.ones(4))
+    later = model.make_omni_output(torch.randn(1, 4), model_intermediate_buffer=[row])
+    assert set(later.multimodal_outputs) == set(_GLM_TTS_CONDITIONING_KEYS)
+    for key in _GLM_TTS_CONDITIONING_KEYS:
+        torch.testing.assert_close(later.multimodal_outputs[key][0], row[key])
+    repeated = model.make_omni_output(torch.randn(1, 4), model_intermediate_buffer=[row])
+    assert not repeated.multimodal_outputs
+
+
+def _audio_mm_feature(**hf_inputs: object) -> MultiModalFeatureSpec:
+    processor = object.__new__(GLMTTSMultiModalProcessor)
+    fields = processor._get_mm_fields_config(hf_inputs, {})
+    item = MultiModalKwargsItems.from_hf_inputs(hf_inputs, fields)["audio"][0] if fields else None
+    return MultiModalFeatureSpec(
+        modality="audio", data=item, identifier="ref", mm_position=PlaceholderRange(offset=0, length=1)
+    )
+
+
+def test_glm_tts_preprocess_copies_mm_voice_clone_conditioning(glm_tts_model) -> None:
+    feature = _audio_mm_feature(
+        prompt_speech_token=torch.tensor([[1, 2, 3]]),
+        prompt_speech_token_len=[torch.tensor([3])],
+        glm_tts_prompt_text_token_len=[torch.tensor([5])],
+        prompt_feat=torch.zeros(1, 6, 8),
+        embedding=torch.zeros(1, 192),
+        glm_tts_text_token_len=[torch.tensor([7])],
+    )
+
+    _, _, info = glm_tts_model.preprocess(
+        torch.tensor([11, 12]),
+        torch.tensor([[1.0], [2.0]]),
+        mm_features=[feature],
+    )
+
+    assert info["prompt_speech_token"].tolist() == [1, 2, 3]
+    assert info["prompt_feat"].shape == (6, 8)
+    assert info["embedding"].shape == (192,)
+    assert int(info["prompt_speech_token_len"].reshape(-1)[0]) == 3
+    assert int(info["glm_tts_text_token_len"].reshape(-1)[0]) == 7
+
+
+def test_glm_tts_preprocess_reports_audio_without_conditioning(glm_tts_model) -> None:
+    stripped = _audio_mm_feature()
+    _, _, info = glm_tts_model.preprocess(
+        torch.tensor([11, 12]),
+        torch.tensor([[1.0], [2.0]]),
+        mm_features=[stripped],
+    )
+
+    assert info["request_error"] == _glm_tts_missing_conditioning_error(list(_GLM_TTS_CONDITIONING_KEYS))
+    assert "prompt_speech_token" not in info
+
+
+def test_glm_tts_preprocess_reports_length_only_audio_feature(glm_tts_model) -> None:
+    feature = _audio_mm_feature(
+        prompt_speech_token_len=[torch.tensor([3])],
+        glm_tts_text_token_len=[torch.tensor([7])],
+    )
+    _, _, info = glm_tts_model.preprocess(
+        torch.tensor([11, 12]),
+        torch.tensor([[1.0], [2.0]]),
+        mm_features=[feature],
+    )
+
+    assert info["request_error"] == _glm_tts_missing_conditioning_error(list(_GLM_TTS_CONDITIONING_KEYS))
+    for key in ("prompt_speech_token", "prompt_feat", "embedding"):
+        assert key not in info
+
+
+def test_glm_tts_preprocess_reports_partial_conditioning(glm_tts_model) -> None:
+    feature = _audio_mm_feature(prompt_speech_token=torch.tensor([[1, 2, 3]]))
+    _, _, info = glm_tts_model.preprocess(
+        torch.tensor([11, 12]),
+        torch.tensor([[1.0], [2.0]]),
+        mm_features=[feature],
+    )
+
+    assert info["request_error"] == _glm_tts_missing_conditioning_error(["prompt_feat", "embedding"])
+
+    _, _, buffered = glm_tts_model.preprocess(
+        torch.tensor([13, 14]),
+        torch.tensor([[1.0], [2.0]]),
+        mm_features=[_audio_mm_feature()],
+        prompt_speech_token=torch.tensor([1, 2, 3]),
+    )
+    assert buffered["request_error"] == _glm_tts_missing_conditioning_error(["prompt_feat", "embedding"])
+
+
+def test_glm_tts_preprocess_keeps_conditioning_on_later_prefill_spans(glm_tts_model) -> None:
+    _, _, info = glm_tts_model.preprocess(
+        torch.tensor([13, 14]),
+        torch.tensor([[1.0], [2.0]]),
+        mm_features=[_audio_mm_feature()],
+        prompt_speech_token=torch.tensor([1, 2, 3]),
+        prompt_feat=torch.zeros(2, 4),
+        embedding=torch.zeros(4),
+    )
+
+    assert "request_error" not in info
+    assert "prompt_speech_token" not in info
+
+    _, _, length_only = glm_tts_model.preprocess(
+        torch.tensor([13, 14]),
+        torch.tensor([[1.0], [2.0]]),
+        mm_features=[_audio_mm_feature(prompt_speech_token_len=[torch.tensor([3])])],
+        prompt_speech_token=torch.tensor([1, 2, 3]),
+        prompt_feat=torch.zeros(2, 4),
+        embedding=torch.zeros(4),
+    )
+    assert "request_error" not in length_only
+
+
+def test_glm_tts_preprocess_ignores_text_only_mm_features(glm_tts_model) -> None:
+    _, _, info = glm_tts_model.preprocess(
+        torch.tensor([11, 12]),
+        torch.tensor([[1.0], [2.0]]),
+        mm_features=[
+            MultiModalFeatureSpec(
+                modality="image", data=None, identifier="img", mm_position=PlaceholderRange(offset=0, length=1)
+            )
+        ],
+    )
+
+    assert "prompt_speech_token" not in info
+    assert "request_error" not in info
+
+
+def test_glm_tts_conditioning_rows_split_per_request_payload_once() -> None:
+    model = object.__new__(GLMTTSForConditionalGeneration)
+    rows = [
+        {"prompt_speech_token": torch.tensor([1, 2]), "embedding": torch.zeros(4)},
+        {"prompt_speech_token": torch.tensor([3]), "embedding": torch.ones(4)},
+    ]
+
+    out = model.make_omni_output(torch.randn(3, 4), model_intermediate_buffer=rows)
+    extras = out.multimodal_outputs
+    assert extras is not None
+    assert [tokens.tolist() for tokens in extras["prompt_speech_token"]] == [[1, 2], [3]]
+    assert [bool(embedding[0]) for embedding in extras["embedding"]] == [False, True]
+    for idx in range(2):
+        for key in ("prompt_speech_token", "embedding"):
+            torch.testing.assert_close(to_payload_element(extras[key], idx, 0, 1), rows[idx][key])
+
+    repeated = model.make_omni_output(torch.randn(3, 4), model_intermediate_buffer=rows)
+    assert "prompt_speech_token" not in (repeated.multimodal_outputs or {})
 
 
 def test_glm_tts_postprocess_caches_prompt_speech_token_len() -> None:
@@ -349,3 +664,49 @@ def test_glm_tts_postprocess_caches_prompt_speech_token_len() -> None:
 
     assert update["prompt_speech_token_len"].item() == 13
     assert update["glm_tts_text_token_len"].item() == 6
+
+
+@pytest.mark.parametrize("empty_row", [None, 0, 1])
+def test_glm_tts_postprocess_preserves_each_conditioning_row(glm_tts_model, empty_row) -> None:
+    rows = [
+        {key: torch.tensor([index]) for key in _GLM_TTS_VOICE_CLONE_KEYS} if index != empty_row else {}
+        for index in range(2)
+    ]
+    hidden = torch.randn(2, 4)
+    outputs = glm_tts_model.make_omni_output(hidden, model_intermediate_buffer=rows).multimodal_outputs
+
+    for index in range(2):
+        update = glm_tts_model.postprocess(hidden[index : index + 1], multimodal_outputs=outputs, _omni_batch_row=index)
+        torch.testing.assert_close(update.pop("last_hidden")["last"], hidden[index])
+        if index == empty_row:
+            assert update == {}
+        else:
+            assert update.pop("_voice_clone_emitted_keys") == frozenset(_GLM_TTS_VOICE_CLONE_KEYS)
+            for key in _GLM_TTS_VOICE_CLONE_KEYS:
+                torch.testing.assert_close(update[key], rows[index][key])
+
+
+def test_glm_tts_postprocess_skips_missing_feedback_before_late_tensor(glm_tts_model) -> None:
+    hidden = torch.randn(1, 4)
+    row = glm_tts_model.postprocess(
+        hidden,
+        multimodal_outputs={"prompt_feat": [torch.ones(2, 4), None], "prompt_speech_token_len": [2, 3]},
+        _omni_batch_row=1,
+        _voice_clone_emitted_keys=frozenset({"embedding"}),
+    )
+    assert row["prompt_speech_token_len"] == 3
+    assert "prompt_feat" not in row
+    assert row["_voice_clone_emitted_keys"] == {"embedding", "prompt_speech_token_len"}
+    row["prompt_feat"] = torch.zeros(3, 4)
+    later = glm_tts_model.make_omni_output(hidden, model_intermediate_buffer=[row])
+    torch.testing.assert_close(later.multimodal_outputs["prompt_feat"][0], row["prompt_feat"])
+
+
+def test_glm_tts_postprocess_does_not_guess_a_batch_row(glm_tts_model) -> None:
+    update = glm_tts_model.postprocess(
+        torch.ones(1, 4),
+        multimodal_outputs={"embedding": [torch.zeros(4), torch.ones(4)], "prompt_speech_token_len": 3},
+    )
+    assert "embedding" not in update
+    assert update["prompt_speech_token_len"] == 3
+    assert update["_voice_clone_emitted_keys"] == {"prompt_speech_token_len"}

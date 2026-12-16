@@ -10,10 +10,9 @@ async_chunk: false
 stages:
   # Stage 0: AR Model (GlmImageForConditionalGeneration)
   # Generates prior_token_ids for conditioning the diffusion process.
-  # max_tokens is set to the theoretical maximum (2048x2048 t2i ≈ 4353
-  # tokens). The AR model stops naturally at EOS (16385) well before
-  # this ceiling at lower resolutions. Do NOT override max_tokens per
-  # request — the actual resolution is communicated via target_h/w.
+  # max_tokens is the theoretical maximum (2048x2048 t2i ≈ 4353
+  # tokens) and covers paths without a per-request budget. The serving
+  # path caps generation at the requested grid's token budget.
   - stage_id: 0
     max_num_seqs: 1
     gpu_memory_utilization: 0.6
@@ -41,7 +40,7 @@ stages:
     enable_prefix_caching: false
     devices: "1"
     default_sampling_params:
-      seed: 42
+      # Leave the diffusion seed unset so image generation does not reuse generation noise.
       num_inference_steps: 50
       guidance_scale: 1.5
       height: 1024
