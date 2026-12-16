@@ -6,10 +6,11 @@
 from __future__ import annotations
 
 import os
+from functools import cache
 
 import torch
 import torch_npu
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import HAS_TRITON, triton
 
 # Vendor-op capability is a property of the installed CANN build, not of the
 # runtime call: probe it once so callers can keep the unfused path when the op
@@ -26,137 +27,20 @@ from vllm_omni.diffusion.layers.mhc import (
 
 from ...common_layers import MHCFusedPre, MHCTensorTuple
 from ..native.mhc import MHCHandler as NativeMHCHandler
-from .swiglu7 import is_contiguous_nd, triton_ascend_ready
 
-_SINKHORN_DUMP_COUNT = 0
-
-
-@triton.jit
-def _mhc_post_residual_npu_kernel(
-    post_ptr,
-    residual_ptr,
-    alpha_post_ptr,
-    bias_post_ptr,
-    alpha_residual_ptr,
-    bias_residual_ptr,
-    post_out_ptr,
-    residual_out_ptr,
-    tokens,
-    post_stride,
-    residual_stride,
-    scale,
-    epsilon,
-    ITERATIONS: tl.constexpr,
-    BLOCK_T: tl.constexpr,
-):
-    token = tl.program_id(0).to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T)
-    valid = token < tokens
-    stream = tl.arange(0, 4)
-    matrix_offset = stream[:, None] * 4 + stream[None, :]
-
-    post = tl.load(post_ptr + token[:, None] * post_stride + stream[None, :], mask=valid[:, None], other=0)
-    alpha_post = tl.load(alpha_post_ptr)
-    bias_post = tl.load(bias_post_ptr + stream)
-    post = 2.0 * tl.sigmoid(alpha_post * scale * post + bias_post[None, :])
-
-    matrix = tl.load(
-        residual_ptr + token[:, None, None] * residual_stride + matrix_offset[None, :, :],
-        mask=valid[:, None, None],
-        other=0,
-    )
-    alpha_residual = tl.load(alpha_residual_ptr)
-    bias_residual = tl.load(bias_residual_ptr + matrix_offset)
-    matrix = alpha_residual * scale * matrix + bias_residual[None, :, :]
-
-    # Match the native global amax, including propagation of any NaN for a token.
-    nan_count = tl.sum(tl.sum((matrix != matrix).to(tl.int32), axis=2), axis=1)
-    maximum = tl.max(tl.max(matrix, axis=2), axis=1)
-    maximum = tl.where(nan_count > 0, float("nan"), maximum)
-    matrix = tl.exp(matrix - maximum[:, None, None])
-    for _ in range(ITERATIONS):
-        matrix = matrix / (tl.sum(matrix, axis=1)[:, None, :] + epsilon)
-        matrix = matrix / (tl.sum(matrix, axis=2)[:, :, None] + epsilon)
-
-    tl.store(
-        post_out_ptr + token[:, None] * 4 + stream[None, :],
-        post.to(post_out_ptr.dtype.element_ty),
-        mask=valid[:, None],
-    )
-    tl.store(
-        residual_out_ptr + token[:, None, None] * 16 + matrix_offset[None, :, :],
-        matrix.to(residual_out_ptr.dtype.element_ty),
-        mask=valid[:, None, None],
-    )
-
-
-def try_mhc_post_residual(
-    post: MHCTensorTuple,
-    residual: MHCTensorTuple,
-    *,
-    scale: float,
-    iterations: int,
-    epsilon: float,
-    out_dtype: torch.dtype,
-) -> tuple[torch.Tensor, torch.Tensor] | None:
-    alpha_post, bias_post, post_logits = post
-    alpha_residual, bias_residual, residual_logits = residual
-    tensors = (post_logits, residual_logits, alpha_post, bias_post, alpha_residual, bias_residual)
-    device = post_logits.device
-
-    # MAGI-2 splits a [T, 24] projection into views, so the token strides may be greater than 4 and 16.
-    if (
-        device.type != "npu"
-        or torch.compiler.is_compiling()
-        or (torch.is_grad_enabled() and any(t.requires_grad for t in tensors))
-        or post_logits.ndim != 2
-        or post_logits.shape[1] != 4
-        or post_logits.shape[0] == 0
-        or post_logits.stride(1) != 1
-        or residual_logits.shape != (post_logits.shape[0], 4, 4)
-        or residual_logits.stride()[1:] != (4, 1)
-        or alpha_post.numel() != 1
-        or alpha_residual.numel() != 1
-        or bias_post.shape != (4,)
-        or bias_residual.shape != (4, 4)
-        or not bias_post.is_contiguous()
-        or not bias_residual.is_contiguous()
-        or not isinstance(iterations, int)
-        or not 0 <= iterations <= 64
-        or out_dtype not in (torch.float32, torch.bfloat16, torch.float16)
-        or any(t.dtype != torch.float32 or t.device != device for t in tensors)
-        or not triton_ascend_ready()
-        or any(torch_npu.get_npu_format(t) != 2 for t in tensors)
-    ):
-        return None
-
-    failure_key = _mhc_kernel_key(post_logits, "magi2_ascend_post_residual")
-    if failure_key in _FAILED_MHC_KERNELS:
-        return None
-
-    tokens = post_logits.shape[0]
-    post_out = post_logits.new_empty((tokens, 4), dtype=out_dtype)
-    residual_out = residual_logits.new_empty((tokens, 4, 4), dtype=out_dtype)
-    block_tokens = 32
+@cache
+def triton_ascend_ready() -> bool:
+    if not HAS_TRITON:
+        return False
     try:
-        _mhc_post_residual_npu_kernel[(triton.cdiv(tokens, block_tokens), 1, 1)](
-            *tensors,
-            post_out,
-            residual_out,
-            tokens,
-            post_logits.stride(0),
-            residual_logits.stride(0),
-            scale,
-            epsilon,
-            ITERATIONS=iterations,
-            BLOCK_T=block_tokens,
-            enable_fp_fusion=False,
-        )
-    except Exception as error:
-        if _is_mhc_oom_error(error):
-            raise
-        _cache_mhc_kernel_failure(failure_key, error)
-        return None
-    return post_out, residual_out
+        return triton.runtime.driver.active.get_current_target().backend in ("npu", "ascend")
+    except (AttributeError, ImportError, OSError, RuntimeError):
+        return False
+
+
+def is_contiguous_nd(tensor: torch.Tensor) -> bool:
+    # torch_npu can report contiguous tensors with blocked physical storage.
+    return tensor.is_contiguous() and torch_npu.get_npu_format(tensor) == 2
 
 
 def try_mhc_post_op(
@@ -249,19 +133,6 @@ def try_mhc_sinkhorn(
     if failure_key in _FAILED_MHC_KERNELS:
         return None
 
-    # Temporary calibration hook: dump real sinkhorn inputs for offline
-    # op-vs-native comparison. Enabled only via MAGI2_DUMP_SINKHORN_DIR.
-    dump_dir = os.environ.get("MAGI2_DUMP_SINKHORN_DIR")
-    if dump_dir:
-        global _SINKHORN_DUMP_COUNT
-        if _SINKHORN_DUMP_COUNT < int(os.environ.get("MAGI2_DUMP_SINKHORN_MAX", "64")):
-            os.makedirs(dump_dir, exist_ok=True)
-            torch.save(
-                gated.detach().clone(),
-                os.path.join(dump_dir, f"gated_{os.getpid()}_{_SINKHORN_DUMP_COUNT:04d}.pt"),
-            )
-            _SINKHORN_DUMP_COUNT += 1
-
     try:
         # The CANN op starts its iteration with softmax(dim=-1) (row-wise),
         # while sinkhorn_knopp normalizes columns first (sum over dim=-2).
@@ -299,13 +170,12 @@ def try_mhc_post_residual_split(
     iterations: int,
     epsilon: float,
     out_dtype: torch.dtype,
-    sinkhorn_op: bool,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Eager gating, then eager-or-op Sinkhorn projection.
+    """Eager gating, then SK-op Sinkhorn projection.
 
-    Controlled by ``MAGI2_MHC_SINKHORN_IMPL`` (``native``|``op``). The op stage
-    falls back to its eager equivalent when unavailable, so this never
-    hard-fails; it returns ``None`` only when the tensors are ineligible.
+    Enabled with ``MAGI2_NPU_MHC_SINKHORN=1``. The op stage falls back to its
+    eager equivalent when unavailable, so this never hard-fails; it returns
+    ``None`` only when the tensors are ineligible.
     """
     alpha_post, bias_post, post_logits = post
     alpha_residual, bias_residual, residual_logits = residual
@@ -327,15 +197,12 @@ def try_mhc_post_residual_split(
     post = 2.0 * torch.sigmoid(alpha_post * scale * post_logits + bias_post.unsqueeze(0))
     gated = alpha_residual * scale * residual_logits.float() + bias_residual.unsqueeze(0).float()
 
-    # Stage 2: Sinkhorn projection.
-    if sinkhorn_op:
-        residual = try_mhc_sinkhorn(gated, iterations=iterations, epsilon=epsilon)
-        if residual is not None:
-            return post.to(out_dtype), residual.to(out_dtype)
+    # Stage 2: Sinkhorn projection (SK op, falling back to the eager
+    # iteration when the op is unavailable).
+    residual = try_mhc_sinkhorn(gated, iterations=iterations, epsilon=epsilon)
+    if residual is not None:
+        return post.to(out_dtype), residual.to(out_dtype)
     return post.to(out_dtype), sinkhorn_knopp(gated, iterations, epsilon).to(out_dtype)
-
-
-_MHC_PRE_DUMP_COUNT = 0
 
 
 def try_mhc_pre_op(
@@ -392,28 +259,10 @@ def try_mhc_pre_op(
     if failure_key in _FAILED_MHC_KERNELS:
         return None
 
-    # Real-input calibration hook (mirrors MAGI2_DUMP_SINKHORN_DIR): random-data
-    # calibration missed both the sinkhorn transpose/eps semantics and may hide
-    # pre-op quirks (the hmix debug output carries a systematic ~0.7 scaling).
-    # Gate everything on real dumps before trusting the fusion numerically.
-    dump_dir = os.environ.get("MAGI2_DUMP_MHC_PRE_DIR")
-    if dump_dir:
-        global _MHC_PRE_DUMP_COUNT
-        if _MHC_PRE_DUMP_COUNT < int(os.environ.get("MAGI2_DUMP_MHC_PRE_MAX", "32")):
-            os.makedirs(dump_dir, exist_ok=True)
-            torch.save(
-                {
-                    "streams": streams.detach().clone(),
-                    "phi_t": phi.detach().clone(),
-                    "alpha": alpha.detach().clone(),
-                    "bias": bias.detach().clone(),
-                    "gamma": gamma.detach().clone(),
-                    "norm_eps": norm_eps,
-                },
-                os.path.join(dump_dir, f"pre_{os.getpid()}_{_MHC_PRE_DUMP_COUNT:04d}.pt"),
-            )
-            _MHC_PRE_DUMP_COUNT += 1
-
+    # Real-input calibration showed that random-data calibration missed both
+    # the sinkhorn transpose/eps semantics and may hide pre-op quirks; the
+    # shipped guards below were calibrated against real dumps before this
+    # fusion was trusted numerically.
     try:
         result = torch_npu.npu_mhc_pre(
             streams,
@@ -520,18 +369,19 @@ class MHCHandler(NativeMHCHandler):
         """Assemble the post/residual pair from ``npu_mhc_pre`` outputs.
 
         Both arrive with gating already applied by the op, so only the Sinkhorn
-        projection remains. Honors ``MAGI2_MHC_SINKHORN_IMPL`` like the split
-        path; the Triton gate stage is moot here (the op gated already).
+        projection remains. Honors ``MAGI2_NPU_MHC_SINKHORN`` like the split
+        path; the gate stage is moot here (the op gated already).
         """
         residual = None
-        if not torch.compiler.is_compiling():
-            sinkhorn_impl = os.environ.get("MAGI2_MHC_SINKHORN_IMPL", "native").strip().lower()
-            if sinkhorn_impl in ("op", "npu", "npu_op"):
-                residual = try_mhc_sinkhorn(
-                    gated_residual,
-                    iterations=self.sinkhorn_iterations,
-                    epsilon=self.sinkhorn_epsilon,
-                )
+        if (
+            not torch.compiler.is_compiling()
+            and os.environ.get("MAGI2_NPU_MHC_SINKHORN", "0").strip().lower() in ("1", "true", "yes", "on")
+        ):
+            residual = try_mhc_sinkhorn(
+                gated_residual,
+                iterations=self.sinkhorn_iterations,
+                epsilon=self.sinkhorn_epsilon,
+            )
         if residual is None:
             residual = sinkhorn_knopp(gated_residual, self.sinkhorn_iterations, self.sinkhorn_epsilon)
         return post_coefficients.to(out_dtype), residual.to(out_dtype)
@@ -544,20 +394,8 @@ class MHCHandler(NativeMHCHandler):
         out_dtype: torch.dtype,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if not torch.compiler.is_compiling():
-            if os.environ.get("MAGI2_FUSED_MHC_POST_RESIDUAL", "0").lower() in ("1", "true"):
-                output = try_mhc_post_residual(
-                    post,
-                    residual,
-                    scale=self.matmul_scale,
-                    iterations=self.sinkhorn_iterations,
-                    epsilon=self.sinkhorn_epsilon,
-                    out_dtype=out_dtype,
-                )
-                if output is not None:
-                    return output
-            # Two-stage split: eager gating, then eager-or-op Sinkhorn.
-            sinkhorn_impl = os.environ.get("MAGI2_MHC_SINKHORN_IMPL", "native").strip().lower()
-            if sinkhorn_impl in ("op", "npu", "npu_op"):
+            # Two-stage split: eager gating, then SK-op Sinkhorn.
+            if os.environ.get("MAGI2_NPU_MHC_SINKHORN", "0").strip().lower() in ("1", "true", "yes", "on"):
                 output = try_mhc_post_residual_split(
                     post,
                     residual,
@@ -565,7 +403,6 @@ class MHCHandler(NativeMHCHandler):
                     iterations=self.sinkhorn_iterations,
                     epsilon=self.sinkhorn_epsilon,
                     out_dtype=out_dtype,
-                    sinkhorn_op=sinkhorn_impl in ("op", "npu", "npu_op"),
                 )
                 if output is not None:
                     return output

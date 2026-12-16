@@ -198,7 +198,7 @@ def test_npu_rope_cpu_inputs_use_native(mocker, interleaved):
 @hardware_test(res={"npu": "A5"}, num_cards=1)
 @pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
 @pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16])
-def test_real_npu_mhc_post_residual_matches_native(monkeypatch, mocker, npu_runtime, out_dtype):
+def test_real_npu_mhc_post_residual_split_matches_native(monkeypatch, mocker, npu_runtime, out_dtype):
     if not npu_mhc.triton_ascend_ready():
         pytest.skip("requires Triton Ascend")
 
@@ -212,20 +212,24 @@ def test_real_npu_mhc_post_residual_matches_native(monkeypatch, mocker, npu_runt
     post = (torch.tensor([0.5], device="npu"), bias_post, post_logits)
     residual = (torch.tensor([0.75], device="npu"), bias_residual, residual_logits.view(tokens, 4, 4))
     handler = npu_mhc.MHCHandler(4, 3072)
-    fused = mocker.spy(npu_mhc, "try_mhc_post_residual")
+    split = mocker.spy(npu_mhc, "try_mhc_post_residual_split")
+    sinkhorn = mocker.spy(npu_mhc, "try_mhc_sinkhorn")
 
     with torch.inference_mode():
-        monkeypatch.setenv("MAGI2_FUSED_MHC_POST_RESIDUAL", "0")
+        monkeypatch.delenv("MAGI2_NPU_MHC_SINKHORN", raising=False)
         reference = handler.compute_post_residual(post, residual, out_dtype=out_dtype)
-        fused.assert_not_called()
+        split.assert_not_called()
 
-        monkeypatch.setenv("MAGI2_FUSED_MHC_POST_RESIDUAL", "1")
+        monkeypatch.setenv("MAGI2_NPU_MHC_SINKHORN", "1")
         actual = handler.compute_post_residual(post, residual, out_dtype=out_dtype)
-        fused.assert_called_once()
-        assert fused.spy_return is not None
+        split.assert_called_once()
+        sinkhorn.assert_called_once()
 
-    for result, expected in zip(actual, reference, strict=True):
-        torch.testing.assert_close(result, expected, equal_nan=True)
+    # The post coefficients take the same eager gate on both paths; the
+    # residual comes from the SK op, whose fp32 summation order differs
+    # slightly from the eager Sinkhorn iteration.
+    torch.testing.assert_close(actual[0], reference[0], rtol=0, atol=0, equal_nan=True)
+    torch.testing.assert_close(actual[1], reference[1], rtol=2e-3, atol=1e-4, equal_nan=True)
 
 
 

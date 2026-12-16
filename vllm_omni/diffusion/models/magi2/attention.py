@@ -41,9 +41,8 @@ _OVERLAP_BAD_LAYOUTS: set = set()
 # CCU scheduling (Ascend 950): the overlapped pre all-to-all otherwise runs as an
 # ``AivKernel`` on the AIV core and preempts the concurrent QKV ``Slice`` copies.
 # ``hccl_op_expansion_mode=5`` (CCU_SCHED) moves it onto the CCU. Opt in with
-# ``MAGI2_EP_CCU_SCHED=1``; override with ``MAGI2_EP_HCCL_EXPANSION_MODE`` (default 5).
+# ``MAGI2_EP_CCU_SCHED=1``.
 _CCU_SCHED_ENV = "MAGI2_EP_CCU_SCHED"
-_CCU_EXPANSION_MODE_ENV = "MAGI2_EP_HCCL_EXPANSION_MODE"
 _CCU_GROUPS: dict[tuple[int, ...], dist.ProcessGroup] = {}
 _CCU_DISABLED = False
 _CCU_SUBGROUP_WARNED = False
@@ -85,12 +84,8 @@ def _ccu_alltoall_group(group: Magi2ParallelGroup) -> dist.ProcessGroup:
     cached = _CCU_GROUPS.get(ranks)
     if cached is None:
         try:
-            try:
-                mode = int(os.environ.get(_CCU_EXPANSION_MODE_ENV, "5").strip())
-            except ValueError:
-                mode = 5
             options = ProcessGroupHCCL.Options()
-            options.hccl_config = {**options.hccl_config, "hccl_op_expansion_mode": mode}
+            options.hccl_config = {**options.hccl_config, "hccl_op_expansion_mode": 5}
             cached = dist.new_group(ranks=list(ranks), backend="hccl", pg_options=options)
         except Exception as exc:
             logger.warning("%s group creation failed (%s); using default group.", _CCU_SCHED_ENV, exc)
