@@ -8,6 +8,7 @@ import torch
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.distributed_sparse_attention import supports_mindiesd_ulysses
+from vllm_omni.diffusion.attention.layer import StrategyAttention
 from vllm_omni.platforms import current_omni_platform
 
 
@@ -46,7 +47,7 @@ def maybe_hoist_branch(branch, model) -> bool:
         return True
     blocks = getattr(model, "blocks", ())
     layers = [block.attn.attention for block in blocks if hasattr(block, "attn")]
-    if not layers:
+    if not layers or any(isinstance(layer, StrategyAttention) for layer in layers):
         return False
     records = [layer.effective_attention() for layer in layers]
     configs = [
