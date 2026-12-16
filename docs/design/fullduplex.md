@@ -1881,7 +1881,7 @@ local, single-GPU duplex service. The engine checks free memory on the
 first visible CUDA device before starting workers. With at least 80 GiB
 free it sets the frontend and all three stages to 64 sessions and
 enables incremental audio features and BF16 camera packing. It keeps
-the checkpoint weight precision, reference vision attention and the
+the checkpoint weight precision, original image resolution and the
 default Thinker temperature of 0.7. Explicit session sampling settings
 still take precedence. Smaller devices and failed memory
 queries retain 16 sessions and 8 GiB of Thinker KV. Derived deploy
