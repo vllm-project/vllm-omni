@@ -150,6 +150,50 @@ def test_sp2_paged_input_selection_follows_gathered_weights(enabled):
     assert calls == ([{"sp2_fast_path": True}] if enabled else [{}])
 
 
+def _rotary_inputs(tokens: int, heads: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    generator = torch.Generator().manual_seed(12116)
+    value = torch.randn((1, tokens, heads, 128), generator=generator, dtype=torch.float32).bfloat16()
+    steps = torch.exp(-0.1 * torch.arange(64, dtype=torch.float32))
+    angle = torch.arange(tokens, dtype=torch.float32)[:, None] * steps
+    return value, angle.cos(), angle.sin()
+
+
+def test_sp2_rotation_matches_the_complex128_reference_bitwise() -> None:
+    module = _load_module()
+    value, cosine, sine = _rotary_inputs(5, 3)
+    actual = module._rotate_sp2(value, cosine, sine)
+    expected = module._LingBotRotaryEmbedding()(value, cosine, sine)
+    assert actual.shape == value.shape
+    assert actual.dtype == torch.bfloat16
+    assert actual.is_contiguous()
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+def test_sp2_rotation_keeps_interleaved_pairs_and_per_token_tables() -> None:
+    module = _load_module()
+    value, _, _ = _rotary_inputs(4, 2)
+    cosine, sine = torch.zeros(4, 64), torch.zeros(4, 64)
+    cosine[::2] = 1.0
+    sine[1::2] = 1.0
+    even, odd = value.unflatten(-1, (-1, 2)).unbind(-1)
+    pairs = module._rotate_sp2(value, cosine, sine).unflatten(-1, (-1, 2))
+    assert torch.equal(pairs[:, ::2], torch.stack((even[:, ::2], odd[:, ::2]), dim=-1))
+    assert torch.equal(pairs[:, 1::2], torch.stack((-odd[:, 1::2], even[:, 1::2]), dim=-1))
+
+
+def test_sp2_rotation_keeps_cancellation_bits_that_fp32_loses() -> None:
+    module = _load_module()
+    value = torch.tensor([1.0 + 2.0**-7, 1.0], dtype=torch.bfloat16).repeat(64).view(1, 1, 1, 128)
+    cosine = torch.full((1, 64), 1.0 + 2.0**-23)
+    sine = torch.full((1, 64), 1.0 + 2.0**-7 + 2.0**-23)
+    even, odd = value.unflatten(-1, (-1, 2)).float().unbind(-1)
+    residue = torch.full((1, 1, 1, 64), 2.0**-30, dtype=torch.bfloat16)
+    actual = module._rotate_sp2(value, cosine, sine)
+    assert torch.equal(actual, module._LingBotRotaryEmbedding()(value, cosine, sine))
+    assert torch.equal(even * cosine - odd * sine, torch.zeros(1, 1, 1, 64))
+    assert torch.equal(actual.unflatten(-1, (-1, 2))[..., 0], residue)
+
+
 @pytest.mark.parametrize(("sp_size", "rank"), [(2, 0), (2, 1), (4, 0), (4, 1), (4, 2), (4, 3)])
 def test_sp2_camera_reconstructs_each_rank_bitwise(monkeypatch, sp_size, rank):
     module = attention_tests._load_module()

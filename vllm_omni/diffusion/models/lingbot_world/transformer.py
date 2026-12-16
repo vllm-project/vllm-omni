@@ -213,6 +213,16 @@ class _LingBotRotaryEmbedding(nn.Module):
         return rotated.to(dtype=value.dtype)
 
 
+def _rotate_sp2(value: torch.Tensor, cosine: torch.Tensor, sine: torch.Tensor) -> torch.Tensor:
+    """Real FP64 form of the complex128 rotation for the SP2 gathered path."""
+    with torch.autocast(value.device.type, enabled=False):
+        even, odd = value.unflatten(-1, (-1, 2)).unbind(-1)
+        even, odd = even.double(), odd.double()
+        cos, sin = cosine.double()[None, :, None, :], sine.double()[None, :, None, :]
+        rotated = torch.stack((even * cos - odd * sin, even * sin + odd * cos), dim=-1).flatten(-2)
+    return rotated.to(dtype=value.dtype)
+
+
 def _qkv_rank_rows(rows: torch.Tensor, rank: int, sp_size: int = 2) -> torch.Tensor:
     """Select the rank's rows from each Q, K and V projection."""
     return rows.unflatten(0, (3, sp_size, -1))[:, rank].contiguous().flatten(0, 1)
@@ -465,8 +475,8 @@ class LingBotSelfAttention(nn.Module):
         def normalize_rotate(x: torch.Tensor, total: torch.Tensor, norm: _LingBotRMSNorm) -> torch.Tensor:
             weight = norm.weight.chunk(sp_size)[self.ulysses_rank]
             rms = torch.sqrt(total[:, None] / self.tp_inner_dim + norm.eps)
-            y = (x.float() / rms * weight.float()).to(x.dtype)
-            return self.rotary_embedding(y.view(1, -1, self.num_sp_heads, self.head_dim), cosine, sine)
+            y = (x.float() / rms * weight.float()).to(x.dtype).view(1, -1, self.num_sp_heads, self.head_dim)
+            return _rotate_sp2(y, cosine, sine) if sp_size == 2 else self.rotary_embedding(y, cosine, sine)
 
         return (
             normalize_rotate(query, sums[0], self.norm_q),
