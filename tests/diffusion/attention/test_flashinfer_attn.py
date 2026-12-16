@@ -142,6 +142,7 @@ def test_hopper_explicit_flashinfer_is_mask_capable(monkeypatch):
     assert FlashInferAttentionBackend.supports_attention_mask(spec) is True
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 def test_flashinfer_real_init_selects_fa2_on_sm80():
     if not torch.cuda.is_available():
@@ -164,7 +165,7 @@ def test_flashinfer_real_init_selects_fa2_on_sm80():
 @pytest.mark.cpu
 def test_valid_kv_length_slices_key_value_prefix_instead_of_masking(monkeypatch):
     monkeypatch.setattr(flashinfer_attn, "HAS_FLASHINFER", True)
-    seen = {}
+    seen: dict[str, object] = {}
 
     def fake_op(query, key, value, mask, token):
         seen.update(key=key.shape, value=value.shape, mask=mask)
@@ -208,7 +209,7 @@ def test_cute_dsl_matches_sdpa_for_strided_value_and_kv_prefix():
     torch.testing.assert_close(output.float(), expected, atol=2e-2, rtol=2e-2)
 
 
-@hardware_test(res={"cuda": ["L4", "B200"]}, num_cards=1)
+@hardware_test(res={"cuda": ["L4", "B200"], "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize(("tokens", "heads", "head_dim"), [(2, 3, 64), (257, 56, 128), (64, 7, 96)])
 def test_dense_tokens_copies_token_strided_view_exactly(tokens, heads, head_dim):
     qkv = torch.randn(tokens, 3, heads * head_dim, device="cuda", dtype=torch.bfloat16)

@@ -198,6 +198,9 @@ def test_private_attention_contract_fails_closed():
             delattr(owner, key)
             assert not InputExchange._compatible(layer, 4, group), key
             setattr(owner, key, value)
+    layer.attention.attention_execution.strategy_enabled = True
+    assert not InputExchange._compatible(layer, 4, group)
+    layer.attention.attention_execution.strategy_enabled = False
     layer.attention._get_active_parallel_strategy = None
     assert not InputExchange._compatible(layer, 4, group)
 

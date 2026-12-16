@@ -886,6 +886,36 @@ def test_compile_transformer_scopes_inductor_cudagraphs_to_graph_layers(monkeypa
 
 @pytest.mark.core_model
 @pytest.mark.cpu
+def test_compile_transformer_merges_model_inductor_options(monkeypatch):
+    model = SimpleNamespace(
+        enable_cuda_graph_decode=True,
+        inductor_compile_options={"emulate_precision_casts": True, "triton.cudagraphs": True},
+    )
+    runner = _make_compile_runner(model)
+    compile_calls = []
+
+    def _regionally_compile(target, *args, **kwargs):
+        compile_calls.append(kwargs)
+        return target
+
+    monkeypatch.setattr(model_runner_module, "regionally_compile", _regionally_compile)
+
+    DiffusionModelRunner._compile_transformer(runner, "transformer")
+
+    assert compile_calls == [
+        {
+            "dynamic": True,
+            "options": {
+                "triton.cudagraphs": False,
+                "triton.cudagraph_trees": False,
+                "emulate_precision_casts": True,
+            },
+        }
+    ]
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
 def test_compile_transformer_uses_regional_dynamic_false_config(monkeypatch):
     model = _CompileTrackingModel()
     runner = _make_compile_runner(model, compile_dynamic=False)
@@ -1165,7 +1195,7 @@ def test_execute_stepwise_streaming_decodes_final_only_pipeline(monkeypatch):
 
 
 @pytest.mark.core_model
-@hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"}, num_cards=1)
 def test_execute_model_skips_cache_summary_without_active_cache_backend(monkeypatch):
     """Guard cache diagnostics with runtime backend state to avoid stale-config crashes."""
     runner = _make_runner(cache_backend=None, cache_backend_name="cache_dit")
@@ -1190,7 +1220,7 @@ def test_execute_model_skips_cache_summary_without_active_cache_backend(monkeypa
 
 
 @pytest.mark.core_model
-@hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"}, num_cards=1)
 def test_execute_model_emits_cache_summary_with_active_cache_dit_backend(monkeypatch):
     cache_backend = _EnabledCacheBackend()
     runner = _make_runner(cache_backend=cache_backend, cache_backend_name="cache_dit")
@@ -1216,7 +1246,7 @@ def test_execute_model_emits_cache_summary_with_active_cache_dit_backend(monkeyp
 
 
 @pytest.mark.core_model
-@hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("cache_dit_enabled", [False, True])
 def test_execute_model_cache_summary_follows_pipeline_owned_cache_dit_state(monkeypatch, cache_dit_enabled):
     runner = _make_runner(cache_backend=None, cache_backend_name="cache_dit")
