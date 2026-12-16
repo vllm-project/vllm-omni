@@ -18,8 +18,8 @@ if HAS_TRITON:
     # constexpr. `seq` is not specialized on divisibility by 16 either.
     @triton.jit
     def _gated_residual_kernel(x, y, gate, out, per_batch, dim: tl.constexpr, gs: tl.constexpr, block: tl.constexpr):
-        batch = tl.program_id(1)
-        j = tl.program_id(0) * block + tl.arange(0, block)
+        batch = tl.program_id(1).to(tl.int64)
+        j = tl.program_id(0).to(tl.int64) * block + tl.arange(0, block)
         i = batch * per_batch + j
         a = tl.load(x + i, j < per_batch, 0).to(tl.float32)
         b = tl.load(y + i, j < per_batch, 0).to(tl.float32)
@@ -48,8 +48,8 @@ if HAS_TRITON:
             src, weight, dst = q, qw, oq
         else:
             src, weight, dst = k, kw, ok
-        batch = tl.program_id(2)
-        local = tl.program_id(0) * 4 + tl.arange(0, 4)
+        batch = tl.program_id(2).to(tl.int64)
+        local = tl.program_id(0).to(tl.int64) * 4 + tl.arange(0, 4)
         s = local // heads
         base = batch * bs + s * ss + local % heads * hs
         rows = (batch + 1) * (seq * heads)
@@ -96,8 +96,8 @@ if HAS_TRITON:
         block: tl.constexpr,
         row_tile: tl.constexpr,
     ):
-        batch = tl.program_id(1)
-        local = tl.program_id(0) * row_tile + tl.arange(0, row_tile)[:, None]
+        batch = tl.program_id(1).to(tl.int64)
+        local = tl.program_id(0).to(tl.int64) * row_tile + tl.arange(0, row_tile)[:, None]
         base = batch * bs + (local // heads) * ss + (local % heads) * hs
         rows = (batch + 1) * (seq * heads)
         row = batch * (seq * heads) + local
@@ -137,7 +137,7 @@ if HAS_TRITON:
 
     @triton.jit
     def _situ_kernel(h_ptr, g_ptr, out_ptr, n, dim: tl.constexpr, stride: tl.constexpr, block: tl.constexpr):
-        i = tl.program_id(0) * block + tl.arange(0, block)
+        i = tl.program_id(0).to(tl.int64) * block + tl.arange(0, block)
         offset = i // dim * stride + i % dim
         h = tl.load(h_ptr + offset, i < n, other=0).to(tl.float32)
         g = tl.load(g_ptr + offset, i < n, other=0).to(tl.float32)
@@ -166,8 +166,8 @@ if HAS_TRITON:
         scale_stride: tl.constexpr,
         shift_stride: tl.constexpr,
     ):
-        batch = tl.program_id(1)
-        j = tl.program_id(0) * block + tl.arange(0, block)
+        batch = tl.program_id(1).to(tl.int64)
+        j = tl.program_id(0).to(tl.int64) * block + tl.arange(0, block)
         i = batch * per_batch + j
         mask = j < per_batch
         x = tl.load(x_ptr + i, mask, other=0)
@@ -198,8 +198,8 @@ if HAS_TRITON:
         rope_stride: tl.constexpr,
         block: tl.constexpr,
     ):
-        batch = tl.program_id(2)
-        j = tl.program_id(0) * block + tl.arange(0, block)
+        batch = tl.program_id(2).to(tl.int64)
+        j = tl.program_id(0).to(tl.int64) * block + tl.arange(0, block)
         i = batch * per_batch + j
         n = (batch + 1) * per_batch
         d = j % dim
