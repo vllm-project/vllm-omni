@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Denoise-scoped host and device storage for streamed BF16 DiT blocks."""
 
-from pathlib import Path
+import re
+from pathlib import Path, PurePosixPath
 
 import psutil
 import torch
@@ -12,16 +13,51 @@ from vllm_omni.platforms import current_omni_platform
 from .block_cache_planner import plan_step
 
 _GIB = 1 << 30
+_PROC_SELF = Path("/proc/self")
 
 
-def _available_ram() -> int:
-    available = psutil.virtual_memory().available
-    root = Path("/sys/fs/cgroup")
-    if (root / "memory.max").is_file():
-        limit = (root / "memory.max").read_text().strip()
-        if limit != "max":
-            available = min(available, int(limit) - int((root / "memory.current").read_text()))
-    return available
+def _cgroup2_mount() -> Path | None:
+    with (_PROC_SELF / "mountinfo").open(encoding="utf-8") as mounts:
+        for line in mounts:
+            fields, _, fs = line.partition(" - ")
+            if not fs.startswith("cgroup2 "):
+                continue
+            # A subtree bind mount can hide a tighter ancestor.
+            root, point = fields.split()[3:5]
+            if root == "/":
+                return Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), point))
+    return None
+
+
+def _available_ram() -> int | None:
+    """Return signed headroom, or None if the worker's limits cannot be resolved."""
+    try:
+        groups = (_PROC_SELF / "cgroup").read_text(encoding="utf-8").splitlines()
+        (group,) = (PurePosixPath(line[3:]) for line in groups if line.startswith("0::"))
+        root = _cgroup2_mount()
+        if root is None or ".." in group.parts:
+            return None
+
+        available = psutil.virtual_memory().available
+        directory = root.joinpath(*group.relative_to("/").parts)
+        while True:
+            try:
+                limit = (directory / "memory.max").read_text().strip()
+            except FileNotFoundError:
+                # The real hierarchy root lacks memory.max. A namespace root can have one.
+                if directory == root and "memory" in (root / "cgroup.controllers").read_text().split():
+                    return available
+                return None
+            if limit != "max":
+                current = (directory / "memory.current").read_text().strip()
+                if not limit.isdecimal() or not current.isdecimal():
+                    return None
+                available = min(available, int(limit) - int(current))
+            if directory == root:
+                return available
+            directory = directory.parent
+    except (OSError, ValueError):
+        return None
 
 
 def _device_headroom(device: torch.device, reserved: int) -> int:
@@ -45,6 +81,9 @@ class BlockCache:
         self._peak_without_cache = 0
 
     def budget(self, ram_bytes: int, gpu_bytes: int) -> tuple[int, int]:
+        available = _available_ram()
+        if available is None:
+            return 0, 0
         reserved = torch.accelerator.memory_reserved(self.device)
         live = torch.accelerator.memory_allocated(self.device)
         peak = torch.accelerator.max_memory_allocated(self.device)
@@ -53,7 +92,7 @@ class BlockCache:
             self._peak_without_cache = peak - gpu_bytes
         self.workspace = max(self.workspace, self._peak_without_cache - (live - gpu_bytes))
         reusable = min(peak - live, reserved - live)
-        ram = ram_bytes + _available_ram() - _GIB
+        ram = ram_bytes + available - _GIB
         gpu = gpu_bytes + _device_headroom(self.device, reserved) - 2 * _GIB
         return max(0, ram), max(0, gpu - (self.workspace - reusable))
 

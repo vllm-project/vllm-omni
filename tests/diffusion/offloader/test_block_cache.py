@@ -14,6 +14,77 @@ pytestmark = [pytest.mark.diffusion, pytest.mark.cpu, pytest.mark.core_model]
 GiB = 1 << 30
 
 
+@pytest.fixture
+def worker_cgroup(tmp_path, monkeypatch):
+    root = tmp_path / "cgroup v2"
+    worker = root / "job" / "worker"
+    worker.mkdir(parents=True)
+    (tmp_path / "cgroup").write_text("0::/job/worker\n")
+    point = root.as_posix().replace(" ", r"\040")
+    (tmp_path / "mountinfo").write_text(f"31 18 0:29 / {point} rw - cgroup2 cgroup rw\n", encoding="utf-8")
+    (root / "memory.max").write_text("max")
+    (worker.parent / "memory.max").write_text(str(16 * GiB))
+    (worker.parent / "memory.current").write_text(str(10 * GiB))
+    (worker / "memory.max").write_text(str(8 * GiB))
+    (worker / "memory.current").write_text(str(6 * GiB))
+    monkeypatch.setattr(block_cache, "_PROC_SELF", tmp_path)
+    monkeypatch.setattr(block_cache.psutil, "virtual_memory", lambda: SimpleNamespace(available=24 * GiB))
+    return worker
+
+
+def test_available_ram_tracks_worker_and_ancestor_headroom(worker_cgroup):
+    assert block_cache._available_ram() == 2 * GiB
+
+    (worker_cgroup.parent / "memory.current").write_text(str(15 * GiB))
+    assert block_cache._available_ram() == GiB
+
+    (worker_cgroup.parent / "memory.current").write_text(str(17 * GiB))
+    assert block_cache._available_ram() == -GiB
+
+
+def test_available_ram_respects_host_at_hierarchy_root(worker_cgroup):
+    (worker_cgroup / "memory.max").write_text("max")
+    (worker_cgroup.parent / "memory.max").write_text("max")
+    root = worker_cgroup.parent.parent
+    (root / "memory.max").unlink()
+    (root / "cgroup.controllers").write_text("cpu memory io\n")
+    assert block_cache._available_ram() == 24 * GiB
+
+
+def test_available_ram_includes_namespace_root(worker_cgroup):
+    root = worker_cgroup.parent.parent
+    (root / "memory.max").write_text(str(20 * GiB))
+    (root / "memory.current").write_text(str(19 * GiB))
+    assert block_cache._available_ram() == GiB
+
+
+@pytest.mark.parametrize("group", ["0::/../worker", "1:memory:/job/worker"])
+def test_unresolved_worker_cgroup_disables_caching(worker_cgroup, tmp_path, group):
+    (tmp_path / "cgroup").write_text(group)
+    assert block_cache._available_ram() is None
+
+
+def test_subtree_mount_with_hidden_ancestors_disables_caching(worker_cgroup, tmp_path):
+    (tmp_path / "cgroup").write_text("0::/tenant/slice/job/worker")
+    mounts = tmp_path / "mountinfo"
+    mounts.write_text(mounts.read_text(encoding="utf-8").replace(" / ", " /tenant/slice "), encoding="utf-8")
+    assert block_cache._available_ram() is None
+
+
+def test_unresolved_cgroup_drops_existing_cache(worker_cgroup):
+    (worker_cgroup.parent / "memory.current").unlink()
+    cache = BlockCache([2 * GiB, GiB], torch.device("cpu"))
+    cache.ram[0] = torch.empty(0)
+    cache.gpu[1] = torch.empty(0)
+    cache.ready.add(1)
+    cache.begin_step(1, 2)
+    assert not cache.ram and not cache.ram_targets
+    assert not cache.gpu and not cache.ready
+    staging = torch.empty(1)
+    source, missing = cache.host_buffer(0, staging)
+    assert source is staging and missing
+
+
 @pytest.mark.parametrize("free, expected", [(8, 2), (1, 1)])
 def test_device_headroom_respects_process_limit_and_free_memory(monkeypatch, free, expected):
     monkeypatch.setattr(block_cache.current_omni_platform, "get_device_memory", lambda _: (free * GiB, 16 * GiB))
