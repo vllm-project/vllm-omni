@@ -1764,7 +1764,9 @@ def test_image_file_response_preserves_encoded_png_without_base64(async_omni_tes
     def reject_base64(*args, **kwargs):
         pytest.fail("File responses should not encode image bytes as base64")
 
-    monkeypatch.setattr("vllm_omni.entrypoints.openai.api_server.encode_image_base64_with_compression", reject_base64)
+    monkeypatch.setattr(
+        "vllm_omni.entrypoints.openai.api_server.encode_image_base64_bytes_with_compression", reject_base64
+    )
     file_response = async_omni_test_client.post("/v1/images/generations", json={**request, "response_format": "file"})
     assert file_response.status_code == 200
     assert int(file_response.headers["content-length"]) == len(file_response.content)
