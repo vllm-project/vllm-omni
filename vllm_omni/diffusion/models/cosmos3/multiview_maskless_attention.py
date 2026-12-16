@@ -141,11 +141,20 @@ def torch_reference_pass_kernel(
     return out, lse
 
 
-def _segment_bounds(cu_seqlens: torch.Tensor, max_seqlen: int, total: int) -> list[int]:
-    """Return host segment offsets, without a device read when all segments have the same length."""
-    if (cu_seqlens.numel() - 1) * max_seqlen == total:
-        return list(range(0, total + 1, max_seqlen))
-    return cu_seqlens.tolist()
+def _segment_bounds(
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    total_q: int,
+    total_k: int,
+) -> tuple[list[int], list[int]]:
+    """Return host query and key segment offsets: no device read for uniform segments, one otherwise."""
+    segments = cu_seqlens_q.numel() - 1
+    if segments * max_seqlen_q == total_q and segments * max_seqlen_k == total_k:
+        return list(range(0, total_q + 1, max_seqlen_q)), list(range(0, total_k + 1, max_seqlen_k))
+    q_bounds, k_bounds = torch.stack((cu_seqlens_q, cu_seqlens_k)).tolist()
+    return q_bounds, k_bounds
 
 
 def make_segment_lse_kernel(
@@ -169,8 +178,9 @@ def make_segment_lse_kernel(
         softmax_scale: float | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         scale = softmax_scale if softmax_scale is not None else 1.0 / math.sqrt(q.shape[-1])
-        q_bounds = _segment_bounds(cu_seqlens_q, max_seqlen_q, q.shape[0])
-        k_bounds = _segment_bounds(cu_seqlens_k, max_seqlen_k, k.shape[0])
+        q_bounds, k_bounds = _segment_bounds(
+            cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, q.shape[0], k.shape[0]
+        )
         out = torch.empty_like(q)
         lse = torch.empty(q.shape[:2], dtype=torch.float32, device=q.device)
         for qa, qb, ka, kb in zip(q_bounds, q_bounds[1:], k_bounds, k_bounds[1:]):
