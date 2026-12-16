@@ -1843,3 +1843,159 @@ async def test_history_does_not_keep_evicted_frames(monkeypatch, prefix_caching)
     finally:
         ws.put({"type": "video.done"})
         await asyncio.wait_for(task, timeout=5.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_chunk_mode", ["on", "off"])
+async def test_soft_interrupt_suppresses_done_audio_flush_and_history_commit(monkeypatch, async_chunk_mode):
+    interrupt_event = asyncio.Event()
+    drained_after_interrupt = False
+
+    class InterruptingEngine:
+        def generate(self, **_kwargs):
+            async def _gen():
+                nonlocal drained_after_interrupt
+                yield _text_result("Hello ")
+                if async_chunk_mode == "off":
+                    yield _audio_result([torch.zeros(1)])
+                interrupt_event.set()
+                yield _text_result("Hello world")
+                yield _audio_result([torch.ones(1)])
+                drained_after_interrupt = True
+
+            return _gen()
+
+    class InterruptHandler(QwenOmniStreamingVideoHandler):
+        async def _preprocess_to_engine_prompt(self, request):
+            return {"prompt": "x"}
+
+    monkeypatch.setenv("VLLM_VIDEO_ASYNC_CHUNK", async_chunk_mode)
+    monkeypatch.setattr(
+        OmniStreamingVideoHandler,
+        "_encode_audio_wav_b64",
+        staticmethod(lambda _audio: "audio-b64"),
+    )
+
+    ws = MockWebSocket()
+    history: list[dict[str, Any]] = []
+    handler = InterruptHandler(chat_service=object(), engine_client=InterruptingEngine())
+    config = StreamingVideoSessionConfig(model="test", modalities=["text", "audio"])
+
+    await handler._process_query_engine(
+        ws,
+        config,
+        [_b64(_make_jpeg())],
+        bytearray(),
+        history,
+        "describe",
+        "req-soft-interrupt",
+        interrupt_event,
+        {},
+    )
+
+    assert drained_after_interrupt
+    sent_types = [msg["type"] for msg in ws.sent]
+    assert "response.text.done" not in sent_types
+    assert "response.output_audio.delta" not in sent_types
+    assert "response.output_audio.done" not in sent_types
+    assert history == []
+
+
+@pytest.mark.asyncio
+async def test_soft_interrupt_mid_audio_streaming_skips_audio_done_and_history(monkeypatch):
+    interrupt_event = asyncio.Event()
+
+    class MidAudioInterruptEngine:
+        def generate(self, **_kwargs):
+            async def _gen():
+                yield _text_result("Hello ")
+                yield _audio_result([torch.zeros(1)])
+                interrupt_event.set()
+                yield _audio_result([torch.ones(1)])
+
+            return _gen()
+
+    class InterruptHandler(QwenOmniStreamingVideoHandler):
+        async def _preprocess_to_engine_prompt(self, request):
+            return {"prompt": "x"}
+
+    monkeypatch.setenv("VLLM_VIDEO_ASYNC_CHUNK", "on")
+    monkeypatch.setattr(
+        OmniStreamingVideoHandler,
+        "_encode_audio_wav_b64",
+        staticmethod(lambda _audio: "audio-b64"),
+    )
+
+    ws = MockWebSocket()
+    history: list[dict[str, Any]] = []
+    handler = InterruptHandler(chat_service=object(), engine_client=MidAudioInterruptEngine())
+    config = StreamingVideoSessionConfig(model="test", modalities=["text", "audio"])
+
+    await handler._process_query_engine(
+        ws,
+        config,
+        [_b64(_make_jpeg())],
+        bytearray(),
+        history,
+        "describe",
+        "req-mid-audio-interrupt",
+        interrupt_event,
+        {},
+    )
+
+    sent_types = [msg["type"] for msg in ws.sent]
+    assert sent_types.count("response.output_audio.delta") == 1
+    assert "response.output_audio.done" not in sent_types
+    assert history == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("set_before_start", [False, True], ids=["mid-stream-cleared", "pre-set-cleared"])
+async def test_soft_interrupt_latches_even_if_event_cleared_during_drain(monkeypatch, set_before_start):
+    interrupt_event = asyncio.Event()
+    if set_before_start:
+        interrupt_event.set()
+
+    class ClearedEventEngine:
+        def generate(self, **_kwargs):
+            async def _gen():
+                if not set_before_start:
+                    yield _text_result("partial")
+                    interrupt_event.set()
+                    yield _text_result("partial ignored")
+                interrupt_event.clear()
+                yield _text_result("partial after clear")
+
+            return _gen()
+
+    class InterruptHandler(QwenOmniStreamingVideoHandler):
+        async def _preprocess_to_engine_prompt(self, request):
+            return {"prompt": "x"}
+
+    monkeypatch.setenv("VLLM_VIDEO_ASYNC_CHUNK", "on")
+
+    ws = MockWebSocket()
+    history: list[dict[str, Any]] = []
+    handler = InterruptHandler(chat_service=object(), engine_client=ClearedEventEngine())
+    config = StreamingVideoSessionConfig(model="test", modalities=["text"])
+
+    await handler._process_query_engine(
+        ws,
+        config,
+        [_b64(_make_jpeg())],
+        bytearray(),
+        history,
+        "describe",
+        "req-latched-interrupt",
+        interrupt_event,
+        {},
+    )
+
+    sent_types = [msg["type"] for msg in ws.sent]
+    assert "response.text.done" not in sent_types
+    if set_before_start:
+        assert "response.start" not in sent_types
+        assert "response.text.delta" not in sent_types
+    else:
+        assert [msg["delta"] for msg in ws.sent if msg["type"] == "response.text.delta"] == ["partial"]
+    assert history == []
