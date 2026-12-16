@@ -1217,7 +1217,8 @@ class OmniServeCommand(CLISubcommand):
             "Set mode to module or layer, list dit and/or text_encoder in "
             "components, and put layer-only tuning under layer_options. "
             "Layer settings are weight_transfer (rank-local or allgather) and "
-            "resident_layers (DiT only).",
+            "resident_layers (DiT only). Set layer_options.dit.backing to checkpoint_mmap "
+            "to require rank-local checkpoint mmap for the DiT.",
         )
         omni_config_group.add_argument(
             "--kv-isolate",

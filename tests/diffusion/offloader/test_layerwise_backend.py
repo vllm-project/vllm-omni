@@ -834,6 +834,29 @@ class TestLayerwiseComponentConfig:
                 )
             )
 
+    def test_explicit_checkpoint_mmap_selects_dlo_without_resident_layers(self):
+        config = _resolve_offload_config(
+            {
+                "mode": "layer",
+                "components": ["dit"],
+                "layer_options": {"dit": {"backing": "checkpoint_mmap"}},
+            }
+        )
+
+        assert config.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+        assert config.dlo_resident_layers == 0
+        assert not config.uses_allgather("dit")
+
+    def test_explicit_checkpoint_mmap_rejects_allgather(self):
+        with pytest.raises(ValueError, match="requires dit.weight_transfer='rank-local'"):
+            _resolve_offload_config(
+                {
+                    "mode": "layer",
+                    "components": ["dit"],
+                    "layer_options": {"dit": {"backing": "checkpoint_mmap", "weight_transfer": "allgather"}},
+                }
+            )
+
     def test_pin_memory_override_is_scoped_to_offload_config(self):
         config = _resolve_offload_config(
             {
