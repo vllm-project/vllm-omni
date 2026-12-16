@@ -233,12 +233,14 @@ owns the session. Random or round-robin routing is not correct.
 
 A replacement worker does not inherit sessions from the worker it replaces.
 Registration detaches any current slot occupant and finishes the stage owner's
-removal callback and binding cleanup before publishing the replacement. Watcher
-unregistrations retain the observed client identity, so a delayed event for the
-old worker cannot detach a same-address replacement or clean up its requests. A
-continuation that requires the lost history is rejected, including after a
-failed detachment is retried; an explicit reset starts a new session on the
-replacement worker.
+removal callback and binding cleanup before publishing the replacement. A
+watcher-observed disappearance marks that attached generation as retiring, so a
+replacement is not suppressed as a duplicate; duplicate registration of a live
+generation remains idempotent. Watcher unregistrations retain the observed
+client identity, so a delayed event for the old worker cannot detach a
+same-address replacement or clean up its requests. A continuation that requires
+the lost history is rejected, including after a failed detachment is retried; an
+explicit reset starts a new session on the replacement worker.
 
 Multiple resident sessions may share one runner. Capacity selection accounts
 for all persistent pools, and the runner performs LRU eviction through the same

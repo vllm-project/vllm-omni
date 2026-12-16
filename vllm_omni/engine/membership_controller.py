@@ -54,6 +54,7 @@ class MembershipController:
         self._membership_tasks: set[asyncio.Task[None]] = set()
         self._attaching_remote_replicas: set[tuple[int, int]] = set()
         self._attached_remote_replicas: set[tuple[int, int]] = set()
+        self._retiring_remote_replicas: set[tuple[int, int]] = set()
         self._remote_replica_keys_by_input_addr: dict[str, tuple[int, int]] = {}
         self._watch_generation = 0
         self._attach_start_generation: dict[tuple[int, int], int] = {}
@@ -90,7 +91,7 @@ class MembershipController:
             return
 
         key = (stage_id, replica_id)
-        if key in self._attached_remote_replicas:
+        if key in self._attached_remote_replicas and key not in self._retiring_remote_replicas:
             logger.info(
                 "[MembershipController] ignoring register for attached replica stage=%d replica=%d",
                 stage_id,
@@ -258,6 +259,9 @@ class MembershipController:
                     observed = None
                     if pool is not None:
                         observed = (pool.get_replica_id_by_addr(addr), pool.get_client_by_addr(addr))
+                    retiring_key = self._remote_replica_keys_by_input_addr.get(addr)
+                    if observed is not None and retiring_key is not None and retiring_key == (stage_id, observed[0]):
+                        self._retiring_remote_replicas.add(retiring_key)
                     self._spawn_task(
                         self.handle_unregister(stage_id, addr, observed=observed),
                         label=f"unregister-s{stage_id}",
@@ -280,6 +284,7 @@ class MembershipController:
             input_addr = await self._do_register(stage_id, replica_id)
             if input_addr is None:
                 return
+            self._retiring_remote_replicas.discard(key)
             self._attached_remote_replicas.add(key)
             self._remote_replica_keys_by_input_addr[input_addr] = key
             addr_key = (stage_id, input_addr)
@@ -359,6 +364,7 @@ class MembershipController:
     def _detach_replica(self, stage_id: int, input_addr: str) -> None:
         key = self._remote_replica_keys_by_input_addr.pop(input_addr, None)
         if key is not None:
+            self._retiring_remote_replicas.discard(key)
             self._attached_remote_replicas.discard(key)
             self._attaching_remote_replicas.discard(key)
             self._observed_up_attached_addrs.discard((stage_id, input_addr))

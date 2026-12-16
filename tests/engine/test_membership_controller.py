@@ -429,8 +429,9 @@ async def test_unregister_serializes_cleanup_with_replacement_registration(monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("dynamic_old", [False, True], ids=["static-old", "dynamic-old"])
 @pytest.mark.parametrize("reuse_address", [False, True], ids=["new-address", "same-address"])
-async def test_register_detaches_slot_owner_before_delayed_watcher_unregister(monkeypatch, reuse_address):
+async def test_register_detaches_slot_owner_before_delayed_watcher_unregister(monkeypatch, reuse_address, dynamic_old):
     class Client:
         stage_type = "diffusion"
 
@@ -450,11 +451,19 @@ async def test_register_detaches_slot_owner_before_delayed_watcher_unregister(mo
     replacement_address = old_address if reuse_address else "tcp://new"
     old = Client(old_address)
     replacement = Client(replacement_address)
-    pool = StagePool(0, [old])
+    clients = iter([old, replacement] if dynamic_old else [replacement])
+    factory_calls = []
+
+    def factory(_stage_id: int, _replica_id: int):
+        client = next(clients)
+        factory_calls.append(client)
+        return client
+
+    pool = StagePool(0, [] if dynamic_old else [old])
     current = [_replica(0, old_address)]
     hub = FakeHub(snapshots=[_snapshot(*current), _snapshot()])
     hub.get_replicas_for_stage = lambda _stage_id: SimpleNamespace(replicas=current)  # type: ignore[method-assign]
-    controller = _controller(monkeypatch, pool, hub, remote_replica_factory=lambda *_args: replacement)
+    controller = _controller(monkeypatch, pool, hub, remote_replica_factory=factory)
     pool._lb = SimpleNamespace(select=lambda *_args, **_kwargs: 0)
     cleanup_calls = []
 
@@ -482,6 +491,10 @@ async def test_register_detaches_slot_owner_before_delayed_watcher_unregister(mo
         state = SimpleNamespace(sampling_params_list=[params], trace=None)
         return await pool.submit_initial(req_id, state, SimpleNamespace())
 
+    if dynamic_old:
+        await controller.handle_register(0, 0)
+        await controller.drain_tasks(timeout=1)
+        assert controller._attached_remote_replicas == {(0, 0)}
     assert await submit("initial", 0) == 0
     delayed_unregisters = []
     original_spawn = controller._spawn_task
@@ -497,10 +510,14 @@ async def test_register_detaches_slot_owner_before_delayed_watcher_unregister(mo
         await controller._watch_replica_list()
     assert len(delayed_unregisters) == 1
 
-    await controller.handle_register(0, 0)
-    await controller.drain_tasks(timeout=1)
-    current[:] = [_replica(0, replacement_address)]
-    await delayed_unregisters[0]
+    try:
+        await controller.handle_register(0, 0)
+        await controller.drain_tasks(timeout=1)
+        assert pool.clients[0] is replacement
+        assert factory_calls == ([old, replacement] if dynamic_old else [replacement])
+    finally:
+        current[:] = [_replica(0, replacement_address)]
+        await delayed_unregisters[0]
 
     with pytest.raises(StageUnavailableError, match="cannot be served from its history"):
         await submit("continuation", 1)
