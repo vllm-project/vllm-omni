@@ -30,7 +30,8 @@ stages:
   thinker:
     gpu: 0
     # Eight warmup sessions need about 133k BF16 KV tokens at once.
-    gpu_memory_fraction: 0.88
+    # The comparison image drops consumed encoder inputs before the IPC transfer.
+    gpu_memory_fraction: 0.89
     comm:
       cuda_ipc_pool_size_mb: 1536
     engine:

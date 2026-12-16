@@ -12,6 +12,8 @@ import os
 import subprocess
 from pathlib import Path
 
+from patch_qwen_session_payload import apply_qwen_session_payload_pruning
+
 EVIDENCE_PATH = Path("/opt/vllm-omni-comparison-evidence.json")
 INTERPRETERS = {
     "sglang": "/opt/sglang/bin/python3",
@@ -75,12 +77,14 @@ def main() -> None:
     installation = json.loads(metadata.distribution("sglang-omni").read_text("direct_url.json"))
     if installation.get("vcs_info", {}).get("commit_id") != expected_commit:
         raise SystemExit("Installed SGLang-Omni commit does not match the frozen upstream snapshot")
+    package = Path(importlib.util.find_spec("sglang_omni").origin).parent
+    patch = apply_qwen_session_payload_pruning(package)
     evidence = {
         "installed_packages": packages,
         "sglang_omni_installation": installation,
         "sglang_installation": _sglang_installation(),
         "runtime_source_files": _runtime_sources(),
-        "compatibility_patches": {"schema_version": 1, "patches": []},
+        "compatibility_patches": {"schema_version": 1, "patches": [patch]},
     }
     EVIDENCE_PATH.write_text(json.dumps(evidence, sort_keys=True) + "\n")
 
