@@ -228,6 +228,14 @@ MiniMax-H3 supplies `MiniMaxH3VSAImpl` through `impl_overrides`.
 learned compression gate. Pooling, block-map construction, and tile64 provider
 calls are shared through `attention/ops/block_sparse.py`.
 
+For an explicit `platform:<name>` FastH3 provider, the selector asks the active
+platform for the named implementation instead of probing unrelated built-in
+kernel packages. The platform owns dependency and device checks. The model
+rejects unsupported layouts before dispatch and owns the compression gate.
+An exact provider must consume the current block map on every call. A provider
+that expands KV selection or performs its own gate fusion needs a separate
+contract.
+
 ## CosyVoice3 Ascend graph region
 
 CosyVoice3 has an opt-in, model-owned NPU graph adapter around the complete

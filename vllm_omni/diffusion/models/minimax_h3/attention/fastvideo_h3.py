@@ -22,6 +22,7 @@ from vllm_omni.diffusion.attention.ops.block_sparse import (
     mean_pool_tiles,
     resolve_block_sparse_provider,
 )
+from vllm_omni.diffusion.attention.ops.platform_vsa import get_platform_vsa, is_platform_vsa
 from vllm_omni.diffusion.attention.ops.video_tiles import (
     construct_variable_block_sizes,
     get_non_pad_index,
@@ -155,6 +156,17 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
 
     _supports_tile64_provider = True
 
+    def forward(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AttentionMetadata | None = None,
+    ) -> torch.Tensor:
+        if is_platform_vsa(self.provider):
+            return self._forward_h3_device(query, key, value, attn_metadata, fallback=super().forward)
+        return super().forward(query, key, value, attn_metadata)
+
     def _forward_h3(
         self,
         query: torch.Tensor,
@@ -170,6 +182,14 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
         prefix_segments, video_shape, target_start = layout
         if sum(prefix_segments) != target_start:
             raise ValueError(f"VSA-H3 prefix segments sum to {sum(prefix_segments)}, target starts at {target_start}")
+        if is_platform_vsa(provider):
+            if len(attn_metadata.video_layout.video_spans) != 1 or query.shape[0] != 1:
+                raise ValueError("Platform VSA requires a single sequence and target region")
+            if any(t.shape != query.shape or t.dtype != query.dtype or t.device != query.device for t in (key, value)):
+                raise ValueError("Platform VSA requires matching Q/K/V shapes, dtypes and devices")
+            partial = any(n % 64 for n in prefix_segments) or any(n % 4 for n in video_shape)
+            if partial and not get_platform_vsa(provider).supports_partial_tiles:
+                raise ValueError(f"{provider} requires complete tiles")
         expected = target_start + math.prod(video_shape)
         if query.shape[1] != expected:
             raise ValueError(f"VSA-H3 layout has {expected} rows but attention received {query.shape[1]}")
@@ -279,8 +299,10 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
         fallback: Callable[[torch.Tensor, torch.Tensor, torch.Tensor, AttentionMetadata | None], torch.Tensor],
     ) -> torch.Tensor:
         requires_tile128 = attn_metadata is not None and attn_metadata.extra.get("vsa_h3_tile_size", 64) == 128
-        requires_sparse = requires_tile128 or (
-            attn_metadata is not None and attn_metadata.extra.get("vsa_h3_sparsity") is not None
+        requires_sparse = (
+            is_platform_vsa(self.provider)
+            or requires_tile128
+            or (attn_metadata is not None and attn_metadata.extra.get("vsa_h3_sparsity") is not None)
         )
         if _get_h3_layout(attn_metadata) is None:
             if requires_sparse:
