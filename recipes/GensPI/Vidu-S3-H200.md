@@ -108,8 +108,16 @@ window. A new connection then completed a 37-frame session.
 | `model_config.expert_int8_weights` | `true` | On NVIDIA CUDA, expand Pro MoE expert weights to INT8 with resident stages (about 12 GiB extra per GPU). Set to `false` to keep the **experts** in packed W4. The video projections `x_qkv` and `x_proj` still use INT8. |
 | `model_config.avatar_cuda_graph` | `false` | Enables reusable static KV buffers and `GraphedForward` capture for `avatar-mini` backbone conditioning and denoising steps (requires resident stages). |
 | `model_config.refiner_cuda_graph` | `false` | Captures and replays the refiner transformer blocks with `GraphedForward` (requires resident stages; works with realtime serving and resident offline reuse). |
-| `model_config.fp8_linear` | `off` | Opt-in W8A8 FP8 linear conversion on NVIDIA SM89+ GPUs (`off`, `refiner`, or `all` for Mini). Converting `Int8Linear` weights to per-channel FP8 reduces latency at the cost of quantization drift vs INT8. |
+| `model_config.fp8_linear` | `off` | Convert eligible `Int8Linear` weights to per-channel W8A8 FP8 on NVIDIA SM89+ GPUs. This can reduce latency at the cost of quantization drift relative to INT8. |
 | `model_config.sm90_int8_kernel` | `false` | Opt-in SM90 TMA+WGMMA groupwise INT8 GEMM extension compiled or loaded from the user vLLM cache at model load time (falls back to Triton when unavailable). |
+
+Choose `model_config.fp8_linear` according to the checkpoint precision.
+The pipeline rejects incompatible combinations at startup.
+
+- `all` requires a Mini INT8 backbone and an INT8 refiner.
+- `refiner` converts only the INT8 refiner and leaves the backbone unchanged.
+  Use this mode with `backbone_precision="bf16"` for a BF16 backbone and FP8 refiner.
+- `off` keeps the checkpoint precisions and is required for a BF16 refiner.
 
 Realtime resolves `stage_residency=auto` before loading the backbone. With
 `cpu_offload`, experts stay packed. Offline loading leaves `auto` unresolved,
