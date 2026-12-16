@@ -12,8 +12,10 @@ and any contract changed. File inventories, alternatives and trade-offs belong i
 
 ## End-to-end evidence
 
-<!-- Omit this section for documentation-only PRs. Put lint and other validation
-checks under Details for agents; they are not end-to-end evidence.
+<!-- Omit this section for documentation-only changes that do not introduce or
+change a user-facing behavior claim. New or changed performance and hardware
+support claims still need evidence, including in recipes. Put lint and other
+validation checks under Details for agents; they are not end-to-end evidence.
 
 New model:
 - Batch 1: <command> -> <result>

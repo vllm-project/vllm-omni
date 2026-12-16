@@ -129,9 +129,12 @@ configuration, defaults, or supported behavior changes. Treat draft invariants
 as review questions, not automatic blockers. In the PR description, put
 before/after behavior, the affected documentation (or why it is unchanged),
 and the supporting regression evidence under Purpose and End-to-end evidence.
-Documentation-only PRs may omit End-to-end evidence. Put lint and other
-validation checks under Details for agents; do not present them as end-to-end
-evidence. Report checks not run explicitly under Details for agents.
+Documentation-only changes may omit End-to-end evidence only when they do
+not introduce or change a user-facing behavior claim. New or changed
+performance and hardware support claims still need evidence, including in
+recipes. Put lint and other validation checks under Details for agents; do not
+present them as end-to-end evidence. Report checks not run explicitly under
+Details for agents.
 
 **Also run the Code-Quality sweep on every PR**, regardless of type or mode: the five diff-scoped checks in [references/code-quality.md](references/code-quality.md) — kwargs fragility, broad-except swallow, `Any`/wrong type hints, hot-path `.clone()`/`deepcopy`, and event-loop blocking — plus the advisory conventions (log level, structured logging, synchronization, cleanup, dependencies, naming) in [checklists.md](references/checklists.md). These count only lines the PR *adds* — the pre-existing backlog across the repo is out of scope.
 
