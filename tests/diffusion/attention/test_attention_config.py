@@ -44,6 +44,7 @@ from vllm_omni.diffusion.data import (
     build_attention_config,
     parse_attention_config,
     parse_attention_schedule_config,
+    validate_kv_cache_dtype_vs_attention_specs,
 )
 from vllm_omni.diffusion.forward_context import (
     bind_attention_schedule,
@@ -63,6 +64,23 @@ def _clear_inherited_attention_backend(monkeypatch):
 
 
 class TestAttentionSpec:
+    @pytest.mark.parametrize(
+        "sparse_type,precision,backend",
+        [
+            ("rf_v2", "mix", "eagle"),
+            ("rf_v2", "mxfp8", "cann"),
+            ("rf_v3", "mxfp8", "eagle"),
+            ("rf_v3", "bf16", "cann"),
+            ("rf_v3", "fp8", "eagle"),
+        ],
+    )
+    def test_mindie_parallel_rejects_routes_outside_the_four_path_contract(self, sparse_type, precision, backend):
+        with pytest.raises(ValueError):
+            AttentionSpec(
+                backend="RAINFUSION_ATTN",
+                block_sparse=dict(sparse_type=sparse_type, precision=precision, bsa_backend=backend, parallel={}),
+            )
+
     def test_construct_no_skip_softmax(self):
         spec = AttentionSpec(backend="FLASH_ATTN")
         assert spec.skip_softmax is None
@@ -106,6 +124,56 @@ class TestAttentionSpec:
         assert spec.quant.enabled is True
         assert spec.backend_kwargs() == {"quant": {"flashinfer_backend": "fa2"}}
 
+    @pytest.mark.parametrize(
+        "quant",
+        [
+            {"precision": "fp8"},
+            {"precision": "mxfp8"},
+            {"precision": "mxfp4"},
+            {"fp8_fa_mode": "HIGH_PRECISION"},
+            {"fp8_fa_mode": "C8V16_TILING512"},
+            {"precision": "fp8", "fp8_fa_mode": "C8V16_TILING512"},
+            {"mxfp4_scale_alg": 0},
+            {"mxfp4_dst_type_max": 0.0},
+            {"fp8_fa_mode": "C8V16_TILING512", "mxfp4_scale_alg": 1, "mxfp4_dst_type_max": 6.0},
+        ],
+    )
+    def test_mindie_quant_serialized_without_dtype(self, quant):
+        spec = AttentionSpec(backend="FLASH_ATTN", quant=quant)
+        assert spec.quant.enabled is True
+        assert spec.backend_kwargs() == {"quant": quant}
+
+    def test_mindie_quant_null_options_are_omitted(self):
+        spec = AttentionSpec(
+            backend="FLASH_ATTN",
+            quant={"precision": None, "fp8_fa_mode": None, "mxfp4_scale_alg": 0, "mxfp4_dst_type_max": None},
+        )
+        assert spec.backend_kwargs() == {"quant": {"mxfp4_scale_alg": 0}}
+        empty = AttentionSpec(backend="FLASH_ATTN", quant={})
+        assert empty.quant.enabled is False
+        assert empty.backend_kwargs() is None
+
+    @pytest.mark.parametrize(
+        "quant",
+        [
+            {"dtype_qk": "int8"},
+            {"dtype_vo": "fp8_e4m3"},
+            {"flashinfer_backend": "fa2"},
+        ],
+    )
+    def test_flash_attention_rejects_other_backend_quant_options(self, quant):
+        with pytest.raises(ValueError, match="FLASH_ATTN quant supports only MindIE precision and execution options"):
+            AttentionSpec(backend="FLASH_ATTN", quant=quant)
+
+    @pytest.mark.parametrize("backend", ["TRTLLM_ATTN", "FLASHINFER_ATTN"])
+    @pytest.mark.parametrize(
+        "quant",
+        [{"precision": "fp8"}, {"fp8_fa_mode": "C8V16_TILING512"}, {"mxfp4_scale_alg": 0}, {"mxfp4_dst_type_max": 6.0}],
+    )
+    def test_mindie_quant_rejected_for_other_quant_backends(self, backend, quant):
+        with pytest.raises(ValueError, match="MindIE quant options require the FLASH_ATTN"):
+            AttentionSpec(backend=backend, quant=quant)
+
     def test_quant_and_skip_softmax_coexist(self):
         bk = AttentionSpec(
             backend="TRTLLM_ATTN", quant={"dtype_qk": "int8"}, skip_softmax={"target_sparsity": 0.5}
@@ -116,9 +184,12 @@ class TestAttentionSpec:
         "spec, match",
         [
             ({"backend": "TORCH_SDPA", "quant": {"dtype_qk": "int8"}}, "only supported by the TRTLLM_ATTN"),
-            ({"backend": "RAINFUSION_ATTN", "quant": {"dtype_qk": "int8"}}, "only supported by the TRTLLM_ATTN"),
             ({"backend": "TRTLLM_ATTN", "quant": {"dtype_qk": "int4"}}, "quant.dtype_qk"),
             ({"backend": "TRTLLM_ATTN", "quant": {"dtype_qk": "int8", "k_block_size": 8}}, "quant.k_block_size"),
+            ({"backend": "FLASH_ATTN", "quant": {"fp8_fa_mode": "C8V16"}}, "quant.fp8_fa_mode"),
+            ({"backend": "FLASH_ATTN", "quant": {"precision": "fp8_e4m3"}}, "quant.precision"),
+            ({"backend": "TORCH_SDPA", "quant": {"fp8_fa_mode": "C8V16_TILING512"}}, "only supported by"),
+            ({"backend": "TORCH_SDPA", "quant": {"precision": "fp8"}}, "only supported by"),
         ],
     )
     def test_quant_validation_rejects(self, spec, match):
@@ -129,7 +200,7 @@ class TestAttentionSpec:
         spec = AttentionSpec(backend="FASTVIDEO_VSA", fastvideo_vsa_topk=96)
         assert spec.backend_kwargs() == {"topk": 96}
 
-    @pytest.mark.parametrize("provider", ["auto", "fastvideo", "flashinfer"])
+    @pytest.mark.parametrize("provider", ["auto", "fastvideo", "flashinfer", "xpu"])
     def test_vsa_provider_round_trip_preserves_explicit_selection(self, provider):
         spec = AttentionSpec(backend="FASTVIDEO_VSA", fastvideo_vsa_provider=provider)
         assert spec.backend_kwargs() == (None if provider == "auto" else {"provider": provider})
@@ -221,6 +292,41 @@ class TestAttentionSpec:
             AttentionSpec(backend="FLASH_ATTN", block_sparse={"sparsity": 0.8})
 
     @pytest.mark.parametrize(
+        "fallback",
+        [
+            {},
+            {"precision": "fp8", "fp8_fa_mode": "C8V16_TILING512"},
+            {"precision": "mxfp8"},
+            {"precision": "mxfp4", "mxfp4_scale_alg": 0, "mxfp4_dst_type_max": 6.0},
+        ],
+    )
+    def test_rainfusion_fallback_quant_roundtrip(self, fallback):
+        spec = {"backend": "RAINFUSION_ATTN", "block_sparse": {"precision": "mix", "fallback_quant": fallback}}
+        config = parse_attention_config({"default": spec})
+        validate_kv_cache_dtype_vs_attention_specs(None, config)
+        kwargs = config.default.backend_kwargs()
+        assert kwargs["precision"] == "mix"
+        assert kwargs.get("fallback_quant") == (fallback or None)
+        assert parse_attention_config(asdict(config)).default.backend_kwargs() == kwargs
+
+    @pytest.mark.parametrize("fallback", [{"precision": "mix"}, {"dtype_qk": "int8"}, {"fp8_fa_mode": "bad"}])
+    def test_rainfusion_fallback_rejects_invalid_flash_options(self, fallback):
+        with pytest.raises(ValueError, match="quant"):
+            AttentionSpec(backend="RAINFUSION_ATTN", block_sparse={"fallback_quant": fallback})
+
+    def test_rainfusion_fallback_validates_effective_precision(self):
+        config = AttentionConfig(
+            default={
+                "backend": "RAINFUSION_ATTN",
+                "block_sparse": {"fallback_quant": {"fp8_fa_mode": "C8V16_TILING512"}},
+            }
+        )
+        validate_kv_cache_dtype_vs_attention_specs("fp8", config)
+        for dtype in (None, "mxfp4"):
+            with pytest.raises(ValueError, match=r"fallback_quant.fp8_fa_mode requires precision"):
+                validate_kv_cache_dtype_vs_attention_specs(dtype, config)
+
+    @pytest.mark.parametrize(
         "block_sparse",
         [{"sparsity": 1.5}, {"start_step": -1}, {"end_step": -1}, {"precision": "bogus"}],
     )
@@ -240,31 +346,22 @@ class TestAttentionSpec:
             "precision": "fp8",
         }
 
-    @pytest.mark.parametrize(
-        "fallback",
-        [
-            {},
-            {"fp8_fa_mode": "C8V16_TILING512"},
-            {"precision": "fp8", "fp8_fa_mode": "C8V16_TILING512"},
-            {"precision": "mxfp8"},
-            {"precision": "mxfp4", "mxfp4_scale_alg": 0, "mxfp4_dst_type_max": 6.0},
-        ],
-    )
-    def test_fallback_quant_config(self, fallback):
-        block_sparse = {"precision": "mix", "fallback_quant": fallback}
-        spec = parse_attention_config({"default": {"backend": "RAINFUSION_ATTN", "block_sparse": block_sparse}}).default
-        kwargs = spec.backend_kwargs()
-        assert kwargs["precision"] == "mix"
-        assert kwargs.get("fallback_quant") == (fallback or None)
-        assert spec.uses_quantized_fallback == ("precision" in fallback)
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_block_sparse_parallel_config_forwarded(self, enabled):
+        parallel = {
+            "overlap_comm": enabled,
+            "rainfusion_reorder_hoist": enabled,
+            "optimize_attention_pipeline": enabled,
+            "quantized_comm": not enabled,
+        }
+        spec = AttentionSpec(backend="RAINFUSION_ATTN", block_sparse={"sparse_type": "rf_v3", "parallel": parallel})
+        assert spec.backend_kwargs()["parallel"] == parallel
+        assert spec.backend_kwargs()["sparse_type"] == "rf_v3"
 
-    @pytest.mark.parametrize(
-        "fallback,error,match",
-        [({"precision": "mix"}, ValueError, "fallback_quant.precision"), ({"dtype_qk": "int8"}, TypeError, "dtype_qk")],
-    )
-    def test_invalid_fallback_quant(self, fallback, error, match):
-        with pytest.raises(error, match=match):
-            AttentionSpec(backend="RAINFUSION_ATTN", block_sparse={"fallback_quant": fallback})
+    @pytest.mark.parametrize("invalid", [1, "true"])
+    def test_block_sparse_parallel_rejects_ambiguous_booleans(self, invalid):
+        with pytest.raises(ValueError, match="must be a boolean"):
+            AttentionSpec(backend="RAINFUSION_ATTN", block_sparse={"parallel": {"overlap_comm": invalid}})
 
     def test_block_sparse_precision_enum_input_normalized(self):
         """RainFusionPrecision enum members must normalize to their string value.
@@ -427,6 +524,39 @@ class TestAttentionConfig:
         )
         assert config.per_role["ltx2.audio_self"].backend == "FLASH_ATTN"
         assert config.per_role["ltx2.audio_to_video"].backend == "SAGE_ATTN"
+
+    @pytest.mark.parametrize("json_roundtrip", [False, True])
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_mindie_quant_config_roundtrip(self, json_roundtrip, nested):
+        default_quant = {"precision": "fp8", "fp8_fa_mode": "C8V16_TILING512"}
+        role_quant = {"precision": "mxfp4", "mxfp4_scale_alg": 0, "mxfp4_dst_type_max": 6.0}
+        role_spec = {"backend": "FLASH_ATTN", "quant": role_quant}
+        roles: dict[str, Any] = {"minimax_h3": {"self": role_spec}} if nested else {"minimax_h3.self": role_spec}
+        raw = {"default": {"backend": "FLASH_ATTN", "quant": default_quant}, "per_role": roles}
+        config = parse_attention_config(json.loads(json.dumps(raw)) if json_roundtrip else raw)
+        assert config.default.backend_kwargs() == {"quant": default_quant}
+        assert config.per_role["minimax_h3.self"].backend_kwargs() == {"quant": role_quant}
+
+    @pytest.mark.parametrize("dtype", ["fp8", "mxfp8", "mxfp4"])
+    @pytest.mark.parametrize("per_role", [False, True])
+    @pytest.mark.parametrize("scheduled", [False, True])
+    @pytest.mark.parametrize("backend", ["FLASH_ATTN", "RAINFUSION_ATTN"])
+    def test_mindie_precision_conflicts_with_global_dtype(self, dtype, per_role, scheduled, backend):
+        quant = {"precision": "fp8"}
+        options: dict[str, Any] = (
+            {"quant": quant} if backend == "FLASH_ATTN" else {"block_sparse": {"fallback_quant": quant}}
+        )
+        spec = {"backend": backend, **options}
+        payload = {"per_role": {"self": spec}} if per_role else {"default": spec}
+        config = parse_attention_config(payload)
+        schedule = AttentionScheduleConfig(profiles={"quantized": config}) if scheduled else None
+        with pytest.raises(ValueError, match="diffusion_kv_cache_dtype conflicts"):
+            validate_kv_cache_dtype_vs_attention_specs(dtype, None if scheduled else config, schedule)
+
+    @pytest.mark.parametrize("dtype", [None, "auto", "float"])
+    def test_mindie_precision_allows_unquantized_global_dtype(self, dtype):
+        config = parse_attention_config({"default": {"backend": "FLASH_ATTN", "quant": {"precision": "fp8"}}})
+        validate_kv_cache_dtype_vs_attention_specs(dtype, config)
 
     @pytest.mark.parametrize("nested", [False, True])
     def test_vsa_provider_precision_in_per_role_mapping(self, nested):
@@ -682,16 +812,6 @@ class TestOmniDiffusionConfigAttentionParsing:
         )
         assert config.diffusion_attention_config.default.backend == "FLASH_ATTN"
         assert config.diffusion_attention_config.per_role["self"].backend == "SPARSE_BLOCK"
-
-    def test_global_quant_dtype_allows_only_fallback_execution_options(self):
-        fallback = {"fp8_fa_mode": "C8V16_TILING512"}
-        config = {"per_role": {"self": {"backend": "RAINFUSION_ATTN", "block_sparse": {"fallback_quant": fallback}}}}
-        stage = OmniDiffusionConfig(diffusion_attention_config=config, diffusion_kv_cache_dtype="fp8")
-        assert stage.diffusion_attention_config.per_role["self"].backend_kwargs()["fallback_quant"] == fallback
-
-        fallback["precision"] = "fp8"
-        with pytest.raises(ValueError, match="diffusion_kv_cache_dtype conflicts with .*fallback_quant.precision"):
-            OmniDiffusionConfig(diffusion_attention_config=config, diffusion_kv_cache_dtype="fp8")
 
     def test_no_diffusion_attention_config_defaults_to_empty(self):
         config = OmniDiffusionConfig()
@@ -1151,6 +1271,7 @@ class TestAttentionInitUsesCurrentDiffusionConfig:
             return sentinel
 
         fake_attention = SimpleNamespace(
+            attention_execution=layer_mod.DEFAULT_ATTENTION_EXECUTION,
             allow_fp32_fallback=False,
             attention=SimpleNamespace(
                 forward=_selected_forward,
@@ -1239,6 +1360,9 @@ class TestOptInFloat32Fallback:
                 return _SelectedImpl
 
         class _Strategy:
+            name = "none"
+            enabled = False
+
             def pre_attention(self, query, key, value, metadata):
                 events.append("pre")
                 state["prepared"] = (
@@ -1403,32 +1527,34 @@ class TestDiffusionKvCacheQuantization:
         monkeypatch.setattr(layer_mod, "RingParallelAttention", _FakeRingParallelAttention)
         monkeypatch.setattr(layer_mod, "is_forward_context_available", lambda: False)
 
-    @pytest.mark.parametrize(
-        "step,layer,disabled,expected",
-        [(3, 1, False, None), (0, 1, False, "float"), (3, 2, False, "float"), (3, 1, True, "float")],
-    )
-    def test_fallback_quant_obeys_skip_policy(self, monkeypatch, step, layer, disabled, expected):
+    @pytest.mark.parametrize("sparsity", [0, 0.8])
+    def test_rainfusion_fallback_checks_ring_per_layer(self, monkeypatch, sparsity):
+        from vllm_omni.diffusion.attention.backends.rainfusion_attn import RainFusionAttentionBackend
+
         self._install_attention_init_stubs(monkeypatch)
-        config = OmniDiffusionConfig(
-            diffusion_attention_config={
-                "default": {"backend": "RAINFUSION_ATTN", "block_sparse": {"fallback_quant": {"precision": "fp8"}}}
-            },
-            diffusion_kv_cache_skip_steps="0",
-            diffusion_kv_cache_skip_layers="2",
+        spec = AttentionSpec(
+            backend="RAINFUSION_ATTN", block_sparse={"sparsity": sparsity, "fallback_quant": {"precision": "fp8"}}
+        )
+        monkeypatch.setattr(layer_mod, "get_attn_backend_for_role", lambda **kwargs: (RainFusionAttentionBackend, spec))
+        config = SimpleNamespace(
+            diffusion_attention_config=AttentionConfig(default=spec),
+            parallel_config=SimpleNamespace(ring_degree=2),
         )
         with set_current_diffusion_config(config):
-            attn = Attention(4, 64, False, 1.0, prefix=f"blocks.{layer}.attn", disable_kv_quant=disabled)
-        monkeypatch.setattr(layer_mod, "is_forward_context_available", lambda: True)
-        monkeypatch.setattr(layer_mod, "get_forward_context", lambda: SimpleNamespace(denoise_step_idx=step))
-        metadata = AttentionMetadata()
-        assert attn._with_kv_cache_dtype(metadata).extra.get("kv_cache_dtype") == expected
-        assert metadata.extra == {}
+            local = Attention(
+                4, 128, False, 1.0, role="minimax_h3.token_refiner", qkv_layout="BSND", skip_sequence_parallel=True
+            )
+            assert local._get_active_parallel_strategy().name == "none"
+            assert local.attention.dense_fallback.quant_options["precision"] == "fp8"
+            with pytest.raises(ValueError, match="ring"):
+                Attention(4, 128, False, 1.0, role="minimax_h3.dit", qkv_layout="BSND")
 
-    def test_fallback_quant_rejected_for_scheduler_paged_layer(self, monkeypatch):
+    def test_rainfusion_fallback_rejected_for_scheduler_paged_layer(self, monkeypatch):
         self._install_attention_init_stubs(monkeypatch)
         spec = AttentionSpec(backend="RAINFUSION_ATTN", block_sparse={"fallback_quant": {"precision": "fp8"}})
         config = SimpleNamespace(
             diffusion_attention_config=AttentionConfig(default=spec),
+            parallel_config=SimpleNamespace(ring_degree=1),
             diffusion_kv_mode=layer_mod.DiffusionKVCacheMode.PAGED_SCHEDULER,
         )
         with set_current_diffusion_config(config), pytest.raises(ValueError, match="paged KV"):

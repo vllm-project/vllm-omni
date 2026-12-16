@@ -8,8 +8,8 @@ in `(t, h, w)` order.
 Only the video segment is sparse. Prefix rows such as text, visual conditions,
 and audio, plus first-frame blocks, remain dense. RainFusion uses dense
 attention during warmup, on excluded layers, when video geometry is missing,
-and for video segments below 32 blocks. By default these calls use BF16
-`FLASH_ATTN`.
+and for video segments below 32 blocks. By default `FLASH_ATTN` uses the
+input dtype for dense calls (typically BF16 on MiniMax-H3).
 
 ## Configuration
 
@@ -18,7 +18,10 @@ and for video segments below 32 blocks. By default these calls use BF16
 | `sparsity` | finite, `[0, 1]` | Nominal dropped-key-block fraction; default `0.8`; `0` disables sparsity |
 | `start_step` | integer, `>= 0` | Number of early denoise steps kept dense |
 | `end_step` | integer, `>= 0` | Number of final denoise steps kept dense (tail fallback) |
-| `precision` | `"bf16"`, `"fp8"`, `"mix"` | Kernel precision mode; default `"bf16"`. Requires MindIE-SD with `sparse_attention(precision=...)` |
+| `precision` | `"bf16"`, `"fp16"`, `"fp8"`, `"mix"`, `"mxfp8"` | Kernel precision mode; default `"bf16"`. The distributed executor supports only the combinations below |
+| `sparse_type` | `"rf_v2"`, `"rf_v3"` | BF16 sparse algorithm; default `"rf_v2"`; quantized modes use `"rf_v3"` |
+| `bsa_backend` | `"cann"`, `"eagle"`, optional | Sparse provider; the distributed executor resolves and validates it from algorithm and precision |
+| `parallel` | typed object, optional | MiniMax-H3 full MindIE-SD distributed executor controls |
 | `skip_layers` | selector such as `"0-3,38"` | DiT blocks kept dense |
 | `fallback_quant` | object | MindIE-SD quantization for dense fallback calls |
 
@@ -32,10 +35,11 @@ vllm-omni serve MiniMaxAI/MiniMax-H3 \
   }'
 ```
 
-Set `fallback_quant.precision` to `"fp8"`, `"mxfp8"`, or `"mxfp4"` to use
-MindIE-SD `quant_attention` for dense calls. Sparse calls use
-`block_sparse.precision`. FP8 accepts `fp8_fa_mode`. MXFP4 accepts
-`mxfp4_scale_alg` and `mxfp4_dst_type_max`. MindIE-SD validates these values.
+On Ascend 950PR/950DT, set `fallback_quant.precision` to `"fp8"`, `"mxfp8"`,
+or `"mxfp4"` to use the [MindIE-SD quantized FlashAttention path](../../quantization/quantized_kvcache.md)
+for dense calls. Sparse calls keep `block_sparse.precision`. FP8 requires a
+batch size of one and accepts `fp8_fa_mode` (`C8V16_TILING512` requires head
+dimension 128). MXFP4 accepts `mxfp4_scale_alg` and `mxfp4_dst_type_max`.
 When a stage-level `diffusion_kv_cache_dtype` selects quantization, omit
 `fallback_quant.precision` and supply only the desired execution options.
 The stage's quantization skip steps and layers select floating-point execution.
@@ -67,10 +71,10 @@ sensitive blocks.
 
 ## Requirements and compatibility
 
-RainFusion requires Ascend NPU and `mindiesd`. Selecting it on another
-platform raises. It is incompatible with ring sequence parallelism because
-the kernel needs the complete key sequence for ranking; use Ulysses sequence
-parallelism with `ring_degree=1`.
+RainFusion requires Ascend NPU and `mindiesd`. Layers that run Ring attention
+bypass the configured backend. Use Ulysses with `ring_degree=1` for those
+layers. Local layers such as MiniMax-H3's `minimax_h3.token_refiner` can use
+quantized dense fallback even when the main DiT uses Ring.
 
 The `precision` knob requires a MindIE-SD release whose `sparse_attention`
 accepts `precision=`; older releases accept it through `**kwargs` but
@@ -96,6 +100,7 @@ Protected video tails require a compatible MindIE-SD release.
 For common configuration and selector behavior, see the
 [attention backend overview](../attention_backends.md) and the
 [backend selection design](../../../design/feature/attention_backend_selection.md).
+For MiniMax-H3, `block_sparse.parallel` selects the [MindIE-SD executor](../parallelism/mindiesd.md).
 
 ## Wan2.2 T2V quantization on Ascend
 

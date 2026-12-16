@@ -123,14 +123,16 @@ def _step_dependent_attention(od_config: Any) -> str | None:
         for spec in specs:
             if not isinstance(spec, AttentionSpec):
                 continue
+            quant = spec.dense_quant
+            local_quant = quant is not None and quant.precision is not None
+            if local_quant and skip_steps:
+                return "diffusion_kv_cache_skip_steps makes quant.precision depend on the step index"
+            bs = spec.block_sparse
+            if bs is not None and bs.sparsity and (bs.start_step or bs.end_step) and (local_quant or global_quant):
+                return "RainFusion start_step/end_step selects quantized dense fallback by step index"
             skip_softmax = spec.skip_softmax
             if skip_softmax is not None and skip_softmax.disabled_until_timestep > 0:
                 return "TRTLLM_ATTN skip_softmax.disabled_until_timestep makes attention depend on the timestep"
-            if spec.uses_quantized_fallback and skip_steps:
-                return "diffusion_kv_cache_skip_steps makes RainFusion fallback quantization depend on the step index"
-            bs = spec.block_sparse
-            if bs is not None and (bs.start_step or bs.end_step) and (spec.uses_quantized_fallback or global_quant):
-                return "RainFusion start_step/end_step selects quantized dense fallback by step index"
     return None
 
 

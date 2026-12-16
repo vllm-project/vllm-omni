@@ -50,6 +50,10 @@ class DuplexRunState:
 
     #: An irreversible close has begun: commands and control ops are refused.
     closing: bool = False
+    #: A close is waiting for admitted audio to reach the action ledger. New
+    #: commands are refused, but ``closing`` stays false so the mailbox keeps
+    #: ingesting the stage outputs in flight.
+    draining: bool = False
     #: ``session.closed`` / ``session.expired`` already left the runner.
     closed_emitted: bool = False
     #: The terminal event is deferred to the manager, which emits it after the
@@ -212,10 +216,14 @@ class CommittedInputContinuation:
 
 @dataclass(frozen=True, slots=True)
 class StageOutput:
-    """One stage result, queued for the session that owns the request."""
+    """One stage result, queued for the session that owns the request.
+
+    A capture step (``capture_only``) carries a step's action-capture payload
+    and nothing else: no output, no decision, no projection.
+    """
 
     stage_id: int
-    output: RequestOutput
+    output: RequestOutput | None
     metrics: StageRequestStats | None
     request_id: str
     context: DuplexOutputContext
@@ -223,3 +231,4 @@ class StageOutput:
     input_transcript: str | None = None
     input_item_id: str | None = None
     project_output: bool = True
+    capture_only: bool = False
