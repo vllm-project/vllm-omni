@@ -1005,6 +1005,23 @@ def test_save_streamed_pcm_loud_clip_passes_through(tmp_path):
     assert _wav_rms(path) == pytest.approx(0.5 / (2**0.5), abs=0.01)
 
 
+def test_save_streamed_pcm_quiet_clip_with_burst_peak_passes_through(tmp_path):
+    import numpy as np
+
+    from vllm_omni.benchmarks.patch import patch
+
+    n = int(0.5 * 48000)
+    samples = (np.sin(2.0 * np.pi * 220.0 * np.arange(n) / 48000) * 0.05).astype(np.float64)
+    samples[12345] = 0.99
+    input_rms = float(np.sqrt(np.mean(samples**2)))
+    assert input_rms < 0.09
+    pcm = (samples * 32767.0).astype(np.int16).tobytes()
+    path = patch._save_streamed_pcm_as_wav(
+        str(tmp_path), pcm, sample_rate=48000, channels=1, sample_width=2, request_tag="req-burst", prompt="burst"
+    )
+    assert _wav_rms(path) == pytest.approx(input_rms, abs=0.005)
+
+
 def test_save_streamed_pcm_manifest_describes_exactly_one_run(tmp_path):
     from vllm_omni.benchmarks.patch import patch
 
