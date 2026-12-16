@@ -747,12 +747,16 @@ class PipelineGroupCoordinator(GroupCoordinator):
 
         self.recv_shape: dict[str, dict[int, torch.Size]] = {}
         self.send_shape: dict[str, dict[int, torch.Size]] = {}
-        self.recv_buffer: dict[str, dict[int, torch.Size]] = {}
+        # The generic path keys by tensor name and segment, while the PipeFusion
+        # path stores a flat list of patch buffers.
+        self.recv_buffer: Any = {}
+        self.extra_tensors_recv_buffer: dict[str, list[torch.Tensor]] = {}
 
         self.skip_tensor_recv_buffer_set: bool = False
-        self.recv_skip_tasks_queue: list[int | tuple[str, int]] = []
-        self.receiving_skip_tasks: list[tuple[torch.distributed.Work, str, int]] = []
-        self.skip_tensor_recv_buffer: list[torch.Tensor] | torch.Tensor | None = None
+        self.recv_skip_tasks_queue: list[int] = []
+        self.receiving_skip_tasks: list[tuple[torch.distributed.Work, str | None, int]] = []
+        # A flat list once set_skip_tensor_recv_buffer runs; reset_buffer clears it.
+        self.skip_tensor_recv_buffer: Any = None
         self.skip_device_group = None
         for ranks in group_ranks:
             skip_device_group = torch.distributed.new_group(ranks, backend=torch_distributed_backend)
