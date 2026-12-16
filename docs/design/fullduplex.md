@@ -52,7 +52,7 @@ and serves sessions only. See [process runtime usage, ownership, and limits](../
 
 ### MiniCPM-o encoder placement
 
-The default MiniCPM-o CUDA duplex deployment places the vision and audio towers
+The optional `minicpmo_4_5_duplex_1e1pd.yaml` CUDA profile places the vision and audio towers
 in a child process on the single-rank Thinker's GPU. The child owns each
 session's streaming audio encoder cache. The Thinker owns the language KV cache
 for both prefill and decode. When the CPU budget allows, the Thinker can preprocess camera frames
@@ -62,8 +62,16 @@ pixels into the buffer and sends their layout and target sizes over a private
 socket. Other inputs travel over the socket. After encoding, the child can
 reuse the buffer for output. The Thinker copies the embeddings into local
 storage before the next call so window replay can retain them. Oversized
-outputs and hosts without CUDA IPC use vLLM's `ECExampleConnector` on tmpfs
-with a fresh key per batch. The Talker and Code2Wav follow the standard duplex deployment.
+outputs and hosts without CUDA IPC use vLLM's `ECExampleConnector` with a fresh
+key per batch. The Talker and Code2Wav follow the standard duplex deployment.
+
+Encoding can update audio history before a batch is published. If the encoder
+cannot publish the batch, Stage 0 fails the affected requests and discards
+their histories. Other sessions can continue. A transport timeout or disconnect
+closes the worker because the two processes can no longer safely share the buffer.
+The child loads weights only at startup, so Stage 0 rejects live weight reload
+when the child is active.
+
 See the [MiniCPM-o quick start](../serving/full_duplex_api.md#minicpm-o-quick-start).
 
 ## Incremental text input

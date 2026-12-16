@@ -183,13 +183,17 @@ vllm serve openbmb/MiniCPM-o-4_5 --omni \
   --port 8091
 ```
 
-With the standard Hugging Face safetensors checkpoint on CUDA, the default deployment
-runs the vision and audio encoders in a child process on the single-rank Thinker's GPU. The Thinker runs prefill
-and decode and receives embeddings through CUDA IPC.
-Allow space in `/dev/shm` for one batch when CUDA IPC is unavailable or an
-output exceeds the 16 MiB device buffer.
-To run the encoders inside the Thinker, set `duplex_encoder_instance: false`
-in Stage 0's CUDA `hf_overrides_defaults` in the same deployment file.
+By default, the Thinker runs both encoders in process. To run them in a child
+process on the same GPU, replace the deployment path above with
+`vllm_omni/deploy/minicpmo_4_5_duplex_1e1pd.yaml`. This profile sets
+`duplex_encoder_instance: true` for CUDA Stage 0. It requires a single-rank
+Thinker and a standard Hugging Face safetensors checkpoint loaded with
+`auto` or `safetensors`. Other configurations keep the in-process encoders.
+
+Allow space in `/dev/shm` for one embedding batch when CUDA IPC is unavailable
+or an output exceeds the 16 MiB device buffer. If the worker cannot create a
+directory there, it uses the system temporary directory. To change weights
+with a separate encoder, restart the deployment. Live weight reload is disabled.
 
 Stream a mono, PCM16, 16 kHz WAV file with the provided client:
 

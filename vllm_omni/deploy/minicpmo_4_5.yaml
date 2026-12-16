@@ -211,7 +211,6 @@ platforms:
         hf_overrides_defaults:
           vision_cuda_graph: true
           duplex_overlap_encoders: true
-          duplex_encoder_instance: true
         enable_prefix_caching: false
         speculative_config:
           method: ngram

@@ -142,6 +142,10 @@ def _frame_preprocess_pool(max_workers: int | None, *, prefetch: bool = False) -
     return pool
 
 
+class EncoderRequestError(RuntimeError):
+    """The encoder failed a batch but can still serve other sessions."""
+
+
 class _UnrecoverableWindowError(RuntimeError):
     """The admitted request cannot reproduce its accepted history."""
 
@@ -252,6 +256,7 @@ class _MiniCPMO45Stage0SessionState(MiniCPMO45TurnState):
     #: Streaming-encoder state: a ``StreamingAudioKVCache`` on the batched
     #: path, else the opaque transformers cache handed back to the model.
     audio_past_key_values: object | None = None
+    encoder_error: str | None = None
     #: Append identity of the last prefill that did work (successful or not).
     attempted_append_identity: tuple[int | None, int] | None = None
     #: This step's batched prefill result, taken by the append's own preprocess.
@@ -669,7 +674,11 @@ class MiniCPMO45Stage0DuplexRuntime:
             state.context_prefix_embeds.append(embed)
             state.context_prefix_token_ids.append(token_id)
         if ref_audio is not None:
-            ref_audio_embeds = self._stage_ref_audio_embeddings(ref_audio, state=state)
+            try:
+                ref_audio_embeds = self._stage_ref_audio_embeddings(ref_audio, state=state)
+            except EncoderRequestError as exc:
+                state.encoder_error = str(exc)
+                return
             if ref_audio_embeds is not None:
                 ref_audio_embeds = self._as_2d_tensor(ref_audio_embeds)
                 placeholder_ids = [self.unit_token_id] * int(ref_audio_embeds.shape[0])
@@ -775,7 +784,13 @@ class MiniCPMO45Stage0DuplexRuntime:
         while pending:
             round_, pending = pending, []
             requests = [request for _, request in round_]
-            embeds = self._stage_audio_embeddings_batch(requests, streams=streams)
+            try:
+                embeds = self._stage_audio_embeddings_batch(requests, streams=streams)
+            except EncoderRequestError as exc:
+                for request in requests:
+                    assert request.state is not None
+                    request.state.encoder_error = str(exc)
+                embeds = [None] * len(requests)
             # Only the first unit in an append carries the camera frames.
             streams = None
             for (index, _), embed in zip(round_, embeds, strict=True):
@@ -813,6 +828,14 @@ class MiniCPMO45Stage0DuplexRuntime:
         import torch
 
         start_time = time.time()
+
+        def encoder_failure() -> dict[str, object]:
+            result = self._stage_prefill_result(False, start_time, state.encoder_error or "")
+            result.update(request_error=state.encoder_error, is_buffering=False)
+            return result
+
+        if state.encoder_error:
+            return encoder_failure()
         processor = self._configure_streaming_processor(state)
         append_identity = (epoch, seq) if seq is not None else None
         if (
@@ -901,11 +924,15 @@ class MiniCPMO45Stage0DuplexRuntime:
         if num_frames:
             self._require_vision_token_ids()
             if encoded_frames is None:
-                encoded_frames = (
-                    self._encode_processed_vision_batch(prepared_frames)
-                    if prepared_frames is not None
-                    else self._stage_vision_embeddings(video_frames or [])
-                )
+                try:
+                    encoded_frames = (
+                        self._encode_processed_vision_batch(prepared_frames)
+                        if prepared_frames is not None
+                        else self._stage_vision_embeddings(video_frames or [])
+                    )
+                except EncoderRequestError as exc:
+                    state.encoder_error = str(exc)
+                    return encoder_failure()
             if encoded_frames is None or len(encoded_frames) != num_frames:
                 return self._stage_prefill_result(False, start_time, "streaming vision embedding failed")
             if any(not slices for slices in encoded_frames):
@@ -945,6 +972,8 @@ class MiniCPMO45Stage0DuplexRuntime:
                     with suppress(Exception):
                         setattr(batch_feature, name, value)
                 audio_embeds = yield _MiniCPMO45AudioEncodeRequest(batch_feature, state)
+                if state.encoder_error:
+                    return encoder_failure()
                 if audio_embeds is None:
                     if units_built == 0:
                         return self._stage_prefill_result(False, start_time, "streaming audio embedding returned empty")

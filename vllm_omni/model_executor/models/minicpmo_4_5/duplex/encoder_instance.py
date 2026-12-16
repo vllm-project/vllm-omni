@@ -17,18 +17,18 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 import weakref
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from math import prod
-from multiprocessing.connection import Connection
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
 import torch
-from safetensors import safe_open
+from safetensors import SafetensorError, safe_open
 from torch.utils._pytree import tree_flatten, tree_map_only, tree_unflatten, treespec_dumps, treespec_loads
 from transformers import BatchFeature
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME
@@ -44,7 +44,7 @@ from vllm.utils.platform_utils import cuda_get_device_properties
 
 from vllm_omni.distributed.omni_connectors.utils.serialization import OmniMsgpackDecoder, OmniMsgpackEncoder
 
-from .stage0 import MiniCPMO45Stage0DuplexRuntime, _MiniCPMO45AudioEncodeRequest
+from .stage0 import EncoderRequestError, MiniCPMO45Stage0DuplexRuntime, _MiniCPMO45AudioEncodeRequest
 
 logger = init_logger(__name__)
 
@@ -78,12 +78,39 @@ _encoder = OmniMsgpackEncoder()
 _decoder = OmniMsgpackDecoder()
 
 
-def _send(channel, value):
-    channel.send_bytes(_encoder.encode(value))
+_RPC_TIMEOUT_S = 600
+_RELEASE_TIMEOUT_S = 1
 
 
-def _receive(channel):
-    return _decoder.decode(channel.recv_bytes())
+def _set_remaining_timeout(channel: socket.socket, deadline: float | None) -> None:
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("MiniCPM-o encoder RPC timed out")
+        channel.settimeout(remaining)
+
+
+def _send(channel: socket.socket, value: object, deadline: float | None = None) -> None:
+    data = _encoder.encode(value)
+    for part in (len(data).to_bytes(4, "big"), data):
+        _set_remaining_timeout(channel, deadline)
+        channel.sendall(part)
+
+
+def _receive(channel: socket.socket, deadline: float | None = None):
+    def read_exactly(size: int) -> bytearray:
+        data = bytearray(size)
+        remaining = memoryview(data)
+        while remaining:
+            _set_remaining_timeout(channel, deadline)
+            count = channel.recv_into(remaining)
+            if not count:
+                raise EOFError("MiniCPM-o encoder channel closed during receive")
+            remaining = remaining[count:]
+        return data
+
+    size = int.from_bytes(read_exactly(4), "big")
+    return _decoder.decode(read_exactly(size))
 
 
 _IPC_BUFFER_BYTES = 16 * 1024 * 1024
@@ -168,7 +195,11 @@ def _publish(connector, output, ipc_buffer=None):
         torch.accelerator.current_stream(ipc_buffer.device).synchronize()
         return {"dtype": str(first.dtype).removeprefix("torch."), "shape": shape}, layout, rows
     key = uuid4().hex
-    connector.save_caches({key: torch.cat(tensors).contiguous()}, key)
+    try:
+        connector.save_caches({key: torch.cat(tensors).contiguous()}, key)
+    except BaseException:
+        shutil.rmtree(Path(connector._storage_path) / key, ignore_errors=True)
+        raise
     return key, layout, rows
 
 
@@ -197,9 +228,12 @@ def _load_ec_batch(connector, directory, key, rows):
     try:
         connector.start_load_caches(cache)
         return cache[key]
+    except (KeyError, OSError, SafetensorError) as exc:
+        logger.exception("MiniCPM-o failed to read encoder embeddings")
+        raise EncoderRequestError("Failed to read MiniCPM-o encoder embeddings") from exc
     finally:
         connector.clear_connector_metadata()
-        shutil.rmtree(Path(directory) / key)
+        shutil.rmtree(Path(directory) / key, ignore_errors=True)
 
 
 def _close_worker(channel, process, resources):
@@ -233,8 +267,7 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
         self._directory = resources.enter_context(_ec_temp_dir())
         self._consumer = _connector(self._directory, "ec_consumer")
         self._ipc_buffer = None
-        parent, child = socket.socketpair()
-        self._channel = Connection(parent.detach())
+        self._channel, child = socket.socketpair()
         with child:
             self._process = subprocess.Popen(
                 [sys.executable, "-m", __name__, str(child.fileno())], pass_fds=(child.fileno(),)
@@ -244,8 +277,7 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
             mc = stage_model.vllm_config.model_config
             device_index = current_platform.current_device()
             config = self.thinker.config
-            _send(
-                self._channel,
+            self._batch_audio, self._audio_graph, producer_gpu = self._exchange(
                 _EncoderSettings(
                     model_path=self.model_path,
                     revision=mc.revision,
@@ -263,7 +295,6 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
                     device_index=device_index,
                 ),
             )
-            self._batch_audio, self._audio_graph, producer_gpu = self._reply()
             gpu = str(cuda_get_device_properties(device_index, ("uuid",), init_cuda=True)[0])
             if gpu != producer_gpu:
                 raise RuntimeError(f"MiniCPM-o encoder and PD must share a GPU: {producer_gpu} vs {gpu}")
@@ -271,8 +302,7 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
             ipc_resources = resources.enter_context(ExitStack())
             ipc_buffer, handle = ipc_resources.enter_context(_cuda_ipc_buffer(device))
             if ipc_buffer is not None:
-                _send(self._channel, ("open_ipc", handle))
-                if self._reply():
+                if self._exchange(("open_ipc", handle)):
                     self._ipc_buffer = ipc_buffer
                     self._input_stream = torch.Stream(device=ipc_buffer.device)
                     logger.info("MiniCPM-o encoder using CUDA IPC for embedding batches")
@@ -295,30 +325,31 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
         with self._lock:
             self._finalize()
 
-    def _reply(self):
-        if not self._channel.poll(600):
-            self.close()
-            raise TimeoutError("MiniCPM-o encoder instance timed out")
+    def _exchange(self, message: object, *, one_way: bool = False):
+        deadline = time.monotonic() + (_RELEASE_TIMEOUT_S if one_way else _RPC_TIMEOUT_S)
         try:
-            ok, result = _receive(self._channel)
-        except (EOFError, BrokenPipeError, ConnectionResetError):
+            _send(self._channel, message, deadline)
+            if one_way:
+                return None
+            ok, result = _receive(self._channel, deadline)
+        except (OSError, EOFError):
             self.close()
             raise
         if not ok:
-            raise RuntimeError(f"MiniCPM-o encoder instance failed:\n{result}")
+            logger.error("MiniCPM-o encoder request failed:\n%s", result)
+            raise EncoderRequestError("MiniCPM-o encoder request failed")
         return result
 
     def _call(self, operation, payload):
         with self._lock:
-            if self._channel.closed:
+            if self._channel.fileno() < 0:
                 raise OSError("MiniCPM-o encoder channel is closed")
             if operation == "vision" and self._ipc_buffer is not None:
                 descriptor = _stage_vision_inputs(payload, self._ipc_buffer, self._input_stream)
                 if descriptor is not None:
                     operation, payload = "vision_ipc", descriptor
                     logger.info_once("MiniCPM-o encoder sending vision patches via CUDA IPC")
-            _send(self._channel, (operation, payload))
-            result = self._reply()
+            result = self._exchange((operation, payload))
             return _consume(self._consumer, self._directory, result, self._ipc_buffer)
 
     def build_audio_cuda_graph(self):
@@ -353,10 +384,10 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
 
     def release_encoder_state(self, session_id):
         with self._lock:
-            if self._channel.closed:
+            if self._channel.fileno() < 0:
                 return
             try:
-                _send(self._channel, ("release", session_id))
+                self._exchange(("release", session_id), one_way=True)
             except OSError:
                 logger.warning("Failed to release MiniCPM-o encoder state for session %s", session_id, exc_info=True)
 
@@ -490,10 +521,12 @@ def _serve_loop(channel, runtime, connector, device):
                 try:
                     output = runtime.dispatch(operation, payload)
                     result = _publish(connector, output, ipc_buffer)
-                except Exception:
+                except (KeyError, ValueError, OSError, SafetensorError, torch.OutOfMemoryError):
                     if uses_input_slot:
-                        with suppress(Exception):
-                            torch.accelerator.current_stream(ipc_buffer.device).synchronize()
+                        torch.accelerator.current_stream(ipc_buffer.device).synchronize()
+                    if operation == "audio":
+                        for session_id, _, _ in payload:
+                            runtime.sessions.pop(session_id, None)
                     _send(channel, (False, traceback.format_exc()))
                     continue
                 if uses_input_slot and not isinstance(result[0], dict):
@@ -502,11 +535,8 @@ def _serve_loop(channel, runtime, connector, device):
 
 
 if __name__ == "__main__":
-    with Connection(int(sys.argv[1])) as channel, torch.inference_mode():
+    with socket.socket(fileno=int(sys.argv[1])) as channel, torch.inference_mode():
         try:
             _serve(channel)
         except (EOFError, BrokenPipeError, ConnectionResetError):
             pass
-        except Exception:
-            _send(channel, (False, traceback.format_exc()))
-            raise
