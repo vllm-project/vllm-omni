@@ -546,7 +546,9 @@ class QwenHistoryRuntime:
             start, end, state.sources[:end], state.generation, state.summary, state.summary_node_id, state.partial
         )
 
-    def _render_compression(self, group: PromptGroup, previous_memory: str) -> tuple[dict, int, float]:
+    def _render_compression(
+        self, group: PromptGroup, previous_memory: str, *, visual_notes: bool = False
+    ) -> tuple[dict, int, float]:
         """Run the policy on detached sources, preserving media binding order.
 
         Called afresh for every capacity-reduced batch, in the joined CPU
@@ -565,7 +567,7 @@ class QwenHistoryRuntime:
                     image_index += 1
                 else:
                     content.append(part["text"])
-            batch.append(CompressionMessage(message["role"], tuple(content)))
+            batch.append(CompressionMessage(message["role"], tuple(content), is_visual_note=visual_notes))
         compression = self.policy.build_compression(tuple(batch), previous_memory, self.limits)
         if not isinstance(compression, CompressionPrompt):
             raise TypeError("History policy build_compression must return CompressionPrompt")
@@ -1068,7 +1070,7 @@ class QwenHistoryRuntime:
                     ]
                 messages.append({"role": "user", "content": content})
             group = PromptGroup(tuple(messages), (), tuple(images))
-            prompt, count, temperature = self._render_compression(group, "")
+            prompt, count, temperature = self._render_compression(group, "", visual_notes=work.source.kind == "long")
             if count + self.limits.visual_summary_tokens <= self.max_model_len:
                 source = replace(work.source, covered_ids=work.source.covered_ids[: len(entries)])
                 return prompt, count, temperature, replace(work, source=source)
@@ -1226,7 +1228,7 @@ class QwenHistoryRuntime:
                 visual_end = await self._recent_visual_end(state, visual_candidate)
                 if visual_end is None:
                     return None
-                if self.limits.visual_tail_tokens is not None and visual_work.source is None:
+                if visual_work.source is None:
                     oldest = visual_work.inputs[visual_work.start].message_index
                     if work is not None and oldest < work.end:
                         visual_end = max(visual_end, oldest + 1)

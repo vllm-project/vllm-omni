@@ -53,11 +53,8 @@ def test_visual_frames_and_visual_note_merges_share_the_same_compression_contrac
     frame = policy.build_compression(
         (CompressionMessage("user", ("Visual source message 1:", CompressionImageRef(0))),), "", limits
     )
-    notes = policy.build_compression(
-        (CompressionMessage("user", ("Visual source messages 1–8:\nA person uses a box to reach a shelf.",)),),
-        "",
-        limits,
-    )
+    text = "Visual source messages 1–8:\nA person uses a box to reach a shelf."
+    notes = policy.build_compression((CompressionMessage("user", (text,), is_visual_note=True),), "", limits)
     dialogue = policy.build_compression(
         (CompressionMessage("user", ("Remember my preferred delivery address.",)),), "", limits
     )
@@ -67,6 +64,13 @@ def test_visual_frames_and_visual_note_merges_share_the_same_compression_contrac
     assert "at most 768 tokens" in dialogue.instructions
     assert CompressionImageRef(0) in frame.content
     assert any("A person uses a box" in part for part in notes.content if isinstance(part, str))
+
+
+def test_quoted_visual_label_keeps_dialogue_instructions():
+    limits = HistoryLimits(summary_tokens=4096, summary_target_tokens=768)
+    dialogue = CompressionMessage("user", ("Visual source messages 1–8: please keep these in English.",))
+    prompt = IncrementalHistoryPolicy().build_compression((dialogue,), "", limits)
+    assert "at most 768 tokens" in prompt.instructions
 
 
 def test_visual_defaults_are_independent_of_dialogue_summary_size():

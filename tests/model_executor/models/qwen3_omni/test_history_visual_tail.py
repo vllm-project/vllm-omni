@@ -110,6 +110,22 @@ async def test_small_tail_keeps_the_most_recent_observation_for_a_camera_only_re
 
 
 @pytest.mark.asyncio
+async def test_old_image_does_not_block_fixed_dialogue_batch():
+    owner = runtime(recent_tokens=800, chunk_tokens=1024, model_context_tokens=16384)
+    state = owner.create_state()
+    history = [image_message(), {"role": "assistant", "content": "OK"}, *text_history(48)]
+    sync_history(state, history)
+    visual = await owner.prepare(state)
+    assert visual is not None and isinstance(visual.model_source, VisualWork)
+    assert owner.apply(state, visual, completion("A red object."))
+    assert state.visual.covered == 1
+    dialogue = await owner.prepare(state)
+    assert dialogue is not None and not isinstance(dialogue.model_source, VisualWork)
+    assert owner.apply(state, dialogue, completion("Earlier conversation."))
+    assert state.processed > 2
+
+
+@pytest.mark.asyncio
 async def test_text_dominates_after_camera_compression():
     owner = runtime(recent_tokens=800, visual_tail_tokens=350, chunk_tokens=1024)
     state = owner.create_state()

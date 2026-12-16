@@ -292,6 +292,7 @@ async def test_visual_note_merge_ignores_dialogue_chunk_tokens():
         assert owner.apply(state, request, completion("A person places a red cup on a shelf. " * 10))
     request = await owner.prepare(state)
     assert request.model_source.source.kind == "long"
+    assert "visual event memory" in request.prompt["prompt"]
     assert len(request.model_source.source.covered_ids) == 2
     assert owner.apply(state, request, completion("A person places a cup on a shelf."))
     assert not state.visual.memory.mid_term

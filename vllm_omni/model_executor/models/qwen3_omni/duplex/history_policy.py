@@ -246,6 +246,7 @@ class CompressionMessage:
 
     role: str
     content: tuple[str | CompressionAudioRef | CompressionImageRef, ...]
+    is_visual_note: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -886,10 +887,8 @@ class IncrementalHistoryPolicy(QwenHistoryPolicy):
             "template. Do not include empty control sections or bare role/source labels."
         )
         visual_source = any(
-            isinstance(part, CompressionImageRef)
-            or (isinstance(part, str) and part.startswith("Visual source message"))
+            message.is_visual_note or any(isinstance(part, CompressionImageRef) for part in message.content)
             for message in batch
-            for part in message.content
         )
         if visual_source and limits.visual_tail_tokens is not None:
             instructions = (
