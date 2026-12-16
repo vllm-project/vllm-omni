@@ -42,7 +42,7 @@ def tiny_model(monkeypatch, mocker):
     fused = yue2.fuse_nar_projections(layers)
     rotary = yue2._RotaryEmbedding(8, 1000000.0)
     return mocker.Mock(
-        spec=yue2.Yue2ForCausalLM,
+        spec=yue2.Yue2Backbone,
         config=config,
         vae2llm=nn.Linear(64, 32),
         llm2vae=nn.Linear(32, 64),
@@ -60,7 +60,11 @@ def tiny_model(monkeypatch, mocker):
 
 @pytest.fixture(autouse=True)
 def fixed_prefill(monkeypatch):
+    original = yue2.CachedNAR._prefill
+
     def prefill(self):
+        if not hasattr(self.chunk, "test_condition"):
+            return original(self)
         if self.keys is None:
             self.keys, self.values = (x.clone() for x in self.chunk.test_condition)
         else:
@@ -80,7 +84,179 @@ def inputs(lengths):
     return chunks, conditions
 
 
-@pytest.mark.parametrize("lengths", [[(5, 4), (5, 4)], [(3, 2), (7, 5)], [(7, 2), (3, 5), (4, 3), (6, 4)]])
+@torch.inference_mode()
+@pytest.mark.parametrize(("context", "frames", "expected"), [(24, 3, [5]), (12, 6, [6, 4])])
+def test_fallback_prefills_every_conditioning_token(tiny_model, mocker, context, frames, expected):
+    tiny_model.vocab_size = yue2.CODEC_OFFSET + frames
+    tiny_model.max_position_embeddings = context
+    tiny_model.model.layers = nn.ModuleList([nn.Identity()])
+    tiny_model.model.layers[0].input_layernorm = nn.Identity()
+    seen = []
+
+    def embed(ids):
+        seen.append(ids.tolist())
+        return torch.zeros(len(ids), 32)
+
+    tiny_model.model.embed_tokens = embed
+    tiny_model.ar_project = lambda layer, x, cos, sin: (None, x.reshape(-1, 4, 8)[:, :2], x.reshape(-1, 4, 8)[:, 2:])
+    queue = BatchedSynthesisQueue(tiny_model, 1, 1, 1024)
+    mocker.patch.object(queue.graph_pool, "handle", return_value=None)
+    history = [yue2.CODEC_OFFSET + i for i in range(frames)]
+    queue.submit(yue2._RequestState("song", mocker.Mock(seed=17), prefix_ids=[1], history=history))
+    mocker.patch.object(queue, "_start_job")
+    mocker.patch.object(torch.cuda, "Event")
+    mocker.patch.object(queue, "stream")
+    queue._admit()
+    mocker.patch.object(batched_nar.BatchedCachedNAR, "velocity", side_effect=lambda state, _: state)
+    list(queue._denoise([]))
+    assert [len(ids) for ids in seen] == expected
+    assert [token for ids in seen for token in ids[1:-1]] == history
+
+
+@torch.inference_mode()
+def test_paged_conditioning_reuses_ar_pages_and_matches_contiguous_solver(tiny_model, monkeypatch):
+    chunk = yue2.Chunk([0, 1, 2, 3, yue2.MUSIC_END], torch.randn(4, 64))
+    tiny_model.vocab_size = yue2.MUSIC_END + 1
+    layers = nn.ModuleList()
+    for _ in range(2):
+        layer = nn.Module()
+        layer.input_layernorm = nn.Identity()
+        layer.post_attention_layernorm = nn.Identity()
+        layer.self_attn = nn.Module()
+        layer.self_attn.o_proj = nn.Identity()
+        layer.mlp = nn.Identity()
+        layers.append(layer)
+    tiny_model.model.layers = layers
+    embedding = torch.randn(5, 32)
+    tiny_model.model.embed_tokens = lambda ids: embedding[torch.where(ids == yue2.MUSIC_END, 4, ids)]
+
+    def project(layer, x, cos, sin):
+        q = x.reshape(-1, 4, 8)
+        return q, q[:, :2], q[:, 2:]
+
+    tiny_model.ar_project = project
+    reference = yue2.CachedNAR(tiny_model, chunk)
+    expected = reference.solve(2)
+    condition_k, condition_v = reference.keys, reference.values
+    page_size = 4
+    table = torch.tensor([[2, 0, 3]], dtype=torch.int32)
+    positions = torch.arange(11)
+    pages = table[0, positions // page_size].long()
+    offsets = positions % page_size
+    layers = [(torch.zeros(4, 4, 2, 8), torch.zeros(4, 4, 2, 8)) for _ in range(2)]
+    for index, (keys, values) in enumerate(layers):
+        keys[pages[:5], offsets[:5]] = condition_k[index, :5]
+        values[pages[:5], offsets[:5]] = condition_v[index, :5]
+
+    def attention(q, k, v, **kwargs):
+        torch.testing.assert_close(kwargs["block_table"], table)
+        assert kwargs["seqused_k"].tolist() == [11]
+        assert kwargs["cu_seqlens_q"].tolist() == [0, 6] and not kwargs["causal"]
+        return yue2._attention(q, k[pages, offsets], v[pages, offsets], causal=False)
+
+    def unexpected_prefill(_):
+        pytest.fail("Borrowed conditioning KV must skip prefill")
+
+    monkeypatch.setattr(yue2.CachedNAR, "_prefill", unexpected_prefill)
+    view = yue2.PagedAcousticKV.bind(layers, [2, 0, 3], 5, 4, attention, 2)
+    with pytest.raises(ValueError, match="Invalid paged acoustic KV allocation"):
+        yue2.PagedAcousticKV.bind(layers, [2, 0], 5, 4, attention, 2)
+    with pytest.raises(ValueError, match="Invalid paged acoustic KV allocation"):
+        yue2.PagedAcousticKV.bind(layers, [2, 0, 2], 5, 4, attention, 2)
+    actual = yue2.CachedNAR(tiny_model, chunk, paged_kv=view).solve(2)
+    torch.testing.assert_close(actual, expected)
+    for index, (keys, values) in enumerate(layers):
+        torch.testing.assert_close(keys[pages[:5], offsets[:5]], condition_k[index, :5])
+        torch.testing.assert_close(values[pages[:5], offsets[:5]], condition_v[index, :5])
+
+
+def test_paged_ready_event_can_recycle_after_wait_submission(mocker):
+    event = mocker.Mock()
+    pool = []
+    layers = [(torch.empty(2, 4, 1, 2), torch.empty(2, 4, 1, 2))]
+    view = yue2.PagedAcousticKV.bind(layers, [0, 1], 2, 2, mocker.Mock(), 2, event)
+    view.ready_event_pool = pool
+    stream = mocker.patch.object(torch.cuda, "current_stream").return_value
+
+    def wait(ready):
+        assert ready is event and not pool
+
+    stream.wait_event.side_effect = wait
+    view.wait_ready()
+    view.wait_ready()
+    view.recycle_ready_event()
+    stream.wait_event.assert_called_once_with(event)
+    assert pool == [event] and view.ready_event is None
+
+
+def test_audio_completion_event_is_reused_after_result_is_ready(mocker):
+    pool = []
+    stream = mocker.Mock()
+    event = mocker.patch.object(torch.cuda, "Event").return_value
+    event.query.return_value = True
+    first = yue2._SynthesisJob("first", mocker.Mock())
+    second = yue2._SynthesisJob("second", mocker.Mock())
+    for job in (first, second):
+        job.stream = stream
+        job.completion_event_pool = pool
+
+    first._record_completion()
+    assert first.done() and not pool
+    first.release()
+    assert first.done() and pool == [event]
+    second._record_completion()
+    assert second.event is event and not pool
+    assert event.record.call_count == 2
+    event.synchronize.assert_not_called()
+
+
+@torch.inference_mode()
+def test_paged_batch_keeps_variable_length_requests_separate(tiny_model, monkeypatch):
+    chunks, conditions = inputs([(3, 2), (7, 5)])
+    expected = torch.cat([yue2.CachedNAR(tiny_model, chunk).solve(2) for chunk in chunks])
+    layers = [(torch.zeros(6, 4, 2, 8), torch.zeros(6, 4, 2, 8)) for _ in range(2)]
+    views = []
+
+    def attention(q, k, v, *, block_table, seqused_k, cu_seqlens_q, **kwargs):
+        result = []
+        for row, length in enumerate(seqused_k.tolist()):
+            positions = torch.arange(length)
+            pages = block_table[row, positions // 4].long()
+            offsets = positions % 4
+            query = q[cu_seqlens_q[row] : cu_seqlens_q[row + 1]]
+            result.append(yue2._attention(query, k[pages, offsets], v[pages, offsets], causal=kwargs["causal"]))
+        return torch.cat(result)
+
+    for chunk, condition, page_ids in zip(chunks, conditions, ([4, 1], [5, 0, 3, 2]), strict=True):
+        prefix = len(chunk.ar_tokens)
+        length = prefix + len(chunk.noise) + 2
+        table = torch.tensor([page_ids], dtype=torch.int32)
+        positions = torch.arange(length)
+        pages = table[0, positions // 4].long()
+        offsets = positions % 4
+        for layer, (keys, values) in enumerate(layers):
+            keys[pages[:prefix], offsets[:prefix]] = condition[0][layer, :prefix]
+            values[pages[:prefix], offsets[:prefix]] = condition[1][layer, :prefix]
+        views.append(
+            yue2.PagedAcousticKV(
+                layers,
+                table,
+                torch.tensor([length], dtype=torch.int32),
+                pages[prefix:],
+                offsets[prefix:],
+                prefix,
+                attention,
+                2,
+            )
+        )
+
+    monkeypatch.setattr(yue2.CachedNAR, "_prefill", lambda _: pytest.fail("Unexpected full prefill"))
+    packed = batched_nar.BatchedCachedNAR(tiny_model, chunks, paged_views=views)
+    assert list(packed.prefill_iter()) == []
+    torch.testing.assert_close(yue2._drain(packed.solve_iter(2)), expected)
+
+
+@pytest.mark.parametrize("lengths", [[(5, 4)], [(5, 4), (5, 4)], [(3, 2), (7, 5)], [(7, 2), (3, 5), (4, 3), (6, 4)]])
 @pytest.mark.parametrize("varlen", [False, True])
 @torch.inference_mode()
 def test_batched_solver_matches_independent_requests(tiny_model, lengths, varlen):
@@ -150,35 +326,52 @@ def test_vae_tile_batch_matches_original_crops_and_cancellation(batch_size):
 
 
 def test_batch_member_cancellation_preserves_survivor_and_mapping(mocker):
-    queue = BatchedSynthesisQueue(None, 2, 2, 1024)
-    a, b, c = [yue2._RequestState(x, mocker.Mock(spec=yue2._RowConstants)) for x in ("a", "b", "c")]
-    queue.members = [a, b]
-    queue.waiting = [c]
-    queue.retrying = [c]
-    queue.sizes = [2, 3]
-    cancelled = []
+    queue = BatchedSynthesisQueue(None, 2, 1, 1024)
+    queue.members = [
+        mocker.Mock(request_id=rid, first_chunk_kv=None, truncated=False) for rid in ("victim", "survivor")
+    ]
+
+    queued = mocker.Mock(request_id="queued")
+    queue.waiting.append(queued)
+    queue.retrying.append(queued)
+    assert queue.cancel_request("queued")
+    assert not queue.waiting and not queue.retrying
+
+    fence = mocker.Mock()
+    fence.query.return_value = False
+    queue.active = mocker.Mock(submitted_work=0, error=None, event=fence)
+    queue.active.done.return_value = False
     source = torch.tensor([[1, 1, 2, 2, 2], [1, 1, 2, 2, 2]])
-    queue.active = mocker.Mock(
-        spec=yue2._SynthesisJob,
-        done=lambda: True,
-        finish=lambda: (source, False),
-        cancel=lambda: cancelled.append(True),
-    )
-    queue.cancel_request("c")
-    queue.cancel_request("a")
-    assert not cancelled and not queue.waiting and not queue.retrying
-    ready = queue.poll()
-    assert set(ready) == {"b"} and torch.equal(ready["b"]["audio"], torch.full((2, 3), 2))
-    assert ready["b"]["audio"].is_contiguous() and ready["b"]["audio"]._base is None
+    queue.active.finish.return_value = (source, False)
+    queue.sizes = [2, 3]
+    assert not queue.cancel_request("victim")
+    assert not queue.pump() and not queue.retired
+    queue.active.done.return_value = True
+    fence.query.return_value = True
+    queue.pump()
+    assert queue.retired == {"victim"}
+    assert list(queue.ready) == ["survivor"]
+    audio = queue.ready["survivor"]["audio"]
     source.zero_()
-    assert torch.equal(ready["b"]["audio"], torch.full((2, 3), 2))
-    assert not queue.active and not queue.members
-    queue.members = [a, b]
-    queue.active = mocker.Mock(spec=yue2._SynthesisJob, cancel=lambda: cancelled.append(True))
-    queue.cancelled = set()
-    queue.cancel_request("a")
-    queue.cancel_request("b")
-    assert cancelled == [True] and queue.active is None and not queue.members
+    assert audio.is_contiguous() and audio._base is None
+    torch.testing.assert_close(audio, torch.full((2, 3), 2))
+
+    queue.members = [mocker.Mock(request_id=rid, first_chunk_kv=None, truncated=False) for rid in ("a", "b")]
+    queue.active = job = mocker.Mock(submitted_work=0, error=None, event=fence)
+    job.finish.return_value = (torch.zeros((2, 0)), True)
+    fence.query.return_value = False
+    assert not queue.cancel_request("a")
+    assert not queue.cancel_request("b")
+    assert not queue.pump()
+    assert job.cancelled is True
+    job.done.assert_not_called()
+    job.finish.assert_not_called()
+    fence.query.return_value = True
+    queue.pump()
+    job.finish.assert_called_once()
+    assert queue.retired == {"victim", "a", "b"}
+    assert queue.active is None and not queue.members
+    assert list(queue.ready) == ["survivor"]
 
 
 @pytest.mark.parametrize(
@@ -234,6 +427,8 @@ def test_failed_packed_job_retries_members_once(monkeypatch, mocker, caplog, err
                 fail_outer()
             except (RuntimeError, ValueError) as exc:
                 result.error = exc
+        result.event = mocker.Mock()
+        result.event.query.return_value = True
         jobs.append(result)
         mocker.patch.object(result, "start")
         mocker.patch.object(result, "done", return_value=True)
@@ -270,7 +465,7 @@ def test_batch_window_deadline_full_cancel_and_drain(monkeypatch, mocker):
 
     now = [10.0]
     monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
-    monkeypatch.setattr(module, "_SynthesisJob", lambda *a: mocker.Mock(start=lambda stream: None))
+    monkeypatch.setattr(module, "_SynthesisJob", lambda *a: mocker.Mock(start=lambda stream: None, submitted_work=0))
     monkeypatch.setattr(BatchedSynthesisQueue, "stream", lambda self: None)
     queue = BatchedSynthesisQueue(None, 2, 1, 1024, batch_wait_ms=100)
 
@@ -327,7 +522,7 @@ def test_token_budget_preserves_fifo_and_flushes_without_wait(monkeypatch, mocke
     from vllm_omni.model_executor.models.yue2 import batched_synthesis as module
 
     monkeypatch.setattr(module.time, "monotonic", lambda: 10.0)
-    monkeypatch.setattr(module, "_SynthesisJob", lambda *a: mocker.Mock(start=lambda stream: None))
+    monkeypatch.setattr(module, "_SynthesisJob", lambda *a: mocker.Mock(start=lambda stream: None, submitted_work=0))
     monkeypatch.setattr(BatchedSynthesisQueue, "stream", lambda self: None)
     queue = BatchedSynthesisQueue(None, 4, 1, 1024, batch_wait_ms=1000, batch_max_tokens=30)
 
@@ -510,7 +705,247 @@ def test_capture_oom_reclaims_once(monkeypatch, mocker, stream, failure, caplog)
         assert all(graph.replay.call_count == 0 for graph in graphs)
 
 
-@pytest.mark.parametrize("path", ["default", "batch_one", "packed"])
+def test_paged_cohort_retires_only_after_nar_fence_while_vae_is_pending(mocker):
+    queue = BatchedSynthesisQueue(None, 1, 1, 1024)
+    state = yue2._RequestState("borrowed", mocker.Mock(), first_chunk_kv=mocker.Mock())
+    queue.members = [state]
+
+    def completed():
+        yield from ()
+        return [[torch.zeros(2, 64)]]
+
+    mocker.patch.object(queue, "_denoise", return_value=completed())
+    fence = mocker.patch.object(torch.cuda, "Event").return_value
+    fence.query.return_value = False
+    work = queue._work([])
+    assert next(work) is fence
+    queue.active = mocker.Mock(submitted_work=0)
+    queue.active.done.return_value = False
+
+    assert not queue.pump() and not queue.retired
+    fence.query.return_value = True
+    assert not queue.pump()
+    assert queue.retired == {"borrowed"}
+    assert queue.active is not None
+
+
+def test_fixed_cohort_waits_for_all_members_then_admits_in_fcfs_order(mocker):
+    queue = BatchedSynthesisQueue(None, 2, 1, 1024, batch_max_tokens=100)
+    mocker.patch.object(queue, "_start_job")
+
+    def submit(name, frames):
+        queue.submit(
+            yue2._RequestState(name, mocker.Mock(seed=17), prefix_ids=[1], history=[yue2.CODEC_OFFSET] * frames)
+        )
+
+    submit("first", 13)
+    submit("second", 13)
+    queue._admit()
+    assert [state.request_id for state in queue.members] == ["first", "second"]
+    submit("head", 35)
+    submit("next", 17)
+    submit("short", 1)
+    queue._admit()
+    assert [state.request_id for state in queue.members] == ["first", "second"]
+    queue.active = None
+    queue._admit()
+    assert [state.request_id for state in queue.members] == ["head"]
+    assert [state.request_id for state in queue.waiting] == ["next", "short"]
+
+
+@pytest.mark.parametrize("cancel_paged", [False, True])
+@torch.inference_mode()
+def test_fixed_batch_tick_handles_paged_and_contiguous_requests(tiny_model, mocker, cancel_paged):
+    chunks, conditions = inputs([(3, 2), (6, 4)])
+    layers = [(torch.zeros(2, 8, 2, 8), torch.zeros(2, 8, 2, 8)) for _ in range(2)]
+    for depth, (keys, values) in enumerate(layers):
+        keys[1, :3] = conditions[0][0][depth, :3]
+        values[1, :3] = conditions[0][1][depth, :3]
+
+    def paged_attention(q, k, v, **_):
+        out = torch.zeros_like(q)
+        out[:4] = yue2._attention(q[:4], k[1, :7], v[1, :7], causal=False)
+        return out
+
+    view = yue2.PagedAcousticKV.bind(layers, [1], 3, 2, paged_attention, 2)
+    queue = BatchedSynthesisQueue(tiny_model, 2, 1, 1024)
+    mocker.patch.object(queue.graph_pool, "handle", return_value=None)
+    mocker.patch.object(queue, "stream")
+    mocker.patch.object(torch.cuda, "stream", return_value=nullcontext())
+    mocker.patch.object(torch.cuda, "Event")
+    queue.members = [
+        yue2._RequestState("paged", mocker.Mock(), first_chunk_kv=view),
+        yue2._RequestState("contiguous", mocker.Mock()),
+    ]
+    if cancel_paged:
+        queue.members.reverse()
+        chunks = list(reversed(chunks))
+    mocker.patch(
+        "vllm_omni.model_executor.models.yue2.batched_synthesis.song_chunks",
+        side_effect=[[chunk] for chunk in chunks],
+    )
+    velocity = mocker.spy(batched_nar.BatchedCachedNAR, "velocity")
+    wait_ready = mocker.spy(yue2.PagedAcousticKV, "wait_ready")
+    engines = []
+    work = queue._denoise(engines)
+    next(work)  # Contiguous prefill.
+    if cancel_paged:
+        assert not queue.cancel_request("paged")
+    next(work)
+    if cancel_paged:
+        wait_ready.assert_not_called()
+        assert [engine.paged_kv is not None for engine in engines] == [False]
+        assert [call.args[-1] for call in velocity.call_args_list] == [20.0]
+    else:
+        assert [engine.paged_kv is not None for engine in engines] == [True, False]
+        assert [call.args[-1] for call in velocity.call_args_list] == [20.0, 20.0]
+
+
+def test_private_page_admission_chunks_to_model_context(mocker):
+    queue = BatchedSynthesisQueue(mocker.Mock(max_position_embeddings=512), 1, 1, 1024)
+    mocker.patch.object(queue, "_start_job")
+    state = yue2._RequestState("song", mocker.Mock(seed=17), prefix_ids=[1], history=[yue2.CODEC_OFFSET] * 300)
+    queue.submit(state)
+    queue._admit()
+    assert not queue.waiting
+    assert queue.members == [state]
+    assert state.acoustic_batch_tokens == 512
+
+
+@torch.inference_mode()
+def test_batched_cached_nar_b1_paged_views(tiny_model, monkeypatch):
+    """Test B=1 BatchedCachedNAR works with paged_views."""
+    (chunk,), ((condition_k, condition_v),) = inputs([(5, 4)])
+
+    # Create paged view
+    page_size = 4
+    table = torch.tensor([[2, 0, 3]], dtype=torch.int32)
+    positions = torch.arange(11)
+    pages = table[0, positions // page_size].long()
+    offsets = positions % page_size
+    layers = [(torch.zeros(4, 4, 2, 8), torch.zeros(4, 4, 2, 8)) for _ in range(2)]
+    for index, (keys, values) in enumerate(layers):
+        keys[pages[:5], offsets[:5]] = condition_k[index, :5]
+        values[pages[:5], offsets[:5]] = condition_v[index, :5]
+
+    def attention(q, k, v, **kwargs):
+        return yue2._attention(q, k[pages, offsets], v[pages, offsets], causal=False)
+
+    view = yue2.PagedAcousticKV.bind(layers, [2, 0, 3], 5, 4, attention, 2)
+
+    # Prevent prefill for paged view
+    monkeypatch.setattr(yue2.CachedNAR, "_prefill", lambda _: None)
+
+    # B=1 with paged view
+    engine_batched = batched_nar.BatchedCachedNAR(tiny_model, [chunk], paged_views=[view])
+    yue2._drain(engine_batched.prefill_iter())
+    result = yue2._drain(engine_batched.solve_iter(2))
+
+    # Should produce valid output
+    assert torch.isfinite(result).all()
+    assert result.shape == (4, 64)
+
+
+@pytest.fixture
+@torch.inference_mode()
+def cuda_model(tiny_model):
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    from vllm.vllm_flash_attn import flash_attn_interface
+
+    if not flash_attn_interface.is_fa_version_supported(2):
+        pytest.skip("requires FlashAttention v2")
+
+    device = torch.device("cuda")
+    dtype = torch.float16
+    tiny_model.vae2llm.to(device=device, dtype=dtype)
+    tiny_model.llm2vae.to(device=device, dtype=dtype)
+    tiny_model.time_embedder.to(device=device, dtype=dtype)
+    tiny_model.latent_pos_embed.to(device=device, dtype=dtype)
+    tiny_model.model.norm.to(device=device, dtype=dtype)
+    fused = tuple(
+        tuple(weight.to(device=device, dtype=dtype) for weight in layer) for layer in tiny_model.nar_weights()
+    )
+    tiny_model.nar_weights = lambda: fused
+    tiny_model.config.num_hidden_layers = 2
+    tiny_model.config.num_key_value_heads = 2
+    tiny_model.config.head_dim = 8
+    return tiny_model
+
+
+@torch.inference_mode()
+def test_cuda_temporary_kv_after_cancellation(cuda_model, mocker):
+    model = cuda_model
+    device = model.vae2llm.weight.device
+    model.max_position_embeddings = 512
+    model.vocab_size = yue2.CODEC_OFFSET + 8
+    model.model.embed_tokens = nn.Embedding(model.vocab_size, 32, device=device, dtype=torch.float16)
+    layers = []
+    for _ in range(2):
+        layer = nn.Module()
+        layer.input_layernorm = nn.Identity()
+        layer.post_attention_layernorm = nn.Identity()
+        layer.self_attn = nn.Module()
+        layer.self_attn.o_proj = nn.Identity()
+        layer.mlp = nn.Identity()
+        layers.append(layer)
+    model.model.layers = nn.ModuleList(layers)
+
+    def project(layer, x, cos, sin):
+        q = x.reshape(-1, 4, 8)
+        return q, q[:, :2].contiguous(), q[:, 2:].contiguous()
+
+    model.ar_project = project
+    queue = BatchedSynthesisQueue(model, 2, 1, 1024)
+
+    def submit(name, seed):
+        queue.submit(
+            yue2._RequestState(name, mocker.Mock(seed=seed), prefix_ids=[1], history=[yue2.CODEC_OFFSET + seed] * 3)
+        )
+
+    submit("A", 1)
+    submit("B", 2)
+    stream = queue.stream()
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        for _ in range(5):
+            queue.pump()
+            stream.synchronize()
+        assert queue.active.keep[0].graph is not None
+        assert not queue.cancel_request("A")
+        submit("C", 3)
+        queue.pump()
+        assert [state.request_id for state in queue.members] == ["A", "B"]
+        assert [state.request_id for state in queue.waiting] == ["C"]
+        assert "A" not in queue.ready
+
+
+@torch.inference_mode()
+def test_cuda_paged_cohorts_capture_exact_shapes(cuda_model):
+    from vllm.vllm_flash_attn import flash_attn_varlen_func
+
+    model = cuda_model
+    device, dtype = model.vae2llm.weight.device, model.vae2llm.weight.dtype
+    layers = [tuple(torch.randn(8, 16, 2, 8, device=device, dtype=dtype) for _ in range(2)) for _ in range(2)]
+    for lengths, pages in [([2, 3], [1, 2]), ([7], [3])]:
+        chunks = [yue2.Chunk([1, 2, 3], torch.randn(n, 64, device=device, dtype=dtype)) for n in lengths]
+        views = [
+            yue2.PagedAcousticKV.bind(layers, [page], 3, n, flash_attn_varlen_func, 2)
+            for n, page in zip(lengths, pages, strict=True)
+        ]
+        engine = batched_nar.BatchedCachedNAR(model, chunks, paged_views=views)
+        yue2._drain(engine.prefill_iter())
+        state = torch.cat([chunk.noise for chunk in chunks])
+        engine.velocity(state, 0.5)
+        engine.velocity(state, 0.5)
+        assert engine.graph is not None
+        assert engine.state_in.shape == state.shape
+        assert engine.paged_kv.write_blocks.numel() == sum(n + 2 for n in lengths)
+        expected = engine._velocity(state * 0.9, torch.tensor(0.25, device=device, dtype=dtype))
+        torch.testing.assert_close(engine.velocity(state * 0.9, 0.25), expected, atol=5e-3, rtol=5e-3)
+
+
+@pytest.mark.parametrize("path", ["batch_one", "packed"])
 @pytest.mark.parametrize("finish", ["advance", "drain", "cancel"])
 def test_nar_retires_before_vae_and_can_cancel_while_waiting(monkeypatch, mocker, path, finish):
     from vllm_omni.model_executor.models.yue2 import batched_synthesis as module
@@ -519,17 +954,16 @@ def test_nar_retires_before_vae_and_can_cancel_while_waiting(monkeypatch, mocker
 
     class Event:
         def record(self, *args):
-            self.nar = not args
             recorded.append(self)
 
         def query(self):
-            return ready[0] or (not self.nar and self is not job.waiting)
+            return ready[0] or (all(engine.last_use is not self for engine in engines) and self is not job.waiting)
 
         def synchronize(self):
             ready[0] = True
 
     class NAR(yue2.CachedNAR):
-        def __init__(self, model, chunks, pool):
+        def __init__(self, model, chunks, pool, *, paged_views=None):
             self.lengths = [2] * (len(chunks) if isinstance(chunks, list) else 1)
             self.keys = self.values = torch.ones(1)
             self.last_use = None
@@ -561,32 +995,26 @@ def test_nar_retires_before_vae_and_can_cancel_while_waiting(monkeypatch, mocker
     monkeypatch.setattr(yue2, "CachedNAR", NAR)
     monkeypatch.setattr(module, "BatchedCachedNAR", NAR)
 
-    def chunks(*args):
+    def chunks(*args, **kwargs):
         return [object(), object()]
 
     monkeypatch.setattr(yue2, "song_chunks", chunks)
     monkeypatch.setattr(module, "song_chunks", chunks)
     monkeypatch.setattr(module, "decode_tiles_iter", decode)
     model = mocker.Mock()
+    model.max_position_embeddings = yue2.CONTEXT
     model._synthesis.graph_pool.handle.return_value = None
     model.vae2llm = nn.Linear(1, 1)
 
-    def decode_one(latent):
-        return (yield from decode(None, [latent]))[0]
-
-    model._decode_latents_iter = decode_one
-    if path == "default":
-
-        def work(keep):
-            return yue2.Yue2ForCausalLM._song_iter(model, [1], [0], 7, keep)
-    else:
-        queue = BatchedSynthesisQueue(model, 2, 1, 1024)
-        queue.graph_pool = model._synthesis.graph_pool
-        queue.members = [
-            yue2._RequestState(str(i), mocker.Mock(seed=7), prefix_ids=[1], history=[yue2.CODEC_OFFSET])
-            for i in range(2 if path == "packed" else 1)
-        ]
-        work = queue._work
+    queue = BatchedSynthesisQueue(model, 2, 1, 1024)
+    queue.members = [
+        yue2._RequestState(str(i), mocker.Mock(seed=7), prefix_ids=[1], history=[yue2.CODEC_OFFSET])
+        for i in range(2 if path == "packed" else 1)
+    ]
+    mocker.patch.object(queue, "stream", return_value=object())
+    work = queue._work
+    empty = torch.empty
+    mocker.patch.object(torch, "empty", side_effect=lambda *args, pin_memory=False, **kwargs: empty(*args, **kwargs))
     job = yue2._SynthesisJob("retire", work)
     job.stream = object()
     job.work = work(job.keep)
