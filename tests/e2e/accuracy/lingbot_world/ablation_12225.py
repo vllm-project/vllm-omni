@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Temporary #12225 diagnostic: capture boardwalk-42 once per source variant.
+"""Temporary #12225 diagnostic: capture nine boardwalk sessions per source variant.
 
-Each mode runs the unchanged capture entrypoint inside an isolated copy of this
-checkout with hash-checked source deltas applied, so the real tree and every
-product file stay untouched. Captures videos only: no score gate is applied
-here. Remove this helper with the diagnostic PR.
+Both arms are built from the exact PR #12116 HEAD source, fetched once into a
+temporary checkout: `post` is that source unchanged and `pre` is the inverse of
+#10621 applied to it. Each mode runs the unchanged capture entrypoint inside its
+own hash-checked copy of that checkout, so this working tree and every product
+file stay untouched. Captures videos only: no score gate is applied here. Remove
+this helper with the diagnostic PR.
 """
 
 from __future__ import annotations
@@ -23,9 +25,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[4]
 DELTAS = Path(__file__).with_name("ablation_12225_deltas")
 PROFILE = "tests/e2e/accuracy/lingbot_world/configs/npu.json"
-MODES = ("post", "pre", "old_noise", "old_schedule", "old_transformer")
-CASE = "boardwalk-42"
+LINGBOT_PROFILE = "a2_sp4"
+MODES = ("post", "pre")
+# PR #12116 HEAD; `post` is this source unchanged, `pre` is the #10621 inverse.
+SOURCE_URL = "https://github.com/vllm-project/vllm-omni.git"
+SOURCE_REVISION = "7177262ad8d75b5d793c2492bd2f0c370285f708"
+TEMPLATE_CASE = "boardwalk-42"
+SEEDS = (42, 43, 44, 45, 46, 47, 48, 49)
+REPEAT_ID = "boardwalk-42-repeat"
 EXPECTED_FRAMES = 477
+# The outer image tag, recorded before the capture environment is pointed at the
+# source revision under test.
+BUILD_COMMIT = os.environ.get("BUILDKITE_COMMIT")
 IGNORED = {
     ".git",
     ".lbinput",
@@ -69,6 +80,35 @@ def _ignore(directory: str, names: list[str]) -> set[str]:
     return {name for name in names if name in IGNORED or name.endswith(".egg-info")}
 
 
+def head_revision(path: Path) -> str:
+    return subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
+
+
+def fetch_source(work_dir: Path) -> Path:
+    """Shallow-fetch the pinned revision once; CI images carry no Git metadata."""
+    path = Path(tempfile.mkdtemp(prefix="lingbot-12225-source-", dir=work_dir)) / "checkout"
+    path.mkdir(parents=True)
+    print(f"[source] fetching {SOURCE_REVISION} from {SOURCE_URL} -> {path}", flush=True)
+    subprocess.run(["git", "init", str(path)], check=True)
+    subprocess.run(["git", "-C", str(path), "remote", "add", "origin", SOURCE_URL], check=True)
+    # Avoid the HTTP/2 stream cancellations observed during pinned fetches.
+    subprocess.run(
+        ["git", "-c", "http.version=HTTP/1.1", "-C", str(path), "fetch", "--depth=1", "origin", SOURCE_REVISION],
+        check=True,
+        timeout=1800,
+    )
+    subprocess.run(["git", "-C", str(path), "checkout", "--detach", "FETCH_HEAD"], check=True)
+    return verified_source(path)
+
+
+def verified_source(path: Path) -> Path:
+    actual = head_revision(path)
+    if actual != SOURCE_REVISION:
+        raise RuntimeError(f"Source checkout is at {actual}, expected {SOURCE_REVISION}: {path}")
+    print(f"[source] verified HEAD {actual}", flush=True)
+    return path
+
+
 def apply_delta(source: Path, delta: dict) -> dict[str, str]:
     """Rewrite the variant files inside `source`, checking every sha256."""
     applied = {}
@@ -90,33 +130,35 @@ def apply_delta(source: Path, delta: dict) -> dict[str, str]:
     return applied
 
 
-def single_case_profile() -> dict:
-    """The NPU profile with its filename and settings kept, one case only."""
-    profile = read_json(ROOT / PROFILE)
-    cases = [case for case in profile.get("cases", []) if case.get("id") == CASE]
-    if len(cases) != 1:
-        raise RuntimeError(f"{PROFILE} does not define exactly one {CASE} case")
-    return {**profile, "cases": cases}
+def ablation_profile(checkout: Path) -> dict:
+    """The fetched NPU profile, settings kept, with the nine boardwalk sessions."""
+    profile = read_json(checkout / PROFILE)
+    if not profile:
+        raise RuntimeError(f"{PROFILE} is missing from {checkout}")
+    templates = [case for case in profile.get("cases", []) if case.get("id") == TEMPLATE_CASE]
+    if len(templates) != 1:
+        raise RuntimeError(f"{PROFILE} does not define exactly one {TEMPLATE_CASE} case")
+    template = templates[0]
+    cases = [{**template, "id": f"boardwalk-{seed}", "seed": seed} for seed in SEEDS]
+    # A repeat of the first case closes the run, measuring same-seed, same-server
+    # reproducibility inside each arm.
+    cases.append({**template, "id": REPEAT_ID, "seed": SEEDS[0]})
+    return {**profile, "lingbot_profile": LINGBOT_PROFILE, "cases": cases}
 
 
-def summarize(output: Path, exit_code: int) -> dict:
+def summarize(output: Path, exit_code: int, cases: list[dict]) -> dict:
     candidate = output / "candidate"
-    document = read_json(candidate / CASE / "benchmark.json")
-    if not document:
-        document = read_json(candidate / CASE / "serve-result.json").get("realtime_video") or {}
-    metrics = document.get("metrics") or {}
     generation = read_json(output / "generation.json")
-    video = candidate / CASE / "rollout.mp4"
-    frames = metrics.get("total_frames")
-    return {
-        "capture_exit_code": exit_code,
-        "complete": generation.get("complete") is True,
-        "errors": generation.get("errors"),
-        "cleanup_passed": read_json(candidate / "cleanup.json").get("passed") is True,
-        "visible_devices": read_json(output / "allocation.json").get("visible_devices"),
-        "candidate_revision": generation.get("candidate_revision"),
-        "deploy_sha256": (generation.get("contract") or {}).get("deploy_sha256"),
-        "case": {
+    results = {}
+    for case in cases:
+        document = read_json(candidate / case["id"] / "benchmark.json")
+        if not document:
+            document = read_json(candidate / case["id"] / "serve-result.json").get("realtime_video") or {}
+        metrics = document.get("metrics") or {}
+        video = candidate / case["id"] / "rollout.mp4"
+        frames = metrics.get("total_frames")
+        results[case["id"]] = {
+            "seed": case["seed"],
             "passed": document.get("passed"),
             "total_frames": frames,
             "expected_frames": EXPECTED_FRAMES,
@@ -125,20 +167,39 @@ def summarize(output: Path, exit_code: int) -> dict:
             "steady_p95_ms": (metrics.get("interval_steady") or {}).get("p95_ms"),
             "video": video.as_posix() if video.is_file() else None,
             "video_sha256": sha256(video) if video.is_file() else None,
-        },
+        }
+    complete_cases = [
+        case_id for case_id, case in results.items() if case["passed"] and case["frames_match"] and case["video_sha256"]
+    ]
+    return {
+        "capture_exit_code": exit_code,
+        "complete": generation.get("complete") is True,
+        "errors": generation.get("errors"),
+        "cleanup_passed": read_json(candidate / "cleanup.json").get("passed") is True,
+        "visible_devices": read_json(output / "allocation.json").get("visible_devices"),
+        "candidate_revision": generation.get("candidate_revision"),
+        "deploy_sha256": (generation.get("contract") or {}).get("deploy_sha256"),
+        "cases_complete": len(complete_cases) == len(cases),
+        "incomplete_cases": [case_id for case_id in results if case_id not in complete_cases],
+        "cases": results,
     }
 
 
-def run_mode(mode: str, profile: dict, args: argparse.Namespace) -> dict:
+def run_mode(mode: str, checkout: Path, profile: dict, args: argparse.Namespace) -> dict:
     delta = read_json(DELTAS / f"{mode}.json")
     if not delta:
         raise RuntimeError(f"Missing delta for {mode}; regenerate with .lbinput/generate.py")
     work = Path(tempfile.mkdtemp(prefix=f"lingbot-12225-{mode}-", dir=args.work_dir))
     source = work / "source"
     try:
-        print(f"[{mode}] copying {ROOT} -> {source}", flush=True)
-        shutil.copytree(ROOT, source, symlinks=True, ignore=_ignore)
-        record = {"mode": mode, "files": apply_delta(source, delta)}
+        print(f"[{mode}] copying {checkout} -> {source}", flush=True)
+        shutil.copytree(checkout, source, symlinks=True, ignore=_ignore)
+        record: dict[str, object] = {
+            "mode": mode,
+            "source_revision": SOURCE_REVISION,
+            "build_commit": BUILD_COMMIT,
+            "files": apply_delta(source, delta),
+        }
         profile_path = source / PROFILE
         write_json(profile_path, profile)
         output = (args.output / mode).resolve()
@@ -159,10 +220,15 @@ def run_mode(mode: str, profile: dict, args: argparse.Namespace) -> dict:
         paths = [str(source)]
         if inherited := os.environ.get("PYTHONPATH"):
             paths.append(inherited)
-        result = subprocess.run(
-            command, cwd=source, env={**os.environ, "PYTHONPATH": os.pathsep.join(paths)}, check=False
-        )
-        return {**record, **summarize(output, result.returncode)}
+        # The copy carries no .git, so the capture attests the fetched source
+        # revision rather than the outer image tag.
+        environment = {
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(paths),
+            "BUILDKITE_COMMIT": SOURCE_REVISION,
+        }
+        result = subprocess.run(command, cwd=source, env=environment, check=False)
+        return {**record, **summarize(output, result.returncode, profile["cases"])}
     finally:
         if args.keep_work:
             print(f"[{mode}] keeping {work}", flush=True)
@@ -175,35 +241,62 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True, help="Capture root; one subdirectory per mode")
     parser.add_argument("--modes", default=",".join(MODES), help="Comma-separated subset of modes, in order")
     parser.add_argument(
-        "--work-dir", type=Path, default=None, help="Where the temporary source copy is made (default: checkout parent)"
+        "--work-dir",
+        type=Path,
+        default=None,
+        help="Where the temporary checkout and copies are made (default: checkout parent)",
+    )
+    parser.add_argument(
+        "--source",
+        type=Path,
+        default=None,
+        help=f"Local git repo already at {SOURCE_REVISION}; offline --dry-run only",
     )
     parser.add_argument("--dry-run", action="store_true", help="Copy and verify deltas without capturing")
-    parser.add_argument("--keep-work", action="store_true", help="Keep the temporary copy for inspection")
+    parser.add_argument("--keep-work", action="store_true", help="Keep the temporary copies for inspection")
     args = parser.parse_args()
     modes = [mode.strip() for mode in args.modes.split(",") if mode.strip()]
     if unknown := [mode for mode in modes if mode not in MODES]:
         parser.error(f"Unknown modes: {', '.join(unknown)}")
+    if args.source is not None and not args.dry_run:
+        parser.error("--source is only accepted with --dry-run")
     args.output.mkdir(parents=True, exist_ok=True)
     if args.work_dir is None:
         args.work_dir = default_work_dir()
     args.work_dir.mkdir(parents=True, exist_ok=True)
-    profile = single_case_profile()
+    summary: dict[str, object] = {
+        "issue": 12225,
+        "source_revision": SOURCE_REVISION,
+        "build_commit": BUILD_COMMIT,
+        "dry_run": args.dry_run,
+        "modes": {},
+    }
+    summary_path = args.output / "summary.json"
+    write_json(summary_path, summary)
+    checkout = verified_source(args.source.resolve()) if args.source else fetch_source(args.work_dir)
+    profile = ablation_profile(checkout)
+    summary["cases"] = [case["id"] for case in profile["cases"]]
     # Saved so the uploaded captures can be scored later with the same profile
     # content that `generation.json` records in its contract.
     write_json(args.output / "npu.json", profile)
-    summary: dict[str, object] = {"issue": 12225, "case": CASE, "dry_run": args.dry_run, "modes": {}}
-    summary_path = args.output / "summary.json"
-    write_json(summary_path, summary)
     arms: dict[str, dict] = {}
     summary["modes"] = arms
-    for mode in modes:
-        print(f"=== {mode} ===", flush=True)
-        try:
-            arms[mode] = run_mode(mode, profile, args)
-        except Exception as error:  # keep the remaining arms runnable
-            arms[mode] = {"mode": mode, "error": f"{type(error).__name__}: {error}"}
-            print(f"[{mode}] failed: {arms[mode]['error']}", file=sys.stderr, flush=True)
-        write_json(summary_path, summary)
+    write_json(summary_path, summary)
+    try:
+        for mode in modes:
+            print(f"=== {mode} ===", flush=True)
+            try:
+                arms[mode] = run_mode(mode, checkout, profile, args)
+            except Exception as error:  # keep the remaining arms runnable
+                arms[mode] = {"mode": mode, "error": f"{type(error).__name__}: {error}"}
+                print(f"[{mode}] failed: {arms[mode]['error']}", file=sys.stderr, flush=True)
+            write_json(summary_path, summary)
+    finally:
+        if args.source is None:
+            if args.keep_work:
+                print(f"[source] keeping {checkout.parent}", flush=True)
+            else:
+                shutil.rmtree(checkout.parent, ignore_errors=True)
     if args.dry_run:
         incomplete = [mode for mode, arm in arms.items() if "error" in arm]
     else:
@@ -214,7 +307,7 @@ def main() -> int:
             for mode, arm in arms.items()
             if not arm.get("complete")
             or not arm.get("cleanup_passed")
-            or not (arm.get("case") or {}).get("frames_match")
+            or not arm.get("cases_complete")
             or arm.get("visible_devices") != reference
         ]
     summary["comparable"] = not incomplete

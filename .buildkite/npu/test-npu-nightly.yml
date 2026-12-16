@@ -649,11 +649,12 @@ steps:
           - pytest -sv tests/e2e/accuracy/lingbot_world/test_precision.py tests/e2e/accuracy/lingbot_world/test_wbench.py tests/e2e/accuracy/lingbot_world/test_vbench.py --lingbot-profile=tests/e2e/accuracy/lingbot_world/configs/npu.json --lingbot-generation=tests/e2e/accuracy/results/lingbot_world/npu-capture --lingbot-output=tests/e2e/accuracy/results/lingbot_world/npu --run-level full_model
       # Temporary diagnostic for https://github.com/vllm-project/vllm-omni/issues/12225:
       # the A2 nightly drops boardwalk-42 hpsv3_quality on the stock post-#10621
-      # source. Captures that one case once per validated source variant, each in
-      # an isolated hash-checked copy of this checkout, and uploads the videos for
-      # offline HPSv3 scoring. No product file is changed and no score is gated.
-      # Remove this step with the diagnostic PR.
-      - label: ":microscope: Diffusion X2V · LingBot World · #12225 Source Ablation · A2 4-NPU"
+      # source. Fetches PR #12116 HEAD once and captures nine boardwalk seeds
+      # (42-49 plus a 42 repeat) under one server per arm: `post` is that source
+      # unchanged, `pre` is the #10621 inverse applied to it, each in an isolated
+      # hash-checked copy. Uploads the videos for offline HPSv3 scoring. No
+      # product file is changed and no score is gated. Remove with the PR.
+      - label: ":microscope: Diffusion X2V · LingBot World · #12225 post-vs-pre #10621 Ablation · A2 4-NPU"
         key: lingbot-12225-ablation
         source_file_dependencies: [lingbot_world_accuracy, ci_npu]
         timeout_in_minutes: 180
@@ -665,4 +666,4 @@ steps:
           - >-
             python -m tests.e2e.accuracy.lingbot_world.ablation_12225
             --output tests/e2e/accuracy/results/lingbot_world/npu-12225-ablation
-            --modes post,pre,old_noise,old_schedule,old_transformer
+            --modes post,pre
