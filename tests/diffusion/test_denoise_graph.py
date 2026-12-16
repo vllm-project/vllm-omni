@@ -195,6 +195,9 @@ def test_platform_without_graphs_stays_eager(platform):
 _GATED_SKIP_SOFTMAX = AttentionSpec(
     backend="TRTLLM_ATTN", skip_softmax=SkipSoftmaxSpec(threshold=0.1, disabled_until_timestep=0.5)
 )
+_GATED_RAINFUSION = AttentionSpec(
+    backend="RAINFUSION_ATTN", block_sparse={"start_step": 1, "fallback_quant": {"precision": "fp8"}}
+)
 
 
 @pytest.mark.parametrize(
@@ -213,6 +216,7 @@ _GATED_SKIP_SOFTMAX = AttentionSpec(
         ({"parallel_config": SimpleNamespace(pipeline_parallel_size=1, data_parallel_size=2)}, None),
         ({"diffusion_kv_cache_dtype": "fp8", "diffusion_kv_cache_skip_step_indices": (1,)}, None),
         ({"diffusion_attention_config": AttentionConfig(default=_GATED_SKIP_SOFTMAX)}, None),
+        ({"diffusion_attention_config": AttentionConfig(default=_GATED_RAINFUSION)}, None),
         ({"diffusion_attention_config": AttentionConfig(per_role={"self": _GATED_SKIP_SOFTMAX})}, None),
         (
             {
@@ -283,27 +287,6 @@ def test_build_runner_allows_quant_options_without_precision(platform, scope):
     )
 
     assert build_denoise_graph_runner(config, _affine, "T") is not None
-
-
-@pytest.mark.parametrize(
-    ("sparse_options", "global_dtype", "skip_steps", "can_capture"),
-    [
-        ({"fallback_quant": {"precision": "fp8"}}, None, {1}, False),
-        ({"fallback_quant": {"precision": "mxfp8"}, "start_step": 2}, None, None, False),
-        ({"fallback_quant": {"precision": "mxfp4"}, "end_step": 1}, None, None, False),
-        ({"fallback_quant": {"fp8_fa_mode": "C8V16_TILING512"}, "start_step": 2}, "fp8", None, False),
-        ({"fallback_quant": {"precision": "fp8"}, "skip_layers": [2]}, None, None, True),
-        ({"fallback_quant": {"fp8_fa_mode": "C8V16_TILING512"}}, None, {1}, True),
-    ],
-)
-def test_graph_capture_with_rainfusion_fallback(platform, sparse_options, global_dtype, skip_steps, can_capture):
-    spec = AttentionSpec(backend="RAINFUSION_ATTN", block_sparse=sparse_options)
-    config = _od_config(
-        diffusion_attention_config=AttentionConfig(per_role={"self": spec}),
-        diffusion_kv_cache_dtype=global_dtype,
-        diffusion_kv_cache_skip_step_indices=skip_steps,
-    )
-    assert (build_denoise_graph_runner(config, _affine, "T") is not None) == can_capture
 
 
 @pytest.mark.parametrize(

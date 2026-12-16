@@ -6,10 +6,10 @@ block, and attends to the highest-scoring blocks after arranging video tokens
 in `(t, h, w)` order.
 
 Only the video segment is sparse. Prefix rows such as text, visual conditions,
-and audio, plus first-frame blocks, remain dense. RainFusion uses dense
-attention during warmup, on excluded layers, when video geometry is missing,
-and for video segments below 32 blocks. By default `FLASH_ATTN` uses the
-input dtype for dense calls (typically BF16 on MiniMax-H3).
+and audio, plus first-frame blocks, remain dense. Unsupported calls—including
+warmup steps, skipped layers, missing video geometry, and video segments below
+32 blocks—delegate to `FLASH_ATTN`, so compatible models can select RainFusion
+globally.
 
 ## Configuration
 
@@ -35,19 +35,12 @@ vllm-omni serve MiniMaxAI/MiniMax-H3 \
   }'
 ```
 
-On Ascend 950PR/950DT, set `fallback_quant.precision` to `"fp8"`, `"mxfp8"`,
-or `"mxfp4"` to use the [MindIE-SD quantized FlashAttention path](../../quantization/quantized_kvcache.md)
-for dense calls. Sparse calls keep `block_sparse.precision`. FP8 requires a
-batch size of one and accepts `fp8_fa_mode` (`C8V16_TILING512` requires head
-dimension 128). MXFP4 accepts `mxfp4_scale_alg` and `mxfp4_dst_type_max`.
-When a stage-level `diffusion_kv_cache_dtype` selects quantization, omit
-`fallback_quant.precision` and supply only the desired execution options.
-The stage's quantization skip steps and layers select floating-point execution.
-
-Quantized dense calls require noncausal, unmasked 4D Q/K/V with a
-power-of-two head dimension. Packed padding is supported for a single BSND row.
-Scheduler-managed paged KV layers reject a fallback precision. Step-dependent
-fallback quantization disables denoise graph replay.
+Dense calls default to the input dtype (typically BF16). On Ascend 950PR/950DT,
+`fallback_quant` accepts the [MindIE-SD FlashAttention options](../../quantization/quantized_kvcache.md)
+for `fp8`, `mxfp8` or `mxfp4`. The example uses FP8 for the first 10 and last
+5 steps, and `mix` for eligible sparse calls. If `diffusion_kv_cache_dtype`
+selects quantization, omit `fallback_quant.precision`. Quantization skips
+still force floating point. Step-dependent quantization disables graph replay.
 
 ```python
 from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec, BlockSparseSpec

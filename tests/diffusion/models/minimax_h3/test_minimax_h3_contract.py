@@ -1955,32 +1955,18 @@ def test_rainfusion_packed_padding_stays_mask_free_on_unaligned_lengths(monkeypa
         assert metadata.packed_padding is None
 
 
-def test_reference_isolation_runs_quantized_fallback_for_each_dense_call(monkeypatch):
+def test_reference_isolation_publishes_packed_lengths_for_dense_fallback(mocker):
     from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
-    from vllm_omni.diffusion.attention.backends.rainfusion_attn import RainFusionAttentionBackend
-    from vllm_omni.diffusion.attention.layer import Attention
     from vllm_omni.diffusion.models.minimax_h3.reference_isolation import MiniMaxH3ReferenceIsolation
 
-    impl = RainFusionAttentionBackend.get_impl_cls()(
-        num_heads=2,
-        head_size=4,
-        softmax_scale=0.5,
-        qkv_layout="BSND",
-        backend_kwargs={"fallback_quant": {"precision": "fp8"}},
-    )
-    layer = SimpleNamespace(qkv_layout="BSND", attn_backend=RainFusionAttentionBackend, attention=impl)
-    quant_attention = Mock(side_effect=lambda q, k, v, **kwargs: q)
-    monkeypatch.setitem(sys.modules, "mindiesd", SimpleNamespace(quant_attention=quant_attention))
     q = torch.randn(1, 8, 2, 4)
     state = MiniMaxH3ReferenceIsolation(
         torch.tensor([1, 3]), sequence_rows=8, used_rows=5, condition_timestep=0, device=q.device
     )
-    dense_forward = Attention._reference_isolation_dense_forward(layer)
-    state.attend(q, q, q, AttentionMetadata(), compact=False, dense_forward=dense_forward)
-    assert [(args[0].shape[1], args[1].shape[1], kw["precision"]) for args, kw in quant_attention.call_args_list] == [
-        (2, 2, "fp8"),
-        (3, 5, "fp8"),
-    ]
+    dense = mocker.Mock(side_effect=lambda q, k, v, metadata: q)
+    state.attend(q, q, q, AttentionMetadata(), compact=False, dense_forward=dense)
+    padding = [call.args[3].packed_padding for call in dense.call_args_list]
+    assert [(p.q_length, p.kv_length) for p in padding] == [(2, 2), (3, 5)]
 
 
 def test_sage_packed_padding_publishes_valid_kv_length_instead_of_a_mask():

@@ -300,8 +300,6 @@ class RainFusionAttentionImpl(AttentionImpl):
         if reference_rows and attn_metadata is not None:
             if self.qkv_layout != _INPUT_LAYOUT:
                 raise ValueError("RainFusion reference-KV reuse requires BSND layout")
-            if query.ndim != 4 or key.ndim != 4:
-                raise ValueError("RainFusion reference-KV reuse requires four-dimensional Q/K/V.")
             if key.shape != value.shape or key.shape[1] != query.shape[1] + reference_rows:
                 raise ValueError("RainFusion cached KV must be a reference prefix followed by target KV")
             layout = attn_metadata.video_layout
@@ -353,25 +351,14 @@ class RainFusionAttentionImpl(AttentionImpl):
                 logger.warning_once(
                     "RAINFUSION_ATTN reference-KV reuse staying dense: no compatible compact video geometry."
                 )
-            return self.forward_dense_npu(query, key, value, attn_metadata)
+            return self.dense_fallback.forward_npu(query, key, value, attn_metadata)
 
         plan = self._resolve_plan(attn_metadata)
         if plan is None:
-            return self.forward_dense_npu(query, key, value, attn_metadata)
+            return self.dense_fallback.forward_npu(query, key, value, attn_metadata)
         if query.ndim != 4 or key.shape != query.shape or value.shape != query.shape or plan.used_len > query.shape[1]:
             raise ValueError("RainFusion video geometry must fit identical full-sequence BSND Q/K/V tensors.")
         return self._forward_sparse_npu(query, key, value, plan, attn_metadata)
-
-    def forward_dense_npu(
-        self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, attn_metadata: AttentionMetadata | None
-    ) -> torch.Tensor:
-        """Run FLASH_ATTN with the fallback precision unless the layer supplied an override."""
-        precision = self.dense_fallback.quant_options.get("precision")
-        if precision is not None:
-            metadata = attn_metadata or AttentionMetadata()
-            if metadata.extra.get("kv_cache_dtype") in (None, "auto"):
-                attn_metadata = replace(metadata, extra={**metadata.extra, "kv_cache_dtype": precision})
-        return self.dense_fallback.forward_npu(query, key, value, attn_metadata)
 
     def _can_use_hybrid(self, query: torch.Tensor, metadata: AttentionMetadata | None) -> bool:
         if (

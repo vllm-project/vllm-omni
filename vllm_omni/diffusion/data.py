@@ -2740,14 +2740,6 @@ class MindIEParallelConfig:
                 raise ValueError(f"MindIE parallel {name} must be a boolean and agree across ranks")
 
 
-def _coerce_attention_option(value: Any, cls: type, field_name: str) -> Any:
-    if value is None or isinstance(value, cls):
-        return value
-    if isinstance(value, Mapping):
-        return cls(**dict(value))
-    raise TypeError(f"Expected dict or {cls.__name__} for {field_name}, got {type(value)!r}")
-
-
 @dataclass
 class BlockSparseSpec:
     """User-facing controls shared by block-sparse attention backends.
@@ -2771,9 +2763,7 @@ class BlockSparseSpec:
     fallback_quant: AttnQuantSpec | None = None
 
     def __post_init__(self) -> None:
-        self.fallback_quant = _coerce_attention_option(
-            self.fallback_quant, AttnQuantSpec, "block_sparse.fallback_quant"
-        )
+        self.fallback_quant = AttentionSpec._coerce(self.fallback_quant, AttnQuantSpec, "block_sparse.fallback_quant")
         if self.sparse_type not in ("rf_v2", "rf_v3"):
             raise ValueError("block_sparse.sparse_type must be rf_v2 or rf_v3")
         if self.parallel is not None:
@@ -2813,11 +2803,11 @@ class AttentionSpec:
     def __post_init__(self) -> None:
         if not isinstance(self.backend, str):
             raise TypeError(f"Expected str for AttentionSpec.backend, got {type(self.backend)!r}")
-        self.skip_softmax = _coerce_attention_option(self.skip_softmax, SkipSoftmaxSpec, "skip_softmax")
-        self.quant = _coerce_attention_option(self.quant, AttnQuantSpec, "quant")
-        self.sparge = _coerce_attention_option(self.sparge, SpargeAttnSpec, "sparge")
-        self.block_sparse = _coerce_attention_option(self.block_sparse, BlockSparseSpec, "block_sparse")
-        self.sla = _coerce_attention_option(self.sla, SLASpec, "sla")
+        self.skip_softmax = self._coerce(self.skip_softmax, SkipSoftmaxSpec, "skip_softmax")
+        self.quant = self._coerce(self.quant, AttnQuantSpec, "quant")
+        self.sparge = self._coerce(self.sparge, SpargeAttnSpec, "sparge")
+        self.block_sparse = self._coerce(self.block_sparse, BlockSparseSpec, "block_sparse")
+        self.sla = self._coerce(self.sla, SLASpec, "sla")
         if self.backend.upper() == "SLA_ATTN":
             self.sla = self.sla or SLASpec()
         elif self.sla is not None:
@@ -2881,6 +2871,14 @@ class AttentionSpec:
                 f"block_sparse is only supported by the {sorted(BLOCK_SPARSE_BACKENDS)} backends, but "
                 f"backend={self.backend!r}. Remove block_sparse or set a supported backend."
             )
+
+    @staticmethod
+    def _coerce(value: Any, cls: type, field_name: str) -> Any:
+        if value is None or isinstance(value, cls):
+            return value
+        if isinstance(value, Mapping):
+            return cls(**dict(value))
+        raise TypeError(f"Expected dict or {cls.__name__} for {field_name}, got {type(value)!r}")
 
     @property
     def dense_quant(self) -> AttnQuantSpec | None:
@@ -3365,11 +3363,9 @@ def validate_kv_cache_dtype_vs_attention_specs(
         for spec in (source_config.default, *source_config.per_role.values())
     ]
     for source, spec in specs:
-        if not isinstance(spec, AttentionSpec):
+        if not isinstance(spec, AttentionSpec) or spec.dense_quant is None:
             continue
         quant = spec.dense_quant
-        if quant is None:
-            continue
         field_name = "block_sparse.fallback_quant" if spec.block_sparse is not None else "quant"
         if global_dtype is not None and any(
             value is not None for value in (quant.dtype_qk, quant.dtype_vo, quant.precision)

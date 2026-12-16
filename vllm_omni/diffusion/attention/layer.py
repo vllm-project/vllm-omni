@@ -1579,7 +1579,7 @@ class Attention(nn.Module):
                 raise ValueError("H3 reference isolation requires noncausal local/pure-Ulysses attention")
             if not isinstance(isolation, tuple) or len(isolation) != 2:
                 raise TypeError("reference isolation metadata must be a (state, compact) tuple")
-            isolated_dense = self._reference_isolation_dense_forward()
+            isolated_dense = self._reference_isolation_dense_impl()
         if (
             attn_metadata is not None
             and attn_metadata.video_layout is not None
@@ -1709,7 +1709,7 @@ class Attention(nn.Module):
                         value,
                         attn_metadata,
                         compact=compact,
-                        dense_forward=isolated_dense,
+                        dense_forward=isolated_dense.forward,
                         dynamic_forward=(
                             self.attention.forward if self.attn_backend.get_name() == "RAINFUSION_ATTN" else None
                         ),
@@ -1867,16 +1867,16 @@ class Attention(nn.Module):
 
         return self.paged_kv_cache_role is not None and self._active_paged_kv_adapter() is not None
 
-    def _reference_isolation_dense_forward(self) -> Callable[..., torch.Tensor]:
+    def _reference_isolation_dense_impl(self) -> AttentionImpl:
         if self.qkv_layout != "BSND":
             raise ValueError("H3 reference isolation requires BSND Q/K/V")
         if self.attn_backend is None:
             raise ValueError("H3 reference isolation requires a shared attention backend")
         backend = self.attn_backend.get_name()
         if backend in {"FLASH_ATTN", "SDPA"}:
-            return self.attention.forward
+            return self.attention
         if backend == "RAINFUSION_ATTN":
-            return cast("RainFusionAttentionImpl", self.attention).forward_dense_npu
+            return cast("RainFusionAttentionImpl", self.attention).dense_fallback
         raise ValueError(f"H3 reference isolation does not support backend {backend!r}")
 
     def _run_local_attention(self, query, key, value, attn_metadata):

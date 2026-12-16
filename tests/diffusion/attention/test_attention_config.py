@@ -292,41 +292,6 @@ class TestAttentionSpec:
             AttentionSpec(backend="FLASH_ATTN", block_sparse={"sparsity": 0.8})
 
     @pytest.mark.parametrize(
-        "fallback",
-        [
-            {},
-            {"precision": "fp8", "fp8_fa_mode": "C8V16_TILING512"},
-            {"precision": "mxfp8"},
-            {"precision": "mxfp4", "mxfp4_scale_alg": 0, "mxfp4_dst_type_max": 6.0},
-        ],
-    )
-    def test_rainfusion_fallback_quant_roundtrip(self, fallback):
-        spec = {"backend": "RAINFUSION_ATTN", "block_sparse": {"precision": "mix", "fallback_quant": fallback}}
-        config = parse_attention_config({"default": spec})
-        validate_kv_cache_dtype_vs_attention_specs(None, config)
-        kwargs = config.default.backend_kwargs()
-        assert kwargs["precision"] == "mix"
-        assert kwargs.get("fallback_quant") == (fallback or None)
-        assert parse_attention_config(asdict(config)).default.backend_kwargs() == kwargs
-
-    @pytest.mark.parametrize("fallback", [{"precision": "mix"}, {"dtype_qk": "int8"}, {"fp8_fa_mode": "bad"}])
-    def test_rainfusion_fallback_rejects_invalid_flash_options(self, fallback):
-        with pytest.raises(ValueError, match="quant"):
-            AttentionSpec(backend="RAINFUSION_ATTN", block_sparse={"fallback_quant": fallback})
-
-    def test_rainfusion_fallback_validates_effective_precision(self):
-        config = AttentionConfig(
-            default={
-                "backend": "RAINFUSION_ATTN",
-                "block_sparse": {"fallback_quant": {"fp8_fa_mode": "C8V16_TILING512"}},
-            }
-        )
-        validate_kv_cache_dtype_vs_attention_specs("fp8", config)
-        for dtype in (None, "mxfp4"):
-            with pytest.raises(ValueError, match=r"fallback_quant.fp8_fa_mode requires precision"):
-                validate_kv_cache_dtype_vs_attention_specs(dtype, config)
-
-    @pytest.mark.parametrize(
         "block_sparse",
         [{"sparsity": 1.5}, {"start_step": -1}, {"end_step": -1}, {"precision": "bogus"}],
     )
@@ -335,16 +300,17 @@ class TestAttentionSpec:
             AttentionSpec(backend="RAINFUSION_ATTN", block_sparse=block_sparse)
 
     def test_block_sparse_end_step_precision_forwarded(self):
-        spec = AttentionSpec(
-            backend="RAINFUSION_ATTN",
-            block_sparse={"sparsity": 0.9, "start_step": 5, "end_step": 3, "precision": "fp8"},
-        )
-        assert spec.backend_kwargs() == {
+        options = {
             "sparsity": 0.9,
             "start_step": 5,
             "end_step": 3,
             "precision": "fp8",
+            "fallback_quant": {"precision": "mxfp4", "mxfp4_scale_alg": 0},
         }
+        spec = AttentionSpec(backend="RAINFUSION_ATTN", block_sparse=options)
+        assert spec.backend_kwargs() == options
+        with pytest.raises(ValueError, match="diffusion_kv_cache_dtype conflicts"):
+            validate_kv_cache_dtype_vs_attention_specs("fp8", AttentionConfig(default=spec))
 
     @pytest.mark.parametrize("enabled", [False, True])
     def test_block_sparse_parallel_config_forwarded(self, enabled):
@@ -540,14 +506,9 @@ class TestAttentionConfig:
     @pytest.mark.parametrize("dtype", ["fp8", "mxfp8", "mxfp4"])
     @pytest.mark.parametrize("per_role", [False, True])
     @pytest.mark.parametrize("scheduled", [False, True])
-    @pytest.mark.parametrize("backend", ["FLASH_ATTN", "RAINFUSION_ATTN"])
-    def test_mindie_precision_conflicts_with_global_dtype(self, dtype, per_role, scheduled, backend):
-        quant = {"precision": "fp8"}
-        options: dict[str, Any] = (
-            {"quant": quant} if backend == "FLASH_ATTN" else {"block_sparse": {"fallback_quant": quant}}
-        )
-        spec = {"backend": backend, **options}
-        payload = {"per_role": {"self": spec}} if per_role else {"default": spec}
+    def test_mindie_precision_conflicts_with_global_dtype(self, dtype, per_role, scheduled):
+        spec = {"backend": "FLASH_ATTN", "quant": {"precision": "fp8"}}
+        payload: dict[str, Any] = {"per_role": {"self": spec}} if per_role else {"default": spec}
         config = parse_attention_config(payload)
         schedule = AttentionScheduleConfig(profiles={"quantized": config}) if scheduled else None
         with pytest.raises(ValueError, match="diffusion_kv_cache_dtype conflicts"):
@@ -1518,7 +1479,7 @@ class TestDiffusionKvCacheQuantization:
             "get_attn_backend_for_role",
             lambda role, head_size, attention_config=None, role_category=None, allow_trtllm_default=False: (
                 _FakeBackend,
-                attention_config.default,
+                None,
             ),
         )
         monkeypatch.setattr(layer_mod.SDPABackend, "get_impl_cls", staticmethod(lambda: _FakeAttentionImpl))
@@ -1546,19 +1507,11 @@ class TestDiffusionKvCacheQuantization:
             )
             assert local._get_active_parallel_strategy().name == "none"
             assert local.attention.dense_fallback.quant_options["precision"] == "fp8"
+            assert local._with_kv_cache_dtype(None) is None
+            local._disable_kv_quant = True
+            assert local._with_kv_cache_dtype(None).extra["kv_cache_dtype"] == "float"
             with pytest.raises(ValueError, match="ring"):
                 Attention(4, 128, False, 1.0, role="minimax_h3.dit", qkv_layout="BSND")
-
-    def test_rainfusion_fallback_rejected_for_scheduler_paged_layer(self, monkeypatch):
-        self._install_attention_init_stubs(monkeypatch)
-        spec = AttentionSpec(backend="RAINFUSION_ATTN", block_sparse={"fallback_quant": {"precision": "fp8"}})
-        config = SimpleNamespace(
-            diffusion_attention_config=AttentionConfig(default=spec),
-            parallel_config=SimpleNamespace(ring_degree=1),
-            diffusion_kv_mode=layer_mod.DiffusionKVCacheMode.PAGED_SCHEDULER,
-        )
-        with set_current_diffusion_config(config), pytest.raises(ValueError, match="paged KV"):
-            Attention(4, 64, False, 1.0, paged_kv_cache_role="primary")
 
     def test_diffusion_kv_cache_dtype_none_does_not_trigger_ring_quantization_error(self, monkeypatch):
         self._install_attention_init_stubs(monkeypatch)

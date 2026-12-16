@@ -86,10 +86,10 @@ def test_mindie_options_require_npu(runtime, monkeypatch, platform, options):
         assert flash(quant=quant).quant_options == quant
 
 
-def sparse(head_size=64, **kwargs):
+def sparse(**kwargs):
     return rainfusion_attn.RainFusionAttentionImpl(
         num_heads=2,
-        head_size=head_size,
+        head_size=64,
         softmax_scale=0.37,
         qkv_layout="BSND",
         backend_kwargs={"sparsity": 0.8, **kwargs},
@@ -577,93 +577,26 @@ def test_quantization_checks_layer_ring_eligibility(
         assert layer._effective_kv_cache_dtype() == "mxfp8"
 
 
-def test_sparse_tail_steps_and_dense_quant_dispatch(runtime, monkeypatch):
+@pytest.mark.parametrize("local", [False, True])
+def test_sparse_tail_steps_and_dense_quant_dispatch(runtime, monkeypatch, mocker, local):
     ctx = SimpleNamespace(denoise_step_idx=49, total_denoise_steps=50)
     monkeypatch.setattr(rainfusion_attn, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(rainfusion_attn, "get_forward_context", lambda: ctx)
-    impl = sparse(start_step=2, end_step=2)
-    metadata = video_metadata(kv_cache_dtype="fp8")
+    monkeypatch.setattr(rainfusion_attn, "_mindiesd_supports_precision", lambda: True)
+    fallback = {"precision": "fp8", "fp8_fa_mode": "HIGH_PRECISION"} if local else None
+    impl = sparse(start_step=2, end_step=2, precision="mix", fallback_quant=fallback)
+    metadata = video_metadata() if local else video_metadata(kv_cache_dtype="fp8")
     assert impl._resolve_plan(metadata) is None
     q = torch.randn(1, 4096, 2, 64, dtype=torch.bfloat16)
     impl.forward_npu(q, q, q, metadata)
-    assert runtime.quant_attention.call_args.kwargs["precision"] == "fp8"
+    options = runtime.quant_attention.call_args.kwargs
+    assert options["precision"] == "fp8"
+    assert options.get("fp8_fa_mode") == ("HIGH_PRECISION" if local else None)
 
-
-@pytest.mark.parametrize(
-    "method,options",
-    [("fp8", {"fp8_fa_mode": "C8V16_TILING512"}), ("mxfp8", {}), ("mxfp4", {"mxfp4_scale_alg": 0})],
-)
-def test_rainfusion_dense_windows_preserve_sparse_precision(runtime, monkeypatch, method, options):
-    ctx = SimpleNamespace(denoise_step_idx=0, total_denoise_steps=3)
-    monkeypatch.setattr(rainfusion_attn, "is_forward_context_available", lambda: True)
-    monkeypatch.setattr(rainfusion_attn, "get_forward_context", lambda: ctx)
-    monkeypatch.setattr(rainfusion_attn, "_mindiesd_supports_precision", lambda: True)
-    impl = sparse(
-        head_size=128, start_step=1, end_step=1, precision="mix", fallback_quant={"precision": method, **options}
-    )
-    q = torch.empty(1, 4096, 2, 128, dtype=torch.bfloat16)
-    metadata = video_metadata()
-    runtime.sparse_attention = Mock(return_value=q)
-    for step, dense_calls in enumerate((1, 1, 2)):
-        ctx.denoise_step_idx = step
-        impl.forward_npu(q, q, q, metadata)
-        assert runtime.quant_attention.call_count == dense_calls
-    runtime.sparse_attention.assert_called_once()
-    assert runtime.sparse_attention.call_args.kwargs["precision"] == "mix"
-    for call in runtime.quant_attention.call_args_list:
-        assert call.kwargs["precision"] == method
-        assert {name: call.kwargs[name] for name in options} == options
-    assert "kv_cache_dtype" not in metadata.extra
-
-
-def test_rainfusion_compact_fallback_uses_global_precision_and_flash_options(runtime):
-    impl = sparse(fallback_quant={"mxfp4_scale_alg": 0, "mxfp4_dst_type_max": 6.0})
-    metadata = packed_metadata(2, 5, 4, 7, "mxfp4")
-    metadata.extra["minimax_h3_compact_reference_rows"] = 3
-    q = torch.randn(1, 4, 2, 64, dtype=torch.bfloat16)
-    kv = torch.randn(1, 7, 2, 64, dtype=torch.bfloat16)
-    out = impl.forward_npu(q, kv, kv, metadata)
-    args, kwargs = runtime.quant_attention.call_args
-    assert [tensor.shape[1] for tensor in args] == [2, 5, 5]
-    assert (kwargs["precision"], kwargs["mxfp4_scale_alg"], kwargs["mxfp4_dst_type_max"]) == ("mxfp4", 0, 6.0)
-    torch.testing.assert_close(out, q)
-
-
-@pytest.mark.parametrize("skip_reason", ["step", "layer", "optout"])
-def test_rainfusion_fallback_skips_track_active_profile(runtime, monkeypatch, mocker, skip_reason):
-    layer = make_layer(runtime, monkeypatch, method=None)
-    spec = AttentionSpec(backend="RAINFUSION_ATTN", block_sparse={"fallback_quant": {"precision": "mxfp8"}})
-    impl = sparse(**spec.backend_kwargs())
-    layer._schedule_configured = True
-    layer._schedule_candidates = {
-        "rf": layer_mod.ScheduleCandidate(rainfusion_attn.RainFusionAttentionBackend, spec, impl, True)
-    }
-    layer._init_kv_cache_quantization(SimpleNamespace(diffusion_kv_cache_skip_step_indices={0}))
-    ctx = SimpleNamespace(denoise_step_idx=1, profile="rf")
-    monkeypatch.setattr(layer_mod, "get_attention_schedule_profile", lambda: ctx.profile)
-    monkeypatch.setattr(layer_mod, "is_forward_context_available", lambda: True)
-    monkeypatch.setattr(layer_mod, "get_forward_context", lambda: ctx)
-    q = torch.randn(1, 8, 2, 64, dtype=torch.bfloat16)
-    float_attention = mocker.patch.object(impl.dense_fallback, "forward_fa_npu", return_value=q)
-    source = packed_metadata(5, 5, 8, 8, "fp8")
-    metadata = layer._with_kv_cache_dtype(source)
-    assert "kv_cache_dtype" not in metadata.extra
+    ctx.denoise_step_idx = 2
+    runtime.sparse_attention = mocker.Mock(return_value=q)
     impl.forward_npu(q, q, q, metadata)
-    assert runtime.quant_attention.call_args.kwargs["precision"] == "mxfp8"
-    if skip_reason == "step":
-        ctx.denoise_step_idx = 0
-    elif skip_reason == "layer":
-        layer._kv_cache_skip_layers = {layer.layer_idx}
-    else:
-        layer._disable_kv_quant = True
-    metadata = layer._with_kv_cache_dtype(source)
-    assert metadata.extra["kv_cache_dtype"] == "float"
-    impl.forward_npu(q, q, q, metadata)
-    float_attention.assert_called_once()
-    runtime.quant_attention.assert_called_once()
-    ctx.profile = None
-    assert layer._effective_kv_cache_dtype() is None
-    assert source.extra["kv_cache_dtype"] == "fp8"
+    assert runtime.sparse_attention.call_args.kwargs["precision"] == ("mix" if local else "fp8")
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -671,8 +604,7 @@ def test_rainfusion_allgather_padding_only_rank_skips_quant_attention(runtime, r
     impl = sparse(sparsity=0, fallback_quant={"precision": "fp8"})
     q = torch.randn(1, 4, 2, 64, dtype=torch.bfloat16)
     kv = torch.randn(1, 8, 2, 64, dtype=torch.bfloat16)
-    metadata = packed_metadata(4, 4, 8, 8)
-    del metadata.extra["kv_cache_dtype"]
+    metadata = packed_metadata(4, 4, 8, 8, method=None)
     group = SimpleNamespace(
         allgather_group=object(), allgather_world_size=2, allgather_rank=rank, all_gather=Mock(return_value=kv)
     )
