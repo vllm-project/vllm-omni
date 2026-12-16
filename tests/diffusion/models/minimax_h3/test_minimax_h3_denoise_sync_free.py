@@ -9,6 +9,7 @@ import torch
 
 from tests.helpers.mark import hardware_marks, hardware_test
 from vllm_omni.diffusion.models.minimax_h3.denoise_loop import MiniMaxH3DenoiseBranch
+from vllm_omni.diffusion.models.minimax_h3.packed_sequence import minimax_h3_packed_sequence
 from vllm_omni.diffusion.models.minimax_h3.sampling import MiniMaxH3Model, _assign_rows
 from vllm_omni.diffusion.models.minimax_h3.scheduling_minimax_h3_euler_ancestral import minimax_h3_rf_v_to_x0
 from vllm_omni.diffusion.sampler import SamplingState
@@ -50,6 +51,44 @@ def _branch(device: str) -> MiniMaxH3DenoiseBranch:
         token_tags=torch.zeros(seq_len, dtype=torch.long),
         device=torch.device(device),
     )
+
+
+@pytest.mark.parametrize(
+    ("device", "position_dtype"),
+    [
+        pytest.param("cpu", torch.float64, marks=pytest.mark.cpu),
+        pytest.param(
+            "mps",
+            torch.float32,
+            marks=[
+                pytest.mark.local_model,
+                pytest.mark.skipif(not torch.backends.mps.is_available(), reason="requires Apple MPS"),
+            ],
+        ),
+    ],
+)
+def test_packed_rope_positions_transfer_to_device(device: str, position_dtype: torch.dtype) -> None:
+    packed = minimax_h3_packed_sequence(
+        text_len=4,
+        latent_t=2,
+        latent_h=4,
+        latent_w=6,
+        audio_t=3,
+        include_keyframe_cond=False,
+    )
+    positions = packed["img_position_ids"]
+    assert positions.dtype == torch.float64
+
+    branch = MiniMaxH3DenoiseBranch(
+        packed=packed,
+        text_embeddings=torch.zeros(4, 5120),
+        token_tags=packed["token_tags"],
+        device=torch.device(device),
+    )
+
+    transferred = branch.static_kwargs["img_position_ids"]
+    assert transferred.device.type == device
+    torch.testing.assert_close(transferred.cpu(), positions.to(position_dtype)[None], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("device", _devices())
