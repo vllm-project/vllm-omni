@@ -50,6 +50,7 @@ from vllm_omni.diffusion.offloader.module_residency import (
     BoundedAllocatorCache,
     PinnedModuleStager,
 )
+from vllm_omni.quantization.convrot_config import SerializedConvRotInt8Config
 
 MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER = 50
 MINIMAX_H3_QWEN3VL_HIDDEN_DIM = 5120
@@ -1203,8 +1204,6 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             dtype,
             quant_config=quant_config,
         )
-        from vllm_omni.quantization.convrot_config import SerializedConvRotInt8Config
-
         if not isinstance(quant_config, (FastH3NVFP4Config, SerializedConvRotInt8Config)):
             self.text_model.to(dtype=dtype)
         logger.info(
@@ -1222,7 +1221,14 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         return self._tp_size
 
     @staticmethod
-    def _map_weight_name(name: str) -> tuple[str, str | int | None] | None:
+    def map_weight_name(name: str, *, is_comfy: bool = False) -> tuple[str, str | int | None] | None:
+        if is_comfy:
+            if name.endswith(".comfy_quant"):
+                return None
+            if name.startswith("visual."):
+                name = "model." + name
+            elif name.startswith("model."):
+                name = "model.language_model." + name.removeprefix("model.")
         if name == "lm_head.weight" or name == "model.language_model.norm.weight":
             return None
         if name.startswith("model.visual."):
@@ -1250,12 +1256,9 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         return None
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        from vllm_omni.quantization.convrot_config import SerializedConvRotInt8Config
-
         from .checkpoint_quantization import FastH3NVFP4Config
-        from .comfy_int8 import comfy_encoder_name
 
-        comfy = isinstance(self.quant_config, SerializedConvRotInt8Config)
+        is_comfy = isinstance(self.quant_config, SerializedConvRotInt8Config)
         serialized_map = self.quant_config.weight_map if isinstance(self.quant_config, FastH3NVFP4Config) else {}
         params = dict(self.named_parameters())
         loaded: set[str] = set()
@@ -1278,11 +1281,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
                 parameter.weight_loader(parameter, tensor)
                 loaded.add(param_name)
                 continue
-            if comfy:
-                if name.endswith(".comfy_quant"):
-                    continue
-                name = comfy_encoder_name(name)
-            mapped = self._map_weight_name(name)
+            mapped = self.map_weight_name(name, is_comfy=is_comfy)
             if mapped is None:
                 continue
             param_name, shard_id = mapped

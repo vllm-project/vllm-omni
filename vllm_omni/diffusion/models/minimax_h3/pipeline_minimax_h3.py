@@ -57,6 +57,7 @@ from vllm_omni.diffusion.models.interface import (
     SupportImageInput,
     SupportsComponentDiscovery,
 )
+from vllm_omni.diffusion.models.minimax_h3.comfy_int8 import read_comfy_config
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
 from vllm_omni.diffusion.offloader import (
     BoundedAllocatorCache,
@@ -1534,15 +1535,61 @@ class MiniMaxH3Pipeline(
             if self._transformer_checkpoint is not None
             else model_path / transformer_component
         )
-        self.weights_sources = [
-            DiffusersPipelineLoader.ComponentSource(
+        requested_quant_config = _resolve_component_quant_config(od_config.quantization_config, "transformer")
+        quantization_disabled = (
+            isinstance(od_config.quantization_config, ComponentQuantizationConfig) and requested_quant_config is None
+        )
+        disk_quant_config = read_transformer_quant_metadata(transformer_path)
+        comfy_files = additional_config.get("minimax_h3_comfy_int8")
+        if comfy_files is not None:
+            if (
+                not isinstance(comfy_files, dict)
+                or "transformer" not in comfy_files
+                or set(comfy_files) - {"transformer", "text_encoder"}
+                or not all(isinstance(path, str) for path in comfy_files.values())
+            ):
+                raise ValueError("minimax_h3_comfy_int8 requires transformer and optionally text_encoder paths")
+            if (
+                self.partition != "ref2va"
+                or modular
+                or file_backed
+                or control_path
+                or self._transformer_checkpoint is not None
+                or od_config.quantization_config is not None
+                or disk_quant_config is not None
+                or self.parallel_config.tensor_parallel_size != 1
+                or self.parallel_config.text_encoder_tp_size != 1
+                or self.parallel_config.use_hsdp
+            ):
+                raise ValueError(
+                    "Comfy INT8 requires native Ref2VA, TP=1 and no other checkpoint or quantization overrides"
+                )
+            dit_file = Path(comfy_files["transformer"])
+            transformer_quant_config = read_comfy_config(dit_file, is_encoder=False)
+            transformer_source = DiffusersPipelineLoader.ComponentSource(
+                model_or_path=str(dit_file.parent),
+                subfolder=None,
+                revision=None,
+                prefix="transformer.",
+                fall_back_to_pt=False,
+                allow_patterns_overrides=[dit_file.name],
+            )
+        else:
+            transformer_quant_config = resolve_h3_transformer_quant_config(
+                requested_quant_config,
+                disk_quant_config,
+                diffusers_weights=modular,
+                runtime_lora=bool(od_config.lora_path),
+                require_dense=bool(control_path),
+            )
+            transformer_source = DiffusersPipelineLoader.ComponentSource(
                 model_or_path=str(transformer_path if self._transformer_checkpoint is not None else model_path),
                 subfolder=None if self._transformer_checkpoint is not None else transformer_component,
                 revision=None if self._transformer_checkpoint is not None else od_config.revision,
                 prefix="transformer.",
                 fall_back_to_pt=False,
             )
-        ]
+        self.weights_sources = [transformer_source]
         if control_path:
             self.weights_sources.append(
                 DiffusersPipelineLoader.ComponentSource(
@@ -1566,56 +1613,6 @@ class MiniMaxH3Pipeline(
                 )
             )
             self._dit_modules.append("transformers_ref")
-        requested_quant_config = _resolve_component_quant_config(od_config.quantization_config, "transformer")
-        quantization_disabled = (
-            isinstance(od_config.quantization_config, ComponentQuantizationConfig) and requested_quant_config is None
-        )
-        transformer_quant_config = resolve_h3_transformer_quant_config(
-            requested_quant_config,
-            read_transformer_quant_metadata(transformer_path),
-            diffusers_weights=modular,
-            runtime_lora=bool(od_config.lora_path),
-            require_dense=bool(control_path),
-        )
-        comfy = additional_config.get("minimax_h3_comfy_int8")
-        comfy_encoder = None
-        if comfy is not None:
-            from .comfy_int8 import read_comfy_config
-
-            if (
-                not isinstance(comfy, dict)
-                or "transformer" not in comfy
-                or set(comfy) - {"transformer", "text_encoder"}
-                or not all(isinstance(path, str) for path in comfy.values())
-            ):
-                raise ValueError("minimax_h3_comfy_int8 requires transformer and optionally text_encoder paths")
-            if (
-                self.partition != "ref2va"
-                or modular
-                or file_backed
-                or control_path
-                or self._transformer_checkpoint is not None
-                or od_config.quantization_config is not None
-                or transformer_quant_config is not None
-                or self.parallel_config.tensor_parallel_size != 1
-                or self.parallel_config.text_encoder_tp_size != 1
-                or self.parallel_config.use_hsdp
-            ):
-                raise ValueError(
-                    "Comfy INT8 requires native Ref2VA, TP=1 and no other checkpoint or quantization overrides"
-                )
-            dit_file = Path(comfy["transformer"])
-            transformer_quant_config = read_comfy_config(dit_file, encoder=False)
-            self.weights_sources[0] = DiffusersPipelineLoader.ComponentSource(
-                model_or_path=str(dit_file.parent),
-                subfolder=None,
-                revision=None,
-                prefix="transformer.",
-                fall_back_to_pt=False,
-                allow_patterns_overrides=[dit_file.name],
-            )
-            if "text_encoder" in comfy:
-                comfy_encoder = Path(comfy["text_encoder"])
         ref_quant_config = None
         if ref2va_model_path is not None:
             ref_quant_config = resolve_h3_transformer_quant_config(
@@ -1780,9 +1777,12 @@ class MiniMaxH3Pipeline(
                 )
             self.text_encoder_tp_size = text_encoder_tp_size
             self.text_encoder_group = self._build_text_encoder_group(text_encoder_tp_size)
-            encoder_quant_config = _resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config)
-            if comfy_encoder is not None:
-                encoder_quant_config = read_comfy_config(comfy_encoder, encoder=True)
+            if comfy_files is not None and "text_encoder" in comfy_files:
+                comfy_encoder = Path(comfy_files["text_encoder"])
+                encoder_quant_config = read_comfy_config(comfy_encoder, is_encoder=True)
+            else:
+                comfy_encoder = None
+                encoder_quant_config = _resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config)
             with torch.device("meta") if file_backed else nullcontext():
                 self.text_encoder = MiniMaxH3Qwen3VLEncoder(
                     os.path.join(encoder_model_path, "text_encoder"),

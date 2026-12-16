@@ -48,6 +48,7 @@ from vllm_omni.diffusion.layers.indexed_modulation import indexed_scale_shift_
 from vllm_omni.diffusion.models.host_weight_contract import FinalLayoutModelContract
 from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, OffloadStrategy, resolve_offload
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.quantization.convrot_config import SerializedConvRotInt8Config
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache, projection_names
 from .controlnet import MiniMaxH3ControlNet
@@ -802,6 +803,7 @@ class MiniMaxH3DiTModel(nn.Module):
     _repeated_blocks = ["MiniMaxH3DiTBlock"]
     _layerwise_offload_blocks_attrs = ["blocks"]
     # Set by enable_vdn for a VDN-H3 checkpoint.
+    has_contiguous_qkv = False
     vdn_config: VDNConfig | None = None
 
     @property
@@ -942,11 +944,9 @@ class MiniMaxH3DiTModel(nn.Module):
             if diffusers_weights is None
             else diffusers_weights
         )
-        from vllm_omni.quantization.convrot_config import SerializedConvRotInt8Config
-
         from .checkpoint_quantization import FastH3NVFP4Config
 
-        self.contiguous_qkv = isinstance(quant_config, SerializedConvRotInt8Config)
+        self.has_contiguous_qkv = isinstance(quant_config, SerializedConvRotInt8Config)
         self._serialized_weight_map = quant_config.weight_map if isinstance(quant_config, FastH3NVFP4Config) else {}
         from .qat import is_serialized_mxfp4
 
@@ -1353,7 +1353,7 @@ class MiniMaxH3DiTModel(nn.Module):
             else frozenset()
         )
         for name, loaded_weight in weights:
-            if name.endswith(".comfy_quant") and getattr(self, "contiguous_qkv", False):
+            if name.endswith(".comfy_quant") and self.has_contiguous_qkv:
                 continue
             if startup_lora is not None and name.endswith(
                 (".weight_scale", ".weight_scale_inv", ".input_scale", ".qweight", ".wscales", ".wcscales", ".proj_up")
@@ -1410,7 +1410,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 # parameter, including TP slicing and online quantization.
                 weight_loader(param, loaded_weight, layout)
                 qkv_parts.setdefault(name, set()).add(layout)
-            elif not getattr(self, "contiguous_qkv", False) and name.endswith(
+            elif not self.has_contiguous_qkv and name.endswith(
                 (".attn.qkv_proj.weight", ".attn.qkv_proj.weight_scale", ".attn.qkv_proj.weight_dual_scale")
             ):
                 # The native checkpoint groups Q/K/V per head for both the

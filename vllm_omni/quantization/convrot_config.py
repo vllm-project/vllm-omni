@@ -276,6 +276,10 @@ class ConvRotInt4OnlineLinearMethod(LazyWeightMixin, BaseInt8LinearMethod):
         return out.reshape(*x.shape[:-1], -1)
 
 
+CONVROT_CHUNK_ROWS = 2048
+HADAMARD_CACHE_SIZE = 16
+
+
 class SerializedConvRotInt8Config(DiffusionInt8Config):
     """Already rotated INT8 weights with FP32 output-channel scales."""
 
@@ -300,7 +304,7 @@ class SerializedConvRotInt8Config(DiffusionInt8Config):
         return SerializedConvRotInt8LinearMethod(self, group)
 
 
-@functools.lru_cache(maxsize=16)
+@functools.lru_cache(maxsize=HADAMARD_CACHE_SIZE)
 def device_hadamard(group: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
     """Share the small rotation matrix across layers on the same device."""
     return regular_hadamard(group).to(device=device, dtype=dtype)
@@ -321,8 +325,8 @@ class SerializedConvRotInt8LinearMethod(BaseInt8LinearMethod):
         flat = x.reshape(-1, x.shape[-1])
         output = x.new_empty((flat.shape[0], layer.weight.shape[0]))
         hadamard = device_hadamard(self.group, x.device, x.dtype)
-        for start in range(0, flat.shape[0], 2048):
-            rows = slice(start, start + 2048)
+        for start in range(0, flat.shape[0], CONVROT_CHUNK_ROWS):
+            rows = slice(start, start + CONVROT_CHUNK_ROWS)
             rotated = rotate(flat[rows], hadamard)
             quantized, scale, _ = ops.scaled_int8_quant(rotated.contiguous(), None, symmetric=True)
             output[rows] = ops.cutlass_scaled_mm(

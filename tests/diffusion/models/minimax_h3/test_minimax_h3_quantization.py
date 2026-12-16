@@ -1,12 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 import torch.nn as nn
+from safetensors.torch import save_file
+
+from vllm_omni.diffusion.model_loader.checkpoint_adapters.direct_mmap import get_direct_mmap_adapter
+from vllm_omni.diffusion.models.minimax_h3.comfy_int8 import read_comfy_config
+from vllm_omni.diffusion.models.minimax_h3.encoder import MiniMaxH3Qwen3VLEncoder
+from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTModel
+from vllm_omni.quantization.convrot_config import SerializedConvRotInt8Config, SerializedConvRotInt8LinearMethod
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -145,7 +154,10 @@ def test_fp8_scope_and_prefix_propagation(monkeypatch):
     )
 
 
-def test_explicit_native_weight_format_overrides_diffusers_class_name(monkeypatch):
+@pytest.mark.parametrize("is_comfy", [False, True])
+def test_explicit_native_weight_format_overrides_diffusers_class_name(
+    monkeypatch: pytest.MonkeyPatch, is_comfy: bool
+) -> None:
     from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
     from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_transformer as h3
 
@@ -161,8 +173,10 @@ def test_explicit_native_weight_format_overrides_diffusers_class_name(monkeypatc
     model = h3.MiniMaxH3DiTModel(
         _small_od_config(class_name="MiniMaxH3Transformer3DModel"),
         diffusers_weights=False,
+        quant_config=SerializedConvRotInt8Config({}) if is_comfy else None,
     )
 
+    assert model.has_contiguous_qkv is is_comfy
     assert model._diffusers_weights is False
 
 
@@ -185,7 +199,6 @@ class _MultiWeightTarget(nn.Module):
 def test_model_load_weights_transforms_before_calling_vllm_loader():
     from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import (
         MiniMaxH3DiTArchConfig,
-        MiniMaxH3DiTModel,
     )
 
     qkv_calls = []
@@ -236,7 +249,6 @@ def test_model_load_weights_transforms_before_calling_vllm_loader():
 def test_model_load_weights_reorders_serialized_svd_qkv_tensors():
     from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import (
         MiniMaxH3DiTArchConfig,
-        MiniMaxH3DiTModel,
     )
 
     calls = {}
@@ -283,9 +295,6 @@ def test_model_load_weights_reorders_serialized_svd_qkv_tensors():
 
 
 def test_loader_adapter_declares_equivalent_direct_mmap_transform(monkeypatch):
-    from vllm_omni.diffusion.model_loader.checkpoint_adapters import (
-        get_direct_mmap_adapter,
-    )
     from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
     from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_transformer as h3
 
@@ -348,9 +357,7 @@ def test_pipeline_resolves_transformer_component_quant_config():
     assert _resolve_component_quant_config(transformer_config, "transformer") is transformer_config
 
 
-def _comfy_linear(prefix, group=256):
-    import json
-
+def comfy_linear_tensors(prefix: str, group: int = 256) -> dict[str, torch.Tensor]:
     metadata = json.dumps({"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": group})
     return {
         prefix + ".comfy_quant": torch.tensor(list(metadata.encode()), dtype=torch.uint8),
@@ -359,17 +366,14 @@ def _comfy_linear(prefix, group=256):
     }
 
 
-def test_comfy_dit_reads_per_module_groups_and_serialized_dtypes(tmp_path, monkeypatch):
-    from safetensors.torch import save_file
-
-    from vllm_omni.diffusion.models.minimax_h3.comfy_int8 import read_comfy_config
-    from vllm_omni.quantization.convrot_config import SerializedConvRotInt8LinearMethod
-
+def test_comfy_dit_reads_per_module_groups_and_serialized_dtypes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     path = tmp_path / "dit.safetensors"
     adaln = "blocks.0.adaln_proj.linear"
     qkv = "blocks.0.attn.qkv_proj"
-    save_file({**_comfy_linear(adaln, 64), **_comfy_linear(qkv)}, path)
-    config = read_comfy_config(path, encoder=False)
+    save_file({**comfy_linear_tensors(adaln, 64), **comfy_linear_tensors(qkv)}, path)
+    config = read_comfy_config(path, is_encoder=False)
     assert config.modules == {adaln: 64, qkv: 256}
     layer = nn.Module()
     method = SerializedConvRotInt8LinearMethod(config, config.modules[qkv])
@@ -384,60 +388,55 @@ def test_comfy_dit_reads_per_module_groups_and_serialized_dtypes(tmp_path, monke
     assert layer.weight_scale.shape == (4, 1)
 
 
-def test_comfy_encoder_maps_fused_projections(tmp_path):
-    from safetensors.torch import save_file
-
-    from vllm_omni.diffusion.models.minimax_h3.comfy_int8 import comfy_encoder_name, read_comfy_config
-
+def test_comfy_encoder_maps_fused_projections(tmp_path: Path) -> None:
     path = tmp_path / "encoder.safetensors"
-    tensors = {}
+    tensors: dict[str, torch.Tensor] = {}
     for name in ("self_attn.q", "self_attn.k", "self_attn.v", "mlp.gate", "mlp.up"):
-        tensors.update(_comfy_linear(f"model.layers.0.{name}_proj"))
+        tensors.update(comfy_linear_tensors(f"model.layers.0.{name}_proj"))
     save_file(tensors, path)
-    assert read_comfy_config(path, encoder=True).modules == {
+    assert read_comfy_config(path, is_encoder=True).modules == {
         "text_encoder.text_model.layers.0.self_attn.qkv_proj": 256,
         "text_encoder.text_model.layers.0.mlp.gate_up_proj": 256,
     }
-    assert comfy_encoder_name("visual.patch.weight") == "model.visual.patch.weight"
-    assert comfy_encoder_name("model.embed_tokens.weight") == "model.language_model.embed_tokens.weight"
-    tensors.update(_comfy_linear("model.layers.0.self_attn.k_proj", 64))
+    assert MiniMaxH3Qwen3VLEncoder.map_weight_name("visual.patch.weight", is_comfy=True) == (
+        "vision.patch.weight",
+        None,
+    )
+    assert MiniMaxH3Qwen3VLEncoder.map_weight_name("model.embed_tokens.weight", is_comfy=True) == (
+        "text_model.embed_tokens.weight",
+        None,
+    )
+    tensors.update(comfy_linear_tensors("model.layers.0.self_attn.k_proj", 64))
     save_file(tensors, path)
     with pytest.raises(ValueError, match="Inconsistent ConvRot"):
-        read_comfy_config(path, encoder=True)
+        read_comfy_config(path, is_encoder=True)
 
 
 @pytest.mark.parametrize("failure", ["scale", "group", "dtype", "metadata"])
-def test_comfy_invalid_checkpoint_fails_before_materialization(tmp_path, failure):
-    from safetensors.torch import save_file
-
-    from vllm_omni.diffusion.models.minimax_h3.comfy_int8 import read_comfy_config
-
+def test_comfy_invalid_checkpoint_fails_before_materialization(tmp_path: Path, failure: str) -> None:
     path = tmp_path / "dit.safetensors"
     prefix = "blocks.0.adaln_proj.linear"
-    tensors = _comfy_linear(prefix, 32 if failure == "group" else 64)
+    tensors = comfy_linear_tensors(prefix, 32 if failure == "group" else 64)
     if failure == "scale":
         tensors[prefix + ".weight_scale"] = torch.ones(1)
-    if failure == "dtype":
+    elif failure == "dtype":
         tensors[prefix + ".weight"] = torch.zeros(4, 256)
-    if failure == "metadata":
+    elif failure == "metadata":
         del tensors[prefix + ".comfy_quant"]
     save_file(tensors, path)
     with pytest.raises(ValueError):
-        read_comfy_config(path, encoder=False)
+        read_comfy_config(path, is_encoder=False)
 
 
-def test_comfy_qkv_keeps_weight_and_scale_rows_in_both_loaders():
-    from vllm_omni.diffusion.model_loader.checkpoint_adapters import get_direct_mmap_adapter
-    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTModel
-
+def test_comfy_qkv_keeps_weight_and_scale_rows_in_both_loaders() -> None:
     pipeline = nn.Module()
     model = object.__new__(MiniMaxH3DiTModel)
     nn.Module.__init__(model)
     pipeline.transformer = model
-    model.contiguous_qkv = True
+    model.has_contiguous_qkv = True
     model.blocks = nn.ModuleList([nn.Module()])
     model.blocks[0].attn = nn.Module()
-    captured = {}
+    captured: dict[str, torch.Tensor] = {}
     model.blocks[0].attn.qkv_proj = _MultiWeightTarget(
         {key: lambda param, value, name=key: captured.update({name: value}) for key in ("weight", "weight_scale")}
     )

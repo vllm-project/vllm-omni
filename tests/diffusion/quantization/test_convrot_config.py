@@ -14,6 +14,8 @@ from vllm_omni.quantization import build_quant_config
 from vllm_omni.quantization.convrot_config import (
     ConvRotInt4OnlineLinearMethod,
     ConvRotInt8OnlineLinearMethod,
+    SerializedConvRotInt8Config,
+    SerializedConvRotInt8LinearMethod,
     pack_int4,
     quantize_int4,
     regular_hadamard,
@@ -192,9 +194,7 @@ class TestCudaConvRot:
         assert layer.weight.dtype == torch.int8 and error < 0.02
 
     @pytest.mark.parametrize("group", [64, 256])
-    def test_serialized_int8_chunked_forward_matches_dequantized_reference(self, group):
-        from vllm_omni.quantization.convrot_config import SerializedConvRotInt8Config, SerializedConvRotInt8LinearMethod
-
+    def test_serialized_int8_chunked_forward_matches_dequantized_reference(self, group: int) -> None:
         torch.manual_seed(7)
         layer = self._layer(torch.randint(-127, 128, (128, 256), device="cuda", dtype=torch.int8))
         layer.weight_scale = torch.rand(128, 1, device="cuda") / 1024
