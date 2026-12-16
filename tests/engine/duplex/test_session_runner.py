@@ -840,8 +840,8 @@ async def test_close_skips_retirement_after_the_ledger_is_closed() -> None:
         await h.deliver_and_settle(tts_output(request_id, samples=24000, text="hello"))
         asked: list[str] = []
 
-        def explode(config, current):
-            del config, current
+        def explode(config, current, *, pending_call_ids=None):
+            del config, current, pending_call_ids
             asked.append("retire")
             raise RuntimeError("the plugin cannot prove its queue is clean")
 

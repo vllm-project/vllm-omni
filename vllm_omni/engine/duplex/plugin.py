@@ -1349,6 +1349,8 @@ class DuplexModelPlugin(ABC):
         self,
         config: DuplexSessionConfig,
         current: Mapping[str, object],
+        *,
+        pending_call_ids: frozenset[str] | None = None,
     ) -> dict[str, object] | None:
         """Answer what a cancelled epoch does to an accepted-but-unconsumed result.
 
@@ -1363,7 +1365,9 @@ class DuplexModelPlugin(ABC):
         through ``runtime_config_after_response`` when the response is cancelled
         or cleared before its text is stored, and a later ``response.create``
         may answer it in the new epoch. This hook does not drop that pair.
-        The epoch bump still cancels pending ledger calls.
+        The epoch bump still cancels pending ledger calls. When the owner keeps
+        calls across an epoch advance, ``pending_call_ids`` names the calls the
+        ledger has reconciled into that new epoch.
 
         Returning a config must not reset a monotonic cursor the worker keys
         its "already consumed" watermark on -- only the queue itself is retired.
@@ -1373,7 +1377,7 @@ class DuplexModelPlugin(ABC):
         queue ends the session rather than let the cancelled generation's result
         be spoken in the new epoch.
         """
-        del config, current
+        del config, current, pending_call_ids
         return None
 
 

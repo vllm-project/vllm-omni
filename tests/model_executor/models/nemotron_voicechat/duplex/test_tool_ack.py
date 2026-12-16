@@ -12,14 +12,12 @@ from typing import Any
 import pytest
 
 from vllm_omni.engine.duplex.config import DuplexSessionConfig
-from vllm_omni.engine.duplex.contracts import (
-    ToolCallAbandonment,
-    ToolCallAbandonReason,
-    ToolCallOrigin,
-)
+from vllm_omni.engine.duplex.contracts import ToolCallAbandonReason
+from vllm_omni.engine.duplex.session.tool_calls import ToolCallAbandonment, ToolCallOrigin
 from vllm_omni.model_executor.models.nemotron_voicechat.duplex.plugin import (
     _MAX_PENDING_FUNCTION_RESPONSE_BATCHES,
     _MIN_ACK_PAD_TOKENS,
+    NemotronVoiceChatClientRuntimeConfigError,
     NemotronVoiceChatDuplexPlugin,
     _ack_token_sequence,
     _tool_ack_phrases,
@@ -68,6 +66,12 @@ def test_phrases_are_read_per_tool() -> None:
         {"name": "get_recipe"},
     ]
     assert _tool_ack_phrases(tools) == {"generate_random_number": ["One moment."]}
+
+
+def test_ack_phrases_reject_mixed_type_entries() -> None:
+    tools = [{"name": "generate_random_number", "ack_messages": ["One moment.", None, 123]}]
+    with pytest.raises(NemotronVoiceChatClientRuntimeConfigError, match="ack_messages entries must be strings"):
+        _tool_ack_phrases(tools)
 
 
 def test_publishing_a_call_marks_it_outstanding_and_queues_ack() -> None:
@@ -310,7 +314,7 @@ def test_retire_drops_ack_and_outstanding_calls() -> None:
             "tokens": [1, 2],
         },
     }
-    updated = _plugin().retire_pending_function_output(None, runtime)
+    updated = _plugin().retire_pending_function_output(DuplexSessionConfig(model="nemotron"), runtime)
     assert updated is not None
     assert updated["nvc_outstanding_tool_calls"] == []
     assert "nvc_tool_ack_batch" not in updated
@@ -374,6 +378,7 @@ def test_sampler_preserves_ack_on_active_function_frames() -> None:
     # SOTC and an interior call frame are muted by the data plane. Their ack
     # tokens must remain queued rather than being consumed invisibly.
     for function_token in (20, 12):
+        model._duplex_sampling_rows = {0: "req-1"}
         model._nvc_function_sampling_tokens = torch.tensor([function_token], dtype=torch.int64)
         out = model.sample(logits, None)
         assert int(out.sampled_token_ids[0, 0].item()) == 12
@@ -381,11 +386,13 @@ def test_sampler_preserves_ack_on_active_function_frames() -> None:
 
     # EOTC leaves the function span. Playback resumes with the first token that
     # was not consumed on a muted frame.
+    model._duplex_sampling_rows = {0: "req-1"}
     model._nvc_function_sampling_tokens = torch.tensor([21], dtype=torch.int64)
     out = model.sample(logits, None)
     assert int(out.sampled_token_ids[0, 0].item()) == 101
     assert session["nvc_tool_ack_queues"]["call_1"] == [102]
 
+    model._duplex_sampling_rows = {0: "req-1"}
     model._nvc_function_sampling_tokens = torch.tensor([12], dtype=torch.int64)
     out = model.sample(logits, None)
     assert int(out.sampled_token_ids[0, 0].item()) == 102
@@ -431,6 +438,35 @@ def test_sampler_speaks_ack_then_pads_while_call_is_outstanding() -> None:
     out = model.sample(logits, None)
     # The ack clip has drained, but the external tool is still outstanding.
     assert int(out.sampled_token_ids[0, 0].item()) == 12
+
+
+def test_prepare_runtime_config_rejects_mixed_ack_message_types() -> None:
+    plugin = _plugin()
+    plugin.data_plane = SimpleNamespace(configure_runtime=lambda *_args, **_kwargs: None)
+    special = {
+        "nvc_text_bos_id": 1,
+        "nvc_text_eos_id": 2,
+        "nvc_text_pad_id": 12,
+    }
+
+    async def tokenizer_runtime(_model_config):
+        return special, _Tokenizer()
+
+    plugin._tokenizer_runtime = tokenizer_runtime
+    config = DuplexSessionConfig(
+        extra_body={
+            "auto_response": True,
+            "realtime_tools": [
+                {
+                    "type": "function",
+                    "name": "generate_random_number",
+                    "ack_messages": ["One moment.", None, 123],
+                }
+            ],
+        }
+    )
+    with pytest.raises(NemotronVoiceChatClientRuntimeConfigError, match="ack_messages entries must be strings"):
+        asyncio.run(plugin.prepare_runtime_config(config, model_config=SimpleNamespace(max_model_len=4096)))
 
 
 def test_prepare_runtime_config_tokenizes_ack_messages() -> None:
