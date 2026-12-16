@@ -788,8 +788,17 @@ curl -sS -X POST "${API_URL}" \
 ### 3. Ref2VA: image-only, image/audio, or mixed references
 
 Run these requests against the combined service or a Ref2VA-only service.
-Reference images keep their original resolution, with dimensions aligned to
-32 pixels. No additional request or server setting is needed.
+By default, reference images keep their input resolution. To resize them
+per request, set `reference_resize_mode` in `extra_params` (offline: `extra_args`):
+
+- `"max"` caps each image's short edge at 2048 pixels without upscaling smaller images.
+- `"diffusers"` scales each image's short edge to 2048 pixels, including smaller images.
+
+For example, use `-F 'extra_params={"task":"ref2va","reference_resize_mode":"max"}'`.
+Both modes preserve aspect ratio before rounding each dimension to the nearest
+multiple of 32. The same rounding applies when the field is omitted. Timeline
+guides still limit the reference area to the output canvas. This option does
+not change the output video size or FL2VA keyframes.
 
 Image-only Ref2VA omits `audio_reference`; adding one or more audio references
 is optional. The typed fields accept one object or an ordered JSON list.
