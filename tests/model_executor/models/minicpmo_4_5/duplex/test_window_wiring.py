@@ -1315,6 +1315,47 @@ def test_mrv2_reanchor_uses_request_slot_without_persistent_input_batch(explicit
     assert "stage0_reanchor" not in info["duplex"]
 
 
+@pytest.mark.parametrize("invalid", [None, "mrope", "short_table"])
+def test_worker_dual_span_reanchor(monkeypatch, invalid):
+    from vllm_omni.model_executor.models.minicpmo_4_5.ops import relocate_kv
+
+    gaps = [(4, 9), (15, 18), (31, 38)]
+    command = {"span_gaps": gaps, "old_computed_tokens": 46, "delta": 15, "moved_from": 38, "sink_blocks": 0}
+    info = {"duplex": {"stage0_reanchor": command}}
+    counts = torch.tensor([12, 46])
+    runner = SimpleNamespace(
+        req_states=SimpleNamespace(req_id_to_index={"r": 1}, num_computed_tokens=SimpleNamespace(gpu=counts)),
+        model_state=SimpleNamespace(intermediate_buffer=SimpleNamespace(buffers=[{}, info])),
+        requests={"r": SimpleNamespace(mrope_positions=torch.zeros(3, 46) if invalid == "mrope" else None)},
+        block_tables=SimpleNamespace(
+            num_blocks=SimpleNamespace(np=np.array([[0, 2 if invalid == "short_table" else 3]])),
+            block_tables=[SimpleNamespace(gpu=torch.tensor([[0, 0, 0], [3, 0, 2]]))],
+        ),
+        device=torch.device("cpu"),
+        cache_config=SimpleNamespace(block_size=16),
+        kv_caches=[torch.empty(4, 1, 16, 32)],
+        _duplex_inv_freq=_get_inv_freq(head_dim=16),
+    )
+    moves = []
+
+    def record_move(caches, table, source, target, count, head_dim, inv_freq):
+        assert table.tolist() == [3, 0, 2]
+        moves.append((source, target, count))
+
+    monkeypatch.setattr(relocate_kv, "relocate_packed_kv", record_move)
+    scheduler = SimpleNamespace(num_scheduled_tokens={"r": 1})
+    if invalid:
+        with pytest.raises(RuntimeError, match="Invalid dual-span KV table or position encoding"):
+            MiniCPMO45DuplexWorkerHelper.maybe_apply_reanchor(runner, scheduler_output=scheduler)
+        assert not moves
+        assert counts.tolist() == [12, 46]
+        return
+
+    MiniCPMO45DuplexWorkerHelper.maybe_apply_reanchor(runner, scheduler_output=scheduler)
+    assert moves == [(9, 4, 6), (18, 10, 13), (38, 23, 8)]
+    assert counts.tolist() == [12, 31]
+
+
 def test_mrv2_reanchor_reads_each_group_block_table_once(monkeypatch):
     pools = [torch.randn(8, 1, 16, 16) for _ in range(3)]
     originals = [pool.clone() for pool in pools]
