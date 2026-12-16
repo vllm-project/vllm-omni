@@ -131,6 +131,9 @@ EXCLUDED_MODELS = [
     # embedded cosmos3_nano_sim_auto manifest and persistent AR state; covered
     # by tests/diffusion/models/cosmos3_nano_sim_auto.
     "Cosmos3NanoSimAutoPipeline",
+    # Tower-disaggregated Cosmos3 stages; need a two-stage deployment.
+    "Cosmos3ReasonerPipeline",
+    "Cosmos3GeneratorPipeline",
     "DiffusersAdapterPipeline",
     "HiDreamO1ImagePipeline",
     "DreamZeroPipeline",

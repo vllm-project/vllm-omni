@@ -1360,15 +1360,20 @@ class Cosmos3LanguageModel(nn.Module):
         prefix: str = "",
         attention_component: str = "transformer",
         attention_strategy_enabled: bool = False,
+        rope_only: bool = False,
     ) -> None:
         super().__init__()
-        self.embed_tokens = _Cosmos3StagedEmbedding(vocab_size, hidden_size)
         self.rotary_emb = Qwen3VLTextRotaryEmbedding(
             head_dim=head_dim,
             rope_theta=rope_theta,
             mrope_section=mrope_section,
         )
         self.layers = nn.ModuleList()
+        if rope_only:
+            # A stage that does not own the UND tower still needs rotary_emb for
+            # the GEN frequencies, but none of the tower's weights.
+            return
+        self.embed_tokens = _Cosmos3StagedEmbedding(vocab_size, hidden_size)
         for i in range(num_hidden_layers):
             layer = Cosmos3UndDecoderLayer(
                 allow_packed_ffn=allow_packed_ffn,
@@ -1591,6 +1596,7 @@ class Cosmos3VFMTransformer(nn.Module):
         sound_gen: bool = False,
         sound_dim: int | None = None,
         sound_latent_fps: float | None = None,
+        owned_towers: tuple[str, ...] | None = None,
     ) -> None:
         super().__init__()
         attention_strategy_enabled = (
@@ -1600,6 +1606,9 @@ class Cosmos3VFMTransformer(nn.Module):
             raise ValueError(f"{type(self).__name__} does not support attention strategies")
         model_config = od_config.tf_model_config
         self._validate_supported_config(model_config)
+        # A tower-split stage builds only the tower it runs; ``None`` builds both.
+        self.owns_reasoner = owned_towers is None or "reasoner" in owned_towers
+        self.owns_generator = owned_towers is None or "generator" in owned_towers
 
         self.hidden_size = int(_tf_config_get(model_config, "hidden_size", 4096))
         self.num_hidden_layers = int(_tf_config_get(model_config, "num_hidden_layers", 36))
@@ -1709,6 +1718,7 @@ class Cosmos3VFMTransformer(nn.Module):
                     else {}
                 ),
                 **language_kwargs,
+                **({} if self.owns_reasoner else {"rope_only": True}),
             )
 
             # Video projection layers are small; not worth quantizing.
@@ -1772,7 +1782,10 @@ class Cosmos3VFMTransformer(nn.Module):
                 prefix=prefix,
             )
 
-        if _pp_parallel_active():
+        if not self.owns_generator:
+            self.start_layer, self.end_layer = 0, 0
+            self.gen_layers = nn.ModuleList()
+        elif _pp_parallel_active():
             self.start_layer, self.end_layer, self.gen_layers = make_layers(
                 self.num_hidden_layers,
                 lambda prefix: build_gen_layer(int(prefix.split(".")[-1]), prefix),

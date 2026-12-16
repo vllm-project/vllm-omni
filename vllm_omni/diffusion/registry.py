@@ -481,6 +481,17 @@ _DIFFUSION_MODELS = {
         "pipeline_cosmos3_nano_sim_auto",
         "Cosmos3NanoSimAutoPipeline",
     ),
+    # Tower-disaggregated Cosmos3 (`cosmos3_omni_disagg`).
+    "Cosmos3ReasonerPipeline": (
+        "cosmos3",
+        "pipeline_cosmos3_disagg",
+        "Cosmos3ReasonerPipeline",
+    ),
+    "Cosmos3GeneratorPipeline": (
+        "cosmos3",
+        "pipeline_cosmos3_disagg",
+        "Cosmos3GeneratorPipeline",
+    ),
     "DiffusersAdapterPipeline": (
         "diffusers_adapter",
         "pipeline_diffusers_adapter",
@@ -911,6 +922,9 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "Cosmos3NanoSimBimanualPipeline": "get_cosmos3_post_process_func",
     "Cosmos3NanoSimTransferPipeline": "get_cosmos3_post_process_func",
     "Cosmos3NanoSimAutoPipeline": "get_cosmos3_nano_sim_auto_post_process_func",
+    # The reasoner emits K/V, not pixels.
+    "Cosmos3ReasonerPipeline": "get_cosmos3_reasoner_post_process_func",
+    "Cosmos3GeneratorPipeline": "get_cosmos3_post_process_func",
     "HiDreamO1ImagePipeline": "get_hidream_o1_image_post_process_func",
     "StableDiffusionXLPipeline": "get_sdxl_image_post_process_func",
     "Krea2Pipeline": "get_krea2_post_process_func",
@@ -933,6 +947,8 @@ _DIFFUSION_IR_OP_PRIORITY_FUNCS = {
     "Cosmos3NanoSimBimanualPipeline": "get_cosmos3_ir_op_priority_func",
     "Cosmos3NanoSimTransferPipeline": "get_cosmos3_ir_op_priority_func",
     "Cosmos3NanoSimAutoPipeline": "get_cosmos3_ir_op_priority_func",
+    "Cosmos3ReasonerPipeline": "get_cosmos3_ir_op_priority_func",
+    "Cosmos3GeneratorPipeline": "get_cosmos3_ir_op_priority_func",
 }
 
 _DIFFUSION_PRE_PROCESS_FUNCS = {
@@ -974,6 +990,8 @@ _DIFFUSION_PRE_PROCESS_FUNCS = {
     "Cosmos3NanoSimBimanualPipeline": "get_cosmos3_nano_sim_bimanual_pre_process_func",
     "Cosmos3NanoSimTransferPipeline": "get_cosmos3_nano_sim_transfer_pre_process_func",
     "Cosmos3NanoSimAutoPipeline": "get_cosmos3_nano_sim_auto_pre_process_func",
+    "Cosmos3ReasonerPipeline": "get_cosmos3_pre_process_func",
+    "Cosmos3GeneratorPipeline": "get_cosmos3_pre_process_func",
     "MammothModa2DiTPipeline": "get_mammoth_moda2_pre_process_func",
     "Kandinsky6TI2VAPipeline": "get_kandinsky6_pre_process_func",
     "Flux3Pipeline": "get_flux3_pre_process_func",
