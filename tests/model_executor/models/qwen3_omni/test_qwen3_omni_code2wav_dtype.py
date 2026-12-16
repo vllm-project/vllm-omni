@@ -14,6 +14,7 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm_omni.config.model import OmniModelConfig
 from vllm_omni.distributed.omni_connectors.utils.config import ConnectorSpec
 from vllm_omni.model_executor.models.common.snake_activation import SnakeBeta
+from vllm_omni.model_executor.models.qwen3_omni import qwen3_omni_code2wav
 from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_code2wav import Qwen3OmniMoeCode2Wav
 from vllm_omni.platforms import current_omni_platform
 
@@ -119,6 +120,13 @@ def test_invalid_fallback_option_fails_before_model_construction(mocker, value):
         _codec(mocker, torch.float32, device="cpu", connector={"extra": {"codec_cudnn_fp32_fallback": value}})
 
 
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_batch_invariant_mode_disables_cudnn_autotuning(mocker, monkeypatch, batch_invariant):
+    monkeypatch.setattr(qwen3_omni_code2wav.envs, "VLLM_BATCH_INVARIANT", batch_invariant)
+    model = _codec(mocker, torch.float32, device="cpu", connector={"extra": {"codec_cudnn_benchmark": True}})
+    assert model._cudnn_benchmark is not batch_invariant
+
+
 @pytest.mark.parametrize("first_frame_enabled", [False, True])
 @pytest.mark.parametrize("fallback", [False, True])
 def test_deploy_option_reaches_both_decoder_placements(
@@ -133,13 +141,13 @@ def test_deploy_option_reaches_both_decoder_placements(
     from vllm_omni.engine.stage_init_utils import get_stage_connector_spec
     from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
 
+    profile = "qwen3_omni_duplex.yaml" if first_frame_enabled else "qwen3_omni_moe.yaml"
+    mocker.patch.object(current_omni_platform, "device_name", "cuda")
     overlay = tmp_path / "deploy.yaml"
     overlay.write_text(
-        f"base_config: {get_deploy_config_path('qwen3_omni_moe.yaml')}\n"
+        f"base_config: {get_deploy_config_path(profile)}\n"
         "connectors:\n  connector_of_shared_memory:\n    extra:\n"
         f"      codec_cudnn_fp32_fallback: {str(fallback).lower()}\n"
-        # Exercise both the bundled first-frame default and its explicit opt-out.
-        + ("" if first_frame_enabled else "      talker_first_audio: false\n")
     )
     transfer = load_omni_transfer_config(config_dict=resolve_deploy_yaml(overlay))
     config = Qwen3OmniMoeConfig(

@@ -28,6 +28,9 @@ from pytest_mock import MockerFixture
 from vllm import envs
 
 from vllm_omni.diffusion.data import DIFFUSION_REQUEST_LIFECYCLE_KEY, DIFFUSION_REQUEST_STARTED
+from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
+from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
+from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
 from vllm_omni.entrypoints.openai import api_server, video_api_utils
 from vllm_omni.entrypoints.openai.api_server import router
@@ -48,6 +51,8 @@ from vllm_omni.entrypoints.openai.video.generation.helpers import (
     _reference_video_decode_spec,
 )
 from vllm_omni.errors import GuardrailViolationError
+from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionRequestRejectedError
+from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -536,6 +541,9 @@ class BlockingVideoHandler:
         if self.stage_configs is None:
             self.stage_configs = stage_configs
 
+    def resolve_video_params(self, request):
+        return request.resolve_video_params()
+
     async def generate_video_bytes(
         self,
         request,
@@ -803,6 +811,37 @@ def test_client():
     )
     with TestClient(app) as client:
         yield client
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+@pytest.mark.parametrize("typed_stage", [False, True], ids=["legacy", "typed"])
+@pytest.mark.parametrize("step_execution", [False, True], ids=["offline", "realtime"])
+def test_vidu_s3_rejects_http_video_generation(
+    endpoint, typed_stage, step_execution, test_client, mocker: MockerFixture
+):
+    from vllm_omni.config.config_factory import StageConfigFactory
+
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "ViduS3Pipeline"
+    options = {
+        "model_class_name": "ViduS3Pipeline",
+        "step_execution": step_execution,
+        "streaming_output": step_execution,
+    }
+    engine.stage_configs = (
+        list(StageConfigFactory.create_typed_default_diffusion("test-model", options).stage_configs)
+        if typed_stage
+        else StageConfigFactory.create_default_diffusion(options)
+    )
+    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"encoded-video")
+
+    response = test_client.post(endpoint, data={"prompt": "A person speaking."})
+
+    assert response.status_code == 400
+    assert (
+        response.json()["detail"] == "Vidu S3 does not support HTTP /v1/videos; use /v1/realtime/video or offline Omni."
+    )
+    assert engine.captured_prompt is None
 
 
 def _make_test_image_bytes(size=(64, 64)) -> bytes:
@@ -1814,6 +1853,39 @@ def test_h3_latent_edit_uploads_reach_generation_and_are_cleaned(endpoint, test_
     assert not Path(multi_modal_data["source_audio"]).exists()
 
 
+@pytest.mark.parametrize("path", ["/v1/videos", "/v1/videos/sync"])
+@pytest.mark.parametrize(
+    "fields, output", [({}, "2560x1440"), ({"seconds": "15", "output_size": "3840x2160"}, "3840x2160")]
+)
+def test_ic_output_size_keeps_the_source_canvas(test_client, mocker, path, fields, output):
+    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-video")
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "RegenerateH3Pipeline"
+    response = test_client.post(
+        path,
+        data={"prompt": "fox", "size": "1344x768", **fields},
+        files={"source_video": ("source.mp4", b"draft", "video/mp4")},
+    )
+    assert response.status_code == 200
+    if path == "/v1/videos":
+        assert response.json()["size"] == output
+        _wait_for_status(test_client, response.json()["id"], VideoGenerationStatus.COMPLETED.value)
+    params = engine.captured_sampling_params_list[0]
+    assert engine.captured_latent_edit_source_bytes == {"source_video": b"draft"}
+    assert (params.width, params.height, params.fps) == (1344, 768, 24)
+    assert params.extra_args["output_size"] == output
+    if "seconds" in fields:
+        assert params.extra_args["duration"] == 15
+
+
+@pytest.mark.parametrize("fields", [{"output_size": "1000x1000"}, {"extra_params": '{"latent_upscale":2}'}])
+def test_ic_rejects_invalid_delivery_size(test_client, fields):
+    test_client.app.state.openai_serving_video._engine_client.model_class_name = "RegenerateH3Pipeline"
+    response = test_client.post("/v1/videos", data={"prompt": "fox", **fields})
+    assert response.status_code == 400
+    assert "output_size" in response.json()["detail"]
+
+
 def test_h3_regenerate_forwards_a_maskless_draft(test_client, mocker: MockerFixture):
     mocker.patch(
         "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
@@ -2373,6 +2445,32 @@ def test_seconds_defaults_fps_and_frames(test_client, mocker: MockerFixture):
     assert captured.fps is None
     assert captured.frame_rate is None
     assert fps_values == [24]
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected_frames", "expected_fps"),
+    [({}, 1, 30), ({"fps": "20"}, 40, 20), ({"num_frames": "13"}, 13, 30)],
+)
+def test_sim_auto_video_duration_and_encoding_fps(
+    test_client, mocker: MockerFixture, fields, expected_frames, expected_fps
+):
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "Cosmos3NanoSimAutoPipeline"
+    engine.default_sampling_params_list[0].num_frames = 201
+    encoder = mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-mp4")
+
+    async def generate(prompt, request_id, sampling_params_list):
+        sp = sampling_params_list[0]
+        assert sp.num_frames == expected_frames
+        assert sp.fps == (float(fields["fps"]) if "fps" in fields else None)
+        assert sp.extra_args["duration"] == 2.0
+        yield MockVideoResult([], multimodal_output={"video": [object()], "fps": expected_fps})
+
+    mocker.patch.object(engine, "generate", side_effect=generate)
+    response = test_client.post("/v1/videos/sync", data={"prompt": "Driving.", "seconds": "2", **fields})
+
+    assert response.status_code == 200, response.text
+    assert encoder.call_args.kwargs["fps"] == expected_fps
 
 
 def test_model_reported_fps_wins_when_request_fps_omitted(test_client, mocker: MockerFixture):
@@ -4410,6 +4508,35 @@ def test_sync_guardrail_error_returns_400(test_client, mocker: MockerFixture):
     )
     assert response.status_code == 400
     assert response.json()["detail"] == "Input was blocked by Cosmos3 guardrails."
+
+
+def test_sync_null_ar_diffusion_tick_returns_400(test_client, mocker: MockerFixture):
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "Cosmos3NanoSimAutoPipeline"
+    runner = object.__new__(ARDiffusionModelRunner)
+    runner._ar_diffusion_noisy_kv_capability = None
+    runner.kv_cache = mocker.Mock()
+    runner._ar_diffusion_capability = mocker.Mock()
+    diffusion_engine = object.__new__(DiffusionEngine)
+
+    async def generate(prompt, request_id, sampling_params_list):
+        request = OmniDiffusionRequest(prompt=prompt, request_id=request_id, sampling_params=sampling_params_list[0])
+        try:
+            output = runner.execute_model(request)
+        except ARDiffusionRequestRejectedError as exc:
+            # Model an exception escaping the worker's typed output envelope.
+            MultiprocDiffusionExecutor._raise_for_rpc_error_dict({"status": "error", "error": str(exc)})
+            raise
+        yield diffusion_engine.postprocess_output(request, output)[0]
+
+    mocker.patch.object(engine, "generate", side_effect=generate)
+    response = test_client.post(
+        "/v1/videos/sync",
+        data={"prompt": "Driving.", "extra_params": '{"ar_diffusion_tick": null}'},
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"] == "ar_diffusion_tick must be a mapping."
 
 
 def test_sync_does_not_create_store_entry(test_client, mocker: MockerFixture):
