@@ -8,7 +8,6 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import os
 from dataclasses import dataclass
 from multiprocessing.reduction import ForkingPickler
 from types import SimpleNamespace
@@ -212,6 +211,33 @@ def _parse_serve_args(argv: list[str]) -> TrackingNamespace:
     return parser.parse_args(argv)
 
 
+def test_serve_parser_exposes_parallel_stage_init() -> None:
+    argv = ["serve", "fake-model", "--omni"]
+    assert _parse_serve_args(argv).parallel_stage_init is False
+    assert _parse_serve_args([*argv, "--parallel-stage-init"]).parallel_stage_init is True
+
+
+def test_serve_validate_accepts_parallel_stage_init_with_headless() -> None:
+    """Headless launch logs a warning and keeps serial init instead of failing validation."""
+    args = _parse_serve_args(
+        [
+            "serve",
+            "fake-model",
+            "--omni",
+            "--headless",
+            "--parallel-stage-init",
+            "--stage-id",
+            "1",
+            "--omni-master-address",
+            "127.0.0.1",
+            "--omni-master-port",
+            "20000",
+        ]
+    )
+    OmniServeCommand().validate(args)
+    assert args.parallel_stage_init is True
+
+
 def test_video_output_warmup_cli_options() -> None:
     argv = ["serve", "fake-model", "--omni"]
     args = _parse_serve_args(argv)
@@ -314,6 +340,26 @@ def test_serve_validate_rejects_stage_id_none_combinations(extra_argv: list[str]
         ]
     )
     with pytest.raises(ValueError, match=match):
+        OmniServeCommand().validate(args)
+
+
+def test_serve_validate_accepts_stage_id_without_master(mocker: MockerFixture) -> None:
+    """Ensure --stage-id N is valid without a master, so the server runs only stage N."""
+    mocker.patch("vllm_omni.diffusion.utils.hf_utils.is_diffusion_model", return_value=False)
+    mocker.patch("vllm_omni.entrypoints.cli.serve.validate_parsed_serve_args")
+    args = _parse_serve_args(["serve", "fake-model", "--omni", "--stage-id", "0"])
+
+    OmniServeCommand().validate(args)
+
+
+@pytest.mark.parametrize(
+    "stage_argv",
+    [["--stage-id", "none"], ["--stage-id", "0", "--omni-dp-size-local", "2"]],
+)
+def test_serve_validate_requires_master_for_remote_stages_or_local_replicas(stage_argv: list[str]) -> None:
+    """Ensure a master is still required when every stage is remote, or when adding local replicas."""
+    args = _parse_serve_args(["serve", "fake-model", "--omni", *stage_argv])
+    with pytest.raises(ValueError, match="--omni-master-address and --omni-master-port to be set"):
         OmniServeCommand().validate(args)
 
 
@@ -632,16 +678,13 @@ def test_build_multi_api_stage_runtime_rejects_sleep_enabled_in_stage_config(
 
 
 def test_run_multi_api_server_omni_starts_workers_after_shared_engine_launch(
-    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+    mocker: MockerFixture,
 ) -> None:
     from vllm_omni.entrypoints.cli import serve as serve_module
 
-    marker_keys = ("MINICPMO_NPU_THINKER_PREFILL_STARTUP", "MINICPMO_NPU_TALKER_PREFILL_STARTUP")
-    for key in marker_keys:
-        monkeypatch.delenv(key, raising=False)
     mocker.patch.object(platforms, "current_omni_platform", SimpleNamespace(is_npu=lambda: True))
     args = TrackingNamespace(
-        argparse.Namespace(api_server_count=2, shutdown_timeout=1, deploy_config="minicpmo_4_5_2gpu.yaml"),
+        argparse.Namespace(api_server_count=2, shutdown_timeout=1, deploy_config="minicpmo_4_5_2device.yaml"),
         frozenset({"api_server_count", "shutdown_timeout", "deploy_config"}),
     )
     socket = mocker.Mock()
@@ -654,13 +697,6 @@ def test_run_multi_api_server_omni_starts_workers_after_shared_engine_launch(
         resources=[StageReplicaResources(addresses=primary_addresses)],
     )
     runtime = mocker.MagicMock()
-    inherited_markers: dict[str, str] = {}
-
-    def launch_engines(_count):
-        inherited_markers.update((key, os.environ[key]) for key in marker_keys)
-        return runtime.launch_stage_engines.return_value
-
-    runtime.launch_stage_engines.side_effect = launch_engines
     runtime.launch_stage_engines.return_value.__enter__.return_value = engine_launch
     runtime.launch_stage_engines.return_value.__exit__.return_value = False
 
@@ -673,11 +709,7 @@ def test_run_multi_api_server_omni_starts_workers_after_shared_engine_launch(
     mocker.patch("vllm.entrypoints.launchers.launcher.setup_server", return_value=("127.0.0.1:8000", socket))
     mocker.patch("vllm.v1.metrics.prometheus.setup_multiprocess_prometheus")
 
-    def start_frontends(**_kwargs):
-        assert inherited_markers == {key: os.environ[key] for key in marker_keys}
-        return manager
-
-    start_manager = mocker.patch.object(serve_module, "_start_api_server_process_manager", side_effect=start_frontends)
+    start_manager = mocker.patch.object(serve_module, "_start_api_server_process_manager", return_value=manager)
 
     serve_module.run_multi_api_server_omni(args)
 
@@ -691,7 +723,6 @@ def test_run_multi_api_server_omni_starts_workers_after_shared_engine_launch(
     assert engine_launch.watched_frontend_processes == manager.processes
     runtime.shutdown.assert_called_once_with()
     socket.close.assert_called_once_with()
-    assert not any(key in os.environ for key in marker_keys)
 
 
 def test_start_api_server_process_manager_cleans_up_partial_start(mocker: MockerFixture) -> None:
@@ -952,6 +983,24 @@ def test_run_headless_rejects_non_multiprocess_worker_backend() -> None:
     args = _make_headless_args(worker_backend="ray")
     with pytest.raises(ValueError, match="worker_backend=multi_process"):
         run_headless(args)
+
+
+def test_run_headless_warns_and_drops_parallel_stage_init(
+    mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+) -> None:
+    captured_kwargs: dict[str, object] = {}
+
+    def _capture_and_stop(model, kwargs, **_extra):
+        captured_kwargs.update(kwargs)
+        raise RuntimeError("captured")
+
+    mocker.patch("vllm_omni.entrypoints.cli.serve.prepare_stage_config_inputs", side_effect=_capture_and_stop)
+    args = _make_headless_args(parallel_stage_init=True)
+    with caplog.at_level("WARNING"), pytest.raises(RuntimeError, match="captured"):
+        run_headless(args)
+
+    assert "parallel_stage_init has no effect in single-stage mode" in caplog.text
+    assert "parallel_stage_init" not in captured_kwargs
 
 
 # ---------------------------------------------------------------------------

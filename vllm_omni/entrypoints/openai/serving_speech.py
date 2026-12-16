@@ -1884,6 +1884,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         target_sample_rate: int | None = None,
         cumulative_audio: bool = False,
         audio_format: dict[str, int] | None = None,
+        stream_flag: str = "true",
     ):
         """Generate audio chunks for streaming response.
 
@@ -2227,15 +2228,17 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             if first_audio_chunk_s is not None:
                 first_chunk_ms = (first_audio_chunk_s - stream_start_s) * 1000.0
                 self._log_request(
-                    "[SpeechE2E] request_id=%s stream=true status=ok total_ms=%.2f first_chunk_ms=%.2f",
+                    "[SpeechE2E] request_id=%s stream=%s status=ok total_ms=%.2f first_chunk_ms=%.2f",
                     request_id,
+                    stream_flag,
                     total_ms,
                     first_chunk_ms,
                 )
             else:
                 self._log_request(
-                    "[SpeechE2E] request_id=%s stream=true status=ok total_ms=%.2f first_chunk_ms=NA",
+                    "[SpeechE2E] request_id=%s stream=%s status=ok total_ms=%.2f first_chunk_ms=NA",
                     request_id,
+                    stream_flag,
                     total_ms,
                 )
         except GeneratorExit:
@@ -2245,8 +2248,9 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             record_stream_abort("cancelled")
             total_ms = (time.perf_counter() - stream_start_s) * 1000.0
             logger.info(
-                "[SpeechE2E] request_id=%s stream=true status=cancelled total_ms=%.2f",
+                "[SpeechE2E] request_id=%s stream=%s status=cancelled total_ms=%.2f",
                 request_id,
+                stream_flag,
                 total_ms,
             )
             logger.info("Streaming request %s cancelled by client", request_id)
@@ -2255,8 +2259,9 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             record_stream_abort("engine_dead")
             total_ms = (time.perf_counter() - stream_start_s) * 1000.0
             logger.error(
-                "[SpeechE2E] request_id=%s stream=true status=engine_dead total_ms=%.2f",
+                "[SpeechE2E] request_id=%s stream=%s status=engine_dead total_ms=%.2f",
                 request_id,
+                stream_flag,
                 total_ms,
             )
             logger.error(
@@ -2275,8 +2280,9 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             record_stream_abort("error")
             total_ms = (time.perf_counter() - stream_start_s) * 1000.0
             logger.exception(
-                "[SpeechE2E] request_id=%s stream=true status=error total_ms=%.2f error=%s",
+                "[SpeechE2E] request_id=%s stream=%s status=error total_ms=%.2f error=%s",
                 request_id,
+                stream_flag,
                 total_ms,
                 e,
             )
@@ -2340,6 +2346,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                     target_sample_rate=request.sample_rate if request is not None else None,
                     audio_format=audio_format,
                     collect=collect,
+                    stream_flag="true" if (request is None or request.stream) else "false",
                 )
             ) as chunks:
                 async for chunk in chunks:
@@ -2460,18 +2467,11 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
 
         request_id = request_id or f"speech-{random_uuid()}"
 
-        # If this is a streaming request with real async chunks, we need to
-        # coerce cumulative outputs to delta outputs; this ensures we don't
-        # emit redundant MM data & drain after emitting. Qwen3-TTS full-payload
-        # (async_chunk=False) has no incremental audio chunks, so keep
-        # FINAL_ONLY semantics and let the streaming response send the final
-        # waveform once. Scoped to qwen3_tts: other async_chunk=False models
-        # keep the DELTA coercion they stream with today.
         # list() makes a copy to avoid mutating the params.
         sampling_params_list = list(self.engine_client.default_sampling_params_list)
         async_chunk = getattr(self.model_config, "async_chunk", True)
-        qwen3_full_payload = self._tts_model_type == "qwen3_tts" and not bool(async_chunk)
-        is_streaming_request = request.is_streaming() and not qwen3_full_payload
+        full_payload_tts = adapter is not None and adapter.sequential_full_payload and not bool(async_chunk)
+        is_streaming_request = request.is_streaming() and not full_payload_tts
         sampling_params_list = coerce_param_message_types(sampling_params_list, is_streaming_request)
 
         # Validate and normalize request-owned sampling before adapters build
@@ -2601,10 +2601,13 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             if stage0_params.extra_args is None:
                 stage0_params.extra_args = {}
             stage0_params.extra_args["tts_local_seed"] = request.seed
-            # Only this stage received the client seed, so it is the only one
-            # that opts into seeded-request isolation; stage defaults stay
-            # unmarked and keep normal batching.
-            stage0_params.extra_args["omni_user_seed"] = True
+            # #11226: a client seed alone controls request-local randomness and
+            # keeps normal batching; isolation is an explicit opt-in on the
+            # request. Only this stage received the client seed, so it is the
+            # only one that can opt into seeded-request isolation; stage
+            # defaults stay unmarked and keep normal batching.
+            if request.seeded_isolation:
+                stage0_params.extra_args["omni_user_seed"] = True
 
         # When word_timestamps is requested, also ask for the aligner stage's
         # output so the orchestrator drives the request through the forced-aligner
@@ -3143,6 +3146,10 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                     "Streaming is not supported by diffusion speech models. Use a non-streaming request.",
                     status_code=400,
                 )
+            if request.word_timestamps:
+                return self._diffusion_error_response(
+                    "word_timestamps is not supported by diffusion speech models.", status_code=400
+                )
             return await self._create_diffusion_speech(request)
 
         error_check_ret = await self._check_model(request)
@@ -3204,6 +3211,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                         tts_params=raw_tts_params,
                         target_sample_rate=request.sample_rate,
                         audio_format=audio_format,
+                        stream_flag="true" if request.stream else "false",
                     )
                 )
                 return _SpeechStreamingResponse(
@@ -3343,7 +3351,10 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                 total_ms,
                 e,
             )
-            return self._diffusion_error_response(str(e), status_code=500)
+            response = self._diffusion_error_response(str(e), status_code=500)
+            if e.suppress_client_retry:
+                response.headers["x-should-retry"] = "false"
+            return response
         except Exception as e:
             total_ms = (time.perf_counter() - request_start_s) * 1000.0
             logger.exception(
