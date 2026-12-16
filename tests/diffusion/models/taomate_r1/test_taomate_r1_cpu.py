@@ -51,6 +51,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
         (124, 124, 37, [12, 10, 10, 5], 207),
         (240, 243, 72, [12, 10, 10, 10, 10, 10, 10], 405),
         (22, 22, 7, [7], 37),
+        (6, 22, 7, [7], 37),
     ],
 )
 def test_plan_follows_the_release_chunking(num_frames, aligned, video_latents, chunk_latents, audio_latents) -> None:
@@ -67,6 +68,12 @@ def test_plan_follows_the_release_chunking(num_frames, aligned, video_latents, c
         assert left.audio_latent_stop == right.audio_latent_start
     last = plan.chunks[-1]
     assert (last.frame_stop, last.video_latent_stop, last.audio_latent_stop) == (aligned, video_latents, audio_latents)
+
+
+@pytest.mark.parametrize("frames", [1, 2, 5])
+def test_session_must_fill_the_first_video_decode_window(frames: int) -> None:
+    with pytest.raises(OmniClientError, match="at least 6"):
+        plan_session(frames)
 
 
 def test_three_chunks_select_cold_warm_warm_and_skip_the_terminal_commit() -> None:
@@ -280,6 +287,16 @@ def test_condition_kv_cache_restores_each_phase_from_device_or_host(host_quantiz
         assert cache._storage.device.type == "cpu" and cache._ring is None
     else:
         assert cache.offloaded and (cache._ring is None) == (host_quantization == "none")
+
+
+@pytest.mark.parametrize("mode", ["realtime", "full_request"])
+def test_r1_deploy_cache_is_opt_in(mode: str) -> None:
+    from vllm_omni.config.stage_config import load_deploy_config
+
+    deploy = Path(__file__).resolve().parents[4] / "vllm_omni" / "deploy" / f"taomate_r1_usp4_{mode}.yaml"
+    stage = load_deploy_config(deploy).stages[0]
+    assert stage.engine_extras["model_config"]["taomate_r1_condition_kv_cache"] is False
+    assert stage.kv_offload_config is None
 
 
 def test_kv_offload_config_moves_the_condition_kv_cache_to_the_host() -> None:

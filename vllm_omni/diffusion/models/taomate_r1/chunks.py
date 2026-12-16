@@ -21,6 +21,8 @@ from typing import Any, Literal
 
 import torch
 
+from vllm_omni.errors import OmniClientError
+
 VIDEO_FPS = 24
 AUDIO_LATENT_RATE = 40
 AUDIO_CHANNELS = 2
@@ -29,6 +31,7 @@ CONTINUATION_FRAMES = 34
 # Native frame groups: 17 frames per five latents after a five-frame prefix.
 _GROUP_FRAMES = 17
 _PREFIX_FRAMES = 5
+MIN_SESSION_FRAMES = _PREFIX_FRAMES + 1
 SEQ_ALIGN = 64
 
 Bank = Literal["cold", "warm"]
@@ -114,8 +117,8 @@ class R1SessionPlan:
 
 def plan_session(num_frames: int) -> R1SessionPlan:
     """Chunk plan of a session that publishes at least ``num_frames`` frames."""
-    if int(num_frames) <= 0:
-        raise ValueError("num_frames must be positive")
+    if int(num_frames) < MIN_SESSION_FRAMES:
+        raise OmniClientError(f"TaoMate-R1 requires at least {MIN_SESSION_FRAMES} frames for video decode")
     frames = align_frame_count(num_frames)
     chunks: list[R1Chunk] = []
     start_frame = start_video = start_audio = 0

@@ -2102,6 +2102,37 @@ class TestStreamingOrderedImageReferences:
         handler._stage_configs = None
         return handler
 
+    @pytest.mark.parametrize(
+        ("overrides", "frames", "seed"),
+        [({}, 240, 42), ({"num_frames": 107, "seed": 0}, 107, 0), ({"seconds": "4"}, 96, 42)],
+    )
+    async def test_r1_deploy_sampling_defaults(self, overrides, frames, seed):
+        from vllm_omni.config.stage_config import load_deploy_config
+        from vllm_omni.diffusion.request import OmniDiffusionRequest
+
+        deploy = Path(__file__).resolve().parents[3] / "vllm_omni" / "deploy" / "taomate_r1_usp4_realtime.yaml"
+        defaults = load_deploy_config(deploy).stages[0].default_sampling_params
+        handler = self._handler("TaoMateR1Pipeline")
+        handler._engine_client.default_sampling_params_list = [OmniDiffusionSamplingParams(**defaults)]
+        request = VideoGenerationRequest(
+            prompt="p", image_reference={"image_url": _image_url(4, 4, (0, 0, 0))}, **overrides
+        )
+        prompt, params, _ = await handler._build_prompt_and_sampling_params(request)
+        sampling = OmniDiffusionRequest(prompt=prompt, sampling_params=params, request_id="r1").sampling_params
+        assert (sampling.num_frames, sampling.seed) == (frames, seed)
+
+    async def test_r1_missing_image_rejected_before_generation(self, mocker):
+        generate = mocker.MagicMock()
+        handler, engine, ws = _build_handler_for_async_tests(mocker, mock_generate=generate)
+        engine.get_diffusion_od_config.return_value = SimpleNamespace(model_class_name="TaoMateR1Pipeline")
+
+        await handler.handle_session(ws)  # type: ignore[arg-type]
+
+        generate.assert_not_called()
+        assert ws.sent_json == [
+            {"type": "error", "code": 400, "message": "This model requires between 1 and 9 image references."}
+        ]
+
     async def test_multi_image_model_keeps_reference_order(self):
         request = VideoGenerationRequest(
             prompt="<Picture 1> holds <Picture 2>",

@@ -83,6 +83,7 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.lora.request import LoRARequest
 
 from .chunks import (
+    MIN_SESSION_FRAMES,
     VIDEO_FPS,
     Bank,
     R1Chunk,
@@ -363,8 +364,10 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
         self._tm_default_seed = int(model_config.get("taomate_r1_seed", DEFAULT_SEED))
         self._r1_default_frames = int(model_config.get("taomate_r1_default_frames", DEFAULT_SESSION_FRAMES))
         self._r1_max_frames = int(model_config.get("taomate_r1_max_frames", DEFAULT_MAX_SESSION_FRAMES))
-        if not 0 < self._r1_default_frames <= self._r1_max_frames:
-            raise ValueError("taomate_r1_default_frames must be positive and at most taomate_r1_max_frames")
+        if not MIN_SESSION_FRAMES <= self._r1_default_frames <= self._r1_max_frames:
+            raise ValueError(
+                f"taomate_r1_default_frames must be between {MIN_SESSION_FRAMES} and taomate_r1_max_frames"
+            )
         # Three chunks visit the cold bank, the warm bank and the terminal (commit-free) chunk.
         # The release resizes references to a 2048-pixel short edge; a smaller
         # edge only serves single-GPU capacity smoke tests (fewer condition rows).
@@ -1120,7 +1123,11 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
 
     def peek_chunk_media(self, state: StepRequestState) -> ChunkMediaSpec:  # type: ignore[override]
         session = self._r1_sessions.get(state.extra.get("taomate_session_id") or self._bound_session_id(state))
-        plan = session.plan if session is not None else plan_session(int(state.sampling.num_frames or 1))
+        plan = (
+            session.plan
+            if session is not None
+            else plan_session(int(state.sampling.num_frames or self._r1_default_frames))
+        )
         chunk = plan.chunks[min(state.chunk_index, plan.total_chunks - 1)]
         return ChunkMediaSpec(
             num_media_frames=chunk.frame_count,

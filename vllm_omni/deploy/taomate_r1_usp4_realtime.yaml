@@ -30,6 +30,8 @@ stages:
     default_sampling_params:
       num_inference_steps: 3
       output_type: np
+      num_frames: 240
+      seed: 42
       fps: 24
     # FP8 DiT weights (per channel) with per-token activations; the embedding,
     # AdaLN and output projections stay BF16.
@@ -48,15 +50,10 @@ stages:
     diffusion_offload_config:
       mode: layer
       components: [text_encoder]
-    # Pinned host tier of the condition K/V cache, stored without quantization.
-    kv_offload_config:
-      mode: "on"
-      kv_host_quantization: none
     model_config:
       taomate_r1_width: 480
       taomate_r1_height: 864
-      taomate_r1_seed: 42
-      taomate_r1_condition_kv_cache: true
+      taomate_r1_condition_kv_cache: false
       taomate_h3_decode_overlap: true
       taomate_h3_vae_decoder_tile_overlap_min: 32
       taomate_h3_vae_stack_tiling: true

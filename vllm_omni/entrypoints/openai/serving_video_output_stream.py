@@ -509,6 +509,12 @@ class OmniStreamingVideoOutputHandler:
             )
             return None
 
+        # Reject invalid references before acknowledging the session with video.start.
+        try:
+            self._validate_reference_limits(request)
+        except HTTPException as exc:
+            await self._send_error(websocket, exc.detail, code=exc.status_code)
+            return None
         return request, output_format
 
     @staticmethod
@@ -1240,13 +1246,19 @@ class OmniStreamingVideoOutputHandler:
         od_config = get_od_config() if callable(get_od_config) else getattr(engine_client, "od_config", None)
         names = [getattr(od_config, "model_class_name", None)]
         names.extend(_stage_diffusion_model_class_name(stage) for stage in getattr(self, "_stage_configs", None) or ())
-        if "TaoMateR1Pipeline" in names and (
-            request.video_reference is not None or request.audio_reference is not None
-        ):
-            raise HTTPException(HTTPStatus.BAD_REQUEST.value, detail="TaoMate-R1 supports only image references.")
+        models = [get_diffusion_model_metadata(name) for name in names if name]
+        image_only = next((model for model in models if model.image_only_references), None)
+        if image_only is not None:
+            if request.video_reference is not None or request.audio_reference is not None:
+                raise HTTPException(HTTPStatus.BAD_REQUEST.value, detail="This model supports only image references.")
+            limit = image_only.max_multimodal_image_inputs or 1
+            images = request.image_reference
+            if images is None or (isinstance(images, list) and not 1 <= len(images) <= limit):
+                raise HTTPException(400, detail=f"This model requires between 1 and {limit} image references.")
+            return limit
         limits = [
             metadata.max_multimodal_image_inputs
-            for metadata in (get_diffusion_model_metadata(name) for name in names if name)
+            for metadata in models
             if metadata.supports_multimodal_inputs and metadata.max_multimodal_image_inputs
         ]
         return max(limits, default=1)

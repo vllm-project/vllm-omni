@@ -41,9 +41,8 @@ the adapter weights once per session.
   ```
 
 - Four 96 GB GPUs (validated on RTX PRO 6000 Blackwell). The supplied configurations run
-  Ulysses 4 with the FP8 DiT (`fp8_per_channel`) replicated per rank at 480x864, stream
-  the text encoder's layers from host memory, and keep the warm bank's condition K/V
-  in pinned host memory without quantization (about 34 GiB of host memory per rank).
+  Ulysses 4 with the FP8 DiT (`fp8_per_channel`) replicated per rank at 480x864 and
+  stream the text encoder's layers from host memory.
 - One session per server (`max_num_seqs: 1`).
 
 ## Realtime serving
@@ -105,18 +104,24 @@ models.
 
 ## Deployment controls
 
-These keys live under the stage's `model_config`.
+Both deploys set `default_sampling_params.num_frames` to 240 (243 aligned frames,
+seven chunks) and `default_sampling_params.seed` to 42. Change these stage defaults
+to customize serving. Explicit requests override them, including `seed: 0`.
+Request at least 6 frames so the aligned sequence fills the first video decode window.
+Chunk `k` uses `seed + 97 k` and the references use `seed`.
+
+The following keys live under the stage's `model_config`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `taomate_r1_width` / `taomate_r1_height` | 768 / 1344 | Fixed canvas. Both edges must be multiples of 32, with a 480-, 768- or 1088-pixel short edge. |
-| `taomate_r1_seed` | 42 | Default seed. Chunk `k` draws its noise from `seed + 97 k`. The reference condition noise uses `seed`. |
-| `taomate_r1_default_frames` | 240 | Frame budget when a request names none; aligns to 243 frames (seven chunks). |
+| `taomate_r1_seed` | 42 | Warmup seed and fallback when the pipeline receives no seed. |
+| `taomate_r1_default_frames` | 240 | Fallback when the pipeline receives no frame count. |
 | `taomate_r1_max_frames` | 1440 | Longest accepted session. Positions beyond the release's typical lengths are untested. |
 | `taomate_r1_warmup_chunks` | 3 | Chunks in the startup rollout. |
 | `taomate_r1_reference_short_edge` | 2048 | Reference resize short edge, a multiple of 32 in [256, 4096]. Values other than 2048 depart from the release and only serve capacity smoke tests. |
 | `taomate_r1_condition_tokens` | two 3:2 references + 1024 (25600 at 2048) | KV staging reserved for the text and reference rows. Each reference costs two rows per 32x32 pixels (Qwen3-VL tokens and anchor rows). A session that needs more grows staging when it starts, or is rejected before streaming if memory cannot hold the larger buffer. |
-| `taomate_r1_condition_kv_cache` | false (true in the supplied configurations) | Store the warm bank's text and reference K/V for each forward phase (the three student steps and the clean commit) in the first warm chunk. Later chunks then run only their media rows. Costs four phases x `taomate_r1_condition_tokens` rows of this rank's K/V per layer in GPU memory (about 37 GB per rank for Ulysses 4 at the default 25600 rows). With `kv_offload_config: {mode: "on", kv_host_quantization: none}` (or `--kv-offload-config`) the cache lives in pinned host memory instead (`none`, `fp8` or `int8`; FP8 halves it but is lossy) and each layer's rows are copied back while earlier layers compute; `kv_refresh_interval` does not apply. A session with more condition rows than the capacity runs uncached. The cached output is not bit-identical to the uncached output: the BF16 LoRA matmuls round differently when the row count changes, and the difference grows over the session. |
+| `taomate_r1_condition_kv_cache` | false | [Optionally reuse condition K/V](#optional-condition-kv-cache) across warm chunks. |
 | `taomate_r1_dump_latents_dir` | unset | Parity debugging: the output rank saves each chunk's final video/audio rows to `<dir>/<session>/chunk_<i>.pt`. Adds a device-to-host copy per chunk. |
 
 The TaoMate decoder and logging controls keep their TaoMate-H3 names because the
@@ -127,6 +132,38 @@ mechanisms are shared: `taomate_h3_vae_decoder_tile_size`,
 With `taomate_h3_decode_overlap`, each chunk's video and audio decode run on side CUDA
 streams alongside the clean-commit forward. TaoMate-H3's audio teacher, prompt hold and merged-LoRA
 options do not apply.
+
+## Optional condition KV cache
+
+Both deployments recompute text and reference rows by default. Enabling the cache
+stores those rows' K/V separately for the three student steps and the clean commit
+during the first warm chunk. Later warm chunks compute only media rows. Sessions
+that exceed `taomate_r1_condition_tokens` run uncached.
+
+Changing the row count can change BF16 rounding and cause output drift over a
+session. For parity testing, use a build containing the
+[batch-invariant LoRA fix](https://github.com/vllm-project/vllm-omni/pull/12322)
+and set `export VLLM_BATCH_INVARIANT=1` before launching **both** servers.
+The switch alone does not cover dynamic LoRA on builds without that fix.
+Compare cache on and off using the same revision, hardware, references, prompt,
+seed and frame count before relying on identical output.
+
+To opt in, copy either deploy YAML and merge these settings into its existing
+stage 0. Keep the other `model_config` entries and pass the copy to `--deploy-config`.
+
+```yaml
+model_config:
+  taomate_r1_condition_kv_cache: true
+kv_offload_config:
+  mode: "on"
+  kv_host_quantization: none
+```
+
+This uses about 34 GiB of pinned host memory per rank at Ulysses 4 and 25,600
+condition rows. The optional `fp8` and `int8` formats are lossy. Without
+`kv_offload_config`, the cache requires about 37 GB of GPU memory per rank.
+`kv_refresh_interval` does not apply. Remove the offload block when disabling
+the cache to avoid a configuration error at startup.
 
 ## Validation and limits
 

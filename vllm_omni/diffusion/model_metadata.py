@@ -52,6 +52,7 @@ class DiffusionModelMetadata:
     preencode_mp4_default_fps: float | None = None
     # Leave seconds-to-frames conversion to the pipeline when FPS is omitted.
     uses_model_fps_for_video_duration: bool = False
+    image_only_references: bool = False
 
     def default_attention_backend(self, capability_major: int | None) -> str | None:
         """This model's default attention backend for a CUDA ``capability_major``, or platform-wide for ``None``."""
@@ -183,6 +184,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     # TaoMate-R1 streams MiniMax-H3 Ref2VA from ordered image references
     # (<Picture i>); MAX_IMAGE_REFERENCES in taomate_r1/conditioning.py.
     "TaoMateR1Pipeline": DiffusionModelMetadata(
+        image_only_references=True,
         supports_multimodal_inputs=True,
         max_multimodal_image_inputs=9,
         final_output_type="video",
