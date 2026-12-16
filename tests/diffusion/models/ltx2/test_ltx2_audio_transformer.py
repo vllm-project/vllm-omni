@@ -3,6 +3,7 @@
 
 """Unit tests for the independent LTX audio-only Transformer."""
 
+from collections.abc import Iterator
 from types import SimpleNamespace
 
 import pytest
@@ -24,7 +25,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
 @pytest.fixture(scope="module", autouse=True)
-def _init_tensor_parallel() -> None:
+def _init_tensor_parallel() -> Iterator[None]:
     """Initialize and tear down the real single-rank vLLM TP group once."""
     from vllm.distributed.parallel_state import (
         cleanup_dist_env_and_memory,
