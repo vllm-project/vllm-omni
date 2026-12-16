@@ -1928,14 +1928,26 @@ above the default of 128 on the tested single-token configuration.
 Depending on the attention backend, vLLM may select piecewise prefill
 graphs and full decode graphs.
 
-With `duplex_cache_silent_start`, the audio encoder can also reuse an
-initial pair of all-silent mel windows. Both rows must have empty encoder
-history, the same initial geometry, and features entirely equal to
-the silence floor. Each row receives a private copy of its embeddings
-and KV. Single rows, mixed input, and all later windows take the original
-encoder path. The cache holds at most one pair per encoder. The model's
-post-load hooks discard both audio caches after checkpoint and kernel-format
-weight updates, before another session can reuse them.
+With `duplex_cache_silent_start`, the audio encoder reuses one fixed
+batch of initial silent windows. A single-row encoder caches one row.
+Larger encoders cache a pair. Each row must have empty encoder history,
+the expected initial geometry and features entirely equal to the silence
+floor. Other batch sizes, mixed inputs and all later windows take the
+original encoder path. Every session receives private embeddings and KV.
+The model's post-load hooks discard both audio caches after checkpoint
+and kernel-format weight updates, before another session can reuse them.
+
+The opt-in CUDA deployment `minicpmo_4_5_duplex_c8.yaml` limits all
+three stages to eight sessions. It keeps the 8 GiB Thinker KV pool,
+uses the same BF16 camera input and reference attention as the
+64-session deployment and admits one media append per step. The
+192-token step budget covers a typical first append with the voice
+prefix. During a reply up to five decode steps can run before admitting
+more media, subject to the queued speech rule below. Talker and the
+single Code2Wav replica can start without waiting to fill a batch.
+These settings favor small batches and may increase queueing for
+simultaneous arrivals. They leave the input clock and playback
+acknowledgement policy unchanged.
 
 For Omni-DuplexEval video at one frame per second the 64-session setting
 reserves 26 GiB for Thinker KV. The admission limit and `max_num_seqs` alone

@@ -71,6 +71,18 @@ To measure busy RTF on a single host, add `--duplex-collect-stats`.
 See [duplex capacity](../../../docs/design/fullduplex.md#minicpm-o-cuda-duplex-capacity)
 for the sizing and override rules.
 
+For up to eight concurrent audio and video sessions on one CUDA GPU,
+use the following profile. It admits one media append per Thinker step
+and uses one Code2Wav replica. It preserves the checkpoint precision,
+camera resolution and sampling defaults. Batch shapes can affect the
+generated answers. Responses can span several real-time input frames.
+
+```bash
+vllm serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
+    --deploy-config vllm_omni/deploy/minicpmo_4_5_duplex_c8.yaml \
+    --duplex-collect-stats
+```
+
 For local ModelScope checkpoints, replace `openbmb/MiniCPM-o-4_5` with the
 checkpoint path. For native full-duplex, connect `/v1/realtime?duplex=1` on
 this same server.

@@ -555,7 +555,7 @@ class StreamingAudioGraphEncoder:
         # number of rows can select different linear kernels and rounding.
         return (
             self._cache_silent_start
-            and len(chunks) == 2
+            and len(chunks) == min(2, self.max_batch)
             and all(
                 c.cache is None
                 and c.use_extra_context

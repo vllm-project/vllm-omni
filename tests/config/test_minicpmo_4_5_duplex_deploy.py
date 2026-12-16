@@ -129,6 +129,7 @@ def test_duplex_cpu_locality(monkeypatch, available, allowed, nodes, expected):
         (_DEPLOY, 80, {"max_num_seqs": 32}, 16),
         (_DEPLOY, 80, {"gpu_memory_utilization": 0.5}, 16),
         ("minicpmo_4_5_duplex_h200.yaml", 140, {}, 16),
+        ("minicpmo_4_5_duplex_c8.yaml", 80, {}, 8),
     ],
 )
 def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, override, capacity) -> None:
@@ -162,6 +163,23 @@ def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, over
     for key in ("max_num_seqs", "gpu_memory_utilization"):
         if key in override:
             assert thinker[key] == override[key]
+    if capacity == 8:
+        assert all(_project_omni_stage_engine_args(s)["max_num_seqs"] == 8 for s in stages)
+        assert thinker.get("speculative_config") is None
+        assert thinker["kv_cache_memory_bytes"] == 8 * 1024**3
+        assert thinker["max_num_batched_tokens"] == thinker["compilation_config"].max_prefill_cudagraph_capture_tokens
+        assert thinker["additional_config"]["ar_max_prefill_rows_per_step"] == 1
+        assert thinker["additional_config"]["ar_decode_burst"] == 5
+        assert "_attn_implementation" not in thinker["hf_overrides"].get("vision_config", {})
+        assert thinker["hf_overrides"]["duplex_audio_encoder_cuda_graph_batch_sizes"] == [1]
+        assert thinker["hf_overrides"]["duplex_cache_silent_start"] is True
+        assert stages[1].speculative_config["num_speculative_tokens"] == 24
+        talker = _project_omni_stage_engine_args(stages[1])
+        assert talker["additional_config"]["ar_prefill_admission_min_batch"] == 1
+        assert stages[2].runtime_config.num_replicas == 1
+        vocoder = _project_omni_stage_engine_args(stages[2])
+        assert vocoder["additional_config"]["generation_min_batch_size"] == 1
+        return
     if capacity == 16:
         assert "duplex_cache_default_reference" not in thinker.get("hf_overrides", {})
         assert thinker["speculative_config"]["num_speculative_tokens"] == 7

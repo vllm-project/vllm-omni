@@ -81,9 +81,10 @@ def _thinker() -> Any:
 
 
 @pytest.mark.cpu
-def test_silent_start_matches_only_a_fresh_pair_at_the_exact_floor():
+def test_silent_start_requires_the_configured_batch_at_the_exact_floor():
     graph = StreamingAudioGraphEncoder.__new__(StreamingAudioGraphEncoder)
     graph._cache_silent_start = True
+    graph.max_batch = 2
     graph.encoder = _thinker().apm
     graph.unit_frames = 24
     mel = torch.full((1, N_MELS, 22), -1.5)
@@ -95,12 +96,21 @@ def test_silent_start_matches_only_a_fresh_pair_at_the_exact_floor():
     assert not graph._is_silent_start([row, StreamingAudioChunk(mel, cache, 0, 2, feature_length=22)])
     other = mel.clone()
     other[0, 0, 0] += 1e-6
-    assert not graph._is_silent_start([row, StreamingAudioChunk(other, None, 0, 2, feature_length=22)])
+    noisy = StreamingAudioChunk(other, None, 0, 2, feature_length=22)
+    assert not graph._is_silent_start([row, noisy])
+    graph.max_batch = 1
+    assert graph._is_silent_start([row])
+    assert not graph._is_silent_start([noisy])
+    assert not graph._is_silent_start([row, row])
+    assert not graph._is_silent_start([StreamingAudioChunk(mel, cache, 0, 2, feature_length=22)])
+    graph._cache_silent_start = False
+    assert not graph._is_silent_start([row])
 
 
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @torch.inference_mode()
-def test_cached_silent_start_owns_private_kv():
+@pytest.mark.parametrize("batch", [1, 2])
+def test_cached_silent_start_owns_private_kv(batch):
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     thinker = _thinker().to("cuda")
@@ -111,21 +121,27 @@ def test_cached_silent_start_owns_private_kv():
         unit_frames=24,
         pool_step=POOL,
         cache_silent_start=True,
+        batch_sizes=[batch],
     )
     row = StreamingAudioChunk(torch.full((1, N_MELS, 22), -1.5), None, 0, 2, feature_length=22)
-    outputs, caches = graph.encode([row, row])
+    outputs, caches = graph.encode([row] * batch)
     expected = outputs[0].clone()
     length = caches[0].length
     history = caches[0].history(length).clone()
     outputs[0].zero_()
     caches[0].history(length).zero_()
-    with torch.cuda.stream(torch.cuda.Stream()):
-        copied, others = graph.encode([row, row])
-        copied[1].zero_()
-        others[1].history(length).zero_()
-        assert torch.equal(copied[0], expected)
-        assert torch.equal(others[0].history(length), history)
-    assert torch.equal(graph.encode([row, row])[0][1], expected)
+    side = torch.Stream(device=graph.device)
+    with side:
+        with patch.object(streaming_audio_encoder, "encode_streaming_audio_batch") as eager:
+            copied, others = graph.encode([row] * batch)
+            eager.assert_not_called()
+        if batch == 2:
+            copied[1].zero_()
+            others[1].history(length).zero_()
+    torch.accelerator.current_stream(graph.device).wait_stream(side)
+    assert torch.equal(copied[0], expected)
+    assert torch.equal(others[0].history(length), history)
+    assert torch.equal(graph.encode([row] * batch)[0][-1], expected)
     graph.clear_silent_start()
     assert graph._silent_start is None
 

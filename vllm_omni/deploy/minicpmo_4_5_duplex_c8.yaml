@@ -1,0 +1,44 @@
+base_config: minicpmo_4_5.yaml
+duplex_session:
+  max_sessions: 8
+
+platforms:
+  cuda:
+    stages:
+      - stage_id: 0
+        max_num_seqs: 8
+        max_num_batched_tokens: 192
+        attention_backend: FLASH_ATTN
+        speculative_config: null
+        async_scheduling: false
+        compilation_config:
+          cudagraph_mode: FULL
+          max_prefill_cudagraph_capture_tokens: 192
+        additional_config:
+          generation_min_batch_size: 1
+          ar_max_prefill_rows_per_step: 1
+          ar_prioritize_streaming_turns: true
+          ar_decode_burst: 5
+        hf_overrides:
+          vision_cuda_graph: true
+          duplex_bf16_vision_input: true
+          duplex_vision_cpu_prefetch_batches: 16
+          duplex_cache_default_reference: true
+          duplex_overlap_encoders: true
+          duplex_incremental_fbank: true
+          duplex_cache_silent_start: true
+          duplex_audio_encoder_pinned_h2d: true
+          duplex_audio_encoder_cuda_graph_batch_sizes: [1]
+          duplex_audio_encoder_cuda_graph_cache_buckets: [250, 500, 750, 900, 1200, 1450]
+      - stage_id: 1
+        max_num_seqs: 8
+        additional_config:
+          ar_prefill_admission_min_batch: 1
+          ar_prefill_admission_max_wait_ms: 0
+      - stage_id: 2
+        num_replicas: 1
+        devices: "0"
+        max_num_seqs: 8
+        additional_config:
+          generation_min_batch_size: 1
+          generation_max_wait_ms: 0
