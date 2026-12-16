@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from typing import Any
 
@@ -44,7 +44,7 @@ class DistributedAutoencoderKLHunyuan(AutoencoderKLConv3D, DistributedVaeMixin):
         blend_extent = int(self.tile_sample_min_size * self.tile_overlap_factor)
         row_limit = int(self.tile_sample_min_size - blend_extent)
 
-        tiletask_list = []
+        tiletask_list: list[TileTask] = []
         for i in range(0, height, overlap_size):
             for j in range(0, width, overlap_size):
                 tile = z[:, :, :, i : i + self.tile_latent_min_size, j : j + self.tile_latent_min_size]
@@ -89,7 +89,7 @@ class DistributedAutoencoderKLHunyuan(AutoencoderKLConv3D, DistributedVaeMixin):
         blend_extent = int(self.tile_latent_min_size * self.tile_overlap_factor)
         row_limit = int(self.tile_latent_min_size - blend_extent)
 
-        tiletask_list = []
+        tiletask_list: list[TileTask] = []
         for i in range(0, height, overlap_size):
             for j in range(0, width, overlap_size):
                 tile = x[:, :, :, i : i + self.tile_sample_min_size, j : j + self.tile_sample_min_size]
