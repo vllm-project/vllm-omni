@@ -40,7 +40,6 @@ from vllm_omni.engine.duplex.contracts import (
     DuplexFence,
     DuplexOutputAction,
     DuplexOutputDecision,
-    ToolCallAbandonment,
     ToolCallAbandonReason,
     abandoned_tool_call_notice,
 )
@@ -70,6 +69,8 @@ from vllm_omni.model_executor.models.nemotron_voicechat.runtime_info import FAST
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
     from vllm.config import ModelConfig
+
+    from vllm_omni.engine.duplex.session.tool_calls import ToolCallAbandonment
 
 
 _DEFAULT_SYSTEM_PROMPT = (
@@ -198,8 +199,21 @@ def _tool_on_hold_messages(definition: Mapping[str, object]) -> tuple[str, ...]:
     raw = definition.get("ack_messages")
     if raw is None:
         return ()
-    items = raw if isinstance(raw, list | tuple) else [raw]
-    return tuple(text for text in (str(item).strip() for item in items) if text)
+    if isinstance(raw, str):
+        text = raw.strip()
+        return (text,) if text else ()
+    if not isinstance(raw, list | tuple):
+        raise NemotronVoiceChatClientRuntimeConfigError(
+            "Nemotron VoiceChat ack_messages must be a string or a list of strings"
+        )
+    phrases: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise NemotronVoiceChatClientRuntimeConfigError("Nemotron VoiceChat ack_messages entries must be strings")
+        text = item.strip()
+        if text:
+            phrases.append(text)
+    return tuple(phrases)
 
 
 #: A spoken on-hold message is padded so the phrase is followed by silence while
@@ -889,6 +903,8 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         self,
         config: DuplexSessionConfig,
         current: Mapping[str, object],
+        *,
+        pending_call_ids: frozenset[str] | None = None,
     ) -> dict[str, object] | None:
         """Drop function batches the cancelled epoch never let the thinker consume.
 
@@ -902,7 +918,9 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         watermark over that generation with nothing queued, and still refuse a
         generation that neither a batch nor the floor accounts for (a lost
         batch). The next result is therefore contiguous, and the cancelled
-        epoch's tokens are not speakable in the next one.
+        epoch's tokens are not speakable in the next one. Under the keep policy,
+        only IDs still pending in the reconciled ledger survive; a settlement
+        that raced the epoch bump cannot leave the sampler muted forever.
         """
         keep_pending_calls = (
             resolve_function_call_policy(config.extra_body, FUNCTION_CALL_INTERRUPT_POLICY_KEY) == "keep"
@@ -931,21 +949,19 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
                 runtime = deepcopy(dict(current))
                 runtime.pop("nvc_tool_ack_batch", None)
                 runtime.pop("nvc_tool_ack_batches", None)
-                runtime["nvc_outstanding_tool_calls"] = (
-                    [call for call in current.get("nvc_outstanding_tool_calls", []) if isinstance(call, str)]
-                    if keep_pending_calls
-                    else []
-                )
+                calls = [call for call in current.get("nvc_outstanding_tool_calls", []) if isinstance(call, str)]
+                if keep_pending_calls and pending_call_ids is not None:
+                    calls = [call for call in calls if call in pending_call_ids]
+                runtime["nvc_outstanding_tool_calls"] = calls if keep_pending_calls else []
                 return runtime
             return None
         runtime = deepcopy(dict(current))
         runtime["nvc_function_response_batches"] = []
         runtime["nvc_function_response_floor_generation"] = max(floor, generation)
-        runtime["nvc_outstanding_tool_calls"] = (
-            [call for call in current.get("nvc_outstanding_tool_calls", []) if isinstance(call, str)]
-            if keep_pending_calls
-            else []
-        )
+        calls = [call for call in current.get("nvc_outstanding_tool_calls", []) if isinstance(call, str)]
+        if keep_pending_calls and pending_call_ids is not None:
+            calls = [call for call in calls if call in pending_call_ids]
+        runtime["nvc_outstanding_tool_calls"] = calls if keep_pending_calls else []
         runtime.pop("nvc_tool_ack_batch", None)
         runtime.pop("nvc_tool_ack_batches", None)
         return runtime

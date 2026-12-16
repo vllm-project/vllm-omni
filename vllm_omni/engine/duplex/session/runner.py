@@ -1809,7 +1809,11 @@ class DuplexSessionRunner:
         """
         session = self.session
         try:
-            candidate = self.plugin.retire_pending_function_output(session.config, dict(session.runtime_config))
+            candidate = self.plugin.retire_pending_function_output(
+                session.config,
+                dict(session.runtime_config),
+                pending_call_ids=self.tool_calls.pending_call_ids(),
+            )
         except Exception as exc:
             # Failing open would carry the cancelled epoch's queued batches into
             # the new one, which is precisely what the epoch change voided, and

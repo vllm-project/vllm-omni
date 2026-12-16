@@ -319,8 +319,9 @@ async def prepare(h: Harness) -> str:
     return call_id
 
 
-def decode_a_different_call(h: Harness) -> None:
+def decode_a_different_call(h: NemotronHarness) -> None:
     """Make the next function call differ, so it is not a repeat of the last."""
+    assert h.tokenizer is not None
     h.tokenizer.decode = lambda ids, **kwargs: '[{"name":"lookup","arguments":{"x":2}}]'
 
 
@@ -581,8 +582,8 @@ async def test_a_failed_retirement_ends_the_session_instead_of_leaking_the_batch
     await answer(h, call_id)
     assert len(batches(h)) == 1
 
-    def explode(config, current):
-        del config, current
+    def explode(config, current, *, pending_call_ids=None):
+        del config, current, pending_call_ids
         raise RuntimeError("the plugin cannot prove its queue is clean")
 
     h.runner.plugin.retire_pending_function_output = explode
@@ -733,7 +734,7 @@ def test_the_runtime_engine_refuses_a_malformed_floor_instead_of_reopening_gener
     plugin = load_duplex_plugin(NEMOTRON_VOICECHAT_PIPELINE.duplex_plugin, _fake_encode_audio)
     with pytest.raises(plugin_module.NemotronVoiceChatClientRuntimeConfigError, match="nonnegative integer"):
         plugin.retire_pending_function_output(
-            None,
+            DuplexSessionConfig(model="nemotron"),
             {
                 "nvc_function_response_generation": 1,
                 "nvc_function_response_batches": [],
@@ -752,7 +753,7 @@ def test_retirement_names_the_generation_even_when_no_batch_is_left_to_drop():
     """
     plugin = load_duplex_plugin(NEMOTRON_VOICECHAT_PIPELINE.duplex_plugin, _fake_encode_audio)
     retired = plugin.retire_pending_function_output(
-        None,
+        DuplexSessionConfig(model="nemotron"),
         {
             "nvc_function_response_generation": 1,
             "nvc_function_response_batches": [],
@@ -767,7 +768,7 @@ def test_retirement_names_the_generation_even_when_no_batch_is_left_to_drop():
     # Already represented: the runtime holds this state, so nothing is written.
     assert (
         plugin.retire_pending_function_output(
-            None,
+            DuplexSessionConfig(model="nemotron"),
             {
                 "nvc_function_response_generation": 1,
                 "nvc_function_response_batches": [],
@@ -821,14 +822,20 @@ TIMEOUT_S = 5.0
 
 
 @asynccontextmanager
-async def open_timed_harness(monkeypatch, *, timeout_s: float = TIMEOUT_S):
+async def open_timed_harness(
+    monkeypatch,
+    *,
+    timeout_s: float = TIMEOUT_S,
+    extra_body: dict[str, object] | None = None,
+):
     clock = FakeClock(100.0)
     scheduler = FakeTimerScheduler()
+    body = {"tool_result_timeout_s": timeout_s, **(extra_body or {})}
     async with open_nemotron_harness(
         monkeypatch,
         clock=clock,
         scheduler=scheduler,
-        extra_body={"tool_result_timeout_s": timeout_s},
+        extra_body=body,
     ) as h:
         assert h.clock is clock and h.scheduler is scheduler
         yield h
