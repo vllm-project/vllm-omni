@@ -162,6 +162,17 @@ trajectory:
 Sample i uses seed `seed + i` on both stages, like six separate requests with
 seeds 42 to 47.
 
+#### Replaying initial action noise offline
+
+To compare the expert with a reference implementation, pass the same
+initial noise to both. Before `omni.generate`, set
+`expert_params.action_latents` to a finite floating-point tensor of shape
+`(n, 64, 2)` in reasoning sample order. Use `(1, 64, 2)` for one sample.
+The expert converts the noise to float32 and skips its random draw,
+leaving the expert generator unchanged. Omit the tensor to keep seeded
+sampling. This controls only the initial noise. Reasoning tokens and the
+transferred KV prefix can still differ.
+
 ### Online serving
 
 Serve the policy over the [OpenPI API](../../docs/serving/openpi_api.md)
