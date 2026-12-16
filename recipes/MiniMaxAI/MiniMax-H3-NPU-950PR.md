@@ -10,7 +10,7 @@
 - Tasks: T2VA, FL2VA, and Ref2VA
 - Mode: OpenAI-compatible `/v1/videos` HTTP serving
 - Hardware: 4x Ascend 950PR / 950DT, or 8x Ascend 950PR
-  (128 GB HBM per device)
+  (128 GB HBM per device unless otherwise specified)
 - Maintainer: Community
 
 This recipe covers four-card 950PR / 950DT and eight-card 950PR
@@ -132,7 +132,7 @@ window; see below for more aggressive settings.
 
 ### Eight-card configuration on a split-domain 950PR host
 
-This profile was qualified on an x86_64 Atlas 150 host with eight 128 GB
+The BF16 profile was qualified on an x86_64 Atlas 150 host with eight 128 GB
 Ascend 950PR NPUs. NPU 0-3 form one UB domain and NPU 4-7 form the other;
 communication between the domains traverses SYS/NUMA.
 
@@ -215,15 +215,17 @@ below. Never apply the adapter twice.
 
 #### Four-step T2VA targeting RTF < 1 on eight 950PRs
 
-This single-request profile targets a complete 15-second video with audio in
-under 15 seconds on eight 128 GB Ascend 950PRs. It is experimental. The
-benchmark rows below use a different configuration. This profile still needs
-an eight-card run on the upstream build.
+This experimental profile targets a complete 15-second video with audio in
+under 15 seconds. On eight 950PRs reporting 86,016 MiB of HBM each, the
+upstream build completed all six measured requests but none met the target.
+Eight of nine requests met it with the audio VAE optimization from
+[#8813](https://github.com/vllm-project/vllm-omni/pull/8813).
+See the [timings by build](#four-step-t2va-results) before comparing runs.
 
 Use an [A5 build from source](../../docs/getting_started/installation/npu.md)
 that includes [distributed RainFusion](https://github.com/vllm-project/vllm-omni/pull/10352)
 and [startup LoRA fusion](https://github.com/vllm-project/vllm-omni/pull/11494)
-(for example, `697f16cd3f7a`). Mount all eight devices. The older images above
+(tested at `f9f402038c9e`). Mount all eight devices. The older images above
 predate startup fusion. Install a matching [MindIE-SD SDK and native operators](../../docs/user_guide/diffusion/parallelism/mindiesd.md)
 for RFv3 Mix/Eagle. Check the Python interface inside the container first:
 
@@ -275,18 +277,20 @@ vllm-omni serve "$MODEL" --omni --host 127.0.0.1 --port 9098 --trust-remote-code
 
 `fl2va` selects the checkpoint partition for T2VA. Startup fusion applies the
 fixed adapter before online MXFP8 quantization. Omit `lora` from requests
-and restart to change the adapter or scale. Check the SDK logs during warmup
-for eight ranks using distributed RFv3 Mix/Eagle. A successful import or
-health check alone cannot verify the native operators.
+and restart to change the adapter or scale. At a sparse step of a warm-up
+request, check the MindIE-SD logs for ranks 0 through 7 reporting
+`world=8 mode=rf_v3/mix`. A successful import or health check alone cannot
+verify the native operators.
 
 #### Measure end-to-end RTF
 
 Run this block on the Linux Docker host with the server idle. Set
-`CONTAINER` to the running container name. The container needs curl and
-FFmpeg. Each measurement includes `docker exec`, the synchronous request
-and writing the MP4 inside the container. RTF divides this elapsed time by
-the requested 15 seconds. Server-side inference time excludes some of that
-work.
+`CONTAINER` to the running container name. The container needs curl,
+ffmpeg and ffprobe. Each measurement includes `docker exec`, the synchronous
+request and writing the MP4 inside the container. RTF divides this elapsed
+time by the requested 15 seconds. Server-side inference time excludes some
+of that work. After timing, ffprobe prints each stream's duration and ffmpeg
+decodes both streams.
 
 ```bash
 export CONTAINER=vllm-omni-npu
@@ -315,6 +319,8 @@ export CONTAINER=vllm-omni-npu
     fi
   done
   for run in run1 run2 run3; do
+    docker exec "$CONTAINER" ffprobe -v error -show_entries stream=codec_type,duration \
+      -of csv=p=0 "$out/$run.mp4"
     docker exec "$CONTAINER" ffmpeg -v error -xerror -i "$out/$run.mp4" \
       -map 0:v:0 -map 0:a:0 -f null -
   done
@@ -331,11 +337,39 @@ takes strictly less than 15 seconds. Inspect motion, audio level and sync
 on representative prompts and seeds. Sparse attention and quantizing the
 fused weights can change both the picture and the sound.
 
+#### Four-step T2VA results
+
+The test host had two four-NPU UB domains connected over SYS. Both builds
+used vLLM-Omni `f9f402038c9e`, vLLM 0.35.0, PyTorch and torch-npu 2.13.0,
+CANN 9.3.0 and MindIE-SD 3.3.4. Each row includes three timed requests after
+two warm-ups. All measured outputs decoded with both audio and video.
+
+| Audio VAE | Run 1 (s) | Run 2 (s) | Run 3 (s) | Median RTF | Under 15 s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Upstream | 16.248 | 16.418 | 16.651 | 1.095 | 0/3 |
+| Upstream, repeat | 16.246 | 16.396 | 16.663 | 1.093 | 0/3 |
+| With #8813 | 13.350 | 13.603 | 13.870 | 0.907 | 3/3 |
+| With #8813, immediately repeated | 14.272 | 14.532 | 17.839 | 0.969 | 2/3 |
+| With #8813, after cooling and restarting | 13.337 | 13.669 | 13.737 | 0.911 | 3/3 |
+
+The launch command works with either decoder. To reproduce the optimized
+rows, apply the [full #8813 diff](https://github.com/vllm-project/vllm-omni/pull/8813/files)
+(all five commits through `e3911729c9e7`) to the tested revision before
+building. When resolving the import in
+`vae.py`, keep both existing imports from `.ops` and add the import from
+`.npu.audio_tconv`. Some development builds already include an earlier
+version. Check the startup log for `7 stage ConvTranspose1d + 127 UpSample1d`
+on each rank before applying the change again.
+
+In the first group for each build, median `MiniMaxH3Pipeline.audio_vae.decode_latent`
+in the `x-stage-durations` response header fell from 3.039 s to 0.120 s.
+The immediate repeat missed the target despite a median RTF below 1.
+Record starting temperatures and whether requests ran back to back.
+
 ### Ref2VA on a 950PR that reports ~86 GB HBM
 
-The sections above match a 128 GB part. On a 950PR whose `npu-smi` reports
-86016 MB, `--usp 4` does not shard the DiT: Ulysses shards the sequence, and
-each card holds a full copy of the weights. The Ref2VA DiT is about 62 GB in
+On a 950PR whose `npu-smi` reports 86016 MB, `--usp 4` shards the sequence
+and each card holds a full copy of the weights. The Ref2VA DiT is about 62 GB in
 bf16, and `vllm serve` with `--usp 4` and no quantization raises
 `torch.OutOfMemoryError` after about 79 GiB is already allocated. Tensor
 parallel 4 in bf16 uses about 15.5 GB per card. USP4 plus MXFP8 uses about
