@@ -236,7 +236,7 @@ Registration detaches any current slot occupant and finishes the stage owner's
 removal callback and binding cleanup before publishing the replacement. A
 watcher-observed disappearance marks that attached generation as retiring, so a
 replacement is not suppressed as a duplicate; duplicate registration of a live
-generation remains idempotent. Watcher unregistrations retain the observed
+or still-attaching generation remains idempotent. Watcher unregistrations retain the observed
 client identity, so a delayed event for the old worker cannot detach a
 same-address replacement or clean up its requests. A continuation that requires
 the lost history is rejected, including after a failed detachment is retried; an

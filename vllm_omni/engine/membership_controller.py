@@ -366,7 +366,6 @@ class MembershipController:
         if key is not None:
             self._retiring_remote_replicas.discard(key)
             self._attached_remote_replicas.discard(key)
-            self._attaching_remote_replicas.discard(key)
             self._observed_up_attached_addrs.discard((stage_id, input_addr))
         pool = self._pool_for_stage_id(stage_id)
         if pool is None:

@@ -451,7 +451,8 @@ async def test_register_detaches_slot_owner_before_delayed_watcher_unregister(mo
     replacement_address = old_address if reuse_address else "tcp://new"
     old = Client(old_address)
     replacement = Client(replacement_address)
-    clients = iter([old, replacement] if dynamic_old else [replacement])
+    duplicate_replacement = Client(replacement_address)
+    clients = iter([old, replacement, duplicate_replacement] if dynamic_old else [replacement])
     factory_calls = []
 
     def factory(_stage_id: int, _replica_id: int):
@@ -466,10 +467,18 @@ async def test_register_detaches_slot_owner_before_delayed_watcher_unregister(mo
     controller = _controller(monkeypatch, pool, hub, remote_replica_factory=factory)
     pool._lb = SimpleNamespace(select=lambda *_args, **_kwargs: 0)
     cleanup_calls = []
+    removal_calls = []
+    callback_started = asyncio.Event()
+    finish_callback = asyncio.Event()
 
     async def on_removed(stage_id: int, replica_id: int) -> None:
         assert (stage_id, replica_id) == (0, 0)
-        assert pool._session_bindings == {"old-session": 0}
+        removal_calls.append((stage_id, replica_id))
+        if len(removal_calls) == 1:
+            assert pool._session_bindings == {"old-session": 0}
+        if dynamic_old and len(removal_calls) == 1:
+            callback_started.set()
+            await finish_callback.wait()
 
     async def cleanup(request_ids: list[str]) -> None:
         cleanup_calls.append(list(request_ids))
@@ -512,10 +521,20 @@ async def test_register_detaches_slot_owner_before_delayed_watcher_unregister(mo
 
     try:
         await controller.handle_register(0, 0)
+        if dynamic_old:
+            await asyncio.wait_for(callback_started.wait(), timeout=1)
+            await controller.handle_register(0, 0)
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert factory_calls == [old, replacement]
+            finish_callback.set()
         await controller.drain_tasks(timeout=1)
         assert pool.clients[0] is replacement
         assert factory_calls == ([old, replacement] if dynamic_old else [replacement])
+        assert len(removal_calls) == 1
     finally:
+        finish_callback.set()
+        await controller.drain_tasks(timeout=1)
         current[:] = [_replica(0, replacement_address)]
         await delayed_unregisters[0]
 
@@ -526,6 +545,7 @@ async def test_register_detaches_slot_owner_before_delayed_watcher_unregister(mo
     assert replacement.submissions == [("reset", 0, True)]
     assert old.shutdown_calls == 1
     assert replacement.shutdown_calls == 0
+    assert duplicate_replacement.shutdown_calls == 0
     assert pool.clients[0] is replacement
     assert pool.is_session_stale("old-session") is True
     assert cleanup_calls == [["initial"]]
