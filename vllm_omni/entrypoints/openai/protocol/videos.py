@@ -185,6 +185,8 @@ class VideoGenerationRequest(BaseModel):
         description="Video dimensions in WIDTHxHEIGHT format (e.g., '1280x720')",
     )
 
+    output_size: SizeStr | None = Field(default=None, description="Delivery size for source-video refinement.")
+
     image_reference: ImageReference | list[ImageReference] | None = Field(
         default=None,
         description=(
