@@ -340,7 +340,6 @@ def test_adoption_replaces_a_policy_already_resolved_by_the_guard():
     from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload_strategy
 
     config = _offload_config()
-    # The constructor's mutual-exclusion guard resolves first.
     assert resolve_offload_strategy(config) is OffloadStrategy.NONE
 
     MiniMaxH3Pipeline._adopt_file_backed_offload(config)

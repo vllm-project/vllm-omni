@@ -100,26 +100,23 @@ def test_text_encoder_streams_from_disk() -> None:
             local_rank=0,
             distributed_init_method=f"tcp://127.0.0.1:{PORT}",
         )
-        initialize_model_parallel(
-            tensor_parallel_size=1,
-            pipeline_parallel_size=1,
-            data_parallel_size=1,
-            sequence_parallel_size=1,
-            ulysses_degree=1,
-            ring_degree=1,
-        )
-        loader = DiffusersPipelineLoader(LoadConfig(), od_config=od_config)
-        pipeline = loader.load_model(load_device="cpu", device=device)
-        record_path = os.environ.get(RECORD_ENV)
+        backend = None
         try:
+            initialize_model_parallel(
+                tensor_parallel_size=1,
+                pipeline_parallel_size=1,
+                data_parallel_size=1,
+                sequence_parallel_size=1,
+                ulysses_degree=1,
+                ring_degree=1,
+            )
+            loader = DiffusersPipelineLoader(LoadConfig(), od_config=od_config)
+            pipeline = loader.load_model(load_device="cpu", device=device)
+            record_path = os.environ.get(RECORD_ENV)
             if record_path:
                 _record_reference(pipeline, device, record_path)
                 return
 
-            # Sample anonymous RSS from before backend setup through the
-            # forward: RssAnon ignores the reclaimable mmap file pages the
-            # streaming path is supposed to touch, so only the staging ring
-            # and transport buffers count towards the delta.
             import threading
             import time
 
@@ -145,8 +142,6 @@ def test_text_encoder_streams_from_disk() -> None:
                 assert isinstance(qkv, FusedTensorBinding)
                 assert len(qkv.checkpoint_keys) == 3
 
-                # The VAE is not part of the acceptance; release every reference to it
-                # so the staging ring has room on a 19 GiB machine.
                 pipeline.video_vae = None
                 pipeline.audio_vae = None
                 pipeline.vae = None
@@ -167,25 +162,24 @@ def test_text_encoder_streams_from_disk() -> None:
                 assert tuple(hidden.shape) == (ids.numel(), 5120)
                 assert hidden.dtype is torch.bfloat16
                 assert torch.isfinite(hidden).all()
-                # Bounded staging: setup plus forward must not materialize the
-                # 48 GiB encoder in anonymous host memory.
                 host_delta = max(samples) - samples[0]
                 assert host_delta < 4.0, f"encoder setup and forward grew anonymous host RSS by {host_delta:.2f} GiB"
 
-                # The golden comparison pins the fused source mapping: equal shapes and
-                # finite states still pass if K/V slices are swapped, but the ordinary
-                # loader's hidden states for these token IDs do not.
                 reference_path = os.environ.get(REFERENCE_ENV)
                 if reference_path:
-                    expected = torch.load(reference_path, map_location=device, weights_only=True)
-                    assert torch.equal(hidden, expected), (
-                        "streamed encoder states diverge from the ordinary-loader reference"
-                    )
+                    _assert_matches_reference(hidden, reference_path)
             finally:
                 stop.set()
                 sampler.join()
         finally:
+            if backend is not None:
+                backend.shutdown()
             destroy_distributed_env()
+
+
+def _assert_matches_reference(hidden: torch.Tensor, reference_path: str) -> None:
+    expected = torch.load(reference_path, map_location=hidden.device, weights_only=True)
+    assert torch.equal(hidden, expected), "streamed encoder states diverge from the ordinary-loader reference"
 
 
 def _record_reference(pipeline, device: torch.device, path: str) -> None:
@@ -215,8 +209,6 @@ def _record_reference(pipeline, device: torch.device, path: str) -> None:
 
 
 def _current_rss_anon_gib() -> float:
-    # RssAnon is the smaps_rollup field on modern kernels; older rollups
-    # (WSL) report the same value as Anonymous.
     with open("/proc/self/smaps_rollup", encoding="utf-8") as handle:
         for line in handle:
             if line.startswith("RssAnon:") or line.startswith("Anonymous:"):

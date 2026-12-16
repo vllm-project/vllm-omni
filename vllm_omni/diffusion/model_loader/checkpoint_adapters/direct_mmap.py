@@ -166,9 +166,6 @@ def get_direct_mmap_adapter(pipeline: nn.Module) -> DirectMmapAdapter | None:
     if any(isinstance(module, Magi2PreviewTransformer) for module in pipeline.modules()):
         return _Magi2DirectMmapAdapter()
 
-    # A pipeline may host only the text encoder (component-isolated encoding).
-    # The adapter owns both the DiT and encoder runtime layouts, so select it
-    # from either component instead of requiring a DiT.
     from vllm_omni.diffusion.models.minimax_h3.encoder import (
         MiniMaxH3Qwen3VLEncoder,
     )

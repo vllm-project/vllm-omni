@@ -892,9 +892,6 @@ class MiniMaxH3Pipeline(
         encoder_component_types={"text_encoder": TEXT_ENCODER_COMPONENT},
         encoder_block_attrs={"text_encoder": ("vision.blocks", "text_model.layers")},
         on_demand_component_paths=frozenset({"text_encoder", "video_vae", "audio_vae"}),
-        # The encoder runs one forward per prompt and reads each block once, so
-        # it may stream from its checkpoint file instead of pinning 48-62GB of
-        # BF16 weights in host RAM.
         one_shot_component_paths=frozenset({TEXT_ENCODER_COMPONENT}),
         component_backing={TEXT_ENCODER_COMPONENT: BackingKind.CHECKPOINT_MMAP},
     )
@@ -1371,9 +1368,6 @@ class MiniMaxH3Pipeline(
                 "set text_encoder=false or enable vae_encoder"
             )
         if file_backed:
-            # The switch is the user-facing contract; route it through the
-            # shared offload chain instead of a model-private transport. The
-            # mutual-exclusion checks above ran against the user's own policy.
             self._adopt_file_backed_offload(
                 od_config,
                 load_transformer=od_config.model_loaded.get("transformer", True),
@@ -1386,9 +1380,6 @@ class MiniMaxH3Pipeline(
         component_backing = dict(self._offload_plan.component_backing)
         on_demand_component_paths = set(self._offload_plan.on_demand_component_paths)
         if not self.load_text_encoder:
-            # The declaration must not outlive the component it describes: a
-            # later reader would otherwise treat a component this pipeline never
-            # loads as one-shot and disk-backed.
             encoder_block_attrs.pop("text_encoder", None)
             one_shot_component_paths.discard(TEXT_ENCODER_COMPONENT)
             component_backing.pop(TEXT_ENCODER_COMPONENT, None)
@@ -1900,8 +1891,6 @@ class MiniMaxH3Pipeline(
         if load_transformer:
             layer_options[DIT_COMPONENT] = {"resident_layers": 1}
         else:
-            # A single rank makes AllGather a no-op; it only selects the
-            # distributed backend so the encoder still joins the plan.
             layer_options[TEXT_ENCODER_COMPONENT] = {"weight_transfer": "allgather"}
         return {"mode": "layer", "components": components, "layer_options": layer_options}
 
@@ -1918,9 +1907,6 @@ class MiniMaxH3Pipeline(
             load_transformer=load_transformer,
             load_text_encoder=load_text_encoder,
         )
-        # ``resolve_offload`` caches on the owning config, and the constructor
-        # resolved the user's own (empty) policy before this point: drop that
-        # result rather than leaving the adopted selection stale.
         getattr(od_config, "__dict__", {}).pop("_resolved_diffusion_offload", None)
         resolved = resolve_offload(od_config)
         if resolved.strategy is not OffloadStrategy.DISTRIBUTED_LAYER_WISE:
@@ -2425,9 +2411,6 @@ class MiniMaxH3Pipeline(
         if getattr(self, "_file_backed_vae_factories", None) is not None and isinstance(
             component, (MiniMaxH3VideoVAE, MiniMaxH3AudioVAE, _VideoVAEPartProxy)
         ):
-            # Per-stage VAEs are built on the host and staged by their own
-            # residency stagers around each codec phase, so the shared offload
-            # policy does not describe them.
             return True
         if od_config.diffusion_offload_config is None:
             # The compatibility topology stages every component it can.

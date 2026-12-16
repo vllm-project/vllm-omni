@@ -3731,7 +3731,6 @@ class TestDistributedComponentSelection:
         """
 
         class Pipeline(_GenericDistributedEncoderPipeline):
-            # The H3 pipeline declares this; the resolver turns it into backing.
             _offload_plan = replace(
                 _GenericDistributedEncoderPipeline._offload_plan,
                 component_backing={"text_encoder": BackingKind.CHECKPOINT_MMAP},
@@ -3767,7 +3766,6 @@ class TestDistributedComponentSelection:
 
         backend.enable(pipeline)
 
-        # The AllGather DiT is packed, so the checkpoint mappings are gone.
         assert not hasattr(backend, "_mmap_file_cache")
         encoder_groups = [group for group in backend._all_hook_groups if all(hook.rank_local_mmap for hook in group)]
         assert len(encoder_groups) == 1
@@ -3777,6 +3775,60 @@ class TestDistributedComponentSelection:
         for index in range(2):
             name = f"text_encoder.encoder.block.{index}.weight"
             assert torch.equal(pipeline.text_encoder.encoder.block[index].weight, expected[name]), name
+
+    def test_failed_rank_local_mmap_enable_does_not_restore_encoder_weights(
+        self, tmp_path, patched_offload_runtime, monkeypatch
+    ):
+        class Pipeline(_GenericDistributedEncoderPipeline):
+            _offload_plan = replace(
+                _GenericDistributedEncoderPipeline._offload_plan,
+                component_backing={"text_encoder": BackingKind.CHECKPOINT_MMAP},
+            )
+
+        pipeline = Pipeline()
+        pipeline.transformer = _SingleBlockModel(num_blocks=2)
+        expected = {}
+        for name, parameter in pipeline.named_parameters():
+            parameter.data.copy_(torch.arange(parameter.numel(), dtype=torch.float32).view_as(parameter) + 1)
+            expected[name] = parameter.detach().clone()
+        checkpoint_file = tmp_path / "model.safetensors"
+        save_file(expected, str(checkpoint_file))
+
+        backend = DistributedLayerwiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                pin_cpu_memory=False,
+                dp_size=2,
+                components=frozenset({"dit", "text_encoder"}),
+                dlo_transfers={"dit": "allgather", "text_encoder": "rank-local"},
+            ),
+            torch.device("cpu"),
+            host_weight_plan=HostWeightPlan(
+                backing_kind="checkpoint_mmap",
+                bindings={
+                    name: TensorBinding(checkpoint_key=name, file_path=str(checkpoint_file)) for name in expected
+                },
+                planned_source_prefixes=frozenset({"transformer.", "text_encoder."}),
+            ),
+        )
+        backend.dp_group = object()
+        restore = Mock()
+        monkeypatch.setattr(DistributedLayerwiseOffloadHook, "restore_next_block_to_cpu", restore)
+        monkeypatch.setattr(
+            backend,
+            "_allocate_shared_cpu_staging_buffers",
+            Mock(side_effect=RuntimeError("injected staging failure")),
+        )
+
+        with pytest.raises(RuntimeError, match="injected staging failure"):
+            backend.enable(pipeline)
+
+        restore.assert_not_called()
+        assert not backend.enabled
+        assert not backend._all_hook_groups
+        assert backend._poisoned_reason is not None
+        with pytest.raises(RuntimeError, match="recreate the backend"):
+            backend.enable(pipeline)
 
     def test_submodule_backend_streams_a_planned_encoder_including_vision_blocks(
         self, tmp_path, patched_offload_runtime
@@ -3830,8 +3882,6 @@ class TestDistributedComponentSelection:
         ]
         name_by_block = {id(block): name for block, name in zip(blocks, names, strict=True)}
         assert len(encoder_hooks) == len(blocks) == 4
-        # The hook groups share two staging slots, so check each block right
-        # after its prefetch instead of staging all four at once.
         for index, hook in enumerate(encoder_hooks):
             name = name_by_block[id(hook.next_block)]
             hook.prefetch_layer(slot=index % 2, non_blocking=False)
@@ -3979,7 +4029,7 @@ class TestDistributedComponentSelection:
         with pytest.raises(RuntimeError, match="injected startup failure"):
             backend.enable(_DistributedComponentPipeline())
 
-        cleanup.assert_called_once_with(restore_allgather_weights=False)
+        cleanup.assert_called_once_with(restore_allgather_weights=False, restore_host_weights=True)
 
     def test_multirank_failure_restores_only_rank_local_hooks(self, patched_offload_runtime):
         backend = DistributedLayerwiseOffloadBackend(

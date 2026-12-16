@@ -997,8 +997,6 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     has_distilled_lora = lora_backend in (LoRABackend.DISTILL, "distill") and bool(
                         self.od_config.lora_path
                     )
-                    # Plan only the components the user selected: an encoder
-                    # must not require the DiT to be selected to join the plan.
                     encoder_uses_allgather = (
                         resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
                         and resolved_offload.uses_allgather(TEXT_ENCODER_COMPONENT)
@@ -1008,25 +1006,14 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                         plan,
                         selected=resolved_offload.offloads(TEXT_ENCODER_COMPONENT),
                         use_hsdp=use_hsdp,
-                        # The backend transports an AllGather component over
-                        # the effective data-parallel group, which falls back
-                        # to sequence parallel when DP is one. A rank-local
-                        # encoder uses no collective at all, so its group is 1.
                         dp_size=_encoder_transport_group_size(
                             data_parallel_size=data_parallel_size,
                             sequence_parallel_size=sequence_parallel_size,
                             uses_allgather=encoder_uses_allgather,
                         ),
                         uses_allgather=encoder_uses_allgather,
-                        # A DiT that still AllGathers over the effective group
-                        # (DP or SP) releases the mmap handles after loading, so
-                        # an encoder planned beside it would never be realized.
                         dit_mmap_ready=not dit_uses_allgather or dlo_group_size <= 1,
                     )
-                    # The mmap path bypasses quantization finalization, so an
-                    # online-quantized encoder must keep the ordinary loader.
-                    # Exclude it here rather than passing the flag globally:
-                    # the DiT plan is still valid and must survive.
                     quantized_encoders = [
                         name for name, module in encoder_mmap_modules if self._has_online_quant(module)
                     ]
@@ -1040,9 +1027,6 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                             (name, module) for name, module in encoder_mmap_modules if name not in quantized_encoders
                         )
                     if dit_mmap_modules or encoder_mmap_modules:
-                        # Scope the online-quantization preflight to the DiTs
-                        # actually being planned: an unselected DiT cannot
-                        # disqualify an otherwise eligible encoder.
                         plan_result = build_checkpoint_mmap_plan(
                             model,
                             dit_modules=dit_mmap_modules,
@@ -1063,12 +1047,6 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                         host_weight_plan, (*dit_mmap_modules, *encoder_mmap_modules)
                     )
                     if stranded:
-                        # A component preflight can drop one component while the
-                        # rest of the plan succeeds (for example an incompatible
-                        # encoder fusion). The dropped component was still built
-                        # on meta for the mmap path, so the ordinary loader would
-                        # copy into parameters without storage. Fail with the
-                        # planning reason instead.
                         raise RuntimeError(
                             "DLO checkpoint-mmap planning left meta tensors in component(s) "
                             f"{stranded} whose weight sources are outside the host-weight plan; "
@@ -1104,23 +1082,16 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                             sources=ordinary_sources,
                             planned_weights=host_weight_plan.bindings,
                         )
-                        quantized_ordinary = [
+                        ordinary_roots = [
                             name
                             for name in dict.fromkeys(source.prefix.rstrip(".") for source in ordinary_sources)
-                            if (module := getattr(model, name, None)) is not None and self._has_online_quant(module)
+                            if getattr(model, name, None) is not None
                         ]
-                        if quantized_ordinary:
-                            # The plan-active path skips quantization
-                            # finalization entirely, but an online-quantized
-                            # component outside the plan went through the
-                            # ordinary loader (an FP8 encoder the plan dropped,
-                            # or a quantized DiT beside a planned encoder) and
-                            # still needs its quant methods finalized. Scoped
-                            # to those components: a model-wide pass would also
-                            # drag the mmap-planned components onto the target
-                            # device.
+                        if ordinary_roots:
                             self._process_weights_after_loading(
-                                model, target_device, only_modules=frozenset(quantized_ordinary)
+                                model,
+                                post_load_device or target_device,
+                                only_modules=frozenset(ordinary_roots),
                             )
                     else:
                         skipped_pipeline_load = True
@@ -1132,11 +1103,6 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                         )
                         meta_tensors = [name for name, parameter in model.named_parameters() if parameter.is_meta]
                         if meta_tensors and not has_online_quantization(model):
-                            # The pipeline built these components on meta because
-                            # it expected the mmap plan to realize them. Ordinary
-                            # weight loaders copy into the target tensor, which a
-                            # meta tensor cannot accept, so fail with the planning
-                            # reason instead of surfacing a copy error mid-load.
                             raise RuntimeError(
                                 "DLO checkpoint-mmap planning failed after the model was built on meta, "
                                 "so the ordinary loader cannot materialize it "

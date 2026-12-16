@@ -1003,8 +1003,6 @@ def test_process_weights_scopes_to_the_requested_components(monkeypatch):
     encoder_quant.process_weights_after_loading.assert_called_once()
     encoder_layer_quant.process_weights_after_loading.assert_called_once()
     dit_quant.process_weights_after_loading.assert_not_called()
-    # The model-wide straggler sweep still runs; modules without layerwise
-    # reload state are skipped inside it.
     finalize.assert_called_once_with(model, model_config=None)
 
 
@@ -3753,8 +3751,6 @@ def test_encoder_incompatible_with_the_plan_keeps_the_dit_mmap_plan(tmp_path: Pa
     assert result.plan is not None
     assert result.plan.planned_source_prefixes == frozenset({"transformer."})
     assert set(result.plan.bindings) == {"transformer.weight"}
-    # The partial plan keeps the reason the encoder was dropped, so the loader's
-    # stranded-component error can name it instead of a generic message.
     assert result.fallback_reason is not None
     assert "text encoder" in result.fallback_reason
     assert "text_encoder" in result.fallback_reason
@@ -3989,14 +3985,16 @@ def test_online_quantized_encoder_keeps_the_dit_mmap_plan(monkeypatch, tmp_path:
     assert loader.load_model(load_device="cpu") is model
     assert planned_encoders == []
     assert loaded_sources == ["text_encoder."]
-    # The dropped encoder went through the ordinary loader, so the loader must
-    # finalize it — scoped to it, never as a model-wide pass.
     assert finalized_scopes == [frozenset({"text_encoder"})]
     plan = loader.take_host_weight_plan()
     assert plan is not None and plan.planned_source_prefixes == frozenset({"transformer."})
 
 
-def test_online_quantized_dit_outside_the_plan_finalizes(monkeypatch, tmp_path: Path):
+@pytest.mark.parametrize("uses_meta_device", [True, False])
+@pytest.mark.parametrize("post_load_device", [False, True])
+def test_quantized_dit_outside_the_plan_finalizes(
+    monkeypatch, tmp_path: Path, uses_meta_device: bool, post_load_device: bool
+):
     """The reverse mix: only the encoder streams, the quantized DiT must finalize."""
     import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
 
@@ -4005,7 +4003,11 @@ def test_online_quantized_dit_outside_the_plan_finalizes(monkeypatch, tmp_path: 
         parallel_config=SimpleNamespace(
             data_parallel_size=1, sequence_parallel_size=1, use_hsdp=False, tensor_parallel_size=1
         ),
-        quantization_config=None,
+        quantization_config=(
+            SimpleNamespace(is_checkpoint_quantized=True, is_checkpoint_fp8_serialized=True)
+            if post_load_device
+            else None
+        ),
         diffusion_attention_schedule=None,
         diffusion_offload_config={
             "mode": "layer",
@@ -4026,7 +4028,7 @@ def test_online_quantized_dit_outside_the_plan_finalizes(monkeypatch, tmp_path: 
         def __init__(self):
             super().__init__()
             self.transformer = nn.Linear(2, 2, bias=False)
-            self.transformer.quant_method = SimpleNamespace(uses_meta_device=True)
+            self.transformer.quant_method = SimpleNamespace(uses_meta_device=uses_meta_device)
             self.text_encoder = nn.Linear(2, 2, bias=False)
             self.weights_sources = (
                 DiffusersPipelineLoader.ComponentSource(
@@ -4055,19 +4057,17 @@ def test_online_quantized_dit_outside_the_plan_finalizes(monkeypatch, tmp_path: 
     loader.load_weights = lambda _model, sources=(), **_: loaded_sources.extend(  # type: ignore[method-assign]
         source.prefix for source in sources
     )
-    finalized_scopes: list[frozenset[str]] = []
-    loader._process_weights_after_loading = lambda _model, _device, **kwargs: finalized_scopes.append(  # type: ignore[method-assign]
-        kwargs.get("only_modules", frozenset())
+    finalized: list[tuple[frozenset[str], torch.device]] = []
+    loader._process_weights_after_loading = lambda _model, device, **kwargs: finalized.append(  # type: ignore[method-assign]
+        (kwargs.get("only_modules", frozenset()), device)
     )
     loader._apply_skip_softmax_calibration = lambda _model: None  # type: ignore[method-assign]
     monkeypatch.setattr(loader_mod, "build_checkpoint_mmap_plan", fake_plan)
 
-    assert loader.load_model(load_device="cpu") is model
-    # Only the encoder streams; the quantized DiT went through the ordinary
-    # loader, so the loader must finalize it — scoped to it, never as a
-    # model-wide pass.
+    device = torch.device("cuda") if post_load_device else None
+    assert loader.load_model(load_device="cpu", device=device) is model
     assert [name for name, _ in planned_encoders] == ["text_encoder"]
     assert loaded_sources == ["transformer."]
-    assert finalized_scopes == [frozenset({"transformer"})]
+    assert finalized == [(frozenset({"transformer"}), device if post_load_device else torch.device("cpu"))]
     plan = loader.take_host_weight_plan()
     assert plan is not None and plan.planned_source_prefixes == frozenset({"text_encoder."})

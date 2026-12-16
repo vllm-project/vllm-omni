@@ -2196,8 +2196,16 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         try:
             self._enable(pipeline)
         except BaseException:
+            restore_host_weights = not (
+                self._using_rank_local_mmap
+                or (self._resident_layer_group is not None and self._resident_layer_group.rank_local_mmap)
+                or any(hook.rank_local_mmap for group in self._all_hook_groups for hook in group)
+            )
             try:
-                self._disable(restore_allgather_weights=restore_allgather_weights)
+                self._disable(
+                    restore_allgather_weights=restore_allgather_weights,
+                    restore_host_weights=restore_host_weights,
+                )
             except BaseException:
                 logger.exception("DistributedLayerwiseOffloadBackend cleanup failed while handling an enable failure")
             raise
@@ -2439,10 +2447,6 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         unified_shard_buffers = self._allocate_shared_shard_buffers(allgather_hooks) if allgather_hooks else None
         unified_cpu_staging = None
         cpu_staging_events = None
-        # A resident group that owns rank-local mmap states needs the shared
-        # staging slots even when no streamed hook is rank-local: a fully
-        # resident DiT beside an AllGather encoder has no rank-local hook at
-        # all, yet its resident group still loads through those slots.
         needs_staging = bool(mmap_hooks) or (
             self._resident_layer_group is not None and self._resident_layer_group.rank_local_mmap
         )

@@ -530,6 +530,16 @@ def build_checkpoint_binding_plan(
                     f"{runtime_name!r} requires a custom weight_loader with no direct-mmap adapter"
                 )
             entries = model_to_ckpt[runtime_name]
+            fused_sources = policy.fused_sources if policy is not None else None
+            if fused_sources is not None:
+                ordered = _order_fused_entries(runtime_name, entries, fused_sources)
+                bindings[runtime_name] = FusedTensorBinding(
+                    checkpoint_keys=tuple(key for key, _ in ordered),
+                    file_paths=tuple(path for _, path in ordered),
+                    fuse=policy.fuse,
+                    expected_shapes=policy.expected_shapes,
+                )
+                continue
             if len(entries) == 1:
                 checkpoint_key, file_path = entries[0]
                 bindings[runtime_name] = TensorBinding(
@@ -538,18 +548,8 @@ def build_checkpoint_binding_plan(
                     transform=policy.transform if policy is not None else None,
                 )
                 continue
-            fused_sources = policy.fused_sources if policy is not None else None
-            if fused_sources is None:
-                raise _PlanIncompatibleError(
-                    f"multiple checkpoint entries map to runtime tensor {runtime_name!r}: "
-                    f"{entries[0]!r} and {entries[1]!r}"
-                )
-            ordered = _order_fused_entries(runtime_name, entries, fused_sources)
-            bindings[runtime_name] = FusedTensorBinding(
-                checkpoint_keys=tuple(key for key, _ in ordered),
-                file_paths=tuple(path for _, path in ordered),
-                fuse=policy.fuse,
-                expected_shapes=policy.expected_shapes,
+            raise _PlanIncompatibleError(
+                f"multiple checkpoint entries map to runtime tensor {runtime_name!r}: {entries[0]!r} and {entries[1]!r}"
             )
 
         _validate_source_metadata(required, bindings)
@@ -579,8 +579,6 @@ def build_checkpoint_binding_plan(
         )
         if dit_only.plan is None:
             return dit_only
-        # Carry the encoder reason on the partial plan: the loader uses it when
-        # a component built on meta has no source in the surviving plan.
         return HostWeightPlanResult(
             dit_only.plan,
             f"text encoder(s) {encoder_paths} cannot join the checkpoint-mmap plan: {exc}",

@@ -11,6 +11,7 @@ its own preflight agrees.
 """
 
 import pytest
+import torch
 from torch import nn
 
 from tests.helpers.mark import hardware_marks
@@ -121,7 +122,6 @@ def test_encoder_maps_checkpoint_names_onto_runtime_parameters() -> None:
             "text_model.layers.0.mlp.gate_up_proj.weight",
             1,
         ),
-        # Not part of the streamed set.
         "lm_head.weight": None,
         "model.language_model.norm.weight": None,
     }
@@ -141,3 +141,20 @@ def test_encoder_maps_qkv_slices_onto_one_runtime_tensor() -> None:
 
     assert {runtime_name for runtime_name, _ in mapped} == {"text_model.layers.3.self_attn.qkv_proj.weight"}
     assert [shard for _, shard in mapped] == ["q", "k", "v"]
+
+
+def test_reference_comparison_requires_identical_hidden_states(tmp_path) -> None:
+    from tests.diffusion.offloader.test_minimax_h3_encoder_disk_streaming_e2e import (
+        _assert_matches_reference,
+    )
+
+    hidden = torch.arange(12, dtype=torch.bfloat16).reshape(3, 4)
+    reference_path = tmp_path / "reference.pt"
+    torch.save(hidden.cpu(), reference_path)
+
+    _assert_matches_reference(hidden, str(reference_path))
+
+    changed = hidden.clone()
+    changed[1, 2] += 1
+    with pytest.raises(AssertionError, match="diverge"):
+        _assert_matches_reference(changed, str(reference_path))
