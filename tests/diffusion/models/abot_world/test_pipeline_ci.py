@@ -222,7 +222,6 @@ def test_encode_condition_images_offloads_wan_encoder_once_for_5_references(monk
     torch.testing.assert_close(first_frame, latent)
     assert ref_kwargs["ref_latents"].shape == (1, 5, 48, 1, 2, 2)
     assert ref_kwargs["ref_mask"].tolist() == [[1.0, 1.0, 1.0, 1.0, 1.0]]
-    # All 6 encodes share a single GPU transfer, a single CPU offload, and a single empty_cache() call.
     assert encoder.to.call_args_list == [call(pipeline.device), call("cpu")]
     assert empty_cache.call_count == 1
     assert encoder.encode.call_count == 6

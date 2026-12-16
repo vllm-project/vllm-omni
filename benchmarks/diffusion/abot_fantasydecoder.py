@@ -255,7 +255,6 @@ def run(args):
     device = torch.accelerator.current_accelerator(check_available=True)
     if device is None:
         raise RuntimeError("Decoder replay requires an accelerator.")
-    # Retain captured latent dtype on device so Wan denormalization matches pipeline_abot_world.
     chunks = z.to(device=device).split(arrivals, dim=2)
     report = {
         "dtype": args.dtype,

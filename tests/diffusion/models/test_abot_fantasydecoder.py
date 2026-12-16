@@ -220,13 +220,10 @@ def test_live_iris_arrivals_4_3_cadence(decoder):
     assert live_state.frames_decoded == 7 and live_state.chunks_decoded == 2
     live_video = torch.cat((out_first, out_second), dim=2)
 
-    # Immediate [4, 3] must be bit-identical to explicit [3, 1, 3] sequential groups.
     seq_state = decoder.new_decode_state("explicit-3-1-3")
     seq_video = torch.cat([decoder.decode_chunk(g, seq_state) for g in z.split((3, 1, 3), dim=2)], dim=2)
     torch.testing.assert_close(live_video, seq_video, rtol=0, atol=0)
 
-    # Compared against aligned [3, 3, 1], frames 0..8 match exactly while frames 9+ differ
-    # because noncausal attention within group 2 sees [L3] vs [L3, L4, L5].
     aligned_state = decoder.new_decode_state("aligned-3-3-1")
     aligned_video = torch.cat([decoder.decode_chunk(g, aligned_state) for g in z.split((3, 3, 1), dim=2)], dim=2)
     torch.testing.assert_close(live_video[:, :, :9], aligned_video[:, :, :9], rtol=0, atol=0)
@@ -240,7 +237,6 @@ def test_benchmark_resolve_arrivals():
     assert resolve_arrivals(7, group_size=3, aligned_groups=True) == [3, 3, 1]
     assert resolve_arrivals(7, group_size=3, arrivals=parse_arrivals("3,3,1")) == [3, 3, 1]
     assert internal_groups([4, 3], 3) == [3, 1, 3]
-    # Serving AR block size (3) is independent from checkpoint attention group_size (e.g. 1).
     assert resolve_arrivals(7, group_size=1) == [4, 3]
     assert internal_groups(resolve_arrivals(7, group_size=1), 1) == [1, 1, 1, 1, 1, 1, 1]
     assert resolve_arrivals(7, group_size=1, aligned_groups=True) == [1, 1, 1, 1, 1, 1, 1]
@@ -283,7 +279,6 @@ def test_benchmark_wan_preprocessing_retains_captured_dtype(monkeypatch, tmp_pat
     mean_vals = torch.randn(48, generator=gen, dtype=torch.float32).tolist()
     std_vals = (torch.rand(48, generator=gen, dtype=torch.float32) + 0.5).tolist()
 
-    # Exact formula from ABotWorldCausalPipeline._vae_latent_stats + _decode_realtime_chunk:
     mean_fp32 = torch.as_tensor(mean_vals, dtype=torch.float32).view(1, -1, 1, 1, 1)
     std_fp32 = torch.as_tensor(std_vals, dtype=torch.float32).view(1, -1, 1, 1, 1)
     expected_input = (z_fp32 * std_fp32 + mean_fp32).to(dtype=torch.bfloat16)
@@ -291,7 +286,6 @@ def test_benchmark_wan_preprocessing_retains_captured_dtype(monkeypatch, tmp_pat
     stats = make_wan_stats(mean_vals, std_vals, device=z_fp32.device, dtype=z_fp32.dtype)
     assert torch.equal(prepare_wan_chunk(z_fp32, stats, torch.bfloat16), expected_input)
 
-    # Verify load_decoder('wan') hands the exact same tensor to WanStreamingDecoder.decode_chunk.
     received: list[torch.Tensor] = []
 
     class FakeWanVAE:
@@ -335,7 +329,6 @@ def test_benchmark_wan_preprocessing_retains_captured_dtype(monkeypatch, tmp_pat
     assert received[0].dtype == torch.bfloat16
     assert torch.equal(received[0], expected_input)
 
-    # Casting to BF16 before multiply/add produces ULP drift on the same tensor.
     wrong_stats = make_wan_stats(mean_vals, std_vals, device=z_fp32.device, dtype=torch.bfloat16)
     assert wrong_stats is not None
     wrong_input = z_fp32.to(torch.bfloat16) * wrong_stats[1] + wrong_stats[0]
