@@ -53,6 +53,6 @@ platforms:
       - stage_id: 1
         compilation_config:
           cudagraph_mode: FULL_AND_PIECEWISE
-          cudagraph_capture_sizes: [1, 2, 4, 8, 16]
+          cudagraph_capture_sizes: [1, 2, 4, 8, 16, 32, 48, 64]
           prefill_cudagraph_capture_token_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64]
-          decode_cudagraph_capture_request_sizes: [1, 2, 4, 8, 16]
+          decode_cudagraph_capture_request_sizes: [1, 2, 4, 8, 16, 32, 48, 64]

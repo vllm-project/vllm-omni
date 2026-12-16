@@ -300,12 +300,16 @@ these longer non-streaming windows (#10090).
 
 ## Ascend streaming profile
 
-`qwen3_omni_moe_npu_optimized.yaml` targets BF16 SeedTTS streaming at
-concurrency 16 on Ascend 910B1. It inherits the three-device layout and
-`[1, 2, 4, 8, 16, 25]` codec ramp. It enables Thinker prefix caching and
-`FULL_AND_PIECEWISE` graphs for both Thinker and Talker. Extra captures
-increase startup work and memory usage. Recheck audio quality, first-packet
-latency and throughput for your own traffic.
+`qwen3_omni_moe_npu_optimized.yaml` targets BF16 streaming on three Ascend
+devices. It inherits the `[1, 2, 4, 8, 16, 25]` codec ramp and enables Thinker
+prefix caching and `FULL_AND_PIECEWISE` graphs for both Thinker and Talker.
+The Talker captures decode and MTP graphs for batches of
+`[1, 2, 4, 8, 16, 32, 48, 64]` requests. For example, a batch of 61 requests
+can replay the 64-request MTP graph, which includes the predictor computation.
+The predictor's standalone graphs still cover up to 16 rows.
+
+Extra captures increase startup work and memory usage. Recheck audio quality,
+first-packet latency and throughput for your own traffic.
 
 The NPU connector's `extra` settings control the speech stages.
 

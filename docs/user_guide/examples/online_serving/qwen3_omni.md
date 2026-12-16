@@ -71,8 +71,8 @@ The default two-GPU CUDA deployment sends four codec frames in its first packet 
 The NPU Thinker and Talker use an Ascend model state for attention metadata while retaining Omni request lifecycle and M-RoPE handling. Code2Wav uses Ascend input batches and forward context with the shared V2 chunk lifecycle. It runs without outer graph padding and copies audio to host synchronously before publishing each output. Code2Wav captures up to 32 exact-shape NPU graphs at startup for its streaming decode windows; other shapes run eagerly and nothing is captured while serving. Set `enforce_eager: true` on stage 2 to disable them.
 All AR and generation stages use Model Runner V2.
 
-For BF16 streaming on three Ascend 910B1 devices, try the optional
-[concurrency-16 profile](../../../design/qwen3_omni_streaming_performance.md#ascend-streaming-profile).
+For BF16 streaming on three Ascend devices, try the optional
+[Ascend streaming profile](../../../design/qwen3_omni_streaming_performance.md#ascend-streaming-profile).
 From the repository root, run
 
 ```bash
