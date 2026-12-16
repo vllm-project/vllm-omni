@@ -515,13 +515,18 @@ def sample_metric_key(metric: Mapping[str, object]) -> tuple[str, str] | None:
 def merge_metric_rows(
     existing: Sequence[Mapping[str, object]],
     incoming: Sequence[Mapping[str, object]],
+    *,
+    replaced_sessions: Sequence[Mapping[str, object]] = (),
 ) -> list[dict[str, object]]:
     """Replace existing rows that share an incoming ``(split, sample_id)``.
 
     Incoming rows without a key are appended. Existing rows without a key are
     kept because they cannot be matched.
     """
-    incoming_keys = {key for metric in incoming if (key := sample_metric_key(metric)) is not None}
+    # A rerun may be silent and have a session row but no replacement replies.
+    incoming_keys = {
+        key for rows in (incoming, replaced_sessions) for row in rows if (key := sample_metric_key(row)) is not None
+    }
     merged = [dict(metric) for metric in existing if (key := sample_metric_key(metric)) not in incoming_keys]
     merged.extend(dict(metric) for metric in incoming)
     return merged
@@ -566,6 +571,6 @@ def merge_duplex_metrics_report(
         field_name="duplex_session_metrics",
     )
     return build_duplex_metrics_report(
-        request_metrics=merge_metric_rows(previous_requests, request_metrics),
+        request_metrics=merge_metric_rows(previous_requests, request_metrics, replaced_sessions=session_metrics),
         session_metrics=merge_metric_rows(previous_sessions, session_metrics),
     )

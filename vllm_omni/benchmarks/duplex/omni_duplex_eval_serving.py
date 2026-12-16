@@ -236,6 +236,15 @@ def finalize_duplex_eval(samples: list[SampleRequest], outputs: list[RequestFunc
             )
             continue
         if not output.success:
+            # Keep coverage without publishing failed replies or their timings.
+            if "real_time_factor_coverage" in result.session_metrics:
+                session_metrics.append(
+                    {
+                        key: result.session_metrics[key]
+                        for key in ("split", "sample_id", "real_time_factor_coverage")
+                        if key in result.session_metrics
+                    }
+                )
             try:
                 write_failed_sample_diagnostics(result)
                 failed_diagnostics += 1
@@ -257,6 +266,10 @@ def finalize_duplex_eval(samples: list[SampleRequest], outputs: list[RequestFunc
             logger.exception(message)
     root = rows[0][0].response_root
     report = build_duplex_metrics_report(request_metrics=request_metrics, session_metrics=session_metrics)
+    if isinstance(coverage := report.get("real_time_factor_coverage"), dict):
+        # Include attempts that failed before a GenerateSampleResult was available.
+        coverage["sessions_attempted"] = len(rows)
+        coverage["sessions_successful"] = sum(output.success for _, output in rows)
     try:
         (root / "duplex_metrics.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     except OSError as exc:

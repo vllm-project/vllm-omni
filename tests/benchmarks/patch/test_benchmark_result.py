@@ -150,12 +150,15 @@ def test_last_audio_survives_benchmark_export(monkeypatch, tmp_path, backend, in
     assert cell["little_residual"] == pytest.approx(0)
 
 
-def test_qwen_rtf_coverage_survives_benchmark_export(monkeypatch):
+def test_qwen_rtf_coverage_survives_benchmark_export(monkeypatch, tmp_path):
+    from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import GenerateSampleResult
     from vllm_omni.benchmarks.duplex_session_metrics import collect_duplex_session_metrics
     from vllm_omni.clients.duplex import EventCollector
 
     async def request_func(request_func_input, **kwargs):
         scenario = request_func_input.prompt
+        if scenario == "timeout":
+            return patch.MixRequestFuncOutput(success=False, error="timeout")
         collector = EventCollector()
         collector.add({"type": "response.created", "response": {"id": scenario}}, received_at_s=10.0)
         packets = 0 if scenario == "silent" else 1 if scenario == "single" else 2
@@ -180,7 +183,7 @@ def test_qwen_rtf_coverage_survives_benchmark_export(monkeypatch):
             measure_real_time_factor=True,
             real_time_factor_success=scenario != "failed",
         )
-        return patch.MixRequestFuncOutput(
+        output = patch.MixRequestFuncOutput(
             success=scenario != "failed",
             error="disconnected" if scenario == "failed" else "",
             latency=2.0,
@@ -188,6 +191,12 @@ def test_qwen_rtf_coverage_survives_benchmark_export(monkeypatch):
             duplex_request_metrics=bundle.request_metrics,
             duplex_session_metrics=bundle.session_metrics,
         )
+        output.duplex_eval_result = GenerateSampleResult(
+            output=tmp_path / "split" / f"{scenario}.json",
+            request_metrics=bundle.request_metrics,
+            session_metrics=bundle.session_metrics,
+        )
+        return output
 
     monkeypatch.setitem(patch.ASYNC_REQUEST_FUNCS, "test-qwen-rtf", request_func)
     result = asyncio.run(
@@ -200,8 +209,8 @@ def test_qwen_rtf_coverage_survives_benchmark_export(monkeypatch):
             model_name="test-model",
             tokenizer=None,
             input_requests=[
-                SampleRequest(prompt=p, prompt_len=1, expected_output_len=1)
-                for p in ("normal", "single", "silent", "failed")
+                patch.OmniDuplexEvalSampleRequest(prompt=p, prompt_len=1, expected_output_len=1, response_root=tmp_path)
+                for p in ("normal", "single", "silent", "failed", "timeout")
             ],
             logprobs=None,
             request_rate=float("inf"),
@@ -224,7 +233,7 @@ def test_qwen_rtf_coverage_survives_benchmark_export(monkeypatch):
     assert saved["completed"] == 3
     assert saved["real_time_factor"] == {"count": 1, "p50": 0.5, "p90": 0.5, "p99": 0.5, "max": 0.5}
     assert saved["real_time_factor_coverage"] == {
-        "sessions_attempted": 4,
+        "sessions_attempted": 5,
         "sessions_successful": 3,
         "replies": 4,
         "zero_pcm": 1,
@@ -234,6 +243,10 @@ def test_qwen_rtf_coverage_survives_benchmark_export(monkeypatch):
         "interrupted": 0,
         "unfinished": 1,
     }
+    report = json.loads((tmp_path / "duplex_metrics.json").read_text())
+    assert report["real_time_factor_coverage"] == saved["real_time_factor_coverage"]
+    assert report["real_time_factor"] == saved["real_time_factor"]
+    assert not (tmp_path / "split" / "failed.json").exists()
 
 
 def test_benchmark_end_time_precedes_postprocessing(monkeypatch):
