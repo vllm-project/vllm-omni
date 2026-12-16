@@ -492,6 +492,8 @@ class MiniMaxH3ReferenceKVTier2State(_MiniMaxH3ReferenceKVBase):
         self, permutation: tuple[int, ...], compact: bool, padding: int = 0
     ) -> tuple[torch.Tensor, ...]:
         """Translate physical Ulysses rows to logical sparse-attention rows and back."""
+        if padding < 0:
+            raise ValueError(f"reference-KV padding must be non-negative, got {padding}")
         if self._permutation is None:
             self._permutation = permutation
         elif self._permutation is not permutation and self._permutation != permutation:

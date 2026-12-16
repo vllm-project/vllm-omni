@@ -452,6 +452,8 @@ def test_packet_cache_refresh_and_reuse(resident):
     order, kv_order, inverse = state.attention_row_orders((3, 0, 1, 2), True, padding=1)
     assert order.tolist() == [1, 0, 2] and kv_order.tolist() == [0, 1, 3, 2, 4]
     assert order[inverse].tolist() == [0, 1, 2]
+    with pytest.raises(ValueError, match="padding must be non-negative"):
+        state.attention_row_orders((3, 0, 1, 2), True, padding=-1)
     with pytest.raises(ValueError, match="permutation"):
         state.attention_row_orders((0, 1, 2, 3), True, padding=1)
     state.close()
