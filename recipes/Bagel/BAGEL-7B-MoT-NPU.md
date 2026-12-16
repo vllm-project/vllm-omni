@@ -159,15 +159,17 @@ have MAE 0.47/255 and a full-image correlation of 0.9999.
 
 ## Benchmarks (Atlas 800I A2, 1x 910B3)
 
-Generation-only timings (denoise loop), batch size 1; model load is ~27.5 GiB
-and ~16 s. Single-stage topology, BF16, verified on the 0.30.0 pins above.
-Timings are the denoise-loop wall time reported by the offline example; peak HBM
-is the maximum device memory reported by `npu-smi info` sampled during the run.
-The `—` entry (I2I peak HBM) was not measured. The runs can be reproduced with
-the commands and `--seed` above; raw logs and output PNGs are kept alongside the
-offline example outputs rather than committed to this docs PR.
+Offline generation wall time, batch size 1; model load is ~27.5 GiB and ~16 s.
+Single-stage topology, BF16, verified on the 0.30.0 pins above. The timing column
+is the examples' `Total generation time`, i.e. the wall time of the
+`omni.generate()` call **excluding** model load and PNG writing; it is not a
+denoise-only measurement. Peak HBM is the maximum device memory reported by
+`npu-smi info` sampled during the run; the `—` entry (I2I peak HBM) was not
+measured. Runs are reproducible with the commands and `--seed` above; sample
+outputs and raw run records are linked in the PR conversation rather than
+committed here.
 
-| Task | Resolution | Steps | Backend | Generation time | s/step | Peak HBM |
+| Task | Resolution | Steps | Backend | Offline gen. wall time | s/step | Peak HBM |
 | --- | --- | --- | --- | --- | --- | --- |
 | T2I | 512x512 | 4 | SDPA | 1.13 s | 0.28 | 30.1 GB |
 | T2I | 1024x1024 | 10 | SDPA | 9.32 s | 0.93 | 32.4 GB |
