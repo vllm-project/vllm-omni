@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Unit coverage for the shared eager VAE tile runner (RFC #10537 PR1)."""
+"""Unit coverage for the shared VAE tile runner: grouping and K batching (RFC #10537 PR1)."""
 
 from __future__ import annotations
 
@@ -44,8 +44,8 @@ def _tiles(count: int = 5, shape=(1, 2, 1, 4, 4), device="cpu", start=0) -> list
 def test_limits_reject_invalid_values():
     with pytest.raises(ValueError, match="positive"):
         VaeTileLimits(batch_size=0)
-    with pytest.raises(ValueError, match="streams=1"):
-        VaeTileLimits(streams=4)
+    with pytest.raises(ValueError, match="max_streams"):
+        VaeTileLimits(max_streams=0)
 
 
 @pytest.mark.core_model
@@ -111,7 +111,7 @@ def test_k_gt_1_requires_batching_safe():
 
 @pytest.mark.core_model
 @pytest.mark.cpu
-def test_duplicate_ids_reentry_and_invalidation():
+def test_duplicate_ids_reentry_invalidation_and_close():
     runner = _runner(batch_size=2)
     tasks = _tiles(2)
     with pytest.raises(ValueError, match="Duplicate"):
@@ -121,7 +121,11 @@ def test_duplicate_ids_reentry_and_invalidation():
             runner.run(tasks)
     assert len(runner.run(tasks)) == 2
     runner.invalidate("test")
-    with pytest.raises(RuntimeError, match="invalidated"):
+    assert runner.generation == 1
+    assert len(runner.run(tasks)) == 2
+    assert runner.last_run["fallback_reason"] == "unprepared"
+    runner.close()
+    with pytest.raises(RuntimeError, match="closed"):
         runner.run(tasks)
 
 
@@ -160,7 +164,7 @@ def test_run_completes_owned_copies_before_return(monkeypatch):
         return values
 
     monkeypatch.setattr(runner, "_unpack", unpack_and_record)
-    monkeypatch.setattr(runner, "_synchronize", lambda: events.append("sync"))
+    monkeypatch.setattr(runner.backend, "synchronize", lambda: events.append("sync"))
     with torch.inference_mode():
         outputs = runner.run(_tiles(3))
     assert events[-1] == "sync"
