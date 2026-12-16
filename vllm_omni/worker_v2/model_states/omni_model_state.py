@@ -126,6 +126,7 @@ class OmniModelState(DefaultModelState):
     preprocess_keeps_mm_inputs = False
     _supports_prefill_token_mask = False
     _forward_metadata_names: frozenset[str] | None = None
+    _preprocess_error: tuple[torch.Tensor, dict[str, str]] | None = None
 
     def get_request_lifecycle(self, scheduler_output: SchedulerOutput) -> RequestLifecycleUpdate | None:
         """Translate model-specific scheduling metadata without accessing the runner."""
@@ -284,13 +285,13 @@ class OmniModelState(DefaultModelState):
     ) -> StreamingAudioSnapshot | None:
         return self._mtp_state.prepare_audio_output(input_batch, req_states, outputs)
 
-    def get_request_errors(self) -> tuple[torch.Tensor, str] | None:
+    def get_request_errors(self) -> tuple[torch.Tensor, str | dict[str, str]] | None:
         """Optional owned per-row failure mask and reason for the current step.
 
         The runner copies the mask with its other outputs and only reads it
         after D2H completes. A failure terminates that request, not the batch.
         """
-        return getattr(self, "_preprocess_error", None)
+        return self._preprocess_error
 
     def on_requests_finished(self, req_ids: set[str]) -> None:
         self._mtp_state.finish_audio(req_ids)
@@ -969,9 +970,10 @@ class OmniModelState(DefaultModelState):
                 if self._preprocess_error is None:
                     self._preprocess_error = (
                         torch.zeros(input_batch.num_reqs, dtype=torch.bool, device=input_ids.device),
-                        "Model prefill could not restore accepted session context",
+                        {},
                     )
                 self._preprocess_error[0][i] = True
+                self._preprocess_error[1][input_batch.req_ids[i]] = str(error)
                 logger.error("Request %s failed during prefill: %s", input_batch.req_ids[i], error)
 
             # Write back in-place
