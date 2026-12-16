@@ -483,6 +483,17 @@ class LayerNorm(nn.Module):
             return output.to(x.dtype)
 
 
+@torch.library.custom_op("vllm_omni::stable_audio_3_rms_norm", mutates_args=())
+def _stable_audio_3_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """Keep the native reduction order when Inductor compiles a DiT block."""
+    return F.rms_norm(x, (x.shape[-1],), weight, eps).contiguous()
+
+
+@_stable_audio_3_rms_norm.register_fake
+def _stable_audio_3_rms_norm_fake(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    return torch.empty_like(x, memory_format=torch.contiguous_format)
+
+
 class RMSNorm(nn.Module):
     def __init__(self, dim, fix_scale=False, force_fp32=False, eps=1e-5):
         super().__init__()
@@ -497,6 +508,10 @@ class RMSNorm(nn.Module):
         self.force_fp32 = force_fp32
 
     def forward(self, x):
+        if torch.compiler.is_compiling() and x.is_cuda and not torch.is_grad_enabled():
+            inputs = x.float() if self.force_fp32 else x
+            weight = self.gamma.float() if self.force_fp32 else self.gamma
+            return _stable_audio_3_rms_norm(inputs, weight, self.eps).to(x.dtype)
         if not self.force_fp32:
             return F.rms_norm(x, x.shape[-1:], weight=self.gamma, eps=self.eps)
         else:
@@ -1470,6 +1485,8 @@ class ContinuousTransformer(nn.Module):
 
 
 class DiffusionTransformer(nn.Module):
+    inductor_compile_options: ClassVar[dict[str, bool]] = {"emulate_precision_casts": True}
+
     def __init__(
         self,
         io_channels=32,
