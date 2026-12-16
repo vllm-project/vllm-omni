@@ -1,13 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""Paged Whisper attention history for the colocated Ascend duplex path.
-
-One pool owns the page storage; a session borrows a slot of consecutive blocks
-and appends its encoder history through the attention kernel. Every fast-path
-entry point reports an incompatible cache as an exception so Stage 0 can fall
-back to the per-session encoder instead of corrupting another session's pages.
-"""
+"""Each duplex session owns a contiguous range of Whisper KV pages."""
 
 from itertools import accumulate
 from math import ceil
@@ -36,23 +30,17 @@ class PagedWhisperSession(StreamingAudioKVCache):
         self.slot = slot
         self.block_ids = block_ids
 
-    def to_dense_cache(self) -> StreamingAudioKVCache:
-        """Materialise the committed pages as a per-session dense cache."""
+    def to_legacy_cache(self):
+        """Copy only committed positions before the pool can reuse this slot."""
         pool = self.pool
         pool.bind_stream()
         dense = StreamingAudioKVCache(self.num_layers, self.embed_dim, self.num_heads, self.max_positions)
         if self.length:
-            dense.reserve(self.length, dtype=pool.storage.dtype, device=pool.storage.device)
-            for block, start in enumerate(range(0, self.length, BLOCK_SIZE)):
-                count = min(self.length - start, BLOCK_SIZE)
-                data = pool.storage[:, :, self.block_ids[block], :count].flatten(-2)
-                dense.commit(start, data)
+            pages = pool.storage[:, :, self.block_ids[0] : self.block_ids[-1] + 1]
+            dense.reserve(self.length, dtype=pages.dtype, device=pages.device)
+            dense.commit(0, pages.flatten(2, 3)[:, :, : self.length].flatten(-2))
             dense.length = self.length
-        return dense
-
-    def to_legacy_cache(self):
-        """The paged history as the ``EncoderDecoderCache`` the per-session path grows."""
-        return self.to_dense_cache().to_legacy_cache()
+        return dense.to_legacy_cache()
 
 
 class PagedWhisperHistory:
@@ -87,7 +75,6 @@ class PagedWhisperHistory:
             self._stream = stream
 
     def accepts(self, chunks) -> bool:
-        """Whether every chunk belongs to this pool (or starts a new session)."""
         return all(
             chunk.cache is None or isinstance(chunk.cache, PagedWhisperSession) and chunk.cache.pool is self
             for chunk in chunks
@@ -104,21 +91,14 @@ class PagedWhisperHistory:
         raise PagedWhisperPoolFullError(f"all {self.slots} paged Whisper slots are in use")
 
     def release(self, session) -> None:
-        """Free a session's slot at once, e.g. when its position table resets."""
         if isinstance(session, PagedWhisperSession) and self._live.get(session.slot) is session:
             self._live.pop(session.slot, None)
 
     def layer_storage(self, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """Key and value page tensors for one transformer layer."""
         return self._layers[layer]
 
     def prepare(self, rows):
-        """Build the page table and per-token slot map for one encoder pass.
-
-        A row this pool cannot serve raises ``ValueError``; the caller must
-        fall back to the dense encoder rather than let a stale cache write into
-        another session's blocks.
-        """
+        """Validate slot ownership before building the page table and append positions."""
         seen = set()
         for row in rows:
             cache = row.cache

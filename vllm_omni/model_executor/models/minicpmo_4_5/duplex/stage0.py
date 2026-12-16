@@ -2161,16 +2161,15 @@ class MiniCPMO45Stage0DuplexRuntime:
             return {"encoded_frames": encoded}
         frames = payload.get("video_frames")
         if isinstance(frames, list) and frames:
-            ready = self._take_early_vision_frames(self._vision_prefetch_key(duplex), tuple(frames))
+            encoded_frames = tuple(frames)
+            ready = self._take_early_vision_frames(self._vision_prefetch_key(duplex), encoded_frames)
             if ready is not None:
                 processed = ready.result()
                 if processed is not None:
                     return {"prepared_frames": processed}
-            cube = getattr(self, "_cube", None)
-            if cube is not None:
-                pinned = cube.stage_encoded(tuple(frames))
-                if pinned is not None:
-                    return {"prepared_frames": pinned}
+            pinned = self._stage_encoded_frames(encoded_frames)
+            if pinned is not None:
+                return {"prepared_frames": pinned}
         return {"video_frames": self._decode_video_frames_payload(payload)}
 
     @staticmethod
@@ -2246,12 +2245,15 @@ class MiniCPMO45Stage0DuplexRuntime:
             logger.debug("MiniCPM-o early CPU frame preprocessing failed", exc_info=True)
             return None
 
+    def _stage_encoded_frames(self, frames: tuple[object, ...]) -> list[Any] | None:
+        cube = getattr(self, "_cube", None)
+        return cube.stage_encoded(frames) if cube is not None else None
+
     def _prepare_vision_payload(self, frames: tuple[object, ...]) -> list[Any] | None:
         try:
-            if getattr(self, "_cube", None) is not None:
-                pinned = self._cube.stage_encoded(frames)
-                if pinned is not None:
-                    return pinned
+            pinned = self._stage_encoded_frames(frames)
+            if pinned is not None:
+                return pinned
             decoded = self._decode_video_frames_payload({"video_frames": list(frames)})
         except ValueError:
             return None

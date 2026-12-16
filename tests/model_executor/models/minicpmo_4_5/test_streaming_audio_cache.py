@@ -117,10 +117,11 @@ def test_paged_whisper_isolates_sessions_and_preserves_history_on_fallback():
     cache = first.to_legacy_cache().self_attention_cache
     assert cache.get_seq_length() == 130
     assert (cache.layers[0].keys[:, :, :128] == 1).all()
-    assert (cache.layers[0].values[:, :, 128:] == 2).all()
     assert pool.storage[:, :, second.block_ids[0]].count_nonzero() == 0
     pool.release(first)
     replacement = pool.new_session()
     assert replacement.slot == first.slot
+    pool.storage.zero_()
+    assert (cache.layers[0].values[:, :, 128:] == 2).all()
     with pytest.raises(ValueError, match="stale"):
         pool.prepare([SimpleNamespace(cache=first)])
