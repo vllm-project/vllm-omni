@@ -664,7 +664,7 @@ These `extra_params` control how the server turns decoded frames into MP4 bytes.
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `preencode_mp4` | boolean | false | Encode the MP4 on the worker while the VAE is still decoding, instead of after the full video is materialized |
-| `preencode_batch_frames` | positive integer | 17 (H3, Wan T2V/I2V); 1 (Wan S2V, Cosmos3-Nano-Sim-Bimanual) | Minimum accumulated frames per worker transfer/encoding batch; used only with `preencode_mp4=true` |
+| `preencode_batch_frames` | positive integer | 17 (H3, Wan T2V/I2V); 1 (Wan S2V) | Minimum accumulated frames per worker transfer/encoding batch; used only with `preencode_mp4=true` |
 | `video_codec_options` | object | null | Encoder options passed through to the H.264 encoder, such as `{"preset": "ultrafast", "threads": "0"}` |
 
 With `preencode_mp4` enabled, each committed VAE chunk leaves the accelerator and
@@ -709,10 +709,12 @@ frames the pre-encoded path no longer materializes.
 Support is per model: MiniMax-H3, Wan 2.2 (T2V, I2V, and S2V), and
 Cosmos3-Nano-Sim-Bimanual implement it, and other models ignore the flag and
 take the full-decode path. Cosmos3-Nano-Sim-Bimanual applies it only to fresh
-full-video requests with guardrails off. Its worker encodes with `fps` and
-`video_codec_options` from the sampling parameters, so with a stage default for
-either, or with `enable_device_postprocess`, the file can differ from the one
-without the flag.
+full-video requests with guardrails off. On such a request it transfers and
+encodes each decoded chunk separately and rejects `preencode_batch_frames`,
+also as a deployment default. Its worker encodes with `fps` and
+`video_codec_options` from the sampling parameters, so with a stage default
+for either, or with `enable_device_postprocess`, the file can differ from the
+one without the flag.
 
 ## Storage
 

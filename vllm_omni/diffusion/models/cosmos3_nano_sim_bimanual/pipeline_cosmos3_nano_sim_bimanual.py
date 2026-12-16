@@ -74,7 +74,7 @@ from vllm_omni.diffusion.models.cosmos3_nano_sim_bimanual.utils import (
 from vllm_omni.diffusion.models.progress_bar import _is_rank_zero
 from vllm_omni.diffusion.utils.chunked_video import ChunkedVideoMP4Session
 from vllm_omni.diffusion.utils.guardrail_utils import is_guardrails_enabled
-from vllm_omni.diffusion.utils.media_utils import normalize_preencode_batch_frames, normalize_video_codec_options
+from vllm_omni.diffusion.utils.media_utils import normalize_video_codec_options
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionRequestRejectedError
 from vllm_omni.experimental.ar_diffusion.tick_protocol import (
@@ -1268,8 +1268,11 @@ class Cosmos3NanoSimBimanualPipeline(Cosmos3OmniDiffusersPipeline):
                 raise ARDiffusionRequestRejectedError(
                     "Cosmos3-Nano-Sim-Bimanual preencode_mp4 cannot be combined with enable_frame_interpolation."
                 )
+            if "preencode_batch_frames" in extra:
+                raise ARDiffusionRequestRejectedError(
+                    "Cosmos3-Nano-Sim-Bimanual preencode_mp4 cannot be combined with preencode_batch_frames."
+                )
             try:
-                mp4_batch_frames = normalize_preencode_batch_frames(extra.get("preencode_batch_frames", 1))
                 mp4_codec_options = normalize_video_codec_options(
                     extra.get("video_codec_options", {"preset": "ultrafast", "threads": "0"})
                 )
@@ -1405,7 +1408,7 @@ class Cosmos3NanoSimBimanualPipeline(Cosmos3OmniDiffusersPipeline):
             mp4_session = self._mp4_session = ChunkedVideoMP4Session(
                 value_range=(0.0, 1.0),
                 fps=mp4_fps,
-                batch_frames=mp4_batch_frames,
+                batch_frames=1,
                 video_codec_options=mp4_codec_options,
             )
 
