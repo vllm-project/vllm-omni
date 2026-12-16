@@ -72,9 +72,9 @@ class VaeTileRunner:
     def __init__(
         self,
         *,
-        decoder_identity: str,
+        runner_id: str,
         device: torch.device | str,
-        decode_fn: Callable[[torch.Tensor], torch.Tensor],
+        execute_fn: Callable[[torch.Tensor], torch.Tensor],
         contract: VaeTileContract,
         limits: VaeTileLimits | None = None,
         batch_axis: int = 0,
@@ -92,9 +92,9 @@ class VaeTileRunner:
         if batch_axis != 0:
             raise ValueError("PR1 concatenation packing only supports batch_axis=0")
 
-        self.decoder_identity = decoder_identity
+        self.runner_id = runner_id
         self.device = torch.device(device)
-        self.decode_fn = decode_fn
+        self.execute_fn = execute_fn
         self.contract = contract
         self.limits = limits or VaeTileLimits()
         self.batch_axis = batch_axis
@@ -161,15 +161,15 @@ class VaeTileRunner:
         for start in range(0, len(group), k):
             yield self._pack(group[start : start + k])
 
-    def _decode_batch(self, packed: _PackedBatch) -> torch.Tensor:
+    def _execute_batch(self, packed: _PackedBatch) -> torch.Tensor:
         if self.contract.autocast_dtype is None or self.device.type == "cpu":
-            output = self.decode_fn(packed.tensor)
+            output = self.execute_fn(packed.tensor)
         else:
             device_type = self.device.type
             with torch.autocast(device_type, dtype=self.contract.autocast_dtype, cache_enabled=False):
-                output = self.decode_fn(packed.tensor)
+                output = self.execute_fn(packed.tensor)
         if not isinstance(output, torch.Tensor):
-            raise TypeError("decode_fn must return a torch.Tensor")
+            raise TypeError("execute_fn must return a torch.Tensor")
         return output
 
     def _synchronize(self) -> None:
@@ -197,7 +197,7 @@ class VaeTileRunner:
                 for group in self._group_tasks(tasks).values():
                     for packed in self._batches_for_group(group):
                         with torch.inference_mode():
-                            raw = self._decode_batch(packed)
+                            raw = self._execute_batch(packed)
                         with torch.inference_mode(False):
                             values = self._unpack(raw, packed)
                         if len(values) != len(packed.tasks):

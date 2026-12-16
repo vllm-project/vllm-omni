@@ -25,11 +25,11 @@ def _contract(**kwargs) -> VaeTileContract:
     return VaeTileContract(**values)
 
 
-def _runner(*, batch_size: int = 1, device: str = "cpu", decode_fn=None, **contract_kwargs) -> VaeTileRunner:
+def _runner(*, batch_size: int = 1, device: str = "cpu", execute_fn=None, **contract_kwargs) -> VaeTileRunner:
     return VaeTileRunner(
-        decoder_identity="unit-test",
+        runner_id="unit-test",
         device=torch.device(device),
-        decode_fn=decode_fn or (lambda x: x * 2 + 1),
+        execute_fn=execute_fn or (lambda x: x * 2 + 1),
         contract=_contract(**contract_kwargs),
         limits=VaeTileLimits(batch_size=batch_size),
     )
@@ -72,7 +72,7 @@ def test_pack_only_on_dispatch(monkeypatch):
         events.append(("decode", len(x)))
         return x
 
-    runner = _runner(batch_size=2, decode_fn=decode)
+    runner = _runner(batch_size=2, execute_fn=decode)
     pack = runner._pack
 
     def track(tasks):
@@ -89,11 +89,11 @@ def test_pack_only_on_dispatch(monkeypatch):
 def test_full_and_tail_batches_preserve_order_and_extents():
     seen: list[tuple[int, ...]] = []
 
-    def decode_fn(x: torch.Tensor) -> torch.Tensor:
+    def execute_fn(x: torch.Tensor) -> torch.Tensor:
         seen.append(tuple(x.shape))
         return x * 3
 
-    runner = _runner(batch_size=4, decode_fn=decode_fn)
+    runner = _runner(batch_size=4, execute_fn=execute_fn)
     tasks = _tiles(10)
     outputs = runner.run(tasks)
     assert seen == [(4, 2, 1, 4, 4), (4, 2, 1, 4, 4), (2, 2, 1, 4, 4)]
@@ -110,11 +110,11 @@ def test_full_and_tail_batches_preserve_order_and_extents():
 def test_mixed_shapes_group_independently():
     seen: list[tuple[int, ...]] = []
 
-    def decode_fn(x: torch.Tensor) -> torch.Tensor:
+    def execute_fn(x: torch.Tensor) -> torch.Tensor:
         seen.append(tuple(x.shape))
         return x + 1
 
-    runner = _runner(batch_size=4, decode_fn=decode_fn)
+    runner = _runner(batch_size=4, execute_fn=execute_fn)
     tasks = _tiles(3, shape=(1, 2, 1, 4, 4)) + _tiles(2, shape=(1, 2, 1, 3, 5), start=100)
     outputs = dict(runner.run(tasks))
     assert seen == [(3, 2, 1, 4, 4), (2, 2, 1, 3, 5)]
