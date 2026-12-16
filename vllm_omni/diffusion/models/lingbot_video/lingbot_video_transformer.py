@@ -673,13 +673,24 @@ class LingBotVideoBlock(nn.Module):
         parallel_config=None,
     ):
         expected_tokens = x.shape[0] * x.shape[1]
-        if temb6.ndim != 2 or temb6.shape[0] != expected_tokens:
+        expected_width = 6 * x.shape[-1]
+        if temb6.ndim == 3:
+            if temb6.shape != (x.shape[0], 1, expected_width):
+                raise ValueError(
+                    "LingBotVideoBlock expects temb6 of shape (B*S, 6D) or (B, 1, 6D); "
+                    f"got {tuple(temb6.shape)} for hidden states {tuple(x.shape)}."
+                )
+        elif temb6.ndim != 2 or temb6.shape != (expected_tokens, expected_width):
             raise ValueError(
-                "LingBotVideoBlock expects token-level temb6 with shape "
-                f"(B*S, 6D); got {tuple(temb6.shape)} for hidden states {tuple(x.shape)}."
+                "LingBotVideoBlock expects temb6 of shape (B*S, 6D) or (B, 1, 6D); "
+                f"got {tuple(temb6.shape)} for hidden states {tuple(x.shape)}."
             )
         # AdaLN modulation and normalization stay in fp32 for the sensitive path.
-        mod = temb6.view(x.shape[0], x.shape[1], -1) + self.scale_shift_table.unsqueeze(0)
+        mod = (
+            temb6 + self.scale_shift_table.unsqueeze(0)
+            if temb6.ndim == 3
+            else temb6.view(x.shape[0], x.shape[1], -1) + self.scale_shift_table.unsqueeze(0)
+        )
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mod.chunk(6, dim=-1)
         gate_msa, gate_mlp = gate_msa.tanh(), gate_mlp.tanh()
         scale_msa, scale_mlp = 1.0 + scale_msa, 1.0 + scale_mlp
@@ -952,7 +963,10 @@ class LingBotVideoTransformer3DModel(ModelMixin, ConfigMixin):
         timestep_for_embed = timestep.float()
         timestep_proj = self.time_proj(timestep_for_embed)
         t_emb = self.time_embedder(timestep_proj)  # (B, D)
-        if packed_batch:
+        row_broadcast = not packed_batch and padding_size == 0
+        if row_broadcast:
+            temb6 = self.time_modulation(t_emb).unsqueeze(1)
+        elif packed_batch:
             temb_input = torch.cat(
                 [t_emb[i : i + 1].unsqueeze(1).expand(1, n_video + text_lens_list[i], -1) for i in range(B)],
                 dim=1,
@@ -978,7 +992,8 @@ class LingBotVideoTransformer3DModel(ModelMixin, ConfigMixin):
             temb6 = self.time_modulation(temb_input.reshape(B * joint_seq_len, -1))
             temb6 = temb6.reshape(B, joint_seq_len, -1)  # (B, S, 6D)
 
-        temb6 = temb6.reshape(temb6.shape[0] * temb6.shape[1], -1)
+        if not row_broadcast:
+            temb6 = temb6.reshape(temb6.shape[0] * temb6.shape[1], -1)
 
         for block in self.blocks:
             joint = block(
@@ -990,8 +1005,12 @@ class LingBotVideoTransformer3DModel(ModelMixin, ConfigMixin):
                 packed_indices=packed_indices,
                 parallel_config=parallel_config,
             )
-        final_mod = self.norm_out_modulation(temb_input.reshape(joint.shape[0] * joint.shape[1], -1))
-        shift, scale = final_mod.reshape(joint.shape[0], joint.shape[1], -1).chunk(2, dim=-1)
+        if row_broadcast:
+            final_mod = self.norm_out_modulation(t_emb).unsqueeze(1)
+        else:
+            final_mod = self.norm_out_modulation(temb_input.reshape(joint.shape[0] * joint.shape[1], -1))
+            final_mod = final_mod.reshape(joint.shape[0], joint.shape[1], -1)
+        shift, scale = final_mod.chunk(2, dim=-1)
         final_hidden = self.norm_out(joint) * (1.0 + scale) + shift
         projected = self.proj_out(final_hidden.to(self.proj_out.weight.dtype))
         if packed_cp:
