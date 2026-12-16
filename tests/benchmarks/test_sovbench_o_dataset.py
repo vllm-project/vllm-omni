@@ -16,6 +16,7 @@ import pytest
 
 from vllm_omni.benchmarks.data_modules.sovbench_o_dataset import (
     SOVBENCH_O_JSONL_PINNED_URL,
+    SOVBenchODataset,
     SOVBenchOFrameCountOverreportedError,
     SOVBenchOMediaResolver,
     SOVBenchOSampleRequest,
@@ -82,10 +83,12 @@ class _FakeMedia:
 
     def __init__(self) -> None:
         self.requested: list[tuple[str, ...]] = []
+        self.max_frames_seen: list[int | None] = []
 
-    def prefix_frame_image_parts(self, clip_paths: Any) -> list[dict[str, Any]]:
+    def prefix_frame_image_parts(self, clip_paths: Any, *, max_frames: int | None = None) -> list[dict[str, Any]]:
         clips = tuple(clip_paths)
         self.requested.append(clips)
+        self.max_frames_seen.append(max_frames)
         return [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AA=="}} for _ in clips]
 
     def audio_part(self, clip_relpath: str) -> dict[str, Any] | None:
@@ -473,6 +476,99 @@ def test_partially_overreported_frame_count_rebuilds_plan(tmp_path, monkeypatch)
     monkeypatch.setattr(SOVBenchOMediaResolver, "_count_real_frames", _no_count)
     resolver2 = SOVBenchOMediaResolver(media_root)
     assert len(resolver2.prefix_frame_image_parts([clip])) == 10
+
+
+def test_max_frames_thins_plan_before_decode(tmp_path, monkeypatch):
+    """--sovbench-max-frames caps the sampling plan before decode (P3 review).
+
+    A 4 s clip at a 10-FPS decode rate on the 1-FPS grid yields 4 frames
+    (local indices 0/10/20/30). With max_frames=2 only the two kept grid
+    points (indices 0 and 20) are ever requested from the decoder, and the
+    emitted parts carry exactly those frames.
+    """
+    import base64 as _base64
+
+    daily = "vllm_omni.benchmarks.data_modules.daily_omni_dataset"
+    media_root = tmp_path / "benchvideos"
+    (media_root / "s0").mkdir(parents=True)
+    (media_root / "s0" / "s0_0.00_4.00.mp4").write_bytes(b"fake")
+    clip = "benchvideos/s0/s0_0.00_4.00.mp4"
+
+    decoded: list[int] = []
+
+    def fake_validated(path, wanted):
+        decoded.extend(wanted)
+        return {index: f"img{index}" for index in wanted}
+
+    def fake_jpeg(image, quality=85):
+        return (f"jpeg:{image}").encode()
+
+    monkeypatch.setattr(daily + "._probe_video_frames_and_fps", lambda path: (40, 10.0))
+    monkeypatch.setattr(
+        SOVBenchOMediaResolver,
+        "_decode_indices_validated",
+        staticmethod(fake_validated),
+    )
+    monkeypatch.setattr(daily + "._pil_to_jpeg_bytes", fake_jpeg)
+
+    resolver = SOVBenchOMediaResolver(media_root)
+    parts = resolver.prefix_frame_image_parts([clip], max_frames=2)
+    assert len(parts) == 2
+    # Uniform thinning of the 4-point grid keeps indices 0 and 2, i.e. local
+    # frames 0 and 20, and nothing else reaches the decoder.
+    assert decoded == [0, 20]
+    assert _base64.b64decode(parts[0]["image_url"]["url"].split(",", 1)[1]) == b"jpeg:img0"
+    assert _base64.b64decode(parts[1]["image_url"]["url"].split(",", 1)[1]) == b"jpeg:img20"
+
+    # Control: without the cap the full grid is decoded as before. A separate
+    # media root keeps the capped run's persisted frames from satisfying the
+    # control's decode calls from the disk cache.
+    decoded.clear()
+    media_root2 = tmp_path / "benchvideos_control"
+    (media_root2 / "s0").mkdir(parents=True)
+    (media_root2 / "s0" / "s0_0.00_4.00.mp4").write_bytes(b"fake")
+    resolver2 = SOVBenchOMediaResolver(media_root2)
+    assert len(resolver2.prefix_frame_image_parts([clip])) == 4
+    assert decoded == [0, 10, 20, 30]
+
+
+def test_build_sovbench_o_turn_messages_passes_max_frames_to_media() -> None:
+    """The turn builder forwards the cap so it applies at plan time, not afterwards."""
+    media = _FakeMedia()
+    session = _parse_session(_session_item(), session_id=0)
+    assert session is not None
+    build_sovbench_o_turn_messages(
+        session,
+        0,
+        [],
+        reference_mode="sample_level_multi_turn",
+        media=media,
+        max_frames=3,
+    )
+    assert media.max_frames_seen == [3]
+
+
+def test_invalid_video_dir_raises_instead_of_hub_fallback(tmp_path, monkeypatch):
+    """An explicit but unusable --sovbench-video-dir fails fast (P3 review)."""
+    import json
+
+    module = "vllm_omni.benchmarks.data_modules.sovbench_o_dataset"
+    jsonl = tmp_path / "streamov_bench.jsonl"
+    jsonl.write_text(json.dumps(_session_item()) + "\n", encoding="utf-8")
+    bad_dir = tmp_path / "typo_dir"
+    bad_dir.mkdir()
+
+    def no_hub(*args, **kwargs):
+        raise AssertionError("must not fall back to the ~3 GB Hub download")
+
+    monkeypatch.setattr(module + ".ensure_sovbench_o_videos_dir", no_hub)
+    with pytest.raises(FileNotFoundError, match=r"--sovbench-video-dir"):
+        SOVBenchODataset(jsonl_path=str(jsonl), media_dir=str(bad_dir))
+
+    # Control: a directory actually containing benchvideos still resolves.
+    (tmp_path / "benchvideos").mkdir()
+    dataset = SOVBenchODataset(jsonl_path=str(jsonl), media_dir=str(tmp_path))
+    assert dataset.media.media_root == tmp_path / "benchvideos"
 
 
 def test_session_request_aggregates_per_turn_prompt_len(monkeypatch):

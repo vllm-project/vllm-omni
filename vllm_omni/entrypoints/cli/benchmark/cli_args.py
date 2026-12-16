@@ -844,15 +844,16 @@ def add_sovbench_o_cli_args(parser: argparse.ArgumentParser) -> None:
         "--sovbench-fps",
         type=float,
         default=1.0,
-        help="Frames per second sampled per clip (default 1.0, the documented reference setting).",
+        help="Frame rate of the session-relative sampling grid over the whole concatenated "
+        "clip prefix, not per clip (default 1.0, the documented reference setting).",
     )
     group.add_argument(
         "--sovbench-max-frames",
         type=int,
         default=None,
-        help="Cap the accumulated image parts per turn, uniformly subsampling beyond the cap. "
-        "Keeps very long sessions servable at the cost of replay fidelity; leave unset for the "
-        "faithful full-context protocol.",
+        help="Cap the session-relative frame grid per turn, uniformly subsampling the sampling "
+        "plan before decoding. Keeps very long sessions servable at the cost of replay "
+        "fidelity; leave unset for the faithful full-context protocol.",
     )
     group.add_argument(
         "--sovbench-save-eval-items",

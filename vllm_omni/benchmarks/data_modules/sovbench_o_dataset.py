@@ -377,13 +377,17 @@ def sovbench_o_history_text(
     return "\n\n".join(history_lines)
 
 
-def _subsample_parts(parts: list[dict[str, Any]], max_frames: int) -> list[dict[str, Any]]:
-    """Uniformly thin the image parts down to ``max_frames``, preserving order."""
-    if max_frames <= 0 or len(parts) <= max_frames:
-        return parts
-    step = len(parts) / max_frames
-    picked = {min(len(parts) - 1, int(i * step)) for i in range(max_frames)}
-    return [part for idx, part in enumerate(parts) if idx in picked]
+def _subsample_plan(plan: list[tuple[int, int]], max_frames: int) -> list[tuple[int, int]]:
+    """Uniformly thin the frame plan down to ``max_frames``, preserving order.
+
+    Applied to the sampling plan (before decode), so the cap bounds the decode
+    work and the retained memo, not just the request payload.
+    """
+    if max_frames <= 0 or len(plan) <= max_frames:
+        return plan
+    step = len(plan) / max_frames
+    picked = {min(len(plan) - 1, int(i * step)) for i in range(max_frames)}
+    return [item for idx, item in enumerate(plan) if idx in picked]
 
 
 def build_sovbench_o_turn_messages(
@@ -420,22 +424,12 @@ def build_sovbench_o_turn_messages(
     frame_parts: list[dict[str, Any]] = []
     audio_parts: dict[str, dict[str, Any]] = {}
     if media is not None and turn.clip_paths:
-        frame_parts = media.prefix_frame_image_parts(turn.clip_paths)
+        frame_parts = media.prefix_frame_image_parts(turn.clip_paths, max_frames=max_frames)
         if use_audio:
             for clip_relpath in turn.clip_paths:
                 audio_part = media.audio_part(clip_relpath)
                 if audio_part is not None:
                     audio_parts[clip_relpath] = audio_part
-        if max_frames is not None and len(frame_parts) > max_frames:
-            logger.warning(
-                "SOVBench-O session %d turn %d: %d frames exceed --sovbench-max-frames=%d; "
-                "uniformly subsampling (the run is no longer a faithful full-context replay)",
-                session.session_id,
-                turn.session_turn_id,
-                len(frame_parts),
-                max_frames,
-            )
-            frame_parts = _subsample_parts(frame_parts, max_frames)
         content.extend(frame_parts)
         content.extend(audio_parts[clip] for clip in turn.clip_paths if clip in audio_parts)
     content.insert(
@@ -584,11 +578,18 @@ class SOVBenchOMediaResolver:
             rel = rel[len(prefix) :]
         return (self.media_root / rel).resolve()
 
-    def prefix_frame_image_parts(self, clip_paths: Sequence[str]) -> list[dict[str, Any]]:
-        """Image parts for the session-relative grid over the whole revealed prefix."""
+    def prefix_frame_image_parts(
+        self, clip_paths: Sequence[str], *, max_frames: int | None = None
+    ) -> list[dict[str, Any]]:
+        """Image parts for the session-relative grid over the whole revealed prefix.
+
+        ``max_frames`` thins the sampling plan *before* decoding, so the cap
+        bounds the decode work and the retained frame memo, not only the
+        request payload.
+        """
         probes = [self._probe_clip(clip_relpath) for clip_relpath in clip_paths]
         try:
-            plan, per_clip = self._collect_plan_frames(probes, clip_paths)
+            plan, per_clip = self._collect_plan_frames(probes, clip_paths, max_frames=max_frames)
         except SOVBenchOFrameCountOverreportedError:
             # A container over-reports its frame count (fully or partially), so
             # a grid point maps beyond the decodable range. Count the real
@@ -596,7 +597,7 @@ class SOVBenchOMediaResolver:
             # turn's plan from the truth instead of emitting a too-long grid
             # with stand-in frames.
             self._correct_probes_with_real_counts(probes, clip_paths)
-            plan, per_clip = self._collect_plan_frames(probes, clip_paths)
+            plan, per_clip = self._collect_plan_frames(probes, clip_paths, max_frames=max_frames)
 
         parts = []
         for clip_idx, local_idx in plan:
@@ -610,9 +611,22 @@ class SOVBenchOMediaResolver:
         return parts
 
     def _collect_plan_frames(
-        self, probes: list[tuple[int, float]], clip_paths: Sequence[str]
+        self,
+        probes: list[tuple[int, float]],
+        clip_paths: Sequence[str],
+        *,
+        max_frames: int | None = None,
     ) -> tuple[list[tuple[int, int]], dict[int, dict[int, bytes]]]:
         plan = sovbench_o_prefix_frame_plan(probes, self.fps)
+        if max_frames and len(plan) > max_frames:
+            logger.warning(
+                "SOVBench-O prefix frame grid of %d frames exceeds --sovbench-max-frames=%d; "
+                "uniformly subsampling the sampling plan before decode (the run is no longer "
+                "a faithful full-context replay)",
+                len(plan),
+                max_frames,
+            )
+            plan = _subsample_plan(plan, max_frames)
         needed: dict[int, list[int]] = {}
         for clip_idx, local_idx in plan:
             if local_idx not in needed.setdefault(clip_idx, []):
@@ -953,6 +967,14 @@ class SOVBenchODataset(BenchmarkDataset):
             nested = self._media_dir_arg / SOVBENCH_O_MEDIA_DIRNAME
             if nested.is_dir():
                 return nested
+            # An explicit but unusable value must fail fast instead of
+            # silently falling through to a ~3 GB Hub download.
+            raise FileNotFoundError(
+                f"--sovbench-video-dir was set to '{self._media_dir_arg}', which is neither a "
+                f"'{SOVBENCH_O_MEDIA_DIRNAME}' directory nor a parent of one. Point the flag at "
+                "the extracted benchvideos directory (the parent of the per-session clip "
+                "folders) or unset it to fall back to the JSONL sibling / Hub download."
+            )
         sibling = jsonl_path.parent / SOVBENCH_O_MEDIA_DIRNAME
         if sibling.is_dir():
             return sibling
