@@ -3,6 +3,7 @@
 """Client-side round trip of the MiniMax H3 standalone encoder output."""
 
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -228,7 +229,7 @@ def test_standalone_encoder_publication_path_matches_client_contract(monkeypatch
     app = FastAPI()
     app.include_router(api_server.router)
     app.state.run_serving = ServingRun(omni)
-    body = {"stage_input": {"prompt": "A quiet lake at sunrise."}}
+    body: dict[str, Any] = {"stage_input": {"prompt": "A quiet lake at sunrise."}}
     if overrides is not None:
         body["sampling_params"] = [{"extra_args": extra_args, **overrides}]
     with TestClient(app) as client:
