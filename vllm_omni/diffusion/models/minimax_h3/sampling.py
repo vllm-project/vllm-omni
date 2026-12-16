@@ -29,6 +29,11 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _hyperflow_endpoints(times: torch.Tensor, sigma: float, next_sigma: float) -> torch.Tensor:
+    current = times.new_tensor(1.0 - sigma)
+    return torch.where(torch.isclose(times, current, atol=1e-6, rtol=0), 1.0 - next_sigma, times)
+
+
 def _assign_rows(rows: torch.Tensor, index: torch.Tensor, values: torch.Tensor) -> None:
     """``rows[mask] = values`` through the mask's precomputed row ``index``, which needs no host sync.
 
@@ -98,6 +103,8 @@ class MiniMaxH3Model:
     def prepare(self, evaluation: ModelEvaluation):
         rows = self.rows_for(evaluation.latents)
         times = tuple(1.0 - sigma for sigma in evaluation.sigmas)
+        if isinstance(getattr(self.transformer, "hyperflow_gate", None), float):
+            times = (times[0], 1.0)
         cond = tuple(max(t, anchor) for t, anchor in zip(times, self.cond_timesteps, strict=True))
         prepared = []
         for row, mask, edit, t, c, sigma in zip(
@@ -156,6 +163,8 @@ class MiniMaxH3ModelBatch:
         if pdd:
             # PDD heads take one request-local step index per forward.
             return logger.debug, "MiniMax H3 PDD heads execute requests separately with request-local step indices."
+        if any(isinstance(getattr(m.transformer, "hyperflow_gate", None), float) for m in models):
+            return logger.debug, "H3 HyperFlow executes each request with its own endpoint profile."
         if len({id(m.transformer) for m in models}) > 1:
             return logger.warning_once, "MiniMax H3 step batch contains requests for different task-specific DiTs."
         if any("reference_kv_state" in m.branch.static_kwargs for m in models):
@@ -257,6 +266,13 @@ class MiniMaxH3ModelBatch:
             reference_kv_state = kwargs.get("reference_kv_state")
             if reference_kv_state is not None:
                 reference_kv_state.begin_step(evaluations[0].state.step_index, sigma=float(evaluations[0].sigmas[0]))
+            if isinstance(getattr(transformer, "hyperflow_gate", None), float):
+                evaluation = evaluations[0]
+                kwargs["endpoint_timesteps"] = _hyperflow_endpoints(
+                    kwargs["unique_timesteps"],
+                    evaluation.sigmas[0],
+                    evaluation.state.sigmas[0][evaluation.state.step_index + 1],
+                )
             video, audio = models[0].transformer(**kwargs)
             if scheduled:
                 record_attention_schedule_step(*(model.attention_schedule_trace for model in models))
