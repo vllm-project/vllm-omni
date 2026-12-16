@@ -39,15 +39,69 @@ def validate_input_sample_rate_hz(sample_rate_hz: object) -> int:
     return rate
 
 
+def _use_polyphase(source_rate: int, target_rate: int) -> bool:
+    reduced_factor = max(source_rate, target_rate) // math.gcd(source_rate, target_rate)
+    return reduced_factor <= StreamingAudioResampler.max_polyphase_factor
+
+
+class _LinearResampler:
+    """Bounded interpolation for PCM16 output ratios too large for the FIR."""
+
+    def __init__(self, source_rate: int, target_rate: int) -> None:
+        self.source_rate = source_rate
+        self.target_rate = target_rate
+        self._phase = 0
+        self._last = 0.0
+
+    def process(self, samples: np.ndarray, *, final: bool) -> np.ndarray:
+        # Measure positions in 1/target_rate of an input sample. Keep the last
+        # sample until its right neighbor arrives, or hold it at end of stream.
+        length = samples.size * self.target_rate
+        stop = length if final else length - self.target_rate
+        positions = np.arange(self._phase, stop, self.source_rate, dtype=np.int64)
+        self._phase += positions.size * self.source_rate - length
+        values = np.concatenate(([self._last], samples))
+        self._last = values[-1]
+        return np.interp(positions, np.arange(-1, samples.size) * self.target_rate, values)
+
+
+def _process_pcm16(raw: bytes, resampler: StreamingAudioResampler | _LinearResampler, *, final: bool) -> bytes:
+    samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) * np.float32(1.0 / 32768.0)
+    output = resampler.process(samples, final=final)
+    return np.clip(np.rint(output * 32768.0), -32768, 32767).astype("<i2").tobytes()
+
+
+class PCM16OutputStream:
+    """Retain filter history and fractional phase across one response's audio deltas."""
+
+    def __init__(self) -> None:
+        self.resampler: StreamingAudioResampler | _LinearResampler | None = None
+
+    def process(self, raw: bytes, source_rate: int, target_rate: int, *, final: bool) -> bytes:
+        resampler = self.resampler
+        if resampler is None:
+            if _use_polyphase(source_rate, target_rate):
+                resampler = StreamingAudioResampler(source_rate, target_rate)
+            else:
+                resampler = _LinearResampler(source_rate, target_rate)
+        self.resampler = None if final else resampler
+        return _process_pcm16(raw, resampler, final=final)
+
+    def flush(self) -> str:
+        resampler, self.resampler = self.resampler, None
+        if resampler is None:
+            return ""
+        tail = _process_pcm16(b"", resampler, final=True)
+        return base64.b64encode(tail).decode("ascii")
+
+
 def resample_pcm16_mono(raw: bytes, *, source_rate_hz: int, target_rate_hz: int) -> bytes:
     if source_rate_hz <= 0 or target_rate_hz <= 0 or source_rate_hz == target_rate_hz:
         return raw
-    samples = np.frombuffer(raw, dtype="<i2")
-    rate_gcd = math.gcd(source_rate_hz, target_rate_hz)
-    reduced_factor = max(source_rate_hz // rate_gcd, target_rate_hz // rate_gcd)
-    if reduced_factor > StreamingAudioResampler.max_polyphase_factor:
+    if not _use_polyphase(source_rate_hz, target_rate_hz):
         # The FIR size scales with the reduced ratio. Keep unusual client
         # rates bounded while common audio rates use the high-quality path.
+        samples = np.frombuffer(raw, dtype="<i2")
         if samples.size <= 1:
             return raw
         target_size = max(1, int(round(samples.size * target_rate_hz / source_rate_hz)))
@@ -55,10 +109,7 @@ def resample_pcm16_mono(raw: bytes, *, source_rate_hz: int, target_rate_hz: int)
         target_x = np.linspace(0.0, 1.0, num=target_size, endpoint=True)
         resampled = np.interp(target_x, source_x, samples)
         return np.clip(resampled, -32_768, 32_767).astype("<i2").tobytes()
-    resampler = StreamingAudioResampler(source_rate_hz, target_rate_hz)
-    normalized = samples.astype(np.float32) * np.float32(1.0 / 32768.0)
-    resampled = resampler.process(normalized, final=True)
-    return np.clip(np.rint(resampled * 32768.0), -32768, 32767).astype("<i2").tobytes()
+    return _process_pcm16(raw, StreamingAudioResampler(source_rate_hz, target_rate_hz), final=True)
 
 
 def decode_g711_ulaw(raw: bytes) -> bytes:
@@ -230,6 +281,8 @@ def convert_output_audio(
     target_fmt: str,
     source_sample_rate_hz: int | None = None,
     target_sample_rate_hz: int | None = None,
+    pcm16_stream: PCM16OutputStream | None = None,
+    final: bool = False,
 ) -> tuple[str, str, int | None]:
     target = target_fmt.lower()
     source = source_fmt.lower()
@@ -256,7 +309,10 @@ def convert_output_audio(
     elif not source_is_pcm16 or len(raw) % 2:
         return audio, source_fmt, source_sample_rate_hz
     target_rate = target_sample_rate_hz or G711_RATE_HZ
-    if source_sample_rate_hz is not None:
+    if resample_pcm16 and source_sample_rate_hz is not None:
+        stream = pcm16_stream or PCM16OutputStream()
+        raw = stream.process(raw, source_sample_rate_hz, target_rate, final=pcm16_stream is None or final)
+    elif source_sample_rate_hz is not None:
         raw = resample_pcm16_mono(raw, source_rate_hz=source_sample_rate_hz, target_rate_hz=target_rate)
     if target == "g711_ulaw":
         raw = encode_g711_ulaw(raw)

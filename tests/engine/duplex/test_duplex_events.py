@@ -55,6 +55,7 @@ from vllm_omni.engine.duplex.realtime_events import (
     resolve_truncate_item,
     retrieve_item_events,
 )
+from vllm_omni.protocol.duplex import resample_pcm16_mono
 from vllm_omni.protocol.realtime.session import RealtimeInputDefaults
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -279,6 +280,18 @@ def _types(events: list[DuplexEvent]) -> list[str]:
     return [event.type for event in events]
 
 
+def _pcm16_delta(response_id: str, raw: bytes, *, end_of_turn: bool = False) -> dict[str, object]:
+    return {
+        "type": "response.output_audio.delta",
+        "response_id": response_id,
+        "format": "pcm16",
+        "sample_rate_hz": 24_000,
+        "audio": base64.b64encode(raw).decode(),
+        "end_of_turn": end_of_turn,
+    }
+
+
+@pytest.mark.parametrize("end_of_turn", [False, True])
 @pytest.mark.parametrize(
     "session_payload",
     [
@@ -286,24 +299,79 @@ def _types(events: list[DuplexEvent]) -> list[str]:
         pytest.param(SessionConfig(output_audio=AudioFormat("pcm16", 16_000)).to_session_payload(model="m"), id="sdk"),
     ],
 )
-def test_pcm16_applies_session_output_rate_to_each_delta(session_payload):
+def test_pcm16_applies_session_output_rate_to_each_delta(session_payload, end_of_turn):
     state = RealtimeProjectionState(session_id="s")
     state.apply_session_defaults(session_payload)
     project_internal_event(state, {"type": "response.created", "response_id": "r"})
     samples = np.rint(12_000 * np.sin(2 * np.pi * 440 * np.arange(2400) / 24_000)).astype("<i2")
-    event = {"type": "response.output_audio.delta", "response_id": "r", "format": "pcm16", "sample_rate_hz": 24_000}
-    offset = 0
-    for chunk in np.split(samples, [1000]):
-        events = project_internal_event(state, {**event, "audio": base64.b64encode(chunk.tobytes()).decode()})
-        [delta] = [e for e in events if isinstance(e, AudioDelta)]
-        assert delta.sample_rate_hz == 16_000
-        actual = np.frombuffer(base64.b64decode(delta.delta), dtype="<i2")
-        assert len(actual) == (len(chunk) * 16_000 + 23_999) // 24_000
-        t = offset / 24_000 + np.arange(len(actual)) / 16_000
-        np.testing.assert_allclose(actual[32:-32], 12_000 * np.sin(2 * np.pi * 440 * t[32:-32]), atol=100)
-        offset += len(chunk)
-    done = project_internal_event(state, {"type": "response.done", "response_id": "r"})
-    assert not any(isinstance(e, AudioDelta) for e in done)
+    first, last = np.split(samples, [1000])
+    events = project_internal_event(state, _pcm16_delta("r", first.tobytes()))
+    assert any(isinstance(e, AudioDelta) for e in events)
+    events.extend(project_internal_event(state, _pcm16_delta("r", last.tobytes(), end_of_turn=end_of_turn)))
+    events.extend(project_internal_event(state, {"type": "response.done", "response_id": "r"}))
+    types = _types(events)
+    assert types.count("response.output_audio.done") == 1
+    done = types.index("response.output_audio.done")
+    actual = bytearray()
+    for index, event in enumerate(events):
+        if isinstance(event, AudioDelta):
+            assert index < done
+            assert isinstance(events[index + 1], TranscriptDelta)
+            assert (event.format, event.sample_rate_hz) == ("pcm16", 16_000)
+            chunk = event.audio
+            assert chunk
+            actual.extend(chunk)
+    assert len(actual) == 1600 * 2
+    assert actual == resample_pcm16_mono(samples.tobytes(), source_rate_hz=24_000, target_rate_hz=16_000)
+
+
+@pytest.mark.parametrize("abort", [{"type": "audio.cancelled"}, {"type": "response.done", "status": "failed"}])
+def test_pcm16_short_streams_flush_independently_and_discard_aborted_audio(abort):
+    state = RealtimeProjectionState(session_id="s")
+    state.apply_session_defaults({"audio": {"output": {"sample_rate_hz": 16_000}}})
+    raw = b"\x00\x10" * 6
+    for response_id, chunk in (("old", bytes(len(raw))), ("new", raw)):
+        project_internal_event(state, {"type": "response.created", "response_id": response_id})
+        events = project_internal_event(state, _pcm16_delta(response_id, chunk))
+        assert not any(isinstance(e, AudioDelta) for e in events)
+    cancelled = project_internal_event(state, {**abort, "response_id": "old"})
+    assert not any(isinstance(e, AudioDelta) for e in cancelled)
+    completed = project_internal_event(state, _pcm16_delta("new", b"", end_of_turn=True))
+    [delta] = [e for e in completed if isinstance(e, AudioDelta)]
+    assert delta.response_id == "new"
+    assert delta.audio == resample_pcm16_mono(raw, source_rate_hz=24_000, target_rate_hz=16_000)
+    types = _types(completed)
+    assert types.index("response.output_audio.delta") < types.index("response.output_audio.done")
+
+
+def test_pcm16_flushes_at_the_previous_rate_before_switching_to_g711():
+    state = RealtimeProjectionState(session_id="s")
+    state.apply_session_defaults({"audio": {"output": {"sample_rate_hz": 16_000}}})
+    project_internal_event(state, {"type": "response.created", "response_id": "r"})
+    raw = b"\x00\x10" * 6
+    project_internal_event(state, _pcm16_delta("r", raw))
+    state.apply_session_defaults({"output_audio_format": "g711_ulaw"})
+    events = project_internal_event(state, _pcm16_delta("r", bytes(480), end_of_turn=True))
+    pcm, ulaw = [e for e in events if isinstance(e, AudioDelta)]
+    assert (pcm.format, pcm.sample_rate_hz) == ("pcm16", 16_000)
+    assert pcm.audio == resample_pcm16_mono(raw, source_rate_hz=24_000, target_rate_hz=16_000)
+    assert (ulaw.format, ulaw.sample_rate_hz, ulaw.audio) == ("g711_ulaw", 8_000, b"\xff" * 80)
+
+
+@pytest.mark.parametrize("rate", [16_001, 44_101])
+def test_pcm16_linear_fallback_keeps_the_sample_grid_across_deltas(rate):
+    state = RealtimeProjectionState(session_id="s")
+    state.apply_session_defaults({"audio": {"output": {"sample_rate_hz": rate}}})
+    project_internal_event(state, {"type": "response.created", "response_id": "r"})
+    samples = np.arange(24_000, dtype="<i2")
+    events = []
+    for chunk in np.split(samples, 24):
+        events.extend(project_internal_event(state, _pcm16_delta("r", chunk.tobytes())))
+    events.extend(project_internal_event(state, {"type": "response.output_item.done", "response_id": "r"}))
+    actual = b"".join(e.audio for e in events if isinstance(e, AudioDelta))
+    expected = np.rint(np.minimum(np.arange(rate) * 24_000 / rate, samples[-1])).astype("<i2")
+    assert actual == expected.tobytes()
+    assert _types(events).count("response.output_audio.done") == 1
 
 
 @pytest.mark.parametrize(
