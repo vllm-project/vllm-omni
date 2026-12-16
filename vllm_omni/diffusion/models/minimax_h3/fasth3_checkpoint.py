@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -178,6 +179,14 @@ class FastH3CheckpointSpec:
             / "FL2VA"
         )
 
+    def use_ref_rainfusion(self, od_config: OmniDiffusionConfig) -> bool:
+        """Explicit experimental override for the 8-step Omni student only."""
+        return (
+            self.variant == FASTH3_OMNI
+            and os.getenv("FASTH3_OMNI_RAINFUSION") == "1"
+            and _resolve_dit_attention_backend(od_config) == "RAINFUSION_ATTN"
+        )
+
     def check_serving_contract(self, *, partition: str, od_config: OmniDiffusionConfig) -> None:
         if partition != self.partition:
             raise ValueError(f"{self.name} requires --task-type {self.partition}")
@@ -185,6 +194,25 @@ class FastH3CheckpointSpec:
             raise ValueError(f"{self.name} is a full checkpoint; additional LoRA adapters are unsupported")
         check_fasth3_vsa_strategy(od_config)
         attention = _resolve_dit_attention_spec(od_config)
+        if self.use_ref_rainfusion(od_config):
+            rf = attention.block_sparse
+            parallel = od_config.parallel_config
+            if (
+                rf is None
+                or rf.parallel is None
+                or not 0 < rf.image_sparsity <= 1
+                or rf.sparse_type != "rf_v3"
+                or rf.precision != "mix"
+                or rf.parallel.get("quantized_comm", False)
+                or parallel.ulysses_degree <= 1
+                or parallel.allgather_degree != 1
+                or parallel.ring_degree != 1
+                or getattr(od_config, "diffusion_attention_schedule", None) is not None
+            ):
+                raise ValueError(
+                    "FastH3 Ref requires fixed RF-v3 mix, image sparsity and pure Ulysses with BF16 communication"
+                )
+            return
         if _resolve_dit_attention_backend(od_config) != "FASTVIDEO_VSA":
             raise ValueError(f"{self.name} requires --diffusion-attention-backend FASTVIDEO_VSA")
         if getattr(attention, "fastvideo_vsa_topk", None) is not None:

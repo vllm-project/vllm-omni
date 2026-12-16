@@ -252,6 +252,7 @@ class MiniMaxH3Attention(nn.Module):
         # VSA compression gate. A FastH3 VSA artifact assigns this projection
         # with ``.set_weight``; the dense path never builds it, so the module is
         # created only once the loader knows a VSA artifact is coming.
+        self.rf_skip_gate = False
         self.to_gate_compress: ColumnParallelLinear | None = None
         self._gate_hidden_size = arch.hidden_size
         self._gate_quant_config = quant_config
@@ -602,7 +603,7 @@ class MiniMaxH3Attention(nn.Module):
         # reshards it alongside Q/K/V in UlyssesParallelAttention so each VSA
         # rank receives the full sequence for its local head shard.
         gate_compress = None
-        if self.to_gate_compress is not None:
+        if self.to_gate_compress is not None and not self.rf_skip_gate:
             gate_result = self.to_gate_compress(x)
             gate_compress = gate_result[0] if isinstance(gate_result, tuple) else gate_result
             gate_compress = gate_compress.view(total, self.num_heads, self.head_dim)

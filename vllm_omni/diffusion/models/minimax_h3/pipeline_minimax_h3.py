@@ -1644,13 +1644,20 @@ class MiniMaxH3Pipeline(
                 ref_policy=spec.vsa_ref_policy,
                 ref_keep_rate=spec.vsa_ref_keep_rate,
             )
-            logger.info(
-                "%s: 8 forwards, video/audio shifts %s/3, VSA sparsity=%s tile=%s",
-                spec.name,
-                spec.video_shift,
-                spec.vsa_sparsity,
-                spec.vsa_tile_size,
-            )
+            if spec.use_ref_rainfusion(od_config):
+                # Keep projections registered for strict checkpoint loading, but do not
+                # project or pass gates to the non-VSA distributed attention backend.
+                for block in self.transformer.blocks:
+                    block.attn.rf_skip_gate = True
+                logger.warning("FastH3 Omni: 8 forwards, experimental RainFusion. VSA gate contribution disabled.")
+            else:
+                logger.info(
+                    "%s: 8 forwards, video/audio shifts %s/3, VSA sparsity=%s tile=%s",
+                    spec.name,
+                    spec.video_shift,
+                    spec.vsa_sparsity,
+                    spec.vsa_tile_size,
+                )
         if ref2va_model_path is not None:
             self.transformers_ref = MiniMaxH3DiTModel(
                 od_config,
