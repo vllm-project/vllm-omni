@@ -45,11 +45,11 @@ def _tiles(count=4, shape=(1, 2, 1, 4, 4)):
     return [TileTask(i, (i,), torch.full(shape, float(i + 1))) for i in range(count)]
 
 
-def _runner(backend, decode_fn=None, identity="rt") -> VaeTileRunner:
+def _runner(backend, execute_fn=None, identity="rt") -> VaeTileRunner:
     return VaeTileRunner(
-        decoder_identity=identity,
+        runner_id=identity,
         device="cpu",
-        decode_fn=decode_fn or (lambda x: x * 2 + 1),
+        execute_fn=execute_fn or (lambda x: x * 2 + 1),
         contract=_contract(),
         limits=VaeTileLimits(batch_size=1),
         backend=backend,
@@ -276,7 +276,7 @@ def test_weight_mutation_drains_active_run_before_invalidating():
         return x * 2 + 1
 
     runtime = VaeTileRuntime()
-    runner = _runner(backend, decode_fn=slow_decode)
+    runner = _runner(backend, execute_fn=slow_decode)
     runtime.register(runner, lambda: [_tiles(1)])
     runtime.set_budget(VaeTileBudget(10**9))
     runtime.prepare()
@@ -456,7 +456,7 @@ def test_retirement_drains_decode_and_prevents_new_submissions(close_all):
         assert finish.wait(5)
         return x
 
-    runner = _runner(ControlledBackend(), decode_fn=decode)
+    runner = _runner(ControlledBackend(), execute_fn=decode)
     runtime.register(runner, lambda: [_tiles(1)])
     with ThreadPoolExecutor(max_workers=2) as pool:
         active = pool.submit(runner.run, _tiles(1))

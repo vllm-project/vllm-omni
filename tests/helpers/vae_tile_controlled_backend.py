@@ -20,6 +20,10 @@ from vllm_omni.diffusion.vae_tile_runtime import CaptureAuthorization
 
 
 class ControlledBackend:
+    enable_graph = False
+    allow_batch_and_streams = True
+    owns_output = False
+
     def __init__(
         self,
         *,
@@ -52,7 +56,7 @@ class ControlledBackend:
         representatives: Mapping[Hashable, torch.Tensor],
         *,
         authorization: CaptureAuthorization,
-        decode=None,
+        execute=None,
     ) -> VaeTileCostProfile:
         authorization.require_active()
         self.measure_calls += 1
@@ -69,7 +73,7 @@ class ControlledBackend:
         self.open_streams.append(streams)
         self.events.append(f"open:{streams}")
 
-    def submit(self, slot: int, decode: Callable[[torch.Tensor], torch.Tensor], packed: torch.Tensor) -> Any:
+    def submit(self, slot: int, execute: Callable[[torch.Tensor], torch.Tensor], packed: torch.Tensor) -> Any:
         with self._lock:
             self._submits += 1
             if self.fail_submit_at is not None and self._submits == self.fail_submit_at:
@@ -80,7 +84,7 @@ class ControlledBackend:
             self._in_flight[handle] = slot
             self.max_in_flight = max(self.max_in_flight, len(self._in_flight))
             self.events.append(f"submit:{slot}")
-        output = decode(packed)
+        output = execute(packed)
         return handle, output
 
     def finish(self, handle: Any) -> torch.Tensor:

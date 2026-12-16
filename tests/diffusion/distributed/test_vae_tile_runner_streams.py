@@ -39,9 +39,9 @@ def _contract(**kwargs) -> VaeTileContract:
 
 def _runner(backend, *, k=1, **contract_kwargs) -> VaeTileRunner:
     return VaeTileRunner(
-        decoder_identity="streams",
+        runner_id="streams",
         device="cpu",
-        decode_fn=lambda x: x * 2 + 1,
+        execute_fn=lambda x: x * 2 + 1,
         contract=_contract(**contract_kwargs),
         limits=VaeTileLimits(batch_size=k),
         backend=backend,
@@ -124,10 +124,11 @@ def test_per_signature_replica_cap_bounds_in_flight_units():
     assert backend.max_in_flight == 2
 
 
-def test_signature_miss_selects_serial_validated_path():
+@pytest.mark.parametrize("streams", [1, 4])
+def test_signature_miss_selects_serial_validated_path(streams):
     backend = ControlledBackend(max_streams=4)
     runner = _runner(backend)
-    assert _prepare(runner, [_tiles(4)], limit=10**9).selected_n == 4
+    assert _prepare(runner, [_tiles(streams)], limit=10**9).selected_n == streams
     other = _tiles(4, shape=(1, 2, 1, 5, 3))
     _assert_outputs(other, runner.run(other))
     assert runner.last_run["fallback_reason"] == "signature_miss"
@@ -212,9 +213,9 @@ def test_concurrent_safe_requires_a_multi_stream_backend():
 
 def test_default_eager_backend_is_single_stream_even_if_prepared():
     runner = VaeTileRunner(
-        decoder_identity="eager",
+        runner_id="eager",
         device="cpu",
-        decode_fn=lambda x: x * 2 + 1,
+        execute_fn=lambda x: x * 2 + 1,
         contract=_contract(concurrent_safe=False),
     )
     report = _prepare(runner, [_tiles(4)], limit=0)
@@ -268,3 +269,34 @@ def test_replay_charges_transient_copies_and_retained_tiles(monkeypatch):
     assert backend.releases[-1] == "prepare_failed"
     report = _prepare(runner, [tasks], limit=limit)
     assert report.selected_n == 2 and report.budget_charge_bytes == limit
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_only_owned_single_outputs_can_transfer_storage(batch_size):
+    backend = ControlledBackend()
+    runner = _runner(backend, k=batch_size)
+    packed = runner._pack(_tiles(batch_size))
+    output = packed.tensor.clone()
+    borrowed = runner._unpack(output, packed)
+    assert all(tile.data_ptr() != output.data_ptr() for tile in borrowed)
+    backend.owns_output = True
+    values = runner._unpack(output, packed)
+    assert (values[0].data_ptr() == output.data_ptr()) == (batch_size == 1)
+    with torch.inference_mode():
+        inference = output.clone()
+    writable = runner._unpack(inference, packed)
+    assert all(not tile.is_inference() for tile in writable)
+    writable[0].zero_()
+    assert torch.equal(inference, output)
+
+
+def test_predicted_signatures_match_packed_full_and_tail_batches():
+    from vllm_omni.diffusion.vae_tile_runner import packed_signature
+
+    runner = _runner(ControlledBackend(), k=2)
+    units = runner._plan(_tiles(3))
+    assert len(units) == 2
+    assert units[0].signature != units[1].signature
+    for unit in units:
+        packed = runner._pack(unit.tasks).tensor
+        assert unit.signature == packed_signature(packed.shape, packed.dtype, packed.device)

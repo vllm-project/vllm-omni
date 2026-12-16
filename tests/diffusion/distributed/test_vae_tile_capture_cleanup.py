@@ -13,11 +13,12 @@ from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileRunner
 from vllm_omni.diffusion.vae_tile_runtime import DeviceSubmissionGate
 from vllm_omni.platforms.cuda.vae_tile_backend import CudaVaeTileBackend
 from vllm_omni.platforms.npu.vae_tile_backend import NpuVaeTileBackend
+from vllm_omni.platforms.xpu.vae_tile_backend import XpuVaeTileBackend
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-@pytest.mark.parametrize("backend_cls", [CudaVaeTileBackend, NpuVaeTileBackend])
+@pytest.mark.parametrize("backend_cls", [CudaVaeTileBackend, NpuVaeTileBackend, XpuVaeTileBackend])
 def test_second_capture_failure_resets_first_replica(mocker, backend_cls):
     api = mocker.Mock()
     api.device.return_value = nullcontext()
@@ -39,9 +40,9 @@ def test_second_capture_failure_resets_first_replica(mocker, backend_cls):
     first = mocker.Mock()
     mocker.patch.object(backend, "_capture_one", side_effect=[first, RuntimeError("second capture failed")])
     runner = VaeTileRunner(
-        decoder_identity="partial",
+        runner_id="partial",
         device="cpu",
-        decode_fn=lambda x: x,
+        execute_fn=lambda x: x,
         contract=VaeTileContract(
             operation="decode",
             batching_safe=True,

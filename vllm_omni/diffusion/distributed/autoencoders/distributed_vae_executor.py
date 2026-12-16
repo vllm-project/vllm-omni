@@ -154,14 +154,18 @@ class DistributedVaeExecutor:
 
         return assigned
 
-    def execute(self, z: torch.Tensor, operator: DistributedOperator, broadcast_result: bool = True):
-        pp_size = min(self.parallel_size, self.world_size)
+    def local_tasks(self, tasks: list[TileTask]) -> list[TileTask]:
+        """Assign the same local work for bounded examples and real requests."""
+        size = min(self.parallel_size, self.world_size)
+        if self.rank >= size:
+            return []
+        return self._balance_tasks(tasks, size)[self.rank]
 
+    def execute(self, z: torch.Tensor, operator: DistributedOperator, broadcast_result: bool = True):
         with self._sync_errors("tile decode"):
             tiletask_list, grid_spec = operator.split(z)
             tid_coord_map = {task.tile_id: task.grid_coord for task in tiletask_list}
-            assigned = self._balance_tasks(tiletask_list, pp_size)
-            local_tasks = assigned[self.rank] if self.rank < pp_size else []
+            local_tasks = self.local_tasks(tiletask_list)
             exec_many = getattr(operator, "exec_many", None)
             local_results = (
                 exec_many(local_tasks)

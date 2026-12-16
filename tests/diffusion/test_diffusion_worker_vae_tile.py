@@ -45,9 +45,9 @@ def _worker(mocker: MockerFixture) -> DiffusionWorker:
 
 def _runner(backend=None) -> VaeTileRunner:
     return VaeTileRunner(
-        decoder_identity="worker-rt",
+        runner_id="worker-rt",
         device="cpu",
-        decode_fn=lambda x: x * 2 + 1,
+        execute_fn=lambda x: x * 2 + 1,
         contract=VaeTileContract(
             operation="decode",
             batching_safe=True,
