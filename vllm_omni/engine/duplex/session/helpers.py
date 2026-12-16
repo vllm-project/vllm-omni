@@ -221,6 +221,7 @@ def audio_committed_payload(
     *,
     committed: DuplexCommittedInput | None = None,
     realtime_item_id: object | None = None,
+    realtime_event_id: object | None = None,
     transcript: object | None = None,
     submitted_payload: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
@@ -252,4 +253,6 @@ def audio_committed_payload(
             and submitted_payload.get("realtime_item_id") == realtime_item_id
         ):
             payload["processing_required"] = True
+    if isinstance(realtime_event_id, str):
+        payload["realtime_event_id"] = realtime_event_id
     return payload
