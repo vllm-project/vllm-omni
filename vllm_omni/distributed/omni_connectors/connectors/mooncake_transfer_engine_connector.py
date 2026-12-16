@@ -478,7 +478,7 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
                         # View as flat uint8
                         src_view = data.view(torch.uint8).flatten()
                         if src_view.device != dst_tensor.device:
-                            non_blocking = src_view.is_cuda or dst_tensor.is_cuda
+                            non_blocking = src_view.device.type != "xpu" and dst_tensor.device.type != "xpu"
                             dst_tensor.copy_(src_view, non_blocking=non_blocking)
                             # Ensure copy is complete before exposing buffer to RDMA
                             # Must sync on SOURCE device for D2H copies, or DST for H2D
