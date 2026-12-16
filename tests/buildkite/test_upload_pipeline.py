@@ -948,7 +948,7 @@ def _leaf_steps(steps: list) -> list[dict]:
 
 
 def test_nightly_yaml_infers_h100_l4_and_b200(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Nightly inferred jobs share card counts across H100/L4 and B200 mirrors."""
+    """Check B200-only routing and matching card counts for shared nightly jobs."""
     src = yaml.safe_load(NIGHTLY_YAML.read_text(encoding="utf-8"))
     pytest_leaves = [step for step in _leaf_steps(src["steps"]) if "pytest" in str(step.get("commands"))]
     inferred_leaves = [step for step in pytest_leaves if "mirror_hardwares" not in step]
@@ -970,13 +970,18 @@ def test_nightly_yaml_infers_h100_l4_and_b200(monkeypatch: pytest.MonkeyPatch) -
     pinned_labels = {step["label"] for step in pinned_leaves}
     assert pinned_labels <= set(default_by_label)
     assert pinned_labels.isdisjoint(b200_by_label)
-    assert pytest_labels <= set(default_by_label)
     assert pytest_labels <= set(b200_by_label)
-    for label in pytest_labels:
-        default_step = default_by_label[label]
+    for step in inferred_leaves:
+        label = step["label"]
         b200_step = b200_by_label[label]
-        assert default_step["agents"]["queue"] in {"mithril-h100-pool", "l4-k8s"}
         assert b200_step["agents"]["queue"] == "b200-k8s"
+        chips, cards = upload_pipeline._parse_pytest_marks(step)
+        if chips == {"b200"}:
+            assert label not in default_by_label
+            assert _gpu_limit(b200_step) == cards
+            continue
+        default_step = default_by_label[label]
+        assert default_step["agents"]["queue"] in {"mithril-h100-pool", "l4-k8s"}
         assert _gpu_limit(default_step) == _gpu_limit(b200_step)
 
 

@@ -1291,10 +1291,11 @@ class Flux3Transformer2DModel(nn.Module, SupportsQuant):
             # One modulation row per stream: blocks gather the rows per token, which
             # fuses into their consumers instead of materializing [B, T, C] tables.
             segments = [T_by_mod[k] for k in active_kwargs] + [T_ctx]
-            mod_index = torch.repeat_interleave(
-                torch.arange(len(segments), device=ctx_emb.device),
-                torch.tensor(segments, device=ctx_emb.device),
-                output_size=sum(segments),
+            mod_index = torch.cat(
+                [
+                    torch.full((length,), index, dtype=torch.long, device=ctx_emb.device)
+                    for index, length in enumerate(segments)
+                ]
             )
             mod_table = tuple(
                 torch.cat([single_mods[k][i] for k in active_kwargs] + [mod_ctx[i]], dim=1) for i in range(3)
