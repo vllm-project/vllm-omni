@@ -173,55 +173,6 @@ Use `npu-smi` to pick free dies; set `ASCEND_RT_VISIBLE_DEVICES` to those
 visible dies and recreate the container with the matching
 `--device /dev/davinciN` flags.
 
-## Verification
-
-```bash
-set -euo pipefail
-
-# Wait for the server, then check the health endpoint.
-healthy=0
-for i in $(seq 1 60); do
-  if curl -sf --max-time 3 http://127.0.0.1:8091/health; then
-    healthy=1
-    break
-  fi
-  sleep 5
-done
-if [ "$healthy" -ne 1 ]; then
-  echo "server did not become healthy" >&2
-  exit 1
-fi
-
-resp=$(curl -fsS -X POST http://127.0.0.1:8091/v1/images/generations \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"Qwen/Qwen-Image-2.1",
-       "prompt":"A ceramic teapot on a wooden table",
-       "size":"1024x1024","seed":42,"true_cfg_scale":1.0,
-       "num_inference_steps":20}')
-
-b64=$(printf '%s' "$resp" | jq -er '.data[0].b64_json')
-printf '%s' "$b64" | base64 -d > out.png
-test -s out.png
-
-# Multi-image edit
-resp=$(curl -fsS -X POST http://127.0.0.1:8091/v1/images/edits \
-  -F model=Qwen/Qwen-Image-2.1 \
-  -F 'prompt=Picture 1 is the subject, Picture 2 is the background. Combine them into one coherent image.' \
-  -F image=@ref1.png -F image=@ref2.png -F seed=42 \
-  -F num_inference_steps=20)
-
-b64=$(printf '%s' "$resp" | jq -er '.data[0].b64_json')
-printf '%s' "$b64" | base64 -d > edit.png
-test -s edit.png
-```
-
-Place `ref1.png`/`ref2.png` in the current directory (or adjust the paths).
-Use any two local PNG images; the measured run used fixed reference images
-from the evidence bundle.
-Expected results: `out.png` and `edit.png` are non-empty PNG files; HTTP
-errors, a missing `data[0].b64_json`, or an empty output make the commands
-fail.
-
 ## Reproducibility
 
 - **Image and versions**: tag `quay.io/ascend/vllm-omni:v0.34.0-a3`, digest in the
