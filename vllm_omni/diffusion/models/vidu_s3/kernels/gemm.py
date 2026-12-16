@@ -235,13 +235,15 @@ def bench_tile(kernel_call, quantiles):
     return triton.testing.do_bench(kernel_call, warmup=5, rep=20, quantiles=quantiles)
 
 
-_grouped_matmul_tuned = triton.autotune(
-    configs=[*INT8_TILES, _SM120_INT8_BASELINE],
-    key=["M", "N", "K", "GROUPS"],
-    prune_configs_by={"early_config_prune": _prune_int8_tiles},
-    do_bench=bench_tile,
-    cache_results=True,
-)(_grouped_matmul)
+# Only CUDA launches the autotuned kernels. Triton 3.2 on MUSA lacks cache_results.
+if current_omni_platform.is_cuda():
+    _grouped_matmul_tuned = triton.autotune(
+        configs=[*INT8_TILES, _SM120_INT8_BASELINE],
+        key=["M", "N", "K", "GROUPS"],
+        prune_configs_by={"early_config_prune": _prune_int8_tiles},
+        do_bench=bench_tile,
+        cache_results=True,
+    )(_grouped_matmul)
 
 
 def _prepare_quant_buffers(
@@ -849,13 +851,14 @@ W4A8_TILES = [
 # The INT32 dot is exact and the FP32 epilogue is per element, so every
 # candidate returns the same bits: the tile only changes speed. The choices are
 # kept in Triton's disk cache, so a restarted server does not tune again.
-_packed_matmul_tuned = triton.autotune(
-    configs=W4A8_TILES,
-    key=["ROW_BUCKET", "N", "PADDED_K"],
-    prune_configs_by={"early_config_prune": _prune_w4a8_tiles},
-    do_bench=bench_tile,
-    cache_results=True,
-)(_packed_matmul)
+if current_omni_platform.is_cuda():
+    _packed_matmul_tuned = triton.autotune(
+        configs=W4A8_TILES,
+        key=["ROW_BUCKET", "N", "PADDED_K"],
+        prune_configs_by={"early_config_prune": _prune_w4a8_tiles},
+        do_bench=bench_tile,
+        cache_results=True,
+    )(_packed_matmul)
 
 
 def _w4a8_quantize_rows(flat: Tensor, inv_smooth: Tensor) -> tuple[Tensor, Tensor]:
