@@ -41,9 +41,6 @@ class HiggsAudioV2ModelState(OmniModelState):
             codes = history.get(str(rid), {}).get("audio_out_ids")
             if codes is None or not codes.numel():
                 return False
-        # History can outlive the audio span. Only audio_token_id receives
-        # feedback in eager forward, not delay, text or EOS. Check in one
-        # transfer before choosing a graph and preparing attention metadata.
         previous = req_states.last_sampled_tokens.cpu().numpy().reshape(-1)
         return bool((previous[batch.idx_mapping_np] == self.model.config.audio_token_id).all())
 
