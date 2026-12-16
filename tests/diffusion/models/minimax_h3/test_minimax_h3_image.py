@@ -357,6 +357,7 @@ def _reference_loop_assemble_tiles(
     [
         ((1, 3, 24, 32), [6, 10], [4, 12, 8]),
         ((1, 3, 32, 24), [16], [8, 12]),
+        ((2, 3, 1, 16, 24), [10, 10, 7], [13, 13, 13, 12, 12]),
     ],
 )
 def test_vae_tiles_vectorized_assembly_matches_loop_reference(dtype, tile_shape, y_ov, x_ov):
@@ -371,6 +372,38 @@ def test_vae_tiles_vectorized_assembly_matches_loop_reference(dtype, tile_shape,
     # Confirm the independent tiles actually exercise unblended-neighbor corner semantics.
     blended_neighbor = _reference_loop_assemble_tiles(rows, y_ov, x_ov, use_blended_left_neighbor=True)
     assert not torch.equal(actual, blended_neighbor)
+
+
+@pytest.mark.parametrize(("y_ov", "x_ov"), [([], [4, 4]), ([4, 4], [])])
+def test_vae_assembly_preserves_strided_input_tiles(y_ov, x_ov):
+    tiles = torch.randn(len(y_ov) + 1, len(x_ov) + 1, 1, 3, 12, 16, generator=torch.Generator().manual_seed(17))
+    original = tiles.clone()
+    rows = [[tile[..., ::2] for tile in row] for row in tiles]
+    expected = _reference_loop_assemble_tiles(rows, y_ov, x_ov)
+    actual = image_vae._assemble_tiles(rows, y_ov, x_ov)
+    assert torch.equal(actual, expected)
+    assert torch.equal(tiles, original)
+
+
+def test_vae_assembly_after_padded_gather(monkeypatch):
+    with torch.device("cpu"):
+        vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config())
+    tiles = torch.randn(15, 1, 3, 1, 32, 32, generator=torch.Generator().manual_seed(17))
+    rows = [list(row) for row in tiles.view(3, 5, *tiles.shape[1:])]
+    expected = _reference_loop_assemble_tiles(rows, [16] * 2, [16] * 4)
+    monkeypatch.setattr(image_vae, "_group_world", lambda group: (2, 0))
+
+    def all_gather(out, inp, group=None):
+        assert torch.equal(inp, tiles[::2])
+        out[:8] = inp
+        out[8:15] = tiles[1::2]
+        out[15] = torch.nan
+
+    monkeypatch.setattr(image_vae.dist, "all_gather_into_tensor", all_gather)
+    rank_zero = iter(tiles[::2])
+    latent = torch.zeros(1, 24, 1, 4, 6)
+    actual = vae._tiled(latent, lambda _: next(rank_zero), latent_in=True, group=object())
+    assert torch.equal(actual, expected)
 
 
 def _tiny_vae_config() -> dict:
