@@ -32,6 +32,8 @@ from vllm_omni.diffusion.models.taomate_r1.conditioning import (
     condition_labels,
     extract_reference_images,
     reference_size,
+    resize_references,
+    validate_reference_short_edge,
 )
 from vllm_omni.diffusion.models.taomate_r1.lora import read_taomate_r1_banks
 from vllm_omni.errors import OmniClientError
@@ -308,8 +310,6 @@ def test_compact_layout_rejects_a_mismatched_canvas() -> None:
 
 
 def test_reference_size_follows_the_release_rule() -> None:
-    from vllm_omni.diffusion.models.taomate_r1.conditioning import resize_references, validate_reference_short_edge
-
     assert [image.size for image in resize_references([Image.new("RGB", (1024, 1536))], 768)] == [(768, 1152)]
     assert validate_reference_short_edge(768) == 768
     for bad in (100, 770, 8192):
@@ -318,6 +318,28 @@ def test_reference_size_follows_the_release_rule() -> None:
     assert reference_size(1024, 1536) == (2048, 3072)
     assert reference_size(1080, 1920) == (2048, 3648)
     assert reference_size(777, 513) == (3104, 2048)
+    assert reference_size(1, 4) == (2048, 8192)
+    assert reference_size(4, 1) == (8192, 2048)
+
+
+def test_reference_pixel_budget_accepts_aligned_total_at_limit(monkeypatch) -> None:
+    from vllm_omni.diffusion.models.taomate_r1 import conditioning
+
+    monkeypatch.setattr(conditioning, "_MAX_TOTAL_REFERENCE_PIXELS", 2 * 256 * 1024)
+    images = [Image.new("RGB", (1025, 256)), Image.new("RGB", (256, 1025))]
+    assert [image.size for image in resize_references(images, 256)] == [(1024, 256), (256, 1024)]
+
+
+@pytest.mark.parametrize("sizes", [[(1, 4096)], [(4096, 1)], [(9, 1), (1, 9), (1, 1)]])
+def test_reference_pixel_budget_rejects_before_any_resize(sizes, monkeypatch) -> None:
+    images = [Image.new("RGB", size) for size in sizes]
+
+    def unexpected_resize(*args, **kwargs):
+        pytest.fail("all references must be validated before resizing the first image")
+
+    monkeypatch.setattr(Image.Image, "resize", unexpected_resize)
+    with pytest.raises(OmniClientError, match="total pixels"):
+        resize_references(images)
 
 
 def test_references_keep_order_and_reject_other_modalities() -> None:

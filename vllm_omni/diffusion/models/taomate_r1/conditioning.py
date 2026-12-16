@@ -32,6 +32,7 @@ from .chunks import R1SessionPlan
 REFERENCE_SHORT_EDGE = 2048
 REFERENCE_MULTIPLE = 32
 MAX_IMAGE_REFERENCES = 9
+_MAX_TOTAL_REFERENCE_PIXELS = MAX_IMAGE_REFERENCES * REFERENCE_SHORT_EDGE * (2 * REFERENCE_SHORT_EDGE)
 # Default condition staging covers this many references plus the prompt template.
 _DEFAULT_REFERENCES = 2
 _PROMPT_ROWS = 1024
@@ -66,9 +67,15 @@ def extract_reference_images(multi_modal_data: Mapping[str, Any] | None) -> list
 
 def resize_references(images: Sequence[Image.Image], short_edge: int = REFERENCE_SHORT_EDGE) -> list[Image.Image]:
     """Release resize of every reference; a smaller ``short_edge`` trades fidelity for memory."""
+    sizes = [reference_size(*image.size, short_edge) for image in images]
+    total_pixels = sum(width * height for width, height in sizes)
+    if total_pixels > _MAX_TOTAL_REFERENCE_PIXELS:
+        raise OmniClientError(
+            f"TaoMate-R1 references would require {total_pixels} total pixels after resizing; "
+            f"the limit is {_MAX_TOTAL_REFERENCE_PIXELS}. Use fewer references or a smaller reference short edge."
+        )
     return [
-        image.convert("RGB").resize(reference_size(*image.size, short_edge), Image.Resampling.LANCZOS)
-        for image in images
+        image.convert("RGB").resize(size, Image.Resampling.LANCZOS) for image, size in zip(images, sizes, strict=True)
     ]
 
 

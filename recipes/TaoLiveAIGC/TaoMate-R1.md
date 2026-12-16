@@ -71,6 +71,12 @@ python examples/online_serving/streaming_video_generation/streaming_video_client
 
 `session.start` takes `prompt`, an ordered `image_reference` list (1 to 9 images),
 `width`/`height` matching the deployment, `fps: 24`, `seed` and `num_frames`.
+
+Both serving modes calculate the target dimensions of all references on the
+32-pixel grid before resizing any image. The combined limit is 75,497,472 pixels
+per request, enough for nine 2048 × 4096 images. If the total exceeds this
+limit, use fewer references or lower `taomate_r1_reference_short_edge`.
+
 Each `video.chunk_metadata` message carries
 `model: {"name": "taomate_r1", "chunk_index", "lora_bank", "clean_commit"}`.
 The `session.start` message is limited to 4 MiB; use image URLs or compressed images
