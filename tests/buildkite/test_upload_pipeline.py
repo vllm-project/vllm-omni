@@ -308,7 +308,7 @@ def _leaf_labels(steps: list) -> list[str]:
         if not isinstance(step, dict):
             continue
         if "group" in step:
-            labels.extend(_leaf_labels(step.get("steps")))
+            labels.extend(_leaf_labels(step.get("steps") or []))
             continue
         name = step.get("label") or step.get("key")
         if name:
@@ -317,7 +317,7 @@ def _leaf_labels(steps: list) -> list[str]:
 
 
 def test_comment_ready_keeps_ready_label_group():
-    steps = [
+    steps: list[dict] = [
         {"group": "Ready", "if": 'build.pull_request.labels includes "ready"', "steps": [{"command": "pytest"}]},
         {"group": "Scheduled", "if": 'build.env("WEEKLY") == "1"', "steps": [{"command": "pytest"}]},
         {"group": "Different label", "if": 'build.pull_request.labels includes "ready-test"', "steps": []},
