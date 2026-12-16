@@ -94,14 +94,14 @@ def test_text_encoder_streams_from_disk() -> None:
         set_forward_context(vllm_config=vllm_config, omni_diffusion_config=od_config),
         set_current_vllm_config(vllm_config),
     ):
-        init_distributed_environment(
-            world_size=1,
-            rank=0,
-            local_rank=0,
-            distributed_init_method=f"tcp://127.0.0.1:{PORT}",
-        )
         backend = None
         try:
+            init_distributed_environment(
+                world_size=1,
+                rank=0,
+                local_rank=0,
+                distributed_init_method=f"tcp://127.0.0.1:{PORT}",
+            )
             initialize_model_parallel(
                 tensor_parallel_size=1,
                 pipeline_parallel_size=1,
@@ -172,9 +172,27 @@ def test_text_encoder_streams_from_disk() -> None:
                 stop.set()
                 sampler.join()
         finally:
-            if backend is not None:
-                backend.shutdown()
-            destroy_distributed_env()
+            _teardown_distributed(backend, destroy_distributed_env)
+
+
+def _teardown_distributed(backend, destroy_distributed_env) -> None:
+    try:
+        if backend is not None:
+            backend.shutdown()
+    finally:
+        destroy_distributed_env()
+
+
+def test_teardown_destroys_distributed_environment_when_shutdown_fails():
+    destroyed = []
+
+    class FailingBackend:
+        def shutdown(self):
+            raise RuntimeError("shutdown failed")
+
+    with pytest.raises(RuntimeError, match="shutdown failed"):
+        _teardown_distributed(FailingBackend(), lambda: destroyed.append(True))
+    assert destroyed == [True]
 
 
 def _assert_matches_reference(hidden: torch.Tensor, reference_path: str) -> None:

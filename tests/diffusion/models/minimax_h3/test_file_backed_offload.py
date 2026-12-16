@@ -381,13 +381,9 @@ def test_adopted_selection_keeps_the_encoder_in_the_checkpoint_mmap_plan():
     assert TEXT_ENCODER_COMPONENT in plan.one_shot_component_paths
 
 
-def test_transformerless_adoption_keeps_the_encoder_streaming():
+def test_transformerless_adoption_is_rejected():
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
-    from vllm_omni.diffusion.offloader.config import TEXT_ENCODER_COMPONENT, OffloadStrategy
 
     config = _offload_config()
-    resolved = MiniMaxH3Pipeline._adopt_file_backed_offload(config, load_transformer=False)
-
-    assert resolved.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
-    assert resolved.components == frozenset({TEXT_ENCODER_COMPONENT})
-    assert resolved.uses_allgather(TEXT_ENCODER_COMPONENT)
+    with pytest.raises(ValueError, match="requires the local transformer"):
+        MiniMaxH3Pipeline._adopt_file_backed_offload(config, load_transformer=False)

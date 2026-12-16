@@ -1882,16 +1882,12 @@ class MiniMaxH3Pipeline(
         it a rank-local selection degrades to plain layerwise offload and the
         loader stops building a checkpoint-mmap plan.
         """
-        components = [DIT_COMPONENT] if load_transformer else []
+        if not load_transformer:
+            raise ValueError("MiniMax H3 file-backed offload requires the local transformer")
+        components = [DIT_COMPONENT]
         if load_text_encoder:
             components.append(TEXT_ENCODER_COMPONENT)
-        if not components:
-            raise ValueError("MiniMax H3 file-backed offload needs at least one streamed component")
-        layer_options: dict[str, dict[str, Any]] = {}
-        if load_transformer:
-            layer_options[DIT_COMPONENT] = {"resident_layers": 1}
-        else:
-            layer_options[TEXT_ENCODER_COMPONENT] = {"weight_transfer": "allgather"}
+        layer_options: dict[str, dict[str, Any]] = {DIT_COMPONENT: {"resident_layers": 1}}
         return {"mode": "layer", "components": components, "layer_options": layer_options}
 
     @classmethod
