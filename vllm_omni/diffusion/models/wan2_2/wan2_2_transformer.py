@@ -35,6 +35,7 @@ from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, V
 from vllm_omni.diffusion.attention.layer import Attention, ScheduleCandidate
 from vllm_omni.diffusion.distributed.parallel_state import (
     get_pipeline_parallel_world_size,
+    get_sequence_parallel_rank,
     is_pipeline_first_stage,
     is_pipeline_last_stage,
 )
@@ -46,6 +47,14 @@ from vllm_omni.diffusion.forward_context import build_local_sp_padding_mask, get
 from vllm_omni.diffusion.layers.adalayernorm import AdaLayerNorm
 from vllm_omni.diffusion.layers.norm import LayerNorm, RMSNorm
 from vllm_omni.diffusion.layers.rope import RotaryEmbeddingWan
+from vllm_omni.diffusion.models.wan2_2.ti2v_modulation import (
+    ModulationSpans,
+    indexed_adaln,
+    indexed_gate,
+    ti2v_modulation_spans,
+    ti2v_table,
+    ti2v_time_projection,
+)
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.quantization.mxfp4_config import NPUMxfp4LinearMethod
 
@@ -295,6 +304,7 @@ class WanTimeTextImageEmbedding(nn.Module):
         encoder_hidden_states: torch.Tensor,
         encoder_hidden_states_image: torch.Tensor | None = None,
         timestep_seq_len: int | None = None,
+        ti2v_indexed_adaln: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         timestep = self.timesteps_proj(timestep)
         if timestep_seq_len is not None:
@@ -304,7 +314,10 @@ class WanTimeTextImageEmbedding(nn.Module):
         if timestep.dtype != time_embedder_dtype and time_embedder_dtype != torch.int8:
             timestep = timestep.to(time_embedder_dtype)
         temb = self.time_embedder(timestep).type_as(encoder_hidden_states)
-        timestep_proj = self.time_proj(self.act_fn(temb))
+        if ti2v_indexed_adaln:
+            timestep_proj = ti2v_time_projection(self.time_proj, self.act_fn(temb))
+        else:
+            timestep_proj = self.time_proj(self.act_fn(temb))
 
         encoder_hidden_states = self.text_embedder(encoder_hidden_states)
         if encoder_hidden_states_image is not None:
@@ -760,9 +773,9 @@ class WanTransformerBlock(nn.Module):
         hidden_states_mask: torch.Tensor | None = None,
         vsa_dit_seq_shape: tuple[int, int, int] | None = None,
         preserve_vsa_all_blocks: bool = False,
+        modulation_spans: ModulationSpans | None = None,
     ) -> torch.Tensor:
         if temb.ndim == 4:
-            # temb: batch_size, seq_len, 6, inner_dim (wan2.2 ti2v)
             shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = (
                 self.scale_shift_table.unsqueeze(0) + temb
             ).chunk(6, dim=2)
@@ -779,7 +792,9 @@ class WanTransformerBlock(nn.Module):
             ).chunk(6, dim=1)
 
         # 1. Self-attention
-        norm_hidden_states = self.norm1(hidden_states, scale_msa, shift_msa).type_as(hidden_states)
+        norm_hidden_states = indexed_adaln(self.norm1, hidden_states, scale_msa, shift_msa, modulation_spans).type_as(
+            hidden_states
+        )
         self_attn_extra = {}
         if vsa_dit_seq_shape is not None:
             self_attn_extra["vsa_dit_seq_shape"] = vsa_dit_seq_shape
@@ -795,7 +810,7 @@ class WanTransformerBlock(nn.Module):
             attn_mask=hidden_states_mask, extra=self_attn_extra, video_layout=video_layout
         )
         attn_output = self.attn1(norm_hidden_states, rotary_emb, self_attn_metadata)
-        hidden_states = (hidden_states + attn_output * gate_msa).type_as(hidden_states)
+        hidden_states = indexed_gate(hidden_states, attn_output, gate_msa, modulation_spans).type_as(hidden_states)
 
         # 2. Cross-attention
         norm_hidden_states = self.norm2(hidden_states).type_as(hidden_states)
@@ -803,9 +818,11 @@ class WanTransformerBlock(nn.Module):
         hidden_states = hidden_states + attn_output
 
         # 3. Feed-forward
-        norm_hidden_states = self.norm3(hidden_states, c_scale_msa, c_shift_msa).type_as(hidden_states)
+        norm_hidden_states = indexed_adaln(
+            self.norm3, hidden_states, c_scale_msa, c_shift_msa, modulation_spans
+        ).type_as(hidden_states)
         ff_output = self.ffn(norm_hidden_states)
-        hidden_states = (hidden_states + ff_output * c_gate_msa).type_as(hidden_states)
+        hidden_states = indexed_gate(hidden_states, ff_output, c_gate_msa, modulation_spans).type_as(hidden_states)
 
         return hidden_states
 
@@ -1131,6 +1148,7 @@ class WanTransformer3DModel(nn.Module):
         intermediate_tensors: IntermediateTensors | None = None,
         return_dict: bool = True,
         attention_kwargs: dict[str, Any] | None = None,
+        ti2v_indexed_adaln: bool = False,
     ) -> torch.Tensor | Transformer2DModelOutput | IntermediateTensors:
         batch_size, num_channels, num_frames, height, width = hidden_states.shape
         p_t, p_h, p_w = self.config.patch_size
@@ -1159,8 +1177,18 @@ class WanTransformer3DModel(nn.Module):
                 raise RuntimeError("intermediate_tensors must be provided for non-first PP stages")
             hidden_states = intermediate_tensors["hidden_states"]
 
-        # Handle timestep shape (2-D for TI2V, 1-D for T2V)
-        if timestep.ndim == 2:
+        modulation_spans = None
+        if ti2v_indexed_adaln:
+            frame_tokens = post_patch_height * post_patch_width
+            total_tokens = post_patch_num_frames * frame_tokens
+            if p_t != 1 or timestep.shape != (batch_size, total_tokens):
+                raise ValueError("Indexed TI2V requires temporal patch size 1 and one timestep per video token.")
+            local_tokens = hidden_states.shape[1]
+            rank = get_sequence_parallel_rank() if local_tokens != total_tokens else 0
+            modulation_spans = ti2v_modulation_spans(frame_tokens, total_tokens, local_tokens, rank)
+            timestep = torch.stack((timestep[:, 0], timestep[:, -1]), dim=1).flatten()
+            ts_seq_len = None
+        elif timestep.ndim == 2:
             ts_seq_len = timestep.shape[1]
             timestep = timestep.flatten()
         else:
@@ -1169,12 +1197,18 @@ class WanTransformer3DModel(nn.Module):
         # Compute conditioning on all PP stages.
         # Each stage needs temb/timestep_proj for scale-shift modulation in its local blocks.
         temb, timestep_proj, encoder_hidden_states, encoder_hidden_states_image = self.condition_embedder(
-            timestep, encoder_hidden_states, encoder_hidden_states_image, timestep_seq_len=ts_seq_len
+            timestep,
+            encoder_hidden_states,
+            encoder_hidden_states_image,
+            timestep_seq_len=ts_seq_len,
+            ti2v_indexed_adaln=ti2v_indexed_adaln,
         )
         # Prepare timestep_proj via TimestepProjPrepare module
         # _sp_plan will shard timestep_proj via split_output=True (when ts_seq_len is not None)
         # This ensures timestep_proj sequence dimension matches sharded hidden_states
         timestep_proj = self.timestep_proj_prepare(timestep_proj, ts_seq_len)
+        if modulation_spans is not None:
+            timestep_proj = ti2v_table(timestep_proj, modulation_spans)
 
         if encoder_hidden_states_image is not None:
             encoder_hidden_states = torch.concat([encoder_hidden_states_image, encoder_hidden_states], dim=1)
@@ -1215,6 +1249,7 @@ class WanTransformer3DModel(nn.Module):
         # Preserve the post-patch (T, H, W) grid so VSA can partition
         # the flattened DiT sequence into spatiotemporal blocks.
         vsa_dit_seq_shape = (post_patch_num_frames, post_patch_height, post_patch_width)
+        block_kwargs = {"modulation_spans": modulation_spans} if modulation_spans is not None else {}
         for block in self.blocks[self.start_layer : self.end_layer]:
             hidden_states = block(
                 hidden_states,
@@ -1224,6 +1259,7 @@ class WanTransformer3DModel(nn.Module):
                 hidden_states_mask,
                 vsa_dit_seq_shape,
                 self.preserve_vsa_all_blocks,
+                **block_kwargs,
             )
 
         if not is_pipeline_last_stage():
@@ -1233,13 +1269,18 @@ class WanTransformer3DModel(nn.Module):
 
         # Output norm, projection & unpatchify
         shift, scale = self.output_scale_shift_prepare(temb)
+        if modulation_spans is not None:
+            shift = ti2v_table(shift, modulation_spans)
+            scale = ti2v_table(scale, modulation_spans)
         shift = shift.to(hidden_states.device)
         scale = scale.to(hidden_states.device)
         if shift.ndim == 2:  # T2V mode: unsqueeze for broadcasting
             shift = shift.unsqueeze(1)
             scale = scale.unsqueeze(1)
 
-        hidden_states = self.norm_out(hidden_states, scale, shift).type_as(hidden_states)
+        hidden_states = indexed_adaln(self.norm_out, hidden_states, scale, shift, modulation_spans).type_as(
+            hidden_states
+        )
         hidden_states = self.proj_out(hidden_states)
 
         hidden_states = hidden_states.reshape(
