@@ -56,6 +56,7 @@ class FakePool:
         self.hub = None
         self.lb = None
         self.replica_ids: dict[str, int] = {}
+        self.clients_by_addr: dict[str, object] = {}
 
     def attach_hub(self, hub):
         self.hub = hub
@@ -68,6 +69,7 @@ class FakePool:
         self.clients.append(client)
         resolved_replica_id = len(self.clients) - 1 if replica_id is None else replica_id
         self.replica_ids[input_addr] = resolved_replica_id
+        self.clients_by_addr[input_addr] = client
         return resolved_replica_id
 
     def invalidate_addr(self, input_addr):
@@ -80,10 +82,20 @@ class FakePool:
 
     def remove_client(self, input_addr):
         self.removed.append(input_addr)
+        client = self.clients_by_addr.pop(input_addr, None)
+        if client is not None and hasattr(client, "shutdown"):
+            return client
+        if input_addr not in self.replica_ids:
+            return None
         return SimpleNamespace(shutdown=lambda: self.removed.append("shutdown"))
 
     def get_client_by_addr(self, input_addr):
-        return SimpleNamespace() if input_addr in self.replica_ids else None
+        if input_addr not in self.replica_ids:
+            return None
+        return self.clients_by_addr.setdefault(
+            input_addr,
+            SimpleNamespace(shutdown=lambda: self.removed.append("shutdown")),
+        )
 
     def get_replica_id_by_addr(self, input_addr):
         return self.replica_ids.get(input_addr)
@@ -414,6 +426,168 @@ async def test_unregister_serializes_cleanup_with_replacement_registration(monke
     assert replacement.submissions == [("replacement-initial", 0, False)]
     assert old.shutdown_calls == 1
     assert replacement.shutdown_calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reuse_address", [False, True], ids=["new-address", "same-address"])
+async def test_register_detaches_slot_owner_before_delayed_watcher_unregister(monkeypatch, reuse_address):
+    class Client:
+        stage_type = "diffusion"
+
+        def __init__(self, input_addr: str) -> None:
+            self.client_addresses = {"input_address": input_addr}
+            self.submissions: list[tuple[str, int, bool]] = []
+            self.shutdown_calls = 0
+
+        async def add_request_async(self, req_id, _request, params, **_kwargs):
+            tick = ARDiffusionTickRequest.from_extra_args(params.extra_args)
+            self.submissions.append((req_id, tick.chunk_index, tick.reset))
+
+        def shutdown(self) -> None:
+            self.shutdown_calls += 1
+
+    old_address = "tcp://shared" if reuse_address else "tcp://old"
+    replacement_address = old_address if reuse_address else "tcp://new"
+    old = Client(old_address)
+    replacement = Client(replacement_address)
+    pool = StagePool(0, [old])
+    current = [_replica(0, old_address)]
+    hub = FakeHub(snapshots=[_snapshot(*current), _snapshot()])
+    hub.get_replicas_for_stage = lambda _stage_id: SimpleNamespace(replicas=current)  # type: ignore[method-assign]
+    controller = _controller(monkeypatch, pool, hub, remote_replica_factory=lambda *_args: replacement)
+    pool._lb = SimpleNamespace(select=lambda *_args, **_kwargs: 0)
+    cleanup_calls = []
+
+    async def on_removed(stage_id: int, replica_id: int) -> None:
+        assert (stage_id, replica_id) == (0, 0)
+        assert pool._session_bindings == {"old-session": 0}
+
+    async def cleanup(request_ids: list[str]) -> None:
+        cleanup_calls.append(list(request_ids))
+
+    controller.install_membership_handlers(
+        output_queue=asyncio.Queue(),
+        cleanup_callback=cleanup,
+        replica_removed_callback=on_removed,
+    )
+
+    async def submit(req_id: str, chunk_index: int, reset: bool = False) -> int:
+        tick = ARDiffusionTickRequest(
+            session_id="old-session",
+            request_id=req_id,
+            chunk_index=chunk_index,
+            reset=reset,
+        )
+        params = OmniDiffusionSamplingParams(extra_args=tick.to_extra_args())
+        state = SimpleNamespace(sampling_params_list=[params], trace=None)
+        return await pool.submit_initial(req_id, state, SimpleNamespace())
+
+    assert await submit("initial", 0) == 0
+    delayed_unregisters = []
+    original_spawn = controller._spawn_task
+
+    def delay_unregister(coro, *, label):
+        if label == "unregister-s0":
+            delayed_unregisters.append(coro)
+            raise asyncio.CancelledError
+        original_spawn(coro, label=label)
+
+    monkeypatch.setattr(controller, "_spawn_task", delay_unregister)
+    with pytest.raises(asyncio.CancelledError):
+        await controller._watch_replica_list()
+    assert len(delayed_unregisters) == 1
+
+    await controller.handle_register(0, 0)
+    await controller.drain_tasks(timeout=1)
+    current[:] = [_replica(0, replacement_address)]
+    await delayed_unregisters[0]
+
+    with pytest.raises(StageUnavailableError, match="cannot be served from its history"):
+        await submit("continuation", 1)
+    assert replacement.submissions == []
+    assert await submit("reset", 0, reset=True) == 0
+    assert replacement.submissions == [("reset", 0, True)]
+    assert old.shutdown_calls == 1
+    assert replacement.shutdown_calls == 0
+    assert pool.clients[0] is replacement
+    assert pool.is_session_stale("old-session") is True
+    assert cleanup_calls == [["initial"]]
+    assert controller._replica_lifecycle_locks == {}
+
+    pool.release_binding("reset")
+    await controller.handle_unregister(0, replacement_address)
+    assert replacement.shutdown_calls == 1
+    assert pool.clients[0] is None
+    assert cleanup_calls == [["initial"]]
+    assert controller._replica_lifecycle_locks == {}
+
+
+@pytest.mark.asyncio
+async def test_replica_lifecycle_locks_are_reclaimed(monkeypatch):
+    pool = StagePool(0, [])
+
+    def factory(stage_id: int, replica_id: int):
+        return SimpleNamespace(
+            client_addresses={"input_address": f"tcp://stage-{stage_id}-replica-{replica_id}"},
+            shutdown=lambda: None,
+        )
+
+    controller = _controller(monkeypatch, pool, FakeHub(), remote_replica_factory=factory)
+    for replica_id in range(8):
+        await controller.handle_register(0, replica_id)
+        await controller.drain_tasks(timeout=1)
+        await controller.handle_unregister(0, f"tcp://stage-0-replica-{replica_id}")
+        assert controller._replica_lifecycle_locks == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [RuntimeError("injected"), asyncio.CancelledError()], ids=["error", "cancelled"])
+async def test_replacement_detach_failure_is_fail_closed_and_retryable(monkeypatch, failure):
+    class Client:
+        def __init__(self, input_addr: str) -> None:
+            self.client_addresses = {"input_address": input_addr}
+            self.shutdown_calls = 0
+
+        def shutdown(self) -> None:
+            self.shutdown_calls += 1
+
+    old = Client("tcp://old")
+    rejected = Client("tcp://new")
+    replacement = Client("tcp://new")
+    clients = iter([rejected, replacement])
+    pool = StagePool(0, [old])
+    pool.bind_session_replica("old-session", 0)
+    controller = _controller(monkeypatch, pool, FakeHub(), remote_replica_factory=lambda *_args: next(clients))
+
+    async def fail_removed(_stage_id: int, _replica_id: int) -> None:
+        raise failure
+
+    controller.install_membership_handlers(
+        output_queue=asyncio.Queue(),
+        cleanup_callback=lambda _request_ids: asyncio.sleep(0),
+        replica_removed_callback=fail_removed,
+    )
+    await controller.handle_register(0, 0)
+    await controller.drain_tasks(timeout=1)
+
+    assert old.shutdown_calls == 1
+    assert rejected.shutdown_calls == 1
+    assert pool.clients[0] is None
+    assert pool.is_session_stale("old-session") is True
+    assert controller._replica_lifecycle_locks == {}
+    with pytest.raises(StageUnavailableError, match="lost its replica"):
+        pool.session_replica_id("old-session", allow_cold=False)
+
+    controller._replica_removed_callback = None
+    await controller.handle_register(0, 0)
+    await controller.drain_tasks(timeout=1)
+
+    assert replacement.shutdown_calls == 0
+    assert pool.clients[0] is replacement
+    assert pool.is_session_stale("old-session") is True
+    assert controller._replica_lifecycle_locks == {}
+    with pytest.raises(StageUnavailableError, match="lost its replica"):
+        pool.session_replica_id("old-session", allow_cold=False)
 
 
 @pytest.mark.asyncio

@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from contextlib import asynccontextmanager
 from typing import Any
 
 from vllm.logger import init_logger
@@ -57,6 +58,7 @@ class MembershipController:
         self._watch_generation = 0
         self._attach_start_generation: dict[tuple[int, int], int] = {}
         self._replica_lifecycle_locks: dict[tuple[int, int | None], asyncio.Lock] = {}
+        self._replica_lifecycle_lock_users: dict[tuple[int, int | None], int] = {}
         self._up_generation_by_input_addr: dict[tuple[int, str], int] = {}
         self._observed_up_attached_addrs: set[tuple[int, str]] = set()
         self._shutdown_event = asyncio.Event()
@@ -116,6 +118,7 @@ class MembershipController:
         input_addr: str,
         output_queue: OutputQueueWriter | None = None,
         cleanup_callback: Callable[[list[str]], Awaitable[None]] | None = None,
+        observed: tuple[int | None, Any] | None = None,
     ) -> None:
         """Handle an unregister_remote_replica message."""
         pool = self._pool_for_stage_id(stage_id)
@@ -123,12 +126,50 @@ class MembershipController:
             return
         effective_output_queue = output_queue if output_queue is not None else self._output_queue
         effective_cleanup_callback = cleanup_callback if cleanup_callback is not None else self._cleanup_callback
-        replica_id = pool.get_replica_id_by_addr(input_addr)
-        lifecycle_lock = self._replica_lifecycle_locks.setdefault((stage_id, replica_id), asyncio.Lock())
-        async with lifecycle_lock:
-            client = pool.get_client_by_addr(input_addr)
-            affected = pool.invalidate_addr(input_addr)
-            self._detach_replica(stage_id, input_addr)
+        replica_id, client = observed or (
+            pool.get_replica_id_by_addr(input_addr),
+            pool.get_client_by_addr(input_addr),
+        )
+        async with self._replica_lifecycle(stage_id, replica_id):
+            if (
+                pool.get_replica_id_by_addr(input_addr) != replica_id
+                or pool.get_client_by_addr(input_addr) is not client
+            ):
+                return
+            affected = await self._detach_replica_locked(stage_id, pool, input_addr, replica_id, client)
+        await self._complete_detachment(stage_id, affected, effective_output_queue, effective_cleanup_callback)
+
+    @asynccontextmanager
+    async def _replica_lifecycle(self, stage_id: int, replica_id: int | None) -> AsyncIterator[None]:
+        key = (stage_id, replica_id)
+        lock = self._replica_lifecycle_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._replica_lifecycle_locks[key] = lock
+        self._replica_lifecycle_lock_users[key] = self._replica_lifecycle_lock_users.get(key, 0) + 1
+        try:
+            async with lock:
+                yield
+        finally:
+            users = self._replica_lifecycle_lock_users[key] - 1
+            if users == 0:
+                self._replica_lifecycle_lock_users.pop(key, None)
+                if self._replica_lifecycle_locks.get(key) is lock:
+                    self._replica_lifecycle_locks.pop(key, None)
+            else:
+                self._replica_lifecycle_lock_users[key] = users
+
+    async def _detach_replica_locked(
+        self,
+        stage_id: int,
+        pool: StagePool,
+        input_addr: str,
+        replica_id: int | None,
+        client: Any,
+    ) -> list[str]:
+        affected = pool.invalidate_addr(input_addr)
+        self._detach_replica(stage_id, input_addr)
+        try:
             if client is not None and replica_id is not None and self._replica_removed_callback is not None:
                 # Ordering matters: a session owner closes the sessions pinned to this
                 # replica before the generic per-request cleanup runs, so the client
@@ -136,13 +177,23 @@ class MembershipController:
                 removed = self._replica_removed_callback(stage_id, replica_id)
                 if inspect.isawaitable(removed):
                     await removed
+        finally:
             if replica_id is not None:
                 affected = list(dict.fromkeys([*affected, *pool.release_replica_bindings(replica_id)]))
-        if affected and effective_cleanup_callback is not None:
-            await effective_cleanup_callback(affected)
-        if affected and effective_output_queue is not None:
+        return affected
+
+    async def _complete_detachment(
+        self,
+        stage_id: int,
+        affected: list[str],
+        output_queue: OutputQueueWriter | None,
+        cleanup_callback: Callable[[list[str]], Awaitable[None]] | None,
+    ) -> None:
+        if affected and cleanup_callback is not None:
+            await cleanup_callback(affected)
+        if affected and output_queue is not None:
             for req_id in affected:
-                await effective_output_queue.put(
+                await output_queue.put(
                     ErrorMessage(error="stage replica disappeared", request_id=req_id, stage_id=stage_id)
                 )
 
@@ -203,8 +254,12 @@ class MembershipController:
                 untracked_disappeared = (last_up - current) - attached
                 confirmed_attached_disappeared = self._observed_up_attached_addrs - current
                 for stage_id, addr in untracked_disappeared | confirmed_attached_disappeared:
+                    pool = self._pool_for_stage_id(stage_id)
+                    observed = None
+                    if pool is not None:
+                        observed = (pool.get_replica_id_by_addr(addr), pool.get_client_by_addr(addr))
                     self._spawn_task(
-                        self.handle_unregister(stage_id, addr),
+                        self.handle_unregister(stage_id, addr, observed=observed),
                         label=f"unregister-s{stage_id}",
                     )
                 last_up = current
@@ -256,16 +311,28 @@ class MembershipController:
                     replica_id,
                 )
             return None
+        affected: list[str] = []
         try:
             input_addr = StagePool._client_input_addr(client)
             if input_addr is None:
                 raise RuntimeError(
                     f"remote replica factory for stage {stage_id} produced a client without input address"
                 )
-            lifecycle_lock = self._replica_lifecycle_locks.setdefault((stage_id, replica_id), asyncio.Lock())
-            async with lifecycle_lock:
+            async with self._replica_lifecycle(stage_id, replica_id):
+                current_client = pool.clients[replica_id] if 0 <= replica_id < len(pool.clients) else None
+                if current_client is not None and current_client is not client:
+                    current_addr = StagePool._client_input_addr(current_client)
+                    if current_addr is None:
+                        raise RuntimeError(f"stage {stage_id} replica {replica_id} has a client without input address")
+                    affected = await self._detach_replica_locked(
+                        stage_id,
+                        pool,
+                        current_addr,
+                        replica_id,
+                        current_client,
+                    )
                 pool.add_client(input_addr, client, replica_id=replica_id)
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             try:
                 client.shutdown()
             except Exception:
@@ -275,6 +342,7 @@ class MembershipController:
                     replica_id,
                 )
             raise
+        await self._complete_detachment(stage_id, affected, self._output_queue, self._cleanup_callback)
         logger.info(
             "[MembershipController] attached remote replica stage=%d replica=%d addr=%s",
             stage_id,
