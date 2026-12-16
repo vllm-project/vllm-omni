@@ -250,6 +250,12 @@ def test_balance_tasks():
     total_work = [sum(t.workload for t in group) for group in assigned]
     assert total_work[0] == total_work[1]
 
+    executor.parallel_size = 2
+    executor.world_size = 3
+    for rank in range(3):
+        executor.rank = rank
+        assert executor.local_tasks(tasks) == (assigned[rank] if rank < 2 else [])
+
 
 def test_compute_global_padding_shape():
     executor = DistributedVaeExecutor()

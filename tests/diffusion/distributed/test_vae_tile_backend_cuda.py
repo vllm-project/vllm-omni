@@ -90,9 +90,9 @@ def test_eager_multi_stream_matches_serial_and_owns_outputs():
     device = torch.device("cuda", torch.accelerator.current_device_index())
     backend = CudaVaeTileBackend(device, max_streams=4, enable_graph=False)
     runner = VaeTileRunner(
-        decoder_identity="cuda-eager",
+        runner_id="cuda-eager",
         device=device,
-        decode_fn=_linear_decode,
+        execute_fn=_linear_decode,
         contract=_contract(concurrent_safe=True),
         limits=VaeTileLimits(batch_size=1, max_streams=4),
         backend=backend,
@@ -127,9 +127,9 @@ def test_graph_replay_matches_eager_and_records_capture_peak():
     device = torch.device("cuda", torch.accelerator.current_device_index())
     backend = CudaVaeTileBackend(device, max_streams=2, enable_graph=True)
     runner = VaeTileRunner(
-        decoder_identity="cuda-graph",
+        runner_id="cuda-graph",
         device=device,
-        decode_fn=_linear_decode,
+        execute_fn=_linear_decode,
         contract=_contract(concurrent_safe=True, capture_safe=True),
         limits=VaeTileLimits(batch_size=1, max_streams=2),
         backend=backend,
@@ -142,9 +142,9 @@ def test_graph_replay_matches_eager_and_records_capture_peak():
 
     eager = CudaVaeTileBackend(device, max_streams=1, enable_graph=False)
     eager_runner = VaeTileRunner(
-        decoder_identity="cuda-eager-ref",
+        runner_id="cuda-eager-ref",
         device=device,
-        decode_fn=_linear_decode,
+        execute_fn=_linear_decode,
         contract=_contract(concurrent_safe=False, capture_safe=False),
         limits=VaeTileLimits(batch_size=1, max_streams=1),
         backend=eager,
@@ -171,9 +171,9 @@ def test_capture_requires_authorization_and_serving_never_captures():
     device = torch.device("cuda", torch.accelerator.current_device_index())
     backend = CudaVaeTileBackend(device, max_streams=2, enable_graph=True)
     runner = VaeTileRunner(
-        decoder_identity="cuda-auth",
+        runner_id="cuda-auth",
         device=device,
-        decode_fn=_linear_decode,
+        execute_fn=_linear_decode,
         contract=_contract(concurrent_safe=True, capture_safe=True),
         limits=VaeTileLimits(batch_size=1),
         backend=backend,
@@ -231,9 +231,9 @@ def test_hunyuan_cuda_backend_matches_native_tiles(enable_graph: bool):
 
     backend = CudaVaeTileBackend(device, max_streams=4, enable_graph=enable_graph)
     runner = VaeTileRunner(
-        decoder_identity="hunyuan-cuda",
+        runner_id="hunyuan-cuda",
         device=device,
-        decode_fn=vae.decoder,
+        execute_fn=vae.decoder,
         contract=_contract(concurrent_safe=True, capture_safe=enable_graph),
         limits=VaeTileLimits(batch_size=1, max_streams=4),
         backend=backend,

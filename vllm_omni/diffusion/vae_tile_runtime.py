@@ -242,17 +242,17 @@ class VaeTileRuntime:
     def register(self, runner: VaeTileRunner, examples: Callable[[], Sequence[Sequence[TileTask]]]) -> None:
         """Register a runner with the bounded examples used to prepare it."""
         with self.gate.lease(), self._lock:
-            if runner.decoder_identity in self._entries:
-                raise ValueError(f"Runner '{runner.decoder_identity}' is already registered")
+            if runner.runner_id in self._entries:
+                raise ValueError(f"Runner '{runner.runner_id}' is already registered")
             if runner.generation != self.generation:
                 raise ValueError(
                     f"Runner generation {runner.generation} does not match runtime generation {self.generation}"
                 )
             runner.attach_gate(self.gate)
-            self._entries[runner.decoder_identity] = _Entry(runner, examples)
+            self._entries[runner.runner_id] = _Entry(runner, examples)
 
-    def unregister(self, decoder_identity: str) -> None:
-        self.unregister_many({decoder_identity})
+    def unregister(self, runner_id: str) -> None:
+        self.unregister_many({runner_id})
 
     def unregister_many(self, identities: set[str]) -> None:
         self._retire(identities)

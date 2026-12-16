@@ -28,7 +28,12 @@ def assert_replica_ownership(backend):
 
     backend.discard(left)
     next_unit = backend.submit(1, decode, example + 4)
-    assert backend.finish(right).item() == 4
+    saved = backend.finish(right)
+    assert not saved.is_inference()
+    assert saved.item() == 4
+    saved.add_(1)
+    assert backend.finish(backend.submit(2, decode, example + 7)).item() == 8
+    assert saved.item() == 5
     assert backend.finish(next_unit).item() == 5
     backend.release("done")
 
@@ -44,7 +49,7 @@ def assert_temporary_workspace_measured(backend):
         return output
 
     with DeviceSubmissionGate().authorize_capture("test") as auth:
-        profile = backend.measure_costs({"test": example}, authorization=auth, decode=decode)
+        profile = backend.measure_costs({"test": example}, authorization=auth, execute=decode)
     cost = profile.signatures["test"]
     assert cost.first_replica_bytes >= workspace_bytes
     assert cost.additional_replica_bytes >= workspace_bytes

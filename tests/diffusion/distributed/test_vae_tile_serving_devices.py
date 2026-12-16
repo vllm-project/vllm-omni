@@ -13,7 +13,7 @@ from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_hunyuan import (
     DistributedAutoencoderKLHunyuan,
 )
-from vllm_omni.diffusion.vae_tile_serving import setup_hunyuan_vae_tile_runner
+from vllm_omni.diffusion.vae_tile_serving import setup_vae_tile_runners
 from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker, _vae_tile_runtime_of
 from vllm_omni.platforms import current_omni_platform
 
@@ -86,7 +86,7 @@ def test_image_tile_serving(batch_size: int, graph: bool, step_execution: bool):
     ]
     expected = [run(*pair) for pair in inputs]
     try:
-        report = setup_hunyuan_vae_tile_runner(worker)
+        report = setup_vae_tile_runners(worker)
         assert report and not report["failed"] and len(report["prepared"]) == 2, report
         actual = [run(*pair) for pair in inputs]
         for outputs, targets in zip(actual, expected):

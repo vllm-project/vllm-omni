@@ -4,11 +4,21 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
+from pytest_mock import MockerFixture
 
+from tests.helpers.vae_tile_controlled_backend import ControlledBackend
 from vllm_omni.diffusion.vae_tile_backend import create_vae_tile_backend
-from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
+from vllm_omni.diffusion.vae_tile_runner import (
+    EagerTileBackend,
+    VaeTileContract,
+    VaeTileLimits,
+    VaeTileRunner,
+    supports_concurrency,
+)
 from vllm_omni.platforms.npu.vae_tile_backend import NpuVaeTileBackend, npu_graph_supported
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -23,17 +33,17 @@ def test_npu_rejects_unqualified_k_and_n_combination():
     backend = NpuVaeTileBackend.__new__(NpuVaeTileBackend)
     backend.allow_batch_and_streams = False
     backend.max_streams = 4
-    with pytest.raises(RuntimeError, match="combination-qualified"):
-        backend.check_combination(batch_size=2, streams=2)
+    assert supports_concurrency(backend, 1)
+    assert not supports_concurrency(backend, 2)
     backend.allow_batch_and_streams = True
-    backend.check_combination(batch_size=2, streams=2)
+    assert supports_concurrency(backend, 2)
 
 
 def test_runner_accepts_encode_operation_without_capture():
     runner = VaeTileRunner(
-        decoder_identity="encode-ok",
+        runner_id="encode-ok",
         device="cpu",
-        decode_fn=lambda x: x,
+        execute_fn=lambda x: x,
         contract=VaeTileContract(
             operation="encode",
             batching_safe=True,
@@ -51,9 +61,9 @@ def test_runner_accepts_encode_operation_without_capture():
 def test_capture_safe_requires_graph_capable_backend():
     with pytest.raises(ValueError, match="capture_replicas|enable_graph"):
         VaeTileRunner(
-            decoder_identity="bad-capture",
+            runner_id="bad-capture",
             device="cpu",
-            decode_fn=lambda x: x,
+            execute_fn=lambda x: x,
             contract=VaeTileContract(
                 operation="decode",
                 batching_safe=True,
@@ -72,7 +82,30 @@ def test_npu_graph_supported_is_bool():
 
 def test_rocm_cuda_device_uses_serial_backend(monkeypatch):
     from vllm_omni.diffusion.vae_tile_backend import create_vae_tile_backend
-    from vllm_omni.diffusion.vae_tile_runner import EagerTileBackend
 
     monkeypatch.setattr(torch.version, "hip", "6.0")
     assert isinstance(create_vae_tile_backend("cuda", enable_graph=True), EagerTileBackend)
+
+
+@pytest.mark.parametrize("graph_available", [False, True])
+def test_xpu_backend_uses_platform_graph_capability(mocker: MockerFixture, graph_available: bool):
+    from vllm_omni.platforms.xpu.vae_tile_backend import XpuVaeTileBackend
+
+    platform = SimpleNamespace(device_type="xpu", get_vae_tile_backend_cls=lambda: XpuVaeTileBackend)
+    mocker.patch("vllm_omni.diffusion.vae_tile_backend.current_omni_platform", platform)
+    mocker.patch.object(XpuVaeTileBackend, "graph_supported", return_value=graph_available)
+    mocker.patch("torch.get_device_module", return_value=SimpleNamespace())
+    backend = create_vae_tile_backend("xpu:0", enable_graph=True, max_streams=3)
+    assert isinstance(backend, XpuVaeTileBackend)
+    assert backend.enable_graph is graph_available
+    assert backend.max_streams == 3
+    assert not backend.allow_batch_and_streams
+    assert isinstance(create_vae_tile_backend("cpu"), EagerTileBackend)
+
+
+def test_platform_can_supply_its_own_backend(mocker: MockerFixture):
+    factory = mocker.Mock(return_value=ControlledBackend(max_streams=2))
+    platform = SimpleNamespace(device_type="privateuseone", get_vae_tile_backend_cls=lambda: factory)
+    mocker.patch("vllm_omni.diffusion.vae_tile_backend.current_omni_platform", platform)
+    assert create_vae_tile_backend("privateuseone:0", max_streams=2) is factory.return_value
+    factory.assert_called_once_with(torch.device("privateuseone:0"), max_streams=2, enable_graph=False)

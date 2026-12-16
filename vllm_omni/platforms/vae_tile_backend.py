@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Hashable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,6 +16,7 @@ from vllm_omni.diffusion.vae_tile_admission import (
     SignatureCost,
     VaeTileCostProfile,
 )
+from vllm_omni.diffusion.vae_tile_runner import packed_signature
 from vllm_omni.diffusion.vae_tile_runtime import CaptureAuthorization
 
 
@@ -40,6 +42,8 @@ class TorchVaeTileBackend:
 
     device_type: str
     graph_name: str
+    allow_batch_and_streams = False
+    owns_output = True
 
     @classmethod
     def graph_supported(cls) -> bool:
@@ -53,7 +57,7 @@ class TorchVaeTileBackend:
         max_streams: int = DEFAULT_QUALIFIED_STREAM_CAP,
         enable_graph: bool = False,
         warmup_iters: int = 2,
-        allow_batch_and_streams: bool = False,
+        allow_batch_and_streams: bool | None = None,
     ) -> None:
         self.device = torch.device(device)
         if self.device.type != self.device_type:
@@ -66,7 +70,8 @@ class TorchVaeTileBackend:
         self.max_streams = max_streams
         self.enable_graph = enable_graph
         self.warmup_iters = max(0, warmup_iters)
-        self.allow_batch_and_streams = allow_batch_and_streams
+        if allow_batch_and_streams is not None:
+            self.allow_batch_and_streams = allow_batch_and_streams
 
         self._streams: list[Any] = []
         self._events: list[Any] = []
@@ -102,7 +107,7 @@ class TorchVaeTileBackend:
         representatives: Mapping[Hashable, torch.Tensor],
         *,
         authorization: CaptureAuthorization,
-        decode: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        execute: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> VaeTileCostProfile:
         authorization.require_active()
         self._ensure_at_least_one_stream()
@@ -110,15 +115,16 @@ class TorchVaeTileBackend:
         stream = self._streams[0]
         stream.wait_stream(caller)
         signatures: dict[Hashable, SignatureCost] = {}
-        for sig, example in representatives.items():
-            signatures[sig] = self._measure_signature(example, decode=decode, stream=stream)
+        with self._device_context():
+            for sig, example in representatives.items():
+                signatures[sig] = self._measure_signature(example, execute=execute, stream=stream)
         caller.wait_stream(stream)
         return VaeTileCostProfile(shared_bytes=0, signatures=signatures, max_streams=self.max_streams)
 
     def capture_replicas(
         self,
         representatives: Mapping[Hashable, torch.Tensor],
-        decode: Callable[[torch.Tensor], torch.Tensor],
+        execute: Callable[[torch.Tensor], torch.Tensor],
         replicas: Mapping[Hashable, int],
         *,
         authorization: CaptureAuthorization,
@@ -130,26 +136,27 @@ class TorchVaeTileBackend:
             raise RuntimeError("open() must run before capture_replicas()")
 
         caller = self.api.current_stream(self.device)
-        self.api.reset_peak_memory_stats(self.device)
-        baseline = self.api.memory_allocated(self.device)
-        reserved = self.api.memory_reserved(self.device)
-        captured: dict[str, int] = {}
-        for sig, count in replicas.items():
-            if count <= 0:
-                continue
-            example = representatives[sig]
-            slots: list[_GraphReplica] = []
-            self._graphs[sig] = slots
-            for replica_index in range(count):
-                stream = self._streams[replica_index % len(self._streams)]
-                stream.wait_stream(caller)
-                slots.append(self._capture_one(decode, example, stream))
-                caller.wait_stream(stream)
-            captured[str(sig)] = len(slots)
-        peak = max(
-            self.api.max_memory_allocated(self.device) - baseline,
-            self.api.max_memory_reserved(self.device) - reserved,
-        )
+        with self._device_context():
+            self._memory.reset_peak_memory_stats(self.device)
+            baseline = self._memory.memory_allocated(self.device)
+            reserved = self._memory.memory_reserved(self.device)
+            captured: dict[str, int] = {}
+            for sig, count in replicas.items():
+                if count <= 0:
+                    continue
+                example = representatives[sig]
+                slots: list[_GraphReplica] = []
+                self._graphs[sig] = slots
+                for replica_index in range(count):
+                    stream = self._streams[replica_index % len(self._streams)]
+                    stream.wait_stream(caller)
+                    slots.append(self._capture_one(execute, example, stream))
+                    caller.wait_stream(stream)
+                captured[str(sig)] = len(slots)
+            peak = max(
+                self._memory.max_memory_allocated(self.device) - baseline,
+                self._memory.max_memory_reserved(self.device) - reserved,
+            )
         resident = sum(replica.resident_bytes for group in self._graphs.values() for replica in group)
         peak = max(peak, resident)
         self._last_capture_peak_bytes = peak
@@ -159,7 +166,7 @@ class TorchVaeTileBackend:
     def last_capture_peak_bytes(self) -> int | None:
         return self._last_capture_peak_bytes
 
-    def submit(self, slot: int, decode: Callable[[torch.Tensor], torch.Tensor], packed: torch.Tensor) -> _Handle:
+    def submit(self, slot: int, execute: Callable[[torch.Tensor], torch.Tensor], packed: torch.Tensor) -> _Handle:
         if not self._streams:
             raise RuntimeError("Backend has no open streams; call open() first")
         if slot < 0 or slot >= len(self._streams):
@@ -171,7 +178,7 @@ class TorchVaeTileBackend:
         caller = self.api.current_stream(self.device)
         stream.wait_stream(caller)
         event = self._events[slot]
-        signature = (tuple(packed.shape), packed.dtype, str(packed.device))
+        signature = packed_signature(packed.shape, packed.dtype, packed.device)
         replicas = self._graphs.get(signature)
 
         replica = None
@@ -183,11 +190,12 @@ class TorchVaeTileBackend:
                     raise RuntimeError(f"No idle graph replica for {signature}")
                 replica.static_input.copy_(packed)
                 replica.graph.replay()
-                output = replica.static_output.clone()
+                output = replica.static_output
             else:
-                output = decode(packed)
+                output = execute(packed)
                 if not isinstance(output, torch.Tensor):
-                    raise TypeError("decode must return a torch.Tensor")
+                    raise TypeError("execute must return a torch.Tensor")
+            with torch.inference_mode(False):
                 output = output.detach().clone()
             output.record_stream(caller)
             event.record(stream)
@@ -211,12 +219,15 @@ class TorchVaeTileBackend:
             if handle.replica is not None:
                 handle.replica.busy = False
 
-    def check_combination(self, *, batch_size: int, streams: int) -> None:
-        if batch_size > 1 and streams > 1 and not self.allow_batch_and_streams:
-            raise RuntimeError(
-                f"{self.device_type} K>1 combined with N>1 is not combination-qualified; "
-                "enable combined batching and streams only after device qualification"
-            )
+    @property
+    def _memory(self) -> Any:
+        return self.api
+
+    def _device_context(self) -> Any:
+        return nullcontext()
+
+    def _resident_bytes(self, graph: Any, static_input: torch.Tensor, static_output: torch.Tensor) -> int:
+        return static_input.untyped_storage().nbytes() + static_output.untyped_storage().nbytes()
 
     def _ensure_at_least_one_stream(self) -> None:
         if not self._streams:
@@ -226,21 +237,21 @@ class TorchVaeTileBackend:
         self,
         example: torch.Tensor,
         *,
-        decode: Callable[[torch.Tensor], torch.Tensor] | None,
+        execute: Callable[[torch.Tensor], torch.Tensor] | None,
         stream: Any,
     ) -> SignatureCost:
-        if decode is None:
+        if execute is None:
             nbytes = example.untyped_storage().nbytes()
             return SignatureCost(nbytes, nbytes)
         with torch.inference_mode(), self.api.stream(stream):
             stream.synchronize()
-            self.api.reset_peak_memory_stats(self.device)
-            baseline = self.api.memory_allocated(self.device)
+            self._memory.reset_peak_memory_stats(self.device)
+            baseline = self._memory.memory_allocated(self.device)
             packed = example.detach().clone()
-            decoded = decode(packed)
+            decoded = execute(packed)
             owned = decoded.detach().clone()
             stream.synchronize()
-            cost = self.api.max_memory_allocated(self.device) - baseline
+            cost = self._memory.max_memory_allocated(self.device) - baseline
             if self.enable_graph:
                 cost += packed.untyped_storage().nbytes()
             return SignatureCost(
@@ -249,7 +260,7 @@ class TorchVaeTileBackend:
 
     def _capture_one(
         self,
-        decode: Callable[[torch.Tensor], torch.Tensor],
+        execute: Callable[[torch.Tensor], torch.Tensor],
         example: torch.Tensor,
         stream: Any,
     ) -> _GraphReplica:
@@ -260,13 +271,13 @@ class TorchVaeTileBackend:
                 )
             static_input.copy_(example)
             for _ in range(self.warmup_iters):
-                warm = decode(static_input)
+                warm = execute(static_input)
                 del warm
             stream.synchronize()
             graph = getattr(self.api, self.graph_name)()
             with self.api.graph(graph, stream=stream):
-                static_output = decode(static_input)
+                static_output = execute(static_input)
             graph.replay()
             stream.synchronize()
-        resident = static_input.untyped_storage().nbytes() + static_output.untyped_storage().nbytes()
+        resident = self._resident_bytes(graph, static_input, static_output)
         return _GraphReplica(graph, static_input, static_output, resident)

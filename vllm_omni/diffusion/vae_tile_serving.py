@@ -11,20 +11,22 @@ authorized preparation from free device memory minus a conservative reserve.
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import partial
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 from vllm.logger import init_logger
 
-from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_hunyuan import (
-    DistributedAutoencoderKLHunyuan,
-)
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import TileTask
-from vllm_omni.diffusion.vae_tile_admission import DEFAULT_QUALIFIED_STREAM_CAP
 from vllm_omni.diffusion.vae_tile_backend import create_vae_tile_backend
-from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
+from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner, supports_concurrency
 from vllm_omni.platforms import current_omni_platform
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_hunyuan import DistributedAutoencoderKLHunyuan
+    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 
 logger = init_logger(__name__)
 
@@ -32,7 +34,7 @@ DEFAULT_BUDGET_RESERVE_BYTES = 1 * 1024 * 1024 * 1024
 DEFAULT_PEAK_HEADROOM_BYTES = 1 * 1024 * 1024 * 1024
 
 
-def vae_tile_runner_requested(od_config: Any) -> bool:
+def vae_tile_runner_requested(od_config: OmniDiffusionConfig) -> bool:
     """True when the shared runner should be attached for this stage."""
     if not bool(getattr(od_config, "vae_use_tiling", False)):
         return False
@@ -49,7 +51,7 @@ def _latent_channels(vae: DistributedAutoencoderKLHunyuan) -> int:
     return int(channels)
 
 
-def _example_latent_hw(od_config: Any, vae: DistributedAutoencoderKLHunyuan) -> tuple[int, int]:
+def _example_latent_hw(od_config: OmniDiffusionConfig, vae: DistributedAutoencoderKLHunyuan) -> tuple[int, int]:
     """Convert the pixel profile or Hunyuan's default 1024×1024 image to latent dimensions."""
     additional = getattr(od_config, "additional_config", None) or {}
     ffactor = vae.config.ffactor_spatial
@@ -59,19 +61,15 @@ def _example_latent_hw(od_config: Any, vae: DistributedAutoencoderKLHunyuan) -> 
         if isinstance(h, int) and isinstance(w, int) and h > 0 and w > 0:
             return max(1, h // ffactor), max(1, w // ffactor)
 
-    max_px = getattr(od_config, "max_generated_image_size", None)
-    side_px = max_px if isinstance(max_px, int) and max_px > 0 else 1024
-    side = max(1, side_px // ffactor)
+    side = max(1, 1024 // ffactor)
     return side, side
 
 
 def build_hunyuan_example_tiles(
     vae: DistributedAutoencoderKLHunyuan,
-    od_config: Any,
+    od_config: OmniDiffusionConfig,
     *,
     device: torch.device,
-    rank: int = 0,
-    world_size: int = 1,
     operation: Literal["encode", "decode"] = "decode",
     input_dtype: torch.dtype | None = None,
 ) -> list[list[TileTask]]:
@@ -87,14 +85,9 @@ def build_hunyuan_example_tiles(
         dtype = input_dtype or next(vae.decoder.parameters()).dtype
         z = torch.zeros(1, _latent_channels(vae), 1, h, w, device=device, dtype=dtype)
         tasks, _grid = vae.tile_split(z)
-    if world_size > 1 and hasattr(vae, "distributed_executor") and vae.distributed_executor is not None:
-        balance = getattr(vae.distributed_executor, "_balance_tasks", None)
-        if callable(balance):
-            assigned = balance(tasks, world_size)
-            local = assigned[rank] if rank < len(assigned) else []
-            return [list(local) or list(tasks[:1])]
-        local = [t for i, t in enumerate(tasks) if i % world_size == rank]
-        return [local or list(tasks[:1])]
+    executor = getattr(vae, "distributed_executor", None)
+    if executor is not None and vae.is_distributed_enabled():
+        return [executor.local_tasks(tasks) or tasks[:1]]
     return [list(tasks)]
 
 
@@ -110,145 +103,141 @@ def derive_vae_tile_budget(
     return limit, max(0, peak_headroom_bytes)
 
 
-def _make_runner(
+@dataclass(frozen=True)
+class _TileBinding:
+    runner: VaeTileRunner
+    examples: Callable[[], list[list[TileTask]]]
+    attach: Callable[[VaeTileRunner], None]
+
+
+def _hunyuan_bindings(
     vae: DistributedAutoencoderKLHunyuan,
-    operation: Literal["encode", "decode"],
-    device: torch.device,
+    config: OmniDiffusionConfig,
     rank: int,
-    batch_size: int,
-    enable_graph: bool,
+    device: torch.device | None,
     autocast_dtype: torch.dtype | None,
-) -> VaeTileRunner | None:
-    backend = create_vae_tile_backend(device, max_streams=DEFAULT_QUALIFIED_STREAM_CAP, enable_graph=enable_graph)
-    graph = enable_graph and getattr(backend, "enable_graph", False)
-    if enable_graph and not graph:
-        logger.warning("VAE tile graphs unavailable for %s on %s, keeping eager execution", operation, device)
-        if batch_size == 1:
-            return None
-    concurrent = backend.max_streams > 1 and (batch_size == 1 or getattr(backend, "allow_batch_and_streams", False))
-    identity = "hunyuan-image3" if operation == "decode" else "hunyuan-image3-encode"
-    execute: Callable[[torch.Tensor], torch.Tensor]
-    if operation == "encode":
-        execute = vae.encode_image_tile
-    else:
-        execute = vae.decoder
-    return VaeTileRunner(
-        decoder_identity=f"{identity}-rank{rank}",
-        device=device,
-        decode_fn=execute,
-        contract=VaeTileContract(
-            operation=operation,
-            batching_safe=True,
-            concurrent_safe=concurrent,
-            capture_safe=graph,
-            mutable_state="none",
-            resident_weights=True,
-            weight_generation=0,
-            autocast_dtype=autocast_dtype,
-        ),
-        limits=VaeTileLimits(batch_size=batch_size, max_streams=DEFAULT_QUALIFIED_STREAM_CAP),
-        backend=backend,
-    )
-
-
-def setup_hunyuan_vae_tile_runner(worker: Any) -> dict[str, Any] | None:
-    """Prepare both image operations under one Worker gate and device budget.
-
-    A missing module (e.g. decoder-only deployments) needs no resources.
-    Publish each runner only after successful admission.
-    """
-    od_config = getattr(worker, "od_config", None)
-    if od_config is None or not vae_tile_runner_requested(od_config):
-        return None
-    pipeline = getattr(getattr(worker, "model_runner", None), "pipeline", None)
-    vae = getattr(pipeline, "vae", None)
-    if not isinstance(vae, DistributedAutoencoderKLHunyuan) or not vae.use_spatial_tiling:
-        return None
-
-    batch_size = od_config.vae_tile_batch_size
-    enable_graph = od_config.vae_tile_graph
-    if enable_graph and getattr(od_config, "enforce_eager", False):
-        logger.info("Honoring explicit vae_tile_graph for VAE tiles while the stage runs eager")
-
-    executor = getattr(vae, "distributed_executor", None)
-    rank = int(getattr(executor, "rank", getattr(worker, "rank", 0)))
-    world_size = 1
-    if executor is not None and vae.is_distributed_enabled():
-        world_size = min(executor.parallel_size, executor.world_size)
-
-    runners: list[VaeTileRunner] = []
-    device = None
+) -> list[_TileBinding]:
+    """Resolve model callbacks and example dtypes before registering any work."""
+    bindings = []
+    batch_size = config.vae_tile_batch_size
     operations: tuple[Literal["decode", "encode"], ...] = ("decode", "encode")
     for operation in operations:
-        module = getattr(vae, "decoder" if operation == "decode" else "encoder", None)
+        encode = operation == "encode"
+        module = getattr(vae, "encoder" if encode else "decoder", None)
         if module is None:
             continue
         param = next(module.parameters())
         if param.device.type == "meta" or (device is not None and param.device != device):
             continue
-        if getattr(worker, "device", None) is not None and param.device != worker.device:
-            continue
         device = param.device
-        autocast_dtype = getattr(pipeline, "vae_autocast_dtype", None)
-        runner = _make_runner(vae, operation, device, rank, batch_size, enable_graph, autocast_dtype)
-        if runner is not None:
-            runners.append(runner)
+        backend = create_vae_tile_backend(device, enable_graph=config.vae_tile_graph)
+        graph = config.vae_tile_graph and backend.enable_graph
+        if config.vae_tile_graph and not graph:
+            logger.warning("VAE tile graphs unavailable for %s on %s", operation, device)
+            if batch_size == 1:
+                continue
 
-    if not runners or device is None:
+        identity = "hunyuan-image3-encode" if encode else "hunyuan-image3"
+        execute: Callable[[torch.Tensor], torch.Tensor]
+        if encode:
+            execute = vae.encode_image_tile
+        else:
+            execute = vae.decoder
+        runner = VaeTileRunner(
+            runner_id=f"{identity}-rank{rank}",
+            device=device,
+            execute_fn=execute,
+            contract=VaeTileContract(
+                operation=operation,
+                batching_safe=True,
+                concurrent_safe=supports_concurrency(backend, batch_size),
+                capture_safe=graph,
+                mutable_state="none",
+                resident_weights=True,
+                weight_generation=0,
+                autocast_dtype=autocast_dtype,
+            ),
+            limits=VaeTileLimits(batch_size=batch_size),
+            backend=backend,
+        )
+        input_dtype = None
+        if autocast_dtype is not None:
+            step_decode = not encode and getattr(config, "step_execution", False)
+            input_dtype = torch.bfloat16 if step_decode else torch.float32
+        examples = partial(
+            build_hunyuan_example_tiles, vae, config, device=device, operation=operation, input_dtype=input_dtype
+        )
+        attach = vae.attach_vae_tile_encoder if encode else vae.attach_vae_tile_runner
+        bindings.append(_TileBinding(runner, examples, attach))
+    return bindings
+
+
+def _retire_before_fallback(worker: DiffusionWorker, runner_ids: set[str]) -> None:
+    if not runner_ids:
+        return
+    try:
+        worker.unregister_vae_tile_runners(runner_ids)
+    except Exception as exc:
+        raise RuntimeError("Cannot safely fall back to native VAE tiling: runner cleanup failed") from exc
+
+
+def _prepare_and_attach(worker: DiffusionWorker, bindings: list[_TileBinding]) -> dict[str, Any] | None:
+    """Prepare under one Worker gate and publish only the admitted operations."""
+    if not bindings:
         return None
+    device = bindings[0].runner.device
     try:
         limit_bytes, peak_headroom = derive_vae_tile_budget(device)
     except NotImplementedError:
         logger.warning("No device memory budget available on %s, keeping native VAE tiling", device)
         return None
 
-    registered: list[VaeTileRunner] = []
+    registered: set[str] = set()
     try:
-        for runner in runners:
-            encode = runner.contract.operation == "encode"
-            input_dtype = None
-            if runner.contract.autocast_dtype is not None:
-                step_decode = not encode and getattr(od_config, "step_execution", False)
-                input_dtype = torch.bfloat16 if step_decode else torch.float32
-            examples = partial(
-                build_hunyuan_example_tiles,
-                vae,
-                od_config,
-                device=device,
-                rank=rank,
-                world_size=world_size,
-                operation="encode" if encode else "decode",
-                input_dtype=input_dtype,
-            )
-            worker.register_vae_tile_runner(runner, examples)
-            registered.append(runner)
+        for binding in bindings:
+            worker.register_vae_tile_runner(binding.runner, binding.examples)
+            registered.add(binding.runner.runner_id)
         report = worker.prepare_vae_tile_runners(limit_bytes=limit_bytes, peak_headroom_bytes=peak_headroom)
     except Exception as exc:
         _retire_before_fallback(worker, registered)
         logger.warning("VAE tile preparation failed on %s, keeping native tiling: %s", device, exc)
-        return {"failed": {r.decoder_identity: {"error": str(exc), "report": None} for r in runners}}
+        return {"failed": {b.runner.runner_id: {"error": str(exc), "report": None} for b in bindings}}
 
-    declined = [runner for runner in registered if runner.decoder_identity not in report["prepared"]]
-    _retire_before_fallback(worker, declined)
-    for runner in runners:
-        name = runner.decoder_identity
+    _retire_before_fallback(worker, registered.difference(report["prepared"]))
+    for binding in bindings:
+        runner = binding.runner
+        name = runner.runner_id
         if name not in report["prepared"]:
             logger.warning("VAE tile preparation declined %s: %s", name, report["failed"].get(name))
             continue
-        if runner.contract.operation == "encode":
-            vae.attach_vae_tile_encoder(runner)
-        else:
-            vae.attach_vae_tile_runner(runner)
-        logger.info("Prepared %s K=%d graph=%s N=%d", name, batch_size, runner.contract.capture_safe, runner.selected_n)
+        binding.attach(runner)
+        logger.info(
+            "Prepared %s K=%d graph=%s N=%d",
+            name,
+            runner.limits.batch_size,
+            runner.contract.capture_safe,
+            runner.selected_n,
+        )
     return report
 
 
-def _retire_before_fallback(worker: Any, runners: list[VaeTileRunner]) -> None:
-    if not runners:
-        return
-    from vllm_omni.diffusion.worker.diffusion_worker import _vae_tile_runtime_of
+def setup_vae_tile_runners(worker: DiffusionWorker) -> dict[str, Any] | None:
+    """Resolve the loaded model's tile bindings only for opt-in stages."""
+    config = getattr(worker, "od_config", None)
+    if config is None or not vae_tile_runner_requested(config):
+        return None
 
-    try:
-        _vae_tile_runtime_of(worker).unregister_many({runner.decoder_identity for runner in runners})
-    except Exception as exc:
-        raise RuntimeError("Cannot safely fall back to native VAE tiling: runner cleanup failed") from exc
+    from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_hunyuan import DistributedAutoencoderKLHunyuan
+
+    pipeline = getattr(getattr(worker, "model_runner", None), "pipeline", None)
+    vae = getattr(pipeline, "vae", None)
+    if not isinstance(vae, DistributedAutoencoderKLHunyuan) or not vae.use_spatial_tiling:
+        return None
+    if config.vae_tile_graph and getattr(config, "enforce_eager", False):
+        logger.info("Honoring explicit vae_tile_graph for VAE tiles while the stage runs eager")
+
+    rank = getattr(getattr(vae, "distributed_executor", None), "rank", getattr(worker, "rank", 0))
+    bindings = _hunyuan_bindings(
+        vae, config, int(rank), getattr(worker, "device", None), getattr(pipeline, "vae_autocast_dtype", None)
+    )
+    return _prepare_and_attach(worker, bindings)

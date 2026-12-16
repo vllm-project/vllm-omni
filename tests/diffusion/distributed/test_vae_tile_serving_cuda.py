@@ -15,7 +15,7 @@ from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_hunyuan import (
     DistributedAutoencoderKLHunyuan,
 )
-from vllm_omni.diffusion.vae_tile_serving import setup_hunyuan_vae_tile_runner
+from vllm_omni.diffusion.vae_tile_serving import setup_vae_tile_runners
 from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
@@ -49,7 +49,7 @@ def _tiny_hunyuan_vae(device: torch.device) -> _ComponentHunyuanVAE:
 
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("batch_size,graph", [(2, False), (1, True)])
-def test_setup_hunyuan_vae_tile_runner_cuda(batch_size: int, graph: bool, mocker: MockerFixture):
+def test_setup_vae_tile_runners_cuda(batch_size: int, graph: bool, mocker: MockerFixture):
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     device = torch.device("cuda", torch.accelerator.current_device_index())
@@ -71,7 +71,7 @@ def test_setup_hunyuan_vae_tile_runner_cuda(batch_size: int, graph: bool, mocker
         return_value=10**12,
     )
 
-    report = setup_hunyuan_vae_tile_runner(worker)
+    report = setup_vae_tile_runners(worker)
     assert report is not None
     assert vae.vae_tile_runner is not None
     assert vae.vae_tile_runner.selected_n >= 1

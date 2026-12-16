@@ -79,22 +79,31 @@ class VaeTileLimits:
             raise ValueError("max_streams must be a positive integer")
 
 
+def packed_signature(shape: Sequence[int], dtype: torch.dtype, device: torch.device) -> Hashable:
+    """One key for predicted batches and actual replay inputs, including tails."""
+    return tuple(shape), dtype, str(device)
+
+
 class VaeTileBackend(Protocol):
     """Device operations behind the runner (CUDA/NPU implementations are PR3).
 
     The runner owns policy; the backend owns device handles. ``submit`` may
     return before the device finishes; ``finish`` returns the unit's output only
-    after its device work completed. Outputs are cloned by the runner.
+    after its device work completed. Set owns_output only when finish
+    transfers fresh, mutable storage independent of inputs and later submissions.
     """
 
     max_streams: int
+    enable_graph: bool
+    allow_batch_and_streams: bool
+    owns_output: bool
 
     def measure_costs(
         self,
         representatives: Mapping[Hashable, torch.Tensor],
         *,
         authorization: CaptureAuthorization,
-        decode: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        execute: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> VaeTileCostProfile:
         """Measure shared/replica costs. Only valid inside an authorized window."""
         ...
@@ -103,7 +112,7 @@ class VaeTileBackend(Protocol):
         """Make ``streams`` slots available (idempotent; may shrink)."""
         ...
 
-    def submit(self, slot: int, decode: Callable[[torch.Tensor], torch.Tensor], packed: torch.Tensor) -> Any: ...
+    def submit(self, slot: int, execute: Callable[[torch.Tensor], torch.Tensor], packed: torch.Tensor) -> Any: ...
 
     def finish(self, handle: Any) -> torch.Tensor: ...
 
@@ -118,10 +127,18 @@ class VaeTileBackend(Protocol):
         ...
 
 
+def supports_concurrency(backend: VaeTileBackend, batch_size: int) -> bool:
+    """Apply the platform's batch/stream qualification to a concrete batch limit."""
+    return backend.max_streams > 1 and (batch_size == 1 or backend.allow_batch_and_streams)
+
+
 class EagerTileBackend:
     """Serial in-stream backend: PR1 behavior, N is always 1."""
 
     max_streams = 1
+    enable_graph = False
+    allow_batch_and_streams = False
+    owns_output = False
 
     def __init__(self, device: torch.device | str) -> None:
         self.device = torch.device(device)
@@ -131,21 +148,21 @@ class EagerTileBackend:
         representatives: Mapping[Hashable, torch.Tensor],
         *,
         authorization: CaptureAuthorization,
-        decode: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        execute: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> VaeTileCostProfile:
         authorization.require_active()
         signatures = {}
         for sig, example in representatives.items():
             cost = 0
             output_bytes = 0
-            if self.device.type != "cpu" and decode is not None:
+            if self.device.type != "cpu" and execute is not None:
                 api = torch.get_device_module(self.device)
                 self.synchronize()
                 api.reset_peak_memory_stats(self.device)
                 baseline = api.memory_allocated(self.device)
                 with torch.inference_mode():
                     packed = example.detach().clone()
-                    output = decode(packed)
+                    output = execute(packed)
                     owned = output.detach().clone()
                     self.synchronize()
                     cost = api.max_memory_allocated(self.device) - baseline
@@ -158,8 +175,8 @@ class EagerTileBackend:
         if streams != 1:
             raise ValueError("EagerTileBackend only provides one slot")
 
-    def submit(self, slot: int, decode: Callable[[torch.Tensor], torch.Tensor], packed: torch.Tensor) -> torch.Tensor:
-        return decode(packed)
+    def submit(self, slot: int, execute: Callable[[torch.Tensor], torch.Tensor], packed: torch.Tensor) -> torch.Tensor:
+        return execute(packed)
 
     def synchronize(self) -> None:
         if self.device.type != "cpu":
@@ -205,9 +222,9 @@ class VaeTileRunner:
     def __init__(
         self,
         *,
-        decoder_identity: str,
+        runner_id: str,
         device: torch.device | str,
-        decode_fn: Callable[[torch.Tensor], torch.Tensor],
+        execute_fn: Callable[[torch.Tensor], torch.Tensor],
         contract: VaeTileContract,
         limits: VaeTileLimits | None = None,
         batch_axis: int = 0,
@@ -225,9 +242,9 @@ class VaeTileRunner:
         if batch_axis != 0:
             raise ValueError("Concatenation packing only supports batch_axis=0")
 
-        self.decoder_identity = decoder_identity
+        self.runner_id = runner_id
         self.device = torch.device(device)
-        self.execute_fn = decode_fn
+        self.execute_fn = execute_fn
         self.contract = contract
         self.limits = limits or VaeTileLimits()
         self.batch_axis = batch_axis
@@ -248,7 +265,7 @@ class VaeTileRunner:
             raise ValueError("concurrent_safe requires a backend with max_streams >= 2")
         if contract.capture_safe and not callable(getattr(self.backend, "capture_replicas", None)):
             raise ValueError("capture_safe requires a backend that implements capture_replicas()")
-        if contract.capture_safe and not getattr(self.backend, "enable_graph", False):
+        if contract.capture_safe and not self.backend.enable_graph:
             raise ValueError("capture_safe requires backend.enable_graph=True")
 
     def attach_gate(self, gate: DeviceSubmissionGate) -> None:
@@ -305,7 +322,7 @@ class VaeTileRunner:
         extent = sum(t.tensor.shape[self.batch_axis] for t in tasks)  # type: ignore[union-attr]
         shape = list(first.shape)
         shape[self.batch_axis] = extent
-        return (tuple(shape), first.dtype, str(first.device))
+        return packed_signature(shape, first.dtype, first.device)
 
     def _plan(self, tasks: Sequence[TileTask]) -> list[_Unit]:
         """Group compatible tasks and split into full K batches plus an unpadded tail."""
@@ -338,18 +355,20 @@ class VaeTileRunner:
 
     def _unpack(self, output: torch.Tensor, packed: _PackedBatch) -> list[torch.Tensor]:
         if len(packed.tile_batch_extents) == 1:
+            if self.backend.owns_output and not output.is_inference():
+                return [output.detach()]
             return [output.detach().clone()]
         parts = output.split(list(packed.tile_batch_extents), dim=self.batch_axis)
         return [part.detach().clone() for part in parts]
 
-    def _decode_tensor(self, tensor: torch.Tensor) -> torch.Tensor:
+    def _execute_tensor(self, tensor: torch.Tensor) -> torch.Tensor:
         if self.contract.autocast_dtype is None or self.device.type == "cpu":
             output = self.execute_fn(tensor)
         else:
             with torch.autocast(self.device.type, dtype=self.contract.autocast_dtype, cache_enabled=False):
                 output = self.execute_fn(tensor)
         if not isinstance(output, torch.Tensor):
-            raise TypeError("decode_fn must return a torch.Tensor")
+            raise TypeError("execute_fn must return a torch.Tensor")
         return output
 
     def _derive_work(self, examples: Sequence[Sequence[TileTask]]) -> tuple[WorkShape, dict[Hashable, torch.Tensor]]:
@@ -392,7 +411,7 @@ class VaeTileRunner:
                 profile = self.backend.measure_costs(
                     representatives,
                     authorization=authorization,
-                    decode=self._decode_tensor,
+                    execute=self._execute_tensor,
                 )
                 report = select_streams(
                     work,
@@ -403,15 +422,14 @@ class VaeTileRunner:
                     margin_ratio=margin_ratio,
                     margin_bytes=margin_bytes,
                 )
-                check = getattr(self.backend, "check_combination", None)
-                if callable(check):
-                    check(batch_size=self.limits.batch_size, streams=report.selected_n)
+                if report.selected_n > 1 and not supports_concurrency(self.backend, self.limits.batch_size):
+                    raise RuntimeError("Multi-stream batching is not combination-qualified on this backend")
                 self.backend.open(report.selected_n)
                 if self.contract.capture_safe:
                     capture = getattr(self.backend, "capture_replicas")
                     capture_report = capture(
                         representatives,
-                        self._decode_tensor,
+                        self._execute_tensor,
                         report.replicas,
                         authorization=authorization,
                     )
@@ -460,8 +478,6 @@ class VaeTileRunner:
         prepared = self._prepared
         if prepared is None or prepared.generation != self.generation:
             return 1, {}, "unprepared"
-        if prepared.selected_n == 1:
-            return 1, {}, None
         if any(unit.signature not in prepared.replicas for unit in units):
             return 1, {}, "signature_miss"
         ready = len(units)
@@ -505,7 +521,7 @@ class VaeTileRunner:
                 packed = self._pack(unit.tasks)
                 slot = free_slots.pop(0)
                 with torch.inference_mode():
-                    handle = self.backend.submit(slot, self._decode_tensor, packed.tensor)
+                    handle = self.backend.submit(slot, self._execute_tensor, packed.tensor)
                 in_flight.append((slot, handle, packed, unit.signature))
                 if getattr(handle, "replica", None) is not None:
                     stats["graph"] += 1

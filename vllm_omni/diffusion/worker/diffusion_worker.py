@@ -956,9 +956,9 @@ class DiffusionWorker:
         )
 
         if load_format != "dummy":
-            from vllm_omni.diffusion.vae_tile_serving import setup_hunyuan_vae_tile_runner
+            from vllm_omni.diffusion.vae_tile_serving import setup_vae_tile_runners
 
-            setup_hunyuan_vae_tile_runner(self)
+            setup_vae_tile_runners(self)
 
     def get_mixfusion_capabilities(self) -> list[MixFusionCapability]:
         from vllm_omni.diffusion.mixfusion.setup import inspect_mixfusion_capability
@@ -1251,6 +1251,10 @@ class DiffusionWorker:
     def register_vae_tile_runner(self, runner: Any, examples: Callable[[], Any]) -> None:
         """Register a ``VaeTileRunner`` with the bounded examples used to prepare it."""
         _vae_tile_runtime_of(self).register(runner, examples)
+
+    def unregister_vae_tile_runners(self, runner_ids: set[str]) -> None:
+        """Retire the requested operations in one drain, retaining failures for retry."""
+        _vae_tile_runtime_of(self).unregister_many(runner_ids)
 
     def prepare_vae_tile_runners(
         self, limit_bytes: int, peak_headroom_bytes: int = 0, timeout: float | None = None

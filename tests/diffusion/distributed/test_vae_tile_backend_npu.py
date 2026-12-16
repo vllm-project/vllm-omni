@@ -90,9 +90,9 @@ def test_npu_eager_multi_stream_matches_serial():
     device = _require_npu()
     backend = NpuVaeTileBackend(device, max_streams=4, enable_graph=False)
     runner = VaeTileRunner(
-        decoder_identity="npu-eager",
+        runner_id="npu-eager",
         device=device,
-        decode_fn=_linear_decode,
+        execute_fn=_linear_decode,
         contract=_contract(concurrent_safe=True),
         limits=VaeTileLimits(batch_size=1, max_streams=4),
         backend=backend,
@@ -130,9 +130,9 @@ def test_npu_graph_replay_if_supported():
 
     backend = NpuVaeTileBackend(device, max_streams=2, enable_graph=True)
     runner = VaeTileRunner(
-        decoder_identity="npu-graph",
+        runner_id="npu-graph",
         device=device,
-        decode_fn=_linear_decode,
+        execute_fn=_linear_decode,
         contract=_contract(concurrent_safe=True, capture_safe=True),
         limits=VaeTileLimits(batch_size=1, max_streams=2),
         backend=backend,
@@ -145,9 +145,9 @@ def test_npu_graph_replay_if_supported():
 
     eager = NpuVaeTileBackend(device, max_streams=1, enable_graph=False)
     eager_runner = VaeTileRunner(
-        decoder_identity="npu-eager-ref",
+        runner_id="npu-eager-ref",
         device=device,
-        decode_fn=_linear_decode,
+        execute_fn=_linear_decode,
         contract=_contract(concurrent_safe=False, capture_safe=False),
         limits=VaeTileLimits(batch_size=1, max_streams=1),
         backend=eager,
@@ -174,9 +174,9 @@ def test_npu_capture_requires_authorization_and_serving_never_captures():
         pytest.skip("NPUGraph APIs unavailable")
     backend = NpuVaeTileBackend(device, max_streams=2, enable_graph=True)
     runner = VaeTileRunner(
-        decoder_identity="npu-auth",
+        runner_id="npu-auth",
         device=device,
-        decode_fn=_linear_decode,
+        execute_fn=_linear_decode,
         contract=_contract(concurrent_safe=True, capture_safe=True),
         limits=VaeTileLimits(batch_size=1),
         backend=backend,
@@ -199,9 +199,9 @@ def test_npu_rejects_k_and_n_combination_by_default():
     device = _require_npu()
     backend = NpuVaeTileBackend(device, max_streams=4, enable_graph=False, allow_batch_and_streams=False)
     runner = VaeTileRunner(
-        decoder_identity="npu-combo-gate",
+        runner_id="npu-combo-gate",
         device=device,
-        decode_fn=_linear_decode,
+        execute_fn=_linear_decode,
         contract=_contract(concurrent_safe=True, batching_safe=True),
         limits=VaeTileLimits(batch_size=2, max_streams=4),
         backend=backend,
@@ -251,9 +251,9 @@ def test_npu_hunyuan_tiny_decode_matches_native(enable_graph: bool):
 
     backend = NpuVaeTileBackend(device, max_streams=4, enable_graph=enable_graph)
     runner = VaeTileRunner(
-        decoder_identity="hunyuan-npu",
+        runner_id="hunyuan-npu",
         device=device,
-        decode_fn=vae.decoder,
+        execute_fn=vae.decoder,
         contract=_contract(concurrent_safe=True, capture_safe=enable_graph),
         limits=VaeTileLimits(batch_size=1, max_streams=4),
         backend=backend,
