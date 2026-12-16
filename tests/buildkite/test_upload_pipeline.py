@@ -299,9 +299,10 @@ def test_comment_tier_upload(monkeypatch, bootstrap, body, tier, image_keys, for
                 assert step.get("depends_on") == upload_key
     if tier == "weekly":
         assert ":card_index_dividers: E2E Tests" not in uploaded_groups
+        assert "TTS · Moss · L4" in uploaded_labels
 
 
-def _leaf_labels(steps: list) -> list[str]:
+def _leaf_labels(steps: list | None) -> list[str]:
     labels: list[str] = []
     for step in steps or []:
         if not isinstance(step, dict):
@@ -316,7 +317,7 @@ def _leaf_labels(steps: list) -> list[str]:
 
 
 def test_comment_ready_keeps_ready_label_group():
-    steps = [
+    steps: list[dict] = [
         {"group": "Ready", "if": 'build.pull_request.labels includes "ready"', "steps": [{"command": "pytest"}]},
         {"group": "Scheduled", "if": 'build.env("WEEKLY") == "1"', "steps": [{"command": "pytest"}]},
         {"group": "Different label", "if": 'build.pull_request.labels includes "ready-test"', "steps": []},
