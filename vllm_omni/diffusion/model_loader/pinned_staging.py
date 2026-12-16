@@ -36,6 +36,7 @@ import time
 import weakref
 from collections.abc import Generator, Iterator, Mapping
 from types import TracebackType
+from typing import cast
 
 import torch
 from vllm.logger import init_logger
@@ -168,7 +169,7 @@ class _PinnedBufferPool:
 
     def __init__(self, max_cached_bytes: int):
         self._max_cached_bytes = max_cached_bytes
-        self._free: dict[int, list[tuple[torch.Tensor, object | None]]] = {}
+        self._free: dict[int, list[tuple[torch.Tensor, torch.cuda.Event | None]]] = {}
         self._lock = threading.Lock()
         self.cached_bytes = 0
         self.reserved_bytes = 0
@@ -198,7 +199,7 @@ class _PinnedBufferPool:
             self.peak_reserved_bytes = max(self.peak_reserved_bytes, self.reserved_bytes)
         return buf
 
-    def put(self, buf: torch.Tensor, event: object | None = None) -> None:
+    def put(self, buf: torch.Tensor, event: torch.cuda.Event | None = None) -> None:
         size = buf.numel()
         with self._lock:
             effective_cap = max(self._max_cached_bytes, size)
@@ -340,7 +341,7 @@ def pinned_staging_weights_iterator(
     for t in threads:
         t.start()
 
-    def _copy_done_event() -> object | None:
+    def _copy_done_event() -> torch.cuda.Event | None:
         if not torch.cuda.is_available():
             return None
         try:
@@ -353,7 +354,7 @@ def pinned_staging_weights_iterator(
     def _release_lease(
         leased_ref: weakref.ReferenceType[torch.Tensor] | None,
         leased_buf: torch.Tensor | None,
-        leased_event: object | None,
+        leased_event: torch.cuda.Event | None,
     ) -> None:
         if leased_buf is None:
             return
@@ -363,7 +364,7 @@ def pinned_staging_weights_iterator(
 
     prev_ref: weakref.ReferenceType[torch.Tensor] | None = None
     prev_buf: torch.Tensor | None = None
-    prev_event: object | None = None
+    prev_event: torch.cuda.Event | None = None
     try:
         while True:
             item = out_q.get()
@@ -371,7 +372,7 @@ def pinned_staging_weights_iterator(
                 break
             if isinstance(item, BaseException):
                 raise item
-            name, tensor, buf, nbytes = item
+            name, tensor, buf, nbytes = cast("tuple[str, torch.Tensor, torch.Tensor | None, int]", item)
             consumer_t0 = time.perf_counter()
             yield name, tensor
             stats["consumer_s"] += time.perf_counter() - consumer_t0

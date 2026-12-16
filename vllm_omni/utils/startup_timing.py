@@ -13,7 +13,7 @@ import os
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Protocol
+from typing import Any, Protocol, cast
 
 
 class _Logger(Protocol):
@@ -67,4 +67,4 @@ def log_process_checkpoint(logger: _Logger, phase: str, **labels: object) -> Non
     """Log elapsed process lifetime at a startup checkpoint on Linux."""
     duration_s = process_age_seconds()
     if duration_s is not None:
-        log_startup_duration(logger, phase, duration_s, checkpoint=True, **labels)
+        log_startup_duration(logger, phase, duration_s, checkpoint=True, **cast("dict[str, Any]", labels))
