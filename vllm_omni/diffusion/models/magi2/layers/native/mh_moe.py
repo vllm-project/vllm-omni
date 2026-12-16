@@ -270,6 +270,7 @@ class Magi2MultiHeadMoE(nn.Module):
                 target = getattr(target, part)
             parameter = getattr(target, parts[-1])
             parameter.mmap_weight_transform = weight_transform
+            parameter.checkpoint_weight_transform = weight_transform
 
     def prepare_bf16_weights(self) -> None:
         """No derived weight layout is required by the native or NPU backend."""

@@ -773,6 +773,7 @@ class StageDeployConfig:
     dlo_use_allgather: bool | None = None
     dlo_chunk_size_mb: int | None = None
     dlo_resident_layers: int | None = None
+    mh_moe_num_head_groups: int | None = None
     host_weight_runtime_mode: str | None = None
     host_weight_runtime_root: str | None = None
     dlo_host_registration_limit_gib: float | None = None
