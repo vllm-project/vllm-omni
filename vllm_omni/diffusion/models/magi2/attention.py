@@ -166,6 +166,25 @@ def _exactness_check_from_env() -> bool:
     return os.environ.get(_MAGI2_OVERLAP_CHECK_ENV, "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _overlap_mismatch_agreed(mismatch: bool, device: torch.device, group: Magi2ParallelGroup | None) -> bool:
+    """Reduce the local exactness-mismatch flag over the Ulysses group.
+
+    ``torch.equal`` only sees this rank's output shard, so the fallback
+    decision must be collective: without the reduction, a rank whose shard
+    matched would keep the chunked exchange while a mismatching rank falls
+    back to ``plain()``, splitting the group across two different collective
+    sequences and hanging the next all-to-all.
+    """
+
+    if group is None or group.world_size <= 1 or group.group is None:
+        return mismatch
+    if not (dist.is_available() and dist.is_initialized()):
+        return mismatch
+    flag = torch.tensor(int(mismatch), device=device)
+    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group.group)
+    return bool(flag.item())
+
+
 def _get_side_stream(device: torch.device):
     stream = _SIDE_STREAMS.get(device)
     if stream is None:
@@ -370,7 +389,8 @@ def ulysses_packed_attention_with_sink(
     if _exactness_check_from_env() and layout not in _OVERLAP_VALIDATED:
         _OVERLAP_VALIDATED.add(layout)
         reference = plain()
-        if not torch.equal(output, reference):
+        mismatch = _overlap_mismatch_agreed(not torch.equal(output, reference), output.device, group)
+        if mismatch:
             _OVERLAP_BAD_LAYOUTS.add(layout)
             logger.warning(
                 "MAGI-2 Ulysses overlap output differs from plain Ulysses for layout %r; "

@@ -11,6 +11,11 @@ import torch
 import torch_npu
 from vllm.triton_utils import tl, triton
 
+# Vendor-op capability is a property of the installed CANN build, not of the
+# runtime call: probe it once so callers can keep the unfused path when the op
+# is missing instead of failing on the first fused invocation.
+HAS_ADD_RMS_NORM_CAST = hasattr(torch_npu, "npu_add_rms_norm_cast")
+
 from vllm_omni.diffusion.layers.mhc import (
     _FAILED_MHC_KERNELS,
     _cache_mhc_kernel_failure,
@@ -452,6 +457,7 @@ class MHCHandler(NativeMHCHandler):
         """
         if (
             x1.device.type != "npu"
+            or not HAS_ADD_RMS_NORM_CAST
             or os.environ.get("MAGI2_NPU_ADD_RMS_NORM_CAST", "0").strip().lower()
             not in ("1", "true", "yes", "on")
         ):

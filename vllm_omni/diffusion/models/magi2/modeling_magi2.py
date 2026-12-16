@@ -42,6 +42,7 @@ from .layers import (
     MultiModalityRMSNorm,
     apply_rotary_emb,
 )
+from .layers.npu.mhc import HAS_ADD_RMS_NORM_CAST
 from .parallel import Magi2SequenceDispatcher
 
 
@@ -510,6 +511,13 @@ class Magi2TransformerLayer(nn.Module):
         )
         self._phi_scaled_source_dtype: tuple[torch.dtype, torch.dtype] | None = None
         self._phi_scaled_ready = False
+        # The fused MLP logits path replaces the add+RMSNorm gamma with a
+        # unit-gamma folded projection, which changes rounding versus the
+        # eager chain. Keep the whole branch strictly opt-in and NPU-only so
+        # the default path matches the native eager pipeline bit for bit.
+        self._npu_add_rms_norm_cast = HAS_ADD_RMS_NORM_CAST and os.environ.get(
+            "MAGI2_NPU_ADD_RMS_NORM_CAST", "0"
+        ).strip().lower() in ("1", "true", "yes", "on")
 
         # npu_mhc_pre consumes a single static gamma [streams, hidden]; the
         # multimodal layers dispatch per-modality gammas by token and cannot use
@@ -708,7 +716,10 @@ class Magi2TransformerLayer(nn.Module):
     ) -> tuple[torch.Tensor, MHCTensorTuple | MHCFusedPre, torch.Tensor]:
         attention_output = self.attention.output(attention, gates, modality_dispatcher)
         if (
-            streams.dtype == self.mhc_ones.dtype == torch.bfloat16
+            self._npu_add_rms_norm_cast
+            and streams.device.type == "npu"
+            and not torch.compiler.is_compiling()
+            and streams.dtype == self.mhc_ones.dtype == torch.bfloat16
             and self.mhc_norm.num_modality == 1
         ):
             mixed, branch = self._connect_pair(streams, attention_output, "attn", attention_logits)
@@ -768,6 +779,7 @@ class Magi2TransformerLayer(nn.Module):
     ) -> torch.Tensor:
         if (
             self.mhc_norm.num_modality == 1
+            and self._npu_add_rms_norm_cast
             and hidden_states.dtype == torch.bfloat16
             and not self._phi_scaled_ready
             and not torch.compiler.is_compiling()
@@ -968,7 +980,7 @@ class Magi2PreviewTransformer(nn.Module):
         if missing:
             raise ValueError(f"MAGI-2 preview checkpoint is missing {len(missing)} weights: {sorted(missing)[:8]}")
         for layer in self.block.layers:
-            if layer.mhc_norm.num_modality == 1:
+            if layer.mhc_norm.num_modality == 1 and layer._npu_add_rms_norm_cast:
                 layer._sync_phi_scaled(force=True)
         return loaded
 

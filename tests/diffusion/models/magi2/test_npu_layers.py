@@ -227,3 +227,86 @@ def test_real_npu_mhc_post_residual_matches_native(monkeypatch, mocker, npu_runt
     for result, expected in zip(actual, reference, strict=True):
         torch.testing.assert_close(result, expected, equal_nan=True)
 
+
+
+@pytest.mark.cpu
+def test_add_rms_norm_cast_falls_back_to_native_without_capability_or_flag(monkeypatch):
+    """The vendor add+RMSNorm call must never be reached unprotected.
+
+    Covers the fallbacks of ``MHCHandler.compute_logits_fused``: the runtime
+    lacking ``npu_add_rms_norm_cast`` and the opt-in flag left unset. Both
+    must return the native eager result and never touch the vendor op.
+    """
+
+    tokens, streams, hidden = 5, 4, 32
+    rng = torch.Generator().manual_seed(11)
+    x1 = torch.randn(tokens, streams, hidden, generator=rng)
+    x2 = torch.randn(tokens, streams, hidden, generator=rng)
+    phi = torch.randn(streams * hidden, streams * (streams + 2), generator=rng)
+    ones = torch.ones(streams * hidden, dtype=torch.bfloat16)
+    handler = npu_mhc.MHCHandler(streams, hidden)
+
+    with torch.inference_mode():
+        # Flag off: the default path stays on the native eager chain.
+        monkeypatch.delenv("MAGI2_NPU_ADD_RMS_NORM_CAST", raising=False)
+        reference = handler.compute_logits_fused(x1, x2, phi, 1e-5, ones)
+
+        # Flag on but this CANN build does not expose the vendor op.
+        monkeypatch.setenv("MAGI2_NPU_ADD_RMS_NORM_CAST", "1")
+        monkeypatch.setattr(npu_mhc, "HAS_ADD_RMS_NORM_CAST", False)
+        without_op = handler.compute_logits_fused(x1, x2, phi, 1e-5, ones)
+
+        # Flag on and the op exists but the tensors are not on an NPU.
+        monkeypatch.setattr(npu_mhc, "HAS_ADD_RMS_NORM_CAST", True)
+        off_device = handler.compute_logits_fused(x1, x2, phi, 1e-5, ones)
+
+    for actual in (without_op, off_device):
+        for got, want in zip(actual[0], reference[0], strict=True):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+        torch.testing.assert_close(actual[1], reference[1], rtol=0, atol=0)
+
+
+@pytest.mark.cpu
+def test_overlap_mismatch_flag_agreed_over_ulysses_group(monkeypatch):
+    """The plain-vs-overlap fallback decision must be collective.
+
+    ``torch.equal`` only sees this rank's shard: without the reduction, one
+    rank whose shard matched would keep the chunked exchange while a
+    mismatching rank goes plain(), splitting the group across two different
+    collective sequences and hanging the next all-to-all.
+    """
+
+    from types import SimpleNamespace
+
+    import vllm_omni.diffusion.models.magi2.attention as magi2_attention
+
+    group = SimpleNamespace(world_size=2, group=object())
+    device = torch.device("cpu")
+
+    monkeypatch.setattr(magi2_attention.dist, "is_available", lambda: True)
+    monkeypatch.setattr(magi2_attention.dist, "is_initialized", lambda: True)
+
+    def fake_all_reduce(remote_mismatch):
+        def reduce(flag, op=None, group=None):
+            flag.fill_(max(int(flag.item()), remote_mismatch))
+
+        return reduce
+
+    # Two-rank check where only the peer's shard differs: this rank must
+    # record the mismatch too.
+    monkeypatch.setattr(magi2_attention.dist, "all_reduce", fake_all_reduce(1))
+    assert magi2_attention._overlap_mismatch_agreed(False, device, group) is True
+
+    # Every shard matches: overlap stays enabled on every rank.
+    monkeypatch.setattr(magi2_attention.dist, "all_reduce", fake_all_reduce(0))
+    assert magi2_attention._overlap_mismatch_agreed(False, device, group) is False
+
+    # A local mismatch is never silently dropped by the reduction.
+    monkeypatch.setattr(magi2_attention.dist, "all_reduce", fake_all_reduce(0))
+    assert magi2_attention._overlap_mismatch_agreed(True, device, group) is True
+
+    # Single-rank group and uninitialized distributed: local decision applies.
+    solo = SimpleNamespace(world_size=1, group=None)
+    assert magi2_attention._overlap_mismatch_agreed(True, device, solo) is True
+    monkeypatch.setattr(magi2_attention.dist, "is_initialized", lambda: False)
+    assert magi2_attention._overlap_mismatch_agreed(True, device, group) is True
