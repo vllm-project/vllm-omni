@@ -395,7 +395,7 @@ async def test_real_time_factor_uses_received_pcm_and_pools_responses(monkeypatc
         "max": None,
     }
     print_duplex_response_latency_metrics(stats)
-    assert "real_time_factor.p90: 0.9500 (2 replies)" in capsys.readouterr().out
+    assert "Audio Delivery RTF P90: 0.9500 (2 replies)" in capsys.readouterr().out
     legacy = rows(False)
     assert "real_time_factor" not in duplex_response_latency_metrics(legacy)
     assert [{k: row[k] for k in original} for row, original in zip(rows(True), legacy, strict=True)] == legacy

@@ -458,7 +458,7 @@ def print_duplex_response_latency_metrics(metrics: Mapping[str, object]) -> None
             print(f"{{:<40}} {{:<10.{printed_digits}f}}".format(heading, metrics[f"{stat}_{name}"]))
     factor = metrics.get("real_time_factor")
     if isinstance(factor, dict) and factor["p90"] is not None:
-        print(f"real_time_factor.p90: {factor['p90']:.4f} ({factor['count']} replies)")
+        print(f"Audio Delivery RTF P90: {factor['p90']:.4f} ({factor['count']} replies)")
     print("=" * 50)
 
 
