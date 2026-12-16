@@ -24,11 +24,13 @@ consumer's business.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
-from vllm_omni.protocol.realtime.audio import G711_RATE_HZ
+from vllm_omni.protocol.realtime.audio import G711_RATE_HZ, validate_input_sample_rate_hz
+from vllm_omni.protocol.realtime.errors import RealtimeProtocolError
 from vllm_omni.protocol.realtime.formats import (
     REALTIME_INPUT_AUDIO_FORMATS,
     REALTIME_OUTPUT_AUDIO_FORMATS,
@@ -75,8 +77,10 @@ def resolve_g711_switch(previous: object, current: str, rate: int | None) -> tup
 def apply_realtime_session_defaults(
     defaults: RealtimeInputDefaults,
     session_payload: Mapping[str, object],
+    *,
+    validate_output_rate: bool = False,
 ) -> RealtimeInputDefaults:
-    """Derive the wire defaults a Realtime ``session`` object declares."""
+    """Derive wire defaults, validating raw PCM16 rates when the engine admits a session update."""
     input_format: object = session_payload.get("input_audio_format")
     audio_config = session_payload.get("audio")
     nested_input_format: object = None
@@ -102,15 +106,16 @@ def apply_realtime_session_defaults(
     if isinstance(input_format, str) and input_format.lower() in REALTIME_INPUT_AUDIO_FORMATS:
         updates["input_audio_format"] = input_format
     output_format: object = session_payload.get("output_audio_format") or session_payload.get("response_format")
-    output_rate_raw: object | None = None
-    if isinstance(audio_config, dict):
-        audio_output = audio_config.get("output")
-        if isinstance(audio_output, dict):
-            if output_format is None:
-                output_format = audio_output.get("format")
-            output_rate_raw = audio_output.get("sample_rate_hz") or audio_output.get("sample_rate")
+    audio_output = audio_config.get("output") if isinstance(audio_config, dict) else None
+    if not isinstance(audio_output, dict):
+        audio_output = {}
+    if output_format is None:
+        output_format = audio_output.get("format")
+    if validate_output_rate:
+        _validate_pcm16_output_rate(output_format, audio_output, defaults.output_audio_format)
     output_format, output_rate = parse_realtime_audio_format(output_format)
-    if output_rate is None and isinstance(output_rate_raw, int | float) and output_rate_raw > 0:
+    output_rate_raw = audio_output.get("sample_rate_hz") or audio_output.get("sample_rate")
+    if output_rate is None and isinstance(output_rate_raw, int | float) and 0 < output_rate_raw < math.inf:
         output_rate = int(output_rate_raw)
     if isinstance(output_format, str) and output_format.lower() in REALTIME_OUTPUT_AUDIO_FORMATS:
         updates["output_audio_format"] = realtime_output_format(output_format)
@@ -133,6 +138,29 @@ def apply_realtime_session_defaults(
     if isinstance(overlap_silence_rms, int | float):
         updates["overlap_silence_rms"] = max(0.0, float(overlap_silence_rms))
     return replace(defaults, **updates) if updates else defaults
+
+
+def _validate_pcm16_output_rate(
+    output_format: object, audio_output: Mapping[str, object], previous_format: str
+) -> None:
+    fmt = output_format
+    if isinstance(fmt, dict):
+        fmt = fmt.get("type") or fmt.get("format")
+    if parse_realtime_audio_format(fmt or previous_format)[0] != "pcm16":
+        return
+    for source, path, keys in (
+        (output_format, "audio.output.format", ("rate", "sample_rate_hz", "sample_rate")),
+        (audio_output, "audio.output", ("sample_rate_hz", "sample_rate")),
+    ):
+        if not isinstance(source, Mapping):
+            continue
+        for key in keys:
+            if key not in source:
+                continue
+            try:
+                validate_input_sample_rate_hz(source[key])
+            except ValueError as exc:
+                raise RealtimeProtocolError(f"{path}.{key}: {exc}") from exc
 
 
 def realtime_overlap_fields(session_payload: Mapping[str, object]) -> dict[str, object]:

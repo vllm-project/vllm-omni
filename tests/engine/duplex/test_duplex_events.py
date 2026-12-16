@@ -14,7 +14,7 @@ import pytest
 from vllm_omni.clients.duplex import AudioFormat, SessionConfig
 from vllm_omni.engine.duplex import events as events_module
 from vllm_omni.engine.duplex.commands import CancelResponse, ClearOutputAudio, DeleteItem, TruncateItem
-from vllm_omni.engine.duplex.config import DuplexSessionConfig
+from vllm_omni.engine.duplex.config import DuplexConfigError, DuplexSessionConfig
 from vllm_omni.engine.duplex.events import (
     REALTIME_ERROR_TYPES_BY_CODE,
     AudioDelta,
@@ -304,6 +304,37 @@ def test_pcm16_applies_session_output_rate_to_each_delta(session_payload):
         offset += len(chunk)
     done = project_internal_event(state, {"type": "response.done", "response_id": "r"})
     assert not any(isinstance(e, AudioDelta) for e in done)
+
+
+@pytest.mark.parametrize("rate", [16_000.5, 0, -1, 7_999, 192_001, True, "16000", None, float("inf"), float("nan")])
+@pytest.mark.parametrize("style", ["realtime", "sdk"])
+def test_pcm16_rejects_invalid_output_rate_without_changing_session(style: str, rate: object) -> None:
+    state = RealtimeProjectionState(session_id="s", default_payload=SessionConfig().to_session_payload(model="m"))
+    before = state.defaults
+    patch: dict[str, object]
+    if style == "realtime":
+        patch = {"audio": {"output": {"format": {"type": "audio/pcm", "rate": rate}}}}
+        field = "audio.output.format.rate"
+    else:
+        patch = {"output_audio_format": "pcm16", "audio": {"output": {"sample_rate_hz": rate}}}
+        field = "audio.output.sample_rate_hz"
+    config = DuplexSessionConfig.from_realtime(patch)
+    with pytest.raises(DuplexConfigError):
+        RealtimeProjectionState(session_id="new", default_payload=config.extra_body["realtime_session_payload"])
+    with pytest.raises(DuplexConfigError) as exc:
+        state.apply_session_defaults(patch)
+    assert exc.value.code == "bad_event"
+    assert field in str(exc.value)
+    assert state.defaults == before
+
+
+def test_pcm16_rate_only_update_distinguishes_invalid_and_omitted_rates():
+    state = RealtimeProjectionState(session_id="s")
+    state.apply_session_defaults({"audio": {"output": {"sample_rate_hz": 16_000}}})
+    with pytest.raises(DuplexConfigError):
+        state.apply_session_defaults({"audio": {"output": {"sample_rate_hz": 0}}})
+    state.apply_session_defaults({"output_audio_format": "pcm16"})
+    assert state.output_sample_rate_hz == 16_000
 
 
 @pytest.mark.parametrize("fmt,silence", [("g711_ulaw", 0xFF), ("g711_alaw", 0xD5)])

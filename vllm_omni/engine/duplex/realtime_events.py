@@ -83,6 +83,7 @@ from vllm_omni.engine.duplex.events import (
 from vllm_omni.engine.duplex.realtime_commands import build_append_audio
 from vllm_omni.protocol.duplex import (
     RealtimeInputDefaults,
+    RealtimeProtocolError,
     apply_realtime_session_defaults,
     convert_output_audio,
     copy_realtime_input_hints,
@@ -92,7 +93,6 @@ from vllm_omni.protocol.duplex import (
     realtime_audio_format_object,
     realtime_output_format,
     truncate_realtime_item_content,
-    validate_input_sample_rate_hz,
     validate_realtime_item_truncate,
 )
 
@@ -177,13 +177,10 @@ class RealtimeProjectionState:
     # ---- session defaults ----
 
     def apply_session_defaults(self, session_payload: Mapping[str, object]) -> None:
-        defaults = apply_realtime_session_defaults(self.defaults, session_payload)
-        if defaults.output_audio_format == "pcm16" and defaults.output_sample_rate_hz is not None:
-            try:
-                validate_input_sample_rate_hz(defaults.output_sample_rate_hz)
-            except ValueError as exc:
-                raise DuplexConfigError(f"audio.output.format.rate: {exc}") from exc
-        self.defaults = defaults
+        try:
+            self.defaults = apply_realtime_session_defaults(self.defaults, session_payload, validate_output_rate=True)
+        except RealtimeProtocolError as exc:
+            raise DuplexConfigError(str(exc), code=exc.code) from exc
 
     @property
     def input_audio_format(self) -> str:
