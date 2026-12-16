@@ -20,6 +20,7 @@ LONGEVITY:
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from vllm_omni.lora.request import LoRARequest
@@ -123,13 +124,15 @@ def parse_lora_request(lora_body: Any) -> tuple[LoRARequest | None, float | None
     if lora_scale is not None:
         try:
             scale = float(lora_scale)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"Invalid lora scale: expected a number, got {lora_scale!r}.") from exc
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Invalid lora scale: expected a finite number, got {lora_scale!r}.") from exc
+        if not math.isfinite(scale):
+            raise ValueError(f"Invalid lora scale: expected a finite number, got {lora_scale!r}.")
     else:
         scale = None
     try:
         int_id = int(lora_int_id)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"Invalid lora int_id: expected an integer, got {lora_int_id!r}.") from exc
     return LoRARequest(str(lora_name), int_id, str(lora_path)), scale
 

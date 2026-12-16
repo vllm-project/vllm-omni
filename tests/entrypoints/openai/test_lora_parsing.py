@@ -34,12 +34,20 @@ class TestParseLoraRequest:
         with pytest.raises(ValueError, match="name and path are required"):
             parse_lora_request({"name": "a"})
 
-    @pytest.mark.parametrize("scale", [[], {}, "not-a-number"])
+    @pytest.mark.parametrize(
+        "scale",
+        [[], {}, "not-a-number", float("inf"), float("-inf"), float("nan"), 10**400],
+        ids=["list", "dict", "string", "inf", "-inf", "nan", "overflow-int"],
+    )
     def test_rejects_invalid_scale(self, scale) -> None:
         with pytest.raises(ValueError, match="Invalid lora scale"):
             parse_lora_request({"name": "a", "path": "/tmp/a", "scale": scale})
 
-    @pytest.mark.parametrize("int_id", [{}, [], "not-an-int"])
+    @pytest.mark.parametrize(
+        "int_id",
+        [{}, [], "not-an-int", float("inf"), float("-inf"), float("nan")],
+        ids=["dict", "list", "string", "inf", "-inf", "nan"],
+    )
     def test_rejects_invalid_int_id(self, int_id) -> None:
         with pytest.raises(ValueError, match="Invalid lora int_id"):
             parse_lora_request({"name": "a", "path": "/tmp/a", "int_id": int_id})
@@ -144,6 +152,8 @@ class TestParseLoraRequestsHttpWrapper:
         [
             {"name": "a", "path": "/tmp/a", "scale": []},
             {"name": "a", "path": "/tmp/a", "int_id": {}},
+            {"name": "a", "path": "/tmp/a", "scale": float("inf")},
+            {"name": "a", "path": "/tmp/a", "int_id": float("inf")},
         ],
     )
     def test_invalid_numeric_field_becomes_http_400(self, lora_body) -> None:
