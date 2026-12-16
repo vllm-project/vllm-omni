@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import os
+from collections.abc import Mapping
 
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.logger import init_logger
@@ -24,21 +25,19 @@ logger = init_logger(__name__)
 apply_ascend_warmup_patch()
 
 
-def _configure_thinker_hccl(config: VllmConfig) -> None:
-    # Each captured Thinker graph contains many AllReduces. AIV avoids
-    # the high host replay latency seen with multi-stream capture on A3.
-    model = config.model_config
+def _configure_hccl(config: VllmConfig) -> None:
+    options = config.additional_config
     if (
-        "HCCL_OP_EXPANSION_MODE" not in os.environ
-        and model.model_stage == "thinker"
-        and "Qwen3OmniMoeForConditionalGeneration" in model.architectures
+        isinstance(options, Mapping)
+        and options.get("prefer_hccl_aiv") is True
+        and "HCCL_OP_EXPANSION_MODE" not in os.environ
         and config.parallel_config.tensor_parallel_size == 2
-        and not model.enforce_eager
+        and not config.model_config.enforce_eager
         and config.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
         and get_ascend_device_type() == AscendDeviceType.A3
     ):
         os.environ["HCCL_OP_EXPANSION_MODE"] = "AIV"
-        logger.info("Using HCCL AIV for Qwen3-Omni Thinker TP2 piecewise graphs on A3.")
+        logger.info("Using HCCL AIV for TP2 piecewise graphs on A3.")
 
 
 class NPUARWorker(OmniWorkerMixin, OmniNPUWorkerBase):
@@ -47,8 +46,7 @@ class NPUARWorker(OmniWorkerMixin, OmniNPUWorkerBase):
     model_runner_cls = NPUOmniARModelRunner
 
     def init_device(self):
-        # _init_device initializes the distributed process groups.
-        _configure_thinker_hccl(self.vllm_config)
+        _configure_hccl(self.vllm_config)
         self.device = self._init_device()
         install_minicpmo_shared_kv(self.vllm_config)
         num_ubatches = 1
