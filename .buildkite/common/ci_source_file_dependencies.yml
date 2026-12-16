@@ -115,6 +115,7 @@ x-omni-runtime: &omni_runtime
   - vllm_omni/core/sched/omni_scheduler_mixin.py
   - vllm_omni/core/sched/omni_scheduling_coordinator.py
   - vllm_omni/core/sched/output.py
+  - vllm_omni/core/sched/preemption_reserve.py
   - vllm_omni/core/sched/utils.py
   - vllm_omni/worker/mixins.py
   - vllm_omni/worker/sampling_utils.py
@@ -768,6 +769,9 @@ source_file_dependencies:
   diffusion_quantization:
     - benchmarks/diffusion/quantization_quality.py
     - tests/diffusion/quantization/
+    - vllm_omni/diffusion/models/cosmos3/pipeline_cosmos3.py
+    - vllm_omni/diffusion/models/cosmos3/qkv_fusion.py
+    - vllm_omni/diffusion/models/cosmos3/transformer_cosmos3.py
     - vllm_omni/diffusion/quantization/
     - vllm_omni/diffusion/models/cosmos3/mixed_precision/
 
@@ -916,6 +920,7 @@ source_file_dependencies:
     - tests/helpers/runtime.py
     - tests/helpers/stage_config.py
     - vllm_omni/core/sched/omni_ar_scheduler.py
+    - vllm_omni/core/sched/preemption_reserve.py
     - vllm_omni/distributed/omni_connectors/connectors/shm_connector.py
     - vllm_omni/distributed/omni_connectors/transfer_adapter/chunk_transfer_adapter.py
     - vllm_omni/engine/orchestrator.py
@@ -1165,11 +1170,6 @@ source_file_dependencies:
     - *minicpmo_perf
     - tests/dfx/perf/tests/test_minicpmo_4_5.json
     - vllm_omni/deploy/minicpmo_4_5_turn.yaml
-
-  omni_minicpmo_4_5_duplex_perf:
-    - *minicpmo_perf
-    - *minicpmo_4_5_duplex
-    - tests/dfx/perf/tests/test_minicpmo_4_5.json
 
   omni_minicpmo_4_5_perf: &minicpmo_ready_perf
     - *minicpmo_perf
