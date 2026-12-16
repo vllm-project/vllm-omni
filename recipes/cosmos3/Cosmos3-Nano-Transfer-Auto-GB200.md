@@ -386,7 +386,7 @@ count, parallel topology, steps, cold/warm latency and peak memory.
 - SageAttention (Hopper GPUs): with `SAGE_ATTN` selected for the generation
   attention, for example `--diffusion-attention-backend SAGE_ATTN`, the
   same-view maskless pass runs on
-  [SageAttention 2.2](../../docs/user_guide/diffusion/attention_backends/sage.md#cosmos3-multiview-maskless-passes)
+  [SageAttention 2.2](../../docs/user_guide/diffusion/attention_backends/sage.md#sage_attn)
   and the output differs from the default kernel. Servers that already set
   `SAGE_ATTN` through the flag or `DIFFUSION_ATTENTION_BACKEND` pick this up
   too. SageAttention 2.2 has no Blackwell kernel, so the setting fails at load

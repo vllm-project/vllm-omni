@@ -32,30 +32,6 @@ Select it globally:
 vllm-omni serve <model> --diffusion-attention-backend SAGE_ATTN
 ```
 
-### Cosmos3 multiview maskless passes
-
-`Cosmos3MultiviewPipeline` runs its generation attention as maskless passes on
-vLLM's bundled FlashAttention. With `SAGE_ATTN`, the same-view pass runs on
-SageAttention 2.2 instead; the cross-view and caption passes stay on
-FlashAttention:
-
-```bash
-vllm-omni serve nvidia/Cosmos3-Nano-Transfer-Auto --omni \
-  --model-class-name Cosmos3MultiviewPipeline \
-  --diffusion-attention-backend SAGE_ATTN
-```
-
-The global flag also moves the understanding attention to SageAttention. To
-change the generation attention only, set
-`--diffusion-attention-config.per_role.cosmos3.gen.backend SAGE_ATTN` instead.
-
-The output differs from the default kernel. GPUs without a SageAttention 2.2
-kernel, such as B200 and GB200, fail at load time with this setting. The
-Triton multiview backend ignores `SAGE_ATTN` with a warning; any other backend
-selected for `cosmos3.gen` is also ignored with a warning. The long-first
-ordering and last-layer query trim of the FlashAttention 3 same-view pass do
-not apply to the SageAttention pass.
-
 ## `SAGE_ATTN_3`
 
 `SAGE_ATTN_3` uses the SageAttention3 Blackwell implementation.
