@@ -480,6 +480,19 @@ def test_forbidden_api_architecture_policy(tmp_path, monkeypatch, path, source, 
         ),
         ("test-ready.yml", "E2E Test", "pytest tests/e2e/test_qwen_image.py", ["tests/e2e/test_qwen_image.py"]),
         ("test-ready.yml", "E2E Test", "pytest tests/", ["tests/"]),
+        (
+            "test-ready.yml",
+            "E2E Test",
+            "pytest tests/e2e/test_qwen3_omni.py ${TEST_FILE}",
+            ["${TEST_FILE}"],
+        ),
+        ("test-ready.yml", "E2E Test", "pytest tests/e2e/test_qwen3_omni.py --junitxml ${REPORT}", []),
+        (
+            "test-ready.yml",
+            "E2E Test",
+            "timeout ${DURATION} pytest tests/e2e/test_qwen3_omni.py -m ${MARKS} -k ${SELECTOR} --run-level ${LEVEL}",
+            [],
+        ),
         ("test-ready.yml", "E2E Test", "pytest -m core_model", ["<no explicit test target>"]),
         ("test-nightly.yml", "E2E Test", "pytest tests/e2e/test_lingbot_video.py", []),
         ("test-merge.yml", "Diffusion Test", "pytest tests/e2e/test_lingbot_video.py", []),
@@ -512,6 +525,12 @@ def test_ready_merge_e2e_model_targets(filename, group, command, expected):
     ("source", "conflict"),
     [
         ('@hardware_test(res={"cuda": ["L4", "H100"]})\ndef test_case(): pass', True),
+        (
+            "pytestmark = [pytest.mark.core_model]\n"
+            'pytestmark += hardware_marks(res={"cuda": "H100"})\n'
+            '@hardware_test(res={"cuda": "L4"})\ndef test_case(): pass',
+            True,
+        ),
         (
             'pytestmark = hardware_marks(res={"cuda": "H100"})\n'
             '@hardware_test(res={"cuda": "L4"})\ndef test_case(): pass',

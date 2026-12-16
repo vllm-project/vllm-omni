@@ -477,6 +477,10 @@ def hardware_contract_errors(contents: str) -> list[str]:
                 scope_marks.append(node.value)
             elif isinstance(node, ast.AnnAssign) and _name(node.target) == "pytestmark" and node.value:
                 scope_marks.append(node.value)
+            elif (
+                isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add) and _name(node.target) == "pytestmark"
+            ):
+                scope_marks.append(node.value)
         scope_device_marks = device_marks(scope_marks)
         inherited = [marks | scope_device_marks for marks in inherited]
         found = set().union(*(conflict_kinds(marks) for marks in inherited))

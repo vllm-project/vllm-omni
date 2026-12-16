@@ -166,12 +166,27 @@ def _e2e_targets(step: dict[str, Any]) -> Iterator[str]:
         command = []
         for token in [*tokens, ";"]:
             if token and all(char in ";&|" for char in token):
-                if _E2E_RUNNER.match(" ".join(command)):
+                if runner := _E2E_RUNNER.match(" ".join(command)):
+                    arguments = command[len(runner[0].split()) :]
                     targets = [
                         arg.removeprefix("./")
-                        for index, arg in enumerate(command)
-                        if arg.removeprefix("./").startswith("tests/")
-                        and (index == 0 or command[index - 1] not in {"--ignore", "--deselect", "--ignore-glob"})
+                        for index, arg in enumerate(arguments)
+                        if (arg.removeprefix("./").startswith("tests/") or ("$" in arg and not arg.startswith("-")))
+                        and (
+                            index == 0
+                            or arguments[index - 1]
+                            not in {
+                                "--ignore",
+                                "--deselect",
+                                "--ignore-glob",
+                                "--junitxml",
+                                "--junit-xml",
+                                "--basetemp",
+                                "-m",
+                                "-k",
+                                "--run-level",
+                            }
+                        )
                     ]
                     yield from targets or ("<no explicit test target>",)
                 command.clear()
