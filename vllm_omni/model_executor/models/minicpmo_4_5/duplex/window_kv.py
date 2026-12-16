@@ -958,6 +958,13 @@ class MiniCPMO45SchedulerWindowPolicy:
                 "generated_token_ids": [t for t in active_ids if t not in special],
             }
         )
+        if backend_text:
+            from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import accepted_tool_span
+
+            lengths = tuple(cfg.get("duplex_tool_frame_lengths", ()))
+            first, end = accepted_tool_span(request.num_prompt_tokens - start, lengths, 0, rows)
+            if end > first:
+                units[-1]["tool_length"] = end - first
         request._minicpmo45_settled = {
             "seq": seq,
             "units": units,

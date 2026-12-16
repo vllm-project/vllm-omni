@@ -109,6 +109,7 @@ class RealtimeVenusDuplexPlugin(MiniCPMO45DuplexPlugin):
         _RESULTS,
         _GENERATION,
         "duplex_preserve_tool_frames",
+        "duplex_tool_frame_lengths",
     }
     abandoned_tool_call_reasons = frozenset(
         {
@@ -217,6 +218,7 @@ class RealtimeVenusDuplexPlugin(MiniCPMO45DuplexPlugin):
         if records:
             runtime_config = {
                 **runtime_config,
+                "duplex_tool_frame_lengths": [len(record["token_ids"]) for record in records],
                 APPEND_TEXT_TOKEN_IDS_KEY: [token_id for record in records for token_id in record["token_ids"]],
             }
         plan = super().plan_append(

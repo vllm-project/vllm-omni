@@ -25,7 +25,7 @@ from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 
 from tests.model_executor.models.minicpmo_4_5.helpers import stage0_vision_runtime
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
-from vllm_omni.core.sched.window_policy import WindowOperation
+from vllm_omni.core.sched.window_policy import WindowCut, WindowOperation
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import APPEND_TEXT_TOKEN_IDS_KEY
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
     MiniCPMO45Stage0DuplexRuntime,
@@ -1245,6 +1245,7 @@ def test_cancel_at_text_prefill_boundary(backend, forced):
     duplex["payload"] = {"force_listen": forced}
     if backend:
         duplex["runtime_config"][APPEND_TEXT_TOKEN_IDS_KEY] = [20, 21]
+        duplex["runtime_config"]["duplex_tool_frame_lengths"] = [2]
     else:
         duplex["payload"].update(type="text", text_token_ids=[20, 21])
     policy.prepare_admission(old, 4096)
@@ -1253,8 +1254,10 @@ def test_cancel_at_text_prefill_boundary(backend, forced):
     old.num_computed_tokens = old.num_prompt_tokens - 1
     policy.observe_progress(old)
     assert old._minicpmo45_settled["tail"] == [LISTEN, UNIT_END]
+    assert "tool_length" not in old._minicpmo45_settled["units"][-1]
     old.num_computed_tokens += 1
     policy.observe_progress(old)
+    assert old._minicpmo45_settled["units"][-1].get("tool_length", 0) == (2 if backend else 0)
     turn_open = backend or not forced
     cut = old._minicpmo45_settled
     assert cut["turn"].pending_speech_context
@@ -1523,7 +1526,7 @@ def test_preempted_mixed_span_keeps_generated_rows_after_the_prompt(surplus):
         window_units=[_unit_of([12, 13])],
         pending_window_unit=_unit_of([14, 15]),
     )
-    state.replay_inputs = {2: ([], 0, [], torch.zeros(0, 4))}
+    state.replay_inputs = {2: ([], 0, [], torch.zeros(0, 4), ())}
     helper.take_staged_prefill = lambda *args: {
         "success": True,
         "inputs_embeds": torch.cat(_unit_of([14, 15]).embeds),
@@ -1579,3 +1582,37 @@ def test_eviction_after_interruption_preserves_tool_frame(close_before_text):
     )
     assert ids == [1, 2, 3, 21, 22]
     assert torch.cat(pieces)[-2:, 0].tolist() == [21, 22]
+
+
+@pytest.mark.parametrize("rows, expected", [(2, []), (3, [21, 22]), (4, [21, 22]), (5, [21, 22, 23, 24])])
+def test_keep_cut_then_evict_replays_only_complete_backend_frames(rows, expected):
+    helper = _worker()
+    helper._replay_windows = {}
+    helper._replay_sources = {}
+    source = _state()
+    ids = [20, 21, 22, 23, 24]
+    tensor = torch.cat(_unit_of(ids).embeds)
+    source.replay_inputs[2] = ([], 3, ids, tensor, (2, 2))
+    cut = WindowCut(2, 3, rows, (), (LISTEN, UNIT_END))
+    helper.apply_carry_ops([WindowOperation("keep", "s", "old", cut)], lambda _: source, lambda _: None)
+    state = _state()
+    helper._window_replacement_parts(
+        state,
+        {
+            "replace": True,
+            "mode": "basic",
+            "replay_cut": "old",
+            "carried_units": 1,
+            "carried_unit_lengths": [rows + 2],
+        },
+    )
+    _, rebuilt = helper._window_replacement_parts(
+        state,
+        {
+            "replace": True,
+            "mode": "basic",
+            "drop_units": 1,
+            "replacement_prompt_len": len(expected),
+        },
+    )
+    assert rebuilt == expected

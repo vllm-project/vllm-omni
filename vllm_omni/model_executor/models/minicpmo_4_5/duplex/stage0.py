@@ -240,7 +240,7 @@ class _MiniCPMO45Stage0SessionState(MiniCPMO45TurnState):
     #: ended it), waiting for the scheduler's first window plan of this one.
     carried_window_units: list[_MiniCPMO45WindowUnit] = field(default_factory=list)
     # Only the latest two append versions can straddle an asynchronous cancel.
-    replay_inputs: dict[int, tuple[list[_MiniCPMO45WindowUnit], int, list[int], torch.Tensor]] = field(
+    replay_inputs: dict[int, tuple[list[_MiniCPMO45WindowUnit], int, list[int], torch.Tensor, tuple[int, ...]]] = field(
         default_factory=dict
     )
     opened_assistant_turn_segment: tuple[str, int] | None = None
@@ -413,16 +413,20 @@ class MiniCPMO45Stage0DuplexRuntime:
                         if record is None:
                             logger.error("No accepted MiniCPM-o prefill record for %s, seq=%s", request_id, seq)
                             continue
-                        closed, offset, ids, tensor = record
+                        closed, offset, ids, tensor, lengths = record
                         lo = start - offset
                         if lo < 0 or lo + rows > len(ids):
                             logger.error(
                                 "Invalid MiniCPM-o accepted span for %s: offset=%s rows=%s", request_id, lo, rows
                             )
                             continue
+                        from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import accepted_tool_span
+
+                        first, end = accepted_tool_span(len(ids), lengths, lo, lo + rows)
                         last = _MiniCPMO45WindowUnit(
                             [tensor[lo : lo + rows], *(self._embed_token(t) for t in tail)],
                             [*ids[lo : lo + rows], *tail],
+                            tool_ids=ids[first:end],
                         )
                         units = [*closed, last]
                 elif not cut and state is None and self._handed_window_units.get(session_id, ("",))[0] == request_id:

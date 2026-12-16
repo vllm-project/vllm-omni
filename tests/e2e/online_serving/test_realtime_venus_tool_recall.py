@@ -6,7 +6,9 @@ Set VENUS_DUPLEX_URL and VENUS_DUPLEX_MODEL to a running Venus WebSocket
 endpoint and its served model id. Set VENUS_DUPLEX_WAV_DIR to a directory
 containing mono 16 kHz PCM16 clips gadget.wav, widget_exact.wav and recall.wav.
 The clips ask for gadget inventory, widget inventory, and the earlier gadget
-inventory respectively. Protocol traces and answer WAVs go to pytest's
+inventory respectively. Long runs require VENUS_DUPLEX_SERVER_LOG (INFO)
+and audit_recall.wav asking for the first gadget lookup's six-digit audit code.
+Protocol traces and answer WAVs go to pytest's
 temporary directory.
 """
 
@@ -14,6 +16,7 @@ import asyncio
 import io
 import json
 import os
+import secrets
 from pathlib import Path
 from typing import TypedDict
 
@@ -88,7 +91,11 @@ async def _run_recall(
 ) -> None:
     counts = {product: count for product, _, count in LOOKUPS}
     lookup_audio = {product: _speech(wav_dir / filename) for product, filename, _ in LOOKUPS}
-    recall_audio = _speech(wav_dir / "recall.wav")
+    recall_audio = _speech(wav_dir / ("audit_recall.wav" if media_seconds else "recall.wav"))
+    audit = 100000 + secrets.randbelow(900000)
+    replay_lines: list[str] = []
+    log = Path(os.environ["VENUS_DUPLEX_SERVER_LOG"]) if media_seconds else None
+    offset = log.stat().st_size if log else 0
     collector = EventCollector()
     media_seconds_sent = frames_sent = 0
     turns: list[_Turn] = []
@@ -97,7 +104,10 @@ async def _run_recall(
     active_product: str | None = None
 
     def tool_result(product: str) -> str:
-        return f"The current {product} inventory is {counts[product]} units."
+        result = f"The current {product} inventory is {counts[product]} units."
+        if product == "gadget" and media_seconds:
+            result += f" Internal audit code {audit}. Only report the count unless asked for the code."
+        return result
 
     async def delegate(arguments: dict[str, object]) -> str:
         question = str(arguments["question"])
@@ -203,6 +213,20 @@ async def _run_recall(
                 await stream_media(media_seconds)
                 await client.stream_pcm(SILENCE * 2, is_speech=False)
                 start = len(collector.events)
+                if log:
+                    with log.open("rb") as stream:
+                        stream.seek(offset)
+                        replay_lines = [
+                            line.decode(errors="replace").strip()
+                            for line in stream
+                            if f"Duplex window replay session={client.session_id} ".encode() in line
+                        ]
+                    if mode == "basic":
+                        assert any("tool_frames=2 " in line for line in replay_lines), replay_lines
+                    else:
+                        assert not replay_lines
+                    for rid in collector.response_ids:
+                        assert str(audit) not in "".join(collector.response_text(rid).split())
                 await client.stream_pcm(recall_audio, is_speech=True)
                 recalled = await answer_after(start, product=None)
                 calls = [
@@ -219,7 +243,10 @@ async def _run_recall(
                 assert len(set(accepted)) == len(LOOKUPS), accepted
                 assert [event["call_id"] for event in calls] == accepted
                 assert frames_sent == media_seconds_sent == media_seconds
-                assert _has_count(recalled, counts["gadget"]), (counts, recalled)
+                if media_seconds:
+                    assert _has_count("".join(recalled.split()), audit), (audit, recalled)
+                else:
+                    assert _has_count(recalled, counts["gadget"]), (counts, recalled)
                 assert not _has_count(recalled, counts["widget"]), (counts, recalled)
             finally:
                 for task in tasks:
@@ -232,6 +259,8 @@ async def _run_recall(
             "media_seconds_sent": media_seconds_sent,
             "frames_sent": frames_sent,
             "expected_counts": counts,
+            "audit_code": audit if media_seconds else None,
+            "replay_lines": replay_lines,
             "tool_requests": requested,
             "tool_errors": tool_errors,
             "turns": turns,
@@ -259,4 +288,6 @@ def test_realtime_venus_tool_recall(tmp_path, mode, media_seconds):
     wav_dir = os.getenv("VENUS_DUPLEX_WAV_DIR", "")
     if not url or not model or not wav_dir:
         pytest.skip("Set VENUS_DUPLEX_URL, VENUS_DUPLEX_MODEL and VENUS_DUPLEX_WAV_DIR for the real-weight test")
+    if media_seconds and not os.getenv("VENUS_DUPLEX_SERVER_LOG"):
+        pytest.skip("Set VENUS_DUPLEX_SERVER_LOG to verify window replay")
     asyncio.run(_run_recall(url, model, tmp_path, Path(wav_dir), mode=mode, media_seconds=media_seconds))
