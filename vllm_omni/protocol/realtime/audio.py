@@ -72,27 +72,47 @@ def _process_pcm16(raw: bytes, resampler: StreamingAudioResampler | _LinearResam
 
 
 class PCM16OutputStream:
-    """Retain filter history and fractional phase across one response's audio deltas."""
+    """Resample one response's PCM16 samples before encoding them for the wire."""
 
     def __init__(self) -> None:
         self.resampler: StreamingAudioResampler | _LinearResampler | None = None
+        self.target_fmt = "pcm16"
+
+    def needs_flush(self, source_fmt: str, source_rate: int | None, target_fmt: str, target_rate: int | None) -> bool:
+        if self.resampler is None:
+            return False
+        if target_fmt in {"g711_ulaw", "g711_alaw"}:
+            target_rate = target_rate or G711_RATE_HZ
+        if target_fmt != self.target_fmt or target_rate != self.resampler.target_rate:
+            return True
+        if source_fmt == "wav" and target_fmt in {"g711_ulaw", "g711_alaw"}:
+            # The source rate is resolved from the WAV header during conversion.
+            return False
+        return source_fmt != "pcm16" or source_rate != self.resampler.source_rate
 
     def process(self, raw: bytes, source_rate: int, target_rate: int, *, final: bool) -> bytes:
         resampler = self.resampler
+        # A new WAV header can change the input rate without changing the output codec.
+        prefix = b""
+        if resampler is not None and resampler.source_rate != source_rate:
+            prefix = _process_pcm16(b"", resampler, final=True)
+            resampler = self.resampler = None
+        if source_rate == target_rate:
+            return prefix + raw
         if resampler is None:
             if _use_polyphase(source_rate, target_rate):
                 resampler = StreamingAudioResampler(source_rate, target_rate)
             else:
                 resampler = _LinearResampler(source_rate, target_rate)
         self.resampler = None if final else resampler
-        return _process_pcm16(raw, resampler, final=final)
+        return prefix + _process_pcm16(raw, resampler, final=final)
 
     def flush(self) -> str:
         resampler, self.resampler = self.resampler, None
         if resampler is None:
             return ""
         tail = _process_pcm16(b"", resampler, final=True)
-        return base64.b64encode(tail).decode("ascii")
+        return _encode_output_audio(tail, self.target_fmt)
 
 
 def resample_pcm16_mono(raw: bytes, *, source_rate_hz: int, target_rate_hz: int) -> bytes:
@@ -274,6 +294,14 @@ def base64_decoded_size(encoded: str) -> int | None:
     return len(encoded) // 4 * 3 - (2 if encoded.endswith("==") else 1 if encoded.endswith("=") else 0)
 
 
+def _encode_output_audio(raw: bytes, target: str) -> str:
+    if target == "g711_ulaw":
+        raw = encode_g711_ulaw(raw)
+    elif target == "g711_alaw":
+        raw = encode_g711_alaw(raw)
+    return base64.b64encode(raw).decode("ascii")
+
+
 def convert_output_audio(
     audio: str,
     *,
@@ -309,13 +337,8 @@ def convert_output_audio(
     elif not source_is_pcm16 or len(raw) % 2:
         return audio, source_fmt, source_sample_rate_hz
     target_rate = target_sample_rate_hz or G711_RATE_HZ
-    if resample_pcm16 and source_sample_rate_hz is not None:
+    if source_sample_rate_hz is not None and source_sample_rate_hz > 0 and target_rate > 0:
         stream = pcm16_stream or PCM16OutputStream()
+        stream.target_fmt = target
         raw = stream.process(raw, source_sample_rate_hz, target_rate, final=pcm16_stream is None or final)
-    elif source_sample_rate_hz is not None:
-        raw = resample_pcm16_mono(raw, source_rate_hz=source_sample_rate_hz, target_rate_hz=target_rate)
-    if target == "g711_ulaw":
-        raw = encode_g711_ulaw(raw)
-    elif target == "g711_alaw":
-        raw = encode_g711_alaw(raw)
-    return base64.b64encode(raw).decode("ascii"), target, target_rate
+    return _encode_output_audio(raw, target), target, target_rate

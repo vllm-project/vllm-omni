@@ -572,6 +572,7 @@ def _flush_pcm16(
             response_id=rid,
             item_id=projection.item_id,
             delta=tail,
+            format=projection.pcm16_stream.target_fmt,
             sample_rate_hz=resampler.target_rate,
             metadata=metadata or None,
         ),
@@ -588,16 +589,13 @@ def _realtime_audio_delta_events(
     item_id = _response_item_id(state, response_id)
     fmt, format_rate = parse_realtime_audio_format(event.get("format", "wav"))
     source_fmt = realtime_output_format(fmt)
-    source_sample_rate_hz = event.get("sample_rate_hz") or format_rate
+    rate = event.get("sample_rate_hz") or format_rate
+    source_sample_rate_hz = int(rate) if isinstance(rate, int | float) else None
     projection = _response_state(state, response_id)
     events: list[DuplexEvent] = []
     if projection is not None:
-        resampler = projection.pcm16_stream.resampler
-        if resampler is not None and (
-            source_fmt != "pcm16"
-            or state.output_audio_format != "pcm16"
-            or resampler.source_rate != source_sample_rate_hz
-            or resampler.target_rate != state.output_sample_rate_hz
+        if projection.pcm16_stream.needs_flush(
+            source_fmt, source_sample_rate_hz, state.output_audio_format, state.output_sample_rate_hz
         ):
             events.extend(_flush_pcm16(projection, response_id, event))
         _remember_response_audio_metadata(state, response_id, event)
@@ -605,7 +603,7 @@ def _realtime_audio_delta_events(
         audio,
         source_fmt=source_fmt,
         target_fmt=state.output_audio_format,
-        source_sample_rate_hz=(int(source_sample_rate_hz) if isinstance(source_sample_rate_hz, int | float) else None),
+        source_sample_rate_hz=source_sample_rate_hz,
         target_sample_rate_hz=state.output_sample_rate_hz,
         pcm16_stream=projection.pcm16_stream if projection is not None else None,
         final=event.get("end_of_turn") is True,

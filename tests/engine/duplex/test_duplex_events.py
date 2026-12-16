@@ -55,7 +55,12 @@ from vllm_omni.engine.duplex.realtime_events import (
     resolve_truncate_item,
     retrieve_item_events,
 )
-from vllm_omni.protocol.duplex import resample_pcm16_mono
+from vllm_omni.protocol.duplex import (
+    encode_float32_mono_wav_base64,
+    encode_g711_alaw,
+    encode_g711_ulaw,
+    resample_pcm16_mono,
+)
 from vllm_omni.protocol.realtime.session import RealtimeInputDefaults
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -291,20 +296,9 @@ def _pcm16_delta(response_id: str, raw: bytes, *, end_of_turn: bool = False) -> 
     }
 
 
-@pytest.mark.parametrize("end_of_turn", [False, True])
-@pytest.mark.parametrize(
-    "session_payload",
-    [
-        pytest.param({"audio": {"output": {"format": {"type": "audio/pcm", "rate": 16_000}}}}, id="realtime"),
-        pytest.param(SessionConfig(output_audio=AudioFormat("pcm16", 16_000)).to_session_payload(model="m"), id="sdk"),
-    ],
-)
-def test_pcm16_applies_session_output_rate_to_each_delta(session_payload, end_of_turn):
-    state = RealtimeProjectionState(session_id="s")
-    state.apply_session_defaults(session_payload)
+def _project_split_audio(state, samples, split, end_of_turn, fmt, rate):
     project_internal_event(state, {"type": "response.created", "response_id": "r"})
-    samples = np.rint(12_000 * np.sin(2 * np.pi * 440 * np.arange(2400) / 24_000)).astype("<i2")
-    first, last = np.split(samples, [1000])
+    first, last = np.split(samples, [split])
     events = project_internal_event(state, _pcm16_delta("r", first.tobytes()))
     assert any(isinstance(e, AudioDelta) for e in events)
     events.extend(project_internal_event(state, _pcm16_delta("r", last.tobytes(), end_of_turn=end_of_turn)))
@@ -317,10 +311,26 @@ def test_pcm16_applies_session_output_rate_to_each_delta(session_payload, end_of
         if isinstance(event, AudioDelta):
             assert index < done
             assert isinstance(events[index + 1], TranscriptDelta)
-            assert (event.format, event.sample_rate_hz) == ("pcm16", 16_000)
+            assert (event.format, event.sample_rate_hz) == (fmt, rate)
             chunk = event.audio
             assert chunk
             actual.extend(chunk)
+    return actual
+
+
+@pytest.mark.parametrize("end_of_turn", [False, True])
+@pytest.mark.parametrize(
+    "session_payload",
+    [
+        pytest.param({"audio": {"output": {"format": {"type": "audio/pcm", "rate": 16_000}}}}, id="realtime"),
+        pytest.param(SessionConfig(output_audio=AudioFormat("pcm16", 16_000)).to_session_payload(model="m"), id="sdk"),
+    ],
+)
+def test_pcm16_applies_session_output_rate_to_each_delta(session_payload, end_of_turn):
+    state = RealtimeProjectionState(session_id="s")
+    state.apply_session_defaults(session_payload)
+    samples = np.rint(12_000 * np.sin(2 * np.pi * 440 * np.arange(2400) / 24_000)).astype("<i2")
+    actual = _project_split_audio(state, samples, 1000, end_of_turn, "pcm16", 16_000)
     assert len(actual) == 1600 * 2
     assert actual == resample_pcm16_mono(samples.tobytes(), source_rate_hz=24_000, target_rate_hz=16_000)
 
@@ -456,16 +466,46 @@ def test_pcm16_rate_only_update_distinguishes_invalid_and_omitted_rates():
     assert state.output_sample_rate_hz == 16_000
 
 
-@pytest.mark.parametrize("fmt,silence", [("g711_ulaw", 0xFF), ("g711_alaw", 0xD5)])
+@pytest.mark.parametrize("fmt,encode", [("g711_ulaw", encode_g711_ulaw), ("g711_alaw", encode_g711_alaw)])
 @pytest.mark.parametrize("initial_payload", [None, SessionConfig().to_session_payload(model="m")], ids=["fresh", "sdk"])
-def test_g711_emits_the_entire_chunk_before_response_done(fmt, silence, initial_payload):
+@pytest.mark.parametrize("end_of_turn", [False, True])
+@pytest.mark.parametrize("split", [1000, 1200])
+def test_g711_stream_matches_unsplit_conversion(fmt, encode, initial_payload, end_of_turn, split):
     state = RealtimeProjectionState(session_id="s", default_payload=initial_payload)
     state.apply_session_defaults({"output_audio_format": fmt})
+    samples = np.rint(12_000 * np.sin(2 * np.pi * 440 * np.arange(2400) / 24_000)).astype("<i2")
+    actual = _project_split_audio(state, samples, split, end_of_turn, fmt, 8_000)
+    assert len(actual) == 800
+    assert actual == encode(resample_pcm16_mono(samples.tobytes(), source_rate_hz=24_000, target_rate_hz=8_000))
+
+
+def test_g711_stream_uses_wav_header_rates_and_drains_on_rate_change():
+    state = RealtimeProjectionState(session_id="s")
+    state.apply_session_defaults({"output_audio_format": "g711_ulaw"})
     project_internal_event(state, {"type": "response.created", "response_id": "r"})
-    event = {"type": "response.output_audio.delta", "response_id": "r", "format": "pcm16", "sample_rate_hz": 24_000}
-    events = project_internal_event(state, {**event, "audio": base64.b64encode(bytes(2400 * 2)).decode()})
-    [delta] = [e for e in events if isinstance(e, AudioDelta)]
-    assert (delta.format, delta.sample_rate_hz, delta.audio) == (fmt, 8000, bytes([silence]) * 800)
+    samples = np.arange(2400, dtype="<i2")
+    events = []
+    for chunk, rate in ((samples[:1000], 24_000), (samples[1000:], 24_000), (samples, 8_000)):
+        audio = encode_float32_mono_wav_base64(chunk / 32768.0, sample_rate_hz=rate)
+        event = {"type": "response.output_audio.delta", "response_id": "r", "format": "wav", "audio": audio}
+        events.extend(project_internal_event(state, event))
+    events.extend(project_internal_event(state, {"type": "response.done", "response_id": "r"}))
+    actual = b"".join(e.audio for e in events if isinstance(e, AudioDelta))
+    first = resample_pcm16_mono(samples.tobytes(), source_rate_hz=24_000, target_rate_hz=8_000)
+    assert actual == encode_g711_ulaw(first + samples.tobytes())
+
+
+def test_g711_flushes_the_previous_codec_before_switching_at_the_same_rate():
+    state = RealtimeProjectionState(session_id="s")
+    state.apply_session_defaults({"output_audio_format": "g711_ulaw"})
+    project_internal_event(state, {"type": "response.created", "response_id": "r"})
+    events = project_internal_event(state, _pcm16_delta("r", bytes(12)))
+    assert not any(isinstance(e, AudioDelta) for e in events)
+    state.apply_session_defaults({"output_audio_format": "g711_alaw"})
+    events = project_internal_event(state, _pcm16_delta("r", bytes(240), end_of_turn=True))
+    ulaw, alaw = [e for e in events if isinstance(e, AudioDelta)]
+    assert (ulaw.format, ulaw.sample_rate_hz, ulaw.audio) == ("g711_ulaw", 8_000, b"\xff" * 2)
+    assert (alaw.format, alaw.sample_rate_hz, alaw.audio) == ("g711_alaw", 8_000, b"\xd5" * 40)
 
 
 def test_g711_switch_does_not_echo_the_previous_output_rate():
