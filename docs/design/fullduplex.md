@@ -1820,7 +1820,9 @@ local, single-GPU duplex service. The engine checks free memory on the
 first visible CUDA device before starting workers. With at least 80 GiB
 free it sets the frontend and all three stages to 64 sessions and
 enables incremental audio features and BF16 camera packing. It keeps
-the checkpoint weight precision. Smaller devices and failed memory
+the checkpoint weight precision, reference vision attention and the
+default Thinker temperature of 0.7. Explicit session sampling settings
+still take precedence. Smaller devices and failed memory
 queries retain 16 sessions and 8 GiB of Thinker KV. Derived deploy
 files, distributed stages, explicit stage overrides (including SDK
 `stage_<id>_*` arguments), strategy overrides,
@@ -1828,36 +1830,17 @@ custom parallelism and explicit `max_num_seqs` or `gpu_memory_utilization`
 bypass the automatic selection. On a single host,
 `--duplex-collect-stats` enables the session statistics used for busy RTF.
 
-For a single FP8-capable CUDA GPU with at least 80 GiB free,
-`--deploy-config vllm_omni/deploy/minicpmo_4_5_duplex_c64.yaml` explicitly
-selects 64 sessions. This profile uses online FP8 for the Thinker language
-projections with per-channel weight scales and per-token activation
-scales. It enables SigLIP SDPA and fused vision layers. The KV cache,
-token embeddings and language head retain the checkpoint precision.
-Talker and Code2Wav use the standard CUDA settings. The explicit profile
-bypasses automatic memory sizing. Check free memory, scene recognition
-and speech quality on your workload before using it.
-
-The explicit C64 profile sets
-`duplex_session.model_custom_options.thinker_temperature` to `0.0` to
-prefer the highest-scoring text token. This can reduce response variation
-and produce shorter answers. The default deployment keeps `0.7`.
-An explicit session temperature takes precedence at startup and on
-updates. This setting leaves Talker sampling unchanged. Batch composition,
-floating-point rounding and speech synthesis can still affect the result.
-
 For Omni-DuplexEval video at one frame per second the 64-session setting
 reserves 26 GiB for Thinker KV. The admission limit and `max_num_seqs` alone
 do not guarantee space for all active histories. Duplex sessions retain KV
 between appends. Check the stage-0 KV utilization, running requests and
 capacity waiters together when sizing the pool for a different workload.
 
-With no running rows, the explicit C64 profile admits up to four
-appends per step with a 640-token budget. The automatic 64-session
-profile admits two with a 320-token budget. Both budgets include
-space for typical session prefixes. Longer prompts can span steps.
-Both profiles admit up to two appends alongside one running row and
-one append with two or more running rows to limit decode delays.
+The 64-session setting admits up to two appends per step with a
+320-token budget, including space for typical session prefixes.
+Longer prompts can span steps. A single running row still allows
+two appends. With two or more running rows, the scheduler admits
+one append to limit decode delays.
 Parked sessions retain their KV blocks but release their runner rows.
 The scheduler alternates resumable new streams with KV holders below
 80% KV usage to prevent starvation.
@@ -1884,9 +1867,8 @@ of queued or prepared appends. The 64-session setting retains up to 4096 batches
 require several GiB of host RAM at one frame per append. Unfinished work and mismatched
 payloads fall back to normal frame preparation. The encoder also uses pinned audio
 copies and CUDA graph buckets through 1450 cached audio positions. The
-automatic 64-session profile captures batches of one and two. The explicit
-C64 profile also captures a batch of four. Larger batches replay in groups
-and the encoder keeps its original context reset and eager fallback.
+64-session setting captures batches of one and two. Larger batches replay
+in groups. The encoder keeps its original context reset and eager fallback.
 
 On Ascend, the default MiniCPM-o 4.5 duplex deployment prepares compatible
 camera frames in an affinity-aware CPU pool when the three native MRv2 stages

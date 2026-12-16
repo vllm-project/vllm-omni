@@ -56,24 +56,6 @@ def _resolve_stages(monkeypatch, platform: str, deploy_name: str = _DEPLOY):
     return config, merge_pipeline_deploy(MINICPMO_4_5_PIPELINE, config)
 
 
-def test_duplex_cuda_c64_fp8_is_thinker_only(monkeypatch) -> None:
-    config, stages = _resolve_stages(monkeypatch, "cuda", "minicpmo_4_5_duplex_c64.yaml")
-    assert config.duplex_session.max_sessions == 64
-    assert config.duplex_session.model_custom_options == {"thinker_temperature": 0.0}
-    assert all(stage.yaml_engine_args["duplex_max_sessions"] == 64 for stage in stages)
-    assert all(stage.yaml_engine_args["max_num_seqs"] == 64 for stage in stages)
-    assert [s.yaml_engine_args.get("quantization") for s in stages] == ["fp8_per_channel", None, None]
-    thinker = stages[0].yaml_engine_args
-    assert thinker["kv_cache_memory_bytes"] == 26 * 1024**3
-    assert thinker["max_num_batched_tokens"] == 640
-    assert thinker["async_scheduling"] is False
-    assert thinker["additional_config"]["ar_max_prefill_rows_per_step"] == 4
-    assert thinker["additional_config"]["ar_prioritize_streaming_turns"] is True
-    assert thinker["hf_overrides"]["duplex_audio_encoder_cuda_graph_batch_sizes"] == [1, 2, 4]
-    assert thinker["hf_overrides"]["vision_config"]["_attn_implementation"] == "sdpa"
-    assert thinker["hf_overrides"]["vision_fused_layers"] is True
-
-
 @pytest.mark.parametrize("deploy_name", [_DEPLOY, "minicpmo_4_5_duplex_h200.yaml"])
 def test_duplex_cuda_profile(monkeypatch, deploy_name) -> None:
     config, stages = _resolve_stages(monkeypatch, "cuda", deploy_name)
@@ -165,6 +147,7 @@ def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, over
         if "stage_0_max_num_batched_tokens" in override:
             assert thinker["max_num_batched_tokens"] == 512
         return
+    assert not engine.duplex_session_config.model_custom_options
     assert thinker["kv_cache_memory_bytes"] == 26 * 1024**3
     assert thinker["max_num_batched_tokens"] == 320
     assert thinker["additional_config"]["ar_max_prefill_rows_per_step"] == 2
@@ -173,6 +156,7 @@ def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, over
     assert thinker["async_scheduling"] is False
     assert stages[1].cache_config.kv_cache_memory_bytes == 4 * 1024**3
     assert "vision_config" not in thinker["hf_overrides"]
+    assert not thinker["hf_overrides"].get("vision_fused_layers", False)
     assert thinker["hf_overrides"]["duplex_bf16_vision_input"] is True
     assert thinker["hf_overrides"]["duplex_incremental_fbank"] is True
     assert thinker["hf_overrides"]["duplex_overlap_encoders"] is True

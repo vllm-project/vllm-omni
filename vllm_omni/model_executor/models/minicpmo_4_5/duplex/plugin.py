@@ -86,11 +86,9 @@ if TYPE_CHECKING:
     from vllm.config import ModelConfig
 
     from vllm_omni.config.omni_config import StageConfigType
-    from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig, PipelineConfig
+    from vllm_omni.config.stage_config import PipelineConfig
 
 logger = init_logger(__name__)
-
-_DEFAULT_THINKER_TEMPERATURE = 0.7
 
 
 @dataclass(slots=True)
@@ -725,12 +723,11 @@ def _apply_default_scheduler_policy(
     config: DuplexSessionConfig,
     tokenizer: PreTrainedTokenizerBase | None,
     model_config: ModelConfig | None = None,
-    default_temperature: float = _DEFAULT_THINKER_TEMPERATURE,
 ) -> None:
     stage0_max_tokens = config.max_tokens if isinstance(config.max_tokens, int) and config.max_tokens > 0 else 20
     runtime_config["duplex_stage_max_tokens"] = {"0": stage0_max_tokens, "1": 8192}
     stage0_params: dict[str, object] = {
-        "temperature": config.temperature if config.temperature is not None else default_temperature,
+        "temperature": config.temperature if config.temperature is not None else 0.7,
         "top_p": config.top_p if config.top_p is not None else 0.8,
         "top_k": config.top_k if config.top_k is not None else 20,
         "repetition_penalty": 1.05,
@@ -780,26 +777,11 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
 
     def __init__(self, encode_audio: EncodeAudio) -> None:
         super().__init__(encode_audio)
-        self._thinker_temperature = _DEFAULT_THINKER_TEMPERATURE
         self.data_plane = MiniCPMO45DataPlaneSession(encode_audio)
         # Tokenization and Stage0 text decoding share a tokenizer across sessions; load it
         # once per tokenizer path and revision, off the orchestrator loop.
         self._tokenizers: dict[str, PreTrainedTokenizerBase | None] = {}
         self._tokenizer_lock = asyncio.Lock()
-
-    def configure_server(self, runtime_config: DuplexSessionRuntimeConfig) -> None:
-        options = dict(runtime_config.model_custom_options)
-        temperature = options.pop("thinker_temperature", _DEFAULT_THINKER_TEMPERATURE)
-        if options:
-            raise DuplexRuntimeConfigError(f"Unknown MiniCPM-o model_custom_options: {sorted(options)}")
-        if (
-            isinstance(temperature, bool)
-            or not isinstance(temperature, (int, float))
-            or not math.isfinite(temperature)
-            or temperature < 0
-        ):
-            raise DuplexRuntimeConfigError("thinker_temperature must be a finite nonnegative number")
-        self._thinker_temperature = float(temperature)
 
     async def _tokenizer_for(self, model_config: ModelConfig | None) -> PreTrainedTokenizerBase | None:
         key = _tokenizer_key(model_config)
@@ -1163,13 +1145,7 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             if not isinstance(backend, Tokenizer):
                 raise DuplexRuntimeConfigError("MiniCPM-o Thinker-only output requires a fast tokenizer.")
             self.data_plane.tokenizer = backend
-        _apply_default_scheduler_policy(
-            runtime_config,
-            config=config,
-            tokenizer=tokenizer,
-            model_config=model_config,
-            default_temperature=self._thinker_temperature,
-        )
+        _apply_default_scheduler_policy(runtime_config, config=config, tokenizer=tokenizer, model_config=model_config)
         listen_scale, listen_top_k = _duplex_listen_knobs(extra_body)
         runtime_config["duplex_listen_prob_scale"] = listen_scale
         # 0 spells "absent" so the prompt builder's tolerant read maps it back
@@ -1291,7 +1267,7 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         stage_sampling = deepcopy(stage_sampling) if isinstance(stage_sampling, dict) else {}
         stage0 = stage_sampling.get("0")
         stage0 = deepcopy(stage0) if isinstance(stage0, dict) else {}
-        stage0["temperature"] = config.temperature if config.temperature is not None else self._thinker_temperature
+        stage0["temperature"] = config.temperature if config.temperature is not None else 0.7
         stage0["top_p"] = config.top_p if config.top_p is not None else 0.8
         stage0["top_k"] = config.top_k if config.top_k is not None else 20
         stage_sampling["0"] = stage0
