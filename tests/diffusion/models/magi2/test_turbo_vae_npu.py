@@ -18,10 +18,10 @@ pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
 @pytest.mark.parametrize("activation", [None, nn.SiLU(), nn.ReLU()])
 @pytest.mark.parametrize("tail", [False, True])
 @torch.inference_mode()
-def test_turbo_norm_on_ascend(monkeypatch, channels, activation, tail):
-    from vllm_omni.diffusion.models.magi2.layers.npu.turbo_vae_norm import _get_mindiesd
+def test_turbo_norm_on_ascend(channels, activation, tail):
+    from vllm_omni.diffusion.models.magi2.layers.npu import turbo_vae_norm
 
-    sd = _get_mindiesd()
+    sd = turbo_vae_norm._get_mindiesd()
     if sd is None:
         pytest.skip("MindIE-SD with channel_rms_norm_act is required")
 
@@ -33,14 +33,14 @@ def test_turbo_norm_on_ascend(monkeypatch, channels, activation, tail):
         x = x.transpose(-1, -2)
         x[0].zero_()
         x[1, :, :1].mul_(1e-5)
-    monkeypatch.delenv("VLLM_OMNI_MAGI2_TURBO_VAE_TRITON", raising=False)
-    with patch.object(sd, "channel_rms_norm_act", wraps=sd.channel_rms_norm_act) as fused:
+
+    from mindiesd.layers import _channel_rms_norm_triton as backend
+
+    with patch.object(turbo_vae_norm, "_get_mindiesd", return_value=None):
         reference = _RMSNorm(eps)(x, activation)
-        fused.assert_not_called()
-        monkeypatch.setenv("VLLM_OMNI_MAGI2_TURBO_VAE_TRITON", "1")
+    with patch.object(backend, "launch_channel_rms", wraps=backend.launch_channel_rms) as launch:
         actual = _RMSNorm(eps)(x, activation)
-        act = {nn.SiLU: "silu", nn.ReLU: "relu"}.get(type(activation))
-        fused.assert_called_once_with(x, eps, act, fused=True)
+        launch.assert_called_once()
     assert actual.dtype == x.dtype and actual.shape == x.shape
     assert torch.isfinite(actual).all()
     if tail:
@@ -52,30 +52,43 @@ def test_turbo_norm_on_ascend(monkeypatch, channels, activation, tail):
 
 @hardware_test(res={"npu": "A5"})
 @torch.inference_mode()
-def test_turbo_norm_unsupported_inputs(monkeypatch):
-    monkeypatch.setenv("VLLM_OMNI_MAGI2_TURBO_VAE_TRITON", "1")
+def test_turbo_norm_unsupported_inputs():
+    from vllm_omni.diffusion.models.magi2.layers.npu import turbo_vae_norm
+
+    sd = turbo_vae_norm._get_mindiesd()
+    if sd is None:
+        pytest.skip("MindIE-SD with channel_rms_norm_act is required")
+    from mindiesd.layers import _channel_rms_norm_triton as backend
+
     norm = _RMSNorm()
     for dtype, channels in ((torch.float32, 64), (torch.bfloat16, 48)):
         x = torch.randn(1, channels, 2, 3, 5, dtype=dtype, device="npu")
-        expected = (x * torch.rsqrt(x.float().pow(2).mean(1, keepdim=True) + norm.eps)).to(dtype)
-        torch.testing.assert_close(norm(x), expected, rtol=0, atol=0)
+        with patch.object(turbo_vae_norm, "_get_mindiesd", return_value=None):
+            expected = norm(x)
+        with (
+            patch.object(sd, "channel_rms_norm_act", wraps=sd.channel_rms_norm_act) as op,
+            patch.object(backend, "launch_channel_rms") as launch,
+        ):
+            torch.testing.assert_close(norm(x), expected, rtol=0, atol=0)
+            op.assert_called_once_with(x, norm.eps, None, fused=None)
+            launch.assert_not_called()
 
 
 @hardware_test(res={"npu": "A5"})
 @torch.inference_mode()
-def test_turbo_norm_compile_fallback(monkeypatch):
-    from vllm_omni.diffusion.models.magi2.layers.npu.turbo_vae_norm import _get_mindiesd
+def test_turbo_norm_compile_fallback():
+    from vllm_omni.diffusion.models.magi2.layers.npu import turbo_vae_norm
 
-    sd = _get_mindiesd()
+    sd = turbo_vae_norm._get_mindiesd()
     if sd is None:
         pytest.skip("MindIE-SD with channel_rms_norm_act is required")
 
     x = torch.randn(1, 64, 2, 3, 5, dtype=torch.bfloat16, device="npu")
     activation = nn.SiLU()
-    monkeypatch.delenv("VLLM_OMNI_MAGI2_TURBO_VAE_TRITON", raising=False)
-    reference = _RMSNorm()(x, activation)
 
-    monkeypatch.setenv("VLLM_OMNI_MAGI2_TURBO_VAE_TRITON", "1")
+    with patch.object(turbo_vae_norm, "_get_mindiesd", return_value=None):
+        reference = _RMSNorm()(x, activation)
+
     norm = _RMSNorm()
     with patch.object(sd, "channel_rms_norm_act", wraps=sd.channel_rms_norm_act) as fused:
         norm(x, activation)

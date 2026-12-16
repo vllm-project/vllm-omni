@@ -11,7 +11,6 @@ modules and MagiCompiler integration are intentionally omitted.
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -149,15 +148,9 @@ class _RMSNorm(nn.Module):
     def __init__(self, eps: float = 1e-8) -> None:
         super().__init__()
         self.eps = eps
-        self.use_triton = os.getenv("VLLM_OMNI_MAGI2_TURBO_VAE_TRITON") == "1"
 
     def forward(self, x: torch.Tensor, activation: nn.Module | None = None) -> torch.Tensor:
-        if (
-            self.use_triton
-            and x.device.type == "npu"
-            and not torch.is_grad_enabled()
-            and not torch.compiler.is_compiling()
-        ):
+        if x.device.type == "npu" and not torch.is_grad_enabled() and not torch.compiler.is_compiling():
             from .layers.npu.turbo_vae_norm import try_rmsnorm_activation
 
             result = try_rmsnorm_activation(x, self.eps, activation)

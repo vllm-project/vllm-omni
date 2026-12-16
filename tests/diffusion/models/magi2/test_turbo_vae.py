@@ -71,10 +71,8 @@ def test_turbo_temporal_tiles_preserve_chunk_overlap_contract():
     assert prepared.device.type == "meta"
 
 
-@pytest.mark.parametrize("enabled", ["0", "1"])
 @pytest.mark.parametrize("activation", [None, nn.SiLU(), nn.ReLU()])
-def test_turbo_norm_cpu_fallback(monkeypatch, enabled, activation):
-    monkeypatch.setenv("VLLM_OMNI_MAGI2_TURBO_VAE_TRITON", enabled)
+def test_turbo_norm_cpu_fallback(activation):
     eps = 1e-6 if activation is None else 1e-8
     norm = _RMSNorm(eps)
     x = torch.randn(2, 64, 2, 3, 5, dtype=torch.bfloat16).transpose(-1, -2)
@@ -98,21 +96,23 @@ def test_turbo_norm_missing_mindiesd_api(monkeypatch, package):
         turbo_vae_norm._get_mindiesd.cache_clear()
 
 
-def test_turbo_norm_mindiesd_dispatch(monkeypatch):
+@pytest.mark.parametrize(("activation", "name"), [(None, None), (nn.SiLU(), "silu"), (nn.ReLU(), "relu")])
+def test_turbo_norm_mindiesd_dispatch(monkeypatch, activation, name):
     from vllm_omni.diffusion.models.magi2.layers.npu import turbo_vae_norm
 
-    sd = Mock()
-    monkeypatch.setattr(turbo_vae_norm, "_get_mindiesd", lambda: sd)
+    sd = ModuleType("mindiesd")
+    op = Mock()
+    monkeypatch.setattr(sd, "channel_rms_norm_act", op, raising=False)
+    monkeypatch.setitem(sys.modules, "mindiesd", sd)
     x = torch.ones(1, 64, 1, 1, 1)
-    assert turbo_vae_norm.try_rmsnorm_activation(x, 1e-8, nn.GELU()) is None
-    sd.is_channel_rms_norm_act_supported.assert_not_called()
-    sd.is_channel_rms_norm_act_supported.return_value = False
-    assert turbo_vae_norm.try_rmsnorm_activation(x, 1e-8, nn.SiLU()) is None
-    sd.is_channel_rms_norm_act_supported.assert_called_once_with(x, 1e-8, "silu")
-    sd.channel_rms_norm_act.assert_not_called()
-
-    sd.is_channel_rms_norm_act_supported.return_value = True
-    sd.channel_rms_norm_act.side_effect = RuntimeError("launch failed")
-    with pytest.raises(RuntimeError, match="launch failed"):
-        turbo_vae_norm.try_rmsnorm_activation(x, 1e-6, None)
-    sd.channel_rms_norm_act.assert_called_once_with(x, 1e-6, None, fused=True)
+    turbo_vae_norm._get_mindiesd.cache_clear()
+    try:
+        assert turbo_vae_norm.try_rmsnorm_activation(x, 1e-8, nn.GELU()) is None
+        op.assert_not_called()
+        assert turbo_vae_norm.try_rmsnorm_activation(x, 1e-8, activation) is op.return_value
+        op.assert_called_once_with(x, 1e-8, name, fused=None)
+        op.side_effect = RuntimeError("launch failed")
+        with pytest.raises(RuntimeError, match="launch failed"):
+            turbo_vae_norm.try_rmsnorm_activation(x, 1e-6, None)
+    finally:
+        turbo_vae_norm._get_mindiesd.cache_clear()

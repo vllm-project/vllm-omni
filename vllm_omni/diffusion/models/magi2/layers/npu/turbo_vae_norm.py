@@ -17,9 +17,7 @@ def _get_mindiesd() -> ModuleType | None:
     except ImportError:
         return None
 
-    if not hasattr(mindiesd, "channel_rms_norm_act") or not hasattr(mindiesd, "is_channel_rms_norm_act_supported"):
-        return None
-    return mindiesd
+    return mindiesd if callable(getattr(mindiesd, "channel_rms_norm_act", None)) else None
 
 
 def try_rmsnorm_activation(x: torch.Tensor, eps: float, activation: nn.Module | None) -> torch.Tensor | None:
@@ -28,6 +26,6 @@ def try_rmsnorm_activation(x: torch.Tensor, eps: float, activation: nn.Module | 
         return None
 
     sd = _get_mindiesd()
-    if sd is None or not sd.is_channel_rms_norm_act_supported(x, eps, act):
+    if sd is None:
         return None
-    return sd.channel_rms_norm_act(x, eps, act, fused=True)
+    return sd.channel_rms_norm_act(x, eps, act, fused=None)
