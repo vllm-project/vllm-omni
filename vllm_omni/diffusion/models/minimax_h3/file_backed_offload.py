@@ -193,11 +193,11 @@ class FileBackedBlockOffloader:
             self.deactivate()
             raise
 
-    def begin_step(self, step: int, remaining: int) -> None:
+    def begin_step(self, step: int, remaining: int, *, workspace: int | None = None) -> None:
         """Only the repeated DiT calls participate in weight caching."""
         assert self.copy_stream is not None
         if self.cache is None:
-            self.cache = BlockCache([block["bytes"] for block in self.blocks], self.device)
+            self.cache = BlockCache([block["bytes"] for block in self.blocks], self.device, workspace=workspace)
         self.copy_stream.wait_stream(torch.accelerator.current_stream(self.device))
         with self.copy_stream:
             self.cache.begin_step(step, remaining)

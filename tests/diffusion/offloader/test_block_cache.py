@@ -107,6 +107,40 @@ def test_budget_reserves_workspace_without_counting_live_kv_twice(monkeypatch):
     assert cache.budget(GiB, 2 * GiB) == (3 * GiB, 4 * GiB)
 
 
+def test_second_pass_excludes_released_weights_from_request_peak(monkeypatch):
+    device = torch.device("cuda")
+    sizes = [GiB] * 6
+    memory = SimpleNamespace(live=4, reserved=8, free=8, peak=8)
+    monkeypatch.setattr(block_cache, "_available_ram", lambda: 0)
+    monkeypatch.setattr(block_cache, "_device_headroom", lambda device, reserved: memory.free * GiB)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda _: memory.live * GiB)
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda _: memory.reserved * GiB)
+    monkeypatch.setattr(torch.accelerator, "max_memory_allocated", lambda _: memory.peak * GiB)
+
+    def unexpected_reset(*args, **kwargs):
+        pytest.fail("The runner owns the request peak")
+
+    monkeypatch.setattr(torch.accelerator, "reset_peak_memory_stats", unexpected_reset)
+    first = BlockCache(sizes, device)
+    assert first.budget(0, 0)[1] == 6 * GiB
+    memory.live, memory.reserved, memory.free, memory.peak = 10, 14, 2, 14
+    assert first.budget(0, 6 * GiB)[1] == 6 * GiB
+    assert first.workspace == 4 * GiB
+
+    memory.live, memory.reserved, memory.free = 4, 8, 8
+    second = BlockCache(sizes, device, workspace=first.workspace)
+    assert second.budget(0, 0)[1] == 6 * GiB
+    assert second.workspace == 4 * GiB
+    memory.free = 6
+    assert second.budget(0, 0)[1] == 4 * GiB
+    memory.free, memory.reserved = 6, 10
+    assert second.budget(0, 0)[1] == 4 * GiB
+
+    memory.live, memory.reserved, memory.free, memory.peak = 8, 10, 6, 15
+    assert second.budget(0, 4 * GiB)[1] == 3 * GiB
+    assert second.workspace == 7 * GiB
+
+
 @pytest.mark.parametrize("reserved", [13, 14])
 def test_gpu_budget_recovers_after_cache_eviction(monkeypatch, reserved):
     cache = BlockCache([GiB] * 6, torch.device("cuda"))

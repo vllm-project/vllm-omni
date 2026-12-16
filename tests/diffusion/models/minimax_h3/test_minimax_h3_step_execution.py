@@ -244,24 +244,14 @@ def test_step_execution_matches_request_mode_denoise_loop(num_steps, sampler, mo
     torch.testing.assert_close(state.extra[mod._STEP_AUDIO_ROWS], reference_audio)
 
 
-def test_file_backed_offload_plans_once_per_heun_step(mocker):
-    model = _SegmentMeanModel()
-    pipeline = _step_pipeline(model)
-    pipeline._cache_dit_runtime.refresh = mocker.Mock()
-    events: list[str | tuple[int, int, int]] = []
-    pipeline._file_backed_dit = SimpleNamespace(
-        activate=lambda: events.append("activate"),
-        begin_step=lambda step, remaining: events.append((step, remaining, len(model.calls))),
-        deactivate=lambda: events.append("deactivate"),
-    )
-
+def _run_file_backed_pass(pipeline, *, seed=5, height=4, request_context=None):
     pipeline.diffuse(
         task="t2va",
         text_embeddings=torch.zeros(2, _HIDDEN),
         text_tags=torch.ones(2, dtype=torch.long),
-        seed=5,
+        seed=seed,
         latent_t=2,
-        latent_h=4,
+        latent_h=height,
         latent_w=6,
         audio_t=3,
         num_frames=5,
@@ -274,9 +264,45 @@ def test_file_backed_offload_plans_once_per_heun_step(mocker):
         audio_condition=None,
         ref_audio_t=None,
         sampler="heun",
+        request_context=request_context,
     )
 
+
+def test_file_backed_offload_plans_once_per_heun_step(mocker):
+    model = _SegmentMeanModel()
+    pipeline = _step_pipeline(model)
+    pipeline._cache_dit_runtime.refresh = mocker.Mock()
+    events: list[str | tuple[int, int, int]] = []
+    pipeline._file_backed_dit = SimpleNamespace(
+        activate=lambda: events.append("activate"),
+        begin_step=lambda step, remaining: events.append((step, remaining, len(model.calls))),
+        deactivate=lambda: events.append("deactivate"),
+    )
+    _run_file_backed_pass(pipeline)
     assert events == ["activate", (0, 3, 0), (1, 2, 2), (2, 1, 4), "deactivate"]
+
+
+def test_file_backed_workspace_is_scoped_to_request_and_layout(mocker):
+    pipeline = _step_pipeline(_SegmentMeanModel())
+    pipeline._cache_dit_runtime.refresh = mocker.Mock()
+    workspaces: list[int | None] = []
+
+    def begin_step(step, remaining, *, workspace=None):
+        if step == 0:
+            workspaces.append(workspace)
+            offloader.cache = SimpleNamespace(workspace=1024)
+
+    def deactivate():
+        offloader.cache = None
+
+    offloader = SimpleNamespace(activate=lambda: None, begin_step=begin_step, deactivate=deactivate)
+    pipeline._file_backed_dit = offloader
+    context: dict = {}
+    _run_file_backed_pass(pipeline, request_context=context)
+    _run_file_backed_pass(pipeline, seed=6, request_context=context)
+    _run_file_backed_pass(pipeline, height=8, request_context=context)
+    _run_file_backed_pass(pipeline, request_context={})
+    assert workspaces == [None, 1024, None, None]
 
 
 def test_request_mode_cancellation_stops_before_next_denoise_step(monkeypatch):

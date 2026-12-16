@@ -3054,6 +3054,13 @@ class MiniMaxH3Pipeline(
         if cache_runtime is not None:
             cache_runtime.refresh(len(inputs["sigmas_video"]) - 1)
         with self._resident_dit_layers_on_device(enabled=transformer is self.transformer) as offloader:
+            workspaces = None
+            if offloader is not None and request_context is not None:
+                layout = (task, latent_t, latent_h, latent_w, audio_t, branch.seq_len, branch.used_len)
+                workspaces = request_context.setdefault("dit_workspace_bytes", {})
+                begin_step = partial(offloader.begin_step, workspace=workspaces.get(layout))
+            else:
+                begin_step = offloader.begin_step if offloader is not None else None
             with self.progress_bar(total=len(inputs["sigmas_video"]) - 1) as progress:
                 video_rows, audio_rows = minimax_h3_denoise_loop(
                     sampler=inputs["sampler"],
@@ -3073,9 +3080,11 @@ class MiniMaxH3Pipeline(
                     base=inputs.get("base_branch"),
                     keep_steps=inputs.get("keep_steps"),
                     base_cond_rows=inputs.get("base_cond_rows"),
-                    begin_step=offloader.begin_step if offloader is not None else None,
+                    begin_step=begin_step,
                     update_progress=lambda step, video, audio: progress.update(),
                 )
+            if workspaces is not None and offloader.cache is not None:
+                workspaces[layout] = offloader.cache.workspace
 
         # keep_steps: after the mid-loop switch the running rows live on the
         # image-only base layout, so unpack against the branch that was

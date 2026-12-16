@@ -67,16 +67,17 @@ def _device_headroom(device: torch.device, reserved: int) -> int:
 class BlockCache:
     """Keep raw host blocks and converted device blocks across one denoise pass."""
 
-    def __init__(self, sizes: list[int], device: torch.device):
+    def __init__(self, sizes: list[int], device: torch.device, *, workspace: int | None = None):
         self.device = device
         self.sizes = sizes
         self.gpu_sizes = sizes.copy()
         self.ram: dict[int, torch.Tensor] = {}
         self.gpu: dict[int, torch.Tensor] = {}
         self.ready: set[int] = set()
-        self.workspace = 0
-        self._peak_allocated = 0
+        self.workspace = workspace
+        self._peak_allocated: int | None = 0 if workspace is None else None
         self._peak_without_cache = 0
+        self._peak_gpu_bytes = 0
 
     def budget(self, ram_bytes: int, gpu_bytes: int) -> tuple[int, int]:
         available = _available_ram()
@@ -85,14 +86,18 @@ class BlockCache:
         reserved = torch.accelerator.memory_reserved(self.device)
         live = torch.accelerator.memory_allocated(self.device)
         peak = torch.accelerator.max_memory_allocated(self.device)
-        if peak > self._peak_allocated:
+        if self._peak_allocated is None:
+            self._peak_allocated = peak
+        elif peak > self._peak_allocated:
             self._peak_allocated = peak
             self._peak_without_cache = peak - gpu_bytes
-        self.workspace = max(self.workspace, self._peak_without_cache - (live - gpu_bytes))
-        reusable = min(peak - live, reserved - live)
+        workspace = max(self.workspace or 0, self._peak_without_cache - (live - gpu_bytes))
+        self.workspace = workspace
+        self._peak_gpu_bytes = max(self._peak_gpu_bytes, gpu_bytes)
+        reusable = min(peak - live, reserved - live, workspace + self._peak_gpu_bytes - gpu_bytes)
         ram = ram_bytes + available - _GIB
         gpu = gpu_bytes + _device_headroom(self.device, reserved) - 2 * _GIB
-        return max(0, ram), max(0, gpu - (self.workspace - reusable))
+        return max(0, ram), max(0, gpu - (workspace - reusable))
 
     def begin_step(self, step: int, remaining: int) -> None:
         ram_budget, gpu_budget = self.budget(
