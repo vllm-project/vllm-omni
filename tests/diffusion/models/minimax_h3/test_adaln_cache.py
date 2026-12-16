@@ -207,7 +207,7 @@ def test_native_constructor_enables_cache_by_default(monkeypatch, tp_size):
         monkeypatch.setattr(h3, name, _FakeLinear)
     for name in ("ColumnParallelLinear", "RowParallelLinear", "MergedColumnParallelLinear", "QKVParallelLinear"):
         monkeypatch.setattr(blocks, name, _FakeLinear)
-    monkeypatch.setattr(blocks, "Attention", _FakeAttention)
+    monkeypatch.setattr(blocks, "build_attention", _FakeAttention)
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: tp_size)
     config = _small_od_config()
     model = h3.MiniMaxH3DiTModel(config, diffusers_weights=False)
@@ -232,7 +232,7 @@ def offload_model_config(monkeypatch):
         monkeypatch.setattr(h3, name, _FakeLinear)
     for name in ("ColumnParallelLinear", "RowParallelLinear", "MergedColumnParallelLinear", "QKVParallelLinear"):
         monkeypatch.setattr(blocks, name, _FakeLinear)
-    monkeypatch.setattr(blocks, "Attention", _FakeAttention)
+    monkeypatch.setattr(blocks, "build_attention", _FakeAttention)
     # These constructor-only placement tests do not need vendor activation kernels.
     monkeypatch.setattr(blocks, "SiluAndMul", torch.nn.Identity)
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
@@ -954,6 +954,23 @@ def test_denoise_branch_names_the_timestep_values_for_the_cache():
     )
     assert getattr(unique, "_h3_host_key") == repr(torch.tensor([0.25, 0.5, 0.999, 1.0], dtype=torch.float32).tolist())
     assert inverse.tolist() == [0, 0, 0, 2, 1]
+
+
+@torch.inference_mode()
+def test_compiled_host_key_falls_back_for_unversioned_weights():
+    model = object.__new__(h3.MiniMaxH3DiTModel)
+    torch.nn.Module.__init__(model)
+    model.adaln_cache = MiniMaxH3RuntimeAdalnCache(max_bytes=1 << 20, offload_weights=False)
+    model.time_embedder = torch.nn.Linear(4, 4)
+    unique = torch.zeros(2)
+    unique._h3_host_key = ("host",)
+    embedding = torch.zeros(2, 4)
+
+    def uses_host_key(unique, embedding):
+        return embedding.new_tensor(model._adaln_cache_key(unique, embedding) is not None)
+
+    assert not uses_host_key(unique, embedding).item()
+    assert not torch.compile(uses_host_key, backend="eager")(unique, embedding).item()
 
 
 def test_host_key_falls_back_to_the_digest_under_time_embedder_hooks():
