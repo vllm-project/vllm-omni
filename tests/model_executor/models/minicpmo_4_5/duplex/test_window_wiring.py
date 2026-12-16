@@ -1315,8 +1315,11 @@ def test_mrv2_reanchor_uses_request_slot_without_persistent_input_batch(explicit
     assert "stage0_reanchor" not in info["duplex"]
 
 
-@pytest.mark.parametrize("invalid", [None, "mrope", "short_table"])
-def test_worker_dual_span_reanchor(monkeypatch, invalid):
+@pytest.mark.parametrize(
+    ("invalid", "dtype"),
+    [(None, torch.int32), (None, torch.int64), ("mrope", torch.int32), ("short_table", torch.int32)],
+)
+def test_worker_dual_span_reanchor(monkeypatch, invalid, dtype):
     from vllm_omni.model_executor.models.minicpmo_4_5.ops import relocate_kv
 
     gaps = [(4, 9), (15, 18), (31, 38)]
@@ -1329,7 +1332,7 @@ def test_worker_dual_span_reanchor(monkeypatch, invalid):
         requests={"r": SimpleNamespace(mrope_positions=torch.zeros(3, 46) if invalid == "mrope" else None)},
         block_tables=SimpleNamespace(
             num_blocks=SimpleNamespace(np=np.array([[0, 2 if invalid == "short_table" else 3]])),
-            block_tables=[SimpleNamespace(gpu=torch.tensor([[0, 0, 0], [3, 0, 2]]))],
+            block_tables=[SimpleNamespace(gpu=torch.tensor([[0, 0, 0], [3, 0, 2]], dtype=dtype))],
         ),
         device=torch.device("cpu"),
         cache_config=SimpleNamespace(block_size=16),
@@ -1339,7 +1342,9 @@ def test_worker_dual_span_reanchor(monkeypatch, invalid):
     moves = []
 
     def record_move(caches, table, source, target, count, head_dim, inv_freq):
-        assert table.data_ptr() == runner.block_tables.block_tables[0].gpu[1].data_ptr()
+        assert table.dtype == torch.int64
+        if dtype == torch.int64:
+            assert table.data_ptr() == runner.block_tables.block_tables[0].gpu[1].data_ptr()
         assert table.tolist() == [3, 0, 2]
         moves.append((source, target, count))
 
