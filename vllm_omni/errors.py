@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """Request-scoped client error types shared across vLLM-Omni entrypoints."""
 
@@ -35,6 +35,28 @@ class OmniClientError(ValueError):
 
 class GuardrailViolationError(OmniClientError):
     """Raised when a model guardrail rejects request content."""
+
+
+class WeightUpdateConflictError(OmniClientError):
+    """The request conflicts with another weight update session."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(
+            message,
+            status_code=HTTPStatus.CONFLICT.value,
+            error_type="WeightUpdateConflictError",
+        )
+
+
+class WeightUpdateUnavailableError(OmniClientError):
+    """The rollout cannot safely serve or publish weights."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(
+            message,
+            status_code=HTTPStatus.SERVICE_UNAVAILABLE.value,
+            error_type="WeightUpdateUnavailableError",
+        )
 
 
 def client_error_metadata(exc: BaseException) -> tuple[int | None, str | None]:

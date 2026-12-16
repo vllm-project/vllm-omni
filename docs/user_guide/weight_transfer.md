@@ -73,14 +73,31 @@ In the upstream trainer API, `trainer_init` performs the HTTP init handshake (e.
 
 ### HTTP API (what the server exposes)
 
-The four endpoints mirror upstream vLLM's RLHF dev routes and are **mounted only when weight transfer is enabled** (with a security warning in the server log):
+The server mounts these routes only when weight transfer is enabled.
+Use a single API server (`--api-server-count 1`). Startup rejects multiple API
+servers because the session owner and committed version live in one frontend.
 
 ```text
 POST /init_weight_transfer_engine   {"init_info": <backend handshake>}
 POST /start_weight_update
 POST /update_weights                {"update_info": <backend payload>}
 POST /finish_weight_update
+POST /abort_weight_update
+GET  /get_weight_version
 ```
+
+Pause and drain generation before starting. For a named update, send
+`{"update_id": "A"}` to start, transfer one or more chunks, then send
+`{"update_id": "A", "weight_version": "18"}` to finish. Use a fresh ID for
+each attempt. Use the same ID to abort. Existing clients can still send empty
+start and finish bodies. Serialize chunks and avoid retrying an unacknowledged
+chunk. If you include an ID in a chunk, put it inside `update_info`.
+
+After a lost HTTP response, query `GET /get_weight_version`. Check both the
+committed `weight_version` and `inference_ready` before resuming. A conflict
+returns HTTP 409. If `requires_recovery` is true, generation and new updates are
+blocked. Recreate the rollout from a known checkpoint and verify the version
+before dispatching more work. An abort cannot undo a partial dense write.
 
 The `init_info` / `update_info` bodies are opaque to the HTTP layer; their schema is defined by the chosen backend (see `IPCWeightTransferInitInfo` / `IPCWeightTransferUpdateInfo` in upstream vLLM for the IPC shapes). Use the trainer-side engines above to produce them.
 

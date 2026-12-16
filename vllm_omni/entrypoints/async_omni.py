@@ -15,9 +15,10 @@ import math
 import os
 import time
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
-from contextlib import asynccontextmanager, suppress
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import replace
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import anyio
@@ -46,7 +47,12 @@ from vllm_omni.entrypoints.async_omni_base import ABORT_TIMEOUT_S, AsyncOmniBase
 from vllm_omni.entrypoints.client_request_state import ClientRequestState
 from vllm_omni.entrypoints.omni_base import OmniEngineDeadError
 from vllm_omni.entrypoints.utils import coerce_param_message_types
-from vllm_omni.errors import OmniClientError, client_error_metadata
+from vllm_omni.errors import (
+    OmniClientError,
+    WeightUpdateConflictError,
+    WeightUpdateUnavailableError,
+    client_error_metadata,
+)
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniSamplingParams, disable_watermarking
 from vllm_omni.metrics.stats import OrchestratorAggregator as OrchestratorMetrics
 from vllm_omni.outputs import OmniRequestOutput
@@ -86,6 +92,20 @@ class _SubmitRevokedError(Exception):
 
 
 CACHE_RESET_TIMEOUT_S = 60.0
+
+WEIGHT_TRANSFER_TIMEOUT_S = 300.0
+UNNAMED_UPDATE_ID = "__unnamed__"
+
+
+def _weight_rpc_replies(result: object) -> Iterator[object]:
+    """Unpack worker replies without treating a non-empty list as success."""
+    if isinstance(result, (list, tuple)):
+        if not result:
+            raise RuntimeError("Missing weight transfer reply")
+        for item in result:
+            yield from _weight_rpc_replies(item)
+    else:
+        yield result
 
 
 def ar_level2_wake_enabled() -> bool:
@@ -285,7 +305,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
     async def _idle_switch(self, *, wake: bool, timer: asyncio.TimerHandle | None = None) -> None:
         started = time.monotonic()
         try:
-            async with asyncio.timeout(_idle_control_timeout_s()):
+            with anyio.fail_after(_idle_control_timeout_s()):
                 self._check_idle_available()
                 if wake:
                     await self.wake_up()
@@ -614,6 +634,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
 
     def _generation_admission_ready(self) -> bool:
         self._check_frontend_admission()
+        self._check_weight_readiness()
         return not self._paused and not getattr(self, "_sleeping_tags", None)
 
     def _on_frontend_shutdown(self) -> None:
@@ -1414,6 +1435,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
     async def resume_generation(self, stage_ids: list[int] | None = None) -> None:
         """Resume generation after :meth:`pause_generation`."""
         self._check_idle_lifecycle()
+        self._check_weight_readiness()
         ar_stage_ids, diffusion_stage_ids = self._split_stage_ids_by_type(stage_ids)
         if ar_stage_ids:
             logger.info("[%s] Resuming AR stage(s) %s via EngineCore", self._name, ar_stage_ids)
@@ -1983,73 +2005,236 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         """
         return bool(self._weight_transfer_stage_ids())
 
-    async def _weight_transfer_rpc(self, method: str, args: tuple[Any, ...] = ()) -> list[Any]:
-        """Run a weight-transfer lifecycle RPC on the enabled stages, failing on errors.
+    _weight_rpc_busy = False
+    _weight_chunk_received = False
+    _active_update_id: str | None = None
+    _last_aborted_id: str | None = None
+    _weight_reload_required = False
+    _weight_targets: tuple[tuple[int, int, int], ...] = ()
+    _weight_reply_counts: tuple[int, ...] = ()
 
-        ``StagePool.collective_rpc`` reports per-stage failures as
-        ``{"supported": False, "error": ...}`` result dicts instead of raising,
-        so a naive call could return 200 to the HTTP client while one stage
-        silently failed. Any error result therefore raises here; each worker's
-        lifecycle methods reset their own per-stage state on failure, so the
-        surviving stages are left in a consistent idle state and the trainer
-        can retry the full protocol.
+    @cached_property
+    def _committed_update_ids(self) -> dict[str, str]:
+        return {}
+
+    @contextmanager
+    def _weight_operation(self) -> Iterator[None]:
+        if self._weight_rpc_busy:
+            raise WeightUpdateConflictError("A weight transfer operation is in progress")
+        self._weight_rpc_busy = True
+        try:
+            yield
+        finally:
+            self._weight_rpc_busy = False
+
+    def _weight_transfer_targets(self, stage_ids: list[int]) -> tuple[tuple[int, int, int], ...]:
+        targets: list[tuple[int, int, int]] = []
+        for stage_id in stage_ids:
+            pool = self.engine.stage_pools[stage_id]
+            if not pool.clients or any(client is None for client in pool.clients):
+                raise WeightUpdateUnavailableError("A weight transfer replica is unavailable")
+            targets.extend((stage_id, index, id(client)) for index, client in enumerate(pool.clients))
+        return tuple(targets)
+
+    async def _weight_transfer_rpc(self, method: str, args: tuple[object, ...] = ()) -> bool:
+        """Require a reply from every replica and check all reported ranks.
+
+        Lifecycle methods normally return None. Only an explicit True on
+        abort confirms that the previous weights are still usable.
         """
         stage_ids = self._weight_transfer_stage_ids()
         if not stage_ids:
             raise RuntimeError("No stage has weight transfer enabled. Set weight_transfer_config in the deploy config.")
-        results = await self.collective_rpc(method=method, args=args, stage_ids=stage_ids)
+        targets = self._weight_transfer_targets(stage_ids)
+        if self._weight_targets and targets != self._weight_targets:
+            raise WeightUpdateUnavailableError("Weight transfer replicas changed during the update")
+        if self._active_update_id is not None:
+            self._weight_targets = targets
+
+        with anyio.fail_after(WEIGHT_TRANSFER_TIMEOUT_S):
+            results = await self.collective_rpc(method=method, args=args, stage_ids=stage_ids)
+        if len(results) != len(targets) or self._weight_transfer_targets(stage_ids) != targets:
+            raise WeightUpdateUnavailableError("Missing weight transfer replica confirmation")
+
+        counts = []
+        confirmed = True
         for result in results:
-            if isinstance(result, dict) and (result.get("error") is not None or result.get("supported") is False):
-                raise RuntimeError(f"{method} failed on a stage: {result.get('error', result)}")
-        return results
+            replies = list(_weight_rpc_replies(result))
+            counts.append(len(replies))
+            for reply in replies:
+                if reply is False and method == "abort_weight_update":
+                    raise WeightUpdateConflictError("Worker rejected the weight update ID")
+                if reply is not None and reply is not True:
+                    raise RuntimeError(f"{method} failed on a worker: {reply}")
+                confirmed &= reply is True
+        if self._weight_reply_counts and tuple(counts) != self._weight_reply_counts:
+            raise WeightUpdateUnavailableError("Weight transfer rank count changed during the update")
+        if self._active_update_id is not None:
+            self._weight_reply_counts = tuple(counts)
+        return confirmed
 
     async def init_weight_transfer_engine(self, init_info: dict) -> None:
-        """Initialize weight transfer mechanism across all stages.
+        """Initialize weight transfer on all configured stages."""
+        with self._weight_operation():
+            if self._active_update_id is not None:
+                raise WeightUpdateConflictError("Cannot initialize during a weight update")
+            await self._weight_transfer_rpc("init_weight_transfer_engine", (init_info,))
 
-        Args:
-            init_info: Backend-specific initialization information
-        """
-        await self._weight_transfer_rpc("init_weight_transfer_engine", (init_info,))
-        logger.info("[%s] Weight transfer engine initialized", self._name)
+    def get_weight_version(self) -> str:
+        """Return the last committed policy version, even during an update."""
+        return str(getattr(self, "_weight_version", "0"))
 
-    async def start_weight_update(self, update_id: str | None = None) -> None:
-        """Start a new weight update session across configured stages.
+    def _check_weight_health(self) -> None:
+        if self._weight_reload_required:
+            raise WeightUpdateUnavailableError("Recreate the rollout engine before serving or updating weights")
 
-        Each worker delegates preparation to its configured WTE backend,
-        which owns whether the update uses layerwise reload. When ``update_id``
-        is supplied, workers tag the active session so an interrupted start can
-        be aborted only by the matching caller.
-        """
-        if update_id is None:
-            await self._weight_transfer_rpc("start_weight_update")
-        else:
-            if not isinstance(update_id, str) or not update_id.strip():
-                raise ValueError("update_id must be a non-empty string")
-            await self._weight_transfer_rpc("start_weight_update_with_id", (update_id,))
-        logger.info("[%s] Weight update session started", self._name)
+    def _check_weight_readiness(self) -> None:
+        self._check_weight_health()
+        if self._active_update_id is not None:
+            raise WeightUpdateUnavailableError("A weight update is in progress")
+
+    def weight_transfer_status(self) -> dict[str, object]:
+        return {
+            "weight_version": self.get_weight_version(),
+            "active_update_id": self._active_update_id,
+            "inference_ready": not self._weight_reload_required and self._active_update_id is None,
+            "requires_recovery": self._weight_reload_required,
+        }
+
+    def _check_update_owner(self, update_id: str | None) -> None:
+        owner = UNNAMED_UPDATE_ID if update_id is None else update_id
+        if update_id == UNNAMED_UPDATE_ID or self._active_update_id != owner:
+            raise WeightUpdateConflictError("Weight update_id does not match the active session")
+
+    def _clear_weight_update(self) -> None:
+        self._active_update_id = None
+        self._weight_chunk_received = False
+        self._weight_targets = ()
+        self._weight_reply_counts = ()
+
+    async def _abort_stages(self) -> bool:
+        args = () if self._active_update_id == UNNAMED_UPDATE_ID else (self._active_update_id,)
+        with anyio.fail_after(ABORT_TIMEOUT_S, shield=True):
+            return await self._weight_transfer_rpc("abort_weight_update", args)
+
+    async def _fail_weight_update(self, *, finishing: bool = False) -> None:
+        self._weight_reload_required = True
+        try:
+            untouched = await self._abort_stages()
+            if untouched and not finishing:
+                self._weight_reload_required = False
+            self._last_aborted_id = self._active_update_id
+        except Exception:
+            logger.exception("Failed to clean up weight update %s", self._active_update_id)
+        finally:
+            self._clear_weight_update()
+
+    async def start_weight_update(self, update_id: str | None = None) -> dict[str, str]:
+        """Reserve the session before sending the first worker RPC."""
+        if update_id is not None and (
+            not isinstance(update_id, str) or not update_id.strip() or update_id == UNNAMED_UPDATE_ID
+        ):
+            raise ValueError("update_id must be a non-empty, non-reserved string")
+
+        with self._weight_operation():
+            self._check_weight_health()
+            session = update_id or UNNAMED_UPDATE_ID
+            if self._active_update_id is not None:
+                if update_id != self._active_update_id:
+                    raise WeightUpdateConflictError("Another weight update session is already active")
+            elif session in self._committed_update_ids:
+                return {
+                    "outcome": "COMMITTED",
+                    "weight_version": self._committed_update_ids[session],
+                    "update_id": session,
+                }
+            else:
+                if getattr(self, "_admitting", 0) or getattr(self, "request_states", None):
+                    raise WeightUpdateConflictError("Drain generation before starting a weight update")
+                self._active_update_id = session
+                self._last_aborted_id = None
+                try:
+                    if update_id is None:
+                        await self._weight_transfer_rpc("start_weight_update")
+                    else:
+                        await self._weight_transfer_rpc("start_weight_update_with_id", (update_id,))
+                except BaseException:
+                    await self._fail_weight_update()
+                    raise
+            return {"outcome": "IN_PROGRESS", "weight_version": self.get_weight_version(), "update_id": session}
 
     async def update_weights(self, update_info: dict) -> None:
-        """Send weight update chunk to all stages.
+        """Forward an upstream chunk, validating an optional session token."""
+        with self._weight_operation():
+            self._check_weight_health()
+            if self._active_update_id is None:
+                raise WeightUpdateConflictError("No weight update session is active")
+            if "update_id" in update_info:
+                self._check_update_owner(update_info["update_id"])
+                update_info = {key: value for key, value in update_info.items() if key != "update_id"}
+            try:
+                await self._weight_transfer_rpc("update_weights", (update_info,))
+                self._weight_chunk_received = True
+            except BaseException:
+                await self._fail_weight_update()
+                raise
 
-        Args:
-            update_info: Backend-specific update information containing weight data
-        """
-        await self._weight_transfer_rpc("update_weights", (update_info,))
-        logger.debug("[%s] Weight chunk forwarded to stages", self._name)
+    async def finish_weight_update(
+        self,
+        weight_version: str | None = None,
+        update_id: str | None = None,
+    ) -> dict[str, str]:
+        """Publish the version only after all workers have finished."""
+        with self._weight_operation():
+            self._check_weight_health()
+            if self._active_update_id is not None:
+                self._check_update_owner(update_id)
+            elif update_id is not None and update_id in self._committed_update_ids:
+                version = self._committed_update_ids[update_id]
+                if weight_version is not None and str(weight_version) != version:
+                    raise WeightUpdateConflictError("This update was committed with another weight version")
+                return {"outcome": "COMMITTED", "weight_version": version, "update_id": update_id}
+            if not self._weight_chunk_received:
+                raise WeightUpdateConflictError("Cannot publish a weight update without a chunk")
+            current = self.get_weight_version()
+            version = str(weight_version) if weight_version is not None else ""
+            if not version.strip():
+                version = str(int(current) + 1) if current.isdecimal() else f"{current}+1"
+            try:
+                if update_id is None:
+                    await self._weight_transfer_rpc("finish_weight_update")
+                else:
+                    await self._weight_transfer_rpc("finish_weight_update_with_id", (update_id,))
+            except BaseException:
+                await self._fail_weight_update(finishing=True)
+                raise
+            self._weight_version = version
+            if update_id is not None:
+                self._committed_update_ids[update_id] = version
+            self._clear_weight_update()
+            return {"outcome": "COMMITTED", "weight_version": version, "update_id": update_id or UNNAMED_UPDATE_ID}
 
-    async def finish_weight_update(self, weight_version: str | None = None) -> None:
-        """Finish the current weight update session across all stages.
-
-        Calls ``finish_weight_update()`` on every stage's worker, finalizing
-        the weight transfer and resetting the update target.
-
-        Args:
-            weight_version: Accepted for upstream ``EngineClient`` protocol
-                compatibility (RLHF weight-transfer routers pass it positionally).
-                Currently unused by omni stages.
-        """
-        await self._weight_transfer_rpc("finish_weight_update")
-        logger.info("[%s] Weight update session finished", self._name)
+    async def abort_weight_update(self, update_id: str | None = None) -> dict[str, object]:
+        """Close a matching session. Never infer rollback from cleanup alone."""
+        with self._weight_operation():
+            if self._active_update_id is None:
+                aborted = update_id is not None and update_id == self._last_aborted_id
+            else:
+                self._check_update_owner(update_id)
+                try:
+                    untouched = await self._abort_stages()
+                except BaseException:
+                    self._weight_reload_required = True
+                    raise
+                self._weight_reload_required |= not untouched
+                self._last_aborted_id = self._active_update_id
+                self._clear_weight_update()
+                aborted = True
+            return {
+                "outcome": "RELOAD_REQUIRED" if self._weight_reload_required else "ABORTED",
+                "aborted": aborted,
+                **self.weight_transfer_status(),
+            }
 
     async def do_log_stats(self) -> None:
         """Log statistics.

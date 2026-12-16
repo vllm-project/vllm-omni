@@ -15,10 +15,11 @@ import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import Any, ClassVar, Self
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 from torch.multiprocessing.reductions import reduce_tensor
+from typing_extensions import Self
 from vllm.config import VllmConfig
 from vllm.config.weight_transfer import WeightTransferConfig
 from vllm.distributed.weight_transfer.base import (
@@ -182,6 +183,9 @@ def _default_release_ipc_counter(ipc_args: tuple[Any, ...]) -> None:
 @dataclass
 class MergedLoRAIPCUpdateInfo(IPCWeightTransferUpdateInfo):
     """IPC tensor metadata plus PEFT config; omit config for a full base update."""
+
+    if TYPE_CHECKING:
+        ipc_handles: list[dict[str, tuple]] | dict[str, tuple] | None
 
     peft_config: dict | None = None
     lora_int_id: int = 1
@@ -1080,7 +1084,10 @@ class MergedLoRAIPCTrainerWeightTransferEngine(IPCTrainerWeightTransferEngine):
                 update_attempted = True
                 self.client.update_weights(payload)
                 finish_attempted = True
-                self.client.finish_weight_update()
+                if session_update_id is not None and _accepts_update_id(self.client.finish_weight_update):
+                    self.client.finish_weight_update(update_id=session_update_id)
+                else:
+                    self.client.finish_weight_update()
                 session_finished = True
         except BaseException as exc:
             rpc_error = exc
@@ -1133,6 +1140,27 @@ class OmniHTTPWeightSyncClient(HTTPVLLMWeightSyncClient):
         validated_id = _validate_update_id(update_id)
         body = {"update_id": validated_id} if validated_id is not None else None
         self._post("start_weight_update", body)
+
+    def abort_weight_update(self, update_id: str | None = None) -> bool:
+        """Close the matching session even if the start response was lost."""
+        validated_id = _validate_update_id(update_id)
+        body = {"update_id": validated_id} if validated_id is not None else None
+        return self._post("abort_weight_update", body)["aborted"] is True
+
+    def finish_weight_update(
+        self, weight_version: str | None = None, baseline: dict[str, str] | None = None, *, update_id: str | None = None
+    ) -> None:
+        """Send the session ID so the server can reject a stale finish."""
+        validated_id = _validate_update_id(update_id)
+        if validated_id is None:
+            super().finish_weight_update(weight_version, baseline)
+            return
+        if baseline is not None:
+            raise ValueError("Named weight updates do not support baseline checksums")
+        body = {"update_id": validated_id}
+        if weight_version is not None:
+            body["weight_version"] = str(weight_version)
+        self._post("finish_weight_update", body)
 
 
 WeightTransferEngineFactory.register_engine("omni_lora_ipc", MergedLoRAIPCWeightTransferEngine)

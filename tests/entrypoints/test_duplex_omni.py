@@ -608,13 +608,15 @@ def _patch_weight_sync_base(
     calls: dict[str, list[tuple[tuple[Any, ...], bool | None]]] = {}
     for name in _WEIGHT_SYNC_CALLS:
 
-        async def method(self: AsyncOmni, *args: Any, name: str = name) -> bool:
+        async def method(self: AsyncOmni, *args: Any, name: str = name) -> bool | dict[str, str]:
             calls[name].append((args, observe()))
             if name in fail:
                 raise RuntimeError("boom")
             if name in remaining_once:
                 remaining_once.remove(name)
                 raise RuntimeError("boom")
+            if name == "start_weight_update":
+                return {"outcome": "IN_PROGRESS"}
             return True
 
         calls[name] = []
@@ -650,6 +652,75 @@ async def test_weight_sync_entry_points_refuse_while_a_session_has_appended_data
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("untouched", [True, False])
+async def test_abort_only_reopens_duplex_input_for_untouched_weights(monkeypatch, untouched: bool) -> None:
+    omni, engine = _make_omni(monkeypatch)
+
+    async def rpc(method, args=()):
+        if method == "abort_weight_update":
+            assert args == ("first",)
+            return untouched
+        return True
+
+    monkeypatch.setattr(omni, "_weight_transfer_rpc", rpc)
+    try:
+        await omni.start_weight_update("first")
+        receipt = await omni.abort_weight_update("first")
+        assert receipt["inference_ready"] is untouched
+        fence = engine.duplex_weight_sync_fence
+        assert (fence.refusal() is None) is untouched
+        assert fence.failed is not untouched
+    finally:
+        omni.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_duplex_committed_receipt_does_not_rearm_fence(monkeypatch) -> None:
+    from vllm_omni.errors import WeightUpdateConflictError
+
+    omni, engine = _make_omni(monkeypatch)
+
+    async def rpc(method, args=()):
+        if method == "finish_weight_update_with_id":
+            assert args == ("first",)
+        return True
+
+    monkeypatch.setattr(omni, "_weight_transfer_rpc", rpc)
+    try:
+        await omni.start_weight_update("first")
+        await omni.update_weights({"chunk": 0})
+        receipt = await omni.finish_weight_update("7", update_id="first")
+        assert receipt == await omni.start_weight_update("first")
+        with pytest.raises(WeightUpdateConflictError):
+            await omni.finish_weight_update("8", update_id="first")
+        assert omni.weight_transfer_status()["inference_ready"]
+        assert engine.duplex_weight_sync_fence.refusal() is None
+    finally:
+        omni.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("untouched", [True, False])
+async def test_duplex_chunk_failure_tracks_automatic_abort(monkeypatch, untouched: bool) -> None:
+    omni, engine = _make_omni(monkeypatch)
+
+    async def rpc(method, args=()):
+        if method == "update_weights":
+            raise RuntimeError("chunk failed")
+        return untouched
+
+    monkeypatch.setattr(omni, "_weight_transfer_rpc", rpc)
+    try:
+        await omni.start_weight_update("first")
+        with pytest.raises(RuntimeError, match="chunk failed"):
+            await omni.update_weights({"names": ["weight"]})
+        assert omni.weight_transfer_status()["inference_ready"] is untouched
+        assert (engine.duplex_weight_sync_fence.refusal() is None) is untouched
+    finally:
+        omni.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_allowed_weight_sync_calls_forward_to_the_base_with_the_fence_armed(monkeypatch) -> None:
     """No session appended data: each call reaches ``AsyncOmni`` with its arguments, the fence armed across it."""
     omni, engine = _make_omni(monkeypatch)
@@ -665,7 +736,7 @@ async def test_allowed_weight_sync_calls_forward_to_the_base_with_the_fence_arme
         assert calls == {
             "start_weight_update": [(("update-1",), True), ((None,), True)],
             "update_weights": [(({"chunk": 0},), True), (({"chunk": 1},), True)],
-            "finish_weight_update": [(("weights-1",), True)],
+            "finish_weight_update": [(("weights-1", None), True)],
             "add_lora": [((_LORA,), True)],
             "remove_lora": [((7,), True)],
         }

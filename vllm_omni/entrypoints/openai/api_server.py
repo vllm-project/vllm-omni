@@ -491,12 +491,7 @@ async def omni_run_server_worker(
         # is enabled via weight_transfer_config (mirrors upstream vLLM, which
         # keeps weight-mutation endpoints behind an explicit opt-in).
         if getattr(engine_client, "weight_transfer_enabled", False):
-            logger.warning(
-                "SECURITY WARNING: weight transfer endpoints are enabled! "
-                "These mutate model weights and must not be exposed in "
-                "untrusted environments."
-            )
-            app.include_router(weight_transfer_api.router)
+            weight_transfer_api.register_routes(app, api_server_count)
 
         # OMNI: Override upstream exception handlers with Omni-aware versions
         # that understand the multi-stage orchestrator lifecycle.

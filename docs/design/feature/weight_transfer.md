@@ -78,8 +78,30 @@ flag alone does not establish support for every DiT model or backend.
 3. `update_weights(update_info)` receives one chunk; this call may repeat.
 4. `finish_weight_update()` completes loading before generation resumes.
 
+One publisher owns the session. A named start reserves an `update_id` before
+the first RPC. Finish and abort must carry that ID. Chunks may include it in
+`update_info`. The frontend checks it before forwarding the backend payload.
+Legacy clients can still omit the ID throughout. They must serialize requests
+and drain outstanding chunks before retrying.
+
+The frontend records the participating replicas at start and checks the reply
+count for each replica throughout the session. A successful worker method can
+return `None`. Empty replies, explicit rejection, an error on any rank, or a
+changed replica set prevent publication. Replaying a committed finish with a
+different target version returns HTTP 409.
+
+Abort distinguishes three worker results. `True` confirms untouched weights,
+`False` rejects the session ID, and `None` means the worker cannot establish
+that the weights are intact. A rejected abort preserves the frontend owner
+and blocks further writes. A failed chunk clears the active attempt. Unless
+every worker confirms a clean abort, the engine requires recreation. A lost
+finish reply always requires recreation because some workers may have committed.
+
 AR workers inherit upstream worker methods. Diffusion workers expose the same
 methods and delegate to upstream WTE, with guards against invalid call ordering.
+A pipeline can explicitly set `supports_inplace_weight_reload = True` to load
+unpacked dense chunks directly. Packed transfers and merged adapters still
+use the engine's start and finish methods to validate the transfer.
 The trainer must quiesce generation for the entire update session.
 
 With duplex sessions the quiesce has a sequence, because a session that appended
@@ -116,12 +138,11 @@ meta tensors; resetting the target does not roll back model values. Stop trainin
 and recreate the rollout after a failed update. There is no automatic rollback
 or atomic commit across stages.
 
-A duplex engine keeps refusing session input with `weight_sync_in_progress` —
-and refuses `add_lora` / `remove_lora` with `weight_sync_dirty` — after a failed
-`update_weights` or `finish_weight_update`, until a later `finish_weight_update`
-succeeds. A retried `start_weight_update` proceeds without reopening input;
-nothing is rolled back, so a full start, update and finish loads complete
-weights again.
+A duplex engine refuses session input with `weight_sync_in_progress` and
+LoRA changes with `weight_sync_dirty` after a failed write. A confirmed
+non-mutating abort releases the fence. When `requires_recovery` is true,
+recreate the engine before resuming. Replaying a committed update ID returns
+the original receipt without opening another session.
 
 ## Merged adapter sessions
 
@@ -208,6 +229,8 @@ POST /init_weight_transfer_engine   {"init_info": <backend handshake>}
 POST /start_weight_update
 POST /update_weights                {"update_info": <backend payload>}
 POST /finish_weight_update
+POST /abort_weight_update
+GET  /get_weight_version
 ```
 
 The HTTP layer passes payloads to the engine. Invalid JSON, non-object request
