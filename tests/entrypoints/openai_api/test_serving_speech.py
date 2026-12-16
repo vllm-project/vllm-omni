@@ -5841,6 +5841,7 @@ def test_api_server_create_speech_batch_omits_null_fields(mocker: MockerFixture)
                     status="success",
                     audio_data="YWJj",
                     media_type="audio/wav",
+                    truncated=False,
                     usage=SpeechTokenUsage(
                         input_tokens=119,
                         output_tokens=77,
@@ -5865,6 +5866,8 @@ def test_api_server_create_speech_batch_omits_null_fields(mocker: MockerFixture)
     body = json.loads(response.body)
     success, errored = body["results"][0], body["results"][1]
     # Successful item carries usage and drops the null `error`.
+    assert success["truncated"] is False
+    assert "truncated" not in errored
     assert success["usage"]["total_tokens"] == 196
     assert success["usage"]["input_token_details"] == {"text_tokens": 18, "audio_tokens": 101}
     assert "error" not in success
@@ -8281,6 +8284,50 @@ class TestLengthTruncationSignal:
     async def test_sse_done_field(self, make_server, model_stage: str, finish_reason: str):
         payload = await self._sse_done(make_server(model_stage), self._output("req-trunc-sse", finish_reason))
         assert payload["truncated"] is (finish_reason == "length")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("model_stage", "expected"),
+        [
+            ("qwen3_tts", [True, False, None]),
+            ("glm_tts", [None, None, None]),
+            ("yue2", [False, True, None]),
+        ],
+    )
+    async def test_batch_truncation_is_per_item(self, make_server, mocker: MockerFixture, model_stage, expected):
+        server = make_server(model_stage)
+        mocker.patch.object(server, "_check_model", return_value=None)
+        mocker.patch.object(server, "_validate_tts_request", side_effect=lambda req: None if req.input else "empty")
+
+        async def generate(reason):
+            output = (
+                self._output(reason, reason)
+                if reason != "unknown"
+                else create_mock_audio_output_for_test(reason, metrics={"stage_metrics": {"0": {"num_tokens_out": 5}}})
+            )
+            if model_stage == "yue2" and reason != "unknown":
+                output.multimodal_output["meta.truncated"] = torch.tensor(int(reason == "stop"))
+            yield output
+
+        reasons = ("length", "stop", "unknown")
+        mocker.patch.object(
+            server,
+            "_prepare_speech_generation",
+            side_effect=[(reason, generate(reason), {}) for reason in reasons],
+        )
+        request = BatchSpeechRequest(items=[SpeechBatchItem(input=text) for text in (*reasons, "")])
+        response = await server.create_speech_batch(request)
+
+        results = response.model_dump(exclude_none=True)["results"]
+        assert [item["index"] for item in results] == [0, 1, 2, 3]
+        for item, flag in zip(results[:3], expected, strict=True):
+            assert item["status"] == "success"
+            assert item["usage"]["output_tokens"] == 5
+            if flag is None:
+                assert "truncated" not in item
+            else:
+                assert item["truncated"] is flag
+        assert results[3] == {"index": 3, "status": "error", "error": "empty"}
 
     @pytest.mark.asyncio
     async def test_adapters_that_do_not_opt_in_are_unchanged(self, make_server, mocker: MockerFixture):

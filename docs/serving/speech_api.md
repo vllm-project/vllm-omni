@@ -286,9 +286,9 @@ tokens. For example, an 892-token prompt in a 4096-token context leaves only
 3204 tokens for speech. Raising `max_new_tokens` alone cannot extend the
 context; adjust the Talker stage's `max_model_len` or split the text when needed.
 
-Raw audio streams (`stream_format="audio"`) send their headers before
-generation ends, and the batch endpoint and WebSocket streaming do not carry the
-flag; use a non-streaming request or the SSE stream to detect truncation.
+[Batch speech generation](#batch-speech-generation) reports truncation per item.
+Raw audio streams (`stream_format="audio"`) send their headers before generation
+ends. Neither raw audio streams nor WebSocket streams carry this flag.
 
 Ming3's default single-stage pipeline reports reaching its model decode limit
 through the existing error response instead of returning the partial audio as a
@@ -994,6 +994,7 @@ Each item in the `items` array requires only `input` (the text). All other field
             "status": "success",
             "audio_data": "<base64-encoded audio>",
             "media_type": "audio/wav",
+            "truncated": false,
             "usage": {
                 "input_tokens": 119,
                 "output_tokens": 77,
@@ -1012,6 +1013,11 @@ Each item in the `items` array requires only `input` (the text). All other field
     "failed": 1
 }
 ```
+
+For models that report [truncated audio](#truncated-audio), each successful
+item includes `truncated` when the result is known. A value of `true` means
+the audio was cut short. A value of `false` means it ended normally.
+Errors and unknown outcomes omit the field.
 
 Each successful item carries a `usage` object (errored items omit it):
 
