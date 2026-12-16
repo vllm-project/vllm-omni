@@ -31,6 +31,7 @@ view_as_complex 组装，供调用方无缝对接 torch 复数 API。
 
 from __future__ import annotations
 
+import functools
 import math
 
 import torch
@@ -38,8 +39,8 @@ import torch
 __all__ = ["fft_pow2", "stft", "hann_window"]
 
 
+@functools.lru_cache(maxsize=8)
 def _bit_reverse_permute(n: int, device) -> torch.Tensor:
-    """bit-reversal 置换索引（Cooley-Tukey 迭代版第 0 步）。CPU 生成后搬运。"""
     bits = n.bit_length() - 1
     idx = torch.arange(n)
     rev = torch.zeros_like(idx)
@@ -48,8 +49,8 @@ def _bit_reverse_permute(n: int, device) -> torch.Tensor:
     return rev.to(device)
 
 
+@functools.lru_cache(maxsize=16)
 def _twiddles_pow2(n: int, device, dtype) -> tuple[torch.Tensor, torch.Tensor]:
-    """radix-2 蝶形旋转因子，按 stage 预生成: 返回 (cos, sin) 各 (log2N, N/2)。CPU 生成后搬运。"""
     stages = n.bit_length() - 1
     half = n // 2
     cos_s = torch.empty(stages, half, dtype=dtype)
@@ -112,6 +113,7 @@ def fft_pow2(x: torch.Tensor, inverse: bool = False) -> torch.Tensor:
     return torch.view_as_complex(torch.stack([re, im], dim=-1))
 
 
+@functools.lru_cache(maxsize=16)
 def hann_window(
     window_length: int, periodic: bool = True, dtype=None, device=None, requires_grad: bool = False
 ) -> torch.Tensor:

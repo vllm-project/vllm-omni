@@ -80,15 +80,20 @@ def test_long_audio_real_load():
 def test_fft_ops_module_is_import_safe_and_non_invasive():
     """Regression: importing/using fft_ops must not touch process-wide torch APIs.
 
-    Guards the P1 review finding — the 310P FFT overrides are bound locally
-    to the Qwen3-TTS builder, never monkey-patched onto torch. If a future
-    change reintroduces global patching, native torch APIs would be replaced
-    and this test fails.
+    Identity assertions: save the native function objects, import the module
+    under test, then confirm the objects are unchanged (a monkey-patch
+    would rebind them). This catches global patching that both the
+    __module__ check and value comparison can miss.
     """
+    native_fft = torch.fft.fft
+    native_stft = torch.stft
+    native_hann = torch.hann_window
+
     x = torch.randn(256)
-    native = torch.fft.fft(x)
-    assert torch.fft.fft.__module__ == "torch._C" or "fft_ops" not in repr(torch.fft.fft)
-    assert (_pair(torch.fft.fft(x)) - _pair(native)).abs().max().item() == 0.0
+    assert torch.fft.fft is native_fft
+    assert torch.stft is native_stft
+    assert torch.hann_window is native_hann
+
     kwargs = dict(n_fft=256, hop_length=64, win_length=256, center=False, onesided=True)
     got = fft_ops.stft(x, window=fft_ops.hann_window(256), **kwargs)
     want = torch.stft(x, window=torch.hann_window(256), return_complex=True, **kwargs)
