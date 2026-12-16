@@ -1616,3 +1616,41 @@ def test_keep_cut_then_evict_replays_only_complete_backend_frames(rows, expected
         },
     )
     assert rebuilt == expected
+
+
+@pytest.mark.parametrize("mode", ["basic", "context"])
+def test_admission_eviction_replays_complete_result_from_cut(mode):
+    sched = _scheduler()
+    policy = sched._window_policy
+    old = _new_request(_stage0_id("archive", 0))
+    cfg = _first_input(old, mode)["runtime_config"]
+    cfg[APPEND_TEXT_TOKEN_IDS_KEY] = [21, 22]
+    cfg["duplex_tool_frame_lengths"] = [2]
+    policy.prepare_admission(old, 4096)
+    _start(sched, old)
+    old.num_computed_tokens = old.num_prompt_tokens
+    policy.observe_progress(old)
+    policy.before_finish(sched.requests, [old.request_id], aborted=True)
+    new = _new_request(_stage0_id("archive", 1))
+    first = _first_input(new, mode)
+    first["runtime_config"]["duplex_window_config"].update(
+        context_max_units=0, basic_window_high_tokens=12, basic_window_low_tokens=11
+    )
+    policy.prepare_admission(new, 4096)
+    plan = first["stage0_window"]
+    assert plan["evicted_at_cut"] == 1 and plan["carried_units"] == 0
+    assert new._duplex_archived_tool_lengths == [2]
+    assert new.num_prompt_tokens == 11 and first["open_input_start"] == 5
+    ops = policy.on_schedule(
+        {new.request_id: new}, SimpleNamespace(finished_req_ids={old.request_id}, scheduled_new_reqs=[])
+    )
+    helper = _worker()
+    helper._replay_windows = {}
+    helper._replay_sources = {}
+    source = _state(context_prefix_embeds=_unit(1, 3).embeds, context_prefix_token_ids=[1, 2, 3])
+    ids = [7, 8, 9, 10, 21, 22]
+    source.replay_inputs[1] = ([], 3, ids, torch.cat(_unit_of(ids).embeds), (2,))
+    helper.apply_carry_ops(ops, lambda _: source, lambda _: None)
+    state = _state(pending_window_unit=_unit(40, 6))
+    _, rebuilt = helper._window_replacement_parts(state, plan)
+    assert rebuilt == [1, 2, 3, 21, 22, *range(40, 46)]

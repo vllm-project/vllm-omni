@@ -1335,7 +1335,10 @@ class MiniCPMO45Stage0DuplexRuntime:
                 "MiniCPM-o Stage-0 window history is shorter than the scheduler drop plan: "
                 f"drop={drop_units}, completed={len(state.window_units)}"
             )
-        for dropped in state.window_units[:drop_units]:
+        skipped = int(stage0_window.get("evicted_at_cut", 0))
+        if skipped and skipped + carried_units != len(carried):
+            raise _UnrecoverableWindowError("Inconsistent carried unit count at admission")
+        for dropped in [*carried[:skipped], *state.window_units[:drop_units]]:
             if dropped.tool_ids:
                 state.archived_tools.append(dropped.tool_ids)
         from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import retained_tool_lengths
@@ -1373,7 +1376,7 @@ class MiniCPMO45Stage0DuplexRuntime:
             logger.info(
                 "Duplex window replay session=%s dropped_units=%d tool_frames=%d tool_tokens=%d",
                 state.session_id,
-                drop_units,
+                drop_units + skipped,
                 len(state.archived_tools),
                 sum(lengths),
             )

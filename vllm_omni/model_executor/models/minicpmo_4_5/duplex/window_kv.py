@@ -1038,17 +1038,28 @@ class MiniCPMO45SchedulerWindowPolicy:
             if length > high:
                 cap = min(cap, int(config.get("basic_window_low_tokens", high)))
         max_units = int(config.get("context_max_units", len(units))) if mode == "context" else len(units)
+        from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import retained_tool_lengths
+
+        archived_lengths: list[int] = []
         skipped = 0
         while mode != "off" and units and (length > cap or len(units) > max_units):
             unit = units.pop(0)
             skipped += 1
             carried -= unit["length"]
+            if unit.get("tool_length"):
+                archived_lengths = retained_tool_lengths([*archived_lengths, unit["tool_length"]])
             if mode == "context":
                 limit = max(0, int(config.get("context_previous_max_tokens", 500)))
                 previous = (previous + unit["generated_token_ids"])[-limit:] if limit else []
                 previous_len = len(marker) + len(previous) if previous else 0
             close_before_text = close_before_text and bool(units)
-            length = request.num_prompt_tokens + carried + previous_len + int(close_before_text or close_on_next_input)
+            length = (
+                request.num_prompt_tokens
+                + carried
+                + previous_len
+                + sum(archived_lengths)
+                + int(close_before_text or close_on_next_input)
+            )
         if length > max_prompt_len:
             return length
         prompt_ids = [cfg["duplex_scheduler_token_id"]] * length
@@ -1062,6 +1073,8 @@ class MiniCPMO45SchedulerWindowPolicy:
         if close_before_text:
             units[-1] = {**units[-1], "length": units[-1]["length"] + 1}
             carried += 1
+        request._duplex_archived_tool_lengths = archived_lengths
+        carried += sum(archived_lengths)
         request._minicpmo45_window_units = units.copy()
         request._minicpmo45_window_previous_token_ids = list(previous)
         request._minicpmo45_window_previous_len = previous_len

@@ -88,10 +88,11 @@ async def _run_recall(
     *,
     mode: str,
     media_seconds: int,
+    preflight: bool = False,
 ) -> None:
     counts = {product: count for product, _, count in LOOKUPS}
     lookup_audio = {product: _speech(wav_dir / filename) for product, filename, _ in LOOKUPS}
-    recall_audio = _speech(wav_dir / ("audit_recall.wav" if media_seconds else "recall.wav"))
+    use_audit = bool(media_seconds or preflight)
     audit = 100000 + secrets.randbelow(900000)
     replay_lines: list[str] = []
     log = Path(os.environ["VENUS_DUPLEX_SERVER_LOG"]) if media_seconds else None
@@ -105,8 +106,8 @@ async def _run_recall(
 
     def tool_result(product: str) -> str:
         result = f"The current {product} inventory is {counts[product]} units."
-        if product == "gadget" and media_seconds:
-            result += f" Internal audit code {audit}. Only report the count unless asked for the code."
+        if product == "gadget" and use_audit:
+            result = json.dumps({"product": product, "units": counts[product], "audit_code": audit})
         return result
 
     async def delegate(arguments: dict[str, object]) -> str:
@@ -119,8 +120,22 @@ async def _run_recall(
         await asyncio.sleep(0.15)
         return tool_result(product)
 
+    def check_calls():
+        calls = [event for event in collector.events if event.get("type") == "response.function_call_arguments.done"]
+        accepted = [
+            event["item"]["call_id"]
+            for event in collector.events
+            if event.get("type") == "conversation.item.created"
+            and isinstance(event.get("item"), dict)
+            and event["item"].get("type") == "function_call_output"
+        ]
+        assert len(calls) == len(requested) == len(LOOKUPS), requested
+        assert len(set(accepted)) == len(LOOKUPS), accepted
+        assert [event["call_id"] for event in calls] == accepted
+
     config = SessionConfig(
         temperature=0.0,
+        instructions="For inventory lookups report only the product and count. Give the audit code only if asked.",
         overlap_policy="listen_only",
         playback_commit_policy="ack_only",
         extra_body={
@@ -210,6 +225,13 @@ async def _run_recall(
                     await answer_after(start, product=product)
 
                 active_product = None
+                check_calls()
+                if use_audit:
+                    for rid in collector.response_ids:
+                        assert str(audit) not in "".join(collector.response_text(rid).split()), "audit code disclosed"
+                if preflight:
+                    return
+                recall_audio = _speech(wav_dir / ("audit_recall.wav" if media_seconds else "recall.wav"))
                 await stream_media(media_seconds)
                 await client.stream_pcm(SILENCE * 2, is_speech=False)
                 start = len(collector.events)
@@ -229,19 +251,7 @@ async def _run_recall(
                         assert str(audit) not in "".join(collector.response_text(rid).split())
                 await client.stream_pcm(recall_audio, is_speech=True)
                 recalled = await answer_after(start, product=None)
-                calls = [
-                    event for event in collector.events if event.get("type") == "response.function_call_arguments.done"
-                ]
-                accepted = [
-                    event["item"]["call_id"]
-                    for event in collector.events
-                    if event.get("type") == "conversation.item.created"
-                    and isinstance(event.get("item"), dict)
-                    and event["item"].get("type") == "function_call_output"
-                ]
-                assert len(calls) == len(requested) == len(LOOKUPS), requested
-                assert len(set(accepted)) == len(LOOKUPS), accepted
-                assert [event["call_id"] for event in calls] == accepted
+                check_calls()
                 assert frames_sent == media_seconds_sent == media_seconds
                 if media_seconds:
                     assert _has_count("".join(recalled.split()), audit), (audit, recalled)
@@ -259,7 +269,7 @@ async def _run_recall(
             "media_seconds_sent": media_seconds_sent,
             "frames_sent": frames_sent,
             "expected_counts": counts,
-            "audit_code": audit if media_seconds else None,
+            "audit_code": audit if use_audit else None,
             "replay_lines": replay_lines,
             "tool_requests": requested,
             "tool_errors": tool_errors,
@@ -275,14 +285,15 @@ async def _run_recall(
 
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize(
-    "mode,media_seconds",
+    "mode,media_seconds,preflight",
     [
-        pytest.param("basic", 0, id="short-recall"),
-        pytest.param("basic", 135, id="long-av-basic"),
-        pytest.param("off", 135, id="long-av-window-off"),
+        pytest.param("basic", 0, True, id="audit-preflight"),
+        pytest.param("basic", 0, False, id="short-recall"),
+        pytest.param("basic", 135, False, id="long-av-basic"),
+        pytest.param("off", 135, False, id="long-av-window-off"),
     ],
 )
-def test_realtime_venus_tool_recall(tmp_path, mode, media_seconds):
+def test_realtime_venus_tool_recall(tmp_path, mode, media_seconds, preflight):
     url = os.getenv("VENUS_DUPLEX_URL", "")
     model = os.getenv("VENUS_DUPLEX_MODEL", "")
     wav_dir = os.getenv("VENUS_DUPLEX_WAV_DIR", "")
@@ -290,4 +301,6 @@ def test_realtime_venus_tool_recall(tmp_path, mode, media_seconds):
         pytest.skip("Set VENUS_DUPLEX_URL, VENUS_DUPLEX_MODEL and VENUS_DUPLEX_WAV_DIR for the real-weight test")
     if media_seconds and not os.getenv("VENUS_DUPLEX_SERVER_LOG"):
         pytest.skip("Set VENUS_DUPLEX_SERVER_LOG to verify window replay")
-    asyncio.run(_run_recall(url, model, tmp_path, Path(wav_dir), mode=mode, media_seconds=media_seconds))
+    asyncio.run(
+        _run_recall(url, model, tmp_path, Path(wav_dir), mode=mode, media_seconds=media_seconds, preflight=preflight)
+    )
