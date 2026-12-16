@@ -138,8 +138,8 @@ def prepare_standalone_encoder_prompt(
     # must emit exactly one decode row: every eligible step appends a layout
     # tensor, and the conditioning decoder accepts exactly one layout. Reject
     # conflicting overrides here rather than letting extra rows concatenate.
-    max_tokens = getattr(sampling, "max_tokens", None)
-    if max_tokens is not None and max_tokens != 1:
+    max_tokens = getattr(sampling, "max_tokens", 1)
+    if max_tokens != 1:
         raise OmniClientError(f"MiniMax H3 standalone encoding requires max_tokens=1, got {max_tokens}")
     if getattr(sampling, "ignore_eos", False):
         raise OmniClientError(
