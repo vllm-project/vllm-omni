@@ -401,7 +401,7 @@ def test_encoder_reload_rejected_before_writing_parameters():
 
 
 @pytest.mark.parametrize("failure", ["save", "load"])
-def test_failed_audio_transfer_is_request_scoped(tmp_path, monkeypatch, failure):
+def test_failed_ec_transfer_spares_chat_and_unrelated_sessions(tmp_path, monkeypatch, failure):
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
 
     monkeypatch.setattr(
@@ -436,6 +436,11 @@ def test_failed_audio_transfer_is_request_scoped(tmp_path, monkeypatch, failure)
     model.model_stage = "llm"
     model._minicpmo45_duplex_data_plane_helper = runtime
     model.model = runtime.stage_model
+    model.thinker = SimpleNamespace(uses_encoder_worker=True)
+    encoder.device = "cpu"
+    encoder.thinker = Mock()
+    chat = (torch.arange(12, dtype=torch.bfloat16).view(3, 4), torch.ones(1, 4, dtype=torch.bfloat16))
+    encoder.thinker.get_multimodal_embeddings.return_value = chat
     with _serve_encoder(encoder, producer) as parent:
         runtime._channel = parent
         audio = np.zeros(4, dtype=np.float32)
@@ -451,6 +456,7 @@ def test_failed_audio_transfer_is_request_scoped(tmp_path, monkeypatch, failure)
             else:
                 patch.setattr(runtime._consumer, "start_load_caches", Mock(side_effect=OSError("failed read")))
             model._preprocess_batch_mrv2(req_infos=infos, device=torch.device("cpu"))
+            torch.testing.assert_close(model.embed_multimodal(pixel_values=torch.zeros(2, 3)), chat)
         for info in infos:
             _, _, updates = model.preprocess(torch.ones(2, dtype=torch.long), torch.zeros(2, 2), **info)
             assert updates["request_error"]

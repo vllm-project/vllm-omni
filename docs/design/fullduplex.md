@@ -59,9 +59,11 @@ maps once. For same-dtype CPU camera patches that fit, the Thinker copies the
 pixels into the buffer and sends their layout and target sizes over a private
 socket. Other inputs travel over the socket. After encoding, the child can
 reuse the buffer for output. The Thinker copies the embeddings into local
-storage before the next call so window replay can retain them. Oversized
-outputs and hosts without CUDA IPC use vLLM's `ECExampleConnector` with a fresh
-key per batch. The Talker and Code2Wav follow the standard duplex deployment.
+storage before the next call so window replay can retain them. When outputs
+exceed the buffer or IPC is unavailable, duplex requests use vLLM's
+`ECExampleConnector` with a fresh key per batch. Native multimodal chat and
+profiling run before duplex request error handling, so they use the private
+socket for these outputs. The Talker and Code2Wav follow the standard deployment.
 
 Encoding can update audio history before a batch is published. If the encoder
 cannot publish the batch, Stage 0 fails the affected requests and discards
