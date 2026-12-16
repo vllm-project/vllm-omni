@@ -34,14 +34,25 @@ class PassSlot:
     rank_passes: tuple[DenoiserPass | None, ...]
 
     def token_counts_at(self, block: int) -> tuple[int, ...]:
-        """Return the counts for a block, including zero for dummy participants."""
+        """Return the collective token counts for a block in group rank order.
+
+        Zero represents both dummy participation and a real pass with zero
+        tokens. Use the entry in rank_passes and its block range to determine
+        whether a rank owns the pass at this block.
+        """
         return tuple(
             p.num_tokens if p is not None and p.start_block <= block < p.end_block else 0 for p in self.rank_passes
         )
 
 
 def build_pass_plan(rank_plans: Sequence[Sequence[DenoiserPass]]) -> tuple[PassSlot, ...]:
-    """Align each rank's kth pass with slot k and take the union of its blocks."""
+    """Align each rank's kth pass with slot k and take the union of its blocks.
+
+    Each rank supplies passes in execution order. Ranks can cover different
+    blocks in the same slot. Each rank runs its own blocks in the shared
+    block order and joins the remaining blocks' collectives with zero tokens.
+    The block numbers must refer to the same denoiser on every rank.
+    """
     slots = []
     for rank_passes in zip_longest(*rank_plans):
         ranges: list[tuple[int, int]] = []

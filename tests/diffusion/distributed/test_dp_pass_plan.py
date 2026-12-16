@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import time
 from datetime import timedelta
 
 import pytest
@@ -40,36 +41,48 @@ def test_invalid_pass(start, end, tokens):
 
 
 def _run_pass_plan(rank: int, rendezvous: str) -> None:
-    store = dist.PrefixStore("plan", dist.FileStore(rendezvous, 2))
-    group = init_gloo_process_group(store, rank, 2, timedelta(seconds=15))
+    world_size = 3
+    store = dist.PrefixStore("plan", dist.FileStore(rendezvous, world_size))
+    group = init_gloo_process_group(store, rank, world_size, timedelta(seconds=15))
     assert not dist.is_initialized()
 
     full = DenoiserPass(0, 5, 3)
     guidance = DenoiserPass(1, 3, 4)
     partial = DenoiserPass(4, 7, 7)
     separate = DenoiserPass(4, 5, 2)
+    early = DenoiserPass(0, 2, 11)
+    middle = DenoiserPass(2, 4, 13)
+    late = DenoiserPass(6, 8, 17)
+    empty_middle = DenoiserPass(2, 4, 0)
     rounds = (
-        (((full, guidance), ()), (PassSlot(((0, 5),), (full, None)), PassSlot(((1, 3),), (guidance, None)))),
         (
-            ((full, guidance), (partial, separate)),
-            (PassSlot(((0, 7),), (full, partial)), PassSlot(((1, 3), (4, 5)), (guidance, separate))),
+            ((full, guidance), (), ()),
+            (PassSlot(((0, 5),), (full, None, None)), PassSlot(((1, 3),), (guidance, None, None))),
         ),
         (
-            ((full,), (partial, separate)),
-            (PassSlot(((0, 7),), (full, partial)), PassSlot(((4, 5),), (None, separate))),
+            ((full, guidance), (partial, separate), ()),
+            (PassSlot(((0, 7),), (full, partial, None)), PassSlot(((1, 3), (4, 5)), (guidance, separate, None))),
         ),
-        (((), (partial,)), (PassSlot(((4, 7),), (None, partial)),)),
-        (((), ()), ()),
-        (((full,), (partial,)), (PassSlot(((0, 7),), (full, partial)),)),
+        (
+            ((full,), (partial, separate), ()),
+            (PassSlot(((0, 7),), (full, partial, None)), PassSlot(((4, 5),), (None, separate, None))),
+        ),
+        (((), (partial,), ()), (PassSlot(((4, 7),), (None, partial, None)),)),
+        (((), (), ()), ()),
+        (
+            ((early, middle, late), (late, middle, early), (empty_middle,)),
+            (
+                PassSlot(((0, 4), (6, 8)), (early, late, empty_middle)),
+                PassSlot(((2, 4),), (middle, middle, None)),
+                PassSlot(((0, 2), (6, 8)), (late, early, None)),
+            ),
+        ),
     )
     for local_plans, expected in rounds:
         local_plan = local_plans[rank]
         plan = agree_pass_plan(local_plan, group)
         assert plan == expected
 
-        # Stand in for workers issuing a collective in each covered block.
-        # The local input comes from the worker's own pass, including zero
-        # when it has no real work in that block.
         for index, slot in enumerate(plan):
             local_pass = local_plan[index] if index < len(local_plan) else None
             for start, end in slot.block_ranges:
@@ -80,17 +93,21 @@ def _run_pass_plan(rank: int, rendezvous: str) -> None:
                         else 0
                     )
                     value = torch.tensor([tokens])
-                    group.allreduce([value]).wait()
-                    assert value.item() == sum(slot.token_counts_at(block))
+                    gathered = [torch.empty_like(value) for _ in range(world_size)]
+                    group.allgather([gathered], [value]).wait()
+                    assert tuple(part.item() for part in gathered) == slot.token_counts_at(block)
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="Requires Gloo")
 def test_pass_plan_agreement_gloo(tmp_path):
     context = torch.multiprocessing.spawn(
-        _run_pass_plan, args=(str(tmp_path / "plan-rendezvous"),), nprocs=2, join=False
+        _run_pass_plan, args=(str(tmp_path / "plan-rendezvous"),), nprocs=3, join=False
     )
     try:
-        assert context.join(timeout=60) or context.join(timeout=10), "Pass-plan agreement did not finish"
+        deadline = time.monotonic() + 60
+        while not context.join(timeout=1):
+            if time.monotonic() >= deadline:
+                pytest.fail("Pass-plan agreement did not finish")
     finally:
         for process in context.processes:
             if process.is_alive():
