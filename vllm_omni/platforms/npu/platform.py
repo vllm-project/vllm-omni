@@ -365,6 +365,44 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
         prepare_fused_moe_runtime()
 
     @classmethod
+    def try_reverse_all_to_all_4d(
+        cls,
+        input: torch.Tensor,
+        shard_seqlen: int,
+        shard_hc: int,
+        hs: int,
+        group: Any,
+        use_sync: bool,
+    ) -> torch.Tensor | None:
+        """Skip the portable reverse-exchange transpose for single-batch NPU input.
+
+        The portable path reorders heads and sequence twice before
+        ``all_to_all_single``. For single-batch tensors the same exchange runs
+        directly on the rank-major layout, so the transpose is only overhead.
+        Opt in with ``VLLM_OMNI_NPU_FUSED_H3_LAYOUT``; other shapes keep the
+        portable path.
+        """
+        import torch.distributed as dist
+
+        from vllm_omni.diffusion import envs
+
+        if not envs.VLLM_OMNI_NPU_FUSED_H3_LAYOUT or input.device.type != "npu" or input.shape[0] != 1:
+            return None
+        world_size = dist.get_world_size(group)
+        if input.shape[1] != shard_seqlen * world_size:
+            return None
+
+        input_t = input.reshape(world_size, shard_seqlen, shard_hc, hs).contiguous()
+        if world_size > 1:
+            output = torch.empty_like(input_t)
+            dist.all_to_all_single(output, input_t, group=group)
+            if use_sync:
+                cls.synchronize()
+        else:
+            output = input_t
+        return output.permute(1, 0, 2, 3).contiguous().reshape(1, shard_seqlen, shard_hc * world_size, hs)
+
+    @classmethod
     def register_additional_diffusion_fused_moe_hooks(cls, moe_runner: Any) -> None:
         from vllm_omni.platforms.npu.layers.moe.fused_moe import fused_moe_forward_context_pre_hook
 

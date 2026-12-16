@@ -296,6 +296,19 @@ class TestResidentLayers:
         with pytest.raises(ValueError, match="leaves only one streaming block"):
             resolve_offload_plan(_StagedComponentPipeline(), self._dlo_config(3, {"dit"}))
 
+    def test_allgather_residents_keep_the_complete_ring(self):
+        config = _config(
+            {"dit"},
+            strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+            dlo_transfers={"dit": "allgather", "text_encoder": "rank-local"},
+            dlo_resident_layers=3,
+            dp_size=2,
+        )
+        resolved = resolve_offload_plan(_StagedComponentPipeline(), config)
+        stack = _stack_of(resolved.dits[0])
+        assert stack.resident_head == 3
+        assert len(stack.blocks) == 4
+
     def test_legacy_single_streaming_block_stays_resident(self):
         resolved = resolve_offload_plan(_StagedComponentPipeline(), self._dlo_config(3))
 

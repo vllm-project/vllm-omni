@@ -28,6 +28,50 @@ split-domain Atlas 150 host, see
 [MiniMax-H3-NPU-950PR.md](MiniMax-H3-NPU-950PR.md). This page remains the
 Atlas 800I A2 / A3 route.
 
+## Optional 910B Ref2VA layout fusion and weight residency
+
+On Ascend 910B, enable the following opt-in layout path with the lossless
+FLASH_ATTN/LaserAttention configuration below:
+
+```bash
+export VLLM_OMNI_NPU_FUSED_H3_LAYOUT=1
+```
+
+Set the variable consistently on every sequence-parallel rank. It fuses H3's
+BF16 attention input scaling, layout conversion and padding, and output
+cropping, conversion and rescaling. It preserves the native LaserAttention
+operator and its intermediate FP16/BF16 rounding. The partial 96-of-128 RoPE
+path keeps native RMSNorm, broadcasts each token's rotary table across heads,
+and copies the unrotated channels in the same kernel. The reverse Ulysses
+All-to-All avoids the input transpose for contiguous, single-batch NPU tensors.
+MindIE-SD's packed Eagle path retains priority when available; the token-wise
+RoPE optimization applies to the native per-stream fallback.
+
+The variable defaults to `0`. Unsupported shapes and device families use the
+existing operator paths; the Triton kernels are restricted to 910B BF16
+inference tensors. The attention path additionally requires batch one, head
+dimension 128, input scale 256, and matching Q/K lengths after 256-token
+padding. It also preserves MindIE-SD's fallback to fused attention score for
+short sequences. RoPE requires at most 64 heads and a contiguous BF16 rotary table.
+
+For the full-topology DLO command below, add `--dlo-resident-layers N` to retain
+the first `N` main-DiT blocks during denoising. With AllGather, each block's
+first prefetch uses the original sharded transfer; later steps reuse those
+exact weights. All retained buffers are released before VAE decode and
+rebuilt for the next request. The compact API equivalent is
+`layer_options.dit.resident_layers` with `weight_transfer="allgather"`.
+The default remains zero; choose the count from measured HBM headroom for
+the complete encoder/denoise/VAE workload. Residency consumes additional
+memory alongside the two original streaming buffers.
+
+Neither option changes generation steps, resolution, attention sparsity,
+precision, or the model's existing CPU offload policy. Verify decoded video
+frames and audio samples with fixed inputs and seed before adopting an
+optimized configuration on another runtime. Report first-request latency
+separately from warmed complete-MP4 response latency.
+The [complete-response benchmark](../../benchmarks/diffusion/README.md#complete-mp4-response-and-exact-media-comparison)
+retains each MP4 and checks exact decoded-media signatures.
+
 ## Prerequisites
 
 ### Checkpoint

@@ -129,6 +129,27 @@ class OmniPlatform(Platform):
         return None
 
     @classmethod
+    def try_reverse_all_to_all_4d(
+        cls,
+        input: torch.Tensor,
+        shard_seqlen: int,
+        shard_hc: int,
+        hs: int,
+        group: Any,
+        use_sync: bool,
+    ) -> torch.Tensor | None:
+        """Replace the reverse sequence/head exchange with a platform-specific path.
+
+        Called for the ``scatter_idx=1, gather_idx=2`` direction, where each
+        rank holds all sequence positions and its own head shard. The default
+        returns ``None`` so callers use the portable reshape/transpose/
+        ``all_to_all_single`` implementation. A platform may return the
+        exchanged tensor shaped ``(batch, shard_seqlen, shard_hc * seq_world_size, hs)``
+        when it can run the exchange without that intermediate layout.
+        """
+        return None
+
+    @classmethod
     def apply_diffusion_model_patches(cls, model: nn.Module, od_config: "OmniDiffusionConfig") -> None:
         """Apply platform-specific rewrites after common model initialization."""
         return None
