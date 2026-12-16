@@ -11,6 +11,7 @@ to DiffusionModelRunner.
 from __future__ import annotations
 
 import gc
+import importlib
 import multiprocessing as mp
 import os
 import queue
@@ -448,30 +449,37 @@ def _use_diffusion_memory_pool(allocator: Any, tag: str):
             yield
         return
 
-    try:
-        from diffusers.models import modeling_utils
-        from diffusers.utils import torch_utils
-    except ImportError:
-        with allocator.use_memory_pool(tag=tag):
-            yield
-        return
+    targets: list[tuple[Any, Any, Any]] = []
+    for module_name in ("diffusers.models.modeling_utils", "diffusers.utils.torch_utils"):
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        original = getattr(module, "empty_device_cache", None)
+        if not callable(original):
+            continue
 
-    original_modeling_empty_cache = modeling_utils.empty_device_cache
-    original_torch_empty_cache = torch_utils.empty_device_cache
+        def empty_device_cache(device_type: str | None = None, _original: Any = original):
+            if device_type is None:
+                return
+            try:
+                is_npu = torch.device(device_type).type == "npu"
+            except (RuntimeError, TypeError, ValueError):
+                return _original(device_type)
+            if is_npu:
+                return
+            return _original(device_type)
 
-    def empty_device_cache(device_type: str | None = None):
-        if device_type is None or torch.device(device_type).type == "npu":
-            return
-        return original_torch_empty_cache(device_type)
+        targets.append((module, original, empty_device_cache))
 
-    modeling_utils.empty_device_cache = empty_device_cache
-    torch_utils.empty_device_cache = empty_device_cache
+    for module, _original, wrapper in targets:
+        module.empty_device_cache = wrapper
     try:
         with allocator.use_memory_pool(tag=tag):
             yield
     finally:
-        modeling_utils.empty_device_cache = original_modeling_empty_cache
-        torch_utils.empty_device_cache = original_torch_empty_cache
+        for module, original, _wrapper in targets:
+            module.empty_device_cache = original
 
 
 def _resolve_ir_op_priority(od_config: OmniDiffusionConfig, vllm_config: VllmConfig) -> Any:

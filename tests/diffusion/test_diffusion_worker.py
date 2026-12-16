@@ -77,11 +77,15 @@ def test_npu_pool_suppresses_diffusers_empty_cache(mocker: MockerFixture, mock_g
     torch_utils = types.ModuleType("diffusers.utils.torch_utils")
     setattr(modeling_utils, "empty_device_cache", mocker.Mock())
     setattr(torch_utils, "empty_device_cache", mocker.Mock())
+    original_modeling_empty_cache = modeling_utils.empty_device_cache
+    original_torch_empty_cache = torch_utils.empty_device_cache
     mocker.patch.dict(
         sys.modules,
         {
             "diffusers.models": types.SimpleNamespace(modeling_utils=modeling_utils),
             "diffusers.utils": types.SimpleNamespace(torch_utils=torch_utils),
+            "diffusers.models.modeling_utils": modeling_utils,
+            "diffusers.utils.torch_utils": torch_utils,
         },
     )
 
@@ -94,7 +98,68 @@ def test_npu_pool_suppresses_diffusers_empty_cache(mocker: MockerFixture, mock_g
     allocator.use_memory_pool.assert_called_once_with(tag="weights")
     modeling_utils.empty_device_cache.assert_not_called()
     torch_utils.empty_device_cache.assert_called_once_with("cuda")
+    assert modeling_utils.empty_device_cache is original_modeling_empty_cache
+    assert torch_utils.empty_device_cache is original_torch_empty_cache
     assert mock_gpu_worker._owns_sleep_pool is True
+
+
+def test_npu_pool_restores_diffusers_empty_cache_on_exception(mocker: MockerFixture, mock_gpu_worker):
+    mocker.patch(
+        "vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform.device_type",
+        "npu",
+    )
+    allocator = patch_cumem_allocator(mocker)
+    allocator.get_current_usage.return_value = 0
+    allocator.use_memory_pool = mocker.MagicMock()
+    mock_gpu_worker.od_config.enable_sleep_mode = True
+    mock_gpu_worker._owns_sleep_pool = False
+
+    modeling_utils = types.ModuleType("diffusers.models.modeling_utils")
+    torch_utils = types.ModuleType("diffusers.utils.torch_utils")
+    setattr(modeling_utils, "empty_device_cache", mocker.Mock())
+    setattr(torch_utils, "empty_device_cache", mocker.Mock())
+    original_modeling_empty_cache = modeling_utils.empty_device_cache
+    original_torch_empty_cache = torch_utils.empty_device_cache
+    mocker.patch.dict(
+        sys.modules,
+        {
+            "diffusers.models.modeling_utils": modeling_utils,
+            "diffusers.utils.torch_utils": torch_utils,
+        },
+    )
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with mock_gpu_worker._maybe_get_memory_pool_context("weights"):
+            raise RuntimeError("boom")
+
+    assert modeling_utils.empty_device_cache is original_modeling_empty_cache
+    assert torch_utils.empty_device_cache is original_torch_empty_cache
+
+
+def test_npu_pool_falls_back_when_diffusers_import_fails(mocker: MockerFixture, mock_gpu_worker):
+    mocker.patch(
+        "vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform.device_type",
+        "npu",
+    )
+    allocator = patch_cumem_allocator(mocker)
+    allocator.get_current_usage.return_value = 0
+    allocator.use_memory_pool = mocker.MagicMock()
+    mock_gpu_worker.od_config.enable_sleep_mode = True
+    mock_gpu_worker._owns_sleep_pool = False
+    mocker.patch.dict(
+        sys.modules,
+        {
+            "diffusers.models.modeling_utils": None,
+            "diffusers.utils.torch_utils": None,
+        },
+    )
+
+    entered = False
+    with mock_gpu_worker._maybe_get_memory_pool_context("weights"):
+        entered = True
+
+    assert entered
+    allocator.use_memory_pool.assert_called_once_with(tag="weights")
 
 
 def test_npu_pool_uses_camem_allocator(mocker: MockerFixture, mock_gpu_worker):
@@ -106,13 +171,23 @@ def test_npu_pool_uses_camem_allocator(mocker: MockerFixture, mock_gpu_worker):
     mock_gpu_worker._owns_sleep_pool = False
     allocator = mocker.Mock()
     allocator.get_current_usage.return_value = 0
+    allocator.use_memory_pool = mocker.MagicMock()
     camem = types.ModuleType("vllm_ascend.device_allocator.camem")
     setattr(camem, "CaMemAllocator", types.SimpleNamespace(get_instance=lambda: allocator))
     mocker.patch.dict(sys.modules, {"vllm_ascend.device_allocator.camem": camem})
+    mocker.patch.dict(
+        sys.modules,
+        {
+            "diffusers.models.modeling_utils": None,
+            "diffusers.utils.torch_utils": None,
+        },
+    )
 
-    mock_gpu_worker._maybe_get_memory_pool_context("weights")
+    with mock_gpu_worker._maybe_get_memory_pool_context("weights"):
+        pass
 
     allocator.get_current_usage.assert_called_once_with()
+    allocator.use_memory_pool.assert_called_once_with(tag="weights")
 
 
 @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
