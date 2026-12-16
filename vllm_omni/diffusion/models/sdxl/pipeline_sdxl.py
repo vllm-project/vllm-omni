@@ -17,6 +17,7 @@ from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl import DistributedAutoencoderKL
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
 from vllm_omni.diffusion.distributed.utils import get_local_device
+from vllm_omni.diffusion.graph import build_denoise_graph_runner, release_denoise_graphs_after_denoise
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.model_loader.hub_prefetch import from_pretrained_with_prefetch, prefetch_subfolders
 from vllm_omni.diffusion.models.interface import SupportsComponentDiscovery
@@ -131,6 +132,9 @@ class StableDiffusionXLPipeline(
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=self.od_config.enable_diffusion_pipeline_profiler
         )
+        self._denoise_graph_runner = build_denoise_graph_runner(
+            od_config, self._denoise_graph_forward, "SDXL UNet", allow_enforce_eager=True
+        )
 
     def _get_clip_prompt_embeds(
         self,
@@ -230,9 +234,14 @@ class StableDiffusionXLPipeline(
         latents = latents * self.scheduler.init_noise_sigma
         return latents
 
+    def _denoise_graph_forward(self, **kwargs):
+        return self.unet(**kwargs)[0]
+
     def predict_noise(self, **kwargs):
-        result = self.unet(**kwargs)
-        return result[0]
+        runner = getattr(self, "_denoise_graph_runner", None)
+        if runner is not None:
+            return runner(**kwargs)
+        return self.unet(**kwargs)[0]
 
     @property
     def guidance_scale(self):
@@ -298,6 +307,7 @@ class StableDiffusionXLPipeline(
 
             latents = self.scheduler_step_maybe_with_cfg(noise_pred, t, latents, do_cfg)
 
+        release_denoise_graphs_after_denoise(self.od_config, getattr(self, "_denoise_graph_runner", None))
         return latents
 
     def forward(
