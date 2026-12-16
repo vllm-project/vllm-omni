@@ -55,13 +55,6 @@ stages:
     devices: "0"
     input_connectors:
       from_stage_0: connector_of_shared_memory
-    default_sampling_params:
-      temperature: 0.9
-      top_p: 0.8
-      top_k: 40
-      max_tokens: 2048
-      seed: 42
-      repetition_penalty: 1.05
     tokenizer_mode: mistral
     config_format: mistral
     load_format: mistral
