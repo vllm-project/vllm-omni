@@ -372,6 +372,48 @@ def test_websocket_uses_bootstrap_and_muxes_eos(monkeypatch, paired_packets):
         assert len(list(clip.decode(video=0))) == 39
 
 
+def test_headerless_binary_aborts_active_proxy_session(monkeypatch):
+    aborted = asyncio.Event()
+    aborted_ids = []
+
+    async def abort(request_id, *, timeout):
+        aborted_ids.append(request_id)
+        aborted.set()
+
+    async def generate(prompt, gen_params, request_id, progress):
+        assert len(prompt["multi_modal_data"][BOOTSTRAP_KEY]) == 2
+        yield OmniRequestOutput.from_diffusion(
+            request_id=request_id, images=[np.zeros((26, 32, 32, 3), dtype=np.uint8)], finished=False
+        )
+        await asyncio.wait_for(aborted.wait(), timeout=5)
+
+    handler = OmniStreamingVideoOutputHandler(_FakeEngine(abort=abort), proxy_spec=invoker_render_proxy_spec((32, 32)))
+    monkeypatch.setattr(handler, "_iter_generation_outputs", generate)
+    app = FastAPI()
+    app.add_api_websocket_route("/v1/realtime/video", handler.handle_session)
+    with TestClient(app) as client, client.websocket_connect("/v1/realtime/video") as ws:
+        ws.send_json({"type": "session.start", "prompt": "road"})
+        started = ws.receive_json()
+        rgb = bytes(17 * 32 * 32 * 3)
+        for seq in range(2):
+            ws.send_json(header(seq))
+            ws.send_bytes(rgb)
+
+        def receive_control():
+            while (message := ws.receive_json())["type"] == "session.proxy.credit":
+                continue
+            return message
+
+        assert receive_control()["type"] == "video.chunk_metadata"
+        ws.receive_bytes()
+        ws.send_bytes(rgb)
+        error = receive_control()
+        assert error["type"] == "error" and "JSON" in error["message"]
+        done = receive_control()
+        assert done["type"] == "session.done" and done["stopped"]
+        assert aborted_ids == [started["request_id"]]
+
+
 def test_websocket_can_stop_during_bootstrap():
     aborted = []
 

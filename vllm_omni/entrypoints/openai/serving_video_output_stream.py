@@ -662,7 +662,9 @@ class OmniStreamingVideoOutputHandler:
                 poll_timeout = min(_CONTROL_POLL_INTERVAL, self._stall_timeout)
                 try:
                     raw = await receive_text_with_timeout(websocket, poll_timeout)
-                except WebSocketDisconnect:
+                except (WebSocketDisconnect, KeyError) as exc:
+                    if isinstance(exc, KeyError):
+                        await self._send_error(websocket, "Expected a JSON control message", send_lock=send_lock)
                     stop_event.set()
                     await self._abort_request(request_id)
                     return
