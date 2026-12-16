@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Temporary #12225 diagnostic: capture nine boardwalk sessions per source variant.
+"""Temporary #12225 diagnostic: capture one instrumented boardwalk session.
 
-Both arms are built from the exact PR #12116 HEAD source, fetched once into a
-temporary checkout: `post` is that source unchanged and `pre` is the inverse of
-#10621 applied to it. Each mode runs the unchanged capture entrypoint inside its
-own hash-checked copy of that checkout, so this working tree and every product
-file stay untouched. Captures videos only: no score gate is applied here. Remove
-this helper with the diagnostic PR.
+The arm is built from the exact PR #12116 HEAD source, fetched once into a
+temporary checkout: `post` is that source unchanged, `pre` is the inverse of
+#10621 applied to it. The selected mode runs the unchanged capture entrypoint
+inside its own hash-checked copy of that checkout, so this working tree and
+every product file stay untouched. `install_trace.install` additionally wraps
+the denoising loop inside that copy, dumping per-chunk tensors into a trace
+directory kept beside the generation output. Captures one boardwalk-42 video
+plus that trace: no score gate is applied here. Remove this helper with the
+diagnostic PR.
 """
 
 from __future__ import annotations
@@ -31,9 +34,15 @@ MODES = ("post", "pre")
 SOURCE_URL = "https://github.com/vllm-project/vllm-omni.git"
 SOURCE_REVISION = "7177262ad8d75b5d793c2492bd2f0c370285f708"
 TEMPLATE_CASE = "boardwalk-42"
-SEEDS = (42, 43, 44, 45, 46, 47, 48, 49)
-REPEAT_ID = "boardwalk-42-repeat"
 EXPECTED_FRAMES = 477
+# The one session the instrumentation traces: 40 chunks of 4 denoising steps,
+# one clean latent per chunk, one dump per rank, the initial latent and the
+# rollout frames. Only the chunk count is passed to the capture (LB_CHUNKS);
+# the remaining counts describe what `install_trace` is expected to write.
+TRACE_CHUNKS = 40
+TRACE_STEPS = 4
+TRACE_RANKS = 4
+TRACE_ROLLOUTS = 120
 # The outer image tag, recorded before the capture environment is pointed at the
 # source revision under test.
 BUILD_COMMIT = os.environ.get("BUILDKITE_COMMIT")
@@ -131,19 +140,53 @@ def apply_delta(source: Path, delta: dict) -> dict[str, str]:
 
 
 def ablation_profile(checkout: Path) -> dict:
-    """The fetched NPU profile, settings kept, with the nine boardwalk sessions."""
+    """The fetched NPU profile, settings kept, narrowed to the traced session."""
     profile = read_json(checkout / PROFILE)
     if not profile:
         raise RuntimeError(f"{PROFILE} is missing from {checkout}")
     templates = [case for case in profile.get("cases", []) if case.get("id") == TEMPLATE_CASE]
     if len(templates) != 1:
         raise RuntimeError(f"{PROFILE} does not define exactly one {TEMPLATE_CASE} case")
-    template = templates[0]
-    cases = [{**template, "id": f"boardwalk-{seed}", "seed": seed} for seed in SEEDS]
-    # A repeat of the first case closes the run, measuring same-seed, same-server
-    # reproducibility inside each arm.
-    cases.append({**template, "id": REPEAT_ID, "seed": SEEDS[0]})
-    return {**profile, "lingbot_profile": LINGBOT_PROFILE, "cases": cases}
+    if profile.get("num_chunks") != TRACE_CHUNKS:
+        raise RuntimeError(f"{PROFILE} sets num_chunks {profile.get('num_chunks')}, expected {TRACE_CHUNKS}")
+    return {**profile, "lingbot_profile": LINGBOT_PROFILE, "cases": [templates[0]]}
+
+
+def trace_dir(output: Path) -> Path:
+    """Absolute trace root, a sibling of every per-mode generation directory.
+
+    Keeping it outside `output/<mode>` leaves the capture's own output tree, and
+    the contract `generation.json` attests, exactly as the unmodified entrypoint
+    writes it.
+    """
+    return output.resolve() / "trace"
+
+
+def expected_trace_files() -> list[str]:
+    """Every file one traced session must leave in the trace root."""
+    names = [f"c{chunk:02d}s{step}.npz" for chunk in range(TRACE_CHUNKS) for step in range(TRACE_STEPS)]
+    names += [f"clean{chunk:02d}.npy" for chunk in range(TRACE_CHUNKS)]
+    names += [f"rank{rank}.json" for rank in range(TRACE_RANKS)]
+    names.append("initial.npy")
+    names += [f"r{index:03d}.npy" for index in range(TRACE_ROLLOUTS)]
+    return names
+
+
+def verify_trace(trace: Path) -> dict:
+    """Check the captured trace against the expected file set."""
+    expected = expected_trace_files()
+    present: set[str] = {path.name for path in trace.iterdir() if path.is_file()} if trace.is_dir() else set()
+    missing = [name for name in expected if name not in present]
+    return {
+        "path": trace.as_posix(),
+        "expected_files": len(expected),
+        "present_files": len(present),
+        "missing_count": len(missing),
+        # Truncated: a failed capture can miss every file.
+        "missing": missing[:20],
+        "unexpected": sorted(present.difference(expected))[:20],
+        "complete": not missing,
+    }
 
 
 def summarize(output: Path, exit_code: int, cases: list[dict]) -> dict:
@@ -200,6 +243,14 @@ def run_mode(mode: str, checkout: Path, profile: dict, args: argparse.Namespace)
             "build_commit": BUILD_COMMIT,
             "files": apply_delta(source, delta),
         }
+        # Wrap the denoising loop in the hash-checked copy only, after its
+        # checksums are verified, so the instrumentation never reaches a
+        # product file in this working tree.
+        from .install_trace import install
+
+        install(source)
+        trace = trace_dir(args.output)
+        record["trace"] = trace.as_posix()
         profile_path = source / PROFILE
         write_json(profile_path, profile)
         output = (args.output / mode).resolve()
@@ -215,7 +266,7 @@ def run_mode(mode: str, checkout: Path, profile: dict, args: argparse.Namespace)
         ]
         record["command"] = command
         if args.dry_run:
-            print(f"[{mode}] dry run: deltas verified, profile written, capture skipped", flush=True)
+            print(f"[{mode}] dry run: deltas verified, trace installed, profile written, capture skipped", flush=True)
             return {**record, "dry_run": True}
         paths = [str(source)]
         if inherited := os.environ.get("PYTHONPATH"):
@@ -226,6 +277,8 @@ def run_mode(mode: str, checkout: Path, profile: dict, args: argparse.Namespace)
             **os.environ,
             "PYTHONPATH": os.pathsep.join(paths),
             "BUILDKITE_COMMIT": SOURCE_REVISION,
+            "LB_TRACE": str(trace),
+            "LB_CHUNKS": str(TRACE_CHUNKS),
         }
         result = subprocess.run(command, cwd=source, env=environment, check=False)
         return {**record, **summarize(output, result.returncode, profile["cases"])}
@@ -239,7 +292,7 @@ def run_mode(mode: str, checkout: Path, profile: dict, args: argparse.Namespace)
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True, help="Capture root; one subdirectory per mode")
-    parser.add_argument("--modes", default=",".join(MODES), help="Comma-separated subset of modes, in order")
+    parser.add_argument("--modes", default="post", help=f"Exactly one of: {', '.join(MODES)}")
     parser.add_argument(
         "--work-dir",
         type=Path,
@@ -258,9 +311,13 @@ def main() -> int:
     modes = [mode.strip() for mode in args.modes.split(",") if mode.strip()]
     if unknown := [mode for mode in modes if mode not in MODES]:
         parser.error(f"Unknown modes: {', '.join(unknown)}")
+    # One trace root per invocation: a second arm would overwrite the first.
+    if len(modes) != 1:
+        parser.error("Exactly one mode runs per invocation; the trace root holds a single arm")
     if args.source is not None and not args.dry_run:
         parser.error("--source is only accepted with --dry-run")
     args.output.mkdir(parents=True, exist_ok=True)
+    trace_dir(args.output).mkdir(parents=True, exist_ok=True)
     if args.work_dir is None:
         args.work_dir = default_work_dir()
     args.work_dir.mkdir(parents=True, exist_ok=True)
@@ -310,11 +367,13 @@ def main() -> int:
             or not arm.get("cases_complete")
             or arm.get("visible_devices") != reference
         ]
+    trace = None if args.dry_run else verify_trace(trace_dir(args.output))
+    summary["trace"] = trace
     summary["comparable"] = not incomplete
     summary["incomplete_modes"] = incomplete
     write_json(summary_path, summary)
     print(json.dumps(summary, indent=2), flush=True)
-    return int(bool(incomplete))
+    return int(bool(incomplete) or (trace is not None and not trace["complete"]))
 
 
 if __name__ == "__main__":

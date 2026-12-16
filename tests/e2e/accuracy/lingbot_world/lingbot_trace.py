@@ -1,0 +1,286 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Temporary noise-pinning and activation trace for issue #12225.
+
+Copy this file to the checkout root; ``install_trace.py`` patches an isolated
+copy of ``lingbot_world/{pipeline,dmd_block,transformer}.py`` to call into it.
+
+Environment
+-----------
+``LB_TRACE``   absolute output directory. Unset => every entry point is a no-op.
+``LB_REPLAY``  directory holding a previous capture's ``initial.npy`` and
+               ``r000.npy`` ... ``r119.npy``. Set => replay (pin the noise),
+               unset => capture (rank 0 writes the ``.npy`` files).
+``LB_CHUNKS``  number of traced AR chunks, default 40. Also the warmup filter:
+               a run is only traced when its initial noise has ``T == 3*CHUNKS``
+               latent frames, so pipeline warmups are skipped entirely.
+               ``LB_CHUNKS=2`` replays the first six latent frames of a 120
+               frame capture (the saved arrays are sliced down).
+
+All tracing is inert until a matching initial draw arms the module, and the
+per-step window is open only between ``begin()`` and ``finish()`` -- the clean
+x0 KV commit therefore records nothing.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+# Fixed DMD schedule: 3 latent frames and 4 probes per AR chunk, 40 blocks.
+FRAMES_PER_CHUNK = 3
+# Sparse strides for the per-step arrays and the per-layer hidden-state probe.
+FLAT_STRIDE = 53
+TOKEN_START, TOKEN_STRIDE, TOKEN_COUNT = 0, 73, 16
+CHANNEL_START, CHANNEL_STRIDE, CHANNEL_COUNT = 0, 160, 32
+TOKEN_LIMIT = 1170  # SP4 rank-0 shard width; also the SP1 prefix we compare to
+
+
+def _env_dir(name: str) -> Path | None:
+    value = os.environ.get(name)
+    return Path(value) if value else None
+
+
+class _Trace:
+    """Process-local trace state. One instance, module functions delegate to it."""
+
+    def __init__(self) -> None:
+        self.out = _env_dir("LB_TRACE")
+        self.replay = _env_dir("LB_REPLAY")
+        self.chunks = int(os.environ.get("LB_CHUNKS", "40"))
+        self.enabled = self.out is not None
+        self.rank = 0
+        self.armed = False  # a matching (non-warmup) initial draw was seen
+        self.active = False  # inside one begin()/finish() window
+        self.chunk = 0
+        self.step = 0
+        self.timestep = 0
+        self.renoise_index = 0
+        self.initial_hash: str | None = None
+        self.renoise_hashes: list[str] = []
+        self.hashes_written = False
+        self.hidden: list[torch.Tensor] = []
+        self.pending: dict[str, np.ndarray] = {}
+        self._index_cache: dict[tuple[torch.device, str], torch.Tensor] = {}
+        self._initial_npy: np.ndarray | None = None
+        if self.enabled:
+            assert self.out is not None
+            self.out.mkdir(parents=True, exist_ok=True)
+
+    # ── helpers ──────────────────────────────────────────────────────────
+
+    @property
+    def writer(self) -> bool:
+        """Only rank 0 writes arrays; hashes are written by every rank."""
+        return self.rank == 0
+
+    def _path(self, name: str) -> Path:
+        assert self.out is not None
+        return self.out / name
+
+    @staticmethod
+    def _canonical(x: torch.Tensor) -> torch.Tensor:
+        """Drop an optional leading singleton batch: [1,16,T,H,W] -> [16,T,H,W]."""
+        return x[0] if x.ndim == 5 and x.shape[0] == 1 else x
+
+    @staticmethod
+    def _sha256(x: torch.Tensor) -> str:
+        """Hash the tensor as it is actually used, via a contiguous CPU copy."""
+        array = np.ascontiguousarray(x.detach().to("cpu").numpy())
+        return hashlib.sha256(array.tobytes()).hexdigest()
+
+    def _load(self, name: str, like: torch.Tensor) -> torch.Tensor:
+        """Load saved noise, slice it to ``like``'s latent-frame count, and cast."""
+        assert self.replay is not None
+        if name == "initial.npy":
+            if self._initial_npy is None:
+                self._initial_npy = np.load(self.replay / name, allow_pickle=False)
+            saved = self._initial_npy
+        else:
+            saved = np.load(self.replay / name, allow_pickle=False)
+        target = self._canonical(like)
+        frames = int(target.shape[1])
+        if saved.ndim != 4 or saved.shape[1] < frames:
+            raise RuntimeError(f"lingbot_trace: {name} has shape {saved.shape}, need [16,>={frames},H,W].")
+        sliced = np.ascontiguousarray(saved[:, :frames])
+        loaded = torch.from_numpy(sliced).to(device=like.device, dtype=like.dtype)
+        if loaded.numel() != like.numel():
+            raise RuntimeError(f"lingbot_trace: {name} slice {sliced.shape} does not fit {tuple(like.shape)}.")
+        return loaded.reshape(like.shape)
+
+    def _sparse(self, x: torch.Tensor) -> np.ndarray:
+        """Flatten, keep every ``FLAT_STRIDE``-th element, one CPU transfer."""
+        flat = x.detach().reshape(-1)[::FLAT_STRIDE]
+        return flat.to("cpu", torch.float32).numpy()
+
+    def _indices(self, device: torch.device, kind: str) -> torch.Tensor:
+        key = (device, kind)
+        cached = self._index_cache.get(key)
+        if cached is None:
+            start, stride, count = (
+                (TOKEN_START, TOKEN_STRIDE, TOKEN_COUNT)
+                if kind == "token"
+                else (CHANNEL_START, CHANNEL_STRIDE, CHANNEL_COUNT)
+            )
+            cached = torch.arange(start, start + stride * count, stride, device=device, dtype=torch.long)
+            self._index_cache[key] = cached
+        return cached
+
+    def _write_hashes(self) -> None:
+        """Per-rank hash record, written once the last expected draw is in."""
+        if self.hashes_written or len(self.renoise_hashes) < FRAMES_PER_CHUNK * self.chunks:
+            return
+        payload: dict[str, Any] = {
+            "rank": self.rank,
+            "mode": "replay" if self.replay is not None else "capture",
+            "chunks": self.chunks,
+            "initial": self.initial_hash,
+            "renoise": {f"r{i:03d}": h for i, h in enumerate(self.renoise_hashes)},
+        }
+        self._path(f"rank{self.rank}.json").write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        self.hashes_written = True
+
+    # ── noise ────────────────────────────────────────────────────────────
+
+    def initial(self, x: torch.Tensor) -> torch.Tensor:
+        if not self.enabled:
+            return x
+        target = self._canonical(x)
+        if target.ndim != 4 or int(target.shape[1]) != FRAMES_PER_CHUNK * self.chunks:
+            # Warmup (or a differently sized rollout): stay inert for the whole run.
+            self.armed = False
+            self.active = False
+            return x
+        # Distributed workers can import this module before group initialization.
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            self.rank = torch.distributed.get_rank()
+        elif x.device.type == "npu":
+            raise RuntimeError("The four-rank Ascend trace requires a process group")
+        self.armed = True
+        self.active = False
+        self.renoise_index = 0
+        self.renoise_hashes = []
+        self.hashes_written = False
+        used = self._load("initial.npy", x) if self.replay is not None else x
+        self.initial_hash = self._sha256(self._canonical(used))
+        if self.replay is None and self.writer:
+            np.save(self._path("initial.npy"), np.ascontiguousarray(self._canonical(used).detach().to("cpu").numpy()))
+        return used
+
+    def renoise(self, x: torch.Tensor) -> torch.Tensor:
+        if not self.enabled or not self.armed:
+            return x
+        name = f"r{self.renoise_index:03d}.npy"
+        used = self._load(name, x) if self.replay is not None else x
+        self.renoise_hashes.append(self._sha256(self._canonical(used)))
+        if self.replay is None and self.writer:
+            np.save(self._path(name), np.ascontiguousarray(self._canonical(used).detach().to("cpu").numpy()))
+        self.renoise_index += 1
+        self._write_hashes()
+        return used
+
+    # ── activation trace ─────────────────────────────────────────────────
+
+    def begin(
+        self,
+        chunk: int,
+        step: int,
+        timestep: Any,
+        xt: torch.Tensor,
+        condition: torch.Tensor,
+        camera: torch.Tensor,
+        text: torch.Tensor,
+    ) -> None:
+        if not self.enabled or not self.armed:
+            return
+        self.active = True
+        self.chunk, self.step = int(chunk), int(step)
+        self.timestep = int(timestep.detach().to("cpu").reshape(-1)[0]) if torch.is_tensor(timestep) else int(timestep)
+        self.hidden = []
+        self.pending = {}
+        if not self.writer:
+            return
+        self.pending["xt"] = self._sparse(xt)
+        if self.step == 0:
+            for name, tensor in (("condition", condition), ("camera", camera), ("text", text)):
+                self.pending[name] = self._sparse(tensor)
+                self.pending[f"{name}_shape"] = np.asarray(tuple(tensor.shape), dtype=np.int64)
+
+    def layer(self, i: int, before: torch.Tensor, after: torch.Tensor) -> None:
+        """Sample [16 tokens, 32 channels] before block 0 and after every block."""
+        if not self.active or not self.writer:
+            return
+        if i == 0:
+            self._sample(before)
+        self._sample(after)
+
+    def _sample(self, hidden_states: torch.Tensor) -> None:
+        h = hidden_states if hidden_states.ndim == 3 else hidden_states.unsqueeze(0)
+        if h.shape[1] < TOKEN_START + TOKEN_STRIDE * TOKEN_COUNT or h.shape[2] < CHANNEL_STRIDE * CHANNEL_COUNT:
+            return
+        tokens = self._indices(h.device, "token")
+        channels = self._indices(h.device, "channel")
+        # Clone the sparse gather so the full [1,L,5120] activation stays freeable.
+        self.hidden.append(h[0].index_select(0, tokens).index_select(1, channels).detach().clone())
+
+    def finish(self, flow: torch.Tensor, x0: torch.Tensor) -> None:
+        if not self.active:
+            return
+        self.active = False  # closes the window before the clean-x0 KV commit
+        if self.writer:
+            arrays = dict(self.pending)
+            arrays["timestep"] = np.asarray(self.timestep, dtype=np.int64)
+            arrays["flow"] = self._sparse(flow)
+            arrays["x0"] = self._sparse(x0)
+            if self.hidden:
+                stacked = torch.stack(self.hidden).to("cpu", torch.float32)  # one transfer per step
+                arrays["hidden"] = np.ascontiguousarray(stacked.numpy())
+            np.savez(self._path(f"c{self.chunk:02d}s{self.step}.npz"), **arrays)
+            # Overwritten per step, so the file holds the final step's clean x0.
+            clean = self._canonical(x0).detach().to("cpu", torch.float32)
+            np.save(self._path(f"clean{self.chunk:02d}.npy"), np.ascontiguousarray(clean.numpy()))
+        self.hidden = []
+        self.pending = {}
+        self._write_hashes()
+
+
+_TRACE = _Trace()
+
+
+def initial(x: torch.Tensor) -> torch.Tensor:
+    """Pin (replay) or record (capture) the rollout's initial noise."""
+    return _TRACE.initial(x)
+
+
+def renoise(x: torch.Tensor) -> torch.Tensor:
+    """Pin (replay) or record (capture) one inter-step re-noise draw."""
+    return _TRACE.renoise(x)
+
+
+def begin(
+    chunk: int,
+    step: int,
+    timestep: Any,
+    xt: torch.Tensor,
+    condition: torch.Tensor,
+    camera: torch.Tensor,
+    text: torch.Tensor,
+) -> None:
+    """Open the trace window for one DMD probe."""
+    _TRACE.begin(chunk, step, timestep, xt, condition, camera, text)
+
+
+def layer(i: int, before: torch.Tensor, after: torch.Tensor) -> None:
+    """Record block ``i``'s hidden states (``before`` only for block 0)."""
+    _TRACE.layer(i, before, after)
+
+
+def finish(flow: torch.Tensor, x0: torch.Tensor) -> None:
+    """Close the trace window and flush this step's artifacts."""
+    _TRACE.finish(flow, x0)
