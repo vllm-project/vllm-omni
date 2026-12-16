@@ -156,6 +156,8 @@ def test_target_sampler_dispatch_matches_upstream_contract(seeded_rows):
     """Exercise the target runtime dispatcher, rather than an older hook stub."""
     base = Mock(spec=Sampler)
     logits = torch.zeros(2, _VOCAB)
+    # Top-p only: one row per request, as upstream hands it to the sampler.
+    top_p = torch.tensor([0.9, 0.8])
     mapping = torch.arange(2, dtype=torch.int64)
     slots = np.arange(2)
     pos = torch.zeros(2, dtype=torch.int64)
@@ -166,7 +168,7 @@ def test_target_sampler_dispatch_matches_upstream_contract(seeded_rows):
     original = base._sample_random
     base.apply_sampling_params.side_effect = lambda logits, *args, **kwargs: logits
     base.sampling_states = Mock()
-    base.sampling_states.get_top_k_top_p.return_value = (None, None)
+    base.sampling_states.get_top_k_top_p.return_value = (None, top_p)
     base.sampling_states.any_greedy.return_value = False
     base.sampling_states.any_explicit_seed.return_value = False
     base.use_flashinfer = False
@@ -183,11 +185,11 @@ def test_target_sampler_dispatch_matches_upstream_contract(seeded_rows):
     assert sampled.shape == (2,)
     assert processed is logits
     if seeded_rows:
-        mask.assert_called_once_with(logits, None, None)
+        mask.assert_called_once_with(logits, None, top_p)
     else:
         mask.assert_not_called()
     if seeded_rows == 0:
-        original.assert_called_once_with(logits, mapping, slots, pos, None, None, False)
+        original.assert_called_once_with(logits, mapping, slots, pos, None, top_p, False)
     elif seeded_rows == 1:
         original.assert_called_once()
         # The other row was already masked, so its upstream call must not mask again.

@@ -66,8 +66,6 @@ def _setup(
     states = {row: SimpleNamespace(generated_tokens=[], current_turn_ended=True) for row in range(6)}
     states[1].current_turn_ended, states[5].generated_tokens = not turns_open, [11, 11, 12]
     model = Model.__new__(Model)
-    # Only nn.Module's own bookkeeping; no weights and no full model __init__.
-    torch.nn.Module.__init__(model)
     model.model_stage, model.max_new_speak_tokens_per_chunk, model.max_speak_chars_per_chunk = "llm", 5, max_chars
     model._minicpmo45_native_duplex_token_ids_cache = dict(TOKEN_IDS)
     model._minicpmo45_tokenizer_cache, model._minicpmo45_duplex_state_for_row = _CharTokenizer(), states.get
@@ -422,8 +420,6 @@ def test_discarded_async_text_cannot_suppress_next_unit_eos(monkeypatch, deferre
 def _policy_model_with_state(state):
     """A bare LLM-stage model whose session ``s0`` resolves to ``state``."""
     model = Model.__new__(Model)
-    # Only nn.Module's own bookkeeping; no weights and no full model __init__.
-    torch.nn.Module.__init__(model)
     model.model_stage = "llm"
     model._minicpmo45_native_duplex_token_ids_cache = dict(TOKEN_IDS)
     model._minicpmo45_duplex_data_plane_helper = SimpleNamespace(sessions={"s0": state})

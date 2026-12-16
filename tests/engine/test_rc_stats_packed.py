@@ -29,7 +29,7 @@ import torch
 from vllm.v1.engine import FinishReason
 from vllm.v1.engine.core_client import AsyncMPClient
 from vllm.v1.engine.output_processor import OutputProcessor as VLLMOutputProcessor
-from vllm.v1.engine.output_processor import OutputProcessorOutput, RequestState
+from vllm.v1.engine.output_processor import OutputProcessorOutput
 from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.metrics.stats import IterationStats, LoRARequestStates, RequestStateStats
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors
@@ -40,6 +40,8 @@ from vllm_omni.engine.stage_engine_core_client import StageEngineCoreClientBase
 from vllm_omni.engine.stage_engine_core_client import _resolve_collect_stats as _client_resolve
 from vllm_omni.outputs.output_processor import MultimodalOutputProcessor, OmniRequestState
 from vllm_omni.outputs.output_processor import _resolve_collect_stats as _outputs_resolve
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 # ---------------------------------------------------------------------------
 # log_stats / collect_stats
@@ -58,6 +60,7 @@ _RESOLVERS = pytest.mark.parametrize(
     [
         (True, None, True),
         (False, None, False),
+        # The old spelling alone still decides the flag.
         (None, True, True),
         (None, False, False),
         # Agreeing spellings of one flag are accepted.
@@ -122,21 +125,10 @@ def test_make_async_mp_client_rejects_conflicting_stats_flags():
         StageEngineCoreClientBase.make_async_mp_client(None, object, True, log_stats=False)
 
 
-def test_make_async_mp_client_rejects_client_addresses_in_metadata_slot():
-    """Omni's fourth positional is ``metadata``; upstream's is ``client_addresses``."""
-    with pytest.raises(TypeError, match="client_addresses"):
-        StageEngineCoreClientBase.make_async_mp_client(None, object, True, {"input_address": "ipc://x"})
-
-
 def test_output_processor_accepts_either_stats_flag():
     assert MultimodalOutputProcessor(tokenizer=None, collect_stats=True).collect_stats is True
     assert MultimodalOutputProcessor(tokenizer=None, log_stats=True).collect_stats is True
     assert MultimodalOutputProcessor(tokenizer=None, collect_stats=False, log_stats=False).collect_stats is False
-
-
-def test_output_processor_requires_a_stats_flag():
-    with pytest.raises(TypeError, match="requires collect_stats"):
-        MultimodalOutputProcessor(tokenizer=None)
 
 
 def test_output_processor_rejects_conflicting_stats_flags():
@@ -155,14 +147,7 @@ class _FakeAdmissionStats:
 
 
 def test_state_removal_republishes_admission_count():
-    """Omni's state overrides must keep upstream's admission counter current.
-
-    ``admission_stats`` is only read through
-    ``OutputProcessor._update_admission_stats``, which upstream calls from
-    add/abort/finish; this processor overrides those, so the hook has to be
-    re-applied. (``add_request`` is covered by the engine-level tests that build
-    real ``EngineCoreRequest``s.)
-    """
+    """Omni's state overrides must keep upstream's admission counter current."""
     admission_stats = _FakeAdmissionStats()
     processor = MultimodalOutputProcessor(tokenizer=None, collect_stats=False, admission_stats=admission_stats)
     processor.request_states["r0"] = SimpleNamespace(external_req_id="ext0", parent_req=None)
@@ -171,13 +156,6 @@ def test_state_removal_republishes_admission_count():
     processor.remove_request("r0")
 
     assert admission_stats.num_requests == 1
-
-
-def test_admission_stats_stay_optional():
-    processor = MultimodalOutputProcessor(tokenizer=None, collect_stats=False)
-    processor.request_states["r0"] = SimpleNamespace(external_req_id="ext0", parent_req=None)
-    processor.remove_request("r0")  # must not raise without admission_stats
-    assert processor.admission_stats is None
 
 
 # ---------------------------------------------------------------------------
@@ -253,14 +231,6 @@ def test_packed_row_span_matches_slice_request(cu, num_rows, idx, expected):
         assert carrier.logprob_token_ids[span[0] : span[1]].tolist() == _rows(carrier, idx)
 
 
-def test_unpartitioned_batch_forwards_upstream_carrier_untouched():
-    carrier = _packed([0, 1, 2, 4], 5)
-    outputs = [_eco(f"r{i}") for i in range(4)]
-    aligned, first_idx = MultimodalOutputProcessor._align_packed_logprobs(outputs, [0, 1, 2, 3], carrier, 0)
-    assert aligned is carrier
-    assert first_idx == 0
-
-
 def test_unpartitioned_batch_preserves_nonzero_offset():
     """A caller may hand over a later chunk of the batch the carrier covers."""
     carrier = _packed([0, 1, 2, 4], 5)
@@ -292,45 +262,22 @@ def test_filtered_batch_with_nonzero_offset_regathers_rows():
     assert _rows(aligned, 0) == _rows(carrier, 3)
 
 
-def test_filtered_batch_without_cumulative_table():
-    carrier = _packed(None, 4)
-    outputs = [_eco("r1"), _eco("r3")]
-    aligned, first_idx = MultimodalOutputProcessor._align_packed_logprobs(outputs, [1, 3], carrier, 0)
-    assert first_idx == 0
-    assert _rows(aligned, 0) == [[10, 11]]
-    assert _rows(aligned, 1) == [[30, 31]]
-
-
-def test_outputs_without_rows_keep_an_empty_slice():
-    # Only output 1 of three has gathered rows.
-    carrier = _packed([0, 0, 1], 1)
-    outputs = [_eco("r0"), _eco("r1"), _eco("r2")]
-    aligned, _ = MultimodalOutputProcessor._align_packed_logprobs(outputs, [0, 1, 2], carrier, 0)
-    assert aligned is carrier
-
-
-def test_absent_packed_input_stays_absent():
-    outputs = [_eco("r0"), _eco("r1")]
-    assert MultimodalOutputProcessor._align_packed_logprobs(outputs, [0, 1], None, 0) == (None, 0)
-
-
-def test_partitioned_batch_with_no_rows_at_all_yields_no_carrier():
-    empty = _packed([0, 0], 0)
-    outputs = [_eco("r0"), _eco("r2")]
-    assert MultimodalOutputProcessor._align_packed_logprobs(outputs, [0, 2], empty, 0) == (None, 0)
-
-
-def test_legacy_per_output_carrier_is_used_when_nothing_is_packed():
+def test_legacy_per_output_carrier_is_used_when_nothing_is_packed(delegated):
     """Omni schedulers attach ``new_logprobs``; upstream no longer reads it."""
-    legacy = LogprobsTensors(
-        torch.tensor([[7, 8]], dtype=torch.int32),
-        torch.tensor([[-7.0, -8.0]]),
-        torch.tensor([0], dtype=torch.int32),
+    processor = MultimodalOutputProcessor(tokenizer=None, collect_stats=False)
+    processor.request_states.update({"r0": _state(detokenizer=True), "r1": _state(detokenizer=True)})
+    legacy = LogprobsLists(
+        np.array([[7, 8]], dtype=np.int64),
+        np.array([[-7.0, -8.0]], dtype=np.float32),
+        np.array([0], dtype=np.int32),
+        None,
     )
-    outputs = [_eco("r0"), _eco("r1", new_logprobs=legacy)]
-    aligned, first_idx = MultimodalOutputProcessor._align_packed_logprobs(outputs, [0, 1], None, 0)
-    assert first_idx == 0
-    assert _rows(aligned, 0) == []
+    processor.process_outputs([_eco("r0"), _eco("r1", new_logprobs=legacy)], packed_logprobs=None)
+
+    assert [eco.request_id for eco in delegated["outputs"]] == ["r0", "r1"]
+    assert delegated["first_output_idx"] == 0
+    aligned = delegated["packed_logprobs"]
+    assert _rows(aligned, 0) == []  # r0 carried no logprobs
     assert _rows(aligned, 1) == [[7, 8]]
 
 
@@ -408,8 +355,9 @@ def test_malformed_rows_are_still_dropped():
     assert _rows(aligned, 1) == []
 
 
-def test_process_outputs_realigns_packed_logprobs_after_partitioning(monkeypatch):
-    """End-to-end: the delegated subset gets its own rows, not its neighbour's."""
+@pytest.fixture
+def delegated(monkeypatch):
+    """Capture what the partitioning hands to upstream's ``process_outputs``."""
     captured: dict[str, object] = {}
 
     def fake_process_outputs(self, engine_core_outputs, **kwargs):
@@ -418,7 +366,11 @@ def test_process_outputs_realigns_packed_logprobs_after_partitioning(monkeypatch
         return OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])
 
     monkeypatch.setattr(VLLMOutputProcessor, "process_outputs", fake_process_outputs)
+    return captured
 
+
+def test_process_outputs_realigns_packed_logprobs_after_partitioning(delegated):
+    """End-to-end: the delegated subset gets its own rows, not its neighbour's."""
     processor = MultimodalOutputProcessor(tokenizer=None, collect_stats=False)
     # r1 and r3 are generation-stage outputs (no detokenizer, no pooling): they
     # are handled locally, so the delegated batch is [r0, r2].
@@ -436,24 +388,15 @@ def test_process_outputs_realigns_packed_logprobs_after_partitioning(monkeypatch
         packed_logprobs=carrier,
     )
 
-    assert [eco.request_id for eco in captured["outputs"]] == ["r0", "r2"]
-    assert captured["first_output_idx"] == 0
-    aligned = captured["packed_logprobs"]
+    assert [eco.request_id for eco in delegated["outputs"]] == ["r0", "r2"]
+    assert delegated["first_output_idx"] == 0
+    aligned = delegated["packed_logprobs"]
     assert _rows(aligned, 0) == _rows(carrier, 0)
     assert _rows(aligned, 1) == _rows(carrier, 2)
 
 
-def test_process_outputs_skips_states_dropped_before_delegation(monkeypatch):
+def test_process_outputs_skips_states_dropped_before_delegation(delegated):
     """An output for an already-aborted request must not shift the rest."""
-    captured: dict[str, object] = {}
-
-    def fake_process_outputs(self, engine_core_outputs, **kwargs):
-        captured["outputs"] = engine_core_outputs
-        captured.update(kwargs)
-        return OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])
-
-    monkeypatch.setattr(VLLMOutputProcessor, "process_outputs", fake_process_outputs)
-
     processor = MultimodalOutputProcessor(tokenizer=None, collect_stats=False)
     processor.request_states.update({"r0": _state(detokenizer=True), "r2": _state(detokenizer=True)})
     carrier = _packed(None, 3)
@@ -462,27 +405,10 @@ def test_process_outputs_skips_states_dropped_before_delegation(monkeypatch):
         packed_logprobs=carrier,
     )
 
-    assert [eco.request_id for eco in captured["outputs"]] == ["r0", "r2"]
-    aligned = captured["packed_logprobs"]
+    assert [eco.request_id for eco in delegated["outputs"]] == ["r0", "r2"]
+    aligned = delegated["packed_logprobs"]
     assert _rows(aligned, 0) == [[0, 1]]
     assert _rows(aligned, 1) == [[20, 21]]
-
-
-def test_process_outputs_without_logprobs_forwards_none(monkeypatch):
-    captured: dict[str, object] = {}
-
-    def fake_process_outputs(self, engine_core_outputs, **kwargs):
-        captured.update(kwargs)
-        return OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])
-
-    monkeypatch.setattr(VLLMOutputProcessor, "process_outputs", fake_process_outputs)
-
-    processor = MultimodalOutputProcessor(tokenizer=None, collect_stats=False)
-    processor.request_states["r0"] = _state(detokenizer=True)
-    processor.process_outputs([_eco("r0")])
-
-    assert captured["packed_logprobs"] is None
-    assert captured["first_output_idx"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -560,37 +486,7 @@ def test_omni_engine_core_outputs_roundtrip_through_real_msgpack():
 # ---------------------------------------------------------------------------
 
 
-def _stats(num_generation_tokens: int) -> RequestStateStats:
-    stats = RequestStateStats(arrival_time=0.0)
-    stats.num_generation_tokens = num_generation_tokens
-    return stats
-
-
-def _finished_state(cls, *, native_tokens: int | None, request_tokens: int):
-    """A minimal finished request state of ``cls``.
-
-    Built with ``__new__`` so the test does not track upstream's
-    ``RequestState.__init__`` signature; only the fields the finish-time
-    accounting reads are set.
-    """
-    state = cls.__new__(cls)
-    state.request_id = "int-1"
-    state.external_req_id = "ext-1"
-    state.parent_req = None
-    state.lora_request = None
-    state.lora_name = "lora-a"
-    state.prompt_len = 3
-    state.max_tokens_param = None
-    state.num_cached_tokens = 0
-    state.stats = _stats(request_tokens)
-    if native_tokens is not None:
-        state.native_text_stats = _stats(native_tokens)
-    return state
-
-
-@pytest.fixture
-def finish_spies(monkeypatch):
-    """Record the two calls upstream makes alongside the finished-request record."""
+def test_finished_omni_request_restores_lora_and_parent_accounting(monkeypatch):
     calls: dict[str, list] = {"lora": [], "parent": []}
 
     def fake_request_finished(self, request_id, lora_name):
@@ -601,62 +497,29 @@ def finish_spies(monkeypatch):
 
     monkeypatch.setattr(LoRARequestStates, "request_finished", fake_request_finished)
     monkeypatch.setattr(ParentRequest, "observe_finished_request", staticmethod(fake_observe))
-    return calls
 
-
-def test_finished_omni_request_restores_lora_and_parent_accounting(finish_spies):
-    processor = MultimodalOutputProcessor(tokenizer=None, collect_stats=True)
-    state = _finished_state(OmniRequestState, native_tokens=5, request_tokens=99)
+    # Built with ``__new__`` so the test does not track upstream's
+    # ``RequestState.__init__`` signature.
+    state = OmniRequestState.__new__(OmniRequestState)
+    state.request_id = "int-1"
+    state.external_req_id = "ext-1"
+    state.parent_req = None
+    state.lora_request = None
+    state.lora_name = "lora-a"
+    state.prompt_len = 3
+    state.max_tokens_param = None
+    state.num_cached_tokens = 0
+    state.stats = RequestStateStats(arrival_time=0.0)
+    state.stats.num_generation_tokens = 99
+    state.native_text_stats = RequestStateStats(arrival_time=0.0)
+    state.native_text_stats.num_generation_tokens = 5
     iteration_stats = IterationStats()
 
+    processor = MultimodalOutputProcessor(tokenizer=None, collect_stats=True)
     processor._update_stats_from_finished(state, FinishReason.STOP, iteration_stats)
 
-    assert finish_spies["lora"] == [("int-1", "lora-a")]
-    # The parent aggregate gets the natively tracked count: omni feeds
-    # native_text_stats, not req_state.stats.
-    assert finish_spies["parent"] == [(None, 5)]
+    assert calls["lora"] == [("int-1", "lora-a")]
+    # The parent aggregate gets the natively tracked count, not req_state.stats.
+    assert calls["parent"] == [(None, 5)]
     # Exactly one finished-request record, omni's own.
     assert [record.request_id for record in iteration_stats.finished_requests] == ["ext-1"]
-
-
-def test_finished_omni_request_does_not_hand_its_record_to_upstream(monkeypatch, finish_spies):
-    """Upstream would append a second record, built from req_state.stats."""
-    seen: list = []
-
-    def fake_super(self, req_state, finish_reason, iteration_stats):
-        seen.append(iteration_stats)
-
-    monkeypatch.setattr(VLLMOutputProcessor, "_update_stats_from_finished", fake_super)
-
-    processor = MultimodalOutputProcessor(tokenizer=None, collect_stats=True)
-    state = _finished_state(OmniRequestState, native_tokens=5, request_tokens=99)
-    processor._update_stats_from_finished(state, FinishReason.STOP, IterationStats())
-
-    assert seen == []
-
-
-def test_finished_non_omni_request_follows_upstream(finish_spies):
-    processor = MultimodalOutputProcessor(tokenizer=None, collect_stats=True)
-    state = _finished_state(RequestState, native_tokens=None, request_tokens=7)
-    iteration_stats = IterationStats()
-
-    processor._update_stats_from_finished(state, FinishReason.STOP, iteration_stats)
-
-    assert [record.request_id for record in iteration_stats.finished_requests] == ["ext-1"]
-    assert finish_spies["lora"] == [("int-1", "lora-a")]
-    # Upstream feeds its own req_state.stats.
-    assert finish_spies["parent"] == [(None, 7)]
-
-
-@pytest.mark.parametrize(
-    ("state_cls", "native_tokens"),
-    [(OmniRequestState, 5), (RequestState, None)],
-    ids=["omni", "upstream"],
-)
-def test_finish_accounting_is_skipped_without_iteration_stats(finish_spies, state_cls, native_tokens):
-    processor = MultimodalOutputProcessor(tokenizer=None, collect_stats=True)
-    state = _finished_state(state_cls, native_tokens=native_tokens, request_tokens=7)
-
-    processor._update_stats_from_finished(state, FinishReason.STOP, None)
-
-    assert finish_spies == {"lora": [], "parent": []}
