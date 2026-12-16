@@ -43,6 +43,7 @@ import torch
 import torch.nn as nn
 from typing_extensions import NotRequired
 from vllm.config import VllmConfig
+from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -331,6 +332,18 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
             # transformers config; wrap it in our typed shell preserving
             # every attribute via PretrainedConfig.
             self.config = HiggsAudioV2Config(**hf_config.to_dict())
+
+        # MRv2 builds the codec output after replay. Only the tensor-valued
+        # audio backbone can be captured, never mixed routing or sampling.
+        self.mrv2_forward_returns_tensor = (
+            current_platform.is_cuda()
+            and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and not vllm_config.model_config.enforce_eager
+            and not vllm_config.scheduler_config.async_scheduling
+            and vllm_config.speculative_config is None
+            and vllm_config.parallel_config.world_size == 1
+            and vllm_config.lora_config is None
+        )
 
         # ------------------------------------------------------------------ embedding + final norm
         # directly instantiate the text-side embedding and final norm
@@ -900,6 +913,9 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
         applies the upstream DualFFN routing internally; this method only
         composes the embedding and final-norm steps around the layer loop.
         """
+        if (audio_embeds := kwargs.get("audio_decode_embeds")) is not None:
+            return self._run_decoder(positions, audio_embeds, None)
+
         if inputs_embeds is None:
             hidden_states = self.embed_tokens(input_ids)
         else:
@@ -967,6 +983,11 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
             if not mask.all().item():
                 routing = ((~mask).nonzero().flatten(), mask.nonzero().flatten())
 
+        return self._run_decoder(positions, hidden_states, routing)
+
+    def _run_decoder(
+        self, positions: torch.Tensor, hidden_states: torch.Tensor, routing: _RoutingIndices | None
+    ) -> torch.Tensor:
         # Fused-residual loop: layers return (hidden, residual)
         # where ``residual`` carries everything up to the post-MLP add.
         residual: torch.Tensor | None = None
