@@ -63,6 +63,8 @@ def _join_prefix(prefix: str, name: str) -> str:
     return f"{prefix}.{name}" if prefix else name
 
 
+_SUPPORTED_ONLINE_QUANT_METHODS = frozenset({"mxfp8"})
+
 _QKV_PACKED_MODULES_MAPPING = {"qkv": ["q_proj", "k_proj", "v_proj"]}
 
 
@@ -812,7 +814,11 @@ class Flux3Transformer2DModel(nn.Module, SupportsQuant):
     ):
         super().__init__()
         if quant_config is not None:
-            raise ValueError("Flux3 BF16 base pipeline does not support quantized checkpoints")
+            quant_method = getattr(quant_config, "get_name", lambda: None)()
+            if quant_method not in _SUPPORTED_ONLINE_QUANT_METHODS or getattr(
+                quant_config, f"is_checkpoint_{quant_method}_serialized", False
+            ):
+                raise ValueError("Flux3 BF16 base pipeline only supports online MXFP8 quantization")
         self.kernel_adapter = build_flux3_kernel_adapter(qk_norm_rope=_qk_norm_rope)
         self.hidden_size = hidden_size
         self.head_dim = hidden_size // num_heads
