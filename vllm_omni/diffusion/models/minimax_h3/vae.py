@@ -368,6 +368,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
     decode_dtype: torch.dtype = torch.float16
     _pixel_transform: Callable[[torch.Tensor], torch.Tensor] | None = None
     stack_decode_tiles: bool = True
+    pair_decode_tiles: bool = False
     # Upper bound on the tiles one stacked decoder call takes, so a one-rank
     # decode (every tile of the grid on one rank) stays near the serial peak.
     max_stacked_decode_tiles: int | None = 7
@@ -387,6 +388,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         quantization_config: QuantizationConfig | None = None,
         allow_decoder_compile: bool = False,
         stack_decode_tiles: bool = True,
+        pair_decode_tiles: bool = False,
     ) -> None:
         super().__init__()
         self._device_target = device
@@ -409,6 +411,15 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         if self.encode_only and decoder_path is not None:
             raise ValueError("An encode-only VAE cannot load a replacement video decoder")
         decoder_quant = resolve_h3_vae_mxfp8(quantization_config, device)
+        if not isinstance(pair_decode_tiles, bool):
+            raise ValueError("MiniMax H3 additional_config.video_vae_pair_tiles must be a boolean")
+        self.pair_decode_tiles = (
+            pair_decode_tiles
+            and device.type == "npu"
+            and decoder_path is None
+            and decoder_quant is None
+            and lightvae_decoder_path is None
+        )
         if decoder_quant is not None and (self.encode_only or decoder_path is not None or lightvae_decoder_path):
             raise ValueError("video_vae MXFP8 requires the native MiniMax H3 video decoder")
         self.config_dict = _load_component_config(component_path)
@@ -932,6 +943,31 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         """Whether every decoder tile of ``latent`` decodes to the same shape."""
 
         return self._decoder_tile_grid_hw(latent) is not None
+
+    def can_pair_decode_tiles(self, latent: torch.Tensor) -> bool:
+        """Pair clips only when their combined grid gives every rank an equal, bounded share."""
+        if not self.pair_decode_tiles or not self.stack_decode_tiles or self.parallel_size <= 1:
+            return False
+        model = self.model
+        if (
+            latent.ndim != 5
+            or latent.shape[0] != 1
+            or not getattr(model, "decoder_tiling", False)
+            or not getattr(model, "parallel_tiling", False)
+            or not hasattr(model, "stack_tiling")
+            or not callable(getattr(model, "_run_tile_tasks", None))
+            or getattr(model, "isolated_first_frame", False)
+            or getattr(model, "isolated_last_frame", False)
+        ):
+            return False
+        tiles = self._decoder_tile_count(latent)
+        per_rank, extra = divmod(tiles, self.parallel_size)
+        return (
+            per_rank > 0
+            and 2 * extra == self.parallel_size
+            and (self.max_stacked_decode_tiles is None or per_rank + 1 <= self.max_stacked_decode_tiles)
+            and self._decoder_tile_grid_uniform(latent)
+        )
 
     @contextmanager
     def _tile_gather_protocol(self, latent: torch.Tensor) -> Iterator[None]:

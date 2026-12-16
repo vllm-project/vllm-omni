@@ -14,6 +14,8 @@ def decode_temporal_chunks(
     model: nn.Module,
     latent: torch.Tensor,
     callback: Callable[[torch.Tensor], None] | None,
+    *,
+    decode_pair: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Decode H3 temporal clips and synchronously publish committed frames.
 
@@ -72,6 +74,7 @@ def decode_temporal_chunks(
 
     chunk_frames = chunk_size * ratio_t
     split_count = int(token_drop > 0) + 1
+    pending: torch.Tensor | None = None
     for index in range(num_chunks):
         begin = index * chunk_size
         end = begin + chunk_size + overlap_tokens
@@ -81,7 +84,13 @@ def decode_temporal_chunks(
         if index == num_chunks - 1 and z_tail is not None:
             clip = torch.cat((clip, z_tail), dim=2)
 
-        decoded = model._adaptive_decode(clip)
+        if pending is not None:
+            decoded, pending = pending, None
+        elif decode_pair is not None and index + 1 < num_chunks and z_head is None and z_tail is None:
+            following = latent[:, :, begin + chunk_size : end + chunk_size]
+            decoded, pending = decode_pair(torch.cat((clip, following), dim=0)).chunk(2, dim=0)
+        else:
+            decoded = model._adaptive_decode(clip)
 
         # The isolated boundary latents were prepended/appended to the clip, so
         # the decoder returns their frames inside this clip's block. Publish
