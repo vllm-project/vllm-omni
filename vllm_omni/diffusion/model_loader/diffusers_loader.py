@@ -348,6 +348,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         self._rank_local_weight_load = False
         self._tp_shared_prefixes: set[str] | None = None
         self._tp_shared_probed = False
+        self._weights_prewarm_handle: WeightsPrewarmHandle | None = None
 
     def take_host_weight_plan(self) -> HostWeightPlan | None:
         """Transfer the loader-produced plan to the offload backend."""
@@ -1120,7 +1121,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             load_format = "default"
         model_ref = getattr(self.od_config, "model", None)
         prewarm_enabled = bool(getattr(self.od_config, "enable_weights_prewarm", False))
-        self._weights_prewarm_handle: WeightsPrewarmHandle | None = (
+        self._weights_prewarm_handle = (
             start_weights_prewarm(
                 str(model_ref),
                 revision=getattr(self.od_config, "revision", None),
