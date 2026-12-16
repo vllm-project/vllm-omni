@@ -3,6 +3,7 @@
 # Copyright (c) 2024, Jiarui Fang.
 # Adapted from https://github.com/feifeibear/long-context-attention
 
+import importlib.util
 import logging
 
 import torch
@@ -82,14 +83,10 @@ flash3_attn_func = fa3_attn_func
 
 logger = logging.getLogger(__name__)
 
-try:
-    from flashinfer.prefill import single_prefill_with_kv_cache  # noqa: F401
-
-    HAS_FLASHINFER = True
-except Exception as e:
-    # flashinfer may raise RuntimeError at import-time for version/binary mismatches.
-    HAS_FLASHINFER = False
-    logger.warning("FlashInfer ring kernels are unavailable. Reason: %s", e)
+# Check package presence without importing FlashInfer. Its JIT environment reads
+# CUDA capability at import time, so the actual kernel import belongs at the
+# first ring-kernel execution after stage workers have been created.
+HAS_FLASHINFER = importlib.util.find_spec("flashinfer") is not None
 
 try:
     import aiter  # noqa: F401

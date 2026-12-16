@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """FP8 scaled-MM with a fused bias epilogue, backed by quack's CuteDSL GEMM."""
 
 from __future__ import annotations
@@ -28,8 +28,20 @@ def _is_quack_capable() -> bool:
     never run there — CuteDSL rejects the arch and every GEMM falls back to
     FlashInfer one call at a time, which is catastrophically slow. Those GPUs
     have working native FlashInfer FP8 kernels, so default quack off for them.
+
+    On NVML-backed CUDA platforms, capability can be queried without touching
+    the CUDA runtime. Keep that path before the torch fallback so frontend
+    imports remain CUDA-clean before a possible fork.
     """
     try:
+        if not torch.cuda.is_initialized():
+            from vllm.platforms import current_platform
+            from vllm.platforms.cuda import NvmlCudaPlatform
+
+            if isinstance(current_platform, NvmlCudaPlatform):
+                capability = current_platform.get_device_capability(0)
+                if capability is not None:
+                    return capability.major == 10
         if not torch.cuda.is_available():
             return False
         return torch.cuda.get_device_capability()[0] == 10
@@ -86,8 +98,8 @@ def _configure_quack_compilation() -> None:
             with original_pool_scope() as pool:
                 yield pool
 
-    daemon_safe_pool_scope._omni_daemon_safe = True
-    async_compile.pool_scope = daemon_safe_pool_scope
+    setattr(daemon_safe_pool_scope, "_omni_daemon_safe", True)
+    setattr(async_compile, "pool_scope", daemon_safe_pool_scope)
 
 
 def _load_quack():
@@ -218,7 +230,7 @@ def install_quack_fp8_patch() -> None:
     def apply_scaled_mm(self, *, A, B, out_dtype, As, Bs, bias, output_shape):  # noqa: N803
         return _quack_fp8_scaled_mm(A, B, As, Bs, out_dtype, bias).view(*output_shape)
 
-    apply_scaled_mm._omni_quack_patched = True
+    setattr(apply_scaled_mm, "_omni_quack_patched", True)
     FlashInferFP8ScaledMMLinearKernel.apply_scaled_mm = apply_scaled_mm
     logger.info("Patched FlashInfer FP8 ScaledMM to use quack fused-bias GEMM.")
 
