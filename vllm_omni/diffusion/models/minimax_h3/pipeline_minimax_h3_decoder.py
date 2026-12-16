@@ -15,6 +15,7 @@ from vllm_omni.diffusion.models.interface import SupportAudioOutput, SupportsCom
 from vllm_omni.diffusion.offloader.config import offload_streams_blocks
 from vllm_omni.diffusion.offloader.offload_plan import OffloadPlan
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
+from vllm_omni.diffusion.utils.media_utils import DEFAULT_VIDEO_CODEC
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
@@ -145,6 +146,7 @@ class MiniMaxH3DecoderPipeline(
                         audio_latent,
                         height=payload["height"],
                         width=payload["width"],
+                        video_codec=payload.get("video_codec", DEFAULT_VIDEO_CODEC),
                         video_codec_options=payload["video_codec_options"],
                         batch_frames=payload["preencode_batch_frames"],
                         frame_counts=frame_counts,

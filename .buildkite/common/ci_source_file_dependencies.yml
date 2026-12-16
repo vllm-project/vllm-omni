@@ -1818,6 +1818,20 @@ source_file_dependencies:
     - vllm_omni/inputs/
     - vllm_omni/outputs/
 
+  diffusion_video_transport_startup:
+    - tests/e2e/online_serving/test_video_output_transport_startup.py
+    - tests/helpers/runtime.py
+    - tests/helpers/fixtures/runtime.py
+    - vllm_omni/config/
+    - vllm_omni/diffusion/data.py
+    - vllm_omni/diffusion/postprocess/
+    - vllm_omni/diffusion/worker/
+    - vllm_omni/diffusion/models/wan2_2/
+    - vllm_omni/engine/omni_engine_base.py
+    - vllm_omni/engine/stage_runtime.py
+    - vllm_omni/engine/stage_init_utils.py
+    - vllm_omni/entrypoints/cli/serve.py
+
   diffusion_wan2_1_vace_weekly:
     - *wan22
     - tests/e2e/online_serving/test_wan_2_1_vace_expansion.py

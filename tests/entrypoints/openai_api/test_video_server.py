@@ -4,6 +4,7 @@
 Unit tests for OpenAI-compatible video generation endpoints.
 """
 
+import argparse
 import asyncio
 import base64
 import io
@@ -14,6 +15,7 @@ import time
 from collections import UserDict
 from concurrent.futures import CancelledError as FutureCancelledError
 from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -27,12 +29,17 @@ from PIL import Image
 from pytest_mock import MockerFixture
 from vllm import envs
 
-from vllm_omni.diffusion.data import DIFFUSION_REQUEST_LIFECYCLE_KEY, DIFFUSION_REQUEST_STARTED
+from vllm_omni.diffusion.data import (
+    DIFFUSION_REQUEST_LIFECYCLE_KEY,
+    DIFFUSION_REQUEST_STARTED,
+    VideoOutputTransportConfig,
+)
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
 from vllm_omni.entrypoints.openai import api_server, video_api_utils
+from vllm_omni.entrypoints.openai import storage as storage_module
 from vllm_omni.entrypoints.openai.api_server import router
 from vllm_omni.entrypoints.openai.protocol.videos import (
     StreamingPacingConfig,
@@ -40,8 +47,15 @@ from vllm_omni.entrypoints.openai.protocol.videos import (
     VideoGenerationStatus,
     VideoParams,
     VideoResponse,
+    VideoSharedMemoryHandle,
 )
-from vllm_omni.entrypoints.openai.serving_video import EncodedVideoResult, OmniOpenAIServingVideo, ReferenceImage
+from vllm_omni.entrypoints.openai.serving_video import (
+    EncodedVideoResult,
+    OmniOpenAIServingVideo,
+    ReferenceImage,
+    VideoGenerationArtifacts,
+    _publish_shared_memory_video,
+)
 from vllm_omni.entrypoints.openai.storage import LocalStorageManager, LocalStorageTTLManager
 from vllm_omni.entrypoints.openai.stores import AsyncDictStore, TaskRegistry
 from vllm_omni.entrypoints.openai.video.generation import helpers as video_generation_helpers
@@ -50,10 +64,16 @@ from vllm_omni.entrypoints.openai.video.generation.helpers import (
     _read_upload_limited,
     _reference_video_decode_spec,
 )
+from vllm_omni.entrypoints.openai.video_output_shm import (
+    borrowed_video_frames,
+    export_video_frames_to_shm,
+    release_video_frames,
+)
 from vllm_omni.errors import GuardrailViolationError
 from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionRequestRejectedError
 from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+from vllm_omni.utils.tracking_parser import TrackingNamespace
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -81,6 +101,13 @@ class MockVideoResult:
         self.images = images
 
 
+@dataclass
+class FakeDiffusionConfig:
+    model_class_name: str
+    video_output_transport: VideoOutputTransportConfig
+    controlnet_model_path: str | None = None
+
+
 class FakeAsyncOmni:
     def __init__(self):
         self.stage_configs = [
@@ -92,6 +119,7 @@ class FakeAsyncOmni:
         ]
         self.default_sampling_params_list = [OmniDiffusionSamplingParams()]
         self.model_class_name = "WanPipeline"
+        self.video_output_transport = VideoOutputTransportConfig()
         self.captured_prompt = None
         self.captured_reference_video_bytes = None
         self.captured_latent_edit_source_bytes = {}
@@ -99,8 +127,9 @@ class FakeAsyncOmni:
         self.captured_sampling_params_list = None
 
     def get_diffusion_od_config(self):
-        return SimpleNamespace(
+        return FakeDiffusionConfig(
             model_class_name=self.model_class_name,
+            video_output_transport=self.video_output_transport,
             controlnet_model_path=getattr(self, "controlnet_model_path", None),
         )
 
@@ -148,6 +177,7 @@ def test_regular_video_endpoint_rejects_realtime_pacing_parameter() -> None:
 
 def test_raw_and_base64_encoders_receive_persistent_converter(mocker: MockerFixture):
     engine = FakeAsyncOmni()
+    engine.video_output_transport = VideoOutputTransportConfig(transport_mode="base64")
     handler = OmniOpenAIServingVideo.for_diffusion(
         engine,
         model_name="test-model",
@@ -159,8 +189,9 @@ def test_raw_and_base64_encoders_receive_persistent_converter(mocker: MockerFixt
     )
     base64_encoder = mocker.patch(
         "vllm_omni.entrypoints.openai.serving_video.encode_video_base64",
-        return_value="encoded-video",
+        return_value="encoded-video-base64",
     )
+    to_thread = mocker.spy(asyncio, "to_thread")
 
     async def _generate_both_response_types():
         request = VideoGenerationRequest(prompt="test prompt")
@@ -169,14 +200,21 @@ def test_raw_and_base64_encoders_receive_persistent_converter(mocker: MockerFixt
 
     asyncio.run(_generate_both_response_types())
 
-    assert raw_encoder.call_args.kwargs["frame_converter"] is handler._video_frame_converter
-    assert base64_encoder.call_args.kwargs["frame_converter"] is handler._video_frame_converter
+    raw_encoder.assert_called_once()
+    base64_encoder.assert_called_once()
+    assert to_thread.call_count == 2
+    assert to_thread.call_args_list[0].args[0] is raw_encoder
+    assert to_thread.call_args_list[1].args[0] is base64_encoder
+    for encoder in (raw_encoder, base64_encoder):
+        assert encoder.call_args.kwargs["frame_converter"] is handler._video_frame_converter
+        assert "encoding_config" not in encoder.call_args.kwargs
     handler.shutdown()
 
 
+@pytest.mark.parametrize("output_format", ["mp4", "webm"])
 @pytest.mark.parametrize("typed_stage", [False, True], ids=["legacy", "typed"])
 def test_remote_diffusion_stage_enables_borrowed_frames_for_both_video_responses(
-    mocker: MockerFixture, typed_stage: bool
+    mocker: MockerFixture, typed_stage: bool, output_format: str
 ):
     from vllm_omni.config.config_factory import StageConfigFactory
 
@@ -193,6 +231,7 @@ def test_remote_diffusion_stage_enables_borrowed_frames_for_both_video_responses
     # worker od_config. The effective setting is available in stage_configs.
     engine = FakeAsyncOmni()
     engine.stage_configs = [stage]
+    mocker.patch.object(engine, "get_diffusion_od_config", return_value=None)
     handler = OmniOpenAIServingVideo.for_diffusion(engine, model_name="test-model", stage_configs=engine.stage_configs)
     raw_encoder = mocker.patch(
         "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
@@ -205,13 +244,15 @@ def test_remote_diffusion_stage_enables_borrowed_frames_for_both_video_responses
     try:
 
         async def generate_both():
-            request = VideoGenerationRequest(prompt="test prompt")
+            request = VideoGenerationRequest(prompt="test prompt", extra_params={"output_format": output_format})
             await handler.generate_video_bytes(request, "raw-request")
             await handler.generate_videos(request, "base64-request")
 
         asyncio.run(generate_both())
         assert raw_encoder.call_args.kwargs["enable_borrowed_frames"] is True
         assert base64_encoder.call_args.kwargs["enable_borrowed_frames"] is True
+        for encoder in (raw_encoder, base64_encoder):
+            assert encoder.call_args.kwargs["output_format"] == output_format
     finally:
         handler.shutdown()
 
@@ -414,8 +455,6 @@ def test_video_encoder_backend_uses_merged_defaults(mocker: MockerFixture, metho
 
 
 def test_preencoded_video_bytes_preserve_metadata(mocker: MockerFixture):
-    from vllm_omni.entrypoints.openai.serving_video import VideoGenerationArtifacts
-
     handler = OmniOpenAIServingVideo.for_diffusion(FakeAsyncOmni(), model_name="test-model")
     # Resolved frame count differs from anything the request asked for, so the
     # metadata has to come from the encoded stream rather than request defaults.
@@ -477,6 +516,89 @@ def test_preencoded_worker_frame_counts_avoid_reopening_mp4(mocker: MockerFixtur
         handler.shutdown()
 
 
+def test_preencoded_video_bytes_support_base64_without_reencoding(mocker: MockerFixture):
+    engine = FakeAsyncOmni()
+    engine.video_output_transport = VideoOutputTransportConfig(transport_mode="base64")
+    handler = OmniOpenAIServingVideo.for_diffusion(engine, model_name="test-model")
+    preencoded = b"preencoded-mp4"
+    artifacts = VideoGenerationArtifacts(
+        videos=[preencoded],
+        audios=[None],
+        actions=[None],
+        audio_sample_rate=24000,
+        output_fps=24.0,
+        stage_durations={},
+        peak_memory_mb=0.0,
+        metrics=None,
+    )
+    mocker.patch.object(handler, "_run_and_extract", return_value=artifacts)
+    encoder = mocker.patch("vllm_omni.entrypoints.openai.serving_video.encode_video_base64")
+    try:
+        response = asyncio.run(
+            handler.generate_videos(
+                VideoGenerationRequest(prompt="test", extra_params={"preencode_mp4": True}),
+                "preencoded-base64",
+            )
+        )
+        assert base64.b64decode(response.data[0].b64_json) == preencoded
+        encoder.assert_not_called()
+    finally:
+        handler.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("request_overrides", "expected_codec", "expected_codec_options"),
+    [
+        ({}, None, {"crf": "0"}),
+        (
+            {"video_codec": "h264", "video_codec_options": {"preset": "slow"}},
+            "h264",
+            {"preset": "slow"},
+        ),
+    ],
+)
+@pytest.mark.parametrize("deployment_codec", ["libx264", "libx265", "h264_nvenc", "hevc_nvenc"])
+def test_preencode_forwards_resolved_codec_policy_but_not_other_output_settings(
+    mocker: MockerFixture,
+    deployment_codec: str,
+    request_overrides: dict[str, object],
+    expected_codec: str | None,
+    expected_codec_options: dict[str, str],
+):
+    engine = FakeAsyncOmni()
+    engine.video_output_transport = VideoOutputTransportConfig(
+        video_codec=deployment_codec,
+        video_codec_options={"crf": "0"},
+    )
+    handler = OmniOpenAIServingVideo.for_diffusion(engine, model_name="test-model")
+    codec_context = mocker.patch.object(av.codec, "CodecContext")
+    codec_context.create.side_effect = ValueError("encoder unavailable in API process")
+    mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
+        return_value=b"encoded-video",
+    )
+    extra_params = {
+        "preencode_mp4": True,
+        "preencode_batch_frames": 5,
+        **request_overrides,
+    }
+    request = VideoGenerationRequest(prompt="test", extra_params=extra_params)
+    on_started = mocker.AsyncMock()
+    try:
+        asyncio.run(handler.generate_video_bytes(request, "preencoded-options", on_started=on_started))
+        on_started.assert_awaited_once()
+        assert engine.captured_sampling_params_list is not None
+        captured = engine.captured_sampling_params_list[0].extra_args
+        assert captured["preencode_mp4"] is True
+        assert captured["preencode_batch_frames"] == 5
+        assert captured["video_codec"] == (expected_codec or deployment_codec)
+        assert captured["video_codec_options"] == expected_codec_options
+        assert "output_format" not in captured
+        codec_context.create.assert_not_called()
+    finally:
+        handler.shutdown()
+
+
 @pytest.mark.parametrize("frame_counts", [None, [], [7, 9], [0], [-1], [True], ["7"], 7])
 def test_invalid_worker_frame_counts_fall_back_without_losing_video(mocker: MockerFixture, frame_counts):
     handler = OmniOpenAIServingVideo.for_diffusion(FakeAsyncOmni(), model_name="test-model")
@@ -496,6 +618,31 @@ def test_invalid_worker_frame_counts_fall_back_without_losing_video(mocker: Mock
         assert output.video_bytes == b"already-encoded"
         assert output.video_metadata == {"fps": 24.0, "num_frames": 7, "duration_s": 7 / 24.0}
         count_frames.assert_called_once_with(b"already-encoded")
+    finally:
+        handler.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("transport", "error"),
+    [
+        (VideoOutputTransportConfig(output_format="webm"), "preencode_mp4"),
+        (VideoOutputTransportConfig(transport_mode="shared_memory"), "preencode_mp4"),
+        (VideoOutputTransportConfig(video_codec="vp9"), "incompatible"),
+    ],
+)
+def test_preencode_rejects_incompatible_output_transport_before_generation(transport, error):
+    engine = FakeAsyncOmni()
+    engine.video_output_transport = transport
+    handler = OmniOpenAIServingVideo.for_diffusion(
+        engine,
+        model_name="test-model",
+        allow_shared_memory=True,
+    )
+    request = VideoGenerationRequest(prompt="test", extra_params={"preencode_mp4": True})
+    try:
+        with pytest.raises(HTTPException, match=error):
+            asyncio.run(handler.generate_video_bytes(request, "invalid-preencode-policy"))
+        assert engine.captured_prompt is None
     finally:
         handler.shutdown()
 
@@ -543,6 +690,17 @@ class BlockingVideoHandler:
 
     def resolve_video_params(self, request):
         return request.resolve_video_params()
+
+    def _resolve_video_output_settings(self, request):
+        del request
+        return video_api_utils.ResolvedVideoOutputSettings(
+            codec="h264",
+            codec_options={},
+            output_format="mp4",
+            media_type="video/mp4",
+            transport_mode="bytes",
+            shared_memory_ttl_seconds=300,
+        )
 
     async def generate_video_bytes(
         self,
@@ -674,6 +832,28 @@ class FakeServerSocket:
         self.closed = True
 
 
+def _server_worker_args() -> TrackingNamespace:
+    namespace = argparse.Namespace(
+        tool_parser_plugin="",
+        reasoning_parser_plugin="",
+        reasoning_parser=None,
+        structured_outputs_config=argparse.Namespace(reasoning_parser=None),
+        enable_ssl_refresh=False,
+        host="127.0.0.1",
+        port=0,
+        uvicorn_log_level="info",
+        disable_uvicorn_access_log=True,
+        ssl_keyfile=None,
+        ssl_certfile=None,
+        ssl_ca_certs=None,
+        ssl_cert_reqs=None,
+        ssl_ciphers=None,
+        h11_max_incomplete_event_size=None,
+        h11_max_header_count=None,
+    )
+    return TrackingNamespace(namespace, frozenset())
+
+
 @pytest.fixture(autouse=True)
 def isolated_video_backends(tmp_path, monkeypatch):
     """Use isolated in-memory metadata and local storage for each test."""
@@ -761,28 +941,9 @@ async def test_server_worker_keeps_engine_alive_until_http_shutdown(monkeypatch,
     monkeypatch.setattr(api_server, "omni_init_app_state", fake_init_app_state)
     monkeypatch.setattr(api_server, "get_uvicorn_log_config", lambda args: None)
 
-    args = SimpleNamespace(
-        tool_parser_plugin="",
-        reasoning_parser_plugin="",
-        reasoning_parser=None,
-        structured_outputs_config=SimpleNamespace(reasoning_parser=None),
-        enable_ssl_refresh=False,
-        host="127.0.0.1",
-        port=0,
-        uvicorn_log_level="info",
-        disable_uvicorn_access_log=True,
-        ssl_keyfile=None,
-        ssl_certfile=None,
-        ssl_ca_certs=None,
-        ssl_cert_reqs=None,
-        ssl_ciphers=None,
-        h11_max_incomplete_event_size=None,
-        h11_max_header_count=None,
-    )
-
+    args = _server_worker_args()
     if model_class_name != "auto" and model_class_name is not None:
         args.model_class_name = model_class_name
-
     worker_task = asyncio.create_task(api_server.omni_run_server_worker("127.0.0.1:0", sock, args))
     await asyncio.wait_for(serve_started.wait(), timeout=2)
 
@@ -800,6 +961,117 @@ async def test_server_worker_keeps_engine_alive_until_http_shutdown(monkeypatch,
     assert events.index("http_shutdown") < events.index("storage_stop") < events.index("engine_exit")
 
 
+@pytest.mark.asyncio
+async def test_server_worker_stops_storage_when_http_startup_fails(monkeypatch):
+    events: list[str] = []
+    sock = FakeServerSocket()
+
+    class FakeEngine:
+        stage_configs = []
+
+        async def get_supported_tasks(self):
+            return ("generate",)
+
+    @asynccontextmanager
+    async def fake_build_async_omni(*args, **kwargs):
+        del args, kwargs
+        events.append("engine_enter")
+        try:
+            yield FakeEngine()
+        finally:
+            events.append("engine_exit")
+
+    async def fake_serve_http(*args, **kwargs):
+        del args, kwargs
+        events.append("serve_http")
+        raise RuntimeError("HTTP startup failed")
+
+    async def fake_storage_start(*, on_expire=None):
+        del on_expire
+        events.append("storage_start")
+
+    async def fake_storage_stop():
+        events.append("storage_stop")
+
+    async def fake_get_vllm_config(engine_client):
+        del engine_client
+        return None
+
+    async def fake_init_app_state(engine_client, state, args):
+        del engine_client, state, args
+
+    monkeypatch.setattr(api_server, "build_async_omni", fake_build_async_omni)
+    monkeypatch.setattr(api_server, "build_openai_app", lambda args, supported_tasks: FastAPI())
+    monkeypatch.setattr(api_server, "serve_http", fake_serve_http)
+    monkeypatch.setattr(api_server.STORAGE_MANAGER, "start", fake_storage_start)
+    monkeypatch.setattr(api_server.STORAGE_MANAGER, "stop", fake_storage_stop)
+    monkeypatch.setattr(api_server.openai_app_state, "_get_vllm_config", fake_get_vllm_config)
+    monkeypatch.setattr(api_server, "omni_init_app_state", fake_init_app_state)
+    monkeypatch.setattr(api_server, "get_uvicorn_log_config", lambda args: None)
+
+    with pytest.raises(RuntimeError, match="HTTP startup failed"):
+        await api_server.omni_run_server_worker("127.0.0.1:0", sock, _server_worker_args())
+
+    assert sock.closed
+    assert events.index("storage_start") < events.index("serve_http") < events.index("storage_stop")
+    assert events.index("storage_stop") < events.index("engine_exit")
+
+
+@pytest.mark.asyncio
+async def test_server_worker_stops_partially_started_storage(monkeypatch):
+    events: list[str] = []
+    sock = FakeServerSocket()
+
+    class FakeEngine:
+        stage_configs = []
+
+        async def get_supported_tasks(self):
+            return ("generate",)
+
+    @asynccontextmanager
+    async def fake_build_async_omni(*args, **kwargs):
+        del args, kwargs
+        events.append("engine_enter")
+        try:
+            yield FakeEngine()
+        finally:
+            events.append("engine_exit")
+
+    async def fake_storage_start(*, on_expire=None):
+        del on_expire
+        events.append("storage_start")
+        raise RuntimeError("storage startup failed after partial initialization")
+
+    async def fake_storage_stop():
+        events.append("storage_stop")
+
+    async def fail_serve_http(*args, **kwargs):
+        del args, kwargs
+        pytest.fail("HTTP server must not start")
+
+    async def fake_get_vllm_config(engine_client):
+        del engine_client
+        return None
+
+    async def fake_init_app_state(engine_client, state, args):
+        del engine_client, state, args
+
+    monkeypatch.setattr(api_server, "build_async_omni", fake_build_async_omni)
+    monkeypatch.setattr(api_server, "build_openai_app", lambda args, supported_tasks: FastAPI())
+    monkeypatch.setattr(api_server, "serve_http", fail_serve_http)
+    monkeypatch.setattr(api_server.STORAGE_MANAGER, "start", fake_storage_start)
+    monkeypatch.setattr(api_server.STORAGE_MANAGER, "stop", fake_storage_stop)
+    monkeypatch.setattr(api_server.openai_app_state, "_get_vllm_config", fake_get_vllm_config)
+    monkeypatch.setattr(api_server, "omni_init_app_state", fake_init_app_state)
+    monkeypatch.setattr(api_server, "get_uvicorn_log_config", lambda args: None)
+
+    with pytest.raises(RuntimeError, match="storage startup failed"):
+        await api_server.omni_run_server_worker("127.0.0.1:0", sock, _server_worker_args())
+
+    assert sock.closed
+    assert events == ["engine_enter", "storage_start", "storage_stop", "engine_exit"]
+
+
 @pytest.fixture
 def test_client():
     app = FastAPI()
@@ -808,6 +1080,7 @@ def test_client():
     app.state.openai_serving_video = OmniOpenAIServingVideo.for_diffusion(
         diffusion_engine=FakeAsyncOmni(),
         model_name="Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+        allow_shared_memory=True,
     )
     with TestClient(app) as client:
         yield client
@@ -842,6 +1115,11 @@ def test_vidu_s3_rejects_http_video_generation(
         response.json()["detail"] == "Vidu S3 does not support HTTP /v1/videos; use /v1/realtime/video or offline Omni."
     )
     assert engine.captured_prompt is None
+
+
+def _set_video_output_transport(test_client: TestClient, config: VideoOutputTransportConfig) -> None:
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.video_output_transport = config
 
 
 def _make_test_image_bytes(size=(64, 64)) -> bytes:
@@ -937,7 +1215,6 @@ def test_async_video_generation_bypasses_base64(test_client, mocker: MockerFixtu
         return_value=b"raw-mp4-bytes",
     )
 
-    # We assert that encode_video_base64 is never called
     mock_base64 = mocker.patch(
         "vllm_omni.entrypoints.openai.serving_video.encode_video_base64",
         side_effect=RuntimeError("Regression: async video path should not base64 encode"),
@@ -1012,6 +1289,52 @@ def test_empty_custom_video_frames_do_not_fall_back_to_placeholder_images():
         assert exc_info.value.detail == "No video outputs found in generation result."
     finally:
         handler.shutdown()
+
+
+def test_async_video_generation_records_webm_artifact(test_client, mocker: MockerFixture):
+    _set_video_output_transport(test_client, VideoOutputTransportConfig(output_format="webm"))
+    mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
+        return_value=b"encoded-webm",
+    )
+
+    response = test_client.post("/v1/videos", data={"prompt": "async webm"})
+
+    assert response.status_code == 200
+    video_id = response.json()["id"]
+    completed = _wait_for_status(test_client, video_id, VideoGenerationStatus.COMPLETED.value)
+    assert completed["media_type"] == "video/webm"
+    assert completed["file_name"] == f"{video_id}.webm"
+    content = test_client.get(f"/v1/videos/{video_id}/content")
+    assert content.status_code == 200
+    assert content.headers["content-type"] == "video/webm"
+    assert content.content == b"encoded-webm"
+
+
+def test_async_published_storage_redirect_keeps_artifact_suffix(test_client, tmp_path, mocker: MockerFixture):
+    manager = LocalStorageTTLManager(
+        storage_path=str(tmp_path / "published-storage"),
+        ttl_seconds=60,
+        sweep_interval_seconds=10,
+        public_base_url="https://cdn.example.com/videos",
+    )
+    mocker.patch.object(api_server, "STORAGE_MANAGER", manager)
+    mocker.patch.object(video_generation_helpers, "STORAGE_MANAGER", manager)
+    _set_video_output_transport(test_client, VideoOutputTransportConfig(output_format="webm"))
+    mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
+        return_value=b"encoded-webm",
+    )
+
+    response = test_client.post("/v1/videos", data={"prompt": "published webm"})
+
+    assert response.status_code == 200
+    video_id = response.json()["id"]
+    completed = _wait_for_status(test_client, video_id, VideoGenerationStatus.COMPLETED.value)
+    assert completed["file_name"] == f"{video_id}.webm"
+    content = test_client.get(f"/v1/videos/{video_id}/content", follow_redirects=False)
+    assert content.status_code == 307
+    assert content.headers["location"] == f"https://cdn.example.com/videos/{video_id}.webm"
 
 
 def test_async_video_generation_with_audio_bypasses_base64(test_client, mocker: MockerFixture):
@@ -2816,10 +3139,12 @@ def test_audio_sample_rate_comes_from_model_config(test_client, mocker: MockerFi
         audio=None,
         audio_sample_rate=None,
         video_codec_options=None,
+        video_codec=None,
+        output_format=None,
         frame_converter=None,
         backend="pyav",
     ):
-        del video, fps, audio, video_codec_options, frame_converter, backend
+        del video, fps, audio, video_codec_options, video_codec, output_format, frame_converter, backend
         audio_sample_rates.append(audio_sample_rate)
         return b"fake-video"
 
@@ -3519,7 +3844,7 @@ def test_failed_generation_awaits_storage_cleanup(test_client, isolated_video_ba
     assert failed["error"]["code"] == 500
     assert "GPU exploded" in failed["error"]["message"]
     # The LiDAR sidecar key is removed too, whether or not the job produced one.
-    assert [c.args for c in delete_spy.call_args_list] == [(video_id,), (f"{video_id}.lidar.safetensors",)]
+    assert [c.args for c in delete_spy.call_args_list] == [(f"{video_id}.mp4",), (f"{video_id}.lidar.safetensors",)]
 
 
 def test_failed_async_latent_edit_cleans_source_upload(test_client, mocker: MockerFixture):
@@ -3758,7 +4083,7 @@ def test_ttl_expiration_removes_video_from_metadata_and_content_endpoints(
 
     test_client.portal.call(start_storage)
     try:
-        completed_ids = []
+        completed_files = []
         for prompt in ("expired video", "retained video"):
             response = test_client.post("/v1/videos", data={"prompt": prompt})
             assert response.status_code == 200
@@ -3766,15 +4091,15 @@ def test_ttl_expiration_removes_video_from_metadata_and_content_endpoints(
             completed = _wait_for_status(test_client, video_id, VideoGenerationStatus.COMPLETED.value)
             assert completed["expires_at"] is not None
             assert test_client.get(f"/v1/videos/{video_id}/content").status_code == 200
-            completed_ids.append(video_id)
-        expired_id, retained_id = completed_ids
+            completed_files.append((video_id, completed["file_name"]))
+        (expired_id, expired_file), (retained_id, _retained_file) = completed_files
 
         for status in (VideoGenerationStatus.QUEUED, VideoGenerationStatus.FAILED):
             job = VideoResponse(id=status.value, model="test-model", prompt="unrelated job", status=status)
             test_client.portal.call(store.upsert, job.id, job)
 
         old_mtime = time.time() - 70
-        expired_path = storage.get_full_file_path(expired_id)
+        expired_path = storage.get_full_file_path(expired_file)
         os.utime(expired_path, (old_mtime, old_mtime))
         assert test_client.portal.call(storage._sweep_once, time.time() - 60) == 1
 
@@ -3806,7 +4131,7 @@ def test_delete_completed_job_removes_file_and_metadata(test_client, mocker: Moc
     final = _wait_for_status(test_client, video_id, VideoGenerationStatus.COMPLETED.value)
     file_name = final["file_name"]
     assert file_name is not None
-    file_path = os.path.join(api_server.STORAGE_MANAGER.storage_path, video_id)
+    file_path = os.path.join(api_server.STORAGE_MANAGER.storage_path, file_name)
     assert os.path.exists(file_path)
 
     delete_resp = test_client.delete(f"/v1/videos/{video_id}")
@@ -3831,7 +4156,7 @@ def test_download_completed_job_uses_storage_open_and_download_name(test_client,
     file_name = final["file_name"]
     assert file_name == f"{video_id}.mp4"
 
-    storage_path = os.path.join(api_server.STORAGE_MANAGER.storage_path, video_id)
+    storage_path = os.path.join(api_server.STORAGE_MANAGER.storage_path, file_name)
     assert os.path.exists(storage_path)
 
     response = test_client.get(f"/v1/videos/{video_id}/content")
@@ -3881,7 +4206,7 @@ def test_download_variant_serves_lidar_sidecar_and_delete_removes_it(
     assert test_client.get(f"/v1/videos/{video_id}/content?variant=thumbnail").status_code == 422
 
     assert test_client.delete(f"/v1/videos/{video_id}").status_code == 200
-    assert not os.path.exists(os.path.join(storage.storage_path, video_id))
+    assert not os.path.exists(os.path.join(storage.storage_path, final["file_name"]))
     assert not os.path.exists(os.path.join(storage.storage_path, f"{video_id}.lidar.safetensors"))
 
 
@@ -3918,6 +4243,81 @@ def test_delete_in_progress_job_cancels_task_and_removes_metadata(test_client):
 
     retrieve_resp = test_client.get(f"/v1/videos/{video_id}")
     assert retrieve_resp.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_count", [1, 2], ids=["cancel-once", "cancel-twice"])
+@pytest.mark.parametrize("fail_save", [False, True], ids=["save-success", "save-failure"])
+@pytest.mark.parametrize("output_format", ["mp4", "webm"])
+async def test_delete_during_async_save_waits_for_writer_before_cleanup(
+    test_client, mocker: MockerFixture, cancel_count: int, fail_save: bool, output_format: str
+):
+    handler = test_client.app.state.openai_serving_video
+    handler._engine_client.video_output_transport = VideoOutputTransportConfig(output_format=output_format)
+    mocker.patch.object(handler, "generate_video_bytes", return_value=(b"encoded", {}, 0.0, None))
+    mocker.patch.object(handler, "abort_request", return_value=None)
+    store = api_server.VIDEO_STORE
+    manager = api_server.STORAGE_MANAGER
+    video_id = "cancel-during-save"
+    storage_key = f"{video_id}.{output_format}"
+    await store.upsert(video_id, VideoResponse(id=video_id, model="test-model", prompt="test"))
+
+    write_started = threading.Event()
+    allow_write = threading.Event()
+    delete_attempted = threading.Event()
+    events: list[str] = []
+    real_save_sync = manager._save_sync
+    real_delete_sync = manager._delete_sync
+
+    def delayed_save_sync(data, key):
+        write_started.set()
+        if not allow_write.wait(timeout=10):
+            raise TimeoutError("test did not release storage writer")
+        try:
+            result = real_save_sync(data, key)
+            if fail_save:
+                raise RuntimeError("storage failed after writing")
+            return result
+        finally:
+            events.append("write-finished")
+
+    def observed_delete_sync(key):
+        events.append("delete")
+        delete_attempted.set()
+        return real_delete_sync(key)
+
+    mocker.patch.object(manager, "_save_sync", side_effect=delayed_save_sync)
+    mocker.patch.object(manager, "_delete_sync", side_effect=observed_delete_sync)
+    generation_task = asyncio.create_task(
+        video_generation_helpers._run_video_generation_job(handler, VideoGenerationRequest(prompt="test"), video_id)
+    )
+    await api_server.VIDEO_TASKS.upsert(video_id, generation_task)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=test_client.app), base_url="http://test") as client:
+        delete_task = None
+        try:
+            assert await asyncio.to_thread(write_started.wait, 5)
+            delete_task = asyncio.create_task(client.delete(f"/v1/videos/{video_id}"))
+            done, _ = await asyncio.wait({delete_task}, timeout=0.1)
+            assert not done
+            for _ in range(cancel_count - 1):
+                generation_task.cancel()
+                done, _ = await asyncio.wait({delete_task}, timeout=0.1)
+                assert not done
+            assert not delete_attempted.is_set()
+            assert await store.get(video_id) is not None
+        finally:
+            allow_write.set()
+            await asyncio.gather(generation_task, return_exceptions=True)
+            if delete_task is not None:
+                response = await delete_task
+
+    assert response.status_code == 200
+    assert response.json()["deleted"] is True
+    assert generation_task.cancelled()
+    assert events == ["write-finished", "delete"]
+    assert await store.get(video_id) is None
+    assert not Path(manager.get_full_file_path(storage_key)).exists()
+    assert not list(Path(manager.storage_path).iterdir())
 
 
 def test_async_video_stays_queued_until_scheduler_admission(test_client):
@@ -3969,7 +4369,7 @@ def test_delete_removes_artifact_if_job_completes_during_abort(test_client):
     assert handler.started.wait(timeout=2.0)
 
     assert test_client.delete(f"/v1/videos/{video_id}").status_code == 200
-    file_path = os.path.join(api_server.STORAGE_MANAGER.storage_path, video_id)
+    file_path = os.path.join(api_server.STORAGE_MANAGER.storage_path, f"{video_id}.mp4")
     assert not os.path.exists(file_path)
     assert asyncio.run(api_server.VIDEO_STORE.get(video_id)) is None
 
@@ -4101,8 +4501,9 @@ def test_video_response_file_extension_is_robust():
     )
     assert with_params.file_extension == "mp4"
 
-    webm = VideoResponse.model_construct(
+    webm = VideoResponse(
         model="test-model",
+        prompt="Make a WebM video",
         media_type="video/webm",
     )
     assert webm.file_extension == "webm"
@@ -5443,3 +5844,622 @@ def test_video_routes_inherit_engine_defaults(test_client, mocker: MockerFixture
         assert params.extra_args["stage_default"] == "keep"
         params.extra_args["stage_default"] = "mutated"
     assert defaults.extra_args == {"stage_default": "keep"}
+
+
+def test_sync_base64_transport_preserves_multiple_outputs(test_client, mocker: MockerFixture):
+    _set_video_output_transport(test_client, VideoOutputTransportConfig(transport_mode="base64"))
+    expected = [base64.b64encode(value).decode() for value in (b"encoded-video-1", b"encoded-video-2")]
+    encode_base64 = mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video.encode_video_base64",
+        side_effect=expected,
+    )
+    to_thread = mocker.spy(asyncio, "to_thread")
+
+    response = test_client.post(
+        "/v1/videos/sync",
+        data={"prompt": "base64 output", "num_outputs_per_prompt": "2"},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/json")
+    assert [item["b64_json"] for item in response.json()["data"]] == expected
+    assert sum(call.args[0] is encode_base64 for call in to_thread.call_args_list) == 2
+
+
+def test_async_endpoint_rejects_immediate_transport_before_generation(test_client, mocker: MockerFixture):
+    _set_video_output_transport(test_client, VideoOutputTransportConfig(transport_mode="base64"))
+    run = mocker.patch.object(OmniOpenAIServingVideo, "_run_and_extract", new=mocker.AsyncMock())
+
+    response = test_client.post("/v1/videos", data={"prompt": "invalid async transport"})
+
+    assert response.status_code == 400
+    assert "only supported by POST /v1/videos/sync" in response.json()["detail"]
+    run.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("transport_mode", "extra_params", "message"),
+    [
+        ("base64", {}, "only supported by POST /v1/videos/sync"),
+        ("bytes", {"output_format": "webm", "video_codec": "h264"}, "incompatible with 'webm'"),
+    ],
+    ids=["immediate-transport", "invalid-codec"],
+)
+def test_async_video_rejection_cleans_latent_edit_uploads(
+    test_client, mocker: MockerFixture, transport_mode, extra_params, message
+):
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "MiniMaxH3Pipeline"
+    engine.video_output_transport = VideoOutputTransportConfig(transport_mode=transport_mode)
+    persist = video_generation_helpers._persist_latent_edit_source
+    uploaded_paths: list[str] = []
+
+    async def capture_upload(upload, *, field_name):
+        path = await persist(upload, field_name=field_name)
+        uploaded_paths.append(path)
+        return path
+
+    mocker.patch.object(video_generation_helpers, "_persist_latent_edit_source", side_effect=capture_upload)
+    run = mocker.patch.object(OmniOpenAIServingVideo, "_run_and_extract", new=mocker.AsyncMock())
+    try:
+        response = test_client.post(
+            "/v1/videos",
+            data={"prompt": "edit", "extra_params": json.dumps(extra_params)},
+            files=[
+                ("source_video", ("source.mov", b"source-video", "video/quicktime")),
+                ("source_audio", ("source.mp3", b"source-audio", "audio/mpeg")),
+                ("video_noise_mask", _mask_file("1")),
+                ("audio_noise_mask", _mask_file("1")),
+            ],
+        )
+        assert response.status_code == 400
+        assert message in response.json()["detail"]
+        run.assert_not_awaited()
+        assert len(uploaded_paths) == 2
+        assert all(not Path(path).exists() for path in uploaded_paths)
+    finally:
+        for path in uploaded_paths:
+            Path(path).unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize("field", ["transport_mode", "shared_memory_ttl_seconds"])
+def test_request_rejects_deployment_only_transport_overrides_before_generation(
+    test_client,
+    mocker: MockerFixture,
+    field: str,
+):
+    run = mocker.patch.object(OmniOpenAIServingVideo, "_run_and_extract", new=mocker.AsyncMock())
+
+    response = test_client.post(
+        "/v1/videos/sync",
+        data={"prompt": "invalid request override", "extra_params": json.dumps({field: "invalid"})},
+    )
+
+    assert response.status_code == 400
+    assert f"{field} may only be configured at deployment time" in response.json()["detail"]
+    run.assert_not_awaited()
+
+
+def test_sync_rejects_incompatible_codec_before_generation(test_client, mocker: MockerFixture):
+    run = mocker.patch.object(OmniOpenAIServingVideo, "_run_and_extract", new=mocker.AsyncMock())
+
+    response = test_client.post(
+        "/v1/videos/sync",
+        data={
+            "prompt": "invalid codec",
+            "extra_params": json.dumps({"output_format": "webm", "video_codec": "h264"}),
+        },
+    )
+
+    assert response.status_code == 400
+    assert "incompatible with 'webm'" in response.json()["detail"]
+    run.assert_not_awaited()
+
+
+def test_sync_url_transport_requires_expiring_storage_before_generation(
+    test_client,
+    isolated_video_backends,
+    mocker: MockerFixture,
+):
+    _set_video_output_transport(test_client, VideoOutputTransportConfig(transport_mode="url"))
+    _store, _tasks, storage = isolated_video_backends
+    mocker.patch.object(storage_module, "STORAGE_MANAGER", storage)
+    run = mocker.patch.object(OmniOpenAIServingVideo, "_run_and_extract", new=mocker.AsyncMock())
+
+    response = test_client.post("/v1/videos/sync", data={"prompt": "unsafe url output"})
+
+    assert response.status_code == 503
+    assert "requires storage expiration" in response.json()["detail"]
+    run.assert_not_awaited()
+    assert not list(Path(storage.storage_path).iterdir())
+
+
+def test_sync_url_transport_returns_retrievable_artifact(test_client, tmp_path, mocker: MockerFixture):
+    manager = LocalStorageTTLManager(
+        storage_path=str(tmp_path / "url-storage"),
+        ttl_seconds=60,
+        sweep_interval_seconds=10,
+    )
+    mocker.patch.object(api_server, "STORAGE_MANAGER", manager)
+    mocker.patch.object(storage_module, "STORAGE_MANAGER", manager)
+    _set_video_output_transport(
+        test_client,
+        VideoOutputTransportConfig(transport_mode="url", output_format="webm"),
+    )
+    mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
+        return_value=b"encoded-webm",
+    )
+
+    response = test_client.post("/v1/videos/sync", data={"prompt": "url output"})
+
+    assert response.status_code == 200
+    url = response.json()["data"][0]["url"]
+    assert url.startswith("/v1/videos/artifacts/")
+    assert url.endswith(".webm")
+    artifact = test_client.get(url)
+    assert artifact.status_code == 200
+    assert artifact.headers["content-type"] == "video/webm"
+    assert artifact.content == b"encoded-webm"
+
+
+def test_sync_url_second_output_failure_removes_all_artifacts(test_client, tmp_path, mocker: MockerFixture):
+    manager = LocalStorageTTLManager(
+        storage_path=str(tmp_path / "url-storage"),
+        ttl_seconds=60,
+        sweep_interval_seconds=10,
+    )
+    mocker.patch.object(api_server, "STORAGE_MANAGER", manager)
+    mocker.patch.object(storage_module, "STORAGE_MANAGER", manager)
+    _set_video_output_transport(test_client, VideoOutputTransportConfig(transport_mode="url"))
+    engine = test_client.app.state.openai_serving_video._engine_client
+
+    async def _generate(prompt, request_id, sampling_params_list):
+        del prompt, request_id, sampling_params_list
+        yield MockVideoResult([object(), object()])
+
+    engine.generate = _generate
+    mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
+        side_effect=[b"first", b"second"],
+    )
+    real_save = manager.save
+    save_count = 0
+
+    async def save_then_fail(data, storage_key):
+        nonlocal save_count
+        save_count += 1
+        result = await real_save(data, storage_key)
+        if save_count == 2:
+            raise RuntimeError("second storage publication failed")
+        return result
+
+    mocker.patch.object(manager, "save", side_effect=save_then_fail)
+
+    response = test_client.post(
+        "/v1/videos/sync",
+        data={"prompt": "two URL outputs", "num_outputs_per_prompt": "2"},
+    )
+
+    assert response.status_code == 500
+    assert save_count == 2
+    assert not list(Path(manager.storage_path).iterdir())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked_index", [0, 1], ids=["first-output", "second-output"])
+@pytest.mark.parametrize("publication_fails", [False, True], ids=["published", "failed-after-write"])
+@pytest.mark.parametrize("cancel_count", [1, 2], ids=["cancel-once", "cancel-twice"])
+async def test_url_transport_cancellation_waits_for_publication_before_cleanup(
+    test_client,
+    tmp_path,
+    mocker: MockerFixture,
+    blocked_index: int,
+    publication_fails: bool,
+    cancel_count: int,
+):
+    manager = LocalStorageTTLManager(
+        storage_path=str(tmp_path / "url-storage"),
+        ttl_seconds=60,
+        sweep_interval_seconds=10,
+    )
+    mocker.patch.object(storage_module, "STORAGE_MANAGER", manager)
+    handler = test_client.app.state.openai_serving_video
+    handler._engine_client.video_output_transport = VideoOutputTransportConfig(transport_mode="url")
+
+    async def _generate(prompt, request_id, sampling_params_list):
+        del prompt, request_id, sampling_params_list
+        yield MockVideoResult([object(), object(), object()])
+
+    handler._engine_client.generate = _generate
+    mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
+        return_value=b"encoded",
+    )
+
+    write_started = threading.Event()
+    allow_write = threading.Event()
+    write_finished = threading.Event()
+    delete_attempted = threading.Event()
+    real_save_sync = manager._save_sync
+    real_delete_sync = manager._delete_sync
+    saved_keys: list[str] = []
+    deleted_keys: list[str] = []
+
+    def delayed_save_sync(data, storage_key):
+        index = len(saved_keys)
+        saved_keys.append(storage_key)
+        try:
+            if index == blocked_index:
+                write_started.set()
+                if not allow_write.wait(timeout=10):
+                    raise TimeoutError("test did not release the storage writer")
+            result = real_save_sync(data, storage_key)
+            if index == blocked_index and publication_fails:
+                raise RuntimeError("storage publication failed after write")
+            return result
+        finally:
+            if index == blocked_index:
+                write_finished.set()
+
+    def observed_delete_sync(storage_key):
+        try:
+            return real_delete_sync(storage_key)
+        finally:
+            deleted_keys.append(storage_key)
+            delete_attempted.set()
+
+    mocker.patch.object(manager, "_save_sync", side_effect=delayed_save_sync)
+    mocker.patch.object(manager, "_delete_sync", side_effect=observed_delete_sync)
+    task = asyncio.create_task(
+        handler.generate_videos(
+            VideoGenerationRequest(prompt="cancel URL output", num_outputs_per_prompt=3),
+            "cancel-url",
+        )
+    )
+
+    try:
+        assert await asyncio.to_thread(write_started.wait, 5)
+        for _ in range(cancel_count):
+            task.cancel()
+            completed, _ = await asyncio.wait([task], timeout=0.1)
+        cleanup_started_early = delete_attempted.is_set()
+        allow_write.set()
+        assert await asyncio.to_thread(write_finished.wait, 5)
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert not completed, "request finished before its publishing thread"
+        assert not cleanup_started_early
+        assert len(saved_keys) == blocked_index + 1
+        assert sorted(deleted_keys) == sorted(saved_keys)
+        # No sweeper is started: rollback itself must remove every artifact.
+        assert not list(Path(manager.storage_path).iterdir())
+    finally:
+        allow_write.set()
+        await asyncio.gather(task, return_exceptions=True)
+        assert await asyncio.to_thread(write_finished.wait, 5)
+
+
+@pytest.mark.asyncio
+async def test_url_transport_rollback_survives_cancellation_while_waiting_on_storage_semaphore(
+    test_client,
+    tmp_path,
+    mocker: MockerFixture,
+):
+    manager = LocalStorageTTLManager(
+        storage_path=str(tmp_path / "url-storage"),
+        max_concurrency=1,
+        ttl_seconds=60,
+        sweep_interval_seconds=10,
+    )
+    mocker.patch.object(storage_module, "STORAGE_MANAGER", manager)
+    handler = test_client.app.state.openai_serving_video
+
+    write_started = threading.Event()
+    allow_write = threading.Event()
+    delete_entered = asyncio.Event()
+    real_save_sync = manager._save_sync
+    real_delete = manager.delete
+    saved_keys: list[str] = []
+
+    def delayed_save_sync(data, storage_key):
+        saved_keys.append(storage_key)
+        write_started.set()
+        if not allow_write.wait(timeout=10):
+            raise TimeoutError("test did not release the storage writer")
+        return real_save_sync(data, storage_key)
+
+    async def observed_delete(storage_key: str) -> bool:
+        delete_entered.set()
+        return await real_delete(storage_key)
+
+    mocker.patch.object(manager, "_save_sync", side_effect=delayed_save_sync)
+    mocker.patch.object(manager, "delete", side_effect=observed_delete)
+
+    task = asyncio.create_task(handler._store_video_artifact(b"encoded", "mp4"))
+    semaphore_held = False
+    try:
+        assert await asyncio.to_thread(write_started.wait, 5)
+        # First cancel lands while the storage writer thread is still running.
+        task.cancel()
+        await asyncio.sleep(0)
+
+        # Queue a competing storage holder so rollback blocks on _io_semaphore.
+        holder = asyncio.create_task(manager._io_semaphore.acquire())
+        await asyncio.sleep(0)
+        allow_write.set()
+        await asyncio.wait_for(holder, timeout=5)
+        semaphore_held = True
+
+        await asyncio.wait_for(delete_entered.wait(), timeout=5)
+        assert len(saved_keys) == 1
+        assert Path(manager.get_full_file_path(saved_keys[0])).exists()
+
+        # Repeated cancellation while rollback awaits _io_semaphore must not orphan the file.
+        task.cancel()
+        task.cancel()
+        completed, _ = await asyncio.wait([task], timeout=0.1)
+        assert not completed
+
+        manager._io_semaphore.release()
+        semaphore_held = False
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert not list(Path(manager.storage_path).iterdir())
+    finally:
+        allow_write.set()
+        if semaphore_held:
+            manager._io_semaphore.release()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+def test_sync_shared_memory_transport_returns_releasable_frames(test_client, mocker: MockerFixture):
+    frames = np.arange(4 * 8 * 8 * 3, dtype=np.uint8).reshape(4, 8, 8, 3)
+    _set_video_output_transport(
+        test_client,
+        VideoOutputTransportConfig(transport_mode="shared_memory", shared_memory_ttl_seconds=30),
+    )
+    engine = test_client.app.state.openai_serving_video._engine_client
+
+    async def _generate(prompt, request_id, sampling_params_list):
+        del prompt, request_id, sampling_params_list
+        yield MockVideoResult([frames])
+
+    engine.generate = _generate
+    to_thread = mocker.spy(asyncio, "to_thread")
+    response = test_client.post("/v1/videos/sync", data={"prompt": "shared output"})
+
+    assert response.status_code == 200
+    assert any(call.args[0].__name__ == "_publish_shared_memory_video" for call in to_thread.call_args_list)
+    payload = response.json()["data"][0]
+    assert payload["b64_json"] is None
+    assert payload["url"] is None
+    handle = payload["shm_handle"]
+    assert handle["schema_version"] == 1
+    with borrowed_video_frames(handle) as borrowed:
+        np.testing.assert_array_equal(borrowed, frames)
+
+
+def test_sync_shared_memory_second_output_failure_releases_first_handle(test_client, mocker: MockerFixture):
+    _set_video_output_transport(
+        test_client,
+        VideoOutputTransportConfig(transport_mode="shared_memory", shared_memory_ttl_seconds=30),
+    )
+    engine = test_client.app.state.openai_serving_video._engine_client
+    frames = np.zeros((2, 8, 8, 3), dtype=np.uint8)
+
+    async def _generate(prompt, request_id, sampling_params_list):
+        del prompt, request_id, sampling_params_list
+        yield MockVideoResult([frames, frames])
+
+    engine.generate = _generate
+    created: list[VideoSharedMemoryHandle] = []
+
+    def fail_second_publish(video, ttl_seconds):
+        del video
+        if created:
+            raise RuntimeError("second publish failed")
+        handle = export_video_frames_to_shm(frames, ttl_seconds=ttl_seconds)
+        created.append(handle)
+        return handle
+
+    mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video._publish_shared_memory_video",
+        side_effect=fail_second_publish,
+    )
+
+    response = test_client.post(
+        "/v1/videos/sync",
+        data={"prompt": "two shared outputs", "num_outputs_per_prompt": "2"},
+    )
+
+    assert response.status_code == 500
+    assert len(created) == 1
+    with pytest.raises(FileNotFoundError):
+        with borrowed_video_frames(created[0]):
+            pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked_index", [0, 1], ids=["first-output", "second-output"])
+@pytest.mark.parametrize("publication_fails", [False, True], ids=["published", "failed"])
+@pytest.mark.parametrize("cancel_count", [1, 2], ids=["cancel-once", "cancel-twice"])
+async def test_shared_memory_cancellation_waits_for_publication_before_cleanup(
+    test_client,
+    mocker: MockerFixture,
+    blocked_index: int,
+    publication_fails: bool,
+    cancel_count: int,
+):
+    _set_video_output_transport(
+        test_client,
+        VideoOutputTransportConfig(transport_mode="shared_memory", shared_memory_ttl_seconds=60),
+    )
+    handler = test_client.app.state.openai_serving_video
+    frames = np.arange(2 * 8 * 8 * 3, dtype=np.uint8).reshape(2, 8, 8, 3)
+
+    async def _generate(prompt, request_id, sampling_params_list):
+        del prompt, request_id, sampling_params_list
+        yield MockVideoResult([frames, frames, frames])
+
+    handler._engine_client.generate = _generate
+    loop = asyncio.get_running_loop()
+    publication_started = asyncio.Event()
+    publication_finished = asyncio.Event()
+    allow_publication = threading.Event()
+    created: list[VideoSharedMemoryHandle] = []
+    publish_count = 0
+
+    def delayed_publish(video, ttl_seconds):
+        nonlocal publish_count
+        index = publish_count
+        publish_count += 1
+        try:
+            if index == blocked_index:
+                loop.call_soon_threadsafe(publication_started.set)
+                if not allow_publication.wait(timeout=10):
+                    raise TimeoutError("test did not release the SHM publisher")
+                if publication_fails:
+                    raise RuntimeError("SHM publication failed during cancellation")
+            handle = _publish_shared_memory_video(video, ttl_seconds)
+            created.append(handle)
+            return handle
+        finally:
+            if index == blocked_index:
+                loop.call_soon_threadsafe(publication_finished.set)
+
+    mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video._publish_shared_memory_video",
+        side_effect=delayed_publish,
+    )
+    release = mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video.release_video_frames",
+        wraps=release_video_frames,
+    )
+    task = asyncio.create_task(
+        handler.generate_videos(
+            VideoGenerationRequest(prompt="cancel SHM output", num_outputs_per_prompt=3),
+            "cancel-shm",
+        )
+    )
+    try:
+        await asyncio.wait_for(publication_started.wait(), timeout=5)
+        for _ in range(cancel_count):
+            task.cancel()
+            completed, _ = await asyncio.wait([task], timeout=0.1)
+        cleanup_started_early = release.call_count > 0
+        allow_publication.set()
+        await asyncio.wait_for(publication_finished.wait(), timeout=5)
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert not completed, "request finished before its publishing thread"
+        assert not cleanup_started_early
+        assert publish_count == blocked_index + 1
+        assert len(created) == blocked_index + int(not publication_fails)
+        assert release.call_count == len(created)
+        for handle in created:
+            with pytest.raises(FileNotFoundError):
+                with borrowed_video_frames(handle):
+                    pass
+    finally:
+        allow_publication.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.wait_for(publication_finished.wait(), timeout=5)
+        for handle in created:
+            release_video_frames(handle)
+
+
+def test_sync_shared_memory_rejects_requested_audio_before_generation(test_client, mocker: MockerFixture):
+    _set_video_output_transport(test_client, VideoOutputTransportConfig(transport_mode="shared_memory"))
+    run = mocker.patch.object(OmniOpenAIServingVideo, "_run_and_extract", new=mocker.AsyncMock())
+
+    response = test_client.post(
+        "/v1/videos/sync",
+        data={"prompt": "audio and shared frames", "generate_sound": "true"},
+    )
+
+    assert response.status_code == 400
+    assert "does not support audio-bearing" in response.json()["detail"]
+    run.assert_not_awaited()
+
+
+def test_sync_shared_memory_transport_rejects_audio_without_publishing_handle(test_client, mocker: MockerFixture):
+    _set_video_output_transport(test_client, VideoOutputTransportConfig(transport_mode="shared_memory"))
+    engine = test_client.app.state.openai_serving_video._engine_client
+    frames = np.zeros((2, 8, 8, 3), dtype=np.uint8)
+
+    async def _generate(prompt, request_id, sampling_params_list):
+        del prompt, request_id, sampling_params_list
+        yield MockVideoResult([frames], audios=[np.zeros(160, dtype=np.float32)])
+
+    engine.generate = _generate
+    publish = mocker.patch("vllm_omni.entrypoints.openai.serving_video.export_video_frames_to_shm")
+
+    response = test_client.post("/v1/videos/sync", data={"prompt": "audio and shared frames"})
+
+    assert response.status_code == 400
+    assert "does not support audio-bearing" in response.json()["detail"]
+    publish.assert_not_called()
+
+
+def test_sync_shared_memory_transport_rejects_remote_binding_before_generation(
+    test_client,
+    mocker: MockerFixture,
+):
+    _set_video_output_transport(test_client, VideoOutputTransportConfig(transport_mode="shared_memory"))
+    handler = test_client.app.state.openai_serving_video
+    handler._allow_shared_memory = False
+    run = mocker.patch.object(handler, "_run_and_extract", new=mocker.AsyncMock())
+
+    response = test_client.post("/v1/videos/sync", data={"prompt": "remote shared output"})
+
+    assert response.status_code == 403
+    assert "loopback host" in response.json()["detail"]
+    run.assert_not_awaited()
+
+
+def test_sync_webm_bytes_uses_webm_media_type(test_client, mocker: MockerFixture):
+    _set_video_output_transport(test_client, VideoOutputTransportConfig(output_format="webm"))
+    mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
+        return_value=b"encoded-webm",
+    )
+
+    response = test_client.post("/v1/videos/sync", data={"prompt": "webm bytes"})
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "video/webm"
+    assert response.content == b"encoded-webm"
+
+
+def test_request_output_overrides_do_not_reach_model_extra_args(test_client, mocker: MockerFixture):
+    mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
+        return_value=b"encoded-webm",
+    )
+
+    response = test_client.post(
+        "/v1/videos/sync",
+        data={
+            "prompt": "separate transport policy",
+            "extra_params": json.dumps(
+                {
+                    "output_format": "webm",
+                    "video_codec": "libvpx-vp9",
+                    "video_codec_options": {"deadline": "realtime"},
+                    "model_option": 7,
+                }
+            ),
+        },
+    )
+
+    assert response.status_code == 200
+    captured = test_client.app.state.openai_serving_video._engine_client.captured_sampling_params_list[0]
+    assert captured.extra_args["model_option"] == 7
+    assert "output_format" not in captured.extra_args
+    assert "video_codec" not in captured.extra_args
+    assert "video_codec_options" not in captured.extra_args

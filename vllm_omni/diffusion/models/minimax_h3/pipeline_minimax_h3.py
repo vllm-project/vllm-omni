@@ -84,7 +84,11 @@ from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import (
 )
 from vllm_omni.diffusion.sampler import SamplingState, resolve_sampler_name, sampler_object
 from vllm_omni.diffusion.sched.sigma_schedule import DMD2SigmaSchedule
-from vllm_omni.diffusion.utils.media_utils import normalize_preencode_batch_frames, normalize_video_codec_options
+from vllm_omni.diffusion.utils.media_utils import (
+    DEFAULT_VIDEO_CODEC,
+    normalize_preencode_batch_frames,
+    normalize_video_codec_options,
+)
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError, client_error_from_metadata
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -3259,6 +3263,7 @@ class MiniMaxH3Pipeline(
         max_pending: int = 2,
         batch_frames: int = 17,
         crop_top: int = 0,
+        video_codec: str = DEFAULT_VIDEO_CODEC,
         video_codec_options: dict[str, str] | None = None,
         frame_counts: list[int] | None = None,
         trim: Mapping[str, Any] | None = None,
@@ -3298,6 +3303,7 @@ class MiniMaxH3Pipeline(
                     audio_sample_rate=MINIMAX_H3_AUDIO_SAMPLE_RATE,
                     batch_frames=batch_frames,
                     max_pending=max_pending,
+                    video_codec=video_codec,
                     video_codec_options=video_codec_options,
                     crop=(height, width),
                     crop_top=crop_top,
@@ -4822,6 +4828,7 @@ class MiniMaxH3Pipeline(
                 if extra.get("preencode_mp4", False)
                 else 17
             ),
+            "video_codec": extra.get("video_codec", DEFAULT_VIDEO_CODEC),
             "video_codec_options": normalize_video_codec_options(
                 extra.get("video_codec_options", {"preset": "ultrafast", "threads": "0"})
                 if extra.get("preencode_mp4", False)
@@ -5279,6 +5286,7 @@ class MiniMaxH3Pipeline(
                             height=height,
                             width=width,
                             crop_top=crop_top,
+                            video_codec=context["video_codec"],
                             video_codec_options=context["video_codec_options"],
                             batch_frames=context["preencode_batch_frames"],
                             frame_counts=frame_counts,
@@ -5361,6 +5369,7 @@ class MiniMaxH3Pipeline(
             "height": shape["height"],
             "width": shape["width"],
             "preencode_mp4": shape.get("preencode_mp4", False),
+            "video_codec": shape.get("video_codec", DEFAULT_VIDEO_CODEC),
             "video_codec_options": shape.get("video_codec_options"),
             "preencode_batch_frames": shape.get("preencode_batch_frames", 17),
             "trim": shape.get("trim"),
@@ -5534,6 +5543,7 @@ class MiniMaxH3Pipeline(
                     "audio_t": context["audio_t"],
                     "preencode_mp4": context.get("preencode_mp4", False),
                     "preencode_batch_frames": context.get("preencode_batch_frames", 17),
+                    "video_codec": context.get("video_codec", DEFAULT_VIDEO_CODEC),
                     "video_codec_options": context.get("video_codec_options"),
                     "latent_upscale": context.get("latent_upscale"),
                     "latent_continuation": context.get("latent_continuation"),
@@ -5657,6 +5667,7 @@ class MiniMaxH3Pipeline(
                 audio_latent,
                 height=height,
                 width=width,
+                video_codec=shape.get("video_codec", DEFAULT_VIDEO_CODEC),
                 video_codec_options=shape.get("video_codec_options"),
                 batch_frames=shape.get("preencode_batch_frames", 17),
                 frame_counts=frame_counts,
