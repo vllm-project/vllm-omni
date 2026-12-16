@@ -150,13 +150,21 @@ def test_worker_mp4_equals_api_server_encode(fps: float | None) -> None:
     assert files[0] == files[1] and count_mp4_frames(files[1]) == 61
 
 
-@pytest.mark.parametrize("batch_frames,transfers", [(None, 9), (16, 4), (1000, 1)])
-def test_batch_threshold_sets_the_transfers(mocker: MockerFixture, batch_frames: int | None, transfers: int) -> None:
+def test_long_rollout_transfers_each_chunk_before_the_next_decode(mocker: MockerFixture) -> None:
     transfer = mocker.spy(PinnedChunkRing, "transfer")
-    extra: dict[str, Any] = {} if batch_frames is None else {"preencode_batch_frames": batch_frames}
-    result = sim_pipeline().forward(sim_request(preencode_mp4=True, **extra))
-    assert transfer.call_count == transfers
-    assert result.output["metadata"]["video"]["frame_counts"] == [61]
+    pipe = sim_pipeline()
+    decoded = pipe._decode_live_latents
+    transfers_at_decode: list[int] = []
+
+    def decode(state: Any, latent: torch.Tensor) -> torch.Tensor:
+        transfers_at_decode.append(transfer.call_count)
+        return decoded(state, latent)
+
+    pipe._decode_live_latents = decode
+    result = pipe.forward(sim_request(901, preencode_mp4=True))
+    assert transfers_at_decode == list(range(114))
+    assert [call.args[1].shape[1] for call in transfer.call_args_list] == [1, *[8] * 112, 4]
+    assert result.output["metadata"]["video"]["frame_counts"] == [901]
 
 
 @pytest.mark.parametrize(
@@ -165,8 +173,9 @@ def test_batch_threshold_sets_the_transfers(mocker: MockerFixture, batch_frames:
         {},
         {"preencode_mp4": False},
         {"preencode_mp4": None},
-        {"preencode_mp4": True, "guardrails": True},
-        {"preencode_mp4": True, "chunk_only": True, "num_latent_frames": 2},
+        {"preencode_batch_frames": 8},
+        {"preencode_mp4": True, "guardrails": True, "preencode_batch_frames": 8},
+        {"preencode_mp4": True, "chunk_only": True, "num_latent_frames": 2, "preencode_batch_frames": 8},
     ],
 )
 def test_full_decode_route_is_kept(mocker: MockerFixture, extra: dict[str, Any]) -> None:
@@ -226,7 +235,8 @@ def test_other_ranks_keep_the_full_decode_route(mocker: MockerFixture) -> None:
         ({"preencode_mp4": "false", "chunk_only": True, "num_latent_frames": 2}, "preencode_mp4 must be a boolean"),
         ({"output_type": "pt"}, "requires output_type='np'"),
         ({"interpolate": True}, "enable_frame_interpolation"),
-        ({"preencode_batch_frames": 0}, "preencode_batch_frames must be a positive integer"),
+        ({"preencode_batch_frames": 1}, "cannot be combined with preencode_batch_frames"),
+        ({"preencode_batch_frames": 1000}, "cannot be combined with preencode_batch_frames"),
         ({"video_codec_options": "fast"}, "video_codec_options must be a JSON object"),
         ({"fps": 0, "frame_rate": 30.0}, "fps must be positive"),
         ({"fps": True, "frame_rate": 30.0}, "fps must be positive, got True"),
