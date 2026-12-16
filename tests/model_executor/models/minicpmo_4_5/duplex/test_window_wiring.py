@@ -1679,6 +1679,18 @@ def test_dual_span_is_opt_in_and_respects_media_discontinuities():
     assert choose_gaps(units, 0, 8000, 8100, 1000) == []
 
 
+def test_dual_span_prefers_sustained_evidence_over_two_isolated_peaks():
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.dual_span import choose_gaps
+
+    # Two old units survive a previous trim. The next three score 2.4/3
+    # versus 2/3 for the older fragment. Both runs cannot fit together.
+    units = [{"length": 260, "input_seq": i, "score": 1.0} for i in (1, 2)]
+    units += [{"length": 260, "input_seq": i, "score": 0.8 if i < 13 else 0.0} for i in range(10, 38)]
+    gaps = choose_gaps(units, prefix=0, computed=7800, projected=8050, low=6000)
+    assert gaps[0] == (0, 520)
+    assert gaps[1][0] == 1300
+
+
 def test_score_unit_stamps_scores_and_consumes_each_observation_once():
     """Pin the salience engine the whole option rests on.
 

@@ -686,8 +686,9 @@ both more accurate in a paired replay and faster on average Audio RTF.
 
 The planner compares each observation with up to 64 earlier observations.
 It considers runs of up to 400 or 800 tokens, splitting runs at gaps in
-the original stream. It ranks each run by its strongest three observations
-and discounts isolated peaks. A second run contributes 55% of its score
+the original stream. Each run scores the sum of its three strongest observations
+divided by three. Missing observations count as zero, so a one- or two-unit
+fragment has less weight. A second run contributes 55% of its score
 and must improve the best single-run score by more than 0.10. The worker
 moves retained runs in chronological order, using temporary storage for
 one layer so that overlapping writes cannot overwrite unread rows.

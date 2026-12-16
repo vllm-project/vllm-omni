@@ -76,7 +76,7 @@ def choose_gaps(units: list[dict], prefix: int, computed: int, projected: int, l
             if j <= i:
                 continue
             top = sorted((u.get("score", 0.0) for u in units[i:j]), reverse=True)[:3]
-            candidates[i, j] = sum(top) / max(2, len(top))
+            candidates[i, j] = sum(top) / 3
     ranked = sorted(candidates, key=lambda span: (-candidates[span], span))
     if not ranked:
         return []
