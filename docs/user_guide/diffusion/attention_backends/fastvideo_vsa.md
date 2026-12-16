@@ -217,7 +217,7 @@ execution fault propagates. On one Arc Pro B70 at sequence length 32768 with
 252.9 ms for dense SDPA. Provider resolution requires per-K-block valid
 lengths, so Wan's partial edge tiles are masked exactly like H3's: padded tail
 tokens never enter the softmax, and an ARK build without `k_block_valid` fails
-at startup instead of silently biasing the result.
+on the first attention forward instead of silently biasing the result.
 
 ## Automatic provider selection
 

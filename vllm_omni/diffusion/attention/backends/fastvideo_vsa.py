@@ -627,15 +627,8 @@ class FastVideoVSAImpl(AttentionImpl):
             )
             restored[:, :valid_seq_len] = output
             return restored
-        except Exception as exc:
-            if isinstance(exc, torch.AcceleratorError):
-                raise
-            requires_sparse = preserve_all_blocks or self.topk < num_blocks
-            if requires_sparse or not self.fallback_on_error:
-                raise
-            return self._fallback(
-                original_query, original_key, original_value, attn_metadata, f"XPU VSA kernel failed: {exc}"
-            )
+        except Exception:
+            raise
 
     def forward_musa(
         self,

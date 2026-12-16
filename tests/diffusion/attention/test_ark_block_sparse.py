@@ -111,6 +111,17 @@ def test_ark_provider_resolution_rejects_old_build(monkeypatch):
     assert calls == []
 
 
+def test_ark_tile256_rejects_non_128_head_dim():
+    resolve_block_sparse_provider.cache_clear()
+    try:
+        with pytest.raises(ValueError, match="head_dim 128"):
+            resolve_block_sparse_provider(
+                "xpu", "bf16", torch.device("xpu"), torch.bfloat16, 64, 256, key_block_size=64
+            )
+    finally:
+        resolve_block_sparse_provider.cache_clear()
+
+
 def test_ark_provider_requires_k_block_valid_when_blocks_are_partial(monkeypatch):
     calls: list[Any] = []
     _install_fake_ark(monkeypatch, calls, with_k_block_valid=False)

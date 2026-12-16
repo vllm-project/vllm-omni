@@ -85,6 +85,8 @@ def require_ark_sparse(
         raise ValueError("ARK block-sparse attention currently requires BF16")
     if head_size not in (64, 128):
         raise ValueError(f"ARK block-sparse attention requires head_dim 64 or 128, got {head_size}")
+    if block_size == 256 and head_size != 128:
+        raise ValueError("ARK 256Q routing requires head_dim 128")
     if block_size not in (64, 128, 256):
         raise ValueError(f"ARK block-sparse attention requires block_size 64, 128 or 256, got {block_size}")
     if key_block_size not in (64, 128):
