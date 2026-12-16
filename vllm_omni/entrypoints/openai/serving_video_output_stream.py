@@ -36,7 +36,7 @@ import time
 import uuid
 from collections.abc import AsyncGenerator, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, cast
@@ -46,7 +46,7 @@ import numpy as np
 import torch
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect
 from PIL import Image
-from pydantic import ValidationError
+from starlette.websockets import WebSocketState
 from vllm.logger import init_logger
 
 from vllm_omni.entrypoints.async_omni import AsyncOmni
@@ -66,6 +66,7 @@ from vllm_omni.entrypoints.openai.video_api_utils import (
     create_streaming_video_encoder,
     decode_input_reference,
 )
+from vllm_omni.entrypoints.websocket import WebSocketTransport, receive_text_with_timeout
 from vllm_omni.inputs.data import (
     OmniDiffusionSamplingParams,
     OmniInteractionEvent,
@@ -110,12 +111,15 @@ class OmniStreamingVideoOutputHandler:
         stage_configs: list[Any] | None = None,
         stall_timeout: float = _DEFAULT_STALL_TIMEOUT,
         start_timeout: float = _DEFAULT_START_TIMEOUT,
+        *,
+        allowed_local_media_path: str = "",
     ) -> None:
         self._engine_client = engine_client
         self._model_name = model_name
         self._stage_configs = stage_configs
         self._stall_timeout = stall_timeout
         self._start_timeout = start_timeout
+        self._local_media_root = Path(allowed_local_media_path).resolve() if allowed_local_media_path else None
 
     async def warmup(self, request_path: str, *, timeout: float = 180.0) -> None:
         """Drain a configured generation and its encoder before HTTP admission.
@@ -166,6 +170,23 @@ class OmniStreamingVideoOutputHandler:
         logger.info("Streaming video startup warmup completed in %.2f seconds", time.monotonic() - started)
 
     async def handle_session(self, websocket: WebSocket) -> None:
+        transport = WebSocketTransport(websocket)
+        if "vllm.video.timeline.v1" in getattr(websocket, "scope", {}).get("subprotocols", ()):
+            await websocket.accept(subprotocol="vllm.video.timeline.v1")
+            try:
+                start = await self._receive_start(transport)
+                if start is not None:
+                    await self._handle_timeline(websocket, start[0])
+            except WebSocketDisconnect:
+                logger.debug("Timeline video client disconnected")
+            except Exception as exc:
+                logger.warning("Timeline video session ended: %s", exc)
+                await self._send_error(transport, str(exc))
+            finally:
+                if websocket.client_state == websocket.application_state == WebSocketState.CONNECTED:
+                    with suppress(asyncio.TimeoutError, WebSocketDisconnect):
+                        await asyncio.wait_for(websocket.close(), timeout=self._stall_timeout)
+            return
         await websocket.accept()
 
         request_id: str | None = None
@@ -186,7 +207,7 @@ class OmniStreamingVideoOutputHandler:
         stop_received_at: list[float] = []
 
         try:
-            start = await self._receive_start(websocket)
+            start = await self._receive_start(transport)
             if start is None:
                 return
             request, output_format = start
@@ -199,19 +220,19 @@ class OmniStreamingVideoOutputHandler:
                     try:
                         validate_pacing()
                     except ValueError as exc:
-                        await self._send_error(websocket, str(exc))
+                        await self._send_error(transport, str(exc))
                         return
 
             request_id = f"video_stream-{uuid.uuid4().hex}"
             progress = _SessionProgress()
             await asyncio.wait_for(
                 self._send_json(
-                    websocket,
+                    transport,
                     {
                         "type": "video.start",
                         "request_id": request_id,
                         "format": output_format,
-                        "config": request.model_dump(exclude_none=True),
+                        "config": self._public_start_config(request),
                     },
                     send_lock,
                 ),
@@ -220,14 +241,14 @@ class OmniStreamingVideoOutputHandler:
             progress.touch()
 
             response_task = asyncio.create_task(
-                self._control_response_loop(websocket, response_queue, send_lock, stop_event, request_id, idle_timeout)
+                self._control_response_loop(transport, response_queue, send_lock, stop_event, request_id, idle_timeout)
             )
             interaction_delivery_task = asyncio.create_task(
                 self._interaction_delivery_loop(
                     interaction_queue,
                     response_queue=response_queue,
                     stop_event=stop_event,
-                    websocket=websocket,
+                    websocket=transport,
                     request_id=request_id,
                     send_lock=send_lock,
                     progress=progress,
@@ -237,7 +258,7 @@ class OmniStreamingVideoOutputHandler:
             )
             control_task = asyncio.create_task(
                 self._control_loop(
-                    websocket,
+                    transport,
                     request_id,
                     stop_event,
                     send_lock,
@@ -249,7 +270,9 @@ class OmniStreamingVideoOutputHandler:
                     response_queue=response_queue,
                 )
             )
-            async for chunk, metadata in self._stream_video_bytes(request, request_id, output_format, progress):
+            async for chunk, metadata in self._stream_video_bytes(
+                request, request_id, output_format, progress, stop_event=stop_event
+            ):
                 if stop_event.is_set():
                     stopped = True
                     break
@@ -257,8 +280,8 @@ class OmniStreamingVideoOutputHandler:
                 async def send_chunk() -> None:
                     async with send_lock:
                         metadata["transport_chunk_index"] = chunks_sent
-                        await websocket.send_json(metadata)
-                        await websocket.send_bytes(chunk)
+                        await transport.send_json(metadata)
+                        await transport.send_bytes(chunk)
 
                 await asyncio.wait_for(send_chunk(), timeout=idle_timeout)
                 chunks_sent += 1
@@ -289,7 +312,7 @@ class OmniStreamingVideoOutputHandler:
             generation_done = True
             await asyncio.wait_for(
                 self._send_json(
-                    websocket,
+                    transport,
                     {
                         "type": "session.done",
                         "request_id": request_id,
@@ -308,7 +331,7 @@ class OmniStreamingVideoOutputHandler:
                 try:
                     await asyncio.wait_for(
                         self._send_json(
-                            websocket,
+                            transport,
                             {
                                 "type": "session.done",
                                 "request_id": request_id,
@@ -328,7 +351,7 @@ class OmniStreamingVideoOutputHandler:
                     logger.debug("Failed to send stopped session.done", exc_info=True)
                 return
             logger.exception("Streaming video output session error: %s", e)
-            await self._send_error(websocket, str(e))
+            await self._send_error(transport, str(e))
         finally:
             # ASGI disconnect cancellation can arrive after session.done, while
             # we await a child. Finish reaping every task and aborting unfinished
@@ -353,10 +376,96 @@ class OmniStreamingVideoOutputHandler:
                 if request_id is not None and not generation_done:
                     await self._abort_request(request_id)
 
-    async def _receive_start(self, websocket: WebSocket) -> tuple[VideoGenerationRequest, StreamingVideoFormat] | None:
+    async def _handle_timeline(self, websocket: WebSocket, request: VideoGenerationRequest) -> None:
+        from vllm_omni.diffusion.models.hy_nomas.processing_hy_nomas import normalize_request
+        from vllm_omni.entrypoints.openai.video.generation.timeline import (
+            TimelineSession,
+            timeline_stage,
+        )
+        from vllm_omni.experimental.ar_diffusion.consumer import ARDiffusionOmniTickConsumer
+        from vllm_omni.experimental.ar_diffusion.session import ARDiffusionSession, ARDiffusionWorkerLifecycle
+
+        if request.streaming_buffer_seconds is not None:
+            raise ValueError("Timeline sessions are paced by session.next and do not accept playback pacing.")
+        stages = list(self._stage_configs or self._engine_client.stage_configs)
+        stage_id, ar = timeline_stage(stages)
+        if "|||" in request.prompt:
+            raise ValueError("Each timeline segment accepts one Hy-Nomas prompt.")
+        prompt, params, vp = await self._build_prompt_and_sampling_params(request)
+        if params.extra_args.keys() & {"session_id", "reset", "close_session", "ar_diffusion_tick"}:
+            raise ValueError("Timeline lifecycle fields are owned by the WebSocket session.")
+        if "video_codec_options" in params.extra_args:
+            raise ValueError("Timeline sessions require the fixed H.264 codec profile.")
+        codec_options = {"preset": "ultrafast", "tune": "zerolatency"}
+        if vp.num_frames is None and params.num_frames in (None, 1) and "duration" not in params.extra_args:
+            params.num_frames = 4 * (ar.chunk_latent_frames - 1) + 1
+        normalized = normalize_request(prompt, params)
+        params.seed = normalized.seed
+        if normalized.width > ar.width or normalized.height > ar.height:
+            raise ValueError("Timeline resolution exceeds the deployed ar_width/ar_height.")
+        if (normalized.num_frames - 1) // 4 + 1 > ar.max_chunk_latent_frames:
+            raise ValueError("Each timeline segment must fit one Hy-Nomas tick.")
+        fps = vp.fps or params.resolved_frame_rate or 24
+        if fps != 24:
+            raise ValueError("Hy-Nomas timeline sessions require 24 fps.")
+        consumer = ARDiffusionOmniTickConsumer(
+            self._engine_client,
+            prompt_provider=lambda tick: prompt,
+            sampling_params_list=build_stage_sampling_params_list(
+                stages,
+                get_default_sampling_params_list(self._engine_client),
+                diffusion_params=params,
+                replace_diffusion_params=True,
+            ),
+            diffusion_stage_id=stage_id,
+            output_modalities=["video"],
+        )
+        session = ARDiffusionSession(
+            f"video_timeline-{uuid.uuid4().hex}",
+            tick_consumer=consumer,
+            lifecycle=ARDiffusionWorkerLifecycle(
+                self._engine_client, stage_ids=[stage_id], timeout=self._stall_timeout
+            ),
+            max_pending_events=1,
+        )
+
+        def encode_segment(result: OmniRequestOutput) -> tuple[int, int, bytes]:
+            videos = self._extract_video_outputs(result)
+            if len(videos) != 1:
+                raise ValueError("A Hy-Nomas timeline tick must return one video.")
+            start = self._extract_stream_metadata(result).get("frame_start")
+            if type(start) is not int or start < 0:
+                raise ValueError("Missing stable frame_start from the Hy-Nomas worker.")
+            frames = self._num_video_frames(videos[0])
+            encoder = create_streaming_video_encoder(output_format="m4s", fps=fps, video_codec_options=codec_options)
+            try:
+                media = encoder.encode(videos[0])
+            finally:
+                trailer = encoder.close()
+            data = media + trailer
+            if bool(data) != bool(frames):
+                raise ValueError("Timeline encoder produced an incomplete segment.")
+            return start, frames, data
+
         try:
-            raw = await asyncio.wait_for(websocket.receive_text(), timeout=self._start_timeout)
-        except asyncio.TimeoutError:
+            timeline = TimelineSession(
+                websocket,
+                session,
+                encode_segment,
+                max_command_size=_MAX_CONTROL_MESSAGE_SIZE,
+                timeout=self._stall_timeout,
+            )
+            await timeline.run(request.model_dump(exclude_none=True))
+        finally:
+            with anyio.CancelScope(shield=True):
+                await session.close()
+        await timeline.send("session.done", chunks=session.chunk_index, num_frames=timeline.frame_end, stopped=True)
+
+    async def _receive_start(
+        self, websocket: WebSocketTransport
+    ) -> tuple[VideoGenerationRequest, StreamingVideoFormat] | None:
+        raw = await receive_text_with_timeout(websocket, self._start_timeout)
+        if raw is None:
             await self._send_error(websocket, "Timeout waiting for session.start")
             return None
 
@@ -387,7 +496,8 @@ class OmniStreamingVideoOutputHandler:
         request_data = self._coerce_request_data(msg)
         try:
             request = VideoGenerationRequest(**request_data)
-        except ValidationError as e:
+            self._validate_local_media(request.extra_params)
+        except ValueError as e:
             await self._send_error(websocket, f"Invalid session.start: {e}")
             return None
 
@@ -400,6 +510,45 @@ class OmniStreamingVideoOutputHandler:
             return None
 
         return request, output_format
+
+    @staticmethod
+    def _public_start_config(request: VideoGenerationRequest) -> dict[str, Any]:
+        config = request.model_dump(exclude_none=True)
+        extra_params = config.get("extra_params")
+        if isinstance(extra_params, dict) and "audio_base64" in extra_params:
+            extra_params = {key: value for key, value in extra_params.items() if key != "audio_base64"}
+            if extra_params:
+                config["extra_params"] = extra_params
+            else:
+                config.pop("extra_params", None)
+        return config
+
+    def _validate_local_media(self, extra_params: dict[str, Any] | None) -> None:
+        if not extra_params:
+            return
+        for field in ("image_path", "audio_path", "video_path"):
+            if value := extra_params.get(field):
+                extra_params[field] = self._resolve_local_media_path(value)
+        if references := extra_params.get("reference_image_paths"):
+            if not isinstance(references, list):
+                raise ValueError("reference_image_paths must be a list of local media paths.")
+            extra_params["reference_image_paths"] = [self._resolve_local_media_path(path) for path in references]
+
+    def _resolve_local_media_path(self, value: object) -> str:
+        root = self._local_media_root
+        if root is None:
+            raise ValueError("Server-local media requires --allowed-local-media-path.")
+        if not root.is_dir():
+            raise ValueError("--allowed-local-media-path must point to a directory.")
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("Local media paths must be non-empty strings.")
+        try:
+            path = Path(value).resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ValueError("Invalid local media path.") from exc
+        if root not in path.parents:
+            raise ValueError("Local media path is outside --allowed-local-media-path.")
+        return str(path)
 
     @staticmethod
     def _coerce_request_data(msg: dict[str, Any]) -> dict[str, Any]:
@@ -424,7 +573,7 @@ class OmniStreamingVideoOutputHandler:
 
     async def _control_response_loop(
         self,
-        websocket: WebSocket,
+        websocket: WebSocketTransport,
         response_queue: asyncio.Queue[dict[str, Any]],
         send_lock: asyncio.Lock,
         stop_event: asyncio.Event,
@@ -443,7 +592,9 @@ class OmniStreamingVideoOutputHandler:
             await self._abort_request(request_id)
 
     @staticmethod
-    async def _send_json(websocket: WebSocket, payload: dict[str, Any], send_lock: asyncio.Lock | None) -> None:
+    async def _send_json(
+        websocket: WebSocketTransport, payload: dict[str, Any], send_lock: asyncio.Lock | None
+    ) -> None:
         if send_lock is None:
             await websocket.send_json(payload)
         else:
@@ -452,7 +603,7 @@ class OmniStreamingVideoOutputHandler:
 
     async def _control_loop(
         self,
-        websocket: WebSocket,
+        websocket: WebSocketTransport,
         request_id: str,
         stop_event: asyncio.Event,
         send_lock: asyncio.Lock,
@@ -479,16 +630,14 @@ class OmniStreamingVideoOutputHandler:
 
                 poll_timeout = min(_CONTROL_POLL_INTERVAL, self._stall_timeout)
                 try:
-                    raw = await asyncio.wait_for(
-                        websocket.receive_text(),
-                        timeout=poll_timeout,
-                    )
-                except asyncio.TimeoutError:
-                    continue
+                    raw = await receive_text_with_timeout(websocket, poll_timeout)
                 except WebSocketDisconnect:
                     stop_event.set()
                     await self._abort_request(request_id)
                     return
+
+                if raw is None:
+                    continue
 
                 if len(raw) > _MAX_CONTROL_MESSAGE_SIZE:
                     await self._send_error(
@@ -584,7 +733,7 @@ class OmniStreamingVideoOutputHandler:
         self,
         interaction_queue: asyncio.Queue[OmniInteractionPrompt],
         *,
-        websocket: WebSocket,
+        websocket: WebSocketTransport,
         response_queue: asyncio.Queue[dict[str, Any]],
         stop_event: asyncio.Event,
         request_id: str,
@@ -690,7 +839,7 @@ class OmniStreamingVideoOutputHandler:
 
     async def _handle_interaction(
         self,
-        websocket: WebSocket,
+        websocket: WebSocketTransport,
         msg: dict[str, Any],
         *,
         request_id: str,
@@ -905,9 +1054,27 @@ class OmniStreamingVideoOutputHandler:
         request_id: str,
         output_format: StreamingVideoFormat,
         progress: _SessionProgress,
+        *,
+        stop_event: asyncio.Event | None = None,
     ) -> AsyncGenerator[tuple[bytes, dict[str, Any]], None]:
         """Yield encoded video bytes from diffusion streaming outputs."""
-        prompt, gen_params, vp = await self._build_prompt_and_sampling_params(request)
+        if stop_event is None:
+            prompt, gen_params, vp = await self._build_prompt_and_sampling_params(request)
+        else:
+            if stop_event.is_set():
+                return
+            prep_task = asyncio.create_task(self._build_prompt_and_sampling_params(request))
+            stop_task = asyncio.create_task(stop_event.wait())
+            try:
+                done, _ = await asyncio.wait({prep_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+                if stop_event.is_set() or stop_task in done:
+                    return
+                prompt, gen_params, vp = await prep_task
+            finally:
+                for task in (prep_task, stop_task):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(prep_task, stop_task, return_exceptions=True)
         video_codec_options = {"preset": "ultrafast", "threads": "0", "tune": "zerolatency"}
         if isinstance(request.extra_params, dict) and "video_codec_options" in request.extra_params:
             video_codec_options = request.extra_params["video_codec_options"]
@@ -1096,6 +1263,7 @@ class OmniStreamingVideoOutputHandler:
         if not lora_requests:
             return
 
+        assert lora_scales is not None
         gen_params.lora_request = lora_requests
         gen_params.lora_scale = lora_scales
 
@@ -1269,7 +1437,7 @@ class OmniStreamingVideoOutputHandler:
 
     @staticmethod
     async def _send_error(
-        websocket: WebSocket,
+        websocket: WebSocketTransport,
         message: str,
         code: int | str | None = None,
         *,

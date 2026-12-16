@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import tempfile
 from dataclasses import dataclass, field
@@ -28,12 +27,9 @@ from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import (
     GenerateSampleResult,
     PreparedReferenceAudio,
     PreparedSample,
-    write_failed_sample_diagnostics,
-    write_sample_result,
 )
+from vllm_omni.benchmarks.duplex.omni_duplex_eval_serving import publish_duplex_results
 from vllm_omni.benchmarks.duplex_session_inputs import TURN_DETECTION_NONE
-from vllm_omni.benchmarks.duplex_session_metrics import build_duplex_metrics_report
-from vllm_omni.experimental.fullduplex.client import PCM16_BYTES_PER_SAMPLE, PCM16_SAMPLE_RATE
 
 logger = logging.getLogger(__name__)
 
@@ -72,8 +68,6 @@ def _runner_sample(source: FullDuplexBenchSample, audio: FullDuplexBenchInput) -
 def get_full_duplex_bench_samples(args: argparse.Namespace) -> list[SampleRequest]:
     requested_sessions = args.num_prompts
     sessions_per_source = 2 if args.fdb_version == "1.5" else 1
-    if requested_sessions and requested_sessions % sessions_per_source:
-        raise ValueError("Full-Duplex-Bench v1.5 --num-prompts must be even so input/clean_input pairs stay complete")
     sources = discover_full_duplex_bench(
         args.dataset_path,
         version=args.fdb_version,
@@ -122,6 +116,8 @@ def get_full_duplex_bench_samples(args: argparse.Namespace) -> list[SampleReques
 
 
 def prepare_full_duplex_bench_sample(request: FullDuplexBenchSampleRequest) -> PreparedSample:
+    from vllm_omni.clients.duplex import PCM16_BYTES_PER_SAMPLE, PCM16_SAMPLE_RATE
+
     if request.input_audio is None:
         raise ValueError("Full-Duplex-Bench request has no input audio")
     pcm = read_audio_pcm16(request.input_audio)
@@ -167,41 +163,16 @@ def finalize_full_duplex_bench(
     ]
     if not rows:
         return None
-    request_metrics: list[dict[str, object]] = []
-    session_metrics: list[dict[str, object]] = []
-    errors: list[str] = []
-    published = 0
-    failed_diagnostics = 0
-    for sample, output in rows:
-        result = getattr(output, "duplex_eval_result", None)
-        if not isinstance(result, GenerateSampleResult):
-            continue
-        if not output.success:
-            try:
-                write_failed_sample_diagnostics(result)
-                failed_diagnostics += 1
-            except OSError as exc:
-                errors.append(f"Cannot publish failed-session diagnostics for {result.output}: {exc}")
-            continue
-        request_metrics.extend(result.request_metrics)
-        session_metrics.append(result.session_metrics)
-        try:
-            write_sample_result(result)
-            published += 1
-        except OSError as exc:
-            errors.append(f"Cannot publish {result.output}: {exc}")
-    root = rows[0][0].response_root
-    report = build_duplex_metrics_report(request_metrics=request_metrics, session_metrics=session_metrics)
-    try:
-        (root / "duplex_metrics.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-    except OSError as exc:
-        errors.append(f"Cannot publish duplex metrics: {exc}")
+    summary, _ = publish_duplex_results(rows[0][0].response_root, [output for _, output in rows])
+    if summary["published_with_unfinished_responses"]:
+        logger.warning(
+            "Published Full-Duplex-Bench sessions with unfinished responses: %d/%d",
+            summary["published_with_unfinished_responses"],
+            summary["published"],
+        )
     return {
+        **summary,
         "version": rows[0][0].version,
-        "response_root": str(root),
         "source_samples": len({sample.source_id for sample, _ in rows}),
         "sessions": len(rows),
-        "published": published,
-        "failed_diagnostics": failed_diagnostics,
-        "artifact_errors": errors,
     }

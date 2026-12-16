@@ -193,7 +193,8 @@ async def test_native_replay_maps_metrics_and_publishes_artifacts(tmp_path: Path
     )
     adapter.attach_full_duplex_bench(sample, request)
 
-    async def generate_sample(dataset_sample, *, prepared, **_kwargs):
+    async def generate_sample(dataset_sample, *, prepared, defer_artifacts, **_kwargs):
+        assert defer_artifacts is True
         assert prepared.frames == ()
         return runner.GenerateSampleResult(
             output=sample.response_root / dataset_sample.split / f"{dataset_sample.id}.json",
@@ -206,6 +207,15 @@ async def test_native_replay_maps_metrics_and_publishes_artifacts(tmp_path: Path
         )
 
     monkeypatch.setattr(runner, "generate_sample", generate_sample)
+    # The readiness probe and warmups reuse sample 0 without a measured request ID.
+    request.request_id = None
+    for _ in range(2):
+        probe = await patch._async_request_duplex_eval(request, pbar=None)
+        assert probe.success
+        assert getattr(probe, "duplex_eval_result", None) is None
+    assert not list(sample.response_root.iterdir())
+
+    request.request_id = sample.request_id
     output = await patch._async_request_duplex_eval(request, pbar=None)
     assert output.success
     assert output.ttft == pytest.approx(0.125)
@@ -216,8 +226,23 @@ async def test_native_replay_maps_metrics_and_publishes_artifacts(tmp_path: Path
     assert result.metadata["source_id"] == "talking_to_other/1"
     assert result.metadata["variant"] == "input"
 
+    assert not result.output.exists()
     summary = adapter.finalize_full_duplex_bench([sample], [output])
     assert summary is not None
     assert summary["published"] == summary["sessions"] == 1
+    assert summary["failed_without_result"] == 0
     assert result.output.is_file()
     assert (sample.response_root / "duplex_metrics.json").is_file()
+
+
+def test_failed_session_without_result_is_counted(tmp_path: Path):
+    _v15_sample(tmp_path / "dataset", "user_interruption", "1")
+    args = _args(tmp_path, "--fdb-subsets", "user_interruption")
+    preprocess_serve_args(args)
+    samples = patch.get_samples(args, None)
+    outputs = [patch.MixRequestFuncOutput(success=False, error="connection failed") for _ in samples]
+    summary = adapter.finalize_full_duplex_bench(samples, outputs)
+    assert summary is not None
+    assert summary["failed_without_result"] == summary["sessions"] == 2
+    assert summary["published"] == summary["failed_diagnostics"] == 0
+    assert not summary["artifact_errors"]
