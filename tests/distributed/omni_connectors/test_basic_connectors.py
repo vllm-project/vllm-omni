@@ -311,6 +311,7 @@ def test_mooncake_put_blocks_xpu_to_cpu_copy_before_publishing_slot(monkeypatch:
 
     copy_entered = threading.Event()
     release_copy = threading.Event()
+    hold_copy = True
     recorded_non_blocking: list[bool] = []
 
     class _FakeDstTensor:
@@ -321,7 +322,7 @@ def test_mooncake_put_blocks_xpu_to_cpu_copy_before_publishing_slot(monkeypatch:
             del src
             recorded_non_blocking.append(non_blocking)
             copy_entered.set()
-            if not non_blocking:
+            if hold_copy and not non_blocking:
                 assert release_copy.wait(timeout=5.0)
             return self
 
@@ -335,13 +336,17 @@ def test_mooncake_put_blocks_xpu_to_cpu_copy_before_publishing_slot(monkeypatch:
             return self._fake_tensor
 
     class _FakeSrcView:
-        device = torch.device("xpu", 0)
         is_cuda = False
+
+        def __init__(self, device: torch.device):
+            self.device = device
 
         def flatten(self):
             return self
 
-    class _FakeXpuTensor(torch.Tensor):
+    class _FakeDeviceTensor(torch.Tensor):
+        _fake_device = torch.device("xpu", 0)
+
         @property
         def nbytes(self):
             return 16
@@ -351,7 +356,10 @@ def test_mooncake_put_blocks_xpu_to_cpu_copy_before_publishing_slot(monkeypatch:
 
         def view(self, dtype):
             del dtype
-            return _FakeSrcView()
+            return _FakeSrcView(self._fake_device)
+
+    class _FakeOtherDeviceTensor(_FakeDeviceTensor):
+        _fake_device = torch.device("privateuseone", 0)
 
     monkeypatch.setattr(mooncake_module, "ManagedBuffer", _FakeHolder)
 
@@ -361,14 +369,14 @@ def test_mooncake_put_blocks_xpu_to_cpu_copy_before_publishing_slot(monkeypatch:
     connector.host = "127.0.0.1"
     connector.zmq_port = 50051
     connector.base_ptr = 1000
-    connector.pool = torch.empty(4096, dtype=torch.uint8, device="cpu")
-    connector.allocator = mooncake_module.BufferAllocator(4096, alignment=4096)
+    connector.pool = torch.empty(8192, dtype=torch.uint8, device="cpu")
+    connector.allocator = mooncake_module.BufferAllocator(8192, alignment=4096)
     connector._put_lock = threading.Lock()
     connector._local_buffers_lock = threading.Lock()
     connector._local_buffers = {}
     connector._metrics = {"puts": 0, "bytes_transferred": 0, "errors": 0}
     try:
-        src = torch.Tensor._make_subclass(_FakeXpuTensor, torch.empty(4, dtype=torch.float32))
+        src = torch.Tensor._make_subclass(_FakeDeviceTensor, torch.empty(4, dtype=torch.float32))
         put_result: list[tuple] = []
         worker = threading.Thread(target=lambda: put_result.append(connector.put("s0", "s1", "req", src)))
         worker.start()
@@ -384,6 +392,12 @@ def test_mooncake_put_blocks_xpu_to_cpu_copy_before_publishing_slot(monkeypatch:
         assert len(put_result) == 1 and put_result[0][0] is True
         with connector._local_buffers_lock:
             assert "req@s0_s1" in connector._local_buffers
+
+        hold_copy = False
+        other_src = torch.Tensor._make_subclass(_FakeOtherDeviceTensor, torch.empty(4, dtype=torch.float32))
+        ok, _, _ = connector.put("s0", "s1", "req_other", other_src)
+        assert ok is True
+        assert recorded_non_blocking == [False, True]
     finally:
         connector._closed = True
 

@@ -208,6 +208,7 @@ tests/diffusion/test_wan_device_reduction.py
 tests/diffusion/test_worker_wrapper_base.py
 tests/diffusion/test_xpu_graph.py
 tests/distributed/omni_connectors/test_bagel_shared_memory_connector.py
+tests/distributed/omni_connectors/test_basic_connectors.py
 tests/distributed/omni_connectors/test_nixl_connector_native.py
 tests/distributed/weight_sharing/test_consumer_runner.py
 tests/distributed/weight_sharing/test_provider_runner.py
