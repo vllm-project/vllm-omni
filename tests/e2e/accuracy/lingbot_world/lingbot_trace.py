@@ -16,10 +16,21 @@ Environment
                latent frames, so pipeline warmups are skipped entirely.
                ``LB_CHUNKS=2`` replays the first six latent frames of a 120
                frame capture (the saved arrays are sliced down).
+``LB_EXPECT_SP``  expected sequence-parallel world size of the traced run (for
+               example ``4`` for the SP4 capture, ``1`` for the SP1 replay). The
+               armed run fails unless ``torch.distributed.get_world_size()``
+               reports exactly this; an uninitialized group counts as one rank
+               and is therefore accepted only when ``1`` is expected. Unset =>
+               the world size is recorded but not gated, and an NPU run still
+               requires a process group.
 
 All tracing is inert until a matching initial draw arms the module, and the
 per-step window is open only between ``begin()`` and ``finish()`` -- the clean
 x0 KV commit therefore records nothing.
+
+The per-rank hash record holds normalized digests (canonical shape, contiguous
+float32 CPU bytes) so the same draw hashes identically on every rank and at
+every sequence-parallel degree. It carries no prompt, path or host data.
 """
 
 from __future__ import annotations
@@ -47,6 +58,20 @@ def _env_dir(name: str) -> Path | None:
     return Path(value) if value else None
 
 
+def _env_size(name: str) -> int | None:
+    """Positive integer environment setting, or None when unset/empty."""
+    value = os.environ.get(name)
+    if not value:
+        return None
+    try:
+        size = int(value)
+    except ValueError:
+        raise RuntimeError(f"lingbot_trace: {name} must be a positive integer, got {value!r}") from None
+    if size < 1:
+        raise RuntimeError(f"lingbot_trace: {name} must be a positive integer, got {value!r}")
+    return size
+
+
 class _Trace:
     """Process-local trace state. One instance, module functions delegate to it."""
 
@@ -54,8 +79,10 @@ class _Trace:
         self.out = _env_dir("LB_TRACE")
         self.replay = _env_dir("LB_REPLAY")
         self.chunks = int(os.environ.get("LB_CHUNKS", "40"))
+        self.expect_sp = _env_size("LB_EXPECT_SP")
         self.enabled = self.out is not None
         self.rank = 0
+        self.world_size = 1  # actual traced world size, resolved per armed run
         self.armed = False  # a matching (non-warmup) initial draw was seen
         self.active = False  # inside one begin()/finish() window
         self.chunk = 0
@@ -91,8 +118,8 @@ class _Trace:
 
     @staticmethod
     def _sha256(x: torch.Tensor) -> str:
-        """Hash the tensor as it is actually used, via a contiguous CPU copy."""
-        array = np.ascontiguousarray(x.detach().to("cpu").numpy())
+        """Use the same contiguous FP32 byte digest as the original SP4 capture."""
+        array = np.ascontiguousarray(_Trace._canonical(x).detach().to("cpu", torch.float32).numpy())
         return hashlib.sha256(array.tobytes()).hexdigest()
 
     def _load(self, name: str, like: torch.Tensor) -> torch.Tensor:
@@ -106,7 +133,14 @@ class _Trace:
             saved = np.load(self.replay / name, allow_pickle=False)
         target = self._canonical(like)
         frames = int(target.shape[1])
-        if saved.ndim != 4 or saved.shape[1] < frames:
+        if (
+            saved.dtype != np.float32
+            or saved.ndim != 4
+            or saved.shape[1] < frames
+            or saved.shape[0] != target.shape[0]
+            or saved.shape[2:] != tuple(target.shape[2:])
+            or (saved.shape[1] != frames and not (name == "initial.npy" and self.chunks == 2))
+        ):
             raise RuntimeError(f"lingbot_trace: {name} has shape {saved.shape}, need [16,>={frames},H,W].")
         sliced = np.ascontiguousarray(saved[:, :frames])
         loaded = torch.from_numpy(sliced).to(device=like.device, dtype=like.dtype)
@@ -138,6 +172,7 @@ class _Trace:
             return
         payload: dict[str, Any] = {
             "rank": self.rank,
+            "world_size": self.world_size,
             "mode": "replay" if self.replay is not None else "capture",
             "chunks": self.chunks,
             "initial": self.initial_hash,
@@ -145,6 +180,28 @@ class _Trace:
         }
         self._path(f"rank{self.rank}.json").write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
         self.hashes_written = True
+
+    def _resolve_topology(self, x: torch.Tensor) -> None:
+        """Bind rank and world size for the run this draw arms.
+
+        Every traced accelerator run must report its world size through the
+        process group. Distributed workers can import this module before group
+        initialization, and a genuine single-rank run never builds one, so a
+        missing group counts as one rank -- accepted on an accelerator only when
+        a single rank is what ``LB_EXPECT_SP`` asked for.
+        """
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            self.rank = torch.distributed.get_rank()
+            self.world_size = torch.distributed.get_world_size()
+        else:
+            if x.device.type == "npu" and self.expect_sp != 1:
+                raise RuntimeError(
+                    f"The Ascend trace requires a process group to report its world size "
+                    f"(LB_EXPECT_SP={self.expect_sp})"
+                )
+            self.rank, self.world_size = 0, 1
+        if self.expect_sp is not None and self.world_size != self.expect_sp:
+            raise RuntimeError(f"lingbot_trace: traced world size {self.world_size}, expected {self.expect_sp}")
 
     # ── noise ────────────────────────────────────────────────────────────
 
@@ -157,11 +214,7 @@ class _Trace:
             self.armed = False
             self.active = False
             return x
-        # Distributed workers can import this module before group initialization.
-        if torch.distributed.is_available() and torch.distributed.is_initialized():
-            self.rank = torch.distributed.get_rank()
-        elif x.device.type == "npu":
-            raise RuntimeError("The four-rank Ascend trace requires a process group")
+        self._resolve_topology(x)
         self.armed = True
         self.active = False
         self.renoise_index = 0

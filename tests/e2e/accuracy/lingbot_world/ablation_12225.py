@@ -1,21 +1,38 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Temporary #12225 diagnostic: capture one instrumented boardwalk session.
+"""Temporary #12225 diagnostic: capture one SP4 session, then replay it at SP1.
 
 The arm is built from the exact PR #12116 HEAD source, fetched once into a
 temporary checkout: `post` is that source unchanged, `pre` is the inverse of
-#10621 applied to it. The selected mode runs the unchanged capture entrypoint
-inside its own hash-checked copy of that checkout, so this working tree and
-every product file stay untouched. `install_trace.install` additionally wraps
-the denoising loop inside that copy, dumping per-chunk tensors into a trace
-directory kept beside the generation output. Captures one boardwalk-42 video
-plus that trace: no score gate is applied here. Remove this helper with the
-diagnostic PR.
+#10621 applied to it. One invocation runs that single arm twice, from two
+separate fresh copies of the same checkout, inside the same job and the same
+four-card allocation:
+
+  1. `sp4` -- the fetched `a2_sp4` profile. Generation output `post/` (the mode
+     directory) and trace `trace/`, both exactly as this helper always wrote
+     them. Rank 0 records the session's noise draws.
+  2. `sp1` -- a derived explicit `a2_sp1` profile on one card, replaying that
+     recorded noise. Generation output `sp1/` and trace `trace_sp1/`.
+
+Each stage runs the unchanged capture entrypoint inside its own hash-checked
+copy of that checkout, so this working tree and every product file stay
+untouched. `install_trace.install` wraps the denoising loop inside that copy,
+dumping per-chunk tensors into the stage's trace directory;
+`sp1_stage.install_staging` additionally stages the SP1 copy. Both stages keep
+all four cards visible: only the deploy profile narrows the engine to one rank,
+so the hardware contract, the allocation and the cleanup gate are unchanged.
+
+Captures one boardwalk-42 video per stage plus both traces: no score gate is
+applied here. The run fails unless both generations are complete and clean, the
+expected trace file sets are exact, the allocation is identical across stages,
+and all five rank manifests (four SP4 ranks and the single SP1 rank) agree on
+every normalized noise hash. Remove this helper with the diagnostic PR.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -29,20 +46,33 @@ ROOT = Path(__file__).resolve().parents[4]
 DELTAS = Path(__file__).with_name("ablation_12225_deltas")
 PROFILE = "tests/e2e/accuracy/lingbot_world/configs/npu.json"
 LINGBOT_PROFILE = "a2_sp4"
+LINGBOT_PROFILE_SP1 = "a2_sp1"
+# The derived profile is written beside the fetched deploy config, inside the
+# copy's own package: `resolve_deploy_yaml` flags a LingBot deploy file from
+# outside that directory as an explicit topology declaration, which would
+# change how the profile is resolved.
+DEPLOY_DIR = "vllm_omni/deploy"
+SP1_DEPLOY_NAME = "lingbot_world_v2_stepwise_a2_sp1_12225.yaml"
+# The only three settings `a2_sp1` changes, and the `a2_sp4` values it requires.
+SP4_TOPOLOGY = {"devices": "0,1,2,3", "sequence_parallel_size": 4, "ulysses_degree": 4}
+SP1_TOPOLOGY = {"devices": "0", "sequence_parallel_size": 1, "ulysses_degree": 1}
 MODES = ("post", "pre")
+STAGES = ("sp4", "sp1")
 # PR #12116 HEAD; `post` is this source unchanged, `pre` is the #10621 inverse.
 SOURCE_URL = "https://github.com/vllm-project/vllm-omni.git"
 SOURCE_REVISION = "7177262ad8d75b5d793c2492bd2f0c370285f708"
 TEMPLATE_CASE = "boardwalk-42"
 EXPECTED_FRAMES = 477
-# The one session the instrumentation traces: 40 chunks of 4 denoising steps,
-# one clean latent per chunk, one dump per rank, the initial latent and the
-# rollout frames. Only the chunk count is passed to the capture (LB_CHUNKS);
-# the remaining counts describe what `install_trace` is expected to write.
+# The one session each stage traces: 40 chunks of 4 denoising steps, one clean
+# latent per chunk, one dump per rank, the initial latent and the 120 inter-step
+# re-noise draws (3 latent frames per chunk). Only the chunk count is passed to
+# the capture (LB_CHUNKS); the remaining counts describe what `install_trace` is
+# expected to write.
 TRACE_CHUNKS = 40
 TRACE_STEPS = 4
 TRACE_RANKS = 4
-TRACE_ROLLOUTS = 120
+TRACE_RANKS_SP1 = 1
+TRACE_DRAWS = 120
 # The outer image tag, recorded before the capture environment is pointed at the
 # source revision under test.
 BUILD_COMMIT = os.environ.get("BUILDKITE_COMMIT")
@@ -149,34 +179,149 @@ def ablation_profile(checkout: Path) -> dict:
         raise RuntimeError(f"{PROFILE} does not define exactly one {TEMPLATE_CASE} case")
     if profile.get("num_chunks") != TRACE_CHUNKS:
         raise RuntimeError(f"{PROFILE} sets num_chunks {profile.get('num_chunks')}, expected {TRACE_CHUNKS}")
+    if profile.get("lingbot_profile") != LINGBOT_PROFILE:
+        raise RuntimeError(f"{PROFILE} selects {profile.get('lingbot_profile')}, expected {LINGBOT_PROFILE}")
+    if Path(profile.get("deploy_config", "")).parent.as_posix() != DEPLOY_DIR:
+        raise RuntimeError(f"{PROFILE} deploy config {profile.get('deploy_config')} is not under {DEPLOY_DIR}")
     return {**profile, "lingbot_profile": LINGBOT_PROFILE, "cases": [templates[0]]}
 
 
-def trace_dir(output: Path) -> Path:
-    """Absolute trace root, a sibling of every per-mode generation directory.
+def sp1_profile(profile: dict) -> dict:
+    """The same traced session, served by the derived single-rank profile.
 
-    Keeping it outside `output/<mode>` leaves the capture's own output tree, and
-    the contract `generation.json` attests, exactly as the unmodified entrypoint
-    writes it.
+    Only the profile name and the deploy config it is looked up in change: the
+    workload, the case, and `cards`/`dies` are those of the SP4 profile, so the
+    capture still demands and attests the full four-card allocation.
     """
-    return output.resolve() / "trace"
+    derived = copy.deepcopy(profile)
+    derived["lingbot_profile"] = LINGBOT_PROFILE_SP1
+    derived["deploy_config"] = f"{DEPLOY_DIR}/{SP1_DEPLOY_NAME}"
+    if derived == profile:
+        raise RuntimeError("The SP1 profile is indistinguishable from the SP4 profile")
+    return derived
 
 
-def expected_trace_files() -> list[str]:
-    """Every file one traced session must leave in the trace root."""
+def _load_yaml(path: Path) -> dict:
+    """Read a deploy YAML exactly as the product does, as plain containers."""
+    from omegaconf import OmegaConf
+
+    document = OmegaConf.to_container(OmegaConf.load(path), resolve=False)
+    if not isinstance(document, dict):
+        raise RuntimeError(f"{path} is not a YAML mapping")
+    return document
+
+
+def changed_paths(before: object, after: object, prefix: tuple = ()) -> set[tuple]:
+    """Every path at which two plain container trees differ."""
+    if isinstance(before, dict) and isinstance(after, dict):
+        paths: set[tuple] = set()
+        for key in set(before) | set(after):
+            if key not in before or key not in after:
+                paths.add(prefix + (key,))
+            else:
+                paths |= changed_paths(before[key], after[key], prefix + (key,))
+        return paths
+    if isinstance(before, list) and isinstance(after, list):
+        if len(before) != len(after):
+            return {prefix}
+        paths = set()
+        for index, (left, right) in enumerate(zip(before, after)):
+            paths |= changed_paths(left, right, prefix + (index,))
+        return paths
+    return set() if before == after else {prefix}
+
+
+def derive_sp1_deploy(source: Path, relative: str) -> str:
+    """Add an explicit `a2_sp1` profile to a temporary copy of the deploy config.
+
+    `a2_sp1` is a deep copy of the fetched `a2_sp4` profile with exactly three
+    settings changed -- the stage's visible `devices`, `sequence_parallel_size`
+    and `ulysses_degree` -- which is asserted, not assumed. Both profiles are
+    saved in the written file, and the fetched config and every other profile in
+    it are left byte-identical in meaning (any YAML anchors are expanded, which
+    the reload check verifies). Returns the new config's path relative to
+    `source`.
+    """
+    original = source / relative
+    if not original.is_file():
+        raise RuntimeError(f"{relative} is missing from {source}")
+    document = _load_yaml(original)
+    platform = ((document.get("platforms") or {}).get("npu")) or {}
+    profiles = platform.get("lingbot_profiles")
+    if not isinstance(profiles, dict) or LINGBOT_PROFILE not in profiles:
+        raise RuntimeError(f"{relative} defines no npu profile {LINGBOT_PROFILE}")
+    if LINGBOT_PROFILE_SP1 in profiles:
+        raise RuntimeError(f"{relative} already defines {LINGBOT_PROFILE_SP1}")
+    sp4 = profiles[LINGBOT_PROFILE]
+    stages = sp4.get("stages") if isinstance(sp4, dict) else None
+    if not isinstance(stages, list) or len(stages) != 1 or not isinstance(stages[0], dict):
+        raise RuntimeError(f"{LINGBOT_PROFILE} must define exactly one stage")
+    parallel = stages[0].get("parallel_config")
+    if not isinstance(parallel, dict):
+        raise RuntimeError(f"{LINGBOT_PROFILE} stage has no parallel_config")
+    observed = {
+        "devices": stages[0].get("devices"),
+        **{name: parallel.get(name) for name in ("sequence_parallel_size", "ulysses_degree")},
+    }
+    if observed != SP4_TOPOLOGY:
+        raise RuntimeError(f"{LINGBOT_PROFILE} topology is {observed}, expected {SP4_TOPOLOGY}")
+    derived = copy.deepcopy(sp4)
+    derived["stages"][0]["devices"] = SP1_TOPOLOGY["devices"]
+    for name in ("sequence_parallel_size", "ulysses_degree"):
+        derived["stages"][0]["parallel_config"][name] = SP1_TOPOLOGY[name]
+    expected = {
+        ("stages", 0, "devices"),
+        ("stages", 0, "parallel_config", "sequence_parallel_size"),
+        ("stages", 0, "parallel_config", "ulysses_degree"),
+    }
+    difference = changed_paths(sp4, derived)
+    if difference != expected:
+        raise RuntimeError(f"{LINGBOT_PROFILE_SP1} changes {sorted(difference)}, expected {sorted(expected)}")
+    profiles[LINGBOT_PROFILE_SP1] = derived
+    target = source / DEPLOY_DIR / SP1_DEPLOY_NAME
+    if not target.parent.is_dir():
+        raise RuntimeError(f"{DEPLOY_DIR} is missing from {source}")
+    if target.exists():
+        raise RuntimeError(f"{target} already exists; start from a clean checkout")
+    from omegaconf import OmegaConf
+
+    target.write_text(OmegaConf.to_yaml(OmegaConf.create(document), sort_keys=False))
+    if _load_yaml(target) != document:
+        raise RuntimeError(f"{target} does not reload as the derived deploy config")
+    print(f"[sp1] derived {LINGBOT_PROFILE_SP1} from {LINGBOT_PROFILE} in {target}", flush=True)
+    return target.relative_to(source).as_posix()
+
+
+def expected_trace_files(*, ranks: int, noise: bool) -> list[str]:
+    """Every file one traced session must leave in its trace root.
+
+    `noise` selects a capture, which additionally records the pinned draws; a
+    replay reads them from the capture's root and writes none of its own.
+    """
     names = [f"c{chunk:02d}s{step}.npz" for chunk in range(TRACE_CHUNKS) for step in range(TRACE_STEPS)]
     names += [f"clean{chunk:02d}.npy" for chunk in range(TRACE_CHUNKS)]
-    names += [f"rank{rank}.json" for rank in range(TRACE_RANKS)]
-    names.append("initial.npy")
-    names += [f"r{index:03d}.npy" for index in range(TRACE_ROLLOUTS)]
+    names += [f"rank{rank}.json" for rank in range(ranks)]
+    if noise:
+        names.append("initial.npy")
+        names += [f"r{index:03d}.npy" for index in range(TRACE_DRAWS)]
     return names
 
 
-def verify_trace(trace: Path) -> dict:
-    """Check the captured trace against the expected file set."""
-    expected = expected_trace_files()
+def noise_files() -> list[str]:
+    """The pinned-noise files a replay reads, as written by the capture."""
+    return ["initial.npy", *(f"r{index:03d}.npy" for index in range(TRACE_DRAWS))]
+
+
+def missing_noise(trace: Path) -> list[str]:
+    return [name for name in noise_files() if not (trace / name).is_file()]
+
+
+def verify_trace(trace: Path, *, ranks: int, noise: bool) -> dict:
+    """Check one captured trace against its exact expected file set."""
+    expected = expected_trace_files(ranks=ranks, noise=noise)
     present: set[str] = {path.name for path in trace.iterdir() if path.is_file()} if trace.is_dir() else set()
     missing = [name for name in expected if name not in present]
+    unexpected = sorted(present.difference(expected))
     return {
         "path": trace.as_posix(),
         "expected_files": len(expected),
@@ -184,8 +329,62 @@ def verify_trace(trace: Path) -> dict:
         "missing_count": len(missing),
         # Truncated: a failed capture can miss every file.
         "missing": missing[:20],
-        "unexpected": sorted(present.difference(expected))[:20],
-        "complete": not missing,
+        "unexpected_count": len(unexpected),
+        "unexpected": unexpected[:20],
+        # A replay that still wrote noise files, or a stray rank dump, is a
+        # changed trace contract rather than a complete one.
+        "complete": not missing and not unexpected,
+    }
+
+
+def compare_hashes(sp4_trace: Path, sp1_trace: Path) -> dict:
+    """Compare the normalized noise hashes of all five traced ranks.
+
+    The four SP4 capture ranks and the single SP1 replay rank must record the
+    same initial draw and the same 120 re-noise draws; the manifests are also
+    checked for the rank, world size and mode each stage must report.
+    """
+    records = {f"sp4:rank{rank}": read_json(sp4_trace / f"rank{rank}.json") for rank in range(TRACE_RANKS)}
+    records["sp1:rank0"] = read_json(sp1_trace / "rank0.json")
+    expected_draws = [f"r{index:03d}" for index in range(TRACE_DRAWS)]
+    problems: list[str] = []
+    for label, document in records.items():
+        stage, rank = label.split(":rank")
+        if not document:
+            problems.append(f"{label}: no rank manifest")
+            continue
+        wanted = {
+            "rank": int(rank),
+            "world_size": TRACE_RANKS if stage == "sp4" else TRACE_RANKS_SP1,
+            "mode": "capture" if stage == "sp4" else "replay",
+            "chunks": TRACE_CHUNKS,
+        }
+        for name, value in wanted.items():
+            if document.get(name) != value:
+                problems.append(f"{label}: {name} is {document.get(name)!r}, expected {value!r}")
+        if sorted(document.get("renoise") or {}) != expected_draws:
+            problems.append(f"{label}: {len(document.get('renoise') or {})} re-noise draws, expected {TRACE_DRAWS}")
+    present = [label for label, document in records.items() if document]
+    mismatched: list[str] = []
+    for name in ("initial", *expected_draws):
+        values = {
+            label: records[label].get("initial")
+            if name == "initial"
+            else (records[label].get("renoise") or {}).get(name)
+            for label in present
+        }
+        distinct = set(values.values())
+        if len(distinct) != 1 or None in distinct:
+            mismatched.append(name)
+    return {
+        "ranks": sorted(records),
+        "ranks_present": sorted(present),
+        "draws": 1 + TRACE_DRAWS,
+        "mismatched_count": len(mismatched),
+        "mismatched": mismatched[:20],
+        "problem_count": len(problems),
+        "problems": problems[:20],
+        "identical": not mismatched and not problems and len(present) == len(records),
     }
 
 
@@ -228,19 +427,59 @@ def summarize(output: Path, exit_code: int, cases: list[dict]) -> dict:
     }
 
 
-def run_mode(mode: str, checkout: Path, profile: dict, args: argparse.Namespace) -> dict:
+def stage_plans(mode: str, output: Path, profiles: dict[str, dict]) -> dict[str, dict]:
+    """Per-stage output, trace root, replay source and expected topology.
+
+    The SP4 stage keeps this helper's original layout -- `<mode>/` beside
+    `trace/` -- so only the SP1 stage adds paths.
+    """
+    output = output.resolve()
+    capture_trace = output / "trace"
+    return {
+        "sp4": {
+            "stage": "sp4",
+            "profile": profiles["sp4"],
+            "output": output / mode,
+            "trace": capture_trace,
+            "replay": None,
+            "world_size": TRACE_RANKS,
+            "ranks": TRACE_RANKS,
+            "noise": True,
+        },
+        "sp1": {
+            "stage": "sp1",
+            "profile": profiles["sp1"],
+            "base_deploy": profiles["sp4"]["deploy_config"],
+            "output": output / "sp1",
+            "trace": output / "trace_sp1",
+            "replay": capture_trace,
+            "world_size": TRACE_RANKS_SP1,
+            "ranks": TRACE_RANKS_SP1,
+            "noise": False,
+        },
+    }
+
+
+def run_stage(plan: dict, mode: str, checkout: Path, args: argparse.Namespace) -> dict:
+    """Run one stage of the arm in its own fresh copy of the checkout."""
+    stage = plan["stage"]
+    label = f"{mode}/{stage}"
+    profile = plan["profile"]
     delta = read_json(DELTAS / f"{mode}.json")
     if not delta:
         raise RuntimeError(f"Missing delta for {mode}; regenerate with .lbinput/generate.py")
-    work = Path(tempfile.mkdtemp(prefix=f"lingbot-12225-{mode}-", dir=args.work_dir))
+    work = Path(tempfile.mkdtemp(prefix=f"lingbot-12225-{mode}-{stage}-", dir=args.work_dir))
     source = work / "source"
     try:
-        print(f"[{mode}] copying {checkout} -> {source}", flush=True)
+        print(f"[{label}] copying {checkout} -> {source}", flush=True)
         shutil.copytree(checkout, source, symlinks=True, ignore=_ignore)
         record: dict[str, object] = {
+            "stage": stage,
             "mode": mode,
             "source_revision": SOURCE_REVISION,
             "build_commit": BUILD_COMMIT,
+            "lingbot_profile": profile["lingbot_profile"],
+            "deploy_config": profile["deploy_config"],
             "files": apply_delta(source, delta),
         }
         # Wrap the denoising loop in the hash-checked copy only, after its
@@ -249,11 +488,18 @@ def run_mode(mode: str, checkout: Path, profile: dict, args: argparse.Namespace)
         from .install_trace import install
 
         install(source)
-        trace = trace_dir(args.output)
+        if stage == "sp1":
+            derived = derive_sp1_deploy(source, plan["base_deploy"])
+            if derived != profile["deploy_config"]:
+                raise RuntimeError(f"Derived {derived}, but the profile names {profile['deploy_config']}")
+            from .sp1_stage import install_staging
+
+            install_staging(source)
+        trace = plan["trace"]
         record["trace"] = trace.as_posix()
         profile_path = source / PROFILE
         write_json(profile_path, profile)
-        output = (args.output / mode).resolve()
+        output = plan["output"]
         command = [
             sys.executable,
             "-m",
@@ -265,8 +511,10 @@ def run_mode(mode: str, checkout: Path, profile: dict, args: argparse.Namespace)
             str(output),
         ]
         record["command"] = command
+        record["replay"] = plan["replay"].as_posix() if plan["replay"] is not None else None
+        record["expect_sp"] = plan["world_size"]
         if args.dry_run:
-            print(f"[{mode}] dry run: deltas verified, trace installed, profile written, capture skipped", flush=True)
+            print(f"[{label}] dry run: deltas verified, trace installed, profile written, capture skipped", flush=True)
             return {**record, "dry_run": True}
         paths = [str(source)]
         if inherited := os.environ.get("PYTHONPATH"):
@@ -279,19 +527,25 @@ def run_mode(mode: str, checkout: Path, profile: dict, args: argparse.Namespace)
             "BUILDKITE_COMMIT": SOURCE_REVISION,
             "LB_TRACE": str(trace),
             "LB_CHUNKS": str(TRACE_CHUNKS),
+            "LB_EXPECT_SP": str(plan["world_size"]),
         }
+        if plan["replay"] is None:
+            # A capture must draw its own noise, even if the job inherited a pin.
+            environment.pop("LB_REPLAY", None)
+        else:
+            environment["LB_REPLAY"] = str(plan["replay"])
         result = subprocess.run(command, cwd=source, env=environment, check=False)
         return {**record, **summarize(output, result.returncode, profile["cases"])}
     finally:
         if args.keep_work:
-            print(f"[{mode}] keeping {work}", flush=True)
+            print(f"[{label}] keeping {work}", flush=True)
         else:
             shutil.rmtree(work, ignore_errors=True)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True, help="Capture root; one subdirectory per mode")
+    parser.add_argument("--output", type=Path, required=True, help="Capture root; one subdirectory per stage")
     parser.add_argument("--modes", default="post", help=f"Exactly one of: {', '.join(MODES)}")
     parser.add_argument(
         "--work-dir",
@@ -311,13 +565,13 @@ def main() -> int:
     modes = [mode.strip() for mode in args.modes.split(",") if mode.strip()]
     if unknown := [mode for mode in modes if mode not in MODES]:
         parser.error(f"Unknown modes: {', '.join(unknown)}")
-    # One trace root per invocation: a second arm would overwrite the first.
+    # One pair of trace roots per invocation: a second arm would overwrite them.
     if len(modes) != 1:
-        parser.error("Exactly one mode runs per invocation; the trace root holds a single arm")
+        parser.error("Exactly one mode runs per invocation; each trace root holds a single arm")
     if args.source is not None and not args.dry_run:
         parser.error("--source is only accepted with --dry-run")
+    (mode,) = modes
     args.output.mkdir(parents=True, exist_ok=True)
-    trace_dir(args.output).mkdir(parents=True, exist_ok=True)
     if args.work_dir is None:
         args.work_dir = default_work_dir()
     args.work_dir.mkdir(parents=True, exist_ok=True)
@@ -326,27 +580,47 @@ def main() -> int:
         "source_revision": SOURCE_REVISION,
         "build_commit": BUILD_COMMIT,
         "dry_run": args.dry_run,
-        "modes": {},
+        "mode": mode,
+        "stages": {},
     }
     summary_path = args.output / "summary.json"
     write_json(summary_path, summary)
     checkout = verified_source(args.source.resolve()) if args.source else fetch_source(args.work_dir)
     profile = ablation_profile(checkout)
+    profiles = {"sp4": profile, "sp1": sp1_profile(profile)}
     summary["cases"] = [case["id"] for case in profile["cases"]]
-    # Saved so the uploaded captures can be scored later with the same profile
-    # content that `generation.json` records in its contract.
-    write_json(args.output / "npu.json", profile)
-    arms: dict[str, dict] = {}
-    summary["modes"] = arms
+    summary["lingbot_profiles"] = {name: profiles[name]["lingbot_profile"] for name in STAGES}
+    # Both profiles are saved so the uploaded captures can be scored later with
+    # the same profile content each `generation.json` records in its contract.
+    write_json(args.output / "npu.json", profiles["sp4"])
+    write_json(args.output / "npu_sp1.json", profiles["sp1"])
+    plans = stage_plans(mode, args.output, profiles)
+    stages: dict[str, dict] = {}
+    summary["stages"] = stages
     write_json(summary_path, summary)
     try:
-        for mode in modes:
-            print(f"=== {mode} ===", flush=True)
+        for name in STAGES:
+            plan = plans[name]
+            plan["trace"].mkdir(parents=True, exist_ok=True)
+            print(f"=== {mode} {name} ({plan['profile']['lingbot_profile']}) ===", flush=True)
+            pending = [] if args.dry_run or plan["replay"] is None else missing_noise(plan["replay"])
+            if pending:
+                # Replaying an incomplete capture would pin nothing and quietly
+                # compare two independent sessions.
+                stages[name] = {
+                    "stage": name,
+                    "mode": mode,
+                    "error": f"{plan['replay'].as_posix()} is missing {len(pending)} pinned noise files "
+                    f"(first: {pending[0]}); replay not attempted",
+                }
+                print(f"[{mode}/{name}] skipped: {stages[name]['error']}", file=sys.stderr, flush=True)
+                write_json(summary_path, summary)
+                continue
             try:
-                arms[mode] = run_mode(mode, checkout, profile, args)
-            except Exception as error:  # keep the remaining arms runnable
-                arms[mode] = {"mode": mode, "error": f"{type(error).__name__}: {error}"}
-                print(f"[{mode}] failed: {arms[mode]['error']}", file=sys.stderr, flush=True)
+                stages[name] = run_stage(plan, mode, checkout, args)
+            except Exception as error:  # keep the remaining stage runnable
+                stages[name] = {"stage": name, "mode": mode, "error": f"{type(error).__name__}: {error}"}
+                print(f"[{mode}/{name}] failed: {stages[name]['error']}", file=sys.stderr, flush=True)
             write_json(summary_path, summary)
     finally:
         if args.source is None:
@@ -354,26 +628,50 @@ def main() -> int:
                 print(f"[source] keeping {checkout.parent}", flush=True)
             else:
                 shutil.rmtree(checkout.parent, ignore_errors=True)
-    if args.dry_run:
-        incomplete = [mode for mode, arm in arms.items() if "error" in arm]
-    else:
-        first = arms.get("post", {}) or next(iter(arms.values()), {})
-        reference = first.get("visible_devices")
-        incomplete = [
-            mode
-            for mode, arm in arms.items()
-            if not arm.get("complete")
-            or not arm.get("cleanup_passed")
-            or not arm.get("cases_complete")
-            or arm.get("visible_devices") != reference
-        ]
-    trace = None if args.dry_run else verify_trace(trace_dir(args.output))
-    summary["trace"] = trace
-    summary["comparable"] = not incomplete
-    summary["incomplete_modes"] = incomplete
+    failures: list[str] = []
+    for name in STAGES:
+        arm = stages.get(name) or {"error": "stage did not run"}
+        if "error" in arm:
+            failures.append(f"{name}: {arm['error']}")
+        elif not args.dry_run:
+            for reason, satisfied in (
+                ("generation incomplete", arm.get("complete")),
+                ("device cleanup did not pass", arm.get("cleanup_passed")),
+                ("case output incomplete", arm.get("cases_complete")),
+            ):
+                if not satisfied:
+                    failures.append(f"{name}: {reason}")
+    traces = hashes = None
+    if not args.dry_run:
+        traces = {
+            name: verify_trace(plans[name]["trace"], ranks=plans[name]["ranks"], noise=plans[name]["noise"])
+            for name in STAGES
+        }
+        for name, report in traces.items():
+            if not report["complete"]:
+                failures.append(
+                    f"{name}: trace set changed ({report['missing_count']} missing, "
+                    f"{report['unexpected_count']} unexpected)"
+                )
+        hashes = compare_hashes(plans["sp4"]["trace"], plans["sp1"]["trace"])
+        if not hashes["identical"]:
+            failures.append(
+                f"hashes: {hashes['mismatched_count']} of {hashes['draws']} draws differ across "
+                f"{len(hashes['ranks'])} ranks, {hashes['problem_count']} manifest problems"
+            )
+        allocation = {name: (stages.get(name) or {}).get("visible_devices") for name in STAGES}
+        summary["visible_devices"] = allocation
+        if all("error" not in (stages.get(name) or {"error": "missing"}) for name in STAGES) and (
+            allocation["sp4"] is None or allocation["sp1"] != allocation["sp4"]
+        ):
+            failures.append(f"allocation changed between stages: {allocation}")
+    summary["traces"] = traces
+    summary["hashes"] = hashes
+    summary["comparable"] = not failures
+    summary["failures"] = failures
     write_json(summary_path, summary)
     print(json.dumps(summary, indent=2), flush=True)
-    return int(bool(incomplete) or (trace is not None and not trace["complete"]))
+    return int(bool(failures))
 
 
 if __name__ == "__main__":
