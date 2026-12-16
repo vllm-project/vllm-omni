@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+import vllm_omni.platforms as platforms
 from vllm_omni.diffusion.attention.backends.ring import ring_globals, ring_kernels
 from vllm_omni.diffusion.attention.backends.utils import fa
 from vllm_omni.diffusion.attention.parallel import ring
@@ -15,14 +16,20 @@ from vllm_omni.diffusion.attention.parallel import ring
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+@pytest.fixture
+def sail_probe_platform(monkeypatch):
+    platform = SimpleNamespace(is_ppu=lambda: True, is_rocm=lambda: False, is_xpu=lambda: False, is_musa=lambda: False)
+    # Override any existing public binding and preserve lazy lookup on teardown.
+    monkeypatch.setitem(vars(platforms), "current_omni_platform", platform)
+
+
+@pytest.mark.usefixtures("sail_probe_platform")
 @pytest.mark.parametrize("error", [ImportError, OSError, RuntimeError])
 def test_sail_fa3_import_failure_disables_dense_and_ring(monkeypatch, error):
     class BrokenSDK:
         def __getattr__(self, name):
             raise error("cannot load SDK extension")
 
-    platform = SimpleNamespace(is_ppu=lambda: True, is_rocm=lambda: False, is_xpu=lambda: False, is_musa=lambda: False)
-    monkeypatch.setattr("vllm_omni.platforms._current_omni_platform", platform)
     monkeypatch.setitem(sys.modules, "flash_attn_interface", BrokenSDK())
     # Execute the probes in isolation so other tests keep their original backend bindings.
     assert not runpy.run_path(fa.__file__)["HAS_FLASH_ATTN"]
@@ -32,6 +39,7 @@ def test_sail_fa3_import_failure_disables_dense_and_ring(monkeypatch, error):
     assert result["fa3_fwd_func"] is None
 
 
+@pytest.mark.usefixtures("sail_probe_platform")
 @pytest.mark.parametrize("error", [None, TypeError, ValueError, RuntimeError])
 def test_sail_fa3_detection_handles_unusable_signatures(monkeypatch, error):
     class Forward:
@@ -46,7 +54,6 @@ def test_sail_fa3_detection_handles_unusable_signatures(monkeypatch, error):
 
     interface = SimpleNamespace(_flash_attn_forward=Forward(), flash_attn_func=lambda: None)
     monkeypatch.setitem(sys.modules, "flash_attn_interface", interface)
-    monkeypatch.setattr("vllm_omni.platforms._current_omni_platform", SimpleNamespace(is_ppu=lambda: True))
     result = runpy.run_path(ring_globals.__file__)
     assert result["IS_PPU"]
     assert not result["HAS_PPU_FA3"]
