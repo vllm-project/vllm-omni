@@ -178,9 +178,7 @@ def test_transformer_masked_encoder_padding_keeps_row_broadcast():
     assert seen[0][1] == (1, 1, 6 * 16)
 
 
-def test_transformer_cp_padding_keeps_token_wise(monkeypatch):
-    import vllm_omni.diffusion.models.lingbot_video.lingbot_video_transformer as module
-
+def test_transformer_cp_padding_keeps_token_wise():
     model = _tiny_transformer()
     seen = _capture_block_temb6(model)
 
