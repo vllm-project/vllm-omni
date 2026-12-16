@@ -22,7 +22,6 @@ def _cgroup2_mount() -> Path | None:
             fields, _, fs = line.partition(" - ")
             if not fs.startswith("cgroup2 "):
                 continue
-            # A subtree bind mount can hide a tighter ancestor.
             root, point = fields.split()[3:5]
             if root == "/":
                 return Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), point))
@@ -44,7 +43,6 @@ def _available_ram() -> int | None:
             try:
                 limit = (directory / "memory.max").read_text().strip()
             except FileNotFoundError:
-                # The real hierarchy root lacks memory.max. A namespace root can have one.
                 if directory == root and "memory" in (root / "cgroup.controllers").read_text().split():
                     return available
                 return None
