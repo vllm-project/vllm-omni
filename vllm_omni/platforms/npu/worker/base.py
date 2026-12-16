@@ -25,8 +25,6 @@ class OmniNPUWorkerBase(NPUWorker):
 
         self.use_v2_model_runner = True
 
-        # Install the 310P per-model patches (talker/code2wav/builder
-        # specializations) before model instantiation.
         if is_310p():
             from vllm_omni.platforms.npu._310p.patch import apply_model_patches
 

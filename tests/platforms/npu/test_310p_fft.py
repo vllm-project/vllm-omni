@@ -1,6 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-
 """Correctness tests for the 310P pure-PyTorch FFT/STFT re-implementation.
 
 All results are compared against CPU-native torch references. These tests run
@@ -90,12 +87,8 @@ def test_fft_ops_module_is_import_safe_and_non_invasive():
     """
     x = torch.randn(256)
     native = torch.fft.fft(x)
-    # torch.fft.fft must still be the native implementation
     assert torch.fft.fft.__module__ == "torch._C" or "fft_ops" not in repr(torch.fft.fft)
-    # and must still produce correct results (i.e., was not replaced by a
-    # broken wrapper)
     assert (_pair(torch.fft.fft(x)) - _pair(native)).abs().max().item() == 0.0
-    # fft_ops.stft must remain usable while torch.stft is untouched
     kwargs = dict(n_fft=256, hop_length=64, win_length=256, center=False, onesided=True)
     got = fft_ops.stft(x, window=fft_ops.hann_window(256), **kwargs)
     want = torch.stft(x, window=torch.hann_window(256), return_complex=True, **kwargs)
@@ -117,18 +110,13 @@ def test_310p_builder_mel_front_end_binding():
     )
     src = qwen3_tts_py.read_text()
 
-    # 1. the 310P builder keeps the CPU fallback flag (used when fft_ops is
-    #    unavailable)
     assert "_mel_spectrogram_on_cpu = True" in src
 
-    # 2. the on-device mel path binds fft_ops inside
-    #    extract_speaker_embedding, not via any global torch replacement
     override = src[src.find("def extract_speaker_embedding") :]
     assert "fft_ops.stft(" in override
     assert "fft_ops.hann_window(" in override
-    assert "super().extract_speaker_embedding" in override  # ImportError fallback
+    assert "super().extract_speaker_embedding" in override
 
-    # 3. no global torch API replacement anywhere in the patch module
     patch_init = (
         Path(__file__).resolve().parents[3] / "vllm_omni" / "platforms" / "npu" / "_310p" / "patch" / "__init__.py"
     ).read_text()

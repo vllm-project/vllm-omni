@@ -83,8 +83,6 @@ class _Qwen3TTSTalker310P(qwen3_tts_talker.Qwen3TTSTalkerForConditionalGeneratio
 class _Qwen3TTSPromptEmbedsBuilder310P(prompt_embeds_builder.Qwen3TTSPromptEmbedsBuilder):
     """Qwen3-TTS prompt-embeds builder specialized for the 310P NPU path."""
 
-    # 310P has no torch.stft kernels; the on-device mel override below is
-    # bound here instead of patching torch globally.
     _mel_spectrogram_on_cpu = True
 
     def extract_speaker_embedding(self, wav: np.ndarray, sr: int) -> torch.Tensor:
@@ -103,7 +101,6 @@ class _Qwen3TTSPromptEmbedsBuilder310P(prompt_embeds_builder.Qwen3TTSPromptEmbed
                 self._speaker_encoder.to(device=dev, dtype=dtype)
         except StopIteration:
             pass
-        # Resample to 24kHz for speaker encoder.
         target_sr = int(getattr(self._config.speaker_encoder_config, "sample_rate", 24000))
         if sr != target_sr:
             resampler = self._get_resampler(int(sr), target_sr)

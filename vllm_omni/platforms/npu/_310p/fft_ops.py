@@ -1,6 +1,6 @@
 """310P NPU 上的纯张量重组 FFT —— 无自定义内核，只用 310P 已验证的快路径算子。
 
-原理（与 vllm-omni PR #9869 在 950DT 上的做法同思路，但 310P 连 aclnn rfft 都没有，
+原理（与 vllm-omni PR
 因此走得更底层）：
 
     DFT:  X[k] = Σ_n x[n]·W^{nk},  W = e^{-2πi/N}
@@ -38,7 +38,6 @@ import torch
 __all__ = ["fft_pow2", "stft", "hann_window"]
 
 
-# ---------------------------------------------------------------- 蝶形基底
 def _bit_reverse_permute(n: int, device) -> torch.Tensor:
     """bit-reversal 置换索引（Cooley-Tukey 迭代版第 0 步）。CPU 生成后搬运。"""
     bits = n.bit_length() - 1
@@ -56,7 +55,7 @@ def _twiddles_pow2(n: int, device, dtype) -> tuple[torch.Tensor, torch.Tensor]:
     cos_s = torch.empty(stages, half, dtype=dtype)
     sin_s = torch.empty(stages, half, dtype=dtype)
     for s in range(stages):
-        m = 1 << (s + 1)  # 蝶形跨度
+        m = 1 << (s + 1)
         k = torch.arange(half, dtype=torch.float64)
         k = (k % (m // 2)) * (2 * math.pi / m)
         cos_s[s] = torch.cos(k).to(dtype)
@@ -106,7 +105,7 @@ def fft_pow2(x: torch.Tensor, inverse: bool = False) -> torch.Tensor:
     n = re.shape[-1]
     re, im = _fft_pow2_re_im(re.contiguous(), im.contiguous(), inverse)
     if not inverse:
-        pass  # forward 不归一化（与 torch 一致）
+        pass
     else:
         re = re / n
         im = im / n
@@ -147,7 +146,7 @@ def stft(
     assert win_length == n_fft, "npu_fft.stft 要求 win_length == n_fft（TTS 场景均如此）"
     if window is None:
         window = hann_window(n_fft, device=input.device)
-    window = window.to(input.device, torch.float32)  # stft 输入是实数，float32 即可
+    window = window.to(input.device, torch.float32)
 
     x = input
     if center:
@@ -155,11 +154,10 @@ def stft(
         r_pad = n_fft // 2
         x = torch.nn.functional.pad(x, (l_pad, r_pad), mode=pad_mode)
 
-    # 分帧: (..., n_frames, n_fft)
     frames = x.unfold(-1, n_fft, hop_length)
     frames = frames * window
-    spec = fft_pow2(frames, inverse=False)  # (..., n_frames, n_fft) complex
+    spec = fft_pow2(frames, inverse=False)
     if normalized:
         spec = spec / math.sqrt(n_fft)
-    spec = spec.transpose(-1, -2)  # (..., freq, time) 与 torch.stft 布局一致
+    spec = spec.transpose(-1, -2)
     return spec[..., : n_fft // 2 + 1, :] if onesided else spec
