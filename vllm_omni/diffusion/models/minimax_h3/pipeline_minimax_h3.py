@@ -771,6 +771,10 @@ def _publish_any_rank_exception(exc: Exception | None) -> None:
     _raise_published_exception(info, source_rank=source_rank)
 
 
+def _host_conditioning(device: torch.device) -> bool:
+    return device.type == "npu" and os.getenv("FASTH3_RF_GLOO_CONDITIONING") == "1"
+
+
 def _broadcast_tensor(
     tensor: torch.Tensor | None,
     *,
@@ -783,6 +787,10 @@ def _broadcast_tensor(
             raise ValueError("source tensor is required for single-rank execution")
         return tensor.to(device=device, dtype=dtype)
 
+    target = device
+    if _host_conditioning(device):
+        group, rank, world_size = _dit_cpu_rank_world()
+        device = torch.device("cpu")
     shape = torch.zeros(5, dtype=torch.long, device=device)
     if rank == 0:
         if tensor is None:
@@ -800,7 +808,7 @@ def _broadcast_tensor(
     else:
         output = torch.empty(tensor_shape, device=device, dtype=dtype)
     dist.broadcast(output, src=0, group=group)
-    return output
+    return output.to(target)
 
 
 class _TimedMP4Session:
@@ -2276,21 +2284,26 @@ class MiniMaxH3Pipeline(
                 raise ValueError("source tensor is required for single-rank execution")
             return tensor.to(device=device, dtype=dtype)
 
+        target = device
+        transport = group.device_group
+        if _host_conditioning(device):
+            transport = group.cpu_group
+            device = torch.device("cpu")
         shape = torch.zeros(8, dtype=torch.long, device=device)
         if group.rank_in_group == 0:
             if tensor is None:
                 raise ValueError("encoder rank 0 must provide a tensor to broadcast")
             shape[0] = tensor.ndim
             shape[1 : tensor.ndim + 1] = torch.tensor(tensor.shape, device=device)
-        torch.distributed.broadcast(shape, src=group.ranks[0], group=group.device_group)
+        torch.distributed.broadcast(shape, src=group.ranks[0], group=transport)
         ndim = int(shape[0].item())
         tensor_shape = tuple(int(value) for value in shape[1 : ndim + 1].tolist())
         if group.rank_in_group == 0:
             output = tensor.to(device=device, dtype=dtype).contiguous()
         else:
             output = torch.empty(tensor_shape, device=device, dtype=dtype)
-        torch.distributed.broadcast(output, src=group.ranks[0], group=group.device_group)
-        return output
+        torch.distributed.broadcast(output, src=group.ranks[0], group=transport)
+        return output.to(target)
 
     def _distribute_encode_inputs(
         self,
@@ -2316,11 +2329,12 @@ class MiniMaxH3Pipeline(
                 raise ValueError("encoder rank 0 must produce input ids")
             return ids.to(device=device, dtype=torch.long)
 
-        mask = torch.zeros(len(keys), dtype=torch.long, device=device)
+        host = _host_conditioning(device)
+        mask = torch.zeros(len(keys), dtype=torch.long, device="cpu" if host else device)
         if group.rank_in_group == 0:
             for index, key in enumerate(keys):
                 mask[index] = 1 if key in vision_kwargs else 0
-        torch.distributed.broadcast(mask, src=group.ranks[0], group=group.device_group)
+        torch.distributed.broadcast(mask, src=group.ranks[0], group=group.cpu_group if host else group.device_group)
 
         if group.rank_in_group == 0:
             ids = self._encoder_group_broadcast_tensor(ids, dtype=torch.long, device=device)
@@ -3700,6 +3714,7 @@ class MiniMaxH3Pipeline(
                     ids = self._distribute_encode_inputs(ids, vision_kwargs)
                     hidden = self._encode_text_hidden(ids, vision_kwargs)
                 except Exception as exc:
+                    logger.exception("MiniMax H3 text encoding failed")
                     encode_error = exc
             # Every rank calls this helper, including the ranks that did not run
             # the encoder: it is a collective, and the ranks that skipped the
