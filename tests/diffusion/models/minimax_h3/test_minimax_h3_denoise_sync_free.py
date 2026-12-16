@@ -104,7 +104,7 @@ def test_assign_rows_rejects_values_not_sized_to_target_rows(device: str, values
     assert not rows.any()
 
 
-@hardware_test(res={"cuda": "L4"})
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_step_kwargs_do_not_synchronize() -> None:
     branch = _branch("cuda")
@@ -129,7 +129,7 @@ def test_step_kwargs_do_not_synchronize() -> None:
         torch.cuda.set_sync_debug_mode("default")
 
 
-@hardware_test(res={"cuda": "L4"})
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_sampler_adapter_row_updates_do_not_synchronize() -> None:
     branch = _branch("cuda")

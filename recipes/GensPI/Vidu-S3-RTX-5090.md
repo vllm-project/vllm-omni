@@ -274,6 +274,7 @@ Startup configuration uses `model_config`:
 | `text_encoder_device` | Non-TP text encoder placement; omit under TP4 |
 | `task_type` | Optional startup check matching the variant task |
 | `keep_models_resident` | Offline only: keep the VAE, backbone and refiner loaded between stages and requests; Mini defaults to whether every rank's card has room (CUDA only), Pro to `false`; an explicit `true` is kept after an out-of-memory error |
+| `conditioning_cache_size` | Offline only: recent prompts, soundtracks, portraits, Editing sources and reference images whose conditioning is kept, per kind, so a request repeating one skips its encoder; `0` keeps none; default `4` for Mini, `0` for Pro. Pro's sharded text encoder is never cached, so there the option covers media only |
 
 `OmniDiffusionSamplingParams` carries request sampling values:
 

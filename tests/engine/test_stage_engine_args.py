@@ -110,8 +110,12 @@ _OMNI_ONLY_LLM_STAGE_ENGINE_FIELDS = frozenset(
         "pooling_output_decoder",
         "silence_ban_frames",
         "subtalker_sampling_params",
+        "supports_duplex_mrv2",
+        "supports_live_sessions",
+        "supports_native_mrv2_data_plane",
         "task_type",
         "tokenizer_subdir",
+        "use_v2_model_runner",
     }
 )
 

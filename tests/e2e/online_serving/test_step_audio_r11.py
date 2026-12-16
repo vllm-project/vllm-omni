@@ -21,8 +21,9 @@ CHAT_TEMPLATE = Path(__file__).resolve().parents[3] / "vllm_omni/transformers_ut
 
 
 @pytest.mark.advanced_model
+@pytest.mark.slow
 @pytest.mark.tts
-@hardware_test(res={"cuda": "H200"}, num_cards=1)
+@hardware_test(res={"cuda": "B200"}, num_cards=1)
 @pytest.mark.parametrize(
     "omni_server",
     [
