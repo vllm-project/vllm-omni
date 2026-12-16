@@ -55,11 +55,14 @@ from vllm_omni.config.stage_config import (
     _apply_diffusion_parallel_runtime_overrides,
     _apply_platform_overrides,
     _get_recursively_merged_dict,
+    _normalize_replica_route_aliases,
     _resolve_scheduler,
     _scheduler_path,
     _select_processor_funcs,
+    add_live_session_logits_processor,
     build_stage_runtime_overrides,
     derive_dtps_config,
+    live_session_capacity,
     load_deploy_config,
     merge_pipeline_deploy,
     normalize_pipeline_cli_overrides,
@@ -67,6 +70,7 @@ from vllm_omni.config.stage_config import (
     resolve_stage_async_chunk,
     resolve_stage_runner_args,
     resolve_stage_sampling_defaults,
+    streaming_session_capacity,
     update_deploy_config_async_chunk_enabled,
     validate_stage_runner_overrides,
 )
@@ -219,9 +223,14 @@ class _ModelEngineOverrides(TypedDict, total=False):
     hf_overrides: Any
     limit_mm_per_prompt: dict[str, Any]
     interleave_mm_strings: bool
+    renderer_num_workers: int
     media_io_kwargs: dict[str, Any]
     final_output: bool
     active_stream_window: int
+    use_v2_model_runner: bool
+    supports_native_mrv2_data_plane: bool
+    supports_duplex_mrv2: bool
+    supports_live_sessions: bool
     enable_sleep_mode: bool
     subtalker_sampling_params: dict[str, Any]
     silence_ban_frames: int
@@ -351,6 +360,7 @@ class _StageEngineValues:
     lora: _LoRAEngineOverrides
     diffusion: _DiffusionEngineOverrides
     compilation_config: Mapping[str, Any] | VllmCompilationConfig | None
+    compilation_config_overridden: bool
     kernel_config: Mapping[str, Any] | KernelConfig | None
     profiler_config: Mapping[str, Any] | VllmProfilerConfig | None
     speculative_config: Mapping[str, Any] | VllmSpeculativeConfig | None
@@ -664,8 +674,10 @@ class OmniStageModelConfig(_TrackExplicitConfigFields):
     limit_mm_per_prompt: dict[str, Any] | None = None
     # MiniCPM interleaved AV packing and media decode knobs (Daily-Omni).
     interleave_mm_strings: bool | None = None
+    renderer_num_workers: int | None = None
     media_io_kwargs: dict[str, Any] | None = None
     final_output: bool = False
+    has_downstream_stages: bool = True
     supports_running_prefix_cache_reset: bool = True
     supports_pending_generation: bool = False
     recompute_preemption: Literal["allow", "fail"] = "allow"
@@ -674,6 +686,8 @@ class OmniStageModelConfig(_TrackExplicitConfigFields):
     duplex_max_sessions: int = Field(default=1, ge=1)
     use_v2_model_runner: bool = True
     supports_native_mrv2_data_plane: bool = False
+    supports_duplex_mrv2: bool = False
+    supports_live_sessions: bool = False
     enable_sleep_mode: bool = False
     default_sampling_params: dict[str, Any] | None = None
     subtalker_sampling_params: dict[str, Any] | None = None
@@ -1083,6 +1097,7 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     prompt_embed_cache_size: int = Field(default=32, ge=1)
     enable_session_state_manager: bool = False
     diffusion_load_format: str = "default"
+    weight_backend: Literal["legacy", "unified"] = "legacy"
     hsdp_weight_load_strategy: str = "full"
     diffusers_load_kwargs: dict[str, Any] = field(default_factory=dict)
     diffusers_call_kwargs: dict[str, Any] = field(default_factory=dict)
@@ -1092,7 +1107,7 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     lora_path: str | list[str] | None = None
     lora_scale: float = 1.0
     lora_backend: str = "peft"
-    lora_application: Literal["runtime", "merged"] = "runtime"
+    lora_application: Literal["runtime", "merged", "startup-merge"] = "runtime"
     max_cpu_loras: int | None = None
     output_type: str = "pil"
     diffusion_offload_config: dict[str, Any] | None = None
@@ -1212,12 +1227,15 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
         from vllm_omni.diffusion.data import (
             normalize_omni_diffusion_kwargs,
             validate_omni_diffusion_kwargs,
+            validate_weight_backend,
         )
         from vllm_omni.diffusion.offloader.config import parse_diffusion_offload_config
 
         valid_fields = frozenset(f.name for f in fields(cast(Any, cls)))
         normalized = normalize_omni_diffusion_kwargs(kwargs)
         validate_omni_diffusion_kwargs(normalized, valid_fields)
+        normalized = {name: value for name, value in normalized.items() if value is not None}
+        validate_weight_backend(normalized)
         # Validate before stage construction while retaining the raw mapping
         # needed by dataclass/config serialization across process boundaries.
         parse_diffusion_offload_config(normalized.get("diffusion_offload_config"))
@@ -1481,7 +1499,7 @@ _DIFFUSION_MOVED_SHARED_FIELDS = frozenset(
 )
 # Runtime-populated OmniDiffusionConfig state (init=False) that is never
 # user-configurable and therefore not part of the projection.
-_DIFFUSION_INTERNAL_FIELDS = frozenset({"ray_worker_env"})
+_DIFFUSION_INTERNAL_FIELDS = frozenset({"ray_worker_env", "weight_sharing"})
 
 
 _STAGE_DEPLOY_ENGINE_FIELDS: tuple[str, ...] = tuple(_STAGE_DEPLOY_FIELDS)
@@ -1676,6 +1694,7 @@ _DIFFUSION_STAGE_METADATA_FIELDS = frozenset(
         "async_chunk",
         "custom_process_next_stage_input_func",
         "engine_output_type",
+        "has_downstream_stages",
         "has_sampling_extra_args",
         "hf_config_name",
         "model_arch",
@@ -1696,6 +1715,7 @@ _DIFFUSION_ENGINE_ADAPTER_METADATA_FIELDS = frozenset(
         # diffusion config; accepting them here does not widen raw ingress.
         *_STAGE_RUNNER_FIELDS,
         "duplex_max_sessions",
+        "has_downstream_stages",
         "has_sampling_extra_args",
         "inline_diffusion",
         "requires_full_payload_input",
@@ -1885,8 +1905,13 @@ def _stage_engine_values(
     stage_deploy: StageDeployConfig | None,
     topology: StagePipelineConfig,
     stage_cli_overrides: Mapping[str, Any] | None = None,
+    *,
+    pipeline: PipelineConfig | None = None,
+    deploy: DeployConfig | None = None,
 ) -> _StageEngineValues:
     engine = _stage_engine_overrides(stage_deploy)
+    if pipeline is not None and deploy is not None:
+        add_live_session_logits_processor(engine, topology.stage_id, pipeline, deploy)
     # Preserve legacy ordering: topology-owned KV roles override deploy
     # extras, while an explicit CLI override remains highest priority.
     if topology.omni_kv_config:
@@ -1902,6 +1927,10 @@ def _stage_engine_values(
             reconcile_diffusion_attention_overrides(engine, stage_cli_overrides)
         for key, value in stage_cli_overrides.items():
             existing = engine.get(key)
+            if key == "additional_config":
+                existing = _normalize_replica_route_aliases(existing)
+                if isinstance(value, Mapping):
+                    value = _normalize_replica_route_aliases(dict(value))
             if key != "omni_kv_config" and isinstance(existing, dict) and isinstance(value, Mapping):
                 engine[key] = _get_recursively_merged_dict(existing, dict(value))
             else:
@@ -1957,6 +1986,7 @@ def _stage_engine_values(
         lora=cast(_LoRAEngineOverrides, _select_engine_overrides(engine, lora_engine_fields)),
         diffusion=_DiffusionEngineOverrides(_select_engine_overrides(diffusion_kwargs, _DIFFUSION_STAGE_ENGINE_FIELDS)),
         compilation_config=_copy_value(engine.get("compilation_config")),
+        compilation_config_overridden=bool(stage_cli_overrides and "compilation_config" in stage_cli_overrides),
         kernel_config=_copy_value(engine.get("kernel_config")),
         profiler_config=_copy_value(engine.get("profiler_config")),
         # Same category as the other vLLM config objects above: pass it through
@@ -2028,6 +2058,10 @@ class BaseVllmOmniStageConfig:
     speculative_config: Mapping[str, Any] | None = None
     weight_transfer_config: Mapping[str, Any] | VllmWeightTransferConfig | None = None
     quantization_config: _QuantizationConfigType = None
+
+    @property
+    def compilation_config_overridden(self) -> bool:
+        return getattr(self, "_compilation_config_overridden", False)
 
     @property
     def stage_id(self) -> int:
@@ -2158,6 +2192,10 @@ def _build_common_stage_config_kwargs(
     input_proc, next_stage_proc = _select_processor_funcs(topology, resolve_stage_async_chunk(deploy, stage_deploy))
     quantization_config = _build_quantization_config(deploy, engine.quantization)
     parallel_config = _build_parallel_config(deploy, engine.parallel, parallel_config_cls)
+    runtime_config = _build_runtime_config(deploy, stage_deploy, engine.runtime, parallel_config)
+    if runtime_config.worker_cls in (None, "auto") and parallel_config.worker_cls in (None, "auto"):
+        if worker_cls := topology.default_worker_cls():
+            runtime_config.worker_cls = worker_cls
 
     return (
         {
@@ -2168,9 +2206,7 @@ def _build_common_stage_config_kwargs(
                 topology,
                 stage_deploy,
                 engine.model,
-                duplex_max_sessions=(
-                    deploy.duplex_session.worker_max_sessions if deploy.session_mode == "duplex" else 1
-                ),
+                duplex_max_sessions=streaming_session_capacity(deploy),
                 model=model,
             ),
             "load_config": _build_load_config(topology, engine.load),
@@ -2190,12 +2226,7 @@ def _build_common_stage_config_kwargs(
                 stage_deploy,
                 engine.connector,
             ),
-            "runtime_config": _build_runtime_config(
-                deploy,
-                stage_deploy,
-                engine.runtime,
-                parallel_config,
-            ),
+            "runtime_config": runtime_config,
             "parallel_config": parallel_config,
             "lora_config": _build_lora_config(engine.lora),
             "compilation_config": _copy_value(engine.compilation_config),
@@ -2345,7 +2376,7 @@ def _build_stage_config(
         builder = _STAGE_CONFIG_BUILDERS[topology.execution_type]
     except KeyError as exc:
         raise ValueError(f"Unsupported stage execution type: {topology.execution_type!r}") from exc
-    return cast(
+    stage = cast(
         StageConfigType,
         builder(
             pipeline,
@@ -2356,6 +2387,8 @@ def _build_stage_config(
             model=model,
         ),
     )
+    object.__setattr__(stage, "_compilation_config_overridden", engine.compilation_config_overridden)
+    return stage
 
 
 def _build_quantization_config(
@@ -2394,6 +2427,7 @@ def _build_model_config(
     if "active_stream_window" not in kwargs:
         kwargs["active_stream_window"] = _copy_value(deploy.active_stream_window)
     kwargs["final_output"] = topology.final_output
+    kwargs["has_downstream_stages"] = any(topology.stage_id in other.input_sources for other in pipeline.stages)
     kwargs["supports_pending_generation"] = topology.supports_pending_generation
     if not topology.supports_running_prefix_cache_reset:
         kwargs["supports_running_prefix_cache_reset"] = False
@@ -2404,6 +2438,8 @@ def _build_model_config(
     if "custom_voice_dir" not in kwargs and deploy.custom_voice_dir is not None:
         kwargs["custom_voice_dir"] = _copy_value(deploy.custom_voice_dir)
     kwargs.update(resolve_stage_runner_args(deploy, topology))
+    kwargs.setdefault("supports_duplex_mrv2", topology.supports_duplex_mrv2)
+    kwargs.setdefault("supports_live_sessions", live_session_capacity(deploy) is not None)
     if "has_sampling_extra_args" not in kwargs:
         kwargs["has_sampling_extra_args"] = bool((default_sampling_params or {}).get("extra_args"))
     if "model_subdir" not in kwargs and topology.model_subdir is not None:
@@ -2783,6 +2819,8 @@ class VllmOmniConfig:
                         execution_type=topology.execution_type,
                         stage_scoped_lora=len(pipeline_cfg.stages) > 1,
                     ),
+                    pipeline=pipeline_cfg,
+                    deploy=deploy,
                 ),
                 model=model,
             )

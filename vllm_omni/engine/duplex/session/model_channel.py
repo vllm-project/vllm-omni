@@ -198,7 +198,7 @@ def _with_action_capture_envelope(
     prompt: dict[str, object], *, seed: int | None, response_index: int
 ) -> dict[str, object]:
     """Stamp ``duplex.action_capture`` on the append envelope (enabled flag,
-    seed, response index); mirrors ``with_perf_chunk`` for envelope-less prompts."""
+    seed, scope index); mirrors ``with_perf_chunk`` for envelope-less prompts."""
     buffer = prompt.get("model_intermediate_buffer")
     if buffer is None:
         buffer = {}
@@ -647,20 +647,34 @@ class ModelChannel:
                 prompt = _with_action_capture_envelope(
                     prompt,
                     seed=session.config.seed,
-                    response_index=session.capture_response_count,
+                    response_index=session.capture_scope_index(),
                 )
             try:
                 runtime_patch = self._ctx.plugin.runtime_patch_for_submitted_prompt(prompt)
+                submit_context = request_context
+                if append_plan.sampling_params is not None and request_context.stage_id < len(
+                    request_context.sampling_params
+                ):
+                    sp_list = list(request_context.sampling_params)
+                    sp_list[request_context.stage_id] = append_plan.sampling_params
+                    submit_context = replace(request_context, sampling_params=tuple(sp_list))
                 submission = DuplexStageSubmission(
-                    context=request_context,
+                    context=submit_context,
                     prompt=prompt,
                     already_submitted=already_submitted,
                     resumable=resumable,
                     input_capacity=append_plan.input_capacity,
                 )
-                if remaining_transcription_input is not None:
-                    self._input_transcriptions[request_id] = remaining_transcription_input
-                submission_result = await self._ctx.stage_port.submit(submission)
+                weight_sync = self._ctx.manager.weight_sync_fence
+                weight_sync.begin_submit(session.session_id)
+                submitted = False
+                try:
+                    if remaining_transcription_input is not None:
+                        self._input_transcriptions[request_id] = remaining_transcription_input
+                    submission_result = await self._ctx.stage_port.submit(submission)
+                    submitted = True
+                finally:
+                    weight_sync.end_submit(session.session_id, submitted=submitted)
             except BaseException:
                 if input_note is not None and session.actions is not None:
                     session.actions.discard_input_annotation(fence.epoch, input_note)
@@ -963,7 +977,8 @@ class ModelChannel:
 
         A step the producer marked as not unit-bearing may carry no payload. A
         unit-bearing step without one lost it in transit, terminal or not. An
-        invalid payload closes the session either way.
+        invalid payload closes the session either way. A unit that lands for a
+        scope already spilled is dropped with one warning; the session records on.
         """
         session = self._ctx.session
         actions = session.actions
@@ -986,7 +1001,7 @@ class ModelChannel:
             )
             return
         try:
-            actions.ingest(
+            index = actions.ingest(
                 payload,
                 epoch=expected_epoch,
                 turn_id=item.context.identity.fence.turn_id,
@@ -996,6 +1011,15 @@ class ModelChannel:
             )
         except (ActionLedgerError, ActionPayloadError) as exc:
             await self._fail_action_capture(str(exc))
+        else:
+            if index < 0:
+                logger.warning(
+                    "duplex action capture payload dropped: its sealed scope was spilled: "
+                    "session=%s stage=%s request=%s",
+                    session.session_id,
+                    item.stage_id,
+                    item.request_id,
+                )
 
     async def _fail_action_capture(self, message: str, *, code: str | None = None) -> None:
         error_code = code if code is not None else "action_capture_invalid"
@@ -1065,14 +1089,14 @@ class ModelChannel:
             # Pass-through ASR belongs to the user, not the assistant output
             # projector. Its metrics and transcript still use this mailbox.
             return None
-        fast_path = self._note_fast_path(item)
-        engine_output = self._build_stage_output(item)
         runtime_config = self._ctx.plugin.runtime_config_after_model_output(
             dict(session.runtime_config),
             item.context.segment_output_metadata,
         )
         if runtime_config is not None:
             session.replace_runtime_config(runtime_config)
+        fast_path = self._note_fast_path(item)
+        engine_output = self._build_stage_output(item)
         drain_result = {"data_plane_outputs": [engine_output]}
         close_reason, emitted_response = await self._send_model_output_events(
             drain_result, expected_epoch=expected_epoch, model_turn_id=item.context.model_turn_id
@@ -1356,7 +1380,7 @@ class ModelChannel:
         close_reason: str | None = None
         emitted_response = False
         if self._ctx.run.fast_path_active:
-            # Inside a tool call the fast path owns the next frame: this pad
+            # On the fast path the model owns the next frame: this pad
             # token does not mean the model is listening, and the step is
             # already scheduled by the output handler.
             return close_reason, emitted_response
@@ -2338,7 +2362,7 @@ class ModelChannel:
         return item.context.segment_output_metadata
 
     def _note_fast_path(self, item: StageOutput) -> bool:
-        """Track whether this decoded frame is a back-to-back tool-call step.
+        """Track whether this decoded frame is a back-to-back tool-call or tool-response step.
 
         Only a decoded frame can start or end the fast path; a partial output
         neither carries the model's flag nor advances the plugin's step budget.
@@ -2372,7 +2396,7 @@ class ModelChannel:
             model_state.last_native_submit_monotonic = time.monotonic()
             model_state.silence_deadline_monotonic = None
             logger.debug(
-                "Duplex session %s: tool-call fast path ended, %d client frames dropped",
+                "Duplex session %s: fast path ended, %d client frames dropped",
                 self._ctx.session.session_id,
                 self._ctx.run.fast_path_dropped_frames,
             )
@@ -2389,9 +2413,9 @@ class ModelChannel:
     ) -> None:
         """Submit the next silence frame at once instead of on the 80 ms clock.
 
-        The fast path is the model decoding a tool call: its tokens come back
-        to back, so waiting for a client frame between them only adds a frame
-        period per token. These steps are not counted against the response
+        The fast path is the model decoding a tool call or injecting a tool
+        response: its tokens come back to back, so waiting for a client frame
+        between them only adds a frame period per token. These steps are not counted against the response
         continuation limits; the plugin owns the step budget.
         """
         session = self._ctx.session

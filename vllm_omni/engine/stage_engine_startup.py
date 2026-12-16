@@ -810,11 +810,15 @@ def register_stage_with_omni_master(
     )
 
 
+class DeploymentIdTimeoutError(RuntimeError):
+    """The master did not reply to a deployment ID query before its deadline."""
+
+
 def fetch_deployment_id(
     *,
     omni_master_address: str,
     omni_master_port: int,
-    stage_init_timeout: int = _DEFAULT_STARTUP_TIMEOUT_S,
+    stage_init_timeout: float = _DEFAULT_STARTUP_TIMEOUT_S,
 ) -> str:
     """Read the head's deployment id before this process builds connectors.
 
@@ -831,8 +835,8 @@ def fetch_deployment_id(
         try:
             reg_sock.connect(f"tcp://{omni_master_address}:{omni_master_port}")
             reg_sock.send(msgspec.msgpack.encode({"query": "deployment_id"}))
-            if not reg_sock.poll(timeout=timeout_s * 1_000):
-                raise RuntimeError(
+            if not reg_sock.poll(timeout=int(timeout_s * 1_000)):
+                raise DeploymentIdTimeoutError(
                     f"Timed out waiting for deployment id from OmniMasterServer "
                     f"({omni_master_address}:{omni_master_port})."
                 )
@@ -1168,7 +1172,8 @@ def _launch_omni_core_engines(
                         local_client=True,
                         handshake_address=handshake_address,
                         executor_class=executor_class,
-                        log_stats=log_stats,
+                        # Upstream class: vLLM v0.35 names this collect_stats.
+                        collect_stats=log_stats,
                     )
 
             yield local_engine_manager, coordinator, addresses
