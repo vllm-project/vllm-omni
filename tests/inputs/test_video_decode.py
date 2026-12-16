@@ -25,9 +25,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 # the pinned build ships native capture reuse
 # (OpenCVVideoBackendMixin.get_video_metadata(data, *, cap=None)), so the omni
 # workaround stays inert for it and only the retirement checks apply.
-_REVIEWED_NATIVE_CAPTURE_REUSE_VERSIONS = frozenset(
-    {"0.35.0rc0", "0.35.0rc1", "0.35.0rc2", "0.35.0", "0.36.0rc0"}
-)
+_REVIEWED_NATIVE_CAPTURE_REUSE_VERSIONS = frozenset({"0.35.0rc0", "0.35.0rc1", "0.35.0rc2", "0.35.0", "0.36.0rc0"})
 
 requires_capture_reuse_workaround = pytest.mark.skipif(
     Version(vllm.__version__).public not in _AFFECTED_VLLM_VERSIONS

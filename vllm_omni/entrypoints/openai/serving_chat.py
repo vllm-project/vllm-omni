@@ -10,7 +10,6 @@ import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from functools import partial
 from io import BytesIO
 from typing import Any, Final, cast
 
@@ -180,6 +179,23 @@ logger = init_logger(__name__)
 
 async def _identity_async(value: Any) -> Any:
     return value
+
+
+def _is_short_text_chat(messages: list[ChatCompletionMessageParam]) -> bool:
+    """Bound synchronous rendering on the event loop to small text-only turns."""
+    if not 0 < len(messages) <= 3:
+        return False
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") not in ("user", "system"):
+            return False
+        content = message.get("content")
+        if isinstance(content, list):
+            if len(content) != 1 or not isinstance(content[0], dict) or content[0].get("type") != "text":
+                return False
+            content = content[0].get("text")
+        if not isinstance(content, str) or len(content) > 2048:
+            return False
+    return True
 
 
 class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
@@ -1212,16 +1228,35 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 request,
             )
 
-        render_chat = partial(self._render_chat_deferred, renderer) if entry_stage_id else renderer.render_chat_async
-        (conversation,), (engine_prompt,) = await render_chat(
-            [messages],
-            chat_params,
-            tok_params,
+        render_kwargs: dict[str, Any] = dict(
             prompt_extras={
                 k: v for k in ("mm_processor_kwargs", "cache_salt") if (v := getattr(request, k, None)) is not None
             },
             skip_mm_cache=skip_mm_cache,
         )
+
+        connector = getattr(self.model_config, "stage_connector_config", None) or {}
+        if entry_stage_id:
+            (conversation,), (engine_prompt,) = await self._render_chat_deferred(
+                renderer, [messages], chat_params, tok_params, **render_kwargs
+            )
+        elif (
+            (connector.get("extra") or {}).get("inline_short_text") is True
+            and not tool_dicts
+            and not documents
+            and not deferred_multi_modal_data
+            and not getattr(request, "chat_template", None)
+            and not getattr(request, "chat_template_kwargs", None)
+            and _is_short_text_chat(messages)
+        ):
+            logger.info_once("Using inline short text rendering")
+            (conversation,), (engine_prompt,) = renderer.render_chat(
+                [messages], chat_params, tok_params, **render_kwargs
+            )
+        else:
+            (conversation,), (engine_prompt,) = await renderer.render_chat_async(
+                [messages], chat_params, tok_params, **render_kwargs
+            )
 
         tokenizer = renderer.get_tokenizer()
 
@@ -1620,6 +1655,15 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         if "skip_special_tokens" in explicit_fields and request.skip_special_tokens is not None:
             overrides["skip_special_tokens"] = request.skip_special_tokens
 
+        # The chat API uses a boolean; SamplingParams uses None (off) or an
+        # integer (0 still requests the sampled token's log probability).
+        if "logprobs" in explicit_fields:
+            selected_ids = request.logprob_token_ids if request.logprobs else None
+            overrides["logprob_token_ids"] = selected_ids or None
+            overrides["logprobs"] = (request.top_logprobs or 0) if request.logprobs and not selected_ids else None
+        if "prompt_logprobs" in explicit_fields:
+            overrides["prompt_logprobs"] = request.prompt_logprobs
+
         if {"structured_outputs", "response_format"} & explicit_fields:
             extract_so = getattr(request, "extract_structured_outputs", None)
             structured_outputs = extract_so() if callable(extract_so) else getattr(request, "structured_outputs", None)
@@ -1969,13 +2013,14 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         if finish_reason_sent[i]:
                             continue
 
-                        if request.logprobs and request.top_logprobs is not None:
+                        if request.logprobs:
                             assert output.logprobs is not None, "Did not output logprobs"
                             logprobs = self._create_chat_logprobs(
                                 token_ids=output.token_ids,
                                 top_logprobs=output.logprobs,
                                 tokenizer=tokenizer,
                                 num_output_top_logprobs=request.top_logprobs,
+                                logprob_token_ids=request.logprob_token_ids,
                                 return_as_token_id=request.return_tokens_as_token_ids,
                             )
                         else:
@@ -2945,12 +2990,13 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             out_logprobs = output.logprobs
             tool_call_info = None
 
-            if request.logprobs and request.top_logprobs is not None:
+            if request.logprobs:
                 assert out_logprobs is not None, "Did not output logprobs"
                 logprobs = self._create_chat_logprobs(
                     token_ids=token_ids,
                     top_logprobs=out_logprobs,
                     num_output_top_logprobs=request.top_logprobs,
+                    logprob_token_ids=request.logprob_token_ids,
                     tokenizer=tokenizer,
                     return_as_token_id=request.return_tokens_as_token_ids,
                 )

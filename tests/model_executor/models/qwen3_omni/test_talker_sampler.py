@@ -25,9 +25,7 @@ class _BaseSampler:
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
         pass
 
-    def _sample_random(
-        self, logits, expanded_idx_mapping, idx_mapping_np, pos, top_k, top_p, use_fused_sampler
-    ):
+    def _sample_random(self, logits, expanded_idx_mapping, idx_mapping_np, pos, top_k, top_p, use_fused_sampler):
         self.upstream_rows.append(int(logits.shape[0]))
         return logits.argmax(dim=-1), logits
 

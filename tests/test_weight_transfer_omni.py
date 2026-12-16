@@ -544,6 +544,88 @@ def test_orchestrator_start_weight_update_with_id_routes_to_tagged_rpc():
     )
 
 
+# --- Orchestrator payload keyword compatibility (0.35 aliases + RC0 names) ---
+
+
+def _weight_transfer_omni():
+    """A bare AsyncOmni with one weight-transfer stage and a fake stage RPC."""
+    omni = _omni_with_stages([SimpleNamespace(weight_transfer_config={"backend": "ipc"})])
+    omni.collective_rpc = AsyncMock(return_value=[True])
+    return omni
+
+
+_PAYLOAD_KEYWORDS = [
+    # method, RC0 positional-or-keyword name, 0.35 keyword-only alias
+    ("init_weight_transfer_engine", "init_request", "init_info"),
+    ("update_weights", "request", "update_info"),
+]
+
+
+@pytest.mark.parametrize(("method", "primary", "alias"), _PAYLOAD_KEYWORDS)
+def test_orchestrator_payload_accepts_both_keywords_and_positional(method, primary, alias):
+    """Both keyword spellings and a positional dict forward the same raw payload."""
+    import asyncio
+
+    payload = {"packed": False}
+    for call_args, call_kwargs, expected in (
+        (({},), {}, {}),  # positional empty dict stays a valid payload
+        ((), {primary: {}}, {}),  # ... and so does an empty dict under either keyword
+        ((), {alias: {}}, {}),
+        ((payload,), {}, payload),
+        ((), {primary: payload}, payload),
+        ((), {alias: payload}, payload),
+    ):
+        omni = _weight_transfer_omni()
+        assert asyncio.run(getattr(omni, method)(*call_args, **call_kwargs)) is None
+        omni.collective_rpc.assert_awaited_once_with(method=method, args=(expected,), stage_ids=[0])
+
+
+@pytest.mark.parametrize(("method", "primary", "alias"), _PAYLOAD_KEYWORDS)
+def test_orchestrator_unwraps_typed_request_under_either_keyword(method, primary, alias):
+    """A typed upstream request is unwrapped to its raw payload before the RPC."""
+    import asyncio
+
+    from vllm.distributed.weight_transfer.base import (
+        WeightTransferInitRequest,
+        WeightTransferUpdateRequest,
+    )
+
+    payload = {"names": []}
+    # The 0.35 aliases take the raw mapping only, so a typed request is passed
+    # positionally or under the RC0 keyword.
+    typed_request = (
+        WeightTransferInitRequest(init_info=payload)
+        if method == "init_weight_transfer_engine"
+        else WeightTransferUpdateRequest(update_info=payload)
+    )
+    for call_args, call_kwargs in (
+        ((typed_request,), {}),
+        ((), {primary: typed_request}),
+    ):
+        omni = _weight_transfer_omni()
+        asyncio.run(getattr(omni, method)(*call_args, **call_kwargs))
+        omni.collective_rpc.assert_awaited_once_with(method=method, args=(payload,), stage_ids=[0])
+
+
+@pytest.mark.parametrize(("method", "primary", "alias"), _PAYLOAD_KEYWORDS)
+def test_orchestrator_rejects_missing_or_ambiguous_payload_before_rpc(method, primary, alias):
+    """Missing and doubled payload arguments raise TypeError without any RPC."""
+    import asyncio
+
+    omni = _weight_transfer_omni()
+
+    with pytest.raises(TypeError, match=f"missing required argument {primary}="):
+        asyncio.run(getattr(omni, method)())
+
+    with pytest.raises(TypeError, match="exactly once"):
+        asyncio.run(getattr(omni, method)({}, **{alias: {}}))
+
+    with pytest.raises(TypeError, match="exactly once"):
+        asyncio.run(getattr(omni, method)(**{primary: {}, alias: {}}))
+
+    omni.collective_rpc.assert_not_awaited()
+
+
 def test_weight_transfer_api_start_weight_update_optional_update_id():
     """Omni's /start_weight_update route accepts both empty bodies and {"update_id": ...}."""
     from fastapi import FastAPI

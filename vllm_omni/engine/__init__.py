@@ -14,7 +14,7 @@ from vllm.v1.engine import (
     EngineCoreOutputs,
     EngineCoreRequest,
 )
-from vllm.v1.outputs import LogprobsTensors
+from vllm.v1.outputs import LogprobsLists
 
 # Stable stop-reason prefix shared by the scheduler and duplex client errors.
 CONTEXT_LENGTH_EXCEEDED = "context_length_exceeded"
@@ -196,7 +196,11 @@ class OmniEngineCoreOutput(EngineCoreOutput):
     # ``EngineCoreOutputs.packed_logprobs``; the omni schedulers still fill this
     # per-output field through ``_make_omni_engine_output``. Appended last so
     # ``array_like`` positional serialization stays compatible.
-    new_logprobs: LogprobsTensors | None = None
+    #
+    # What travels is numpy-backed ``LogprobsLists``, sliced out of
+    # ``ModelRunnerOutput.logprobs``; a ``LogprobsTensors`` annotation would send
+    # the numpy dtype string into ``_decode_tensor``'s ``getattr(torch, dtype)``.
+    new_logprobs: LogprobsLists | None = None
 
 
 class OmniEngineCoreOutputs(EngineCoreOutputs):

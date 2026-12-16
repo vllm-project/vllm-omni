@@ -2012,7 +2012,12 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 raise RuntimeError(f"{method} failed on a stage: {result.get('error', result)}")
         return results
 
-    async def init_weight_transfer_engine(self, init_request: WeightTransferInitRequest | dict) -> None:
+    async def init_weight_transfer_engine(
+        self,
+        init_request: WeightTransferInitRequest | dict | msgspec.UnsetType = msgspec.UNSET,
+        *,
+        init_info: dict | msgspec.UnsetType = msgspec.UNSET,
+    ) -> None:
         """Initialize weight transfer mechanism across all stages.
 
         Args:
@@ -2021,11 +2026,25 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 router and trainer clients pass positionally) or an upstream
                 ``WeightTransferInitRequest`` carrying it, matching the
                 ``EngineClient`` protocol signature.
+            init_info: Keyword-only alias of ``init_request``, kept for the
+                0.35 callers that pass the raw mapping as ``init_info=``.
+                Exactly one of the two must be supplied. ``None`` is not a
+                valid payload, so ``msgspec.UNSET`` marks "not passed".
         """
+        if isinstance(init_request, msgspec.UnsetType):
+            if isinstance(init_info, msgspec.UnsetType):
+                raise TypeError(
+                    "init_weight_transfer_engine() missing required argument init_request= (or its alias init_info=)"
+                )
+            init_request = init_info
+        elif not isinstance(init_info, msgspec.UnsetType):
+            raise TypeError(
+                "init_weight_transfer_engine() got both init_request= and init_info=; pass the payload exactly once"
+            )
         # Mappings are already the init_info payload; only a typed upstream
         # request wraps it and must be unwrapped before the stage RPC.
-        init_info = init_request if isinstance(init_request, Mapping) else init_request.init_info
-        await self._weight_transfer_rpc("init_weight_transfer_engine", (init_info,))
+        payload = init_request if isinstance(init_request, Mapping) else init_request.init_info
+        await self._weight_transfer_rpc("init_weight_transfer_engine", (payload,))
         logger.info("[%s] Weight transfer engine initialized", self._name)
 
     async def start_weight_update(self, update_id: str | None = None) -> None:
@@ -2044,7 +2063,12 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             await self._weight_transfer_rpc("start_weight_update_with_id", (update_id,))
         logger.info("[%s] Weight update session started", self._name)
 
-    async def update_weights(self, request: WeightTransferUpdateRequest | dict) -> None:
+    async def update_weights(
+        self,
+        request: WeightTransferUpdateRequest | dict | msgspec.UnsetType = msgspec.UNSET,
+        *,
+        update_info: dict | msgspec.UnsetType = msgspec.UNSET,
+    ) -> None:
         """Send weight update chunk to all stages.
 
         Args:
@@ -2053,11 +2077,21 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 weight-transfer router and trainer clients pass positionally) or
                 an upstream ``WeightTransferUpdateRequest`` carrying it — the
                 online RL router calls this with ``request=`` as a keyword.
+            update_info: Keyword-only alias of ``request``, kept for the 0.35
+                callers that pass the raw mapping as ``update_info=``. Exactly
+                one of the two must be supplied. ``None`` is not a valid
+                payload, so ``msgspec.UNSET`` marks "not passed".
         """
+        if isinstance(request, msgspec.UnsetType):
+            if isinstance(update_info, msgspec.UnsetType):
+                raise TypeError("update_weights() missing required argument request= (or its alias update_info=)")
+            request = update_info
+        elif not isinstance(update_info, msgspec.UnsetType):
+            raise TypeError("update_weights() got both request= and update_info=; pass the payload exactly once")
         # Mappings are already the update_info payload; only a typed upstream
         # request wraps it and must be unwrapped before the stage RPC.
-        update_info = request if isinstance(request, Mapping) else request.update_info
-        await self._weight_transfer_rpc("update_weights", (update_info,))
+        payload = request if isinstance(request, Mapping) else request.update_info
+        await self._weight_transfer_rpc("update_weights", (payload,))
         logger.debug("[%s] Weight chunk forwarded to stages", self._name)
 
     async def finish_weight_update(self, weight_version: str | None = None) -> None:

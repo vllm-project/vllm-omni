@@ -3,7 +3,7 @@
 
 """Regression tests for the vLLM 0.36.0rc0 engine-compat shims.
 
-Two independent compatibility surfaces are covered:
+Three independent compatibility surfaces are covered:
 
 * the ``log_stats`` -> ``collect_stats`` rename, which must resolve with the
   same precedence in every Omni constructor while keeping upstream's positional
@@ -11,7 +11,9 @@ Two independent compatibility surfaces are covered:
 * ``EngineCoreOutputs.packed_logprobs``, a batch-level carrier indexed by each
   output's position in the batch the scheduler gathered it for, which Omni's
   output processor has to realign because it hands only part of that batch to
-  upstream.
+  upstream, and
+* the wire type of ``OmniEngineCoreOutput.new_logprobs``, which decides whether
+  ``MsgpackDecoder`` hands its arrays to the numpy or the torch decode path.
 
 CPU-only: nothing here starts an engine or touches a device.
 """
@@ -31,7 +33,9 @@ from vllm.v1.engine.output_processor import OutputProcessorOutput, RequestState
 from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.metrics.stats import IterationStats, LoRARequestStates, RequestStateStats
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors
+from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
+from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs
 from vllm_omni.engine.stage_engine_core_client import StageEngineCoreClientBase
 from vllm_omni.engine.stage_engine_core_client import _resolve_collect_stats as _client_resolve
 from vllm_omni.outputs.output_processor import MultimodalOutputProcessor, OmniRequestState
@@ -479,6 +483,76 @@ def test_process_outputs_without_logprobs_forwards_none(monkeypatch):
 
     assert captured["packed_logprobs"] is None
     assert captured["first_output_idx"] == 0
+
+
+# ---------------------------------------------------------------------------
+# msgspec roundtrip of the per-output logprobs carrier
+# ---------------------------------------------------------------------------
+
+
+def test_omni_engine_core_outputs_roundtrip_through_real_msgpack():
+    """``new_logprobs`` carries numpy ``LogprobsLists``, so it must decode as one.
+
+    Both omni schedulers fill the field from
+    ``ModelRunnerOutput.logprobs.slice_request``. While it was annotated
+    ``LogprobsTensors``, ``MsgpackDecoder`` routed those arrays into
+    ``_decode_tensor``, where ``getattr(torch, "<i8")`` raised and killed the
+    client. Encoder and decoder here are the real upstream ones.
+    """
+    sampled = LogprobsLists(
+        np.array([[11, 12]], dtype=np.int64),
+        np.array([[-1.0, -2.0]], dtype=np.float32),
+        np.array([0], dtype=np.int32),
+        None,
+    )
+    prompt = LogprobsTensors(
+        torch.tensor([[5, 6]], dtype=torch.int32),
+        torch.tensor([[-0.5, -0.6]], dtype=torch.float32),
+        torch.tensor([1], dtype=torch.int32),
+    )
+    packed = _packed([0, 1], 1)
+    outputs = OmniEngineCoreOutputs(
+        outputs=[
+            OmniEngineCoreOutput(
+                request_id="r0",
+                new_token_ids=[11],
+                new_logprobs=sampled,
+                new_prompt_logprobs_tensors=prompt,
+            ),
+            OmniEngineCoreOutput(request_id="r1", new_token_ids=[21]),
+        ],
+        packed_logprobs=packed,
+    )
+
+    decoded = MsgpackDecoder(OmniEngineCoreOutputs).decode(MsgpackEncoder().encode(outputs))
+
+    assert [eco.request_id for eco in decoded.outputs] == ["r0", "r1"]
+    first, second = decoded.outputs
+    assert second.new_logprobs is None
+
+    # Per-output sampled logprobs: numpy, with dtypes preserved.
+    got = first.new_logprobs
+    assert isinstance(got, LogprobsLists)
+    assert (got.logprob_token_ids.dtype, got.logprob_token_ids.tolist()) == (np.int64, [[11, 12]])
+    assert (got.logprobs.dtype, got.logprobs.tolist()) == (np.float32, [[-1.0, -2.0]])
+    assert (got.sampled_token_ranks.dtype, got.sampled_token_ranks.tolist()) == (np.int32, [0])
+    assert got.cu_num_generated_tokens is None
+    # A sampled carrier has no cumulative table, so a slice must name its length.
+    assert got.slice_request(0, 1).logprob_token_ids.tolist() == [[11, 12]]
+
+    # Batch-level packed logprobs survive alongside it.
+    assert isinstance(decoded.packed_logprobs, LogprobsLists)
+    assert decoded.packed_logprobs.cu_num_generated_tokens == [0, 1]
+    assert _rows(decoded.packed_logprobs, 0) == _rows(packed, 0)
+
+    # Prompt logprobs stay on the torch path.
+    got_prompt = first.new_prompt_logprobs_tensors
+    assert isinstance(got_prompt.logprob_token_ids, torch.Tensor)
+    assert got_prompt.logprob_token_ids.dtype is torch.int32
+    assert got_prompt.logprob_token_ids.tolist() == [[5, 6]]
+    assert got_prompt.logprobs.dtype is torch.float32
+    assert torch.equal(got_prompt.logprobs, prompt.logprobs)
+    assert got_prompt.selected_token_ranks.tolist() == [1]
 
 
 # ---------------------------------------------------------------------------
