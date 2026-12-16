@@ -332,7 +332,7 @@ platforms:
           prompt_lookup_max: 1
         async_scheduling: false
         additional_config:
-          fused_batch_decode: true
+          fused_batch_decode: false
         default_sampling_params:
           # The Talker's stop head emits this id to finish a request.
           stop_token_ids: [1]

@@ -586,15 +586,36 @@ performance. A few warmup requests do not guarantee coverage of variable tails.
 ## NPU MRv2 Talker decode graphs
 
 Stage 1 in `minicpmo_4_5.yaml` uses `FULL_DECODE_ONLY`. The bundled NPU
-profiles set `additional_config.fused_batch_decode: true` on Stage 1.
-Set it to `false` to use the frame loop. With Triton available, the fused
-path uses a single NPUGraph to advance the 16 codec frames of an eligible
-static BF16 decode batch of two to eight requests. The path uses a
-512-token context capacity and requires TP=1 and PP=1. It keeps codec
-sampling and feedback on the device and reads back the packed result after
-replay. Each batch size first compares codec output, stop rows, and committed
-KV against the reference path. Unsupported steps, graph failures, and
-numerically ambiguous samples fall back to the existing frame loop.
+profiles default to `additional_config.fused_batch_decode: false`. Omitting
+the key also keeps the per-frame loop for multi-request K16 decode.
+The single-request path is independent of this setting.
+
+The following deployment override enables batched replay on the NPU Talker stage.
+
+```yaml
+base_config: minicpmo_4_5.yaml
+platforms:
+  npu:
+    stages:
+      - stage_id: 1
+        additional_config:
+          fused_batch_decode: true
+```
+
+Graph capture and qualification can increase first-use latency and device
+memory usage. Faster Talker steps may have little effect on end-to-end audio
+throughput when Code2Wav spends substantial time preparing reference audio.
+Compare both settings with representative concurrency and reference reuse,
+and report warm-up separately from steady-state throughput and latency.
+
+With Triton available, the fused path uses a single NPUGraph to advance
+all 16 codec frames of an eligible static BF16 decode batch of two to eight
+requests. It requires TP=1 and PP=1 and has a 512-token context capacity.
+Codec sampling and feedback stay on the device. The worker reads back the
+packed result after replay. Each batch size first compares codec output,
+stop rows, and committed KV against the reference path. Unsupported steps,
+graph failures, and numerically ambiguous samples fall back to the existing
+frame loop.
 A qualification mismatch logs a warning with the batch size and mismatched
 components and disables fused replay for that size for the worker's lifetime.
 
