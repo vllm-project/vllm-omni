@@ -60,24 +60,22 @@ class NPUOverlapUlysses:
         if layout == self.layout:
             return
         n = self.n
-        if heads % (n * chunks):
-            raise ValueError(f"heads {heads} not divisible by world size {n} x chunks {chunks}")
+        if heads % n or not 1 <= chunks <= heads // n:
+            raise ValueError(f"cannot split {heads} heads across {n} ranks into {chunks} nonempty chunks per rank")
         # Preserve the previous buffers until no queued work can still touch them.
         torch.npu.synchronize(self.device)
-        self.s, self.h, self.d, self.k = seq_local, heads, head_dim, chunks
-        self.hpr, self.hc = heads // n, heads // (n * chunks)
+        self.s, self.h, self.d = seq_local, heads, head_dim
+        self.hpr = heads // n
+        self.head_ranges = [(c * self.hpr // chunks, (c + 1) * self.hpr // chunks) for c in range(chunks)]
         self.dtype = dtype
         # Forward wire layout: [chunk] x {q,k,v}, each [dest rank, local seq, batch, chunk heads, D].
         self.fwd_in = [
-            torch.empty((3, n, seq_local, 1, self.hc, head_dim), dtype=dtype, device=self.device) for _ in range(chunks)
+            torch.empty((3, n, seq_local, 1, end - start, head_dim), dtype=dtype, device=self.device)
+            for start, end in self.head_ranges
         ]
-        self.fwd_out = [
-            torch.empty((3, n, seq_local, 1, self.hc, head_dim), dtype=dtype, device=self.device) for _ in range(chunks)
-        ]
+        self.fwd_out = [torch.empty_like(buf) for buf in self.fwd_in]
         # Reverse wire layout: [chunk] [source rank, local seq, batch, chunk heads, D].
-        self.rev_staging = [
-            torch.empty((n, seq_local, 1, self.hc, head_dim), dtype=dtype, device=self.device) for _ in range(chunks)
-        ]
+        self.rev_staging = [torch.empty_like(buf[0]) for buf in self.fwd_in]
         self.output = torch.empty((1, seq_local, heads, head_dim), dtype=dtype, device=self.device)
         while len(self.ev_attn) < chunks:
             self.ev_attn.append(torch.npu.Event())
@@ -92,8 +90,8 @@ class NPUOverlapUlysses:
         attn_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
     ) -> torch.Tensor:
         """(1, s, H, D) local Q/K/V -> (1, s, H, D) attention output (a view into the workspace)."""
-        s, h, d, k = self.s, self.h, self.d, self.k
-        n, hpr, hc = self.n, self.hpr, self.hc
+        s, h, d = self.s, self.h, self.d
+        n, hpr = self.n, self.hpr
         expected = (1, s, h, d)
         for x in (query, key, value):
             if tuple(x.shape) != expected or x.dtype != self.dtype or x.stride(-1) != 1 or x.stride(-2) != d:
@@ -114,14 +112,12 @@ class NPUOverlapUlysses:
         # already on the side stream while the host waits for this one.
         fwd_works: list[list] = []
         with torch.npu.stream(side):
-            for c in range(k):
+            for c, (start, end) in enumerate(self.head_ranges):
                 src = (query, key, value)
                 works = []
                 for t in range(3):
                     # [1, s, H, D] -> this chunk's [dest rank, s, 1, hc, D] block.
-                    self.fwd_in[c][t].copy_(
-                        src[t].view(1, s, n, hpr, d)[:, :, :, c * hc : (c + 1) * hc, :].permute(2, 1, 0, 3, 4)
-                    )
+                    self.fwd_in[c][t].copy_(src[t].view(1, s, n, hpr, d)[:, :, :, start:end, :].permute(2, 1, 0, 3, 4))
                     works.append(
                         dist.all_to_all_single(self.fwd_out[c][t], self.fwd_in[c][t], group=self.group, async_op=True)
                     )
@@ -129,8 +125,10 @@ class NPUOverlapUlysses:
 
         # Attention chunk c waits only for its own exchange; its output exchange is submitted right after.
         rev_works: list = []
+        assert self.output is not None
         head_blocks = self.output.view(1, s, n, hpr, d)
-        for c in range(k):
+        for c, (start, end) in enumerate(self.head_ranges):
+            hc = end - start
             for work in fwd_works[c]:
                 work.wait()
             out = attn_fn(
@@ -150,11 +148,9 @@ class NPUOverlapUlysses:
                 )
 
         # Chunk c gathers the same head slice from every rank into this rank's rows.
-        for c in range(k):
+        for c, (start, end) in enumerate(self.head_ranges):
             rev_works[c].wait()
-            head_blocks[0, :, :, c * hc : (c + 1) * hc, :].copy_(
-                self.rev_staging[c].view(n, s, hc, d).permute(1, 0, 2, 3)
-            )
+            head_blocks[0, :, :, start:end, :].copy_(self.rev_staging[c].view(n, s, end - start, d).permute(1, 0, 2, 3))
         return self.output
 
 
