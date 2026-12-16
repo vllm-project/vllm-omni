@@ -912,6 +912,12 @@ def test_editing_refined_text_reuse_at_request_boundary(monkeypatch, ascend):
     assert torch.equal(out2_on, out2_off)
     assert not torch.equal(out2_on, out_on)
 
+    if ascend:
+        pipe.od_config = OmniDiffusionConfig(diffusion_kv_cache_skip_steps="0")
+        out_skip, calls_skip, slots_skip = _run(req1, reuse=True)
+        assert calls_skip == 3 and all(slot is None for slot in slots_skip)
+        assert torch.equal(out_skip, out_off)
+
 
 def _make_stub_denoise_pipeline(transformer: Any) -> h3i.MiniMaxH3ImagePipeline:
     from contextlib import nullcontext

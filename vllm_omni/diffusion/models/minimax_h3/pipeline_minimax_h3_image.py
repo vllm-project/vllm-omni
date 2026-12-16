@@ -884,7 +884,9 @@ class MiniMaxH3ImagePipeline(
                 for sigma in sigmas[:num_steps]
             )
         refined_text = None
-        if self._reuse_refined_text:
+        if self._reuse_refined_text and not (
+            self._use_ascend_image_fast_paths and self.od_config.diffusion_kv_cache_skip_step_indices
+        ):
             if self.training or torch.is_grad_enabled():
                 raise ValueError("Refined text reuse requires eval and no_grad")
             context = get_forward_context() if is_forward_context_available() else None

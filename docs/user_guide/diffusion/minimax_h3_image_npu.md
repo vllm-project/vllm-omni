@@ -42,8 +42,10 @@ the device and uses Ascend kernels for selected DiT projections, tile
 assembly, and image resizing. It reuses refined text within a denoise
 invocation with fixed attention unless `minimax_h3_reuse_refined_text` is
 set to `false`. Both generation and editing broadcast rank 0's encoder
-output on device. A step or sigma attention schedule disables reuse.
-Sleep mode, offload, or disabling internal formats keeps the standard paths.
+output on device. A step or sigma attention schedule or a nonempty
+`--diffusion-kv-cache-skip-steps` selection disables reuse even if explicitly
+requested. Sleep mode, offload, or setting `npu_disable_internal_format=true`
+keeps the standard paths.
 
 The specialized BSND attention kernel requires the PyTorch SDPA backend,
 a single BF16 sample and 4096–8192 packed query rows. The pipeline respects
@@ -141,15 +143,13 @@ During each forward, the graph adapter disables NPU internal formats and JIT
 compilation for the worker, including the DiT. It restores their previous effective
 values on return or exception, including when determinism is opted out. Adapter
 setup does not change these process-wide settings, so failed initialization and
-inline engine teardown leave no adapter-owned global setting behind. A graph-off control must set `npu_disable_internal_format=true`
-and `npu_disable_jit_compile=true` to match those runtime settings before
-comparing VAE execution; toggling only the graph flag compares coupled runtime changes.
-Historical graph-on/off measurements without this match do not isolate the
-VAE's contribution.
+inline engine teardown leave no adapter-owned global setting behind.
 
-For a same-layout control, set `npu_vae_tile_graph=false` and
-`npu_disable_internal_format=true` and `npu_disable_jit_compile=true` while retaining the
-same parallelism, AdaLN offload and deterministic settings. Measure complete
+To isolate VAE graph replay, set `npu_disable_internal_format=true` and
+`npu_disable_jit_compile=true` in **both** runs and change only
+`npu_vae_tile_graph`. This excludes the four-device optimizations above
+from both sides because the explicit internal-format setting also affects
+model setup. Keep parallelism, AdaLN offload and determinism fixed. Measure complete
 HTTP response receipt, with the same warmup and repetition policy, separately
 from profiling. No cross-hardware performance or quality guarantee is implied.
 
