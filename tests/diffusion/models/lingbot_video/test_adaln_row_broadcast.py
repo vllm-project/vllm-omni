@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Row-broadcast AdaLN modulation: numerical agreement and path selection."""
 
 from __future__ import annotations
 
@@ -197,7 +196,6 @@ def test_transformer_cp_padding_keeps_token_wise(monkeypatch):
     class _PC:
         context_parallel_config = _CP()
 
-    monkeypatch.setattr(module, "_all_to_all_split_cat", lambda *a, **k: a[0])
     model._parallel_config = _PC()
     h, t, e, m = _inputs()
 
@@ -205,3 +203,17 @@ def test_transformer_cp_padding_keeps_token_wise(monkeypatch):
         model(h, t, e, encoder_attention_mask=m, return_dict=False)
 
     assert seen[0][1] == (8, 6 * 16)
+
+
+def test_transformer_end_to_end_row_broadcast_matches_token_wise():
+    torch.manual_seed(1234)
+    model = _tiny_transformer()
+    h1, t1, e1, m1 = _inputs(batch=1, text_len=3)
+    h2 = h1.repeat(2, 1, 1, 1, 1)
+    t2 = t1.repeat(2)
+    e2 = e1.repeat(2, 1, 1)
+    m2 = m1.repeat(2, 1)
+    with torch.no_grad():
+        single = model(h1, t1, e1, encoder_attention_mask=m1, return_dict=False)[0]
+        packed = model(h2, t2, e2, encoder_attention_mask=m2, return_dict=False)[0]
+    torch.testing.assert_close(packed[0], single[0], atol=1e-5, rtol=1e-4)
