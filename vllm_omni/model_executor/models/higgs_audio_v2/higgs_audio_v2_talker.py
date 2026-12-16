@@ -1679,20 +1679,37 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
         if top_p is not None and 0.0 < top_p < 1.0:
             sorted_logits, sorted_idx = x.sort(dim=-1, descending=True)
             cumprobs = sorted_logits.softmax(dim=-1).cumsum(dim=-1)
-            sorted_mask = cumprobs > top_p
-            # Shift right by one so we always keep at least the top-1 token.
-            sorted_mask[..., 1:] = sorted_mask[..., :-1].clone()
-            sorted_mask[..., 0] = False
-            # Scatter back to original index space and apply.
-            mask = torch.zeros_like(x, dtype=torch.bool)
-            mask.scatter_(-1, sorted_idx, sorted_mask)
-            x = x.masked_fill(mask, float("-inf"))
+            if (
+                x.is_cuda
+                and HAS_TRITON
+                and current_platform.is_cuda()
+                and x.ndim == 2
+                and x.numel()
+                and x.shape[1] <= 4096
+                and x.is_contiguous()
+                and sorted_idx.is_contiguous()
+                and cumprobs.is_contiguous()
+            ):
+                from .nucleus import apply_nucleus_mask_
+
+                if x is logits:
+                    x = x.clone()
+                apply_nucleus_mask_(x, cumprobs, sorted_idx, top_p)
+            else:
+                sorted_mask = cumprobs > top_p
+                sorted_mask[..., 1:] = sorted_mask[..., :-1].clone()
+                sorted_mask[..., 0] = False
+                mask = torch.zeros_like(x, dtype=torch.bool)
+                mask.scatter_(-1, sorted_idx, sorted_mask)
+                x = x.masked_fill(mask, float("-inf"))
         if temperature is None or temperature <= 0.0:
             return torch.argmax(x, dim=-1)
         probs = x.softmax(dim=-1)
         # Guard against any all-masked rows (shouldn't happen with the shift
         # above) — fall back to argmax of original logits.
         valid = probs.sum(dim=-1) > 0
+        if x.is_cuda and x.shape[0] and valid.all():
+            return torch.multinomial(probs, num_samples=1).squeeze(-1)
         sampled = torch.empty(x.shape[0], dtype=torch.long, device=x.device)
         if valid.any():
             sampled[valid] = torch.multinomial(probs[valid], num_samples=1).squeeze(-1)
