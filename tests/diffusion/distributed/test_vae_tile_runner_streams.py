@@ -39,9 +39,9 @@ def _contract(**kwargs) -> VaeTileContract:
 
 def _runner(backend, *, k=1, **contract_kwargs) -> VaeTileRunner:
     return VaeTileRunner(
-        decoder_identity="streams",
+        runner_id="streams",
         device="cpu",
-        decode_fn=lambda x: x * 2 + 1,
+        execute_fn=lambda x: x * 2 + 1,
         contract=_contract(**contract_kwargs),
         limits=VaeTileLimits(batch_size=k),
         backend=backend,
@@ -124,10 +124,11 @@ def test_per_signature_replica_cap_bounds_in_flight_units():
     assert backend.max_in_flight == 2
 
 
-def test_signature_miss_selects_serial_validated_path():
+@pytest.mark.parametrize("streams", [1, 4])
+def test_signature_miss_selects_serial_validated_path(streams):
     backend = ControlledBackend(max_streams=4)
     runner = _runner(backend)
-    assert _prepare(runner, [_tiles(4)], limit=10**9).selected_n == 4
+    assert _prepare(runner, [_tiles(streams)], limit=10**9).selected_n == streams
     other = _tiles(4, shape=(1, 2, 1, 5, 3))
     _assert_outputs(other, runner.run(other))
     assert runner.last_run["fallback_reason"] == "signature_miss"
@@ -212,9 +213,9 @@ def test_concurrent_safe_requires_a_multi_stream_backend():
 
 def test_default_eager_backend_is_single_stream_even_if_prepared():
     runner = VaeTileRunner(
-        decoder_identity="eager",
+        runner_id="eager",
         device="cpu",
-        decode_fn=lambda x: x * 2 + 1,
+        execute_fn=lambda x: x * 2 + 1,
         contract=_contract(concurrent_safe=False),
     )
     report = _prepare(runner, [_tiles(4)], limit=0)

@@ -77,6 +77,11 @@ class VaeTileLimits:
             raise ValueError("max_streams must be a positive integer")
 
 
+def packed_signature(shape: Sequence[int], dtype: torch.dtype, device: torch.device) -> Hashable:
+    """One key for predicted batches and actual replay inputs, including tails."""
+    return tuple(shape), dtype, str(device)
+
+
 class VaeTileBackend(Protocol):
     """Device operations behind the runner (CUDA/NPU implementations are PR3).
 
@@ -97,7 +102,7 @@ class VaeTileBackend(Protocol):
         """Make ``streams`` slots available (idempotent; may shrink)."""
         ...
 
-    def submit(self, slot: int, decode: Callable[[torch.Tensor], torch.Tensor], packed: torch.Tensor) -> Any: ...
+    def submit(self, slot: int, execute: Callable[[torch.Tensor], torch.Tensor], packed: torch.Tensor) -> Any: ...
 
     def finish(self, handle: Any) -> torch.Tensor: ...
 
@@ -134,8 +139,8 @@ class EagerTileBackend:
         if streams != 1:
             raise ValueError("EagerTileBackend only provides one slot")
 
-    def submit(self, slot: int, decode: Callable[[torch.Tensor], torch.Tensor], packed: torch.Tensor) -> torch.Tensor:
-        return decode(packed)
+    def submit(self, slot: int, execute: Callable[[torch.Tensor], torch.Tensor], packed: torch.Tensor) -> torch.Tensor:
+        return execute(packed)
 
     def synchronize(self) -> None:
         if self.device.type == "cuda":
@@ -183,9 +188,9 @@ class VaeTileRunner:
     def __init__(
         self,
         *,
-        decoder_identity: str,
+        runner_id: str,
         device: torch.device | str,
-        decode_fn: Callable[[torch.Tensor], torch.Tensor],
+        execute_fn: Callable[[torch.Tensor], torch.Tensor],
         contract: VaeTileContract,
         limits: VaeTileLimits | None = None,
         batch_axis: int = 0,
@@ -202,9 +207,9 @@ class VaeTileRunner:
         if batch_axis != 0:
             raise ValueError("Concatenation packing only supports batch_axis=0")
 
-        self.decoder_identity = decoder_identity
+        self.runner_id = runner_id
         self.device = torch.device(device)
-        self.decode_fn = decode_fn
+        self.execute_fn = execute_fn
         self.contract = contract
         self.limits = limits or VaeTileLimits()
         self.batch_axis = batch_axis
@@ -277,7 +282,7 @@ class VaeTileRunner:
         extent = sum(t.tensor.shape[self.batch_axis] for t in tasks)  # type: ignore[union-attr]
         shape = list(first.shape)
         shape[self.batch_axis] = extent
-        return (tuple(shape), first.dtype, str(first.device))
+        return packed_signature(shape, first.dtype, first.device)
 
     def _plan(self, tasks: Sequence[TileTask]) -> list[_Unit]:
         """Group compatible tasks and split into full K batches plus an unpadded tail."""
@@ -314,14 +319,14 @@ class VaeTileRunner:
         parts = output.split(list(packed.tile_batch_extents), dim=self.batch_axis)
         return [part.detach().clone() for part in parts]
 
-    def _decode_tensor(self, tensor: torch.Tensor) -> torch.Tensor:
+    def _execute_tensor(self, tensor: torch.Tensor) -> torch.Tensor:
         if self.contract.autocast_dtype is None or self.device.type == "cpu":
-            output = self.decode_fn(tensor)
+            output = self.execute_fn(tensor)
         else:
             with torch.autocast(self.device.type, dtype=self.contract.autocast_dtype, cache_enabled=False):
-                output = self.decode_fn(tensor)
+                output = self.execute_fn(tensor)
         if not isinstance(output, torch.Tensor):
-            raise TypeError("decode_fn must return a torch.Tensor")
+            raise TypeError("execute_fn must return a torch.Tensor")
         return output
 
     def _derive_work(self, examples: Sequence[Sequence[TileTask]]) -> tuple[WorkShape, dict[Hashable, torch.Tensor]]:
@@ -400,8 +405,6 @@ class VaeTileRunner:
         prepared = self._prepared
         if prepared is None or prepared.generation != self.generation:
             return 1, {}, "unprepared"
-        if prepared.selected_n == 1:
-            return 1, {}, None
         if any(unit.signature not in prepared.replicas for unit in units):
             return 1, {}, "signature_miss"
         ready = len(units)
@@ -443,7 +446,7 @@ class VaeTileRunner:
                 packed = self._pack(unit.tasks)
                 slot = free_slots.pop(0)
                 with torch.inference_mode():
-                    handle = self.backend.submit(slot, self._decode_tensor, packed.tensor)
+                    handle = self.backend.submit(slot, self._execute_tensor, packed.tensor)
                 in_flight.append((slot, handle, packed, unit.signature))
                 per_signature[unit.signature] += 1
                 stats["max_in_flight"] = max(stats["max_in_flight"], len(in_flight))

@@ -65,7 +65,7 @@ class ControlledBackend:
         self.open_streams.append(streams)
         self.events.append(f"open:{streams}")
 
-    def submit(self, slot: int, decode: Callable[[torch.Tensor], torch.Tensor], packed: torch.Tensor) -> Any:
+    def submit(self, slot: int, execute: Callable[[torch.Tensor], torch.Tensor], packed: torch.Tensor) -> Any:
         with self._lock:
             self._submits += 1
             if self.fail_submit_at is not None and self._submits == self.fail_submit_at:
@@ -76,7 +76,7 @@ class ControlledBackend:
             self._in_flight[handle] = slot
             self.max_in_flight = max(self.max_in_flight, len(self._in_flight))
             self.events.append(f"submit:{slot}")
-        output = decode(packed)
+        output = execute(packed)
         return handle, output
 
     def finish(self, handle: Any) -> torch.Tensor:

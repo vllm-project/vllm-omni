@@ -4,7 +4,7 @@
 
 Uses the real Hunyuan decoder module with native tile split/merge. K=1 is
 checked against a sequential decode oracle. K>1 is checked against a manual
-full/tail pack-decode-unpack oracle that uses the same decode_fn, so the test
+full/tail pack-decode-unpack oracle that uses the same execute_fn, so the test
 validates runner batching rather than cuDNN batch-size rounding.
 """
 
@@ -55,9 +55,9 @@ def _tiny_hunyuan_vae(device: torch.device) -> _ComponentHunyuanVAE:
 def _attach_runner(vae: DistributedAutoencoderKLHunyuan, *, batch_size: int) -> VaeTileRunner:
     device = next(vae.decoder.parameters()).device
     runner = VaeTileRunner(
-        decoder_identity="hunyuan-image3-tiny",
+        runner_id="hunyuan-image3-tiny",
         device=device,
-        decode_fn=vae.decoder,
+        execute_fn=vae.decoder,
         contract=VaeTileContract(
             operation="decode",
             batching_safe=True,
@@ -85,7 +85,7 @@ def _clone_tasks(tasks: list[TileTask]) -> list[TileTask]:
     ]
 
 
-def _oracle_run(tasks: list[TileTask], *, decode_fn, batch_size: int, device: torch.device) -> dict[int, torch.Tensor]:
+def _oracle_run(tasks: list[TileTask], *, execute_fn, batch_size: int, device: torch.device) -> dict[int, torch.Tensor]:
     """Mirror the runner's compatible grouping + full/tail packing with explicit sync."""
     groups: OrderedDict[tuple, list[TileTask]] = OrderedDict()
     for task in tasks:
@@ -104,7 +104,7 @@ def _oracle_run(tasks: list[TileTask], *, decode_fn, batch_size: int, device: to
         for batch in batches:
             packed = batch[0].tensor if len(batch) == 1 else torch.cat([task.tensor for task in batch], dim=0)
             extents = [task.tensor.shape[0] for task in batch]
-            raw = decode_fn(packed)
+            raw = execute_fn(packed)
             torch.accelerator.synchronize(device)
             parts = (
                 [raw.detach().clone()]
@@ -137,7 +137,7 @@ def test_hunyuan_eager_runner_matches_native_tiles_and_merge(batch_size: int):
     runner_outputs = dict(runner.run(runner_tasks))
     oracle_outputs = _oracle_run(
         _clone_tasks(tasks),
-        decode_fn=vae.decoder,
+        execute_fn=vae.decoder,
         batch_size=batch_size,
         device=device,
     )
