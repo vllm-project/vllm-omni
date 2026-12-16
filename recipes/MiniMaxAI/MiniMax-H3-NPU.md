@@ -661,23 +661,6 @@ recommended lossy configuration.
 ### Atlas 800I A3
 
 Re-measured on vLLM-Omni 0.34.0 (`quay.io/ascend/vllm-omni:v0.34.0-a3`),
-8 dies on four cards. `NA` marks stages that do not run on the sync path:
-`Ref audio encode` is part of `Ref video encode`; `Ref preprocess` and
-`Post-process` only execute in the stepwise path. Ref2VA rows need
-`VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=7200` (the 600 s default times out). `Peak
-memory (GiB/die)` is the per-die absolute process-memory peak during the timed
-run (`memwatch.py`, `npu-smi info -t proc-mem`, ~2 s sampling, no baseline
-subtraction, divided by 1024), the maximum over the eight dies after excluding
-dies whose peak exceeds 1.2x the median as sampling outliers. The two
-t2va-lossless peaks come from dedicated reruns (the 15 s one needed
-`VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=7200`; 593.04 s steady-state vs 594.55 s in the
-table); the other columns are from the original runs.
-
-Every row has a playable sample and the raw per-request timings are in the
-[measurement record](https://github.com/DarkMatter9527/vllm-omni/releases/download/evidence-h3-video-a3-v0340-v3/minimax-h3-video-a3-v0340-evidence-v3.zip)
-(`samples/`, one clip per row; per-row unfiltered peaks and excluded dies in
-`mem-samples/peak-*.json` and `peak-memory-map.csv`; early failed attempts tagged
-`status=failed` in the summary CSV).
 
 | Task | Resolution | Frames | Duration (s) | Config | E2E (s) | DiT total (s) | DiT per-step (s) | DiT steps | Text encode (s) | Ref video encode (s) | Ref audio encode (s) | VAE decode (s) | Ref preprocess (s) | Post-process (s) | CPU MP4 (s) | Resident weights (GB) | Peak memory (GiB/die) |
 | ---- | ---- | ---- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
