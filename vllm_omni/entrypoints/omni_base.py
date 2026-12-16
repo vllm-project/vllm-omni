@@ -209,7 +209,6 @@ class OmniBase(PDDisaggregationMixin):
 
         if "log_requests" in kwargs:
             raise TypeError("`log_requests` has been removed in Omni/AsyncOmni. Use `log_stats`.")
-        # _initialize_output_state() sets ``_name`` itself.
         with startup_span(logger, "entrypoint.snapshot_download", entrypoint=self.__class__.__name__):
             model = omni_snapshot_download(model, revision=kwargs.get("revision"))
         self._initialize_output_state()

@@ -76,7 +76,7 @@ def _make_model_dir(tmp_path, sizes):
         d = tmp_path / sub
         d.mkdir(exist_ok=True)
         (d / f"model-{i:05d}.safetensors").write_bytes(os.urandom(size))
-    (tmp_path / "config.json").write_text("{}")  # non-safetensors must be ignored
+    (tmp_path / "config.json").write_text("{}")
     return tmp_path
 
 
@@ -97,7 +97,7 @@ def test_read_order_and_ram_budget(tmp_path, monkeypatch):
     both parsed, with 'max' / the ~2^63 v1 sentinel meaning unlimited; the
     final budget reserves proportional headroom plus a runtime-growth
     margin, and an unknown RAM figure disables prewarm."""
-    base = tmp_path / "transformers-models"  # ancestor name that must not affect the key
+    base = tmp_path / "transformers-models"
     base.mkdir()
     d = _make_model_dir(
         base,
@@ -114,17 +114,12 @@ def test_read_order_and_ram_budget(tmp_path, monkeypatch):
         key=lambda p: prewarm._parent_read_order_key(os.path.relpath(p, d)),
     )
     parent_subdirs = [os.path.basename(os.path.dirname(f)) for f in parent_files]
-    # Parent prewarm runs through pipeline construction, so it must not race
-    # the text encoder the build is already opening: DiT shards first.
     assert parent_subdirs == ["transformer", "transformer_2", "text_encoder", "vae"]
 
-    # shared budget: takes succeed until exhausted, crossing zero is admitted once
     budget = prewarm._Budget(10)
     assert budget.take(6) and budget.take(6)
     assert not budget.take(1)
 
-    # cap-then-stop: never reads past the budget to the tail files; loader
-    # handoff stops speculative readers before they touch another chunk.
     cap = (1 << 20) + (1 << 19)
     done_bytes, done_files = prewarm._read_files(files, prewarm._Budget(cap))
     assert done_bytes <= cap + prewarm._CHUNK
@@ -133,7 +128,6 @@ def test_read_order_and_ram_budget(tmp_path, monkeypatch):
     stop.set()
     assert prewarm._read_files(files, prewarm._Budget(cap), stop) == (0, 0)
 
-    # psutil host view (faked module)
     import sys as _sys
     import types as _types
 
@@ -142,7 +136,6 @@ def test_read_order_and_ram_budget(tmp_path, monkeypatch):
     monkeypatch.setitem(_sys.modules, "psutil", fake)
     assert prewarm._host_available_bytes() == 42 << 30
 
-    # cgroup v2 / v1 parsing through redirected paths
     v2l, v2u = tmp_path / "memory.max", tmp_path / "memory.current"
     v1l, v1u = tmp_path / "limit_in_bytes", tmp_path / "usage_in_bytes"
     monkeypatch.setattr(prewarm, "_CGROUP_MEM_PATHS", ((str(v2l), str(v2u)), (str(v1l), str(v1u))))
@@ -150,19 +143,18 @@ def test_read_order_and_ram_budget(tmp_path, monkeypatch):
     v2u.write_text("73741824\n")
     assert prewarm._cgroup_available_bytes() == 1073741824 - 73741824
     v2l.write_text("max\n")
-    assert prewarm._cgroup_available_bytes() is None  # v2 unlimited, no v1 fallthrough
+    assert prewarm._cgroup_available_bytes() is None
     v2l.unlink()
     v1l.write_text(str((1 << 63) - 4096))
     v1u.write_text("0")
-    assert prewarm._cgroup_available_bytes() is None  # v1 unlimited sentinel
+    assert prewarm._cgroup_available_bytes() is None
     v1l.write_text("2147483648")
     v1u.write_text("147483648")
     assert prewarm._cgroup_available_bytes() == 2000000000
     v1l.unlink()
     v1u.unlink()
-    assert prewarm._cgroup_available_bytes() is None  # nothing present
+    assert prewarm._cgroup_available_bytes() is None
 
-    # min() merge + headroom math + unknown-RAM gate
     monkeypatch.setattr(prewarm, "_host_available_bytes", lambda: 1000 << 30)
     monkeypatch.setattr(prewarm, "_cgroup_available_bytes", lambda: 100 << 30)
     assert prewarm._available_ram_bytes() == 100 << 30
@@ -170,8 +162,8 @@ def test_read_order_and_ram_budget(tmp_path, monkeypatch):
     assert prewarm._available_ram_bytes() == 1000 << 30
     rt = prewarm._RUNTIME_HEADROOM
     monkeypatch.setattr(prewarm, "_available_ram_bytes", lambda: 100 << 30)
-    assert prewarm._prewarm_budget_bytes(100 << 30) == (100 << 30) - (15 << 30) - rt  # 15% proportional
-    assert prewarm._prewarm_budget_bytes(10 << 30) == (100 << 30) - (8 << 30) - rt  # 8 GiB floor
+    assert prewarm._prewarm_budget_bytes(100 << 30) == (100 << 30) - (15 << 30) - rt
+    assert prewarm._prewarm_budget_bytes(10 << 30) == (100 << 30) - (8 << 30) - rt
     monkeypatch.setattr(prewarm, "_available_ram_bytes", lambda: None)
     assert prewarm._prewarm_budget_bytes(10 << 30) == 0
 
@@ -205,25 +197,22 @@ def test_gating_and_loader_hook(tmp_path, monkeypatch):
     assert prewarm._resolve_local_dir(str(tmp_path)) == str(tmp_path)
     assert prewarm._resolve_local_dir("definitely/not-a-cached-repo") is None
     assert prewarm.start_weights_prewarm("/nonexistent/path") is None
-    # A repo id that can never be in the local hub cache: a real model id
-    # here would resolve (and start prewarm) on any machine that has
-    # downloaded it, making the test machine-dependent.
     assert prewarm.start_weights_prewarm("definitely/not-a-cached-repo") is None
 
     (tmp_path / "readme.md").write_text("x")
-    assert prewarm.start_weights_prewarm(str(tmp_path)) is None  # no safetensors
+    assert prewarm.start_weights_prewarm(str(tmp_path)) is None
 
     d = _make_model_dir(tmp_path, [("transformer", 1 << 20), ("vae", 1 << 19)])
     monkeypatch.setattr(prewarm, "_prewarm_budget_bytes", lambda total: 0)
-    assert prewarm.start_weights_prewarm(str(d)) is None  # no budget
+    assert prewarm.start_weights_prewarm(str(d)) is None
 
     monkeypatch.setattr(prewarm, "_prewarm_budget_bytes", lambda total: 1 << 30)
     monkeypatch.setattr(prewarm, "_MIN_WORTHWHILE", 0)
     monkeypatch.setattr(prewarm, "_is_file_fully_resident", lambda path, **_kwargs: True)
-    assert prewarm.start_weights_prewarm(str(d)) is None  # resident files skip userspace reads
+    assert prewarm.start_weights_prewarm(str(d)) is None
     monkeypatch.setattr(prewarm, "_is_file_fully_resident", lambda path, **_kwargs: False)
     monkeypatch.setattr(prewarm, "_is_prewarm_rank", lambda: False)
-    assert prewarm.start_weights_prewarm(str(d)) is None  # non-zero TP rank skips
+    assert prewarm.start_weights_prewarm(str(d)) is None
 
     monkeypatch.setattr(prewarm, "_is_prewarm_rank", lambda: True)
     t = prewarm.start_weights_prewarm(str(d))
@@ -231,9 +220,6 @@ def test_gating_and_loader_hook(tmp_path, monkeypatch):
     t.join(timeout=10)
     assert not t.is_alive()
 
-    # loader hook: load_model starts the (self-gated) prewarm with the same
-    # revision and cache directory used by demand loading, and always cancels
-    # it when model construction fails before the native iterator handoff.
     import torch
 
     from vllm_omni.diffusion.model_loader import diffusers_loader as dl
@@ -325,8 +311,6 @@ def test_parent_prewarm_hands_off_before_worker_model_init(monkeypatch):
         with prewarm.use_parent_weights_prewarm(handoff):
             assert not handle.stopped.is_set()
             assert not handle.joined
-            # Duplicate worker-local scans stay suppressed while parent readers
-            # keep running until this context exits.
             assert prewarm.start_weights_prewarm("org/model") is None
         assert not handle.stopped.is_set()
 
@@ -471,7 +455,6 @@ def test_diffusers_load_hands_off_prewarm_before_demand_loading(monkeypatch):
     loader.parallel_config = _fake_parallel_config()
     loader.load_config = type("LC", (), {"download_dir": None})()
     loader.od_config = _real_od_config(monkeypatch, revision=None, dtype=torch.float32, enable_weights_prewarm=True)
-    # Set in __init__, but this test bypasses it to exercise load_model alone.
     loader.host_weight_plan = None
     loader._hwr_state = None
     loader._force_canonical_load = False
@@ -602,10 +585,7 @@ def test_strict_residency_probe_includes_chunk_tail():
     assert prewarm._residency_probe_offsets(prewarm._CHUNK, strict=False) == [0]
     strict = prewarm._residency_probe_offsets(prewarm._CHUNK, strict=True)
     assert strict[0] == 0 and strict[-1] == prewarm._CHUNK - page
-    # A file of exactly one page has no distinct tail probe.
     assert prewarm._residency_probe_offsets(page, strict=True) == [0]
-    # Real safetensors sizes are not page-aligned. The tail probe is the page
-    # that contains the last byte, not the page before it.
     assert prewarm._residency_probe_offsets(page + 1, strict=True) == [0, page]
     assert prewarm._residency_probe_offsets((2 * page) + 100, strict=True) == [0, 2 * page]
 
@@ -637,22 +617,18 @@ def test_chunked_advise_skips_copy_when_resident(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     ("tp_rank", "tp_world", "local_world", "expected"),
     [
-        # Single node (whole group fits here): one prewarmer, as measured.
         (0, 2, 8, True),
         (1, 2, 8, False),
-        (0, 2, 2, True),  # the exact configuration the numbers were measured on
+        (0, 2, 2, True),
         (1, 2, 2, False),
         (0, 8, 8, True),
         (3, 8, 8, False),
-        # TP spans nodes: one prewarmer per node instead of one per world.
         (0, 8, 4, True),
         (1, 8, 4, False),
         (4, 8, 4, True),
         (5, 8, 4, False),
-        # Ambiguous visibility (one device per process): keep rank 0 only.
         (0, 8, 1, True),
         (4, 8, 1, False),
-        # Degenerate group.
         (0, 1, 8, True),
         (5, 1, 8, True),
     ],
@@ -679,9 +655,10 @@ def test_prewarm_rank_is_per_node(monkeypatch, tp_rank, tp_world, local_world, e
 def test_weights_prewarm_is_opt_in_by_default(monkeypatch, tmp_path):
     """Prewarm must not start unless it is asked for.
 
-    It pays off when pipeline construction does little checkpoint I/O and costs
-    6-9 s when construction reads the same cold disk, so the default has to be the
-    safe one and the caller has to opt in.
+    It pays off when pipeline construction does little checkpoint I/O. On the
+    2026-12-14 g7e Wan2.2 TP=2 run it made ready about 7 s slower because
+    construction reads the same cold disk, so the default has to be the safe one
+    and the caller has to opt in.
     """
     import torch
 
@@ -703,7 +680,6 @@ def test_weights_prewarm_is_opt_in_by_default(monkeypatch, tmp_path):
         built.od_config = _fake_od_config(**od)
         return built
 
-    # Field absent entirely: absent must mean off, not "some other default".
     assert _loader(None).load_model(load_device="cpu") is model
     assert calls == [], "prewarm must stay off when the flag is unset"
 
@@ -743,13 +719,10 @@ def test_resolve_local_dir_reads_a_filtered_hub_cache(tmp_path, monkeypatch):
     )
     assert prewarm._resolve_local_dir("org/name", cache_dir=str(hub)) == str(snap)
 
-    # A revision pinned to a tag resolves through refs/<tag>; a pinned commit hash
-    # names the snapshot directory directly.
     (hub / "models--org--name" / "refs" / "v1").write_text("a" * 40)
     assert prewarm._resolve_local_dir("org/name", revision="v1", cache_dir=str(hub)) == str(snap)
     assert prewarm._resolve_local_dir("org/name", revision="a" * 40, cache_dir=str(hub)) == str(snap)
 
-    # No refs at all: the newest snapshot still resolves when no revision was requested.
     (hub / "models--org--name" / "refs" / "main").unlink()
     assert prewarm._resolve_local_dir("org/name", cache_dir=str(hub)) == str(snap)
 
@@ -766,8 +739,6 @@ def test_hub_snapshot_dir_does_not_substitute_a_missing_revision(tmp_path):
     missing = "c" * 40
     assert prewarm._hub_snapshot_dir("org/name", missing, str(hub)) is None
     assert prewarm._hub_snapshot_dir("org/name", "not-a-ref", str(hub)) is None
-    # The escape would join next to snapshots/ and must not be accepted even if
-    # that sibling directory exists.
     escaped = hub / "models--org--name" / ("b" * 40) / "transformer"
     escaped.mkdir(parents=True)
     (escaped / "model.safetensors").write_bytes(b"\0" * 8)
@@ -778,7 +749,6 @@ def test_hub_snapshot_dir_does_not_substitute_a_missing_revision(tmp_path):
 def test_resolve_local_dir_skips_a_cache_without_weights(tmp_path, monkeypatch):
     hub, _ = _fake_hub(tmp_path, files=("model_index.json",))
     assert prewarm._hub_snapshot_dir("org/name", None, str(hub)) is None
-    # No cached repo at all: the hub API fallback runs and fails offline -> None.
     assert prewarm._resolve_local_dir("definitely/not-cached", cache_dir=str(hub)) is None
 
 

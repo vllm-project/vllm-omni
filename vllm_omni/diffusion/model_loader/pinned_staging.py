@@ -71,16 +71,8 @@ class _ForwardThreadFailure:
         return True
 
 
-# madvise(MADV_WILLNEED): async readahead of the mmap'd source pages, so staging
-# one tensor overlaps the disk read of the next — the cold-cache win (~2.3x; a
-# no-op on a warm cache). Not MADV_POPULATE_READ, which faults synchronously and
-# serializes the reads (measured slower than no staging at all on a cold cache).
 _MADV_WILLNEED = 3
 _PAGE = 4096
-# madvise via the process's already-linked libc (dlopen(NULL)): no library
-# file lookup, no ldconfig subprocess. There is no stdlib equivalent for
-# foreign memory -- mmap.madvise() only covers mmap objects Python itself
-# created, and the source tensors here are mmap'd inside safetensors.
 _libc = None
 if sys.platform == "linux":
     try:
@@ -103,16 +95,8 @@ def _alloc_pinned(nbytes: int) -> torch.Tensor:
     return torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
 
 
-# Only these source dtypes are eligible for the fused cast: quantized formats
-# (float8 etc.) must reach load_weights bit-exact for dequantization.
 _CASTABLE = (torch.float32, torch.float16, torch.bfloat16)
 
-# Tensors below this stage nothing: a sub-64 KiB H2D copy is latency-bound,
-# so pinned DMA buys nothing, while the 1 MiB pool floor over-allocates it up
-# to 256x (a 17705-tensor quant checkpoint measured ~2000 concurrent 1 MiB
-# buffers ~= 2 GiB transient pinned for kilobytes of live data). Passing tiny
-# tensors through also skips their fused cast; the consumer's dtype-converting
-# copy_ on such tensors moves negligible bytes.
 _MIN_STAGE_BYTES = 64 << 10
 
 
@@ -144,7 +128,7 @@ def _usable_cpu_count() -> int:
     (os.cpu_count reports HOST cores and over-threads limited containers)."""
     try:
         return len(os.sched_getaffinity(0))
-    except AttributeError:  # non-Linux
+    except AttributeError:
         return os.cpu_count() or 8
 
 
@@ -217,9 +201,6 @@ class _PinnedBufferPool:
     def put(self, buf: torch.Tensor, event: object | None = None) -> None:
         size = buf.numel()
         with self._lock:
-            # The read-ahead budget may be smaller than the 1 MiB pool floor,
-            # or a legitimate tensor may exceed the whole budget. Always allow
-            # one such buffer; otherwise every item reallocates it forever.
             effective_cap = max(self._max_cached_bytes, size)
             if self.cached_bytes + size <= effective_cap:
                 self._free.setdefault(size, []).append((buf, event))
@@ -257,7 +238,7 @@ def pinned_staging_weights_iterator(
     instead - up to 4 GiB in flight, i.e. up to ~8 GiB pinned per rank - so this
     default does not describe every staging configuration.
     """
-    if num_staging_threads <= 0:  # 0 = auto; and 0 producers would strand the consumer
+    if num_staging_threads <= 0:
         num_staging_threads = _auto_staging_threads()
     out_q: queue.Queue[object] = queue.Queue()
     lock = threading.Condition()
@@ -276,16 +257,9 @@ def pinned_staging_weights_iterator(
     }
     src_lock = threading.Lock()
     src = iter(weights_iter)
-    # Keep up to two read-ahead windows in the free-list. One window caused
-    # recurring size classes to churn through cudaHostAlloc on Wan2.2 (60+
-    # drops/component); two retained every hot class with only one drop while
-    # preserving the same measured process RSS. Honor the 1 MiB bucket floor
-    # when callers choose a smaller test or memory-constrained read-ahead
-    # budget, otherwise two sub-MiB in-flight tensors can only cache one buffer.
     pool = _PinnedBufferPool(max(2 * max_inflight_bytes, 2 << 20))
 
     def _next_item():
-        # Generators are not thread-safe; serialize next() across staging threads.
         with src_lock:
             t0 = time.perf_counter()
             try:
@@ -312,10 +286,6 @@ def pinned_staging_weights_iterator(
             _prefault(tensor)
             buf = pool.get(nbytes)
             staged = buf[:nbytes].view(out_dtype).view(tensor.shape)
-            # torch.copy_, not a single-core memcpy: its intra-op parallelism holds
-            # throughput while the consumer's concurrent H2D DMA saturates memory
-            # bandwidth. When out_dtype differs it also performs the cast in the
-            # same pass (the rounding param.copy_ would otherwise do later).
             staged.copy_(tensor)
             with lock:
                 stats["bytes"] += nbytes
@@ -324,9 +294,6 @@ def pinned_staging_weights_iterator(
                     stats["casts"] += 1
             return name, staged, buf
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
-            # Expected staging failures (pinned alloc under RLIMIT_MEMLOCK or
-            # an invalid view/copy combination) degrade to pass-through and
-            # never abort the load. Loading correctness does not depend on staging.
             if buf is not None:
                 pool.put(buf)
             state["pin_failed"] = True
@@ -348,8 +315,6 @@ def pinned_staging_weights_iterator(
                     name, tensor = item
                     nbytes = tensor.numel() * tensor.element_size() if tensor.device.type == "cpu" else 0
                     with lock:
-                        # Admit an oversized tensor only when nothing else is in flight,
-                        # so a tensor larger than the whole budget cannot deadlock.
                         while (
                             not state["stopped"]
                             and state["inflight"] > 0
@@ -366,7 +331,6 @@ def pinned_staging_weights_iterator(
                 if state["producers"] == 0:
                     out_q.put(_SENTINEL)
 
-    # Tag thread names per iterator instance so overlapping loads stay distinguishable.
     uid = f"{id(out_q):x}"
     threads = [
         threading.Thread(target=_producer, name=f"pinned-staging-{uid}-{i}", daemon=True)
@@ -393,8 +357,6 @@ def pinned_staging_weights_iterator(
     ) -> None:
         if leased_buf is None:
             return
-        # A live weakref means the consumer still holds the tensor. Leave the
-        # buffer out of the pool so a later stage cannot mutate that storage.
         if leased_ref is not None and leased_ref() is not None:
             return
         pool.put(leased_buf, leased_event)
@@ -412,9 +374,6 @@ def pinned_staging_weights_iterator(
             name, tensor, buf, nbytes = item
             consumer_t0 = time.perf_counter()
             yield name, tensor
-            # Consumer returned from this next(), so any default-stream copy
-            # (including non_blocking H2D) is already queued. Release the
-            # previous lease now that the loop variable has been rebound.
             stats["consumer_s"] += time.perf_counter() - consumer_t0
             _release_lease(prev_ref, prev_buf, prev_event)
             prev_ref = weakref.ref(tensor)
@@ -430,9 +389,6 @@ def pinned_staging_weights_iterator(
         with lock:
             state["stopped"] = True
             lock.notify_all()
-        # Shared deadline: a producer parked inside next(src) on a slow read
-        # can't observe `stopped` until the read returns, so cap total close
-        # latency instead of paying the timeout once per thread.
         deadline = time.monotonic() + 5.0
         for t in threads:
             t.join(timeout=max(0.0, deadline - time.monotonic()))

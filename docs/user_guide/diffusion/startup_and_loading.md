@@ -103,14 +103,17 @@ transformer shards first. Demand loading yields individual safetensors and
 parks the readers (no hint and no copy, same offset) while a demanded file
 still needs the disk, so foreground component loading is not fighting the
 prewarm for I/O. The parent stops the readers once the workers report ready.
-Prewarm keeps running during pipeline construction. That is a win when
-construction does little checkpoint I/O, and a loss when ``__init__`` itself
-reads the text encoder and VAE from a cold disk: on one `g7e.12xlarge`, Wan2.2
-TP=2 construction grew from 9 s to 23 s and ready time was slower than a build
-without prewarm. The same code was faster on hosts whose construction did not
-saturate the disk. Prewarm is therefore **opt-in**: pass ``--enable-weights-prewarm``
-(or set ``enable_weights_prewarm=True``) once you have measured that construction
-does little checkpoint I/O on your model and storage.
+Prewarm keeps running during pipeline construction, so its sign depends on how
+much checkpoint I/O construction itself does. On one `g7e.12xlarge`
+(2026-12-14, tree `91ec7adf3`, vLLM 0.35.0) the effect was model-dependent:
+Wan2.2 TP=2 cold construction grew from about 10 s to about 25 s with prewarm
+and ready time went from 62.1/62.3 s to 69.1/69.3 s, while MiniMax-H3-Image TP=2
+construction was unchanged (4.86 s to 4.85 s) and ready time went from
+72.5/72.0 s to 70.4/70.5 s. MiniMax-H3 TP=2 construction was also unchanged.
+Prewarm therefore stays **opt-in**: pass ``--enable-weights-prewarm`` (or set
+``enable_weights_prewarm=True``) after measuring ready time on your model and
+storage. The raw lines, and the page-cache check showing the readers do run, are
+in `benchmarks/diffusion/records/2026-12-14-g7e-91ec7adf3.md`.
 The exact model revision is resolved from the same local Hugging Face cache
 used by demand loading.
 Resident files, insufficient host or cgroup memory, and unavailable local

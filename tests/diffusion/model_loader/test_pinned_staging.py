@@ -13,10 +13,6 @@ from vllm_omni.diffusion.model_loader.pinned_staging import pinned_staging_weigh
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 
-# 32768 fp32 = 128 KiB: above _MIN_STAGE_BYTES so the tensors actually stage
-# (sub-64 KiB tensors intentionally pass through, covered below).
-
-
 class _FakeConfig:
     """Config stand-in whose unknown fields read as ``None``.
 
@@ -71,8 +67,6 @@ def test_stream_contract_and_producer_lifecycle():
     with zero producers; producers never run more than max_inflight_bytes
     ahead; a tensor larger than the whole budget is still admitted (no
     deadlock); and early generator close joins the producer threads."""
-    # single thread: order + values (checked while iterating, per the
-    # recycling contract - a yielded tensor is valid until the next item)
     seen = []
     for name, tensor in pinned_staging_weights_iterator(_weights(), num_staging_threads=1):
         i = int(name.split(".")[1])
@@ -80,7 +74,6 @@ def test_stream_contract_and_producer_lifecycle():
         seen.append(name)
     assert seen == [f"layer.{i}.weight" for i in range(8)]
 
-    # multi thread: any order, complete, no duplicates; 0 = auto must not hang
     seen = []
     for name, tensor in pinned_staging_weights_iterator(_weights(n=32), num_staging_threads=4):
         i = int(name.split(".")[1])
@@ -89,9 +82,8 @@ def test_stream_contract_and_producer_lifecycle():
     assert sorted(seen) == sorted(f"layer.{i}.weight" for i in range(32))
     assert len(list(pinned_staging_weights_iterator(_weights(), num_staging_threads=0))) == 8
 
-    # backpressure: producers stay within the in-flight byte budget
     numel = 1024
-    budget = numel * 4 * 2  # ~2 tensors in flight
+    budget = numel * 4 * 2
     produced = []
 
     def _tracked():
@@ -100,18 +92,14 @@ def test_stream_contract_and_producer_lifecycle():
             yield f"w.{i}", torch.zeros(numel)
 
     gen = pinned_staging_weights_iterator(_tracked(), max_inflight_bytes=budget, num_staging_threads=2)
-    next(gen)  # consume one
-    time.sleep(0.2)  # let producers run as far ahead as they can
-    # budget=2 in flight + up to num_staging_threads staging + 1 consumed
+    next(gen)
+    time.sleep(0.2)
     assert len(produced) <= 6
     gen.close()
 
-    # oversized tensor admitted when nothing else is in flight
     out = list(pinned_staging_weights_iterator(iter([("big", torch.zeros(1 << 16))]), max_inflight_bytes=16))
     assert len(out) == 1
 
-    # lease: retaining a yielded tensor keeps its bytes stable after later
-    # items reuse the pool (same-shape tensors would otherwise overwrite it).
     it = pinned_staging_weights_iterator(_weights(n=4), num_staging_threads=1)
     _, first = next(it)
     first_value = first.clone()
@@ -120,7 +108,6 @@ def test_stream_contract_and_producer_lifecycle():
         pass
     assert torch.equal(held, first_value)
 
-    # early close leaves no producer threads behind
     before = {t.ident for t in threading.enumerate()}
     gen = pinned_staging_weights_iterator(_weights(n=64), max_inflight_bytes=64)
     next(gen)
@@ -168,7 +155,6 @@ def test_failure_semantics_and_helpers(monkeypatch):
         monkeypatch.setattr(pinned_staging, "_usable_cpu_count", lambda c=cores: c)
         assert pinned_staging._auto_staging_threads() == want
 
-    # Free size classes cannot accumulate beyond the internal cache cap.
     monkeypatch.setattr(pinned_staging, "_alloc_pinned", lambda n: torch.empty(n, dtype=torch.uint8))
     pool = pinned_staging._PinnedBufferPool(2 << 20)
     small = pool.get(1 << 20)
@@ -214,13 +200,12 @@ def test_pool_recycling_and_fused_cast(monkeypatch):
         i = int(name.split(".")[1])
         assert torch.equal(tensor, torch.full((32768,), float(i)))
         ptrs.append(tensor.data_ptr())
-    assert calls["n"] <= 4  # 32 identical shapes served almost entirely from reuse
-    assert len(set(ptrs)) < len(ptrs)  # same storage observed more than once
+    assert calls["n"] <= 4
+    assert len(set(ptrs)) < len(ptrs)
 
-    # tiny tensors: same object out, unpinned; big tensors: staged pinned copy
     monkeypatch.setattr(pinned_staging, "_alloc_pinned", real_alloc)
-    tiny = torch.randn(64, dtype=torch.float32)  # 256 B
-    big = torch.randn(32768, dtype=torch.float32)  # 128 KiB
+    tiny = torch.randn(64, dtype=torch.float32)
+    big = torch.randn(32768, dtype=torch.float32)
     out = {}
     for name, t in pinned_staging_weights_iterator(iter([("tiny", tiny), ("big", big)]), num_staging_threads=1):
         out[name] = (t.is_pinned(), t.data_ptr() == (tiny if name == "tiny" else big).data_ptr(), t.clone())
@@ -228,14 +213,13 @@ def test_pool_recycling_and_fused_cast(monkeypatch):
     assert out["big"][0]
     assert torch.equal(out["tiny"][2], tiny) and torch.equal(out["big"][2], big)
 
-    # fused cast policy tiers
     src = torch.randn(32768, dtype=torch.float32)
     weights = [
-        ("mapped", src.clone()),  # exact match -> bf16
-        ("norm.weight", src.clone()),  # exact match says KEEP fp32; default must not override
-        ("blocks.0.attn.q.weight", src.clone()),  # renamed: falls back to default bf16
-        ("ints", torch.arange(32768, dtype=torch.int64)),  # non-float: never cast
-        ("quant.scale", src.to(torch.float8_e4m3fn)),  # quantized: never cast
+        ("mapped", src.clone()),
+        ("norm.weight", src.clone()),
+        ("blocks.0.attn.q.weight", src.clone()),
+        ("ints", torch.arange(32768, dtype=torch.int64)),
+        ("quant.scale", src.to(torch.float8_e4m3fn)),
     ]
     out = {}
     for name, t in pinned_staging_weights_iterator(
@@ -251,7 +235,6 @@ def test_pool_recycling_and_fused_cast(monkeypatch):
     assert out["ints"][0] is torch.int64
     assert out["quant.scale"][0] is torch.float8_e4m3fn
 
-    # without a default, unmapped floats stage dtype-unchanged
     out = dict(
         pinned_staging_weights_iterator(
             iter([("unmapped", src.clone())]), num_staging_threads=1, target_dtypes={}, default_dtype=None
@@ -322,7 +305,6 @@ def test_loader_gate_and_dtype_wiring(monkeypatch):
     )
     src = dl.DiffusersPipelineLoader.ComponentSource(model_or_path="m", subfolder=None, revision=None)
 
-    # default: demand loading stops speculative prewarm, then staging engages.
     handoff = type(
         "Prewarm",
         (),
@@ -331,7 +313,6 @@ def test_loader_gate_and_dtype_wiring(monkeypatch):
             "joined": False,
             "stop": lambda self: setattr(self, "stopped", True),
             "join": lambda self, timeout=None: setattr(self, "joined", True),
-            # stop_weights_prewarm returns early only when the reader is gone.
             "is_alive": lambda self: False,
             "terminate": lambda self: True,
         },
@@ -343,8 +324,6 @@ def test_loader_gate_and_dtype_wiring(monkeypatch):
     assert captured["local_eligible"] is True
     assert captured["target_dtypes"] is None and captured["default_dtype"] is None
 
-    # runtime ineligibility (no CUDA) still CALLS the iterator -- it must
-    # join the group vote -- but with local_eligible=False and no cast map
     captured.clear()
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     model_probe = nn.Linear(2, 2)
@@ -354,8 +333,6 @@ def test_loader_gate_and_dtype_wiring(monkeypatch):
     assert captured["target_dtypes"] is None
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
 
-    # Incompatible destinations skip staging without disabling the existing
-    # multithread loader, even under TP.
     import vllm.distributed.parallel_state as parallel_state
 
     captured.clear()
@@ -370,16 +347,10 @@ def test_loader_gate_and_dtype_wiring(monkeypatch):
     )
     loader.od_config.enable_multithread_weight_load = True
 
-    # A group preflight veto (including pinned allocation failure) preserves
-    # the configured multithread source before entering local fallback.
     vetoed_context = type("Context", (), {"comm": None, "resident": False})()
     monkeypatch.setattr(dl, "prepare_cooperative_staging", lambda eligible, **kw: vetoed_context)
     listed = list(loader._get_weights_iterator(src))
     assert listed == []
-    # A vetoed preflight leaves no comm, so the loader keeps the local path and
-    # hands the iterator a group-free context. Passing ``None`` instead would
-    # let the iterator resolve the TP group itself, which is a collective: a
-    # component only some ranks load would strand its peers there.
     assert captured.get("called") is True
     assert captured["context"] is not None and captured["context"].comm is None
     assert multithread["called"] is True
@@ -403,14 +374,12 @@ def test_loader_gate_and_dtype_wiring(monkeypatch):
     loader.od_config.enable_multithread_weight_load = False
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
 
-    # unquantized + model: exact-name map + od_config.dtype fallback
     model = nn.Linear(2, 2)
     captured.clear()
     list(loader._get_weights_iterator(src, model=model))
     assert "weight" in captured["target_dtypes"]
     assert captured["default_dtype"] is torch.bfloat16
 
-    # quantized source: exact-name casts only, no blanket fallback
     captured.clear()
     loader.quant_config = object()
     list(loader._get_weights_iterator(src, model=model))
@@ -482,15 +451,11 @@ def test_resident_verdict_skips_pinned_staging(monkeypatch):
     monkeypatch.setattr(dl, "prepare_cooperative_staging", _prepare)
     list(loader._get_weights_iterator(src))
 
-    # The residency fact is voted on rather than acted on locally, and the
-    # strict probe (start page + last byte page) is what feeds it.
     assert voted["eligible"] is True
     assert voted["local_resident"] is True
     assert captured.get("called") is None
     assert captured.get("probe")
 
-    # An ineligible rank must not claim residency: its probe never happens,
-    # so it cannot outvote peers that still need the disk.
     captured.clear()
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     list(loader._get_weights_iterator(src))
@@ -562,13 +527,9 @@ def test_rank_local_source_never_joins_the_collective(monkeypatch):
     )
     list(loader._get_weights_iterator(rank_local))
     assert calls == []
-    # The iterator must not be left to resolve the group itself: ``context=None``
-    # means "run a preflight", which is the very collective this source cannot
-    # join. A group-free context keeps per-rank pinned staging without talking.
     assert len(contexts) == 1
     assert contexts[0] is not None and contexts[0].comm is None
 
-    # The default is unchanged: shared sources still vote.
     shared = dl.DiffusersPipelineLoader.ComponentSource(model_or_path="m", subfolder=None, revision=None)
     list(loader._get_weights_iterator(shared))
     assert calls == [True]
@@ -728,7 +689,6 @@ def test_agree_tp_shared_sources_uses_the_ranks_not_the_annotations(monkeypatch,
 
     src = dl.DiffusersPipelineLoader.ComponentSource
 
-    # Agreement: the whole list is shared.
     loader = _probe(
         dl,
         monkeypatch,
@@ -737,7 +697,6 @@ def test_agree_tp_shared_sources_uses_the_ranks_not_the_annotations(monkeypatch,
     )
     assert loader._tp_shared_prefixes == {"transformer."}
 
-    # Divergence: the rank-local encoder is dropped, the shared DiT keeps cooperating.
     with caplog.at_level("WARNING", logger=dl.logger.name):
         loader = _probe(
             dl,
@@ -751,7 +710,6 @@ def test_agree_tp_shared_sources_uses_the_ranks_not_the_annotations(monkeypatch,
     assert loader._tp_shared_prefixes == {"transformer."}
     assert any("disagree on their weight sources" in record.message for record in caplog.records)
 
-    # Same set, different order: keep only the positionally aligned prefix.
     caplog.clear()
     with caplog.at_level("WARNING", logger=dl.logger.name):
         loader = _probe(
@@ -775,7 +733,6 @@ def test_agree_tp_shared_sources_fails_open(monkeypatch):
     src = dl.DiffusersPipelineLoader.ComponentSource
     sources = [src(model_or_path="m", subfolder=None, revision=None, prefix="transformer.")]
 
-    # A single rank has nothing to agree with.
     import vllm.distributed.parallel_state as parallel_state
 
     monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
@@ -788,7 +745,6 @@ def test_agree_tp_shared_sources_fails_open(monkeypatch):
     loader._agree_tp_shared_sources(type("M", (), {"weights_sources": sources})())
     assert loader._tp_shared_prefixes is None
 
-    # A rank-local load must not enter the exchange at all (its peers are busy).
     loader = dl.DiffusersPipelineLoader.__new__(dl.DiffusersPipelineLoader)
     loader._tp_shared_prefixes = None
     loader._tp_shared_probed = False
@@ -798,7 +754,6 @@ def test_agree_tp_shared_sources_fails_open(monkeypatch):
     loader._agree_tp_shared_sources(type("M", (), {"weights_sources": sources})())
     assert loader._tp_shared_prefixes is None and entered == []
 
-    # The exchange runs once per load, never once per component.
     loader = _probe(dl, monkeypatch, sources, [["transformer."]], run=False)
     calls = []
     monkeypatch.setattr(
@@ -852,8 +807,6 @@ def test_agree_tp_shared_sources_skips_when_staging_is_impossible(monkeypatch):
         entered.append(1)
 
     def _loader():
-        # ``_probe(run=False)`` installs the fake TP group but leaves the exchange
-        # to us, so the recorder below is the one that runs.
         built = _probe(dl, monkeypatch, sources, [["transformer."]], run=False)
         monkeypatch.setattr(
             torch.distributed,
@@ -872,7 +825,6 @@ def test_agree_tp_shared_sources_skips_when_staging_is_impossible(monkeypatch):
     loader._agree_tp_shared_sources(type("M", (), {"weights_sources": sources})())
     assert entered == [] and loader._tp_shared_prefixes is None
 
-    # The gate is config-only, so it must ignore per-rank runtime facts.
     loader = _loader()
     loader._agree_tp_shared_sources(type("M", (), {"weights_sources": sources})())
     assert len(entered) == 1 and loader._tp_shared_prefixes == {"transformer."}

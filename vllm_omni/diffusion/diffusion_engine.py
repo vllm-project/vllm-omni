@@ -2248,9 +2248,6 @@ class DiffusionEngine:
         if getattr(getattr(self.od_config, "diffusion_attention_config", None), "strategy", None) is not None:
             self.warmup_attention_strategy([req])
         else:
-        if getattr(getattr(self.od_config, "diffusion_attention_config", None), "strategy", None) is not None:
-            self.warmup_attention_strategy([req])
-        else:
             with startup_span(logger, "engine.dummy_warmup"):
                 output = self.add_req_and_wait_for_response(req)
                 if output.error:

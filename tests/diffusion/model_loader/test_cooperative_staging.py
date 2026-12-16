@@ -88,8 +88,6 @@ def _run_ranks(
     return results
 
 
-# 96 KiB fp32 tensors: above pinned staging's tiny-tensor threshold so the
-# fallback paths stage them too.
 def _stream(n=12, numel=24576):
     for i in range(n):
         yield f"layer.{i}.weight", torch.full((numel,), float(i), dtype=torch.float32)
@@ -146,7 +144,6 @@ def test_iterator_with_a_group_keeps_the_cooperative_budget(monkeypatch):
     assert names == ["layer.0.weight"]
     assert "max_inflight_bytes" not in seen["kwargs"]
     assert seen["budget"] == 4 << 30
-    # The wrapper returns a peer-free context, so staging uses the single-rank pool.
     assert seen["staged_budget"] == 512 << 20
 
 
@@ -161,9 +158,9 @@ def test_bucket_plan_determinism_and_ownership():
         planner = _BucketPlanner(world, 1 << 20, target_dtypes={"big": torch.float32}, default_dtype=torch.bfloat16)
         buckets = []
         for name, t in [
-            ("a", torch.zeros(1000, dtype=torch.float32)),  # -> bf16, 2000 B
-            ("b", torch.zeros(300000, dtype=torch.float32)),  # -> bf16, 600 KB
-            ("big", torch.zeros(1 << 19, dtype=torch.float32)),  # stays fp32: 2 MiB, oversized
+            ("a", torch.zeros(1000, dtype=torch.float32)),
+            ("b", torch.zeros(300000, dtype=torch.float32)),
+            ("big", torch.zeros(1 << 19, dtype=torch.float32)),
             ("c", torch.zeros(1000, dtype=torch.float32)),
         ]:
             buckets.extend(planner.add(name, t))
@@ -176,15 +173,12 @@ def test_bucket_plan_determinism_and_ownership():
     assert [[e.name for e in b.entries] for b in p1] == [[e.name for e in b.entries] for b in p2]
     assert [b.owner for b in p1] == [b.owner for b in p2]
 
-    # 'big' evicted {a,b} and closed solo: two buckets from one add()
     assert [[e.name for e in b.entries] for b in p1] == [["a", "b"], ["big"], ["c"]]
-    # greedy: bucket0 (602KB) -> rank0, big (2MiB) -> rank1, c -> rank0 (least loaded)
     assert [b.owner for b in p1] == [0, 1, 0]
-    # fused-cast output sizes and alignment
     a, b = p1[0].entries
     assert a.nbytes == 2000 and a.out_dtype is torch.bfloat16
-    assert b.offset % 16 == 0 and b.offset == 2000  # 2000 is already 16-aligned
-    assert p1[1].entries[0].out_dtype is torch.float32  # exact-name map wins
+    assert b.offset % 16 == 0 and b.offset == 2000
+    assert p1[1].entries[0].out_dtype is torch.float32
 
 
 def test_cooperative_stream_contract(monkeypatch):
@@ -197,7 +191,7 @@ def test_cooperative_stream_contract(monkeypatch):
     results = _run_ranks(
         2,
         lambda rank: _stream(n=12),
-        bucket_bytes=200 << 10,  # 4 bf16 tensors per bucket -> 3 buckets
+        bucket_bytes=200 << 10,
         target_dtypes={"layer.0.weight": torch.float32},
         default_dtype=torch.bfloat16,
     )
@@ -211,7 +205,6 @@ def test_cooperative_stream_contract(monkeypatch):
     for (_, _, _, v0), (_, _, _, v1) in zip(results[0], results[1]):
         assert torch.equal(v0, v1)
 
-    # Tight budget forces several windows; next-window staging overlaps H2D.
     results = _run_ranks(
         2,
         lambda rank: _stream(n=20),
@@ -284,7 +277,7 @@ def test_cooperative_memory_budget_and_oversized_fallback(monkeypatch):
     assert _BudgetComm.max_window_bytes <= budget
 
     _BudgetComm.broadcasts = 0
-    oversized = 200_000  # fp32 = 800 KiB, larger than the 400 KiB group budget
+    oversized = 200_000
     results = _run_ranks(
         2,
         lambda rank: _stream(n=1, numel=oversized),
@@ -346,7 +339,6 @@ def test_group_degradation_paths(monkeypatch):
     monkeypatch.setattr(cooperative_staging, "_alloc_pinned", lambda n: torch.empty(n, dtype=torch.uint8))
     monkeypatch.setattr(pinned_staging, "_alloc_pinned", lambda n: torch.empty(n, dtype=torch.uint8))
 
-    # 1. pre-flight veto (rank1 ineligible)
     results = _run_ranks(
         2,
         lambda rank: _stream(n=6),
@@ -355,14 +347,10 @@ def test_group_degradation_paths(monkeypatch):
             dict(local_eligible=False, default_dtype=torch.bfloat16),
         ],
     )
-    _assert_complete_bf16(results[0], 6, ordered=False)  # staged: threads may reorder
+    _assert_complete_bf16(results[0], 6, ordered=False)
     assert [n for n, *_ in results[1]] == [f"layer.{i}.weight" for i in range(6)]
-    assert all(d is torch.float32 for _, d, _, _ in results[1])  # pass-through: untouched
+    assert all(d is torch.float32 for _, d, _, _ in results[1])
 
-    # 2. one rank's staging fails mid-stream (whichever rank owns the bucket
-    # headed by layer.4 hits it; the other learns via the all-reduce). Use
-    # enough tensors to leave a partially planned bucket beyond the pipeline
-    # window; fallback must retain that bucket too.
     real_stage = cooperative_staging._stage_bucket
     tripped = threading.Event()
 
@@ -380,7 +368,6 @@ def test_group_degradation_paths(monkeypatch):
         _assert_complete_bf16(rank_out, 40, ordered=False)
     monkeypatch.setattr(cooperative_staging, "_stage_bucket", real_stage)
 
-    # 3. divergent source order across ranks
     def _divergent(rank):
         items = list(_stream(n=8))
         return iter(items if rank == 0 else items[::-1])
@@ -389,9 +376,6 @@ def test_group_degradation_paths(monkeypatch):
     for rank_out in results:
         _assert_complete_bf16(rank_out, 8, ordered=False)
 
-    # 4. Same names and aggregate bytes, but different per-entry metadata.
-    # The agreement signature must include shapes/dtypes/bucket layout rather
-    # than accepting name+window-total equality and broadcasting corrupt views.
     def _metadata_divergent(rank):
         sizes = (1024, 2048) if rank == 0 else (2048, 1024)
         for i, size in enumerate(sizes):
@@ -406,14 +390,9 @@ def test_group_degradation_paths(monkeypatch):
         for i, (_, _, _, value) in enumerate(rank_out):
             assert torch.equal(value, torch.full((sizes[i],), float(i)))
 
-    # 5. Different stream lengths must rendezvous on an explicit terminal
-    # window and fall back locally; the shorter rank must not leave its peer
-    # blocked in the next collective.
     results = _run_ranks(2, lambda rank: _stream(n=8 if rank == 0 else 12), bucket_bytes=200 << 10)
     assert [len(rank_out) for rank_out in results] == [8, 12]
 
-    # 6. A source exception is a real checkpoint failure, not a staging
-    # fallback, but it must abort every rank rather than strand peers.
     def _source_failure(rank):
         yield from _stream(n=4)
         if rank == 0:
@@ -423,10 +402,6 @@ def test_group_degradation_paths(monkeypatch):
     _, errors = _run_ranks(2, _source_failure, bucket_bytes=200 << 10, return_errors=True)
     assert all(isinstance(error, RuntimeError) for error in errors)
 
-    # 7. The fake transport reports the same collective failure to every
-    # participant, as an aborted NCCL communicator does. No item in the
-    # in-flight window has been yielded yet, so every rank can safely replay
-    # that window and the untouched tail through local pinned staging.
     class _FailingCollectiveComm(_FakeComm):
         operation = ""
 
@@ -476,16 +451,12 @@ def test_owner_bucket_is_staged_exactly_once(monkeypatch):
     monkeypatch.setattr(cooperative_staging, "_alloc_pinned", lambda n: torch.empty(n, dtype=torch.uint8))
     monkeypatch.setattr(pinned_staging, "_alloc_pinned", lambda n: torch.empty(n, dtype=torch.uint8))
 
-    # Count one submission per *tensor*: a double-submitted bucket stages each
-    # of its entries twice, so any value other than 1 is the regression.
     per_name: dict[str, int] = {}
     finished: set[str] = set()
     lock = threading.Lock()
     real_stage = cooperative_staging._stage_bucket
 
     def _counting_stage(bucket, pool, cap):
-        # Hold the task before it can claim a buffer, widening the window in
-        # which a second submission would overwrite `pinned`/`future`.
         time.sleep(0.002)
         with lock:
             for entry in bucket.entries:
@@ -497,16 +468,13 @@ def test_owner_bucket_is_staged_exactly_once(monkeypatch):
     monkeypatch.setattr(cooperative_staging, "_stage_bucket", _counting_stage)
 
     n = 12
-    bucket_bytes = 200 << 10  # two tensors per bucket -> several windows
+    bucket_bytes = 200 << 10
     results = _run_ranks(2, lambda rank: _stream(n=n), bucket_bytes=bucket_bytes, default_dtype=torch.bfloat16)
     for rank_out in results:
         _assert_complete_bf16(rank_out, n, ordered=False)
 
-    # Every tensor is owned and staged by exactly one rank, exactly once.
     assert set(per_name) == {f"layer.{i}.weight" for i in range(n)}
     assert set(per_name.values()) == {1}, per_name
-    # The task that produced the yielded bytes had already completed; with a
-    # single submission the yield waits on that task.
     assert len(finished) == n
 
 
@@ -535,9 +503,6 @@ def test_staged_bucket_keeps_its_first_future(monkeypatch):
     for rank_out in results:
         _assert_complete_bf16(rank_out, 8, ordered=False)
 
-    # One planner admission per bucket, and every admitted bucket object is
-    # unique: a re-admission would have produced a second, distinct bucket for
-    # the same tensors.
     admitted = [b for tag, b in seen if tag == "admitted"]
     assert len(admitted) == len({id(b) for b in admitted})
 
@@ -554,12 +519,8 @@ def test_preflight_votes_residency_and_eligibility_in_one_collective(monkeypatch
     monkeypatch.setattr(cooperative_staging, "_alloc_pinned", lambda n: torch.empty(n, dtype=torch.uint8))
 
     cases = [
-        # (per-rank (eligible, resident), expected comm, expected resident)
         ([(True, True), (True, True)], False, True),
         ([(True, False), (True, False)], True, False),
-        # One warm rank does not veto cooperation: the cold rank is the critical
-        # path and still benefits, while the warm rank only pays a broadcast per
-        # bucket instead of skipping a collective its peers have entered.
         ([(True, True), (True, False)], True, False),
         ([(False, False), (True, False)], False, False),
     ]
@@ -600,7 +561,6 @@ def test_iterator_without_a_group_never_resolves_one(monkeypatch):
     monkeypatch.setattr(cooperative_staging, "_tp_comm", _peek)
     names = [name for name, _ in cooperative_staging_weights_iterator(_stream(n=4))]
     assert touched == [], "the iterator must not look up a group on its own"
-    # Per-rank pinned staging may reorder (staging threads), so compare as a set.
     assert sorted(names) == sorted(f"layer.{i}.weight" for i in range(4))
 
 
@@ -616,14 +576,13 @@ def test_consumer_leaving_early_is_reported(monkeypatch, caplog):
     monkeypatch.setattr(cooperative_staging, "_alloc_pinned", lambda n: torch.empty(n, dtype=torch.uint8))
     monkeypatch.setattr(pinned_staging, "_alloc_pinned", lambda n: torch.empty(n, dtype=torch.uint8))
 
-    # world_size=1 keeps the barrier free: we only exercise the abandonment path.
     group = _FakeGroup(1)
     comm = _FakeComm(group, 0)
 
     with caplog.at_level("WARNING", logger=cooperative_staging.logger.name):
         it = cooperative_staging_weights_iterator(iter(_stream(n=8)), comm=comm, bucket_bytes=200 << 10)
         next(it)
-        it.close()  # what a consumer exception does to the generator
+        it.close()
     assert any("consumer left" in rec.message for rec in caplog.records), [r.message for r in caplog.records]
 
     caplog.clear()
