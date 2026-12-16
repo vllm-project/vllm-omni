@@ -1920,8 +1920,6 @@ def extract_sana_wm_context(
         return module._postprocess(hidden, prep)
 
     return CacheContext(
-        # Compute block-0 modulated input lazily so SeaCache pays zero extra work
-        # while TeaCache and DataCollectionHook receive a timestep-modulated signal.
         modulated_input=None,
         modulated_input_fn=lambda: module.compute_first_block_modulated_input(prep),
         hidden_states=prep.hidden_states,

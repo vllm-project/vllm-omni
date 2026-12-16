@@ -2122,9 +2122,6 @@ class SanaWmTransformer3DModel(nn.Module):
                 and prep.noisy_frame_mask is not None
                 and prep.noisy_frame_mask.numel() == batch_size * frames
             ):
-                # In standard I2V frame 0 has t=0 and frames 1..F-1 are noisy.
-                # Slice frames 1..F-1 before norm1 so static frame 0 neither
-                # wastes norm work nor dilutes relative L1 distance.
                 mask = prep.noisy_frame_mask.reshape(batch_size, frames)
                 if bool(((~mask[:, 0]).all() & mask[:, 1:].any()).item()):
                     x_4d = x_4d[:, 1:].contiguous()

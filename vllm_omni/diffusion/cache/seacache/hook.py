@@ -83,8 +83,6 @@ class SeaCacheRootHook(ModelHook):
         from vllm_omni.diffusion.offloader.block_discovery import get_blocks_attr_names
 
         seen_groups: set[int] = set()
-        # Distributed layerwise offload hooks sit on the blocks the model declares for offload
-        # (SANA-WM: `blocks`, Cosmos3: `gen_layers`).
         blocks = [
             block for attr in get_blocks_attr_names(module) or ["gen_layers"] for block in getattr(module, attr, ())
         ]

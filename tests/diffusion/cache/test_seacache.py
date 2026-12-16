@@ -803,9 +803,6 @@ def _plain_tp_worker(
         synced_compute = hook._synchronize_decision(1 if rank == 1 else 0, torch.device("cpu"))
         synced_bypass = hook._synchronize_decision(2 if rank == 1 else 0, torch.device("cpu"))
 
-        # End-to-end forward under plain TP: rank 0 would skip step 1 while rank 1 hits
-        # a recoverable indicator error; both must bypass, reset state, and run the TP
-        # collective inside _run_gen_layers without mismatching.
         transformer = TinyCosmos3Transformer()
         gen_calls = 0
 

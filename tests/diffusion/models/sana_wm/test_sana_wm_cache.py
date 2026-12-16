@@ -64,7 +64,6 @@ def _single_rank_distributed():
         )
         mp.setattr("vllm_omni.diffusion.attention.selector._cached_get_backend_cls", lambda *_, **__: SDPABackend)
         mp.setattr(SDPAImpl, "forward", SDPAImpl.forward_cuda)
-        # Bootstrap torch.distributed via vLLM first so GPU-less runners skip Omni's device_id modulo.
         vllm_parallel_state.init_distributed_environment(**dist_kwargs)
         try:
             init_distributed_environment(**dist_kwargs)
@@ -101,7 +100,6 @@ def test_sana_wm_extractor_registered_and_exposes_lazy_modulated_input(monkeypat
 
     model = _tiny_sana_wm_transformer()
     latents = torch.randn(1, 4, 3, 2, 2)
-    # Frame 0 pinned at t=0 (I2V condition), frames 1..2 noisy
     timestep = torch.tensor([[[0.0, 500.0, 500.0]]])
     timestep_later = torch.tensor([[[0.0, 100.0, 100.0]]])
     prompt_embeds = torch.randn(1, 4, 16)
@@ -122,7 +120,6 @@ def test_sana_wm_extractor_registered_and_exposes_lazy_modulated_input(monkeypat
         via_ctx = ctx.postprocess(ctx.run_transformer_blocks()[0])
         assert compute_calls == 0
 
-        # First access computes block-0 modulated input (excluding clean frame 0) and memoizes it.
         modulated = ctx.modulated_input
         assert compute_calls == 1
         assert ctx.modulated_input is modulated
@@ -133,7 +130,6 @@ def test_sana_wm_extractor_registered_and_exposes_lazy_modulated_input(monkeypat
         modulated_later = ctx_later.modulated_input
 
     assert torch.equal(direct, via_ctx)
-    # Spatial tokens per frame = 2*2 = 4 (patch_size=(1, 1, 1)); 3 total frames -> 12 tokens, 2 noisy frames -> 8.
     assert ctx.hidden_states.shape == (1, 12, 32)
     assert modulated.shape == (1, 8, 32)
     assert torch.equal(ctx.hidden_states, ctx_later.hidden_states)
@@ -162,7 +158,6 @@ def test_sana_wm_seacache_backend_enable_refresh_and_skip(monkeypatch):
 
     monkeypatch.setattr(pipe.transformer, "compute_first_block_modulated_input", _spy_compute)
 
-    # 1. Zero threshold: never skips, including an intermediate step with warmed history
     latents_step0 = torch.randn(1, 4, 3, 2, 2)
     latents_step1 = latents_step0 + 0.05 * torch.randn_like(latents_step0)
     prompt_pos = torch.randn(1, 4, 16)
@@ -199,7 +194,6 @@ def test_sana_wm_seacache_backend_enable_refresh_and_skip(monkeypatch):
         pipe._begin_cache_evaluation(("positive", "negative"))
         out_cfg = pipe.predict_noise_maybe_with_cfg(True, cfg_scale, pos_kwargs, neg_kwargs, cfg_normalize=False)
 
-        # Intermediate step (step 1 of 5) with warmed history from step 0 must still run both branches in full.
         pipe._set_denoise_step_metadata(1, 5, host_sigmas)
         pipe._begin_cache_evaluation(("positive", "negative"))
         out_cfg_step1 = pipe.predict_noise_maybe_with_cfg(
@@ -215,7 +209,6 @@ def test_sana_wm_seacache_backend_enable_refresh_and_skip(monkeypatch):
     assert [step for step, _ in hook.state_manager._states["positive"].history] == [0, 1]
     assert [step for step, _ in hook.state_manager._states["negative"].history] == [0, 1]
 
-    # 2. High threshold: skips middle steps across both CFG branches via predict_noise_maybe_with_cfg
     backend_high = SeaCacheBackend(
         DiffusionCacheConfig(sea_threshold=10.0, sea_residual_order=1, sea_max_consecutive_cached=2, sea_power_exp=3.0)
     )
@@ -245,7 +238,6 @@ def test_sana_wm_teacache_custom_coefficients_uses_modulated_input_and_skips(mon
     torch.nn.Module.__init__(pipe)
     pipe.transformer = _tiny_sana_wm_transformer()
 
-    # Without user-supplied coefficients, TeaCache fails fast because no default table is fitted yet.
     with pytest.raises(ValueError, match="Cannot find coefficients for SanaWmTransformer3DModel"):
         TeaCacheBackend(DiffusionCacheConfig()).enable(pipe)
 
@@ -288,24 +280,20 @@ def test_sana_wm_teacache_custom_coefficients_uses_modulated_input_and_skips(mon
 
     monkeypatch.setattr(pipe.transformer, "_run_blocks", _spy_run_blocks)
 
-    # Identity polynomial p(d) = d so rescaled distance equals raw relative L1 distance.
     backend = TeaCacheBackend(DiffusionCacheConfig(rel_l1_thresh=threshold, coefficients=[0.0, 0.0, 0.0, 1.0, 0.0]))
     backend.enable(pipe)
 
     with torch.no_grad():
-        # Step 0 always computes both CFG branches in full and matches uncached output.
         out0 = pipe.predict_noise_maybe_with_cfg(True, cfg_scale, pos0, neg0, cfg_normalize=False)
         assert torch.equal(out0, ref_cfg0)
         assert run_blocks_calls == 2
 
-        # Step 1 with a tiny timestep delta reuses cached residuals on both CFG branches.
         pos1, neg1 = _branch_kwargs(t_close)
         out1 = pipe.predict_noise_maybe_with_cfg(True, cfg_scale, pos1, neg1, cfg_normalize=False)
         assert out1.shape == ref_cfg0.shape
         assert torch.isfinite(out1).all()
         assert run_blocks_calls == 2
 
-        # Step 2 keeps latents identical but jumps timestep: timestep-modulated signal forces recompute.
         pos2, neg2 = _branch_kwargs(t_far)
         out2 = pipe.predict_noise_maybe_with_cfg(True, cfg_scale, pos2, neg2, cfg_normalize=False)
         assert out2.shape == ref_cfg0.shape
@@ -324,12 +312,10 @@ def test_sana_wm_prepare_cache_sigmas_copies_once_as_python_floats():
     sigmas = torch.tensor([1.0, 0.75, 0.5, 0.0], dtype=torch.float32)
     scheduler = SimpleNamespace(sigmas=sigmas)
 
-    # When caching is disabled, no host sigma list is prepared.
     assert pipe._prepare_cache_sigmas(scheduler) is None
     pipe._set_denoise_step_metadata(0, 3, None)
     assert pipe.current_sigma is None
 
-    # When SeaCache is enabled, sigmas are converted once into plain Python floats.
     SeaCacheBackend(DiffusionCacheConfig()).enable(pipe)
     host_sigmas = pipe._prepare_cache_sigmas(scheduler)
     assert host_sigmas is not None

@@ -217,3 +217,5 @@ Enable SeaCache:
 ```bash
 --cache-backend sea_cache --cache-config '{"sea_threshold": 0.25}'
 ```
+
+`--cache-backend tea_cache` on SANA-WM is experimental, unvalidated on GPU, and requires user-supplied `coefficients` (no calibrated default table is shipped).
