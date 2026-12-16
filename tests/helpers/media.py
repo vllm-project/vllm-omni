@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypedDict, overload
 
 import numpy as np
 import soundfile as sf
+import torch
 from PIL import Image
 
 if TYPE_CHECKING:
@@ -642,8 +643,6 @@ def concat_audio(audio_val) -> np.ndarray:
     in order and return a 1-D ``np.float32`` array (empty when a list has
     no tensors).
     """
-    import torch
-
     if isinstance(audio_val, list):
         tensors = [t.detach().cpu().float().reshape(-1) for t in audio_val if isinstance(t, torch.Tensor)]
         if not tensors:
@@ -770,8 +769,12 @@ def _serialize_whisper_model_download(model_size: str = "small"):
 
 def _select_whisper_device() -> str:
     device_index = None
+    # NOTE: This is inline so that we can keep this import in the parent process
+    # and just pass the selected device information to the transcription worker,
+    # because the parent usually has Omni imported already.
     from vllm_omni.platforms import current_omni_platform
 
+    # Resolves to torch.<platform>.is_available() because of __getattr__ override in vLLM's platform
     if current_omni_platform.is_available():
         n = current_omni_platform.get_device_count()
         # Prefer the highest-index device with enough room for Whisper. The
@@ -788,51 +791,69 @@ def _select_whisper_device() -> str:
     if device_index is None:
         return "cpu"
 
-    torch_device = current_omni_platform.get_torch_device(device_index)
-    current_omni_platform.set_device(torch_device)
-    return str(torch_device)
+    return str(current_omni_platform.get_torch_device(device_index))
 
 
 # Populated in the transcription worker, not in the pytest process.
 _WHISPER_MODELS: dict[str, Any] = {}
-# Pinned on the first ``whisper.load_model`` in this worker. Later sizes reuse
-# it so a CPU fallback cannot be mixed with a later GPU load in the same pool.
-_WHISPER_LOADED_DEVICE: str | None = None
+# If the whisper model is loaded through Transformers, since we need the processor too.
+_HF_WHISPER_MODELS: dict[str, tuple["WhisperForConditionalGeneration", "WhisperProcessor"]] = {}
+
+# Pinned when this worker starts. Later sizes reuse it so a CPU fallback cannot
+# be mixed with a later GPU load in the same pool.
+_WHISPER_LOADED_DEVICE: str = "cpu"
+
+
+def _init_whisper_worker(device: str) -> None:
+    """Pin the device chosen by the parent process, so the worker never imports vllm_omni."""
+    global _WHISPER_LOADED_DEVICE
+    _WHISPER_LOADED_DEVICE = device
+
+
+def _activate_whisper_device(device: str) -> None:
+    if device == "cpu":
+        return
+
+    device_type = device.split(":")[0]
+    # Ensure TORCH_DEVICE_BACKEND_AUTOLOAD isn't forced to 0 for out of tree
+    # extensions, otherwise devices like NPU will run into issues
+    if os.environ.get("TORCH_DEVICE_BACKEND_AUTOLOAD") == "0" and not hasattr(torch, device_type):
+        raise RuntimeError(f"Whisper cannot use {device} (TORCH_DEVICE_BACKEND_AUTOLOAD is 0)")
+
+    # Set the device on the corresponding device module, e.g., torch.cuda
+    torch.get_device_module(device).set_device(device)
 
 
 def _get_whisper_model(model_size: str) -> Any:
-    global _WHISPER_LOADED_DEVICE
+    """Import whisper and download + init the whisper model if it's not initialized already."""
+    import whisper
+
     model = _WHISPER_MODELS.get(model_size)
     if model is None:
-        import whisper
-
-        # The device is picked on first load and the model stays on it for the
+        # The device is picked at worker start and the model stays on it for the
         # worker's lifetime: the current server or runner fixture instance, or
         # the test module for callers that transcribe without those fixtures.
         device = _WHISPER_LOADED_DEVICE
-        if device is None:
-            device = _select_whisper_device()
-            _WHISPER_LOADED_DEVICE = device
+        _activate_whisper_device(device)
+
         with _serialize_whisper_model_download(model_size):
             model = whisper.load_model(model_size, device=device)
         _WHISPER_MODELS[model_size] = model
     return model
 
 
-_HF_WHISPER_MODELS: dict[str, tuple["WhisperForConditionalGeneration", "WhisperProcessor"]] = {}
-
-
 def _get_hf_whisper_model(model_id: str) -> tuple["WhisperForConditionalGeneration", "WhisperProcessor"]:
     global _WHISPER_LOADED_DEVICE
     cached = _HF_WHISPER_MODELS.get(model_id)
     if cached is None:
-        import torch
         from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
+        # The device is picked at worker start and the model stays on it for the
+        # worker's lifetime: the current server or runner fixture instance, or
+        # the test module for callers that transcribe without those fixtures.
         device = _WHISPER_LOADED_DEVICE
-        if device is None:
-            device = _select_whisper_device()
-            _WHISPER_LOADED_DEVICE = device
+        _activate_whisper_device(device)
+
         processor = WhisperProcessor.from_pretrained(model_id)
         model = WhisperForConditionalGeneration.from_pretrained(model_id, dtype=torch.float32).to(device)
         model.eval()
@@ -878,12 +899,7 @@ def _whisper_process_reserved_gib() -> float:
     if index is None:
         return 0.0
     try:
-        from vllm_omni.platforms import current_omni_platform
-
-        if not current_omni_platform.is_available():
-            return 0.0
-        device = current_omni_platform.get_torch_device(index)
-        return current_omni_platform.memory_reserved(device) / 1024**3
+        return torch.get_device_module(_WHISPER_LOADED_DEVICE).memory_reserved(index) / 1024**3
     except Exception:
         return 0.0
 
@@ -899,8 +915,6 @@ def _whisper_transcribe_in_current_process(
     else:
         model = _get_whisper_model(model_size)
         if temperature_fallback:
-            import torch
-
             torch.manual_seed(WHISPER_TEMPERATURE_FALLBACK_SEED)
         text = model.transcribe(
             output_path,
@@ -975,7 +989,12 @@ def _get_transcriber() -> concurrent.futures.ProcessPoolExecutor:
     with _TRANSCRIBER_LOCK:
         if _TRANSCRIBER is None:
             ctx = multiprocessing.get_context("spawn")
-            _TRANSCRIBER = concurrent.futures.ProcessPoolExecutor(max_workers=1, mp_context=ctx)
+            _TRANSCRIBER = concurrent.futures.ProcessPoolExecutor(
+                max_workers=1,
+                mp_context=ctx,
+                initializer=_init_whisper_worker,
+                initargs=(_select_whisper_device(),),
+            )
         return _TRANSCRIBER
 
 
