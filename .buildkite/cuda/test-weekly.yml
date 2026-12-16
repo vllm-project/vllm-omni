@@ -166,6 +166,10 @@ steps:
             exit $$failed
         mirror_hardwares: l4_1
 
+  - group: ":microphone: Step-Audio R1.1 Weekly Test"
+    depends_on: upload-weekly-pipeline
+    if: build.env("NON_CRITICAL") == "1" || build.pull_request.labels includes "weekly-test"
+    steps:
       - label: "TTS · Step-Audio R1.1 · B200"
         source_file_dependencies: tts_step_audio_r11_weekly
         timeout_in_minutes: 30
