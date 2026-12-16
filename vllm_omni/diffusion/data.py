@@ -2097,6 +2097,12 @@ class OmniDiffusionConfig:
                     "that require additional inputs."
                 )
             else:
+                if (
+                    self.model_class_name in {"MingImageDiffusionPipeline", "MingImageLayeredDiffusionPipeline"}
+                    and self._load_component_transformer_config()
+                ):
+                    self.update_multimodal_support()
+                    return
                 cfg = get_hf_file_to_dict("config.json", self.model, revision=self.revision)
                 native_model_class = resolve_native_diffusion_model_class(self.model)
                 if native_model_class is not None:
