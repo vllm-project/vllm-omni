@@ -301,3 +301,34 @@ def test_expert_samples_follow_a_given_generator():
     torch.testing.assert_close(first, again)
     (second_alone,) = _run(pipeline, _expert_request(9, 12))
     torch.testing.assert_close(first[1], second_alone.output[ACTIONS_KEY], rtol=1e-4, atol=1e-4)
+
+
+def test_supplied_action_noise_replays_seeded_batch():
+    pipeline = _make_pipeline()
+    noise = torch.cat([torch.randn(1, 64, 2, generator=torch.Generator().manual_seed(i)) for i in (7, 8)])
+    original = noise.clone()
+    request = _expert_request(5, 111)
+    params = request.sampling_params
+    other = _expert_request(9, 222).sampling_params
+    params.past_key_values = [params.past_key_values, other.past_key_values]
+    params.kv_metadata = [params.kv_metadata, other.kv_metadata]
+    params.action_latents = noise
+    params.generator = torch.Generator().manual_seed(99)
+    before = params.generator.get_state()
+    supplied, fallback = pipeline(DiffusionRequestBatch(requests=[request, _expert_request(6, 18)]))
+    assert torch.equal(before, params.generator.get_state())
+    assert torch.equal(noise, original)
+    for row, (length, seed) in enumerate([(5, 7), (9, 8), (6, 18)]):
+        (ref,) = pipeline(DiffusionRequestBatch(requests=[_expert_request(length, seed)]))
+        got = supplied.output[ACTIONS_KEY][row] if row < 2 else fallback.output[ACTIONS_KEY]
+        torch.testing.assert_close(got, ref.output[ACTIONS_KEY], atol=1e-4, rtol=1e-4)
+
+
+def test_invalid_action_noise_is_request_local():
+    pipeline = _make_pipeline()
+    for noise in (torch.zeros(2, 64, 2), torch.full((1, 64, 2), float("nan")), torch.ones(1, 64, 2).long()):
+        bad = _expert_request(5, 2)
+        bad.sampling_params.action_latents = noise
+        failed, ok = pipeline(DiffusionRequestBatch(requests=[bad, _expert_request(6, 7)]))
+        assert "action_latents" in failed.error
+        assert ok.error is None
