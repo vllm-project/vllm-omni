@@ -886,9 +886,26 @@ CUDA Turn raises these thresholds to 12 requests or 150 ms at 32 running
 requests (`ar_prefill_admission_high_load`), which can increase first-packet
 latency. Thinker inherits the four-request target with an 8 ms wait threshold.
 
+Use the high-load tier only for throughput-oriented deployments whose
+first-audio budget covers the measured tail. In four C64 Seed-TTS passes,
+mean audio RTF improved from 0.27084 to 0.25114, missing the 0.25 target.
+Mean per-pass P99 first audio rose from 934 to 1034 ms (range 889–1401 ms).
+These results cover the full profile. The 150 ms admission threshold does
+not bound end-to-end latency. If any pass exceeds your service budget, or
+you require no P99 regression, remove `ar_prefill_admission_high_load` from
+CUDA stage 1 in a copy of the Turn YAML. Keep the 4-request / 100 ms
+settings and repeat the same workload before rollout.
+
 CUDA Turn sets `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=50` per Code2Wav worker.
-Check waveforms and WER before deployment. Other tested caps produced
-constant PCM samples despite successful responses.
+Other tested caps produced constant PCM despite successful HTTP responses.
+Before rollout and after changing the cap or hardware, decode each complete
+speech response and reject empty audio or samples with `min == max`.
+Compare the same 1088 English Seed-TTS utterances against the baseline.
+Nightly requires WER ≤ 5% and SIM ≥ 0.80. Mean WER rose from 2.187% to
+2.269% (+0.083 percentage points before rounding). The absolute gates
+alone cannot establish quality parity. If no WER increase is acceptable,
+this result fails that criterion. On a waveform or quality failure,
+remove the stage 2 cap, restart the workers and revalidate.
 
 Code2Wav waits up to 12 ms for four ready requests without an additional
 regular-batch cap; sequence and token budgets still apply.

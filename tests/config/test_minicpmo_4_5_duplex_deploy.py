@@ -241,6 +241,9 @@ def test_turn_cuda_stage_settings(tmp_path, monkeypatch, pipeline, custom):
             "generation_always_wait_target_batch": True,
             **scheduling,
         }
+    else:
+        assert "ar_prefill_admission_high_load" not in config.stage_by_id(1).runtime_config.additional_config
+        assert "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE" not in (config.stage_by_id(2).runtime_config.env or {})
     assert thinker.runtime_config.additional_config == scheduling
     assert config.stage_by_id(1).model_config.hf_overrides == talker_hf
 
