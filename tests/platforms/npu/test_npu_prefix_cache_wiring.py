@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Eager prefix-cache save/materialize behavior used by Ascend backends.
-
-The facade runs without CUDA streams and preserves byte-identical rows for
-misses and hit merges. V1 runner-specific tuple wiring is retired.
-"""
+"""Ascend AR runner stream selection and prefix-cache fallback without an NPU."""
 
 from types import SimpleNamespace
 
@@ -12,7 +8,7 @@ import pytest
 import torch
 
 from vllm_omni.core.prefix_cache.adapter import PrefixCacheSchedulerAdapter
-from vllm_omni.core.prefix_cache.interface import PrefixCacheConfig
+from vllm_omni.core.prefix_cache.interface import ModelCachePolicy, PrefixCacheConfig
 from vllm_omni.core.prefix_cache.manager import OmniPrefixCacheManager
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -87,28 +83,31 @@ def _expected_rows(slots: torch.Tensor) -> torch.Tensor:
     return slots.to(DTYPE).unsqueeze(1).expand(slots.numel(), HIDDEN)
 
 
-def _make_npu_mode_manager(monkeypatch) -> tuple[OmniPrefixCacheManager, _FakeView]:
-    # The NPU condition: no CUDA -> the controller must auto-select eager
-    # (submit() completes copy+scatter synchronously), exactly how
-    # Ascend backends build the manager with the default eager=None.
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    view = _FakeView()
+@pytest.fixture
+def eager_cache(monkeypatch):
+    """An unavailable NPU backend falls back to synchronous copies."""
+    backend = SimpleNamespace(is_available=lambda: False)
+    monkeypatch.setattr(torch, "get_device_module", lambda device: backend)
     config = PrefixCacheConfig(num_blocks=NUM_BLOCKS, block_size=BLOCK_SIZE)
-    return OmniPrefixCacheManager(config), view
+    manager = OmniPrefixCacheManager(config, device_type="npu")
+    try:
+        yield manager, _FakeView()
+    finally:
+        manager.shutdown()
 
 
-def test_npu_mode_auto_selects_eager_and_roundtrips(monkeypatch):
-    mgr, view = _make_npu_mode_manager(monkeypatch)
+def test_unavailable_npu_selects_eager_and_roundtrips(eager_cache):
+    mgr, view = eager_cache
     assert mgr._controller._eager is True
     sid = _run_step(mgr, view, "a", [0, 1], 0, 8)
     outs = mgr.materialize(sid, ["a"])
     assert torch.equal(outs.hidden_states["a"], _expected_rows(view.slots_for("a", 0, 8)))
 
 
-def test_npu_mode_hit_merges_cached_prefix(monkeypatch):
+def test_eager_fallback_hit_merges_cached_prefix(eager_cache):
     """The hit-read path in eager mode: consumer's merged output must be
     [cached prefix rows + this step's rows], byte-identical."""
-    mgr, view = _make_npu_mode_manager(monkeypatch)
+    mgr, view = eager_cache
     s1 = _run_step(mgr, view, "a", [0, 1], 0, 8)
     mgr.materialize(s1, ["a"])
     s2 = _run_step(mgr, view, "b", [0, 1, 2], 8, 4, hit=8, finished=["a"])
@@ -118,14 +117,43 @@ def test_npu_mode_hit_merges_cached_prefix(monkeypatch):
     assert torch.equal(merged[8:], _expected_rows(view.slots_for("b", 8, 12)))
 
 
-def test_npu_mode_continuation_uses_adapter_observations(monkeypatch):
-    mgr, view = _make_npu_mode_manager(monkeypatch)
+def test_eager_fallback_continuation_uses_adapter_observations(eager_cache):
+    mgr, view = eager_cache
+    first = _run_step(mgr, view, "a", [0, 1], 0, 8)
+    mgr.materialize(first, ["a"])
+    second = _run_step(mgr, view, "a", [0, 1, 2], 8, 1, hit=8)
+    assert not mgr._step_ctxs[second].hits
+    rows = mgr.materialize(second, ["a"]).hidden_states["a"]
+    assert torch.equal(rows, _expected_rows(view.slots_for("a", 8, 9)))
+
+
+def test_ar_runner_installs_npu_cache_streams_without_cuda(monkeypatch):
+    """Shared cache initialization must dispatch to the Ascend runner factory."""
+    pytest.importorskip("vllm_ascend")
+    from vllm.distributed import parallel_state
+
+    from vllm_omni.platforms.npu.worker.npu_omni_model_runner import NPUOmniARModelRunner
+
+    streams = []
+
+    def make_stream():
+        stream = object()
+        streams.append(stream)
+        return stream
+
+    backend = SimpleNamespace(is_available=lambda: True, Stream=make_stream)
+    monkeypatch.setattr(parallel_state, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch, "get_device_module", lambda device: backend if device == "npu" else torch.cuda)
+    runner = NPUOmniARModelRunner.__new__(NPUOmniARModelRunner)
+    runner._omni_prefix_cache_cfg = PrefixCacheConfig(num_blocks=NUM_BLOCKS, block_size=BLOCK_SIZE)
+    runner._omni_cache_policy = ModelCachePolicy()
     try:
-        first = _run_step(mgr, view, "a", [0, 1], 0, 8)
-        mgr.materialize(first, ["a"])
-        second = _run_step(mgr, view, "a", [0, 1, 2], 8, 1, hit=8)
-        assert not mgr._step_ctxs[second].hits
-        rows = mgr.materialize(second, ["a"]).hidden_states["a"]
-        assert torch.equal(rows, _expected_rows(view.slots_for("a", 8, 9)))
+        runner._ensure_omni_prefix_cache()
+        assert runner.omni_prefix_cache is not None
+        controller = runner.omni_prefix_cache._controller
+        assert not controller._eager
+        assert len(streams) == 2
+        assert {controller._copy_stream, controller._read_stream} == set(streams)
     finally:
-        mgr.shutdown()
+        runner._shutdown_omni_prefix_cache()

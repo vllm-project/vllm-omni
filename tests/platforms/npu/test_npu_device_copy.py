@@ -8,6 +8,7 @@ import torch
 pytest.importorskip("torch_npu")
 
 from tests.helpers.mark import hardware_marks
+from vllm_omni.core.prefix_cache.manager import _snapshot_leftover_mm_cpu
 from vllm_omni.utils.device_copy import index_to_device, to_device_nonblocking
 
 pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"npu": "A3"}, num_cards=1)]
@@ -49,3 +50,18 @@ def test_npu_index_copy_keeps_temporary_sources_alive(dtype):
     for value, result in enumerate(results):
         torch.testing.assert_close(result.cpu(), torch.full((32,), value, dtype=dtype))
     assert index_to_device([], "npu", dtype=dtype).shape == (0,)
+
+
+@torch.inference_mode()
+def test_npu_prefix_cache_snapshot_survives_producer_buffer_reuse():
+    expected = torch.arange(2048, dtype=torch.bfloat16).reshape(1, 1, -1)
+    backend = torch.get_device_module("npu")
+    with backend.stream(backend.Stream()):
+        source = expected.to("npu")
+        output, event = _snapshot_leftover_mm_cpu({"embed.tts_bos": [source]}, set(), 32)
+        source.zero_()
+    assert event is not None
+    event.synchronize()
+    snapshot = output["embed.tts_bos"][0]
+    assert snapshot.device.type == "cpu" and snapshot.is_pinned()
+    assert torch.equal(snapshot, expected)

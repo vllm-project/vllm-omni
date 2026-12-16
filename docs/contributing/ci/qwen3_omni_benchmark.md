@@ -52,9 +52,11 @@ NPU inherits the production topology and memory limits: Thinker TP2 on devices
 These IDs identify software Devices. Each A3 physical NPU contains two Devices
 (Dies); selecting one ID does not select both Dies or combine their memory.
 Production deploy YAMLs are not changed; JSON applies temporary test overrides.
-NPU scenarios retain production PIECEWISE graph mode, per-stage token budgets,
-tensor parallelism, placement and memory limits, while selecting the requested
-async-chunk and prefix-cache policies.
+NPU scenarios use the production graph modes. The Thinker uses
+`FULL_AND_PIECEWISE` for full decode and piecewise prefill. The Talker and
+Code2Wav use `PIECEWISE`. Benchmark overrides select the async-chunk and
+prefix-cache policies while preserving per-stage token budgets, tensor
+parallelism, placement and memory limits.
 Benchmark servers allow 1200 seconds per stage and 1800 seconds for overall
 initialization, covering cold compilation before requests are measured.
 Daily-Omni and Seed-TTS use separate server groups. A failed media engine therefore
