@@ -68,6 +68,12 @@ class ViduS3DenseRefiner(nn.Module):
             if isinstance(module, Int8Linear):
                 module.enable_fp8_linear()
 
+    def enable_int8_autotune(self) -> None:
+        """Opt this Pro refiner into tuning without changing Mini's shared layer defaults."""
+        for module in self.modules():
+            if isinstance(module, Int8Linear):
+                module.autotune_int8 = True
+
     def enable_sm90_int8(self) -> bool:
         """Prepare the SM90 TMA+WGMMA INT8 extension and enable it on refiner ``Int8Linear`` layers."""
         from .kernels.int8_sm90 import prepare_sm90_module

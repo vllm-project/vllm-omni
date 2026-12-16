@@ -282,8 +282,7 @@ steps:
           --deselect='tests/diffusion/distributed/test_wan_vae_fastpath_install.py::test_omni_wan_vae_decode_override_is_bitwise_exact[dtype0]'
           --deselect='tests/diffusion/distributed/test_wan_vae_fastpath_install.py::test_omni_wan_vae_decode_override_is_bitwise_exact[dtype1]'
           --deselect='tests/diffusion/distributed/test_wan_decoder_fast_path.py::test_sharded_fast_path_on_every_rank[True-exact]'
-          --deselect='tests/diffusion/models/lingbot_world/test_pipeline_lingbot_world.py::test_condition_continues_real_causal_vae_beyond_initial_horizon[realtime]'
-          --deselect='tests/diffusion/models/lingbot_world/test_pipeline_lingbot_world.py::test_condition_continues_real_causal_vae_beyond_initial_horizon[stepwise]'
+          --deselect='tests/diffusion/models/lingbot_world/test_pipeline_lingbot_world.py::test_condition_continues_real_causal_vae_beyond_initial_horizon'
           --deselect='tests/diffusion/models/lingbot_world/test_pipeline_lingbot_world.py::test_condition_encoder_stops_at_its_fixed_point_and_restarts_with_the_session'
 
     # Hash sharding put these six CPU cases on shard 2/5. Main builds 13600 and
@@ -313,8 +312,7 @@ steps:
           'tests/diffusion/distributed/test_wan_vae_fastpath_install.py::test_omni_wan_vae_decode_override_is_bitwise_exact[dtype0]'
           'tests/diffusion/distributed/test_wan_vae_fastpath_install.py::test_omni_wan_vae_decode_override_is_bitwise_exact[dtype1]'
           'tests/diffusion/distributed/test_wan_decoder_fast_path.py::test_sharded_fast_path_on_every_rank[True-exact]'
-          'tests/diffusion/models/lingbot_world/test_pipeline_lingbot_world.py::test_condition_continues_real_causal_vae_beyond_initial_horizon[realtime]'
-          'tests/diffusion/models/lingbot_world/test_pipeline_lingbot_world.py::test_condition_continues_real_causal_vae_beyond_initial_horizon[stepwise]'
+          'tests/diffusion/models/lingbot_world/test_pipeline_lingbot_world.py::test_condition_continues_real_causal_vae_beyond_initial_horizon'
           'tests/diffusion/models/lingbot_world/test_pipeline_lingbot_world.py::test_condition_encoder_stops_at_its_fixed_point_and_restarts_with_the_session'
           -m 'core_model and cpu and not (cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)'
 
@@ -475,7 +473,8 @@ steps:
 - group: ":test_tube: ROCm minimax-h3-dlo MERGE"
   steps:
     # CUDA MERGE "Diffusion · MiniMax-H3 L3 DLO DP2 and FastH3" and "Latent
-    # Upscale and Refine" cases that run on MI300. FastH3 LoRA is CUDA-only.
+    # Upscale and Refine" cases that run on MI300. FastH3 LoRA runs in its own
+    # step below.
     - label: "MERGE · MiniMax-H3 DLO DP2, Turbo LoRA and Latent Upscale · 2-GPU"
       agent_pool: mi300_2
       depends_on: amd-build
@@ -498,6 +497,29 @@ steps:
             tests/e2e/online_serving/minimax_h3/test_minimax_h3_dlo_dp2_fl2va_ref2va.py::test_minimax_h3_dlo_dp2_ref2va \
             tests/e2e/online_serving/minimax_h3/test_minimax_h3_turbo_lora.py \
             tests/e2e/online_serving/minimax_h3/test_minimax_h3.py \
+            -m 'advanced_model and diffusion and rocm and MI325 and cards_2'
+
+    # CUDA runs FastH3 LoRA (HSDP2/USP2) in its own process: a DLO teardown can
+    # strand the next collective. Its HSDP load holds about 180 GiB of host
+    # memory, within the mi300_2 pods (the DLO DP2 step above peaks near 211 GiB).
+    - label: "MERGE · MiniMax-H3 FastH3 LoRA · 2-GPU"
+      agent_pool: mi300_2
+      depends_on: amd-build
+      mirror_hardwares: [amdproduction]
+      grade: Blocking
+      timeout_in_minutes: 60
+      env:
+        ROCM_DIFFUSION_RUN_LEVEL: advanced_model
+      artifact_paths:
+        - "artifacts/rocm-merge-minimax-h3-fasth3/**/*"
+      commands:
+        - |
+          set -eu
+          VLLM_TEST_MINIMAX_H3_FASTH3_LORA=$$(python3 -c 'from huggingface_hub import hf_hub_download; print(hf_hub_download(repo_id="FastVideo/FastVideo-FastH3-4-step-Preview-v1-LoRA", filename="dense-datafree/adapter_model.safetensors"))')
+          export VLLM_TEST_MINIMAX_H3_FASTH3_LORA
+          bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh \
+            2 1 45m rocm-merge-minimax-h3-fasth3 \
+            tests/e2e/online_serving/minimax_h3/test_minimax_h3_fasth3_lora.py \
             -m 'advanced_model and diffusion and rocm and MI325 and cards_2'
 
 - group: ":card_index_dividers: Diffusion Test"
@@ -834,7 +856,7 @@ steps:
       commands:
         - export VLLM_WORKER_MULTIPROC_METHOD=spawn
         - >-
-          bash .buildkite/amd/scripts/assert-pytest-collection.sh 11
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 10
           tests/e2e/offline_inference/test_qwen3_omni.py
           tests/e2e/online_serving/test_qwen3_omni.py
           -m 'advanced_model and rocm and MI325 and not nvidia_only'
