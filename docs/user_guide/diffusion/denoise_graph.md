@@ -14,6 +14,7 @@ It is off by default.
 | ---------- | --------------------------- |
 | Wan2.1 / Wan2.2 (`Wan22Pipeline`) | `Wan DiT` |
 | Z-Image (`ZImagePipeline`) | `ZImage DiT` |
+| FLUX.3 flow-map, text-to-image (`Flux3Pipeline`) | `FLUX.3 DiT` |
 
 Capture and replay use the platform's graphed-forward class
 (`current_omni_platform.get_graphed_forward_cls()`: CUDA graphs on CUDA, XPU
@@ -50,6 +51,32 @@ The log states the decision for each pipeline, for example
 `ZImage DiT: diffusion_use_graph=True`, followed by
 `ZImage DiT XPU graph captured for ...` (`CUDA graph` on CUDA) on the first
 request.
+
+## Prewarm FLUX.3 graphs at server startup
+
+For flow-map FLUX.3 text-to-image, provide one or two representative profiles.
+Each profile specifies a resolution and an optional prompt. The server runs a
+short dummy request for each profile during startup, before it accepts traffic:
+
+```bash
+vllm serve black-forest-labs/flux-3-image-klein --omni \
+  --stage-overrides '{"0": {"diffusion_use_graph": true, "additional_config": {"diffusion_graph_warmup_profiles": [{"height": 512, "width": 512, "prompt": "a photo"}, {"height": 768, "width": 768, "prompt": "a photo"}]}}}'
+```
+
+Graph keys also include tensor shapes and non-tensor options, including prompt
+token length; use representative prompts and check the graph-capture logs.
+Changing the number of denoising steps does not itself require another graph.
+Other request shapes capture lazily and can evict a warmed graph from the
+two-entry LRU. Startup profiles need `diffusion_use_graph`, non-eager execution,
+and graph retention (`diffusion_graph_release_after_denoise` disabled); an
+invalid profile is rejected before the model loads. The server fails startup if
+capture fails on any worker. Each captured graph uses device memory and
+increases startup time. Sleep level 2 drops every graph; profiles are not
+replayed on wake, so the next request of each shape captures again.
+
+FLUX.3 image-conditioned requests and non-flow-map variants run eager in this
+initial integration. Once a raw (non-PEFT) LoRA adapter has been loaded,
+FLUX.3 denoising stays eager for every later request in that process.
 
 ## When graphs are refused
 
