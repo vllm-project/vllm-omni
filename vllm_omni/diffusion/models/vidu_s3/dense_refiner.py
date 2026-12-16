@@ -11,8 +11,10 @@ import torch
 import torch.distributed as dist
 from torch import Tensor, nn
 from torch.nn import functional as F
+from vllm.triton_utils import tl, triton
 
 from vllm_omni.diffusion.attention.layer import Attention
+from vllm_omni.diffusion.cuda_graph import GraphedForward
 from vllm_omni.platforms import current_omni_platform
 
 from .kernels.rope import (
@@ -26,10 +28,12 @@ from .utils import (
     ViduS3AvatarRefinerRequest,
     ViduS3EditingRefinerRequest,
     ascend_fast_mode,
+    gather_heads,
     gather_sequence,
     heads_to_sequence,
     is_gpu_collective_backend,
     is_gpu_device,
+    is_gpu_tensor,
     resolve_gpu_device,
     sequence_counts,
     sequence_to_heads,
@@ -45,6 +49,41 @@ class ViduS3DenseRefiner(nn.Module):
 
     ALLOWED_GEMM_BACKENDS = frozenset({"int8", "bf16"})
     DEFAULT_GEMM_BACKEND = "int8"
+    refiner_graph: GraphedForward | None = None
+
+    def enable_refiner_graph(self) -> None:
+        """Capture and replay the refiner transformer blocks with GraphedForward."""
+        graph_cls = current_omni_platform.get_graphed_forward_cls()
+        self.refiner_graph = graph_cls(
+            self._forward_blocks,
+            device=self.device,
+            max_entries=8,
+            group=self.cp_group,
+            name="vidu-s3-refiner",
+        )
+
+    def enable_fp8_linear(self) -> None:
+        """Convert every quantized ``Int8Linear`` layer in the refiner to per-channel W8A8 FP8."""
+        for module in self.modules():
+            if isinstance(module, Int8Linear):
+                module.enable_fp8_linear()
+
+    def enable_int8_autotune(self) -> None:
+        """Opt this Pro refiner into tuning without changing Mini's shared layer defaults."""
+        for module in self.modules():
+            if isinstance(module, Int8Linear):
+                module.autotune_int8 = True
+
+    def enable_sm90_int8(self) -> bool:
+        """Prepare the SM90 TMA+WGMMA INT8 extension and enable it on refiner ``Int8Linear`` layers."""
+        from .kernels.int8_sm90 import prepare_sm90_module
+
+        if prepare_sm90_module(self.device) is None:
+            return False
+        for module in self.modules():
+            if isinstance(module, Int8Linear):
+                module.enable_sm90_int8()
+        return True
 
     def __init__(
         self,
@@ -233,6 +272,19 @@ class ViduS3DenseRefiner(nn.Module):
             )
         return selector, video_rope, audio_rope
 
+    def _forward_blocks(
+        self,
+        video: Tensor,
+        audio: Tensor | None,
+        selector: Tensor | int,
+        video_rope: RotaryPhases,
+        audio_rope: RotaryPhases | None,
+    ) -> Tensor:
+        """Run all refiner transformer blocks followed by the final projection."""
+        for block in self.vidu_blocks:
+            video, audio = block(video, audio, selector, video_rope, audio_rope)
+        return self.final_layer(video, selector)
+
     def forward_with_positions(self, state: Tensor, audio_ref: Tensor | None, positions: Positions) -> Tensor:
         batch, _, frames, height, width = state.shape
         selector, video_rope, audio_rope = positions
@@ -241,10 +293,17 @@ class ViduS3DenseRefiner(nn.Module):
         audio = None
         if self.task == "avatar":
             audio = audio_ref.permute(2, 0, 1).to(self.dtype)
-            audio = self.a_embed(split_sequence(audio, self.cp_group).transpose(0, 1))
-        for block in self.vidu_blocks:
-            video, audio = block(video, audio, selector, video_rope, audio_rope)
-        velocity = self.final_layer(video, selector).transpose(0, 1)
+            audio = self.a_embed(audio.transpose(0, 1))
+        if self.refiner_graph is not None:
+            velocity = self.refiner_graph(
+                video=video,
+                audio=audio,
+                selector=selector,
+                video_rope=video_rope,
+                audio_rope=audio_rope,
+            ).transpose(0, 1)
+        else:
+            velocity = self._forward_blocks(video, audio, selector, video_rope, audio_rope).transpose(0, 1)
         velocity = gather_sequence(
             velocity,
             sequence_counts(frames * height * width, self.cp_group),
@@ -257,7 +316,87 @@ class ViduS3DenseRefiner(nn.Module):
         self.next_start = 0
 
 
+@triton.jit
+def _refiner_affine_kernel(
+    x_ptr,
+    scale_ptr,
+    residual_ptr,
+    selector_ptr,
+    out_ptr,
+    scale_stride,
+    width: tl.constexpr,
+    has_residual: tl.constexpr,
+    has_selector: tl.constexpr,
+    block_w: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, block_w)
+    mask = cols < width
+    x = tl.load(x_ptr + row * width + cols, mask, other=0).to(tl.float32)
+    inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) * (1.0 / width) + 1.0e-6)
+    scale_row = tl.load(selector_ptr + row).to(tl.int64) if has_selector else 0
+    s = tl.load(scale_ptr + scale_row * scale_stride + cols, mask, other=0).to(tl.float32)
+    delta = (x * inv_rms * s).to(out_ptr.dtype.element_ty)
+    if has_residual:
+        res = tl.load(residual_ptr + row * width + cols, mask, other=0)
+        out = res + delta
+    else:
+        out = delta
+    tl.store(out_ptr + row * width + cols, out, mask)
+
+
 def refiner_affine(x, scale, residual=None, *, selector=None):
+    width = x.shape[-1]
+    rows = x.numel() // width if width > 0 else 0
+    has_selector = selector is not None
+    can_fuse = (
+        is_gpu_tensor(x)
+        and rows > 0
+        and width <= 8192
+        and x.is_contiguous()
+        and (
+            residual is None
+            or (
+                residual.shape == x.shape
+                and residual.dtype == x.dtype
+                and residual.is_contiguous()
+                and residual.device == x.device
+            )
+        )
+        and scale.device == x.device
+        and scale.stride(-1) == 1
+        and (
+            (not has_selector and scale.numel() == width)
+            or (
+                has_selector
+                and selector.ndim == 1
+                and selector.shape[0] == rows
+                and selector.is_contiguous()
+                and selector.device == x.device
+                and scale.numel() == scale.shape[0] * width
+            )
+        )
+    )
+    if can_fuse:
+        out = torch.empty_like(x)
+        block_w = max(32, triton.next_power_of_2(width))
+        scale_stride = scale.stride(0) if has_selector else 0
+        with current_omni_platform.device(x.device):
+            _refiner_affine_kernel[(rows,)](
+                x,
+                scale,
+                residual if residual is not None else x,
+                selector if has_selector else x,
+                out,
+                scale_stride,
+                width,
+                residual is not None,
+                has_selector,
+                block_w,
+                num_warps=8 if block_w >= 2048 else 4,
+                enable_fp_fusion=False,
+            )
+        return out
     values = x.float()
     if ascend_fast_mode(x.device):
         from vllm_omni.platforms.npu.models.vidu_s3 import refiner_rms_norm
@@ -284,6 +423,7 @@ class RefinerAttention(nn.Module):
         self.heads, self.head_dim = heads, hidden // heads
         cp_size = dist.get_world_size(cp_group) if cp_group is not None else 1
         self.local_heads = heads // cp_size
+        self.head_start = self.local_heads * (dist.get_rank(cp_group) if cp_group is not None else 0)
         self._attention = (
             None
             if current_omni_platform.is_npu()
@@ -331,14 +471,43 @@ class RefinerAttention(nn.Module):
         qkv = self.project_qkv(video, self.x_qkv, video_counts)
         q, k, v = qkv.permute(2, 1, 0, 3, 4).unbind(-2)
         # Refiner keeps Q/K normalization and rotation in FP32 until this cast.
-        q = apply_rotary(self.q_layernorm(q.float()), video_rope, output_dtype=q.dtype)
-        k = apply_rotary(self.k_layernorm(k.float()), video_rope, output_dtype=k.dtype)
+        q = apply_rotary(
+            q,
+            video_rope,
+            norm_weight=self.q_layernorm.weight,
+            apply_norm=True,
+            intermediate_cast=False,
+            output_dtype=q.dtype,
+        )
+        k = apply_rotary(
+            k,
+            video_rope,
+            norm_weight=self.k_layernorm.weight,
+            apply_norm=True,
+            intermediate_cast=False,
+            output_dtype=k.dtype,
+        )
         if audio is not None:
-            audio_counts = sequence_counts(audio_rope.cos.shape[0], self.cp_group)
-            aqkv = self.project_qkv(audio, self.a_qkv, audio_counts)
-            aq, ak, av = aqkv.permute(2, 1, 0, 3, 4).unbind(-2)
-            aq = apply_rotary(self.a_q_layernorm(aq.float()), audio_rope, output_dtype=aq.dtype)
-            ak = apply_rotary(self.a_k_layernorm(ak.float()), audio_rope, output_dtype=ak.dtype)
+            band = slice(self.head_start, self.head_start + self.local_heads)
+            aqkv = self.a_qkv(audio).unflatten(-1, (self.heads, 3, self.head_dim))[:, :, band]
+            aq, ak, av = aqkv.transpose(1, 2).unbind(-2)
+            audio_tokens = audio.size(1)
+            aq = apply_rotary(
+                aq,
+                audio_rope,
+                norm_weight=self.a_q_layernorm.weight,
+                apply_norm=True,
+                intermediate_cast=False,
+                output_dtype=aq.dtype,
+            )
+            ak = apply_rotary(
+                ak,
+                audio_rope,
+                norm_weight=self.a_k_layernorm.weight,
+                apply_norm=True,
+                intermediate_cast=False,
+                output_dtype=ak.dtype,
+            )
             q, k, v = (
                 torch.cat((q, aq), dim=2),
                 torch.cat((k, ak), dim=2),
@@ -347,10 +516,9 @@ class RefinerAttention(nn.Module):
         out = self.attend(q, k, v)
         if audio is None:
             return self.project_output(out, self.x_proj, video_counts), None
-        x_out, a_out = out.split((sum(video_counts), sum(audio_counts)))
-        return self.project_output(x_out, self.x_proj, video_counts), self.project_output(
-            a_out, self.a_proj, audio_counts
-        )
+        x_out, a_out = out.split((sum(video_counts), audio_tokens))
+        a_local = gather_heads(a_out, self.cp_group).permute(2, 0, 1, 3).flatten(2)
+        return self.project_output(x_out, self.x_proj, video_counts), self.a_proj(a_local)
 
 
 class RefinerAdaLN(nn.Module):
@@ -450,7 +618,9 @@ class FinalLayer(nn.Module):
         self.adaln_modulation = None
 
     def forward(self, video: Tensor, selector: Tensor | int) -> Tensor:
-        return self.linear((self.norm(video.float()) * self.scale[selector]).to(video.dtype))
+        if isinstance(selector, int):
+            return self.linear(refiner_affine(video, self.scale[selector]))
+        return self.linear(refiner_affine(video, self.scale, selector=selector))
 
 
 class UpscaleBlock(nn.Module):

@@ -70,6 +70,8 @@ class OmniRequest(Request):
         # Typed per-request opt-in for last-layer hidden-state return
         # (RL teacher rollouts); read by the MRv2 runner's add_requests.
         self.return_hidden_states: bool = bool(return_hidden_states)
+        # Active Hybrid (KV + GDN/Mamba) state checkpoint record (C_floor / C_turn).
+        self.hybrid_checkpoint: object | None = None
 
     @staticmethod
     def _maybe_decode_prompt_embeds(
