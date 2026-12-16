@@ -12,6 +12,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Mapping
 from copy import copy
+from dataclasses import fields as dataclasses_fields
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -26,7 +27,7 @@ from vllm_omni.distributed.omni_connectors.model_runner.omni_connector_runtime i
     should_accumulate_full_payload_output,
 )
 from vllm_omni.distributed.omni_connectors.utils.serialization import OmniSerializer
-from vllm_omni.outputs import OmniConnectorOutput, SchedulingMetadataUpdate
+from vllm_omni.outputs import OmniConnectorOutput, OmniModelRunnerOutput, SchedulingMetadataUpdate
 from vllm_omni.worker.scheduling_metadata_adapter import DefaultSchedulingMetadataAdapter
 
 
@@ -519,11 +520,17 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         if not self._connector_output_has_signals(omni_output):
             return result
 
-        from copy import copy
+        from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 
-        from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
-
-        wrapped = copy(result if result is not None else EMPTY_MODEL_RUNNER_OUTPUT)
+        base = result if result is not None else EMPTY_MODEL_RUNNER_OUTPUT
+        if isinstance(base, OmniModelRunnerOutput):
+            return replace(base, omni_connector_output=omni_output)
+        if isinstance(base, ModelRunnerOutput):
+            # ModelRunnerOutput is a slots dataclass upstream; rebuild the copy as
+            # omni's runner-output subclass, which declares the connector field.
+            field_values = {f.name: getattr(base, f.name) for f in dataclasses_fields(ModelRunnerOutput)}
+            return OmniModelRunnerOutput(**field_values, omni_connector_output=omni_output)
+        wrapped = copy(base)
         wrapped.omni_connector_output = omni_output
         return wrapped
 
@@ -866,12 +873,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
 
         self._pending_full_payload_send[req_id] = (chunks, latest, rows, request)
 
-    def flush_full_payload_outputs(
-        self,
-        finished_req_ids: set[str],
-        *,
-        finished_req_output_token_ids: Mapping[str, list[int]] | None = None,
-    ) -> None:
+    def flush_full_payload_outputs(self, finished_req_ids: set[str]) -> None:
         """Send accumulated full-payload outputs for finished requests."""
         pending_req_ids = set(self._pending_full_payload_send.keys())
         if not (finished_req_ids & pending_req_ids):
@@ -888,14 +890,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             entry = self._pending_full_payload_send.pop(req_id, None)
             self._drop_full_payload_token_end(req_id)
             if entry is not None:
-                output, request = self._materialize_full_payload_entry(entry)
-                if finished_req_output_token_ids is not None and req_id in finished_req_output_token_ids:
-                    # Give the processor authoritative terminal IDs without
-                    # modifying the runner's live cached request or its lists.
-                    request = copy(request)
-                    request.output_token_ids = list(finished_req_output_token_ids[req_id])
-                    request.all_token_ids = list(request.prompt_token_ids or []) + request.output_token_ids
-                to_send[req_id] = (output, request)
+                to_send[req_id] = self._materialize_full_payload_entry(entry)
         logger.debug("[Stage-%s] flush_full_payload_outputs: to_send=%s", self._stage_id, list(to_send.keys()))
         if to_send:
             self.send_full_payload_outputs(scheduler_output=None, outputs=to_send)
@@ -2093,7 +2088,8 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         # MRv2 request snapshots carry the serialized tags.
         entries = [
             (request, payload)
-            for request, payload in entries
+            for request, result in entries
+            for payload in (result if isinstance(result, tuple) else (result,))
             if not self._return_stage_payload(request.req_id, request.additional_information, payload)
         ]
         if not entries:

@@ -67,6 +67,32 @@ The NPU attention factory rejects Ulysses × AllGather-KV when this option is
 enabled: its Ulysses subgroup cannot use the runtime's WORLD-wide barriers.
 The same topology remains available through the standard communication path.
 
+### NPU chunked HCCL overlap
+
+`--ulysses-overlap-chunks N` splits the rank-local heads into `N` groups and
+overlaps each group's exchange with attention on the compute stream. On CUDA
+this rides the copy-engine transport described above. Ascend has no copy
+engines, so on NPU the same pipeline uses asynchronous HCCL
+`all_to_all_single` collectives on a side stream instead; it does **not** need
+the symmetric-memory transport or `cann-shmem`, and works with the default
+(`auto`/`nccl`) exchange.
+
+Ordering is asymmetric because the two directions have different primitives.
+Attention completion is propagated to the side stream with an `NPU Event`
+(events recorded on the compute stream are observed faithfully). An HCCL
+work submitted with `async_op=True` is not observed by a later stream event,
+so communication completion is taken from the returned `Work` objects with
+`wait()`, which blocks the host while the device stays busy on the next
+chunk's collective.
+
+The same exactness guard as the CUDA path applies: the first call for each
+attention kernel and shape runs both the overlapped and the standard exchange
+on every rank and keeps the overlap only if all ranks are bit-identical.
+Because HCCL charges a fixed cost (about 0.2 ms on one HCCS domain) per
+collective, chunking only pays when each chunk's per-peer slice is large
+enough; on NPU the path is skipped below 3 MiB per peer, which keeps small
+shapes on the standard exchange. CUDA-graph capture also disables it.
+
 ## Packed QKV exchanges
 
 Set `VLLM_OMNI_PACKED_QKV=1` before worker startup to opt into a packed
@@ -110,6 +136,27 @@ guarantee lower end-to-end latency or peak memory. Collect profiler-disabled
 serving measurements separately from traces, and include packing/unpacking
 copies when comparing communication costs. Enabling the option on another
 platform does not establish correctness or a performance gain for that backend.
+
+### Fused ROCm staging (experimental)
+
+For packed exchanges on ROCm, also set
+`VLLM_OMNI_ROCM_FUSED_QKV_PACK=1` before worker startup to enable optional
+Triton layout kernels. Both `VLLM_OMNI_PACKED_QKV` and the fusion option
+default to off; use the same values on every Ulysses rank.
+
+One pack kernel replaces three input copies, and one unpack kernel replaces
+three output materializations. The destination-major wire layout, payload,
+ordinary collective, reverse output exchange, precision and attention
+arithmetic stay unchanged. Projection GEMMs are not fused.
+
+The fusion requires BF16, FP16, FP32 or int32 ROCm inference tensors with
+positive strides, no lazy negative/conjugate views, and bounded signed-32-bit
+wire and address spans. Unsupported inputs or missing Triton retain the
+portable packed staging path. The option does not override transport
+selection or head-chunk overlap routing.
+
+Assess fused staging against the same packed exchange with only the fusion
+switch changed.
 
 ---
 

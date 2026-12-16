@@ -10,6 +10,8 @@ Covers:
    - Request 1: normal decode (untouched)
    - Request 2: triggers window trim with delta=32
 4. Scheduler-side watermark detection and reanchor plan attachment without full re-prefill.
+5. KV-cache dispatch: an installed ``Attention`` layer reports the duplex spec and manager
+   through the hook vLLM actually calls.
 """
 
 from __future__ import annotations
@@ -28,10 +30,12 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import (
     DUPLEX_WINDOW_BLOCK_SIZE,
     MiniCPMO45DuplexWindowManager,
+    MiniCPMO45DuplexWindowSpec,
     MiniCPMO45DuplexWorkerHelper,
     MiniCPMO45SchedulerWindowPolicy,
     assert_uniform_position_shift,
     duplex_window_geometry,
+    install_duplex_window_layers,
     rotate_cached_keys,
     rotate_keys,
     validate_duplex_window_install,
@@ -721,7 +725,8 @@ def test_assert_uniform_position_shift():
         assert_uniform_position_shift(pos_1d.unsqueeze(0).unsqueeze(0), moved_from=32)
 
 
-def test_reanchor_ordinary_append_fallback_rebuild_sequence():
+@pytest.mark.parametrize("interruption", [False, True])
+def test_reanchor_ordinary_append_fallback_rebuild_sequence(interruption):
     """Reviewer @amy-why-3459 Issue 1: Sequence test: reanchor -> ordinary append -> fallback rebuild.
 
     Verifies that:
@@ -787,6 +792,7 @@ def test_reanchor_ordinary_append_fallback_rebuild_sequence():
             "duplex": {
                 "data_plane": True,
                 "seq": 2,
+                "payload": {"duplex_interruption": interruption},
                 "runtime_config": {
                     "duplex_first_append_context_tokens": prefix_tokens,
                     "duplex_window_prefix_tokens": prefix_tokens,
@@ -815,7 +821,8 @@ def test_reanchor_ordinary_append_fallback_rebuild_sequence():
     # Verify atomic update of scheduler history and rebasing of coordinates
     assert session.num_computed_tokens == initial_computed - delta
     assert session.num_prompt_tokens == initial_computed - delta
-    assert session._minicpmo45_window_open_start == (initial_computed + len([42]) + 2) - delta
+    closure = ([997] if interruption else []) + [999, 998]
+    assert session._minicpmo45_window_open_start == (initial_computed + len([42]) + len(closure)) - delta
 
     # Worker evicts corresponding window units
     stage0_reanchor = update_reanchor.model_intermediate_buffer["duplex"]["stage0_reanchor"]
@@ -831,7 +838,7 @@ def test_reanchor_ordinary_append_fallback_rebuild_sequence():
         token_ids=list(range(unclosed_prompt_len)),
     )
     worker_state.pending_window_generated_tokens = stage0_window["completed_token_ids"]
-    worker_helper._finalize_window_unit(worker_state, closure_token_ids=[999, 998])
+    worker_helper._finalize_window_unit(worker_state, closure_token_ids=closure)
 
     # Simulate scheduler extending prompt with the update's tokens
     session.prompt_token_ids.extend(update_reanchor.prompt_token_ids)
@@ -880,8 +887,8 @@ def test_reanchor_ordinary_append_fallback_rebuild_sequence():
 
     # Worker finalizes turn from Step 1 on ordinary append
     worker_state.pending_window_unit = _MiniCPMO45WindowUnit(
-        embeds=[torch.zeros(1, 10)] * (64 - 3),
-        token_ids=[1000] * (64 - 3),
+        embeds=[torch.zeros(1, 10)] * (64 - 3 - int(interruption)),
+        token_ids=[1000] * (64 - 3 - int(interruption)),
     )
     worker_state.pending_window_generated_tokens = [43]
     worker_helper._finalize_window_unit(worker_state, closure_token_ids=[999, 998])
@@ -1063,6 +1070,104 @@ def test_validate_duplex_window_install_block_sizes():
     model_config_small = SimpleNamespace(max_model_len=2048)
     with pytest.raises(ValueError, match="does not fit max_model_len"):
         validate_duplex_window_install(cache_config_npu, model_config_small, geometry_128)
+
+
+def test_installed_attention_dispatches_duplex_window_config():
+    """The hook vLLM 0.35 calls must give the cache group the duplex spec and manager.
+
+    Upstream alone answers for a windowed layer with a plain ``AttentionSpec`` under
+    ``SlidingWindowManager``: the worker then masks history the session still attends, and the
+    manager has no chunk/sink fields to trim with. The duplex config keeps upstream's physical
+    layout and the pre-0.35 admission bound, and changes only who owns the window.
+    """
+    from dataclasses import fields, replace
+
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+
+    max_model_len = 40960
+    geometry = duplex_window_geometry(
+        prefix_tokens=96,
+        window_tokens=6000,
+        block_size=BLOCK_SIZE,
+        max_model_len=max_model_len,
+        high_watermark_tokens=8000,
+    )
+    vllm_config = VllmConfig()
+    vllm_config.cache_config.block_size = BLOCK_SIZE
+    with set_current_vllm_config(vllm_config):
+        layer = Attention(
+            num_heads=NUM_KV_HEADS,
+            head_size=HEAD_DIM,
+            scale=HEAD_DIM**-0.5,
+            cache_config=vllm_config.cache_config,
+            prefix="llm.layers.0.self_attn.attn",
+            attn_backend=FlashAttentionBackend,
+        )
+        assert install_duplex_window_layers(torch.nn.ModuleDict({"attn": layer}), geometry=geometry) == ["attn"]
+        # What upstream reports for the installed layer on its own, and what the override makes of it.
+        ordinary = Attention.get_kv_cache_config(layer, vllm_config)
+        windowed = layer.get_kv_cache_config(vllm_config)
+
+        # The planner and the kernel must count in the same pages, or the trim edits the wrong table.
+        layer._duplex_window_geometry = replace(geometry, block_size=128)
+        with pytest.raises(ValueError, match="align cache_config.block_size with the geometry"):
+            layer.get_kv_cache_config(vllm_config)
+
+    assert ordinary.manager_cls is SlidingWindowManager
+    assert type(ordinary.spec) is AttentionSpec
+    assert ordinary.manager_config.params.sliding_window == 8097  # prefix + high watermark + sample room
+
+    spec = windowed.spec
+    assert windowed.manager_cls is MiniCPMO45DuplexWindowManager
+    assert type(spec) is MiniCPMO45DuplexWindowSpec
+    assert (spec.chunk_size, spec.sink_chunks, spec.window_chunks, spec.sliding_window) == (16, 6, 507, 8112)
+
+    # Upstream's physical layout and remaining policy are carried over untouched.
+    for field in fields(AttentionSpec):
+        assert getattr(spec, field.name) == getattr(ordinary.spec, field.name), field.name
+    assert spec.page_size_bytes == ordinary.spec.page_size_bytes
+    assert windowed.is_draft == ordinary.is_draft
+    assert windowed.manager_config.params == replace(ordinary.manager_config.params, sliding_window=8112)
+
+    # Admission stays bounded at the window, at the block counts the spec gave before 0.35. Upstream's
+    # unaligned window is one block short of that whenever the in-flight tokens fill whole pages.
+    for in_flight in (0, 1, 128):
+        admitted = windowed.manager_cls.max_admission_blocks(
+            windowed.manager_config, BLOCK_SIZE, in_flight, max_model_len
+        )
+        upstream_admitted = SlidingWindowManager.max_admission_blocks(
+            ordinary.manager_config, BLOCK_SIZE, in_flight, max_model_len
+        )
+        assert admitted == -(-min(spec.sliding_window - 1 + in_flight, max_model_len) // BLOCK_SIZE) + 1
+        assert upstream_admitted <= admitted < max_model_len // BLOCK_SIZE
+
+    # The worker reads its mask reach from the group: dense for duplex, a window for upstream.
+    group = KVCacheGroup.from_layers({"attn": windowed})
+    assert group.sliding_window_reach == 0
+    assert KVCacheGroup.from_layers({"attn": ordinary}).sliding_window_reach == 8096
+
+    # The manager the scheduler builds from that group never evicts on its own, and trims with the
+    # spec's sink when told to.
+    freed: list[int] = []
+    manager = group.manager_cls(
+        group,
+        block_pool=SimpleNamespace(null_block=object(), free_blocks=freed.extend),
+        enable_caching=False,
+        kv_cache_group_id=0,
+        scheduler_block_size=BLOCK_SIZE,
+    )
+    assert manager.kv_cache_spec == spec
+    assert manager.get_num_skipped_tokens(max_model_len) == 0
+    blocks = list(range(100, 112))
+    manager.req_to_blocks["req"].extend(blocks)
+    plan = PositionReanchor(delta=2 * BLOCK_SIZE, moved_from=96 + 2 * BLOCK_SIZE, sink_blocks=spec.sink_chunks)
+    assert manager.reanchor_block_table("req", plan) == 2 * BLOCK_SIZE
+    assert list(manager.req_to_blocks["req"]) == blocks[:6] + blocks[8:]
+    assert sorted(freed) == blocks[6:8]
 
 
 def test_exactly_once_reanchor_across_metadata_refreshes():

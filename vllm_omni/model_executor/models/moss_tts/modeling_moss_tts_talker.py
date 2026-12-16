@@ -1924,8 +1924,7 @@ class MossTTSLocalTalkerForGeneration(nn.Module):
         # The decoder's Triton kernels and torch.cuda graphs have no NPU path;
         # without it Stage1 delivers the first chunk as well.
         if (
-            model_config.use_v2_model_runner
-            and model_config.async_chunk
+            model_config.async_chunk
             and not current_omni_platform.is_npu()
             and supports_in_process_first_audio(self.vllm_config)
         ):
