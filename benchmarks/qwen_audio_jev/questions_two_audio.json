@@ -1,0 +1,6 @@
+{
+  "both_speech": {
+    "type": "noul",
+    "instructions": "Do both audio clips contain human speech?"
+  }
+}

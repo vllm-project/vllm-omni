@@ -53,7 +53,7 @@ AMD_STRIP_KEYS = frozenset({"mirror_hardwares", "agent_pool", "grade", "source_f
 
 _CUDA_READY_MERGE = {".buildkite/cuda/test-ready.yml", ".buildkite/cuda/test-merge.yml"}
 _E2E_MODELS = re.compile(
-    r"^(?:qwen3_omni|qwen3_tts_(?:base|custom(?:voice)?)|hunyuan_image(?:3)?|"
+    r"^(?:qwen_audio_jev|qwen3_omni|qwen3_tts_(?:base|custom(?:voice)?)|hunyuan_image(?:3)?|"
     r"minimax_h3(?:_image)?|qwen_image_(?:2_1|21)|wan_?2_?2|lingbot_world|"
     r"minicpm(?:o|v)?(?:\d+)?)($|_)"
 )

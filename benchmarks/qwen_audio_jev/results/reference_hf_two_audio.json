@@ -1,0 +1,40 @@
+{
+  "clips": [
+    {
+      "path": "tests/assets/minicpmo_4_5/response_required_16k.wav",
+      "frames": 546,
+      "audio_tokens": 35
+    },
+    {
+      "path": "tests/assets/minicpmo_4_5/response_required_16k.wav",
+      "frames": 546,
+      "audio_tokens": 35
+    }
+  ],
+  "state_roles": [
+    "input",
+    "input"
+  ],
+  "prompt_tokens": {
+    "both_speech": 181
+  },
+  "warmup": 3,
+  "repeat": 10,
+  "median_s": {
+    "both_speech": 0.04428347050270531
+  },
+  "min_s": {
+    "both_speech": 0.02941238399944268
+  },
+  "max_s": {
+    "both_speech": 0.07433248699817341
+  },
+  "live_gpu_gib": 1.758143424987793,
+  "peak_gpu_gib": 1.7739081382751465,
+  "answers": {
+    "both_speech": {
+      "type": "noul",
+      "noul": 0.999937891960144
+    }
+  }
+}

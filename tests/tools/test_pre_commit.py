@@ -470,6 +470,7 @@ def test_forbidden_api_architecture_policy(tmp_path, monkeypatch, path, source, 
     ("filename", "group", "command", "expected"),
     [
         ("test-ready.yml", "E2E Test", "pytest tests/e2e/test_qwen3_omni.py::test_run[param]", []),
+        ("test-merge.yml", "E2E Test", "pytest tests/e2e/online_serving/test_qwen_audio_jev.py", []),
         ("test-merge.yml", "E2E Test", "timeout 2m pytest tests/e2e/minimax_h3/test_generate.py", []),
         ("test-merge.yml", "E2E Test", "pytest tests/e2e/test_qwen_image_21.py tests/e2e/test_lingbot_world.py", []),
         (
