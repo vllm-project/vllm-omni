@@ -47,7 +47,9 @@ def _fake_operator(calls):
 def operator_calls(monkeypatch):
     calls: list[dict] = []
     module = types.ModuleType("torch_npu")
-    module.npu_block_sparse_attention = _fake_operator(calls)
+    # mypy cannot type an attribute assigned onto a fresh ModuleType; setattr
+    # is the same operation and keeps the stub idiom lint-clean.
+    setattr(module, "npu_block_sparse_attention", _fake_operator(calls))
     monkeypatch.setitem(sys.modules, "torch_npu", module)
     return calls
 
@@ -221,11 +223,11 @@ def _stub_ascend_device_type(monkeypatch, reported):
     """
     device_type = type("AscendDeviceType", (), {"A2": "A2", "A3": "A3", "A5": "A5"})
     utils = types.ModuleType("vllm_ascend.utils")
-    utils.AscendDeviceType = device_type
+    setattr(utils, "AscendDeviceType", device_type)
     if reported is not None:
-        utils.get_ascend_device_type = lambda: reported
+        setattr(utils, "get_ascend_device_type", lambda: reported)
     parent = types.ModuleType("vllm_ascend")
-    parent.utils = utils
+    setattr(parent, "utils", utils)
     monkeypatch.setitem(sys.modules, "vllm_ascend", parent)
     monkeypatch.setitem(sys.modules, "vllm_ascend.utils", utils)
     return device_type
