@@ -145,6 +145,16 @@ def prepare_standalone_encoder_prompt(
         raise OmniClientError(
             "MiniMax H3 standalone encoding does not support ignore_eos; the stage must emit exactly one step"
         )
+    # The encoder already returns its prompt features as ``hidden_states.output``.
+    # ``extra_args.return_hidden_states`` enables the engine's second hidden-state
+    # export, which duplicates the same features and fails in MRv2 when the
+    # prompt spans more than one prefill chunk.
+    extra_args = getattr(sampling, "extra_args", None) or {}
+    if extra_args.get("return_hidden_states"):
+        raise OmniClientError(
+            "MiniMax H3 standalone encoding does not support extra_args.return_hidden_states; "
+            "the encoder already returns hidden_states.output"
+        )
     return _prepare_encoder_prompt(prompt, sampling)
 
 

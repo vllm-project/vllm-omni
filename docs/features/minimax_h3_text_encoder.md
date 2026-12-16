@@ -98,7 +98,13 @@ Stage 0 uses ordinary vLLM `SamplingParams` and accepts exactly one entry in
 `sampling_params`. Supply H3 task and canvas options
 under `extra_args`; use `target.aspect_ratio`, `target.short_edge` and
 `target.duration_seconds` for the shared H3 shape planner. These describe the
-conditioning canvas, even though no video is generated.
+conditioning canvas, even though no video is generated. `t2va` requires an
+explicit `target.aspect_ratio`; the bundled deploy defaults do not set one, so
+a text-only request that omits `sampling_params` is rejected with HTTP 400.
+`extra_args.return_hidden_states=true` is also rejected with HTTP 400: the
+conditioning already carries the prompt features as `hidden_states.output`, and
+the extra hidden-state export is neither needed nor valid across chunked
+prefill.
 
 ```python
 import httpx
@@ -167,14 +173,14 @@ packed media conditioning and layout. The backbone sets
 `omni_pooler_payload_include_hidden` to false, so the same feature matrix is
 not emitted under a second `hidden` key.
 
-For a non-async-chunk `latent` stage, the shared MRv2 runner publishes the full
-stage payload on the client channel without filtering. The standalone
-encoder therefore needs no runner changes. `MiniMaxH3StandaloneEncoder`
-declares these entries in `omni_client_multimodal_output_keys` using their
-flattened names, such as `hidden_states.output`. The runner only applies
-that declaration to text stages and async-chunk splits, so it does not change
-this deployment. The ordinary `MiniMaxH3Encoder` and official multi-stage
-topologies keep their existing behavior.
+The standalone stage keeps its public output type `latent` but sets
+`engine_output_type: text`, so MRv2 publishes only the client keys declared in
+`MiniMaxH3StandaloneEncoder.omni_client_multimodal_output_keys` (flattened
+names such as `hidden_states.output`) through its client-key-only path. The
+pooler and inter-stage channels stay empty, so the scheduler does not serialize
+a duplicate conditioning payload alongside the client keys, and the standalone
+encoder needs no runner changes. The ordinary `MiniMaxH3Encoder` and official
+multi-stage topologies keep their existing full-payload behavior.
 
 ## Migration notes
 

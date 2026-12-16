@@ -2,16 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Client-side round trip of the MiniMax H3 standalone encoder output."""
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 import pytest
 import torch
+import yaml
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.engine import FinishReason
+from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
 from vllm_omni.data_entry_keys import flatten_payload
 from vllm_omni.engine.messages import OutputMessage
@@ -29,11 +32,37 @@ from vllm_omni.model_executor.models.minimax_h3.encoder import (
     MiniMaxH3StandaloneEncoder,
 )
 from vllm_omni.model_executor.stage_input_processors.minimax_h3 import prepare_standalone_encoder_prompt
+from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.outputs.output_processor import OmniRequestState
 from vllm_omni.utils.mm_outputs import build_mm_cpu
-from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
+from vllm_omni.worker_v2.omni_ar_model_runner import OmniAsyncOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_T2VA_EXTRA_ARGS: dict[str, Any] = {"task": "t2va", "target": {"aspect_ratio": "16:9", "duration_seconds": 4}}
+
+
+def _bundled_default_sampling_params() -> dict[str, Any]:
+    """Stage-0 sampling defaults shipped with the s0-only deploy config."""
+    deploy = yaml.safe_load((_REPO_ROOT / "vllm_omni/deploy/minimax_h3_s0_only.yaml").read_text(encoding="utf-8"))
+    return dict(deploy["stages"][0]["default_sampling_params"])
+
+
+class _FakeEvent:
+    def record(self, _stream) -> None:
+        pass
+
+    def synchronize(self) -> None:
+        pass
+
+
+class _FakeStream:
+    def wait_stream(self, _stream) -> None:
+        pass
+
+    def wait_event(self, _event) -> None:
+        pass
 
 
 def _conditioning(with_media: bool) -> MiniMaxH3EncoderConditioning:
@@ -145,7 +174,9 @@ def test_standalone_encoder_run_output_decodes_to_nested_payload(with_media):
 
 
 def _publish_encoder_output(original, monkeypatch):
-    """Exercise the real make_omni_output plus the runner's pooler payload build."""
+    """Exercise the real make_omni_output plus MRv2's client-key-only publication."""
+    from vllm_omni.core.sched.omni_scheduler_mixin import OmniSchedulerMixin
+
     client_keys = MiniMaxH3StandaloneEncoder.omni_client_multimodal_output_keys
 
     encoder = object.__new__(MiniMaxH3StandaloneEncoder)
@@ -170,40 +201,75 @@ def _publish_encoder_output(original, monkeypatch):
         request_sample_eligible=[True],
     )
 
-    # This single-stage latent deployment publishes the runner's full per-request
-    # pooler payload without a client-key partition. Assert the complete,
-    # unfiltered key set so an unexpected extra field cannot reach clients
-    # unnoticed.
+    # The standalone stage keeps its public output type ``latent`` but sets
+    # ``engine_output_type="text"``, so MRv2 takes the client-key-only path:
+    # the pooler/inter-stage channels stay empty, and only the declared
+    # conditioning keys are published to the client.
     mm_cpu = build_mm_cpu(output.multimodal_outputs or {})
     num_tokens = original.hidden_states.shape[0]
-    [runner_flat] = OmniARModelRunner._build_pooler_output_from_cpu(
-        hidden_cpu=None,
-        mm_cpu=mm_cpu,
+    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    batch = SimpleNamespace(
         query_start_loc_np=np.array([0, num_tokens]),
         num_scheduled_tokens=np.array([num_tokens]),
         num_reqs=1,
-        engine_output_type="latent",
+        num_tokens_after_padding=num_tokens,
+        num_computed_tokens_np=np.array([0]),
     )
+    published = OmniAsyncOutput(
+        model_runner_output=OmniModelRunnerOutput(["r"], {"r": 0}, None, prompt_logprobs_dict={}),
+        sampler_output=SamplerOutput(torch.tensor([[0]]), None, None, torch.tensor([1]), torch.tensor([0])),
+        num_sampled_tokens=torch.tensor([1]),
+        copy_event=_FakeEvent(),
+        main_stream=_FakeStream(),
+        copy_stream=_FakeStream(),
+        input_batch=batch,
+        multimodal_outputs=mm_cpu,
+        async_chunk=False,
+        engine_output_type="text",
+        client_output_keys=client_keys,
+    ).get_output()
+    assert published.pooler_output is None
+    assert published.inter_stage_outputs is None
+    assert published.full_payload_token_ranges is None
+    [runner_flat] = published.multimodal_outputs
     assert set(runner_flat) == set(client_keys)
 
+    # At the scheduler boundary the pooler/inter-stage channel is empty, so no
+    # duplicate conditioning payload is serialized alongside the client keys.
+    request = SimpleNamespace(request_id="r", take_events=list, trace_headers=None)
+    engine_output = OmniSchedulerMixin._make_omni_engine_output(
+        object.__new__(OmniSchedulerMixin),
+        request,
+        new_token_ids=[0],
+        pooling_output=published.pooler_output,
+        multimodal_output=runner_flat,
+    )
+    assert engine_output.pooling_output is None
+    assert engine_output.pooling_output_payload is None
+
     state = _request_state(num_tokens)
-    state.add_multimodal_tensor(runner_flat, mm_type=None)
+    state.add_multimodal_tensor(runner_flat, mm_type="text")
     request_output = state.make_request_output([0], None, FinishReason.LENGTH, None)
     assert request_output is not None
     return request_output
 
 
 @pytest.mark.parametrize(
-    ("overrides", "status"),
+    ("sampling_params", "status", "error"),
     [
-        ({"max_tokens": None, "min_tokens": 2}, 400),
-        ({"max_tokens": 2, "ignore_eos": True}, 400),
-        ({"max_tokens": None}, 400),
-        ({"temperature": 0.0}, 200),
-        (None, 200),
+        # Omitting sampling_params uses the bundled deploy defaults, which set no
+        # H3 canvas options: a text-only prompt resolves to t2va and fails its
+        # explicit aspect-ratio requirement.
+        (None, 400, "t2va requires an explicit aspect_ratio"),
+        ([{"extra_args": _T2VA_EXTRA_ARGS}], 200, None),
+        ([{"extra_args": _T2VA_EXTRA_ARGS, "max_tokens": None, "min_tokens": 2}], 400, "requires max_tokens=1"),
+        ([{"extra_args": _T2VA_EXTRA_ARGS, "max_tokens": 2, "ignore_eos": True}], 400, "requires max_tokens=1"),
+        ([{"extra_args": _T2VA_EXTRA_ARGS, "max_tokens": None}], 400, "requires max_tokens=1"),
+        ([{"extra_args": {**_T2VA_EXTRA_ARGS, "return_hidden_states": True}}], 400, "return_hidden_states"),
+        ([{"extra_args": _T2VA_EXTRA_ARGS, "temperature": 0.0}], 200, None),
     ],
 )
-def test_standalone_encoder_publication_path_matches_client_contract(monkeypatch, overrides, status):
+def test_standalone_encoder_publication_path_matches_client_contract(monkeypatch, sampling_params, status, error):
     original = _conditioning(False)
     expected = original.to_omni_payload()
     omni = object.__new__(AsyncOmni)
@@ -218,8 +284,7 @@ def test_standalone_encoder_publication_path_matches_client_contract(monkeypatch
             OutputMessage(request_id=request_id, stage_id=0, engine_outputs=output, finished=True)
         )
 
-    extra_args = {"task": "t2va", "target": {"aspect_ratio": "16:9", "duration_seconds": 4}}
-    defaults = {"max_tokens": 1, "temperature": 0.0, "detokenize": False, "extra_args": extra_args}
+    defaults = _bundled_default_sampling_params()
     omni.engine = SimpleNamespace(
         num_stages=1, stage_configs=[{"default_sampling_params": defaults}], add_request_async=submit
     )
@@ -230,13 +295,13 @@ def test_standalone_encoder_publication_path_matches_client_contract(monkeypatch
     app.include_router(api_server.router)
     app.state.run_serving = ServingRun(omni)
     body: dict[str, Any] = {"stage_input": {"prompt": "A quiet lake at sunrise."}}
-    if overrides is not None:
-        body["sampling_params"] = [{"extra_args": extra_args, **overrides}]
+    if sampling_params is not None:
+        body["sampling_params"] = sampling_params
     with TestClient(app) as client:
         response = client.post("/v1/run", json=body)
     assert response.status_code == status, response.text
     if status == 400:
-        assert "requires max_tokens=1" in response.json()["detail"]
+        assert error is not None and error in response.json()["detail"]
         return
     result = decode_output(response.json()["output"])
     payload = result.outputs[0].multimodal_output
