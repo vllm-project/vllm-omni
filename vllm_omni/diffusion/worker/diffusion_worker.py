@@ -462,6 +462,16 @@ def _vae_tile_runtime_of(worker: Any) -> VaeTileRuntime:
     return runtime
 
 
+def _close_vae_tile_runtime(worker: Any) -> None:
+    runtime = vars(worker).get("_vae_tile_runtime")
+    if runtime is None:
+        return
+    if runtime.mutation_open and getattr(worker, "_weight_update_active", False):
+        worker.abort_weight_update()
+    runtime.close()
+    del vars(worker)["_vae_tile_runtime"]
+
+
 def _leases_vae_tile_submission(fn: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(fn)
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
@@ -1261,7 +1271,10 @@ class DiffusionWorker:
     def _end_vae_tile_weight_mutation(self) -> None:
         runtime = _vae_tile_runtime_of(self)
         if runtime.mutation_open:
-            runtime.end_weight_mutation()
+            try:
+                runtime.end_weight_mutation()
+            except Exception:
+                logger.exception("Failed to invalidate VAE tile runners after weight transfer")
 
     def start_weight_update(self, update_id: str | None = None) -> None:
         """Start a new weight update session for diffusion model."""
@@ -1342,7 +1355,6 @@ class DiffusionWorker:
         finally:
             self._weight_update_active = False
             self._weight_update_id = None
-            self._end_vae_tile_weight_mutation()
             try:
                 engine.reset_weight_update_target()
             except Exception:
@@ -1352,6 +1364,8 @@ class DiffusionWorker:
                     "Failed to reset weight update target while finishing a weight update session.",
                     exc_info=True,
                 )
+            finally:
+                self._end_vae_tile_weight_mutation()
 
     def abort_weight_update(self, update_id: str | None = None) -> bool:
         """Abort an active weight update session without committing staged tensors."""
@@ -1823,6 +1837,7 @@ class DiffusionWorker:
         clear_process_weight_stack(owner=self)
         if getattr(self, "_shutdown_complete", False):
             return
+        _close_vae_tile_runtime(self)
         self._shutdown_complete = True
 
         # Detach every model-owned reference before releasing the CuMem pools.
@@ -1954,6 +1969,7 @@ class CustomPipelineWorkerExtension:
         worker = cast(DiffusionWorker, self)
         if worker._weight_update_active:
             raise RuntimeError("Cannot replace the pipeline during an active weight update.")
+        _close_vae_tile_runtime(worker)
         # Release the engine's reference to the old pipeline before replacing it.
         if worker.weight_transfer_engine is not None:
             # Upstream shutdown drops the packed consumer without closing it; release

@@ -403,8 +403,15 @@ class VaeTileRunner:
                         report.replicas,
                         authorization=authorization,
                     )
+                    staging = sum(
+                        count * profile.signatures[sig].replay_staging_bytes for sig, count in report.replicas.items()
+                    )
                     observed_peak = (
-                        capture_report["capture_peak_bytes"] + profile.shared_bytes + budget.peak_headroom_bytes
+                        capture_report["capture_peak_bytes"]
+                        + profile.shared_bytes
+                        + budget.peak_headroom_bytes
+                        + work.retained_output_bytes(profile)
+                        + staging
                     )
                     if observed_peak > budget.limit_bytes:
                         raise VaeTileAdmissionError(
@@ -490,6 +497,7 @@ class VaeTileRunner:
                 in_flight.append((slot, handle, packed, unit.signature))
                 if getattr(handle, "replica", None) is not None:
                     stats["graph"] += 1
+                del packed, handle
                 per_signature[unit.signature] += 1
                 stats["max_in_flight"] = max(stats["max_in_flight"], len(in_flight))
                 if len(unit.tasks) == k:
