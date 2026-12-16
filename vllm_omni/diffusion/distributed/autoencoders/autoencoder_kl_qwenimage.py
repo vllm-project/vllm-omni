@@ -43,7 +43,12 @@ class DistributedAutoencoderKLQwenImage(AutoencoderKLQwenImage, DistributedVaeMi
         installed = getattr(self, "_qwen_spatial_shard_config", None)
         if installed is not None:
             group, direction, size = installed
-            if mode != f"spatial_shard_{direction}" or executor.group is not group or executor.parallel_size != size:
+            if (
+                executor is None
+                or mode != f"spatial_shard_{direction}"
+                or executor.group is not group
+                or executor.parallel_size != size
+            ):
                 raise ValueError(
                     "Qwen spatial-shard mode, group or parallel size changed; create a fresh VAE instance."
                 )
@@ -140,7 +145,7 @@ class DistributedAutoencoderKLQwenImage(AutoencoderKLQwenImage, DistributedVaeMi
 
         # Split z into overlapping tiles and decode them separately.
         # The tiles have an overlap to avoid seams between tiles.
-        tiletask_list = []
+        tiletask_list: list[TileTask] = []
         for i in range(0, height, tile_latent_stride_height):
             for j in range(0, width, tile_latent_stride_width):
                 time_list = []
