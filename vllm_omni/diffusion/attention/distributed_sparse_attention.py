@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import gc
+import json
+import os
 from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
@@ -103,6 +105,19 @@ class MindIEParallelResource:
                 **ref_options,
             )
             self.completed_calls += 1
+            if os.getenv("RF_CALL_AUDIT") == "1" and (self.completed_calls == 1 or self.completed_calls % 50 == 0):
+                rank = dist.get_rank()
+                record = dict(
+                    rank=rank,
+                    call=self.completed_calls,
+                    image_spans=image_spans,
+                    image_sparsity=image_sparsity,
+                    video_sparsity=sparsity,
+                    overlap_comm=self.state.overlap_comm,
+                    packet=post_ulysses_attention is not None,
+                    stats=self.state.last_call_stats,
+                )
+                print("RF11945 " + json.dumps(record, default=str), flush=True)
             return output
         except Exception:
             self.failed = True
