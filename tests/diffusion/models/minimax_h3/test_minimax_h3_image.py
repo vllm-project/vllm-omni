@@ -219,6 +219,17 @@ def test_text_encoder_root_resolution(tmp_path):
         h3i.MiniMaxH3ImagePipeline._resolve_text_encoder_root(index, tmp_path)
 
 
+def test_quantize_image_preserves_noncontiguous_input():
+    pixels = torch.tensor([[-0.25, 0.0], [0.5, 1.25]]).repeat(1, 3, 1, 1).transpose(-1, -2)
+    original = pixels.clone()
+
+    result = h3i.minimax_h3_quantize_image(pixels)
+
+    expected = torch.tensor([[0, 127], [0, 255]], dtype=torch.uint8).expand(1, 3, 2, 2)
+    torch.testing.assert_close(result, expected)
+    torch.testing.assert_close(pixels, original, rtol=0, atol=0)
+
+
 def test_post_process_truncates_like_the_released_writer():
     post = h3i.get_minimax_h3_image_post_process_func(None)
     pixels = torch.tensor([0.0, 0.5, 254.9 / 255, 1.0]).view(1, 1, 1, 4).expand(1, 3, 1, 4)
