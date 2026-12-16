@@ -188,14 +188,44 @@ def test_fantasy_decoder_offloads_wan_after_encoding(monkeypatch) -> None:
         device=torch.device("cpu"),
         vae_encoder=encoder,
         _vae_backend="fantasydecoder",
-        transformer=SimpleNamespace(config=SimpleNamespace(in_channels=48)),
+        transformer=SimpleNamespace(config=SimpleNamespace(in_channels=48, use_relative_rope=True)),
     )
-    monkeypatch.setattr(torch.accelerator, "empty_cache", Mock())
+    empty_cache = Mock()
+    monkeypatch.setattr(torch.accelerator, "empty_cache", empty_cache)
 
     result = pipeline._encode_first_frame(torch.zeros(3, 32, 32), 32, 32, torch.float32)
 
     torch.testing.assert_close(result, latent)
     assert encoder.to.call_args_list == [call(pipeline.device), call("cpu")]
+    assert empty_cache.call_count == 1
+
+
+@pytest.mark.parametrize("backend", ["taew2_2", "fantasydecoder"])
+def test_encode_condition_images_offloads_wan_encoder_once_for_5_references(monkeypatch, backend) -> None:
+    latent = torch.ones(1, 48, 1, 2, 2)
+    encoder = Mock(dtype=torch.float32, config=SimpleNamespace(latents_mean=None, latents_std=None))
+    encoder.encode.return_value = SimpleNamespace(latents=latent)
+    pipeline = _bare_pipeline(
+        device=torch.device("cpu"),
+        vae_encoder=encoder,
+        _vae_backend=backend,
+        vae_scale_factor_spatial=16,
+        transformer=SimpleNamespace(config=SimpleNamespace(in_channels=48, use_relative_rope=True)),
+    )
+    empty_cache = Mock()
+    monkeypatch.setattr(torch.accelerator, "empty_cache", empty_cache)
+    refs = tuple(torch.zeros(3, 32, 32) for _ in range(5))
+    inputs = SimpleNamespace(image=torch.zeros(3, 32, 32), height=32, width=32, reference_images=refs)
+
+    first_frame, ref_kwargs = pipeline._encode_condition_images(inputs, torch.float32, relative=True)
+
+    torch.testing.assert_close(first_frame, latent)
+    assert ref_kwargs["ref_latents"].shape == (1, 5, 48, 1, 2, 2)
+    assert ref_kwargs["ref_mask"].tolist() == [[1.0, 1.0, 1.0, 1.0, 1.0]]
+    # All 6 encodes share a single GPU transfer, a single CPU offload, and a single empty_cache() call.
+    assert encoder.to.call_args_list == [call(pipeline.device), call("cpu")]
+    assert empty_cache.call_count == 1
+    assert encoder.encode.call_count == 6
 
 
 def test_realtime_decode_chunk_with_tiny_fantasydecoder(tmp_path) -> None:

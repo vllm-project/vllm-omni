@@ -859,6 +859,24 @@ class ABotWorldCausalPipeline(
 
         return VideoProcessor(vae_scale_factor=16).postprocess_video(frames, output_type=output_type)
 
+    def _offload_vae_encoder(self) -> None:
+        if getattr(self, "_vae_backend", "wan") != "wan" and getattr(self, "_vae_encoder_on_device", False):
+            self.vae_encoder.to("cpu")
+            torch.accelerator.empty_cache()
+            self._vae_encoder_on_device = False
+
+    @contextmanager
+    def _keep_vae_encoder_resident(self) -> Iterator[None]:
+        """Defer per-image VAE encoder offload across a multi-image conditioning batch."""
+        previous = getattr(self, "_defer_vae_encoder_offload", False)
+        self._defer_vae_encoder_offload = True
+        try:
+            yield
+        finally:
+            self._defer_vae_encoder_offload = previous
+            if not previous:
+                self._offload_vae_encoder()
+
     def _encode_first_frame(
         self,
         image: PIL.Image.Image | torch.Tensor,
@@ -871,16 +889,18 @@ class ABotWorldCausalPipeline(
         """VAE-encode the first frame image into a single 48-channel latent frame."""
         img = self._prepare_image_tensor(image, height=height, width=width, source=source)
         video = img.unsqueeze(2)  # [1, 3, 1, H, W]
-        self.vae_encoder.to(self.device)
+        deferred = getattr(self, "_defer_vae_encoder_offload", False)
+        if not (deferred and getattr(self, "_vae_encoder_on_device", False)):
+            self.vae_encoder.to(self.device)
+            self._vae_encoder_on_device = True
         try:
             latent = retrieve_latents(
                 self.vae_encoder.encode(video.to(dtype=self.vae_encoder.dtype)),
                 sample_mode="argmax",
             )
         finally:
-            if self._vae_backend != "wan":
-                self.vae_encoder.to("cpu")
-                torch.accelerator.empty_cache()
+            if not deferred:
+                self._offload_vae_encoder()
         _validate_latent_tensor(
             latent,
             expected_channels=int(self.transformer.config.in_channels),
@@ -898,26 +918,40 @@ class ABotWorldCausalPipeline(
         """
         size = _REFERENCE_RESOLUTION
         latents, mask = [], torch.zeros(1, _REF_NUM_SLOTS, device=self.device, dtype=dtype)
-        for slot in range(_REF_NUM_SLOTS):
-            image = references[slot] if references and slot < len(references) else None
-            if image is None:
-                latents.append(
-                    torch.zeros(
-                        1,
-                        int(self.transformer.config.in_channels),
-                        1,
-                        size // self.vae_scale_factor_spatial,
-                        size // self.vae_scale_factor_spatial,
-                        device=self.device,
-                        dtype=dtype,
+        with self._keep_vae_encoder_resident():
+            for slot in range(_REF_NUM_SLOTS):
+                image = references[slot] if references and slot < len(references) else None
+                if image is None:
+                    latents.append(
+                        torch.zeros(
+                            1,
+                            int(self.transformer.config.in_channels),
+                            1,
+                            size // self.vae_scale_factor_spatial,
+                            size // self.vae_scale_factor_spatial,
+                            device=self.device,
+                            dtype=dtype,
+                        )
                     )
-                )
-                continue
-            if isinstance(image, PIL.Image.Image):
-                image = image.convert("RGB").resize((size, size), PIL.Image.Resampling.BICUBIC)
-            latents.append(self._encode_first_frame(image, size, size, dtype))
-            mask[0, slot] = 1
+                    continue
+                if isinstance(image, PIL.Image.Image):
+                    image = image.convert("RGB").resize((size, size), PIL.Image.Resampling.BICUBIC)
+                latents.append(self._encode_first_frame(image, size, size, dtype))
+                mask[0, slot] = 1
         return {"ref_latents": torch.stack(latents, dim=1), "ref_mask": mask}
+
+    def _encode_condition_images(
+        self,
+        inputs: _ABotRequestInputs,
+        dtype: torch.dtype,
+        *,
+        relative: bool,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Encode the source frame and any reference images in a single VAE-encoder residency window."""
+        with self._keep_vae_encoder_resident():
+            first_frame = self._encode_first_frame(inputs.image, inputs.height, inputs.width, dtype, source=True)
+            ref_kwargs = self._encode_references(inputs.reference_images, dtype) if relative else {}
+        return first_frame, ref_kwargs
 
     def _draw_noise(self, shape: tuple[int, ...], generator: torch.Generator) -> torch.Tensor:
         """Draw noise of ``shape`` [B, C, F, H, W].
@@ -1196,14 +1230,13 @@ class ABotWorldCausalPipeline(
         state.step_in_chunk = 0
         state.total_chunks = total_chunks
         state.chunk_num_steps = len(ABOT_DMD_TIMESTEPS)
+        first_frame_latent, ref_kwargs = self._encode_condition_images(inputs, dtype, relative=relative)
         state.extra = {
             "inputs": inputs,
-            "first_frame_latent": self._encode_first_frame(
-                inputs.image, inputs.height, inputs.width, dtype, source=True
-            ),
+            "first_frame_latent": first_frame_latent,
             "schedule": _build_shifted_flow_schedule(flow_shift=inputs.flow_shift),
             "dtype": dtype,
-            "ref_kwargs": self._encode_references(inputs.reference_images, dtype) if relative else {},
+            "ref_kwargs": ref_kwargs,
         }
         if relative:
             state.extra["iris_text"] = IrisText(global_prompt=inputs.prompt)
@@ -1501,15 +1534,15 @@ class ABotWorldCausalPipeline(
         latent_h = inputs.height // self.vae_scale_factor_spatial
         latent_w = inputs.width // self.vae_scale_factor_spatial
 
-        first_frame_cond = self._encode_first_frame(inputs.image, inputs.height, inputs.width, dtype, source=True)
         relative = bool(self.transformer.config.use_relative_rope)
-        ref_kwargs: dict[str, torch.Tensor] = {}
-        ref_tokens = 0
-        if relative:
-            ref_kwargs = self._encode_references(inputs.reference_images, dtype)
-            ref_tokens = _reference_tokens(
+        first_frame_cond, ref_kwargs = self._encode_condition_images(inputs, dtype, relative=relative)
+        ref_tokens = (
+            _reference_tokens(
                 vae_scale_factor=self.vae_scale_factor_spatial, patch_height=self.transformer.config.patch_size[1]
             )
+            if relative
+            else 0
+        )
         cache = self.transformer.allocate_cache(
             batch_size=1,
             latent_height=latent_h,
