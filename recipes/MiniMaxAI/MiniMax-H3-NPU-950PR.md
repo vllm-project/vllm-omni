@@ -209,10 +209,127 @@ export MODEL=/path/to/MiniMax-H3-FlashGen4-Merged
 --diffusion-quantization-config '{"transformer":{"method":"mxfp8"},"video_vae":{"method":"mxfp8"}}'
 ```
 
-If the FlashGen adapter has not been merged into the checkpoint, use the
-online-LoRA path instead (`--lora-backend peft --lora-path /path/to/adapter`)
-and pass the adapter in the request. Do not combine the merged and online
-paths.
+For a separate adapter, use [runtime LoRA](MiniMax-H3.md#flashgen-native-lora)
+and pass the adapter in the request, or follow the fixed adapter profile
+below. Never apply the adapter twice.
+
+#### Four-step T2VA targeting RTF < 1 on eight 950PRs
+
+This single-request profile targets a complete 15-second video with audio in
+under 15 seconds on eight 128 GB Ascend 950PRs. It is experimental. The
+benchmark rows below use a different configuration. This profile still needs
+an eight-card run on the upstream build.
+
+Use an [A5 build from source](../../docs/getting_started/installation/npu.md)
+that includes [distributed RainFusion](https://github.com/vllm-project/vllm-omni/pull/10352)
+and [startup LoRA fusion](https://github.com/vllm-project/vllm-omni/pull/11494)
+(for example, `697f16cd3f7a`). Mount all eight devices. The older images above
+predate startup fusion. Install a matching [MindIE-SD SDK and native operators](../../docs/user_guide/diffusion/parallelism/mindiesd.md)
+for RFv3 Mix/Eagle. Check the Python interface inside the container first:
+
+```bash
+python - <<'PY'
+from inspect import signature
+from mindiesd import build_rf_attention_plan
+from mindiesd.parallel import ParallelState, distributed_sparse_attention
+
+signature(ParallelState).bind(
+    group=None, cp_group=None, overlap_comm=True,
+    optimize_attention_pipeline=True, bsa_backend="eagle", quantized_comm=False,
+)
+PY
+```
+
+Set `MODEL` to the original floating-point checkpoint without a pinned
+`base_schedule`. Download the [FlashGen v1 768p adapter](MiniMax-H3.md#flashgen-native-lora)
+and keep its original filename. Start the server inside the container:
+
+```bash
+export MODEL=/path/to/MiniMax-H3
+export FLASHGEN_LORA=/path/to/minimax_h3_t2va_flashgen_4step_v1.0_768p_bf16.safetensors
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
+export VLLM_OMNI_VIDEO_SYNC_TIMEOUT=4000
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+unset HCCL_NPU_SOCKET_PORT_RANGE
+
+attention='{"default":{"backend":"RAINFUSION_ATTN","block_sparse":{
+  "sparse_type":"rf_v3","bsa_backend":"eagle","precision":"mix",
+  "sparsity":0.9,"start_step":0,"parallel":{
+    "overlap_comm":true,"rainfusion_reorder_hoist":true,
+    "optimize_attention_pipeline":true,"quantized_comm":false
+  }
+}}}'
+
+vllm-omni serve "$MODEL" --omni --host 127.0.0.1 --port 9098 --trust-remote-code \
+  --task-type fl2va --num-gpus 8 --usp 8 --ring 1 --text-encoder-tp-size 8 \
+  --vae-parallel-mode tile --vae-use-tiling --vae-patch-parallel-size 8 \
+  --lora-backend peft --lora-path "$FLASHGEN_LORA" \
+  --lora-application startup-merge --lora-scale 1.0 \
+  --diffusion-attention-config "$attention" \
+  --diffusion-quantization-config '{"transformer":{"method":"mxfp8"},"video_vae":{"method":"mxfp8"}}' \
+  --cache-config '{"minimax_h3_adaln_cache":true}' \
+  --additional-config '{"video_vae_fused_ops":true}' \
+  --enable-diffusion-pipeline-profiler
+```
+
+`fl2va` selects the checkpoint partition for T2VA. Startup fusion applies the
+fixed adapter before online MXFP8 quantization. Omit `lora` from requests
+and restart to change the adapter or scale. Check the SDK logs during warmup
+for eight ranks using distributed RFv3 Mix/Eagle. A successful import or
+health check alone cannot verify the native operators.
+
+#### Measure end-to-end RTF
+
+Run this block on the Linux Docker host with the server idle. Set
+`CONTAINER` to the running container name. The container needs curl and
+FFmpeg. Each measurement includes `docker exec`, the synchronous request
+and writing the MP4 inside the container. RTF divides this elapsed time by
+the requested 15 seconds. Server-side inference time excludes some of that
+work.
+
+```bash
+export CONTAINER=vllm-omni-npu
+(
+  set -euo pipefail
+  out=$(docker exec "$CONTAINER" mktemp -d)
+  measured=()
+  echo "Output directory in $CONTAINER: $out"
+  for run in warmup1 warmup2 run1 run2 run3; do
+    start=$(date +%s%N)
+    status=$(docker exec "$CONTAINER" curl -fsS --max-time 600 \
+      http://127.0.0.1:9098/v1/videos/sync \
+      -F 'prompt=A golden retriever running through a sunflower field at sunset' \
+      -F width=1344 -F height=768 -F aspect_ratio=16:9 -F fps=24 \
+      -F seed=1101 -F num_inference_steps=4 -F flow_shift=12.0 \
+      -F 'extra_params={"task":"t2va","duration":15,"audio_flow_shift":3.0,"preencode_mp4":true}' \
+      -D "$out/$run.headers" -o "$out/$run.mp4" -w '%{http_code}')
+    elapsed=$(( $(date +%s%N) - start ))
+    test "$status" = 200
+    test "$elapsed" -gt 0
+    docker exec "$CONTAINER" test -s "$out/$run.mp4"
+    awk -v run="$run" -v ns="$elapsed" \
+      'BEGIN {printf "%s %.6f s  RTF %.6f\n", run, ns/1e9, ns/15e9}'
+    if [[ $run == run* ]]; then
+      measured+=("$elapsed")
+    fi
+  done
+  for run in run1 run2 run3; do
+    docker exec "$CONTAINER" ffmpeg -v error -xerror -i "$out/$run.mp4" \
+      -map 0:v:0 -map 0:a:0 -f null -
+  done
+  printf '%s\n' "${measured[@]}" | sort -n | awk '
+    NR == 2 {printf "Median %.6f s  RTF %.6f\n", $1/1e9, $1/15e9}
+    END {ok = (NR == 3 && $1 < 15e9); print (ok ? "PASS" : "FAIL"); exit !ok}'
+)
+```
+
+Exclude both warmups. Report all three times and their median alongside
+the commit, image digest, MindIE-SD build and NPU topology. Count the target
+as met only if all three responses decode with video and audio and each
+takes strictly less than 15 seconds. Inspect motion, audio level and sync
+on representative prompts and seeds. Sparse attention and quantizing the
+fused weights can change both the picture and the sound.
 
 ### Ref2VA on a 950PR that reports ~86 GB HBM
 
