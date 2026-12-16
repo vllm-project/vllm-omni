@@ -263,8 +263,15 @@ def _resolve(provider="auto", precision="bf16", dtype=torch.bfloat16, head_size=
     )
 
 
-def test_resolver_selects_the_npu_provider_for_tile64(operator_calls):
-    assert _resolve() == "npu"
+def test_resolver_selects_the_npu_provider_only_when_it_is_named(operator_calls):
+    """Since #11859 "auto" on an Ascend part is not this route's to claim.
+
+    That lane now carries the MindIE SD route and dense SDPA, so "auto" resolves
+    the way it did before this PR and the tile64 route waits to be named, as the
+    xpu, cudnn and triton providers do.
+    """
+    assert _resolve(provider="npu") == "npu"
+    assert _resolve() == "fastvideo"
 
 
 @pytest.mark.parametrize(
@@ -272,10 +279,10 @@ def test_resolver_selects_the_npu_provider_for_tile64(operator_calls):
     [
         ({"provider": "fastvideo"}, "CUDA-only"),
         ({"provider": "triton"}, "CUDA-only"),
-        ({"block_size": 128}, "64-token tiles only"),
+        ({"provider": "npu", "block_size": 128}, "64-token tiles only"),
         ({"precision": "sage"}, "BF16"),
-        ({"dtype": torch.float16}, "BF16"),
-        ({"head_size": 64}, "BF16"),
+        ({"provider": "npu", "dtype": torch.float16}, "BF16"),
+        ({"provider": "npu", "head_size": 64}, "BF16"),
     ],
 )
 def test_resolver_refuses_what_the_npu_provider_cannot_run(operator_calls, kwargs, match):

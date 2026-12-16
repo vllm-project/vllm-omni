@@ -438,6 +438,15 @@ the dummy run sends one request while AllGather needs every shard rank to
 enter the same collective. If initialization or warmup fails, the runtime
 closes scheduler state and worker resources before returning the error.
 
+When supported by the selected pipeline, `diffusion_graph_warmup_profiles` in
+`additional_config` requests up to two text-to-image profiles after the dummy
+run. The engine validates them before starting workers. Each profile goes
+through the normal request path before readiness; the engine checks that every
+worker retains a graph and fails startup if capture falls back to eager.
+Profiles require graph mode and graph retention. Input
+shapes and prompt tokenization determine graph keys, and later unprofiled
+shapes can evict warmed graphs from the bounded cache.
+
 ### Cancellation
 
 `abort()` places request IDs on an abort queue. The busy loop marks those
@@ -491,8 +500,12 @@ streams with an error, closes scheduler state, and shuts down the executor.
 
 ## Extension boundaries
 
-- A custom engine may set `default_diffusion_model_runner_cls`; an explicit
-  `diffusion_model_runner_cls` configuration still wins.
+- Set `diffusion_model_runner_cls` to a runner's qualified import path to use
+  it with the default engine. Shipped AR diffusion deploys explicitly select
+  `ARDiffusionModelRunner`.
+- When the runner is omitted, the selected engine's
+  `default_diffusion_model_runner_cls` takes precedence over the platform
+  default. This keeps existing `ARDiffusionEngine` deploys compatible.
 - Tests and custom engine integrations may inject a `BaseScheduler` subclass.
   `SchedulerInterface` remains only as a deprecated compatibility name.
 - `distributed_executor_backend` may be `"uni"`, `"mp"`, `"ray"`, a custom `DiffusionExecutor`

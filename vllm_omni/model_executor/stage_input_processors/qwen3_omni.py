@@ -69,11 +69,17 @@ def _get_embedding_layer_index() -> int:
 
 
 def _get_hf_config(transfer_manager: Any) -> PretrainedConfig:
-    if hasattr(transfer_manager, "_get_model_config"):
-        mc = transfer_manager._get_model_config()
-    else:
+    get_model_config = getattr(transfer_manager, "_get_model_config", None)
+    mc = get_model_config() if callable(get_model_config) else None
+    if mc is None:
         mc = getattr(transfer_manager, "config", None)
-    return mc.hf_config
+    for name in ("hf_config", "_qwen3_omni_handoff_config"):
+        config = getattr(mc, name, None)
+        talker = getattr(config, "talker_config", None)
+        accept_layer = getattr(talker, "accept_hidden_layer", None)
+        if isinstance(accept_layer, int) and not isinstance(accept_layer, bool):
+            return config
+    raise ValueError("Qwen3-Omni Talker handoff config is missing talker_config with an integer accept_hidden_layer")
 
 
 def _get_accept_hidden_layer_index(transfer_manager: Any) -> int:
@@ -621,7 +627,8 @@ def thinker2talker_async_chunk(
             )
 
     embedding_idx = _get_embedding_layer_index()
-    accept_hidden_idx = _get_accept_hidden_layer_index(transfer_manager)
+    hf_config = _get_hf_config(transfer_manager)
+    accept_hidden_idx = int(hf_config.talker_config.accept_hidden_layer)
 
     # Remap numeric layer indices to semantic keys; use explicit None checks
     # because multi-element tensors raise on boolean evaluation.
@@ -829,7 +836,7 @@ def thinker2talker_async_chunk(
                 payload.embed.prefill,
                 payload.hidden_states.output,
                 prompt_token_ids,
-                _get_hf_config(transfer_manager),
+                hf_config,
             )
             payload.hidden_states = None
             payload.meta.prefill_holds_accept_hidden = True
@@ -1071,6 +1078,14 @@ def _last_codec_row(codes: Any) -> torch.Tensor | None:
     return codes[-1:].to(torch.long).clone()
 
 
+def _fixed_chunk_window(length: int, segment_chunk_id: int, initial: int, steady: int) -> tuple[int, int]:
+    if initial <= 0:
+        return length, steady
+    if segment_chunk_id == 0:
+        return length, initial
+    return length - initial, steady
+
+
 def talker2code2wav_async_chunk(
     transfer_manager: Any,
     multimodal_output: OmniPayload | dict[str, Any],
@@ -1096,7 +1111,14 @@ def talker2code2wav_async_chunk(
                 bool(flag.numel() and flag.reshape(-1)[-1].item()) if isinstance(flag, torch.Tensor) else bool(flag)
             )
 
-    if isinstance(frame_valid, torch.Tensor) and frame_valid.numel() > 0:
+    if (
+        isinstance(multimodal_output, Mapping)
+        and isinstance(meta, Mapping)
+        and meta.get("owned_frame") is True
+        and isinstance(code_predictor_codes, torch.Tensor)
+    ):
+        append_codes = True
+    elif isinstance(frame_valid, torch.Tensor) and frame_valid.numel() > 0:
         # Token-major codes with explicit per-row validity (MRv2 eager
         # frames): a step's frame, if any, is the last row of its span, and a
         # multi-row prefill span carries its first frame there.
@@ -1175,11 +1197,9 @@ def talker2code2wav_async_chunk(
     # The transport chunk ID stays monotonic for the lifetime of the request.
     segment_counts = getattr(transfer_manager, "ramp_chunk_count", None)
     segment_chunk_id = chunk_id if segment_counts is None else segment_counts.get(request_id, 0)
-    if configured_initial_chunk_size > 0:
-        if segment_chunk_id == 0:
-            chunk_size_config = configured_initial_chunk_size
-        else:
-            length -= configured_initial_chunk_size
+    length, chunk_size_config = _fixed_chunk_window(
+        length, segment_chunk_id, configured_initial_chunk_size, chunk_size_config
+    )
 
     chunk_length = length % chunk_size_config
     if chunk_length != 0 and not is_finished:
@@ -1211,6 +1231,30 @@ def talker2code2wav_async_chunk(
             finished=torch.tensor(is_finished, dtype=torch.bool),
         ),
     )
+
+
+def _defer_frame(manager: Any, request_id: str, payload: dict) -> bool:
+    """Keep only interior rows locally, leaving all packet boundaries to the normal builder."""
+    if payload.get("meta.owned_frame") is not True or payload.get("meta.first_audio"):
+        return False
+    cfg = getattr(getattr(manager, "connector", None), "config", None) or {}
+    cfg = cfg.get("extra", cfg)
+    if cfg.get("codec_chunk_ramp") or not cfg.get("talker_compact_frames"):
+        return False
+    initial = int(cfg.get("initial_codec_chunk_frames") or 0)
+    steady = int(cfg.get("codec_chunk_frames", 25))
+    frames = manager.code_prompt_token_ids[request_id]
+    length = len(frames) + 1
+    if initial < 0 or steady <= 0:
+        return False
+    length, width = _fixed_chunk_window(length, manager.ramp_chunk_count.get(request_id, 0), initial, steady)
+    if length % width == 0:
+        return False
+    frames.append(payload["codes.audio"])
+    return True
+
+
+setattr(talker2code2wav_async_chunk, "_defer_frame", _defer_frame)
 
 
 def talker2code2wav_full_payload(

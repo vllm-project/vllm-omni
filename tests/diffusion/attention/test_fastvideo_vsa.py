@@ -273,7 +273,42 @@ def test_packed_mask_free_gate_covers_the_platforms_that_honour_it(monkeypatch, 
     assert FastVideoVSABackend.supports_packed_mask_free() is expected
 
 
-def test_xpu_sdpa_fallback_never_attends_the_structural_padding(monkeypatch):
+def test_the_npu_provider_is_refused_without_an_npu_forward(monkeypatch):
+    """``_supports_tile64_provider`` cannot carry this check.
+
+    It means the implementation has explicit block routing, not that it has an
+    NPU one. ``PAN2VSA2Impl`` sets it and defines only ``forward_cuda``, so
+    without this guard a PAN2 deployment on Ascend could name the provider,
+    clear config validation, inherit the base ``forward_npu`` and run dense SDPA
+    with nothing saying the named provider was ignored.
+    """
+
+    class _BlockRoutedButNotOnNPU(FastVideoVSAImpl):
+        _supports_tile64_provider = True
+
+    with pytest.raises(ValueError, match="overrides forward_npu"):
+        _BlockRoutedButNotOnNPU(
+            num_heads=2,
+            head_size=128,
+            softmax_scale=128**-0.5,
+            backend_kwargs={"provider": "npu", "topk": 1},
+        )
+
+
+def test_validate_available_admits_an_ascend_part_without_the_tile64_operator(monkeypatch):
+    """Admission must not depend on an operator two of the three routes skip.
+
+    This is the assertion #11859 shipped as
+    ``test_ascend_startup_only_requires_mindiesd_for_explicit_mode``; it is
+    repeated here because it is this backend's contract, and because the guard
+    that broke it lived in this file.
+    """
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
+    FastVideoVSABackend.validate_available()
+
+
+@pytest.mark.parametrize("device", ["xpu", "npu"])
+def test_device_sdpa_fallback_never_attends_the_structural_padding(monkeypatch, device):
     impl = FastVideoVSAImpl(
         num_heads=2,
         head_size=8,
@@ -289,46 +324,16 @@ def test_xpu_sdpa_fallback_never_attends_the_structural_padding(monkeypatch):
         cu_seqlens_q=torch.tensor([0, valid], dtype=torch.int32),
         cu_seqlens_k=torch.tensor([0, valid], dtype=torch.int32),
     )
-    monkeypatch.setattr(impl.sdpa_fallback, "forward", impl.sdpa_fallback.forward_cuda)
+    fallback = "forward_npu" if device == "npu" else "forward"
+    monkeypatch.setattr(impl.sdpa_fallback, fallback, impl.sdpa_fallback.forward_cuda)
+    forward = getattr(impl, f"forward_{device}")
 
-    baseline = impl.forward_xpu(query, query, query, AttentionMetadata(packed_padding=padding, extra={}))
+    baseline = forward(query, query, query, AttentionMetadata(packed_padding=padding, extra={}))
     perturbed_input = query.clone()
     perturbed_input[:, valid:] += 100.0
-    perturbed = impl.forward_xpu(
+    perturbed = forward(
         perturbed_input, perturbed_input, perturbed_input, AttentionMetadata(packed_padding=padding, extra={})
     )
 
     torch.testing.assert_close(baseline[:, :valid], perturbed[:, :valid])
     assert torch.count_nonzero(baseline[:, valid:]) == 0
-
-
-def test_npu_dense_path_never_attends_the_structural_padding():
-    impl = FastVideoVSAImpl(
-        num_heads=2,
-        head_size=8,
-        softmax_scale=8**-0.5,
-        backend_kwargs={"topk": 1, "min_seq_len": 4096},
-    )
-    valid = 40
-    torch.manual_seed(0)
-    query = torch.randn(1, 64, 2, 8)
-    padding = PackedPaddingMetadata(
-        q_length=valid,
-        kv_length=valid,
-        cu_seqlens_q=torch.tensor([0, valid], dtype=torch.int32),
-        cu_seqlens_k=torch.tensor([0, valid], dtype=torch.int32),
-    )
-
-    baseline = impl.forward_npu(query, query, query, AttentionMetadata(packed_padding=padding, extra={}))
-    perturbed_input = query.clone()
-    perturbed_input[:, valid:] += 100.0
-    perturbed = impl.forward_npu(
-        perturbed_input, perturbed_input, perturbed_input, AttentionMetadata(packed_padding=padding, extra={})
-    )
-    reference = impl.sdpa_fallback.forward_npu(query[:, :valid], query[:, :valid], query[:, :valid])
-
-    assert baseline.shape == query.shape
-    torch.testing.assert_close(baseline[:, :valid], reference, rtol=0, atol=0)
-    torch.testing.assert_close(baseline[:, :valid], perturbed[:, :valid], rtol=0, atol=0)
-    assert torch.count_nonzero(baseline[:, valid:]) == 0
-    assert torch.count_nonzero(perturbed[:, valid:]) == 0

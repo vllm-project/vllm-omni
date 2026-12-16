@@ -123,18 +123,17 @@ class FastVideoVSABackend(AttentionBackend):
         # NPU route honour packed_padding. The remaining platforms still hand the
         # tensors straight to SDPA, which reads attn_mask and nothing else, so pad
         # rows would be attended as real keys there.
+        if current_omni_platform.is_npu():
+            return True
         if current_omni_platform.is_xpu():
             from vllm_omni.diffusion.attention.ops.ark_block_sparse import supports_ark_sparse
 
             return supports_ark_sparse()
-        return current_omni_platform.is_cuda() or current_omni_platform.is_npu()
+        return current_omni_platform.is_cuda()
 
     @classmethod
     def validate_available(cls) -> None:
         if current_omni_platform.is_npu():
-            from vllm_omni.diffusion.attention.ops.npu_tile64_block_sparse import require_npu_tile64_sparse
-
-            require_npu_tile64_sparse()
             return
         if all(
             importlib.util.find_spec(name) is None
@@ -204,6 +203,12 @@ class FastVideoVSAImpl(AttentionImpl):
             )
         if self.provider in ("cudnn", "triton", "xpu", "npu") and not self._supports_tile64_provider:
             raise ValueError(f"{self.provider} VSA requires an implementation with explicit block routing")
+        if self.provider == "npu" and type(self).forward_npu is FastVideoVSAImpl.forward_npu:
+            # _supports_tile64_provider says the implementation has explicit
+            # block routing, not that it has an NPU one. A subclass that sets it
+            # and leaves forward_npu inherited would take the named provider and
+            # quietly run dense SDPA instead, with nothing in the log saying so.
+            raise ValueError("npu VSA requires an implementation that overrides forward_npu")
         if self.provider == "auto" and not self._supports_tile64_provider:
             self.provider = "fastvideo"
         if self.precision == "sage" and self.provider in ("fastvideo", "cudnn", "triton", "xpu", "npu"):
@@ -254,7 +259,8 @@ class FastVideoVSAImpl(AttentionImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None,
         reason: str,
-        dense: Callable[..., torch.Tensor] | None = None,
+        *,
+        forward_sdpa: Callable[..., torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Run dense SDPA, honouring the mask-free packed contract this backend claims.
 
@@ -267,14 +273,13 @@ class FastVideoVSAImpl(AttentionImpl):
         dispatch.
         """
         logger.warning_once("FASTVIDEO_VSA falling back to SDPA: %s", reason)
-        if dense is None:
-            dense = self.sdpa_fallback.forward
+        forward_sdpa = self.sdpa_fallback.forward if forward_sdpa is None else forward_sdpa
         packed = attn_metadata.packed_padding if attn_metadata is not None else None
         if attn_metadata is None or packed is None or attn_metadata.attn_mask is not None:
-            return dense(query, key, value, attn_metadata)
+            return forward_sdpa(query, key, value, attn_metadata)
         q_length = min(int(packed.q_length), query.shape[1])
         kv_length = min(int(packed.kv_length), key.shape[1])
-        output = dense(query[:, :q_length], key[:, :kv_length], value[:, :kv_length], attn_metadata)
+        output = forward_sdpa(query[:, :q_length], key[:, :kv_length], value[:, :kv_length], attn_metadata)
         if q_length == query.shape[1]:
             return output
         restored = torch.zeros(
@@ -463,15 +468,15 @@ class FastVideoVSAImpl(AttentionImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
-        # Dense, but through the helper that drops the structural pad rows this
-        # backend told the model not to mask.
+        if attn_metadata is None or attn_metadata.packed_padding is None:
+            return self.sdpa_fallback.forward_npu(query, key, value, attn_metadata)
         return self._fallback(
             query,
             key,
             value,
             attn_metadata,
-            "no NPU sparse kernel for this layout",
-            dense=self.sdpa_fallback.forward_npu,
+            "NPU VSA execution is using SDPA",
+            forward_sdpa=self.sdpa_fallback.forward_npu,
         )
 
     def forward_xpu(

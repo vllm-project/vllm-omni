@@ -272,8 +272,10 @@ def resolve_block_sparse_provider(
             raise ValueError(reason)
         if device.type == "xpu":
             return resolve_block_sparse_provider("xpu", precision, device, dtype, head_size, block_size)
-        if device.type == "npu":
-            return resolve_block_sparse_provider("npu", precision, device, dtype, head_size, block_size)
+        # "auto" does not pick the NPU tile64 route. On an Ascend part that lane
+        # belongs to the MindIE SD route (#11859) and to dense SDPA; this route
+        # is reached only by a deployment naming fastvideo_vsa_provider=npu, the
+        # same way the xpu, cudnn and triton providers are named.
         # Non-CUDA dispatch belongs to the existing backend fallback; do not
         # import accelerator kernels while resolving its host-side metadata.
         return "fastvideo"

@@ -99,6 +99,27 @@ stages:
 
 </details>
 
+### FastH3 on Ascend
+
+With `FASTVIDEO_VSA` selected, set these environment variables before starting
+the server to choose how FastH3 video attention runs.
+
+| Mode | Startup environment |
+| --- | --- |
+| Default NPU attention (SDPA) | Leave both variables unset. |
+| MindIE SD dense | `VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT=dense` |
+| VSA with trained gate | `VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT=vsa VLLM_OMNI_FASTH3_ASCEND_SPARSITY=0.9` |
+| BSA | `VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT=bsa VLLM_OMNI_FASTH3_ASCEND_SPARSITY=0.8` |
+
+Sparsity is in `[0, 1)`. BSA requires an explicit value. VSA uses the
+checkpoint's target sparsity if omitted. Dense takes no sparsity value. The
+fine attention precision and backend are set with `VLLM_OMNI_FASTH3_ASCEND_PRECISION`
+and `VLLM_OMNI_FASTH3_ASCEND_BSA_BACKEND`. Explicit modes use the MindIE SD
+`vsa_attention` API from revision `884ea0403ca3ca23d7341f4ec07ac9aa7c67ca69`
+([MindIE SD PR #1065](https://gitcode.com/Ascend/MindIE-SD/pull/1065)).
+The operator accepts matching BSND Q/K/V and a projected gate in VSA mode,
+and returns a BSND tensor matching the unpadded query.
+
 ## Choose top-k
 
 The four-step FastH3 adapter uses 64-token video blocks and keeps all prefix
@@ -153,11 +174,12 @@ selecting VSA does not turn a native checkpoint into a distilled model.
 ## Verify routing and fallback
 
 VSA is an explicitly selected backend. A request may name
-`fastvideo_vsa_provider: auto`, `fastvideo`, `flashinfer`, `cudnn`, `triton` or
-`xpu`; `xpu` runs ARK on Intel GPUs and the rest are CUDA kernels. On Ascend,
-select `auto`: it resolves the 64-token MiniMax-H3 route to
-`torch_npu.npu_block_sparse_attention`, as described in
-[Ascend NPU](#ascend-npu). The FastVideo provider requires the
+`fastvideo_vsa_provider: auto`, `fastvideo`, `flashinfer`, `cudnn`, `triton`,
+`xpu` or `npu`; `xpu` runs ARK on Intel GPUs, `npu` runs
+`torch_npu.npu_block_sparse_attention` on Ascend, and the rest are CUDA
+kernels. On Ascend, name `npu` to reach the 64-token MiniMax-H3 route described
+in [Ascend NPU](#ascend-npu); `auto` there leaves routing to the MindIE SD path
+or dense SDPA. The FastVideo provider requires the
 `fastvideo-kernel` package and currently supports non-causal self-attention with
 equal query and key/value sequence lengths. Unsupported shapes, masks,
 dtypes, sequence-parallel execution, or kernel failures fall back to
@@ -216,10 +238,14 @@ attention weights.
 ### Ascend NPU
 
 On Ascend the 64-token MiniMax-H3 route runs on
-`torch_npu.npu_block_sparse_attention` with `fastvideo_vsa_provider: auto`.
-`auto` is the only setting that reaches it: `npu` is an internal dispatch name
-rather than a selectable provider, and every provider a request can name is
-refused at startup on Ascend. The operator takes query blocks of any size but
+`torch_npu.npu_block_sparse_attention` with `fastvideo_vsa_provider: npu`.
+Naming it is what reaches it, the same way `xpu` reaches the ARK route:
+`auto` on an Ascend part resolves as it did before this route existed, so a
+deployment that does not ask for this operator keeps the MindIE SD route or
+dense SDPA and is never refused for lacking it. A deployment that does name
+`npu` has its tile size and dtype resolved while the pipeline is built, so a
+tile this operator cannot run is refused before the server accepts a request.
+Every CUDA provider a request can name is still refused on Ascend. The operator takes query blocks of any size but
 key blocks only in multiples of 128, so queries keep their 64-token tiles and
 keys are paired: a query tile attends every tile it selected plus the neighbour
 each one shares a 128-token key block with. The selection is therefore a
