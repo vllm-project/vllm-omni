@@ -1168,11 +1168,6 @@ source_file_dependencies:
     - tests/dfx/perf/tests/test_minicpmo_4_5.json
     - vllm_omni/deploy/minicpmo_4_5_turn.yaml
 
-  omni_minicpmo_4_5_duplex_perf:
-    - *minicpmo_perf
-    - *minicpmo_4_5_duplex
-    - tests/dfx/perf/tests/test_minicpmo_4_5.json
-
   omni_minicpmo_4_5_perf: &minicpmo_ready_perf
     - *minicpmo_perf
     - *minicpmo_4_5_duplex
