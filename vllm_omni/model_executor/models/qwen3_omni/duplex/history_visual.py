@@ -11,6 +11,7 @@ from PIL import Image
 from vllm.multimodal.image import open_image
 
 from vllm_omni.engine.duplex.session.visual_history import SessionVisualHistory
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import camera_timestamp
 
 
 def decode_image(url: str) -> Image.Image:
@@ -29,18 +30,11 @@ def visual_summary_text(history: SessionVisualHistory, messages: Sequence[Mappin
     for item in history.summaries():
         first = history.inputs[int(item.first_source_id)].message_index
         last = history.inputs[int(item.last_source_id)].message_index
-        source_text = []
-        if messages:
-            for index in (first, last):
-                content = messages[index].get("content")
-                source_text.append(
-                    "\n".join(
-                        str(part.get("text", ""))
-                        for part in content or ()
-                        if isinstance(part, dict) and part.get("type") == "text"
-                    )
-                )
-        time_range = source_video_time_range(*source_text) if source_text else ""
+        time_range = (
+            source_video_time_range(camera_timestamp(messages[first]), camera_timestamp(messages[last]))
+            if messages
+            else ""
+        )
         result.append(f"Visual observations from source messages {first + 1}–{last + 1}:\n{time_range}{item.text}")
     return tuple(result)
 

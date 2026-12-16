@@ -243,3 +243,20 @@ async def test_camera_traffic_does_not_clear_a_pending_question(history_session,
     assert "question" in h.runner.memory._pending_user_items
     assert "camera-1" not in h.runner.memory._pending_user_items
     assert await h.runner.plugin._history_runtime.prepare(h.runner.model_state.history_policy_state) is None
+
+
+@pytest.mark.asyncio
+async def test_response_after_camera_only_history_is_fully_processed(history_session):
+    h = history_session
+    owner = runtime(recent_tokens=32)
+    owner.max_images = 1
+    h.runner.plugin._history_runtime = owner
+    await append_camera(h, 0, integer_time=True)
+    await wait_until(lambda: bool(auxiliary_submissions(h)))
+    await deliver_summary(h, auxiliary_submissions(h)[0], "A red square.")
+    state = h.runner.model_state.history_policy_state
+    await wait_until(lambda: state.processed == 1)
+    await h.run(CreateResponse())
+    foreground = [item for item in h.port.submissions if item not in auxiliary_submissions(h)]
+    assert len(foreground) == 1
+    assert len(foreground[0].prompt["multi_modal_data"]["image"]) == 1

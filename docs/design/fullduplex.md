@@ -598,7 +598,9 @@ successful compression or free history capacity.
 Dialogue failure feedback records the full public source references of the
 failed batch. Editing or deleting any captured source clears that feedback at
 history reconciliation; an unrelated append after the captured prefix does not
-reset the failed batch or its attempt limit.
+reset the failed batch or its attempt limit. Dialogue and visual work have
+independent retry budgets. A stalled dialogue batch does not prevent image
+pressure from scheduling a visual summary.
 
 For experimental deployments, the server option
 `duplex_session.model_custom_options.history_summary_during_audio: true` lets
@@ -706,8 +708,9 @@ capacity. Five intermediate summaries (`visual_mid_group`) trigger a long-term
 merge; at most 15 long-term summaries (`visual_max_long`) are retained. Each
 visual output is limited by `visual_summary_tokens`, default 4096. Oldest long-term
 summaries are retired beyond this bound. Source message positions label visual
-evidence; they are not video timestamps. Frame-summary inputs also retain supplied
-video timestamp text, and visual-note consolidation and foreground memory include
+evidence. Frame labels retain only a standalone video timestamp from a text
+part. Mixed-message questions stay in dialogue. A visual result containing
+only labels and timestamps cannot retire frames. Visual-note consolidation and foreground memory include
 source video time ranges when the source boundaries have valid timestamps.
 Visual instructions distinguish source identifiers from elapsed video seconds;
 dialogue instructions preserve prior answers needed by follow-up references.
@@ -728,7 +731,8 @@ current input still fails foreground preparation rather than being silently omit
 Visual summaries are separate from dialogue memory. Source images remain
 available until a valid visual result commits; dialogue compression waits for
 its visual sources to be summarized or explicitly marked unavailable. Foreground requests include visual memories
-and uncompressed images. Consumed originals use a neutral “original image omitted”
+and uncompressed images. A camera-only response can still use the last original
+frame after the entire history has been summarized. Consumed originals use a neutral “original image omitted”
 marker, which remains accurate if visual memory is retired or excluded from this
 request. If current input plus memories exceeds capacity, the
 runtime removes dialogue memory and then oldest visual memories before failing

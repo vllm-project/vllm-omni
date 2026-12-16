@@ -40,12 +40,14 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import (
     QwenHistoryState,
     RetainedAudio,
     audio_pressure_cutoff,
+    camera_timestamp,
     has_audio,
     has_unanswered_user_input,
     is_camera_observation,
     load_history_policy,
     original_turn_ranges,
     turn_ranges,
+    visual_metadata_only,
 )
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_visual import (
     decode_image,
@@ -339,7 +341,7 @@ class QwenHistoryRuntime:
                 start,
                 end,
                 sources,
-                preserve_images=is_current,
+                preserve_images=is_current or end == len(state.history) == state.processed,
             )
             if group is not None and not group.messages and end == len(state.history):
                 group = self.group(state, start, end, sources, preserve_images=True)
@@ -869,7 +871,11 @@ class QwenHistoryRuntime:
             if group is None:
                 break
             refs = state.sources[index : index + 1]
-            view = ("original_visual_tail", self._cost_view(state, index, index + 1, group))
+            view = self._cost_view(state, index, index + 1, group)
+            # A partially summarized multi-image message renders differently
+            # in the dialogue view. Fully original frames share one count.
+            if state.visual.covered and state.visual.inputs[state.visual.covered - 1].message_index == index:
+                view = ("original_visual_tail", view)
             count = state.source_costs.get(refs, view)
             if count is None:
                 count = await self._with_audio(state, group, self._source_tokens, group)
@@ -973,8 +979,8 @@ class QwenHistoryRuntime:
             work = self._visual_work(state, None if self.limits.recent_tokens is not None else text_work) or text_work
             source = None if work is None else self._planning_key(state, work)
             selected = work
-        retry = state.compression_retry
-        if selected is not None and retry is not None and retry.source_key == self._retry_key(selected):
+        retry = self._retry_for(state, selected) if selected is not None else None
+        if retry is not None:
             source = (source, "compression_retry", retry.attempts, retry.visual_items)
             if retry.attempts >= MAX_COMPRESSION_ATTEMPTS:
                 source = None
@@ -1042,11 +1048,13 @@ class QwenHistoryRuntime:
             messages, images = [], []
             for entry in entries:
                 if isinstance(entry, VisualFrame):
+                    index = int(entry.source_id)
+                    timestamp = source_text[index] if source_text else ""
                     content = [
                         {
                             "type": "text",
-                            "text": f"Visual source message {work.inputs[int(entry.source_id)].message_index + 1}:"
-                            + (f"\n{source_text[int(entry.source_id)]}" if source_text else ""),
+                            "text": f"Visual source message {work.inputs[index].message_index + 1}:"
+                            + (f"\n{timestamp}" if timestamp else ""),
                         },
                         {"type": "image"},
                     ]
@@ -1105,8 +1113,8 @@ class QwenHistoryRuntime:
                 visual.memory.frame_source(min(self.max_images, visual.memory.chunk_frames)),
             )
         assert work.source is not None
-        retry = state.compression_retry
-        if retry is not None and retry.source_key == self._retry_key(work) and retry.visual_items is not None:
+        retry = self._retry_for(state, work)
+        if retry is not None and retry.visual_items is not None:
             work = replace(work, source=replace(work.source, covered_ids=work.source.covered_ids[: retry.visual_items]))
         count = len(work.source.covered_ids)
         entries = tuple(
@@ -1114,7 +1122,7 @@ class QwenHistoryRuntime:
             if work.source.kind == "frames"
             else visual.resolved(visual.memory.mid_term[:count])
         )
-        source_text = tuple(text_of(state.history[item.message_index]) for item in work.inputs)
+        source_text = tuple(camera_timestamp(state.history[item.message_index]) for item in work.inputs)
         result = await self._joined_worker(self._render_visual, work, entries, source_text)
         if result is None:
             return None
@@ -1155,31 +1163,34 @@ class QwenHistoryRuntime:
             return ("visual", work.generation, work.source.kind, work.source.covered_ids[:1])
         return ("dialogue", work.generation, work.start, work.sources[work.start : work.start + 1])
 
+    def _retry_for(self, state: QwenHistoryState, work: HistoryWork | VisualWork) -> CompressionRetry | None:
+        retry = state.visual_retry if isinstance(work, VisualWork) else state.compression_retry
+        return retry if retry is not None and retry.source_key == self._retry_key(work) else None
+
     def _retry_penalty(self, state: QwenHistoryState, work: HistoryWork | VisualWork, base: float) -> float:
-        retry = state.compression_retry
-        if retry is not None and retry.source_key == self._retry_key(work):
-            return max(base, 1.0) + min(retry.attempts, 8) * 0.05
+        retry = self._retry_for(state, work)
+        if retry is not None:
+            return max(base, 1.0) + min(retry.attempts, MAX_COMPRESSION_ATTEMPTS) * 0.05
         return base
 
     def _retry_exhausted(self, state: QwenHistoryState, work: HistoryWork | VisualWork) -> bool:
-        retry = state.compression_retry
-        return (
-            retry is not None
-            and retry.source_key == self._retry_key(work)
-            and retry.attempts >= MAX_COMPRESSION_ATTEMPTS
-        )
+        retry = self._retry_for(state, work)
+        return retry is not None and retry.attempts >= MAX_COMPRESSION_ATTEMPTS
 
     def _reject_truncated(self, state: QwenHistoryState, work: HistoryWork | VisualWork) -> None:
         key = self._retry_key(work)
-        previous = state.compression_retry
-        attempts = previous.attempts + 1 if previous is not None and previous.source_key == key else 1
-        items = max(1, len(work.source.covered_ids) // 2) if isinstance(work, VisualWork) else None
-        if isinstance(work, VisualWork) and work.source.kind != "frames" and len(work.source.covered_ids) > 1:
-            items = max(2, items)
-        state.compression_retry = CompressionRetry(
-            key, attempts, items, sources=work.sources if isinstance(work, HistoryWork) else ()
-        )
+        previous = self._retry_for(state, work)
+        attempts = previous.attempts + 1 if previous is not None else 1
+        if isinstance(work, VisualWork):
+            assert work.source is not None
+            count = len(work.source.covered_ids)
+            minimum = 2 if work.source.kind != "frames" and count > 1 else 1
+            state.visual_retry = CompressionRetry(key, attempts, max(minimum, count // 2))
+        else:
+            state.compression_retry = CompressionRetry(key, attempts, sources=work.sources)
         if attempts == MAX_COMPRESSION_ATTEMPTS:
+            # Reconsider independent visual pressure on the next wake.
+            state.token_plan = None
             state.counts["stalled_summaries"] += 1
             logger.warning(
                 "Qwen history summary stalled after %d length rejections; "
@@ -1206,8 +1217,6 @@ class QwenHistoryRuntime:
                 return await self._prepare_visual(state, plan[1])
             work = plan[1] if plan is not None else self.work(state)
             assert work is None or isinstance(work, HistoryWork)
-            if work is not None and self._retry_exhausted(state, work):
-                return None
             token_targets = self.limits.recent_tokens is not None or self.limits.chunk_tokens is not None
             proposal_key = plan[0] if plan is not None else None
             if token_targets and plan is None:
@@ -1244,7 +1253,9 @@ class QwenHistoryRuntime:
                         request.model_source,
                     )
                 return request
-            if work is None or work.end <= work.start:
+            # Only charge the selected work. A stalled dialogue must still
+            # allow pending visual evidence and image pressure to make progress.
+            if work is None or work.end <= work.start or self._retry_exhausted(state, work):
                 return None
             boundaries = [b for a, b in turn_ranges(state.history) if work.start <= a < work.end]
             while boundaries:
@@ -1392,9 +1403,12 @@ class QwenHistoryRuntime:
             state.counts["rejected_summaries"] += 1
             return False
         if isinstance(work, VisualWork):
+            if visual_metadata_only(memory):
+                state.counts["rejected_summaries"] += 1
+                return False
             applied = state.visual.apply(work, text=memory, token_count=tokens)
             if applied:
-                state.compression_retry = None
+                state.visual_retry = None
                 state.media_revision += 1
                 state.counts["visual_summaries"] += 1
             return applied

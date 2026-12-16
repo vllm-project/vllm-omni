@@ -131,11 +131,24 @@ _COMPRESSION_ECHO_LINES = frozenset(
         "END_MEMORY",  # Observed in model completions, although not emitted by this prompt.
     }
 )
-_CAMERA_TIMESTAMP = re.compile(r"<[0-9]+(?:\.[0-9]+)? seconds>")
+_SECONDS = r"[0-9]+(?:\.[0-9]+)?"
+_CAMERA_TIMESTAMP = re.compile(rf"<{_SECONDS} seconds>")
 _COMPRESSION_SOURCE_LABEL = re.compile(
     r"(?:Source role:\s*(?:system|user|assistant)\s*)?"
     r"(?:Visual source messages?\s+\d+(?:[–-]\d+)?:\s*)?"
 )
+_VISUAL_METADATA = re.compile(
+    _COMPRESSION_SOURCE_LABEL.pattern
+    + rf"(?:{_CAMERA_TIMESTAMP.pattern}|Source video time range: {_SECONDS}[\u2013-]{_SECONDS} seconds\.)?"
+)
+
+
+def visual_metadata_only(memory: str) -> bool:
+    """A copied timestamp or time range carries no visual observation."""
+    return all(
+        line.strip() in _COMPRESSION_ECHO_LINES or _VISUAL_METADATA.fullmatch(line.strip())
+        for line in memory.splitlines()
+    )
 
 
 @dataclass(frozen=True)
@@ -286,6 +299,18 @@ def has_audio(message: Message) -> bool:
     )
 
 
+def camera_timestamp(message: Message) -> str:
+    """Only a standalone timestamp part belongs in a visual frame label."""
+    content = message.get("content")
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, Mapping) and part.get("type") == "text":
+                text = str(part.get("text", "")).strip()
+                if _CAMERA_TIMESTAMP.fullmatch(text):
+                    return text
+    return ""
+
+
 def is_camera_observation(message: Message, *, require_timestamp: bool = False) -> bool:
     """Recognize image observations without consuming a pending user question.
 
@@ -425,6 +450,7 @@ class QwenHistoryState:
     token_plan: tuple[Hashable, HistoryWork | VisualWork] | None = None
     partial: HistoryFold | None = None
     compression_retry: CompressionRetry | None = None
+    visual_retry: CompressionRetry | None = None
     source_costs: SourceTokenCache = field(default_factory=SourceTokenCache)
     limits: HistoryLimits = field(kw_only=True)
     visual: SessionVisualHistory = field(init=False)
@@ -828,8 +854,13 @@ class IncrementalHistoryPolicy(QwenHistoryPolicy):
     """Summarize old text or media approaching its configured retention limit."""
 
     def select(self, state: QwenHistoryState, limits: HistoryLimits) -> list[tuple[int, int]]:
-        """Offer only the unsummarized suffix alongside the existing memory."""
-        return [(max(a, state.processed), b) for a, b in turn_ranges(state.history) if b > state.processed]
+        """Offer the unsummarized suffix or the latest camera input for a response."""
+        turns = turn_ranges(state.history)
+        # A camera observation can be summarized while idle, then become the
+        # entire input to a later response.create without another user item.
+        if turns and state.processed == len(state.history) and is_camera_observation(state.history[-1]):
+            return [turns[-1]]
+        return [(max(a, state.processed), b) for a, b in turns if b > state.processed]
 
     def next_batch(self, state: QwenHistoryState, limits: HistoryLimits, *, max_audio: int) -> tuple[int, int] | None:
         """Prioritize completed media turns at the request limit or byte trigger."""

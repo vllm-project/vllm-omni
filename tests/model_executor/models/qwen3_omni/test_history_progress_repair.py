@@ -144,8 +144,8 @@ async def test_repeated_length_failures_are_bounded_without_publishing_or_discar
     assert state.counts["stalled_summaries"] == 1
 
 
-async def stalled_dialogue():
-    owner = runtime(recent_messages=2, chunk_messages=4)
+async def stalled_dialogue(*, tokens=False):
+    owner = runtime(recent_tokens=32, chunk_tokens=256) if tokens else runtime(recent_messages=2, chunk_messages=4)
     state = state_for(owner)
     history = text_history(8)
     sync_history(state, history)
@@ -185,3 +185,54 @@ async def test_unrelated_append_does_not_reset_a_stalled_dialogue_batch():
     assert state.compression_retry == retry
     assert owner.policy_for(state, history) is None
     assert await owner.prepare(state) is None
+
+
+@pytest.mark.asyncio
+async def test_mixed_question_stays_in_dialogue_and_fits_one_visual_frame():
+    owner = runtime(recent_tokens=200, model_context_tokens=8192, visual_summary_tokens=4096)
+    state = state_for(owner)
+    message = camera_frames(1)[0]
+    question = "Describe the object. " * 850
+    message["content"].append({"type": "text", "text": question})
+    sync_history(state, [message])
+    assert question in owner.build_foreground(owner.foreground(state, {}), {}, 256)["prompt"]
+    sync_history(state, [message, {"role": "assistant", "content": "A cup."}, *text_history(4)])
+    visual = await owner.prepare(state)
+    assert visual is not None
+    assert "<0.000000 seconds>" in visual.prompt["prompt"]
+    assert "Describe the object" not in visual.prompt["prompt"]
+    assert owner.apply(state, visual, completion("A red cup."))
+    dialogue = await owner.prepare(state)
+    assert "Describe the object" in dialogue.prompt["prompt"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tokens", [False, True])
+async def test_stalled_dialogue_allows_independent_visual_work(tokens):
+    owner, state, history = await stalled_dialogue(tokens=tokens)
+    history.extend(camera_frames(owner.max_images + 3))
+    sync_history(state, history)
+    assert owner.policy_for(state, history) is not None
+    request = await owner.prepare(state)
+    assert request is not None
+    admitted = len(request.model_source.source.covered_ids)
+    assert not owner.apply(state, request, completion("unfinished", "length"))
+    retry = await owner.prepare(state)
+    assert owner.apply(state, retry, completion("Earlier red frames."))
+    assert 0 < state.visual.covered < admitted
+    remaining = await owner.prepare(state)
+    assert owner.apply(state, remaining, completion("More red frames."))
+    assert state.visual.covered == admitted
+    assert state.processed == 0
+    assert owner.policy_for(state, history) is None
+    assert await owner.prepare(state) is None
+
+
+@pytest.mark.asyncio
+async def test_standalone_frame_cost_is_shared_with_visual_retention(mocker):
+    owner = runtime(recent_tokens=200, chunk_tokens=256)
+    state = state_for(owner)
+    sync_history(state, camera_frames(2))
+    count = mocker.spy(owner, "_source_tokens")
+    assert await owner.prepare(state) is not None
+    assert count.call_count == 2

@@ -351,3 +351,23 @@ async def test_history_image_becoming_current_after_deletion_preserves_original(
     else:
         prompt = owner.build_foreground(context, {}, 128)
         assert len(prompt["multi_modal_data"]["image"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        "Visual source message 1:\n<123.000000 seconds>",
+        "Visual source messages 1–3:\nSource video time range: 0.0–2.0 seconds.",
+    ],
+)
+async def test_visual_metadata_only_cannot_retire_a_frame(metadata):
+    owner = runtime(recent_messages=2)
+    state = state_for(owner)
+    sync_history(state, [image_message(), {"role": "assistant", "content": "red"}, *text_history(4)])
+    request = await owner.prepare(state)
+    assert not owner.apply(state, request, completion(metadata))
+    assert state.visual.covered == 0
+    retry = await owner.prepare(state)
+    assert owner.apply(state, retry, completion(f"{metadata} A red square."))
+    assert state.visual.covered == 1
