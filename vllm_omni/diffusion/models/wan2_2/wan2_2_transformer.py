@@ -1177,6 +1177,9 @@ class WanTransformer3DModel(nn.Module):
                 raise RuntimeError("intermediate_tensors must be provided for non-first PP stages")
             hidden_states = intermediate_tensors["hidden_states"]
 
+        ctx = get_forward_context()
+        parallel_config = ctx.omni_diffusion_config.parallel_config
+        sp_enabled = parallel_config is not None and parallel_config.sequence_parallel_size > 1
         modulation_spans = None
         if ti2v_indexed_adaln:
             frame_tokens = post_patch_height * post_patch_width
@@ -1184,7 +1187,7 @@ class WanTransformer3DModel(nn.Module):
             if p_t != 1 or timestep.shape != (batch_size, total_tokens):
                 raise ValueError("Indexed TI2V requires temporal patch size 1 and one timestep per video token.")
             local_tokens = hidden_states.shape[1]
-            rank = get_sequence_parallel_rank() if local_tokens != total_tokens else 0
+            rank = get_sequence_parallel_rank() if sp_enabled else 0
             modulation_spans = ti2v_modulation_spans(frame_tokens, total_tokens, local_tokens, rank)
             timestep = torch.stack((timestep[:, 0], timestep[:, -1]), dim=1).flatten()
             ts_seq_len = None
@@ -1214,13 +1217,7 @@ class WanTransformer3DModel(nn.Module):
             encoder_hidden_states = torch.concat([encoder_hidden_states_image, encoder_hidden_states], dim=1)
 
         hidden_states_mask = None
-        ctx = get_forward_context()
-        parallel_config = ctx.omni_diffusion_config.parallel_config
-        if (
-            parallel_config is not None
-            and parallel_config.sequence_parallel_size > 1
-            and parallel_config.mask_sp_padding
-        ):
+        if sp_enabled and parallel_config.mask_sp_padding:
             hidden_states_mask = build_local_sp_padding_mask(
                 hidden_states.shape[0],
                 hidden_states.shape[1],
@@ -1228,13 +1225,7 @@ class WanTransformer3DModel(nn.Module):
             )
             if hidden_states_mask.all():
                 hidden_states_mask = None
-        elif (
-            parallel_config is not None
-            and parallel_config.sequence_parallel_size > 1
-            and not parallel_config.mask_sp_padding
-            and ctx.sp_original_seq_len is not None
-            and ctx.sp_padding_size > 0
-        ):
+        elif sp_enabled and ctx.sp_original_seq_len is not None and ctx.sp_padding_size > 0:
             logger.warning_once(
                 "SP auto-padding applied %d token(s) (seq_len=%d, ulysses_degree=%d). "
                 "Padding tokens are not masked from attention (mask_sp_padding=False), "

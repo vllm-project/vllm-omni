@@ -75,23 +75,19 @@ def test_ti2v_cfg_routing(pipeline_cls, enabled, image):
             assert call[branch]["timestep"].tolist() == [[0] * 6 + [700] * 12]
 
 
-@pytest.mark.parametrize("frames", [1, 3])
-@pytest.mark.parametrize("dtype,npu_path", [(torch.float32, False), (torch.bfloat16, False), (torch.bfloat16, True)])
-@torch.no_grad()
-def test_ti2v_compact_projection_matches_dense(monkeypatch, frames, dtype, npu_path):
+def _make_ti2v_transformer(monkeypatch, parallel_config=None):
     monkeypatch.setattr(wan, "Conv3dLayer", nn.Conv3d)
-    if npu_path:
-        monkeypatch.setattr(modulation, "_is_npu_bf16", lambda x: True)
     monkeypatch.setattr(wan, "WanSelfAttention", lambda **kwargs: _Attention())
     monkeypatch.setattr(wan, "WanCrossAttention", lambda **kwargs: _Attention())
     monkeypatch.setattr(wan, "WanFeedForward", lambda **kwargs: nn.SiLU())
     monkeypatch.setattr(wan, "is_pipeline_first_stage", lambda: True)
     monkeypatch.setattr(wan, "is_pipeline_last_stage", lambda: True)
-    config = SimpleNamespace(parallel_config=None)
-    monkeypatch.setattr(wan, "get_forward_context", lambda: SimpleNamespace(omni_diffusion_config=config))
+    config = SimpleNamespace(parallel_config=parallel_config)
+    ctx = SimpleNamespace(omni_diffusion_config=config, sp_original_seq_len=None, sp_padding_size=0)
+    monkeypatch.setattr(wan, "get_forward_context", lambda: ctx)
     monkeypatch.setattr(CustomOp, "dispatch_forward", lambda self: self.forward_native)
     torch.manual_seed(42)
-    model = wan.WanTransformer3DModel(
+    return wan.WanTransformer3DModel(
         num_attention_heads=2,
         attention_head_dim=16,
         in_channels=4,
@@ -101,7 +97,16 @@ def test_ti2v_compact_projection_matches_dense(monkeypatch, frames, dtype, npu_p
         num_layers=2,
         layer_pp_world=1,
         rope_max_seq_len=16,
-    ).to(dtype)
+    )
+
+
+@pytest.mark.parametrize("frames", [1, 3])
+@pytest.mark.parametrize("dtype,npu_path", [(torch.float32, False), (torch.bfloat16, False), (torch.bfloat16, True)])
+@torch.no_grad()
+def test_ti2v_compact_projection_matches_dense(monkeypatch, frames, dtype, npu_path):
+    model = _make_ti2v_transformer(monkeypatch).to(dtype)
+    if npu_path:
+        monkeypatch.setattr(modulation, "_is_npu_bf16", lambda x: True)
     projected = []
     model.condition_embedder.time_proj.register_forward_hook(
         lambda module, inputs, output: projected.append(output.shape)
@@ -113,6 +118,29 @@ def test_ti2v_compact_projection_matches_dense(monkeypatch, frames, dtype, npu_p
     dense = model(latents, times, text, return_dict=False)[0]
     compact = model(latents, times, text, return_dict=False, ti2v_indexed_adaln=True)[0]
     assert projected == [(2, frames * 6, 6 * 32), (16 if npu_path else 2 * 2, 6 * 32)]
+    torch.testing.assert_close(compact, dense)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@torch.no_grad()
+def test_ti2v_single_token_sp_matches_dense_shard(monkeypatch, rank):
+    config = SimpleNamespace(sequence_parallel_size=2, mask_sp_padding=False)
+    model = _make_ti2v_transformer(monkeypatch, config)
+    monkeypatch.setattr(wan, "get_sequence_parallel_rank", lambda: rank)
+
+    def shard(tensor):
+        return torch.cat((tensor, torch.zeros_like(tensor)), dim=1).chunk(2, dim=1)[rank]
+
+    model._sp_shard_point.register_forward_hook(lambda module, args, out: shard(out))
+    latents = torch.randn(1, 4, 1, 2, 2)
+    times = torch.zeros(1, 1)
+    text = torch.randn(1, 5, 16)
+    with (
+        model.timestep_proj_prepare.register_forward_hook(lambda module, args, out: shard(out)),
+        model.output_scale_shift_prepare.register_forward_hook(lambda module, args, out: tuple(map(shard, out))),
+    ):
+        dense = model(latents, times, text, return_dict=False)[0]
+    compact = model(latents, times, text, return_dict=False, ti2v_indexed_adaln=True)[0]
     torch.testing.assert_close(compact, dense)
 
 
