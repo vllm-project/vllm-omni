@@ -283,8 +283,8 @@ def prepare_stage0_window(
         preserve_len = int(runtime_config.get("duplex_first_append_context_tokens", 0) or 0)
     except (TypeError, ValueError):
         return False
-    previous_tool_length = getattr(session, "_duplex_open_tool_length", 0)
-    session._duplex_open_tool_length = len(runtime_config.get("duplex_append_text_token_ids") or ())
+    previous_tool_lengths = getattr(session, "_duplex_open_tool_lengths", ())
+    session._duplex_open_tool_lengths = tuple(runtime_config.get("duplex_tool_frame_lengths", ()))
     if seq <= 1:
         return False
 
@@ -338,8 +338,8 @@ def prepare_stage0_window(
             "generated_token_ids": [int(token_id) for token_id in generated_ids if token_id not in special_ids],
         }
     )
-    if previous_tool_length:
-        units[-1]["tool_length"] = previous_tool_length
+    if previous_tool_lengths:
+        units[-1]["tool_lengths"] = previous_tool_lengths
     projected_len = base_len + len(update.prompt_token_ids)
     carried_units: list[dict[str, Any]] = []
     if carry is not None:
@@ -398,7 +398,7 @@ def prepare_stage0_window(
 
     archive = list(getattr(session, "_duplex_archived_tool_lengths", ()))
     old_length = sum(archive)
-    archive.extend(unit["tool_length"] for unit in units[:drop_count] if unit.get("tool_length"))
+    archive.extend(size for unit in units[:drop_count] for size in unit.get("tool_lengths", ()))
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import retained_tool_lengths
 
     session._duplex_archived_tool_lengths = retained_tool_lengths(archive)

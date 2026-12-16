@@ -149,7 +149,7 @@ class _UnrecoverableWindowError(RuntimeError):
 class _MiniCPMO45WindowUnit:
     embeds: list[Any] = field(default_factory=list)
     token_ids: list[int] = field(default_factory=list)
-    tool_ids: list[int] = field(default_factory=list)
+    tool_frames: list[list[int]] = field(default_factory=list)
 
 
 @dataclass
@@ -170,7 +170,7 @@ class _MiniCPMO45CarriedWindow:
     archived_tools: list[list[int]] = field(default_factory=list)
     #: Units whose embeds could not be packed; kept as they are.
     units: list[_MiniCPMO45WindowUnit] | None = None
-    tool_ids: list[list[int]] = field(default_factory=list)
+    tool_frames: list[list[list[int]]] = field(default_factory=list)
 
     @classmethod
     def pack(cls, units: list[_MiniCPMO45WindowUnit]) -> _MiniCPMO45CarriedWindow:
@@ -200,7 +200,7 @@ class _MiniCPMO45CarriedWindow:
             rows=[int(t.shape[0]) for t in tensors],
             unit_sizes=[len(unit.embeds) for unit in units],
             token_ids=[list(unit.token_ids) for unit in units],
-            tool_ids=[list(unit.tool_ids) for unit in units],
+            tool_frames=[list(unit.tool_frames) for unit in units],
             device=first.device,
         )
 
@@ -209,8 +209,8 @@ class _MiniCPMO45CarriedWindow:
             return list(self.units or ())
         parts = iter(self.embeds.to(self.device, non_blocking=True).split(self.rows))
         return [
-            _MiniCPMO45WindowUnit(embeds=[next(parts) for _ in range(size)], token_ids=ids, tool_ids=tools)
-            for size, ids, tools in zip(self.unit_sizes, self.token_ids, self.tool_ids, strict=True)
+            _MiniCPMO45WindowUnit(embeds=[next(parts) for _ in range(size)], token_ids=ids, tool_frames=tools)
+            for size, ids, tools in zip(self.unit_sizes, self.token_ids, self.tool_frames, strict=True)
         ]
 
 
@@ -421,13 +421,13 @@ class MiniCPMO45Stage0DuplexRuntime:
                                 "Invalid MiniCPM-o accepted span for %s: offset=%s rows=%s", request_id, lo, rows
                             )
                             continue
-                        from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import accepted_tool_span
+                        from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import accepted_tool_spans
 
-                        first, end = accepted_tool_span(len(ids), lengths, lo, lo + rows)
+                        spans = accepted_tool_spans(len(ids), lengths, lo, lo + rows)
                         last = _MiniCPMO45WindowUnit(
                             [tensor[lo : lo + rows], *(self._embed_token(t) for t in tail)],
                             [*ids[lo : lo + rows], *tail],
-                            tool_ids=ids[first:end],
+                            tool_frames=[ids[first:end] for first, end in spans],
                         )
                         units = [*closed, last]
                 elif not cut and state is None and self._handed_window_units.get(session_id, ("",))[0] == request_id:
@@ -804,6 +804,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         interruption_turn_closed: bool = False,
         stage0_window: dict[str, object] | None = None,
         text_token_ids: list[int] | None = None,
+        tool_frame_lengths: tuple[int, ...] = (),
         prepend_text_token_ids: list[int] | None = None,
     ) -> _PrefillSteps:
         """Build scheduler-owned Stage0 input embeddings for one input unit.
@@ -1049,7 +1050,11 @@ class MiniCPMO45Stage0DuplexRuntime:
             if state.pending_window_unit is not None:
                 state.pending_window_unit.embeds.append(text_embeds)
                 state.pending_window_unit.token_ids.extend(text_token_ids)
-                state.pending_window_unit.tool_ids.extend(text_token_ids)
+                from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import accepted_tool_spans
+
+                size = len(text_token_ids)
+                spans = accepted_tool_spans(size, tool_frame_lengths or (size,), 0, size)
+                state.pending_window_unit.tool_frames.extend(text_token_ids[a:z] for a, z in spans)
         # Match official streaming_prefill: a unit carries media and optional text.
         # The assistant turn opens once at session init; re-emitting its prefix per chunk
         # re-opened the turn each chunk -> degenerate repetition. tts_bos/listen/turn_eos are
@@ -1128,7 +1133,9 @@ class MiniCPMO45Stage0DuplexRuntime:
         embeds = list(pending.embeds)
         embeds.extend(self._embed_token(token_id) for token_id in generated)
         embeds.extend(self._embed_token(token_id) for token_id in closure_token_ids)
-        state.window_units.append(_MiniCPMO45WindowUnit(embeds=embeds, token_ids=token_ids, tool_ids=pending.tool_ids))
+        state.window_units.append(
+            _MiniCPMO45WindowUnit(embeds=embeds, token_ids=token_ids, tool_frames=pending.tool_frames)
+        )
         state.pending_window_unit = None
         state.pending_window_generated_tokens.clear()
 
@@ -1328,7 +1335,7 @@ class MiniCPMO45Stage0DuplexRuntime:
             placed[-1] = _MiniCPMO45WindowUnit(
                 [*last.embeds[:-2], self._embed_token(self.turn_eos_token_id), *last.embeds[-2:]],
                 [*last.token_ids[:-2], self.turn_eos_token_id, *last.token_ids[-2:]],
-                tool_ids=last.tool_ids,
+                tool_frames=last.tool_frames,
             )
         elif placed and not stage0_window.get("replay_cut"):
             self._end_carried_speech_with_listen(placed[-1])
@@ -1342,8 +1349,8 @@ class MiniCPMO45Stage0DuplexRuntime:
         if skipped and skipped + carried_units != len(carried):
             raise _UnrecoverableWindowError("Inconsistent carried unit count at admission")
         for dropped in [*carried[:skipped], *state.window_units[:drop_units]]:
-            if dropped.tool_ids:
-                state.archived_tools.append(dropped.tool_ids)
+            if dropped.tool_frames:
+                state.archived_tools.extend(dropped.tool_frames)
         from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import retained_tool_lengths
 
         lengths = retained_tool_lengths([len(frame) for frame in state.archived_tools])

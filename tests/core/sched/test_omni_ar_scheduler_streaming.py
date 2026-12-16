@@ -938,7 +938,7 @@ def test_stage0_window_preserves_tool_frame_length_across_rebuilds(mode):
 
     session = _make_request()
     session.num_prompt_tokens = 9
-    session._duplex_open_tool_length = 3
+    session._duplex_open_tool_lengths = (1, 2)
     for seq in (2, 3):
         update = _make_minicpm_window_update(seq=seq, mode=mode, context_max_units=0)
         assert prepare_stage0_window(session, update, segment_output_ids=[40])
@@ -946,7 +946,7 @@ def test_stage0_window_preserves_tool_frame_length_across_rebuilds(mode):
         previous = len(plan["previous_token_ids"])
         expected = 3 + 3 + 6 + (previous + 2 if previous else 0)
         assert plan["replacement_prompt_len"] == expected
-        assert session._duplex_archived_tool_lengths == [3]
+        assert session._duplex_archived_tool_lengths == [1, 2]
         session.num_prompt_tokens = expected
 
 

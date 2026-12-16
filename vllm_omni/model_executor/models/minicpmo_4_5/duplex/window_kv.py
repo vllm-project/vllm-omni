@@ -959,12 +959,12 @@ class MiniCPMO45SchedulerWindowPolicy:
             }
         )
         if backend_text:
-            from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import accepted_tool_span
+            from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import accepted_tool_spans
 
             lengths = tuple(cfg.get("duplex_tool_frame_lengths", ()))
-            first, end = accepted_tool_span(request.num_prompt_tokens - start, lengths, 0, rows)
-            if end > first:
-                units[-1]["tool_length"] = end - first
+            spans = accepted_tool_spans(request.num_prompt_tokens - start, lengths, 0, rows)
+            if spans:
+                units[-1]["tool_lengths"] = tuple(end - first for first, end in spans)
         request._minicpmo45_settled = {
             "seq": seq,
             "units": units,
@@ -1047,8 +1047,8 @@ class MiniCPMO45SchedulerWindowPolicy:
             unit = units.pop(0)
             skipped += 1
             carried -= unit["length"]
-            if unit.get("tool_length"):
-                archived_lengths = retained_tool_lengths([*archived_lengths, unit["tool_length"]])
+            if unit.get("tool_lengths"):
+                archived_lengths = retained_tool_lengths([*archived_lengths, *unit["tool_lengths"]])
             if mode == "context":
                 limit = max(0, int(config.get("context_previous_max_tokens", 500)))
                 previous = (previous + unit["generated_token_ids"])[-limit:] if limit else []

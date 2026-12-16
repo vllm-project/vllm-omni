@@ -1254,10 +1254,10 @@ def test_cancel_at_text_prefill_boundary(backend, forced):
     old.num_computed_tokens = old.num_prompt_tokens - 1
     policy.observe_progress(old)
     assert old._minicpmo45_settled["tail"] == [LISTEN, UNIT_END]
-    assert "tool_length" not in old._minicpmo45_settled["units"][-1]
+    assert "tool_lengths" not in old._minicpmo45_settled["units"][-1]
     old.num_computed_tokens += 1
     policy.observe_progress(old)
-    assert old._minicpmo45_settled["units"][-1].get("tool_length", 0) == (2 if backend else 0)
+    assert old._minicpmo45_settled["units"][-1].get("tool_lengths", ()) == ((2,) if backend else ())
     turn_open = backend or not forced
     cut = old._minicpmo45_settled
     assert cut["turn"].pending_speech_context
@@ -1564,7 +1564,7 @@ def test_eviction_after_interruption_preserves_tool_frame(close_before_text):
     helper.turn_eos_token_id = 77
     helper._embed_token = lambda token: torch.full((1, 4), float(token))
     unit = _unit_of([20, 21, 22, 23, 24])
-    unit.tool_ids = [21, 22]
+    unit.tool_frames = [[21, 22]]
     helper._replay_windows = {"new": _MiniCPMO45CarriedWindow.pack([unit])}
     state = _state()
     plan = {
@@ -1676,3 +1676,41 @@ def test_admission_eviction_replays_complete_result_from_cut(mode):
     restored = _state(pending_window_unit=_unit(60, 6))
     _, replay = helper._window_replacement_parts(restored, incoming["stage0_window"])
     assert replay == [1, 2, 3, 21, 22, *range(60, 66)]
+
+
+@pytest.mark.parametrize("mode", ["basic", "context"])
+def test_admission_bounds_batched_results_individually(mode):
+    sched = _scheduler()
+    policy = sched._window_policy
+    old = _new_request(_stage0_id("batch", 0))
+    cfg = _first_input(old, mode)["runtime_config"]
+    cfg[APPEND_TEXT_TOKEN_IDS_KEY] = [21, 22, 23]
+    cfg["duplex_tool_frame_lengths"] = [1, 2]
+    policy.prepare_admission(old, 4096)
+    _start(sched, old)
+    old._duplex_archived_tool_lengths = [1] * 7
+    old.num_computed_tokens = old.num_prompt_tokens
+    policy.observe_progress(old)
+    policy.before_finish(sched.requests, [old.request_id], aborted=True)
+    new = _new_request(_stage0_id("batch", 1))
+    first = _first_input(new, mode)
+    first["runtime_config"]["duplex_window_config"].update(
+        context_max_units=0, basic_window_high_tokens=19, basic_window_low_tokens=18
+    )
+    policy.prepare_admission(new, 4096)
+    assert new._duplex_archived_tool_lengths == [1] * 7 + [2]
+    assert new.num_prompt_tokens == 18 and first["open_input_start"] == 12
+    ops = policy.on_schedule(
+        {new.request_id: new}, SimpleNamespace(finished_req_ids={old.request_id}, scheduled_new_reqs=[])
+    )
+    helper = _worker()
+    helper._replay_windows = {}
+    helper._replay_sources = {}
+    source = _state(context_prefix_embeds=_unit(1, 3).embeds, context_prefix_token_ids=[1, 2, 3])
+    ids = [7, 8, 9, 21, 22, 23]
+    source.replay_inputs[1] = ([], 3, ids, torch.cat(_unit_of(ids).embeds), (1, 2), [[i] for i in range(10, 17)])
+    helper.apply_carry_ops(ops, lambda _: source, lambda _: None)
+    state = _state(pending_window_unit=_unit(40, 6))
+    _, rebuilt = helper._window_replacement_parts(state, first["stage0_window"])
+    assert state.archived_tools == [[i] for i in range(11, 17)] + [[21], [22, 23]]
+    assert rebuilt == [1, 2, 3, *range(11, 17), 21, 22, 23, *range(40, 46)]

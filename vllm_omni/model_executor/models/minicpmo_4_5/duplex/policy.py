@@ -81,17 +81,15 @@ def record_turn_sample(
         state.current_turn_ended = False
 
 
-def accepted_tool_span(total: int, lengths: tuple[int, ...], start: int, stop: int) -> tuple[int, int]:
+def accepted_tool_spans(total: int, lengths: tuple[int, ...], start: int, stop: int) -> list[tuple[int, int]]:
     """Intersect the accepted rows with whole backend frames at the end of a prefill."""
     cursor = total - sum(lengths)
-    first = end = 0
+    spans = []
     for size in lengths:
         if start <= cursor and cursor + size <= stop:
-            if not end:
-                first = cursor
-            end = cursor + size
+            spans.append((cursor, cursor + size))
         cursor += size
-    return first, end
+    return spans
 
 
 def retained_tool_lengths(lengths: list[int]) -> list[int]:
