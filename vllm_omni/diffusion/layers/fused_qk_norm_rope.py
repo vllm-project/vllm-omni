@@ -785,7 +785,14 @@ def _fused_cuda_supported(
         return False
     if interleaved:
         return fused_qk_norm_rope_available(q.device, q.dtype, head_dim, rotary_dim, interleaved=True)
-    if not (HAS_TRITON and current_platform.is_cuda() and q.dtype == torch.bfloat16):
+    # MACA uses the CUDA dispatch key. Keep its compiled path visible to Inductor.
+    if not (
+        HAS_TRITON
+        and q.dtype == torch.bfloat16
+        and (
+            current_platform.is_cuda() or (current_platform.device_name == "maca" and not torch.compiler.is_compiling())
+        )
+    ):
         return False
     # Half-split traffic keeps the pre-existing per-tensor kernel and its
     # exact MiniMax-H3 geometry contract (that kernel is untouched by the
@@ -811,6 +818,11 @@ def _fused_npu_supported(
         and head_dim == _FUSED_HEAD_DIM
         and rotary_dim == _FUSED_ROTARY_DIM
     )
+
+
+# The per-tensor and token-path kernels must agree bit for bit. AMDGPU contracts
+# their RoPE multiply-adds into different FMAs, so keep them unfused on ROCm.
+_TOKEN_PATH_FP_FUSION = not current_platform.is_rocm()
 
 
 def _launch_fused_rms_norm_rope(
@@ -843,6 +855,7 @@ def _launch_fused_rms_norm_rope(
         eps=eps,
         heads_per_program=_HEADS_PER_PROGRAM,
         num_warps=8,
+        enable_fp_fusion=_TOKEN_PATH_FP_FUSION,
     )
     return out
 
@@ -891,6 +904,7 @@ def _launch_token_qk_norm_rope(
         eps=eps,
         heads_per_program=_HEADS_PER_PROGRAM,
         num_warps=8,
+        enable_fp_fusion=_TOKEN_PATH_FP_FUSION,
     )
     return out_q, out_k
 

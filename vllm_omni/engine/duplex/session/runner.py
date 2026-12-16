@@ -30,7 +30,7 @@ from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field
 from fractions import Fraction
-from typing import TYPE_CHECKING, TypeVar, cast
+from typing import TYPE_CHECKING, Literal, TypeVar, cast
 
 import pybase64 as base64
 import torch
@@ -53,11 +53,13 @@ from vllm_omni.engine.duplex.commands import (
     CreateResponse,
     DeleteItem,
     DuplexCommand,
+    DuplexCommandError,
     GetSessionStats,
     Heartbeat,
     SignalTurn,
     TruncateItem,
     UpdateSession,
+    command_from_realtime,
 )
 from vllm_omni.engine.duplex.config import (
     FUNCTION_CALL_INTERRUPT_POLICY_KEY,
@@ -86,6 +88,7 @@ from vllm_omni.engine.duplex.events import (
     SessionExpired,
     SessionHeartbeatAck,
     SessionStats,
+    TurnEvent,
 )
 from vllm_omni.engine.duplex.plugin import (
     DuplexModelPlugin,
@@ -160,8 +163,32 @@ logger = init_logger(__name__)
 #: response continuations spawned by its output's handler before the
 #: acknowledgement goes out without them (``_on_stage_progress``).
 CONTINUATION_SETTLE_TIMEOUT_S = 1.0
+#: How long a client close waits for submitted audio to reach the action
+#: ledger before it seals, and how long when nothing has been recorded yet.
+GRACEFUL_CLOSE_FLUSH_TIMEOUT_S = 5.0
+GRACEFUL_CLOSE_FIRST_UNIT_TIMEOUT_S = 2.0
 
 _OffloadT = TypeVar("_OffloadT")
+
+
+def capture_flush_status(recorded: int, unclaimed: int, *, elapsed: float) -> Literal["wait", "ready", "incomplete"]:
+    """Whether a capture close may seal: ``wait``, ``ready`` or ``incomplete``.
+
+    ``recorded`` is the units in the open scope, ``unclaimed`` the submitted
+    input notes no unit has claimed and ``elapsed`` the seconds waited so far.
+    ``ready`` once nothing is outstanding, or at ``GRACEFUL_CLOSE_FLUSH_TIMEOUT_S``
+    with one note still open after something was recorded (a partial unit the
+    model never sampled). ``incomplete`` at ``GRACEFUL_CLOSE_FIRST_UNIT_TIMEOUT_S``
+    with nothing recorded, or at the flush timeout with more than that one note
+    missing.
+    """
+    if unclaimed <= 0:
+        return "ready"
+    if recorded == 0 and elapsed >= GRACEFUL_CLOSE_FIRST_UNIT_TIMEOUT_S:
+        return "incomplete"
+    if elapsed >= GRACEFUL_CLOSE_FLUSH_TIMEOUT_S:
+        return "ready" if recorded > 0 and unclaimed <= 1 else "incomplete"
+    return "wait"
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,6 +218,7 @@ class _DeferredSilenceContinuation:
     # increases every time a continuation stores the slot, so an older sleeper
     # cannot clear or replace one stored while it was waiting.
     defer_generation: int
+    playback_backpressured: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -361,6 +389,7 @@ class DuplexSessionRunner:
             schedule_silence_continuation=self._schedule_silence_continuation,
             silence_continuation_enabled=self._silence_continuation_enabled,
             abort_request=self._abort_request_background,
+            rearm_playback_deferred_silence=self._maybe_rearm_playback_deferred_silence,
         )
         self.control = SessionControl(
             self.ctx,
@@ -464,6 +493,23 @@ class DuplexSessionRunner:
                 capture_only=True,
             )
         )
+
+    def on_turn_controller_output(
+        self,
+        stage_id: int,
+        output: RequestOutput,
+        *,
+        request_id: str,
+    ) -> bool:
+        """Consume one decoupled control-plane sidecar output (never forwarded to data plane)."""
+        del stage_id
+        handler = getattr(self.plugin, "on_turn_controller_output", None)
+        if callable(handler):
+            try:
+                handler(self.model_state, output, request_id=request_id)
+            except TypeError:
+                handler(self.model_state, output)
+        return True
 
     def on_stage_output(
         self,
@@ -598,6 +644,17 @@ class DuplexSessionRunner:
                 self._resident_tts_drained_at_turn = (
                     None if context.model_turn_id is None else context.model_turn_id + 1
                 )
+                if not self.run.closing and self.session.state != DuplexSessionState.CLOSED:
+                    self._mailbox.put_nowait(
+                        _Internal(
+                            "stage0_unit_forwarded",
+                            {
+                                "epoch": context.identity.fence.epoch,
+                                "model_turn_id": context.model_turn_id,
+                                "ledger_generation": self.run.submitted_unit_ledger_generation,
+                            },
+                        )
+                    )
 
     # ------------------------------------------------------------------ #
     # Input clock (``extra_body.clock == "input"``)                       #
@@ -919,8 +976,36 @@ class DuplexSessionRunner:
 
     @property
     def closing(self) -> bool:
-        """Whether an irreversible close has begun (commands and control ops are refused)."""
-        return self.run.closing or self.session.state != DuplexSessionState.OPEN
+        """Whether new commands are refused: a capture drain or an irreversible close has begun."""
+        return self.run.draining or self.run.closing or self.session.state != DuplexSessionState.OPEN
+
+    async def flush_capture_before_close(self) -> None:
+        """Let submitted audio reach the action ledger before the close seals it.
+
+        New commands are refused meanwhile (``closing``); ``run.closing`` stays
+        false so the mailbox still ingests the stage outputs in flight. Returns
+        at once without a ledger or with capture off, and stops waiting once
+        another path has begun the close.
+        """
+        session = self.session
+        if session.actions is None or not session.config.action_capture:
+            return
+        self.run.draining = True
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        while not self.run.closing:
+            recorded, unclaimed = session.actions.capture_account(session.epoch)
+            status = capture_flush_status(recorded, unclaimed, elapsed=loop.time() - started)
+            if status != "wait":
+                if status == "incomplete":
+                    logger.error(
+                        "action_capture_incomplete session=%s: %d unit(s) recorded, %d submitted unit(s) unrecorded",
+                        session.session_id,
+                        recorded,
+                        unclaimed,
+                    )
+                return
+            await asyncio.sleep(0.01)
 
     async def close(self, reason: str, *, emit_closed: bool = True) -> None:
         """Graceful close: cancel work, release the data plane, emit ``session.closed``.
@@ -945,6 +1030,10 @@ class DuplexSessionRunner:
         await self._cancel_active_response(self.tasks.active_response_task, reason=reason, notify=False)
         self.tasks.active_response_task = None
         self._cleanup_duplex_session_state()
+        tc_req_id = getattr(self.model_state, "turn_controller_request_id", None)
+        if isinstance(tc_req_id, str) and tc_req_id:
+            await self.stage_port.close_turn_controller(tc_req_id, abort=True)
+            setattr(self.model_state, "turn_controller_request_id", None)
         if not self.run.closed_emitted and not self.run.closed_deferred:
             self.run.close_reason = self.run.close_reason or reason
             if emit_closed:
@@ -1023,7 +1112,10 @@ class DuplexSessionRunner:
                 if isinstance(item, AppendAudio | AppendText):
                     self._pending_input_appends -= 1
                     if self._pending_input_appends == 0 and self._deferred_silence is not None:
-                        self.spawn(self._rearm_deferred_silence(), name="duplex-continue")
+                        if self._deferred_silence.playback_backpressured:
+                            self._maybe_rearm_playback_deferred_silence()
+                        else:
+                            self.spawn(self._rearm_deferred_silence(), name="duplex-continue")
 
     def _report_handler_failure(self, item: object, exc: Exception) -> None:
         """Log a command handler's exception and answer the command with an ``internal_error`` carrying its id."""
@@ -1108,7 +1200,7 @@ class DuplexSessionRunner:
             if self._input_clock is not None and item.wire_type in ACKNOWLEDGED_INPUTS
             else None
         )
-        if self.run.closing or session.state == DuplexSessionState.CLOSED:
+        if self.closing:
             # A clocked input's acknowledgement went out with the teardown.
             self._release_admission(item)
             return
@@ -1198,6 +1290,18 @@ class DuplexSessionRunner:
             if isinstance(stage_metrics, Mapping):
                 self.session.stash_stage_metrics(stage_metrics)
             return
+        if item.kind == "stage0_unit_forwarded":
+            epoch = item.payload.get("epoch")
+            model_turn_id = item.payload.get("model_turn_id")
+            ledger_generation = item.payload.get("ledger_generation")
+            if isinstance(epoch, int) and epoch == self.session.epoch:
+                self.model.record_unit_stage0_forwarded(
+                    epoch=epoch,
+                    model_turn_id=model_turn_id if isinstance(model_turn_id, int) else None,
+                    ledger_generation=ledger_generation if isinstance(ledger_generation, int) else None,
+                )
+                self._maybe_rearm_playback_deferred_silence()
+            return
         if item.kind == "promote_deferred_overlap":
             if self.run.closing or self.session.state != DuplexSessionState.OPEN:
                 return
@@ -1281,10 +1385,13 @@ class DuplexSessionRunner:
             )
             self._emit_events(events)
             self._settle_playback_committed_answer(events)
+            self.model.prune_submitted_unit_ledger()
+            self._maybe_rearm_playback_deferred_silence()
         elif event_type in _CANCEL_EVENTS:
             await self._on_cancel(payload)
         elif event_type == "turn.signal":
             await self.control.on_turn_signal(payload)
+            self._maybe_rearm_playback_deferred_silence()
         else:
             self._emit_error("unknown_event", f"Unknown duplex event: {event_type}")
 
@@ -1295,6 +1402,16 @@ class DuplexSessionRunner:
     async def _on_command(self, command: DuplexCommand) -> None:
         session = self.session
         projector = self._require_projector()
+        playback_signal = isinstance(command, SignalTurn) and command.event == "playback_ack"
+        if isinstance(command, SignalTurn) and command.event in {"conversation.item.truncate", "playback_ack"}:
+            signal_payload = (
+                {**(command.signal_payload or {}), "type": "playback.ack"} if playback_signal else command.payload()
+            )
+            try:
+                command = command_from_realtime({**signal_payload, "event_id": command.event_id})
+            except DuplexCommandError as exc:
+                self._emit_error(exc.code, str(exc), event_id=exc.event_id)
+                return
         if isinstance(command, AppendAudio):
             # The manager charged the wire size (audio + video) at admission.
             # Keep it charged across decoding/VAD and release it once: at the
@@ -1383,8 +1500,10 @@ class DuplexSessionRunner:
                 await self._on_cancel(normalized)
             else:
                 await self.control.on_turn_signal(payload)
+                self._maybe_rearm_playback_deferred_silence()
         elif isinstance(command, UpdateSession):
             await self.control.on_session_update(dict(command.patch), realtime_event_id=command.event_id)
+            self._maybe_rearm_playback_deferred_silence()
         elif isinstance(command, AckPlayback):
             events = playback_ledger.apply_playback_ack(
                 self.session,
@@ -1392,7 +1511,11 @@ class DuplexSessionRunner:
                 require_audio_complete=self.ctx.history_calibration is not None,
             )
             self._emit_events(events)
+            if playback_signal and any(isinstance(event, PlaybackAcknowledged) for event in events):
+                self._emit_events([TurnEvent(event="playback_ack", turn_state=session.turn_state.value)])
             self._settle_playback_committed_answer(events)
+            self.model.prune_submitted_unit_ledger()
+            self._maybe_rearm_playback_deferred_silence()
             # A camera commit can arrive after response.done while its audio
             # is still playing. In that case the final ACK, not another model
             # terminal event, releases the next observation.
@@ -1458,12 +1581,15 @@ class DuplexSessionRunner:
                 self.ctx.history_calibration.request_ready()
 
     async def _on_close_command(self, reason: str) -> None:
-        # A close requested through the ordered command stream (the client's
-        # ``session.close``) tears the runner down here; the manager then
-        # aborts the stage requests, frees the admission slot and emits
-        # ``session.closed`` exactly like a close through the control RPC.
-        # Mark the session closing before the first await so a concurrent
-        # resume / touch / command is refused instead of racing the teardown.
+        """End the session like the control RPC does, refusing what follows the command first.
+
+        With capture on, the manager drains the ledger before sealing, which the
+        worker cannot await.
+        """
+        if self.session.actions is not None and self.session.config.action_capture:
+            self.run.draining = True
+            self.manager.close_from_runner(self, reason)
+            return
         self._begin_close(reason)
         await self.close(reason, emit_closed=False)
         self.manager.close_from_runner(self, reason)
@@ -1510,6 +1636,7 @@ class DuplexSessionRunner:
             clear_input_buffer(projector)
         self._emit_events([InputCleared()])
         self._release_dropped_deferred_turn("input_cleared")
+        self._maybe_rearm_playback_deferred_silence()
 
     # ------------------------------------------------------------------ #
     # Emission (delegated to SessionEmitter)                             #
@@ -1893,7 +2020,7 @@ class DuplexSessionRunner:
         return True
 
     def _drop_frame_on_fast_path(self) -> bool:
-        """Consume one client append without submitting it while the model decodes a tool call.
+        """Consume one client append without submitting it while the model is on the fast path.
 
         A fast-path append already supplies the model's next 80 ms frame, so a
         real frame would queue a second unit for the same step. It is never
@@ -1998,9 +2125,13 @@ class DuplexSessionRunner:
             event["audio"] = audio
             event["format"] = fmt
             event["sample_rate_hz"] = sample_rate_hz
+            if self.plugin.input_audio_channels > 1:
+                event["channels"] = self.plugin.input_audio_channels
             if clock is not None and ack is not None and isinstance(sample_rate_hz, int | float):
                 clock.note_input_audio(
-                    ack, samples=helpers.pcm_sample_count(audio, fmt), sample_rate_hz=int(sample_rate_hz)
+                    ack,
+                    samples=helpers.pcm_sample_count(audio, fmt),
+                    sample_rate_hz=int(sample_rate_hz) * self.plugin.input_audio_channels,
                 )
             try:
                 detected = await self.control.run_turn_detection(event)
@@ -2068,7 +2199,7 @@ class DuplexSessionRunner:
                     clock.note_input_handled(
                         ack,
                         samples=helpers.pcm_sample_count(segment_audio, segment.get("format")),
-                        sample_rate_hz=int(segment_rate),
+                        sample_rate_hz=int(segment_rate) * self.plugin.input_audio_channels,
                     )
 
     async def _append_detected_audio(
@@ -2112,11 +2243,40 @@ class DuplexSessionRunner:
             payload["audio"] = audio
             payload["format"] = fmt
             payload["sample_rate_hz"] = sample_rate_hz
+            payload["channels"] = self.plugin.input_audio_channels
         if video_frames:
             payload["video_frames"] = video_frames
         payload["is_speech"] = (
             False if video_only else overlap_policy.input_looks_like_speech(self.session, event, payload)
         )
+        # Decoupled control-plane sidecar (e.g. Fish ATD): feed live reverse
+        # assistant_playing feedback and annotate turn_controller_event before
+        # overlap_policy.decide() runs.
+        step_cp = getattr(self.plugin, "step_control_plane_audio", None)
+        if not video_only and callable(step_cp):
+            cp_playing = helpers.response_in_progress(self.session, self.tasks)
+            cp_event = await step_cp(
+                self.model_state,
+                self.stage_port,
+                event,
+                assistant_playing=cp_playing,
+                session=self.session,
+            )
+            if isinstance(cp_event, Mapping):
+                event = {**event, **cp_event}
+                if "turn_controller_event" in cp_event:
+                    payload["turn_controller_event"] = cp_event["turn_controller_event"]
+                cp_payload = cp_event.get("control_plane_payload")
+                if isinstance(cp_payload, Mapping):
+                    payload.update(cp_payload)
+                promoted_events = cp_event.get("promoted_model_events")
+                if isinstance(promoted_events, list) and promoted_events:
+                    for promoted_ev in promoted_events:
+                        if isinstance(promoted_ev, dict):
+                            await self.model._send_one_model_output_event(
+                                promoted_ev,
+                                expected_epoch=self.session.epoch,
+                            )
         auto_responds = self._session_auto_responds()
         defer_append = False
         buffer_overlap_audio = True
@@ -2126,8 +2286,13 @@ class DuplexSessionRunner:
             or (
                 session.capabilities.supports_barge_in
                 and (
-                    session.config.overlap_policy == DuplexOverlapPolicy.BARGE_IN_ON_SPEECH.value
+                    session.config.overlap_policy
+                    in (
+                        DuplexOverlapPolicy.BARGE_IN_ON_SPEECH.value,
+                        DuplexOverlapPolicy.TURN_CONTROLLER.value,
+                    )
                     or overlap_policy.event_requests_barge_in(event)
+                    or bool(event.get("turn_controller_event") or payload.get("turn_controller_event"))
                 )
             )
         )
@@ -2136,6 +2301,11 @@ class DuplexSessionRunner:
             self._emit_events([helpers.overlap_decision_event(self.session, decision)])
             action = decision.get("action")
             if action == "drop":
+                duration_ms = overlap_policy.input_audio_duration_ms(event, payload)
+                self._emit_events(discard_pending_input_audio(projector, duration_ms))
+                await self._maybe_commit_vad_turn(vad_result)
+                return
+            if action == "continue_output":
                 duration_ms = overlap_policy.input_audio_duration_ms(event, payload)
                 self._emit_events(discard_pending_input_audio(projector, duration_ms))
                 await self._maybe_commit_vad_turn(vad_result)
@@ -2515,7 +2685,10 @@ class DuplexSessionRunner:
             byte_count = model_state.committed_audio_reserved_bytes
         else:
             byte_count = helpers.audio_payload_size_bytes(retained_committed_payload or payload)
-        return Fraction(byte_count // helpers.pcm_bytes_per_sample(payload.get("format")) * 1_000_000, int(sample_rate))
+        return Fraction(
+            byte_count // helpers.pcm_bytes_per_sample(payload.get("format")) * 1_000_000,
+            int(sample_rate) * self.plugin.input_audio_channels,
+        )
 
     def _fail_session_from_append(self, reason: str) -> None:
         """An append task died: mark the session closing now, close it out next."""
@@ -2564,7 +2737,8 @@ class DuplexSessionRunner:
         if deferred is None:
             return
         if (
-            deferred.expected_epoch == expected_epoch
+            not deferred.playback_backpressured
+            and deferred.expected_epoch == expected_epoch
             and deferred.expected_response_id == expected_response_id
             and deferred.expected_model_turn_id == expected_model_turn_id
             and deferred.append_tail is append_tail
@@ -2607,12 +2781,41 @@ class DuplexSessionRunner:
             defer_generation=self._silence_defer_generation,
         )
 
+    def _active_deferred_silence(self) -> _DeferredSilenceContinuation | None:
+        deferred = self._deferred_silence
+        if deferred is None or not deferred.playback_backpressured:
+            return deferred
+        session = self.session
+        stale_owner = (
+            session.active_response_id != deferred.expected_response_id
+            if deferred.expected_response_id is not None
+            else (
+                session.active_response_id is not None
+                or (deferred.expected_model_turn_id is not None and session.turn_id != deferred.expected_model_turn_id)
+            )
+        )
+        if (
+            not self._silence_continuation_enabled()
+            or self.run.closing
+            or session.state != DuplexSessionState.OPEN
+            or self.run.interruption_pending
+            or session.active_request_id is None
+            or (deferred.expected_epoch is not None and session.epoch != deferred.expected_epoch)
+            or stale_owner
+        ):
+            self._deferred_silence = None
+            return None
+        return deferred
+
     async def _rearm_deferred_silence(self) -> None:
         """Replay one blocked continuation after an append submitted nothing."""
-        deferred = self._deferred_silence
+        deferred = self._active_deferred_silence()
         if deferred is None or self.run.closing:
             return
-        if self._pending_input_appends > 0:
+        if deferred.playback_backpressured:
+            if self._real_input_waiting() or self.model.silence_continuation_playback_backpressured():
+                return
+        elif self._pending_input_appends > 0:
             # The final queued append will rearm us. It may leave only partial
             # PCM, which no longer blocks a text-opened response.
             return
@@ -2630,6 +2833,14 @@ class DuplexSessionRunner:
             expected_model_turn_id=deferred.expected_model_turn_id,
             expected_response_id=deferred.expected_response_id,
         )
+
+    def _maybe_rearm_playback_deferred_silence(self) -> None:
+        deferred = self._active_deferred_silence()
+        if deferred is None or not deferred.playback_backpressured:
+            return
+        if self._real_input_waiting() or self.model.silence_continuation_playback_backpressured():
+            return
+        self.spawn(self._rearm_deferred_silence(), name="duplex-continue")
 
     async def _input_clock_wait_for_append(self, clock: InputClock, append: asyncio.Task[bool]) -> bool:
         """Wait for ``append`` from a command, but not for a submission the input clock has timed out.
@@ -2701,7 +2912,24 @@ class DuplexSessionRunner:
             pending_silence = model_state.pending_silence_task
             if pending_silence is not None and not pending_silence.done():
                 return False
+
+        def defer_if_playback_backpressured() -> bool:
+            if fast_path or not self.model.silence_continuation_playback_backpressured():
+                return False
+            self._silence_defer_generation += 1
+            self._deferred_silence = _DeferredSilenceContinuation(
+                expected_epoch=expected_epoch,
+                expected_response_id=response_id,
+                expected_model_turn_id=expected_model_turn_id,
+                append_tail=None,
+                defer_generation=self._silence_defer_generation,
+                playback_backpressured=True,
+            )
+            return True
+
         append_tail = self.tasks.append_tail
+        if defer_if_playback_backpressured():
+            return False
         if not fast_path and (append_tail is None or append_tail.done()) and self._real_input_waiting():
             self._defer_silence_continuation(
                 expected_epoch=expected_epoch,
@@ -2762,6 +2990,8 @@ class DuplexSessionRunner:
                     append_tail=append_tail,
                 )
             return False
+        if defer_if_playback_backpressured():
+            return False
 
         def _still_valid() -> bool:
             if fast_path and (not self.run.fast_path_active or session.config_generation != config_generation):
@@ -2771,6 +3001,8 @@ class DuplexSessionRunner:
                 # while this unit waited behind the append in flight.
                 return False
             if not fast_path:
+                if defer_if_playback_backpressured():
+                    return False
                 # The anchor changed (a real append was accepted) after this
                 # continuation was planned; the unit is outdated. A fast-path
                 # unit owns the frame, so its own append is the only claimant.
@@ -3060,7 +3292,7 @@ class DuplexSessionRunner:
             # A clear only observes inputs preceding it in the session mailbox.
             or self._real_input_waiting(include_queued=False)
             or self.model_state.committed_audio_payload is not None
-            or self._deferred_silence is not None
+            or self._active_deferred_silence() is not None
             or any(t.get_name() == "duplex-continue" and not t.done() for t in self._background_tasks)
         ):
             return False
@@ -3088,11 +3320,21 @@ class DuplexSessionRunner:
             and (payload := self.plugin.interruption_payload()) is not None
         ):
             return False
-        if reason == "output_audio_buffer_clear" and self._resident_output_drained():
+        playback_snapshot = self.model.capture_interruption_playback_snapshot()
+        if (
+            reason == "output_audio_buffer_clear"
+            and self._resident_output_drained()
+            and (
+                session.playback_rollback_cutoff_ms is None
+                or playback_snapshot is None
+                or self.model.resolve_interruption_rollback_seq(playback_snapshot) is None
+            )
+        ):
             # The resident request outlives playback. Clearing a drained
             # reply only owes the client its acknowledgement.
             self._emit_events([OutputAudioCleared(response_id=session.last_response_id)])
             return True
+        active_req_id = self.run.stream_request_id or session.active_request_id
         self.run.pending_interruptions += 1
         self.model_state.clear_continuation()
         self._deferred_silence = None
@@ -3100,14 +3342,43 @@ class DuplexSessionRunner:
         cancelled = await self._cancel_active_response(
             self.tasks.active_response_task, reason=reason, preserve_request=True
         )
+        # Abort any turn-scoped downstream stages (e.g. Talker / DAC) declared by
+        # the plugin so late audio from the cancelled turn cannot stream under a
+        # newly minted response ID after the resident Stage 0 barrier completes.
+        declare_draining = getattr(self.plugin, "draining_stage_ids", None)
+        abort_downstream = getattr(self.stage_port, "abort_downstream_stages", None)
+        if active_req_id and callable(declare_draining) and callable(abort_downstream):
+            stage_count = int(getattr(self.stage_port, "stage_count", 0) or 0)
+            draining = declare_draining(stage_count=stage_count)
+            if draining:
+                try:
+                    await abort_downstream(active_req_id, from_stage_id=min(draining))
+                except Exception:
+                    # No barrier will complete this interruption. Retire the
+                    # resident stream through the existing epoch-fenced path.
+                    self._mailbox.put_nowait(_Internal("interruption_submit_failed", {"epoch": session.epoch}))
+                    raise
         if not cancelled and reason == "output_audio_buffer_clear":
             # Input can still be in flight after the failed response released its binding.
             self._emit_events([OutputAudioCleared(response_id=session.last_response_id)])
+        control_payload = dict(payload)
+
+        def _resolve_rollback_before_control() -> bool:
+            if playback_snapshot is not None and session.epoch == playback_snapshot.epoch:
+                rollback_after_seq = self.model.resolve_interruption_rollback_seq(playback_snapshot)
+                if rollback_after_seq is not None:
+                    control_payload["rollback_after_seq"] = rollback_after_seq
+            return True
+
         # Already accepted units finish before this control, and subsequent
         # client input follows it. Cancelling their submit tasks would
         # compensate by aborting the resident KV.
         epoch = session.epoch
-        task = await self._start_append(payload, final=False)
+        task = await self._start_append(
+            control_payload,
+            final=False,
+            before_append=_resolve_rollback_before_control,
+        )
 
         def settle_control(done: asyncio.Task[bool]) -> None:
             if done.cancelled() or done.exception() is not None or not done.result():
@@ -3125,6 +3396,8 @@ class DuplexSessionRunner:
         preserve_request: bool = False,
     ) -> bool:
         session = self.session
+        if self._deferred_silence is not None and self._deferred_silence.playback_backpressured:
+            self._deferred_silence = None
         has_running_task = active_task is not None and not active_task.done()
         old_request_id = session.active_request_id
         draining_ids = [
@@ -3224,6 +3497,8 @@ class DuplexSessionRunner:
         older_abort_ids = [request_id for request_id in abort_ids if request_id not in cancelled_ids]
         if older_abort_ids:
             session.release_resources_for_request_ids(older_abort_ids)
+        if self.run.closing and session.actions is not None and session.actions.has_open_scope:
+            session.actions.seal_for_close()
         new_epoch, old_playback, retired = self._advance_epoch()
         self.manager.invalidate_output(session.session_id, old_response_id, through_epoch=old_epoch)
         for response_id, _, _ in draining_cancels:

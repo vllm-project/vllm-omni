@@ -6,10 +6,37 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
+
+from .kernels.gemm import expand_w4a8_weight, int8_weight_linear, w4a8_linear
+from .utils import ascend_fast_mode, is_gpu_tensor
+
+if TYPE_CHECKING:
+    from .kernels.moe_gemm import ExpertRouting
+
+
+def move_adaln_to_device(device: torch.device, timestep_embed: nn.Module, blocks: Iterable[nn.Module]) -> None:
+    """Stage the modulation weights before computing their short timestep tables."""
+    timestep_embed.to(device, non_blocking=True)
+    for block in blocks:
+        for name in ("x_adamod", "a_adamod", "c_adamod", "adaln_modulation"):
+            modulation = getattr(block, name, None)
+            if modulation is not None:
+                modulation.to(device, non_blocking=True)
+
+
+def vidu_attention(query: Tensor, key: Tensor, value: Tensor) -> Tensor:
+    """Unmasked, noncausal attention on [batch, head, token, channel] tensors."""
+    if query.device.type == "npu":
+        from vllm_omni.platforms.npu.models import vidu_s3
+
+        return vidu_s3.fused_attention_bnsd(query, key, value, fast=ascend_fast_mode(query.device))
+    return F.scaled_dot_product_attention(query, key, value)
 
 
 class ViduS3BackboneBlock(nn.Module):
@@ -109,8 +136,48 @@ class GatedMLP(nn.Module):
                 )
 
     def forward(self, x: Tensor) -> Tensor:
-        gate, up = self.linear_fc1(x).chunk(2, dim=-1)
-        hidden = (F.silu(gate.float()) * up.float()).to(x.dtype)
+        projected = self.linear_fc1(x)
+        if (
+            self.tp_group is None
+            and isinstance(self.linear_fc2, Int8Linear)
+            and self.linear_fc2._fp8_weight_t is not None
+            and projected.device.type == "cuda"
+        ):
+            return self.linear_fc2(projected, swiglu=True)
+        if ascend_fast_mode(projected.device):
+            from vllm_omni.platforms.npu.models.vidu_s3 import fused_swiglu
+
+            hidden = fused_swiglu(projected).to(x.dtype)
+        elif (
+            isinstance(self.linear_fc2, Int8Linear)
+            and self.linear_fc2.bias is None
+            and self.linear_fc2._native_weight_scale is None
+            and self.linear_fc2._fp8_weight_t is None
+            and is_gpu_tensor(projected)
+        ):
+            from .kernels.gemm import swiglu_int8_linear
+
+            result = swiglu_int8_linear(
+                projected,
+                self.linear_fc2.weight,
+                self.linear_fc2.weight_scale,
+                output_dtype=x.dtype,
+                cast_intermediate=True,
+                use_sm90=self.linear_fc2._use_sm90_int8,
+                autotune=self.linear_fc2.autotune_int8,
+            )
+            if self.tp_group is not None:
+                import torch.distributed as dist
+
+                dist.all_reduce(result, group=self.tp_group)
+            return result
+        elif is_gpu_tensor(projected):
+            from .kernels.fused import swiglu
+
+            hidden = swiglu(projected)
+        else:
+            gate, up = projected.chunk(2, dim=-1)
+            hidden = (F.silu(gate.float()) * up.float()).to(x.dtype)
         if self.tp_group is None:
             return self.linear_fc2(hidden)
         if isinstance(self.linear_fc2, Int8Linear):
@@ -171,11 +238,62 @@ class Int8Linear(nn.Module):
             torch.empty(out_features, in_features // group_size, dtype=torch.float32),
         )
         self.bias = nn.Parameter(torch.empty(out_features, dtype=dtype)) if bias else None
+        self.group_size = group_size
+        self.register_buffer("_native_weight_scale", None, persistent=False)
+        self.register_buffer("_fp8_weight_t", None, persistent=False)
+        self.register_buffer("_fp8_weight_scale_t", None, persistent=False)
+        self._use_sm90_int8 = False
+        self.autotune_int8 = False
 
-    def forward(self, x: Tensor) -> Tensor:
+    def enable_sm90_int8(self) -> None:
+        """Enable the preloaded SM90 TMA+WGMMA INT8 GEMM path for this layer."""
+        if self._fp8_weight_t is None:
+            self._use_sm90_int8 = True
+
+    @torch.no_grad()
+    def enable_fp8_linear(self) -> None:
+        """Convert groupwise INT8 weights to per-channel FP8 (e4m3fn) for W8A8 FP8 matmul."""
+        if self._fp8_weight_t is not None or self.weight is None or self.weight_scale is None:
+            return
+        n, k = self.weight.shape
+        groups = self.weight_scale.shape[1]
+        gs = k // groups
+        w_fp32 = (self.weight.float().view(n, groups, gs) * self.weight_scale.unsqueeze(-1)).view(n, k)
+        w_scale = (w_fp32.abs().amax(dim=1, keepdim=True).clamp(min=1e-12) / 448.0).contiguous()
+        w_fp8 = (w_fp32 / w_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        self._fp8_weight_t = w_fp8.t()
+        self._fp8_weight_scale_t = w_scale.t().contiguous()
+        self.weight = None
+        self.weight_scale = None
+        self._use_sm90_int8 = False
+
+    def forward(self, x: Tensor, *, swiglu: bool = False) -> Tensor:
+        if self._fp8_weight_t is not None:
+            from .kernels.gemm import fp8_linear
+
+            out = fp8_linear(x, self._fp8_weight_t, self._fp8_weight_scale_t, swiglu=swiglu)
+            return out if self.bias is None else out + self.bias
+        if swiglu:
+            raise ValueError("swiglu=True on Int8Linear requires enable_fp8_linear()")
         from .kernels.gemm import int8_linear
 
-        out = int8_linear(x, self.weight, self.weight_scale)
+        if (
+            ascend_fast_mode(x.device)
+            and x.dtype in (torch.bfloat16, torch.float32)
+            and x.numel()
+            and self.group_size in (64, 128)
+            and self.weight.shape[0] % 32 == 0
+        ):
+            from vllm_omni.platforms.npu.models.vidu_s3 import native_int8_linear
+
+            if self._native_weight_scale is None:
+                # Keep the logical checkpoint shape while storing [K, N] contiguously.
+                self.weight = self.weight.T.contiguous().T
+                self._native_weight_scale = self.weight_scale.T.contiguous().bfloat16()
+            out = native_int8_linear(x, self.weight.T, self._native_weight_scale, self.group_size)
+        else:
+            weight = self.weight if self._native_weight_scale is None else self.weight.contiguous()
+            out = int8_linear(x, weight, self.weight_scale, use_sm90=self._use_sm90_int8, autotune=self.autotune_int8)
         return out if self.bias is None else out + self.bias
 
 
@@ -205,12 +323,28 @@ class W4A8Linear(nn.Module):
         self.register_buffer("inv_smooth", torch.empty(padded, dtype=torch.float32))
         self.bias = nn.Parameter(torch.empty(out_features, dtype=dtype)) if bias else None
 
-    def forward(self, x: Tensor) -> Tensor:
-        from .kernels.gemm import w4a8_linear
+    def use_int8_weight(self) -> None:
+        """Hold the weight expanded to INT8 for a cuBLAS product: same bits, twice the bytes."""
+        self.weight = expand_w4a8_weight(self.weight, self.group_scale)
+        self.group_scale = None
 
+    def forward(self, x: Tensor) -> Tensor:
         if x.shape[-1] != self.in_features:
             raise ValueError(f"Expected {self.in_features} input channels, got {x.shape[-1]}")
-        out = w4a8_linear(x, self.weight, self.group_scale, self.channel_scale, self.inv_smooth)
+        if self.weight.dtype == torch.int8:
+            out = int8_weight_linear(x, self.weight, self.channel_scale, self.inv_smooth)
+        elif self.weight.dtype == torch.int32:
+            from vllm_omni.platforms.npu.models.vidu_s3 import native_g16_linear
+
+            out_channels = self.group_scale.shape[-2]
+            flat = x.reshape(-1, self.in_features)
+            out = (
+                native_g16_linear(flat, self.weight, self.group_scale, self.channel_scale, self.inv_smooth)
+                if flat.shape[0]
+                else x.new_empty((0, out_channels))
+            ).reshape(*x.shape[:-1], out_channels)
+        else:
+            out = w4a8_linear(x, self.weight, self.group_scale, self.channel_scale, self.inv_smooth)
         return out if self.bias is None else out + self.bias
 
 
@@ -231,11 +365,48 @@ class GroupedW4A8Linear(nn.Module):
         self.register_buffer("channel_scale", torch.empty(num_experts, out_features, dtype=torch.float32))
         self.register_buffer("inv_smooth", torch.empty(num_experts, padded, dtype=torch.float32))
 
-    def forward(self, x: Tensor, routing, *, gather: bool = False) -> Tensor:
-        from .kernels.moe_gemm import grouped_w4a8_linear
+    def use_int8_weight(self, experts_per_slice: int = 16) -> None:
+        """Hold the expert weights expanded to INT8: same bits, about twice the bytes, no decoding per product.
+
+        The expansion goes through INT32 temporaries, so it runs a few experts
+        at a time to keep the transient memory small.
+        """
+        experts, out_features, half = self.weight.shape
+        expanded = torch.empty((experts, out_features, 2 * half), device=self.weight.device, dtype=torch.int8)
+        for start in range(0, experts, experts_per_slice):
+            stop = min(start + experts_per_slice, experts)
+            weight = self.weight[start:stop].reshape(-1, half)
+            group_scale = self.group_scale[start:stop].reshape(weight.shape[0], -1)
+            expanded[start:stop] = expand_w4a8_weight(weight, group_scale).view(stop - start, out_features, -1)
+        self.weight = expanded
+        self.group_scale = None
+
+    def forward(self, x: Tensor, routing: ExpertRouting, *, gather: bool = False) -> Tensor:
+        from .kernels.moe_gemm import grouped_int8_weight_linear, grouped_w4a8_linear
 
         if x.shape[-1] != self.in_features:
             raise ValueError(f"Expected {self.in_features} input channels, got {x.shape[-1]}")
+        if self.weight.dtype == torch.int8:
+            return grouped_int8_weight_linear(
+                x,
+                self.weight,
+                self.channel_scale,
+                self.inv_smooth,
+                routing,
+                gather=gather,
+            )
+        if self.weight.dtype == torch.int32:
+            from vllm_omni.platforms.npu.models.vidu_s3 import native_g16_moe
+
+            return native_g16_moe(
+                x,
+                self.weight,
+                self.group_scale,
+                self.channel_scale,
+                self.inv_smooth,
+                routing,
+                gather=gather,
+            )
         return grouped_w4a8_linear(
             x,
             self.weight,

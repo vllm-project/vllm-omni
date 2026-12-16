@@ -12,7 +12,7 @@ import os
 
 import pytest
 
-from vllm_omni.distributed.kv_transfer.mooncake.config import MooncakeConfig
+from vllm_omni.distributed.kv_transfer.mooncake.config import MooncakeConfig, is_omni_mooncake_connector
 from vllm_omni.engine.arg_utils import (
     OmniEngineArgs,
     _build_lmcache_connector_config,
@@ -262,6 +262,7 @@ class TestMapMooncakeConfig:
         config = args.kv_transfer_config
         assert config.kv_connector == "OmniMooncakeStoreConnector"
         assert config.kv_connector_module_path == "vllm_omni.distributed.kv_transfer.mooncake.connector"
+        assert is_omni_mooncake_connector(config)
         assert config.kv_load_failure_policy == "recompute"
         assert config.kv_role == "kv_both"
         assert args.enable_prefix_caching is False
@@ -277,11 +278,14 @@ class TestMapMooncakeConfig:
         with pytest.raises(ValueError, match="either"):
             _map_offload_config(args)
 
-    def test_rejects_local_prefix_cache(self):
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_preserves_explicit_local_prefix_cache(self, enabled):
         args = self._args()
-        args.enable_prefix_caching = True
-        with pytest.raises(ValueError, match="enable_prefix_caching=false"):
-            _map_offload_config(args)
+        args.enable_prefix_caching = enabled
+        _map_offload_config(args)
+        assert args.enable_prefix_caching is enabled
+        assert args.kv_transfer_config.kv_connector == "OmniMooncakeStoreConnector"
+        assert args.kv_transfer_config.kv_load_failure_policy == "recompute"
 
     def test_rejects_explicit_transfer_config(self):
         args = self._args()
