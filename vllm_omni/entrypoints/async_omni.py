@@ -25,9 +25,10 @@ import msgspec
 from vllm import TokensPrompt
 from vllm.config.profiler import validate_profile_iteration_bounds
 from vllm.engine.protocol import EngineClient, StreamingInput
+from vllm.exceptions import QueueOverflowError
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
-from vllm.outputs import PoolingRequestOutput
+from vllm.outputs import PoolingOutput, PoolingRequestOutput
 from vllm.pooling_params import PoolingParams
 from vllm.renderers.inputs.preprocess import extract_prompt_components
 from vllm.sampling_params import RequestOutputKind, SamplingParams
@@ -1017,6 +1018,31 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             req_state.queue.put_nowait(msg)
         return True
 
+    def check_admission(self, n: int = 1, request_id: str | None = None) -> None:
+        """Reject a request that would exceed the frontend queued-request cap.
+
+        This implements the ``max_num_queued_reqs`` slot check used by
+        vLLM's structured decisions pre-admission. ``max_num_queued_tokens``
+        and fault-tolerance recovery admission remain stage-engine concerns.
+        """
+        if n < 1:
+            raise ValueError(f"check_admission expects a positive request count, got {n}")
+        vllm_config = self.vllm_config
+        if vllm_config is None:
+            return
+        max_queued = getattr(vllm_config.scheduler_config, "max_num_queued_reqs", None)
+        if max_queued is None:
+            return
+        if len(self.request_states) + n > max_queued:
+            logger.info(
+                "[AsyncOmni] Rejecting request %s: %d active + %d new exceeds max_num_queued_reqs=%d",
+                request_id,
+                len(self.request_states),
+                n,
+                max_queued,
+            )
+            raise QueueOverflowError()
+
     async def encode(
         self,
         prompt: Any,
@@ -1028,11 +1054,40 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         tokenization_kwargs: dict[str, Any] | None = None,
         reasoning_ended: bool | None = None,
     ) -> AsyncGenerator[PoolingRequestOutput, None]:
-        """EngineClient.encode() stub.
+        """Run one pooling request through the pipeline and yield its pooled output.
 
-        Omni pipeline currently exposes only generate() API at orchestrator level.
+        Exposes vLLM's ``EngineClient.encode`` contract (used by the structured
+        decisions API) on top of the orchestrator's ``PoolingParams`` request path.
         """
-        raise NotImplementedError("AsyncOmni.encode is not implemented.")
+        if not isinstance(pooling_params, PoolingParams):
+            raise TypeError(f"AsyncOmni.encode() expects PoolingParams, got {type(pooling_params).__name__}")
+        del tokenization_kwargs, reasoning_ended
+        async for output in self.generate(
+            prompt,
+            sampling_params=pooling_params,
+            request_id=request_id,
+            lora_request=lora_request,
+            trace_headers=trace_headers,
+            priority=priority,
+        ):
+            error = getattr(output, "error", None)
+            if error:
+                raise RuntimeError(str(error))
+            outputs = getattr(output, "outputs", None)
+            data = None
+            if isinstance(outputs, (list, tuple)) and outputs:
+                data = getattr(outputs[0], "data", None)
+            elif outputs is not None:
+                data = getattr(outputs, "data", None)
+            if data is None:
+                continue
+            yield PoolingRequestOutput(
+                request_id=getattr(output, "request_id", None) or request_id,
+                outputs=PoolingOutput(data=data),
+                prompt_token_ids=list(getattr(output, "prompt_token_ids", None) or []),
+                num_cached_tokens=int(getattr(output, "num_cached_tokens", 0) or 0),
+                finished=bool(getattr(output, "finished", True)),
+            )
 
     # ==================== Control Methods ====================
 

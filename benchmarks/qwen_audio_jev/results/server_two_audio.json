@@ -1,0 +1,28 @@
+{
+  "id": "decision-b1b0903bf62c6637",
+  "object": "structured_decision",
+  "created": 1797449501,
+  "model": "/home/xubo/models/Qwen-Audio-3.1-Jev-Tiny",
+  "answers": {
+    "both_speech": {
+      "type": "noul",
+      "noul": 0.999937891960144,
+      "probabilities": {
+        "yes": 0.999937891960144,
+        "no": 6.210803985595703e-05
+      },
+      "confidence": 0.999937891960144
+    }
+  },
+  "usage": {
+    "input_tokens": 181,
+    "output_tokens": 0
+  },
+  "diagnostics": {
+    "both_speech": {
+      "label_mass": 1.0,
+      "argmax_is_label": true
+    }
+  },
+  "joint": null
+}
