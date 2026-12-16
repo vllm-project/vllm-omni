@@ -51,10 +51,9 @@ from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
-from vllm_omni.diffusion.offloader import OffloadPlan
+from vllm_omni.diffusion.offloader import OffloadPlan, has_sequential_offload_hook
 from vllm_omni.diffusion.offloader.config import TEXT_ENCODER_COMPONENT
 from vllm_omni.diffusion.offloader.offload_plan import BackingKind
-from vllm_omni.diffusion.offloader.sequential_backend import SequentialOffloadHook
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
@@ -742,12 +741,6 @@ class MiniMaxH3ImagePipeline(
         )
         return minimax_h3_patchify_video_latent(noise.cpu(), patch_size=list(_PATCH))
 
-    def _uses_model_level_text_encoder_offload(self) -> bool:
-        if getattr(self, "_model_cpu_offload_modules", None):
-            return True
-        registry = getattr(self.text_encoder, "_hook_registry", None)
-        return registry is not None and registry.get_hook(SequentialOffloadHook._HOOK_NAME) is not None
-
     def _encode_text(self, prompt: str, references: list[Image.Image]) -> tuple[torch.Tensor, torch.Tensor]:
         """Layer-50 Qwen states of the positive presentation, on every DiT rank."""
         vision: dict[str, torch.Tensor] = {}
@@ -761,7 +754,7 @@ class MiniMaxH3ImagePipeline(
         ids, tags, text_len = minimax_h3_image_presentation(self.tokenizer, prompt=prompt, image_token_counts=counts)
         hidden = None
         if self._dit_rank < self.text_encoder_tp_size:
-            if self._uses_model_level_text_encoder_offload():
+            if has_sequential_offload_hook(self.text_encoder):
                 hidden = self.text_encoder(ids, **vision)
             elif self._uses_manual_component_offload(self.text_encoder):
                 with self._component_on_device(self.text_encoder):

@@ -299,10 +299,20 @@ def remove_sequential_offload(modules: list[nn.Module]) -> None:
         raise RuntimeError("Failed to remove one or more sequential offload hooks") from first_error
 
 
-def _get_sequential_offload_hook(module: nn.Module) -> SequentialOffloadHook:
+def _find_sequential_offload_hook(module: nn.Module) -> SequentialOffloadHook | None:
     registry: HookRegistry | None = getattr(module, "_hook_registry", None)
     hook = registry.get_hook(SequentialOffloadHook._HOOK_NAME) if registry is not None else None
-    if not isinstance(hook, SequentialOffloadHook):
+    return hook if isinstance(hook, SequentialOffloadHook) else None
+
+
+def has_sequential_offload_hook(module: nn.Module) -> bool:
+    """Return whether ``module`` currently has a sequential offload hook registered."""
+    return _find_sequential_offload_hook(module) is not None
+
+
+def _get_sequential_offload_hook(module: nn.Module) -> SequentialOffloadHook:
+    hook = _find_sequential_offload_hook(module)
+    if hook is None:
         raise RuntimeError(f"{module.__class__.__name__} has no sequential offload hook")
     return hook
 

@@ -685,7 +685,12 @@ class _HookableRecordingEncoder(torch.nn.Module):
 
 
 def test_encode_text_triggers_sequential_offload_hook(monkeypatch):
-    from vllm_omni.diffusion.offloader import OffloadConfig, OffloadStrategy, sequential_backend
+    from vllm_omni.diffusion.offloader import (
+        OffloadConfig,
+        OffloadStrategy,
+        has_sequential_offload_hook,
+        sequential_backend,
+    )
     from vllm_omni.diffusion.offloader.sequential_backend import (
         ModelLevelOffloadBackend,
         SequentialOffloadHook,
@@ -713,7 +718,7 @@ def test_encode_text_triggers_sequential_offload_hook(monkeypatch):
     )
     backend.enable(pipe)
     assert getattr(pipe, "_model_cpu_offload_modules", None) is None
-    assert pipe.text_encoder._hook_registry.get_hook(SequentialOffloadHook._HOOK_NAME) is not None
+    assert has_sequential_offload_hook(pipe.text_encoder)
 
     events = pipe.text_encoder.calls
     orig_to_cpu = SequentialOffloadHook._to_cpu
@@ -742,6 +747,7 @@ def test_encode_text_triggers_sequential_offload_hook(monkeypatch):
     assert events == ["evict:transformer", "load_to_device:text_encoder", "forward", "encode"]
 
     backend.disable()
+    assert not has_sequential_offload_hook(pipe.text_encoder)
     events.clear()
     hidden, _ = pipe._encode_text("a prompt", [])
     assert hidden.shape == (3, 4)
