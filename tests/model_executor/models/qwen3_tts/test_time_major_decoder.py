@@ -94,10 +94,14 @@ def test_icl_time_major_skips_unused_reference_waveform(prefix):
     full_cache: dict = {}
     tail_cache: dict = {}
     rows = []
+    projection_rows = []
     decoder.upsample[0][1].pwconv1.register_forward_pre_hook(lambda _, args: rows.append(args[0].shape[1]))
+    for _, block in decoder.upsample:
+        block.pwconv2.register_forward_pre_hook(lambda _, args: projection_rows.append(args[0].shape[1]))
     full = decoder._decode_icl_first_chunk(codes, full_cache, prefix)
     tail = decoder._decode_icl_first_chunk(codes, tail_cache, prefix, suffix_only=True)
     assert rows == [2 * (prefix + 1), 2 * (min(prefix, 12) + 1)]
+    assert projection_rows == [2 * (prefix + 1), 4 * (prefix + 1)] * 2
     samples = decoder.total_upsample
     assert full.shape[-1] == (prefix + 1) * samples
     torch.testing.assert_close(tail, full[..., -samples:], rtol=1e-4, atol=1e-5)
