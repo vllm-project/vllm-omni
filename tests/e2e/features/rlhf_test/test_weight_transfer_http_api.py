@@ -160,5 +160,23 @@ def test_update_before_start_rejected(server: str):
     )
 
 
+@pytest.mark.core_model
+@pytest.mark.diffusion
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_delayed_abort_preserves_next_update(server: str):
+    def post(method, **body):
+        response = requests.post(f"{server}/{method}", json=body, timeout=60)
+        response.raise_for_status()
+        return response.json()
+
+    post("init_weight_transfer_engine", init_info=IPC_INIT_INFO)
+    post("start_weight_update", update_id="A")
+    post("finish_weight_update")
+    post("start_weight_update", update_id="B")
+    assert post("abort_weight_update", update_id="A") == {"aborted": False}
+    assert post("abort_weight_update", update_id="B") == {"aborted": True}
+    assert post("abort_weight_update", update_id="B") == {"aborted": False}
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-s"])

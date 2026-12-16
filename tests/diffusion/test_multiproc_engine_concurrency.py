@@ -895,22 +895,31 @@ class TestSerialEngineOperations:
         assert "rank1 boom" in error
         assert "rank1 traceback" in error
 
-    def test_collective_rpc_all_rank_bool_false_is_aggregated(self):
+    @pytest.mark.parametrize(
+        ("method", "first", "second", "expected"),
+        [
+            ("remove_lora", True, False, False),
+            ("abort_weight_update", True, False, True),
+            ("abort_weight_update", False, True, True),
+            ("abort_weight_update", False, False, False),
+        ],
+    )
+    def test_collective_rpc_aggregates_rank_booleans(self, method, first, second, expected):
         engine, _, _, res_q = _make_engine(num_gpus=2)
 
         res_q.put(
             {
                 "type": DIFFUSION_RPC_RESULT_ENVELOPE,
-                "method": "remove_lora",
-                "result": True,
+                "method": method,
+                "result": first,
                 "rank_statuses": [
-                    {"rank": 0, "ok": True, "bool_result": True},
-                    {"rank": 1, "ok": True, "bool_result": False},
+                    {"rank": 0, "ok": True, "bool_result": first},
+                    {"rank": 1, "ok": True, "bool_result": second},
                 ],
             }
         )
 
-        assert engine.collective_rpc("remove_lora") == [False]
+        assert engine.collective_rpc(method) == [expected]
 
     def test_collective_rpc_collects_rank_status_only_for_control_plane_all_rank_rpc(self):
         executor, req_q, res_q = _make_executor(num_gpus=2)
