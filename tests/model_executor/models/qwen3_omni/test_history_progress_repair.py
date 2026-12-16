@@ -11,15 +11,18 @@ from tests.model_executor.models.qwen3_omni.test_history_visual_failures import 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+def camera_frames(count):
+    frames = [image_message() for _ in range(count)]
+    for index, frame in enumerate(frames):
+        frame["content"].insert(0, {"type": "text", "text": f"<{index:.6f} seconds>"})
+    return frames
+
+
 @pytest.mark.asyncio
 async def test_truncated_visual_batch_retries_a_smaller_prefix_and_preserves_remaining_images():
     owner = runtime(recent_messages=2, visual_chunk_images=8, model_context_tokens=16384)
     state = state_for(owner)
-    history = []
-    for index in range(8):
-        message = image_message()
-        message["content"].insert(0, {"type": "text", "text": f"<{index:.6f} seconds>"})
-        history.append(message)
+    history = camera_frames(8)
     history.extend(text_history(4))
     sync_history(state, history)
     request = await owner.prepare(state)
@@ -74,36 +77,19 @@ async def test_visual_summary_preserves_source_video_time_in_its_input():
 
 
 @pytest.mark.asyncio
-async def test_recent_token_target_keeps_original_visual_tail_after_compression():
-    owner = runtime(recent_tokens=1000, chunk_tokens=3328, visual_chunk_images=100, model_context_tokens=65536)
-    owner.max_images = 100
-    state = state_for(owner)
-    history = []
-    for index in range(20):
-        message = image_message()
-        message["content"].insert(0, {"type": "text", "text": f"<{index:.6f} seconds>"})
-        history.append(message)
-    sync_history(state, [*history, *text_history(4)])
-    request = await owner.prepare(state)
-    assert request.model_source.source.kind == "frames"
-    assert len(request.model_source.source.covered_ids) <= 16
-    assert owner.apply(state, request, completion("Earlier images show a red cup."))
-    context = owner.foreground(state, {"type": "conversation"})
-    assert sum(len(group.images) for group in context.groups) >= 4
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("recent_tokens", "retained"), [(1000, 6), (7680, 15)])
-async def test_image_pressure_keeps_recent_images_when_older_images_can_resolve_it(recent_tokens, retained):
+@pytest.mark.parametrize(
+    ("max_images", "recent_tokens", "retained"),
+    [
+        pytest.param(100, 1000, 4, id="token-pressure"),
+        pytest.param(16, 1000, 6, id="image-and-token-pressure"),
+        pytest.param(16, 7680, 15, id="image-pressure"),
+    ],
+)
+async def test_recent_visual_retention(max_images, recent_tokens, retained):
     owner = runtime(recent_tokens=recent_tokens, chunk_tokens=3328, visual_chunk_images=100, model_context_tokens=65536)
-    owner.max_images = 16
+    owner.max_images = max_images
     state = state_for(owner)
-    images = []
-    for index in range(20):
-        message = image_message()
-        message["content"].insert(0, {"type": "text", "text": f"<{index:.6f} seconds>"})
-        images.append(message)
-    sync_history(state, [*images, *text_history(4)])
+    sync_history(state, [*camera_frames(20), *text_history(4)])
     request = await owner.prepare(state)
     assert request.model_source.source.kind == "frames"
     assert len(request.model_source.source.covered_ids) <= 20 - retained
@@ -158,20 +144,25 @@ async def test_repeated_length_failures_are_bounded_without_publishing_or_discar
     assert state.counts["stalled_summaries"] == 1
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mutation", ["edit", "delete"])
-async def test_stalled_dialogue_recovers_when_a_nonfirst_source_changes(mutation):
+async def stalled_dialogue():
     owner = runtime(recent_messages=2, chunk_messages=4)
     state = state_for(owner)
     history = text_history(8)
     sync_history(state, history)
-    first_source = state.sources[0]
     for _ in range(8):
         request = await owner.prepare(state)
         assert request is not None and request.model_source.end > 1
         assert not owner.apply(state, request, completion("unfinished", "length"))
     assert owner.policy_for(state, history) is None
     assert await owner.prepare(state) is None
+    return owner, state, history
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation", ["edit", "delete"])
+async def test_stalled_dialogue_recovers_when_a_nonfirst_source_changes(mutation):
+    owner, state, history = await stalled_dialogue()
+    first_source = state.sources[0]
     if mutation == "edit":
         history[1] = {"role": "assistant", "content": "A corrected earlier answer."}
     else:
@@ -187,14 +178,7 @@ async def test_stalled_dialogue_recovers_when_a_nonfirst_source_changes(mutation
 
 @pytest.mark.asyncio
 async def test_unrelated_append_does_not_reset_a_stalled_dialogue_batch():
-    owner = runtime(recent_messages=2, chunk_messages=4)
-    state = state_for(owner)
-    history = text_history(8)
-    sync_history(state, history)
-    for _ in range(8):
-        request = await owner.prepare(state)
-        assert request is not None
-        assert not owner.apply(state, request, completion("unfinished", "length"))
+    owner, state, history = await stalled_dialogue()
     retry = state.compression_retry
     history.append({"role": "system", "content": "Unrelated later update."})
     sync_history(state, history)
