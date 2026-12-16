@@ -1611,10 +1611,10 @@ def test_prefer_decode_considers_only_pending_speech_turns():
     speech = [update(True) for _ in range(4)]
     assert prefer(1, quiet + speech[:3])
     assert not prefer(1, quiet + speech)
-    assert not prefer(2, speech)
+    assert prefer(2, speech)
     assert prefer(3, speech)
     speech[0]._minicpmo45_settled = {"turn": SimpleNamespace(current_turn_ended=False)}
-    assert prefer(2, speech)
+    assert prefer(1, speech)
 
 
 def test_continuation_priority_only_reads_received_speech_in_order():

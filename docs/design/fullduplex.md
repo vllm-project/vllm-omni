@@ -1891,6 +1891,52 @@ custom parallelism and explicit `max_num_seqs` or `gpu_memory_utilization`
 bypass the automatic selection. On a single host,
 `--duplex-collect-stats` enables the session statistics used for busy RTF.
 
+For the 64-session setting, the Thinker uses FlashAttention and decodes
+one token per row without n-gram proposals. This avoids reserving unused
+query positions in short decode batches. The Talker's K-step policy
+stays unchanged. For camera frames, the 64-session setting uses
+PyTorch scaled dot product attention with the original BF16 projections,
+image size, MLP, and layer normalization. This can change rounding and
+generated text. Remove the `vision_config` override to use the default
+vision attention implementation.
+
+On a multi-node NUMA host the same profile requests that vLLM launch
+the colocated stages on the GPU's local CPU node. This requires
+`numactl`, known GPU topology and an unrestricted process CPU set.
+Explicit NUMA settings take precedence. vLLM can fall back to CPU-only
+binding when the runtime disallows memory binding. Remove
+`prefer_gpu_local_cpus` to retain the launcher's usual policy.
+
+The 64-session CUDA profile enables `duplex_cache_default_reference`.
+Stage 0 encodes the checkpoint's bundled reference voice once and keeps
+one embedding keyed by the SHA-256 of its normalized PCM. It copies this
+embedding into each new session and still builds the session's own text
+and audio history. Explicit voice references and the stateful streaming
+fallback bypass the cache. Reloading Thinker weights clears it.
+Remove this override to encode the bundled voice for every session.
+
+CPU prefetch uses at most two background workers to keep image
+decoding and packing from competing with the runner during arrival
+bursts. Scheduled frames still use a separate pool.
+
+With `duplex_split_vision_grids`, two frames with different grid
+dimensions can use separate vision graphs in input order. The image
+size and patch count stay unchanged. Once the graph cache is full,
+new shapes use eager execution instead of evicting active graphs.
+
+The prefill CUDA graph capture budget matches the 320-token step
+budget. Two regular camera and audio appends need about 158 tokens,
+above the default of 128 on the tested single-token configuration.
+Depending on the attention backend, vLLM may select piecewise prefill
+graphs and full decode graphs.
+
+With `duplex_cache_silent_start`, the audio encoder can also reuse an
+initial pair of all-silent mel windows. Both rows must have empty encoder
+history, the same initial geometry, and features entirely equal to
+the silence floor. Each row receives a private copy of its embeddings
+and KV. Single rows, mixed input, and all later windows take the original
+encoder path. The cache holds at most one pair per encoder.
+
 For Omni-DuplexEval video at one frame per second the 64-session setting
 reserves 26 GiB for Thinker KV. The admission limit and `max_num_seqs` alone
 do not guarantee space for all active histories. Duplex sessions retain KV
@@ -1899,10 +1945,10 @@ capacity waiters together when sizing the pool for a different workload.
 
 The 64-session setting admits up to two appends per step with a
 320-token budget, including space for typical session prefixes.
-Longer prompts can span steps. During decode, `ar_decode_burst: 3`
-defers new media for up to three consecutive scheduler steps. When
-at least four sessions have pending speech and fewer than three rows
-are running, the scheduler admits media immediately to reduce first
+Longer prompts can span steps. During decode, `ar_decode_burst: 2`
+defers new media for up to two consecutive scheduler steps. When
+at least four sessions have pending speech and only one row
+is running, the scheduler admits media immediately to reduce first
 audio latency. With this policy, a media step admits up to two appends
 alongside one to three running rows, or one alongside more. A zero
 burst restores continuous admission. The option requires streaming

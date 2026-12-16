@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
 import os
 import time
 from collections.abc import Callable, Generator, Mapping
@@ -351,6 +352,8 @@ class MiniCPMO45Stage0DuplexRuntime:
         # ``duplex_incremental_fbank`` (HF override, default off): see incremental_fbank.py.
         config = getattr(stage_model, "config", None)
         self._incremental_fbank = getattr(config, "duplex_incremental_fbank", False) is True
+        self._cache_default_reference = getattr(config, "duplex_cache_default_reference", False) is True
+        self._default_reference: tuple[bytes, torch.Tensor] | None = None
         self._vision_cpu_workers = None
         self._vision_prefetch_workers = 0
         self._bf16_vision_processor = None
@@ -368,6 +371,10 @@ class MiniCPMO45Stage0DuplexRuntime:
             total_workers = _vision_cpu_budget()
             self._vision_prefetch_workers = total_workers // 2 if total_workers >= 4 else 0
             self._vision_cpu_workers = total_workers - self._vision_prefetch_workers
+            if cuda_prefetch:
+                # The colocated runner consumes two camera rows per step.
+                # Avoid competing with it for the GIL during arrival bursts.
+                self._vision_prefetch_workers = min(2, self._vision_prefetch_workers)
         self._early_vision_slots = BoundedSemaphore(self._early_vision_capacity)
         self._early_vision_frames_lock = Lock()
         self._early_vision_frames: dict[
@@ -674,7 +681,10 @@ class MiniCPMO45Stage0DuplexRuntime:
             state.context_prefix_embeds.append(embed)
             state.context_prefix_token_ids.append(token_id)
         if ref_audio is not None:
-            ref_audio_embeds = self._stage_ref_audio_embeddings(ref_audio, state=state)
+            if rt.get("duplex_default_reference") is True and getattr(self, "_cache_default_reference", False):
+                ref_audio_embeds = self._default_reference_embeddings(ref_audio, state)
+            else:
+                ref_audio_embeds = self._stage_ref_audio_embeddings(ref_audio, state=state)
             if ref_audio_embeds is not None:
                 ref_audio_embeds = self._as_2d_tensor(ref_audio_embeds)
                 placeholder_ids = [self.unit_token_id] * int(ref_audio_embeds.shape[0])
@@ -1988,6 +1998,32 @@ class MiniCPMO45Stage0DuplexRuntime:
 
         return decode_native_ref_audio_from_config({"extra_body": session_config})
 
+    def clear_reference_cache(self) -> None:
+        """Invalidate the bundled speaker embedding before a weight reload."""
+        self._default_reference = None
+
+    def _default_reference_embeddings(
+        self, ref_audio: NDArray[np.float32], state: _MiniCPMO45Stage0SessionState
+    ) -> torch.Tensor | None:
+        """Reuse the model's bundled prompt, keeping each session's tensors private."""
+        # The streaming fallback updates per-session mel and KV history.
+        if not callable(getattr(self.processor, "process_audio", None)) or not any(
+            callable(getattr(target, method, None))
+            for target in (self.stage_model, self.thinker)
+            for method in ("get_audio_embedding", "get_audio_hidden_states")
+        ):
+            return self._stage_ref_audio_embeddings(ref_audio, state=state)
+
+        key = hashlib.sha256(ref_audio).digest()
+        cached = self._default_reference
+        if cached is not None and cached[0] == key:
+            logger.info_once("MiniCPM-o reused default reference audio embeddings")
+            return cached[1].clone()
+        embeds = self._stage_ref_audio_embeddings(ref_audio, state=state)
+        if embeds is not None:
+            self._default_reference = key, embeds.detach().clone()
+        return embeds
+
     def _stage_ref_audio_embeddings(
         self,
         ref_audio: NDArray[np.float32],
@@ -2201,7 +2237,7 @@ class MiniCPMO45Stage0DuplexRuntime:
                 image.load()
             except Exception as exc:  # noqa: BLE001 - normalized below
                 raise ValueError("invalid omni duplex video frame payload") from exc
-            decoded.append(image.convert("RGB"))
+            decoded.append(image if image.mode == "RGB" and image.format == "JPEG" else image.convert("RGB"))
         return decoded
 
     def _vision_embedding_placeholder_token_id(self) -> int:

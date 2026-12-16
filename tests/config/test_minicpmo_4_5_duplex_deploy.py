@@ -21,6 +21,7 @@ from vllm_omni.config.stage_config import (
     resolve_deploy_yaml,
 )
 from vllm_omni.distributed.omni_connectors.utils.initialization import load_omni_transfer_config
+from vllm_omni.engine import duplex_omni_engine
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
 from vllm_omni.engine.duplex_omni_engine import DuplexOmniEngine
 from vllm_omni.engine.stage_init_utils import (
@@ -102,6 +103,21 @@ def test_duplex_cuda_profile(monkeypatch, deploy_name) -> None:
 
 
 @pytest.mark.parametrize(
+    ("available", "allowed", "nodes", "expected"),
+    [(True, {0, 1}, [1, 0], 1), (False, {0, 1}, [0], None), (True, {1}, [0], None), (True, {0, 1}, None, None)],
+)
+def test_duplex_cpu_locality(monkeypatch, available, allowed, nodes, expected):
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(duplex_omni_engine.shutil, "which", lambda _: "/bin/numactl" if available else None)
+    monkeypatch.setattr(duplex_omni_engine.os, "sched_getaffinity", lambda _: allowed, raising=False)
+    monkeypatch.setattr(duplex_omni_engine.os, "cpu_count", lambda: 2)
+    monkeypatch.setattr(duplex_omni_engine, "Path", lambda _: SimpleNamespace(exists=lambda: True))
+    monkeypatch.setattr(current_platform, "get_all_device_numa_nodes", lambda: nodes)
+    assert duplex_omni_engine._duplex_numa_node() == expected
+
+
+@pytest.mark.parametrize(
     ("deploy_name", "free_gib", "override", "capacity"),
     [
         (_DEPLOY, 80, {}, 64),
@@ -117,6 +133,7 @@ def test_duplex_cuda_profile(monkeypatch, deploy_name) -> None:
 def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, override, capacity) -> None:
     monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
     monkeypatch.setattr("vllm_omni.engine.duplex_omni_engine._free_cuda_memory", lambda: free_gib * 1024**3)
+    monkeypatch.setattr("vllm_omni.engine.duplex_omni_engine._duplex_numa_node", lambda: 0)
     (tmp_path / "config.json").write_text('{"model_type":"minicpmo_4_5"}')
     path = str(get_deploy_config_path(deploy_name))
     engine = DuplexOmniEngine.__new__(DuplexOmniEngine)
@@ -142,24 +159,37 @@ def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, over
         if key in override:
             assert thinker[key] == override[key]
     if capacity == 16:
+        assert "duplex_cache_default_reference" not in thinker.get("hf_overrides", {})
+        assert thinker["speculative_config"]["num_speculative_tokens"] == 7
         custom_kv = "stage_overrides" in override or "stage_0_kv_cache_memory_bytes" in override
         assert thinker["kv_cache_memory_bytes"] == (12 if custom_kv else 8) * 1024**3
         if "stage_0_max_num_batched_tokens" in override:
             assert thinker["max_num_batched_tokens"] == 512
         return
     assert not engine.duplex_session_config.model_custom_options
+    for stage in stages:
+        projected = _project_omni_stage_engine_args(stage)
+        assert projected["numa_bind"] is True
+        assert projected["numa_bind_nodes"] == [0]
     assert thinker["kv_cache_memory_bytes"] == 26 * 1024**3
     assert thinker["max_num_batched_tokens"] == 320
+    assert thinker.get("speculative_config") is None
+    assert thinker["compilation_config"].max_prefill_cudagraph_capture_tokens == thinker["max_num_batched_tokens"]
+    assert thinker["attention_backend"] == "FLASH_ATTN"
+    assert stages[1].speculative_config["num_speculative_tokens"] == 24
     assert thinker["additional_config"]["ar_max_prefill_rows_per_step"] == 2
     assert thinker["additional_config"]["ar_prioritize_streaming_turns"] is True
-    assert thinker["additional_config"]["ar_decode_burst"] == 3
+    assert thinker["additional_config"]["ar_decode_burst"] == 2
     assert thinker["additional_config"]["generation_min_batch_size"] == 1
     assert thinker["async_scheduling"] is False
     assert stages[1].cache_config.kv_cache_memory_bytes == 4 * 1024**3
-    assert "vision_config" not in thinker["hf_overrides"]
+    assert thinker["hf_overrides"]["vision_config"]["_attn_implementation"] == "sdpa"
     assert not thinker["hf_overrides"].get("vision_fused_layers", False)
     assert thinker["hf_overrides"]["duplex_bf16_vision_input"] is True
+    assert thinker["hf_overrides"]["duplex_split_vision_grids"] is True
+    assert thinker["hf_overrides"]["duplex_cache_silent_start"] is True
     assert thinker["hf_overrides"]["duplex_incremental_fbank"] is True
+    assert thinker["hf_overrides"]["duplex_cache_default_reference"] is True
     assert thinker["hf_overrides"]["duplex_overlap_encoders"] is True
     assert thinker["hf_overrides"]["vision_cuda_graph"] is True
     assert thinker["hf_overrides"]["duplex_vision_cpu_prefetch_batches"] == 4096

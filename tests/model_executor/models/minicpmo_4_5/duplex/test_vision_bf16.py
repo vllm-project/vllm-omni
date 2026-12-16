@@ -44,7 +44,8 @@ def test_cuda_frame_packing_respects_config_and_tower_dtype(enabled, device, dty
 @pytest.mark.parametrize(
     "device,packing,prefetch,compatible,budget,workers",
     [
-        ("cuda:0", True, True, True, 8, (4, 4)),
+        ("cuda:0", True, True, True, 8, (2, 4)),
+        ("cuda:0", True, True, True, 4, (2, 2)),
         ("cuda:0", True, True, True, 3, (0, 3)),
         ("cuda:0", True, False, True, 8, (0, None)),
         ("cuda:0", False, True, True, 8, (0, None)),
@@ -148,6 +149,18 @@ class CheckpointProcessor:
         elif self.corrupt == "sizes":
             result["image_sizes"][0][0][0] += 1
         return result
+
+
+def test_all_rgb_intensities_keep_the_checkpoint_patch_order():
+    processor = CheckpointProcessor()
+    fast = BF16VisionFrameProcessor.try_create(processor)
+    assert fast is not None
+    values = np.arange(256, dtype=np.uint8).reshape(8, 32)
+    frame = Image.fromarray(np.stack([values, values[::-1], values[:, ::-1]], axis=-1))
+    fast.process(frame, 1)
+    result = fast.process(frame, 1)
+    assert result["pixel_values"][0][0].dtype == torch.bfloat16
+    assert fast._equal_input(result, processor.process_image([frame], max_slice_nums=1))
 
 
 def test_qualified_layout_reuses_lookup_on_different_pixels():

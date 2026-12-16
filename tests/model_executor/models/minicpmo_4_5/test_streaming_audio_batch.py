@@ -81,6 +81,56 @@ def _thinker() -> Any:
 
 
 @pytest.mark.cpu
+def test_silent_start_matches_only_a_fresh_pair_at_the_exact_floor():
+    graph = StreamingAudioGraphEncoder.__new__(StreamingAudioGraphEncoder)
+    graph._cache_silent_start = True
+    graph.encoder = _thinker().apm
+    graph.unit_frames = 24
+    mel = torch.full((1, N_MELS, 22), -1.5)
+    row = StreamingAudioChunk(mel, None, 0, 2, feature_length=22)
+    assert graph._is_silent_start([row, row])
+    assert not graph._is_silent_start([row])
+    assert not graph._is_silent_start([row, StreamingAudioChunk(mel, None, 2, 2, feature_length=22)])
+    cache = streaming_audio_encoder.StreamingAudioKVCache.for_encoder(graph.encoder, 16)
+    assert not graph._is_silent_start([row, StreamingAudioChunk(mel, cache, 0, 2, feature_length=22)])
+    other = mel.clone()
+    other[0, 0, 0] += 1e-6
+    assert not graph._is_silent_start([row, StreamingAudioChunk(other, None, 0, 2, feature_length=22)])
+
+
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+@torch.inference_mode()
+def test_cached_silent_start_owns_private_kv():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    thinker = _thinker().to("cuda")
+    graph = StreamingAudioGraphEncoder(
+        thinker.apm,
+        thinker.audio_projection_layer,
+        thinker.audio_avg_pooler,
+        unit_frames=24,
+        pool_step=POOL,
+        cache_silent_start=True,
+    )
+    row = StreamingAudioChunk(torch.full((1, N_MELS, 22), -1.5), None, 0, 2, feature_length=22)
+    outputs, caches = graph.encode([row, row])
+    expected = outputs[0].clone()
+    length = caches[0].length
+    history = caches[0].history(length).clone()
+    outputs[0].zero_()
+    caches[0].history(length).zero_()
+    with torch.cuda.stream(torch.cuda.Stream()):
+        copied, others = graph.encode([row, row])
+        copied[1].zero_()
+        others[1].history(length).zero_()
+        assert torch.equal(copied[0], expected)
+        assert torch.equal(others[0].history(length), history)
+    assert torch.equal(graph.encode([row, row])[0][1], expected)
+    graph.clear_silent_start()
+    assert graph._silent_start is None
+
+
+@pytest.mark.cpu
 def test_batched_rounds_match_sequential_sessions() -> None:
     thinker = _thinker()
     legacy: list[Any] = [None] * 4
@@ -437,6 +487,23 @@ def test_camera_and_audio_append_matches_serial_eager_on_cuda(monkeypatch):
             cache = state.audio_past_key_values
             torch.testing.assert_close(cache.history(cache.length), want_kv, rtol=1e-4, atol=1e-5)
     assert replay_streams == [side, side, owner, side]
+
+    # Two different patch grids must keep their input order
+    # across repeated captures and replays, including on reversed batches.
+    thinker.config.vision_batch_size = 2
+    thinker.config.duplex_split_vision_grids = True
+    grids = torch.tensor([[2, 2], [1, 2]], device="cpu")
+    for i in range(5):
+        pixels = [torch.randn(3, 2, width, device="cuda") for width in (8, 4)]
+        vision_input = {"pixel_values": pixels, "tgt_sizes": grids}
+        if i % 2:
+            vision_input = {"pixel_values": pixels[::-1], "tgt_sizes": grids.flip(0)}
+        thinker.vision_cuda_graph = False
+        expected = thinker.get_vision_hidden_states(vision_input)
+        thinker.vision_cuda_graph = True
+        actual = thinker.get_vision_hidden_states(vision_input)
+        torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
+    assert (1, 2, 1) in vision_graph._managers
 
 
 @pytest.mark.cpu

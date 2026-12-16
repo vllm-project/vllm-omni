@@ -13,7 +13,9 @@ correlated RPC, session commands one-way) and which orchestrator to build
 from __future__ import annotations
 
 import asyncio
+import os
 import queue
+import shutil
 import uuid
 from dataclasses import replace
 from pathlib import Path
@@ -93,6 +95,21 @@ def _free_cuda_memory() -> int:
     except nvml.NVMLError as exc:
         logger.warning("Could not size CUDA deployment from free device memory: %s", exc)
         return 0
+
+
+def _duplex_numa_node() -> int | None:
+    """Prefer the GPU's CPU node only when the launcher is unrestricted."""
+    from vllm.platforms import current_platform
+
+    if not hasattr(os, "sched_getaffinity") or not shutil.which("numactl"):
+        return None
+    try:
+        if not Path("/sys/devices/system/node/node1").exists() or len(os.sched_getaffinity(0)) != os.cpu_count():
+            return None
+        nodes = current_platform.get_all_device_numa_nodes()
+    except (AttributeError, OSError, RuntimeError, ValueError):
+        return None
+    return nodes[0] if nodes else None
 
 
 class DuplexOmniEngine(AsyncOmniEngine):
@@ -184,14 +201,34 @@ class DuplexOmniEngine(AsyncOmniEngine):
             or _free_cuda_memory() < defaults["min_free_gib"] * 1024**3
         ):
             return super()._resolve_stage_configs(model, kwargs, trust_remote_code=trust_remote_code)
+        bind = defaults.get("prefer_gpu_local_cpus") and all(
+            kwargs.get(k) is None for k in ("numa_bind", "numa_bind_nodes", "numa_bind_cpus")
+        )
+        overrides = defaults["stage_overrides"]
+        node = _duplex_numa_node() if bind else None
+        if node is not None:
+            logger.info("MiniCPM-o selected CPU NUMA node %d for colocated stages", node)
+            overrides = {
+                str(stage.stage_id): {
+                    **overrides.get(str(stage.stage_id), {}),
+                    "numa_bind": True,
+                    "numa_bind_nodes": [node],
+                }
+                for stage in deploy.stages
+            }
         path, stages = super()._resolve_stage_configs(
-            model, {**kwargs, "stage_overrides": defaults["stage_overrides"]}, trust_remote_code=trust_remote_code
+            model, {**kwargs, "stage_overrides": overrides}, trust_remote_code=trust_remote_code
         )
         cap = defaults["max_sessions"]
         deploy.duplex_session = replace(deploy.duplex_session, max_sessions=cap)
         self.duplex_session_config = deploy.duplex_session
         for stage in stages:
             stage.model_config.duplex_max_sessions = cap
+            # A null override is omitted by the generic config merge. In this
+            # built-in profile it explicitly clears inherited speculation.
+            options = defaults["stage_overrides"].get(str(stage.stage_id), {})
+            if "speculative_config" in options and options["speculative_config"] is None:
+                stage.speculative_config = None
         logger.info("Selected CUDA duplex capacity of %d sessions", cap)
         return path, stages
 

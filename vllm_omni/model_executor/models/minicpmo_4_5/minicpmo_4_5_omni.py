@@ -2547,6 +2547,9 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
 
         # Load thinker weights
         if self.thinker is not None and thinker_weights:
+            helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
+            if helper is not None:
+                helper.clear_reference_cache()
             thinker_loaded = self.thinker.load_weights(thinker_weights)
             thinker_loaded = add_prefix_to_loaded_weights(thinker_loaded, "thinker")
             loaded_weights.update(thinker_loaded)

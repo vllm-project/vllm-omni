@@ -951,7 +951,7 @@ class MiniCPMO45SchedulerWindowPolicy:
     @classmethod
     def prefer_decode(cls, running: int, ready: Iterable[Request]) -> bool:
         """Protect streaming replies unless several speakers are waiting for prefill."""
-        if running >= 3:
+        if running >= 2:
             return True
         queued = 0
         for request in ready:

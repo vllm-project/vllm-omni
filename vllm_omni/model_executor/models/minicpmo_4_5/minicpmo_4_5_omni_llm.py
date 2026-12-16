@@ -3680,9 +3680,21 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
                 graph_encoder = None
                 if getattr(self, "vision_cuda_graph", False) and pixel_values[0].is_cuda:
                     if self._vision_graph_encoder is None:
-                        self._vision_graph_encoder = VisionGraphEncoder(vpm, self.resampler)
+                        self._vision_graph_encoder = VisionGraphEncoder(
+                            vpm,
+                            self.resampler,
+                            allow_eviction=not getattr(self.config, "duplex_split_vision_grids", False),
+                        )
                     graph_encoder = self._vision_graph_encoder
                 max_items = max(1, int(self.config.vision_batch_size))
+                # A mixed-aspect pair cannot use either single-grid graph as one batch.
+                if (
+                    graph_encoder is not None
+                    and getattr(self.config, "duplex_split_vision_grids", False)
+                    and len(layouts) == 2
+                    and layouts[0] != layouts[1]
+                ):
+                    max_items = 1
                 return _encode_vision_packed(vpm, self.resampler, pixel_values, layouts, max_items, graph_encoder)
 
         B = len(pixel_values)
@@ -4050,6 +4062,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
                 page_positions=self._duplex_audio_kv_page_positions(),
                 pinned_h2d=getattr(config, "duplex_audio_encoder_pinned_h2d", False) is True,
                 isolated_pool=getattr(config, "duplex_overlap_encoders", False) is True,
+                cache_silent_start=getattr(config, "duplex_cache_silent_start", False) is True,
             )
             wrapper.capture()
         except Exception:
@@ -4178,6 +4191,9 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load weights for thinker model components."""
+        graph = getattr(self, "_duplex_audio_cuda_graph_encoder", None)
+        if graph is not None:
+            graph.clear_silent_start()
         loaded_weights = set()
         vision_weights = []
         resampler_weights = []

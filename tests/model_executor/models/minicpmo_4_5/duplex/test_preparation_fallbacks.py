@@ -19,6 +19,34 @@ from vllm_omni.platforms.npu import ascend_warmup_patch
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+def test_default_reference_is_private_and_invalidated():
+    runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
+    runtime.processor = SimpleNamespace(process_audio=lambda refs: refs[0])
+    encode = Mock(side_effect=lambda samples: torch.from_numpy(samples).reshape(1, -1))
+    runtime.stage_model = runtime.thinker = SimpleNamespace(get_audio_hidden_states=encode)
+    runtime.clear_reference_cache()
+    samples = np.array([1.0, 2.0], dtype=np.float32)
+    state = stage0._MiniCPMO45Stage0SessionState(session_id="first")
+    other = stage0._MiniCPMO45Stage0SessionState(session_id="second")
+    expected = torch.tensor([[1.0, 2.0]])
+    runtime._default_reference_embeddings(samples, state).zero_()
+    runtime._default_reference_embeddings(samples.copy(), other).zero_()
+    assert torch.equal(runtime._default_reference_embeddings(samples, state), expected)
+    assert encode.call_count == 1
+    runtime.clear_reference_cache()
+    assert torch.equal(runtime._default_reference_embeddings(samples, state), expected)
+    assert torch.equal(runtime._default_reference_embeddings(samples * 2, other), expected * 2)
+    assert encode.call_count == 3
+
+    runtime.processor = None
+    runtime._stage_ref_audio_embeddings = Mock(return_value=expected)
+    changed = samples * 2
+    for session in (state, other):
+        runtime._default_reference_embeddings(changed, session)
+        runtime._stage_ref_audio_embeddings.assert_called_with(changed, state=session)
+    assert runtime._stage_ref_audio_embeddings.call_count == 2
+
+
 def test_unfinished_prefetch_is_discarded_and_falls_back():
     runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
     runtime._early_vision_frames_lock = Lock()

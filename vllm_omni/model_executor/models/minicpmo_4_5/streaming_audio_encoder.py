@@ -437,12 +437,15 @@ class StreamingAudioGraphEncoder:
         page_positions: int = DEFAULT_KV_PAGE_POSITIONS,
         pinned_h2d: bool = False,
         isolated_pool: bool = False,
+        cache_silent_start: bool = False,
     ) -> None:
         weight, config = encoder.conv1.weight, encoder.config
         if weight.device.type != "cuda":
             raise ValueError("StreamingAudioGraphEncoder requires a CUDA encoder")
         self.encoder, self.projection, self.pooler = encoder, projection, pooler
         self.device, self.dtype = weight.device, weight.dtype
+        self._cache_silent_start = cache_silent_start
+        self._silent_start: tuple[list[tuple[torch.Tensor, torch.Tensor]], torch.Event] | None = None
         self.isolated_pool = isolated_pool
         if isolated_pool:
             self._replay_lock = threading.Lock()
@@ -544,6 +547,48 @@ class StreamingAudioGraphEncoder:
         embeds = self.projection(hidden)
         return self.pooler(embeds.transpose(1, 2)).transpose(1, 2)
 
+    def clear_silent_start(self) -> None:
+        self._silent_start = None
+
+    def _is_silent_start(self, chunks: Sequence[StreamingAudioChunk]) -> bool:
+        # Restrict reuse to one exact BF16 batch geometry. A different
+        # number of rows can select different linear kernels and rounding.
+        return (
+            self._cache_silent_start
+            and len(chunks) == 2
+            and all(
+                c.cache is None
+                and c.use_extra_context
+                and c.prefix_extra_frames == 0
+                and c.suffix_extra_frames == 2
+                and c.feature_length == self.unit_frames - 2
+                and c.features.device.type == "cpu"
+                and c.features.dtype == torch.float32
+                and c.features.shape == (1, self.encoder.config.num_mel_bins, self.unit_frames - 2)
+                and bool((c.features == -1.5).all())
+                for c in chunks
+            )
+        )
+
+    def _copy_silent_start(self) -> tuple[list[torch.Tensor | None], list[StreamingAudioKVCache | None]]:
+        assert self._silent_start is not None
+        saved, ready = self._silent_start
+        stream = torch.accelerator.current_stream(self.device)
+        stream.wait_event(ready)
+        outputs: list[torch.Tensor | None] = []
+        caches: list[StreamingAudioKVCache | None] = []
+        for embed, kv in saved:
+            cache = StreamingAudioKVCache.for_encoder(self.encoder, self.page_positions)
+            length = int(kv.shape[2])
+            cache.reserve(length, dtype=self.dtype, device=self.device)
+            cache.commit(0, kv)
+            cache.length = length
+            outputs.append(embed.clone())
+            caches.append(cache)
+            embed.record_stream(stream)
+            kv.record_stream(stream)
+        return outputs, caches
+
     def encode(
         self,
         chunks: Sequence[StreamingAudioChunk],
@@ -566,6 +611,9 @@ class StreamingAudioGraphEncoder:
                 for start in range(0, len(steady), self.max_batch):
                     self._replay(steady[start : start + self.max_batch], chunks, outputs, caches)
         if eager:
+            silent_start = self._is_silent_start(chunks)
+            if silent_start and self._silent_start is not None:
+                return self._copy_silent_start()
             eager_outputs, eager_caches = encode_streaming_audio_batch(
                 self.encoder,
                 self.projection,
@@ -574,6 +622,17 @@ class StreamingAudioGraphEncoder:
                 pool_step=self.pool_step,
                 page_positions=self.page_positions,
             )
+            if silent_start:
+                # Never retain a live session's page or its writable output.
+                saved = [
+                    (x.clone(), cache.history(cache.length).clone())
+                    for x, cache in zip(eager_outputs, eager_caches, strict=True)
+                    if x is not None and isinstance(cache, StreamingAudioKVCache)
+                ]
+                if len(saved) == len(chunks):
+                    ready = torch.Event(device=self.device)
+                    ready.record()
+                    self._silent_start = saved, ready
             for index, output, cache in zip(eager, eager_outputs, eager_caches, strict=True):
                 outputs[index], caches[index] = output, cache
         return outputs, caches
