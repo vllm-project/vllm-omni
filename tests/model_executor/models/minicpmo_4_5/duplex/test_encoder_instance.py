@@ -1,14 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from multiprocessing import Pipe
-from threading import RLock, Thread
+import socket
+from contextlib import contextmanager
+from select import select
+from threading import RLock, Thread, Timer
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
+from transformers import BatchFeature
 
+from tests.model_executor.models.minicpmo_4_5.helpers import stage0_vision_runtime
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_instance import (
     EncoderConsumerRuntime,
     _connector,
@@ -21,6 +26,10 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_instance import
     _send,
     _serve_loop,
     _stage_vision_inputs,
+)
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
+    EncoderRequestError,
+    _MiniCPMO45Stage0SessionState,
 )
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
@@ -83,7 +92,7 @@ def test_ec_round_trip_preserves_frame_and_request_boundaries(tmp_path, monkeypa
     output = ([video, video + 1], [None, audio, audio[:0]])
     descriptor = _publish(producer, output, ipc_buffer)
     assert producer.has_cache_item(descriptor[0])
-    reader, writer = Pipe(duplex=False)
+    reader, writer = socket.socketpair()
     with reader, writer:
         _send(writer, descriptor)
         frames, requests = _consume(consumer, tmp_path, _receive(reader))
@@ -145,13 +154,34 @@ def test_vision_call_after_close_never_writes_the_ipc_slot(monkeypatch):
     monkeypatch.setattr(
         "vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_instance._stage_vision_inputs", stage
     )
-    peer, channel = Pipe()
+    peer, channel = socket.socketpair()
     with peer, channel:
         runtime._channel = channel
         channel.close()
         with pytest.raises(OSError, match="closed"):
             runtime._call("vision", [])
     stage.assert_not_called()
+
+
+@contextmanager
+def _serve_encoder(encoder, producer):
+    parent, child = socket.socketpair()
+
+    def run_server():
+        with child:
+            try:
+                _serve_loop(child, encoder, producer, "cpu")
+            except EOFError:
+                pass
+
+    thread = Thread(target=run_server, daemon=True)
+    thread.start()
+    try:
+        with parent:
+            yield parent
+    finally:
+        thread.join(timeout=5)
+        assert not thread.is_alive()
 
 
 def test_serve_loop_survives_request_errors_and_one_way_release(tmp_path, monkeypatch):
@@ -177,79 +207,70 @@ def test_serve_loop_survives_request_errors_and_one_way_release(tmp_path, monkey
         outputs = []
         for request in requests:
             if request.batch_feature.get("oom"):
-                raise RuntimeError("CUDA out of memory")
+                raise torch.OutOfMemoryError("CUDA out of memory")
             count = (request.state.audio_past_key_values or 0) + 1
             request.state.audio_past_key_values = count
             outputs.append(torch.full((1, 2), float(count), dtype=torch.float32))
         return outputs
 
     encoder._stage_audio_embeddings_batch = encode
-    parent, child = Pipe()
+    with _serve_encoder(encoder, producer) as parent:
+        _send(parent, ("audio", [("a", 0, {})]))
+        ok, desc = _receive(parent)
+        assert ok is True
+        torch.testing.assert_close(_consume(consumer, tmp_path, desc)[0], torch.full((1, 2), 1.0))
 
-    def run_server():
-        with child:
-            try:
-                _serve_loop(child, encoder, producer, "cpu")
-            except EOFError:
-                pass
+        _send(parent, ("audio", [("unknown", 1, {})]))
+        ok, err = _receive(parent)
+        assert ok is False and "KeyError" in err
 
-    thread = Thread(target=run_server, daemon=True)
-    thread.start()
-    try:
-        with parent:
-            _send(parent, ("audio", [("a", 0, {})]))
-            ok, desc = _receive(parent)
-            assert ok is True
-            torch.testing.assert_close(_consume(consumer, tmp_path, desc)[0], torch.full((1, 2), 1.0))
+        _send(parent, ("bogus", None))
+        ok, err = _receive(parent)
+        assert ok is False and "ValueError" in err
 
-            _send(parent, ("audio", [("unknown", 1, {})]))
-            ok, err = _receive(parent)
-            assert ok is False and "KeyError" in err
+        _send(parent, ("audio", [("a", 1, {"oom": True})]))
+        ok, err = _receive(parent)
+        assert ok is False and "CUDA out of memory" in err
 
-            _send(parent, ("bogus", None))
-            ok, err = _receive(parent)
-            assert ok is False and "ValueError" in err
+        assert "a" not in encoder.sessions
+        fail_publish["flag"] = True
+        _send(parent, ("audio", [("a", 0, {})]))
+        ok, err = _receive(parent)
+        assert ok is False and "tmpfs full" in err
 
-            _send(parent, ("audio", [("a", 1, {"oom": True})]))
-            ok, err = _receive(parent)
-            assert ok is False and "CUDA out of memory" in err
+        _send(parent, ("audio", [("a", 1, {})]))
+        ok, err = _receive(parent)
+        assert ok is False and "KeyError" in err
 
-            fail_publish["flag"] = True
-            _send(parent, ("audio", [("a", 1, {})]))
-            ok, err = _receive(parent)
-            assert ok is False and "tmpfs full" in err
+        _send(parent, ("audio", [("a", 0, {})]))
+        ok, desc = _receive(parent)
+        assert ok is True
+        torch.testing.assert_close(_consume(consumer, tmp_path, desc)[0], torch.full((1, 2), 1.0))
 
-            _send(parent, ("audio", [("a", 1, {})]))
-            ok, desc = _receive(parent)
-            assert ok is True
-            torch.testing.assert_close(_consume(consumer, tmp_path, desc)[0], torch.full((1, 2), 3.0))
+        _send(parent, ("release", "a"))
+        _send(parent, ("audio", [("a", 1, {})]))
+        ok, err = _receive(parent)
+        assert ok is False and "KeyError" in err
 
-            _send(parent, ("release", "a"))
-            _send(parent, ("audio", [("a", 1, {})]))
-            ok, err = _receive(parent)
-            assert ok is False and "KeyError" in err
-
-            _send(parent, ("audio", [("b", 0, {})]))
-            ok, desc = _receive(parent)
-            assert ok is True
-            torch.testing.assert_close(_consume(consumer, tmp_path, desc)[0], torch.full((1, 2), 1.0))
-    finally:
-        thread.join(timeout=5)
-        assert not thread.is_alive()
+        _send(parent, ("audio", [("b", 0, {})]))
+        ok, desc = _receive(parent)
+        assert ok is True
+        torch.testing.assert_close(_consume(consumer, tmp_path, desc)[0], torch.full((1, 2), 1.0))
 
 
 def test_release_encoder_state_is_one_way_and_best_effort():
     runtime = object.__new__(EncoderConsumerRuntime)
     runtime._lock = RLock()
-    peer, channel = Pipe()
+    peer, channel = socket.socketpair()
     with peer, channel:
         runtime._channel = channel
+        runtime._finalize = Mock(side_effect=channel.close)
         runtime.release_encoder_state("sess-1")
         assert _receive(peer) == ["release", "sess-1"]
-        assert not channel.poll(0)
+        assert not select([channel], [], [], 0)[0]
         peer.close()
         runtime.release_encoder_state("sess-2")
-        channel.close()
+        runtime._finalize.assert_called_once_with()
         runtime.release_encoder_state("sess-3")
 
 
@@ -257,6 +278,7 @@ def test_on_requests_finished_completes_local_cleanup_when_encoder_release_fails
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
 
     model = object.__new__(MiniCPMO45OmniForConditionalGeneration)
+    torch.nn.Module.__init__(model)
     released = []
 
     def failing_release(session_id):
@@ -287,25 +309,40 @@ def test_on_requests_finished_completes_local_cleanup_when_encoder_release_fails
     assert set(released) == {"s1", "s2"}
 
 
-def test_reply_timeout_and_eof_close_runtime():
+@pytest.mark.parametrize(
+    ("failure", "error"),
+    [("send", TimeoutError), ("partial", TimeoutError), ("disconnect", BrokenPipeError), ("eof", EOFError)],
+)
+def test_transport_failure_closes_runtime(monkeypatch, failure, error):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_instance
+
+    monkeypatch.setattr(encoder_instance, "_RPC_TIMEOUT_S", 0.1)
     runtime = object.__new__(EncoderConsumerRuntime)
     runtime._lock = RLock()
-    runtime._finalize = Mock()
-    channel = Mock()
-    channel.poll.return_value = False
-    runtime._channel = channel
-    with pytest.raises(TimeoutError, match="timed out"):
-        runtime._reply()
-    runtime._finalize.assert_called_once_with()
-
-    runtime._finalize.reset_mock()
-    peer, eof_channel = Pipe()
-    with eof_channel:
-        peer.close()
-        runtime._channel = eof_channel
-        with pytest.raises(EOFError):
-            runtime._reply()
-    runtime._finalize.assert_called_once_with()
+    runtime._ipc_buffer = None
+    peer, channel = socket.socketpair()
+    with peer, channel:
+        runtime._channel = channel
+        runtime._finalize = Mock(side_effect=channel.close)
+        payload = b""
+        if failure == "send":
+            channel.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            payload = bytes(1024 * 1024)
+        elif failure == "partial":
+            peer.sendall(b"\x00\x00\x00\x08x")
+        elif failure == "disconnect":
+            peer.close()
+        else:
+            peer.shutdown(socket.SHUT_WR)
+        watchdog = Timer(3, peer.close)
+        watchdog.start()
+        try:
+            with pytest.raises(error):
+                runtime._call("vision", payload)
+            runtime.release_encoder_state("a")
+            runtime._finalize.assert_called_once_with()
+        finally:
+            watchdog.cancel()
 
 
 def test_ec_temp_dir_falls_back_when_dev_shm_unavailable(tmp_path, monkeypatch):
@@ -321,3 +358,128 @@ def test_ec_temp_dir_falls_back_when_dev_shm_unavailable(tmp_path, monkeypatch):
     monkeypatch.setattr(tempfile, "TemporaryDirectory", fake_tempdir)
     with _ec_temp_dir() as directory:
         assert directory.startswith(str(tmp_path))
+
+
+def test_failed_ec_save_removes_partial_file(tmp_path, monkeypatch):
+    producer = _connector(str(tmp_path), "ec_producer")
+
+    def fail_save(tensors, filename):
+        with open(filename, "wb") as file:
+            file.write(b"partial")
+        raise OSError("tmpfs full")
+
+    monkeypatch.setattr("safetensors.torch.save_file", fail_save)
+    with pytest.raises(OSError, match="tmpfs full"):
+        _publish(producer, [torch.ones(1, 2)])
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_encoder_reload_rejected_before_writing_parameters():
+    from vllm.model_executor.model_loader.reload.inplace import reload_weights
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
+        MiniCPMO45OmniLLMForConditionalGeneration,
+    )
+
+    thinker = MiniCPMO45OmniLLMForConditionalGeneration.__new__(MiniCPMO45OmniLLMForConditionalGeneration)
+    torch.nn.Module.__init__(thinker)
+    thinker.uses_encoder_worker = True
+    thinker.llm = torch.nn.Linear(2, 2, bias=False)
+    old = thinker.llm.weight.detach().clone()
+    config = Mock(lora_config=None)
+    config.model_config.model = "checkpoint-a"
+    with pytest.raises(RuntimeError, match="separate encoder"):
+        reload_weights(config, thinker, None, "checkpoint-b", True)
+    assert config.model_config.model == "checkpoint-a"
+    with torch.no_grad(), pytest.raises(RuntimeError, match="separate encoder"):
+        reload_weights(config, thinker, [("llm.weight", torch.zeros_like(old))], None, False)
+    torch.testing.assert_close(thinker.llm.weight, old)
+    thinker.uses_encoder_worker = False
+    with torch.no_grad():
+        reload_weights(config, thinker, [("llm.weight", torch.zeros_like(old))], None, False)
+    torch.testing.assert_close(thinker.llm.weight, torch.zeros_like(old))
+
+
+@pytest.mark.parametrize("failure", ["save", "load"])
+def test_failed_audio_transfer_is_request_scoped(tmp_path, monkeypatch, failure):
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
+
+    monkeypatch.setattr(
+        "vllm.platforms.current_platform", SimpleNamespace(device_type="cpu", is_cuda_alike=lambda: False)
+    )
+    producer = _connector(str(tmp_path), "ec_producer")
+    encoder = object.__new__(_ProducerRuntime)
+    encoder.sessions = {}
+
+    def encode(requests):
+        for req in requests:
+            req.state.audio_past_key_values = (req.state.audio_past_key_values or 0) + 1
+        return [torch.full((1, 2), float(req.state.audio_past_key_values)) for req in requests]
+
+    encoder._stage_audio_embeddings_batch = encode
+    runtime = object.__new__(EncoderConsumerRuntime)
+    runtime.__dict__.update(vars(stage0_vision_runtime()))
+    runtime._lock = RLock()
+    runtime._directory = str(tmp_path)
+    runtime._consumer = _connector(str(tmp_path), "ec_consumer")
+    runtime._ipc_buffer = None
+    runtime._batch_audio = True
+
+    runtime.processor.process_audio_streaming = lambda audio, **kwargs: BatchFeature(
+        {"audio_features": torch.zeros(1, 80, 4), "audio_feature_lens": [torch.tensor([4])]}
+    )
+    runtime._prefetched_vision = {}
+    runtime.sessions = {key: _MiniCPMO45Stage0SessionState(session_id=key) for key in ("a", "b", "c")}
+    runtime._decode_audio_payload = lambda payload: np.zeros(4, dtype=np.float32)
+    model = object.__new__(MiniCPMO45OmniForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    model.model_stage = "llm"
+    model._minicpmo45_duplex_data_plane_helper = runtime
+    model.model = runtime.stage_model
+    with _serve_encoder(encoder, producer) as parent:
+        runtime._channel = parent
+        audio = np.zeros(4, dtype=np.float32)
+        healthy = runtime.sessions["c"]
+        assert runtime._stage_prefill_embeddings_only(healthy, audio, seq=1)["success"]
+        infos = [
+            {"req_id": key, "duplex": {"data_plane": True, "session_id": key, "seq": 1, "payload": {}}}
+            for key in ("a", "b")
+        ]
+        with monkeypatch.context() as patch:
+            if failure == "save":
+                patch.setattr(producer, "save_caches", Mock(side_effect=OSError("tmpfs full")))
+            else:
+                patch.setattr(runtime._consumer, "start_load_caches", Mock(side_effect=OSError("failed read")))
+            model._preprocess_batch_mrv2(req_infos=infos, device=torch.device("cpu"))
+        for info in infos:
+            _, _, updates = model.preprocess(torch.ones(2, dtype=torch.long), torch.zeros(2, 2), **info)
+            assert updates["request_error"]
+            assert updates["duplex"]["success"] is False
+            assert updates["duplex"]["is_buffering"] is False
+            assert runtime._stage_prefill_embeddings_only(runtime.sessions[info["req_id"]], audio, seq=2)[
+                "request_error"
+            ]
+        assert not list(tmp_path.iterdir())
+        model.on_requests_finished(["a", "b"])
+        assert set(runtime.sessions) == {"c"}
+        assert runtime._stage_prefill_embeddings_only(healthy, audio, seq=2)["success"]
+        assert set(encoder.sessions) == {"c"}
+        assert encoder.sessions["c"].audio_past_key_values == 2
+
+
+@pytest.mark.parametrize("operation", ["reference", "vision"])
+def test_failed_session_input_reports_request_error(operation):
+    runtime = stage0_vision_runtime()
+    state = _MiniCPMO45Stage0SessionState(session_id="a")
+    fail = Mock(side_effect=EncoderRequestError("encoder failed"))
+    audio = np.zeros(4, dtype=np.float32)
+    if operation == "reference":
+        runtime._decode_ref_audio_from_session_config = lambda _: audio
+        runtime._stage_ref_audio_embeddings = fail
+        runtime._prepare_session_context(state, {})
+    else:
+        runtime._stage_vision_embeddings = fail
+    result = runtime._stage_prefill_embeddings_only(state, audio, video_frames=[object()], seq=1)
+    assert result["request_error"] == "encoder failed"
+    assert not result["is_buffering"]
+    fail.assert_called_once()

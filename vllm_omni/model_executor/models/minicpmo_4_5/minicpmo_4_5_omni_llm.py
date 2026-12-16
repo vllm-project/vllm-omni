@@ -77,6 +77,7 @@ from vllm.config.multimodal import (
 )
 from vllm.inputs import ModalityData, MultiModalDataDict
 from vllm.logger import init_logger
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.models.interfaces import MultiModalEmbeddings, SupportsMRoPE, SupportsMultiModal, SupportsPP
 from vllm.model_executor.models.utils import (
     _merge_multimodal_embeddings as merge_multimodal_embeddings,
@@ -3347,7 +3348,9 @@ MiniCPMVImageInputs = MiniCPMVImagePixelInputs | MiniCPMVImageEmbeddingInputs
     info=MiniCPMO45OmniLLMProcessingInfo,
     dummy_inputs=MiniCPMO45OmniLLMDummyInputsBuilder,
 )
-class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsPP, SupportsMRoPE):
+class MiniCPMO45OmniLLMForConditionalGeneration(
+    nn.Module, SupportsMultiModal, SupportsPP, SupportsMRoPE, WeightReloadValidator
+):
     """MiniCPM-o Thinker model: Image preprocessing + Vision encoder + 3D Resampler + LLM.
 
     This model processes images through:
@@ -3356,6 +3359,10 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
     3. 3D Resampler (Resampler to convert vision features to fixed-size queries)
     4. LLM (Qwen2ForCausalLM for text generation)
     """
+
+    def validate_weight_reload(self) -> None:
+        if self.uses_encoder_worker:
+            raise RuntimeError("MiniCPM-o with a separate encoder requires a restart to reload weights")
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -3381,7 +3388,6 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             and getattr(model_config, "session_mode", "turn") == "duplex"
             and current_omni_platform.is_cuda()
             and vllm_config.parallel_config.tensor_parallel_size == 1
-            # The child reads the encoder tensors directly from the HF safetensors checkpoint.
             and vllm_config.load_config.load_format in ("auto", "safetensors")
             and any(
                 file_or_path_exists(model_config.model, filename, model_config.revision)
