@@ -135,8 +135,10 @@ pip3 install . --no-build-isolation
 T2VA and FL2VA share one set of weights; the Ref2VA weights differ. Select
 the task partition at startup with **`--task-type`** (`fl2va` or `ref2va`).
 When unset, only the T2VA/FL2VA weights are loaded. All remaining flags are
-task-agnostic; the [Ref2VA variant](#ref2va-variant) below shows the launch
-command used for the Ref2VA rows in the A3 benchmark table.
+task-agnostic; the [Ref2VA variant](#ref2va-variant) below shows the
+**reconstructed** launch command for the Ref2VA rows in the A3 benchmark table
+(the original command was not archived). The playable 5 s Ref2VA clip kept in
+the evidence bundle is a separate 406.45 s rerun, not the 385.65 s table run.
 
 ### Recommended lossless configuration (Atlas 800I A2 / A3)
 
@@ -664,24 +666,47 @@ Re-measured on vLLM-Omni 0.34.0 (`quay.io/ascend/vllm-omni:v0.34.0-a3`),
 `Post-process` only execute in the stepwise path. Ref2VA rows need
 `VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=7200` (the 600 s default times out). Peak
 memory is the per-die absolute process memory sampled at ~2 s, no baseline
-subtraction. The raw per-request timings and playable T2VA/Ref2VA samples
-behind this table are in the
-[measurement record](https://github.com/DarkMatter9527/vllm-omni/releases/download/evidence-h3-video-a3-v0340-v2/minimax-h3-video-a3-v0340-evidence.zip),
-which also keeps a 5 s lossless Ref2VA clip and a summary CSV that tags the
-early failed attempts as `status=failed`.
+subtraction.
+
+The two t2va-lossless `Peak memory` cells were measured in dedicated
+`memwatch.py` runs, separately from the table latency: the latency columns come
+from the original three-repeat runs, while the peaks come from the reruns. The
+15 s lossless rerun also needed `VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=7200`, because its
+warm-up took 628.6 s (>600 s); steady-state latency was unchanged (593.04 s
+median in the rerun vs 594.55 s in the table).
+
+Every row in this table has a playable sample in the measurement bundle
+(`samples/`, one file per row): `t2va-5s-lossless.mp4`,
+`t2va-15s-lossless.mp4`, `t2va-5s-lossy.mp4`, `t2va-15s-lossy.mp4`,
+`ref2va-5s-lossless.mp4` (a separate 406.45 s rerun), `ref2va-15s-lossless.mp4`,
+`ref2va-5s-lossy.mp4`, `ref2va-15s-lossy.mp4`. The four clips that were missing
+in the previous bundle were regenerated on 2026-12-16 with the same
+configuration as their rows. The raw per-request timings and these clips are in
+the [measurement record](https://github.com/DarkMatter9527/vllm-omni/releases/download/evidence-h3-video-a3-v0340-v3/minimax-h3-video-a3-v0340-evidence-v3.zip),
+which also keeps a summary CSV that tags the early failed attempts as
+`status=failed`.
 
 | Task | Resolution | Frames | Duration (s) | Config | E2E (s) | DiT total (s) | DiT per-step (s) | DiT steps | Text encode (s) | Ref video encode (s) | Ref audio encode (s) | VAE decode (s) | Ref preprocess (s) | Post-process (s) | CPU MP4 (s) | Resident weights (GB) | Peak memory (GiB/die) |
 | ---- | ---- | ---- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| t2va | 1344x768 | 124 | 5 | lossless | 118.71 | 107.31 | 2.19 | 49 | 0.36 | NA | NA | 9.48 | NA | NA | 1.56 | 2.74 | 21.73 |
-| t2va | 1344x768 | 362 | 15 | lossless | 594.55 | 573.87 | 11.71 | 49 | 0.43 | NA | NA | 17.44 | NA | NA | 2.81 | 2.74 | 22.36 |
+| t2va | 1344x768 | 124 | 5 | lossless | 118.71 | 107.31 | 2.19 | 49 | 0.36 | NA | NA | 9.48 | NA | NA | 1.56 | 2.74 | 21.67 |
+| t2va | 1344x768 | 362 | 15 | lossless | 594.55 | 573.87 | 11.71 | 49 | 0.43 | NA | NA | 17.44 | NA | NA | 2.81 | 2.74 | 22.47 |
 | t2va | 1344x768 | 124 | 5 | lossy | 91.02 | 77.56 | 1.58 | 49 | 0.40 | NA | NA | 9.00 | NA | NA | 4.05 | 2.00 | 20.84 |
 | t2va | 1344x768 | 362 | 15 | lossy | 402.55 | 380.42 | 7.76 | 49 | 0.46 | NA | NA | 17.54 | NA | NA | 4.11 | 2.00 | 21.78 |
-| ref2va | 1344x768 | 124 | 5 | lossless | 385.65 | 359.70 | 7.34 | 49 | 1.01 | 11.03 | NA | 8.86 | NA | NA | 5.05 | 5.62 | 19.04 |
-| ref2va | 1344x768 | 362 | 15 | lossless | 1189.53 | 1132.09 | 23.10 | 49 | 1.24 | 8.43 | NA | 18.95 | NA | NA | 28.82 | 5.62 | 20.08 |
-| ref2va | 1344x768 | 124 | 5 | lossy | 323.40 | 296.74 | 6.06 | 49 | 1.04 | 7.55 | NA | 11.17 | NA | NA | 6.90 | 4.89 | 18.31 |
-| ref2va | 1344x768 | 362 | 15 | lossy | 916.92 | 862.93 | 17.61 | 49 | 1.34 | 8.36 | NA | 18.48 | NA | NA | 25.80 | 4.89 | 19.13 |
+| ref2va | 1344x768 | 124 | 5 | lossless | 385.65 | 359.70 | 7.34 | 49 | 1.01 | 11.03 | NA | 8.86 | NA | NA | 5.05 | 5.62 | 22.14 |
+| ref2va | 1344x768 | 362 | 15 | lossless | 1189.53 | 1132.09 | 23.10 | 49 | 1.24 | 8.43 | NA | 18.95 | NA | NA | 28.82 | 5.62 | 23.17 |
+| ref2va | 1344x768 | 124 | 5 | lossy | 323.40 | 296.74 | 6.06 | 49 | 1.04 | 7.55 | NA | 11.17 | NA | NA | 6.90 | 4.89 | 21.40 |
+| ref2va | 1344x768 | 362 | 15 | lossy | 916.92 | 862.93 | 17.61 | 49 | 1.34 | 8.36 | NA | 18.48 | NA | NA | 25.80 | 4.89 | 22.22 |
 
 These numbers describe the validated shapes rather than a general throughput guarantee.
+
+`Peak memory (GiB/die)` is the per-die absolute process-memory peak recorded by
+`memwatch.py` (`npu-smi info -t proc-mem`, mode `proc_mem`, ~2 s sampling, no
+baseline subtraction) during the timed run, converted from MiB to GiB by
+dividing by 1024. The tabulated value is the maximum over the eight dies
+**after filtering**: a die whose peak exceeds 1.2x the median across the eight
+dies is excluded as a sampling outlier. The unfiltered per-die peaks are kept in
+`mem-samples/peak-*.json`; each row's excluded die(s) and conversion are in
+`peak-memory-map.csv`.
 
 ## Experimental reference-KV offload
 
