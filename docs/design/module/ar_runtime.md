@@ -169,10 +169,13 @@ For example, with five usable blocks of 16 tokens each, three requests with
 Each may need three blocks to finish. With no completion history, the scheduler
 admits one and queues the other two because two requests would need six blocks.
 
-Until the first normal completion, each request's growth estimate is its
-`max_tokens`. After that, the stage uses the largest growth observed on normal
-completions, capped by each request's `max_tokens`. Draft and lookahead slots
-are added before rounding to blocks, subject to the model context limit.
+Before the first normal completion, the stage admits requests using their
+`max_tokens`. Later admissions use the largest growth observed on normal
+completions, capped by each request's `max_tokens`. A running request keeps
+its admission estimate as a floor. A short completion cannot reduce that
+estimate, but a longer completion can raise it up to the request's cap.
+Draft and lookahead slots are added before rounding to blocks, subject to
+the model context limit.
 A longer request can still be preempted, and a large past request can delay
 shorter ones.
 

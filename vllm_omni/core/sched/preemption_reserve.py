@@ -11,7 +11,7 @@ cleanup, even if the input ends while the request is still running.
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from vllm.logger import init_logger
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
@@ -32,10 +32,17 @@ _NORMAL_FINISH = (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_
 _LOG_INTERVAL_S = 30.0
 
 
+class _Admission(NamedTuple):
+    request: Request
+    prompt_tokens: int
+    growth_floor: int
+
+
 class PreemptionReserve:
     """Track outstanding KV demand for one stage.
 
-    Each entry holds the request and its prompt length at admission.
+    Each request keeps its initial growth estimate as a floor so the first
+    short completion cannot give away capacity reserved for running requests.
     Read the manager's block lists because computed token counts lag allocations
     made earlier in the step. Cache one sum per step, add new admissions to it,
     and invalidate it on repeat allocations and frees.
@@ -54,7 +61,7 @@ class PreemptionReserve:
         self.req_to_blocks = req_to_blocks
         self.scheduler_reserved = scheduler_reserved
         self.decode_headroom = decode_headroom
-        self.admitted: dict[str, tuple[Request, int]] = {}
+        self.admitted: dict[str, _Admission] = {}
         self.sessions: set[str] = set()
         self.max_growth: int | None = None
         self._total_need: int | None = None
@@ -77,14 +84,16 @@ class PreemptionReserve:
         """Use the output cap until the first normal completion sets a stage high-water mark."""
         return request.max_tokens if self.max_growth is None else min(request.max_tokens, self.max_growth)
 
-    def final_blocks(self, request: Request, num_tokens_at_admission: int) -> int:
+    def final_blocks(self, request: Request, prompt_tokens: int, growth_floor: int = 0) -> int:
         """Peak expected blocks, including draft tokens and the drafter's lookahead slots."""
-        target = max(num_tokens_at_admission + self.growth(request), request.num_tokens)
+        growth = max(growth_floor, self.growth(request))
+        target = max(prompt_tokens + growth, request.num_tokens)
         return self.blocks(min(target + self.decode_headroom, self.max_model_len))
 
-    def _need(self, request_id: str, request: Request, num_tokens_at_admission: int) -> int:
+    def _need(self, entry: _Admission) -> int:
         """Blocks an admitted request may still need beyond what it holds."""
-        return max(0, self.final_blocks(request, num_tokens_at_admission) - len(self.req_to_blocks.get(request_id, ())))
+        target = self.final_blocks(entry.request, entry.prompt_tokens, entry.growth_floor)
+        return max(0, target - len(self.req_to_blocks.get(entry.request.request_id, ())))
 
     def reserved_blocks(self, caller_reserved: int = 0) -> int:
         """Blocks the admitted requests may still need beyond what they hold, on top of ``caller_reserved``.
@@ -96,13 +105,13 @@ class PreemptionReserve:
         """
         if not caller_reserved:
             if self._total_need is None:
-                self._total_need = sum(self._need(rid, req, at) for rid, (req, at) in self.admitted.items())
+                self._total_need = sum(self._need(entry) for entry in self.admitted.values())
             return self._total_need
         total = overlap = 0
-        for rid, (req, at) in self.admitted.items():
-            need = self._need(rid, req, at)
+        for entry in self.admitted.values():
+            need = self._need(entry)
             total += need
-            overlap += min(need, self.scheduler_reserved(req))
+            overlap += min(need, self.scheduler_reserved(entry.request))
         return total - min(overlap, caller_reserved)
 
     def on_free(self, request: Request) -> None:
@@ -113,7 +122,7 @@ class PreemptionReserve:
             return
         self._total_need = None
         if request.status in _NORMAL_FINISH:
-            grown = request.num_tokens - entry[1]
+            grown = request.num_tokens - entry.prompt_tokens
             self.max_growth = grown if self.max_growth is None else max(self.max_growth, grown)
 
     def admission_blocks(self, request: Request, covered_tokens: int, caller_reserved: int, load_reserved: int) -> int:
@@ -141,9 +150,10 @@ class PreemptionReserve:
             elif request.resumable:
                 self.sessions.add(rid)
             else:
-                self.admitted[rid] = (request, request.num_prompt_tokens)
+                entry = _Admission(request, request.num_prompt_tokens, self.growth(request))
+                self.admitted[rid] = entry
                 if self._total_need is not None:
-                    self._total_need += self._need(rid, request, request.num_prompt_tokens)
+                    self._total_need += self._need(entry)
             return
         now = time.monotonic()
         if held and now - self._last_log >= _LOG_INTERVAL_S:

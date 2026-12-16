@@ -369,7 +369,7 @@ def test_reserve_cached_total_matches_a_full_scan(monkeypatch):
         nonlocal checked
         result = original(self, caller_reserved)
         if not caller_reserved:
-            assert result == sum(self._need(rid, req, at) for rid, (req, at) in self.admitted.items())
+            assert result == sum(self._need(entry) for entry in self.admitted.values())
             checked += 1
         return result
 
@@ -417,17 +417,57 @@ def test_reserve_growth_beyond_the_estimate_can_still_be_preempted(monkeypatch):
     assert not reserve.admitted
 
 
-def test_reserve_counts_prefix_cache_hits_as_covered(monkeypatch):
+def test_first_short_completion_preserves_the_running_request_budget(monkeypatch):
+    scheduler = _reserve_scheduler(monkeypatch, num_blocks=6)
+    long = _request("long", 16, 48)
+    short = _request("short", 8, 1)
+    for request in (long, short):
+        scheduler.add_request(request)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {"long": 16, "short": 8}
+    _step(scheduler, first)
+    assert scheduler._preemption_reserve.max_growth == 1
+
+    later = _request("later", 16, 32)
+    scheduler.add_request(later)
+    second = scheduler.schedule()
+    assert set(second.num_scheduled_tokens) == {"long"}
+    assert later.status == RequestStatus.WAITING
+    _step(scheduler, second)
+    _run(scheduler, [])
+    assert all(r.status == RequestStatus.FINISHED_LENGTH_CAPPED for r in (long, short, later))
+
+
+def test_longer_completion_can_raise_a_running_request_budget(monkeypatch):
+    scheduler = _reserve_scheduler(monkeypatch, num_blocks=8)
+    reserve = scheduler._preemption_reserve
+    _run(scheduler, [_request("warm", 8, 1)])
+    scheduler.add_request(_request("long", 16, 17))
+    for _ in range(16):
+        _step(scheduler, scheduler.schedule())
+
+    scheduler.add_request(_request("new", 16, 48))
+    scheduled = scheduler.schedule()
+    assert scheduled.num_scheduled_tokens == {"long": 1, "new": 16}
+    assert reserve.max_growth == 1
+    _step(scheduler, scheduled)
+    assert reserve.max_growth == 17
+    assert reserve.reserved_blocks() == 2
+    _run(scheduler, [])
+
+
+@pytest.mark.parametrize("num_blocks, first_batch", [(7, {"a": 16, "b": 16}), (6, {"a": 16})])
+def test_reserve_counts_prefix_cache_hits_as_covered(monkeypatch, num_blocks, first_batch):
     init_none_hash(sha256)
     hasher = get_request_block_hasher(16, sha256)
-    scheduler = _reserve_scheduler(monkeypatch, num_blocks=12, enable_prefix_caching=True)
+    scheduler = _reserve_scheduler(monkeypatch, num_blocks=num_blocks, enable_prefix_caching=True)
     reserve = scheduler._preemption_reserve
     _run(scheduler, [_request("warm", 48, 1, hasher)])
     requests = [_request("a", 48, 16, hasher), _request("b", 48, 16, hasher)]
     for request in requests:
         scheduler.add_request(request)
     scheduled = scheduler.schedule()
-    assert scheduled.num_scheduled_tokens == {"a": 16, "b": 16}
+    assert scheduled.num_scheduled_tokens == first_batch
     _step(scheduler, scheduled)
     _run(scheduler, [])
     assert [r.status for r in requests] == [RequestStatus.FINISHED_LENGTH_CAPPED] * 2
@@ -475,9 +515,15 @@ def test_reserve_keeps_a_running_session_exempt_after_its_input_ends(monkeypatch
     _step(scheduler, scheduler.schedule())
     _end_input(scheduler, "a")
     _step(scheduler, scheduler.schedule())
+    if reserve:
+        assert "a" not in scheduler._preemption_reserve.admitted
     _end_input(scheduler, "b")
     _run(scheduler, [])
     assert [a.status, b.status] == [RequestStatus.FINISHED_LENGTH_CAPPED] * 2
+    if reserve:
+        assert scheduler._preemption_reserve.max_growth is None
+        assert not scheduler._preemption_reserve.sessions
+        assert not scheduler._preemption_reserve.admitted
 
 
 @pytest.mark.parametrize("num_blocks, admitted", [(25, True), (24, False)])
@@ -589,7 +635,7 @@ def test_reserve_counts_a_parked_async_kv_load_once(monkeypatch, num_blocks, adm
 )
 def test_reserve_adds_only_what_the_callers_reservation_does_not_cover(scheduler_blocks, caller_blocks, added):
     reserve = PreemptionReserve(16, 512, {"a": [None, None]}, lambda request: scheduler_blocks)
-    reserve.admitted["a"] = (_request("a", 160, 160), 160)
+    reserve.record(_request("a", 160, 160), allocated=True, held=0)
     assert reserve.reserved_blocks(caller_blocks) == added
     assert reserve.reserved_blocks() == 18
 
