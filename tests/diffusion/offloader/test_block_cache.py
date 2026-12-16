@@ -23,8 +23,6 @@ def test_device_headroom_respects_process_limit_and_free_memory(monkeypatch, fre
 
 
 def test_budget_reserves_workspace_without_counting_live_kv_twice(monkeypatch):
-    # 6 GiB live (including 2 GiB cached weights), 4 GiB temporary peak.
-    # Only 1 GiB of that workspace is still in the allocator pool.
     monkeypatch.setattr(block_cache, "_available_ram", lambda: 3 * GiB)
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda _: 6 * GiB)
     monkeypatch.setattr(torch.accelerator, "max_memory_allocated", lambda _: 10 * GiB)
@@ -33,7 +31,6 @@ def test_budget_reserves_workspace_without_counting_live_kv_twice(monkeypatch):
     cache = BlockCache([GiB] * 12, torch.device("cuda"))
     assert cache.budget(GiB, 2 * GiB) == (3 * GiB, 5 * GiB)
 
-    # A larger live set reduces the released workspace, not the historical peak.
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda _: 9 * GiB)
     monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda _: 9 * GiB)
     assert cache.budget(GiB, 2 * GiB) == (3 * GiB, 4 * GiB)
@@ -56,7 +53,6 @@ def test_gpu_budget_recovers_after_cache_eviction(monkeypatch, reserved):
     assert budget(0, 4, 8, 8, 8) == 6 * GiB
     assert budget(6, 10, 14, 2, 14) == 6 * GiB
     assert budget(6, 10, 14, 1, 14) == 5 * GiB
-    # The allocator may release the evicted block or keep it in its pool.
     assert budget(5, 9, reserved, 15 - reserved, 14) == 5 * GiB
     assert budget(5, 9, reserved, 16 - reserved, 14) == 6 * GiB
     assert cache.workspace == 4 * GiB
@@ -75,7 +71,6 @@ def test_memory_pressure_only_disables_extra_cache(monkeypatch):
 def test_actual_allocation_cost_is_used_before_admitting_a_block(monkeypatch):
     cache = BlockCache([516] * 2, torch.device("cpu"))
     monkeypatch.setattr(cache, "budget", lambda ram, gpu: (0, 1700))
-    # Each allocation costs 1024 bytes. Only the first one may stay resident.
     usage = iter([0, 1024, 1024, 2048])
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda _: next(usage))
     cache.begin_step(1, 3)
@@ -91,7 +86,6 @@ def test_promotions_only_free_needed_ram(monkeypatch, ram_budget, allocation, ex
     cache = BlockCache([8, 4, 2], torch.device("cpu"))
     cache.ram = {1: torch.empty(2, dtype=torch.bfloat16), 2: torch.empty(1, dtype=torch.bfloat16)}
     monkeypatch.setattr(cache, "budget", lambda ram, gpu: (ram_budget, 6))
-    # If the 4-byte block rounds up past the GPU budget, it must stay in RAM.
     usage = iter([0, allocation, 0, 2])
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda _: next(usage))
     cache.begin_step(1, 2)

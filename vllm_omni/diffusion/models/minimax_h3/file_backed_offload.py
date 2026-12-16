@@ -198,8 +198,6 @@ class FileBackedBlockOffloader:
         assert self.copy_stream is not None
         if self.cache is None:
             self.cache = BlockCache([block["bytes"] for block in self.blocks], self.device)
-        # Evicted storage belongs to the copy stream but the previous step
-        # may still be reading it on the compute stream.
         self.copy_stream.wait_stream(torch.accelerator.current_stream(self.device))
         with self.copy_stream:
             self.cache.begin_step(step, remaining)
@@ -222,7 +220,6 @@ class FileBackedBlockOffloader:
         size = block["bytes"] // 2
         staging = self.cpu_slots[slot][:size]
         source, missing = self.cache.host_buffer(index, staging) if self.cache else (staging, True)
-        # A read into pageable RAM can overlap the previous upload from this slot.
         if source is not staging and missing:
             self._read_block(index, source)
         h2d_done = self.h2d_done[slot]
@@ -254,7 +251,6 @@ class FileBackedBlockOffloader:
     def _drain_prefetch(self) -> None:
         for future in self.futures.values():
             if not future.cancel():
-                # An unused prefetch may have failed halfway through filling a RAM block.
                 future.result()
         self.futures.clear()
 
@@ -262,7 +258,6 @@ class FileBackedBlockOffloader:
     def run(self) -> Generator[None, None, None]:
         self.activate()
         try:
-            # Queue promotions first so the single reader frees RAM before reserving new blocks.
             self._promotions = self.cache.promotions_for_space() if self.cache else set()
             slots = cycle(range(self.num_slots))
             for index in self._promotions:
@@ -297,7 +292,6 @@ class FileBackedBlockOffloader:
             stream.wait_event(ready)
             if self.cache and index in self.cache.gpu:
                 self.cache.ready.add(index)
-                # Early uploads borrowed only the pinned buffer. Its slot is already back in use.
                 if index in self._promotions:
                     slot = None
         entries = self.blocks[index]["parameters"]
@@ -325,7 +319,6 @@ class FileBackedBlockOffloader:
         finally:
             self._restore_offloaded_tensors(self.entries)
             if self.cache is not None:
-                # A failed allocation can keep the cache object alive through its traceback.
                 self.cache.ram.clear()
                 self.cache.gpu.clear()
                 self.cache = None

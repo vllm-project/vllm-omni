@@ -16,7 +16,6 @@ _GIB = 1 << 30
 
 def _available_ram() -> int:
     available = psutil.virtual_memory().available
-    # In a container psutil can report host-wide availability.
     root = Path("/sys/fs/cgroup")
     if (root / "memory.max").is_file():
         limit = (root / "memory.max").read_text().strip()
@@ -49,13 +48,10 @@ class BlockCache:
         reserved = torch.accelerator.memory_reserved(self.device)
         live = torch.accelerator.memory_allocated(self.device)
         peak = torch.accelerator.max_memory_allocated(self.device)
-        # The runner owns the request peak. Remove the weights that were resident
-        # when it rose so later evictions cannot inflate the workspace estimate.
         if peak > self._peak_allocated:
             self._peak_allocated = peak
             self._peak_without_cache = peak - gpu_bytes
         self.workspace = max(self.workspace, self._peak_without_cache - (live - gpu_bytes))
-        # Both released workspace and evicted weights can remain in the pool.
         reusable = min(peak - live, reserved - live)
         ram = ram_bytes + _available_ram() - _GIB
         gpu = gpu_bytes + _device_headroom(self.device, reserved) - 2 * _GIB
@@ -81,8 +77,6 @@ class BlockCache:
         self.ready.intersection_update(plan.gpu)
         self.gpu = {i: self.gpu[i] for i in self.ready}
         gpu_budget -= sum(self.gpu_sizes[i] for i in self.gpu)
-        # Allocate before model execution so activation allocations cannot
-        # distort the measured cost of a new block.
         for i in sorted(plan.gpu - self.ready):
             if self.gpu_sizes[i] > gpu_budget:
                 continue
@@ -96,7 +90,6 @@ class BlockCache:
 
     def promotions_for_space(self) -> set[int]:
         """Move only enough RAM hits to make room for the incoming blocks."""
-        # Only blocks with an actual device allocation can release their RAM source.
         sources = self.ram.keys() & self.gpu.keys()
         if not sources:
             return set()
@@ -113,7 +106,6 @@ class BlockCache:
         """Return the source for this upload and whether it needs a checkpoint read."""
         if index in self.ram:
             if index in self.gpu:
-                # The single reader copies this source to staging before reserving the next block.
                 self.ram_free += self.sizes[index]
                 return self.ram.pop(index), False
             return self.ram[index], False

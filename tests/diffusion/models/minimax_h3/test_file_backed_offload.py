@@ -74,7 +74,6 @@ def _make_offloader(tmp_path, device, shapes=_DEFAULT_SHAPES):
 @pytest.fixture
 def cpu_offloader(tmp_path, monkeypatch, request):
     offloader, model = _make_offloader(tmp_path, torch.device("cpu"), getattr(request, "param", _DEFAULT_SHAPES))
-    # Exercise real file reads and BF16 bindings. Only the device streams and memory counters are simulated.
     empty = torch.empty
     monkeypatch.setattr(torch, "empty", lambda *a, pin_memory=False, **kw: empty(*a, **kw))
     monkeypatch.setattr(torch, "Stream", MagicMock())
@@ -112,7 +111,6 @@ def test_tiered_cache_reuses_only_ready_weights(cpu_offloader, monkeypatch):
 @pytest.mark.cpu
 @pytest.mark.parametrize("cpu_offloader", [((2, 2), (1, 2))], indirect=True)
 def test_tiered_cache_promotes_later_block_to_refill_ram(cpu_offloader, monkeypatch):
-    # The 8-byte block runs before the 4-byte RAM hit that must move to the GPU.
     offloader = cpu_offloader
     budgets = iter([(4, 0), (8, 4), (8, 4)])
     monkeypatch.setattr(BlockCache, "budget", lambda self, ram, gpu: next(budgets))
@@ -146,7 +144,6 @@ def test_tiered_cache_early_promotion_does_not_release_a_reused_slot(cpu_offload
                 with offloader.layer(index) as layer:
                     assert (layer.weight == index + 1).all()
                 if step == 1 and index == 0:
-                    # Block 2 owns the slot borrowed by block 0. Let any premature upload of block 3 finish.
                     wait(offloader.futures.values())
 
 
@@ -157,7 +154,6 @@ def test_unused_failed_prefetch_cannot_publish_a_partial_ram_block(cpu_offloader
     offloader.begin_step(0, 2)
     (tmp_path / "weights.bin").write_bytes(b"")
     with pytest.raises(EOFError), offloader.run():
-        # The forward exits before consuming a failed background read.
         wait(offloader.futures.values())
     assert offloader.cache is None
     assert not offloader.futures and not offloader.handles

@@ -31,7 +31,6 @@ def _select(candidates: Iterable[int], sizes: Sequence[int], budget: int) -> set
 
     selected: set[int] = set()
     for j, target in enumerate(targets):
-        # Reserve the cheapest remaining blocks before choosing the nearest affordable one.
         limit = budget - sum(costs[: count - j - 1])
         _, chosen = min((abs(pos - target), i) for pos, i in enumerate(ids) if i not in selected and sizes[i] <= limit)
         selected.add(chosen)
@@ -58,7 +57,6 @@ def plan_step(
         return StepPlan(gpu, keep_ram, keep_ram)
 
     blocks = set(range(len(ram_sizes)))
-    # After the first step measures workspace, prioritize disk misses over RAM promotions.
     if step > 0:
         gpu_budget -= sum(gpu_sizes[i] for i in gpu)
         for candidates in (blocks - gpu - keep_ram, keep_ram):

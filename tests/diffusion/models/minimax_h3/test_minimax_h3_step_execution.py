@@ -276,7 +276,6 @@ def test_file_backed_offload_plans_once_per_heun_step(mocker):
         sampler="heun",
     )
 
-    # Each non-final Heun step evaluates both the predictor and the corrector.
     assert events == ["activate", (0, 3, 0), (1, 2, 2), (2, 1, 4), "deactivate"]
 
 

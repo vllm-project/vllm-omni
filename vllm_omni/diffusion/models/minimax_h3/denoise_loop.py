@@ -631,7 +631,6 @@ def minimax_h3_denoise_loop(
             check_request_cancellation()
             step = states[0].step_index
             if begin_step is not None:
-                # Heun can evaluate the DiT twice within the same sampling step.
                 begin_step(step, num_steps - step)
             return step_profiler(step) if step_profiler is not None else nullcontext()
 
