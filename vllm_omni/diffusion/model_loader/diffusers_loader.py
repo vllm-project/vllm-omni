@@ -344,13 +344,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         self._hwr_state: dict[str, object] | None = None
         self._last_load_request: dict[str, object] | None = None
         self._force_canonical_load = False
-        # True while this rank loads weights that no peer loads (the HSDP
-        # broadcast source). Staging collectives must stay off: peers are already
-        # blocked in the broadcast, so a preflight here would wait forever.
         self._rank_local_weight_load = False
-        # Prefixes of ``weights_sources`` that every TP rank iterates, as agreed
-        # once per load. ``None`` means "not established", in which case the
-        # per-model ``ComponentSource.tp_shared`` hint decides.
         self._tp_shared_prefixes: set[str] | None = None
         self._tp_shared_probed = False
 
@@ -534,10 +528,6 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             stopped = stop_weights_prewarm(handle)
             self._weights_prewarm_handle = None
             if not stopped:
-                # The reader outlived the bounded stop+terminate window, so it
-                # keeps issuing speculative I/O against the demand path. Say so
-                # here: prewarm itself only logs, and this is the only place
-                # that knows demand loading is about to start regardless.
                 logger.warning(
                     "Weights prewarm reader did not stop before demand loading; "
                     "checkpoint I/O may be shared with speculative reads."
@@ -589,29 +579,12 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         hf_folder, hf_weights_files, use_safetensors = self.prepare_source(source)
         source._prepared_weights = None
         self._notify_weight_source_resolved(model, source.prefix, hf_folder, hf_weights_files)
-        # Executors without a parent handoff may use local prewarm during
-        # pipeline construction. Stop those broad readers before demand
-        # loading so they cannot compete with targeted staging faults.
         self._stop_weights_prewarm()
 
-        # Decide the static gate before choosing the source iterator. Excluded
-        # paths must retain their existing multi-thread loader rather than pay
-        # the deterministic-order cost for cooperation they will never enter.
-        # Only config-derived conditions may gate the collective below; anything
-        # this rank discovers at runtime (whether a safetensors snapshot is
-        # complete, CUDA visibility, pinned availability, page-cache state) goes
-        # into the vote instead, or one rank would enter while a peer skips it.
         staging_config_ok = self._staging_config_ok()
         use_pinned_staging = use_safetensors and staging_config_ok
         local_eligible = use_pinned_staging and torch.cuda.is_available() and is_pin_memory_available()
 
-        # Cooperative TP staging plans byte buckets from the tensor stream and
-        # runs one collective per bucket, assuming every rank sees the SAME
-        # stream in the SAME order. The multi-thread iterator yields shards in
-        # completion order — nondeterministic, so two ranks would compute
-        # different bucket plans and their collectives would be malformed
-        # (observed as a NCCL watchdog timeout, not an error). Force the
-        # deterministic single-thread order whenever cooperation can engage.
         tp_cooperative = False
         try:
             if torch.distributed.is_available() and torch.distributed.is_initialized():
@@ -622,13 +595,6 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             tp_cooperative = False
 
         cooperative_context = None
-        # Collectives are per component, so they may only be issued for a source
-        # that every rank iterates. The observed set (see
-        # ``_agree_tp_shared_sources``) can only *withhold* cooperation from what the
-        # annotation already allows, never grant it: an author may have meant
-        # something else by ``tp_shared=False`` than rank-locality. When no exchange
-        # ran, the annotation alone decides. Everything else - CUDA visibility,
-        # pinned availability, page-cache state - travels inside the vote.
         agreed_prefixes = getattr(self, "_tp_shared_prefixes", None)
         source_shared = getattr(source, "tp_shared", True)
         if agreed_prefixes is not None:
@@ -639,9 +605,6 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             and staging_config_ok
             and not getattr(self, "_rank_local_weight_load", False)
         ):
-            # Strict probe: a one-page-per-chunk hit is not enough to skip the
-            # group load. Readahead faults that page without bringing the chunk
-            # in, and the fallback then rereads the checkpoint on every rank.
             local_resident = (
                 local_eligible and bool(hf_weights_files) and checkpoint_fully_resident(hf_weights_files, strict=True)
             )
@@ -650,18 +613,10 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 local_resident=local_eligible and local_resident,
             )
             if cooperative_context.resident:
-                # Fully page-cache resident: skip the cooperative group AND the
-                # pinned-staging wrapper, loading per rank through the
-                # multithread iterator exactly like the pre-staging loader (the
-                # executor restores OMP threads so any fp32->bf16 cast the
-                # consumer still does is parallel). Nothing is left for
-                # cooperation to win once the pages are warm.
                 use_pinned_staging = False
             elif cooperative_context.comm is None and use_pinned_staging:
                 cooperative_context = local_cooperative_context()
         elif use_pinned_staging:
-            # Rank-local source, single-rank load, or an excluded destination:
-            # staging must not resolve the TP group, because no peer gets here.
             cooperative_context = local_cooperative_context()
         cooperation_enabled = cooperative_context is not None and cooperative_context.comm is not None
         if cooperation_enabled and getattr(self.od_config, "enable_multithread_weight_load", False):
@@ -675,14 +630,11 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         )
         if use_multithread:
             num_threads = self.od_config.num_weight_load_threads
-            # Concurrent opens cannot yield per file; stop those shards first.
             sorted_hf_weights_files = sorted(hf_weights_files, key=_natural_sort_key)
             for path in sorted_hf_weights_files:
                 self._yield_prewarm_file(path)
 
             def _multithread_iter():
-                # Concurrent opens cannot yield per file; pause remaining
-                # copies only if these shards still need the disk.
                 paused_here = not checkpoint_fully_resident(sorted_hf_weights_files)
                 if paused_here:
                     self._pause_prewarm_copy()
@@ -723,8 +675,6 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             weights_iterator = filtered_safetensors_iterator()
         else:
             if tp_cooperative:
-                # Glob order is not contractual; the cooperative plan needs
-                # an identical file order on every rank.
                 hf_weights_files = sorted(hf_weights_files, key=_natural_sort_key)
             weights_iterator = self._iter_safetensors(
                 hf_weights_files,
@@ -743,37 +693,14 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     raise ValueError("startup-merge requires original floating checkpoints without quantized adapters")
                 prefixed_weights_iterator = checkpoint_adapter.adapt(prefixed_weights_iterator)
 
-        # Stage the final tensors (post-adapter) through pooled pinned memory so the
-        # consumer's H2D copies take the DMA fast path. Staging must sit after any
-        # checkpoint adapter: adapters may hold tensors across iterations (e.g.
-        # deferred dequantization), which would violate the recycling contract.
-        # Non-quantized HSDP builds the model on CPU (hsdp_defer_to_cpu) and
-        # loads weights there: no H2D copy exists for pinned DMA to speed up,
-        # so staging would be pure overhead. Runtime eligibility still travels
-        # into the cooperative vote so every TP rank reaches the same decision.
         if use_pinned_staging:
-            # Destination dtypes so mismatched checkpoints (fp32 ckpt -> bf16
-            # params) are cast while staging: a dtype-converting H2D copy_
-            # falls off the pinned fast path, so without the fused cast staging
-            # gains nothing for such checkpoints. Exact param-name matches win
-            # (protecting intentionally-fp32 params); names the map misses
-            # (renamed/fused weights, q/k/v -> qkv) are cast to default_dtype.
             target_dtypes = None
             default_dtype = None
             if model is not None and local_eligible:
                 target_dtypes = {n: p.dtype for n, p in model.named_parameters()}
                 target_dtypes.update({n: b.dtype for n, b in model.named_buffers()})
-                # The blanket fallback is unsafe for quantized sources: their
-                # fp32 scale tensors travel under pre-fusion checkpoint names
-                # (q_proj.weight_scale -> qkv_proj.weight_scale only inside
-                # load_weights), so the map misses them and a default cast
-                # would corrupt dequantization. Quantized sources cast only on
-                # exact matches; everything else passes through unchanged.
                 if self._get_source_quant_config(source) is None:
                     default_dtype = getattr(self.od_config, "dtype", None)
-            # Under TP the iterator splits staging across the group and
-            # broadcasts GPU buckets (each rank stages ~1/N); single-GPU and
-            # non-distributed runs degrade to plain per-rank pinned staging.
             prefixed_weights_iterator = cooperative_staging_weights_iterator(
                 prefixed_weights_iterator,
                 target_dtypes=target_dtypes,
@@ -955,7 +882,6 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         try:
             local = [source.prefix for source in self._get_weight_sources(model)]
         except (AttributeError, TypeError, ValueError):
-            # Still join the exchange: a rank that skipped it would strand peers.
             local = None
         try:
             if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
@@ -988,8 +914,6 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         shared = set(local or ())
         for item in gathered:
             shared &= set(item or ())
-        # A duplicate prefix (several sources with ``prefix=""``) cannot be matched
-        # by name alone; cooperating on it could give two ranks different counts.
         if any(len(item or ()) != len(set(item or ())) for item in gathered):
             logger.warning(
                 "Cooperative staging: TP ranks disagree on their weight sources and the "
@@ -998,8 +922,6 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             )
             self._tp_shared_prefixes = set()
             return
-        # The protocol also needs the same *order*, so keep only the prefixes that
-        # sit at the same position in every rank's filtered list.
         filtered = [tuple(prefix for prefix in (item or ()) if prefix in shared) for item in gathered]
         aligned = {
             filtered[0][index]
@@ -1185,8 +1107,6 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         """
         self.host_weight_plan = None
         self._hwr_state = None
-        # A fresh load starts with no agreed source set; the previous model's
-        # answer must not leak into this one.
         self._tp_shared_prefixes = None
         self._tp_shared_probed = False
         self._last_load_request = {
@@ -1197,9 +1117,6 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         }
         if load_format is None:
             load_format = "default"
-        # Executors without a parent startup handoff prewarm the exact
-        # checkpoint while the pipeline is built. Demand loading owns the same
-        # revision/cache, and finally cancels speculative I/O on every exit.
         model_ref = getattr(self.od_config, "model", None)
         prewarm_enabled = bool(getattr(self.od_config, "enable_weights_prewarm", False))
         self._weights_prewarm_handle = (
@@ -1517,11 +1434,6 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                                     marked,
                                 )
                         if load_format == "diffusers":
-                            # from_pretrained bypasses _get_weights_iterator.
-                            # Only a live prewarm reader needs the directory
-                            # walk and residency probe; otherwise both are
-                            # wasted mincore work on the default (prewarm off)
-                            # path.
                             local_reader = getattr(self, "_weights_prewarm_handle", None)
                             if local_reader is not None or parent_prewarm_is_active():
                                 model_ref = getattr(self.od_config, "model", None)
@@ -1923,8 +1835,6 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 raise ValueError(f"startup-merge is not supported by {model_class.__name__}")
             prepare()
         weights_to_load = self._get_expected_parameter_names(model)
-        # closing(): if load_weights raises, the suspended staging generator
-        # (and its pinned pool) must not be kept alive by the traceback.
         weights = self.get_all_weights(model) if sources is None else self.get_all_weights(model, sources=sources)
         if weight_name_filter is not None:
             weights = ((name, tensor) for name, tensor in weights if not weight_name_filter(name))
@@ -2106,9 +2016,6 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         """
         if getattr(shared_group, "role", None) != "consumer":
             raise ValueError("diffusion weight sharing requires role='consumer'")
-        # Consumer-only branch: its TP peers may belong to another stage, and the
-        # shared component list already comes from the provider, so this path must
-        # not start the source-agreement exchange. The static hint decides instead.
         self._tp_shared_probed = True
         if self.quant_config is not None:
             raise ValueError("shared-backbone loading does not support quantization in v1")
@@ -2785,10 +2692,6 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
             if enable_broadcast:
                 if rank == 0:
-                    # The source rank loads alone; every other rank is already
-                    # parked in the broadcast, so this load must not issue a
-                    # staging collective (a quantized HSDP run keeps pinned
-                    # staging enabled, and its preflight would strand the group).
                     self._rank_local_weight_load = True
                     try:
                         self.load_weights(model)

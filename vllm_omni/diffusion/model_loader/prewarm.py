@@ -56,16 +56,13 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-_CHUNK = 16 << 20  # sequential 16 MiB reads per stream
-_DEFAULT_READERS = 2  # one buffered stream tops out ~2 GiB/s (copy + cache-insert); two saturate a local NVMe
-_MIN_WORTHWHILE = 1 << 30  # below 1 GiB of budget, skip entirely
-# Non-evictable anonymous memory the process grows AFTER the budget snapshot
-# (python + CUDA context + pinned pools, measured ~10-15 GiB): reserve it up
-# front so the prewarmed cache keeps a stable cushion once the runtime is up.
+_CHUNK = 16 << 20
+_DEFAULT_READERS = 2
+_MIN_WORTHWHILE = 1 << 30
 _RUNTIME_HEADROOM = 8 << 30
 _PREWARM_STOP_TIMEOUT_S = 5.0
 _POSIX_FADV_WILLNEED = 3
-_MINCORE_STRIDE = 2 << 20  # sample residency every 2 MiB inside a chunk
+_MINCORE_STRIDE = 2 << 20
 
 _libc = None
 if sys.platform == "linux":
@@ -97,10 +94,6 @@ def _residency_probe_offsets(size: int, *, strict: bool) -> list[int]:
         offsets.append(offset)
         if not strict:
             continue
-        # Probe the page that contains the chunk's last byte. Subtracting
-        # the page size first is wrong when ``size`` is not page-aligned:
-        # it lands in the previous page, so a partially readahead'd tail
-        # still looks resident.
         last = min(offset + _CHUNK, size) - 1
         tail = last - (last % page)
         if tail > offset:
@@ -209,8 +202,6 @@ def _hub_snapshot_dir(model: str, revision: str | None, cache_dir: str | None) -
     candidates: list[str] = []
 
     def _snapshot_name(name: str | None) -> str | None:
-        # Snapshot directories are one path component (a commit hash). A name
-        # with a separator or ``..`` would join outside ``snapshots/``.
         if not name:
             return None
         name = name.strip()
@@ -234,7 +225,6 @@ def _hub_snapshot_dir(model: str, revision: str | None, cache_dir: str | None) -
             candidates.append(path)
 
     def _ref(name: str) -> None:
-        # Branch names may contain slashes (``feature/foo``). ``..`` must not.
         if not name or os.path.isabs(name) or "\0" in name or ".." in name.split("/"):
             return
         ref = os.path.join(repo_dir, "refs", name)
@@ -245,16 +235,10 @@ def _hub_snapshot_dir(model: str, revision: str | None, cache_dir: str | None) -
             return
 
     if revision:
-        # A pinned commit hash names the snapshot directory directly; a branch or
-        # tag lives in ``refs/<name>``. Do not substitute another snapshot when
-        # the requested revision is missing: demand loading will still open that
-        # revision, and prewarm would otherwise warm the wrong weights.
         _add(revision)
         _ref(revision)
     else:
         _ref("main")
-        # Last resort only when no revision was requested: the newest snapshot
-        # covers a cache written without refs.
         try:
             names = os.listdir(snapshots)
         except OSError:
@@ -287,8 +271,6 @@ def _resolve_local_dir(
     cached = _hub_snapshot_dir(model, revision, cache_dir)
     if cached is not None:
         return cached
-    # Fall back to the hub API for layouts the direct read above does not cover
-    # (for example a cache symlinked across filesystems).
     try:
         from vllm_omni.transformers_utils.repo_utils import hf_api
 
@@ -312,16 +294,11 @@ def _host_available_bytes() -> int | None:
         return None
 
 
-# (limit_path, used_path) pairs, cgroup v2 then v1. psutil (like vllm's own
-# memory helpers) reads /proc/meminfo and therefore reports the HOST in
-# containers (observed: a 126 GiB slice reporting the 1 TiB host), while
-# page cache is charged to the cgroup — sizing the prewarm off the host
-# figure over-fills the cgroup and reclaims the very pages just warmed.
 _CGROUP_MEM_PATHS = (
     ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
     ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
 )
-_CGROUP_UNLIMITED = 1 << 60  # v1 reports "no limit" as ~2**63
+_CGROUP_UNLIMITED = 1 << 60
 
 
 def _cgroup_available_bytes() -> int | None:
@@ -461,10 +438,6 @@ def _populate_range(
     Do not wait on mincore: a false negative burned the 7 s spawn window at
     ~0 GiB/s in measurement.
     """
-    # Parked readers must not advise: readahead still dirties the first page
-    # of each chunk, which is exactly what the residency sampler checks, and
-    # the previous hint-and-continue loop drained the file list and exited.
-    # -1 tells the caller to wait and retry this offset.
     if _hint_only(stop_event):
         return -1
     fd = handle.fileno()
@@ -622,10 +595,7 @@ def _is_prewarm_rank() -> bool:
             return True
         local_world = torch.accelerator.device_count()
         if local_world <= 1 or local_world >= tp_world:
-            # Ambiguous, or the group lives on one node: keep the measured setup.
             return tp_rank == 0
-        # TP spans nodes; assume the usual contiguous placement (ranks 0..k-1 on
-        # the first node) and prewarm once per node.
         return tp_rank % local_world == 0
     except (ImportError, AttributeError, AssertionError, RuntimeError, ValueError):
         return True
@@ -650,8 +620,6 @@ def _run_weights_prewarm(files: list[str], cap: int, remaining: int, control: ob
     try:
         t0 = time.perf_counter()
         budget = _Budget(cap)
-        # Round-robin the file order across readers so every stream works near
-        # the head while sharing one budget.
         parts = [files[i::_DEFAULT_READERS] for i in range(_DEFAULT_READERS)]
         results = [(0, 0)] * len(parts)
         workers = []
@@ -691,9 +659,6 @@ class WeightsPrewarmHandle:
         self._yielded: set[str] = set()
         self._yield_lock = threading.Lock()
         self._hint_only = False
-        # Set while copies may run. Cleared for the whole pause, so a reader
-        # blocked in ``wait_while_paused`` does not exit and can resume at the
-        # same offset. ``stop`` sets it so a parked reader can observe the stop.
         self._resume_event = threading.Event()
         self._resume_event.set()
 
@@ -922,9 +887,6 @@ def parent_weights_prewarm(
         read_order_key=_parent_read_order_key,
     )
     if handle is None:
-        # The parent already performed all resolution, residency, and budget
-        # checks. Suppress an identical scan in rank 0 even when no reads were
-        # needed or possible.
         yield WeightsPrewarmHandoff()
         return
 

@@ -387,10 +387,6 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                     prewarm_handoff,
                 )
         finally:
-            # vllm's helper writes OMP_NUM_THREADS once and leaves it; a later
-            # executor in this process would then treat it as an explicit user
-            # value and skip its own per-worker sizing. Drop only what the helper
-            # wrote, so a user-provided value is never touched.
             if os.environ.pop(OMP_NUM_THREADS_SET_BY_VLLM, None) is not None:
                 os.environ.pop("OMP_NUM_THREADS", None)
 

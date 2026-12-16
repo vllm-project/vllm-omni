@@ -21,8 +21,6 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.paralle
 
 
 def _stream() -> Iterator[tuple[str, torch.Tensor]]:
-    # Four entries fit in each 200 KiB BF16 output bucket. Twelve entries
-    # therefore produce three buckets whose deterministic owners are 0, 1, 0.
     for index in range(12):
         yield f"layer.{index}.weight", torch.full((24576,), float(index), dtype=torch.float32)
 

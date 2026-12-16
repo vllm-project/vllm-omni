@@ -696,6 +696,13 @@ source_file_dependencies:
     - vllm_omni/diffusion/hooks/sequence_parallel.py
     - vllm_omni/diffusion/models/
 
+  diffusion_model_loader:
+    - tests/diffusion/model_loader/
+    - tests/helpers/mark.py
+    - vllm_omni/diffusion/model_loader/
+    - vllm_omni/diffusion/data.py
+    - vllm_omni/diffusion/executor/multiproc_executor.py
+
   diffusion_ring_ce:
     - tests/diffusion/attention/
     - tests/helpers/mark.py

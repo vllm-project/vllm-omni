@@ -3,11 +3,10 @@
 """Cooperative weight staging across a tensor-parallel group (RFC #4896, item 3).
 
 Under TP, every rank drains the same full checkpoint iterator and its layer
-``weight_loader`` keeps only this rank's slice. Measured on Wan2.2 fp32 TP2,
-per-rank pinned staging recovered only 1.05x (vs 1.43x on one GPU) because
-the whole pipeline runs N times: pin+cast burn the same cores N times, N
-interleaved readers break sequential readahead, and the per-rank narrow of a
-staged *pinned* tensor makes the H2D source strided — off the DMA fast path.
+``weight_loader`` keeps only this rank's slice. Per-rank pinned staging still
+does that work N times: pin+cast burn the same cores N times, N interleaved
+readers break sequential readahead, and the per-rank narrow of a staged
+*pinned* tensor makes the H2D source strided — off the DMA fast path.
 
 This iterator splits staging, not the source walk. Every rank still drains
 the full iterator, and ``get_tensor()`` still materialises each tensor on
@@ -50,6 +49,25 @@ cannot catch that (see below), so the abandonment is at least logged here.
 
 Consumer contract: identical to pinned staging — GPU views stay valid while
 the consumer holds them; pinned host buffers are leased until unreferenced.
+
+Tuning. The bucket count is the protocol overhead: one broadcast per bucket and
+one agreement all-reduce per window. 64 MiB buckets packed Wan2.2's ~50 MiB
+tensors into 444 buckets but left HunyuanImage MoE's ~31 MiB tensors at 4273
+buckets, whose collectives consumed the whole warm-load win; 256 MiB caps the
+count while keeping the transient GPU and pinned footprint trivial. Offsets
+inside a bucket are 16-byte aligned so a uint8 slice can be viewed as any
+dtype: the largest element is 8 bytes, and 16 keeps copies SIMD-friendly. The
+window is 4 buckets with 4 staging workers and a plan-ahead depth of 2 — deep
+enough to stay busy across the schedule vote and the current window's apply,
+which was the exposed tail on HunyuanImage TP=2 resident (Nsight: about 60 ms
+per window of pin+cast against about 33 ms of transfer+apply).
+
+Only errors a rank can observe are listed in ``_COLLECTIVE_ERRORS``: a broken
+pipe, a rejected collective, a gloo-style exception. A collective *timeout* is
+not one of them — ``ProcessGroupNCCL``'s watchdog aborts the process instead of
+raising into the caller, so that ``except`` never runs. That asymmetry is why
+falling back is correct for a stage or H2D error and useless when a peer has
+walked away.
 """
 
 import threading
@@ -75,37 +93,11 @@ from vllm_omni.diffusion.model_loader.pinned_staging import (
 
 logger = init_logger(__name__)
 
-# The bucket count IS the protocol overhead (one broadcast per bucket, one
-# agreement all-reduce per window). 64 MiB packed Wan2.2's ~50 MiB tensors
-# fine (444 buckets) but HunyuanImage MoE's ~31 MiB tensors barely packed:
-# 4273 buckets of collectives ate the entire warm-load win. 256 MiB caps
-# the count while the transient GPU/pinned footprint stays trivial.
 _DEFAULT_BUCKET_BYTES = 256 << 20
-# Offsets inside a bucket are aligned so a uint8 slice can be viewed as any
-# dtype (largest element size is 8 bytes; 16 also keeps copies SIMD-friendly).
-# The default inflight budget (4 GiB) sizes buckets at _DEFAULT_BUCKET_BYTES
-# while the pinned free-list and per-window GPU payload stay bounded by it;
-# measured on HunyuanImage TP=2 cold, 512 MiB inflight packed 128 MiB buckets
-# whose per-bucket broadcast + per-window vote collectives cost ~20 s of GPU
-# time (Nsight: 9.4 s broadcast + ~11 s votes across 1441 buckets).
 _ALIGN = 16
-# Buckets per pipeline window; also the stagers' plan-ahead depth.
 _WINDOW_BUCKETS = 4
-_STAGE_WORKERS = 4  # concurrent bucket stagings per rank
-# Windows of buckets staged ahead of the forming window. Depth 2 keeps the
-# stagers busy across the schedule vote and the current window's apply, which
-# measured as the exposed stage tail on HunyuanImage TP=2 resident (Nsight:
-# ~60 ms/window of pin+cast vs ~33 ms/window of transfer+apply).
+_STAGE_WORKERS = 4
 _PIPELINE_DEPTH = 2
-# Errors that let a rank stop waiting and fall back on its own. This covers a
-# communicator that reports the failure to the caller - a broken pipe, a
-# rejected collective, a gloo-style exception. It does NOT cover a collective
-# *timeout* on NCCL: ProcessGroupNCCL's watchdog aborts the process instead of
-# raising into the caller (measured: a 20 s group timeout killed the peer at
-# 20.9 s with SIGABRT, so the ``except`` below never runs). That asymmetry is
-# why falling back is correct for a stage/H2D error and useless when a peer has
-# simply walked away: nothing here can rescue that case, only a bounded
-# process-group timeout and the attribution warning in ``finally`` can.
 _COLLECTIVE_ERRORS = (OSError, RuntimeError, TypeError, ValueError)
 
 
@@ -133,8 +125,6 @@ class _CapturedFailure:
 class _TorchDistComm:
     """Collectives on a torch process group (NCCL in production)."""
 
-    # [stage_err, source_err, buckets, total, hash,
-    #  -buckets, -total, -hash]
     _VEC = 8
 
     def __init__(self, group: torch.distributed.ProcessGroup, device: torch.device):
@@ -188,15 +178,15 @@ class _Entry:
 class _Bucket:
     owner: int
     entries: list[_Entry] = field(default_factory=list)
-    total: int = 0  # payload bytes (last entry's offset + nbytes)
-    future: Future[None] | None = None  # owner-side staging task
-    stage_s: float = 0.0  # owner-side read + staging-copy time
-    pinned: torch.Tensor | None = None  # owner-side staged buffer
+    total: int = 0
+    future: Future[None] | None = None
+    stage_s: float = 0.0
+    pinned: torch.Tensor | None = None
     error: BaseException | None = None
-    gpu: torch.Tensor | None = None  # broadcast payload
-    h2d_start: object | None = None  # owner H2D timing event
-    h2d_done: object | None = None  # owner H2D event (travels with pinned buf)
-    ready: object | None = None  # transfer-stream event gating the yields
+    gpu: torch.Tensor | None = None
+    h2d_start: object | None = None
+    h2d_done: object | None = None
+    ready: object | None = None
 
 
 class _BucketPlanner:
@@ -377,8 +367,6 @@ def prepare_cooperative_staging(
             eligible = 1
         except (OSError, RuntimeError, TypeError, ValueError):
             eligible = 0
-    # Second slot: 1 while this rank still wants cooperation, 0 when its pages
-    # are already warm and staging would only add broadcasts.
     wants_cooperation = 0 if (eligible and local_resident) else 1
     resident = False
     try:
@@ -386,7 +374,6 @@ def prepare_cooperative_staging(
         if ineligible != 0:
             comm = None
         elif any_cold == 0:
-            # Every rank is resident: no disk pressure, no H2D win left.
             resident = True
             comm = None
     except _COLLECTIVE_ERRORS as exc:
@@ -461,11 +448,6 @@ def cooperative_staging_weights_iterator(
         max_inflight_bytes = context.max_inflight_bytes
         window_buckets = context.window_buckets
     elif comm is not None:
-        # A direct caller handed us the group it wants to cooperate on, so the
-        # eligibility vote is symmetric by construction. We still never *resolve*
-        # a group here: resolving one is itself a collective, and a caller that
-        # only reaches this iterator on some ranks would strand the others in it.
-        # Omit an unset budget so prepare_cooperative_staging keeps its 4 GiB default.
         staging_kwargs: dict[str, int] = {}
         if max_inflight_bytes is not None:
             staging_kwargs["max_inflight_bytes"] = max_inflight_bytes
@@ -481,8 +463,6 @@ def cooperative_staging_weights_iterator(
         max_inflight_bytes = context.max_inflight_bytes
         window_buckets = context.window_buckets
     else:
-        # Do not forward the cooperative default. An omitted budget must stay
-        # on the single-rank 512 MiB pool.
         if max_inflight_bytes is None:
             context = local_cooperative_context(requested_bucket_bytes=bucket_bytes)
         else:
@@ -530,18 +510,6 @@ def cooperative_staging_weights_iterator(
         return len(pending) < window_buckets and _pending_bytes() + bucket.total <= max_inflight_bytes
 
     def _admit(bucket: _Bucket, sink: list[_Bucket]) -> None:
-        # Submit staging for an owner bucket exactly once. ``staged`` buckets
-        # were already submitted when they entered that list, so moving one
-        # into the forming window must not submit again: a second
-        # ``_stage_bucket`` would overwrite ``bucket.future`` (losing the first
-        # task's exception from the error vote) and ``bucket.pinned`` (so the
-        # consumer could copy the first task's still-filling buffer while the
-        # second future has already completed), and it would stage every
-        # bucket twice. The ``future is None`` guard keeps that invariant
-        # explicit for future call sites.
-        # Oversized singleton tensors still cooperate: the pipelining budget
-        # is not a max-tensor-size. Falling back here made Hunyuan TP=2 stage
-        # the full 154 GiB stream on every rank.
         if bucket.owner == comm.rank and bucket.future is None:
             for e in bucket.entries:
                 _prefault(e.src)
@@ -549,11 +517,6 @@ def cooperative_staging_weights_iterator(
         sink.append(bucket)
 
     def _local_fallback(unyielded: list[_Bucket]) -> Iterator[tuple[str, torch.Tensor]]:
-        # Group-wide degrade: wait out in-flight stagings, then hand every
-        # not-yet-yielded tensor plus the untouched stream to plain per-rank
-        # pinned staging (correct, just not cooperative). ``planner`` may hold
-        # an open bucket whose tensors have already been consumed from ``src``;
-        # drain it explicitly or those weights would disappear on fallback.
         stager.shutdown(wait=True, cancel_futures=True)
         tail = planner.flush()
         if tail is not None:
@@ -578,10 +541,6 @@ def cooperative_staging_weights_iterator(
         )
 
     def _fill_staged(depth: int) -> None:
-        # Read up to ``depth`` windows of buckets ahead so owner-side pin+cast
-        # overlaps two windows of transfers and consumer copies, not one.
-        # Fill depth is a pure function of the stream (never of timing) so
-        # every rank stages the same buckets.
         nonlocal exhausted, source_error
         limit_buckets = depth * window_buckets
         limit_bytes = depth * max_inflight_bytes
@@ -614,8 +573,6 @@ def cooperative_staging_weights_iterator(
                 break
             assert item is not None
             for closed in planner.add(*item):
-                # An oversized bucket must own its window: defer it when
-                # anything is already staged or forming.
                 if closed.total > max_inflight_bytes and (staged or pending):
                     deferred.append(closed)
                     return
@@ -624,11 +581,6 @@ def cooperative_staging_weights_iterator(
                     return
 
     def _drain_window() -> None:
-        # Move staged buckets into the forming window (deterministic order:
-        # staged items precede deferred ones in the stream). ``staged`` entries
-        # already have their staging task (submitted by ``_fill_staged``), so
-        # they are only relinked; ``deferred`` entries have not been admitted
-        # yet and must be submitted now.
         while staged and _window_room(staged[0]):
             pending.append(staged.pop(0))
         while deferred and _window_room(deferred[0]):
@@ -647,25 +599,13 @@ def cooperative_staging_weights_iterator(
                 checksum = zlib.crc32(descriptor.encode(), checksum)
         return sum(bucket.total for bucket in window), checksum
 
-    # Transfers (owner H2D + broadcast) run on a dedicated stream; the
-    # consumer's weight_loader copies stay on the default stream and only
-    # wait on per-bucket events — so bucket k's transfers overlap bucket
-    # k-1's consumption and bucket k+1's staging, instead of the whole
-    # pipeline serializing through one stream sync per bucket.
     xfer = torch.cuda.Stream(device=comm.device) if comm.device.type == "cuda" else None
-    # Set only when the group reached the empty terminal window, i.e. every
-    # window's collectives completed. Anything else leaving the loop means this
-    # rank walked away from the protocol while a peer still owes it a
-    # collective.
     reached_terminal = False
 
     try:
         while True:
             _fill_staged(_PIPELINE_DEPTH)
             _drain_window()
-            # Every rank enters one agreement for every window, including an
-            # empty terminal window. This keeps an early-EOF rank in lockstep
-            # long enough to detect a peer with additional buckets.
             window = list(pending)
             pending.clear()
 
@@ -686,9 +626,6 @@ def cooperative_staging_weights_iterator(
                     logger.warning("Cooperative staging: payload alloc failed (%s)", exc)
                     stage_err = 1
 
-            # Agree on both errors and the exact collective schedule before
-            # issuing any broadcast. MAX over positive and negative values
-            # gives every rank the group min and max without another call.
             total, plan_hash = _plan_signature(window)
             bucket_count = len(window)
             try:
@@ -732,16 +669,8 @@ def cooperative_staging_weights_iterator(
                 reached_terminal = True
                 return
 
-            # Top up the staged-ahead buffer so the stagers keep working
-            # through this window's H2D/broadcast and the consumer's apply —
-            # transfer time to hide the pin+cast of the window after next.
-            # The H2D vote below still runs before any broadcast. Fallback
-            # drains `pending` and `staged`.
             _fill_staged(_PIPELINE_DEPTH)
 
-            # Complete owner H2D first, then vote before any rank enters a
-            # broadcast. Without this rendezvous an owner exception would
-            # unwind while peers block forever in the collective.
             h2d_error = None
             with torch.cuda.stream(xfer) if xfer is not None else nullcontext():
                 for bucket in window:
@@ -785,10 +714,6 @@ def cooperative_staging_weights_iterator(
                         collective_error = exc
                         break
                     if xfer is not None:
-                        # The payload was allocated under the default stream
-                        # but written here — tell the caching allocator
-                        # before the reference can drop. (Consumer reads on
-                        # the default/allocation stream are auto-tracked.)
                         bucket.gpu.record_stream(xfer)
                         bucket.ready = torch.cuda.Event()
                         bucket.ready.record()
@@ -810,9 +735,6 @@ def cooperative_staging_weights_iterator(
                     stats["tensors"] += 1
                     yield e.name, gpu_buf[e.offset : e.offset + e.nbytes].view(e.out_dtype).view(e.src.shape)
                 bucket.gpu = None
-                # Repool the pinned buffer; its H2D may still be in flight —
-                # the event travels with the buffer and is waited on REUSE,
-                # keeping the sync off the consumer path.
                 if bucket.pinned is not None:
                     stats["own_bytes"] += bucket.total
                     stats["stage_s"] += bucket.stage_s
@@ -824,15 +746,6 @@ def cooperative_staging_weights_iterator(
     finally:
         stager.shutdown(wait=True, cancel_futures=True)
         if not reached_terminal and not stats["aborted"]:
-            # The consumer closed this iterator (exception or early break) while
-            # the group still had windows to exchange. There is no safe way to
-            # notify peers from here - a collective in a ``finally`` can run
-            # during interpreter/engine shutdown, and GeneratorExit leaves the
-            # rank unable to honour the protocol - so the peers will block in
-            # their next schedule all-reduce until the process-group timeout and
-            # then be aborted by the NCCL watchdog (measured: a 20 s group
-            # timeout aborted the peer after 20.9 s). Say so here, because the
-            # peer's log only shows a bare collective timeout.
             logger.warning(
                 "Cooperative staging: consumer left after %d tensor(s) in %d bucket(s) without "
                 "draining the stream; tensor-parallel peers will block in the next schedule "

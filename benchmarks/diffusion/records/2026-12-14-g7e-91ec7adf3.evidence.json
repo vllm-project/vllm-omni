@@ -1,0 +1,163 @@
+{
+  "measurement_scope": "PR #5105 load-time evidence on one GPU model. Media outputs were inspected before writing this record and are not committed; reproduce them with the commands below.",
+  "environment": {
+    "instance_type": "g7e.12xlarge",
+    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "gpu_count": 2,
+    "host_ram_gib": 499,
+    "vllm": "0.35.0",
+    "torch": "2.14.0+cu132",
+    "cudnn": "9.25.1 (LD_PRELOAD)",
+    "python": "3.12.16"
+  },
+  "revisions": {
+    "base": "4a705d4231bb9a6fc4772ab8c2153c431b3660d0",
+    "head": "91ec7adf313573e4eea1256eef0127117759e0c4"
+  },
+  "protocol": {
+    "metric": "LOAD_OK construct_s",
+    "cold": "sync + drop_caches before every run",
+    "warm": "no drop_caches, one uncounted prime, measured repeats back to back",
+    "repeats": 2,
+    "common_flags": "enforce_eager, TORCH_SDPA, TP=2"
+  },
+  "cold": {
+    "host": "i-0d81c05fcbc95ed53",
+    "models": {
+      "Wan2.2-T2V-A14B": {
+        "revision": "5be7df9619b54f4e2667b2755bc6a756675b5cd7",
+        "base_s": [64.725, 64.521],
+        "head_s": [62.103, 62.295],
+        "head_prewarm_s": [69.076, 69.334],
+        "head_phases_s": {
+          "pipeline_construct": [9.835, 10.232],
+          "weights_apply": [23.605, 23.467]
+        }
+      },
+      "MiniMax-H3-Image": {
+        "revision": "8ced60068623def5b74b4d10558117cb61d6482d",
+        "base_s": [84.207, 85.692],
+        "head_s": [72.515, 72.027],
+        "head_prewarm_s": [70.370, 70.471],
+        "head_phases_s": {
+          "pipeline_construct": [4.860, 4.863],
+          "weights_apply": [33.439, 33.534]
+        },
+        "peak_gpu_mib": {"base": 49485, "head": 51885}
+      },
+      "MiniMax-H3-FL2VA": {
+        "revision": "12253298adb81e36757eabebb81d2ba1c0cc70cc",
+        "task_type": "fl2va",
+        "base_s": [96.211, 97.673],
+        "head_s": [85.001, 85.554],
+        "head_prewarm_s": [82.664, 82.314],
+        "head_phases_s": {
+          "pipeline_construct": [30.935, 31.089],
+          "weights_apply": [32.390, 32.718]
+        },
+        "peak_gpu_mib": {"base": 55625, "head": 55965}
+      },
+      "HunyuanImage-3.0-Instruct": {
+        "revision": "2ec2c78bee7d4b94157341fba86c4c2c7b1858b2",
+        "deploy_config": "vllm_omni/deploy/hunyuan_image3_dit.yaml",
+        "host": "i-0c808bc48507650e1",
+        "base_s": [88.787, 89.340],
+        "head_s": [51.835, 51.619],
+        "head_prewarm_s": [46.418],
+        "peak_gpu_mib": {"base": [95395, 92201], "head": 92303}
+      }
+    }
+  },
+  "warm": {
+    "host": "i-0b972980dd4ce0cf1",
+    "code_under_test": "91ec7adf313573e4eea1256eef0127117759e0c4",
+    "note": "Second repeat is the fully warm one; where the first repeat is far slower the page cache was still filling.",
+    "models": {
+      "Wan2.2-T2V-A14B": {"base_s": [27.314, 23.703], "head_s": [24.869, 22.580]},
+      "MiniMax-H3-Image": {"base_s": [54.425, 43.282], "head_s": [49.027, 43.461]},
+      "MiniMax-H3-FL2VA": {"base_s": [51.316, 51.689], "head_s": [52.047, 52.530]},
+      "HunyuanImage-3.0-Instruct": {"base_s": [31.882, 26.660], "head_s": [29.052, 27.427]}
+    }
+  },
+  "outputs": {
+    "host": "i-0583c73553a95428c",
+    "prompt": "a red bicycle leaning against a white wall, soft daylight",
+    "seed": 42,
+    "note": "Files were opened and measured, then kept out of git. The SHA256 values below are the artifacts' identity.",
+    "files": [
+      {
+        "model": "Wan2.2-T2V-A14B",
+        "tree": "base",
+        "container": "mp4",
+        "streams": "h264 832x480, 21 frames, 16 fps, 1.312 s",
+        "bytes": 153247,
+        "sha256": "94d613994dade56df6626e4448e6442882d29690c1c3ab2ba6fe34bf12549b8b"
+      },
+      {
+        "model": "Wan2.2-T2V-A14B",
+        "tree": "head",
+        "container": "mp4",
+        "streams": "h264 832x480, 21 frames, 16 fps, 1.312 s",
+        "bytes": 153247,
+        "sha256": "94d613994dade56df6626e4448e6442882d29690c1c3ab2ba6fe34bf12549b8b"
+      },
+      {
+        "model": "MiniMax-H3-FL2VA",
+        "tree": "base",
+        "container": "mp4",
+        "streams": "h264 640x384, 107 frames, 24 fps, 4.458 s + aac 32 kHz stereo, 4.45 s",
+        "bytes": 1231619,
+        "sha256": "7a70cceeb01078c1d1ccc9c088938b5b9ab4fb686010652ba02fc275bdb75170"
+      },
+      {
+        "model": "MiniMax-H3-FL2VA",
+        "tree": "head",
+        "container": "mp4",
+        "streams": "h264 640x384, 107 frames, 24 fps, 4.458 s + aac 32 kHz stereo, 4.45 s",
+        "bytes": 1231619,
+        "sha256": "7a70cceeb01078c1d1ccc9c088938b5b9ab4fb686010652ba02fc275bdb75170"
+      },
+      {
+        "model": "MiniMax-H3-Image",
+        "tree": "base",
+        "container": "png",
+        "streams": "1024x1024, 6 steps",
+        "bytes": 1894317,
+        "sha256": "91ae87b916604798376c0f4fcf273cc155bfae3fdb30f547580e82d34e5be998"
+      },
+      {
+        "model": "MiniMax-H3-Image",
+        "tree": "head",
+        "container": "png",
+        "streams": "1024x1024, 6 steps",
+        "bytes": 1894317,
+        "sha256": "91ae87b916604798376c0f4fcf273cc155bfae3fdb30f547580e82d34e5be998"
+      }
+    ],
+    "hunyuan_instruct_runs": {
+      "model": "HunyuanImage-3.0-Instruct",
+      "settings": "1024x1024, 8 steps",
+      "note": "Five runs produced three distinct images; tree identity does not determine the pixels.",
+      "runs": [
+        {"tree": "base", "sha256_prefix": "2d76c64f393b4043", "bytes": 1104508},
+        {"tree": "base", "sha256_prefix": "229054b4d7f30bf4", "bytes": 1112742},
+        {"tree": "head", "sha256_prefix": "229054b4d7f30bf4", "bytes": 1112742},
+        {"tree": "head", "sha256_prefix": "8e5e17aed7c3b6c0", "bytes": 1099523},
+        {"tree": "head_prewarm", "sha256_prefix": "229054b4d7f30bf4", "bytes": 1112742}
+      ],
+      "psnr_db": {
+        "base_run1_vs_base_run2": 32.85,
+        "head_run1_vs_head_run2": 28.76,
+        "base_run2_vs_head_run1": "identical",
+        "base_run2_vs_head_prewarm": "identical"
+      }
+    }
+  },
+  "reproduce": {
+    "load_only": "python - <<'PY'\nfrom vllm_omni.entrypoints.omni import Omni\nimport os, time\nkw = dict(trust_remote_code=True, enforce_eager=True, num_gpus=2, tensor_parallel_size=2, text_encoder_tp_size=2, diffusion_attention_backend='TORCH_SDPA')\nt = time.perf_counter()\nomni = Omni(os.environ['MODEL'], **kw)\nprint('LOAD_OK construct_s=%.3f' % (time.perf_counter() - t))\nomni.close()\nPY",
+    "cold": "sync; echo 3 > /proc/sys/vm/drop_caches before each run",
+    "warm": "run once uncounted, then measure without dropping caches",
+    "wan_output": "8 steps, 21 frames, 480x832, seed=42; frames arrive as result.images and are exported at the sampled fps",
+    "h3_output": "task t2va, 4 s, 8 steps, 384x640, seed=42; result.images holds frames, multimodal_output['audio'] holds the 32 kHz track; mux with vllm_omni.diffusion.utils.media_utils.mux_video_audio_bytes"
+  }
+}
