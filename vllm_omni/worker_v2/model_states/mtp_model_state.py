@@ -184,6 +184,12 @@ class MTPState:
             self._mtp_runner = self._init_mtp_runner(model)
             if getattr(model, "has_talker_mtp", False):
                 self.embeds = torch.zeros((max_bs, self.owner._embed_dim), dtype=self.owner.dtype, device=device)
+                if callable(getattr(model, "eager_decode_settled", None)):
+                    # Settled rows only occur for real requests whose text is
+                    # exhausted, so dummy warmup never compiles this kernel.
+                    from vllm_omni.worker_v2.model_states.eager_mtp_kernels import warmup_settled_kernel
+
+                    warmup_settled_kernel(self.embeds)
 
     def mark_settled(self, slot: int, req_id: str) -> None:
         if self.settled is None:

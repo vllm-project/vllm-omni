@@ -197,6 +197,21 @@ def settled_frames(meta: torch.Tensor, n: int, eager: torch.Tensor, step: torch.
     _settled_kernel[(n,)](meta, n, eager, step, embeds, H=H, BH=min(1024, triton.next_power_of_2(H)))
 
 
+def warmup_settled_kernel(embeds: torch.Tensor) -> None:
+    """Compile ``_settled_kernel`` before serving.
+
+    Dummy warmup requests never become settled rows (settling needs a real
+    request whose text is exhausted), so without this the first settled row
+    JIT-compiles mid-request. One row suffices: ``n`` is not specialized, and
+    a model-dtype step matches the pad step settled rows add.
+    """
+    if not embeds.is_cuda or embeds.shape[0] == 0:
+        return
+    meta = torch.zeros((2, 1), dtype=torch.long, device=embeds.device)
+    step = torch.zeros((1, embeds.shape[-1]), dtype=embeds.dtype, device=embeds.device)
+    settled_frames(meta, 1, embeds, step, embeds)
+
+
 @triton.jit(do_not_specialize=["n"])
 def _history_kernel(meta, inputs, n, H: tl.constexpr, BLOCK: tl.constexpr):
     token = tl.program_id(0)

@@ -30,6 +30,28 @@ def test_settled_frames_match_torch(step_dtype):
 
 
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+def test_warmup_settled_kernel_compiles_before_serving(monkeypatch):
+    # Dummy warmup requests never become settled rows, so the settled kernel
+    # must be compiled explicitly; afterwards any batch size reuses it.
+    from triton import knobs
+
+    from vllm_omni.worker_v2.model_states import eager_mtp_kernels as kernels
+    from vllm_omni.worker_v2.model_states.eager_mtp_kernels import settled_frames, warmup_settled_kernel
+
+    kernels._settled_kernel.device_caches.clear()
+    device = torch.device(DEVICE_TYPE, 0)
+    embeds = torch.zeros(16, 2048, device=device, dtype=torch.bfloat16)
+    warmup_settled_kernel(embeds)
+
+    compiles = []
+    monkeypatch.setattr(knobs.runtime, "jit_post_compile_hook", lambda **kw: compiles.append(kw["fn"].name))
+    meta = torch.stack((torch.arange(4, device=device), torch.arange(4, device=device))).contiguous()
+    step = torch.zeros(1, 2048, device=device, dtype=torch.bfloat16)
+    settled_frames(meta, 4, embeds, step, embeds)
+    assert compiles == []
+
+
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("n,size,frames", [(3, 8, 1), (8, 8, 1), (2, 4, 25)])
 def test_codec_graph_inputs_match_the_copies(n, size, frames):
     from vllm.triton_utils import triton
