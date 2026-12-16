@@ -88,7 +88,16 @@ def all_to_all_4D(
         bs, seqlen, shard_hc, hs = input.shape
         hc = shard_hc * seq_world_size
         shard_seqlen = seqlen // seq_world_size
-        seq_world_size = dist.get_world_size(group)
+
+        if bs == 1:
+            if seq_world_size == 1:
+                return input.clone(memory_format=torch.contiguous_format)
+            input_t = input.contiguous().reshape(seq_world_size, shard_seqlen, shard_hc, hs)
+            output = torch.empty_like(input_t)
+            dist.all_to_all_single(output, input_t, group=group)
+            if use_sync:
+                current_omni_platform.synchronize()
+            return output.transpose(0, 1).contiguous().reshape(1, shard_seqlen, hc, hs)
 
         # transpose groups of heads with the seq-len parallel dimension, so that we can scatter them!
         # (bs, seqlen, hc/P, hs) -reshape-> (bs, P, seq_len/P, hc/P, hs) -transpose(0, 3)->
@@ -126,23 +135,17 @@ def _owned_reverse_all_to_all(input, destination, group, world_size, use_sync):
     """Retain all producers/receive owners after any candidate submission failure."""
     input_t = output = None
     try:
-        bs, seqlen, heads, width = input.shape
+        _, seqlen, heads, width = input.shape
         tokens = seqlen // world_size
-        input_t = (
-            input.reshape(bs, world_size, tokens, heads, width)
-            .transpose(0, 3)
-            .transpose(0, 1)
-            .contiguous()
-            .reshape(world_size, heads, tokens, bs, width)
-        )
-        output = torch.empty_like(input_t)
+        input_t = input.contiguous().reshape(world_size, tokens, heads, width)
         if world_size > 1:
+            output = torch.empty_like(input_t)
             dist.all_to_all_single(output, input_t, group=group)
             if use_sync:
                 current_omni_platform.synchronize()
         else:
             output = input_t
-        destination.copy_(output.reshape(heads * world_size, tokens, bs, width).transpose(0, 2))
+        destination.view(tokens, world_size, heads, width).copy_(output.transpose(0, 1))
         return destination
     except BaseException:
         from vllm_omni.diffusion.models.lingbot_world.failure import retain_failure_owners
