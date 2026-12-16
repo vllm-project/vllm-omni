@@ -130,6 +130,12 @@ def test_duplex_cpu_locality(monkeypatch, available, allowed, nodes, expected):
         (_DEPLOY, 80, {"gpu_memory_utilization": 0.5}, 16),
         ("minicpmo_4_5_duplex_h200.yaml", 140, {}, 16),
         ("minicpmo_4_5_duplex_c8.yaml", 80, {}, 8),
+        (
+            "minicpmo_4_5_duplex_c64.yaml",
+            80,
+            {"stage_overrides": {str(i): {"numa_bind": True, "numa_bind_nodes": [0]} for i in range(3)}},
+            64,
+        ),
     ],
 )
 def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, override, capacity) -> None:
@@ -164,6 +170,7 @@ def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, over
         if key in override:
             assert thinker[key] == override[key]
     if capacity == 8:
+        assert thinker["attention_backend"] == "FLASH_ATTN"
         assert all(_project_omni_stage_engine_args(s)["max_num_seqs"] == 8 for s in stages)
         assert thinker.get("speculative_config") is None
         assert thinker["kv_cache_memory_bytes"] == 8 * 1024**3
@@ -197,11 +204,12 @@ def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, over
     assert thinker["max_num_batched_tokens"] == 320
     assert thinker.get("speculative_config") is None
     assert thinker["compilation_config"].max_prefill_cudagraph_capture_tokens == thinker["max_num_batched_tokens"]
-    assert thinker["attention_backend"] == "FLASH_ATTN"
+    triton_profile = deploy_name == "minicpmo_4_5_duplex_c64.yaml"
+    assert thinker["attention_backend"] == ("TRITON_ATTN" if triton_profile else "FLASH_ATTN")
     assert stages[1].speculative_config["num_speculative_tokens"] == 24
     assert thinker["additional_config"]["ar_max_prefill_rows_per_step"] == 2
     assert thinker["additional_config"]["ar_prioritize_streaming_turns"] is True
-    assert thinker["additional_config"]["ar_decode_burst"] == 2
+    assert thinker["additional_config"]["ar_decode_burst"] == (3 if triton_profile else 2)
     assert thinker["additional_config"]["generation_min_batch_size"] == 1
     assert thinker["async_scheduling"] is False
     assert stages[1].cache_config.kv_cache_memory_bytes == 4 * 1024**3

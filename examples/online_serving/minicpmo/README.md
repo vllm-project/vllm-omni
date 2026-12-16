@@ -83,6 +83,20 @@ vllm serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
     --duplex-collect-stats
 ```
 
+For 64 sessions, start with the automatic deployment above. To try
+Triton text attention with up to three decode steps between media
+appends, use the fixed 64-session profile below. This option can
+increase response time. It requires at least 80 GiB free on one CUDA
+GPU and skips automatic CPU placement. The example binds all three
+stages to NUMA node 0. Adjust the node for your GPU or omit
+`--stage-overrides` to leave CPU placement to the operating system.
+
+```bash
+vllm serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code --duplex-collect-stats \
+    --deploy-config vllm_omni/deploy/minicpmo_4_5_duplex_c64.yaml \
+    --stage-overrides '{"0":{"numa_bind":true,"numa_bind_nodes":[0]},"1":{"numa_bind":true,"numa_bind_nodes":[0]},"2":{"numa_bind":true,"numa_bind_nodes":[0]}}'
+```
+
 For local ModelScope checkpoints, replace `openbmb/MiniCPM-o-4_5` with the
 checkpoint path. For native full-duplex, connect `/v1/realtime?duplex=1` on
 this same server.

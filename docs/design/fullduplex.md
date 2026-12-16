@@ -1891,7 +1891,7 @@ custom parallelism and explicit `max_num_seqs` or `gpu_memory_utilization`
 bypass the automatic selection. On a single host,
 `--duplex-collect-stats` enables the session statistics used for busy RTF.
 
-For the 64-session setting, the Thinker uses FlashAttention and decodes
+For the automatic 64-session setting, the Thinker uses FlashAttention and decodes
 one token per row without n-gram proposals. This avoids reserving unused
 query positions in short decode batches. The Talker's K-step policy
 stays unchanged. Camera frames keep the same BF16 reference attention
@@ -1955,7 +1955,7 @@ do not guarantee space for all active histories. Duplex sessions retain KV
 between appends. Check the stage-0 KV utilization, running requests and
 capacity waiters together when sizing the pool for a different workload.
 
-The 64-session setting admits up to two appends per step with a
+The automatic 64-session setting admits up to two appends per step with a
 320-token budget, including space for typical session prefixes.
 Longer prompts can span steps. During decode, `ar_decode_burst: 2`
 defers new media for up to two consecutive scheduler steps. When
@@ -1968,6 +1968,15 @@ turn priority, a positive prefill row cap and the model's decode policy.
 Parked sessions retain their KV blocks but release their runner rows.
 The scheduler alternates resumable new streams with KV holders below
 80% KV usage to prevent starvation.
+
+The optional `minicpmo_4_5_duplex_c64.yaml` fixes capacity at 64,
+uses Triton attention for the Thinker text decoder and permits up to
+three decode steps before admitting more media. It keeps the same BF16
+vision attention and sampling parameters. Longer decode bursts can
+delay first audio and increase client RTF. This profile bypasses the
+free-memory check and automatic CPU placement. Use it only on a single
+CUDA GPU with at least 80 GiB free and choose CPU placement for that
+device.
 
 With `ar_prioritize_streaming_turns`, active replies come first, followed
 by the shortest queued path to speech. The policy reads the current
