@@ -301,6 +301,7 @@ def _prepare_encoder_images(
     height: int,
     width: int,
     guided: bool = False,
+    reference_resize_mode: str | None = None,
 ) -> list[Any]:
     if not images:
         return []
@@ -310,7 +311,9 @@ def _prepare_encoder_images(
         max_area = width * height if guided else None
         return [
             image.resize(
-                resolve_minimax_h3_reference_image_shape(image, max_area=max_area),
+                resolve_minimax_h3_reference_image_shape(
+                    image, max_area=max_area, reference_resize_mode=reference_resize_mode
+                ),
                 Image.Resampling.LANCZOS,
             )
             for image in images
@@ -747,6 +750,7 @@ def prepare_encoder_inputs(
         height=height,
         width=width,
         guided=bool(timeline_guides),
+        reference_resize_mode=extra_args.get("reference_resize_mode"),
     )
     keyframe_indices = _resolve_fl2va_keyframe_indices(extra_args, len(images)) if task == "fl2va" else []
     if resolve_long_video_mode(extra_args, task) == "continuation":

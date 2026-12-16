@@ -235,6 +235,16 @@ def test_turn_cuda_stage_settings(tmp_path, monkeypatch, pipeline, custom):
     config = VllmOmniConfig.from_pipeline_config(OMNI_PIPELINES[pipeline], deploy_config_path=str(path))
     thinker = config.stage_by_id(0)
     assert thinker.model_config.hf_overrides == thinker_hf
+    if pipeline == "minicpmo_4_5":
+        scheduling = {
+            "ar_default_generation_min_batch_size": 4,
+            "generation_max_wait_ms": 8,
+            "generation_always_wait_target_batch": True,
+            **scheduling,
+        }
+    else:
+        assert "ar_prefill_admission_high_load" not in config.stage_by_id(1).runtime_config.additional_config
+        assert "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE" not in (config.stage_by_id(2).runtime_config.env or {})
     assert thinker.runtime_config.additional_config == scheduling
     assert config.stage_by_id(1).model_config.hf_overrides == talker_hf
 

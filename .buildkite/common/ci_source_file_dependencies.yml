@@ -769,6 +769,9 @@ source_file_dependencies:
   diffusion_quantization:
     - benchmarks/diffusion/quantization_quality.py
     - tests/diffusion/quantization/
+    - vllm_omni/diffusion/models/cosmos3/pipeline_cosmos3.py
+    - vllm_omni/diffusion/models/cosmos3/qkv_fusion.py
+    - vllm_omni/diffusion/models/cosmos3/transformer_cosmos3.py
     - vllm_omni/diffusion/quantization/
     - vllm_omni/diffusion/models/cosmos3/mixed_precision/
 
@@ -1167,11 +1170,6 @@ source_file_dependencies:
     - *minicpmo_perf
     - tests/dfx/perf/tests/test_minicpmo_4_5.json
     - vllm_omni/deploy/minicpmo_4_5_turn.yaml
-
-  omni_minicpmo_4_5_duplex_perf:
-    - *minicpmo_perf
-    - *minicpmo_4_5_duplex
-    - tests/dfx/perf/tests/test_minicpmo_4_5.json
 
   omni_minicpmo_4_5_perf: &minicpmo_ready_perf
     - *minicpmo_perf
