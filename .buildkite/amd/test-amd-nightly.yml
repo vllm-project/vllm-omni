@@ -2839,10 +2839,16 @@ steps:
         grade: NonBlocking
         timeout_in_minutes: 300
         source_file_dependencies: [omni_qwen3_omni_duplex_perf, rocm_diffusion_nightly_runner]
+        env:
+          # Unbuffered so the benchmark client's progress reaches the log; it logged
+          # nothing for 3.5 h in AMD build 18761 and the buffered tail was lost.
+          PYTHONUNBUFFERED: "1"
         artifact_paths:
           - artifacts/rocm-perf-qwen3-omni-omniinteract-4gpu/**/*
         commands:
           - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-qwen3-omni-omniinteract-4gpu/benchmark-results"
+          # Print Python stacks at 15 min, 1 h and 200 min to show where a silent run is stuck.
+          - bash .buildkite/amd/scripts/stack_watchdog.sh 900 3600 12000 &
           # The benchmark downloads and extracts the 8.4 GB OmniInteract archive on
           # first use, inside the timed run. Fetch it into the pod's persistent HF
           # cache first so a slow download shows up here, not as a silent benchmark.
