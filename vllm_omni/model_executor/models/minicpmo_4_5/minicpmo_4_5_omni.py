@@ -1747,8 +1747,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             _temperature, top_k, top_p = row_params[rows[local_idx]]
             groups.setdefault((int(top_k), float(top_p)), []).append(local_idx)
         if drawn:
-            temps = torch.tensor([float(row_params[row_idx][0]) for row_idx in rows], dtype=stage2_logits.dtype)
-            temps = to_device_nonblocking(temps, device).view(-1, 1)
+            temps = None
             pinned = getattr(self, "_minicpmo45_duplex_pinned_rows", None) or {}
             for (top_k, top_p), members in groups.items():
                 # The force-listen mask leaves exactly one finite logit. Skip
@@ -1768,6 +1767,9 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                     continue
                 # Device-side row gathers: a python-list index would stage a
                 # pageable host copy and block the host on queued GPU work.
+                if temps is None:
+                    host_temps = torch.tensor([float(row_params[r][0]) for r in rows], dtype=stage2_logits.dtype)
+                    temps = to_device_nonblocking(host_temps, device).view(-1, 1)
                 members_t = index_to_device(members, device)
                 group_logits = stage2_logits[members_t] / temps[members_t]
                 candidates = self._duplex_top_k_top_p_candidates(group_logits, top_k=top_k, top_p=top_p)
@@ -2528,6 +2530,12 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         # even when every logit is shifted by the same constant.
         return torch.softmax(logits, dim=-1)[:, chunk_eos_id]
 
+    def process_weights_after_loading(self) -> None:
+        """Invalidate the reference even on in-place updates that bypass load_weights."""
+        helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
+        if helper is not None:
+            helper.clear_reference_cache()
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load weights for all components of the omni model."""
         loaded_weights = set()
@@ -2547,9 +2555,6 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
 
         # Load thinker weights
         if self.thinker is not None and thinker_weights:
-            helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
-            if helper is not None:
-                helper.clear_reference_cache()
             thinker_loaded = self.thinker.load_weights(thinker_weights)
             thinker_loaded = add_prefix_to_loaded_weights(thinker_loaded, "thinker")
             loaded_weights.update(thinker_loaded)

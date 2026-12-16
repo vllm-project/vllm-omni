@@ -4189,11 +4189,14 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         """Compute logits from hidden states."""
         return self.llm.compute_logits(hidden_states)
 
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        """Load weights for thinker model components."""
+    def process_weights_after_loading(self) -> None:
+        """Discard silent audio embeddings and KV after checkpoint or kernel-format reloads."""
         graph = getattr(self, "_duplex_audio_cuda_graph_encoder", None)
         if graph is not None:
             graph.clear_silent_start()
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        """Load weights for thinker model components."""
         loaded_weights = set()
         vision_weights = []
         resampler_weights = []

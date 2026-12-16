@@ -1894,11 +1894,9 @@ bypass the automatic selection. On a single host,
 For the 64-session setting, the Thinker uses FlashAttention and decodes
 one token per row without n-gram proposals. This avoids reserving unused
 query positions in short decode batches. The Talker's K-step policy
-stays unchanged. For camera frames, the 64-session setting uses
-PyTorch scaled dot product attention with the original BF16 projections,
-image size, MLP, and layer normalization. This can change rounding and
-generated text. Remove the `vision_config` override to use the default
-vision attention implementation.
+stays unchanged. Camera frames keep the same BF16 reference attention
+in the vision tower and resampler at both capacities. Selecting a larger
+session limit does not opt the model into SDPA or change image resolution.
 
 On a multi-node NUMA host the same profile requests that vLLM launch
 the colocated stages on the GPU's local CPU node. This requires
@@ -1935,7 +1933,9 @@ initial pair of all-silent mel windows. Both rows must have empty encoder
 history, the same initial geometry, and features entirely equal to
 the silence floor. Each row receives a private copy of its embeddings
 and KV. Single rows, mixed input, and all later windows take the original
-encoder path. The cache holds at most one pair per encoder.
+encoder path. The cache holds at most one pair per encoder. The model's
+post-load hooks discard both audio caches after checkpoint and kernel-format
+weight updates, before another session can reuse them.
 
 For Omni-DuplexEval video at one frame per second the 64-session setting
 reserves 26 GiB for Thinker KV. The admission limit and `max_num_seqs` alone

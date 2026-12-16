@@ -200,8 +200,7 @@ platforms:
             ar_decode_burst: 2
           hf_overrides:
             vision_cuda_graph: true
-            vision_config:
-              _attn_implementation: sdpa
+            # Inherit the CUDA BF16 duplex reference attention for the vision tower and resampler.
             duplex_split_vision_grids: true
             duplex_overlap_encoders: true
             duplex_incremental_fbank: true

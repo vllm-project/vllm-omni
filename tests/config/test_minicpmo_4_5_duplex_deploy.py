@@ -121,6 +121,7 @@ def test_duplex_cpu_locality(monkeypatch, available, allowed, nodes, expected):
     ("deploy_name", "free_gib", "override", "capacity"),
     [
         (_DEPLOY, 80, {}, 64),
+        ("./" + _DEPLOY, 80, {}, 64),
         (_DEPLOY, 79, {}, 16),
         (_DEPLOY, 80, {"stage_overrides": {"0": {"kv_cache_memory_bytes": 12 * 1024**3}}}, 16),
         (_DEPLOY, 80, {"stage_0_kv_cache_memory_bytes": 12 * 1024**3}, 16),
@@ -136,6 +137,9 @@ def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, over
     monkeypatch.setattr("vllm_omni.engine.duplex_omni_engine._duplex_numa_node", lambda: 0)
     (tmp_path / "config.json").write_text('{"model_type":"minicpmo_4_5"}')
     path = str(get_deploy_config_path(deploy_name))
+    if deploy_name.startswith("./"):
+        monkeypatch.chdir(Path(path).parent)
+        path = deploy_name
     engine = DuplexOmniEngine.__new__(DuplexOmniEngine)
     engine.model = str(tmp_path)
     engine.pipeline_config = MINICPMO_4_5_PIPELINE
@@ -183,7 +187,7 @@ def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, over
     assert thinker["additional_config"]["generation_min_batch_size"] == 1
     assert thinker["async_scheduling"] is False
     assert stages[1].cache_config.kv_cache_memory_bytes == 4 * 1024**3
-    assert thinker["hf_overrides"]["vision_config"]["_attn_implementation"] == "sdpa"
+    assert "_attn_implementation" not in thinker["hf_overrides"].get("vision_config", {})
     assert not thinker["hf_overrides"].get("vision_fused_layers", False)
     assert thinker["hf_overrides"]["duplex_bf16_vision_input"] is True
     assert thinker["hf_overrides"]["duplex_split_vision_grids"] is True

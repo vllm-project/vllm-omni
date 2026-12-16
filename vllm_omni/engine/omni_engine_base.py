@@ -751,8 +751,12 @@ class OmniEngineBase:
         # in docs/design/fullduplex.md keeps duplex vocabulary out of the base.
         self.duplex_session_config = DuplexSessionRuntimeConfig()
         if config_path is not None:
-            if self.deploy_config is not None and self._deploy_config_source == str(config_path):
-                # Already parsed in __init__; the same yaml twice is pure cost.
+            if (
+                self.deploy_config is not None
+                and self._deploy_config_source is not None
+                and Path(self._deploy_config_source).resolve() == Path(config_path).resolve()
+            ):
+                # Resolution can normalize the path. Preserve runtime overrides on the parsed deployment.
                 self.duplex_session_config = self.deploy_config.duplex_session
             else:
                 self.duplex_session_config = load_deploy_config(config_path).duplex_session
