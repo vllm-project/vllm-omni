@@ -228,6 +228,25 @@ def normalize_pipeline_cli_overrides(
                     combined = {**options, **(global_options if explicit is None else explicit)}
                     normalized[stage_key] = _normalize_stage_deploy_options(combined, pipeline, stage_id)
     selected_stage_id = normalized.get("stage_id") if normalized.get(SERVE_CLI_SCOPE_KEY) else None
+    startup_merge = normalized.get("lora_application") == "startup-merge"
+    if startup_merge and isinstance(selected_stage_id, int) and selected_stage_id < 0:
+        raise ValueError(
+            "--lora-application startup-merge cannot be used with --stage-id none. "
+            "Use the LoRA flags on the DiT process or configure them in its stage's deploy YAML or --stage-overrides."
+        )
+    startup_lora_stage_id = pipeline.startup_lora_stage_id
+    if startup_merge and startup_lora_stage_id is not None:
+        if isinstance(selected_stage_id, int) and selected_stage_id != startup_lora_stage_id:
+            raise ValueError(
+                f"--lora-application startup-merge is not used by stage {selected_stage_id} of "
+                f"pipeline {pipeline.model_type!r}. Use the LoRA flags on stage {startup_lora_stage_id} "
+                "or configure them in that stage's deploy YAML or --stage-overrides."
+            )
+        for name in ("lora_application", "lora_backend", "lora_path", "lora_scale"):
+            value = normalized.pop(name, None)
+            stage_key = f"stage_{startup_lora_stage_id}_{name}"
+            if value is not None and normalized.get(stage_key) is None:
+                normalized[stage_key] = value
     for source, (stage_id, target) in pipeline.stage_cli_aliases.items():
         invalid_stage_keys = [
             key
@@ -445,6 +464,10 @@ class StagePipelineConfig:
     # only meaningful when ``execution_type == DIFFUSION``. ``None`` falls back
     # to ``model_stage`` (legacy) and ultimately to ``FULL``.
     stage_role: DiffusionStageRole | None = None
+    # Control-plane vs data-plane role for duplex pipelines:
+    # ``"turn_controller"`` marks a GPU sidecar stage (e.g. Fish ATD) whose
+    # session state survives across data-plane ``DuplexFence.epoch`` resets.
+    duplex_plane_role: Literal["data", "turn_controller"] = "data"
     input_sources: tuple[int, ...] = ()
     final_output: bool = False
     final_output_type: str | None = None
@@ -613,6 +636,7 @@ class PipelineConfig:
     stage_cli_aliases: dict[str, tuple[int, str]] = field(default_factory=dict)
     deploy_config_key_aliases: dict[str, str] = field(default_factory=dict)
     stage_deploy_config_key_aliases: dict[int, dict[str, str]] = field(default_factory=dict)
+    startup_lora_stage_id: int | None = None
 
     def __post_init__(self) -> None:
         errors = self.get_validation_errors()
@@ -638,6 +662,10 @@ class PipelineConfig:
         if not self.stages:
             errors.append("Pipeline has no stages defined")
             return errors
+        if self.startup_lora_stage_id is not None:
+            owner = self.get_stage(self.startup_lora_stage_id)
+            if owner is None or owner.execution_type != StageExecutionType.DIFFUSION:
+                errors.append("startup_lora_stage_id must identify a diffusion stage")
         stage_ids = [s.stage_id for s in self.stages]
         if len(stage_ids) != len(set(stage_ids)):
             errors.append("Duplicate stage IDs found")
@@ -678,7 +706,7 @@ class StageDeployConfig:
     # === Omni stage wrapper fields ===
     # Stage identity and Omni runtime placement.
     stage_id: int
-    devices: str | None = None
+    devices: str | dict[str, str] | None = None
     num_replicas: int = 1
     env: dict[str, Any] | None = None
 
@@ -801,6 +829,7 @@ class StageDeployConfig:
     diffusion_kv_cache_skip_layers: str | None = None
 
     # Runtime optimizations used by diffusion loading/execution.
+    weight_backend: str | None = None
     hsdp_weight_load_strategy: str | None = None
     enable_multithread_weight_load: bool | None = None
     enable_broadcast_weight_load: bool | None = None
@@ -1151,8 +1180,10 @@ def _parse_stage_deploy(stage_data: dict[str, Any]) -> StageDeployConfig:
     if "engine_args" in stage_data:
         for k, v in stage_data["engine_args"].items():
             existing = flat_args.get(k)
-            # If we have multiple dictionaries, merge recursively.
-            if isinstance(v, dict) and isinstance(existing, dict):
+            # An explicit engine config replaces a platform selector wholesale.
+            if k == "compilation_config" and isinstance(existing, dict) and "default" in existing:
+                flat_args[k] = v
+            elif isinstance(v, dict) and isinstance(existing, dict):
                 flat_args[k] = _get_recursively_merged_dict(existing, v)
             else:
                 flat_args[k] = v
@@ -1658,8 +1689,20 @@ def _apply_platform_overrides(
         # backend extras. Reapply normalization and first-class precedence.
         _normalize_stage_engine_fields(base)
 
-    # Resolve per-platform memory defaults after explicit platform overrides.
+    # Resolve defaults only after child stages and explicit platform overrides.
+    # A regular compilation_config is itself a dict, so require the default
+    # key to distinguish a platform map from vLLM compilation options.
     for stage in deploy.stages:
+        devices = stage.devices
+        if isinstance(devices, dict):
+            if "default" not in devices or not all(isinstance(v, str) for v in devices.values()):
+                raise ValueError(f"stage {stage.stage_id}: devices mapping requires a default and string values")
+            stage.devices = devices.get(platform or "default", devices["default"])
+        compilation = stage.compilation_config
+        if isinstance(compilation, dict) and "default" in compilation:
+            if not all(v is None or isinstance(v, dict) for v in compilation.values()):
+                raise ValueError(f"stage {stage.stage_id}: compilation_config mapping requires dict or null values")
+            stage.compilation_config = compilation.get(platform or "default", compilation["default"])
         utilization = stage.gpu_memory_utilization
         if isinstance(utilization, dict):
             stage.gpu_memory_utilization = utilization.get(platform or "default", utilization.get("default"))

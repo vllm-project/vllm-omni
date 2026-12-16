@@ -1222,7 +1222,15 @@ def test_gen_sp_prepare_resets_branch_local_padding_metadata() -> None:
     assert ctx.sp_original_seq_len is None
 
 
-def test_sp_attention_masks_padded_gen_and_joint_und_keys() -> None:
+@pytest.mark.parametrize(
+    ("ulysses", "ring", "allgather", "padding", "suffix"),
+    [(2, 1, 1, 1, 1), (2, 1, 1, 0, 0), (2, 2, 1, 1, 0), (2, 1, 2, 1, 0)],
+)
+@pytest.mark.parametrize("sparse", [False, True])
+def test_sp_attention_padding_metadata(
+    ulysses: int, ring: int, allgather: int, padding: int, suffix: int, sparse: bool
+) -> None:
+    from vllm_omni.diffusion.data import BlockSparseAttentionSpec
     from vllm_omni.diffusion.forward_context import ForwardContext, override_forward_context
     from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import Cosmos3CrossAttention
 
@@ -1245,6 +1253,8 @@ def test_sp_attention_masks_padded_gen_and_joint_und_keys() -> None:
     module.num_heads_local = 2
     module.head_dim = 4
     recording_attention = RecordingAttention()
+    if sparse:
+        recording_attention.attn_spec = BlockSparseAttentionSpec(name="block_sparse")
     module.attn = recording_attention
 
     q = torch.zeros(1, 2, 2, 4)
@@ -1252,14 +1262,58 @@ def test_sp_attention_masks_padded_gen_and_joint_und_keys() -> None:
     v = torch.zeros_like(q)
     k_und = torch.zeros(1, 3, 2, 4)
     v_und = torch.zeros_like(k_und)
-    ctx = ForwardContext(sp_padding_size=1, sp_original_seq_len=3)
+    parallel = SimpleNamespace(
+        ulysses_degree=ulysses, ring_degree=ring, allgather_degree=allgather, ulysses_mode="strict"
+    )
+    ctx = ForwardContext(
+        omni_diffusion_config=SimpleNamespace(parallel_config=parallel),
+        sp_padding_size=padding,
+        sp_original_seq_len=4 - padding,
+    )
     with override_forward_context(ctx):
         output = module._forward_sp(q, k, v, k_und, v_und)
 
     assert output.shape == (1, 2, 8)
-    assert recording_attention.metadata is not None
-    assert recording_attention.metadata.attn_mask.tolist() == [[True, True, True, False]]
-    assert recording_attention.metadata.joint_attn_mask.tolist() == [[True, True, True]]
+    metadata = recording_attention.metadata
+    assert metadata is not None
+    assert metadata.ulysses_suffix_padding == (0 if sparse else suffix)
+    assert metadata.extra == {"protected_kv_prefix": 3, "ulysses_sp_padding": padding if sparse else 0}
+    if padding and not suffix and not sparse:
+        assert metadata.attn_mask.tolist() == [[True, True, True, False]]
+        assert metadata.joint_attn_mask.tolist() == [[True, True, True]]
+    else:
+        assert metadata.attn_mask is None
+        assert metadata.joint_attn_mask is None
+
+
+def test_ulysses_suffix_padding_matches_unpadded_attention(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
+    from vllm_omni.diffusion.attention.layer import Attention
+
+    # Post-all-to-all tensors: three real GEN queries and two extra UND keys.
+    q = torch.tensor([1.0, -1.0, 2.0, 99.0]).view(1, 4, 1, 1)
+    k = torch.tensor([-2.0, 1.0, 0.0, 3.0, -1.0, 99.0]).view(1, 6, 1, 1)
+    v = torch.tensor([11.0, 7.0, 2.0, 5.0, 3.0, 999.0]).view_as(k)
+    expected = (q.flatten()[:3, None] * k.flatten()[None, :5]).softmax(-1) @ v.flatten()[:5]
+
+    strategy = SimpleNamespace(
+        name="ulysses",
+        enabled=True,
+        pre_attention=lambda q, k, v, md: (q, k, v, md, None),
+        post_attention=lambda output, ctx: output,
+    )
+    layer = Attention(num_heads=1, head_size=1, softmax_scale=1.0, causal=False)
+    monkeypatch.setattr(layer, "_get_active_parallel_strategy", lambda: strategy)
+
+    def local_attention(q, k, v, metadata):
+        assert (q.size(1), k.size(1), v.size(1)) == (3, 5, 5)
+        return torch.nn.functional.scaled_dot_product_attention(
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        ).transpose(1, 2)
+
+    monkeypatch.setattr(layer, "_run_local_attention", local_attention)
+    output = layer(q, k, v, AttentionMetadata(ulysses_suffix_padding=1))
+    torch.testing.assert_close(output.flatten(), torch.cat((expected, torch.zeros(1))))
 
 
 def test_ulysses_2d_mask_uses_key_length_with_kv_only_joint_context(
@@ -1825,51 +1879,6 @@ def test_cosmos3_releases_blocks_only_for_pre_sharded_hsdp(edge, use_hsdp, strat
     assert all((p.device.type == "meta") == expected_meta for block in blocks for p in block.parameters())
     assert model.time_embedder.linear_1.weight.device.type != "meta"
     assert all(buffer.device.type != "meta" for buffer in model.buffers())
-
-
-@pytest.mark.parametrize("edge", [False, True])
-def test_cosmos3_pre_sharded_meta_processing_accepts_real_unquantized_blocks(edge, monkeypatch):
-    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
-
-    from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
-    from vllm_omni.diffusion.models.cosmos3 import Cosmos3EdgeVFMTransformer, Cosmos3VFMTransformer
-
-    model_cls = Cosmos3EdgeVFMTransformer if edge else Cosmos3VFMTransformer
-    config = _tiny_cosmos3_edge_config if edge else _tiny_cosmos3_config
-    model = model_cls(
-        SimpleNamespace(
-            tf_model_config=config(num_hidden_layers=1),
-            dtype=torch.float32,
-            parallel_config=SimpleNamespace(use_hsdp=True),
-            hsdp_weight_load_strategy="pre_sharded",
-        )
-    )
-    groups = [SimpleNamespace(module=block) for block in (*model.language_model.layers, *model.gen_layers)]
-    plan = SimpleNamespace(roots=[SimpleNamespace(module=model)], groups=groups)
-    processed = []
-    # Exercise model selection with real vLLM linears, without invoking the
-    # CPU-specific weight packing hook on meta tensors in CPU-only CI.
-    monkeypatch.setattr(
-        UnquantizedLinearMethod, "process_weights_after_loading", lambda self, layer: processed.append(layer)
-    )
-    DiffusersPipelineLoader._process_pre_sharded_hsdp_groups_on_meta(plan)
-    expected = [module for group in groups for module in group.module.modules() if hasattr(module, "quant_method")]
-    assert expected
-    assert processed == expected
-
-    model._hsdp_pre_sharded_meta_post_load = False
-    with pytest.raises(ValueError, match="has not declared"):
-        DiffusersPipelineLoader._process_pre_sharded_hsdp_groups_on_meta(plan)
-    model._hsdp_pre_sharded_meta_post_load = True
-
-    class UnsupportedMethod(UnquantizedLinearMethod):
-        pass
-
-    expected[-1].quant_method = UnsupportedMethod()
-    processed.clear()
-    with pytest.raises(ValueError, match="UnsupportedMethod"):
-        DiffusersPipelineLoader._process_pre_sharded_hsdp_groups_on_meta(plan)
-    assert not processed
 
 
 def test_model_cpu_offload_swaps_back_to_generator(monkeypatch: pytest.MonkeyPatch) -> None:

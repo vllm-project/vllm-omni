@@ -764,14 +764,14 @@ class Cosmos3CausalAttention(nn.Module):
         # computed once and replicated across SP ranks.
         # Only the GEN pathway is sequence-sharded.
         self.attn = build_attention(
-            num_heads=self.num_heads,
+            num_heads=self.num_heads_local,
             head_size=self.head_dim,
             causal=True,
             role="cosmos3.und",
             operation=operation,
             role_category="self",
             softmax_scale=1.0 / (self.head_dim**0.5),
-            num_kv_heads=self.num_kv_heads,
+            num_kv_heads=self.num_kv_heads_local,
             skip_sequence_parallel=True,
         )
 
@@ -970,6 +970,7 @@ class Cosmos3CrossAttention(nn.Module):
         # standard reverse-all-to-all path (no joint-output splitting).
         joint_q = q.new_empty(B, 0, self.num_heads_local, self.head_dim)
 
+        suffix_padding = 0
         gen_mask = None
         joint_mask = None
         sparse_sp_padding = 0
@@ -980,12 +981,21 @@ class Cosmos3CrossAttention(nn.Module):
             ):
                 sparse_sp_padding = ctx.sp_padding_size
             elif ctx.sp_original_seq_len is not None and ctx.sp_padding_size > 0:
-                padded_seq_len = ctx.sp_original_seq_len + ctx.sp_padding_size
-                gen_mask = torch.ones(B, padded_seq_len, dtype=torch.bool, device=q.device)
-                gen_mask[:, ctx.sp_original_seq_len :] = False
-                # UND K/V are trimmed to the common real text length before GEN
-                # attention, so every remaining joint key is valid.
-                joint_mask = torch.ones(B, k_und.shape[1], dtype=torch.bool, device=q.device)
+                parallel = ctx.omni_diffusion_config.parallel_config if ctx.omni_diffusion_config else None
+                if (
+                    parallel is not None
+                    and parallel.ulysses_degree > 1
+                    and parallel.ring_degree == parallel.allgather_degree == 1
+                    and parallel.ulysses_mode == "strict"
+                ):
+                    suffix_padding = ctx.sp_padding_size
+                else:
+                    padded_seq_len = ctx.sp_original_seq_len + ctx.sp_padding_size
+                    gen_mask = torch.ones(B, padded_seq_len, dtype=torch.bool, device=q.device)
+                    gen_mask[:, ctx.sp_original_seq_len :] = False
+                    # UND K/V are trimmed to the common real text length before GEN
+                    # attention, so every remaining joint key is valid.
+                    joint_mask = torch.ones(B, k_und.shape[1], dtype=torch.bool, device=q.device)
 
         attn_metadata = AttentionMetadata(
             attn_mask=gen_mask,
@@ -994,6 +1004,7 @@ class Cosmos3CrossAttention(nn.Module):
             joint_key=k_und,
             joint_value=v_und,
             joint_strategy="front",
+            ulysses_suffix_padding=suffix_padding,
             extra={"protected_kv_prefix": k_und.shape[1], "ulysses_sp_padding": sparse_sp_padding},
         )
         attention = self.attn.for_layout(attention_layout)
@@ -1478,7 +1489,9 @@ class Cosmos3VFMTransformer(nn.Module):
     ``Attention`` layer (with Ulysses all-to-all) or plain SDPA accordingly.
     """
 
-    attention_strategy_support = StrategyModelSupport(prepares_inputs=True, ulysses=True)
+    attention_strategy_support = StrategyModelSupport(
+        prepares_inputs=True, ulysses=True, ring=True, tensor_parallel=True
+    )
     attention_execution = DEFAULT_ATTENTION_EXECUTION
 
     _cache_dit_adapter_config = CacheDiTAdapterConfig(
@@ -1509,9 +1522,11 @@ class Cosmos3VFMTransformer(nn.Module):
 
     _hsdp_shard_conditions = [_is_transformer_block]
 
-    # Standard unquantized vLLM linears need no value-dependent post-load
-    # processing on accelerators. Edge inherits the same loading contract.
-    _hsdp_pre_sharded_meta_post_load = True
+    # Block weights load correctly through each block's own loader: the
+    # pipeline's checkpoint key remap is applied per group and no tensor
+    # conversion happens only in the root's load_weights. Required by
+    # hsdp_weight_load_strategy="pre_sharded".
+    _hsdp_pre_sharded_block_load = True
 
     # Modules whose parameters must NOT be FSDP-sharded at the root level.
     # time_embedder is cast to fp32 by post_load_weights for precision; if it

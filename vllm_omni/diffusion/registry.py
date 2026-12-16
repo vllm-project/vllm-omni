@@ -145,6 +145,7 @@ _DIFFUSION_MODELS = {
         "pipeline_minimax_h3",
         "MiniMaxH3Pipeline",
     ),
+    "RegenerateH3Pipeline": ("regenerate_ic", "pipeline", "RegenerateH3Pipeline"),
     "MiniMaxH3ModularPipeline": (
         "minimax_h3",
         "pipeline_minimax_h3",
@@ -470,6 +471,11 @@ _DIFFUSION_MODELS = {
         "pipeline_cosmos3_nano_sim_bimanual",
         "Cosmos3NanoSimBimanualPipeline",
     ),
+    "Cosmos3NanoSimTransferPipeline": (
+        "cosmos3_nano_sim_bimanual",
+        "pipeline_cosmos3_nano_sim_transfer",
+        "Cosmos3NanoSimTransferPipeline",
+    ),
     "Cosmos3NanoSimAutoPipeline": (
         "cosmos3_nano_sim_auto",
         "pipeline_cosmos3_nano_sim_auto",
@@ -606,6 +612,7 @@ _NO_CACHE_ACCELERATION = {
     "Sam3VideoModel",
     "LingBotWorldCausalDMDPipeline",
     "Cosmos3NanoSimBimanualPipeline",
+    "Cosmos3NanoSimTransferPipeline",
     "TaoMateH3Pipeline",
     # PDD release: one fused output head per step, nothing to cache or skip.
     "MiniMaxH3ImagePipeline",
@@ -673,7 +680,9 @@ def initialize_model(
             raise ValueError(
                 "VAE batch parallel decode requires DistributedAutoencoderKL or DistributedAutoencoderKLFlux2"
             )
-        if vae_pp_size > 1 and not is_distributed_vae:
+        # A pipeline that wires vae_patch_parallel_size into its own codec opts out of this warning.
+        handles_vae_pp = getattr(model, "handles_vae_patch_parallel", False)
+        if vae_pp_size > 1 and not is_distributed_vae and not handles_vae_pp:
             logger.warning(
                 "vae_patch_parallel_size=%d is set but VAE patch parallelism is NOT enabled for %s; ignoring.",
                 vae_pp_size,
@@ -850,6 +859,7 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "LTX2T2VDMD2Pipeline": "get_ltx2_post_process_func",
     "LTX2I2VDMD2Pipeline": "get_ltx2_post_process_func",
     "MiniMaxH3Pipeline": "get_minimax_h3_post_process_func",
+    "RegenerateH3Pipeline": "get_minimax_h3_post_process_func",
     "MiniMaxH3ModularPipeline": "get_minimax_h3_post_process_func",
     "MiniMaxH3DecoderPipeline": "get_minimax_h3_post_process_func",
     "MiniMaxH3ImagePipeline": "get_minimax_h3_image_post_process_func",
@@ -901,6 +911,7 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "Cosmos3OmniPipeline": "get_cosmos3_post_process_func",
     "Cosmos3MultiviewPipeline": "get_cosmos3_multiview_post_process_func",
     "Cosmos3NanoSimBimanualPipeline": "get_cosmos3_post_process_func",
+    "Cosmos3NanoSimTransferPipeline": "get_cosmos3_post_process_func",
     "Cosmos3NanoSimAutoPipeline": "get_cosmos3_nano_sim_auto_post_process_func",
     "HiDreamO1ImagePipeline": "get_hidream_o1_image_post_process_func",
     "StableDiffusionXLPipeline": "get_sdxl_image_post_process_func",
@@ -922,6 +933,7 @@ _DIFFUSION_IR_OP_PRIORITY_FUNCS = {
     "Cosmos3OmniPipeline": "get_cosmos3_ir_op_priority_func",
     "Cosmos3MultiviewPipeline": "get_cosmos3_ir_op_priority_func",
     "Cosmos3NanoSimBimanualPipeline": "get_cosmos3_ir_op_priority_func",
+    "Cosmos3NanoSimTransferPipeline": "get_cosmos3_ir_op_priority_func",
     "Cosmos3NanoSimAutoPipeline": "get_cosmos3_ir_op_priority_func",
 }
 
@@ -962,6 +974,7 @@ _DIFFUSION_PRE_PROCESS_FUNCS = {
     "Cosmos3OmniPipeline": "get_cosmos3_pre_process_func",
     "Cosmos3MultiviewPipeline": "get_cosmos3_multiview_pre_process_func",
     "Cosmos3NanoSimBimanualPipeline": "get_cosmos3_nano_sim_bimanual_pre_process_func",
+    "Cosmos3NanoSimTransferPipeline": "get_cosmos3_nano_sim_transfer_pre_process_func",
     "Cosmos3NanoSimAutoPipeline": "get_cosmos3_nano_sim_auto_pre_process_func",
     "MammothModa2DiTPipeline": "get_mammoth_moda2_pre_process_func",
     "Kandinsky6TI2VAPipeline": "get_kandinsky6_pre_process_func",
