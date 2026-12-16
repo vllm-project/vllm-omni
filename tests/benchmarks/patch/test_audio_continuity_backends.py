@@ -252,7 +252,9 @@ def test_speech_empty_or_failed_stream_has_no_continuity_sample(monkeypatch, fai
         response = BrokenResponse(clock, [(1.0, bytes(4800))])
     session = Session(post=lambda **kwargs: response)
     output = asyncio.run(patch.async_request_openai_audio_speech(speech_request(), session))
-    assert output.success is (failure == "empty")
+    assert not output.success
+    if failure == "empty":
+        assert "Audio stream returned no PCM data" in output.error
     assert not output.audio_continuity_samples
     assert output.audio_underrun_s is None
     assert output.audio_continuity_ok is None

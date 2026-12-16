@@ -225,7 +225,7 @@ Labels: `{model_name, stage, replica}`.
 | `vllm_omni:diffusion_exec_per_step_s` | Histogram | Core diffusion execution divided by inference-step count |
 | `vllm_omni:diffusion_preprocess_s` | Histogram | Diffusion input preprocessing time |
 | `vllm_omni:diffusion_postprocess_s` | Histogram | Diffusion output postprocessing time |
-| `vllm_omni:vae_decode_s` | Histogram | VAE decode time when the engine reports it |
+| `vllm_omni:vae_decode_s` | Histogram | VAE decode time when the engine reports it; for MiniMax-H3 MP4 output it is a profiler-on wall-clock residual (`video_vae.decode_chunks`: the chunked decode span minus the MP4 writer calls, with the device synchronized around each writer call and decoder residency transitions included), not kernel time |
 | `vllm_omni:diffusion_forward_s` | Histogram | Forward-only denoise-loop time when pipeline profiling is enabled |
 | `vllm_omni:diffusion_kv_load_s` | Histogram | Diffusion-side KV receive/load time when upstream KV is used |
 | `vllm_omni:image_ttfp_s` | Histogram | Image-stage submit to first materialized image output |
