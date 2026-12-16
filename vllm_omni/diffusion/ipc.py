@@ -11,6 +11,9 @@ serialised through the queue.
 
 from __future__ import annotations
 
+import atexit
+import os
+import threading
 from collections.abc import Iterator
 from typing import Any, TypeGuard
 
@@ -45,6 +48,349 @@ _failed_shm_copies: list[tuple[Any, torch.Tensor, torch.Tensor, torch.Stream]] =
 # "field packed to None".
 _UNSET = object()
 
+# Thread-local reusable pinned host buffer for non-blocking accelerator D2H
+# when VLLM_OMNI_DIFFUSION_REUSE_PINNED_D2H=1 (avoids repeated host-pinning
+# syscalls across consecutive frames).
+_PINNED_HOST_TLS = threading.local()
+_MAX_PINNED_HOST_CACHE_BYTES = 256 * 1024 * 1024
+
+# Pre-faulted lock-free POSIX shared-memory ring for zero-page-fault IPC when
+# VLLM_OMNI_DIFFUSION_SHM_RING=1. Each slot reserves a 64-byte header whose
+# byte 0 acts as a cross-process ownership flag (0=FREE, 1=IN_USE). Default
+# sizing (4 slots x 48 MiB max = 192 MiB cap) fits inside typical 32 GiB
+# container /dev/shm budgets while covering 4K RGB uint8 outputs. When all
+# slots are busy, a payload exceeds the per-slot cap, or /dev/shm allocation
+# fails, packing transparently falls back to one-shot SharedMemory so no
+# in-flight payload is ever overwritten.
+_SHM_RING_HEADER_BYTES = 64
+_SHM_RING_MAX_SLOT_BYTES = 48 * 1024 * 1024
+_SHM_RING_DEFAULT_SLOTS = 4
+_SHM_RING_MAX_SLOTS = 16
+_SHM_RING_CONSUMER_CACHE_MAX = 16
+_SHM_RING_NAME_PREFIX = "vomni_ring_"
+
+
+def _shm_ring_enabled() -> bool:
+    return os.environ.get("VLLM_OMNI_DIFFUSION_SHM_RING", "0") == "1"
+
+
+def _shm_ring_num_slots() -> int:
+    raw = os.environ.get("VLLM_OMNI_DIFFUSION_SHM_RING_SLOTS", str(_SHM_RING_DEFAULT_SLOTS)).strip()
+    try:
+        val = int(raw)
+    except ValueError:
+        logger.warning_once(
+            "Invalid VLLM_OMNI_DIFFUSION_SHM_RING_SLOTS=%r; defaulting to %d.",
+            raw,
+            _SHM_RING_DEFAULT_SLOTS,
+        )
+        val = _SHM_RING_DEFAULT_SLOTS
+    return max(1, min(_SHM_RING_MAX_SLOTS, val))
+
+
+def _reuse_pinned_d2h_enabled() -> bool:
+    return os.environ.get("VLLM_OMNI_DIFFUSION_REUSE_PINNED_D2H", "0") == "1"
+
+
+class _ProducerRingSlot:
+    __slots__ = ("name", "shm", "capacity")
+
+    def __init__(self, name: str, shm: Any, capacity: int) -> None:
+        self.name = name
+        self.shm = shm
+        self.capacity = capacity
+
+
+_PRODUCER_RING_LOCK = threading.RLock()
+_PRODUCER_RING_SLOTS: list[_ProducerRingSlot | None] = []
+_PRODUCER_RING_CURSOR: int = 0
+_PRODUCER_RING_GEN: int = 0
+_PRODUCER_RING_ATEXIT_REGISTERED: bool = False
+
+_CONSUMER_RING_LOCK = threading.RLock()
+_CONSUMER_RING_SHM_CACHE: dict[str, Any] = {}
+_CONSUMER_RING_ACTIVE_LEASES: dict[int, int] = {}
+_CONSUMER_RING_ATEXIT_REGISTERED: bool = False
+
+
+def _close_shm_quietly(shm: Any) -> None:
+    try:
+        shm.close()
+    except Exception:
+        pass
+
+
+def _unlink_shm_quietly(shm: Any) -> None:
+    try:
+        shm.unlink()
+    except Exception:
+        pass
+
+
+def _cleanup_producer_ring_slots() -> None:
+    global _PRODUCER_RING_CURSOR
+    with _PRODUCER_RING_LOCK:
+        slots = list(_PRODUCER_RING_SLOTS)
+        _PRODUCER_RING_SLOTS.clear()
+        _PRODUCER_RING_CURSOR = 0
+    for slot in slots:
+        if slot is not None:
+            _close_shm_quietly(slot.shm)
+            _unlink_shm_quietly(slot.shm)
+
+
+def _cleanup_consumer_ring_cache() -> None:
+    with _CONSUMER_RING_LOCK:
+        items = list(_CONSUMER_RING_SHM_CACHE.values())
+        _CONSUMER_RING_SHM_CACHE.clear()
+        closable = [shm for shm in items if _CONSUMER_RING_ACTIVE_LEASES.get(id(shm), 0) == 0]
+    for shm in closable:
+        _close_shm_quietly(shm)
+
+
+def _create_producer_ring_slot_locked(slot_idx: int, capacity: int) -> _ProducerRingSlot | None:
+    global _PRODUCER_RING_GEN, _PRODUCER_RING_ATEXIT_REGISTERED
+    from multiprocessing import shared_memory
+
+    _PRODUCER_RING_GEN += 1
+    name = f"{_SHM_RING_NAME_PREFIX}{os.getpid()}_{slot_idx}_{_PRODUCER_RING_GEN}"
+    total_size = _SHM_RING_HEADER_BYTES + capacity
+    shm = None
+    try:
+        shm = shared_memory.SharedMemory(name=name, create=True, size=total_size)
+        buf = shm.buf
+        if buf is None:
+            raise OSError("SharedMemory buffer is unavailable")
+        # Pre-fault every 4 KiB page once so subsequent writes incur zero page faults.
+        pages = np.frombuffer(buf, dtype=np.uint8)
+        pages[::4096] = 0
+        del pages
+        buf[0] = 0
+    except (OSError, MemoryError, FileExistsError):
+        if shm is not None:
+            _close_shm_quietly(shm)
+            _unlink_shm_quietly(shm)
+        return None
+    if not _PRODUCER_RING_ATEXIT_REGISTERED:
+        atexit.register(_cleanup_producer_ring_slots)
+        _PRODUCER_RING_ATEXIT_REGISTERED = True
+    return _ProducerRingSlot(name=shm.name, shm=shm, capacity=capacity)
+
+
+def _release_producer_ring_slot(name: str | None) -> None:
+    if not name:
+        return
+    with _PRODUCER_RING_LOCK:
+        for slot in _PRODUCER_RING_SLOTS:
+            if slot is not None and slot.name == name:
+                try:
+                    if slot.shm.buf is not None:
+                        slot.shm.buf[0] = 0
+                except Exception:
+                    pass
+                return
+
+
+def _try_ring_array_to_shm(
+    array: np.ndarray,
+    *,
+    borrow_on_unpack: bool = True,
+) -> dict[str, Any] | None:
+    global _PRODUCER_RING_CURSOR
+    nbytes = int(array.nbytes)
+    if not _shm_ring_enabled() or nbytes <= 0 or nbytes > _SHM_RING_MAX_SLOT_BYTES:
+        return None
+
+    target_slots = _shm_ring_num_slots()
+    aligned_cap = (nbytes + 4095) & ~4095
+    acquired: _ProducerRingSlot | None = None
+
+    with _PRODUCER_RING_LOCK:
+        if len(_PRODUCER_RING_SLOTS) < target_slots:
+            _PRODUCER_RING_SLOTS.extend([None] * (target_slots - len(_PRODUCER_RING_SLOTS)))
+        scan_len = min(target_slots, len(_PRODUCER_RING_SLOTS))
+        for step in range(scan_len):
+            idx = (_PRODUCER_RING_CURSOR + step) % scan_len
+            slot = _PRODUCER_RING_SLOTS[idx]
+            if slot is None:
+                created = _create_producer_ring_slot_locked(idx, aligned_cap)
+                if created is None:
+                    return None
+                _PRODUCER_RING_SLOTS[idx] = created
+                slot = created
+            elif slot.shm.buf is None or slot.shm.buf[0] != 0:
+                continue
+            elif slot.capacity < nbytes:
+                created = _create_producer_ring_slot_locked(idx, aligned_cap)
+                if created is None:
+                    return None
+                old_slot = slot
+                _PRODUCER_RING_SLOTS[idx] = created
+                slot = created
+                _close_shm_quietly(old_slot.shm)
+                _unlink_shm_quietly(old_slot.shm)
+
+            # Mark IN_USE under the lock before releasing it so no other
+            # producer call can claim or resize this slot.
+            slot_buf = slot.shm.buf
+            if slot_buf is None:
+                continue
+            slot_buf[0] = 1
+            _PRODUCER_RING_CURSOR = (idx + 1) % scan_len
+            acquired = slot
+            break
+
+    if acquired is None:
+        return None
+
+    buf = acquired.shm.buf
+    if buf is None:
+        _release_producer_ring_slot(acquired.name)
+        return None
+
+    shm_array: np.ndarray | None = None
+    try:
+        target: np.ndarray = np.ndarray(
+            array.shape,
+            dtype=array.dtype,
+            buffer=buf[_SHM_RING_HEADER_BYTES : _SHM_RING_HEADER_BYTES + nbytes],
+        )
+        shm_array = target
+        # Single-threaded on purpose: this runs on the async output thread
+        # while the next forward launches kernels, so it must not wake the
+        # intra-op thread pool.
+        np.copyto(target, array)
+        del target
+    except BaseException:
+        if shm_array is not None:
+            del shm_array
+        _release_producer_ring_slot(acquired.name)
+        raise
+    del shm_array
+    return {
+        "name": acquired.name,
+        "shape": list(array.shape),
+        "numpy_dtype": str(array.dtype),
+        "nbytes": nbytes,
+        "offset": _SHM_RING_HEADER_BYTES,
+        "ring_slot": True,
+        "owner_pid": os.getpid(),
+        "borrow_on_unpack": borrow_on_unpack,
+    }
+
+
+def _open_consumer_ring_shm(
+    name: str,
+    owner_pid: int | None,
+    *,
+    pin_lease: bool = False,
+) -> Any:
+    global _CONSUMER_RING_ATEXIT_REGISTERED
+    from multiprocessing import shared_memory
+
+    with _CONSUMER_RING_LOCK:
+        cached = _CONSUMER_RING_SHM_CACHE.get(name)
+        if cached is not None:
+            if pin_lease:
+                shm_id = id(cached)
+                _CONSUMER_RING_ACTIVE_LEASES[shm_id] = _CONSUMER_RING_ACTIVE_LEASES.get(shm_id, 0) + 1
+            return cached
+        shm = shared_memory.SharedMemory(name=name)
+        # Producer owns creation and unlinking of ring segments; unregister on
+        # distinct consumer processes so resource_tracker does not emit leak
+        # warnings or unlink active producer segments on consumer exit.
+        if owner_pid is not None and owner_pid != os.getpid():
+            try:
+                from multiprocessing import resource_tracker
+
+                tracker_name = getattr(shm, "_name", None)
+                if tracker_name:
+                    resource_tracker.unregister(tracker_name, "shared_memory")
+            except Exception:
+                pass
+        if len(_CONSUMER_RING_SHM_CACHE) >= _SHM_RING_CONSUMER_CACHE_MAX:
+            for evict_name, evict_shm in list(_CONSUMER_RING_SHM_CACHE.items()):
+                if _CONSUMER_RING_ACTIVE_LEASES.get(id(evict_shm), 0) == 0:
+                    _CONSUMER_RING_SHM_CACHE.pop(evict_name, None)
+                    _close_shm_quietly(evict_shm)
+                    break
+            else:
+                # Every cached mapping still has a live lease; pop the oldest
+                # entry and let its final _RingSharedMemoryLease.__del__ close it.
+                oldest_name = next(iter(_CONSUMER_RING_SHM_CACHE))
+                _CONSUMER_RING_SHM_CACHE.pop(oldest_name, None)
+        _CONSUMER_RING_SHM_CACHE[name] = shm
+        if pin_lease:
+            shm_id = id(shm)
+            _CONSUMER_RING_ACTIVE_LEASES[shm_id] = _CONSUMER_RING_ACTIVE_LEASES.get(shm_id, 0) + 1
+        if not _CONSUMER_RING_ATEXIT_REGISTERED:
+            atexit.register(_cleanup_consumer_ring_cache)
+            _CONSUMER_RING_ATEXIT_REGISTERED = True
+        return shm
+
+
+def _release_consumer_ring_shm(shm: Any, name: str, *, mark_free: bool) -> None:
+    # No contextlib.suppress: called from __del__, where module globals may
+    # already be cleared during interpreter shutdown.
+    # Acquiring/releasing _CONSUMER_RING_LOCK provides a full release fence on
+    # weakly-ordered CPUs (e.g. ARM64) before publishing FREE.
+    lock = _CONSUMER_RING_LOCK
+    cache = _CONSUMER_RING_SHM_CACHE
+    active_leases = _CONSUMER_RING_ACTIVE_LEASES
+    if lock is None:
+        if mark_free:
+            try:
+                if shm.buf is not None:
+                    shm.buf[0] = 0
+            except Exception:
+                pass
+        return
+    with lock:
+        if mark_free:
+            try:
+                if shm.buf is not None:
+                    shm.buf[0] = 0
+            except Exception:
+                pass
+        remaining = 0
+        if active_leases is not None:
+            shm_id = id(shm)
+            remaining = active_leases.get(shm_id, 1) - 1
+            if remaining <= 0:
+                active_leases.pop(shm_id, None)
+                remaining = 0
+            else:
+                active_leases[shm_id] = remaining
+        if remaining == 0 and (cache is None or cache.get(name) is not shm):
+            try:
+                shm.close()
+            except Exception:
+                pass
+
+
+class _RingSharedMemoryLease:
+    """Keep a cached ring SHM mapping alive while borrowed array views use it.
+
+    Releases the cross-process IN_USE flag (header byte 0 -> 0) only after the
+    last array/tensor view referencing this lease is garbage-collected.
+    """
+
+    def __init__(self, shm: Any, name: str, array: np.ndarray) -> None:
+        self._shm = shm
+        self._name = name
+        self.__array_interface__ = array.__array_interface__
+
+    def __del__(self) -> None:
+        release = _release_consumer_ring_shm
+        if release is not None:
+            release(self._shm, self._name, mark_free=True)
+            return
+        try:
+            if self._shm.buf is not None:
+                self._shm.buf[0] = 0
+        except Exception:
+            pass
+
 
 class _SharedMemoryLease:
     """Keep an unlinked shared-memory mapping alive while array views use it."""
@@ -77,12 +423,15 @@ def _new_shm_array(shape: tuple[int, ...], dtype: np.dtype) -> tuple[Any, np.nda
     return shm, array, handle
 
 
-def _array_to_shm(array: np.ndarray) -> dict[str, Any]:
+def _array_to_shm(array: np.ndarray, *, borrow_on_unpack: bool = True) -> dict[str, Any]:
     """Copy a contiguous NumPy-compatible array into shared memory."""
     if array.dtype.hasobject:
         raise TypeError("NumPy object arrays cannot be transferred through raw shared memory")
 
     array = np.ascontiguousarray(array)
+    ring_handle = _try_ring_array_to_shm(array, borrow_on_unpack=borrow_on_unpack)
+    if ring_handle is not None:
+        return ring_handle
     shm, shm_array, handle = _new_shm_array(array.shape, array.dtype)
     try:
         try:
@@ -101,7 +450,43 @@ def _array_to_shm(array: np.ndarray) -> dict[str, Any]:
 
 
 def _array_from_shm(handle: dict[str, Any]) -> np.ndarray:
-    """Materialize or borrow an array from shared memory and unlink its name."""
+    """Materialize or borrow an array from shared memory and release/unlink it."""
+    if handle.get("ring_slot"):
+        name = handle["name"]
+        shm = _open_consumer_ring_shm(name, handle.get("owner_pid"), pin_lease=True)
+        offset = int(handle.get("offset", _SHM_RING_HEADER_BYTES))
+        nbytes = int(handle["nbytes"])
+        array: np.ndarray | None = None
+        lease_handed_off = False
+        try:
+            buf = shm.buf
+            if buf is None:
+                raise RuntimeError(f"Ring shared memory segment {name!r} is closed")
+            view: np.ndarray = np.ndarray(
+                handle["shape"],
+                dtype=np.dtype(handle["numpy_dtype"]),
+                buffer=buf[offset : offset + nbytes],
+            )
+            array = view
+            if handle.get("borrow_on_unpack"):
+                lease = _RingSharedMemoryLease(shm, name, view)
+                lease_handed_off = True
+                del view, array
+                array = None
+                return np.asarray(lease)
+            result = view.copy()
+            del view, array
+            array = None
+            _release_consumer_ring_shm(shm, name, mark_free=True)
+            lease_handed_off = True
+            return result
+        except BaseException:
+            if array is not None:
+                del array
+            if not lease_handed_off:
+                _release_consumer_ring_shm(shm, name, mark_free=True)
+            raise
+
     from multiprocessing import shared_memory
 
     shm = shared_memory.SharedMemory(name=handle["name"])
@@ -191,6 +576,10 @@ def _cuda_registered_shm_copy(tensor: torch.Tensor, d2h_stream: torch.Stream) ->
 
 def _unlink_shm_handle(handle: dict[str, Any]) -> None:
     """Best-effort removal of a shared-memory segment created during packing."""
+    if handle.get("ring_slot"):
+        _release_producer_ring_slot(handle.get("name"))
+        return
+
     from multiprocessing import shared_memory
 
     name = handle.get("name")
@@ -218,14 +607,28 @@ def _unlink_shm_handles(handles: list[dict[str, Any]]) -> None:
             pass
 
 
+def _is_pinned_host_oom(exc: RuntimeError) -> bool:
+    message = str(exc)
+    return "MallocHost" in message or "out of memory" in message.lower()
+
+
 def _allocate_d2h_buffer(tensor: torch.Tensor) -> torch.Tensor:
+    nbytes = tensor.numel() * tensor.element_size()
+    reuse_pinned = PIN_MEMORY and _reuse_pinned_d2h_enabled() and 0 < nbytes <= _MAX_PINNED_HOST_CACHE_BYTES
+    if reuse_pinned:
+        cached: torch.Tensor | None = getattr(_PINNED_HOST_TLS, "buffer", None)
+        if cached is not None and cached.numel() >= nbytes:
+            return cached[:nbytes].view(tensor.dtype).view(tensor.shape)
     try:
+        if reuse_pinned:
+            cached = torch.empty((nbytes,), dtype=torch.uint8, pin_memory=True)
+            _PINNED_HOST_TLS.buffer = cached
+            return cached[:nbytes].view(tensor.dtype).view(tensor.shape)
         return torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=PIN_MEMORY)
     except RuntimeError as exc:
         # Ascend can run out of free pages for pinned host allocations.
         # A pageable buffer can still carry the same data.
-        message = str(exc)
-        if "MallocHost" not in message and "out of memory" not in message.lower():
+        if not _is_pinned_host_oom(exc):
             raise
         logger.warning_once(
             "Pinned host buffer unavailable for shape=%s dtype=%s; copying through pageable memory.",
