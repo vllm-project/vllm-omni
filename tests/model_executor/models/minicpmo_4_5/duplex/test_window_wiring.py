@@ -1339,6 +1339,7 @@ def test_worker_dual_span_reanchor(monkeypatch, invalid):
     moves = []
 
     def record_move(caches, table, source, target, count, head_dim, inv_freq):
+        assert table.data_ptr() == runner.block_tables.block_tables[0].gpu[1].data_ptr()
         assert table.tolist() == [3, 0, 2]
         moves.append((source, target, count))
 
@@ -1636,6 +1637,20 @@ def test_dual_span_preserves_the_same_units_on_scheduler_and_worker(monkeypatch)
     assert policy.apply_session_window(scheduler, session, update) is None
     assert "stage0_reanchor" not in duplex
     platform.is_cuda = lambda: True
+    # A missing prefix can balance if the ledger counted the prefix in unit 1.
+    calls = []
+    manager.compact_request_blocks = lambda *args, **kwargs: calls.append(kwargs) or 0
+    runtime = duplex["runtime_config"]
+    del runtime["duplex_first_append_context_tokens"]
+    units[0]["length"] += prefix
+    assert policy.apply_session_window(scheduler, session, update) is None
+    assert len(calls) == 1 and "stage0_reanchor" not in duplex
+    runtime["duplex_first_append_context_tokens"] = prefix
+    units[0]["length"] -= prefix
+    with monkeypatch.context() as patch:
+        patch.setitem(cfg, "basic_window_low_tokens", 1000)
+        assert policy.apply_session_window(scheduler, session, update) is None
+        assert len(calls) == 2 and "stage0_reanchor" not in duplex
     plan = policy.apply_session_window(scheduler, session, update)
     assert plan is not None
     command = duplex["stage0_reanchor"]
@@ -1658,11 +1673,24 @@ def test_dual_span_preserves_the_same_units_on_scheduler_and_worker(monkeypatch)
     tail_start = command["span_gaps"][-1][1]
     assert sum(i < tail_start for i in ids) == 800
     assert ids[800:] == list(range(tail_start, size))
-    # Aligning the tail moves fewer KV rows than ending on the raw span plan.
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.dual_span import choose_gaps
 
-    raw = choose_gaps(list(session._minicpmo45_window_units), prefix, size - 2, size - 2 + 50, 6000)
-    assert sum(b - a for a, b in raw) > sum(b - a for a, b in command["span_gaps"])
+    raw = choose_gaps(units, prefix, size - 2, size - 2 + 50, 6000)
+
+    def moved_rows(gaps):
+        return size - 2 - gaps[0][0] - sum(b - a for a, b in gaps)
+
+    assert moved_rows(raw) == 5898
+    assert moved_rows(command["span_gaps"]) == 6398
+
+
+def test_opening_budget_includes_the_entire_selected_run():
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import _aligned_span_gaps
+
+    units = [{"length": 128, "input_seq": i, "score": float(i in (2, 3, 7))} for i in range(1, 65)]
+    gaps = _aligned_span_gaps(None, units, prefix=16, computed=8206, projected=8334, low=8000, high=8210, block_size=16)
+    # Extending units 2-7 with unit 1 would cost 896 tokens.
+    assert gaps == [(16, 144)]
 
 
 def test_dual_span_is_opt_in_and_respects_media_discontinuities():

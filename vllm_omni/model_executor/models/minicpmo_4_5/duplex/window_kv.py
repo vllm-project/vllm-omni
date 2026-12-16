@@ -708,19 +708,7 @@ def _aligned_span_gaps(
     high: int,
     block_size: int,
 ) -> list[tuple[int, int]]:
-    """Keep the dual span selection, but start the recent tail on a whole unit.
-
-    ``choose_gaps`` ends its last gap at the first unit start that satisfies the
-    remaining drop, which lands the tail later than the basic planner does and
-    makes every trim move more KV rows than needed.  This variant keeps the same
-    earlier spans, capped to ``BUDGET`` tokens, and moves the tail start to the
-    whole-unit boundary nearest the basic plan's ``moved_from``, so every
-    dropped interval ends where a unit does and the scheduler and worker
-    ledgers stay exact without a partial-unit cut.
-
-    Returns the gap list, or an empty list when the plan cannot be expressed as
-    whole units, in which case the caller falls back to ``choose_gaps``.
-    """
+    """Align the recent tail to Basic while preserving whole units within the watermark."""
     from .dual_span import BUDGET, choose_gaps
     from .window_plan import align_up, cdiv
 
@@ -748,8 +736,10 @@ def _aligned_span_gaps(
         return []
 
     dual = choose_gaps(list(units), int(prefix), int(computed), int(projected), int(low))
-    end = dual[-1][1] if dual else tail
-    spans = [(a, min(b, tail)) for a, b in _kept_intervals(dual, int(prefix), end) if a < tail]
+    if not dual:
+        return []
+    end = dual[-1][1]
+    spans = _kept_intervals(dual, prefix, end)
     # Extend a selected opening run by one complete unit when it starts
     # immediately after the first frame. Keep the original recent tail on
     # the first trim only, then return to the aligned boundary.
@@ -764,6 +754,7 @@ def _aligned_span_gaps(
     ):
         head = (prefix, starts[1])
         tail = end
+    spans = [(a, min(b, tail)) for a, b in spans if a < tail]
     kept = _fit_spans(spans, BUDGET, head)
     aligned = _gaps_from_kept(kept, int(prefix), tail)
     # Earlier runs can consume more than the slack between the watermarks.
@@ -927,10 +918,11 @@ class MiniCPMO45SchedulerWindowPolicy:
         gaps = []
         closed: dict[str, Any] = {}
         projected = session.num_computed_tokens + len(update.prompt_token_ids) if dual else 0
-        if dual and projected > window["basic_window_high_tokens"]:
+        # The ledger can balance even if the first unit includes the system prefix.
+        prefix = runtime.get("duplex_first_append_context_tokens")
+        if dual and isinstance(prefix, int) and prefix >= 0 and projected > window["basic_window_high_tokens"]:
             from .dual_span import choose_gaps, score_unit
 
-            prefix = int(runtime.get("duplex_first_append_context_tokens", 0))
             units = list(getattr(session, "_minicpmo45_window_units", ()))
             boundary = session.num_prompt_tokens + len(segment_output_ids or ()) + stage0_unit_closure_tokens(duplex)
             start = getattr(session, "_minicpmo45_window_open_start", None)
@@ -1632,7 +1624,9 @@ class MiniCPMO45DuplexWorkerHelper:
         req_id: str,
         req_idx: int,
         group_idx: int = 0,
-    ) -> list[int]:
+        *,
+        on_device: bool = False,
+    ) -> list[int] | torch.Tensor:
         """Resolve the flat block ID table for a specific KV cache group of a request.
 
         In production, req_state.block_ids is a tuple of lists, one per KV cache group.
@@ -1655,7 +1649,8 @@ class MiniCPMO45DuplexWorkerHelper:
             slot = req_states.req_id_to_index.get(req_id)
             if slot is not None:
                 num_blocks = int(block_tables.num_blocks.np[group_idx, slot])
-                return block_tables.block_tables[group_idx].gpu[slot, :num_blocks].tolist()
+                row = block_tables.block_tables[group_idx].gpu[slot, :num_blocks]
+                return row if on_device else row.tolist()
         # Fallback to input_batch block_table
         bt = getattr(getattr(runner, "input_batch", None), "block_table", None)
         if bt is not None:
@@ -1759,7 +1754,7 @@ class MiniCPMO45DuplexWorkerHelper:
                 from ..ops.relocate_kv import relocate_packed_kv
 
                 block_size, head_dim, inv_freq = cls.get_reanchor_parameters(runner)
-                ids = cls.resolve_group_block_ids(runner, req_id, req_idx)
+                ids = cls.resolve_group_block_ids(runner, req_id, req_idx, on_device=True)
                 if (
                     mrope_pos is not None
                     or old_computed > block_size * len(ids)

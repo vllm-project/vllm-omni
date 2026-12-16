@@ -676,13 +676,14 @@ There is no question-time search or recovery of discarded units.
 This option targets MiniCPM-o CUDA deployments with unquantized packed KV rows,
 standard RoPE and an explicit FlashAttention or Triton attention backend.
 The session keeps its allocated pages for reuse until release. When the
-scheduler cannot select spans or establish exclusive ownership, ordinary
-basic trimming applies. The option is off by default.
+scheduler lacks the prefix length, cannot select spans or cannot establish
+exclusive ownership, ordinary basic trimming applies. The option is off by
+default.
 
-The retained recent tail starts on the whole-unit boundary nearest the cut the
-plain basic window would make. Ending it a few units later would still keep the
-same history, but every trim would move more KV rows, so the aligned boundary is
-both more accurate in a paired replay and faster on average Audio RTF.
+Aligning the tail to the basic cut can retain more recent context than the
+original span plan. An earlier tail start can also increase the number of KV
+rows moved per trim. If alignment would exceed the high watermark, the
+planner uses the original span plan.
 
 The planner compares each observation with up to 64 earlier observations.
 It considers runs of up to 400 or 800 tokens, splitting runs at gaps in
