@@ -440,8 +440,6 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
 
     @property
     def uses_history_context(self) -> bool:
-        # Full history can opt into the same source clock as incremental
-        # history without enabling auxiliary generation or clipping.
         return self._history_runtime.uses_history_context or self._history_runtime.limits.visual_tail_tokens is not None
 
     def bind_history_context(

@@ -504,6 +504,25 @@ client timestamps, keep their original content. The stored conversation
 and client API stay unchanged. Deleting source items can invalidate
 summaries, so size session storage for the whole stream.
 
+A camera frame covered by a visual summary no longer consumes space in the
+original dialogue window. If deleting later turns makes that frame the current
+input again, Qwen sends the original image. When the browser demo runs with
+`--server-camera-history`, it leaves old frames in the session so the server
+can validate their summaries.
+
+Existing deployments can keep their original field names. Specify only one
+name from each row in `history_limits`.
+
+| Server setting | Earlier name |
+| --- | --- |
+| `compression_trigger_tokens` | `recent_tokens` |
+| `keep_recent_image_tokens` | `visual_tail_tokens` |
+| `max_dialogue_summary_tokens` | `summary_tokens` |
+| `max_visual_summary_tokens` | `visual_summary_tokens` |
+| `max_images_per_summary` | `visual_chunk_images` |
+| `visual_summaries_per_merge` | `visual_mid_group` |
+| `max_long_term_visual_summaries` | `visual_max_long` |
+
 The following settings describe the original fixed-batch mode.
 
 Message count alone cannot distinguish a short text turn from a large image or

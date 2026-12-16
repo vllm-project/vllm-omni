@@ -7,8 +7,6 @@
     let interruptOnSpeech = vad;
     let imageSeq = 0;
     let imageItems = [];
-    // Preserve the small default window on legacy servers. Deleting a
-    // summarized source also invalidates the server's dependent memories.
     const MAX_IMAGE_ITEMS = 8;
     const hint = 'This Qwen deployment needs session_mode: duplex with Server VAD enabled.' +
       (semantic ? ' Semantic VAD also requires the pre-downloaded Smart Turn artifact.' : '');

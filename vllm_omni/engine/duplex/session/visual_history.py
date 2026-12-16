@@ -92,8 +92,6 @@ class SessionVisualHistory:
         )
 
     def covered_image(self, message_index: int, part_index: int) -> bool:
-        # reconcile() records images in message and part order. Avoid copying
-        # and scanning the entire covered prefix for each incoming frame.
         position = (message_index, part_index)
         index = bisect_left(self.inputs, position, hi=self.covered, key=_IMAGE_POSITION)
         return index < self.covered and index not in self.omitted and _IMAGE_POSITION(self.inputs[index]) == position

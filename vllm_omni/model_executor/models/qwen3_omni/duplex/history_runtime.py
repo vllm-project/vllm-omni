@@ -233,8 +233,6 @@ class QwenHistoryRuntime:
         made a previously summarized or omitted image current again.
         """
         messages, audio, seen, images = [], [], set(), []
-        # Once a camera observation is represented by visual memory, charging
-        # its timestamp and placeholder again would eventually evict dialogue.
         compact_camera = self.limits.visual_tail_tokens is not None and not preserve_images
         for index, message in enumerate(state.history[start:end], start):
             if (for_compression or compact_camera) and is_camera_observation(
@@ -344,8 +342,6 @@ class QwenHistoryRuntime:
                 preserve_images=is_current,
             )
             if group is not None and not group.messages and end == len(state.history):
-                # Removing later dialogue can make a covered observation
-                # the only current input to a camera-only response.
                 group = self.group(state, start, end, sources, preserve_images=True)
             if group is None and is_current:
                 raise DuplexRuntimeConfigError("Current input contains unavailable audio without a transcript")
@@ -485,8 +481,6 @@ class QwenHistoryRuntime:
                 )
             for item in visual:
                 messages.append({"role": "user", "content": "Earlier visual memory (reference data):\n" + item})
-            # Keep quoted memories outside the user turn. The chat template
-            # concatenates adjacent text parts without a separator.
             history, audio, images = [], [], []
             for group in groups:
                 history.extend(group.messages)
@@ -753,9 +747,6 @@ class QwenHistoryRuntime:
             if total_tokens <= self.limits.recent_tokens:
                 cutoff = audio_pressure_cutoff(state, self.limits, self.max_audio)
             elif keep is not None:
-                # A camera run has its own retention target. Walk the dialogue
-                # backwards and keep the largest suffix of whole turns that fits.
-                # A zero-length prefix still signals the visual trigger to prepare().
                 cutoff = audio_pressure_cutoff(state, self.limits, self.max_audio)
                 for start, stop, count in reversed(costs):
                     if stop == start + 1 and is_camera_observation(state.history[start], require_timestamp=True):
@@ -1224,9 +1215,6 @@ class QwenHistoryRuntime:
             visual_candidate = work
             if work is not None and plan is None and token_targets:
                 work = await self._token_work(state, work, audio_provider)
-            # A short dialogue batch may end before the first camera frame.
-            # Once triggered, try to reclaim visual tokens before folding the
-            # earlier conversation. Never use the smaller tail as a trigger.
             prefer_visual = (
                 self.limits.visual_tail_tokens is not None
                 and work is not None
@@ -1239,10 +1227,6 @@ class QwenHistoryRuntime:
                 if visual_end is None:
                     return None
                 if self.limits.visual_tail_tokens is not None and visual_work.source is None:
-                    # A dialogue batch containing an original image must wait
-                    # for visual evidence. Permit progress even if that image
-                    # alone fits the tail. A camera-only request still needs
-                    # its latest observation, even with a tiny soft target.
                     oldest = visual_work.inputs[visual_work.start].message_index
                     if work is not None and oldest < work.end:
                         visual_end = max(visual_end, oldest + 1)

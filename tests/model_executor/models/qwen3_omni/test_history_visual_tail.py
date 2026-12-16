@@ -45,7 +45,7 @@ async def test_camera_burst_retains_short_qa_across_dialogue_chunk_boundary():
     ]
     frames = [camera(i) for i in range(10)]
     sync_history(state, [*qa, *frames[:5]])
-    assert await owner.prepare(state) is None  # The lower target alone cannot trigger compression.
+    assert await owner.prepare(state) is None
     sync_history(state, [*qa, *frames])
     request = await owner.prepare(state)
     assert isinstance(request.model_source, VisualWork)
@@ -115,7 +115,6 @@ async def test_text_dominates_after_camera_compression():
     state = owner.create_state()
     history = [camera(0), *text_history(48), {"role": "user", "content": "New question"}]
     sync_history(state, history)
-    # The single old frame would fit the tail, but cannot block all later text.
     request = await owner.prepare(state)
     assert request is not None and isinstance(request.model_source, VisualWork)
     assert owner.apply(state, request, completion("Red object."))
@@ -150,10 +149,10 @@ async def test_partial_and_damaged_camera_inputs_keep_their_markers():
     request = await owner.prepare(state)
     assert owner.apply(state, request, completion("A blue object."))
     prompt = owner.build_foreground(owner.foreground(state, {}), {}, 64)
-    assert not state.visual.covered_image(0, 1)  # Undecodable.
-    assert not state.visual.covered_image(1, 0)  # Timestamp.
+    assert not state.visual.covered_image(0, 1)
+    assert not state.visual.covered_image(1, 0)
     assert state.visual.covered_image(1, 1)
-    assert not state.visual.covered_image(1, 2)  # Pending in the same message.
+    assert not state.visual.covered_image(1, 2)
     assert not state.visual.covered_image(4, 1)
     assert "image decoding failed" in prompt["prompt"]
     assert "<1.000 seconds>" in prompt["prompt"]
