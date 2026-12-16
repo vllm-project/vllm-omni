@@ -326,6 +326,97 @@ async def test_unregister_invalidates_sessions_before_slot_reuse(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_unregister_serializes_cleanup_with_replacement_registration(monkeypatch):
+    class Client:
+        stage_type = "diffusion"
+
+        def __init__(self, input_addr: str) -> None:
+            self.client_addresses = {"input_address": input_addr}
+            self.submissions: list[tuple[str, int, bool]] = []
+            self.shutdown_calls = 0
+
+        async def add_request_async(self, req_id, _request, params, **_kwargs):
+            tick = ARDiffusionTickRequest.from_extra_args(params.extra_args)
+            self.submissions.append((req_id, tick.chunk_index, tick.reset))
+
+        def shutdown(self) -> None:
+            self.shutdown_calls += 1
+
+    old = Client("tcp://old")
+    replacement = Client("tcp://new")
+    pool = StagePool(0, [old])
+    current = [_replica(0, "tcp://old")]
+    hub = FakeHub()
+    hub.get_replicas_for_stage = lambda _stage_id: SimpleNamespace(replicas=current)  # type: ignore[method-assign]
+    factory_calls = []
+
+    def factory(stage_id: int, replica_id: int):
+        factory_calls.append((stage_id, replica_id))
+        return replacement
+
+    controller = _controller(monkeypatch, pool, hub, remote_replica_factory=factory)
+    pool._lb = SimpleNamespace(select=lambda *_args, **_kwargs: 0)
+    callback_started = asyncio.Event()
+    finish_callback = asyncio.Event()
+    cleanup_calls = []
+
+    async def on_removed(stage_id: int, replica_id: int) -> None:
+        assert (stage_id, replica_id) == (0, 0)
+        assert pool._session_bindings == {"old-session": 0}
+        callback_started.set()
+        await finish_callback.wait()
+
+    async def cleanup(request_ids: list[str]) -> None:
+        cleanup_calls.append(list(request_ids))
+
+    controller.install_membership_handlers(
+        output_queue=asyncio.Queue(),
+        cleanup_callback=cleanup,
+        replica_removed_callback=on_removed,
+    )
+
+    async def submit(req_id: str, session_id: str) -> int:
+        tick = ARDiffusionTickRequest(session_id=session_id, request_id=req_id, chunk_index=0)
+        params = OmniDiffusionSamplingParams(extra_args=tick.to_extra_args())
+        state = SimpleNamespace(sampling_params_list=[params], trace=None)
+        return await pool.submit_initial(req_id, state, SimpleNamespace())
+
+    assert await submit("initial", "old-session") == 0
+    current.clear()
+    unregister = asyncio.create_task(controller.handle_unregister(0, "tcp://old"))
+    await asyncio.wait_for(callback_started.wait(), timeout=1)
+
+    await controller.handle_register(0, 0)
+    await _wait_until(lambda: bool(factory_calls))
+    for _ in range(10):
+        await asyncio.sleep(0)
+    early_installed = pool.get_client_by_addr("tcp://new") is replacement
+    early_submit = None
+    if early_installed:
+        current[:] = [_replica(0, "tcp://new")]
+        early_submit = asyncio.create_task(submit("replacement-initial", "replacement-session"))
+        for _ in range(10):
+            await asyncio.sleep(0)
+
+    finish_callback.set()
+    await unregister
+    await controller.drain_tasks(timeout=1)
+    if early_submit is not None:
+        await early_submit
+    else:
+        current[:] = [_replica(0, "tcp://new")]
+        assert await submit("replacement-initial", "replacement-session") == 0
+
+    assert not early_installed
+    assert cleanup_calls == [["initial"]]
+    assert pool.is_session_stale("old-session") is True
+    assert pool.is_session_stale("replacement-session") is False
+    assert replacement.submissions == [("replacement-initial", 0, False)]
+    assert old.shutdown_calls == 1
+    assert replacement.shutdown_calls == 0
+
+
+@pytest.mark.asyncio
 async def test_unregister_awaits_async_removal_handler_before_request_cleanup(monkeypatch):
     pool = FakePool(stage_id=0)
     pool.replica_ids["tcp://replica-0"] = 0

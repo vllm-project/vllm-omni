@@ -56,6 +56,7 @@ class MembershipController:
         self._remote_replica_keys_by_input_addr: dict[str, tuple[int, int]] = {}
         self._watch_generation = 0
         self._attach_start_generation: dict[tuple[int, int], int] = {}
+        self._replica_lifecycle_locks: dict[tuple[int, int | None], asyncio.Lock] = {}
         self._up_generation_by_input_addr: dict[tuple[int, str], int] = {}
         self._observed_up_attached_addrs: set[tuple[int, str]] = set()
         self._shutdown_event = asyncio.Event()
@@ -123,19 +124,20 @@ class MembershipController:
         effective_output_queue = output_queue if output_queue is not None else self._output_queue
         effective_cleanup_callback = cleanup_callback if cleanup_callback is not None else self._cleanup_callback
         replica_id = pool.get_replica_id_by_addr(input_addr)
-        client = pool.get_client_by_addr(input_addr)
-        affected = pool.invalidate_addr(input_addr)
-        self._detach_replica(stage_id, input_addr)
-        if client is not None and replica_id is not None and self._replica_removed_callback is not None:
-            # Ordering matters: a session owner closes the sessions pinned to this
-            # replica before the generic per-request cleanup runs, so the client
-            # observes a typed session close rather than an anonymous abort.
-            removed = self._replica_removed_callback(stage_id, replica_id)
-            if inspect.isawaitable(removed):
-                await removed
-        if replica_id is not None:
-            # A reused slot does not hold the detached replica's sessions.
-            affected = list(dict.fromkeys([*affected, *pool.release_replica_bindings(replica_id)]))
+        lifecycle_lock = self._replica_lifecycle_locks.setdefault((stage_id, replica_id), asyncio.Lock())
+        async with lifecycle_lock:
+            client = pool.get_client_by_addr(input_addr)
+            affected = pool.invalidate_addr(input_addr)
+            self._detach_replica(stage_id, input_addr)
+            if client is not None and replica_id is not None and self._replica_removed_callback is not None:
+                # Ordering matters: a session owner closes the sessions pinned to this
+                # replica before the generic per-request cleanup runs, so the client
+                # observes a typed session close rather than an anonymous abort.
+                removed = self._replica_removed_callback(stage_id, replica_id)
+                if inspect.isawaitable(removed):
+                    await removed
+            if replica_id is not None:
+                affected = list(dict.fromkeys([*affected, *pool.release_replica_bindings(replica_id)]))
         if affected and effective_cleanup_callback is not None:
             await effective_cleanup_callback(affected)
         if affected and effective_output_queue is not None:
@@ -260,7 +262,9 @@ class MembershipController:
                 raise RuntimeError(
                     f"remote replica factory for stage {stage_id} produced a client without input address"
                 )
-            pool.add_client(input_addr, client, replica_id=replica_id)
+            lifecycle_lock = self._replica_lifecycle_locks.setdefault((stage_id, replica_id), asyncio.Lock())
+            async with lifecycle_lock:
+                pool.add_client(input_addr, client, replica_id=replica_id)
         except Exception:
             try:
                 client.shutdown()

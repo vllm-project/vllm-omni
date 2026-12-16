@@ -229,7 +229,9 @@ owns the session. Random or round-robin routing is not correct.
 
 A replacement worker does not inherit sessions from the worker it replaces.
 Membership detachment invalidates those bindings after the stage owner's
-removal callback. A continuation that requires the lost history is rejected;
+removal callback. Slot registration waits until that detachment cleanup has
+finished, so the replacement cannot accept work that the old unregister would
+then clean up. A continuation that requires the lost history is rejected;
 an explicit reset starts a new session on the replacement worker.
 
 Multiple resident sessions may share one runner. Capacity selection accounts
