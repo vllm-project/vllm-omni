@@ -454,9 +454,12 @@ On the multiproc request-mode async path, abort or consumer drop while output
 is still materializing should release the associated async-output bookkeeping
 so late results are not retained after the request ends
 *(pending #6253/#6439/#6580)*. Today, an unconsumed `OUTPUT_READY` is cached
-by design until `wait_output_ready()` or executor teardown. Dropping an
-output-stream consumer removes that consumer's queue. It does not take
-ownership of scheduler cleanup.
+by design until `wait_output_ready()` or executor teardown. Closing the registered output stream removes its queue.
+If the engine is open and the request is unfinished, closing the stream queues
+the admitted scheduler state for cancellation and signals the worker when a
+cancellation registry is present. The busy loop aborts only if that same state
+is still current, so a later request can safely reuse the ID. An explicit
+`abort()` continues to cancel by request ID.
 
 ### Shutdown and worker failure
 
