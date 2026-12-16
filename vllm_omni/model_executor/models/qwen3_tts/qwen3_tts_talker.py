@@ -1560,6 +1560,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
 
             self.first_frame_decoder = Qwen3TTSFirstFrameDecoder(self.model_path)
             decoder_loaded = self.first_frame_decoder.load(self.vllm_config)
+            self.first_frame_decoder.decoder.precompute_codebook_embeddings()
             loaded = set(loaded) | {f"first_frame_decoder.{name}" for name in decoder_loaded}
         elif self.stream_decode:
             # The in-stage decoder owns every frame. Optional first-audio
