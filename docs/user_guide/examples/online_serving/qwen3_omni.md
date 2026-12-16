@@ -20,6 +20,9 @@ convolution initialization out of the first audio request, which can otherwise s
 text decoding. Warmup adds startup time and is disabled by default. Leave it disabled for
 deployments that never accept audio.
 
+If you enable strict environment validation (`fail_on_environ_validation=True`) in
+vLLM 0.35, leave `VLLM_OMNI_QWEN3_NPU_AUDIO_WARMUP` unset. Even `0` fails validation.
+
 The default two-GPU CUDA launch enables high-concurrency speech tuning.
 The Thinker and Code2Wav share GPU 0 through MPS. The Talker runs on GPU 1.
 The Thinker uses a 0.92 memory fraction. The decoder keeps 64 streams of
