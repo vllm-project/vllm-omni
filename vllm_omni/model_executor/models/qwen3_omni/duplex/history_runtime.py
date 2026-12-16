@@ -331,6 +331,7 @@ class QwenHistoryRuntime:
             # Preserve known bindings; this fallback only fills missing sources.
             sources.append((tuple(unbound_contents), payload))
         valid = set(turns)
+        valid.update((state.processed, end) for start, end in turns if start < state.processed < end)
         for start, end in self.policy.select(state, self.limits):
             if (start, end) not in valid or start < last:
                 raise ValueError("History policy selected invalid or unordered turn ranges")
@@ -1257,7 +1258,7 @@ class QwenHistoryRuntime:
             # allow pending visual evidence and image pressure to make progress.
             if work is None or work.end <= work.start or self._retry_exhausted(state, work):
                 return None
-            boundaries = [b for a, b in turn_ranges(state.history) if work.start <= a < work.end]
+            boundaries = [end for _, end in turn_ranges(state.history) if work.start < end <= work.end]
             while boundaries:
                 end = boundaries[-1]
                 candidate = HistoryWork(

@@ -236,3 +236,26 @@ async def test_standalone_frame_cost_is_shared_with_visual_retention(mocker):
     count = mocker.spy(owner, "_source_tokens")
     assert await owner.prepare(state) is not None
     assert count.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_reply_after_processed_camera_can_be_rendered_and_summarized():
+    owner = runtime(recent_tokens=32)
+    owner.max_images = 1
+    state = state_for(owner)
+    history = camera_frames(1)
+    sync_history(state, history)
+    visual = await owner.prepare(state)
+    assert owner.apply(state, visual, completion("A red square."))
+    assert await owner.prepare(state) is None
+    assert state.processed == 1
+
+    history.append({"role": "assistant", "content": "It is red. " * 16})
+    history.append({"role": "user", "content": "What color was it?"})
+    sync_history(state, history)
+    prompt = owner.build_foreground(owner.foreground(state, {}), {}, 64)
+    assert "It is red." in prompt["prompt"]
+    dialogue = await owner.prepare(state)
+    assert dialogue is not None and "It is red." in dialogue.prompt["prompt"]
+    assert owner.apply(state, dialogue, completion("The assistant identified red."))
+    assert state.processed == 2
