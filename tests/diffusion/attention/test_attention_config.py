@@ -525,7 +525,7 @@ class TestAttentionConfig:
         default_quant = {"precision": "fp8", "fp8_fa_mode": "C8V16_TILING512"}
         role_quant = {"precision": "mxfp4", "mxfp4_scale_alg": 0, "mxfp4_dst_type_max": 6.0}
         role_spec = {"backend": "FLASH_ATTN", "quant": role_quant}
-        roles = {"minimax_h3": {"self": role_spec}} if nested else {"minimax_h3.self": role_spec}
+        roles: dict[str, Any] = {"minimax_h3": {"self": role_spec}} if nested else {"minimax_h3.self": role_spec}
         raw = {"default": {"backend": "FLASH_ATTN", "quant": default_quant}, "per_role": roles}
         config = parse_attention_config(json.loads(json.dumps(raw)) if json_roundtrip else raw)
         assert config.default.backend_kwargs() == {"quant": default_quant}
@@ -536,7 +536,7 @@ class TestAttentionConfig:
     @pytest.mark.parametrize("scheduled", [False, True])
     def test_mindie_precision_conflicts_with_global_dtype(self, dtype, per_role, scheduled):
         spec = {"backend": "FLASH_ATTN", "quant": {"precision": "fp8"}}
-        payload = {"per_role": {"self": spec}} if per_role else {"default": spec}
+        payload: dict[str, Any] = {"per_role": {"self": spec}} if per_role else {"default": spec}
         config = parse_attention_config(payload)
         schedule = AttentionScheduleConfig(profiles={"quantized": config}) if scheduled else None
         with pytest.raises(ValueError, match="diffusion_kv_cache_dtype conflicts"):
