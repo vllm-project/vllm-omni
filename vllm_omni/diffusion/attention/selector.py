@@ -19,6 +19,7 @@ from vllm.logger import init_logger
 from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionBackend,
 )
+from vllm_omni.diffusion.attention.ops.platform_vsa import get_platform_vsa, is_platform_vsa
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec, BlockSparseAttentionSpec
@@ -198,6 +199,11 @@ def get_attn_backend_for_role(
 
         if isinstance(spec, BlockSparseAttentionSpec):
             backend_cls, spec = _resolve_sparse_backend(spec, head_size)
+        elif spec.backend.upper() == "FASTVIDEO_VSA" and is_platform_vsa(spec.fastvideo_vsa_provider):
+            from vllm_omni.diffusion.attention.backends.fastvideo_vsa import FastVideoVSABackend
+
+            get_platform_vsa(spec.fastvideo_vsa_provider)
+            backend_cls = FastVideoVSABackend
         else:
             backend_cls = _cached_get_backend_cls(spec.backend, head_size)
         _log_backend_resolution(

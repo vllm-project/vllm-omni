@@ -152,7 +152,7 @@ selecting VSA does not turn a native checkpoint into a distilled model.
 
 ## Verify routing and fallback
 
-VSA is a CUDA-only, explicitly selected backend. The FastVideo provider requires
+VSA is an explicitly selected backend. The CUDA FastVideo provider requires
 the `fastvideo-kernel` package and currently supports non-causal self-attention
 with equal query and key/value sequence lengths. Unsupported shapes, masks,
 dtypes, sequence-parallel execution, or kernel failures fall back to
@@ -205,6 +205,23 @@ edge blocks are normal; ARK's per-K-block valid lengths
 softmax. Startup fails with an actionable error when the installed ARK build
 cannot mask those tails, because the padded keys would otherwise change the
 attention weights.
+
+## Platform providers for FastH3
+
+With `FASTVIDEO_VSA`, set `fastvideo_vsa_provider` to `platform:<name>` only
+when the active platform supplies that name. This opt-in path requires one
+sequence, a single target region, BF16, head dimension 128 and 64-token tiles.
+The default `auto` selection never picks a platform provider. Unknown names,
+missing dependencies and unsupported inputs raise errors.
+
+Platform authors can override `OmniPlatform.get_fasth3_vsa_provider(name)`.
+Return a reusable `FastH3Provider` from `diffusion/attention/ops/platform_vsa.py`
+for a recognized local name and `None` otherwise. Load only the selected
+implementation and check the operand device in `validate_device`. Set
+`supports_partial_tiles` to false if the kernel requires full tiles.
+The callable receives tiled BSHD Q/K/V, the exact boolean block map, valid
+tile lengths and the softmax scale. Return the tiled result before gate fusion.
+No platform kernel is registered by default.
 
 ## Automatic provider selection
 

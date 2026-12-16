@@ -38,6 +38,7 @@ def pause_gc_during_capture() -> Iterator[None]:
 
 
 if TYPE_CHECKING:
+    from vllm_omni.diffusion.attention.ops.platform_vsa import FastH3Provider
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
 
@@ -262,6 +263,11 @@ class OmniPlatform(Platform):
                     "so it cannot run on out-of-tree platforms. Select a backend that does, such as TORCH_SDPA."
                 )
         backend_cls.validate_available()
+
+    @classmethod
+    def get_fasth3_vsa_provider(cls, name: str) -> "FastH3Provider | None":
+        """Return a reusable exact tile64 implementation for a known local name."""
+        return None
 
     @classmethod
     def supports_diffusion_dense_flash_attention(cls) -> bool:
