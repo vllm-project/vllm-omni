@@ -306,15 +306,18 @@ class Int8Linear(nn.Module):
         if self._fp8_weight_t is None:
             self._use_sm90_int8 = True
 
+    def dequantize_weight(self, device: torch.device) -> Tensor:
+        """Restore each K group with its original FP32 scale before rounding to a target format."""
+        weight = self.weight.to(device, non_blocking=True).float()
+        scales = self.weight_scale.to(device, non_blocking=True)
+        return weight.view(*scales.shape, self.group_size).mul_(scales.unsqueeze(-1)).view_as(weight)
+
     @torch.no_grad()
     def enable_fp8_linear(self) -> None:
         """Convert groupwise INT8 weights to per-channel FP8 (e4m3fn) for W8A8 FP8 matmul."""
         if self._fp8_weight_t is not None or self.weight is None or self.weight_scale is None:
             return
-        n, k = self.weight.shape
-        groups = self.weight_scale.shape[1]
-        gs = k // groups
-        w_fp32 = (self.weight.float().view(n, groups, gs) * self.weight_scale.unsqueeze(-1)).view(n, k)
+        w_fp32 = self.dequantize_weight(self.weight.device)
         w_scale = (w_fp32.abs().amax(dim=1, keepdim=True).clamp(min=1e-12) / 448.0).contiguous()
         w_fp8 = (w_fp32 / w_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
         self._fp8_weight_t = w_fp8.t()

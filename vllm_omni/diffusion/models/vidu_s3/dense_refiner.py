@@ -11,6 +11,7 @@ import torch
 import torch.distributed as dist
 from torch import Tensor, nn
 from torch.nn import functional as F
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.triton_utils import tl, triton
 
 from vllm_omni.diffusion.attention.layer import Attention
@@ -23,7 +24,15 @@ from .kernels.rope import (
     temporal_rotary,
     video_rotary,
 )
-from .layers import GatedMLP, Int8Linear, RMSNorm, TimestepEmbedding, move_adaln_to_device, vidu_attention
+from .layers import (
+    GatedMLP,
+    Int8Linear,
+    RMSNorm,
+    TimestepEmbedding,
+    ViduProjections,
+    move_adaln_to_device,
+    vidu_attention,
+)
 from .utils import (
     ViduS3AvatarRefinerRequest,
     ViduS3EditingRefinerRequest,
@@ -62,6 +71,18 @@ class ViduS3DenseRefiner(nn.Module):
             name="vidu-s3-refiner",
         )
 
+    @torch.no_grad()
+    def _convert_int8_projections(self, projections: ViduProjections) -> None:
+        """Load one local W8A8 matrix at a time through the backbone's online MXFP8 loader."""
+        for name, layer in self.named_modules():
+            if not isinstance(layer, Int8Linear):
+                continue
+            outputs, inputs = layer.weight.shape
+            linear = projections.linear(name, nn.Linear, inputs, outputs, dtype=torch.bfloat16)
+            weight = layer.dequantize_weight(projections.device).bfloat16()
+            linear.weight.weight_loader(linear.weight, weight)
+            self.set_submodule(name, linear)
+
     def enable_fp8_linear(self) -> None:
         """Convert every quantized ``Int8Linear`` layer in the refiner to per-channel W8A8 FP8."""
         for module in self.modules():
@@ -93,6 +114,7 @@ class ViduS3DenseRefiner(nn.Module):
         device: str | int | torch.device | None = None,
         dtype: str | torch.dtype = "bf16",
         gemm_backend: str | None = None,
+        quant_config: QuantizationConfig | None = None,
         task: str = "avatar",
         cp_group: dist.ProcessGroup | None = None,
         tp_group=None,
@@ -108,6 +130,8 @@ class ViduS3DenseRefiner(nn.Module):
         self.device = resolve_gpu_device(device)
         if self.device.type != "npu" and not is_gpu_device(self.device):
             raise ValueError("Refiner requires a GPU or Ascend NPU device")
+        if quant_config is not None and (gemm_backend != "int8" or self.device.type != "npu"):
+            raise ValueError("Online MXFP8 requires an INT8 refiner checkpoint on Ascend NPU")
         self.task, self.gemm_backend, self.dtype = task, gemm_backend, torch.bfloat16
         self.cp_group = cp_group
 
@@ -163,6 +187,8 @@ class ViduS3DenseRefiner(nn.Module):
             self.final_layer = FinalLayer(hidden, channels)
             self.upscaler = LatentUpscaler(channels, config["upscaler_channels"], config["upscaler_blocks"]).float()
         load_weights(self, self.path)
+        if quant_config is not None:
+            self._convert_int8_projections(ViduProjections(quant_config, self.device, "refiner"))
         precompute_device = self.device if ascend_fast_mode(self.device) else torch.device("cpu")
         if precompute_device.type == "npu":
             move_adaln_to_device(self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer))

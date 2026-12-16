@@ -11,6 +11,23 @@ from vllm_omni.diffusion.models.vidu_s3.weights import load_weights
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
+@pytest.mark.parametrize("group_size", [64, 128])
+def test_refiner_dequantize_preserves_int8_groups(group_size):
+    from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
+
+    layer = Int8Linear(3 * group_size, 4, group_size=group_size)
+    generator = torch.Generator().manual_seed(42)
+    weights = torch.randint(-128, 128, layer.weight.shape, dtype=torch.int8, generator=generator)
+    scales = torch.rand(layer.weight_scale.shape, generator=generator)
+    layer.weight.copy_(weights)
+    layer.weight_scale.copy_(scales)
+    expected = weights.float() * scales.repeat_interleave(group_size, dim=1)
+    actual = layer.dequantize_weight(torch.device("cpu"))
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(layer.weight, weights)
+    torch.testing.assert_close(layer.weight_scale, scales)
+
+
 def test_weight_loader_receives_complete_local_matrix(tmp_path):
     with torch.device("meta"):
         model = nn.Module()

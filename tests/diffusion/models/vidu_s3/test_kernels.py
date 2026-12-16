@@ -405,6 +405,45 @@ def test_online_backbone_linear(device, monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("device", [_A5], indirect=True)
+def test_online_refiner_converts_groupwise_weights(device, monkeypatch):
+    from types import SimpleNamespace
+
+    import vllm.distributed.parallel_state as parallel_state
+    from vllm.config import VllmConfig, set_current_vllm_config
+
+    from vllm_omni.diffusion.models.vidu_s3.dense_refiner import ViduS3DenseRefiner
+    from vllm_omni.diffusion.models.vidu_s3.layers import GatedMLP, ViduProjections
+    from vllm_omni.quantization import build_quant_config
+
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: SimpleNamespace(rank_in_group=0, world_size=1))
+    refiner = ViduS3DenseRefiner.__new__(ViduS3DenseRefiner)
+    torch.nn.Module.__init__(refiner)
+    refiner.mlp = GatedMLP(256, 256, quantized=True)
+    refiner.embed = torch.nn.Linear(16, 32)
+    embed = refiner.embed
+    config = build_quant_config({"method": "mxfp8", "ignored_layers": ["refiner.mlp.linear_fc2"]})
+    generator = torch.Generator().manual_seed(42)
+    expected = []
+    for layer, size in [(refiner.mlp.linear_fc1, 128), (refiner.mlp.linear_fc2, 64)]:
+        layer.weight.random_(-127, 128, generator=generator)
+        layer.weight_scale.uniform_(0.001, 0.02, generator=generator)
+        expected.append((layer.weight * layer.weight_scale.repeat_interleave(size, dim=1)).bfloat16())
+    with set_current_vllm_config(VllmConfig()):
+        refiner._convert_int8_projections(ViduProjections(config, device, "refiner"))
+    assert refiner.embed is embed
+    fc1, fc2 = refiner.mlp.linear_fc1, refiner.mlp.linear_fc2
+    assert fc1.weight.dtype == torch.float8_e4m3fn
+    assert fc1.weight.shape == (256, 512)
+    assert fc1.weight_scale.shape == (4, 512, 2)
+    torch.testing.assert_close(fc2.weight.cpu(), expected[1])
+    x = torch.randn(2, 5, 256, generator=generator, dtype=torch.bfloat16).to(device)
+    assert fc1(x[:, :0]).shape == (2, 0, 512)
+    result = fc1(x)
+    reference = torch.nn.functional.linear(x, expected[0].to(device))
+    assert torch.nn.functional.cosine_similarity(result.float().flatten(), reference.float().flatten(), dim=0) > 0.995
+
+
+@pytest.mark.parametrize("device", [_A5], indirect=True)
 def test_online_pro_mxfp8_experts(device, tmp_path):
     from types import SimpleNamespace
 

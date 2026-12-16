@@ -40,6 +40,35 @@ routed experts. The refiner uses its configured checkpoint precision
 (INT8 by default). For offline inference, pass
 `quantization_config={"transformer": {"method": "mxfp8"}}` to `Omni`.
 
+### Online MXFP8 for the refiner
+
+To convert the released W8A8 refiner on Ascend 950DT, set the `refiner`
+component explicitly. The following configuration enables both components.
+Omit `transformer` to quantize only the refiner.
+
+```yaml
+engine_extras:
+  diffusion_quantization_config:
+    transformer:
+      method: mxfp8
+    refiner:
+      method: mxfp8
+```
+
+For offline inference with only the refiner converted, pass
+`quantization_config={"refiner": {"method": "mxfp8"}}` to `Omni`.
+Keep `refiner_precision` at its default `int8`. The loader reads
+`refiner/<task>/quantized/`, applies the original FP32 scale to each group
+of 64 or 128 INT8 weights, then passes one BF16 matrix at a time to
+the online MXFP8 loader. This adds work at model load and leaves the
+checkpoint files unchanged. Activations are quantized at inference time.
+
+Only the W8A8 attention and MLP projections are converted. The upscaler,
+embeddings and modulation layers retain their original precision. A global
+MXFP8 setting or a `transformer` entry alone leaves the refiner unchanged.
+A serialized MXFP8 refiner and a BF16 source refiner are unsupported for
+this conversion.
+
 ## MindIE-SD FusedMoE for Pro
 
 Avatar Pro and Editing Pro keep TP4 for attention and the text encoder.

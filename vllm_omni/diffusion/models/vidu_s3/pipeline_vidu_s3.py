@@ -93,7 +93,7 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSe
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.platforms import current_omni_platform
-from vllm_omni.quantization import resolve_component_quant_config
+from vllm_omni.quantization import ComponentQuantizationConfig, resolve_component_quant_config
 
 from .conditioning import (
     DacAudioVAE,
@@ -307,7 +307,14 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.device = get_local_device()
         self.text_encoder_device = torch.device(cfg.get("text_encoder_device") or self.device)
         self.revision = od_config.revision
-        self.backbone_quant_config = resolve_component_quant_config(od_config.quantization_config, "transformer")
+        quant_config = od_config.quantization_config
+        self.backbone_quant_config = resolve_component_quant_config(quant_config, "transformer")
+        # Global MXFP8 historically selects only the BF16 backbone. Requantizing INT8 is opt-in.
+        self.refiner_quant_config = (
+            quant_config.component_configs.get("refiner")
+            if isinstance(quant_config, ComponentQuantizationConfig)
+            else None
+        )
         backbone_precision = cfg.get("backbone_precision")
         self.moe_parallel_mode = cfg.get("moe_parallel_mode", "tp")
         if self.moe_parallel_mode not in ("tp", "ep"):
@@ -324,16 +331,23 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             if backbone_precision not in (None, "bf16"):
                 raise ValueError("MindIE-SD FusedMoE requires backbone_precision='bf16'")
             backbone_precision = "bf16"
-        if self.backbone_quant_config is not None:
+        if self.backbone_quant_config is not None or self.refiner_quant_config is not None:
             from vllm_omni.platforms.npu import is_a5
             from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
 
             if not is_a5(self.device):
                 raise ValueError("Vidu S3 online quantization requires an Ascend A5 device")
-            if not isinstance(self.backbone_quant_config, DiffusionMXFP8Config) or (
-                self.backbone_quant_config.is_checkpoint_mxfp8_serialized
+            for component, config in (
+                ("transformer", self.backbone_quant_config),
+                ("refiner", self.refiner_quant_config),
             ):
-                raise ValueError("Vidu S3 transformer expects online MXFP8 from BF16 backbone weights")
+                if config is not None and (
+                    not isinstance(config, DiffusionMXFP8Config) or config.is_checkpoint_mxfp8_serialized
+                ):
+                    raise ValueError(f"Vidu S3 {component} expects online MXFP8")
+        if self.refiner_quant_config is not None and cfg.get("refiner_precision", "int8") != "int8":
+            raise ValueError("Vidu S3 online MXFP8 refiner requires refiner_precision='int8'")
+        if self.backbone_quant_config is not None:
             if backbone_precision not in (None, "bf16"):
                 raise ValueError("Vidu S3 online quantization requires backbone_precision='bf16'")
             backbone_precision = "bf16"
@@ -664,6 +678,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             refiner = ViduS3DenseRefiner(
                 path=self.checkpoint.refiner,
                 gemm_backend=self.checkpoint.refiner_precision,
+                quant_config=self.refiner_quant_config,
                 device=self.device,
                 task=self.task,
                 cp_group=get_world_group().device_group,
