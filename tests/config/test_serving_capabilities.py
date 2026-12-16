@@ -88,13 +88,14 @@ def test_estimation_and_robot_outputs_do_not_declare_standard_generation(archite
 
 
 @pytest.mark.parametrize(
-    "architecture,reason",
+    "architecture,reason,pipeline",
     [
-        ("Cosmos3NanoSimAutoPipeline", "requires_multiview_conditioning"),
-        ("ViduS3Pipeline", "variant_specific_video_inputs"),
+        ("Cosmos3NanoSimAutoPipeline", "requires_multiview_conditioning", "cosmos3_nano_sim_auto"),
+        ("Cosmos3NanoSimTransferPipeline", "requires_control_video", "cosmos3_nano_sim_transfer"),
+        ("ViduS3Pipeline", "variant_specific_video_inputs", None),
     ],
 )
-def test_specialized_video_inputs_do_not_advertise_standard_generation(architecture, reason):
+def test_specialized_video_inputs_do_not_advertise_standard_generation(architecture, reason, pipeline):
     declaration = get_diffusion_model_metadata(architecture).serving_capabilities
     _assert_owned_declaration(declaration)
     video = declaration.get("video_generation")
@@ -102,8 +103,8 @@ def test_specialized_video_inputs_do_not_advertise_standard_generation(architect
     assert video.reason_code == reason
     assert all(profile.support == "unknown" for profile in video.profiles)
     assert all(operation.support == "unsupported" for operation in declaration.operations if operation.id != video.id)
-    if architecture == "Cosmos3NanoSimAutoPipeline":
-        assert resolve_pipeline_config("cosmos3_nano_sim_auto").serving_capabilities is declaration
+    if pipeline is not None:
+        assert resolve_pipeline_config(pipeline).serving_capabilities is declaration
 
 
 def test_kyutai_aura_requires_both_portrait_and_speech():
@@ -309,10 +310,38 @@ def test_lfm3_text_deployment_does_not_advertise_the_omitted_codec(model_type):
     assert _profile(text, "chat", "text_response").support == "supported"
 
 
-def test_haru_realtime_audio_does_not_imply_standard_generation():
-    pipeline = resolve_pipeline_config("haru")
+def test_step_audio2_think_uses_chat_instead_of_standalone_speech():
+    think = resolve_pipeline_config("step_audio_2_think").serving_capabilities
+    assert _profile(think, "chat", "text_response").support == "supported"
+    assert _profile(think, "chat", "audio_response").support == "supported"
+    assert think.get("speech").support == "unsupported"
+    assert resolve_pipeline_config("step_audio_2").serving_capabilities.get("speech").support == "supported"
+
+
+def test_fish_thinker_and_turn_detector_do_not_inherit_drama3_speech():
+    thinker = resolve_pipeline_config("fish_omni_thinker").serving_capabilities
+    assert _profile(thinker, "chat", "text_response").support == "supported"
+    assert _profile(thinker, "chat", "audio_response").support == "unsupported"
+    assert thinker.get("speech").support == "unsupported"
+    assert resolve_pipeline_config("fish_omni").serving_capabilities.get("speech").support == "supported"
+    atd = resolve_pipeline_config("fish_atd").serving_capabilities
+    assert all(operation.support == "unsupported" for operation in atd.operations)
+
+
+@pytest.mark.parametrize(
+    "model_type",
+    [
+        "haru",
+        "magenta_realtime_3",
+        "fish_realtime_duplex",
+        "fish_realtime_duplex_drama3",
+        "fish_realtime_duplex_qwen3_tts",
+    ],
+)
+def test_realtime_audio_does_not_imply_standard_generation(model_type):
+    pipeline = resolve_pipeline_config(model_type)
     assert pipeline.duplex_plugin
-    assert pipeline.stages[0].final_output_type == "audio"
+    assert pipeline.stages[-1].final_output_type == "audio"
     for operation in pipeline.serving_capabilities.operations:
         assert operation.support == "unsupported"
         assert operation.reason_code == "realtime_session_contract_only"

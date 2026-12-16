@@ -727,6 +727,33 @@ async def test_h3_http_discovery_retains_known_edit_fields(mocker, monkeypatch, 
 
 
 @pytest.mark.asyncio
+async def test_video_refinement_requires_a_source_without_noise_masks(mocker, monkeypatch, tmp_path):
+    app, engine = await build_video_capability_test_app(mocker, monkeypatch, tmp_path, "RegenerateH3Pipeline")
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
+            response = await client.get("/v1/omni/capabilities")
+            assert response.status_code == 200
+            operation = response.json()["models"][0]["operations"]["video_generation"]
+            profiles = [p for p in operation["profiles"] if p["support"] == "supported"]
+            assert [p["id"] for p in profiles] == ["video_to_video"]
+            routes = {route["path"]: route for route in profiles[0]["routes"]}
+            assert routes["/v1/realtime/video"]["exposure"] == "disabled"
+            for path in ("/v1/videos", "/v1/videos/sync"):
+                assert routes[path]["exposure"] == "enabled"
+                inputs = routes[path]["request"]["inputs"]
+                assert inputs["source_video"] == {"support": "supported", "min_count": 1, "max_count": 1}
+                assert inputs["video"] == inputs["source_video"]
+                for mask in ("video_noise_mask", "audio_noise_mask"):
+                    assert inputs[mask] == {"support": "unsupported", "max_count": 0}
+                rejected = await client.post(path, data={"prompt": "fox"})
+                assert rejected.status_code == 400
+                assert "requires source_video" in rejected.json()["error"]["message"]
+    finally:
+        app.state.openai_serving_video.shutdown()
+    engine.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "architecture,profile_id,first_frame",
     [

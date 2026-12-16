@@ -380,6 +380,20 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         refinement_output_sizes=("2560x1440", "1920x1080", "3840x2160"),
         final_output_type="video",
         attention_mask_free=True,
+        serving_capabilities=declare_capabilities(
+            replace(
+                VIDEO_TO_VIDEO,
+                request=RequestConstraints(
+                    inputs={
+                        "video": InputConstraint(support="supported", min_count=1, max_count=1),
+                        "source_video": InputConstraint(support="supported", min_count=1, max_count=1),
+                        "video_noise_mask": InputConstraint(support="unsupported", max_count=0),
+                        "audio_noise_mask": InputConstraint(support="unsupported", max_count=0),
+                    }
+                ),
+            ),
+            sources=("vllm_omni/diffusion/models/regenerate_ic/pipeline.py",),
+        ),
     ),
     # The modular alias is served by MiniMaxH3Pipeline and has the same
     # Ref2VA request contract and packed-sequence layout. Every field must stay
@@ -1043,6 +1057,13 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
             unknown_operations=("video_generation",),
             unknown_reason="requires_action_conditioning",
             sources=("vllm_omni/diffusion/models/cosmos3_nano_sim_bimanual/pipeline_cosmos3_nano_sim_bimanual.py",),
+        ),
+    ),
+    "Cosmos3NanoSimTransferPipeline": DiffusionModelMetadata(
+        serving_capabilities=declare_capabilities(
+            unknown_operations=("video_generation",),
+            unknown_reason="requires_control_video",
+            sources=("vllm_omni/diffusion/models/cosmos3_nano_sim_bimanual/pipeline_cosmos3_nano_sim_transfer.py",),
         ),
     ),
 }

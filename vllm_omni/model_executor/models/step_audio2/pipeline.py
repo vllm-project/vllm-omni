@@ -69,6 +69,11 @@ STEP_AUDIO2_PIPELINE = PipelineConfig(
 _thinker, _token2wav = STEP_AUDIO2_PIPELINE.stages
 STEP_AUDIO2_THINK_PIPELINE = replace(
     STEP_AUDIO2_PIPELINE,
+    serving_capabilities=declare_capabilities(
+        TEXT_RESPONSE,
+        AUDIO_RESPONSE,
+        sources=("docs/models/step_audio2_think.md", "vllm_omni/entrypoints/openai/tts_adapters/step_audio2.py"),
+    ),
     model_type="step_audio_2_think",
     hf_architectures=(),
     stages=(

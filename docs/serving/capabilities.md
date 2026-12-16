@@ -207,7 +207,7 @@ edited with latent noise masks. Check the selected route's `request.inputs`:
 | Role | Meaning |
 | --- | --- |
 | `first_frame` | Use of an image as a fixed first frame. On Wan I2V, this is a property of the existing `image` input, not a separately supplied input. |
-| `source_video` | A source clip used for latent editing, separate from ordinary video conditioning. |
+| `source_video` | A source clip for latent editing or video refinement, separate from ordinary video conditioning. |
 | `video_noise_mask` | A video latent noise mask; a scalar `0.0` is a supplied input. |
 | `audio_noise_mask` | An audio latent noise mask; a scalar `0.0` is a supplied input. |
 
@@ -230,11 +230,13 @@ H3's overall modes remain `unknown` because release task lists are worker-owned.
 `task_type=t2va` and `fl2va` do not exclude V2V: source-video editing is separate
 from reference-video conditioning. `ref2va` still excludes text-only generation.
 
-HTTP projections use the handler's existing `supports_latent_mask_editing`
-gate. A false gate excludes all three edit roles, including on SeedVR2, whose
-ordinary V2V support is unchanged. A true gate preserves model declarations
-without inferring support for undeclared roles. The realtime video route
-excludes these editing fields and retains its single-image input limit.
+HTTP routes check `supports_latent_mask_editing` for masked edits. Enabling
+this option preserves the model's declared inputs. SeedVR2 supports
+ordinary V2V but excludes all three edit fields. Regenerate H3
+requires one clip uploaded as `source_video` for refinement and rejects both
+noise masks. Its `video` and `source_video` entries describe the same clip.
+The realtime video route excludes all three fields and retains its
+single-image input limit.
 HTTP and realtime routes continue to exclude native `last_frame` input.
 
 An overall `unknown` video profile can still report known input support,

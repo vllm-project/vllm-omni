@@ -121,6 +121,16 @@ def _with_geometry(profile: CapabilityInputProfile, geometry: ImageGeometry) -> 
     return profile.model_copy(update={"routes": routes})
 
 
+def _supports_video_refinement(handler: object) -> bool:
+    """Video refinement accepts a source clip independently of latent-mask editing."""
+    from vllm_omni.entrypoints.openai.serving_video import OmniOpenAIServingVideo
+
+    if not isinstance(handler, OmniOpenAIServingVideo):
+        return False
+    _, metadata = handler._resolve_diffusion_metadata()
+    return any(item.refinement_output_sizes for item in metadata)
+
+
 def _route_request(
     profile: CapabilityProfile,
     path: str,
@@ -189,6 +199,7 @@ def _route_request(
             parameters.setdefault(name, constraint)
         inputs["last_frame"] = InputConstraint(support="unsupported", max_count=0)
         edit_roles = ("source_video", "video_noise_mask", "audio_noise_mask")
+        handler = get_route_handler(state, path)
         if path == "/v1/realtime/video":
             if "image" in inputs:
                 image = inputs["image"]
@@ -196,8 +207,10 @@ def _route_request(
                 inputs["image"] = image.model_copy(update={"max_count": maximum})
             for role in ("video", "audio", *edit_roles):
                 inputs[role] = InputConstraint(support="unsupported", max_count=0)
-        elif getattr(get_route_handler(state, path), "supports_latent_mask_editing", None) is False:
+        elif getattr(handler, "supports_latent_mask_editing", None) is False:
             for role in edit_roles:
+                if role == "source_video" and role in inputs and _supports_video_refinement(handler):
+                    continue
                 inputs[role] = InputConstraint(support="unsupported", max_count=0)
     elif path == "/v1/audio/speech":
         parameters["response_format"] = ParameterConstraint(
