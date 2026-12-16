@@ -101,6 +101,15 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+_STREAM_PRE_ENCODE_ENV = "VLLM_OMNI_STREAM_PRE_ENCODE"
+_STREAM_PRE_ENCODE_MAX_BATCH = 5
+_STREAM_PRE_ENCODE_INIT_WAIT_MS = 15.0
+
+
+def _stream_pre_encode_env_enabled() -> bool:
+    return os.environ.get(_STREAM_PRE_ENCODE_ENV, "0").strip().lower() in ("1", "true", "yes", "on")
+
+
 _ASYNC_OUTPUT_TIMEOUT_ENV = "VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT"
 _ASYNC_OUTPUT_TIMEOUT_DEFAULT = 600.0  # seconds
 
@@ -189,6 +198,30 @@ def supports_request_cancellation(od_config: OmniDiffusionConfig) -> bool:
         )
         model_cls = DiffusionModelRegistry._try_load_model_cls(name)
     return getattr(model_cls, "supports_request_cancellation", False) is True
+
+
+def _extract_pure_text_prompt(req: OmniDiffusionRequest) -> str | None:
+    """Return the raw text prompt for a non-dummy pure-text request, else None."""
+    if req.is_dummy_run_request_id(req.request_id):
+        return None
+    raw = req.prompt
+    if isinstance(raw, str):
+        prompt, media, negative = raw, {}, None
+    elif isinstance(raw, Mapping):
+        prompt = raw.get("prompt")
+        media = raw.get("multi_modal_data") or {}
+        negative = raw.get("negative_prompt")
+    else:
+        return None
+    if not isinstance(prompt, str) or not prompt.strip():
+        return None
+    if negative:
+        return None
+    if isinstance(media, Mapping):
+        for value in media.values():
+            if value is not None and (not isinstance(value, (list, tuple)) or len(value) > 0):
+                return None
+    return prompt
 
 
 def _move_tensor_tree_to_cpu(value: object) -> object:
@@ -293,6 +326,9 @@ class DiffusionEngine:
     # Disabled until runtime initialization resolves the pipeline capability.
     _request_cancellations: RequestCancellationRegistry | None = None
     _streaming_playback: dict[str, _StreamingPlayback] | None = None
+    _stream_pre_encoded_rids: set[str] | None = None
+    _stream_pre_encode_was_idle: bool = True
+    _stream_pre_encode_supported: bool | None = None
 
     def __init__(
         self,
@@ -524,6 +560,9 @@ class DiffusionEngine:
         # pause_scheduler(mode="keep"): no new batch is scheduled while set.
         self._scheduling_paused = False
         self._streaming_playback = {}
+        self._stream_pre_encoded_rids = set()
+        self._stream_pre_encode_was_idle = True
+        self._stream_pre_encode_supported = None
         self._request_chunk_states: dict[str, RequestStreamState] = {}
         # Copied onto the existing output metrics payload so queue monitoring
         # reuses the normal diffusion result path without additional IPC.
@@ -750,6 +789,8 @@ class DiffusionEngine:
             self._process_rpc_queue()
             self._expire_streaming_idle()
             if self._scheduling_paused or self._playback_blocked() or not self.scheduler.has_requests():
+                if not self.scheduler.has_requests():
+                    self._stream_pre_encode_was_idle = True
                 # A paused/idle engine has no next wave to deliver an abort.
                 # This also covers an abort of the last request when no later
                 # scheduler wave exists to surface its terminal output.
@@ -831,6 +872,8 @@ class DiffusionEngine:
 
             try:
                 self._prepare_kv_for_forward(sched_output)
+                if sched_output.scheduled_request_ids:
+                    self._maybe_stream_pre_encode_for_wave(sched_output)
                 runner_output: BaseRunnerOutput = (
                     self.execute_fn(sched_output)
                     if sched_output.scheduled_request_ids
@@ -944,6 +987,131 @@ class DiffusionEngine:
                 final_waiting,
                 decision.max_batch,
                 waited_ms,
+            )
+
+    def _is_stream_pre_encode_enabled(self) -> bool:
+        """Whether streaming batch text pre-encoding is active for this engine."""
+        if self._stream_pre_encode_supported is False:
+            return False
+        if not _stream_pre_encode_env_enabled():
+            return False
+        od_config = getattr(self, "od_config", None)
+        if od_config is None or getattr(od_config, "step_execution", False):
+            return False
+        if getattr(self, "dp_concurrent", False):
+            return False
+        parallel_config = getattr(od_config, "parallel_config", None)
+        dp_size = int(getattr(parallel_config, "data_parallel_size", 1) or 1)
+        return dp_size == 1
+
+    def _maybe_stream_pre_encode_for_wave(self, sched_output: DiffusionSchedulerOutput) -> None:
+        """Batch-encode current + already-waiting pure-text requests before executing the wave.
+
+        Stores encoded text states strictly per ``request_id`` on every worker so each
+        request pops its own state once on entering ``forward()`` with zero cross-request
+        prompt caching.
+        """
+        if not self._is_stream_pre_encode_enabled():
+            return
+        if not sched_output.scheduled_new_reqs:
+            return
+        pre_rids = self._stream_pre_encoded_rids
+        if pre_rids is None:
+            pre_rids = set()
+            self._stream_pre_encoded_rids = pre_rids
+
+        curr_rids: set[str] = set()
+        curr_items: list[tuple[str, str]] = []
+        for new_req in sched_output.scheduled_new_reqs:
+            rid = new_req.request_id
+            curr_rids.add(rid)
+            if rid in pre_rids:
+                pre_rids.discard(rid)
+                continue
+            prompt = _extract_pure_text_prompt(new_req.req)
+            if prompt is not None:
+                curr_items.append((rid, prompt))
+
+        if not curr_items:
+            self._stream_pre_encode_was_idle = False
+            return
+
+        was_idle = self._stream_pre_encode_was_idle
+        self._stream_pre_encode_was_idle = False
+
+        max_batch = max(2, len(curr_items), _STREAM_PRE_ENCODE_MAX_BATCH)
+        max_waiting = max(0, max_batch - len(curr_items))
+
+        def _collect_waiting_locked() -> list[tuple[str, str]]:
+            if max_waiting <= 0:
+                return []
+            found: list[tuple[str, str]] = []
+            for wid in getattr(self.scheduler, "_waiting", ()):
+                if wid in curr_rids or wid in pre_rids:
+                    continue
+                state = self.scheduler.get_request_state(wid)
+                if state is None or state.is_finished():
+                    continue
+                prompt = _extract_pure_text_prompt(state.req)
+                if prompt is not None:
+                    found.append((wid, prompt))
+                    if len(found) >= max_waiting:
+                        break
+            return found
+
+        with self._cv:
+            if pre_rids:
+                stale = [rid for rid in pre_rids if self.scheduler.get_request_state(rid) is None]
+                for rid in stale:
+                    pre_rids.discard(rid)
+            waiting_items = _collect_waiting_locked()
+            if was_idle and not pre_rids and _STREAM_PRE_ENCODE_INIT_WAIT_MS > 0.0 and len(waiting_items) < max_waiting:
+                deadline = time.monotonic() + _STREAM_PRE_ENCODE_INIT_WAIT_MS / 1000.0
+                stop_event = self.stop_event
+                while (
+                    (stop_event is None or not stop_event.is_set())
+                    and not self._scheduling_paused
+                    and len(waiting_items) < max_waiting
+                ):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        break
+                    self._cv.wait(timeout=min(remaining, 0.002))
+                    waiting_items = _collect_waiting_locked()
+
+        items: list[tuple[str, str]] = [*curr_items, *waiting_items]
+        if len(items) < 2:
+            return
+
+        t0 = time.monotonic()
+        try:
+            encoded_count = self.executor.collective_rpc(
+                "pre_encode_texts",
+                args=(items,),
+                unique_reply_rank=0,
+                exec_all_ranks=True,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[StreamPreEncode] pre_encode_texts RPC failed for %d requests (%s: %s); falling back to B=1 encode.",
+                len(items),
+                type(exc).__name__,
+                exc,
+            )
+            return
+
+        if encoded_count == -1:
+            self._stream_pre_encode_supported = False
+            return
+        if isinstance(encoded_count, int) and encoded_count == len(items):
+            for rid, _ in items[len(curr_items) :]:
+                pre_rids.add(rid)
+            logger.info(
+                "[StreamPreEncode] pre-encoded batch=%d pure-text requests in %.1f ms (wave=%d, queued_ahead=%d)",
+                len(items),
+                (time.monotonic() - t0) * 1000.0,
+                len(curr_items),
+                len(items) - len(curr_items),
             )
 
     def _playback_blocked(self) -> bool:
@@ -2501,6 +2669,20 @@ class DiffusionEngine:
             # Abort processing is serialized with execution. There may never be
             # another scheduler wave to deliver finished_req_ids to the runner.
             self.executor.collective_rpc("release_step_requests", args=(request_ids,))
+        if self._stream_pre_encoded_rids and request_ids:
+            aborted_pre = [rid for rid in request_ids if rid in self._stream_pre_encoded_rids]
+            if aborted_pre:
+                for rid in aborted_pre:
+                    self._stream_pre_encoded_rids.discard(rid)
+                try:
+                    self.executor.collective_rpc(
+                        "drop_pre_encoded_texts",
+                        args=(aborted_pre,),
+                        unique_reply_rank=0,
+                        exec_all_ranks=True,
+                    )
+                except Exception:
+                    pass
         self._remove_diffusion_kv_requests(request_ids)
 
     def _finalize_finished_request(

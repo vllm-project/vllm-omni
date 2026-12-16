@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import itertools
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -1421,7 +1421,8 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             visual_pos_masks=visual_pos_masks,
             deepstack_visual_embeds=deepstack_visual_embeds,
         )[0]
-        expected = (int(ids.shape[1]), MINIMAX_H3_QWEN3VL_HIDDEN_DIM)
+        expected_dim = int(getattr(self.text_model, "hidden_size", MINIMAX_H3_QWEN3VL_HIDDEN_DIM))
+        expected = (int(ids.shape[1]), expected_dim)
         if tuple(hidden.shape) != expected:
             raise ValueError(f"unexpected Qwen3-VL hidden shape {tuple(hidden.shape)}, expected {expected}")
         return hidden.to(torch.bfloat16)
@@ -1489,6 +1490,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         image_grid_thw: torch.Tensor | None = None,
         pixel_values_videos: torch.Tensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
+        return_on_device: bool = False,
     ) -> torch.Tensor:
         if not self.is_loaded:
             raise RuntimeError("MiniMax H3 text encoder is only loaded on the encoder TP ranks")
@@ -1511,7 +1513,80 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
                 pixel_values_videos=pixel_values_videos,
                 video_grid_thw=video_grid_thw,
             )
+            if return_on_device:
+                return hidden
             return hidden.cpu()
+        finally:
+            torch.backends.cuda.enable_cudnn_sdp(cudnn_sdp_enabled)
+
+    def _encode_batch_pure_text(
+        self,
+        input_ids_list: Sequence[torch.Tensor],
+        *,
+        return_on_device: bool = False,
+    ) -> list[torch.Tensor]:
+        device = self.device_target
+        batch_size = len(input_ids_list)
+        orig_lens = [int(ids.shape[0]) for ids in input_ids_list]
+        max_len = max(orig_lens)
+        padded_len = ((max_len + 7) // 8) * 8
+
+        padded_ids = torch.zeros((batch_size, padded_len), dtype=torch.long)
+        for idx, ids in enumerate(input_ids_list):
+            padded_ids[idx, : orig_lens[idx]] = ids
+        ids_dev = padded_ids.to(device, torch.long)
+
+        inputs_embeds = self.text_model.embed_tokens(ids_dev)
+        # Qwen3-VL is strictly causal, so right-padding with 0 does not affect
+        # positions [0..orig_lens[i]-1] for any sequence i in the batch.
+        positions = (
+            torch.arange(padded_len, dtype=ids_dev.dtype, device=device).view(1, 1, -1).expand(3, batch_size, -1)
+        )
+
+        hidden = self.text_model(inputs_embeds, positions)
+        expected_dim = int(getattr(self.text_model, "hidden_size", MINIMAX_H3_QWEN3VL_HIDDEN_DIM))
+        expected = (batch_size, padded_len, expected_dim)
+        if tuple(hidden.shape) != expected:
+            raise ValueError(f"unexpected Qwen3-VL batched hidden shape {tuple(hidden.shape)}, expected {expected}")
+        hidden = hidden.to(torch.bfloat16)
+        if not return_on_device:
+            hidden = hidden.cpu()
+        return [hidden[idx, : orig_lens[idx]].clone() for idx in range(batch_size)]
+
+    @torch.inference_mode()
+    def encode_ids_batch(
+        self,
+        input_ids_list: Sequence[torch.Tensor],
+        *,
+        return_on_device: bool = False,
+    ) -> list[torch.Tensor]:
+        """Batch-encode multiple 1-D pure-text token id sequences in one causal forward."""
+        if not self.is_loaded:
+            raise RuntimeError("MiniMax H3 text encoder is only loaded on the encoder TP ranks")
+        if not input_ids_list:
+            return []
+        for ids in input_ids_list:
+            if ids.ndim != 1:
+                raise ValueError(f"input_ids must be 1-D, got {list(ids.shape)}")
+        if len(input_ids_list) == 1:
+            return [self.encode_ids(input_ids_list[0], return_on_device=return_on_device)]
+        if next(self.parameters()).device.type != self.device_target.type:
+            raise RuntimeError("call load_to_device() before encode_ids_batch()")
+
+        can_batch_pure_text = all(
+            ids.device.type == "cpu"
+            and ids.dtype == torch.int64
+            and int(ids.numel()) > 0
+            and bool(((ids != self.image_token_id) & (ids != self.video_token_id)).all().item())
+            for ids in input_ids_list
+        )
+        if not can_batch_pure_text:
+            return [self.encode_ids(ids, return_on_device=return_on_device) for ids in input_ids_list]
+
+        cudnn_sdp_enabled = torch.backends.cuda.cudnn_sdp_enabled()
+        torch.backends.cuda.enable_cudnn_sdp(self.cudnn_sdp)
+        try:
+            return self._encode_batch_pure_text(input_ids_list, return_on_device=return_on_device)
         finally:
             torch.backends.cuda.enable_cudnn_sdp(cudnn_sdp_enabled)
 
@@ -1523,11 +1598,13 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         image_grid_thw: torch.Tensor | None = None,
         pixel_values_videos: torch.Tensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
+        return_on_device: bool = False,
     ) -> torch.Tensor:
         """Hook-compatible entry point for model-level CPU offloading."""
-        kwargs = {
+        kwargs: dict[str, Any] = {
             "pixel_values": pixel_values,
             "image_grid_thw": image_grid_thw,
+            "return_on_device": return_on_device,
         }
         if pixel_values_videos is not None or video_grid_thw is not None:
             kwargs.update(
