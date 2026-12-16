@@ -69,6 +69,12 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
     dist_backend: str = "hccl"
 
     @classmethod
+    def get_vae_tile_backend_cls(cls) -> type:
+        from vllm_omni.platforms.npu.vae_tile_backend import NpuVaeTileBackend
+
+        return NpuVaeTileBackend
+
+    @classmethod
     def prepare_model_quant_config(cls, quant_config, *, model_config=None):
         from vllm.config.quantization import QuantizationConfigArgs
         from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig

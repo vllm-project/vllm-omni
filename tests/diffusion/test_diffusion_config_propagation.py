@@ -333,6 +333,14 @@ def test_vae_stack_tiles_roundtrip():
     assert _roundtrip_diffusion_config(model="x", vae_stack_tiles=False).vae_stack_tiles is False
 
 
+def test_vae_tile_runner_flags_roundtrip():
+    assert _roundtrip_diffusion_config(model="x").vae_tile_batch_size == 1
+    assert _roundtrip_diffusion_config(model="x").vae_tile_graph is False
+    od = _roundtrip_diffusion_config(model="x", vae_use_tiling=True, vae_tile_batch_size=4, vae_tile_graph=True)
+    assert od.vae_tile_batch_size == 4
+    assert od.vae_tile_graph is True
+
+
 def test_vae_encode_fast_path_roundtrip():
     assert _roundtrip_diffusion_config(model="x").vae_encode_fast_path == "lossless"
     od = _roundtrip_diffusion_config(model="x", vae_fast_path="off", vae_encode_fast_path="channels_last")

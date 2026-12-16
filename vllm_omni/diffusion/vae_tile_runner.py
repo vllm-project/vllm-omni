@@ -44,7 +44,7 @@ from vllm_omni.diffusion.vae_tile_runtime import CaptureAuthorization, DeviceSub
 class VaeTileContract:
     """Adapter-declared execution capabilities and state ownership.
 
-    Declarations alone are not validation. The runner enables eager decode for
+    Declarations alone are not validation. The runner enables eager execution for
     adapters that report independent, stateless image tiles. ``batching_safe``
     gates K>1 and ``concurrent_safe`` gates N>1; both must be validated by the
     adapter's tests, not merely declared.
@@ -64,7 +64,7 @@ class VaeTileContract:
 class VaeTileLimits:
     """Resource / policy limits for the runner.
 
-    ``batch_size`` is K (tiles per local decoder invocation). ``max_streams`` is
+    ``batch_size`` is K (tiles per local encoder or decoder invocation). ``max_streams`` is
     the model/backend-qualified cap on N, not a user-selected N: the effective N
     is derived from the budget during preparation.
     """
@@ -134,11 +134,23 @@ class EagerTileBackend:
         decode: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> VaeTileCostProfile:
         authorization.require_active()
-        return VaeTileCostProfile(
-            shared_bytes=0,
-            signatures={sig: SignatureCost(0, 0) for sig in representatives},
-            max_streams=1,
-        )
+        signatures = {}
+        for sig, example in representatives.items():
+            cost = 0
+            if self.device.type != "cpu" and decode is not None:
+                api = torch.get_device_module(self.device)
+                self.synchronize()
+                api.reset_peak_memory_stats(self.device)
+                baseline = api.memory_allocated(self.device)
+                with torch.inference_mode():
+                    packed = example.detach().clone()
+                    output = decode(packed)
+                    owned = output.detach().clone()
+                    self.synchronize()
+                    cost = api.max_memory_allocated(self.device) - baseline
+                    del packed, output, owned
+            signatures[sig] = SignatureCost(cost, cost)
+        return VaeTileCostProfile(shared_bytes=0, signatures=signatures, max_streams=1)
 
     def open(self, streams: int) -> None:
         if streams != 1:
@@ -148,10 +160,8 @@ class EagerTileBackend:
         return decode(packed)
 
     def synchronize(self) -> None:
-        if self.device.type == "cuda":
-            torch.cuda.current_stream(self.device).synchronize()
-        elif self.device.type == "npu" and hasattr(torch, "npu"):
-            torch.npu.current_stream(self.device).synchronize()
+        if self.device.type != "cpu":
+            torch.accelerator.current_stream(self.device).synchronize()
 
     def finish(self, handle: torch.Tensor) -> torch.Tensor:
         self.synchronize()
@@ -215,7 +225,7 @@ class VaeTileRunner:
 
         self.decoder_identity = decoder_identity
         self.device = torch.device(device)
-        self.decode_fn = decode_fn
+        self.execute_fn = decode_fn
         self.contract = contract
         self.limits = limits or VaeTileLimits()
         self.batch_axis = batch_axis
@@ -332,10 +342,10 @@ class VaeTileRunner:
 
     def _decode_tensor(self, tensor: torch.Tensor) -> torch.Tensor:
         if self.contract.autocast_dtype is None or self.device.type == "cpu":
-            output = self.decode_fn(tensor)
+            output = self.execute_fn(tensor)
         else:
             with torch.autocast(self.device.type, dtype=self.contract.autocast_dtype, cache_enabled=False):
-                output = self.decode_fn(tensor)
+                output = self.execute_fn(tensor)
         if not isinstance(output, torch.Tensor):
             raise TypeError("decode_fn must return a torch.Tensor")
         return output

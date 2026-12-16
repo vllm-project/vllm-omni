@@ -10,6 +10,7 @@ We use **Qwen-Image** as the reference implementation for decode parallel, and *
 - [Overview](#overview)
 - [Step-by-Step Implementation (Decode)](#step-by-step-implementation-decode)
 - [Encode Parallel Implementation](#encode-parallel-implementation)
+- [Hunyuan image tile execution](#hunyuan-image-tile-execution)
 - [Testing](#testing)
 - [Reference Implementations](#reference-implementations)
 - [Summary](#summary)
@@ -439,6 +440,45 @@ def tiled_encode(self, x: torch.Tensor) -> torch.Tensor:
 | `broadcast_result` | Often `False` (only rank 0 needs output) | `True` (all ranks need latents for diffusion) |
 | Patchify | Applied in merge (unpatchify) | Handled by parent `_encode()` before `tiled_encode()` |
 | Temporal chunking | Frame-by-frame | Chunk-based (e.g., 1 + 4n frames) |
+
+## Hunyuan image tile execution
+
+With spatial tiling enabled, HunyuanImage-3 can batch compatible tiles during both
+conditioning-image encode and latent decode. Set `--vae-use-tiling --vae-tile-batch-size 2`
+to try two tiles per forward. Add `--vae-tile-graph` to request graph replay. With
+batch size 1 and graphs off, the default path runs the original tile loop.
+
+The worker prepares the decoder first and then the encoder under one device memory
+budget. Each operation has its own shape profiles, streams and graph buffers. A missing
+module needs no preparation. If one operation does not fit, it keeps native tiling.
+The worker derives the stream count from local work, backend limits and available memory.
+The default budget reserves 1 GiB for other pipeline work and includes 1 GiB of
+headroom for packing, gather and merge. Serial accelerator batching also profiles
+activation memory and retained outputs. Graph inputs remain writable across
+inference contexts so each replay can copy in fresh data.
+
+Graph signatures include the input dtype. Under Hunyuan VAE autocast, the worker
+prepares FP32 conditioning images and FP32 request-mode decoder inputs. Step
+execution restores BF16 latents after each scheduler step, so the worker prepares
+BF16 decoder inputs in that mode. Preparation leaves the request tensors unchanged.
+
+The default profile matches Hunyuan's 1024×1024 image, including partial edge
+tiles. A configured profile height and width take precedence over a maximum image
+size hint. The worker converts pixel dimensions to latent dimensions using the
+VAE spatial compression factor. Other shapes can fall back to eager execution.
+
+For distributed execution, `exec_many` receives only the tiles assigned to the local rank.
+A batch contains compatible tiles from one request and one operation. Edge tiles and
+short final batches keep their actual shapes. The encoder restores the single image's
+expanded frame view after packing. Posterior sampling, blending and collectives stay
+outside captured graphs. Temporal chunks keep native execution.
+
+Platforms can supply a backend through `get_vae_tile_backend_cls`. CUDA, Ascend and
+XPU have stream backends. Graph replay requires the corresponding runtime APIs.
+Ascend and XPU use one stream for batches larger than one until the combination
+is qualified. Other accelerators can batch on their current stream when memory
+accounting is available. If graphs are unavailable, a batch size above one still
+enables eager batching.
 
 ## Testing
 

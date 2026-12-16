@@ -44,6 +44,8 @@ class _CudaGraphReplica:
 class CudaVaeTileBackend:
     """Multi-stream eager CUDA backend with optional Graph replicas."""
 
+    allow_batch_and_streams = True
+
     def __init__(
         self,
         device: torch.device | str,
@@ -257,8 +259,11 @@ class CudaVaeTileBackend:
         example: torch.Tensor,
         stream: torch.cuda.Stream,
     ) -> _CudaGraphReplica:
-        with torch.cuda.stream(stream):
-            static_input = torch.empty_strided(example.shape, example.stride(), dtype=example.dtype, device=self.device)
+        with torch.inference_mode(), torch.cuda.stream(stream):
+            with torch.inference_mode(False):
+                static_input = torch.empty_strided(
+                    example.shape, example.stride(), dtype=example.dtype, device=self.device
+                )
             static_input.copy_(example)
             for _ in range(self.warmup_iters):
                 warm = decode(static_input)

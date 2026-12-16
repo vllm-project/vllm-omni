@@ -118,31 +118,47 @@ class DistributedAutoencoderKLHunyuan(AutoencoderKLConv3D, DistributedVaeMixin):
     ) -> torch.Tensor:
         return self.tile_merge(coord_tensor_map, grid_spec)
 
-    def spatial_tiled_encode(self, x: torch.Tensor):
-        if not self.is_distributed_enabled():
-            return super().spatial_tiled_encode(x)
+    def encode_image_tile(self, tile: torch.Tensor) -> torch.Tensor:
+        return self.encoder(tile.expand(-1, -1, self.ffactor_temporal, -1, -1))
 
-        logger.debug("Encode running with distributed executor")
+    def spatial_tiled_encode(self, x: torch.Tensor):
+        runner = getattr(self, "vae_tile_encode_runner", None)
+        if x.shape[2] != self.ffactor_temporal or (x.shape[2] > 1 and x.stride(2) != 0):
+            runner = None
+        if runner is not None:
+            x = x[:, :, :1]
+        if not self.is_distributed_enabled():
+            if runner is None:
+                return super().spatial_tiled_encode(x)
+            tasks, grid = self.encode_tile_split(x)
+            outputs = dict(runner.run(tasks))
+            return self.encode_tile_merge({task.grid_coord: outputs[task.tile_id] for task in tasks}, grid)
+
         return self.distributed_executor.execute(
             x,
             DistributedOperator(
                 split=self.encode_tile_split,
                 exec=self.encode_tile_exec,
                 merge=self.encode_tile_merge,
+                exec_many=runner.run if runner is not None else None,
             ),
             broadcast_result=True,
         )
 
-    def attach_vae_tile_runner(self, runner) -> None:
-        """Opt into the shared eager tile runner (RFC #10537 PR1).
+    def attach_vae_tile_encoder(self, runner) -> None:
+        self.vae_tile_encode_runner = runner
 
-        Serving CLI wiring is deferred to a later PR. Component tests and
-        callers attach a prepared ``VaeTileRunner`` explicitly.
+    def attach_vae_tile_runner(self, runner) -> None:
+        """Opt into the shared tile runner (RFC #10537).
+
+        Serving attaches via ``vae_tile_serving.setup_hunyuan_vae_tile_runner``
+        when ``--vae-tile-batch-size`` / ``--vae-tile-graph`` opt in. Component
+        tests may attach a prepared ``VaeTileRunner`` explicitly.
         """
         self.vae_tile_runner = runner
 
     def spatial_tiled_decode(self, z: torch.Tensor):
-        runner = getattr(self, "vae_tile_runner", None)
+        runner = getattr(self, "vae_tile_runner", None) if z.shape[2] == 1 else None
         if not self.is_distributed_enabled():
             if runner is None:
                 return super().spatial_tiled_decode(z)

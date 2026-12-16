@@ -1123,6 +1123,25 @@ class OmniServeCommand(CLISubcommand):
             help="Enable VAE tiling for memory optimization (useful for mitigating OOM issues).",
         )
         omni_config_group.add_argument(
+            "--vae-tile-batch-size",
+            type=int,
+            default=1,
+            help=(
+                "Shared VaeTileRunner local tile batch size K for Hunyuan image encode/decode "
+                "(RFC #10537). Default 1 keeps the native loop unless tile graphs are enabled. Requires "
+                "--vae-use-tiling. Stream count N is derived by the Worker, not exposed."
+            ),
+        )
+        omni_config_group.add_argument(
+            "--vae-tile-graph",
+            action=argparse.BooleanOptionalAction,
+            default=False,
+            help=(
+                "Capture/replay Hunyuan image encode and decode tile graphs on supported backends. "
+                "Requires --vae-use-tiling. Off by default. --no-vae-tile-graph forces eager."
+            ),
+        )
+        omni_config_group.add_argument(
             "--vae-stack-tiles",
             action=argparse.BooleanOptionalAction,
             default=None,
