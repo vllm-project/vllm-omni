@@ -9,8 +9,9 @@ Prepared against main `7a92afde03efea84583d716221107899d7ffbd12`.
 - **BAGEL Sleep Mode:** [build 15697, November 10](https://buildkite.com/vllm/vllm-omni-amd-ci/builds/15697)
   spent **611 seconds** compiling an AITER attention kernel. The 600-second
   worker RPC deadline expired while the other worker waited on the build lock.
-  This job now sets `VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=900`, below the fixture's
-  existing 1200-second outer initialization timeout. The three sleep tests,
+  This job now sets `VLLM_OMNI_EXECUTE_MODEL_TIMEOUT=900` (the `execute_model`
+  deadline) and `VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=900` (the DLO wave path), both
+  below the fixture's existing 1200-second outer initialization timeout. The three sleep tests,
   two-GPU allocation and 165-minute execution budget are unchanged.
 - **MiniCPM-o Omni-DuplexEval CI Guard:** the judge's setup and teardown waited
   for global GPU memory to clear while the primary MiniCPM server was alive.
