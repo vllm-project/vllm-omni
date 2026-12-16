@@ -16,6 +16,8 @@ from pathlib import Path
 
 import torch
 
+DEFAULT_AR_BLOCK_SIZE = 3
+
 
 def parse_arrivals(spec: str) -> list[int]:
     """Parse a comma-separated list of positive latent arrival sizes."""
@@ -32,18 +34,23 @@ def resolve_arrivals(
     total_latents: int,
     *,
     group_size: int,
+    block_size: int = DEFAULT_AR_BLOCK_SIZE,
     arrivals: Sequence[int] | None = None,
     aligned_groups: bool = False,
 ) -> list[int]:
     """Resolve latent chunk arrival sizes matching live Iris serving by default.
 
-    Iris serving prepends one source-frame latent to the opening AR block,
-    producing live arrivals of ``[group_size + 1, group_size, ...]`` whenever
-    ``(T - 1) % group_size == 0`` (e.g., ``[4, 3]`` for ``T = 7``). Passing
+    Iris serving prepends one source-frame latent to the opening AR block of
+    ``block_size`` latents (default 3, matching ``ABotWorldCausalPipeline``),
+    producing live arrivals of ``[block_size + 1, block_size, ...]`` whenever
+    ``(T - 1) % block_size == 0`` (e.g., ``[4, 3]`` for ``T = 7``), independent
+    of the checkpoint's internal attention ``group_size``. Passing
     ``aligned_groups=True`` splits strictly by ``group_size`` (e.g., ``[3, 3, 1]``).
     """
     if group_size < 1:
         raise ValueError("group_size must be positive.")
+    if block_size < 1:
+        raise ValueError("block_size must be positive.")
     if total_latents < 1:
         raise ValueError("total_latents must be positive.")
     if arrivals is not None:
@@ -55,12 +62,12 @@ def resolve_arrivals(
     elif aligned_groups:
         full, rem = divmod(total_latents, group_size)
         resolved = [group_size] * full + ([rem] if rem else [])
-    elif total_latents >= group_size + 1 and (total_latents - 1) % group_size == 0:
-        blocks = (total_latents - 1) // group_size
-        resolved = [group_size + 1] + [group_size] * (blocks - 1)
+    elif total_latents >= block_size + 1 and (total_latents - 1) % block_size == 0:
+        blocks = (total_latents - 1) // block_size
+        resolved = [block_size + 1] + [block_size] * (blocks - 1)
     else:
-        full, rem = divmod(total_latents, group_size)
-        resolved = [group_size] * full + ([rem] if rem else [])
+        full, rem = divmod(total_latents, block_size)
+        resolved = [block_size] * full + ([rem] if rem else [])
     if len(resolved) < 2:
         raise ValueError("Cross-chunk continuity requires latents spanning at least two arrivals.")
     return resolved
@@ -236,9 +243,11 @@ def run(args):
     if group_size < 1:
         raise ValueError("Invalid latent_chunk_size in checkpoint")
     explicit_arrivals = parse_arrivals(args.arrivals) if getattr(args, "arrivals", None) else None
+    block_size = int(getattr(args, "block_size", DEFAULT_AR_BLOCK_SIZE))
     arrivals = resolve_arrivals(
         z.shape[2],
         group_size=group_size,
+        block_size=block_size,
         arrivals=explicit_arrivals,
         aligned_groups=bool(getattr(args, "aligned_groups", False)),
     )
@@ -289,6 +298,12 @@ def main():
     parser.add_argument("--upstream", action="store_true", help="Also replay the pinned upstream FantasyDecoder")
     parser.add_argument("--dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16")
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument(
+        "--block-size",
+        type=int,
+        default=DEFAULT_AR_BLOCK_SIZE,
+        help="Serving AR block size in latent frames for default live Iris arrivals (default: 3).",
+    )
     arrival_group = parser.add_mutually_exclusive_group()
     arrival_group.add_argument(
         "--arrivals",
@@ -305,6 +320,8 @@ def main():
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
+    if args.block_size < 1:
+        parser.error("--block-size must be positive")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     report = run(args)
     args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")

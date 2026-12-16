@@ -38,10 +38,12 @@ def tiny_weights():
     return {"model": vars(cfg), "training": {"latent_chunk_size": 3}}, weights
 
 
-def save_checkpoint(path, tiny_weights, *, causal=False, **overrides):
+def save_checkpoint(path, tiny_weights, *, causal=False, chunk_size=None, **overrides):
     config, weights = tiny_weights
     model = {**config["model"], **overrides}
     training = {**config["training"], "latent_chunk_causal": causal}
+    if chunk_size is not None:
+        training["latent_chunk_size"] = chunk_size
     torch.save({"config": {"model": model, "training": training}, "model": weights}, path)
     return str(path)
 
@@ -238,10 +240,40 @@ def test_benchmark_resolve_arrivals():
     assert resolve_arrivals(7, group_size=3, aligned_groups=True) == [3, 3, 1]
     assert resolve_arrivals(7, group_size=3, arrivals=parse_arrivals("3,3,1")) == [3, 3, 1]
     assert internal_groups([4, 3], 3) == [3, 1, 3]
+    # Serving AR block size (3) is independent from checkpoint attention group_size (e.g. 1).
+    assert resolve_arrivals(7, group_size=1) == [4, 3]
+    assert internal_groups(resolve_arrivals(7, group_size=1), 1) == [1, 1, 1, 1, 1, 1, 1]
+    assert resolve_arrivals(7, group_size=1, aligned_groups=True) == [1, 1, 1, 1, 1, 1, 1]
+    with pytest.raises(ValueError, match="block_size"):
+        resolve_arrivals(7, group_size=1, block_size=0)
     with pytest.raises(ValueError, match="at least two arrivals"):
         resolve_arrivals(4, group_size=3)
     with pytest.raises(ValueError, match="sum to"):
         resolve_arrivals(7, group_size=3, arrivals=[4, 4])
+
+
+def test_group_size_one_with_three_latent_ar_block_arrivals(tmp_path, tiny_weights):
+    """group_size=1 checkpoint still receives live [4, 3] AR-block arrivals and decodes 1-latent groups."""
+    path = save_checkpoint(tmp_path / "model_g1.pt", tiny_weights, chunk_size=1)
+    decoder = FantasyStreamingDecoder(path, torch.float32)
+    assert decoder.group_size == 1
+
+    z = torch.randn(1, 48, 7, 2, 3, generator=torch.Generator().manual_seed(61))
+    arrivals = resolve_arrivals(z.shape[2], group_size=decoder.group_size)
+    assert arrivals == [4, 3]
+    assert internal_groups(arrivals, decoder.group_size) == [1, 1, 1, 1, 1, 1, 1]
+
+    state = decoder.new_decode_state("g1-live")
+    first, second = z.split(arrivals, dim=2)
+    out_first = decoder.decode_chunk(first, state)
+    out_second = decoder.decode_chunk(second, state)
+    assert out_first.shape == (1, 3, 13, 32, 48)
+    assert out_second.shape == (1, 3, 12, 32, 48)
+    assert state.frames_decoded == 7 and state.chunks_decoded == 2
+
+    seq_state = decoder.new_decode_state("g1-seq")
+    expected = torch.cat([decoder.decode_chunk(g, seq_state) for g in z.split(1, dim=2)], dim=2)
+    torch.testing.assert_close(torch.cat((out_first, out_second), dim=2), expected, rtol=0, atol=0)
 
 
 def test_benchmark_wan_preprocessing_retains_captured_dtype(monkeypatch, tmp_path):
