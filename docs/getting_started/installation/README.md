@@ -19,8 +19,10 @@ vLLM-Omni supports the following hardware platforms:
 
 ## SAIL PPU
 
-Use a PPU image with compatible builds of vLLM 0.34, `vllm-sail`, and SAIL
-PyTorch. Install Omni from this checkout in the image's Python environment:
+Use a PPU image with compatible builds of vLLM 0.35, `vllm-sail`, and SAIL
+PyTorch. The tested stack is vLLM 0.35.0, `vllm-sail` 0.35.0rc2, SAIL SDK 2.2.1
+and FlashAttention 3 `3.0.0+v1.0.0.ppu2.2.1`. Install Omni from this checkout
+in the image's Python environment:
 
 ```bash
 VLLM_OMNI_TARGET_DEVICE=sail python -m pip install --no-build-isolation .
