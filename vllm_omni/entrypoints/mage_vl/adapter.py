@@ -133,7 +133,8 @@ class MageVLDuplexAdapter(DuplexAdapter):
 
     async def on_barge_in(self, session: DuplexSession) -> None:
         state = self._state_for(session)
-        state.pending_query = None
+        # Do not clear pending_query: on_input() runs before barge-in, so it
+        # already holds the interrupting question respond() must answer.
         state.pending_gate = None
         for task in tuple(state.gate_tasks):
             task.cancel()
