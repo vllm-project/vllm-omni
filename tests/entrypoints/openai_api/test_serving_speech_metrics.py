@@ -462,3 +462,22 @@ async def test_resampled_speech_without_pcm_does_not_emit_metrics(monkeypatch, e
     assert metrics.ttfp_calls == []
     assert metrics.underrun_calls == []
     assert metrics.continuity_calls == []
+
+
+@pytest.mark.asyncio
+async def test_cumulative_speech_empty_chunk_does_not_reset_emitted_offset():
+    # Sparse empty steps must not reset the cumulative offset, or the next
+    # cumulative tensor would re-emit all prior audio.
+    metrics = _MetricsStub()
+    serving = _serving(metrics)
+    chunks = [
+        chunk
+        async for chunk in serving._generate_audio_chunks(
+            _generate(_result(4), _result(0), _result(8)),
+            request_id="speech-test",
+            request_arrival_ts=100.0,
+            cumulative_audio=True,
+        )
+    ]
+    # create_audio stub emits 2 bytes per sample: 4 new + 4 new = 8 samples.
+    assert [len(chunk) for chunk in chunks] == [8, 8]
