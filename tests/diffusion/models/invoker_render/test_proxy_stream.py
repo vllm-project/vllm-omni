@@ -7,12 +7,13 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import av
 import numpy as np
 import pytest
 import torch
-from fastapi import FastAPI
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from starlette.testclient import TestClient
 
 from vllm_omni.diffusion.models.invoker_render.codec import DecodeState
@@ -28,6 +29,7 @@ from vllm_omni.diffusion.models.invoker_render.schedule import Window, WindowPla
 from vllm_omni.diffusion.worker.utils import StepRequestState, StepWait
 from vllm_omni.entrypoints.openai.serving_video_output_stream import OmniStreamingVideoOutputHandler
 from vllm_omni.entrypoints.openai.video.proxy_ingress import ProxyIngress
+from vllm_omni.entrypoints.websocket import WebSocketTransport
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.outputs import OmniRequestOutput
 
@@ -45,6 +47,22 @@ def header(seq: int, *, eos: bool = False) -> dict:
         "eos": eos,
         "capture_ms": [index * 1000 / 24 + (index % 3) * 4 for index in range(start, start + count)],
     }
+
+
+@pytest.mark.asyncio
+async def test_binary_disconnect_stops_proxy_writes():
+    socket = AsyncMock(spec=WebSocket)
+    socket.receive_bytes.side_effect = WebSocketDisconnect(code=1001)
+    transport = WebSocketTransport(socket)
+    with pytest.raises(WebSocketDisconnect) as exc:
+        await transport.receive_bytes()
+    assert exc.value.code == 1001
+    with pytest.raises(WebSocketDisconnect):
+        await transport.send_json({})
+    with pytest.raises(WebSocketDisconnect):
+        await transport.send_bytes(b"chunk")
+    socket.send_json.assert_not_awaited()
+    socket.send_bytes.assert_not_awaited()
 
 
 def test_credit_wait_and_unknown_length():

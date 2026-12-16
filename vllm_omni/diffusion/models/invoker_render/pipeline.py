@@ -21,6 +21,7 @@ from transformers import Qwen3VLProcessor
 from vllm.distributed import get_tp_group
 from vllm.model_executor.models.utils import AutoWeightsLoader
 
+from vllm_omni.diffusion.cancellation import check_request_cancellation
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.interaction.mixin import InteractionMixin
@@ -189,6 +190,7 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
     support_image_input: ClassVar[bool] = True
     dummy_run_num_frames: ClassVar[int] = 0
     supports_step_execution: ClassVar[bool] = True
+    supports_request_cancellation: ClassVar[bool] = True
 
     @staticmethod
     def reference_video_decode_spec(*, num_frames: int | None, extra_args: dict) -> ReferenceVideoDecodeSpec:
@@ -495,6 +497,7 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
                         latents, velocity, session.causal.sigmas[step], session.causal.sigmas[step + 1]
                     )
                 frames.append(self._decode(session, window, latents))
+                check_request_cancellation()
         if session.delivered != len(proxy):
             raise RuntimeError(f"Invoker-Render produced {session.delivered} frames for {len(proxy)} source frames")
         return DiffusionOutput(output={"payload": {"video": torch.cat(frames)}, "metadata": {"video": {"fps": FPS}}})

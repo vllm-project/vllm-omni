@@ -308,7 +308,7 @@ def video_response_from_request(
     resp = VideoResponse(
         model=model_name,
         status=VideoGenerationStatus.QUEUED,
-        size=req.size,
+        size=req.output_size or req.size,
         prompt=req.prompt,
         quality=req.quality or "default",
         fps=video_params.fps,
@@ -640,12 +640,21 @@ def _validate_latent_edit_inputs(
     video_noise_mask: Any | None,
     audio_noise_mask: Any | None,
     regenerate: bool = False,
+    refinement: bool = False,
 ) -> bool:
     """Validate cross-field latent-edit requirements before persisting files.
 
     A MiniMax H3 ``regenerate`` request carries its draft as ``source_video``
     without masks; the encoder supplies the all-keep mask itself.
     """
+    if refinement:
+        if source_video is None or any(
+            value is not None for value in (source_audio, video_noise_mask, audio_noise_mask)
+        ):
+            raise HTTPException(
+                400, detail="Video refinement requires source_video without source_audio or noise masks."
+            )
+        return True
     has_any_input = any(value is not None for value in (source_video, source_audio, video_noise_mask, audio_noise_mask))
     if not has_any_input:
         return False
@@ -1145,6 +1154,7 @@ async def _parse_video_form(
     model: str | None = Form(default=None),
     seconds: SecondStr | None = Form(default=None),
     size: SizeStr | None = Form(default=None),
+    output_size: SizeStr | None = Form(default=None),
     user: str | None = Form(default=None),
     width: int | None = Form(default=None),
     height: int | None = Form(default=None),
@@ -1240,6 +1250,7 @@ async def _parse_video_form(
         "model": model,
         "seconds": seconds,
         "size": size,
+        "output_size": output_size,
         "image_reference": parsed_image_reference,
         "video_reference": parsed_video_reference,
         "audio_reference": parsed_audio_reference,
@@ -1314,6 +1325,17 @@ async def _parse_video_form(
                 detail="Vidu S3 does not support HTTP /v1/videos; use /v1/realtime/video or offline Omni.",
             )
 
+    metadata = handler._resolve_diffusion_metadata()[1] if isinstance(handler, OmniOpenAIServingVideo) else ()
+    sizes = next((m.refinement_output_sizes for m in metadata if m.refinement_output_sizes), ())
+    if sizes:
+        extra = request.extra_params or {}
+        if "output_size" in extra or "latent_upscale" in extra or (output_size and output_size not in sizes):
+            raise HTTPException(400, detail=f"Use the output_size form field with one of {', '.join(sizes)}.")
+        request.output_size = output_size or sizes[0]
+        request.extra_params = {**extra, "output_size": request.output_size}
+    elif output_size is not None:
+        raise HTTPException(400, detail="output_size requires a source-video refinement model.")
+
     resources = VideoRequestResources()
     parsed_timeline_guides = _parse_timeline_guides(handler, timeline_guides, guide_files or [])
 
@@ -1324,6 +1346,7 @@ async def _parse_video_form(
         video_noise_mask=parsed_video_noise_mask,
         audio_noise_mask=parsed_audio_noise_mask,
         regenerate=(request.extra_params or {}).get("regenerate") is True,
+        refinement=bool(sizes),
     )
 
     try:

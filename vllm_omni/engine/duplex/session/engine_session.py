@@ -2377,6 +2377,8 @@ class DuplexEngineSession:
             "voice": self.config.voice,
             "response_format": self.config.response_format,
             "temperature": self.config.temperature,
+            "top_p": self.config.top_p,
+            "top_k": self.config.top_k,
             "max_tokens": self.config.max_tokens,
             "speed": self.config.speed,
             "idle_timeout_s": self.config.idle_timeout_s,

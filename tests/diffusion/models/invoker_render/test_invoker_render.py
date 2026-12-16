@@ -5,6 +5,7 @@ import asyncio
 import io
 import json
 import tempfile
+from dataclasses import replace
 from fractions import Fraction
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -22,7 +23,10 @@ from starlette.datastructures import Headers
 import vllm_omni.diffusion.models.invoker_render as invoker_render_pkg
 import vllm_omni.diffusion.models.invoker_render.codec as invoker_codec
 import vllm_omni.diffusion.models.invoker_render.pipeline as invoker_pipeline
+from tests.diffusion.ar_diffusion.test_capability_runner import make_runner, tiny_spec
+from tests.diffusion.ar_diffusion.test_segmented_kv import SPEC, append
 from vllm_omni.diffusion.attention.layer import Attention
+from vllm_omni.diffusion.cancellation import RequestCancellationRegistry
 from vllm_omni.diffusion.data import OmniDiffusionConfig, resolve_model_class_name
 from vllm_omni.diffusion.models.invoker_render.assets import (
     INVOKER_RENDER_PIPELINE_CLASS_NAME,
@@ -54,10 +58,12 @@ from vllm_omni.entrypoints.openai.video.generation.helpers import (
 )
 from vllm_omni.entrypoints.openai.video.proxy_ingress import live_proxy_spec
 from vllm_omni.errors import OmniClientError
+from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionKVBranchSpec
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import SegmentHandle
 from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_extras import get_proxy_stream_spec_resolver
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -310,6 +316,69 @@ def test_file_request_rejects_caller_owned_tick_session(bundle):
     )
     with pytest.raises(OmniClientError, match="ar_diffusion_tick"):
         pre_process(request)
+
+
+def test_file_cancel_releases_session_before_next_request(bundle, monkeypatch):
+    for name in ("synchronize", "reset_peak_memory_stats", "max_memory_reserved", "max_memory_allocated"):
+        monkeypatch.setattr(current_omni_platform, name, lambda: 0)
+    config = OmniDiffusionConfig.from_kwargs(model=str(bundle))
+    preprocess = get_invoker_render_pre_process_func(config)
+    signals = RequestCancellationRegistry()
+    pipeline = object.__new__(invoker_pipeline.InvokerRenderPipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline._ar_state = None
+    pipeline.ar_diffusion_kv_cache_spec = lambda: replace(
+        tiny_spec(capacity=1),
+        num_kv_heads=2,
+        head_size=4,
+        kv_branches=(ARDiffusionKVBranchSpec("video", 0),),
+        cross_attention=(),
+        segmented=SPEC,
+    )
+    runner = make_runner(pipeline)
+    runner.od_config = config
+    runner.vllm_config = None
+    runner.kv_transfer_manager = runner.cache_backend = runner.offload_backend = None
+    pool = runner.kv_cache.manager.block_pool
+    free = pool.get_num_free_blocks()
+    decoded = []
+
+    def start(image, seed):
+        causal = Mock(sigmas=torch.linspace(1, 0, 5), planner=WindowPlanner())
+        causal.prepare.return_value = causal.predict.return_value = torch.zeros(1)
+        causal.commit.side_effect = lambda cache, window, latents: append(cache, [1])
+        return invoker_pipeline._Session(causal, None)
+
+    def decode(state, latents, *, eos):
+        assert pool.get_num_free_blocks() < free
+        decoded.append(eos)
+        if len(decoded) == 1:
+            signals.cancel(["first"])
+        return torch.zeros(13 if eos else 26, 1, 1, 3)
+
+    pipeline._start = start
+    pipeline._append = lambda session, pixels, *, eos: session.causal.planner.append(eos=eos)
+    pipeline.decoder = SimpleNamespace(decode=decode)
+
+    def render(request_id):
+        media = {"image": Image.new("RGB", (1344, 768)), "video": np.zeros((39, 256, 448, 3), dtype=np.uint8)}
+        prompt = {"prompt": "Render the road", "multi_modal_data": media}
+        request = preprocess(OmniDiffusionRequest(prompt, OmniDiffusionSamplingParams(), request_id))
+        request.cancellation_signal = signals.create(request_id)
+        try:
+            return runner.execute_model(request)
+        finally:
+            signals.finish(request_id)
+
+    assert render("first").aborted
+    assert decoded == [False]
+    assert pipeline._ar_state is None and not runner._sessions
+    assert pool.get_num_free_blocks() == free
+    result = render("second")
+    assert not result.aborted and len(result.output["payload"]["video"]) == 39
+    assert decoded == [False, False, True]
+    assert pipeline._ar_state is None and not runner._sessions
+    assert pool.get_num_free_blocks() == free
 
 
 def test_window_boundaries_and_eos():
@@ -747,7 +816,7 @@ def test_clean_commit_stages_all_layers_without_output_rows(monkeypatch):
         monkeypatch.setattr(h3, name, _RunnableLinear)
     for name in ("ColumnParallelLinear", "RowParallelLinear", "MergedColumnParallelLinear", "QKVParallelLinear"):
         monkeypatch.setattr(h3_blocks, name, _RunnableLinear)
-    monkeypatch.setattr(h3_blocks, "Attention", _FakeAttention)
+    monkeypatch.setattr(h3_blocks, "build_attention", _FakeAttention)
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: False)
 
