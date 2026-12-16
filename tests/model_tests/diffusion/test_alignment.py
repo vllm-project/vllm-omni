@@ -40,9 +40,6 @@ EXCLUDED_MODELS = [
     # Requires upstream AR hidden states and token boundaries; covered by
     # dedicated MammothModa2 bridge/pipeline tests and real-checkpoint E2E.
     "MammothModa2DiTPipeline",
-    # Action expert that needs the reasoning stage's KV prefix; covered by
-    # tests/diffusion/models/alpamayo2_super and the full-model E2E test.
-    "Alpamayo2SuperPipeline",
     # Uses a full checkpoint and video input; covered by its checkpoint-gated E2E test.
     "SeedVR2Pipeline",
     "WanDMDPipeline",
@@ -59,6 +56,7 @@ EXCLUDED_MODELS = [
     "PhysisWanPipeline",
     "MiniMaxH3Pipeline",
     "MiniMaxH3ModularPipeline",
+    "RegenerateH3Pipeline",
     # Needs the full MiniMax-H3-Image checkpoint (126 GiB); covered by
     # tests/diffusion/models/minimax_h3/test_minimax_h3_image*.py.
     "MiniMaxH3ImagePipeline",
@@ -110,6 +108,9 @@ EXCLUDED_MODELS = [
     # The 270+ GiB multimodal checkpoint needs 4/8-way native sequence/head
     # parallel execution; covered by focused native contract and GPU tests.
     "Magi2Pipeline",
+    # Native checkpoint (no Diffusers layout) loaded from three Hub repos; covered by
+    # tests/diffusion/models/kyutai_aura and the reference parity run in the recipe.
+    "KyutaiAuraPipeline",
     # Pro DiT is ~56 GiB bf16 and the Hub checkpoint is gated. Covered by
     # tests/diffusion/models/kandinsky6 and the real-checkpoint E2E smoke.
     "Kandinsky6TI2VAPipeline",
@@ -123,6 +124,13 @@ EXCLUDED_MODELS = [
     # Causal AR bimanual sim model requiring action/camera assets and
     # persistent AR state; covered by tests/diffusion/models/cosmos3_nano_sim_bimanual.
     "Cosmos3NanoSimBimanualPipeline",
+    # Shares the bimanual pipeline and needs transfer control assets; covered by
+    # tests/diffusion/models/cosmos3_nano_sim_bimanual.
+    "Cosmos3NanoSimTransferPipeline",
+    # Causal rolling multiview AV model; needs a converted checkpoint with an
+    # embedded cosmos3_nano_sim_auto manifest and persistent AR state; covered
+    # by tests/diffusion/models/cosmos3_nano_sim_auto.
+    "Cosmos3NanoSimAutoPipeline",
     "DiffusersAdapterPipeline",
     "HiDreamO1ImagePipeline",
     "DreamZeroPipeline",
@@ -133,6 +141,8 @@ EXCLUDED_MODELS = [
     # and tests/diffusion/ar_diffusion instead of the tiny-model offline suite.
     "CausVidWanPipeline",
     "Gr00tN1d7Pipeline",
+    "Alpamayo2EdgePipeline",
+    "Alpamayo2SuperPipeline",
     "Pi0Pipeline",
     "Pi05Pipeline",
     "SanaWmPipeline",

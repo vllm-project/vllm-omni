@@ -127,6 +127,15 @@ class ARDiffusionSegmentedKVState:
         self._prepared = (int(media_tokens), int(condition_tokens))
         self._assembled.clear()
 
+    def retained_layer_views(self) -> tuple[tuple[torch.Tensor, torch.Tensor], ...]:
+        """Borrow prepared history rows for models that position cached keys in attention."""
+        self._check_open()
+        staging = self._staging()
+        if self._prepared is None or staging.owner is not self or staging.revision != self._revision:
+            raise RuntimeError("prepare_layer_views() must precede reading segmented history")
+        count = self.history_tokens
+        return tuple((key[:count], value[:count]) for key, value in staging.layers)
+
     def assemble(
         self,
         layer_idx: int,
@@ -268,8 +277,11 @@ class ARDiffusionSegmentedKVState:
         key, value = staging.layers[layer_idx]
         start = self.history_tokens
         end = start + pending.slots.numel()
-        self.cache._k_pools[layer_idx].index_copy_(0, pending.slots, key[start:end])
-        self.cache._v_pools[layer_idx].index_copy_(0, pending.slots, value[start:end])
+        key_rows, value_rows = key[start:end], value[start:end]
+        if start and key.device.type == "npu":
+            key_rows, value_rows = key_rows.clone(), value_rows.clone()
+        self.cache._k_pools[layer_idx].index_copy_(0, pending.slots, key_rows)
+        self.cache._v_pools[layer_idx].index_copy_(0, pending.slots, value_rows)
         pending.written_layers.add(layer_idx)
 
     def _validate_retention(self, handles: Sequence[SegmentHandle]) -> tuple[SegmentHandle, ...]:

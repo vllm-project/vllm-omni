@@ -109,6 +109,7 @@ def test_talker_first_frame_graphs_are_budgeted_released_and_recaptured(monkeypa
     worker.parallel_config = SimpleNamespace(data_parallel_index=0)
     worker.cache_config = SimpleNamespace(enable_extensible_kv_cache=True, kv_cache_memory_bytes=None)
     worker.init_snapshot = SimpleNamespace(free_memory=1000)
+    worker.init_free_memory = 1000
     worker.requested_memory = 1000
     worker.profiler = MagicMock()
     worker._kv_cache_config = object()
