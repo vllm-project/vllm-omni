@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import torch
 import torch.distributed as dist
 
+from vllm_omni.errors import OmniClientError
 from vllm_omni.platforms import current_omni_platform
 
 
@@ -21,25 +22,37 @@ def get_local_device() -> torch.device:
 
 @contextmanager
 def sync_stage_errors(stage: str, cpu_group: dist.ProcessGroup, status_tensor: torch.Tensor) -> Iterator[None]:
-    """Agree on local-stage failures before entering the next collective."""
+    """Agree on local-stage failures before entering the next collective.
+
+    Every rank raises the same class: a non-retryable error takes precedence
+    over a rejected request, which takes precedence over OOM. A rejected
+    request (``OmniClientError``) stays a client error on every rank.
+    """
     status = 0
     message = ""
+    client_error: OmniClientError | None = None
     try:
         yield
     except torch.OutOfMemoryError as error:
         status = 1
         message = str(error)
-    except Exception as error:
-        # A non-retryable error takes precedence over OOM on another rank.
+    except OmniClientError as error:
         status = 2
+        client_error = error
+    except Exception as error:
+        status = 3
         message = f"{type(error).__name__}: {error}"
 
     status_tensor.fill_(status)
     dist.all_reduce(status_tensor, op=dist.ReduceOp.MAX, group=cpu_group)
     global_status = status_tensor.item()
-    if global_status == 2:
-        detail = message if status == 2 else "another rank failed"
+    if global_status == 3:
+        detail = message if status == 3 else "another rank failed"
         raise RuntimeError(f"{stage} failed: {detail}")
+    if global_status == 2:
+        if client_error is not None:
+            raise client_error
+        raise OmniClientError(f"{stage} failed: another rank rejected the request")
     if global_status == 1:
         detail = message if status == 1 else "another rank ran out of memory"
         raise torch.OutOfMemoryError(f"{stage} failed: {detail}")
