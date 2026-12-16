@@ -284,13 +284,13 @@ def _map_offload_config(args: "OmniEngineArgs") -> None:
         if "lmcache_config" in kv_store:
             raise ValueError("Select either mooncake_config or lmcache_config, not both")
         config = MooncakeConfig.from_dict(mooncake_config)
-        if args.enable_prefix_caching:
-            raise ValueError("Mooncake KV/HS caching requires enable_prefix_caching=false")
         if args.kv_transfer_config is not None:
             raise ValueError("mooncake_config cannot be combined with an explicit kv_transfer_config")
         if kv_store.get("kv_role", "kv_both") != "kv_both":
             raise ValueError("Mooncake KV/HS caching requires kv_role=kv_both")
-        args.enable_prefix_caching = False
+
+        if args.enable_prefix_caching is None:
+            args.enable_prefix_caching = False
         args.kv_transfer_config = KVTransferConfig(
             kv_connector=CONNECTOR_NAME,
             kv_connector_module_path=CONNECTOR_MODULE,
@@ -433,6 +433,7 @@ class OmniEngineArgs(EngineArgs):
     # ``SHARED_FIELDS`` since both classes now declare them.
     num_gpus: int | None = None
     model_class_name: str | None = None
+    weight_backend: str | None = None
     hsdp_weight_load_strategy: str | None = None
     diffusion_load_format: str | None = None
     lora_path: list[str] | None = None
@@ -862,6 +863,7 @@ class OrchestratorArgs:
     # === Diffusion model config ===
     num_gpus: int | None = None
     model_class_name: str | None = None
+    weight_backend: str | None = None
     hsdp_weight_load_strategy: str | None = None
     diffusion_load_format: str | None = None
     controlnet_model_path: str | None = None
@@ -973,6 +975,7 @@ SHARED_FIELDS: frozenset[str] = frozenset(
         # #8037 join this set via #8041.
         "num_gpus",
         "model_class_name",
+        "weight_backend",
         "hsdp_weight_load_strategy",
         "diffusion_load_format",
         "lora_path",
