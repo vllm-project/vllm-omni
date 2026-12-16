@@ -129,9 +129,8 @@ class SequentialOffloadHook(ModelHook):
         module's hook, so staging state must be resolved on the target's hook
         to keep its ``loaded`` bookkeeping consistent.
         """
-        registry: HookRegistry | None = getattr(module, "_hook_registry", None)
-        hook = registry.get_hook(SequentialOffloadHook._HOOK_NAME) if registry is not None else None
-        return hook._stager if isinstance(hook, SequentialOffloadHook) else None
+        hook = _find_sequential_offload_hook(module)
+        return hook._stager if hook is not None else None
 
     def _to_cpu(self, module: nn.Module) -> None:
         stager = self._module_stager(module)
