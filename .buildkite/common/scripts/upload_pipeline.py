@@ -738,7 +738,17 @@ def _process_test_steps(
         expanded = _expand_mirror_hardwares(leaf)
         if expanded is None:
             continue
-        processed.append(_plan_automatic_shard(expanded))
+        planned = _plan_automatic_shard(expanded)
+        if isinstance(planned.get("parallelism"), int) and planned["parallelism"] > 1:
+            retry = copy.deepcopy(planned.get("retry", {}))
+            if isinstance(retry, dict):
+                automatic = retry.setdefault("automatic", [])
+                if isinstance(automatic, list) and not any(
+                    isinstance(rule, dict) and rule.get("exit_status") == "*" for rule in automatic
+                ):
+                    automatic.append({"exit_status": "*", "limit": 1})
+                planned["retry"] = retry
+        processed.append(planned)
 
     return processed
 

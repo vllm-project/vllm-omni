@@ -199,13 +199,19 @@ steps:
           - "{{ path }}"
 {% endfor %}
 {% endif %}
-{% if step.retry %}
+{% if step.retry or step.parallelism %}
         retry:
           automatic:
+{% if step.retry %}
 {% for retry_rule in step.retry.automatic %}
             - exit_status: {{ retry_rule.exit_status }}
               limit: {{ retry_rule.limit }}
 {% endfor %}
+{% endif %}
+{% if step.parallelism %}
+            - exit_status: "*"
+              limit: 1
+{% endif %}
 {% endif %}
         {% if step.timeout_in_minutes %}
         timeout_in_minutes: {{ step.timeout_in_minutes }}
@@ -286,13 +292,19 @@ steps:
       - "{{ path }}"
 {% endfor %}
 {% endif %}
-{% if step.retry %}
+{% if step.retry or step.parallelism %}
     retry:
       automatic:
+{% if step.retry %}
 {% for retry_rule in step.retry.automatic %}
         - exit_status: {{ retry_rule.exit_status }}
           limit: {{ retry_rule.limit }}
 {% endfor %}
+{% endif %}
+{% if step.parallelism %}
+        - exit_status: "*"
+          limit: 1
+{% endif %}
 {% endif %}
     {% if step.timeout_in_minutes %}
     timeout_in_minutes: {{ step.timeout_in_minutes }}

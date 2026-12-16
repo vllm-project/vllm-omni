@@ -131,6 +131,7 @@ def test_comment_job_upload(monkeypatch, capsys, bootstrap, body, expected, imag
         ordinary = _render_test_pipeline({"steps": [source]}, None, pipeline_path=CUDA_READY_YAML)["steps"][0]
         assert job == {**ordinary, "depends_on": image_key}
         assert job["parallelism"] == 2
+        assert {"exit_status": "*", "limit": 1} in job["retry"]["automatic"]
         assert job["timeout_in_minutes"] == source["timeout_in_minutes"]
 
 
@@ -716,6 +717,17 @@ def test_every_hardware_preset_uses_shared_retry() -> None:
             {"signal_reason": "agent_stop", "limit": 1},
             {"signal_reason": "agent_refused", "limit": 1},
         ]
+
+
+def test_sharded_steps_retry_failures_once_without_changing_other_steps(monkeypatch):
+    monkeypatch.setattr("upload_pipeline._get_mirror_hw_selector", lambda: "")
+    shard = {"label": "sharded", "mirror_hardwares": "l4_1", "parallelism": 2, "commands": ["pytest tests/"]}
+    ordinary = {"label": "ordinary", "mirror_hardwares": "l4_1", "commands": ["pytest tests/"]}
+    rendered = _render_test_pipeline({"steps": [shard, ordinary]}, changed_files=None)["steps"]
+    sharded_retry, ordinary_retry = (step["retry"] for step in rendered)
+    assert sharded_retry["automatic"] == [*ordinary_retry["automatic"], {"exit_status": "*", "limit": 1}]
+    assert sharded_retry["manual"] == ordinary_retry["manual"]
+    assert {"exit_status": "*", "limit": 1} not in ordinary_retry["automatic"]
 
 
 def test_cpu_step_does_not_gain_hardware_retry() -> None:

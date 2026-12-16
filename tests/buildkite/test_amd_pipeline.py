@@ -1787,6 +1787,39 @@ def test_qwen3_omni_realtime_merge_job_mirrors_cuda_h100_entrypoints() -> None:
         assert commands.count(path) == 2
 
 
+def test_amd_template_retries_shards_and_preserves_existing_rules() -> None:
+    from jinja2 import Template
+
+    def step(label, parallelism=None, retry=None):
+        return {
+            "label": label,
+            "agent_pool": "mi300_1",
+            "mirror_hardwares": ["amdproduction"],
+            "commands": ["pytest tests/"],
+            "parallelism": parallelism,
+            "retry": retry,
+        }
+
+    grouped = step("grouped", 2, {"automatic": [{"exit_status": 134, "limit": 1}]})
+    top_level = step("top", 3)
+    unsharded = step("ordinary")
+    rendered = Template(AMD_TEMPLATE.read_text()).render(
+        steps=[{"group": "tests", "steps": [grouped, unsharded]}, top_level],
+        mirror_hw="amdproduction",
+        env={},
+        vllm_aiter_mha_trusted_commit="test",
+    )
+    parsed = yaml.safe_load(rendered)["steps"]
+    group = next(item for item in parsed if item.get("group") == "tests")
+    jobs = {item["label"]: item for item in [*group["steps"], *parsed] if "label" in item}
+    assert jobs["mi300_1: grouped"]["retry"]["automatic"] == [
+        {"exit_status": 134, "limit": 1},
+        {"exit_status": "*", "limit": 1},
+    ]
+    assert jobs["mi300_1: top"]["retry"]["automatic"] == [{"exit_status": "*", "limit": 1}]
+    assert "retry" not in jobs["mi300_1: ordinary"]
+
+
 def test_amd_template_preserves_step_retry_policy() -> None:
     template = AMD_TEMPLATE.read_text(encoding="utf-8")
     # Both grouped and top-level AMD steps must preserve an explicit retry
