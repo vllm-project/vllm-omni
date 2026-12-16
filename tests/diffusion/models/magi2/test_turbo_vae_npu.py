@@ -58,3 +58,31 @@ def test_turbo_norm_unsupported_inputs(monkeypatch):
         x = torch.randn(1, channels, 2, 3, 5, dtype=dtype, device="npu")
         expected = (x * torch.rsqrt(x.float().pow(2).mean(1, keepdim=True) + norm.eps)).to(dtype)
         torch.testing.assert_close(norm(x), expected, rtol=0, atol=0)
+
+
+@hardware_test(res={"npu": "A5"})
+@torch.inference_mode()
+def test_turbo_norm_compile_fallback(monkeypatch):
+    from vllm.triton_utils import HAS_TRITON
+
+    if not HAS_TRITON:
+        pytest.skip("Triton-Ascend is required")
+    from vllm_omni.diffusion.models.magi2.layers.npu import turbo_vae_norm
+
+    x = torch.randn(1, 64, 2, 3, 5, dtype=torch.bfloat16, device="npu")
+    activation = nn.SiLU()
+    monkeypatch.delenv("VLLM_OMNI_MAGI2_TURBO_VAE_TRITON", raising=False)
+    reference = _RMSNorm()(x, activation)
+
+    monkeypatch.setenv("VLLM_OMNI_MAGI2_TURBO_VAE_TRITON", "1")
+    norm = _RMSNorm()
+    with patch.object(turbo_vae_norm, "rmsnorm_activation", wraps=turbo_vae_norm.rmsnorm_activation) as fused:
+        # Confirm the same input takes the fused path outside graph capture.
+        norm(x, activation)
+        fused.assert_called_once()
+        fused.reset_mock()
+
+        compiled = torch.compile(norm, backend="eager", fullgraph=True)
+        actual = compiled(x, activation)
+        fused.assert_not_called()
+    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
