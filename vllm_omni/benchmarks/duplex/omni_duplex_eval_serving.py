@@ -40,7 +40,7 @@ from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import (
     write_sample_result,
 )
 from vllm_omni.benchmarks.duplex_session_inputs import TURN_DETECTION_NONE
-from vllm_omni.benchmarks.duplex_session_metrics import build_duplex_metrics_report
+from vllm_omni.benchmarks.duplex_session_metrics import build_duplex_metrics_report, failed_unit_metrics
 
 logger = logging.getLogger(__name__)
 
@@ -223,6 +223,18 @@ def finalize_duplex_eval(samples: list[SampleRequest], outputs: list[RequestFunc
     admission_without_result = []
     for sample, output in rows:
         result = getattr(output, "duplex_eval_result", None)
+        if not output.success:
+            # A timeout can leave a known input-clock budget without a sample result.
+            metrics = (
+                result.session_metrics
+                if isinstance(result, GenerateSampleResult)
+                else getattr(output, "duplex_session_metrics", None)
+            )
+            if metrics and isinstance(expected := metrics.get("units_expected"), int):
+                units = failed_unit_metrics(expected)
+                if sample.sample is not None:
+                    units.update(split=sample.sample.split, sample_id=sample.sample.id)
+                session_metrics.append(units)
         if not isinstance(result, GenerateSampleResult):
             if sample.sample is None:
                 continue
