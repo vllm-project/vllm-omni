@@ -11,21 +11,28 @@ four-card allocation:
   1. `sp4` -- the fetched `a2_sp4` profile. Generation output `post/` (the mode
      directory) and trace `trace/`, both exactly as this helper always wrote
      them. Rank 0 records the session's noise draws.
-  2. `sp1` -- a derived explicit `a2_sp1` profile on one card, replaying that
+  2. `gather` -- the same `a2_sp4` profile, unchanged, on the same four cards,
+     replaying the recorded noise, with the temporary head probe gathering the
+     hidden states before the head. Generation output `gather/` and trace
+     `trace_gather/`.
+  3. `sp1` -- a derived explicit `a2_sp1` profile on one card, replaying that
      recorded noise. Generation output `sp1/` and trace `trace_sp1/`.
 
 Each stage runs the unchanged capture entrypoint inside its own hash-checked
 copy of that checkout, so this working tree and every product file stay
 untouched. `install_trace.install` wraps the denoising loop inside that copy,
 dumping per-chunk tensors into the stage's trace directory;
-`sp1_stage.install_staging` additionally stages the SP1 copy. Both stages keep
-all four cards visible: only the deploy profile narrows the engine to one rank,
-so the hardware contract, the allocation and the cleanup gate are unchanged.
+`sp1_stage.install_staging` additionally stages the SP1 copy, and
+`head_probe.install_head` instruments the head in every copy -- only the
+`gather` copy additionally gathers before it. All three stages keep all four
+cards visible: only the deploy profile narrows the engine to one rank, so the
+hardware contract, the allocation and the cleanup gate are unchanged.
 
-Captures one boardwalk-42 video per stage plus both traces: no score gate is
-applied here. The run fails unless both generations are complete and clean, the
-expected trace file sets are exact, the allocation is identical across stages,
-and all five rank manifests (four SP4 ranks and the single SP1 rank) agree on
+Captures one boardwalk-42 video per stage plus all three traces: no score gate
+is applied here. The run fails unless every generation is complete and clean,
+the expected trace file sets are exact, every rank wrote one head record per
+measured probe, the allocation is identical across stages, and all nine rank
+manifests (four SP4 ranks, four gather ranks and the single SP1 rank) agree on
 every normalized noise hash. Remove this helper with the diagnostic PR.
 """
 
@@ -57,7 +64,9 @@ SP1_DEPLOY_NAME = "lingbot_world_v2_stepwise_a2_sp1_12225.yaml"
 SP4_TOPOLOGY = {"devices": "0,1,2,3", "sequence_parallel_size": 4, "ulysses_degree": 4}
 SP1_TOPOLOGY = {"devices": "0", "sequence_parallel_size": 1, "ulysses_degree": 1}
 MODES = ("post", "pre")
-STAGES = ("sp4", "sp1")
+# The capture first, then both replays of it; `gather` must not run before the
+# noise it replays exists.
+STAGES = ("sp4", "gather", "sp1")
 # PR #12116 HEAD; `post` is this source unchanged, `pre` is the #10621 inverse.
 SOURCE_URL = "https://github.com/vllm-project/vllm-omni.git"
 SOURCE_REVISION = "7177262ad8d75b5d793c2492bd2f0c370285f708"
@@ -73,6 +82,9 @@ TRACE_STEPS = 4
 TRACE_RANKS = 4
 TRACE_RANKS_SP1 = 1
 TRACE_DRAWS = 120
+# One head-probe record per measured probe, per rank: the head probe is inert
+# outside the traced begin()/finish() windows.
+HEAD_ROWS = TRACE_CHUNKS * TRACE_STEPS
 # The outer image tag, recorded before the capture environment is pointed at the
 # source revision under test.
 BUILD_COMMIT = os.environ.get("BUILDKITE_COMMIT")
@@ -301,6 +313,7 @@ def expected_trace_files(*, ranks: int, noise: bool) -> list[str]:
     names = [f"c{chunk:02d}s{step}.npz" for chunk in range(TRACE_CHUNKS) for step in range(TRACE_STEPS)]
     names += [f"clean{chunk:02d}.npy" for chunk in range(TRACE_CHUNKS)]
     names += [f"rank{rank}.json" for rank in range(ranks)]
+    names += [f"head{rank}.jsonl" for rank in range(ranks)]
     if noise:
         names.append("initial.npy")
         names += [f"r{index:03d}.npy" for index in range(TRACE_DRAWS)]
@@ -316,12 +329,27 @@ def missing_noise(trace: Path) -> list[str]:
     return [name for name in noise_files() if not (trace / name).is_file()]
 
 
+def head_rows(trace: Path, ranks: int) -> dict[str, int]:
+    """Per-rank head-probe record counts; -1 marks a head file that is missing."""
+    counts = {}
+    for rank in range(ranks):
+        path = trace / f"head{rank}.jsonl"
+        counts[f"head{rank}"] = (
+            sum(1 for line in path.read_text().splitlines() if line.strip()) if path.is_file() else -1
+        )
+    return counts
+
+
 def verify_trace(trace: Path, *, ranks: int, noise: bool) -> dict:
     """Check one captured trace against its exact expected file set."""
     expected = expected_trace_files(ranks=ranks, noise=noise)
     present: set[str] = {path.name for path in trace.iterdir() if path.is_file()} if trace.is_dir() else set()
     missing = [name for name in expected if name not in present]
     unexpected = sorted(present.difference(expected))
+    rows = head_rows(trace, ranks)
+    # A head file with the wrong row count means the probe window moved: it fired
+    # outside the measured probes, or missed some of them.
+    short = sorted(name for name, count in rows.items() if count != HEAD_ROWS)
     return {
         "path": trace.as_posix(),
         "expected_files": len(expected),
@@ -331,21 +359,28 @@ def verify_trace(trace: Path, *, ranks: int, noise: bool) -> dict:
         "missing": missing[:20],
         "unexpected_count": len(unexpected),
         "unexpected": unexpected[:20],
+        "expected_head_rows": HEAD_ROWS,
+        "head_rows": rows,
+        "head_wrong_rows": short,
         # A replay that still wrote noise files, or a stray rank dump, is a
         # changed trace contract rather than a complete one.
-        "complete": not missing and not unexpected,
+        "complete": not missing and not unexpected and not short,
     }
 
 
-def compare_hashes(sp4_trace: Path, sp1_trace: Path) -> dict:
-    """Compare the normalized noise hashes of all five traced ranks.
+def compare_hashes(plans: dict[str, dict]) -> dict:
+    """Compare the normalized noise hashes of all nine traced ranks.
 
-    The four SP4 capture ranks and the single SP1 replay rank must record the
-    same initial draw and the same 120 re-noise draws; the manifests are also
-    checked for the rank, world size and mode each stage must report.
+    The four SP4 capture ranks, the four gather replay ranks and the single SP1
+    replay rank must record the same initial draw and the same 120 re-noise
+    draws; the manifests are also checked for the rank, world size and mode each
+    stage must report.
     """
-    records = {f"sp4:rank{rank}": read_json(sp4_trace / f"rank{rank}.json") for rank in range(TRACE_RANKS)}
-    records["sp1:rank0"] = read_json(sp1_trace / "rank0.json")
+    records = {
+        f"{name}:rank{rank}": read_json(plans[name]["trace"] / f"rank{rank}.json")
+        for name in STAGES
+        for rank in range(plans[name]["ranks"])
+    }
     expected_draws = [f"r{index:03d}" for index in range(TRACE_DRAWS)]
     problems: list[str] = []
     for label, document in records.items():
@@ -355,8 +390,8 @@ def compare_hashes(sp4_trace: Path, sp1_trace: Path) -> dict:
             continue
         wanted = {
             "rank": int(rank),
-            "world_size": TRACE_RANKS if stage == "sp4" else TRACE_RANKS_SP1,
-            "mode": "capture" if stage == "sp4" else "replay",
+            "world_size": plans[stage]["world_size"],
+            "mode": "capture" if plans[stage]["replay"] is None else "replay",
             "chunks": TRACE_CHUNKS,
         }
         for name, value in wanted.items():
@@ -431,7 +466,8 @@ def stage_plans(mode: str, output: Path, profiles: dict[str, dict]) -> dict[str,
     """Per-stage output, trace root, replay source and expected topology.
 
     The SP4 stage keeps this helper's original layout -- `<mode>/` beside
-    `trace/` -- so only the SP1 stage adds paths.
+    `trace/` -- so only the gather and SP1 stages add paths. Both replays read
+    their pinned noise from the capture's trace root.
     """
     output = output.resolve()
     capture_trace = output / "trace"
@@ -445,6 +481,19 @@ def stage_plans(mode: str, output: Path, profiles: dict[str, dict]) -> dict[str,
             "world_size": TRACE_RANKS,
             "ranks": TRACE_RANKS,
             "noise": True,
+        },
+        # Byte-identical to the SP4 stage apart from the pinned noise and the
+        # paths: the same `a2_sp4` profile, deploy config and four-card topology,
+        # so only the head probe's gather distinguishes the two.
+        "gather": {
+            "stage": "gather",
+            "profile": profiles["gather"],
+            "output": output / "gather",
+            "trace": output / "trace_gather",
+            "replay": capture_trace,
+            "world_size": TRACE_RANKS,
+            "ranks": TRACE_RANKS,
+            "noise": False,
         },
         "sp1": {
             "stage": "sp1",
@@ -495,6 +544,14 @@ def run_stage(plan: dict, mode: str, checkout: Path, args: argparse.Namespace) -
             from .sp1_stage import install_staging
 
             install_staging(source)
+        # Last, so both anchors are matched against the fully patched copy. Only
+        # the gather stage moves the SP output gather ahead of the head; every
+        # stage records the head's exact input, conditioning and output bytes.
+        from .head_probe import install_head
+
+        gather_first = stage == "gather"
+        install_head(source, gather_first=gather_first)
+        record["gather_first"] = gather_first
         trace = plan["trace"]
         record["trace"] = trace.as_posix()
         profile_path = source / PROFILE
@@ -514,7 +571,10 @@ def run_stage(plan: dict, mode: str, checkout: Path, args: argparse.Namespace) -
         record["replay"] = plan["replay"].as_posix() if plan["replay"] is not None else None
         record["expect_sp"] = plan["world_size"]
         if args.dry_run:
-            print(f"[{label}] dry run: deltas verified, trace installed, profile written, capture skipped", flush=True)
+            print(
+                f"[{label}] dry run: deltas verified, trace and head probe installed, profile written, capture skipped",
+                flush=True,
+            )
             return {**record, "dry_run": True}
         paths = [str(source)]
         if inherited := os.environ.get("PYTHONPATH"):
@@ -587,7 +647,8 @@ def main() -> int:
     write_json(summary_path, summary)
     checkout = verified_source(args.source.resolve()) if args.source else fetch_source(args.work_dir)
     profile = ablation_profile(checkout)
-    profiles = {"sp4": profile, "sp1": sp1_profile(profile)}
+    # `gather` is the SP4 profile itself, not a copy of it.
+    profiles = {"sp4": profile, "gather": profile, "sp1": sp1_profile(profile)}
     summary["cases"] = [case["id"] for case in profile["cases"]]
     summary["lingbot_profiles"] = {name: profiles[name]["lingbot_profile"] for name in STAGES}
     # Both profiles are saved so the uploaded captures can be scored later with
@@ -653,7 +714,7 @@ def main() -> int:
                     f"{name}: trace set changed ({report['missing_count']} missing, "
                     f"{report['unexpected_count']} unexpected)"
                 )
-        hashes = compare_hashes(plans["sp4"]["trace"], plans["sp1"]["trace"])
+        hashes = compare_hashes(plans)
         if not hashes["identical"]:
             failures.append(
                 f"hashes: {hashes['mismatched_count']} of {hashes['draws']} draws differ across "
@@ -662,7 +723,7 @@ def main() -> int:
         allocation = {name: (stages.get(name) or {}).get("visible_devices") for name in STAGES}
         summary["visible_devices"] = allocation
         if all("error" not in (stages.get(name) or {"error": "missing"}) for name in STAGES) and (
-            allocation["sp4"] is None or allocation["sp1"] != allocation["sp4"]
+            allocation["sp4"] is None or any(allocation[name] != allocation["sp4"] for name in STAGES)
         ):
             failures.append(f"allocation changed between stages: {allocation}")
     summary["traces"] = traces

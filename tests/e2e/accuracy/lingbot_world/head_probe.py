@@ -1,0 +1,221 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Temporary #12358 head probe: exact-byte digests around ``_LingBotHead``.
+
+``install_head(root, gather_first=...)`` patches ``lingbot_world/transformer.py``
+*in an isolated checkout only* and appends the recording helper to the
+``lingbot_trace.py`` copy ``install_trace.install`` already placed at that
+checkout's root. Call it after ``install_trace.install`` and after the optional
+``sp1_stage.install_staging``: both anchors here are untouched by those patches,
+but the ``lingbot_trace`` module alias and the trace state they install are what
+this probe records through.
+
+Two independent edits, each an exactly-once replacement that fails closed:
+
+``head`` (every stage)
+    Digest the four tensors of one head evaluation -- the full ``hidden_states``
+    entering the head, ``timestep_embedding``, ``normalized`` immediately before
+    ``_linear_fp32``, and the projected output just after it.
+
+``gather_first`` (the ``gather`` stage only)
+    Replace phase 4 so the existing ``self.sp_output_gather`` runs *before* the
+    head, on every forward including the clean-x0 KV commits and the warmups.
+    The gathered hidden states are shape-checked, the SP1 form of the head then
+    runs on all ranks (``tokens_per_frame=None``, ``token_offset=0``), there is
+    no second gather, and the original projected-shape check is left in place.
+
+No collective and no private data is added: the probe writes hashes plus the AR
+chunk and denoise step of the measured probe it belongs to.
+
+Usage: ``python head_probe.py /path/to/isolated/checkout [--gather-first]``
+
+Verified against vllm-omni #12116 (7177262ad).
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+MARKER = "# --- temporary #12358 head probe (head_probe), do not commit ---"
+# install_trace.MARKER and the module it copies to the checkout root. This probe
+# records through that module's trace state, so its presence is checked.
+TRACE_MARKER = "# --- temporary #12225 diagnostic (lingbot_trace), do not commit ---"
+TRACE_MODULE = "lingbot_trace.py"
+TRACE_SENTINEL = "_TRACE = _Trace()"
+
+TRANSFORMER = ("vllm_omni", "diffusion", "models", "lingbot_world", "transformer.py")
+
+# --- _LingBotHead.forward tail: the four tensors of one head evaluation. ----
+_HEAD_OLD = """            normalized = normalized * (1 + scale) + shift
+        return _linear_fp32(self.head, normalized)"""
+
+_HEAD_NEW = """            normalized = normalized * (1 + scale) + shift
+        projected = _linear_fp32(self.head, normalized)
+        lingbot_trace.head_probe(hidden_states, timestep_embedding, normalized, projected, self.head)
+        return projected"""
+
+# --- _forward phase 4, gather stage only: gather before the head. ----------
+_GATHER_OLD = """        # Phase 4: project local tokens before gathering the much narrower flow values.
+        hidden_states = self.head(
+            hidden_states,
+            timestep_embedding,
+            tokens_per_frame=tokens_per_frame if sp_size > 1 else None,
+            token_offset=get_sp_group().ulysses_rank * (global_tokens // sp_size) if sp_size > 1 else 0,
+        )
+        hidden_states = self.sp_output_gather(hidden_states)
+        projected_dim = self.config.out_channels * math.prod(self.config.patch_size)"""
+
+_GATHER_NEW = """        # Phase 4 (#12358 gather probe): gather the full hidden states through the
+        # existing SP output hook *before* the head -- on every forward, the clean
+        # x0 KV commits and the warmups included -- then run the SP1 form of the
+        # head on all ranks. No second gather follows it.
+        hidden_states = self.sp_output_gather(hidden_states)
+        if hidden_states.shape != (batch_size, global_tokens, hidden_dim):
+            raise RuntimeError(
+                "LingBot #12358 gather probe did not gather the full hidden token sequence: "
+                f"expected {(batch_size, global_tokens, hidden_dim)}, got {tuple(hidden_states.shape)}."
+            )
+        hidden_states = self.head(
+            hidden_states,
+            timestep_embedding,
+            tokens_per_frame=None,
+            token_offset=0,
+        )
+        projected_dim = self.config.out_channels * math.prod(self.config.patch_size)"""
+
+# Appended to the checkout root's ``lingbot_trace.py`` copy. Uses only that
+# module's existing state: ``_TRACE.active`` (open only inside one measured
+# begin()/finish() window), ``.rank``, ``.chunk``, ``.step`` and ``._path``.
+_TRACE_HELPER = f'''
+
+{MARKER}
+# One SP4 rank's token shard, and the number of shards in a global sequence.
+HEAD_SHARD_TOKENS = TOKEN_LIMIT
+HEAD_SHARDS = 4
+
+
+def _head_shards(x: torch.Tensor) -> list[torch.Tensor]:
+    """One shard for a local [1, 1170, D] tensor, four dim-1 chunks for a global one."""
+    if x.ndim != 3 or int(x.shape[0]) != 1:
+        raise RuntimeError(f"lingbot_trace: head probe needs [1, tokens, dim], got {{tuple(x.shape)}}")
+    tokens = int(x.shape[1])
+    if tokens == HEAD_SHARD_TOKENS:
+        return [x]
+    if tokens == HEAD_SHARD_TOKENS * HEAD_SHARDS:
+        return list(x.chunk(HEAD_SHARDS, dim=1))
+    raise RuntimeError(
+        f"lingbot_trace: head probe saw {{tokens}} tokens, expected "
+        f"{{HEAD_SHARD_TOKENS}} or {{HEAD_SHARD_TOKENS * HEAD_SHARDS}}"
+    )
+
+
+def _head_digest(x: torch.Tensor) -> str:
+    """SHA256 over the tensor's exact raw bytes -- no dtype or layout normalization."""
+    raw = x.detach().contiguous().to("cpu").contiguous().view(torch.uint8)
+    return hashlib.sha256(raw.numpy().tobytes()).hexdigest()
+
+
+def head_probe(
+    hidden_states: torch.Tensor,
+    timestep_embedding: torch.Tensor,
+    normalized: torch.Tensor,
+    output: torch.Tensor,
+    linear: torch.nn.Linear,
+) -> None:
+    """Append this rank's exact-byte head record for one measured probe.
+
+    Inert outside a begin()/finish() window, so the clean-x0 KV commits and the
+    warmups record nothing and each rank writes exactly one row per measured
+    probe. Per-shard digests make the SP4 shards and the shard-wise chunks of a
+    global sequence directly comparable; the timestep embedding is one digest.
+    """
+    if not _TRACE.active:
+        return
+    row = {{
+        "chunk": _TRACE.chunk,
+        "step": _TRACE.step,
+        "hidden": [_head_digest(shard) for shard in _head_shards(hidden_states)],
+        "time": [_head_digest(timestep_embedding)],
+        "normalized": [_head_digest(shard) for shard in _head_shards(normalized)],
+        "output": [_head_digest(shard) for shard in _head_shards(output)],
+    }}
+    if _TRACE.chunk == _TRACE.step == 0:
+        tensors = (hidden_states, timestep_embedding, normalized, output, linear.weight, linear.bias)
+        row["metadata"] = [
+            [list(t.shape), str(t.dtype), list(t.stride())] for t in tensors
+        ]
+        row["parameters"] = [_head_digest(linear.weight), _head_digest(linear.bias)]
+    with _TRACE._path(f"head{{_TRACE.rank}}.jsonl").open("a") as handle:
+        handle.write(json.dumps(row, sort_keys=True) + "\\n")
+'''
+
+
+def _resolve(root: Path, relative: tuple[str, ...]) -> Path:
+    """Locate one target file in the checkout, falling back to a unique glob."""
+    preferred = root.joinpath(*relative)
+    if preferred.is_file():
+        return preferred
+    found = sorted(root.glob("**/" + "/".join(relative[-3:])))
+    if len(found) != 1:
+        raise RuntimeError(f"expected exactly one {'/'.join(relative)} under {root}, found {found}")
+    return found[0]
+
+
+def _replace_once(path: Path, text: str, old: str, new: str) -> str:
+    count = text.count(old)
+    if count != 1:
+        raise RuntimeError(f"{path}: anchor occurs {count} times, expected exactly 1:\n{old}")
+    return text.replace(old, new)
+
+
+def install_head(root: Path, *, gather_first: bool = False) -> None:
+    """Patch the isolated checkout at ``root`` in place.
+
+    ``gather_first`` additionally rewrites phase 4 to gather before the head; it
+    belongs to the ``gather`` stage alone, and the ``sp4`` and ``sp1`` stages
+    must keep the product's own phase 4 for the comparison to mean anything.
+    """
+    root = root.resolve()
+    trace_module = root / TRACE_MODULE
+    if not trace_module.is_file():
+        raise RuntimeError(f"{TRACE_MODULE} is missing from {root}; run install_trace.install() first")
+    trace_text = trace_module.read_text()
+    if MARKER in trace_text:
+        raise RuntimeError(f"{trace_module} already carries the head probe; start from a clean checkout")
+    if TRACE_SENTINEL not in trace_text:
+        raise RuntimeError(f"{trace_module} is not the expected lingbot_trace module ({TRACE_SENTINEL!r} missing)")
+
+    path = _resolve(root, TRANSFORMER)
+    text = path.read_text()
+    if MARKER in text:
+        raise RuntimeError(f"{path} already carries the head probe; start from a clean checkout")
+    if TRACE_MARKER not in text:
+        raise RuntimeError(f"{path} is not instrumented; run install_trace.install() before install_head()")
+    text = _replace_once(path, text, _HEAD_OLD, _HEAD_NEW)
+    if gather_first:
+        text = _replace_once(path, text, _GATHER_OLD, _GATHER_NEW)
+    # The transformer already imports ``lingbot_trace`` through install_trace's
+    # appended alias, so only a provenance marker is added here.
+    text = f"{text}\n{MARKER}\n"
+
+    trace_module.write_text(trace_text + _TRACE_HELPER)
+    path.write_text(text)
+    print(
+        f"head probe installed in {path} (gather_first={gather_first}) and appended to {trace_module}",
+        flush=True,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Install the temporary #12358 head probe.")
+    parser.add_argument("root", type=Path, help="checkout root of the isolated copy")
+    parser.add_argument("--gather-first", action="store_true", help="also gather before the head (gather stage only)")
+    args = parser.parse_args(argv)
+    install_head(args.root, gather_first=args.gather_first)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
