@@ -117,6 +117,30 @@ def _natural_sort_key(filepath: str) -> list:
     return [int(s) if s.isdigit() else s for s in re.split(r"(\d+)", os.path.basename(filepath))]
 
 
+def _is_offline_quantized_checkpoint(quant_config: object) -> bool:
+    """Return True when quantized weights are serialized in the checkpoint."""
+    return (
+        getattr(quant_config, "data_type", None) == "mx_fp"
+        or bool(getattr(quant_config, "is_checkpoint_quantized", False))
+        or _is_serialized_fp8_or_nvfp4(quant_config)
+    )
+
+
+def _is_serialized_fp8_or_nvfp4(quant_config: object) -> bool:
+    checkpoint_markers = (
+        "is_checkpoint_fp8_serialized",
+        "is_checkpoint_nvfp4_serialized",
+    )
+    if any(bool(getattr(quant_config, marker, False)) for marker in checkpoint_markers):
+        return True
+    layers = getattr(quant_config, "quantized_layers", None)
+    return bool(
+        getattr(getattr(quant_config, "nvfp4_config", None), "is_checkpoint_nvfp4_serialized", False)
+        and layers
+        and all(layer.get("quant_algo") in ("FP8", "NVFP4") for layer in layers.values())
+    )
+
+
 DIFFUSION_MODEL_WEIGHTS_INDEX = "diffusion_pytorch_model.safetensors.index.json"
 TRANSFORMER_WEIGHTS_INDEX = "model.safetensors.index.json"
 DIFFUSION_MODEL_BIN_WEIGHTS_INDEX = "diffusion_pytorch_model.bin.index.json"
@@ -472,6 +496,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         if model is not None:
             checkpoint_adapter = self._get_checkpoint_adapter(model, source, use_safetensors)
             if checkpoint_adapter is not None:
+                if getattr(self.od_config, "lora_application", "runtime") == "startup-merge":
+                    raise ValueError("startup-merge requires original floating checkpoints without quantized adapters")
                 return checkpoint_adapter.adapt(prefixed_weights_iterator)
         return prefixed_weights_iterator
 
@@ -773,12 +799,13 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         # For online quantization, load on device so quantization can run on accelerator,
         # then move back to CPU afterward.
         offload_after_quant = False
+        post_load_device = None
         if load_device == "cpu" and self.quant_config is not None and device is not None:
             quant_cfg = self.quant_config
-            is_offline = getattr(quant_cfg, "data_type", None) == "mx_fp" or getattr(
-                quant_cfg, "is_checkpoint_quantized", False
-            )
-            if is_offline:
+            if _is_offline_quantized_checkpoint(quant_cfg):
+                # Marlin repacking requires CUDA even when the checkpoint lives on CPU.
+                if _is_serialized_fp8_or_nvfp4(quant_cfg):
+                    post_load_device = device
                 logger.info("Offline-quantized model with CPU offload, loading weights directly on CPU")
             else:
                 pipeline_cls = None
@@ -828,6 +855,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     model = self._init_from_load_format(load_format, target_device, custom_pipeline_name, is_hsdp=False)
 
                 resolved_offload = resolve_offload(self.od_config)
+                startup_merge = getattr(self.od_config, "lora_application", "runtime") == "startup-merge"
                 distributed_offload = resolved_offload.strategy in (
                     OffloadStrategy.DISTRIBUTED_LAYER_WISE,
                     OffloadStrategy.SUBMODULE,
@@ -920,6 +948,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     and not hwr_active
                     and not self._force_canonical_load
                     and not (plan and plan.independently_managed_submodules)
+                    and not startup_merge
                 ):
                     lora_backend = self.od_config.lora_backend
                     has_distilled_lora = lora_backend in (LoRABackend.DISTILL, "distill") and bool(
@@ -995,6 +1024,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                             "DLO direct checkpoint mmap unavailable; using ordinary loader: %s",
                             plan_result.fallback_reason,
                         )
+                    if dit_distributed_offload and startup_merge:
+                        logger.info("DLO startup LoRA uses the ordinary loader to fuse weights before offload")
                     logger.debug("Loading weights on %s ...", load_device)
                     if offload_after_quant:
                         marked = self._request_offload_after_quant(model)
@@ -1011,7 +1042,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                         else:
                             self.load_weights(model)
                     self._maybe_fuse_distilled_lora(model)
-                    self._process_weights_after_loading(model, target_device)
+                    self._process_weights_after_loading(model, post_load_device or target_device)
 
                 # A warm final-layout hit has already completed all
                 # byte-changing work through the restorer.  Shared runtime
@@ -1366,6 +1397,12 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         weight_name_filter: Callable[[str], bool] | None = None,
         disallow_weights: Iterable[str] = (),
     ) -> None:
+        if getattr(self.od_config, "lora_application", "runtime") == "startup-merge":
+            prepare = getattr(model, "prepare_startup_lora", None)
+            model_class = type(model)
+            if model_class.__dict__.get("supports_startup_lora_fusion") is not True or not callable(prepare):
+                raise ValueError(f"startup-merge is not supported by {model_class.__name__}")
+            prepare()
         weights_to_load = self._get_expected_parameter_names(model)
         weights = self.get_all_weights(model) if sources is None else self.get_all_weights(model, sources=sources)
         if weight_name_filter is not None:
@@ -1546,10 +1583,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             raise ValueError("shared-backbone loading does not support quantization in v1")
         if self.parallel_config.use_hsdp:
             raise ValueError("shared-backbone loading does not support HSDP in v1")
-        if self.od_config.lora_application == "merged":
-            # Merged adapters copy adapted values into the base parameter in
-            # place, which would write into provider-backed IPC views.
-            raise ValueError("shared-backbone loading does not support merged LoRA adapters")
+        if self.od_config.lora_application in ("merged", "startup-merge"):
+            raise ValueError("shared-backbone loading does not support merged LoRA adapters or startup-merge")
         resolved_offload = resolve_offload(self.od_config)
         if resolved_offload.strategy is not OffloadStrategy.NONE and resolved_offload.offloads(DIT_COMPONENT):
             raise ValueError("shared-backbone loading does not support DiT offload; imported weights must remain bound")

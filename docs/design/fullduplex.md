@@ -837,6 +837,9 @@ vllm_omni/
   advance the epoch, and tracked tasks re-check the epoch after each `await`.
   Native MiniCPM interruption retains the request and epoch; an ordered
   control unit and model-turn filtering isolate cancelled output instead.
+- A closed WebSocket detected while sending a control reply follows the same
+  disconnect path as a failed read. Once the client has its resume token,
+  a resumable session can reconnect during the engine lease grace period.
 - **Resume identity** is `(session_id, resume_token, expected_lease_generation)`:
   the token belongs to the attachment registry, the lease generation is the
   engine-side compare-and-swap.
@@ -1854,6 +1857,11 @@ An unfinished prefetch falls back to ordinary frame preparation.
 The frame path qualifies BF16 preprocessing per layout against the checkpoint processor.
 The same deployment encodes compatible, ready audio units in pairs through Whisper SDPA.
 It keeps each session's native KV cache so a unit can go back to the single-session path at any time.
+
+The stock Thinker profile on this 910B1 placement uses FULL graphs and prefill
+buckets of 80, 96, 160, 240, 320 and 400 tokens. Explicit CLI compilation
+overrides, eager execution, custom prefill buckets, and turn deployments keep
+their resolved graph settings.
 
 Entirely zero PCM windows use the guarded log-mel shortcut, with
 nonzero windows still processed by the checkpoint. The Thinker can pass prompt
