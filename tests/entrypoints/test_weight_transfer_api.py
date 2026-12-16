@@ -52,3 +52,61 @@ def test_valid_object_forwards_backend_payload(endpoint):
 
     assert response.status_code == 200
     call.assert_awaited_once_with(payload)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b"", b"{}", b'{"weight_version":null}', b'{"weight_version":"v2"}', b'{"weight_version":"v2","update_id":"B"}'],
+)
+def test_finish_weight_version(body):
+    finish = AsyncMock()
+    app = FastAPI()
+    app.include_router(router)
+    app.state.engine_client = SimpleNamespace(finish_weight_update=finish)
+    with TestClient(app) as client:
+        response = client.post("/finish_weight_update", content=body)
+        assert response.status_code == 200
+        expected = {"message": "Weight update finished"}
+        if b"update_id" in body:
+            finish.assert_awaited_once_with(weight_version="v2", update_id="B")
+            expected["weight_version"] = "v2"
+        elif b"v2" in body:
+            finish.assert_awaited_once_with(weight_version="v2")
+        else:
+            finish.assert_awaited_once_with()
+        assert response.json() == expected
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"{",
+        b"[]",
+        b'{"weight_version":42}',
+        b'{"weight_version":" "}',
+        b'{"weight_version":"v2","update_id":" "}',
+        b'{"update_id":"B"}',
+    ],
+)
+def test_invalid_finish_never_reaches_engine(body):
+    finish = AsyncMock()
+    app = FastAPI()
+    app.include_router(router)
+    app.state.engine_client = SimpleNamespace(finish_weight_update=finish)
+    with TestClient(app) as client:
+        assert client.post("/finish_weight_update", content=body).status_code == 400
+    finish.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "body", [b"", b"{", b"\xff", b"[]", b"{}", b'{"update_id":null}', b'{"update_id":" "}', b'{"update_id":1}']
+)
+def test_abort_requires_update_id(body):
+    app = FastAPI()
+    app.include_router(router)
+    abort = AsyncMock()
+    app.state.engine_client = SimpleNamespace(abort_weight_update=abort)
+    with TestClient(app) as client:
+        response = client.post("/abort_weight_update", content=body)
+    assert response.status_code == 400
+    abort.assert_not_awaited()

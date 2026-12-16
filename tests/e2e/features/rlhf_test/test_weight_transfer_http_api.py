@@ -16,6 +16,7 @@ valid CUDA IPC payloads from the live model.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import time
 
@@ -32,8 +33,8 @@ SERVER_STARTUP_TIMEOUT = 300  # seconds
 IPC_INIT_INFO = {"packed": False}
 
 
-@pytest.fixture(scope="module")
-def server():
+@pytest.fixture(scope="module", params=["0", "1"], ids=["normal", "dev"])
+def server(tmp_path_factory, request):
     """Start vllm-omni server with weight transfer enabled."""
     cmd = [
         "python",
@@ -57,12 +58,13 @@ def server():
         json.dumps({"backend": "ipc"}),
     ]
 
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
+    # The negative cases log worker tracebacks. An unread stdout pipe can
+    # fill up and block the server in the middle of the next request.
+    log_path = tmp_path_factory.mktemp("weight-transfer") / "server.log"
+    with log_path.open("wb") as log:
+        proc = subprocess.Popen(
+            cmd, stdout=log, stderr=subprocess.STDOUT, env={**os.environ, "VLLM_SERVER_DEV_MODE": request.param}
+        )
 
     base_url = f"http://localhost:{SERVER_PORT}"
 
@@ -70,7 +72,7 @@ def server():
     print(f"\n[Fixture] Starting server on {base_url}...")
     for i in range(SERVER_STARTUP_TIMEOUT):
         if proc.poll() is not None:
-            output = proc.stdout.read() if proc.stdout else ""
+            output = log_path.read_text(errors="replace")
             pytest.fail(f"Server exited early (code {proc.returncode}):\n{output[-4000:]}")
         try:
             resp = requests.get(f"{base_url}/health", timeout=2)
@@ -158,6 +160,65 @@ def test_update_before_start_rejected(server: str):
     assert resp.status_code >= 400, (
         f"update_weights before start_weight_update should fail, got {resp.status_code}: {resp.text}"
     )
+
+
+@pytest.mark.core_model
+@pytest.mark.diffusion
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_finish_reports_acknowledged_version(server: str):
+    requests.post(
+        f"{server}/init_weight_transfer_engine", json={"init_info": IPC_INIT_INFO}, timeout=60
+    ).raise_for_status()
+    requests.post(f"{server}/start_weight_update", timeout=60).raise_for_status()
+    legacy = requests.post(f"{server}/finish_weight_update", json={"weight_version": "v0"}, timeout=60)
+    legacy.raise_for_status()
+    assert legacy.json() == {"message": "Weight update finished"}
+    requests.post(f"{server}/start_weight_update", json={"update_id": "legacy"}, timeout=60).raise_for_status()
+    legacy_finish = requests.post(f"{server}/finish_weight_update", timeout=60)
+    legacy_finish.raise_for_status()
+    assert legacy_finish.json() == {"message": "Weight update finished"}
+    for update_id, version in (("A", "v1"), ("B", "v2")):
+        requests.post(
+            f"{server}/start_weight_update",
+            json={"update_id": update_id, "require_update_id_on_finish": True},
+            timeout=60,
+        ).raise_for_status()
+        if update_id == "B":
+            empty_retry = requests.post(f"{server}/finish_weight_update", timeout=60)
+            assert empty_retry.status_code == 409
+            untagged = requests.post(f"{server}/finish_weight_update", json={"weight_version": "v0"}, timeout=60)
+            assert untagged.status_code == 409
+            stale = requests.post(
+                f"{server}/finish_weight_update", json={"update_id": "A", "weight_version": "v1"}, timeout=60
+            )
+            assert stale.status_code == 409
+        response = requests.post(
+            f"{server}/finish_weight_update", json={"update_id": update_id, "weight_version": version}, timeout=60
+        )
+        response.raise_for_status()
+        assert response.json()["weight_version"] == version
+    failed = requests.post(
+        f"{server}/finish_weight_update", json={"update_id": "B", "weight_version": "v2"}, timeout=60
+    )
+    assert failed.status_code == 409
+
+
+@pytest.mark.core_model
+@pytest.mark.diffusion
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_delayed_abort_preserves_next_update(server: str):
+    def post(method, **body):
+        response = requests.post(f"{server}/{method}", json=body, timeout=60)
+        response.raise_for_status()
+        return response.json()
+
+    post("init_weight_transfer_engine", init_info=IPC_INIT_INFO)
+    post("start_weight_update", update_id="A")
+    post("finish_weight_update")
+    post("start_weight_update", update_id="B")
+    assert post("abort_weight_update", update_id="A") == {"aborted": False}
+    assert post("abort_weight_update", update_id="B") == {"aborted": True}
+    assert post("abort_weight_update", update_id="B") == {"aborted": False}
 
 
 if __name__ == "__main__":
