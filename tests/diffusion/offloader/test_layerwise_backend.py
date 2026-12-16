@@ -649,6 +649,131 @@ def _resolve_offload_config(public=None, **overrides) -> OffloadConfig:
     return OffloadConfig.from_od_config(_offload_od_config(diffusion_offload_config=public, **overrides))
 
 
+@pytest.fixture
+def pinned_requests(patched_offload_runtime, monkeypatch):
+    """Count host requests without requiring an accelerator in CPU CI."""
+    original = torch.empty
+    requests = []
+
+    def allocate(*args, **kwargs):
+        pin = kwargs.pop("pin_memory", False)
+        value = original(*args, **kwargs)
+        if pin:
+            requests.append(value.nbytes)
+        return value
+
+    monkeypatch.setattr(torch, "empty", allocate)
+    return requests
+
+
+def _budget_config(dit, encoder=0):
+    return {
+        "mode": "layer",
+        "components": ["dit", "text_encoder"],
+        "layer_options": {
+            "dit": {"pin_memory_budget_bytes": dit},
+            "text_encoder": {"pin_memory_budget_bytes": encoder},
+        },
+    }
+
+
+@pytest.mark.parametrize("invalid", [-1, True, 0.5, "512", None])
+def test_pin_budget_requires_nonnegative_integer(invalid):
+    with pytest.raises(ValueError, match="non-negative integer"):
+        _resolve_offload_config(_budget_config(invalid))
+
+
+def test_pin_budget_rejects_other_backends_and_disabled_pinning():
+    config = _budget_config(512)
+    with pytest.raises(ValueError, match="pin_memory enabled"):
+        _resolve_offload_config(config, pin_cpu_memory=False)
+    config["layer_options"]["text_encoder"]["weight_transfer"] = "allgather"
+    with pytest.raises(ValueError, match="ordinary layerwise"):
+        _resolve_offload_config(config)
+    with pytest.raises(ValueError, match="mode='layer'"):
+        _resolve_offload_config(dict(_budget_config(0), mode="module"))
+
+
+@pytest.mark.parametrize("dit,encoder,count", [(0, 0, 0), (511, 0, 0), (512, 0, 1), (1024, 1536, 5)])
+def test_pin_budget_charges_rounded_bytes_across_stacks_and_resets(pinned_requests, dit, encoder, count):
+    pipeline = _ComponentPipeline()
+    backend = LayerWiseOffloadBackend(_resolve_offload_config(_budget_config(dit, encoder)), torch.device("cpu"))
+    for _ in range(2):
+        pinned_requests.clear()
+        backend.enable(pipeline)
+        # Each 400-byte weight consumes 512 bytes. The encoder has two rings.
+        assert pinned_requests == [512] * count
+        backend.disable()
+
+
+def test_pin_budget_skips_large_groups_without_spending_the_balance(pinned_requests):
+    pipeline = _ComponentPipeline()
+    first = pipeline.transformer.blocks[0]
+    first.register_buffer("small", torch.ones(8, dtype=torch.bfloat16))
+    backend = LayerWiseOffloadBackend(_resolve_offload_config(_budget_config(16)), torch.device("cpu"))
+    backend.enable(pipeline)
+    assert pinned_requests == [16]
+    assert torch.equal(first.small, torch.ones(8, dtype=torch.bfloat16))
+    backend.disable()
+
+
+def test_pin_budget_preserves_unspecified_component(pinned_requests):
+    config = _budget_config(0)
+    del config["layer_options"]["text_encoder"]
+    backend = LayerWiseOffloadBackend(_resolve_offload_config(config), torch.device("cpu"))
+    backend.enable(_ComponentPipeline())
+    assert pinned_requests == [400] * 4
+    backend.disable()
+
+
+def test_pin_pieces_restore_strides_across_boundary(pinned_requests):
+    pipeline = _ComponentPipeline()
+    for block in pipeline.transformer.blocks:
+        block.weight = nn.Parameter(torch.arange(1240, dtype=torch.float32).reshape(40, 31).t())
+        block.register_buffer("tail", torch.arange(7, dtype=torch.float32))
+    block = pipeline.transformer.blocks[0]
+    original = block.weight
+    expected = original.detach().clone()
+    backend = LayerWiseOffloadBackend(_resolve_offload_config(_budget_config(5120)), torch.device("cpu"))
+    backend.enable(pipeline)
+    # The 4,960-byte weight spans both pieces, the buffer follows it.
+    assert pinned_requests == [4096, 1024]
+    assert block.weight is original and torch.equal(block.weight, expected)
+    assert torch.equal(block.tail, torch.arange(7, dtype=torch.float32))
+    assert block.weight.untyped_storage().nbytes() == (1240 + 7) * 4
+    backend.disable()
+    for restored in pipeline.transformer.blocks:
+        assert torch.equal(restored.weight, expected)
+        assert restored.weight.stride() == expected.stride()
+        assert torch.equal(restored.tail, torch.arange(7, dtype=torch.float32))
+
+
+def test_pin_pieces_failure_preserves_weight_and_rolls_back_ring(patched_offload_runtime, monkeypatch):
+    pipeline = _ComponentPipeline()
+    for block in pipeline.transformer.blocks:
+        block.weight = nn.Parameter(torch.arange(1152, dtype=torch.float32))
+    backend = LayerWiseOffloadBackend(_resolve_offload_config(_budget_config(2 * 4608)), torch.device("cpu"))
+    original = torch.empty
+    calls = 0
+
+    def allocate(*args, **kwargs):
+        nonlocal calls
+        if kwargs.pop("pin_memory", False):
+            calls += 1
+            if calls == 4:
+                raise RuntimeError("second piece failed")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", allocate)
+    with pytest.raises(RuntimeError, match="second piece failed"):
+        backend.enable(pipeline)
+    assert not backend.enabled
+    for block in pipeline.transformer.blocks:
+        assert torch.equal(block.weight, torch.arange(1152, dtype=torch.float32))
+        registry = getattr(block, "_hook_registry", None)
+        assert registry is None or registry.get_hook("layerwise_offload") is None
+
+
 class TestLayerwiseComponentConfig:
     def test_layer_mode_selects_components_without_backend_jargon(self):
         config = _resolve_offload_config(
