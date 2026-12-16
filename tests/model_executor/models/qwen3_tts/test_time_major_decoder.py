@@ -83,3 +83,23 @@ def test_first_frame_single_key_attention_matches_codec_without_graphs():
     first._graphs = {}
     actual = first.decode(codes[:, :, 0])
     torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.parametrize("prefix", [7, 72])
+@torch.inference_mode()
+def test_icl_time_major_skips_unused_reference_waveform(prefix):
+    decoder = _make_decoder()
+    decoder.enable_time_major_conv()
+    codes = torch.randint(0, 32, (2, 2, prefix + 1))
+    full_cache: dict = {}
+    tail_cache: dict = {}
+    rows = []
+    decoder.upsample[0][1].pwconv1.register_forward_pre_hook(lambda _, args: rows.append(args[0].shape[1]))
+    full = decoder._decode_icl_first_chunk(codes, full_cache, prefix)
+    tail = decoder._decode_icl_first_chunk(codes, tail_cache, prefix, suffix_only=True)
+    assert rows == [2 * (prefix + 1), 2 * (min(prefix, 12) + 1)]
+    samples = decoder.total_upsample
+    assert full.shape[-1] == (prefix + 1) * samples
+    torch.testing.assert_close(tail, full[..., -samples:], rtol=1e-4, atol=1e-5)
+    for key in ("ref_hidden", "ref_conv", "suffix_quantized", "suffix_conv", "prefix_hidden"):
+        assert torch.equal(tail_cache[key], full_cache[key])
