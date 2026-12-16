@@ -241,8 +241,10 @@ if that replacement is detached during cleanup. If the owner removal callback
 raises or is cancelled, the released bindings still reach generic request
 cleanup and one terminal error outside the slot lock while the original failure
 propagates; terminal error delivery is attempted even if generic cleanup
-fails. A replacement detached during that cleanup does not remain recorded as
-attached or get announced as added. A watcher-observed disappearance marks that
+fails. A generic cleanup failure after publication is re-raised but does not
+suppress the added notification for a replacement that remains attached. A
+replacement detached during that cleanup does not remain recorded as attached
+or get announced as added. A watcher-observed disappearance marks that
 attached generation as retiring, so a replacement is not suppressed as a
 duplicate; duplicate registration of a live or still-attaching generation
 remains idempotent. Watcher unregistrations retain the observed client identity,

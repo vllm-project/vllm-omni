@@ -712,6 +712,61 @@ async def test_replace_cleanup_releases_slot_without_phantom_attachment(monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure", [RuntimeError("request cleanup failed"), asyncio.CancelledError()], ids=["error", "cancelled"]
+)
+async def test_cleanup_failure_does_not_skip_current_replica_added_callback(monkeypatch, failure):
+    class Client:
+        def __init__(self, input_addr: str) -> None:
+            self.client_addresses = {"input_address": input_addr}
+            self.shutdown_calls = 0
+
+        def shutdown(self) -> None:
+            self.shutdown_calls += 1
+
+    old = Client("tcp://old")
+    replacement = Client("tcp://new")
+    pool = StagePool(0, [old])
+    pool.bind_request_to_replica("old-request", 0)
+    controller = _controller(monkeypatch, pool, FakeHub(), remote_replica_factory=lambda *_args: replacement)
+    output_queue: asyncio.Queue = asyncio.Queue()
+    cleanup_calls = []
+    added = []
+
+    async def fail_cleanup(request_ids: list[str]) -> None:
+        cleanup_calls.append(list(request_ids))
+        raise failure
+
+    async def on_added(stage_id: int, replica_id: int, client: object) -> None:
+        added.append((stage_id, replica_id, client))
+
+    controller.install_membership_handlers(
+        output_queue=output_queue,
+        cleanup_callback=fail_cleanup,
+        replica_added_callback=on_added,
+    )
+
+    with pytest.raises(type(failure)) as error_info:
+        await controller._do_register(0, 0)
+    assert error_info.value is failure
+    await controller.drain_tasks(timeout=1)
+
+    assert cleanup_calls == [["old-request"]]
+    assert added == [(0, 0, replacement)]
+    assert pool.clients[0] is replacement
+    assert controller._attached_remote_replicas == {(0, 0)}
+    assert controller._remote_replica_keys_by_input_addr == {"tcp://new": (0, 0)}
+    assert old.shutdown_calls == 1
+    assert replacement.shutdown_calls == 0
+    errors = []
+    while not output_queue.empty():
+        errors.append(output_queue.get_nowait())
+    assert [(error.request_id, error.stage_id, error.error) for error in errors] == [
+        ("old-request", 0, "stage replica disappeared")
+    ]
+
+
+@pytest.mark.asyncio
 async def test_failed_removal_cleanup_still_emits_terminal_error(monkeypatch):
     class Client:
         def __init__(self, input_addr: str) -> None:

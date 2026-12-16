@@ -435,7 +435,11 @@ class MembershipController:
                     replica_id,
                 )
             raise
-        await self._complete_detachment(stage_id, affected, self._output_queue, self._cleanup_callback)
+        completion_error: BaseException | None = None
+        try:
+            await self._complete_detachment(stage_id, affected, self._output_queue, self._cleanup_callback)
+        except (Exception, asyncio.CancelledError) as error:
+            completion_error = error
         logger.info(
             "[MembershipController] attached remote replica stage=%d replica=%d addr=%s",
             stage_id,
@@ -449,6 +453,8 @@ class MembershipController:
                 self._replica_added_callback(stage_id, replica_id, client),
                 label=f"replica-added-s{stage_id}-r{replica_id}",
             )
+        if completion_error is not None:
+            raise completion_error
         return input_addr
 
     def _detach_replica(self, stage_id: int, input_addr: str) -> None:
