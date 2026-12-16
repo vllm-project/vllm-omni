@@ -21,6 +21,7 @@ from PIL import Image
 from torch import nn
 
 from tests.diffusion.models.cosmos3.multiview_fixtures import multiview_contract, multiview_lidar_contract
+from vllm_omni.diffusion.attention.contracts import AttentionExecutionEnvironment
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.experimental.world_models.session_state import SessionStateManager
@@ -3276,7 +3277,7 @@ def test_diffuse_cfg_text_with_padded_masks(make_cosmos3_pipeline, monkeypatch, 
     model.base_fps = 24.0
     model.temporal_compression_factor = 4
     model.enable_fps_modulation = False
-    model.attention_execution = SimpleNamespace(strategy_enabled=mode == "strategy", host_prepared=False)
+    model.attention_execution = AttentionExecutionEnvironment(strategy_enabled=mode == "strategy")
     model._model_cpu_offload_enabled = mode == "offload"
     monkeypatch.setattr(model, "_activate_model_cpu_offload_component", lambda name: None)
     model.mixed_precision_runtime = None
@@ -3489,6 +3490,59 @@ def tiny_real_cosmos3_transformer(monkeypatch: pytest.MonkeyPatch) -> nn.Module:
             param.normal_(0, 0.5)
     yield model
     selector._cached_get_backend_cls.cache_clear()
+
+
+@pytest.mark.parametrize(("modality", "frames"), [("image", 1), ("video", 5)])
+def test_forward_prepares_cfg_text_only_on_npu(
+    make_cosmos3_pipeline, tiny_real_cosmos3_transformer, monkeypatch, modality, frames
+) -> None:
+    pipeline = make_cosmos3_pipeline()
+    model = tiny_real_cosmos3_transformer
+    pipeline.transformer = model
+    pos, neg = torch.tensor([[1, 2, 3]]), torch.tensor([[4, 5]])
+    pipeline._format_and_tokenize_prompts = Mock(return_value=(pos, torch.ones_like(pos), neg, torch.ones_like(neg)))
+    prepare = Mock(wraps=model._prepare_gen_request)
+    monkeypatch.setattr(model, "_prepare_gen_request", prepare)
+    decode = Mock(wraps=pipeline._decode_latents)
+    monkeypatch.setattr(pipeline, "_decode_latents", decode)
+
+    def run() -> torch.Tensor:
+        params = make_sampling_params(
+            height=16,
+            width=16,
+            num_frames=frames,
+            num_inference_steps=2,
+            guidance_scale=3.0,
+            guidance_scale_provided=True,
+            extra_args={"guidance_interval": (0, 1000)},
+        )
+        pipeline.forward(make_request_batch({"prompt": "A robot", "modalities": [modality]}, params))
+        return decode.call_args.args[0]
+
+    expected = run()
+    assert prepare.call_count == 4
+    assert all(call.kwargs.get("prepared_text") is None for call in prepare.call_args_list)
+    prepare.reset_mock()
+
+    prepare_latents = pipeline._prepare_latents
+    diffuse = pipeline.diffuse
+
+    def npu_latents(*args, **kwargs):
+        cpu = prepare_latents(*args, **kwargs)
+        latents = Mock(spec=torch.Tensor, shape=cpu.shape, device=Mock(spec=torch.device, type="npu"))
+        latents.cpu.return_value = cpu
+        return latents
+
+    def diffuse_on_cpu(*, latents, **kwargs):
+        return diffuse(latents=latents.cpu(), **kwargs)
+
+    monkeypatch.setattr(pipeline, "_prepare_latents", npu_latents)
+    monkeypatch.setattr(pipeline, "diffuse", diffuse_on_cpu)
+    actual = run()
+    branches = [call.kwargs["prepared_text"] for call in prepare.call_args_list]
+    assert [branch.length for branch in branches] == [3, 2, 3, 2]
+    assert branches[0] is branches[2] and branches[1] is branches[3]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("session_state", [False, True])
