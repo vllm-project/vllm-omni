@@ -130,7 +130,6 @@ class MiniMaxH3DenoiseBranch:
         self.token_tags_dev = token_tags.view(-1).to(torch.long).to(device)
         img_position_ids = packed["img_position_ids"]
         if device.type == "mps" and img_position_ids.dtype == torch.float64:
-            # RoPE uses FP32 positions, so cast before moving them to MPS.
             img_position_ids = img_position_ids.float()
         self.img_position_ids_dev = img_position_ids.to(device)
         self.text_embeddings_dev = text_embeddings.to(device)
