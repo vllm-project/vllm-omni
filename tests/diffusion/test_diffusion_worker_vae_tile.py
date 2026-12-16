@@ -229,3 +229,57 @@ def test_weight_window_blocks_lora_activation_and_kv_prefetch(mocker: MockerFixt
     if entry == "prepare_kv_for_forward":
         gather.assert_called_once()
         assert gather.call_args.args[0][0] is False
+
+
+@pytest.mark.parametrize("finish_fails", [True, False])
+def test_finish_preserves_engine_outcome_when_invalidation_fails(mocker, finish_fails):
+    worker = _worker(mocker)
+    engine = mocker.Mock()
+    mocker.patch.object(worker, "_get_weight_transfer_engine", return_value=engine)
+    runner = _runner()
+    worker.register_vae_tile_runner(runner, lambda: [_tiles()])
+    worker.prepare_vae_tile_runners(limit_bytes=10**9)
+    worker.start_weight_update()
+    mocker.patch.object(runner.backend, "release", side_effect=RuntimeError("release failed"))
+    log = mocker.spy(worker_module.logger, "exception")
+    if finish_fails:
+        engine.finish_weight_update.side_effect = ValueError("transfer failed")
+        with pytest.raises(ValueError, match="transfer failed"):
+            worker.finish_weight_update()
+    else:
+        worker.finish_weight_update()
+    engine.reset_weight_update_target.assert_called_once_with()
+    log.assert_called_once()
+    assert not _vae_tile_runtime_of(worker).mutation_open
+    assert not worker._weight_update_active and runner.prepared_report is None
+    with pytest.raises(RuntimeError, match="failed backend cleanup"):
+        runner.run(_tiles())
+
+
+@pytest.mark.parametrize("replace", [True, False])
+def test_worker_retires_registered_runner(mocker, replace):
+    worker = _worker(mocker)
+    worker.weight_transfer_engine = None
+    runner = _runner()
+    worker.register_vae_tile_runner(runner, lambda: [_tiles()])
+    worker.prepare_vae_tile_runners(limit_bytes=10**9)
+    old = _vae_tile_runtime_of(worker)
+    if replace:
+        mocker.patch("torch.accelerator.empty_cache")
+        mocker.patch.object(worker, "_init_weight_transfer_engine")
+        mocker.patch.object(worker, "init_lora_manager")
+        mocker.patch.object(
+            worker,
+            "load_model",
+            side_effect=lambda **kw: worker.register_vae_tile_runner(_runner(), lambda: [_tiles()]),
+        )
+        worker_module.CustomPipelineWorkerExtension.re_init_pipeline(worker, {"pipeline_class": "replacement"})
+        assert _vae_tile_runtime_of(worker) is not old
+    else:
+        mocker.patch.object(worker_module, "destroy_distributed_env")
+        mocker.patch.object(worker_module, "shutdown_kv_connector")
+        worker.shutdown()
+        assert "_vae_tile_runtime" not in vars(worker)
+    assert not old.has_runners
+    with pytest.raises(RuntimeError, match="closed"):
+        runner.run(_tiles())

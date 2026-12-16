@@ -453,9 +453,17 @@ budget. Each operation has its own shape profiles, streams and graph buffers. A 
 module needs no preparation. If one operation does not fit, it keeps native tiling.
 The worker derives the stream count from local work, backend limits and available memory.
 The default budget reserves 1 GiB for other pipeline work and includes 1 GiB of
-headroom for packing, gather and merge. Serial accelerator batching also profiles
-activation memory and retained outputs. Graph inputs remain writable across
-inference contexts so each replay can copy in fresh data.
+headroom for packing, gather and merge. Each profiled signature reserves space
+for every unpacked output in its largest local example. These tiles survive until
+blending. Graph replay also needs a packed input and a private output copy per
+in-flight slot because the next replay overwrites its static output. The worker
+charges the larger of the prediction and the capture-based estimate before
+admitting the next operation. This estimate covers the prepared tile counts
+and shapes. Larger or unprofiled requests can require additional memory.
+
+Failed preparation falls back to native tiling only after the registered runners
+are drained and released. If the drain fails or a release fails, model loading
+stops. The worker retains outstanding registrations for cleanup on retry.
 
 Graph signatures include the input dtype. Under Hunyuan VAE autocast, the worker
 prepares FP32 conditioning images and FP32 request-mode decoder inputs. Step

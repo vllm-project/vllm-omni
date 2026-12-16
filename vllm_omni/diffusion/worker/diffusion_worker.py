@@ -1276,7 +1276,10 @@ class DiffusionWorker:
     def _end_vae_tile_weight_mutation(self) -> None:
         runtime = _vae_tile_runtime_of(self)
         if runtime.mutation_open:
-            runtime.end_weight_mutation()
+            try:
+                runtime.end_weight_mutation()
+            except Exception:
+                logger.exception("Failed to invalidate VAE tile runners after weight transfer")
 
     def start_weight_update(self, update_id: str | None = None) -> None:
         """Start a new weight update session for diffusion model."""
@@ -1357,7 +1360,6 @@ class DiffusionWorker:
         finally:
             self._weight_update_active = False
             self._weight_update_id = None
-            self._end_vae_tile_weight_mutation()
             try:
                 engine.reset_weight_update_target()
             except Exception:
@@ -1367,6 +1369,8 @@ class DiffusionWorker:
                     "Failed to reset weight update target while finishing a weight update session.",
                     exc_info=True,
                 )
+            finally:
+                self._end_vae_tile_weight_mutation()
 
     def abort_weight_update(self, update_id: str | None = None) -> bool:
         """Abort an active weight update session without committing staged tensors."""

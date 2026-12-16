@@ -557,3 +557,59 @@ def test_shutdown_aborts_open_tile_weight_session(image_vae, mocker):
     worker.shutdown()
     engine.abort_weight_update.assert_called_once()
     assert not runtime.mutation_open and not runtime.has_runners
+
+
+def test_prepare_drain_failure_keeps_both_registrations_for_retry(image_vae, mocker):
+    worker = _image_worker(image_vae, mocker)
+    drain = mocker.patch.object(worker, "_drain_vae_tile_outputs", side_effect=TimeoutError("busy"))
+    closed = mocker.spy(VaeTileRunner, "close")
+    with pytest.raises(RuntimeError, match="Cannot safely fall back") as error:
+        setup_hunyuan_vae_tile_runner(worker)
+    assert isinstance(error.value.__cause__, TimeoutError)
+    closed.assert_not_called()
+    runtime = _vae_tile_runtime_of(worker)
+    assert runtime.has_runners and runtime.gate.closed_reason is None
+    assert drain.call_count == 2
+    drain.side_effect = None
+    runtime.close()
+    assert closed.call_count == 2 and not runtime.has_runners
+
+
+def test_prepare_failure_attempts_both_releases_before_aborting(image_vae, mocker):
+    worker = _image_worker(image_vae, mocker)
+    decode = ControlledBackend()
+    encode = ControlledBackend()
+    mocker.patch("vllm_omni.diffusion.vae_tile_serving.create_vae_tile_backend", side_effect=[decode, encode])
+    mocker.patch.object(worker, "prepare_vae_tile_runners", side_effect=RuntimeError("prepare failed"))
+    release = mocker.patch.object(decode, "release", side_effect=RuntimeError("release failed"))
+    with pytest.raises(RuntimeError, match="Cannot safely fall back") as error:
+        setup_hunyuan_vae_tile_runner(worker)
+    assert str(error.value.__cause__) == "release failed"
+    assert encode.releases == ["close"]
+    runtime = _vae_tile_runtime_of(worker)
+    assert runtime.has_runners
+    release.side_effect = None
+    runtime.close()
+    assert release.call_count == 2 and encode.releases == ["close"]
+    assert not runtime.has_runners
+
+
+def test_encoder_receives_only_budget_left_after_decoder_capture(image_vae, mocker):
+    worker = _image_worker(image_vae, mocker)
+    worker.od_config.vae_tile_graph = True
+    runtime = _vae_tile_runtime_of(worker)
+    runtime.margin_bytes = 0
+    runtime.margin_ratio = 0.0
+    decode, encode = ControlledBackend(), ControlledBackend()
+    mocker.patch.object(decode, "enable_graph", True, create=True)
+    mocker.patch.object(decode, "capture_replicas", return_value={"capture_peak_bytes": 9999}, create=True)
+    mocker.patch("vllm_omni.diffusion.vae_tile_serving.create_vae_tile_backend", side_effect=[decode, encode])
+    mocker.patch("vllm_omni.diffusion.vae_tile_serving.derive_vae_tile_budget", return_value=(10000, 0))
+    report = setup_hunyuan_vae_tile_runner(worker)
+    assert report is not None
+    first = report["prepared"]["hunyuan-image3-rank0"]
+    assert first["predicted_peak_bytes"] < first["measured_peak_bytes"] == 9999
+    second = report["failed"]["hunyuan-image3-encode-rank0"]["report"]
+    assert second["limit_bytes"] == 1
+    assert image_vae.vae_tile_runner is not None
+    assert getattr(image_vae, "vae_tile_encode_runner", None) is None

@@ -237,3 +237,34 @@ def test_measured_capture_peak_must_leave_worker_headroom(monkeypatch):
     assert runner.last_prepare_capture == {}
     _assert_outputs(tasks, runner.run(tasks))
     assert runner.last_run["fallback_reason"] == "unprepared"
+
+
+def test_reserve_all_completed_outputs_before_selecting_streams():
+    tasks = _tiles(32)
+    output = tasks[0].tensor.nbytes
+    backend = ControlledBackend(max_streams=2, replica_cost=lambda _: SignatureCost(512, 512, output_bytes=output))
+    runner = _runner(backend)
+    limit = 32 * output + 512
+    with pytest.raises(VaeTileAdmissionError, match="N=1"):
+        _prepare(runner, [tasks], limit=limit - 1)
+    report = _prepare(runner, [tasks], limit=limit)
+    assert report.selected_n == 1 and report.predicted_peak_bytes == limit
+    _assert_outputs(tasks, runner.run(tasks))
+
+
+def test_replay_charges_transient_copies_and_retained_tiles(monkeypatch):
+    tasks = _tiles(32)
+    output = tasks[0].tensor.nbytes
+    cost = SignatureCost(512, 512, output_bytes=output, replay_staging_bytes=2 * output)
+    backend = ControlledBackend(max_streams=2, replica_cost=lambda _: cost)
+    monkeypatch.setattr(backend, "enable_graph", True, raising=False)
+    monkeypatch.setattr(
+        backend, "capture_replicas", lambda *args, **kwargs: {"capture_peak_bytes": 2048}, raising=False
+    )
+    runner = _runner(backend, capture_safe=True)
+    limit = 2048 + 32 * output + 2 * (2 * output)
+    with pytest.raises(VaeTileAdmissionError, match="Measured graph peak"):
+        _prepare(runner, [tasks], limit=limit - 1)
+    assert backend.releases[-1] == "prepare_failed"
+    report = _prepare(runner, [tasks], limit=limit)
+    assert report.selected_n == 2 and report.budget_charge_bytes == limit

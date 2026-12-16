@@ -224,16 +224,16 @@ def setup_hunyuan_vae_tile_runner(worker: Any) -> dict[str, Any] | None:
             registered.append(runner)
         report = worker.prepare_vae_tile_runners(limit_bytes=limit_bytes, peak_headroom_bytes=peak_headroom)
     except Exception as exc:
+        _retire_before_fallback(worker, registered)
         logger.warning("VAE tile preparation failed on %s, keeping native tiling: %s", device, exc)
-        for runner in registered:
-            _unregister(worker, runner)
         return {"failed": {r.decoder_identity: {"error": str(exc), "report": None} for r in runners}}
 
+    declined = [runner for runner in registered if runner.decoder_identity not in report["prepared"]]
+    _retire_before_fallback(worker, declined)
     for runner in runners:
         name = runner.decoder_identity
         if name not in report["prepared"]:
             logger.warning("VAE tile preparation declined %s: %s", name, report["failed"].get(name))
-            _unregister(worker, runner)
             continue
         if runner.contract.operation == "encode":
             vae.attach_vae_tile_encoder(runner)
@@ -243,7 +243,12 @@ def setup_hunyuan_vae_tile_runner(worker: Any) -> dict[str, Any] | None:
     return report
 
 
-def _unregister(worker: Any, runner: VaeTileRunner) -> None:
+def _retire_before_fallback(worker: Any, runners: list[VaeTileRunner]) -> None:
+    if not runners:
+        return
     from vllm_omni.diffusion.worker.diffusion_worker import _vae_tile_runtime_of
 
-    _vae_tile_runtime_of(worker).unregister(runner.decoder_identity)
+    try:
+        _vae_tile_runtime_of(worker).unregister_many({runner.decoder_identity for runner in runners})
+    except Exception as exc:
+        raise RuntimeError("Cannot safely fall back to native VAE tiling: runner cleanup failed") from exc

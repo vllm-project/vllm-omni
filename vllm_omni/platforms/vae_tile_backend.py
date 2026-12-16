@@ -111,8 +111,7 @@ class TorchVaeTileBackend:
         stream.wait_stream(caller)
         signatures: dict[Hashable, SignatureCost] = {}
         for sig, example in representatives.items():
-            first, additional = self._measure_signature(example, decode=decode, stream=stream)
-            signatures[sig] = SignatureCost(first, additional)
+            signatures[sig] = self._measure_signature(example, decode=decode, stream=stream)
         caller.wait_stream(stream)
         return VaeTileCostProfile(shared_bytes=0, signatures=signatures, max_streams=self.max_streams)
 
@@ -140,12 +139,12 @@ class TorchVaeTileBackend:
                 continue
             example = representatives[sig]
             slots: list[_GraphReplica] = []
+            self._graphs[sig] = slots
             for replica_index in range(count):
                 stream = self._streams[replica_index % len(self._streams)]
                 stream.wait_stream(caller)
                 slots.append(self._capture_one(decode, example, stream))
                 caller.wait_stream(stream)
-            self._graphs[sig] = slots
             captured[str(sig)] = len(slots)
         peak = max(
             self.api.max_memory_allocated(self.device) - baseline,
@@ -229,10 +228,10 @@ class TorchVaeTileBackend:
         *,
         decode: Callable[[torch.Tensor], torch.Tensor] | None,
         stream: Any,
-    ) -> tuple[int, int]:
+    ) -> SignatureCost:
         if decode is None:
             nbytes = example.untyped_storage().nbytes()
-            return nbytes, nbytes
+            return SignatureCost(nbytes, nbytes)
         with torch.inference_mode(), self.api.stream(stream):
             stream.synchronize()
             self.api.reset_peak_memory_stats(self.device)
@@ -244,8 +243,9 @@ class TorchVaeTileBackend:
             cost = self.api.max_memory_allocated(self.device) - baseline
             if self.enable_graph:
                 cost += packed.untyped_storage().nbytes()
-            del packed, decoded, owned
-        return cost, cost
+            return SignatureCost(
+                cost, cost, output_bytes=owned.nbytes, replay_staging_bytes=packed.nbytes + owned.nbytes
+            )
 
     def _capture_one(
         self,

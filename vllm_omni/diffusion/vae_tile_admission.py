@@ -7,7 +7,7 @@ preparation, from the fixed tile batch size K, the local work shape, the
 qualified model/backend cap and the runtime-assigned memory budget::
 
     N = largest n <= min(qualified_cap, local_work_cap) with M_bound(n) <= budget
-    M_bound(n) = shared + sum_s(replica_cost_s(n)) + peak_headroom
+    M_bound(n) = shared + retained_outputs + sum_s(replica_cost_s(n)) + peak_headroom
 
 This module is device independent: it only does arithmetic on cost records
 that a backend measured inside an authorized window. Nothing here allocates,
@@ -38,14 +38,21 @@ class SignatureCost:
     of the same signature cost ``additional_replica_bytes`` each. Allocator
     reserved and allocated bytes are not summed by the caller: the backend
     reports one conservative number per replica, including non-allocator
-    allocations.
+    allocations. The backend owns each transient packed output until retirement.
+    The caller retains unpacked tiles for the full request (output_bytes per unit).
+    Graph replay also stages a packed input and an output copy per active slot.
     """
 
     first_replica_bytes: int
     additional_replica_bytes: int
+    output_bytes: int = 0
+    replay_staging_bytes: int = 0
 
     def __post_init__(self) -> None:
-        if self.first_replica_bytes < 0 or self.additional_replica_bytes < 0:
+        if (
+            min(self.first_replica_bytes, self.additional_replica_bytes, self.output_bytes, self.replay_staging_bytes)
+            < 0
+        ):
             raise ValueError("replica costs must be non-negative")
 
     def bound(self, replicas: int, *, margin_ratio: float, margin_bytes: int) -> int:
@@ -99,6 +106,9 @@ class WorkShape:
     """
 
     units: Mapping[Hashable, int]
+
+    def retained_output_bytes(self, profile: VaeTileCostProfile) -> int:
+        return sum(count * profile.signatures[sig].output_bytes for sig, count in self.units.items() if count > 0)
 
     @property
     def local_work_cap(self) -> int:
@@ -161,8 +171,8 @@ def m_bound(
     margin_ratio: float,
     margin_bytes: int,
 ) -> int:
-    """Predicted peak ``shared + sum_s(replicas_s(n) * cost_s) + peak_headroom``."""
-    total = profile.shared_bytes + budget.peak_headroom_bytes
+    """Bound the active replicas and all completed outputs in the local request."""
+    total = profile.shared_bytes + budget.peak_headroom_bytes + work.retained_output_bytes(profile)
     for sig, replicas in replica_counts(work, n).items():
         cost = profile.signatures[sig]
         total += cost.bound(replicas, margin_ratio=margin_ratio, margin_bytes=margin_bytes)

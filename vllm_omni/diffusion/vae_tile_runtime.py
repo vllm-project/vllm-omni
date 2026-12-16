@@ -252,19 +252,20 @@ class VaeTileRuntime:
             self._entries[runner.decoder_identity] = _Entry(runner, examples)
 
     def unregister(self, decoder_identity: str) -> None:
-        self._retire(decoder_identity)
+        self.unregister_many({decoder_identity})
 
-    def _retire(self, decoder_identity: str | None) -> None:
+    def unregister_many(self, identities: set[str]) -> None:
+        self._retire(identities)
+
+    def _retire(self, identities: set[str] | None) -> None:
         with self._lock:
-            if not self._entries or (decoder_identity is not None and decoder_identity not in self._entries):
+            if not self._entries or (identities is not None and identities.isdisjoint(self._entries)):
                 return
 
         with self.gate.closed("vae_tile_retire", drain_hooks=self._drain_hooks):
             with self._lock:
                 entries = [
-                    (name, entry)
-                    for name, entry in self._entries.items()
-                    if decoder_identity is None or name == decoder_identity
+                    (name, entry) for name, entry in self._entries.items() if identities is None or name in identities
                 ]
             errors: list[Exception] = []
             for name, entry in entries:

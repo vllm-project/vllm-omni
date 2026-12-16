@@ -137,6 +137,7 @@ class EagerTileBackend:
         signatures = {}
         for sig, example in representatives.items():
             cost = 0
+            output_bytes = 0
             if self.device.type != "cpu" and decode is not None:
                 api = torch.get_device_module(self.device)
                 self.synchronize()
@@ -148,8 +149,9 @@ class EagerTileBackend:
                     owned = output.detach().clone()
                     self.synchronize()
                     cost = api.max_memory_allocated(self.device) - baseline
+                    output_bytes = owned.nbytes
                     del packed, output, owned
-            signatures[sig] = SignatureCost(cost, cost)
+            signatures[sig] = SignatureCost(cost, cost, output_bytes=output_bytes)
         return VaeTileCostProfile(shared_bytes=0, signatures=signatures, max_streams=1)
 
     def open(self, streams: int) -> None:
@@ -413,8 +415,15 @@ class VaeTileRunner:
                         report.replicas,
                         authorization=authorization,
                     )
+                    staging = sum(
+                        count * profile.signatures[sig].replay_staging_bytes for sig, count in report.replicas.items()
+                    )
                     observed_peak = (
-                        capture_report["capture_peak_bytes"] + profile.shared_bytes + budget.peak_headroom_bytes
+                        capture_report["capture_peak_bytes"]
+                        + profile.shared_bytes
+                        + budget.peak_headroom_bytes
+                        + work.retained_output_bytes(profile)
+                        + staging
                     )
                     if observed_peak > budget.limit_bytes:
                         raise VaeTileAdmissionError(
@@ -500,6 +509,7 @@ class VaeTileRunner:
                 in_flight.append((slot, handle, packed, unit.signature))
                 if getattr(handle, "replica", None) is not None:
                     stats["graph"] += 1
+                del packed, handle
                 per_signature[unit.signature] += 1
                 stats["max_in_flight"] = max(stats["max_in_flight"], len(in_flight))
                 if len(unit.tasks) == k:
