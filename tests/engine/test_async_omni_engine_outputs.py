@@ -11,6 +11,7 @@ import asyncio
 import concurrent.futures
 import queue
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -117,6 +118,36 @@ def test_try_get_output_raises_on_queue_shutdown():
         real_queue.close()
 
 
+def test_try_get_output_blocked_reader_wakes_on_queue_shutdown():
+    """A reader already blocked in ``try_get_output`` when the sink shuts down
+    raises the orchestrator-dead error right away instead of waiting out its
+    timeout."""
+    real_queue = janus.Queue()
+    engine = _make_real_engine(real_queue)
+    caught: list[BaseException] = []
+
+    def _read() -> None:
+        try:
+            engine.try_get_output(timeout=30.0)
+        except BaseException as exc:
+            caught.append(exc)
+
+    reader = threading.Thread(target=_read, daemon=True)
+    try:
+        reader.start()
+        time.sleep(0.2)  # let the reader block in sync_q.get()
+        started = time.perf_counter()
+        engine._output_sink.shutdown()
+        reader.join(timeout=5)
+        assert not reader.is_alive()
+        assert time.perf_counter() - started < 1.0
+        assert len(caught) == 1
+        assert isinstance(caught[0], RuntimeError)
+        assert "Orchestrator died unexpectedly" in str(caught[0])
+    finally:
+        real_queue.close()
+
+
 # --------------- bootstrap: death signaling on ANY thread exit ---------------
 
 
@@ -127,6 +158,7 @@ def _bootstrap_engine(exc: BaseException, mocker: MockerFixture) -> AsyncOmniEng
     engine.output_queue = janus.Queue()
     engine._output_sink = OutputQueueSink(engine.output_queue.sync_q)
     engine.rpc_output_queue = janus.Queue()
+    engine.tracer_provider = None
     engine._initialize_stages = mocker.MagicMock(side_effect=exc)
     return engine
 

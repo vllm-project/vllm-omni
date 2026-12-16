@@ -34,6 +34,10 @@ einops>=0.8.1
 prettytable>=3.8.0
 aenum==3.1.16
 pyzmq>=25.0.0
+# OutputQueueSink.shutdown() (vllm_omni/engine/async_engine_utils.py) signals
+# orchestrator exit through SyncQueue.shutdown(), which exists only from janus
+# 2.0. On 1.x the call would raise and engine death would be noticed only at
+# the reader's 1 s liveness timeout.
 janus>=2.0.0
 msgpack>=1.0.0
 # structs.replace must run SamplingParams.__post_init__ for sampling validation.
