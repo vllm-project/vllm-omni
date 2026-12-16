@@ -971,6 +971,7 @@ class MiniCPMO45SchedulerWindowPolicy:
             "previous": list(getattr(request, "_minicpmo45_window_previous_token_ids", ())),
             "start": start,
             "rows": rows,
+            "archive_lengths": list(getattr(request, "_duplex_archived_tool_lengths", ())),
             "tail": [*active_ids, *tail],
             "turn": turn,
             "close_on_next_input": parked and not ended,
@@ -1028,7 +1029,8 @@ class MiniCPMO45SchedulerWindowPolicy:
         close_before_text = window["close_on_next_input"] and opens_from_text and bool(units)
         close_on_next_input = window["close_on_next_input"] and not opens_from_text
         extra = carried + previous_len + int(close_before_text or close_on_next_input)
-        length = request.num_prompt_tokens + extra
+        archived_lengths = list(window.get("archive_lengths", ()))
+        length = request.num_prompt_tokens + extra + sum(archived_lengths)
         config = cfg["duplex_window_config"]
         # If the next prefill crosses the same window watermark as an ordinary
         # append, evict whole oldest units before admission.
@@ -1040,7 +1042,6 @@ class MiniCPMO45SchedulerWindowPolicy:
         max_units = int(config.get("context_max_units", len(units))) if mode == "context" else len(units)
         from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import retained_tool_lengths
 
-        archived_lengths: list[int] = []
         skipped = 0
         while mode != "off" and units and (length > cap or len(units) > max_units):
             unit = units.pop(0)

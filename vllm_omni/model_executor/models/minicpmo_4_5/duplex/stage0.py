@@ -167,6 +167,7 @@ class _MiniCPMO45CarriedWindow:
     #: Accepted physical prefix and suffix on either side of a context summary.
     header: _MiniCPMO45CarriedWindow | None = None
     sampling_history: list[int] = field(default_factory=list)
+    archived_tools: list[list[int]] = field(default_factory=list)
     #: Units whose embeds could not be packed; kept as they are.
     units: list[_MiniCPMO45WindowUnit] | None = None
     tool_ids: list[list[int]] = field(default_factory=list)
@@ -240,9 +241,9 @@ class _MiniCPMO45Stage0SessionState(MiniCPMO45TurnState):
     #: ended it), waiting for the scheduler's first window plan of this one.
     carried_window_units: list[_MiniCPMO45WindowUnit] = field(default_factory=list)
     # Only the latest two append versions can straddle an asynchronous cancel.
-    replay_inputs: dict[int, tuple[list[_MiniCPMO45WindowUnit], int, list[int], torch.Tensor, tuple[int, ...]]] = field(
-        default_factory=dict
-    )
+    replay_inputs: dict[
+        int, tuple[list[_MiniCPMO45WindowUnit], int, list[int], torch.Tensor, tuple[int, ...], list[list[int]]]
+    ] = field(default_factory=dict)
     opened_assistant_turn_segment: tuple[str, int] | None = None
     prepared_append_identity: tuple[int | None, int] | None = None
     prepared_inputs_embeds: torch.Tensor | None = None
@@ -413,7 +414,7 @@ class MiniCPMO45Stage0DuplexRuntime:
                         if record is None:
                             logger.error("No accepted MiniCPM-o prefill record for %s, seq=%s", request_id, seq)
                             continue
-                        closed, offset, ids, tensor, lengths = record
+                        closed, offset, ids, tensor, lengths, archived_tools = record
                         lo = start - offset
                         if lo < 0 or lo + rows > len(ids):
                             logger.error(
@@ -452,6 +453,7 @@ class MiniCPMO45Stage0DuplexRuntime:
                         logger.error("Missing accepted MiniCPM-o sampling history for %s seq=%s", request_id, seq)
                         continue
                     packed.sampling_history = history
+                    packed.archived_tools = archived_tools
                     packed.header = _MiniCPMO45CarriedWindow.pack(
                         [
                             _MiniCPMO45WindowUnit(state.context_prefix_embeds, state.context_prefix_token_ids),
@@ -1288,6 +1290,7 @@ class MiniCPMO45Stage0DuplexRuntime:
                 state.context_embeds = [*prefix.embeds, *suffix.embeds]
                 state.context_token_ids = [*prefix.token_ids, *suffix.token_ids]
             state.generated_tokens = list(record.sampling_history)
+            state.archived_tools = list(record.archived_tools)
             state.explicit_response_awaiting_content = False
             state.current_turn_ended = True
             state.pending_speech_context = False

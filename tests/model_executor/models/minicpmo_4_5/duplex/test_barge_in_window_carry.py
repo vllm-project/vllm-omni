@@ -1526,7 +1526,7 @@ def test_preempted_mixed_span_keeps_generated_rows_after_the_prompt(surplus):
         window_units=[_unit_of([12, 13])],
         pending_window_unit=_unit_of([14, 15]),
     )
-    state.replay_inputs = {2: ([], 0, [], torch.zeros(0, 4), ())}
+    state.replay_inputs = {2: ([], 0, [], torch.zeros(0, 4), (), [])}
     helper.take_staged_prefill = lambda *args: {
         "success": True,
         "inputs_embeds": torch.cat(_unit_of([14, 15]).embeds),
@@ -1592,7 +1592,7 @@ def test_keep_cut_then_evict_replays_only_complete_backend_frames(rows, expected
     source = _state()
     ids = [20, 21, 22, 23, 24]
     tensor = torch.cat(_unit_of(ids).embeds)
-    source.replay_inputs[2] = ([], 3, ids, tensor, (2, 2))
+    source.replay_inputs[2] = ([], 3, ids, tensor, (2, 2), [])
     cut = WindowCut(2, 3, rows, (), (LISTEN, UNIT_END))
     helper.apply_carry_ops([WindowOperation("keep", "s", "old", cut)], lambda _: source, lambda _: None)
     state = _state()
@@ -1649,8 +1649,30 @@ def test_admission_eviction_replays_complete_result_from_cut(mode):
     helper._replay_sources = {}
     source = _state(context_prefix_embeds=_unit(1, 3).embeds, context_prefix_token_ids=[1, 2, 3])
     ids = [7, 8, 9, 10, 21, 22]
-    source.replay_inputs[1] = ([], 3, ids, torch.cat(_unit_of(ids).embeds), (2,))
+    source.replay_inputs[1] = ([], 3, ids, torch.cat(_unit_of(ids).embeds), (2,), [])
     helper.apply_carry_ops(ops, lambda _: source, lambda _: None)
     state = _state(pending_window_unit=_unit(40, 6))
     _, rebuilt = helper._window_replacement_parts(state, plan)
     assert rebuilt == [1, 2, 3, 21, 22, *range(40, 46)]
+
+    _start(sched, new)
+    new.num_computed_tokens = new.num_prompt_tokens
+    policy.observe_progress(new)
+    policy.before_finish(sched.requests, [new.request_id], aborted=True)
+    third = _new_request(_stage0_id("archive", 2))
+    incoming = _first_input(third, mode)
+    incoming["runtime_config"]["duplex_window_config"].update(
+        context_max_units=0, basic_window_high_tokens=12, basic_window_low_tokens=11
+    )
+    policy.prepare_admission(third, 4096)
+    assert third.num_prompt_tokens == 11 and incoming["open_input_start"] == 5
+    assert third._duplex_archived_tool_lengths == [2]
+    ops = policy.on_schedule(
+        {third.request_id: third}, SimpleNamespace(finished_req_ids={new.request_id}, scheduled_new_reqs=[])
+    )
+    ids = rebuilt[5:]
+    state.replay_inputs[1] = ([], 5, ids, torch.cat(_unit_of(ids).embeds), (), list(state.archived_tools))
+    helper.apply_carry_ops(ops, lambda _: state, lambda _: None)
+    restored = _state(pending_window_unit=_unit(60, 6))
+    _, replay = helper._window_replacement_parts(restored, incoming["stage0_window"])
+    assert replay == [1, 2, 3, 21, 22, *range(60, 66)]
