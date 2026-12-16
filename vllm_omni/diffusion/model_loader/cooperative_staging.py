@@ -79,6 +79,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from itertools import chain
 from types import TracebackType
+from typing import Any, cast
 
 import torch
 from vllm.logger import init_logger
@@ -184,9 +185,9 @@ class _Bucket:
     pinned: torch.Tensor | None = None
     error: BaseException | None = None
     gpu: torch.Tensor | None = None
-    h2d_start: object | None = None
-    h2d_done: object | None = None
-    ready: object | None = None
+    h2d_start: torch.cuda.Event | None = None
+    h2d_done: torch.cuda.Event | None = None
+    ready: torch.cuda.Event | None = None
 
 
 class _BucketPlanner:
@@ -229,13 +230,17 @@ class _BucketPlanner:
         solo)."""
         out_dtype = _resolve_out_dtype(name, tensor.dtype, self._target_dtypes, self._default_dtype)
         nbytes = tensor.numel() * out_dtype.itemsize
-        closed = []
+        closed: list[_Bucket] = []
         if self._open and self._open_total + nbytes > self._cap:
-            closed.append(self._close())
+            bucket = self._close()
+            if bucket is not None:
+                closed.append(bucket)
         self._open.append((name, tensor, out_dtype, nbytes))
         self._open_total += -(-nbytes // _ALIGN) * _ALIGN
         if self._open_total >= self._cap:
-            closed.append(self._close())
+            bucket = self._close()
+            if bucket is not None:
+                closed.append(bucket)
         return closed
 
     def flush(self) -> _Bucket | None:
@@ -252,7 +257,7 @@ class _PinnedPool:
 
     def __init__(self, max_cached_bytes: int):
         self._max_cached_bytes = max(0, max_cached_bytes)
-        self._free: list[tuple[torch.Tensor, object | None]] = []
+        self._free: list[tuple[torch.Tensor, torch.cuda.Event | None]] = []
         self._lock = threading.Lock()
         self.cached_bytes = 0
         self.drops = 0
@@ -370,7 +375,7 @@ def prepare_cooperative_staging(
     wants_cooperation = 0 if (eligible and local_resident) else 1
     resident = False
     try:
-        ineligible, any_cold = comm.all_reduce_max([1 - eligible, wants_cooperation])
+        ineligible, any_cold = cast("_TorchDistComm", comm).all_reduce_max([1 - eligible, wants_cooperation])
         if ineligible != 0:
             comm = None
         elif any_cold == 0:
@@ -401,6 +406,7 @@ def _copy_bucket_to_device(bucket: _Bucket, stream) -> None:
     if stream is not None:
         bucket.h2d_start = torch.cuda.Event(enable_timing=True)
         bucket.h2d_start.record()
+    assert bucket.gpu is not None and bucket.pinned is not None
     bucket.gpu.copy_(bucket.pinned[: bucket.total], non_blocking=True)
     if stream is not None:
         bucket.h2d_done = torch.cuda.Event(enable_timing=True)
@@ -448,7 +454,7 @@ def cooperative_staging_weights_iterator(
         max_inflight_bytes = context.max_inflight_bytes
         window_buckets = context.window_buckets
     elif comm is not None:
-        staging_kwargs: dict[str, int] = {}
+        staging_kwargs: dict[str, Any] = {}
         if max_inflight_bytes is not None:
             staging_kwargs["max_inflight_bytes"] = max_inflight_bytes
         context = prepare_cooperative_staging(
@@ -491,7 +497,7 @@ def cooperative_staging_weights_iterator(
     deferred: list[_Bucket] = []
     stager = ThreadPoolExecutor(max_workers=_STAGE_WORKERS, thread_name_prefix="coop-staging")
     stats = {"own_bytes": 0, "source_s": 0.0, "stage_s": 0.0, "buckets": 0, "tensors": 0, "aborted": False}
-    h2d_events: list[tuple[object, object]] = []
+    h2d_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
     exhausted = False
     source_error: BaseException | None = None
 
@@ -714,6 +720,7 @@ def cooperative_staging_weights_iterator(
                         collective_error = exc
                         break
                     if xfer is not None:
+                        assert bucket.gpu is not None
                         bucket.gpu.record_stream(xfer)
                         bucket.ready = torch.cuda.Event()
                         bucket.ready.record()
@@ -731,6 +738,7 @@ def cooperative_staging_weights_iterator(
                 if bucket.ready is not None:
                     torch.cuda.current_stream().wait_event(bucket.ready)
                 gpu_buf = bucket.gpu
+                assert gpu_buf is not None
                 for e in bucket.entries:
                     stats["tensors"] += 1
                     yield e.name, gpu_buf[e.offset : e.offset + e.nbytes].view(e.out_dtype).view(e.src.shape)

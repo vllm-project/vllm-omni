@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 import threading
 import time
+from typing import Any
 
 import pytest
 import torch
@@ -206,7 +207,7 @@ def test_pool_recycling_and_fused_cast(monkeypatch):
     monkeypatch.setattr(pinned_staging, "_alloc_pinned", real_alloc)
     tiny = torch.randn(64, dtype=torch.float32)
     big = torch.randn(32768, dtype=torch.float32)
-    out = {}
+    out: dict[str, tuple] = {}
     for name, t in pinned_staging_weights_iterator(iter([("tiny", tiny), ("big", big)]), num_staging_threads=1):
         out[name] = (t.is_pinned(), t.data_ptr() == (tiny if name == "tiny" else big).data_ptr(), t.clone())
     assert out["tiny"][1] and not out["tiny"][0]
@@ -235,12 +236,12 @@ def test_pool_recycling_and_fused_cast(monkeypatch):
     assert out["ints"][0] is torch.int64
     assert out["quant.scale"][0] is torch.float8_e4m3fn
 
-    out = dict(
+    single = dict(
         pinned_staging_weights_iterator(
             iter([("unmapped", src.clone())]), num_staging_threads=1, target_dtypes={}, default_dtype=None
         )
     )
-    assert out["unmapped"].dtype is torch.float32
+    assert single["unmapped"].dtype is torch.float32
 
 
 @pytest.mark.cpu
@@ -397,7 +398,7 @@ def test_resident_verdict_skips_pinned_staging(monkeypatch):
     """
     from vllm_omni.diffusion.model_loader import diffusers_loader as dl
 
-    captured = {}
+    captured: dict[str, Any] = {}
     monkeypatch.setattr(
         dl,
         "cooperative_staging_weights_iterator",
@@ -441,7 +442,7 @@ def test_resident_verdict_skips_pinned_staging(monkeypatch):
     )
     src = dl.DiffusersPipelineLoader.ComponentSource(model_or_path="m", subfolder=None, revision=None)
 
-    voted = {}
+    voted: dict[str, Any] = {}
     resident_context = type("Context", (), {"comm": None, "resident": True})()
 
     def _prepare(eligible, **kwargs):
@@ -474,11 +475,12 @@ def test_rank_local_source_never_joins_the_collective(monkeypatch):
     from vllm_omni.diffusion.model_loader import diffusers_loader as dl
 
     calls = []
-    monkeypatch.setattr(
-        dl,
-        "prepare_cooperative_staging",
-        lambda eligible, **kw: calls.append(eligible) or type("Context", (), {"comm": None, "resident": False})(),
-    )
+
+    def _prepare(eligible, **kw):
+        calls.append(eligible)
+        return type("Context", (), {"comm": None, "resident": False})()
+
+    monkeypatch.setattr(dl, "prepare_cooperative_staging", _prepare)
     monkeypatch.setattr(
         dl,
         "cooperative_staging_weights_iterator",
@@ -519,12 +521,13 @@ def test_rank_local_source_never_joins_the_collective(monkeypatch):
     rank_local = dl.DiffusersPipelineLoader.ComponentSource(
         model_or_path="m", subfolder=None, revision=None, prefix="text_encoder.", tp_shared=False
     )
-    contexts = []
-    monkeypatch.setattr(
-        dl,
-        "cooperative_staging_weights_iterator",
-        lambda inner, **kw: contexts.append(kw.get("context")) or inner,
-    )
+    contexts: list[Any] = []
+
+    def _stage(inner, **kw):
+        contexts.append(kw.get("context"))
+        return inner
+
+    monkeypatch.setattr(dl, "cooperative_staging_weights_iterator", _stage)
     list(loader._get_weights_iterator(rank_local))
     assert calls == []
     assert len(contexts) == 1
@@ -588,12 +591,12 @@ def test_vote_happens_even_when_this_rank_would_not_stage(monkeypatch):
 
     loader = _bare_loader(dl, monkeypatch, use_safetensors=False, files=("x.pt",))
     seen = []
-    monkeypatch.setattr(
-        dl,
-        "prepare_cooperative_staging",
-        lambda eligible, **kw: seen.append(eligible)
-        or type("Context", (), {"comm": None, "resident": False, "pool": None})(),
-    )
+
+    def _prepare(eligible, **kw):
+        seen.append(eligible)
+        return type("Context", (), {"comm": None, "resident": False, "pool": None})()
+
+    monkeypatch.setattr(dl, "prepare_cooperative_staging", _prepare)
     monkeypatch.setattr(dl, "local_cooperative_context", lambda *a, **k: type("C", (), {"comm": None})())
     src = dl.DiffusersPipelineLoader.ComponentSource(model_or_path="m", subfolder=None, revision=None)
 
@@ -618,12 +621,13 @@ def test_rank_local_load_never_votes(monkeypatch):
         return None
 
     monkeypatch.setattr(dl, "prepare_cooperative_staging", _vote)
-    contexts = []
-    monkeypatch.setattr(
-        dl,
-        "cooperative_staging_weights_iterator",
-        lambda inner, **kw: contexts.append(kw.get("context")) or inner,
-    )
+    contexts: list[Any] = []
+
+    def _stage(inner, **kw):
+        contexts.append(kw.get("context"))
+        return inner
+
+    monkeypatch.setattr(dl, "cooperative_staging_weights_iterator", _stage)
     src = dl.DiffusersPipelineLoader.ComponentSource(model_or_path="m", subfolder=None, revision=None)
 
     loader._rank_local_weight_load = True
@@ -756,11 +760,13 @@ def test_agree_tp_shared_sources_fails_open(monkeypatch):
 
     loader = _probe(dl, monkeypatch, sources, [["transformer."]], run=False)
     calls = []
-    monkeypatch.setattr(
-        torch.distributed,
-        "all_gather_object",
-        lambda out, local, **k: (calls.append(1), out.__setitem__(0, local), out.__setitem__(1, ["transformer."])),
-    )
+
+    def _all_gather(out, local, **k):
+        calls.append(1)
+        out[0] = local
+        out[1] = ["transformer."]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", _all_gather)
     model = type("M", (), {"weights_sources": sources})()
     loader._agree_tp_shared_sources(model)
     loader._agree_tp_shared_sources(model)

@@ -132,7 +132,7 @@ def test_read_order_and_ram_budget(tmp_path, monkeypatch):
     import types as _types
 
     fake = _types.ModuleType("psutil")
-    fake.virtual_memory = lambda: _VirtualMemory(available=42 << 30)
+    setattr(fake, "virtual_memory", lambda: _VirtualMemory(available=42 << 30))
     monkeypatch.setitem(_sys.modules, "psutil", fake)
     assert prewarm._host_available_bytes() == 42 << 30
 
@@ -533,13 +533,18 @@ def test_pause_copy_parks_until_resume_without_advising(tmp_path, monkeypatch):
     the pages the residency gate samples."""
     advised = []
     forced = []
-    monkeypatch.setattr(prewarm, "_advise_range", lambda fd, offset, length: advised.append((offset, length)) or True)
+
+    def _advise(fd, offset, length):
+        advised.append((offset, length))
+        return True
+
+    def _force(handle, offset, length, buf, stop):
+        forced.append(length)
+        return length
+
+    monkeypatch.setattr(prewarm, "_advise_range", _advise)
     monkeypatch.setattr(prewarm, "_range_resident", lambda mapping, offset, length: False)
-    monkeypatch.setattr(
-        prewarm,
-        "_force_read_range",
-        lambda handle, offset, length, buf, stop: forced.append(length) or length,
-    )
+    monkeypatch.setattr(prewarm, "_force_read_range", _force)
     path = _make_model_dir(tmp_path, [("transformer", 3 << 20)]) / "transformer" / "model-00000.safetensors"
     handle = prewarm.WeightsPrewarmHandle(None, prewarm.threading.Event())
     handle.pause_copy()
@@ -595,13 +600,17 @@ def test_chunked_advise_skips_copy_when_resident(tmp_path, monkeypatch):
     advised = []
     forced = []
 
-    monkeypatch.setattr(prewarm, "_advise_range", lambda fd, offset, length: advised.append((offset, length)) or True)
+    def _advise(fd, offset, length):
+        advised.append((offset, length))
+        return True
+
+    def _force(handle, offset, length, buf, stop):
+        forced.append(length)
+        return length
+
+    monkeypatch.setattr(prewarm, "_advise_range", _advise)
     monkeypatch.setattr(prewarm, "_range_resident", lambda mapping, offset, length: True)
-    monkeypatch.setattr(
-        prewarm,
-        "_force_read_range",
-        lambda handle, offset, length, buf, stop: forced.append(length) or length,
-    )
+    monkeypatch.setattr(prewarm, "_force_read_range", _force)
     path = _make_model_dir(tmp_path, [("transformer", 3 << 20)]) / "transformer" / "model-00000.safetensors"
     done_bytes, done_files = prewarm._read_files([str(path)], prewarm._Budget(4 << 20))
     assert done_bytes == 3 << 20 and done_files == 1
@@ -665,7 +674,12 @@ def test_weights_prewarm_is_opt_in_by_default(monkeypatch, tmp_path):
     from vllm_omni.diffusion.model_loader import diffusers_loader as dl
 
     calls: list[tuple] = []
-    monkeypatch.setattr(dl, "start_weights_prewarm", lambda *a, **k: calls.append(a) or None)
+
+    def _start(*a, **k):
+        calls.append(a)
+        return None
+
+    monkeypatch.setattr(dl, "start_weights_prewarm", _start)
     model = torch.nn.Linear(2, 2)
     monkeypatch.setattr(dl.DiffusersPipelineLoader, "_load_model", lambda self, *a, **k: model)
 

@@ -274,12 +274,13 @@ def _resolve_local_dir(
     try:
         from vllm_omni.transformers_utils.repo_utils import hf_api
 
-        return hf_api().snapshot_download(
+        resolved = hf_api().snapshot_download(
             model,
             revision=revision,
             cache_dir=cache_dir,
             local_files_only=True,
         )
+        return resolved if isinstance(resolved, str) else None
     except (ImportError, OSError, ValueError):
         return None
 
@@ -484,7 +485,7 @@ def _skip_file(control: object | None, path: str) -> bool:
 def _read_files(
     files: list[str],
     budget: _Budget,
-    stop_event: object | None = None,
+    stop_event: _StopEvent | None = None,
 ) -> tuple[int, int]:
     """Populate file pages until the budget is spent, stop-all, or each file is yielded."""
     done_bytes = 0
@@ -503,7 +504,7 @@ def _read_one_file(
     path: str,
     budget: _Budget,
     buf: bytearray,
-    stop_event: object | None,
+    stop_event: _StopEvent | None,
     done_bytes: int,
     done_files: int,
 ) -> tuple[int, int]:
@@ -615,7 +616,7 @@ class _PrewarmWorker(Protocol):
     def is_alive(self) -> bool: ...
 
 
-def _run_weights_prewarm(files: list[str], cap: int, remaining: int, control: object) -> None:
+def _run_weights_prewarm(files: list[str], cap: int, remaining: int, control: _StopEvent | None) -> None:
     """Populate checkpoint pages from daemon threads."""
     try:
         t0 = time.perf_counter()
@@ -791,7 +792,7 @@ def _start_weights_prewarm(
                 cache_dir,
             )
             return None
-        files = []
+        files: list[str] = []
         for root, _, names in os.walk(model_dir):
             files.extend(os.path.join(root, n) for n in names if n.endswith(".safetensors"))
         files.sort(key=lambda p: read_order_key(os.path.relpath(p, model_dir)))
@@ -840,8 +841,8 @@ def _start_weights_prewarm(
 class WeightsPrewarmHandoff:
     """Worker token for a parent-owned prewarm window."""
 
-    _commands: object | None = None
-    _acks: object | None = None
+    _commands: mp.Queue[tuple[str, str | None]] | None = None
+    _acks: mp.Queue[bool] | None = None
 
     def wait(self) -> None:
         """Workers may enter model init without stopping parent readers."""

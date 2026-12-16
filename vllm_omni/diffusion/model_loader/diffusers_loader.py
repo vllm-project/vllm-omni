@@ -62,6 +62,7 @@ from vllm_omni.diffusion.model_loader.host_weight_plan import (
     has_online_quantization,
 )
 from vllm_omni.diffusion.model_loader.prewarm import (
+    WeightsPrewarmHandle,
     checkpoint_fully_resident,
     parent_prewarm_is_active,
     pause_parent_prewarm_copy,
@@ -918,7 +919,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             logger.warning(
                 "Cooperative staging: TP ranks disagree on their weight sources and the "
                 "lists contain duplicate prefixes %s; loading every component per rank.",
-                " vs ".join(str(list(item)) for item in gathered),
+                " vs ".join(str(list(item or ())) for item in gathered),
             )
             self._tp_shared_prefixes = set()
             return
@@ -1119,7 +1120,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             load_format = "default"
         model_ref = getattr(self.od_config, "model", None)
         prewarm_enabled = bool(getattr(self.od_config, "enable_weights_prewarm", False))
-        self._weights_prewarm_handle = (
+        self._weights_prewarm_handle: WeightsPrewarmHandle | None = (
             start_weights_prewarm(
                 str(model_ref),
                 revision=getattr(self.od_config, "revision", None),

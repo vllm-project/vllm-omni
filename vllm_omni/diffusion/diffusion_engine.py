@@ -1455,7 +1455,7 @@ class DiffusionEngine:
         out = self._finish_request_stream(chunk_state, finished)
         if out is None:
             return
-        self._put_stream_output(stream, out)
+        self._put_stream_output(stream, finished)
 
     def _emit_outputs(
         self,

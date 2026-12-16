@@ -3,6 +3,7 @@
 import inspect
 import threading
 import time
+from typing import Any
 
 import pytest
 import torch
@@ -64,8 +65,8 @@ def _run_ranks(
     raised, and returns each rank's collected (name, dtype, device, value).
     ``per_rank`` optionally supplies each rank's kwargs instead."""
     group = _FakeGroup(world_size)
-    results = [None] * world_size
-    errors = [None] * world_size
+    results: list[object] = [None] * world_size
+    errors: list[object] = [None] * world_size
 
     def _rank_main(rank):
         try:
@@ -127,7 +128,7 @@ def test_iterator_with_a_group_keeps_the_cooperative_budget(monkeypatch):
     default_budget = inspect.signature(prepare).parameters["max_inflight_bytes"].default
     assert default_budget == 4 << 30
 
-    seen: dict[str, object] = {}
+    seen: dict[str, Any] = {}
 
     def _prepare(local_eligible, comm=None, **kwargs):
         seen["kwargs"] = kwargs
@@ -490,7 +491,7 @@ def test_staged_bucket_keeps_its_first_future(monkeypatch):
     seen: list[tuple[str, object]] = []
     real_alloc = cooperative_staging._BucketPlanner
 
-    class _RecordingPlanner(real_alloc):
+    class _RecordingPlanner(real_alloc):  # type: ignore[misc, valid-type]
         def add(self, name, tensor):
             buckets = super().add(name, tensor)
             for bucket in buckets:
@@ -526,7 +527,7 @@ def test_preflight_votes_residency_and_eligibility_in_one_collective(monkeypatch
     ]
     for per_rank, want_comm, want_resident in cases:
         group = _FakeGroup(len(per_rank))
-        out = [None] * len(per_rank)
+        out: list[Any] = [None] * len(per_rank)
 
         def _go(rank, spec):
             monkeypatch.setattr(cooperative_staging, "_tp_comm", lambda: _FakeComm(group, rank))
