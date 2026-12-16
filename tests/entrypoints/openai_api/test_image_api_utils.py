@@ -5,8 +5,10 @@
 
 import base64
 import io
+import math
 import multiprocessing
 import threading
+import zlib
 
 import pytest
 from PIL import Image
@@ -129,3 +131,75 @@ def test_uncompressed_png_encodes_in_a_forked_child():
     assert exitcode == 0
     assert image_api_utils._png_pool() is pool
     _encode_uncompressed_png()
+
+
+@pytest.mark.parametrize(
+    ("first", "second_len"),
+    [
+        (b"", 0),
+        (b"", 1),
+        (b"abc", 0),
+        (b"abc", 1),
+        (b"hello world", 65520),
+        (b"hello world", 65521),
+        (b"hello world", 65522),
+        (b"prefix-data", 100_000),
+        pytest.param(bytes([255] * 256 + [240]), 65521, id="s1_wrap_zero-65521"),
+        (b"multi-mib-prefix", 2 * 1024 * 1024 + 13),
+    ],
+)
+def test_adler32_combine_matches_zlib(first, second_len):
+    import numpy as np
+
+    from vllm_omni.entrypoints.openai.image_api_utils import _adler32_combine
+
+    second = np.random.default_rng(second_len).bytes(second_len)
+    combined = _adler32_combine(zlib.adler32(first), zlib.adler32(second), len(second))
+    assert combined == zlib.adler32(first + second)
+
+
+def test_adler32_combine_chains_multiple_chunks():
+    import numpy as np
+
+    from vllm_omni.entrypoints.openai.image_api_utils import _adler32_combine
+
+    rng = np.random.default_rng(42)
+    parts = [rng.bytes(length) for length in (17, 65521, 65535, 131072, 1, 500_003)]
+    running = zlib.adler32(parts[0])
+    for part in parts[1:]:
+        running = _adler32_combine(running, zlib.adler32(part), len(part))
+    assert running == zlib.adler32(b"".join(parts))
+
+
+@pytest.mark.parametrize(
+    ("mode", "shape"),
+    [
+        ("RGB", (1024, 1024, 3)),
+        ("RGBA", (1024, 1024, 4)),
+        ("RGB", (2048, 2048, 3)),
+        ("RGBA", (2048, 2048, 4)),
+        ("RGB", (4096, 4096, 3)),
+        ("RGBA", (4096, 4096, 4)),
+        ("RGB", (1027, 2049, 3)),
+        ("RGB", (1537, 2049, 3)),
+        ("RGBA", (1027, 2049, 4)),
+        ("RGBA", (6, 4096, 4)),
+        ("L", (2, 65534)),
+        ("RGBA", (2, 16384, 4)),
+    ],
+)
+def test_uncompressed_png_large_odd_and_fallback_shapes(mode, shape):
+    import numpy as np
+
+    from vllm_omni.entrypoints.openai.image_api_utils import encode_png_uncompressed
+
+    raw_bytes = np.random.default_rng(7).bytes(math.prod(shape))
+    array = np.frombuffer(raw_bytes, dtype=np.uint8).reshape(shape)
+    image = Image.fromarray(array, mode=mode)
+    data = bytes(encode_png_uncompressed(image))
+    with Image.open(io.BytesIO(data)) as png:
+        png.verify()
+    decoded = Image.open(io.BytesIO(data))
+    decoded.load()
+    assert decoded.mode == mode and decoded.size == image.size
+    assert np.array_equal(np.asarray(decoded), array)
