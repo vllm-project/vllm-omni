@@ -1622,7 +1622,7 @@ class Attention(nn.Module):
             attn_metadata.extra.get("minimax_h3_reference_kv_post_parallel") if attn_metadata is not None else None
         )
         ref_output_order = None
-        if post_parallel_ref is not None:
+        if attn_metadata is not None and post_parallel_ref is not None:
             if not isinstance(post_parallel_ref, tuple) or len(post_parallel_ref) != 3:
                 raise TypeError("minimax_h3_reference_kv_post_parallel must be a (state, layer_index, compact) tuple")
             if self.use_ring:

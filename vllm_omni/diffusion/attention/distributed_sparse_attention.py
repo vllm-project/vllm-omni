@@ -262,10 +262,12 @@ def try_distributed_sparse_attention(
         effective_metadata = attention._with_kv_cache_dtype(metadata)
         row_orders = None
         if pre_rearranged:
-            row_orders = state.attention_row_orders(metadata.video_layout.rf_permutation, compact)
+            layout = metadata.video_layout
+            assert layout is not None and effective_metadata is not None
+            row_orders = state.attention_row_orders(layout.rf_permutation, compact)
             effective_metadata = replace(
                 effective_metadata,
-                video_layout=replace(metadata.video_layout, pre_rearranged=False, rf_permutation=()),
+                video_layout=replace(layout, pre_rearranged=False, rf_permutation=()),
             )
 
         def packet_attention(packet, packets, q, k, v):
