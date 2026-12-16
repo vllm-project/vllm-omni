@@ -18,7 +18,7 @@ platforms:
           generation_min_batch_size: 1
           ar_max_prefill_rows_per_step: 1
           ar_prioritize_streaming_turns: true
-          ar_decode_burst: 5
+          ar_decode_burst: 2
         hf_overrides:
           vision_cuda_graph: true
           duplex_bf16_vision_input: true

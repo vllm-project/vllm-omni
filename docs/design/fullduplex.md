@@ -1942,7 +1942,7 @@ three stages to eight sessions. It keeps the 8 GiB Thinker KV pool,
 uses the same BF16 camera input and reference attention as the
 64-session deployment and admits one media append per step. The
 192-token step budget covers a typical first append with the voice
-prefix. During a reply up to five decode steps can run before admitting
+prefix. During a reply up to two decode steps can run before admitting
 more media, subject to the queued speech rule below. Talker and the
 single Code2Wav replica can start without waiting to fill a batch.
 These settings favor small batches and may increase queueing for

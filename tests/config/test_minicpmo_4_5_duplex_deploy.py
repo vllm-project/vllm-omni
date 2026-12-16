@@ -169,7 +169,7 @@ def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, over
         assert thinker["kv_cache_memory_bytes"] == 8 * 1024**3
         assert thinker["max_num_batched_tokens"] == thinker["compilation_config"].max_prefill_cudagraph_capture_tokens
         assert thinker["additional_config"]["ar_max_prefill_rows_per_step"] == 1
-        assert thinker["additional_config"]["ar_decode_burst"] == 5
+        assert thinker["additional_config"]["ar_decode_burst"] == 2
         assert "_attn_implementation" not in thinker["hf_overrides"].get("vision_config", {})
         assert thinker["hf_overrides"]["duplex_audio_encoder_cuda_graph_batch_sizes"] == [1]
         assert thinker["hf_overrides"]["duplex_cache_silent_start"] is True
