@@ -735,9 +735,9 @@ class OmniServeCommand(CLISubcommand):
         )
         omni_config_group.add_argument(
             "--lora-application",
-            choices=["runtime", "merged"],
+            choices=["runtime", "merged", "startup-merge"],
             default=None,
-            help="Apply diffusion LoRA per request, or merge one global policy into dense weights.",
+            help=("Apply runtime LoRA, a merged policy, or fixed startup fusion before quantization."),
         )
         omni_config_group.add_argument(
             "--lora-scale",
@@ -1186,6 +1186,14 @@ class OmniServeCommand(CLISubcommand):
             type=int,
             default=4,
             help="Number of threads for parallel weight loading (default: 4).",
+        )
+
+        omni_config_group.add_argument(
+            "--weight-backend",
+            "--weight_backend",
+            choices=["legacy"],
+            default=None,
+            help="Diffusion weight implementation (default: legacy).",
         )
 
         # diffusion model offload parameters
