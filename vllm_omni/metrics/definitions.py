@@ -35,9 +35,15 @@ logger = logging.getLogger(__name__)
 # - HTTP speech backends: client-side delivery arrival (includes the
 #   initial-burst reserve hold from #10194).
 # - WebSocket duplex backends (duplex eval / omniinteract): the server's
-#   model-turn -> first-audio measurement when the server reports
-#   ttfp_ms (engine_session computes it server-monotonic; the client
-#   prefers it over its own receive delta), else the client receive delta.
+#   accepted-native-append -> first-audio measurement when the server
+#   reports ttfp_ms (engine_session stamps the origin server-monotonic;
+#   pending turns keep the latest append before first output, so
+#   overlapping user speech can shorten it; the client prefers the
+#   server number over its own receive delta), else the client receive
+#   delta.
+# - Realtime seed-TTS WS bench (run_realtime_seed_tts): the client
+#   receive delta measured from the end of reference speech; no server
+#   ttfp preference.
 # The generation-side stage metric is reported separately as AUDIO_TTFPS
 # ("Serving Time to First Packet").
 AUDIO_TTFP = "audio_ttfp"
