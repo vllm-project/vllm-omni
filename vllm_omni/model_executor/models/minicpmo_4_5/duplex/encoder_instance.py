@@ -194,16 +194,19 @@ def _publish(connector, output, ipc_buffer=None):
         torch.cat(tensors, out=packed)
         torch.accelerator.current_stream(ipc_buffer.device).synchronize()
         return {"dtype": str(first.dtype).removeprefix("torch."), "shape": shape}, layout, rows
+    packed = torch.cat(tensors).contiguous()
+    if connector is None:
+        return packed, layout, rows
     key = uuid4().hex
     try:
-        connector.save_caches({key: torch.cat(tensors).contiguous()}, key)
+        connector.save_caches({key: packed}, key)
     except BaseException:
         shutil.rmtree(Path(connector._storage_path) / key, ignore_errors=True)
         raise
     return key, layout, rows
 
 
-def _consume(connector, directory, descriptor, ipc_buffer=None):
+def _consume(connector, directory, descriptor, ipc_buffer=None, *, device=None):
     location, layout, rows = descriptor
     layout = treespec_loads(layout)
     if location is None:
@@ -214,6 +217,8 @@ def _consume(connector, directory, descriptor, ipc_buffer=None):
         count = prod(shape)
         packed = ipc_buffer.view(dtype)[:count].view(shape).clone()
         torch.accelerator.current_stream(ipc_buffer.device).synchronize()
+    elif isinstance(location, torch.Tensor):
+        packed = location.to(device)
     else:
         packed = _load_ec_batch(connector, directory, location, rows)
     pieces = iter(packed.split([r for r in rows if r is not None]))
@@ -350,7 +355,7 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
                     operation, payload = "vision_ipc", descriptor
                     logger.info_once("MiniCPM-o encoder sending vision patches via CUDA IPC")
             result = self._exchange((operation, payload))
-            return _consume(self._consumer, self._directory, result, self._ipc_buffer)
+            return _consume(self._consumer, self._directory, result, self._ipc_buffer, device=self.device)
 
     def build_audio_cuda_graph(self):
         return self._audio_graph
@@ -520,7 +525,7 @@ def _serve_loop(channel, runtime, connector, device):
                     operation, payload = "vision", _mapped_vision_inputs(payload, ipc_buffer)
                 try:
                     output = runtime.dispatch(operation, payload)
-                    result = _publish(connector, output, ipc_buffer)
+                    result = _publish(None if operation == "multimodal" else connector, output, ipc_buffer)
                 except (KeyError, ValueError, OSError, SafetensorError, torch.OutOfMemoryError):
                     if uses_input_slot:
                         torch.accelerator.current_stream(ipc_buffer.device).synchronize()

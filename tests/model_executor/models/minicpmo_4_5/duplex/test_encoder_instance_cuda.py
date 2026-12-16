@@ -33,6 +33,7 @@ def _produce(channel):
             rows = first + second
             _send(channel, _publish(None, ([rows, rows[:0]], None), buffer))
             assert _receive(channel) == b"consumed"
+            _send(channel, _publish(None, (rows,), buffer[:1]))
 
 
 def test_ipc_encoder_outputs_survive_buffer_reuse_and_child_exit():
@@ -61,6 +62,8 @@ def test_ipc_encoder_outputs_survive_buffer_reuse_and_child_exit():
                 assert missing is None and frames[1].shape == (0, 7)
                 outputs.append(frames[0])
                 _send(consumer, b"consumed")
+                (chat,) = _consume(None, None, _receive(consumer), buffer, device=device)
+                torch.testing.assert_close(chat, frames[0], atol=0, rtol=0)
             child.join(30)
             assert child.exitcode == 0
         finally:
