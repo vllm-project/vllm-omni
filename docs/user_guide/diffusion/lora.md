@@ -25,6 +25,15 @@ to turn a stage YAML opt-in back off. Dense-only adapters need neither flag. On 
 `--lora-path` is still required, and without it the experts stay on the native
 XPU backend instead of moving to EMULATION.
 
+**Why a separate flag?** On AR/LLM stages, vLLM's `--enable-lora` enables
+runtime LoRA for the whole stage. On diffusion stages, the PEFT backend
+wraps dense layers when an adapter is loaded, so existing dense-only requests
+work without a startup flag. Routed experts need LoRA support before model
+loading because it affects kernel selection and token buffer allocation.
+Reusing `--enable-lora` would either disable dense adapters by default or
+give the same flag a different meaning on diffusion stages. The
+`--enable-moe-lora` flag controls only routed experts.
+
 !!! note "Migration"
     Before this change, a MoE stage on the PEFT backend installed `lora_config`
     by default, so request-time expert adapters worked with no flag. That
