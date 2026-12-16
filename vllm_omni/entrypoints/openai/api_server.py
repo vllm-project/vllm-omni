@@ -15,6 +15,7 @@ import os
 
 # Image generation API imports
 import random
+import secrets
 import signal
 import socket
 import time
@@ -135,7 +136,7 @@ from vllm_omni.entrypoints.openai.errors import (
 )
 from vllm_omni.entrypoints.openai.image_api_utils import (
     SUPPORTED_LAYERED_RESOLUTIONS,
-    encode_image_base64_with_compression,
+    encode_image_base64_bytes_with_compression,
     encode_image_with_compression,
     parse_size,
     validate_layered_layers,
@@ -2380,20 +2381,126 @@ def _build_image_response_metrics(
     return metrics
 
 
-def _image_json_response(response: Any) -> Any:
-    """Serialize an image response with orjson.
+_IMAGE_JSON_CHUNK_BYTES = 4 * 1024 * 1024
 
-    Image responses carry multi-megabyte base64 strings, which the default
-    FastAPI JSON path (``json.dumps``) serializes several times slower. The
-    JSON document is the same; streaming responses pass through unchanged.
+
+class _FramedImageJsonResponse(Response):
+    """Stream a framed JSON body so large base64 images avoid monolithic copies."""
+
+    def __init__(self, parts: list[bytes | memoryview], *, chunk_bytes: int = _IMAGE_JSON_CHUNK_BYTES) -> None:
+        super().__init__(media_type="application/json")
+        self.headers["content-length"] = str(sum(len(part) for part in parts))
+        self.parts = parts
+        self._chunk_bytes = chunk_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": self.status_code,
+                    "headers": self.raw_headers,
+                }
+            )
+            if scope.get("method") == "HEAD":
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+                return
+            for idx, part in enumerate(self.parts):
+                more_parts = idx + 1 < len(self.parts)
+                if isinstance(part, memoryview) and self._chunk_bytes > 0 and len(part) > self._chunk_bytes:
+                    for start in range(0, len(part), self._chunk_bytes):
+                        end = start + self._chunk_bytes
+                        await send(
+                            {
+                                "type": "http.response.body",
+                                "body": part[start:end].tobytes(),
+                                "more_body": more_parts or end < len(part),
+                            }
+                        )
+                else:
+                    await send(
+                        {
+                            "type": "http.response.body",
+                            "body": part.tobytes() if isinstance(part, memoryview) else part,
+                            "more_body": more_parts,
+                        }
+                    )
+        finally:
+            self.parts.clear()
+        if self.background is not None:
+            await self.background()
+
+
+def _image_json_response(
+    response: Any,
+    *,
+    b64_payloads: dict[str, bytes] | None = None,
+    chunk_bytes: int = _IMAGE_JSON_CHUNK_BYTES,
+) -> Any:
+    """Serialize an image response with orjson, streaming pre-encoded base64 payloads.
+
+    Image responses carry multi-megabyte base64 strings (e.g. ~67 MiB for a 4K
+    uncompressed PNG). Framing pre-encoded ASCII base64 bytes around the small
+    orjson-serialized metadata envelope avoids decoding to ``str``, scanning the
+    payload for JSON escaping, allocating a second full-body JSON buffer, and
+    handing one monolithic multi-megabyte chunk to the ASGI transport. The
+    emitted JSON bytes are identical to ``orjson.dumps(response.model_dump(mode="json"))``.
     """
     if not isinstance(response, ImageGenerationResponse):
         return response
     try:
         import orjson
     except ImportError:
+        if b64_payloads:
+            for item in response.data:
+                if item.b64_json is not None and item.b64_json in b64_payloads:
+                    item.b64_json = b64_payloads[item.b64_json].decode("ascii")
         return response
+
+    if b64_payloads:
+        meta = orjson.dumps(response.model_dump(mode="json"))
+        parts: list[bytes | memoryview] = []
+        pos = 0
+        framed = True
+        for item in response.data:
+            key = item.b64_json
+            if key is None or key not in b64_payloads:
+                continue
+            marker = b'"' + key.encode("ascii") + b'"'
+            start = meta.find(marker, pos)
+            if start < 0 or meta.count(marker) != 1:
+                framed = False
+                break
+            parts.append(meta[pos : start + 1])
+            parts.append(memoryview(b64_payloads[key]))
+            pos = start + len(marker) - 1
+        if framed:
+            parts.append(meta[pos:])
+            return _FramedImageJsonResponse(parts, chunk_bytes=chunk_bytes)
+        for item in response.data:
+            if item.b64_json is not None and item.b64_json in b64_payloads:
+                item.b64_json = b64_payloads[item.b64_json].decode("ascii")
+
     return Response(content=orjson.dumps(response.model_dump(mode="json")), media_type="application/json")
+
+
+def _encode_image_data_payloads(
+    images: list[Image.Image],
+    *,
+    output_format: str,
+    output_compression: int,
+) -> tuple[list[ImageData], dict[str, bytes]]:
+    """Encode images to ASCII base64 bytes and return placeholder ImageData entries."""
+    nonce = secrets.token_hex(8)
+    image_data: list[ImageData] = []
+    b64_payloads: dict[str, bytes] = {}
+    for idx, image in enumerate(images):
+        marker = f"__vllm_omni_b64_{idx}_{nonce}__"
+        b64_payloads[marker] = encode_image_base64_bytes_with_compression(
+            image, format=output_format, output_compression=output_compression
+        )
+        image_data.append(ImageData(b64_json=marker, revised_prompt=None))
+    return image_data, b64_payloads
 
 
 def _build_image_generation_response(
@@ -2403,7 +2510,7 @@ def _build_image_generation_response(
     stage_durations: Any,
     peak_memory_mb: Any,
     response_metrics: Any = None,
-) -> ImageGenerationResponse | StreamingResponse:
+) -> Response | StreamingResponse | ImageGenerationResponse:
     """Encode generated images and apply the requested response format."""
     output_format = _choose_output_format(request.output_format or "png", None)
     if request.response_format == ResponseFormat.FILE:
@@ -2417,15 +2524,11 @@ def _build_image_generation_response(
             output_format,
         )
 
-    image_data = [
-        ImageData(
-            b64_json=encode_image_base64_with_compression(
-                image, format=output_format, output_compression=request.output_compression
-            ),
-            revised_prompt=None,
-        )
-        for image in images
-    ]
+    image_data, b64_payloads = _encode_image_data_payloads(
+        images,
+        output_format=output_format,
+        output_compression=request.output_compression,
+    )
     response_kwargs: dict[str, Any] = {
         "created": int(time.time()),
         "data": image_data,
@@ -2439,7 +2542,7 @@ def _build_image_generation_response(
     size = _generated_size_str(images, request.size)
     if size is not None:
         response_kwargs["size"] = size
-    return ImageGenerationResponse(**response_kwargs)
+    return _image_json_response(ImageGenerationResponse(**response_kwargs), b64_payloads=b64_payloads)
 
 
 @router.post(
@@ -3014,16 +3117,12 @@ async def edit_images(
             images = []
         logger.debug(f"Successfully generated {len(images)} image(s)")
 
-        # Encode images to base64
-        image_data = [
-            ImageData(
-                b64_json=encode_image_base64_with_compression(
-                    img, format=output_format, output_compression=output_compression
-                ),
-                revised_prompt=None,
-            )
-            for img in images
-        ]
+        # Encode images to base64 bytes for zero-copy framed JSON streaming
+        image_data, b64_payloads = _encode_image_data_payloads(
+            images,
+            output_format=output_format,
+            output_compression=output_compression,
+        )
 
         return _image_json_response(
             ImageGenerationResponse(
@@ -3037,7 +3136,8 @@ async def edit_images(
                     stage_durations=stage_durations,
                     peak_memory_mb=peak_memory_mb,
                 ),
-            )
+            ),
+            b64_payloads=b64_payloads,
         )
 
     except (EngineGenerateError, EngineDeadError) as exc:
