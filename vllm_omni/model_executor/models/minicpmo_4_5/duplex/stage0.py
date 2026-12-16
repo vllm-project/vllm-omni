@@ -210,7 +210,10 @@ class _MiniCPMO45CarriedWindow:
 
     def unpack(self) -> list[_MiniCPMO45WindowUnit]:
         if self.units is not None or self.embeds is None:
-            return [_MiniCPMO45WindowUnit(unit.embeds, unit.token_ids) for unit in self.units or ()]
+            return [
+                _MiniCPMO45WindowUnit(unit.embeds, unit.token_ids, tool_frames=list(unit.tool_frames))
+                for unit in self.units or ()
+            ]
         parts = iter(self.embeds.to(self.device, non_blocking=True).split(self.rows))
         return [
             _MiniCPMO45WindowUnit(embeds=[next(parts) for _ in range(size)], token_ids=ids, tool_frames=tools)

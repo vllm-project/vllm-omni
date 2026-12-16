@@ -2052,7 +2052,8 @@ def test_keep_cut_then_evict_replays_only_complete_backend_frames(rows, expected
 
 
 @pytest.mark.parametrize("mode", ["basic", "context"])
-def test_admission_eviction_replays_complete_result_from_cut(mode):
+@pytest.mark.parametrize("unpacked", [False, True])
+def test_admission_eviction_replays_complete_result_from_cut(mode, unpacked):
     sched = _scheduler()
     policy = sched._window_policy
     old = _new_request(_stage0_id("archive", 0))
@@ -2082,8 +2083,10 @@ def test_admission_eviction_replays_complete_result_from_cut(mode):
     helper._replay_sources = {}
     source = _state(context_prefix_embeds=_unit(1, 3).embeds, context_prefix_token_ids=[1, 2, 3])
     ids = [7, 8, 9, 10, 21, 22]
-    source.replay_inputs[1] = ([], 3, ids, torch.cat(_unit_of(ids).embeds), (2,), [])
+    tensor = torch.cat(_unit_of(ids).embeds)
+    source.replay_inputs[1] = ([], 3, ids, tensor.double() if unpacked else tensor, (2,), [])
     helper.apply_carry_ops(ops, lambda _: source, lambda _: None)
+    assert (helper._replay_windows[old.request_id].units is not None) == unpacked
     state = _state(pending_window_unit=_unit(40, 6))
     _, rebuilt = helper._window_replacement_parts(state, plan)
     assert rebuilt == [1, 2, 3, 21, 22, *range(40, 46)]
