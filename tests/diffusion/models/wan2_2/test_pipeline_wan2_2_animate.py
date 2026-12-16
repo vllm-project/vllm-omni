@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from types import SimpleNamespace
 
+import numpy as np
 import PIL.Image
 import pytest
 import torch
@@ -269,3 +270,53 @@ def test_pipeline_load_weights_delegates_to_transformer() -> None:
 
     with pytest.raises(ValueError, match="Shape mismatch"):
         pipe.load_weights([("transformer.patch_embedding.weight", torch.ones(1))])
+
+
+def test_pipeline_accepts_tensor_and_ndarray_multimodal_inputs() -> None:
+    torch.manual_seed(0)
+    pipe = _make_fake_pipeline()
+
+    req_tensor = OmniDiffusionRequest(
+        request_id="req-tensor-mm",
+        prompt={
+            "prompt": "dancing",
+            "multi_modal_data": {
+                "image": torch.zeros(3, 32, 32, dtype=torch.float32),
+                "video": torch.zeros(1, 3, 5, 32, 32, dtype=torch.float32),
+            },
+        },
+        sampling_params=OmniDiffusionSamplingParams(
+            height=32,
+            width=32,
+            num_frames=5,
+            num_inference_steps=1,
+            guidance_scale=1.0,
+            seed=42,
+            extra_args={"flow_shift": None},
+        ),
+    )
+    out_tensor = pipe.forward(req_tensor)
+    assert isinstance(out_tensor, DiffusionOutput)
+    assert out_tensor.output.shape == (1, 3, 5, 32, 32)
+
+    req_ndarray = OmniDiffusionRequest(
+        request_id="req-ndarray-mm",
+        prompt={
+            "prompt": "dancing",
+            "multi_modal_data": {
+                "image": np.zeros((32, 32, 3), dtype=np.uint8),
+                "video": np.zeros((5, 32, 32, 3), dtype=np.uint8),
+            },
+        },
+        sampling_params=OmniDiffusionSamplingParams(
+            height=32,
+            width=32,
+            num_frames=5,
+            num_inference_steps=1,
+            guidance_scale=1.0,
+            seed=42,
+        ),
+    )
+    out_ndarray = pipe.forward(req_ndarray)
+    assert isinstance(out_ndarray, DiffusionOutput)
+    assert out_ndarray.output.shape == (1, 3, 5, 32, 32)

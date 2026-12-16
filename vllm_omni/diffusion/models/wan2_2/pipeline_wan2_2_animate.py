@@ -506,14 +506,18 @@ class Wan22AnimatePipeline(nn.Module, SupportImageInput, SupportsComponentDiscov
         )
         num_inference_steps = sp.num_inference_steps or self.default_num_inference_steps
         guidance_scale = sp.guidance_scale if sp.guidance_scale is not None else 1.0
-        flow_shift = extra.get("flow_shift", self._flow_shift)
+        flow_shift = self._flow_shift if extra.get("flow_shift") is None else extra["flow_shift"]
         slg_layer_idx: int | None | _UnsetType = _UNSET
         if "slg_layer_idx" in extra:
             raw_slg = extra["slg_layer_idx"]
             slg_layer_idx = None if raw_slg is None else int(raw_slg)
 
-        reference_image = mm_data.get("image") or extra.get("reference_image")
-        driving_video = mm_data.get("video") or extra.get("driving_video")
+        reference_image = mm_data.get("image")
+        if reference_image is None:
+            reference_image = extra.get("reference_image")
+        driving_video = mm_data.get("video")
+        if driving_video is None:
+            driving_video = extra.get("driving_video")
         if reference_image is None:
             if is_dummy:
                 reference_image = PIL.Image.new("RGB", (width, height), color=(0, 0, 0))
