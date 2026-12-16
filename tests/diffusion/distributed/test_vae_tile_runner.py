@@ -65,6 +65,27 @@ def test_k1_preserves_tile_ids_and_owned_outputs():
 
 @pytest.mark.core_model
 @pytest.mark.cpu
+def test_pack_only_on_dispatch(monkeypatch):
+    events = []
+
+    def decode(x):
+        events.append(("decode", len(x)))
+        return x
+
+    runner = _runner(batch_size=2, decode_fn=decode)
+    pack = runner._pack
+
+    def track(tasks):
+        events.append(("pack", len(tasks)))
+        return pack(tasks)
+
+    monkeypatch.setattr(runner, "_pack", track)
+    runner.run(_tiles(5))
+    assert events == [(step, size) for size in (2, 2, 1) for step in ("pack", "decode")]
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
 def test_full_and_tail_batches_preserve_order_and_extents():
     seen: list[tuple[int, ...]] = []
 
