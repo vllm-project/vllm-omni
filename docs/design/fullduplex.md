@@ -2288,13 +2288,14 @@ yielding. The request must pass both the runtime epoch/configuration fences and
 Qwen's source/previous-summary check before mailbox publication.
 
 Summary prompts use the checkpoint's ordinary assistant prefix and separate the
-extraction task from quoted conversation instructions. Empty, truncated,
-acknowledgment-only and explicit no-memory results cannot replace a valid
-summary. These checks reject known degenerate outputs; source validity alone
-does not establish the factual accuracy of model-generated memory. In
-particular, summarizing a truncated or partially played assistant reply can
-introduce fabricated facts that are carried forward by subsequent cumulative
-summaries.
+extraction task from quoted conversation instructions. Snapshot
+`truncated_source_ids` marks interrupted or partially played assistant turns
+inline so summarization is instructed not to complete unspoken tails. Empty,
+truncated, acknowledgment-only and explicit no-memory results cannot replace a
+valid summary. These checks reject known degenerate outputs; source validity
+alone does not formally verify the factual accuracy of model-generated memory,
+so any hallucination accepted into a summary can still be carried forward by
+subsequent cumulative summaries.
 
 Summary nodes use flat source references instead of an ever-growing parent
 chain. Publication uses `DuplexContextLedger.replace_summary` so replacement

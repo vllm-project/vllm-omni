@@ -2996,7 +2996,9 @@ Use `context_keep_media_turns` to retain existing text/transcripts when old
 media is omitted. This does not perform ASR or infer descriptions of discarded
 images. A user turn with no usable text cannot become summary evidence.
 Interrupted assistant replies contribute only the authoritative committed text,
-including accepted heard-prefix calibration when configured. A complete turn
+including accepted heard-prefix calibration when configured, and are explicitly
+marked as interrupted in summary prompts so the model is instructed not to
+complete unspoken tails. A complete turn
 that cannot fit the auxiliary input allowance is not partially summarized.
 
 Summary text and concurrent auxiliary requests are bounded. Authoritative
@@ -3014,9 +3016,9 @@ Known limitations of `budget_summary`:
   for background summarization to rebuild from the remaining committed history
   before preparing the prompt (adding latency on that turn, or falling back to
   verbatim budget selection if the rebuild fails or times out).
-- **Partial playback can introduce and persist fabricated facts:**
-  Summary acceptance checks that covered sources are unchanged and the summary
-  output is complete, not that the generated text is factually supported by the
-  sources. Summarizing an interrupted or partially played assistant reply can
-  hallucinate content that was never spoken, and later cumulative summaries can
-  carry that fabricated fact forward.
+- **Summary faithfulness is prompt-guided rather than formally verified:**
+  Interrupted assistant turns are explicitly annotated in summary prompts to
+  discourage completing unspoken tails, but summary acceptance checks only that
+  covered sources are unchanged and the output is well-formed—not that generated
+  text is strictly entailed by the sources. Model hallucinations can still be
+  carried forward by subsequent cumulative summaries.
