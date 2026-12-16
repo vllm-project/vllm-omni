@@ -333,8 +333,6 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
             # every attribute via PretrainedConfig.
             self.config = HiggsAudioV2Config(**hf_config.to_dict())
 
-        # MRv2 builds the codec output after replay. Only the tensor-valued
-        # audio backbone can be captured, never mixed routing or sampling.
         self.mrv2_forward_returns_tensor = (
             current_platform.is_cuda()
             and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
