@@ -96,6 +96,34 @@ def plane():
         p._stop_output_worker()
 
 
+def test_deferred_frame_keeps_other_requests_and_terminal_flush(plane):
+    deferred = []
+
+    def defer(manager, key, payload):
+        deferred.append(key)
+        return True
+
+    plane._custom_process_func = SimpleNamespace(_defer_frame=defer)
+    first = _new_request()
+    first.resumable = False
+    plane.register_request(first)
+    plane.register_request(_new_request("stream", "other"))
+    plane.complete_outputs(
+        req_ids=["internal", "stream"],
+        inter_stage_outputs=[{"codes.audio": [1]}, {"codes.audio": [2]}],
+        sampled_token_ids=[[21], [22]],
+    )
+    assert deferred == ["external"]
+    [(snapshot, _)] = plane.record.batches[0]
+    assert snapshot.external_req_id == "other"
+    assert _complete(plane, [{"codes.audio": [3]}], token=2150) == 0
+    assert plane.request_terminal({"internal"}) == 1
+    [(snapshot, payload)] = plane.record.batches[1]
+    assert payload is None
+    assert snapshot.is_finished() and snapshot.external_req_id == "external"
+    assert deferred == ["external", "external"]
+
+
 def test_full_payload_waits_for_terminal_and_last_deferred_frame(plane):
     plane._async_chunk = False
     plane._full_payload_replace_keys_cached = frozenset({"codes.ref"})

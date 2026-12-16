@@ -8,12 +8,13 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-import vllm.v1.core.single_type_kv_cache_manager as native_kv_managers
 from pytest_mock import MockerFixture
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 
+from tests.helpers.kv_groups import full_attention_group
 from tests.helpers.kv_layout import build_kv_cache_tensor
+from vllm_omni.diffusion.attention.layer import DiffusionFullAttentionSpec
 from vllm_omni.diffusion.attention.schedule import AttentionScheduleRange, InvalidAttentionScheduleError
 from vllm_omni.diffusion.data import (
     AttentionConfig,
@@ -123,8 +124,7 @@ def _initialize_paged_scheduler(
     max_num_seqs: int = 1,
     enable_prefix_caching: bool = False,
 ) -> None:
-    native_kv_managers.register_all_kvcache_specs(None)
-    spec = FullAttentionSpec(
+    spec = DiffusionFullAttentionSpec(
         block_size=4,
         num_kv_heads=2,
         head_size=8,
@@ -133,7 +133,7 @@ def _initialize_paged_scheduler(
     config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[build_kv_cache_tensor(spec, num_blocks, ["layer0"])],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer0"], kv_cache_spec=spec)],
+        kv_cache_groups=[full_attention_group(["layer0"], spec)],
     )
     scheduler.initialize(
         _scheduler_config(
@@ -183,6 +183,11 @@ def _make_aborted_request_output(req_id: str) -> RunnerOutput:
     )
 
 
+async def _read_emitted_output(stream: asyncio.Queue[DiffusionOutput]) -> DiffusionOutput:
+    await asyncio.sleep(0)
+    return stream.get_nowait()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scheduler_cls", [RequestScheduler, StepScheduler])
 @pytest.mark.parametrize("failure", ["timeout", "registration"])
@@ -225,7 +230,7 @@ async def test_single_native_kv_failure_reaches_output_stream(mocker, scheduler_
     output = BatchRunnerOutput.from_list([])
     finished = scheduler.update_from_output(scheduled, output)
     engine._emit_outputs(finished, scheduled.scheduled_request_ids, output)
-    terminal = await asyncio.wait_for(stream.get(), timeout=1)
+    terminal = await _read_emitted_output(stream)
     assert terminal.finished
     assert terminal.error == ("Timed out receiving diffusion KV" if failure == "timeout" else "registration failed")
     assert scheduler.get_request_state("failed") is None
@@ -1945,7 +1950,7 @@ class TestDiffusionEngine:
             finished_req_ids, sched_output.scheduled_request_ids, chunk, worker_execution_completed=True
         )
 
-        notified_chunk = await asyncio.wait_for(queue.get(), timeout=1)
+        notified_chunk = await _read_emitted_output(queue)
         assert notified_chunk.output == "chunk-0"
         assert notified_chunk.finished is False
         assert engine.scheduler.get_request_state(req_id).status == DiffusionRequestStatus.RUNNING
@@ -1961,7 +1966,7 @@ class TestDiffusionEngine:
             finished_req_ids, sched_output.scheduled_request_ids, final_chunk, worker_execution_completed=True
         )
 
-        notified_final = await asyncio.wait_for(queue.get(), timeout=1)
+        notified_final = await _read_emitted_output(queue)
         assert notified_final.output == "chunk-1"
         assert notified_final.finished is True
         assert engine.scheduler.get_request_state(req_id) is None
@@ -1985,7 +1990,7 @@ class TestDiffusionEngine:
 
         engine._emit_finished_outputs({req_id})
 
-        output = await asyncio.wait_for(queue.get(), timeout=1)
+        output = await _read_emitted_output(queue)
         assert output.aborted is True
         assert output.finished is True
         assert engine.scheduler.get_request_state(req_id) is None
