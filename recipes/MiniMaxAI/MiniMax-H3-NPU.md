@@ -56,7 +56,9 @@ image matching the hardware — `quay.io/ascend/vllm-omni:v0.34.0` for
 Atlas 800I A2, `quay.io/ascend/vllm-omni:v0.34.0-a3` for Atlas 800I A3 — and
 check the
 [tag list](https://quay.io/repository/ascend/vllm-omni?tab=tags) for newer
-releases:
+releases. These tags are deployment recommendations, not the images every
+performance table was measured on: the A2 table below still reflects
+vLLM-Omni 0.28.0.
 
 ```bash
 export IMAGE=quay.io/ascend/vllm-omni:v0.34.0-a3
@@ -635,9 +637,11 @@ model loading, and video generation. See [measurement details](https://github.co
 ## Benchmarks (Atlas 800I A2 / A3)
 
 Measured with `--enable-diffusion-pipeline-profiler`. The A2 table is on
-vLLM-Omni 0.28.0; the A3 table is re-measured on vLLM-Omni 0.34.0
-(`quay.io/ascend/vllm-omni:v0.34.0-a3`). Lossless rows use the recommended
-lossless configuration, lossy rows the recommended lossy configuration.
+vLLM-Omni 0.28.0 and is kept as historical; the A3 table is re-measured on
+`quay.io/ascend/vllm-omni:v0.34.0-a3`, image digest
+`sha256:584e105786b352505427ef81b9080b90267e12114462221f3db41b7988eb044b`.
+Lossless rows use the recommended lossless configuration, lossy rows the
+recommended lossy configuration.
 
 ### Atlas 800I A2
 
@@ -654,8 +658,15 @@ lossless configuration, lossy rows the recommended lossy configuration.
 
 ### Atlas 800I A3
 
-Re-measured on vLLM-Omni 0.34.0 (`quay.io/ascend/vllm-omni:v0.34.0-a3`),8 dies on four cards. `NA` marks stages that do not run on the sync path:`Ref audio encode` is part of `Ref video encode`; `Ref preprocess` and`Post-process` only execute in the stepwise path. Ref2VA rows need`VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=7200` (the 600 s default times out). Peak
-memory is the per-die absolute process memory sampled at ~2 s, no baseline subtraction.
+Re-measured on vLLM-Omni 0.34.0 (`quay.io/ascend/vllm-omni:v0.34.0-a3`),
+8 dies on four cards. `NA` marks stages that do not run on the sync path:
+`Ref audio encode` is part of `Ref video encode`; `Ref preprocess` and
+`Post-process` only execute in the stepwise path. Ref2VA rows need
+`VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=7200` (the 600 s default times out). Peak
+memory is the per-die absolute process memory sampled at ~2 s, no baseline
+subtraction. The raw per-request timings and playable T2VA/Ref2VA samples
+behind this table are in the
+[measurement record](https://github.com/DarkMatter9527/vllm-omni/releases/download/evidence-h3-video-a3-v0340/minimax-h3-video-a3-v0340-evidence.zip).
 
 | Task | Resolution | Frames | Duration (s) | Config | E2E (s) | DiT total (s) | DiT per-step (s) | DiT steps | Text encode (s) | Ref video encode (s) | Ref audio encode (s) | VAE decode (s) | Ref preprocess (s) | Post-process (s) | CPU MP4 (s) | Resident weights (GB) | Peak memory (GiB/die) |
 | ---- | ---- | ---- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
