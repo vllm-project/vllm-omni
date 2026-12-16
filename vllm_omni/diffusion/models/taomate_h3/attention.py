@@ -236,6 +236,7 @@ class TaoMateH3StreamingAttention(MiniMaxH3Attention):
         reference_kv_compact: bool = False,
         reference_isolation: MiniMaxH3ReferenceIsolation | None = None,
         vdn_window: VDNLayout | None = None,
+        attention_layout: int | None = None,
     ) -> torch.Tensor:
         context = _STREAM_CONTEXT.get()
         if context is None or self.layer_name is None:
@@ -254,7 +255,10 @@ class TaoMateH3StreamingAttention(MiniMaxH3Attention):
                 reference_kv_compact=reference_kv_compact,
                 reference_isolation=reference_isolation,
                 vdn_window=vdn_window,
+                attention_layout=attention_layout,
             )
+        if attention_layout is not None:
+            raise ValueError("TaoMate-H3 streaming attention does not support attention strategies")
         if reference_isolation is not None:
             raise ValueError("TaoMate-H3 streaming attention does not support reference isolation")
         if reference_kv_state is not None or reference_kv_layer_index is not None or reference_kv_compact:

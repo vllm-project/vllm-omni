@@ -34,7 +34,7 @@ from vllm_omni.diffusion.offloader.module_residency import (
 from vllm_omni.platforms import current_omni_platform
 
 from .chunked_decode import decode_h3_chunks
-from .ops import install_h3_vae_optimizations
+from .ops import install_h3_vae_encoder_fusion, install_h3_vae_optimizations
 from .packed_tokens import minimax_h3_patchify_video_latent
 from .vae_mxfp8 import install_h3_vae_mxfp8, resolve_h3_vae_mxfp8
 from .vae_temporal import install_temporal_stream_patches
@@ -48,6 +48,7 @@ MINIMAX_H3_AUDIO_CHANNELS = 2
 
 # Escape hatch back to the checkpoint's whole-video numpy preparation path.
 _VAE_ENCODE_LEGACY_PREP_ENV = "VLLM_OMNI_VAE_ENCODE_LEGACY_PREP"
+_VAE_ENCODER_FUSION_ENV = "VLLM_OMNI_H3_VAE_ENCODER_FUSION"
 
 
 logger = init_logger(__name__)
@@ -84,6 +85,15 @@ def _minimax_h3_keyframe_encode_context(
 def _legacy_encode_prep_enabled() -> bool:
     value = os.environ.get(_VAE_ENCODE_LEGACY_PREP_ENV, "0")
     return value.strip().lower() not in ("", "0", "false", "off")
+
+
+def _encoder_fusion_enabled() -> bool:
+    value = os.environ.get(_VAE_ENCODER_FUSION_ENV, "1").strip().lower()
+    if value in ("", "1", "true", "on"):
+        return True
+    if value in ("0", "false", "off"):
+        return False
+    raise ValueError(f"{_VAE_ENCODER_FUSION_ENV} must be 0/1/false/true/off/on, got {value!r}")
 
 
 def _load_component_config(component_path: str) -> dict[str, Any]:
@@ -443,6 +453,14 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             install_h3_vae_mxfp8(decoder, decoder_quant, device=device, load_device=initial_device)
             self.remote.to(device=initial_device)
         install_temporal_stream_patches(self.remote.model, pixel_transform=self._pixel_transform)
+        encoder = getattr(self.remote.model, "encoder", None)
+        if encoder is not None:
+            if not _encoder_fusion_enabled():
+                logger.info("MiniMax-H3 VAE encoder fusion disabled by %s", _VAE_ENCODER_FUSION_ENV)
+            elif install_h3_vae_encoder_fusion(encoder, device=device):
+                logger.info("MiniMax-H3 VAE encoder fusion installed on %s", device)
+            else:
+                logger.debug("MiniMax-H3 VAE encoder fusion not installed on %s", device)
         # The three decoder fast paths below are XPU-only: they were written
         # against the XPU kernels/compile stack and validated there. CUDA and
         # Ascend A5 use the installer above. Like
@@ -1433,6 +1451,7 @@ class MiniMaxH3AudioVAE(nn.Module):
         decode_only: bool = False,
         pin_memory: bool = True,
         trust_remote_code: bool = False,
+        additional_config: dict[str, Any] | None = None,
     ) -> None:
         super().__init__()
         self._device_target = device
@@ -1452,6 +1471,20 @@ class MiniMaxH3AudioVAE(nn.Module):
         # encoding and waveform decoding.
         initial_device = load_device or device
         self.remote.eval().to(device=initial_device, dtype=torch.float32)
+        self.model = self.remote.model
+        if not self.encode_only:
+            from .ops.vae.audio_fast import (
+                install_audio_vae_fast_ops,
+                resolve_audio_vae_fast_options,
+            )
+
+            if resolve_audio_vae_fast_options(device, additional_config=additional_config):
+                folded, patched = install_audio_vae_fast_ops(self.remote, device=device)
+                logger.info(
+                    "MiniMax-H3 audio VAE fast ops installed: weight_norms_folded=%d activations_patched=%d",
+                    folded,
+                    patched,
+                )
         self._stager = None
         if initial_device.type == "cpu" and device.type not in ("cpu", "meta"):
             self._stager = PinnedModuleStager(
@@ -1459,8 +1492,8 @@ class MiniMaxH3AudioVAE(nn.Module):
                 device,
                 pin_memory=pin_memory,
             )
-        self.model = self.remote.model
         self.sample_rate = int(self.config_dict["sample_rate"])
+        self._stats_cache: dict[tuple[torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
 
     def load_to_device(self) -> None:
         if self._stager is not None:
@@ -1474,6 +1507,9 @@ class MiniMaxH3AudioVAE(nn.Module):
             self._stager.set_cache_retention(cache)
 
     def offload_to_cpu(self) -> None:
+        stats_cache = getattr(self, "_stats_cache", None)
+        if stats_cache is not None:
+            stats_cache.clear()
         if self._stager is not None:
             self._stager.offload()
         else:
@@ -1535,23 +1571,34 @@ class MiniMaxH3AudioVAE(nn.Module):
         rows = ((latent - mean) / std).reshape(-1, channels)
         return rows.float(), int(latent.shape[1])
 
+    def _latent_stats(self, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        cache = getattr(self, "_stats_cache", None)
+        if cache is None:
+            cache = {}
+            self._stats_cache = cache
+        key = (device, dtype)
+        pair = cache.get(key)
+        if pair is None:
+            channels = int(self.config_dict["latent_channels"])
+            mean = torch.tensor(
+                self.config_dict["latents_mean"],
+                device=device,
+                dtype=dtype,
+            ).view(1, channels, 1)
+            std = torch.tensor(
+                self.config_dict["latents_std"],
+                device=device,
+                dtype=dtype,
+            ).view(1, channels, 1)
+            pair = (mean, std)
+            cache[key] = pair
+        return pair
+
     @torch.inference_mode()
     def decode_latent(self, latent: torch.Tensor) -> torch.Tensor:
         if getattr(self, "encode_only", False):
             raise RuntimeError("MiniMax H3 encode-only audio VAE cannot decode latents")
-        channels = int(self.config_dict["latent_channels"])
-        mean = torch.tensor(
-            self.config_dict["latents_mean"],
-            device=latent.device,
-            dtype=latent.dtype,
-        ).view(1, channels, 1)
-        std = torch.tensor(
-            self.config_dict["latents_std"],
-            device=latent.device,
-            dtype=latent.dtype,
-        ).view(1, channels, 1)
-        # The remote decoder's TorchScript activations round differently on
-        # their first (unfused) call; keep every request on the same path.
+        mean, std = self._latent_stats(latent.device, latent.dtype)
         with torch.jit.optimized_execution(False):
             waveform = self.remote.decode(latent * std + mean)
         if waveform.ndim != 3 or waveform.shape[1] != 1:

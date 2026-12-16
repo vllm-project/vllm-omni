@@ -36,6 +36,10 @@ from vllm_omni.model_extras.cosmos3_nano_sim_bimanual import (
     COSMOS3_NANO_SIM_BIMANUAL_EXTRA_BODY_PARAMS,
     COSMOS3_NANO_SIM_BIMANUAL_EXTRA_OUTPUT_PARAMS,
 )
+from vllm_omni.model_extras.cosmos3_nano_sim_transfer import (
+    COSMOS3_NANO_SIM_TRANSFER_EXTRA_BODY_PARAMS,
+    COSMOS3_NANO_SIM_TRANSFER_EXTRA_OUTPUT_PARAMS,
+)
 from vllm_omni.model_extras.helios import (
     HELIOS_EXTRA_BODY_PARAMS,
     HELIOS_EXTRA_OUTPUT_PARAMS,
@@ -274,6 +278,10 @@ _EXTRA_SPECS: dict[str, dict[str, Any]] = {
         "extra_body_params": COSMOS3_NANO_SIM_BIMANUAL_EXTRA_BODY_PARAMS,
         "extra_output_params": COSMOS3_NANO_SIM_BIMANUAL_EXTRA_OUTPUT_PARAMS,
     },
+    "Cosmos3NanoSimTransferPipeline": {
+        "extra_body_params": COSMOS3_NANO_SIM_TRANSFER_EXTRA_BODY_PARAMS,
+        "extra_output_params": COSMOS3_NANO_SIM_TRANSFER_EXTRA_OUTPUT_PARAMS,
+    },
     "Cosmos3NanoSimAutoPipeline": {
         "extra_body_params": COSMOS3_NANO_SIM_AUTO_EXTRA_BODY_PARAMS,
         "extra_output_params": COSMOS3_NANO_SIM_AUTO_EXTRA_OUTPUT_PARAMS,
@@ -329,6 +337,19 @@ _EXTRA_SPECS: dict[str, dict[str, Any]] = {
     # TaoMate-R1 resizes each ordered reference to a 2048-pixel short edge itself.
     "TaoMateR1Pipeline": {
         "reference_image_size_resolver": _always_preserve_reference_image_size,
+    },
+    "RegenerateH3Pipeline": {
+        "video_generation_defaults_builder": lambda _: VideoGenerationDefaults(
+            width=1344,
+            height=768,
+            num_frames=124,
+            num_inference_steps=3,
+            fps=24.0,
+            flow_shift=12.0,
+            dimension_multiple=32,
+            output="regenerate-ic.mp4",
+            default_negative_prompt=None,
+        ),
     },
     # PAN 2 scales and center crops the first frame to the requested size itself.
     "PAN2ModularPipeline": {
