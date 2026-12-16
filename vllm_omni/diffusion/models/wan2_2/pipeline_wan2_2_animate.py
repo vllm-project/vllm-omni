@@ -105,7 +105,7 @@ def _build_i2v_mask(
         msk[:, : min(mask_len, total_frames)] = 1
     msk = torch.cat([torch.repeat_interleave(msk[:, 0:1], repeats=4, dim=1), msk[:, 1:]], dim=1)
     msk = msk.view(1, msk.shape[1] // 4, 4, lat_h, lat_w)
-    return msk.transpose(1, 2)  # [1, 4, lat_t, lat_h, lat_w]
+    return msk.transpose(1, 2)
 
 
 def _image_to_tensor(image: PIL.Image.Image | torch.Tensor | np.ndarray, height: int, width: int) -> torch.Tensor:
@@ -189,7 +189,7 @@ def _video_to_tensor(
 
     resized = [img.resize((width, height), PIL.Image.Resampling.BICUBIC) for img in frames_list]
     arr = np.stack([np.asarray(img, dtype=np.float32) for img in resized], axis=0) / 127.5 - 1.0
-    tensor = torch.from_numpy(arr).permute(3, 0, 1, 2).unsqueeze(0)  # [1, 3, T, H, W]
+    tensor = torch.from_numpy(arr).permute(3, 0, 1, 2).unsqueeze(0)
     return tensor, resized[0]
 
 
@@ -320,7 +320,10 @@ class Wan22AnimatePipeline(nn.Module, SupportImageInput, SupportsComponentDiscov
         self.reuse_workspace = True
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        stripped = ((name.removeprefix("transformer."), tensor) for name, tensor in weights)
+        """Delegate transformer weight loading to WanAnimate2Transformer3DModel."""
+        stripped = (
+            (name.removeprefix("transformer."), tensor) for name, tensor in weights if name.startswith("transformer.")
+        )
         return {f"transformer.{name}" for name in self.transformer.load_weights(stripped)}
 
     def encode_prompt(
@@ -383,7 +386,7 @@ class Wan22AnimatePipeline(nn.Module, SupportImageInput, SupportsComponentDiscov
         return (latents - mean) / std
 
     def _decode_vae_latents(self, latents: torch.Tensor) -> torch.Tensor:
-        # Drop prepended reference latent frame (index 0) before VAE decoding.
+        """Drop the prepended reference latent frame and decode generated frames via VAE."""
         video_latents = latents[:, :, 1:] if latents.size(2) > 1 else latents
         mean, std = self._vae_norm_stats(video_latents.device, video_latents.dtype)
         unnorm = (video_latents * std + mean).to(device=self.vae.device, dtype=self.vae.dtype)
@@ -540,7 +543,6 @@ class Wan22AnimatePipeline(nn.Module, SupportImageInput, SupportsComponentDiscov
         )
         drv_pixel, drv_first_pil = _video_to_tensor(driving_video, num_frames=num_frames, height=height, width=width)
 
-        # 1. Text & CLIP conditioning
         context_cond = self.encode_prompt(prompt, device=device, dtype=dtype)
         context_ref = (
             self.encode_prompt(extra["prompt_ref"], device=device, dtype=dtype)
@@ -553,26 +555,24 @@ class Wan22AnimatePipeline(nn.Module, SupportImageInput, SupportsComponentDiscov
         clip_fea = self.encode_image(ref_pil, device=device, dtype=dtype)
         clip_fea_ref = self.encode_image(drv_first_pil, device=device, dtype=dtype)
 
-        # 2. VAE encode reference image, target zero-canvas, and driving video
         ref_latents = self._encode_vae_latents(ref_pixel).to(device=device, dtype=dtype)
         drv_latents = self._encode_vae_latents(drv_pixel).to(device=device, dtype=dtype)
         lat_t_ref = drv_latents.size(2)
         lat_h, lat_w = drv_latents.size(3), drv_latents.size(4)
-        lat_t_gen = lat_t_ref + 1  # prepended reference frame
+        lat_t_gen = lat_t_ref + 1
 
         mask_ref = _build_i2v_mask(1, lat_h, lat_w, mask_len=1, device=device, dtype=dtype)
-        y_ref = torch.cat([mask_ref, ref_latents], dim=1)  # [1, 20, 1, lat_h, lat_w]
+        y_ref = torch.cat([mask_ref, ref_latents], dim=1)
 
         zero_frames = torch.zeros(1, 3, num_frames, height, width, device=device, dtype=dtype)
         y_reft_lat = self._encode_vae_latents(zero_frames).to(device=device, dtype=dtype)
         mask_reft = _build_i2v_mask(lat_t_ref, lat_h, lat_w, mask_len=0, device=device, dtype=dtype)
-        y_reft = torch.cat([mask_reft, y_reft_lat], dim=1)  # [1, 20, lat_t_ref, lat_h, lat_w]
-        y_cond = torch.cat([y_ref, y_reft], dim=2)  # [1, 20, lat_t_gen, lat_h, lat_w]
+        y_reft = torch.cat([mask_reft, y_reft_lat], dim=1)
+        y_cond = torch.cat([y_ref, y_reft], dim=2)
 
         drv_mask = _build_i2v_mask(lat_t_ref, lat_h, lat_w, mask_len=num_frames, device=device, dtype=dtype)
-        x_ref = torch.cat([drv_latents, drv_mask, drv_latents], dim=1)  # [1, 36, lat_t_ref, lat_h, lat_w]
+        x_ref = torch.cat([drv_latents, drv_mask, drv_latents], dim=1)
 
-        # 3. Scheduler & initial noise
         if hasattr(self.scheduler, "config") and hasattr(self.scheduler.config, "flow_shift"):
             self.scheduler.config.flow_shift = flow_shift
         self.scheduler.set_timesteps(num_inference_steps, device=device)
@@ -587,7 +587,6 @@ class Wan22AnimatePipeline(nn.Module, SupportImageInput, SupportsComponentDiscov
             dtype=torch.float32,
         ).to(device=device, dtype=dtype)
 
-        # 4. Denoise & decode
         denoised, _ = self.denoise_latents(
             latents,
             y_cond,

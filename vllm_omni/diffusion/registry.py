@@ -622,6 +622,7 @@ _NO_CACHE_ACCELERATION = {
     # PDD release: one fused output head per step, nothing to cache or skip.
     "MiniMaxH3ImagePipeline",
     "CausVidWanPipeline",
+    "WanAnimate2Pipeline",
     "PhysisWanPipeline",
     "PhysisH3Pipeline",
     "PhysisLTXPipeline",

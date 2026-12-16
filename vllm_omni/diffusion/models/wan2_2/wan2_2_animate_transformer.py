@@ -82,6 +82,18 @@ def compute_rope_params(
     return torch.polar(torch.ones_like(freqs), freqs)
 
 
+def _split_wan_rope_freqs(
+    freqs: torch.Tensor,
+    half_head_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    c_hw = half_head_dim // 3
+    c_t = half_head_dim - 2 * c_hw
+    if freqs.size(1) != half_head_dim:
+        raise ValueError(f"Expected RoPE frequency width {half_head_dim}, got {freqs.size(1)}")
+    f_t, f_h, f_w = freqs.split([c_t, c_hw, c_hw], dim=1)
+    return f_t, f_h, f_w
+
+
 def apply_wan_rope(
     x: torch.Tensor,
     grid_sizes: torch.Tensor,
@@ -91,9 +103,7 @@ def apply_wan_rope(
     """Apply 3D factorized complex RoPE matching Wan-Animate-2."""
     n_heads = x.size(2)
     half_head_dim = x.size(3) // 2
-    c_t = half_head_dim - 2 * (half_head_dim // 3)
-    c_hw = half_head_dim // 3
-    f_t, f_h, f_w = freqs.split([c_t, c_hw, c_hw], dim=1)
+    f_t, f_h, f_w = _split_wan_rope_freqs(freqs, half_head_dim)
 
     outputs: list[torch.Tensor] = []
     for i, (f, h, w) in enumerate(grid_sizes.tolist()):
@@ -122,9 +132,7 @@ def apply_wan_rope_fp32(
 ) -> torch.Tensor:
     """Vectorized FP32 real-valued 3D RoPE avoiding sm_89 1/64-rate FP64 complex ops."""
     half_head_dim = x.size(3) // 2
-    c_t = half_head_dim - 2 * (half_head_dim // 3)
-    c_hw = half_head_dim // 3
-    f_t, f_h, f_w = freqs.split([c_t, c_hw, c_hw], dim=1)
+    f_t, f_h, f_w = _split_wan_rope_freqs(freqs, half_head_dim)
 
     f, h, w = grid_sizes[0].tolist()
     seq_len = f * h * w
@@ -437,12 +445,12 @@ class WanAnimate2Block(nn.Module):
         k_limit: int,
         q_total: int,
     ) -> torch.Tensor:
+        """Run flex_attention with sm_89 64x64 tile guard or dense SDPA fallback."""
         if _HAS_FLEX_ATTENTION and block_mask is not None and q_in.is_cuda:
             score_mod = _get_score_mod(hw=origin_latent_hw, log_scale=self.log_scale)
             attn_fn = _COMPILED_FLEX_ATTENTION if self._use_compiled_flex else flex_attention
             kernel_opts = None
             if self._use_compiled_flex and current_omni_platform.is_cuda():
-                # sm_89 (e.g. RTX 4090) has 101376B shared memory; default head_dim=128 tile needs 106496B.
                 smem_limit = torch.cuda.get_device_properties(q_in.device).shared_memory_per_block_optin
                 if smem_limit < 110000:
                     kernel_opts = {"BLOCK_M": 64, "BLOCK_N": 64}
@@ -456,7 +464,6 @@ class WanAnimate2Block(nn.Module):
             )
             return out.transpose(1, 2).contiguous()
 
-        # Exact dense fallback for CPU tests or environments without flex_attention.
         q_t = q_in.transpose(1, 2)
         k_t = k_in.transpose(1, 2)
         v_t = v_in.transpose(1, 2)
@@ -482,7 +489,6 @@ class WanAnimate2Block(nn.Module):
         attn_bias = attn_bias.masked_fill(allowed, 0.0)
         scale_region = allowed & (kv_idx >= origin_latent_hw) & (kv_idx < 2 * origin_latent_hw)
         attn_bias = torch.where(scale_region, attn_bias + self.log_scale, attn_bias)
-        # Avoid NaN for padded query rows by allowing self-index 0 on invalid rows.
         invalid_rows = ~q_valid.squeeze(1)
         if invalid_rows.any():
             attn_bias[invalid_rows, 0] = 0.0
@@ -800,11 +806,9 @@ class WanAnimate2Transformer3DModel(nn.Module):
         clip_fea_ref: torch.Tensor | None = None,
         cache_post_rope_k: bool = True,
     ) -> WanAnimate2KVCache:
-        """Populate driving-video KV cache once per request."""
+        """Populate driving-video KV cache once per request, keeping grid shape metadata on CPU."""
         device = x_ref.device
         x_emb = self.patch_embedding(x_ref)
-        # Shape metadata stays on CPU: blocks read it with .tolist() every layer,
-        # which would force a GPU sync per call if it lived on the device.
         grid_sizes_ref = torch.tensor([list(x_emb.shape[2:]) for _ in range(x_emb.size(0))], dtype=torch.long)
         kv_cache.grid_sizes_ref = grid_sizes_ref
         tokens = x_emb.flatten(2).transpose(1, 2)
@@ -845,13 +849,11 @@ class WanAnimate2Transformer3DModel(nn.Module):
         reuse_workspace: bool = True,
         slg_layer_idx: int | None | _UnsetType = _UNSET,
     ) -> torch.Tensor:
-        """Denoise one step using cached driving-video KV."""
+        """Denoise one step using cached driving-video KV, keeping grid shape metadata on CPU."""
         if kv_cache.grid_sizes_ref is None:
             raise RuntimeError("forward_ref must be called before forward_gen")
         device = x.device
         x_emb = self.patch_embedding(x)
-        # Shape metadata stays on CPU: blocks read it with .tolist() every layer,
-        # which would force a GPU sync per call if it lived on the device.
         grid_sizes = torch.tensor([list(x_emb.shape[2:]) for _ in range(x_emb.size(0))], dtype=torch.long)
         tokens = x_emb.flatten(2).transpose(1, 2)
 
@@ -900,10 +902,21 @@ class WanAnimate2Transformer3DModel(nn.Module):
         return x.view(b, self.out_dim, f * pt, h * ph, w * pw)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        """Load transformer parameters, rejecting unknown keys and shape mismatches."""
         params = dict(self.named_parameters())
         loaded: set[str] = set()
+        unknown: list[str] = []
         for name, tensor in weights:
-            if name in params:
-                params[name].data.copy_(tensor.to(dtype=params[name].dtype))
-                loaded.add(name)
+            if name not in params:
+                unknown.append(name)
+                continue
+            target = params[name]
+            if target.shape != tensor.shape:
+                raise ValueError(
+                    f"Shape mismatch for weight {name!r}: expected {tuple(target.shape)}, got {tuple(tensor.shape)}"
+                )
+            target.data.copy_(tensor.to(dtype=target.dtype))
+            loaded.add(name)
+        if unknown:
+            raise ValueError(f"Unexpected WanAnimate2Transformer3DModel weight(s): {unknown[:10]}")
         return loaded

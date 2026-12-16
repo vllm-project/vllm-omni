@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2_animate import (
     Wan22AnimatePipeline,
     create_wan_animate2_transformer_from_config,
@@ -16,6 +17,7 @@ from vllm_omni.diffusion.registry import (
     _DIFFUSION_MODELS,
     _DIFFUSION_POST_PROCESS_FUNCS,
     _DIFFUSION_PRE_PROCESS_FUNCS,
+    _NO_CACHE_ACCELERATION,
 )
 from vllm_omni.diffusion.request import DUMMY_DIFFUSION_REQUEST_ID, OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
@@ -107,9 +109,14 @@ def test_wan_animate2_registered_and_layerwise_discoverable() -> None:
     )
     assert _DIFFUSION_PRE_PROCESS_FUNCS["WanAnimate2Pipeline"] == "get_wan22_animate_pre_process_func"
     assert _DIFFUSION_POST_PROCESS_FUNCS["WanAnimate2Pipeline"] == "get_wan22_animate_post_process_func"
+    assert "WanAnimate2Pipeline" in _NO_CACHE_ACCELERATION
+    metadata = get_diffusion_model_metadata("WanAnimate2Pipeline")
+    assert metadata.final_output_type == "video"
+    assert metadata.supports_multimodal_inputs is True
 
     model = create_wan_animate2_transformer_from_config(_tiny_config())
-    blocks = get_blocks_from_dit(model)
+    attr_names, blocks = get_blocks_from_dit(model)
+    assert attr_names == ["blocks"]
     assert len(blocks) == 2
 
 
@@ -145,7 +152,6 @@ def test_pipeline_forward_distill_cfg_and_finally_cleanup() -> None:
     assert isinstance(out_c, DiffusionOutput)
     assert out_c.output.shape == (1, 3, 5, 32, 32)
 
-    # Verify KV cache cleanup even when step raises
     lat = torch.randn(1, 16, 3, 4, 4)
     y_cond = torch.randn(1, 20, 3, 4, 4)
     x_ref = torch.randn(1, 36, 2, 4, 4)
@@ -257,3 +263,9 @@ def test_pipeline_load_weights_delegates_to_transformer() -> None:
     )
     assert loaded == {"transformer.patch_embedding.weight"}
     torch.testing.assert_close(pipe.transformer.patch_embedding.weight, weight)
+
+    with pytest.raises(ValueError, match="Unexpected WanAnimate2Transformer3DModel weight"):
+        pipe.load_weights([("transformer.nonexistent.weight", torch.ones(1))])
+
+    with pytest.raises(ValueError, match="Shape mismatch"):
+        pipe.load_weights([("transformer.patch_embedding.weight", torch.ones(1))])
