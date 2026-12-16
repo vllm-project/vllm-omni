@@ -1179,6 +1179,26 @@ def test_source_filter_nightly_yaml_does_not_select_ready_platform_jobs(
 
 
 @pytest.mark.parametrize(
+    "changed_files",
+    [
+        pytest.param(None, id="scheduled"),
+        pytest.param(["tests/e2e/online_serving/test_moss_tts_expansion.py"], id="realtime"),
+        pytest.param(["tests/e2e/online_serving/test_moss_tts_nano_expansion.py"], id="nano"),
+    ],
+)
+def test_moss_weekly_configures_failed_speech_artifacts(
+    monkeypatch: pytest.MonkeyPatch, changed_files: list[str] | None
+) -> None:
+    monkeypatch.delenv("MIRROR_HW", raising=False)
+    path = Path(".buildkite/cuda/test-weekly.yml")
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    rendered = _render_test_pipeline(doc, changed_files, pipeline_path=path)
+    (moss,) = [step for step in _leaf_steps(rendered["steps"]) if step.get("label") == "TTS · Moss · L4"]
+    assert moss["env"]["VLLM_OMNI_FAILED_SPEECH_AUDIO_DIR"] == "."
+    assert "failed_speech_*" in moss["artifact_paths"]
+
+
+@pytest.mark.parametrize(
     ("smoke_exit", "text2img_exit", "img2img_exit", "expected_exit"),
     [(0, 0, 0, 0), (17, 0, 0, 17), (0, 23, 0, 23), (0, 0, 31, 31), (17, 23, 31, 17)],
 )
