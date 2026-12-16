@@ -387,8 +387,7 @@ def test_updates_sent_before_the_first_chunk_condition_its_source_frame() -> Non
     )
 
 
-def test_skill_and_prompt_updates_on_one_event_apply_together() -> None:
-    rollout = _Rollout()
+def _send_prompt_and_skill(rollout: _Rollout) -> None:
     rollout.clock += 1.0
     rollout.coordinator.enqueue_parts(
         rollout.state,
@@ -398,10 +397,37 @@ def test_skill_and_prompt_updates_on_one_event_apply_together() -> None:
         transition_chunks=None,
     )
 
+
+def test_a_prompt_and_skill_event_completes_with_its_last_chunk() -> None:
+    rollout = _Rollout()
+    _send_prompt_and_skill(rollout)
+
     assert rollout.next_chunk() == "Light a torch."
     assert rollout.state.extra["iris_text"].global_prompt == "Night falls."
-    assert rollout.meta.completed_event_ids == ["both"]
     assert rollout.pipeline.cache_calls.count(True) == 1
+    seen = [_acks(rollout.meta)]
+    for _ in range(4):
+        rollout.next_chunk()
+        seen.append(_acks(rollout.meta))
+
+    assert seen == [
+        (["both"], ["both"], []),
+        ([], ["both"], []),
+        ([], ["both"], []),
+        ([], ["both"], ["both"]),
+        ([], [], []),
+    ]
+
+
+def test_a_tap_completes_a_prompt_and_skill_event_once() -> None:
+    rollout = _Rollout()
+    _send_prompt_and_skill(rollout)
+    rollout.next_chunk()
+    assert _acks(rollout.meta) == (["both"], ["both"], [])
+    rollout.send("camera", {"mode": "state", "transitions": [{"actions": ["space"]}, {"actions": []}]})
+
+    assert rollout.next_chunk() == IRIS_ACTION_CAPTIONS["space"]
+    assert _acks(rollout.meta) == (["e1"], ["e1"], ["e1", "both"])
 
 
 @pytest.mark.parametrize(

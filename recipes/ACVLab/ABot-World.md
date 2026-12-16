@@ -183,7 +183,8 @@ run on NVIDIA GPUs only, not on the AMD setup above:
   is pending or active, and a tap of any key below cancels the active skill.
   The skill stays in `active_event_ids` for the chunks it captions and appears
   in `completed_event_ids` with its last chunk, or with the chunk where a tap
-  cancels it.
+  cancels it. An event that carries both a prompt and a skill completes with
+  its skill.
 - `state` camera transitions may also carry `Ctrl`, `Shift`, `Space`,
   `MouseLeft`, `MouseRight` and `Alt`. They never reach the action latent:
   when no skill is active, the held or tapped keys select the caption in the
