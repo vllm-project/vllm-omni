@@ -1577,6 +1577,45 @@ class MiniMaxH3Pipeline(
             runtime_lora=bool(od_config.lora_path),
             require_dense=bool(control_path),
         )
+        comfy = additional_config.get("minimax_h3_comfy_int8")
+        comfy_encoder = None
+        if comfy is not None:
+            from .comfy_int8 import read_comfy_config
+
+            if (
+                not isinstance(comfy, dict)
+                or "transformer" not in comfy
+                or set(comfy) - {"transformer", "text_encoder"}
+                or not all(isinstance(path, str) for path in comfy.values())
+            ):
+                raise ValueError("minimax_h3_comfy_int8 requires transformer and optionally text_encoder paths")
+            if (
+                self.partition != "ref2va"
+                or modular
+                or file_backed
+                or control_path
+                or self._transformer_checkpoint is not None
+                or od_config.quantization_config is not None
+                or transformer_quant_config is not None
+                or self.parallel_config.tensor_parallel_size != 1
+                or self.parallel_config.text_encoder_tp_size != 1
+                or self.parallel_config.use_hsdp
+            ):
+                raise ValueError(
+                    "Comfy INT8 requires native Ref2VA, TP=1 and no other checkpoint or quantization overrides"
+                )
+            dit_file = Path(comfy["transformer"])
+            transformer_quant_config = read_comfy_config(dit_file, encoder=False)
+            self.weights_sources[0] = DiffusersPipelineLoader.ComponentSource(
+                model_or_path=str(dit_file.parent),
+                subfolder=None,
+                revision=None,
+                prefix="transformer.",
+                fall_back_to_pt=False,
+                allow_patterns_overrides=[dit_file.name],
+            )
+            if "text_encoder" in comfy:
+                comfy_encoder = Path(comfy["text_encoder"])
         ref_quant_config = None
         if ref2va_model_path is not None:
             ref_quant_config = resolve_h3_transformer_quant_config(
@@ -1741,22 +1780,24 @@ class MiniMaxH3Pipeline(
                 )
             self.text_encoder_tp_size = text_encoder_tp_size
             self.text_encoder_group = self._build_text_encoder_group(text_encoder_tp_size)
+            encoder_quant_config = _resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config)
+            if comfy_encoder is not None:
+                encoder_quant_config = read_comfy_config(comfy_encoder, encoder=True)
             with torch.device("meta") if file_backed else nullcontext():
                 self.text_encoder = MiniMaxH3Qwen3VLEncoder(
                     os.path.join(encoder_model_path, "text_encoder"),
                     device=self.device,
                     load_model=rank < text_encoder_tp_size,
                     encoder_group=self.text_encoder_group,
-                    quant_config=self._record_component_quantization(
-                        "text_encoder", _resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config)
-                    ),
+                    quant_config=self._record_component_quantization("text_encoder", encoder_quant_config),
                 )
             if rank < text_encoder_tp_size:
                 self.weights_sources.append(
                     DiffusersPipelineLoader.ComponentSource(
-                        model_or_path=str(encoder_model_path),
-                        subfolder="text_encoder",
-                        revision=od_config.revision,
+                        model_or_path=str(comfy_encoder.parent if comfy_encoder else encoder_model_path),
+                        subfolder=None if comfy_encoder else "text_encoder",
+                        revision=None if comfy_encoder else od_config.revision,
+                        allow_patterns_overrides=[comfy_encoder.name] if comfy_encoder else None,
                         prefix="text_encoder.",
                         fall_back_to_pt=False,
                     )

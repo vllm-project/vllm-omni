@@ -608,6 +608,50 @@ them across ranks. DiT `rank-local` instead retains complete loader-produced
 tensors and avoids the synchronized request-wave contract. H3's TP-sharded
 text encoder uses `rank-local`.
 
+### Single-GPU Ref2VA with Comfy-Org INT8 ConvRot
+
+Use the **unpruned** Comfy-Org Ref2VA DiT and Qwen3-VL encoder directly.
+Start with a local native MiniMax-H3 directory. Keep the model indexes,
+Ref2VA transformer and text encoder configs, processor, tokenizer and native
+video and audio VAEs. The two original dense weight sets can be omitted.
+For example, download the base files and two replacement files with:
+
+```bash
+hf download MiniMaxAI/MiniMax-H3 --local-dir ./h3-base \
+  --include 'model_index.json' 'Ref2VA/model_index.json' \
+  'Ref2VA/transformer/config.json' 'Ref2VA/text_encoder/config.json' \
+  'Ref2VA/processor/*' 'Ref2VA/tokenizer/*' 'Ref2VA/video_vae/*' 'Ref2VA/audio_vae/*'
+hf download Comfy-Org/MiniMax-H3 --local-dir ./comfy \
+  diffusion_models/minimax_h3_ref2va_int8_convrot.safetensors \
+  text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors
+hf download lightx2v/Minimax-h3-Turbo --local-dir ./turbo \
+  minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors
+```
+
+On a 24 GiB CUDA GPU, run one request at a time and allow enough host
+memory for the encoder, file cache and staging buffers. The DiT streams
+through DLO. Only the activation is rotated and quantized at inference.
+The encoder uses the ordinary loader to fuse its QKV and gate/up projections.
+
+```bash
+export VLLM_OMNI_VIDEO_SYNC_TIMEOUT=14400
+export PYTORCH_ALLOC_CONF=expandable_segments:True
+export LORA="$PWD/turbo/minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors"
+vllm serve "$PWD/h3-base" --omni --task-type ref2va --trust-remote-code \
+  --num-gpus 1 --enforce-eager --vae-use-tiling --diffusion-attention-config.default.backend FLASH_ATTN \
+  --additional-config '{"minimax_h3_comfy_int8":{"transformer":"./comfy/diffusion_models/minimax_h3_ref2va_int8_convrot.safetensors","text_encoder":"./comfy/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"}}' \
+  --diffusion-offload-config '{"mode":"layer","components":["dit","text_encoder"],"pin_memory":false,"layer_options":{"dit":{"weight_transfer":"allgather"}}}' \
+  --lora-backend peft --lora-path "$LORA" --max-cpu-loras 1 \
+  --init-timeout 1800 --stage-init-timeout 1800
+```
+
+Use the native BF16 Turbo v1.2 adapter with scale 1, 8 steps, video
+`flow_shift=12` and `extra_params.audio_flow_shift=3`. The `text_encoder`
+override is optional when the native encoder weights are installed.
+Use TP=1 for both components. Pruned AdaLN tables, combined partitions,
+online quantization overrides and file-backed H3 offload are unsupported
+with this option. Larger inputs and additional references can exceed 24 GiB.
+
 ## AMD ROCm (gfx942 / gfx950)
 
 The sections above describe the NVIDIA CUDA path. This section covers the AMD

@@ -97,7 +97,7 @@ class _MiniMaxH3DirectMmapAdapter:
             )
         transform = None
         suffix = ".qkv_proj.weight"
-        if runtime_name.endswith(suffix):
+        if runtime_name.endswith(suffix) and not getattr(self.pipeline.transformer, "contiguous_qkv", False):
             from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import (
                 MiniMaxH3Attention,
                 _reorder_grouped_qkv_to_qkv,

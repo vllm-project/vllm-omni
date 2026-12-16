@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""ConvRot online quantization for diffusion transformers: rotated W8A8 and W4A4.
+"""ConvRot online and serialized quantization for diffusion transformers: rotated W8A8 and W4A4.
 
 ConvRot (arXiv:2512.03673) splits the input dimension of each linear into
 groups of ``rotation_group_size`` channels and rotates every group of both the
@@ -11,7 +11,7 @@ outliers are spread across their group before per-token/per-channel
 quantization. The group-wise rotation is a reshape plus one small matmul, so it
 costs linear rather than quadratic time in the hidden size.
 
-Weights are rotated in FP32 once at load time; activations are rotated on every
+Online weights are rotated in FP32 once at load time; activations are rotated on every
 forward. ``convrot_int8`` quantizes both to INT8 (dynamic per-token
 activations, per-output-channel weights) through vLLM's INT8 kernels.
 ``convrot_int4`` quantizes both to INT4 with the same granularity, keeps the
@@ -274,3 +274,58 @@ class ConvRotInt4OnlineLinearMethod(LazyWeightMixin, BaseInt8LinearMethod):
         # INT4 values are exact in INT8, so INT8 tensor cores compute the W4A4 product.
         out = ops.cutlass_scaled_mm(qx, weight.t(), x_scale, layer.weight_scale, x.dtype, bias)
         return out.reshape(*x.shape[:-1], -1)
+
+
+class SerializedConvRotInt8Config(DiffusionInt8Config):
+    """Already rotated INT8 weights with FP32 output-channel scales."""
+
+    is_checkpoint_quantized = True
+
+    def __init__(self, modules: dict[str, int]) -> None:
+        super().__init__(is_checkpoint_int8_serialized=True)
+        self.modules = modules
+
+    @classmethod
+    def get_name(cls) -> QuantizationMethods:
+        return "serialized_convrot_int8"  # type: ignore[return-value]
+
+    def get_quant_method(self, layer: Module, prefix: str) -> QuantizeMethodBase | None:
+        if not isinstance(layer, LinearBase):
+            return None
+        group = self.modules.get(prefix)
+        if group is None:
+            return UnquantizedLinearMethod()
+        if not current_omni_platform.is_cuda():
+            raise NotImplementedError("Serialized INT8 ConvRot requires CUDA")
+        return SerializedConvRotInt8LinearMethod(self, group)
+
+
+@functools.lru_cache(maxsize=16)
+def device_hadamard(group: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """Share the small rotation matrix across layers on the same device."""
+    return regular_hadamard(group).to(device=device, dtype=dtype)
+
+
+class SerializedConvRotInt8LinearMethod(BaseInt8LinearMethod):
+    """Rotate only activations. Keep mmap weights in checkpoint row order."""
+
+    def __init__(self, config: SerializedConvRotInt8Config, group: int) -> None:
+        super().__init__(config)
+        self.group = group
+
+    def process_weights_after_loading(self, layer: Module) -> None:
+        if layer.weight.shape[-1] % self.group:
+            raise ValueError("ConvRot input partition splits a rotation group")
+
+    def apply(self, layer: Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+        flat = x.reshape(-1, x.shape[-1])
+        output = x.new_empty((flat.shape[0], layer.weight.shape[0]))
+        hadamard = device_hadamard(self.group, x.device, x.dtype)
+        for start in range(0, flat.shape[0], 2048):
+            rows = slice(start, start + 2048)
+            rotated = rotate(flat[rows], hadamard)
+            quantized, scale, _ = ops.scaled_int8_quant(rotated.contiguous(), None, symmetric=True)
+            output[rows] = ops.cutlass_scaled_mm(
+                quantized, layer.weight.t(), scale_a=scale, scale_b=layer.weight_scale, out_dtype=x.dtype, bias=bias
+            )
+        return output.reshape(*x.shape[:-1], output.shape[-1])

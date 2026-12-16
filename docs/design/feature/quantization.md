@@ -257,6 +257,16 @@ the kernel boundary and restores the leading dimensions; kernel selection and
 matrix multiplication remain upstream-owned. This backend enablement does not
 change weight quantization or synchronize tensor-parallel weight scales.
 
+MiniMax-H3 Ref2VA can also select serialized ConvRot INT8 through
+`additional_config.minimax_h3_comfy_int8`. The H3 component loader resolves
+Comfy metadata to runtime layer names before constructing the DiT and encoder.
+The checkpoint stores rotated INT8 weights and FP32 output-channel scales.
+Both ordinary and direct mmap loading preserve the DiT's contiguous QKV rows.
+The CUDA linear method rotates activations in bounded chunks, quantizes each
+token dynamically and uses CUTLASS scaled matrix multiplication. This leaves
+the mapped weight and its scales unchanged. See the
+[H3 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/MiniMax-H3.md#single-gpu-ref2va-with-comfy-org-int8-convrot).
+
 Online CUDA MXFP8 reuses vLLM's online linear method for weight loading,
 quantization, scale layout and kernel selection. Omni supplies the diffusion
 activation reshape and checks for SM100, SM103 or SM107 before constructing
