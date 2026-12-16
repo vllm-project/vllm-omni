@@ -23,6 +23,7 @@ The fast path is controlled by `--vae-fast-path` (engine argument
 | --- | --- | --- | --- |
 | `lossless` | yes | bit-identical | Fused RMSNorm epilogue, fused causal-conv input assembly and cache refresh, fused shortcut upsampling and residual adds (with the neighbouring convolution biases folded in), single-pass nearest 2x upsampling, preallocated output assembly. |
 | `channels_last` | no | within tolerance (PSNR typically > 60 dB) | Everything in `lossless`, plus channels-last convolution weights, a single-pass channels-last RMSNorm+SiLU kernel that also absorbs the preceding `conv1` bias, and Conv2d for supported single-frame causal convolutions without history. |
+| `wino` | no | within tolerance (closer to fp32 than `channels_last`) | The decoder runs through WinoVae: Winograd convolutions and fused CuTe DSL kernels, bf16 on CUDA. See [WinoVae](#winovae-the-wino-level). |
 | `off` | no | bit-identical | Reference diffusers decoder. |
 
 ```bash
@@ -79,7 +80,8 @@ stages:
   `lossless` is compared against spatial decode with `--vae-fast-path off`, not
   against unsharded decode (which may choose different convolution algorithms).
   Use `--vae-fast-path off --vae-spatial-temporal-chunk-size 1` for
-  reference spatial numerics and the original chunking.
+  reference spatial numerics and the original chunking. The `wino` level is sharded by
+  WinoVae itself (see below).
 - The `channels_last` level changes the order in which cuDNN accumulates
   convolutions, so outputs differ from the reference in the last bits. Use
   `lossless` when bitwise reproducibility against diffusers matters. For
@@ -128,6 +130,174 @@ stages:
     spatial-shard decode.
 - The single-pass channels-last RMSNorm handles up to 2048 channels on every
   device, so the 1152-channel stages of Qwen-Image-2.1 also use it on CUDA.
+
+## WinoVae: the `wino` level
+
+`--vae-fast-path wino` and `--vae-encode-fast-path wino` run the decoder and
+the encoder of a diffusers `AutoencoderKLWan` through WinoVae
+(`vllm_omni/diffusion/distributed/autoencoders/wino_vae/`), a Wan VAE
+reimplementation that shares the loaded VAE's parameters (no weight copy):
+
+- Every RMSNorm + SiLU (with the residual add and the neighbouring biases) is
+  one CuTe DSL kernel that writes straight into the next convolution's input.
+  The upsample gather, the shortcut adds, unpatchify + clamp and the attention
+  block are fused the same way.
+- The 3x3x3 causal convolutions run as Winograd: F(4,3) or F(2,3) along time,
+  folded into the norm kernel, and F(4x4, 3x3) in space on the larger levels.
+  The transformed data is stored in fp16. Space uses cuBLAS batched GEMMs on any
+  GPU and tcgen05 kernels on Blackwell (sm100), including a fused conv for the
+  256-channel level. The direct convolutions that remain use the cuDNN graph
+  API with the fastest plan per shape.
+- Each causal convolution keeps its two history frames in a frame buffer, so a
+  chunk's input window needs no copy.
+
+```bash
+vllm serve nvidia/Cosmos3-Nano --omni --vae-fast-path wino --vae-encode-fast-path wino
+# Lower the encode's peak memory further
+vllm serve nvidia/Cosmos3-Nano --omni --vae-encode-fast-path wino --wino-encode-chunk-frames 8
+```
+
+Requirements and behavior:
+
+- CUDA, with the VAE loaded in bf16, and `nvidia-cutlass-dsl` and
+  `cuda-python` installed (`nvidia-cudnn-frontend` is optional and speeds up
+  some convolutions). The CUDA install of vLLM 0.35.0 brings all three as its
+  own requirements, so no extra install step is needed.
+  A sample of the kernels is compiled at load as a check.
+  If that fails, on other platforms, for an fp16 / fp32 VAE, or for a VAE
+  whose channel counts are not multiples of 8, the component keeps its
+  reference path and the reason is logged as a warning. The spatial Winograd GEMMs run as tcgen05
+  kernels on Blackwell (sm100) and as cuBLAS batched GEMMs on other GPUs
+  (tested on L4 and H100); a Blackwell GPU whose `nvidia-cutlass-dsl` lacks the
+  sm100 pieces uses cuBLAS and logs why.
+- Outputs are not bit-identical to diffusers. Against the fp32 reference they
+  are closer than `channels_last` (table below).
+- Installing converts that component's convolution weights to channels-last in
+  place, once. Calls that keep the diffusers path then run on those weights,
+  within tolerance of the reference.
+- WinoVae serves every inference call, a batch one sample at a time, except these,
+  which keep the diffusers path: a spatially tiled call (`--vae-use-tiling`
+  with a frame above the tile size; tiling is a memory setting WinoVae does not
+  implement), tile-parallel decode (`--vae-parallel-mode tile`), streamed chunk
+  decode (`decode_with_chunks`), and autograd.
+- A disaggregated stage that holds one half of the VAE gets WinoVae for that
+  half.
+- Under `--vae-parallel-mode spatial_shard_height` / `spatial_shard_width`,
+  WinoVae itself is sharded over the VAE group, for decode and for encode, one
+  sample at a time. The frames split into bands along height or width; only
+  the border lines travel between ranks, stored directly into the neighbours'
+  buffers through symmetric memory when the GPUs share NVLink, else over NCCL.
+  The bands need not be equal. Decode returns the video on rank 0 (the
+  spatial-shard contract; only rank 0 assembles it); encode returns the
+  latents on every rank. A decode the sharded WinoVae does not take runs the
+  VAE's own decode. When that is the reference spatial-shard decode (a latent
+  narrower than the group, or a streamed chunk decode), it replaces the
+  decoder's convolutions with copies: from then on the decoder stays on the
+  reference path (logged as a warning) and the encoder stays on WinoVae. A
+  VAE group that is not the configured size falls back to tile-parallel or
+  plain decode instead, replaces nothing, and keeps WinoVae for later calls.
+- Activations are freed at the end of every call. Symmetric-memory buffers of
+  the sharded path are kept for the current frame size and freed when the size
+  changes.
+- The kernels compile on first use and are kept in flashinfer's on-disk cache,
+  so later processes load them. The engine's startup warmup compiles them for
+  pipelines that run it; for pipelines that skip it
+  (`dummy_run_num_frames = 0`), the first request pays the compilation (about
+  1 min cold for a 720p encode on B200). cuDNN plan choices are saved under
+  `$VLLM_CACHE_ROOT/vllm_omni/` (or `~/.cache/vllm_omni/`).
+
+Measured on one B200 (host: two Intel Xeon Platinum 8570), Cosmos3-Nano VAE,
+bf16, with `benchmarks/diffusion/bench_wan_vae_levels.py` and
+`bench_wan_vae_sharded.py` at revision 17951298c, on the Cosmos3-Nano VAE with
+checkpoint fingerprint 1d46cf29b9c7. The models are freed before the fp32
+reference loads, outside the timed calls. Each level is installed on its own
+copy of the loaded VAE, and the sharded script stops unless the `wino` call
+went through the sharded WinoVae. Software: torch 2.14.0+cu132, diffusers
+0.42.1, vllm 0.35.0, nvidia-cutlass-dsl 4.8.0, nvidia-cudnn-frontend 1.35.1,
+cuDNN 9.24. Each time is the median of 5 calls (range in parentheses), measured
+as the GPU kernel span, with L2 flushed before each call and the levels
+interleaved in one process. Each call is captured as a CUDA graph and the
+timed calls replay it, which is the benchmarks' default. The "`wino`, eager"
+column is the same call made eagerly (`--no-cuda-graph`), the way the server
+calls the VAE. Peak is the most one warmed call allocates above what was
+allocated before it (for a replayed call, what its capture allocated): the
+resident weights and what the level keeps between calls (WinoVae's transformed
+filters, cuDNN workspaces) are not counted. Decode inputs are random latents at
+the checkpoint's latent statistics; encode inputs are random pixels. Encode
+runs the default 12 frames per pass.
+
+| Workload | `channels_last` | `wino` | Speedup | `wino`, eager | Peak GiB, `channels_last` / `wino` | Rel. L2 vs fp32, `channels_last` / `wino` |
+| --- | --- | --- | --- | --- | --- | --- |
+| Decode 1280x720, 189 frames | 2805 ms (2799-2823) | 1307 ms (1305-1310) | 2.15x | 1312 ms (1309-1320) | 8.0 / 11.5 | 4.64e-3 / 4.39e-3 |
+| Decode 832x480, 121 frames | 776 ms (775-782) | 362 ms (360-366) | 2.14x | 370 ms (368-370) | 3.3 / 4.8 | 4.71e-3 / 4.45e-3 |
+| Encode 1280x720, 121 frames | 704 ms (702-724) | 290 ms (288-297) | 2.43x | 289 ms (289-290) | 3.2 / 10.9 | 6.49e-3 / 4.58e-3 |
+
+`--wino-encode-chunk-frames N` (a multiple of 4; `wino_encode_chunk_frames` in
+a stage config) trades peak memory for speed. This table is from an earlier run
+at revision 6635a3c1d, with eager calls; its 12-frame row agrees with the eager
+column above (287 vs 289 ms, 10.9 GiB both):
+
+| `--wino-encode-chunk-frames`, encode 1280x720, 121 frames | Time | Peak GiB |
+| --- | --- | --- |
+| 24 | 272 ms | 19.3 |
+| 12 (default) | 287 ms | 10.9 |
+| 8 | 300 ms | 7.5 |
+| 4 | 342 ms | 4.7 |
+
+With two B200s under `spatial_shard_*`, against `channels_last` in the same
+mode. `channels_last` shards decode but not encode, so each rank encodes the
+whole video. The `channels_last` call is timed eagerly and only the `wino` call
+replays a CUDA graph (the sharded benchmark's docstring says why); on this
+host a graph changes the `channels_last` time by 0.2% and the `wino` time by
+3%. Peak is rank 0's PyTorch allocations; the symmetric-memory halo buffers
+are allocated outside PyTorch's allocator and are not included.
+
+| Workload | `channels_last` sharded | `wino` sharded | Speedup | `wino` sharded, eager | Peak GiB, `channels_last` / `wino` |
+| --- | --- | --- | --- | --- | --- |
+| Decode 1280x720, 189 frames, `spatial_shard_height` | 1647 ms (1639-1649) | 768 ms (765-775) | 2.14x | 793 ms (787-800) | 8.1 / 3.9 |
+| Decode 1280x720, 189 frames, `spatial_shard_width` | 1478 ms (1474-1485) | 768 ms (766-771) | 1.92x | 789 ms (786-792) | 8.0 / 3.9 |
+| Encode 1280x720, 121 frames, `spatial_shard_height` | 706 ms (705-707) | 162 ms (161-163) | 4.35x | 169 ms (169-170) | 2.6 / 4.1 |
+
+Against one GPU, the two-GPU `wino` decode (768 ms) is 1.70x faster than the
+one-GPU `wino` decode (1307 ms) and 3.65x faster than the one-GPU
+`channels_last` decode (2805 ms).
+
+```bash
+# One GPU: the levels side by side
+python benchmarks/diffusion/bench_wan_vae_levels.py --model /path/to/Cosmos3-Nano \
+    --fast-path channels_last,wino --op decode --size 1280x720 --frames 189
+
+# Two GPUs, spatially sharded
+torchrun --nproc-per-node 2 -m benchmarks.diffusion.bench_wan_vae_sharded \
+    --model /path/to/Cosmos3-Nano --split height --op decode --size 1280x720 --frames 189
+```
+
+Both benchmarks time each call by its GPU span as `torch.profiler` records it.
+By default they capture the call as a CUDA graph (the sharded one: the `wino`
+call, one graph per rank) and time replays of it: the call without the host
+work of launching its kernels one by one. `--no-cuda-graph` times eager calls
+instead.
+
+An eager call depends on how fast the host launches kernels: a sharded decode
+launches about 11,000 per rank. The `wino` decode of 1280x720, 189 frames on
+three hosts, from an earlier run at revision 9be1f0c23 (torch 2.14.0+cu130,
+vllm 0.34.0, the same software on all three):
+
+| Host | 1 GPU, CUDA graph | 1 GPU, eager | 2 GPUs, CUDA graph | 2 GPUs, eager | 2 GPUs, eager, no profiler |
+| --- | --- | --- | --- | --- | --- |
+| Two Xeon Platinum 8570, B200 | 1286 ms | 1294 ms | 761 ms | 785 ms | 785 ms |
+| GB200 (two 72-core Grace CPUs), bare metal | 1308 ms | 1338 ms | 854 ms | 1069 ms | 892 ms |
+| GB200, cloud VM | 1157 ms | 1179 ms | 727 ms | 1799 ms | 878 ms |
+
+On the Grace hosts the thread that launches the kernels holds back the eager
+two-GPU decode: by about 4% on bare metal and 21% in the cloud VM (last column
+against the CUDA graph column). The profiler's own work per launch adds to the
+span the benchmark reports there. The last column is the same eager call timed
+by wall clock with no profiler attached (median of 20). Compare columns within a row,
+not rows: the boards differ in power limit and clock. During the one-GPU
+decode the B200 draws about 980 W of its 1000 W limit at an SM clock of about
+1450 MHz, the bare-metal GB200 about 1090 W of 1200 W at a fixed 1200 MHz, and
+the GB200 in the cloud VM about 1150 W of 1200 W at about 1520 MHz.
 
 ## Cosmos3 encoder
 
@@ -362,11 +532,14 @@ gives Qwen-Image-2.1 no decode gain and a slower encode.
 ## Fast paths for other VAEs
 
 `--vae-fast-path` and `--vae-encode-fast-path` are not Wan-specific. At model
-load, `vllm_omni.diffusion.vae_fast_path.apply_vae_fast_paths` gives each
-pipeline VAE the most recently registered `VaeFastPath` that matches it, and
-installs its decoder and its encoder at the configured levels. The Wan-family
-fast path above is the built-in entry (`wan_family`, CUDA, XPU and MUSA). A VAE with
-a different architecture gets its own entry instead of its own switches:
+load, `vllm_omni.diffusion.vae_fast_path.apply_vae_fast_paths` picks a fast
+path for the decoder and for the encoder of each pipeline VAE separately: the
+most recently registered `VaeFastPath` that serves the level configured for
+that component and matches the VAE. One VAE can so take `wino` for its decoder
+and `wan_family` for its encoder. There are two built-in entries: `wan_family`
+(the `lossless` and `channels_last` levels above, CUDA, XPU and MUSA) and `wino`
+(the `wino` level, CUDA). A VAE with a different architecture gets its own
+entry instead of its own switches:
 
 ```python
 from vllm_omni.diffusion.vae_fast_path import VaeFastPathContext, register_vae_fast_path
@@ -393,11 +566,18 @@ register_vae_fast_path(MyVaeFastPath())
 Every entry keeps the level contract: `lossless` must be bitwise identical to
 the reference forwards, and anything that changes values (a different
 attention kernel, `torch.compile`, a lower-precision weight copy) belongs to
-`channels_last` or must stay off. An entry that cannot honour a level reports
-it as not installed. `ctx.compile_allowed()` applies the DiT's compile
+`channels_last` or must stay off. An entry that changes the numerics in its own
+way can instead declare levels of its own (a `levels` attribute, as WinoVae's
+`wino`); only it serves them, and the shared levels keep their fast path.
+An entry that cannot honour a level reports it as not installed. A level that
+no fast path can serve on the platform is logged as a warning. `ctx.compile_allowed()` applies the DiT's compile
 precedence (`--enforce-eager` vetoes it, then the platform must support torch
-inductor), so an entry that compiles must check it. An install failure is
-logged and leaves that component on its reference forwards.
+inductor), so an entry that compiles must check it. An exception from
+`install` is logged and leaves that component on its reference forwards. An
+entry that keeps device memory outside the VAE's parameters and buffers
+(tensors derived from the weights, workspaces) can define
+`release_caches(vae)`: the worker calls it before it sleeps and after a weight
+update, and the entry rebuilds what it needs on the next call.
 
 ## Measured decoder performance
 

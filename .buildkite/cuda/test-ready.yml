@@ -90,6 +90,16 @@ steps:
           - "timeout 30m pytest -sv tests/diffusion/models/cosmos3/ tests/diffusion/models/minimax_h3/ -m 'core_model and cuda and H100 and cards_2' --run-level=core_model"
         mirror_hardwares: h100_2
 
+      - label: "Diffusion · WinoVae Blackwell kernels · B200"
+        timeout_in_minutes: 25
+        source_file_dependencies:
+          - tests/diffusion/distributed/test_wino_vae_blackwell_kernels.py
+          - tests/diffusion/distributed/test_wino_vae.py
+          - tests/diffusion/distributed/test_wino_vae_operands.py
+          - vllm_omni/diffusion/distributed/autoencoders/wino_vae/
+        commands:
+          - timeout 20m pytest -sv tests/diffusion/distributed/test_wino_vae_blackwell_kernels.py tests/diffusion/distributed/test_wino_vae.py tests/diffusion/distributed/test_wino_vae_operands.py -m 'core_model and cuda and B200 and cards_1' --run-level "core_model" -rs
+
       - label: "Diffusion · Offloader Test"
         cancel_on_build_failing: true
         timeout_in_minutes: 15

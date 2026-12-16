@@ -464,6 +464,7 @@ class OmniEngineArgs(EngineArgs):
     vae_stack_tiles: bool | None = None
     vae_fast_path: str | None = None
     vae_encode_fast_path: str | None = None
+    wino_encode_chunk_frames: int | None = None
     enable_multithread_weight_load: bool | None = None
     enable_broadcast_weight_load: bool | None = None
     num_weight_load_threads: int | None = None
@@ -918,6 +919,7 @@ class OrchestratorArgs:
     vae_stack_tiles: bool = True
     vae_fast_path: str = "lossless"
     vae_encode_fast_path: str = "lossless"
+    wino_encode_chunk_frames: int | None = None
     vae_spatial_temporal_chunk_size: int | None = None
     enable_multithread_weight_load: bool = True
     enable_broadcast_weight_load: bool = False
@@ -1008,6 +1010,7 @@ SHARED_FIELDS: frozenset[str] = frozenset(
         "vae_stack_tiles",
         "vae_fast_path",
         "vae_encode_fast_path",
+        "wino_encode_chunk_frames",
         "enable_multithread_weight_load",
         "enable_broadcast_weight_load",
         "num_weight_load_threads",

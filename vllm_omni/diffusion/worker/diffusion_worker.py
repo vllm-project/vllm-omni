@@ -87,6 +87,7 @@ from vllm_omni.diffusion.sched.interface import (
     NewRequestData,
     validate_new_request_data_identity,
 )
+from vllm_omni.diffusion.vae_fast_path import release_vae_fast_path_caches
 from vllm_omni.diffusion.vllm_config import create_diffusion_vllm_config, resolve_diffusion_moe_lora_token_capacity
 from vllm_omni.diffusion.weight_management.startup import (
     clear_process_weight_stack,
@@ -1250,6 +1251,7 @@ class DiffusionWorker:
                     "Failed to reset weight update target while cleaning up a failed update_weights.",
                     exc_info=True,
                 )
+            self._release_vae_fast_path_caches()
             raise
 
     def finish_weight_update(self) -> None:
@@ -1271,6 +1273,14 @@ class DiffusionWorker:
                     "Failed to reset weight update target while finishing a weight update session.",
                     exc_info=True,
                 )
+            self._release_vae_fast_path_caches()
+
+    def _release_vae_fast_path_caches(self) -> None:
+        """Drop what VAE fast paths derived from the weights: an update ended (committed or not, the engine may
+        have copied in place, which leaves derived tensors looking current), or the worker is going to sleep (the
+        caches live outside the pools it frees). Never raises."""
+        if self.model_runner is not None:
+            release_vae_fast_path_caches(self.model_runner.pipeline)
 
     def abort_weight_update(self, update_id: str | None = None) -> bool:
         """Abort an active weight update session without committing staged tensors."""
@@ -1294,6 +1304,7 @@ class DiffusionWorker:
                 "Failed to clean up diffusion weight transfer engine during abort_weight_update.",
                 exc_info=True,
             )
+        self._release_vae_fast_path_caches()
         return True
 
     def _attention_strategy_runners(self):
@@ -1542,6 +1553,10 @@ class DiffusionWorker:
             model = self.model_runner.pipeline
             assert model is not None, "Pipeline not initialized"
             self._sleep_saved_buffers = {name: buffer.cpu().clone() for name, buffer in model.named_buffers()}
+
+        # VAE fast-path caches live outside the allocator pools the sleep frees, and level 2 discards the weights
+        # they were derived from: drop them, the next call rebuilds them.
+        self._release_vae_fast_path_caches()
 
         free_mem_before = current_omni_platform.get_free_memory()
 

@@ -67,7 +67,7 @@ logger = init_logger(__name__)
 ULYSSES_A2A_BACKENDS = ("auto", "nccl", "copy_engine")
 
 # Accepted values for ``OmniDiffusionConfig.vae_fast_path``.
-VAE_FAST_PATH_LEVELS: tuple[str, ...] = ("off", "lossless", "channels_last")
+VAE_FAST_PATH_LEVELS: tuple[str, ...] = ("off", "lossless", "channels_last", "wino")
 
 
 # Cache backends that synchronize their skip decision across the FSDP shard
@@ -1219,6 +1219,9 @@ class OmniDiffusionConfig:
     # Independent encoder fast path for the residual, patchified Wan VAE used
     # by Cosmos3. Levels have the same numerical contract as the decoder.
     vae_encode_fast_path: str = "lossless"
+    # ``wino`` encoder: pixel frames per encoder pass (a multiple of 4; default 12).
+    # Fewer frames lower the encode's peak memory and cost some speed.
+    wino_encode_chunk_frames: int | None = None
     # Latent frames per spatial-shard decode chunk after the first; None selects
     # min(4, spatial group size) for installed channels_last, otherwise 1.
     vae_spatial_temporal_chunk_size: int | None = None
@@ -1553,6 +1556,10 @@ class OmniDiffusionConfig:
             raise ValueError(
                 f"vae_encode_fast_path must be one of {list(VAE_FAST_PATH_LEVELS)}, got {self.vae_encode_fast_path!r}"
             )
+        if self.wino_encode_chunk_frames is not None:
+            from vllm_omni.diffusion.vae_fast_path import check_encode_chunk_frames
+
+            check_encode_chunk_frames(self.wino_encode_chunk_frames, "wino_encode_chunk_frames")
         if self.diffusion_compile_granularity not in {"regional", "full"}:
             raise ValueError(
                 "diffusion_compile_granularity must be 'regional' or 'full', "

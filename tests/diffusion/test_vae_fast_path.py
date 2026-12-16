@@ -135,6 +135,163 @@ def test_latest_registration_wins_and_names_replace() -> None:
     assert vfp.find_vae_fast_path(_ToyVae()) is None
 
 
+@dataclass(eq=False)
+class _OwnLevelFastPath(_ToyFastPath):
+    name: str = "toy_own"
+    levels: tuple[str, ...] = ("own",)
+
+
+@dataclass(frozen=True)
+class _Levels:
+    """The two fields ``apply_vae_fast_paths`` reads, for a synthetic level ``OmniDiffusionConfig`` rejects."""
+
+    vae_fast_path: str
+    vae_encode_fast_path: str
+
+
+def _warnings(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The module logger's warnings (vLLM loggers do not propagate to pytest's capture)."""
+    seen: list[str] = []
+    monkeypatch.setattr(vfp.logger, "warning", lambda msg, *args, **kwargs: seen.append(msg % args))
+    return seen
+
+
+def test_a_fast_path_with_its_own_level_serves_only_that_level(toy_fast_path) -> None:
+    """An own-level fast path registered after the shared one does not take the VAE at the shared levels."""
+    own = _OwnLevelFastPath()
+    vfp.register_vae_fast_path(own)
+    try:
+        assert vfp.find_vae_fast_path(_ToyVae()) is toy_fast_path
+        assert vfp.find_vae_fast_path(_ToyVae(), "own") is own
+        vfp.apply_vae_fast_paths(
+            _pipeline(_ToyVae()), _Levels(vae_fast_path="own", vae_encode_fast_path="lossless"), platform=None
+        )
+        assert own.calls == [("decoder", "own")]
+        assert toy_fast_path.calls == [("encoder", "lossless")]
+    finally:
+        vfp.unregister_vae_fast_path(own.name)
+
+
+@dataclass(eq=False)
+class _SentinelFastPath(_ToyFastPath):
+    """Fails the test if anyone asks it whether it matches."""
+
+    name: str = "toy_sentinel"
+
+    def matches(self, vae: nn.Module) -> bool:
+        raise AssertionError("a lower-priority matcher was consulted after a winner")
+
+
+@pytest.mark.parametrize("decode, encode", [("own", "off"), ("own", "own"), ("lossless", "lossless")])
+def test_matching_stops_at_the_winner(decode: str, encode: str) -> None:
+    """A matcher is consulted only while no later registration serving the level has claimed the VAE: a winner for
+    every requested component leaves the earlier registrations alone (their matchers may import model families)."""
+    sentinel, shared, own = _SentinelFastPath(), _ToyFastPath(name="toy_shared"), _OwnLevelFastPath()
+    try:
+        for fast_path in (sentinel, shared, own):
+            vfp.register_vae_fast_path(fast_path)
+        vfp.apply_vae_fast_paths(
+            _pipeline(_ToyVae()), _Levels(vae_fast_path=decode, vae_encode_fast_path=encode), platform=None
+        )
+        expected = [(c, lvl) for c, lvl in (("decoder", decode), ("encoder", encode)) if lvl != "off"]
+        assert own.calls + shared.calls == expected
+        assert sentinel.calls == []
+        assert vfp.find_vae_fast_path(_ToyVae(), decode) is (own if decode == "own" else shared)
+    finally:
+        for fast_path in (sentinel, shared, own):
+            vfp.unregister_vae_fast_path(fast_path.name)
+
+
+@dataclass(eq=False)
+class _CachingFastPath(_ToyFastPath):
+    name: str = "toy_caching"
+    released: list[nn.Module] = field(default_factory=list)
+
+    def release_caches(self, vae: nn.Module) -> None:
+        self.released.append(vae)
+
+
+def test_release_reaches_every_vae_and_survives_failures(monkeypatch) -> None:
+    caching = _CachingFastPath()
+
+    @dataclass(eq=False)
+    class _Broken(_ToyFastPath):
+        name: str = "toy_broken"
+
+        def release_caches(self, vae: nn.Module) -> None:
+            raise RuntimeError("injected failure")
+
+    warnings = _warnings(monkeypatch)
+    try:
+        vfp.register_vae_fast_path(caching)
+        vfp.register_vae_fast_path(_Broken())
+        vae = _ToyVae()
+        vfp.release_vae_fast_path_caches(_pipeline(vae))
+        vfp.release_vae_fast_path_caches(None)
+        assert caching.released == [vae]
+        assert len(warnings) == 1 and "toy_broken" in warnings[0], warnings
+    finally:
+        vfp.unregister_vae_fast_path(caching.name)
+        vfp.unregister_vae_fast_path("toy_broken")
+
+
+def test_an_unsupported_own_level_warns_and_keeps_the_reference(toy_fast_path, monkeypatch) -> None:
+    own = _OwnLevelFastPath(platform_ok=False)
+    vfp.register_vae_fast_path(own)
+    warnings = _warnings(monkeypatch)
+    try:
+        vfp.apply_vae_fast_paths(
+            _pipeline(_ToyVae()), _Levels(vae_fast_path="own", vae_encode_fast_path="off"), platform=None
+        )
+        assert own.calls == [] and toy_fast_path.calls == []
+        assert len(warnings) == 1 and "'own'" in warnings[0] and "toy_own" in warnings[0], warnings
+    finally:
+        vfp.unregister_vae_fast_path(own.name)
+
+
+class _NamedPlatform:
+    """A platform that is CUDA or not (XPU, ROCm, NPU, ... all answer ``is_cuda() == False``)."""
+
+    def __init__(self, cuda: bool) -> None:
+        self._cuda = cuda
+
+    def is_cuda(self) -> bool:
+        return self._cuda
+
+    def is_xpu(self) -> bool:
+        return not self._cuda
+
+
+@pytest.mark.parametrize("level", ["lossless", "channels_last"])
+@pytest.mark.parametrize("cuda", [True, False])
+def test_wino_never_takes_the_shared_levels(level: str, cuda: bool) -> None:
+    """The shared levels keep the Wan-family fast path on every platform; wino only answers its own level."""
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae.entry import WINO_VAE_FAST_PATH
+
+    vae = AutoencoderKLWan(**CONFIG)
+    assert WINO_VAE_FAST_PATH in vfp.vae_fast_paths()
+    assert vfp.find_vae_fast_path(vae, level) is WAN_FAMILY_FAST_PATH
+    assert vfp.find_vae_fast_path(vae, "wino") is WINO_VAE_FAST_PATH
+    assert WINO_VAE_FAST_PATH.supported(vfp.VaeFastPathContext(platform=_NamedPlatform(cuda))) is cuda
+
+
+def test_wino_on_a_non_cuda_platform_keeps_the_reference(monkeypatch) -> None:
+    """XPU / ROCm / NPU: wino is not supported, the VAE keeps its forwards and the user is told."""
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+
+    vae = AutoencoderKLWan(**CONFIG)
+    forwards = {name: m.forward for name, m in vae.named_modules()}
+    warnings = _warnings(monkeypatch)
+    vfp.apply_vae_fast_paths(
+        _pipeline(vae),
+        OmniDiffusionConfig(vae_fast_path="wino", vae_encode_fast_path="off"),
+        platform=_NamedPlatform(cuda=False),
+    )
+    assert {name: m.forward for name, m in vae.named_modules()} == forwards
+    assert "_decode" not in vae.__dict__
+    assert len(warnings) == 1 and "'wino'" in warnings[0], warnings
+
+
 def test_context_reads_the_stage_config() -> None:
     ctx = vfp.VaeFastPathContext.from_config(SimpleNamespace(vae_encode_fast_path="off", enforce_eager=True), "p")
     assert (ctx.level("decoder"), ctx.level("encoder"), ctx.platform, ctx.enforce_eager) == (

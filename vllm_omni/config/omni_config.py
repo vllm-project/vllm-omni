@@ -1144,8 +1144,9 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     vae_use_slicing: bool = False
     vae_use_tiling: bool = False
     vae_stack_tiles: bool = True
-    vae_fast_path: Literal["off", "lossless", "channels_last"] = "lossless"
-    vae_encode_fast_path: Literal["off", "lossless", "channels_last"] = "lossless"
+    vae_fast_path: Literal["off", "lossless", "channels_last", "wino"] = "lossless"
+    vae_encode_fast_path: Literal["off", "lossless", "channels_last", "wino"] = "lossless"
+    wino_encode_chunk_frames: int | None = Field(default=None, ge=4, multiple_of=4)
     vae_spatial_temporal_chunk_size: int | None = Field(default=None, ge=1, strict=True)
     mask_strategy_file_path: str | None = None
     skip_time_steps: int = 15
