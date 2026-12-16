@@ -92,6 +92,12 @@ audio (`ref_audio`) is not supported on this model.
 
 ### Optional history calibration for interrupted Qwen3-Omni replies
 
+On chat fallback, acknowledge playback even if you send heartbeats. After
+generation ends, the server allows the remaining playback duration plus one
+idle interval (300 seconds if idle expiry is disabled). If playback is still
+unconfirmed, the session expires with `playback_ack_timeout` rather than
+treating unheard audio as played.
+
 By default, Qwen3-Omni audio replies under `ack_only` retain their full text
 only after playback is completely acknowledged; an interrupted reply leaves an
 empty assistant turn. History calibration can retain a prefix of the original
@@ -491,7 +497,60 @@ profile. This selects `AsyncOmni` and the ordinary API initialization instead
 of the duplex handler. See [Full Duplex](full_duplex_api.md#enable-full-duplex)
 for the command and configuration requirements.
 
-#### Compare MiniCPM-o attention backends
+### Qwen3-Omni chat fallback
+
+The opt-in fallback uses ordinary chat completions for each committed audio or
+text turn. Start it with:
+
+```bash
+vllm-omni serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
+    --deploy-config vllm_omni/deploy/qwen3_omni_chat_fallback.yaml \
+    --host 0.0.0.0 --port 8091
+```
+
+Connect to `ws://localhost:8091/v1/duplex` or
+`ws://localhost:8091/v1/realtime?duplex=1`. This profile selects
+`qwen3_omni_moe_chat_fallback`, explicitly disables `async_chunk`, and limits
+admission to one session. Its capabilities report
+`implementation_level: chat_fallback`, `supports_chat_fallback: true`, and
+`supports_input_append: false`. It accepts streaming audio appends but starts
+inference only after a committed turn; it does not append to a native model
+request or use listen/speak tokens. Images, video frames, reference voices,
+session resume, and tool calls are not supported by this profile. Appends with
+`video_frames` are rejected with `invalid_input_modality`. Non-empty `tools` and
+`tool_choice` values are rejected at session admission, session updates, and
+`response.create` with `unsupported_tools`; function-call outputs are also
+rejected rather than acknowledged as executable input.
+
+The engine's `DuplexEngineSession.history` is the conversation ledger. Private
+per-item audio payloads are restored as WAV `audio_url` parts when constructing
+the chat request. Its model-input view retains at most four audio parts, pruning
+complete old turns and their replies to an 8 MiB encoded-audio budget while
+keeping the newest audio-bearing turn. The canonical ledger is retained.
+Multiple deferred commits contribute each item's audio once. Float PCM keeps
+its capture rate on the wire and is normalized to the plugin's 16 kHz native
+rate by the runner. Output playback
+duration accumulates across chunks using the model's reported sample rate.
+
+By default, `input_audio_buffer.commit` starts a response. Set
+`response_create: false` on a commit to defer it until `response.create`, or
+set `session.extra_body.auto_response: false` to disable automatic responses.
+Barge-in cancels the active fallback request and retains a one-shot interruption
+note until the next chat request is accepted. Text deltas use
+`response.text.delta`; audio uses `response.output_audio.delta`. Text is forwarded
+as soon as the Thinker emits it. For incremental audio output, select
+`vllm_omni/deploy/qwen3_omni_chat_fallback_streaming.yaml`, which enables async
+chunking on the ordinary chat pipeline. The duplex input still starts inference
+only after commit. These independent text/audio streams have no word alignment;
+ACK-gated history includes assistant text only after complete audio generation
+and playback. An automatic follow-up committed while a response is playing
+starts after generation completes and playback is fully acknowledged.
+
+`qwen3_omni_duplex.yaml` continues to select the engine-managed Qwen plugin,
+including its image input and history grouping described above. The fallback
+plugin is specific to its dedicated Qwen3 pipeline.
+
+### Compare MiniCPM-o attention backends
 
 The default `minicpmo_4_5.yaml` selects Triton attention for the CUDA Thinker
 (stage 0) and FlashAttention for the CUDA Talker (stage 1). The vision tower defaults to reference attention for CUDA BF16 duplex sessions to
@@ -1827,8 +1886,11 @@ Semantic divergences hidden behind shared names:
   before any commit; a commit may end in `response.listen` and no
   response, and the model may open a response with no commit at all.
   OpenAI: commit ⇒ item, `response.create` ⇒ exactly one response.
-- `turn_detection.interrupt_response=false` is rejected; the VAD runs per
-  session (Silero) and implies `overlap_policy=barge_in_on_speech`.
+- With VAD enabled, `turn_detection.interrupt_response` defaults to `true`
+  (`overlap_policy=barge_in_on_speech`) except on chat fallback, where it
+  defaults to `false` (`overlap_policy=listen_only`). Sessions with
+  `supports_model_native_turn_policy=true` reject `false`. Other sessions
+  can opt into either policy by setting `interrupt_response`.
   `semantic_vad` (Silero + Smart Turn v3.2, `eagerness` low/medium/high/auto;
   setup in the [realtime web guide](https://github.com/vllm-project/vllm-omni/blob/main/examples/online_serving/realtime_web/README.md#semantic-vad-silero--smart-turn))
   is accepted for turn-based sessions only; auto-responding (native duplex)
@@ -2916,8 +2978,9 @@ them out into typed events before they reach a client.
   be supplied through `initial_user_text` or the legacy
   `extra_body.duplex_initial_user_text` on `session.update`.
 - `turn_detection` supports `server_vad` and, for turn-based sessions,
-  `semantic_vad`, both with `interrupt_response=true`; `interrupt_response=false`
-  is not supported.
+  `semantic_vad`. Native turn policies require `interrupt_response=true`.
+  Engine-managed turns default to `true` and accept `false`; chat fallback
+  defaults to `false`.
 - `input_audio_transcription` and `input_audio_noise_reduction` are accepted
   and echoed but no separate transcription or noise-reduction stage runs;
   transcripts come from the model.

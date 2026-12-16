@@ -64,6 +64,9 @@ class DuplexRunState:
     runtime_closed: bool = False
     #: Request id of the resumable data-plane stream currently bound to the session.
     stream_request_id: str | None = None
+    #: API-side cancellation identity, independent of the visible response.
+    #: Output failure may end that response before the producer is cancelled.
+    fallback_request_identity: tuple[str, str, int] | None = None
     #: Suppress output until the ordered resident interruption reaches Stage 0.
     pending_interruptions: int = 0
     #: Late downstream output from these model turns must not reopen a reply.
@@ -85,6 +88,11 @@ class DuplexRunState:
     @property
     def interruption_pending(self) -> bool:
         return self.pending_interruptions > 0
+
+    @property
+    def fallback_request_id(self) -> str | None:
+        identity = self.fallback_request_identity
+        return identity[0] if identity is not None else None
 
 
 class RunnerServices(Protocol):

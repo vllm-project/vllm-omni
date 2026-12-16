@@ -53,6 +53,7 @@ from vllm_omni.engine.duplex.events import (
     SessionExpired,
     error_event,
 )
+from vllm_omni.engine.duplex.fallback import DuplexFallbackRequest
 from vllm_omni.engine.duplex.messages import (
     CloseDuplexSessionMessage,
     CollectActionRecordsMessage,
@@ -60,6 +61,11 @@ from vllm_omni.engine.duplex.messages import (
     DuplexSessionCommandMessage,
     DuplexSessionError,
     DuplexSessionEventMessage,
+    DuplexSessionFallbackCancelMessage,
+    DuplexSessionFallbackFailedMessage,
+    DuplexSessionFallbackOutputMessage,
+    DuplexSessionFallbackRequestMessage,
+    DuplexSessionFallbackStartedMessage,
     OpenDuplexSessionMessage,
     ResumeDuplexSessionMessage,
     TouchDuplexSessionMessage,
@@ -139,6 +145,12 @@ class _PendingSessionCleanup:
 
 
 class DuplexSessionManager:
+    _FALLBACK_TYPES = (
+        DuplexSessionFallbackStartedMessage,
+        DuplexSessionFallbackOutputMessage,
+        DuplexSessionFallbackFailedMessage,
+    )
+
     def __init__(
         self,
         *,
@@ -269,10 +281,13 @@ class DuplexSessionManager:
         return type(message) in self._control_handlers
 
     def accepts(self, message: object) -> bool:
-        return isinstance(message, DuplexSessionCommandMessage) or self._is_control(message)
+        return isinstance(message, (DuplexSessionCommandMessage, *self._FALLBACK_TYPES)) or self._is_control(message)
 
     def dispatch(self, message: object) -> None:
         """Route one engine request-queue message without blocking the request handler."""
+        if isinstance(message, self._FALLBACK_TYPES):
+            self._dispatch_fallback(message)
+            return
         if isinstance(message, DuplexSessionCommandMessage):
             self._dispatch_command(message)
             return
@@ -356,8 +371,22 @@ class DuplexSessionManager:
             await self._control_handlers[type(message)](message)
         elif isinstance(message, DuplexSessionCommandMessage):
             self._dispatch_command(message)
+        elif isinstance(message, self._FALLBACK_TYPES):
+            self._dispatch_fallback(message)
         else:
             raise TypeError(f"Unsupported duplex control message: {type(message).__name__}")
+
+    def _dispatch_fallback(
+        self,
+        message: DuplexSessionFallbackStartedMessage
+        | DuplexSessionFallbackOutputMessage
+        | DuplexSessionFallbackFailedMessage,
+    ) -> None:
+        """Queue an API-side fallback result on the owning session's mailbox."""
+        runner = self.runners.get(message.session_id)
+        if runner is None or runner.closing:
+            return
+        runner.submit_fallback_message(message)
 
     def _dispatch_command(self, message: DuplexSessionCommandMessage) -> None:
         """Admit one command: identity check, backpressure, then the runner's ordered mailbox.
@@ -496,6 +525,42 @@ class DuplexSessionManager:
         output = self._outputs.get(session_id)
         if output is not None and response_id is not None:
             output.invalidate(response_id, through_epoch=through_epoch)
+
+    def emit_fallback_request(self, request: DuplexFallbackRequest) -> None:
+        """Send an engine-internal fallback request to the API-side serving task."""
+        self._put_output_message(
+            DuplexSessionFallbackRequestMessage(
+                session_id=request.session_id,
+                request=request,
+            )
+        )
+
+    def emit_fallback_cancel(
+        self,
+        *,
+        session_id: str,
+        request_id: str,
+        response_id: str,
+        epoch: int,
+        reason: str,
+    ) -> None:
+        """Tell the API-side serving task to stop one active fallback request."""
+        self._put_output_message(
+            DuplexSessionFallbackCancelMessage(
+                session_id=session_id,
+                request_id=request_id,
+                response_id=response_id,
+                epoch=epoch,
+                reason=reason,
+            )
+        )
+
+    def _put_output_message(self, message: EngineQueueMessage) -> None:
+        put_nowait = getattr(self._output_sink, "put_nowait", None)
+        if callable(put_nowait):
+            put_nowait(message)
+        else:  # pragma: no cover - sink without put_nowait
+            asyncio.ensure_future(self._output_sink.put(message))
 
     def _emit_raw(
         self,
@@ -1332,6 +1397,8 @@ class DuplexSessionManager:
                 reason = "disconnect_grace_expired"
             elif lease.idle_expired(effective_now):
                 reason = "idle_ttl_expired"
+            elif runner.fallback_playback_expired(effective_now):
+                reason = "playback_ack_timeout"
             else:
                 continue
             self._session_snapshots[session_id] = runner.session

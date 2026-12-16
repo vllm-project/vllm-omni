@@ -15,6 +15,7 @@ import base64
 import json
 import struct
 import wave
+from argparse import Namespace
 from collections.abc import Callable, Mapping
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -110,6 +111,41 @@ def make_client(*sockets: FakeSocket, **kwargs) -> tuple[DuplexClient, list[str]
     kwargs.setdefault("handshake_timeout_s", 5.0)
     client = DuplexClient("ws://test-host:8099", model="test-model", connect=connect, **kwargs)
     return client, calls
+
+
+@pytest.mark.asyncio
+async def test_barge_in_generic_preset_leaves_both_commits_to_auto_response(monkeypatch, tmp_path):
+    from examples.online_serving import barge_in_client
+
+    class SmokeSocket(FakeSocket):
+        async def send(self, raw: str) -> None:
+            await super().send(raw)
+            if self.sent[-1]["type"] == "input_audio_buffer.commit":
+                response = {"id": f"resp-{len(self.sent)}"}
+                self.feed({"type": "response.created", "response": response})
+                self.feed({"type": "response.done", "response": response})
+            elif self.sent[-1]["type"] == "session.close":
+                self.feed(SESSION_CLOSED)
+
+    socket = SmokeSocket()
+    socket.feed(SESSION_CREATED)
+    monkeypatch.setattr(barge_in_client, "_make_client", lambda args, config: make_client(socket, config=config)[0])
+    wav = tmp_path / "input.wav"
+    write_pcm16_wav(wav, bytes(320), sample_rate_hz=16000)
+    args = Namespace(
+        preset="none",
+        ref_audio=None,
+        question_wav=wav,
+        interrupt_wav=wav,
+        output_dir=tmp_path,
+        chunk_ms=None,
+        listen_s=0,
+        timeout_s=2,
+    )
+    assert await barge_in_client.run(args) == 0
+    commits = [event for event in socket.sent if event["type"] == "input_audio_buffer.commit"]
+    assert len(commits) == 2
+    assert all("response_create" not in event for event in commits)
 
 
 # ---------------------------------------------------------------------------
