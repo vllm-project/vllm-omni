@@ -77,6 +77,7 @@ steps:
             pytest -s -v
             tests/diffusion/layers/test_activation.py
             tests/diffusion/quantization/test_ascend_online_moe.py
+            tests/diffusion/models/minimax_h3/test_minimax_h3_modulation.py
             tests/diffusion/models/vidu_s3/test_kernels.py
             -m 'core_model and npu and A2'
             --run-level 'core_model'
@@ -141,6 +142,7 @@ steps:
             tests/diffusion/quantization/test_ascend_online_moe.py
             tests/diffusion/models/vidu_s3/test_kernels.py
             tests/diffusion/ar_diffusion/test_segmented_kv_npu.py
+            tests/diffusion/models/minimax_h3/test_minimax_h3_modulation.py
             -m "core_model and npu and A5"
             --run-level core_model'
 
