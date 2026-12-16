@@ -723,6 +723,7 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
         thinker.runtime_config.additional_config = {COLOCATED_NPU_DUPLEX_KEY: True}
     if deployment == "mr1":
         code2wav.model_config.use_v2_model_runner = False
+    original_spec = deepcopy(thinker.speculative_config)
     original_modes = {stage.stage_id: stage.compilation_config for stage in engine.stage_configs}
     engine._initialize_stages(stage_init_timeout=1)
 
@@ -738,6 +739,7 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
         assert compilation.cudagraph_mode is CUDAGraphMode.FULL_DECODE_ONLY
         assert compilation.prefill_cudagraph_capture_token_sizes is None
     use_full_profile = prepared and deployment == "default"
+    assert engine_args.get("speculative_config") == (None if use_full_profile else original_spec)
     if use_full_profile:
         assert engine_args["compilation_config"].cudagraph_mode is CUDAGraphMode.FULL
         assert engine_args["compilation_config"].prefill_cudagraph_capture_token_sizes == [80, 96, 160, 240, 320, 400]

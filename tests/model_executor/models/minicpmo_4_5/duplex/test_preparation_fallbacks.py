@@ -304,3 +304,16 @@ def test_thread_start_failure_disables_prefetch_and_discards_queued_work(monkeyp
     function, args = queued[0]
     assert function(*args) is None
     runtime._prepare_vision_payload.assert_not_called()
+
+
+def test_batch_vision_capture_failure_propagates():
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
+    from vllm_omni.platforms.npu.graph_tools import NPUGraphCaptureError
+
+    model = Mock(model_stage="llm")
+    model._duplex_data_plane_helper.return_value.prefetch_vision.side_effect = NPUGraphCaptureError("restart")
+    requests = {key: {"duplex": {"data_plane": True, "payload": {"video_frames": ["frame"]}}} for key in ("a", "b")}
+    with pytest.raises(NPUGraphCaptureError):
+        MiniCPMO45OmniForConditionalGeneration.preprocess_batch(
+            model, req_ids=list(requests), model_intermediate_buffer=requests, device=torch.device("cpu")
+        )

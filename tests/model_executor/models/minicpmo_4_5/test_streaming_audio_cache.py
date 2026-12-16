@@ -96,3 +96,31 @@ def test_encoder_reuses_cache_across_streaming_chunks(attn_implementation: str) 
 
     assert torch.isfinite(second.last_hidden_state).all()
     assert not torch.allclose(second.last_hidden_state, stateless.last_hidden_state)
+
+
+def test_paged_whisper_isolates_sessions_and_preserves_history_on_fallback():
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_whisper_paged import (
+        PagedWhisperHistory,
+        PagedWhisperPoolFullError,
+    )
+
+    config = _tiny_encoder_config("eager")
+    config.max_source_positions = 256
+    pool = PagedWhisperHistory(MiniCPMWhisperEncoder(config).eval(), slots=2)
+    first, second = pool.new_session(), pool.new_session()
+    with pytest.raises(PagedWhisperPoolFullError):
+        pool.new_session()
+    first.length = 130
+    pool.storage.zero_()
+    for value, block in enumerate(first.block_ids, 1):
+        pool.storage[:, :, block].fill_(value)
+    cache = first.to_legacy_cache().self_attention_cache
+    assert cache.get_seq_length() == 130
+    assert (cache.layers[0].keys[:, :, :128] == 1).all()
+    assert (cache.layers[0].values[:, :, 128:] == 2).all()
+    assert pool.storage[:, :, second.block_ids[0]].count_nonzero() == 0
+    pool.release(first)
+    replacement = pool.new_session()
+    assert replacement.slot == first.slot
+    with pytest.raises(ValueError, match="stale"):
+        pool.prepare([SimpleNamespace(cache=first)])

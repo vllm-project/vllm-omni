@@ -77,9 +77,16 @@ class MiniCPMO45DuplexSampler(OmniSampler):
             # Mixed lookahead/re-emitted EOS rows or the synchronous policy
             # fallback still need one owned snapshot of the final result.
             tokens = sampled_ids.reshape(-1)
-            host = torch.empty(tokens.shape, dtype=tokens.dtype, pin_memory=tokens.device.type == "cuda")
+            use_npu = tokens.device.type == "npu" and getattr(self.model, "_colocated_npu_duplex", False)
+            host = torch.empty(tokens.shape, dtype=tokens.dtype, pin_memory=tokens.device.type == "cuda" or use_npu)
             host.copy_(tokens, non_blocking=True)
-            ready = torch.Event(device=tokens.device) if tokens.device.type == "cuda" else None
+            ready = (
+                torch.npu.Event()
+                if use_npu
+                else torch.Event(device=tokens.device)
+                if tokens.device.type == "cuda"
+                else None
+            )
             if ready is not None:
                 ready.record()
         self._pending_history = ([(row.request_id, self._histories[row.request_id]) for row in rows], host, ready)

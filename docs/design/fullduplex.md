@@ -1812,7 +1812,7 @@ outputs and requires rechecking long-video recognition for the workload.
 
 On Ascend, the default MiniCPM-o 4.5 duplex deployment prepares compatible
 camera frames in an affinity-aware CPU pool when the three native MRv2 stages
-share one 910B1 device and each stage has one replica. The two CPU pools share a
+share one 910B1 device and each stage has one replica. The two vision CPU pools share a
 budget of up to eight workers, bounded by process CPU affinity and the
 visible Linux cgroup CPU quota.
 The MiniCPM-o plugin authorizes the path after checking the resolved placement.
@@ -1823,13 +1823,40 @@ placement decision for the full local pipeline.
 It matches ready results by session, epoch, append sequence, and frame payload.
 An unfinished prefetch falls back to ordinary frame preparation.
 The frame path qualifies BF16 preprocessing per layout against the checkpoint processor.
-The same deployment encodes compatible, ready audio units in pairs through Whisper SDPA.
-It keeps each session's native KV cache so a unit can go back to the single-session path at any time.
+A separate pool of up to four workers prepares audio features from a private
+snapshot. The runner accepts a ready result only for matching stream state and
+PCM. Whisper encodes one or two ready units without waiting for another session.
+Each session owns distinct KV pages. Steady 50-position units use captured
+attention graphs. On fallback the encoder materializes only committed history.
+
+For common camera sizes the NPU performs bicubic resize and BF16 patch packing.
+The first output per geometry is checked against the CPU path. The 24 by 43
+patch layout can also replay the vision encoder and resampler together.
+Pillow remains available without an extra library. To enable direct decode into
+pinned memory for compatible JPEG frames, install libjpeg-turbo development
+headers and build the optional helper from the repository root before serving:
+
+```bash
+mkdir -p build
+cc -O3 -fPIC -shared vllm_omni/model_executor/models/minicpmo_4_5/duplex/jpeg_rgb.c \
+  -ljpeg -o build/libvllm_omni_duplex_jpeg.so
+export LD_LIBRARY_PATH="$PWD/build:${LD_LIBRARY_PATH:-}"
+```
 
 The stock Thinker profile on this 910B1 placement uses FULL graphs and prefill
-buckets of 80, 96, 160, 240, 320 and 400 tokens. Explicit CLI compilation
-overrides, eager execution, custom prefill buckets, and turn deployments keep
-their resolved graph settings.
+buckets of 80, 96, 160, 240, 320 and 400 tokens. It clears the stock seven-token
+ngram configuration. Explicit compilation overrides, eager execution, custom
+prefill buckets and turn deployments keep their resolved graph settings.
+
+At load time the BF16 Thinker packs additional INT8 gate/up weights for layers
+9 through 26 (zero-based). This costs about 1.69 GiB per worker in addition to
+graph, vision and audio buffers. Batches with at least 79 rows use dynamic
+activation quantization. Smaller batches keep BF16. No quantized checkpoint is
+needed. Quantization can change generated tokens. Check correction quality and
+first-audio latency as well as Busy RTF before deploying. Set the Thinker opt-out
+above to retain the original precision. Sampling graphs cover top-k 20, top-p
+0.8 and widths 1 through 8. These graph widths do not limit the 16 sessions.
+The Talker checks fused native decode against ordinary decode before committing.
 
 Entirely zero PCM windows use the guarded log-mel shortcut, with
 nonzero windows still processed by the checkpoint. The Thinker can pass prompt

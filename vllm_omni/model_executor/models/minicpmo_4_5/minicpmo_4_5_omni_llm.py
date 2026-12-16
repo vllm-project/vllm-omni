@@ -120,6 +120,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.config import (
     resolve_vision_resampler_max_frames,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.encoder_graph import make_encoder_graph
+from vllm_omni.platforms.npu.graph_tools import NPUGraphCaptureError
 
 
 # vllm.transformers_utils.tokenizer no longer exists in upstream vLLM;
@@ -1558,6 +1559,7 @@ class SiglipVisionTransformer(SiglipPreTrainedModel):
         self.encoder = SiglipEncoder(config)
         self.post_layernorm = nn.LayerNorm(embed_dim, eps=config.layer_norm_eps)
         self._use_flash_attention_2 = config._attn_implementation == "flash_attention_2"
+        self._grouped_vision_weights = None
         self._encoder_graph = None
 
         # Initialize weights and apply final processing
@@ -1569,6 +1571,12 @@ class SiglipVisionTransformer(SiglipPreTrainedModel):
     def _encode_last_hidden_state(
         self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None
     ) -> torch.Tensor:
+        if self._grouped_vision_weights is not None:
+            from vllm_omni.platforms.npu.models.minicpmo_grouped_vision import eligible, encode
+
+            if eligible(self, hidden_states, attention_mask):
+                logger.info_once("[duplex-vision-grouped] active for one 1032-token frame")
+                return encode(self, hidden_states, self._grouped_vision_weights)
         output = self.encoder(
             inputs_embeds=hidden_states,
             attention_mask=attention_mask,
@@ -3670,6 +3678,73 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
 
     # V2.6 compatible
     def get_vision_hidden_states(self, data: MiniCPMVImagePixelInputs) -> torch.Tensor:
+        if not getattr(self, "_colocated_npu_duplex", False):
+            return self._vision_reference(data)
+        try:
+            return self._fixed_grid_vision(data)
+        except NPUGraphCaptureError:
+            raise
+        except (RuntimeError, ValueError, AttributeError, TypeError):
+            self._fixed_grid_runner = None
+            logger.warning_once("Fixed-grid vision unavailable, using the regular encoder")
+            return self._vision_reference(data)
+
+    def _fixed_grid_vision(self, data):
+        pixels = data["pixel_values"]
+        tgt = data["tgt_sizes"]
+        if not (
+            len(pixels) == 1
+            and not self.training
+            and pixels[0].device.type == "npu"
+            and pixels[0].dtype == torch.bfloat16
+            and tgt.device.type == "cpu"
+            and tgt.shape == (1, 2)
+            and tgt.tolist() == [[24, 43]]
+            and pixels[0].shape == (3, 14, 14448)
+            and not self.vision_packed_encode
+            and self.vpm._grouped_vision_weights is not None
+        ):
+            return self._vision_reference(data)
+        if not hasattr(self, "_fixed_grid_runner"):
+            from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
+            from vllm_omni.platforms.npu.models.minicpmo_grouped_vision import fixed_grid_body
+
+            image = pixels[0]
+            reference = self._vision_reference(data)
+            emb = self.vpm.embeddings
+            pos = emb.position_embedding(emb.layout_position_ids(24, 43, image.device).view(1, -1))
+            resample = fixed_grid_body(self.resampler, image.device, image.dtype)
+
+            def compute(patches):
+                h = patches.flatten(2).transpose(1, 2) + pos
+                return (resample(self.vpm._encode_last_hidden_state(h, None)),)
+
+            runner = NPUExactGraphRunner(
+                max_graphs=1, component_name="MiniCPM-o fixed-grid visual", use_shared_pool=False
+            )
+            patches = emb.patch_embedding(image.unsqueeze(0))
+            runner.run("visual", (patches,), (), compute)
+            runner.freeze()
+            test = runner.run("visual", (patches,), (), compute)[0]
+            same = torch.equal(test, reference)
+            self._fixed_grid_runner = (runner, compute) if same and runner.stats["hits"] else None
+            logger.info("MiniCPM-o fixed-grid pixel-to-resampler qualified=%s stats=%s", same, runner.stats)
+            return reference
+        if self._fixed_grid_runner is None:
+            return self._vision_reference(data)
+        runner, compute = self._fixed_grid_runner
+        patches = self.vpm.embeddings.patch_embedding(pixels[0].unsqueeze(0))
+        result = runner.run("visual", (patches,), (), compute)[0]
+        hits = runner.stats["hits"]
+        if hits <= 17:
+            reference = self._vision_reference(data)
+            if not torch.equal(result, reference):
+                self._fixed_grid_runner = None
+                logger.warning("MiniCPM-o fixed-grid qualification mismatch")
+                return reference
+        return result
+
+    def _vision_reference(self, data: MiniCPMVImagePixelInputs) -> torch.Tensor:
         pixel_values = data["pixel_values"]
         tgt_sizes = data["tgt_sizes"]
 
@@ -4203,6 +4278,18 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         if self.vpm is not None and vision_weights:
             clean = [(k.replace("vpm.", ""), v) for k, v in vision_weights]
             missing, unexpected = self.vpm.load_state_dict(dict(clean), strict=False)
+            if (
+                not missing
+                and getattr(self, "_colocated_npu_duplex", False)
+                and next(self.vpm.parameters()).device.type == "npu"
+            ):
+                from vllm_omni.platforms.npu.models.minicpmo_grouped_vision import prepare
+
+                try:
+                    self.vpm._grouped_vision_weights = prepare(self.vpm)
+                except RuntimeError:
+                    self.vpm._grouped_vision_weights = None
+                    logger.warning("Grouped vision weight packing unavailable")
             if missing:
                 logger.warning("Vision missing: %s", missing)
             if unexpected:
