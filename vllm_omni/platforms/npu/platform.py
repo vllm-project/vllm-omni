@@ -213,6 +213,10 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
 
     @classmethod
     def init_diffusion_worker_vllm_config(cls, vllm_config: Any) -> None:
+        from vllm_omni.platforms.npu import isolate_npu_triton_cache_dir
+
+        isolate_npu_triton_cache_dir()
+
         from vllm_ascend.ascend_config import init_ascend_config
         from vllm_ascend.utils import adapt_patch
 
