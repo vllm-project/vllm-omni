@@ -103,3 +103,27 @@ def test_icl_time_major_skips_unused_reference_waveform(prefix):
     torch.testing.assert_close(tail, full[..., -samples:], rtol=1e-4, atol=1e-5)
     for key in ("ref_hidden", "ref_conv", "suffix_quantized", "suffix_conv", "prefix_hidden"):
         assert torch.equal(tail_cache[key], full_cache[key])
+
+
+@pytest.mark.parametrize(("history", "frames"), [(0, 1), (12, 1), (12, 2), (12, 25)])
+@torch.inference_mode()
+def test_time_major_decodes_only_required_waveform_tail(history, frames, monkeypatch):
+    decoder = _make_decoder()
+    decoder.enable_time_major_conv()
+    hidden = torch.randn(2, history + frames, decoder.config.latent_dim)
+    stack = decoder._time_major_stack
+    samples = frames * decoder.total_upsample
+    expected = stack(hidden)[..., -samples:]
+    rows = []
+    conv = stack.blocks[-1][2][0][1]
+    original = type(conv).__call__
+
+    def record(self, x, *args, **kwargs):
+        if self is conv:
+            rows.append(x.shape[1])
+        return original(self, x, *args, **kwargs)
+
+    monkeypatch.setattr(type(conv), "__call__", record)
+    actual = stack(hidden, output_samples=samples)
+    assert rows == [min((history + frames) * decoder.total_upsample, samples + 6 * (1 + 3 + 9) + 6)]
+    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
