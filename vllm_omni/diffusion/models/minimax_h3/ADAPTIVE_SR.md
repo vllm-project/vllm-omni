@@ -36,8 +36,12 @@ a matching four-step hybrid bundle and Turbo LoRA.
 
 LR updates use paired video noise and the original audio noise.
 After SR and the residual Adapter, the native refine schedule selects
-the last `refine_steps` updates. Re-noise the video high band and full
-audio at their respective sigmas at index `lr_steps` before refinement. Routing
+the last `refine_steps` updates. The bundle's `config.renoise_variant` selects
+`fullband` (native interpolation of the entire video latent) or `highband`
+(preserve low frequencies, the default for older bundles). The phase C
+objective must match, e.g. `hr8_renoise_fullband` for full-band 6+2.
+Both variants re-noise the full audio latent and reuse the original noise
+at each modality's sigma at index `lr_steps`. Routing
 uses the requested dimensions before padding. Decode crops the result
 to the requested size. Test geometry, student hook cleanup, schedule
 slicing and routing with `tests/diffusion/models/minimax_h3/test_adaptive_sr.py`.

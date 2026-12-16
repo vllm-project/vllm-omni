@@ -70,6 +70,36 @@ def test_noise_and_frequency():
     torch.testing.assert_close(highband(base, torch.ones_like(noise), (24, 42), 0.4), base, atol=2e-5, rtol=0)
 
 
+@pytest.mark.parametrize("variant", [None, "fullband"])
+def test_bundle_variant(monkeypatch, variant):
+    from vllm_omni.diffusion.models.minimax_h3 import adaptive_sr as sr
+
+    turbo = SimpleNamespace(denoise_steps=8, video_shift=6.0, audio_shift=3.0, filename="turbo")
+    cfg = {
+        "phase": "C",
+        "schedule": dict(lr_steps=6, bridge_step=6, hr_steps=8, video_shift=6.0, audio_shift=3.0),
+        "unified_lr": dict(height=384, width=672),
+        "model": dict(upscaler_type="3d", turbo_lora="turbo", lora_rank=32),
+    }
+    if variant:
+        cfg["renoise_variant"] = variant
+    bundle = dict.fromkeys(("lr_lora", "hr_lora", "adapter", "sr"))
+    bundle.update(
+        contract="minimax-h3-sr-three-stage-v1",
+        config=cfg,
+        completed=1,
+        objective=f"hr8_renoise_{variant or 'highband'}",
+    )
+    monkeypatch.setattr(torch, "load", Mock(return_value=bundle))
+    monkeypatch.setattr(sr, "student_weights", Mock())
+    monkeypatch.setattr(sr, "_adapter", Mock())
+    monkeypatch.setattr(sr.hybrid_sr, "build_upscalers", Mock(return_value=(None, None)))
+    assert AdaptiveSR("bundle", "cpu", None, turbo).renoise_variant == (variant or "highband")
+    cfg["renoise_variant"] = "highband" if variant else "fullband"
+    with pytest.raises(ValueError, match="objective"):
+        AdaptiveSR("bundle", "cpu", None, turbo)
+
+
 def test_student_cleanup():
     layer = nn.Sequential(nn.Linear(4, 6, bias=False))
     x = torch.randn(3, 4)
@@ -83,8 +113,11 @@ def test_student_cleanup():
     assert torch.equal(layer(x), base)
 
 
-@pytest.mark.parametrize("lr,hr,shift", [(6, 2, 6.0), (5, 3, 6.0), (3, 1, 12.0)])
-def test_native_pipeline_schedules(monkeypatch, lr, hr, shift):
+@pytest.mark.parametrize(
+    "lr,hr,shift,variant",
+    [(6, 2, 6.0, "fullband"), (6, 2, 6.0, "highband"), (5, 3, 6.0, "highband"), (3, 1, 12.0, "highband")],
+)
+def test_native_pipeline_schedules(monkeypatch, lr, hr, shift, variant):
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as h3
     from vllm_omni.model_executor.models.minimax_h3.encoder_processing import resolve_minimax_h3_shape
 
@@ -114,7 +147,9 @@ def test_native_pipeline_schedules(monkeypatch, lr, hr, shift):
     monkeypatch.setattr(h3, "minimax_h3_denoise_loop", fake_loop)
     runner = AdaptiveSR.__new__(AdaptiveSR)
     runner.lr, runner.hr = {}, {}
-    runner.bridge = lambda v, a, shape, requested_short=None: (torch.zeros_like(video), torch.zeros_like(a))
+    runner.renoise_variant = variant
+    clean = torch.ones_like(video)
+    runner.bridge = lambda v, a, shape, requested_short=None: (clean, torch.zeros_like(a))
     kwargs = dict(
         task="ref2va",
         text_embeddings=torch.zeros(2, 4),
@@ -141,5 +176,6 @@ def test_native_pipeline_schedules(monkeypatch, lr, hr, shift):
         expected = [factor * i / (lr + hr + (factor - 1) * i) for i in range(hr, -1, -1)]
         assert actual == pytest.approx(expected)
     sv, sa = (sigmas[0] for sigmas in calls[1])
-    torch.testing.assert_close(v, highband(torch.zeros_like(video), video, (24, 42), sv))
+    expected = (1 - sv) * clean + sv * video if variant == "fullband" else highband(clean, video, (24, 42), sv)
+    torch.testing.assert_close(v, expected)
     torch.testing.assert_close(a, sa * audio.reshape(2, 3, 32).transpose(1, 2))

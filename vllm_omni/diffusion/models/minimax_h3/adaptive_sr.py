@@ -187,9 +187,14 @@ class AdaptiveSR:
         if self.turbo != turbo.filename:
             raise ValueError("Wrong Turbo adapter for this bundle")
         self.preview = cfg["phase"] == "B" and data["objective"] == f"clean_hr{total}_lr{self.lr_steps}_joint"
-        if not (self.preview and allow_preview is True) and not (
-            cfg["phase"] == "C" and data["objective"] == f"hr{total}_renoise_highband"
-        ):
+        self.renoise_variant = cfg.get("renoise_variant", "highband")
+        if self.renoise_variant not in ("highband", "fullband"):
+            raise ValueError("Unknown adaptive SR renoise_variant")
+        if cfg["phase"] == "C":
+            expected = f"hr{total}_renoise_{self.renoise_variant}"
+            if data["objective"] != expected or cfg.get("objective", expected) != expected:
+                raise ValueError("C objective does not match the schedule and renoise_variant")
+        elif not (self.preview and allow_preview is True):
             raise ValueError("C checkpoint required. B preview requires adaptive_sr_allow_preview=true")
         rank = cfg["model"]["lora_rank"]
         self.lr = student_weights(data["lr_lora"], device, rank)
@@ -209,9 +214,9 @@ class AdaptiveSR:
         video_rows, audio_rows = pipe._initial_noise(
             seed=kwargs["seed"], latent_t=t, latent_h=h, latent_w=w, audio_t=kwargs["audio_t"]
         )
-        video_rows = video_rows.to(pipe.device)
+        device_rows = video_rows.to(pipe.device)
         high = minimax_h3_unpatchify_video_tokens(
-            video_rows, latent_shape=(t, h // 2, w // 2, 24), patch_size=(1, 2, 2)
+            device_rows, latent_shape=(t, h // 2, w // 2, 24), patch_size=(1, 2, 2)
         )
         initial = paired_noise(high, (lh, lw))
         del high
@@ -230,7 +235,14 @@ class AdaptiveSR:
         video, audio = self.bridge(video, audio, (t, h, w), requested_short)
         cancel()
         total = kwargs["num_steps"]
-        refine = HighbandRefine(strength=(total - lr_steps) / total, low_hw=(lh, lw))
+        strength = (total - lr_steps) / total
+        # The native full-band bridge blends both modalities with the original CPU noise rows.
+        refine: MiniMaxH3LatentRefineSpec
+        if self.renoise_variant == "fullband":
+            refine = MiniMaxH3LatentRefineSpec(strength=strength)
+        else:
+            video_rows = device_rows
+            refine = HighbandRefine(strength=strength, low_hw=(lh, lw))
         with apply_student(transformer, self.hr):
             return pipe.diffuse(
                 **kwargs,
