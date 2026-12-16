@@ -583,6 +583,11 @@ _OMNI_MODELS = {
         "qwen3_5",
         "AuraQwen3_5ForConditionalGeneration",
     ),
+    "JevForAudioDecision": (
+        "qwen_audio_jev",
+        "modeling_qwen_audio_jev",
+        "JevForAudioDecision",
+    ),
     ## Response-judge stage models
     "ResponseJudgeQwen3ForCausalLM": (
         "response_judge",

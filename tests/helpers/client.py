@@ -34,6 +34,7 @@ from tests.helpers.assertions import (
     assert_http_error,
     assert_images_generations_response,
     assert_omni_response,
+    assert_structured_decisions_response,
     collect_at_success_rate,
 )
 from tests.helpers.media import (
@@ -1936,6 +1937,49 @@ class OnlineOmniClient:
             if chunk:
                 video_bytes.write(chunk)
         return video_bytes.getvalue()
+
+    def send_structured_decisions_http_request(
+        self,
+        request_config: dict[str, Any],
+        *,
+        err_code: int | tuple[int, ...] | list[int] | None = None,
+        err_message: str | tuple[str, ...] | list[str] | None = None,
+    ) -> list[HttpResponse]:
+        """POST ``/v1/systemone`` with ``json`` or ``raw_body``."""
+        cfg = _merge_http_expectation_kwargs(
+            request_config,
+            err_code=err_code,
+            err_message=err_message,
+        )
+        r = self._post_json_endpoint("/v1/systemone", cfg, default_timeout=120.0)
+        resp = self._http_response_from_requests(r)
+        expected_code = cfg.get("err_code")
+        expected_message = cfg.get("err_message")
+        if expected_code is None and expected_message is None:
+            assert resp.status_code == 200, (
+                "POST /v1/systemone expected HTTP 200 when no error expectation is set, "
+                f"got {resp.status_code}: {resp.error_message!r}"
+            )
+        else:
+            assert_http_error(
+                resp,
+                err_code=expected_code,
+                err_message=expected_message,
+            )
+        return [resp]
+
+    def send_decisions_request(self, request_config: dict[str, Any]) -> dict[str, Any]:
+        """Send a structured decision request and validate its response."""
+        body = {
+            key: value for key, value in request_config.items() if key not in ("timeout", "err_code", "err_message")
+        }
+        http_config: dict[str, Any] = {"json": body}
+        if "timeout" in request_config:
+            http_config["timeout"] = request_config["timeout"]
+        response = self.send_structured_decisions_http_request(http_config)[0].json_body
+        assert isinstance(response, dict), type(response)
+        assert_structured_decisions_response(response, body, run_level=self.run_level)
+        return response
 
     def _build_url(self, path: str) -> str:
         return f"{self.base_url.rstrip('/')}/{path.lstrip('/')}"

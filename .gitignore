@@ -310,3 +310,8 @@ shellcheck*/
 lingbot-artifacts/
 
 .local_private/
+
+!benchmarks/qwen_audio_jev/questions_single_noul.json
+!benchmarks/qwen_audio_jev/questions_two_audio.json
+!benchmarks/qwen_audio_jev/results/
+!benchmarks/qwen_audio_jev/results/*.json
