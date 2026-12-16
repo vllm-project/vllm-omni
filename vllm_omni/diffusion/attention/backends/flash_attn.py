@@ -1336,7 +1336,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
-        """NPU attention implementation using mindiesd."""
+        """Dispatch NPU attention to MindIE-SD or native torch_npu kernels."""
 
         extra = attn_metadata.extra if attn_metadata else {}
         method = extra.get("kv_cache_dtype")
@@ -1541,7 +1541,19 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
                 inner_precise=inner_precise,
             )
 
-        from mindiesd import attention_forward
+        try:
+            from mindiesd import attention_forward
+        except ModuleNotFoundError as exc:
+            if (
+                exc.name != "mindiesd"
+                or self.qkv_layout != "BSND"
+                or attention_mask is not None
+                or (attn_metadata and attn_metadata.extra.get("npu_attn_varlen"))
+            ):
+                raise
+            return self._npu_fusion_attention(
+                query, key, value, atten_mask=None, sparse_mode=0, softmax_scale=self.softmax_scale
+            )
 
         # Opt-in mask-free paths (mirror the CUDA cu_seqlens behavior): the
         # model marks extra["npu_attn_varlen"] and carries packed metadata, so
