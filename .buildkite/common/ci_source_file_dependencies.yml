@@ -115,6 +115,7 @@ x-omni-runtime: &omni_runtime
   - vllm_omni/core/sched/omni_scheduler_mixin.py
   - vllm_omni/core/sched/omni_scheduling_coordinator.py
   - vllm_omni/core/sched/output.py
+  - vllm_omni/core/sched/preemption_reserve.py
   - vllm_omni/core/sched/utils.py
   - vllm_omni/worker/mixins.py
   - vllm_omni/worker/sampling_utils.py
@@ -919,6 +920,7 @@ source_file_dependencies:
     - tests/helpers/runtime.py
     - tests/helpers/stage_config.py
     - vllm_omni/core/sched/omni_ar_scheduler.py
+    - vllm_omni/core/sched/preemption_reserve.py
     - vllm_omni/distributed/omni_connectors/connectors/shm_connector.py
     - vllm_omni/distributed/omni_connectors/transfer_adapter/chunk_transfer_adapter.py
     - vllm_omni/engine/orchestrator.py
