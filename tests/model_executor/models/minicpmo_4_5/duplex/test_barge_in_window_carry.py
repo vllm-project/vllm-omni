@@ -1148,6 +1148,51 @@ def test_first_admission_replays_only_the_accepted_open_input(mode, parked):
     assert ops[1].source_request_id == old.request_id
 
 
+def test_uniform_admission_retains_stride_units_instead_of_prefix_dropping(mocker) -> None:
+    """A uniform successor's admission trims by the retention plan, not a prefix drop.
+
+    A barge-in / response.cancel successor is a fresh seq==1 request, so the
+    admission trim is the only one before its first prefill. With the carried
+    window over the prompt cap, every stride-th evicted unit must keep its
+    chronological slot and the plan must carry the full pre-drop unit list
+    plus the dropped positions — the worker prepends the carried units and
+    deletes exactly those positions.
+    """
+    sched = _scheduler()
+    source = _stage0_id("uni", 0)
+    new = _new_request(_stage0_id("uni", 1))
+    first = _first_input(new, "uniform")
+    first["runtime_config"]["duplex_window_config"]["uniform_retain_stride"] = 2
+    first["runtime_config"]["duplex_window_config"]["uniform_retain_max_tokens"] = 100
+    new.client_index = 3
+    units = [{"length": 10, "generated_token_ids": [41 + i]} for i in range(4)]
+    _kept(sched)["uni"] = {"source": source, "seq": 5, "previous": [], "units": units, "close_on_next_input": False}
+    # 9 prompt tokens + 40 carried = 49; with a cap of 29 the plain prefix
+    # drop would remove units 0 and 1, while the stride-2 plan drops 0 and 2
+    # and keeps the stride-th evictions (positions 1 and 3) in their slots.
+    sched.num_sampled_tokens_per_step = 1
+    sched.max_model_len = 30
+    admit = mocker.patch.object(Scheduler, "add_request")
+
+    sched.add_request(new)
+
+    admit.assert_called_once_with(new)
+    plan = first["stage0_window"]
+    assert plan["mode"] == "uniform"
+    # The worker prepends the full carried list, so the plan names the
+    # pre-drop count and the exact positions to delete.
+    assert plan["carried_units"] == 4
+    assert plan["carried_unit_lengths"] == [10, 10, 10, 10]
+    assert plan["dropped_positions"] == [0, 2]
+    assert plan["replacement_prompt_len"] == 29
+    assert new.num_prompt_tokens == 29
+    # Only the stride-th eviction the plan actually processed carries the
+    # retained mark (position 1); the newest unit (position 3) was never
+    # evicted, so it survives unmarked, exactly like the append-side plan.
+    assert [u["generated_token_ids"] for u in units if u.get("retained") is True] == [[42]]
+    assert [u["generated_token_ids"] for u in new._minicpmo45_window_units] == [[42], [44]]
+
+
 @pytest.mark.parametrize("sample_room", [1, 4])
 @pytest.mark.parametrize("excess", [-1, 0, 1, 109])
 def test_full_history_recovery_at_context_limit(mocker, sample_room, excess):
@@ -1553,3 +1598,52 @@ def test_preempted_mixed_span_keeps_generated_rows_after_the_prompt(surplus):
     expected = [10, 11, 12, 13] + [99] * surplus + [14, 15, 16, 17]
     assert ids.tolist() == expected
     assert embeds[:, 0].tolist() == expected
+
+
+def test_uniform_admission_all_dropped_clears_close_before_text_before_sizing(mocker) -> None:
+    """All carried units dropped: the close token leaves the prompt sizing.
+
+    A mid-speech cancel leaves close_on_next_input; a text barge-in opens the
+    successor from text, so the admission plans a turn close before the new
+    text. When the uniform retention plan drops every carried unit there is
+    no survivor to close, and the close's +1 must leave the replacement
+    length the same step the last drop happens — the overflow check, the
+    replacement_prompt_len, and the pending-unit budget all consume that
+    length, so a stale +1 either rejects a fitting prompt at the cap or
+    pads a spurious </unit> row in the worker.
+    """
+    sched = _scheduler()
+    source = _stage0_id("all-drop", 0)
+    new = _new_request(_stage0_id("all-drop", 1))
+    first = _first_input(new, "uniform")
+    # No retained unit can survive: every stride candidate exceeds the
+    # retain budget, and the backstop unmarks whatever the plan kept.
+    first["runtime_config"]["duplex_window_config"]["uniform_retain_stride"] = 1
+    first["runtime_config"]["duplex_window_config"]["uniform_retain_max_tokens"] = 0
+    first["payload"] = {"text_token_ids": [20, 21]}
+    new.client_index = 3
+    units = [{"length": 10, "generated_token_ids": [41 + i]} for i in range(4)]
+    _kept(sched)["all-drop"] = {
+        "source": source,
+        "seq": 5,
+        "previous": [],
+        "units": units,
+        "close_on_next_input": True,
+    }
+    # 9 prompt tokens + 40 carried + 1 close = 50; the cap of 12 drops every
+    # unit, so the close has no survivor to land on.
+    sched.num_sampled_tokens_per_step = 1
+    sched.max_model_len = 13
+    admit = mocker.patch.object(Scheduler, "add_request")
+
+    sched.add_request(new)
+
+    admit.assert_called_once_with(new)
+    plan = first["stage0_window"]
+    assert plan["dropped_positions"] == [0, 1, 2, 3]
+    assert plan["close_before_text"] is False
+    # The close's +1 left the sizing with the close itself: the replacement
+    # is exactly the prompt tokens.
+    assert plan["replacement_prompt_len"] == new.num_prompt_tokens
+    assert new.num_prompt_tokens == 9
+    assert new._minicpmo45_window_units == []
