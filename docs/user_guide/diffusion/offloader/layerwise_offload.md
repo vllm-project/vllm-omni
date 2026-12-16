@@ -71,7 +71,7 @@ first. A name-based fallback is retained for pipelines that predate
 
 If pinned memory is scarce, set `layer_options.<component>.pin_memory_budget_bytes`
 to a non-negative integer. For example, reserve up to 8 GiB per worker for
-DiT weights and keep text encoder weights pageable.
+DiT blocks and keep text encoder blocks pageable.
 
 ```json
 {
@@ -85,12 +85,14 @@ DiT weights and keep text encoder weights pageable.
 }
 ```
 
-The budget covers the long-lived CPU weight buffers for all stacks of
+The budget covers the layerwise hooks' CPU block weight buffers for all stacks of
 that component on one rank. Large buffers can use several power-of-two
 allocations to reduce allocator rounding. The budget includes padding.
 Groups that do not fit stay pageable and may transfer more slowly.
-Zero keeps the entire component pageable. Omit the field to preserve the
+Zero keeps those block buffers pageable. Omit the field to preserve the
 existing single-buffer policy for that component.
+The budget excludes model-specific staging and non-block weights such as
+embeddings. A loaded component must have streamable blocks to use a budget.
 
 Only ordinary layerwise offload supports this option. Positive budgets
 require pinning to be enabled. AllGather and resident layers use a different

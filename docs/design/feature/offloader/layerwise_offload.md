@@ -20,11 +20,15 @@ An optional `pin_memory_budget_bytes` is local to one rank and component
 kind. All its rings share a fresh allowance during each backend enable.
 For each block and dtype in installation order, charge the physical span
 including stride gaps and the padding in the final power-of-two piece.
+Stop splitting when the padding fits within 1/64 of the group or when
+the tail is at most 4096 bytes, to limit the number of small copies.
 If the group would exceed the remaining allowance, keep it pageable and
 leave the allowance available for smaller groups. Prefetch copies the
 pieces directly into one contiguous device allocation on the existing
 copy stream. Restoration copies only the requested span into independent
 storage on the original device.
+The budget only applies to block weights owned by these hooks. A loaded
+component that only stages weights on demand cannot honor a block budget.
 
 ## Forward lifecycle
 

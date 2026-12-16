@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from __future__ import annotations
 
+import weakref
 from collections.abc import Callable, Sequence
 from functools import partial
 from itertools import chain
@@ -73,7 +74,7 @@ class LayerwiseOffloadHook(ModelHook):
         self.next_block = next_block
         self.device = device
         self.copy_stream = stream or current_omni_platform.current_stream()
-        self.pin_memory = pin_memory
+        self.pin_memory = pin_memory and (pin_budget is None or pin_budget.remaining > 0)
         self.pin_budget = pin_budget
 
         # Per-block synchronization primitive: set after H2D copy completes.
@@ -340,7 +341,7 @@ def _install_layerwise_hook_group(
         raise
 
     for index, hook in enumerate(hooks):
-        hook._prev_hook = hooks[index - 1]
+        hook._prev_hook = weakref.proxy(hooks[index - 1])
     return hooks
 
 
@@ -445,6 +446,20 @@ class LayerWiseOffloadBackend(OffloadBackend):
                 logger.exception("LayerWiseOffloadBackend cleanup failed while handling an enable failure")
             raise
 
+    def _validate_pin_budget(self, kind: str, component: ResolvedComponent) -> None:
+        if not component.selected:
+            return
+        if kind in self.config.pin_memory_budgets and not component.stacks:
+            if getattr(component.module, "is_loaded", True) is not False:
+                raise ValueError(f"pin_memory_budget_bytes requires streamable blocks for {component.path!r}")
+        if getattr(component.module, "_omni_layerwise_enabled", False):
+            raise ValueError(f"{component.path!r} already has layerwise offload enabled")
+        for stack in component.stacks:
+            for block in stack.blocks:
+                registry = getattr(block, "_hook_registry", None)
+                if registry is not None and registry.get_hook(LayerwiseOffloadHook._HOOK_NAME) is not None:
+                    raise ValueError(f"{component.path!r} already has layerwise offload hooks")
+
     def _enable(self, pipeline: nn.Module) -> None:
         if self.enabled:
             logger.warning("LayerWiseOffloadBackend already enabled")
@@ -455,8 +470,12 @@ class LayerWiseOffloadBackend(OffloadBackend):
             logger.warning("%s", resolved.skip_reason)
             return
 
-        # Share one allowance across all stacks of each kind, fresh on every enable.
         budgets = {key: PinBudget(limit) for key, limit in self.config.pin_memory_budgets.items()}
+        if budgets:
+            for component in resolved.encoders:
+                self._validate_pin_budget(TEXT_ENCODER_COMPONENT, component)
+            for component in resolved.dits:
+                self._validate_pin_budget(DIT_COMPONENT, component)
 
         def enable_encoder_blocks(component: ResolvedComponent) -> bool:
             enabled = enable_plan_encoder_layerwise_offload(

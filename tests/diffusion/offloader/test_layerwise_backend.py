@@ -3,6 +3,7 @@
 
 """Unit tests for LayerwiseOffloadHook and LayerWiseOffloadBackend utilities."""
 
+import weakref
 from multiprocessing.reduction import ForkingPickler
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -701,8 +702,9 @@ def test_pin_budget_charges_rounded_bytes_across_stacks_and_resets(pinned_reques
     for _ in range(2):
         pinned_requests.clear()
         backend.enable(pipeline)
-        # Each 400-byte weight consumes 512 bytes. The encoder has two rings.
         assert pinned_requests == [512] * count
+        if not encoder:
+            assert not any(h.pin_memory for h in pipeline.text_encoder._omni_layerwise_hooks)
         backend.disable()
 
 
@@ -736,7 +738,6 @@ def test_pin_pieces_restore_strides_across_boundary(pinned_requests):
     expected = original.detach().clone()
     backend = LayerWiseOffloadBackend(_resolve_offload_config(_budget_config(5120)), torch.device("cpu"))
     backend.enable(pipeline)
-    # The 4,960-byte weight spans both pieces, the buffer follows it.
     assert pinned_requests == [4096, 1024]
     assert block.weight is original and torch.equal(block.weight, expected)
     assert torch.equal(block.tail, torch.arange(7, dtype=torch.float32))
@@ -746,6 +747,61 @@ def test_pin_pieces_restore_strides_across_boundary(pinned_requests):
         assert torch.equal(restored.weight, expected)
         assert restored.weight.stride() == expected.stride()
         assert torch.equal(restored.tail, torch.arange(7, dtype=torch.float32))
+
+
+@pytest.mark.parametrize("teardown", ["disable", "shutdown"])
+def test_pin_budget_releases_previous_storage_without_gc(patched_offload_runtime, monkeypatch, teardown):
+    original = torch.empty
+    allocations = []
+
+    def track(*args, **kwargs):
+        pin = kwargs.pop("pin_memory", False)
+        value = original(*args, **kwargs)
+        if pin:
+            allocations.append(weakref.ref(value))
+        return value
+
+    monkeypatch.setattr(torch, "empty", track)
+    backend = LayerWiseOffloadBackend(_resolve_offload_config(_budget_config(4608, 1536)), torch.device("cpu"))
+    for _ in range(2):
+        pipeline = _ComponentPipeline()
+        pipeline.transformer.blocks[0].weight = nn.Parameter(torch.arange(1152, dtype=torch.float32))
+        allocations.clear()
+        backend.enable(pipeline)
+        assert len(allocations) == 5 and all(ref() is not None for ref in allocations)
+        getattr(backend, teardown)()
+        assert all(ref() is None for ref in allocations)
+
+
+def test_pin_budget_rejects_stager_only_encoder_but_skips_unloaded_stub(pinned_requests):
+    pipeline = _ComponentPipeline()
+    pipeline._offload_plan = OffloadPlan(
+        encoder_component_types={"text_encoder": "text_encoder"},
+        on_demand_component_paths=frozenset({"text_encoder"}),
+    )
+    backend = LayerWiseOffloadBackend(_resolve_offload_config(_budget_config(512)), torch.device("cpu"))
+    with pytest.raises(ValueError, match="pin_memory_budget_bytes.*text_encoder"):
+        backend.enable(pipeline)
+    assert not pinned_requests and not backend.enabled
+    pipeline.text_encoder.is_loaded = False
+    backend.enable(pipeline)
+    assert pinned_requests == [512]
+    backend.disable()
+
+
+@pytest.mark.parametrize("component", ["dit", "text_encoder"])
+def test_pin_budget_leaves_another_backend_in_control(pinned_requests, component):
+    pipeline = _ComponentPipeline()
+    config: dict = {"mode": "layer", "components": [component]}
+    first = LayerWiseOffloadBackend(_resolve_offload_config(config), torch.device("cpu"))
+    first.enable(pipeline)
+    config["layer_options"] = {component: {"pin_memory_budget_bytes": 0}}
+    second = LayerWiseOffloadBackend(_resolve_offload_config(config), torch.device("cpu"))
+    with pytest.raises(ValueError, match="already"):
+        second.enable(pipeline)
+    assert first.enabled and not second.enabled
+    first.disable()
+    assert all(b.weight.shape == (10, 10) for b in pipeline.transformer.blocks)
 
 
 def test_pin_pieces_failure_preserves_weight_and_rolls_back_ring(patched_offload_runtime, monkeypatch):
