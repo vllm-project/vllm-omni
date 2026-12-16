@@ -333,7 +333,34 @@ def test_pipeline_rejects_a_task_type_that_does_not_match_the_variant(tmp_path):
         ("editing-mini", DiffusionParallelConfig(ulysses_degree=2, tensor_parallel_size=2), "sequence group"),
         ("editing-mini", DiffusionParallelConfig(ulysses_degree=2, cfg_parallel_size=2), "sequence group"),
         ("editing-mini", DiffusionParallelConfig(ulysses_degree=2, ring_degree=2), "ulysses_degree only"),
-        ("editing-mini", DiffusionParallelConfig(ulysses_degree=3), "1, 2 or 4"),
+        ("editing-mini", DiffusionParallelConfig(ulysses_degree=3), "1, 2, 4 or 8"),
+        ("editing-mini", DiffusionParallelConfig(ulysses_degree=16), "1, 2, 4 or 8"),
+        (
+            "editing-mini",
+            DiffusionParallelConfig(ulysses_degree=1, vae_patch_parallel_size=2),
+            "vae_patch_parallel_size",
+        ),
+        (
+            "editing-mini",
+            DiffusionParallelConfig(ulysses_degree=4, vae_patch_parallel_size=2),
+            "vae_patch_parallel_size",
+        ),
+        (
+            "avatar-mini",
+            DiffusionParallelConfig(ulysses_degree=8, vae_patch_parallel_size=4),
+            "vae_patch_parallel_size",
+        ),
+        # Pro always shards its VAE over the four TP ranks; the knob is Mini only.
+        (
+            "editing-pro",
+            DiffusionParallelConfig(tensor_parallel_size=4, vae_patch_parallel_size=2),
+            "leave vae_patch_parallel_size at 1",
+        ),
+        (
+            "avatar-pro",
+            DiffusionParallelConfig(tensor_parallel_size=4, vae_patch_parallel_size=4),
+            "leave vae_patch_parallel_size at 1",
+        ),
     ],
 )
 def test_pipeline_rejects_parallel_layouts(tmp_path, variant, parallel, message):
@@ -347,8 +374,15 @@ def test_pipeline_rejects_parallel_layouts(tmp_path, variant, parallel, message)
         ("editing-mini", DiffusionParallelConfig(ulysses_degree=1)),
         ("editing-mini", DiffusionParallelConfig(ulysses_degree=2)),
         ("editing-mini", DiffusionParallelConfig(ulysses_degree=4)),
+        ("editing-mini", DiffusionParallelConfig(ulysses_degree=8)),
+        ("editing-mini", DiffusionParallelConfig(ulysses_degree=2, vae_patch_parallel_size=2)),
+        ("editing-mini", DiffusionParallelConfig(ulysses_degree=8, vae_patch_parallel_size=8)),
         ("editing-pro", DiffusionParallelConfig(tensor_parallel_size=4)),
         ("avatar-mini", DiffusionParallelConfig(ulysses_degree=2)),
+        ("avatar-mini", DiffusionParallelConfig(ulysses_degree=4)),
+        ("avatar-mini", DiffusionParallelConfig(ulysses_degree=8)),
+        ("avatar-mini", DiffusionParallelConfig(ulysses_degree=4, vae_patch_parallel_size=4)),
+        ("avatar-mini", DiffusionParallelConfig(ulysses_degree=8, vae_patch_parallel_size=8)),
         ("avatar-pro", DiffusionParallelConfig(tensor_parallel_size=4)),
     ],
 )
@@ -2666,6 +2700,283 @@ def test_dac_audio_vae_encode_disables_miopen_on_rocm(tmp_path, monkeypatch, roc
     assert torch.backends.cudnn.enabled == before
 
 
+@pytest.mark.parametrize(
+    ("variant", "parallel", "world_size", "expect_group"),
+    [
+        ("avatar-mini", DiffusionParallelConfig(ulysses_degree=1), 1, False),
+        ("avatar-mini", DiffusionParallelConfig(ulysses_degree=2), 2, False),
+        ("avatar-mini", DiffusionParallelConfig(ulysses_degree=2, vae_patch_parallel_size=2), 2, True),
+        ("editing-mini", DiffusionParallelConfig(ulysses_degree=4, vae_patch_parallel_size=4), 4, True),
+        ("avatar-mini", DiffusionParallelConfig(ulysses_degree=8, vae_patch_parallel_size=8), 8, True),
+        # Pro shards its VAE over the TP group with vae_patch_parallel_size left at 1.
+        ("avatar-pro", DiffusionParallelConfig(tensor_parallel_size=4), 4, True),
+        ("editing-pro", DiffusionParallelConfig(tensor_parallel_size=4), 4, True),
+    ],
+)
+def test_load_vae_selects_parallel_group_for_mini_and_pro(
+    tmp_path, monkeypatch, variant: str, parallel: DiffusionParallelConfig, world_size: int, expect_group: bool
+) -> None:
+    pipe = ViduS3Pipeline(od_config=_config_for(tmp_path, variant, parallel))
+    sentinel_group = object()
+    fake_world = SimpleNamespace(world_size=world_size, device_group=sentinel_group)
+    seen_groups: list[object] = []
+
+    def _fake_codec(teacher, student, group=None, device=None):
+        seen_groups.append(group)
+        return SimpleNamespace(teacher=teacher, student=student, group=group, device=device)
+
+    monkeypatch.setattr(pipe, "wan_vae_path", lambda: tmp_path / "Wan2.2_VAE.pth")
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: fake_world)
+    monkeypatch.setattr(pipeline_vidu_s3, "ViduS3VideoCodec", _fake_codec)
+
+    pipe.load_vae()
+    assert seen_groups == [sentinel_group if expect_group else None]
+
+
+def test_pipeline_opts_out_of_the_registry_vae_patch_parallel_warning() -> None:
+    # load_vae wires vae_patch_parallel_size into the codec, so the registry must not
+    # warn on every multi-GPU Mini launch that the knob is ignored.
+    assert ViduS3Pipeline.handles_vae_patch_parallel is True
+
+
+@pytest.mark.parametrize("size", [2, 4, 8])
+@pytest.mark.parametrize("pixel_hw", [(384, 688), (512, 512), (768, 1376)])
+def test_vidu_s3_vae_spatial_sharding_matches_single_rank(monkeypatch, size: int, pixel_hw: tuple[int, int]) -> None:
+    from vllm_omni.diffusion.models.vidu_s3 import vae as vae_mod
+
+    h, w = pixel_hw
+    codec = object.__new__(vae_mod.ViduS3VideoCodec)
+    torch.nn.Module.__init__(codec)
+    codec.group = None
+    codec.vae = SimpleNamespace(_feat_map=None)
+    codec.register_buffer("mean", torch.zeros(1, 48, 1, 1, 1, dtype=torch.float32), persistent=False)
+    codec.register_buffer("inv_std", torch.ones(1, 48, 1, 1, 1, dtype=torch.float32), persistent=False)
+
+    def _stub_encode_tile(pixels: torch.Tensor) -> torch.Tensor:
+        return pixels[:, :1, :, ::16, ::16].expand(-1, 48, -1, -1, -1).contiguous()
+
+    def _stub_decode_local(z_scaled: torch.Tensor) -> torch.Tensor:
+        return z_scaled[:, :3].repeat_interleave(16, dim=-2).repeat_interleave(16, dim=-1).contiguous()
+
+    monkeypatch.setattr(codec, "encode_tile", _stub_encode_tile)
+    monkeypatch.setattr(codec, "decode_local", _stub_decode_local)
+
+    gen = torch.Generator().manual_seed(17)
+    pixels = torch.randn((1, 3, 1, h, w), generator=gen, dtype=torch.float32)
+    latent = torch.randn((1, 48, 1, h // 16, w // 16), generator=gen, dtype=torch.float32)
+
+    ref_latent = codec.encode(pixels, image=True)
+    ref_pixels = codec.decode_chunk(latent)
+
+    captured_shards: list[torch.Tensor] = []
+
+    def _collect_encode_all_gather(parts, tensor, group=None):
+        captured_shards.append(tensor.clone())
+        for dst in parts:
+            dst.copy_(tensor)
+
+    monkeypatch.setattr(vae_mod.dist, "get_world_size", lambda g: size)
+    codec.group = "fake_group"
+
+    monkeypatch.setattr(vae_mod.dist, "all_gather", _collect_encode_all_gather)
+    for rank in range(size):
+        monkeypatch.setattr(vae_mod.dist, "get_rank", lambda g, r=rank: r)
+        codec.encode(pixels, image=True)
+    assert len(captured_shards) == size
+
+    def _replay_all_gather(shards):
+        def _fn(parts, tensor, group=None):
+            for dst, src in zip(parts, shards, strict=True):
+                dst.copy_(src)
+
+        return _fn
+
+    monkeypatch.setattr(vae_mod.dist, "all_gather", _replay_all_gather(captured_shards))
+    monkeypatch.setattr(vae_mod.dist, "get_rank", lambda g: 0)
+    sharded_latent = codec.encode(pixels, image=True)
+    assert torch.equal(sharded_latent, ref_latent)
+
+    decode_shards: list[torch.Tensor] = []
+    monkeypatch.setattr(
+        vae_mod.dist, "all_gather", lambda parts, tensor, group=None: decode_shards.append(tensor.clone())
+    )
+    for rank in range(size):
+        monkeypatch.setattr(vae_mod.dist, "get_rank", lambda g, r=rank: r)
+        codec.decode_chunk(latent)
+    assert len(decode_shards) == size
+
+    monkeypatch.setattr(vae_mod.dist, "all_gather", _replay_all_gather(decode_shards))
+    monkeypatch.setattr(vae_mod.dist, "get_rank", lambda g: 0)
+    sharded_pixels = codec.decode_chunk(latent)
+    assert torch.equal(sharded_pixels, ref_pixels)
+
+
+@pytest.mark.parametrize(
+    ("size", "expected_path"),
+    [(1, "encode_tiles"), (2, "encode_tiles"), (4, "encode_tile"), (8, "encode_tile")],
+)
+def test_vidu_s3_video_encode_tile_path_per_rank_count(monkeypatch, size: int, expected_path: str) -> None:
+    # A 768x768 Editing source video crosses the seam-blended tiling threshold
+    # (1376 * 224 pixels) on one rank and on a 2-way shard (416-pixel-wide halo
+    # shards), but 4- and 8-way shards (224 and 128 pixels wide) fall below it
+    # and encode each shard in one untiled call. Output seams therefore differ
+    # between 1/2 ranks and 4/8 ranks; this pins which path each count takes.
+    from vllm_omni.diffusion.models.vidu_s3 import vae as vae_mod
+
+    codec = object.__new__(vae_mod.ViduS3VideoCodec)
+    torch.nn.Module.__init__(codec)
+    codec.vae = SimpleNamespace(_feat_map=None)
+    codec.register_buffer("mean", torch.zeros(1, 48, 1, 1, 1, dtype=torch.float32), persistent=False)
+    codec.register_buffer("inv_std", torch.ones(1, 48, 1, 1, 1, dtype=torch.float32), persistent=False)
+    calls: list[str] = []
+
+    def _stub(name: str):
+        def _encode(pixels: torch.Tensor) -> torch.Tensor:
+            calls.append(name)
+            return pixels[:, :1, :, ::16, ::16].expand(-1, 48, -1, -1, -1).contiguous()
+
+        return _encode
+
+    monkeypatch.setattr(codec, "encode_tile", _stub("encode_tile"))
+    monkeypatch.setattr(codec, "encode_tiles", _stub("encode_tiles"))
+    pixels = torch.zeros((1, 3, 1, 768, 768), dtype=torch.float32)
+
+    if size == 1:
+        codec.group = None
+        assert codec.encode(pixels).shape == (1, 48, 1, 48, 48)
+    else:
+        codec.group = "fake_group"
+        monkeypatch.setattr(vae_mod.dist, "get_world_size", lambda g: size)
+
+        def _all_gather(parts, tensor, group=None):
+            for dst in parts:
+                dst.copy_(tensor)
+
+        monkeypatch.setattr(vae_mod.dist, "all_gather", _all_gather)
+        for rank in range(size):
+            monkeypatch.setattr(vae_mod.dist, "get_rank", lambda g, r=rank: r)
+            assert codec.encode(pixels).shape == (1, 48, 1, 48, 48)
+    assert calls == [expected_path] * size
+
+
+def test_vidu_s3_mini_ulysses8_short_caption_and_kv_spec(tmp_path, monkeypatch) -> None:
+    from vllm.platforms.interface import DeviceCapability
+
+    from vllm_omni.diffusion.attention.selector import _cached_get_backend_cls
+    from vllm_omni.diffusion.config import set_current_diffusion_config
+    from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec
+    from vllm_omni.diffusion.models.vidu_s3 import dense_backbone
+    from vllm_omni.diffusion.models.vidu_s3 import utils as vidu_utils
+    from vllm_omni.diffusion.models.vidu_s3.dense_backbone import DenseBlock
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases
+    from vllm_omni.platforms import current_omni_platform
+
+    pipe = ViduS3Pipeline(od_config=_config_for(tmp_path, "avatar-mini", DiffusionParallelConfig(ulysses_degree=8)))
+    monkeypatch.setattr(
+        pipeline_vidu_s3,
+        "resolve_checkpoint",
+        lambda path, sub: (
+            {"num_attention_heads": 32, "hidden_size": 4096, "num_layers": 24, "caption_length": 256},
+            path,
+        ),
+    )
+    spec = pipe.ar_diffusion_kv_cache_spec()
+    assert spec.num_kv_heads == 4
+
+    monkeypatch.setattr(
+        pipeline_vidu_s3,
+        "resolve_checkpoint",
+        lambda path, sub: (
+            {"num_attention_heads": 20, "hidden_size": 2560, "num_layers": 24, "caption_length": 256},
+            path,
+        ),
+    )
+    with pytest.raises(ValueError, match="divisible"):
+        pipe.ar_diffusion_kv_cache_spec()
+
+    def _cpu_apply_rotary(x, phases, *, norm_weight=None, apply_norm=False, output_dtype=None, **_kwargs):
+        res = x.to(output_dtype or x.dtype)
+        if apply_norm:
+            res = torch.nn.functional.rms_norm(res.float(), (res.shape[-1],), norm_weight.float(), eps=1e-6).to(
+                res.dtype
+            )
+        return res
+
+    monkeypatch.setenv("DIFFUSION_ATTENTION_BACKEND", "TORCH_SDPA")
+    monkeypatch.setattr(
+        type(current_omni_platform),
+        "get_device_capability",
+        classmethod(lambda cls, device_id=0: DeviceCapability(major=9, minor=0)),
+    )
+    monkeypatch.setattr(dense_backbone, "apply_rotary", _cpu_apply_rotary)
+    _cached_get_backend_cls.cache_clear()
+    od_config = OmniDiffusionConfig(
+        model=str(tmp_path),
+        diffusion_attention_config=AttentionConfig(default=AttentionSpec(backend="TORCH_SDPA")),
+    )
+    try:
+        with set_current_diffusion_config(od_config):
+            block = DenseBlock(
+                64,
+                8,
+                128,
+                avatar=True,
+                last=False,
+                quantized=False,
+                dtype=torch.bfloat16,
+                reference_embeddings=4,
+            )
+    finally:
+        _cached_get_backend_cls.cache_clear()
+
+    block.register_buffer("x_modulation", torch.ones(4, 4, 64, dtype=torch.bfloat16), persistent=False)
+    block.register_buffer("a_modulation", torch.ones(4, 64, dtype=torch.bfloat16), persistent=False)
+    block.register_buffer("c_modulation", torch.ones(4, 64, dtype=torch.bfloat16), persistent=False)
+
+    gen = torch.Generator().manual_seed(23)
+    caption = torch.randn((3, 64), generator=gen, dtype=torch.bfloat16)
+    audio = torch.randn((4, 64), generator=gen, dtype=torch.bfloat16)
+    audio_rope = RotaryPhases(torch.ones(4, 2), torch.zeros(4, 2), (2,))
+    ref_cap, ref_audio, _, ref_cond, _ = block.prepare_conditions(
+        caption, audio, None, [], audio_rope, None, None, None, (3,)
+    )
+
+    counts = (1, 1, 1, 0, 0, 0, 0, 0)
+    monkeypatch.setattr("torch.distributed.get_world_size", lambda g: 8)
+    monkeypatch.setattr(
+        dense_backbone,
+        "sequence_to_heads",
+        lambda val, c, g: block.self_attention.c_qkv(block.norm(caption) * block.c_modulation[0])
+        .unflatten(-1, (8, 3, 8))[:, block.self_attention.head_start : block.self_attention.head_start + 1]
+        .contiguous(),
+    )
+
+    def _fake_heads_to_seq(out, c, g):
+        rank = block.self_attention.head_start
+        local = c[rank]
+        return out.new_zeros((local, 8, out.shape[-1]))
+
+    monkeypatch.setattr(dense_backbone, "heads_to_sequence", _fake_heads_to_seq)
+    monkeypatch.setattr(dense_backbone, "gather_heads", lambda val, g: val.repeat(1, 8, 1))
+    block.self_attention.cp_group = "fake_cp8"
+    block.self_attention.local_heads = 1
+
+    for rank in range(8):
+        monkeypatch.setattr("torch.distributed.get_rank", lambda g, r=rank: r)
+        block.self_attention.head_start = rank
+        local_cap = vidu_utils.split_sequence(caption, "fake_cp8")
+        assert local_cap.shape == (counts[rank], 64)
+        out_cap, out_audio, _, cond, _ = block.prepare_conditions(
+            local_cap, audio, None, [], audio_rope, None, None, None, counts
+        )
+        assert out_cap.shape == (counts[rank], 64)
+        assert out_audio.shape == audio.shape
+        assert torch.equal(cond.caption.key, ref_cond.caption.key[:, rank : rank + 1])
+        assert torch.equal(cond.caption.value, ref_cond.caption.value[:, rank : rank + 1])
+        assert ref_cap.shape == caption.shape
+        assert ref_audio.shape == audio.shape
+
+
 def _tiny_vidu_wan_vae(*, dtype: torch.dtype = torch.bfloat16):
     from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import OmniAutoencoderKLWan
 
@@ -2808,6 +3119,7 @@ def test_load_vae_skips_fast_path_on_unsupported_platform(tmp_path, monkeypatch,
 
 
 class _DummyWorldGroup:
+    world_size = 1
     device_group = None
 
 
