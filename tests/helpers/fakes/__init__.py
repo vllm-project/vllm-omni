@@ -10,6 +10,7 @@ class RecordingTokenizer:
     SPECIAL: dict[str, int] = {}
 
     def __init__(self) -> None:
+        self.SPECIAL = type(self).SPECIAL.copy()
         self.encode_calls: list[str] = []
 
     def convert_tokens_to_ids(self, tok: str) -> int:
