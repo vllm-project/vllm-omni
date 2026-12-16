@@ -33,12 +33,18 @@ async_chunk: false
 trust_remote_code: true
 distributed_executor_backend: mp
 
+connectors:
+  h3_shared_memory:
+    name: SharedMemoryConnector
+
 stages:
   - stage_id: 0 # encoder: text TP8 + video VAE patch8 + audio VAE leader
     devices: "0,1,2,3,4,5,6,7"
     tensor_parallel_size: 8
     gpu_memory_utilization: 0.2
     max_model_len: 65536
+    output_connectors:
+      to_stage_1: h3_shared_memory
     max_num_seqs: 1
     enforce_eager: true
     hf_overrides:
@@ -56,6 +62,10 @@ stages:
 
   - stage_id: 1 # DiT on all 16 dies; sp = 8 x 1 x 2 = 16, no VAE loaded here
     devices: "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"
+    input_connectors:
+      from_stage_0: h3_shared_memory
+    output_connectors:
+      to_stage_2: h3_shared_memory
     max_num_seqs: 1
     enforce_eager: true
     enable_distributed_layerwise_offload: true
@@ -79,6 +89,8 @@ stages:
 
   - stage_id: 2 # independent VAE decoder on the 8 dies the encoder does not use
     devices: "8,9,10,11,12,13,14,15"
+    input_connectors:
+      from_stage_1: h3_shared_memory
     max_num_seqs: 1
     enforce_eager: true
     vae_parallel_mode: tile
