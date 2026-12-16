@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Denoise-scoped host and device storage for streamed BF16 DiT blocks."""
 
-import re
 from pathlib import Path, PurePosixPath
 
 import psutil
+import regex as re
 import torch
 
 from vllm_omni.platforms import current_omni_platform
