@@ -3,6 +3,10 @@
 
 from __future__ import annotations
 
+import sys
+from types import ModuleType
+from unittest.mock import Mock
+
 import pytest
 import torch
 import torch.nn as nn
@@ -80,3 +84,35 @@ def test_turbo_norm_cpu_fallback(monkeypatch, enabled, activation):
             expected = activation(expected)
         torch.testing.assert_close(norm(x, activation), expected, rtol=0, atol=0)
     assert not norm.state_dict()
+
+
+@pytest.mark.parametrize("package", [None, ModuleType("mindiesd")])
+def test_turbo_norm_missing_mindiesd_api(monkeypatch, package):
+    from vllm_omni.diffusion.models.magi2.layers.npu import turbo_vae_norm
+
+    monkeypatch.setitem(sys.modules, "mindiesd", package)
+    turbo_vae_norm._get_mindiesd.cache_clear()
+    try:
+        assert turbo_vae_norm.try_rmsnorm_activation(torch.ones(1), 1e-8, None) is None
+    finally:
+        turbo_vae_norm._get_mindiesd.cache_clear()
+
+
+def test_turbo_norm_mindiesd_dispatch(monkeypatch):
+    from vllm_omni.diffusion.models.magi2.layers.npu import turbo_vae_norm
+
+    sd = Mock()
+    monkeypatch.setattr(turbo_vae_norm, "_get_mindiesd", lambda: sd)
+    x = torch.ones(1, 64, 1, 1, 1)
+    assert turbo_vae_norm.try_rmsnorm_activation(x, 1e-8, nn.GELU()) is None
+    sd.is_channel_rms_norm_act_supported.assert_not_called()
+    sd.is_channel_rms_norm_act_supported.return_value = False
+    assert turbo_vae_norm.try_rmsnorm_activation(x, 1e-8, nn.SiLU()) is None
+    sd.is_channel_rms_norm_act_supported.assert_called_once_with(x, 1e-8, "silu")
+    sd.channel_rms_norm_act.assert_not_called()
+
+    sd.is_channel_rms_norm_act_supported.return_value = True
+    sd.channel_rms_norm_act.side_effect = RuntimeError("launch failed")
+    with pytest.raises(RuntimeError, match="launch failed"):
+        turbo_vae_norm.try_rmsnorm_activation(x, 1e-6, None)
+    sd.channel_rms_norm_act.assert_called_once_with(x, 1e-6, None, fused=True)

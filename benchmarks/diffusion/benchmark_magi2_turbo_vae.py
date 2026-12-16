@@ -12,7 +12,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import torch
-from vllm.triton_utils import HAS_TRITON
 
 from vllm_omni.diffusion.models.magi2.turbo_vae import Magi2TurboVAEDecoder, _RMSNorm
 
@@ -26,8 +25,8 @@ def main() -> None:
     parser.add_argument("--base-only", action="store_true", help="Run this script against the unmodified base checkout")
     parser.add_argument("--save-dir", type=Path, help="New directory for untimed decoded tensors")
     args = parser.parse_args()
-    if not HAS_TRITON or not hasattr(torch, "npu") or not torch.npu.is_available():
-        raise RuntimeError("This benchmark requires an Ascend NPU and Triton-Ascend")
+    if not hasattr(torch, "npu") or not torch.npu.is_available():
+        raise RuntimeError("This benchmark requires an Ascend NPU")
     if args.base_only == hasattr(_RMSNorm(), "use_triton"):
         raise RuntimeError("Use --base-only with the original checkout and omit it with the fusion checkout")
     if args.save_dir:
@@ -71,15 +70,19 @@ def main() -> None:
     if not args.base_only:
         from vllm_omni.diffusion.models.magi2.layers.npu import turbo_vae_norm
 
-        kernel = turbo_vae_norm.rmsnorm_activation
+        sd = turbo_vae_norm._get_mindiesd()
+        if sd is None:
+            raise RuntimeError("Install MindIE-SD with channel_rms_norm_act support")
+        kernel = sd.channel_rms_norm_act
         calls = 0
 
-        def counted(x: torch.Tensor, eps: float, activation: torch.nn.Module | None) -> torch.Tensor:
+        def counted(*args, **kwargs):
             nonlocal calls
+            result = kernel(*args, **kwargs)
             calls += 1
-            return kernel(x, eps, activation)
+            return result
 
-        with patch.object(turbo_vae_norm, "rmsnorm_activation", new=counted):
+        with patch.object(sd, "channel_rms_norm_act", new=counted):
             result, _, _ = decode(True)
         if calls == 0 or not torch.isfinite(result).all() or result.shape != ref.shape:
             raise RuntimeError("Fusion was not exercised or the result is invalid")

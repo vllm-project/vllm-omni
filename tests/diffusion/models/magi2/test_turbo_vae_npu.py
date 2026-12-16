@@ -19,11 +19,11 @@ pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
 @pytest.mark.parametrize("tail", [False, True])
 @torch.inference_mode()
 def test_turbo_norm_on_ascend(monkeypatch, channels, activation, tail):
-    from vllm.triton_utils import HAS_TRITON
+    from vllm_omni.diffusion.models.magi2.layers.npu.turbo_vae_norm import _get_mindiesd
 
-    if not HAS_TRITON:
-        pytest.skip("Triton-Ascend is required")
-    from vllm_omni.diffusion.models.magi2.layers.npu import turbo_vae_norm
+    sd = _get_mindiesd()
+    if sd is None:
+        pytest.skip("MindIE-SD with channel_rms_norm_act is required")
 
     eps = 1e-6 if activation is None else 1e-8
     torch.manual_seed(77)
@@ -34,12 +34,13 @@ def test_turbo_norm_on_ascend(monkeypatch, channels, activation, tail):
         x[0].zero_()
         x[1, :, :1].mul_(1e-5)
     monkeypatch.delenv("VLLM_OMNI_MAGI2_TURBO_VAE_TRITON", raising=False)
-    with patch.object(turbo_vae_norm, "rmsnorm_activation", wraps=turbo_vae_norm.rmsnorm_activation) as fused:
+    with patch.object(sd, "channel_rms_norm_act", wraps=sd.channel_rms_norm_act) as fused:
         reference = _RMSNorm(eps)(x, activation)
         fused.assert_not_called()
         monkeypatch.setenv("VLLM_OMNI_MAGI2_TURBO_VAE_TRITON", "1")
         actual = _RMSNorm(eps)(x, activation)
-        fused.assert_called_once()
+        act = {nn.SiLU: "silu", nn.ReLU: "relu"}.get(type(activation))
+        fused.assert_called_once_with(x, eps, act, fused=True)
     assert actual.dtype == x.dtype and actual.shape == x.shape
     assert torch.isfinite(actual).all()
     if tail:
@@ -63,11 +64,11 @@ def test_turbo_norm_unsupported_inputs(monkeypatch):
 @hardware_test(res={"npu": "A5"})
 @torch.inference_mode()
 def test_turbo_norm_compile_fallback(monkeypatch):
-    from vllm.triton_utils import HAS_TRITON
+    from vllm_omni.diffusion.models.magi2.layers.npu.turbo_vae_norm import _get_mindiesd
 
-    if not HAS_TRITON:
-        pytest.skip("Triton-Ascend is required")
-    from vllm_omni.diffusion.models.magi2.layers.npu import turbo_vae_norm
+    sd = _get_mindiesd()
+    if sd is None:
+        pytest.skip("MindIE-SD with channel_rms_norm_act is required")
 
     x = torch.randn(1, 64, 2, 3, 5, dtype=torch.bfloat16, device="npu")
     activation = nn.SiLU()
@@ -76,7 +77,7 @@ def test_turbo_norm_compile_fallback(monkeypatch):
 
     monkeypatch.setenv("VLLM_OMNI_MAGI2_TURBO_VAE_TRITON", "1")
     norm = _RMSNorm()
-    with patch.object(turbo_vae_norm, "rmsnorm_activation", wraps=turbo_vae_norm.rmsnorm_activation) as fused:
+    with patch.object(sd, "channel_rms_norm_act", wraps=sd.channel_rms_norm_act) as fused:
         # Confirm the same input takes the fused path outside graph capture.
         norm(x, activation)
         fused.assert_called_once()

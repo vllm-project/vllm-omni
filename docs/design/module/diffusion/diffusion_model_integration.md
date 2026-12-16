@@ -169,15 +169,17 @@ boundary for that case. Calls without a residual still use `npu_rms_norm`.
 ## MAGI-2 TurboVAE on Ascend
 
 Set `VLLM_OMNI_MAGI2_TURBO_VAE_TRITON=1` before creating the decoder to opt
-into a Triton-Ascend implementation of channel RMSNorm and its optional
-SiLU or ReLU. The default path keeps the PyTorch operations. Use the same
-setting on every worker. This option affects the video decoder only.
+into MindIE-SD's Triton-Ascend channel RMSNorm with optional SiLU or ReLU.
+Use the same setting on every worker. This option affects the video decoder only.
 
-The kernel targets eager BF16 inference on NCTHW inputs with 64, 128, 256
-or 512 channels. The decoder uses PyTorch for other dtypes, missing Triton,
-unsupported shapes, gradient-enabled execution and graph compilation.
-Tiles contain up to 16,384 elements. The kernel rounds the normalized
-values to BF16 before activation. Small numerical differences are possible.
+The fast path requires a MindIE-SD build exporting `channel_rms_norm_act`
+and `is_channel_rms_norm_act_supported`. It targets eager BF16 inference on
+NCTHW inputs with 64, 128, 256 or 512 channels. The decoder uses PyTorch
+by default, when either API is unavailable, when MindIE-SD rejects an input,
+when gradients are enabled and during graph compilation. Kernel errors propagate.
+
+The fused operator rounds normalized values to BF16 before activation.
+Small numerical differences are possible.
 Unset the variable and recreate the decoder for the original numerical behavior.
 
 ## Weight reloading

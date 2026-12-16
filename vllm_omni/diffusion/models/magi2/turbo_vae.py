@@ -155,21 +155,14 @@ class _RMSNorm(nn.Module):
         if (
             self.use_triton
             and x.device.type == "npu"
-            and x.dtype == torch.bfloat16
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
-            and x.ndim == 5
-            and x.shape[1] in (64, 128, 256, 512)
-            and x.numel() > 0
-            and x.numel() // x.shape[0] < 2**31
-            and (activation is None or type(activation) in (nn.SiLU, nn.ReLU))
         ):
-            from vllm.triton_utils import HAS_TRITON
+            from .layers.npu.turbo_vae_norm import try_rmsnorm_activation
 
-            if HAS_TRITON:
-                from .layers.npu.turbo_vae_norm import rmsnorm_activation
-
-                return rmsnorm_activation(x, self.eps, activation)
+            result = try_rmsnorm_activation(x, self.eps, activation)
+            if result is not None:
+                return result
 
         variance = x.float().pow(2).mean(1, keepdim=True)
         y = (x * torch.rsqrt(variance + self.eps)).to(x.dtype)
