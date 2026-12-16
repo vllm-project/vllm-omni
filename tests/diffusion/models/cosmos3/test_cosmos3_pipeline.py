@@ -3263,6 +3263,93 @@ def test_prepare_inverse_dynamics_latents_encodes_full_video(make_cosmos3_pipeli
     assert torch.count_nonzero(velocity_mask) == 0
 
 
+@pytest.mark.parametrize("frames", [1, 3])
+@pytest.mark.parametrize("mode", ["prepared", "mask", "strategy", "offload"])
+def test_diffuse_cfg_text_with_padded_masks(make_cosmos3_pipeline, monkeypatch, frames, mode):
+    from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import Cosmos3VFMTransformer
+
+    pipeline = make_cosmos3_pipeline()
+    model = Cosmos3VFMTransformer.__new__(Cosmos3VFMTransformer)
+    nn.Module.__init__(model)
+    model.latent_patch_size = 2
+    model.temporal_modality_margin = 100
+    model.base_fps = 24.0
+    model.temporal_compression_factor = 4
+    model.enable_fps_modulation = False
+    model.attention_execution = SimpleNamespace(strategy_enabled=mode == "strategy", host_prepared=False)
+    model._model_cpu_offload_enabled = mode == "offload"
+    monkeypatch.setattr(model, "_activate_model_cpu_offload_component", lambda name: None)
+    model.mixed_precision_runtime = None
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.cosmos3.transformer_cosmos3._get_ulysses_state", lambda: (1, 0, None)
+    )
+    pipeline.transformer = model
+    positions = []
+
+    class Reasoner:
+        def rotary_emb(self, x, position_ids):
+            positions.append(position_ids)
+            values = position_ids.permute(1, 2, 0).to(x)
+            return values, values + 1
+
+        def __call__(self, ids, freqs):
+            kv = ids[..., None, None].float()
+            return [(kv, kv)]
+
+    model.language_model = Reasoner()
+    shape = (frames, 3, 4)
+    shared = {"video_shape": shape, "fps": 24.0}
+    seen = []
+
+    def predict(*, _cache_context, shared_kwargs, **kw):
+        if mode != "prepared":
+            assert "prepared_text" not in shared_kwargs
+            req = model._prepare_gen_request(**kw, **shared_kwargs)
+            assert req.cached_kv[0][0].shape[1] == int(kw["text_mask"].sum())
+            seen.append(req.freqs_gen)
+            return torch.zeros_like(kw["hidden_states"])
+        assert len(positions) == 4
+        prepared = shared_kwargs["prepared_text"]
+        seen.append(prepared)
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.Tensor, "item", lambda self: pytest.fail("unexpected text length sync"))
+            req = model._prepare_gen_request(**kw, **shared_kwargs)
+        assert req.cached_kv[0][0].shape[1] == prepared.length
+        assert req.freqs_gen is prepared.freqs_gen
+        return torch.zeros_like(kw["hidden_states"])
+
+    monkeypatch.setattr(pipeline, "_predict_noise_via_pp_driver", predict)
+    for length in (2, 3):
+        pos = torch.tensor([[1, 1, int(length == 3), 0]])
+        neg = torch.tensor([[1, 0]])
+        expected = [
+            model._compute_rope_freqs(mask, frames, 2, 2, 24.0, mask.device, pipeline.dtype) for mask in (pos, neg)
+        ]
+        positions.clear()
+        seen.clear()
+        pipeline.diffuse(
+            latents=torch.zeros(1, 2, *shape),
+            timesteps=torch.tensor([900, 700, 100]),
+            cond_ids=torch.ones_like(pos),
+            cond_mask=pos,
+            uncond_ids=torch.ones_like(neg),
+            uncond_mask=neg,
+            prompt_lengths=None if mode == "mask" else (length, 1),
+            guidance_scale=3.0,
+            shared_kwargs=shared,
+            guidance_interval=(500.0, 1000.0),
+        )
+        if mode != "prepared":
+            for actual, idx in zip(seen, (0, 1, 0, 1, 0), strict=True):
+                torch.testing.assert_close(actual, expected[idx][1], rtol=0, atol=0)
+            continue
+        assert [p.length for p in seen] == [length, 1, length, 1, length]
+        assert seen[0] is seen[2] is seen[4] and seen[1] is seen[3]
+        assert "prepared_text" not in shared
+        for prepared, reference in zip(seen[:2], expected, strict=True):
+            torch.testing.assert_close((prepared.freqs_und, prepared.freqs_gen), reference, rtol=0, atol=0)
+
+
 def test_diffuse_covers_cfg_i2v_and_multimodal_steps(make_cosmos3_pipeline) -> None:
     pipeline = make_cosmos3_pipeline()
     pipeline.dtype = torch.bfloat16

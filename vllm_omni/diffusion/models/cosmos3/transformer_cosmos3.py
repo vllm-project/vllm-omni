@@ -134,6 +134,14 @@ def _resolve_cosmos3_quant_configs(
     )
 
 
+class _PreparedText(NamedTuple):
+    """One CFG branch's invariant text metadata, owned by a single diffuse call."""
+
+    length: int
+    freqs_und: tuple[torch.Tensor, torch.Tensor]
+    freqs_gen: tuple[torch.Tensor, torch.Tensor]
+
+
 class _GenRequest(NamedTuple):
     cached_kv: tuple[tuple[torch.Tensor, torch.Tensor], ...]
     freqs_gen: tuple[torch.Tensor, torch.Tensor]
@@ -2032,6 +2040,7 @@ class Cosmos3VFMTransformer(nn.Module):
         *,
         dtype: torch.dtype | None = None,
         freqs_und: tuple[torch.Tensor, torch.Tensor] | None = None,
+        prepared_length: int | None = None,
     ) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], int]:
         """Encode UND text tokens and return K/V trimmed to real prompt length.
 
@@ -2044,9 +2053,12 @@ class Cosmos3VFMTransformer(nn.Module):
                 "Cosmos3 text IDs/mask must have matching rank-two shapes, "
                 f"got {tuple(text_ids.shape)} and {tuple(text_mask.shape)}."
             )
-        text_lengths = text_mask.sum(dim=1).long()
-        min_real_len = int(text_lengths.min().item())
-        max_real_len = int(text_lengths.max().item())
+        if prepared_length is not None and text_mask.shape[0] == 1:
+            min_real_len = max_real_len = prepared_length
+        else:
+            text_lengths = text_mask.sum(dim=1).long()
+            min_real_len = int(text_lengths.min().item())
+            max_real_len = int(text_lengths.max().item())
         if min_real_len <= 0:
             raise ValueError("Cosmos3 prompts must contain at least one real text token.")
         if min_real_len != max_real_len:
@@ -2058,8 +2070,8 @@ class Cosmos3VFMTransformer(nn.Module):
         if freqs_und is None:
             text_positions = []
             padded_length = text_ids.shape[1]
-            for real_len_tensor in text_lengths:
-                real_len = int(real_len_tensor.item())
+            for _ in range(text_mask.shape[0]):
+                real_len = max_real_len
                 position_ids, _ = compute_mrope_position_ids_text(real_len, temporal_offset=0)
                 if real_len < padded_length:
                     position_ids = torch.cat(
@@ -2080,6 +2092,27 @@ class Cosmos3VFMTransformer(nn.Module):
         trimmed_kv = [(key[:, :max_real_len], value[:, :max_real_len]) for key, value in full_kv]
         return trimmed_kv, max_real_len
 
+    def prepare_cfg_text(
+        self,
+        cond_mask: torch.Tensor,
+        uncond_mask: torch.Tensor,
+        lengths: tuple[int, int],
+        video_shape: tuple[int, int, int],
+        fps: float | None,
+        dtype: torch.dtype,
+    ) -> tuple[_PreparedText, _PreparedText]:
+        """Prepare both single-row branches before queuing the positive DiT forward."""
+        t, h, w = video_shape
+        hp, wp, _, _ = self._pad_to_patch_size(h, w)
+
+        def prepare(mask: torch.Tensor, length: int) -> _PreparedText:
+            if not 0 < length <= mask.shape[1]:
+                raise ValueError("Cosmos3 prompts must contain a valid number of real text tokens.")
+            und, gen = self._compute_rope_freqs(mask, t, hp, wp, fps, mask.device, dtype, prepared_length=length)
+            return _PreparedText(length, und, gen)
+
+        return prepare(cond_mask, lengths[0]), prepare(uncond_mask, lengths[1])
+
     def _compute_rope_freqs(
         self,
         text_mask: torch.Tensor,
@@ -2095,13 +2128,14 @@ class Cosmos3VFMTransformer(nn.Module):
         t_sound: int | None = None,
         num_vision_items: int = 1,
         share_vision_temporal_positions: bool = False,
+        prepared_length: int | None = None,
     ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
         """Compute mRoPE cos/sin for UND text and GEN media pathways."""
         if num_vision_items <= 0:
             raise ValueError(f"Cosmos3 num_vision_items must be positive, got {num_vision_items}.")
         B = text_mask.shape[0]
         S_text = text_mask.shape[1]
-        text_lengths = text_mask.sum(dim=1).long()
+        text_lengths = text_mask.sum(dim=1).long() if prepared_length is None else None
         effective_fps = fps if fps is not None and t > 1 else None
         action_frames = int(t_action or 0)
         sound_frames = int(t_sound or 0)
@@ -2109,7 +2143,8 @@ class Cosmos3VFMTransformer(nn.Module):
         text_pos_list = []
         gen_pos_list = []
         for b in range(B):
-            real_len = int(text_lengths[b].item())
+            real_len = int(text_lengths[b].item()) if text_lengths is not None else prepared_length
+            assert real_len is not None
             t_pos, t_offset = compute_mrope_position_ids_text(real_len, temporal_offset=0)
             media_temporal_offset = t_offset + self.temporal_modality_margin
             gen_positions = []
@@ -2397,6 +2432,7 @@ class Cosmos3VFMTransformer(nn.Module):
         transfer_share_vision_temporal_positions: bool = True,
         attention_layout: int | None = None,
         attention_context: _GenRequest | None = None,
+        prepared_text: _PreparedText | None = None,
         **kwargs,
     ) -> torch.Tensor | tuple[torch.Tensor, ...] | IntermediateTensors:
         """Run the shared Cosmos3 GEN preprocess, stack, and postprocess path."""
@@ -2427,6 +2463,7 @@ class Cosmos3VFMTransformer(nn.Module):
                 control_weights=control_weights,
                 transfer_share_vision_temporal_positions=transfer_share_vision_temporal_positions,
                 attention_context=attention_context,
+                prepared_text=prepared_text,
             )
             prep = self._shard_gen_prep(prep, attention_context=attention_context)
         else:
@@ -2572,11 +2609,14 @@ class Cosmos3VFMTransformer(nn.Module):
         control_latents: list[torch.Tensor] | tuple[torch.Tensor, ...] | torch.Tensor | None = None,
         control_weights: list[float] | tuple[float, ...] | torch.Tensor | None = None,
         transfer_share_vision_temporal_positions: bool = True,
+        prepared_text: _PreparedText | None = None,
     ) -> _GenRequest:
         """Prepare validation, positional metadata and cached conditioning before GEN."""
         t, h, w = video_shape
         hp, wp, _, _ = self._pad_to_patch_size(h, w)
-        if self.cached_kv is None or text_mask.shape[0] != 1 or not self.attention_execution.host_prepared:
+        if prepared_text is not None:
+            max_real_len = prepared_text.length
+        elif self.cached_kv is None or text_mask.shape[0] != 1 or not self.attention_execution.host_prepared:
             text_lengths = text_mask.sum(dim=1)
             min_real_len = int(text_lengths.min().item())
             max_real_len = int(text_lengths.max().item())
@@ -2681,21 +2721,24 @@ class Cosmos3VFMTransformer(nn.Module):
         # cached alongside UND K/V by both the bespoke and session-state paths.
         need_kv = self.cached_kv is None
         if need_kv or self.cached_freqs_gen is None:
-            freqs_und, freqs_gen = self._compute_rope_freqs(
-                text_mask,
-                t,
-                hp,
-                wp,
-                fps,
-                hidden_states.device,
-                hidden_states.dtype,
-                t_action=s_action,
-                action_start_frame_offset=action_start_frame_offset,
-                action_fps=action_fps,
-                t_sound=s_sound,
-                num_vision_items=len(control_latent_list) + 1,
-                share_vision_temporal_positions=transfer_share_vision_temporal_positions,
-            )
+            if prepared_text is not None:
+                freqs_und, freqs_gen = prepared_text.freqs_und, prepared_text.freqs_gen
+            else:
+                freqs_und, freqs_gen = self._compute_rope_freqs(
+                    text_mask,
+                    t,
+                    hp,
+                    wp,
+                    fps,
+                    hidden_states.device,
+                    hidden_states.dtype,
+                    t_action=s_action,
+                    action_start_frame_offset=action_start_frame_offset,
+                    action_fps=action_fps,
+                    t_sound=s_sound,
+                    num_vision_items=len(control_latent_list) + 1,
+                    share_vision_temporal_positions=transfer_share_vision_temporal_positions,
+                )
             self.cached_freqs_gen = freqs_gen
 
             if need_kv:
@@ -2704,6 +2747,7 @@ class Cosmos3VFMTransformer(nn.Module):
                     text_mask,
                     dtype=hidden_states.dtype,
                     freqs_und=freqs_und,
+                    prepared_length=prepared_text.length if prepared_text is not None else None,
                 )
                 if encoded_text_len != max_real_len:
                     raise RuntimeError(
@@ -2739,6 +2783,7 @@ class Cosmos3VFMTransformer(nn.Module):
         control_weights: list[float] | tuple[float, ...] | torch.Tensor | None = None,
         transfer_share_vision_temporal_positions: bool = True,
         attention_context: _GenRequest | None = None,
+        prepared_text: _PreparedText | None = None,
     ) -> _GenPrepared:
         """
         Prepare the packed GEN sequence before its cacheable execution region.
@@ -2786,6 +2831,7 @@ class Cosmos3VFMTransformer(nn.Module):
                 control_latents=control_latents,
                 control_weights=control_weights,
                 transfer_share_vision_temporal_positions=transfer_share_vision_temporal_positions,
+                prepared_text=prepared_text,
             )
         t, h, w = video_shape
         hp, wp, _, _ = self._pad_to_patch_size(h, w)
