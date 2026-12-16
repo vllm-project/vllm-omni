@@ -61,6 +61,54 @@ def _text_result(text: str) -> OmniRequestOutput:
     return OmniRequestOutput.from_stage_output(request_output, final_output_type="text")
 
 
+_REPEATED_SENTENCE = "It is very very bright."
+
+
+def _join_text_deltas(chunks: list[str], *, is_delta: bool) -> str:
+    previous = ""
+    emitted: list[str] = []
+    for text in chunks:
+        delta, previous = OmniStreamingVideoHandler._extract_text_delta(
+            _text_result(text),
+            previous,
+            is_delta=is_delta,
+        )
+        if delta:
+            emitted.append(delta)
+    return "".join(emitted)
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        ["It is", " very", " very", " bright."],
+        ["It is very", " very", " bright."],
+    ],
+    ids=["consecutive-identical-deltas", "repeated-word-split-across-boundaries"],
+)
+def test_delta_text_keeps_repeated_words(chunks: list[str]) -> None:
+    assert _join_text_deltas(chunks, is_delta=True) == _REPEATED_SENTENCE
+
+
+def test_cumulative_text_still_strips_shared_prefix() -> None:
+    snapshots = ["It is", "It is very", "It is very very", "It is very very bright."]
+    assert _join_text_deltas(snapshots, is_delta=False) == _REPEATED_SENTENCE
+    # A cumulative resend of the same snapshot is not a second word.
+    assert _join_text_deltas([" very", " very"], is_delta=False) == " very"
+    # A later delta that only shares a prefix is still a new piece.
+    assert _join_text_deltas([" a", " apple"], is_delta=True) == " a apple"
+    assert _join_text_deltas([" a", " apple"], is_delta=False) == " apple"
+
+
+def test_streaming_text_kind_follows_sampling_params() -> None:
+    handler = OmniStreamingVideoHandler
+    assert handler._streaming_text_is_delta(None) is True
+    assert handler._streaming_text_is_delta([]) is True
+    assert handler._streaming_text_is_delta([SamplingParams(output_kind=RequestOutputKind.DELTA)]) is True
+    assert handler._streaming_text_is_delta([SamplingParams(output_kind=RequestOutputKind.FINAL_ONLY)]) is True
+    assert handler._streaming_text_is_delta([SamplingParams(output_kind=RequestOutputKind.CUMULATIVE)]) is False
+
+
 def _audio_result(audio_data: Any) -> OmniRequestOutput:
     class Output:
         multimodal_output: dict[str, Any]
@@ -774,6 +822,84 @@ async def test_async_chunk_mode_is_read_by_engine_path_at_runtime(monkeypatch):
     )
     assert {"type": "response.text.done", "text": "hello"} in ws_off.sent
     assert not any(m.get("type") == "response.text.delta" for m in ws_off.sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        ["It is", " very", " very", " bright."],
+        ["It is very", " very", " bright."],
+    ],
+    ids=["consecutive-identical-deltas", "repeated-word-split-across-boundaries"],
+)
+@pytest.mark.parametrize("explicit_sampling", [False, True], ids=["default-params", "explicit-cumulative-coerced"])
+async def test_video_stream_keeps_repeated_delta_words(monkeypatch, chunks: list[str], explicit_sampling: bool) -> None:
+    """Repeated words survive the WebSocket stream and message history.
+
+    Omitted params are DELTA inside AsyncOmni. Explicit CUMULATIVE params are
+    coerced to DELTA before generate, so both paths must append each chunk.
+    """
+    monkeypatch.setenv("VLLM_VIDEO_ASYNC_CHUNK", "on")
+
+    engine = MagicMock()
+    engine.stage_configs = [
+        StageConfig(stage_id=index, model_stage=name) for index, name in enumerate(("thinker", "talker", "code2wav"))
+    ]
+    engine.default_sampling_params_list = [
+        SamplingParams(temperature=0.4, max_tokens=64),
+        SamplingParams(temperature=0.7, max_tokens=96),
+        SamplingParams(temperature=0.8, max_tokens=128),
+    ]
+
+    async def generate(**kwargs):
+        submitted = kwargs.get("submitted")
+        if submitted is not None and not submitted.done():
+            submitted.set_result(None)
+        sampling_params_list = kwargs.get("sampling_params_list")
+        if explicit_sampling:
+            assert sampling_params_list is not None
+            assert all(param.output_kind == RequestOutputKind.DELTA for param in sampling_params_list)
+        else:
+            assert sampling_params_list is None
+        for text in chunks:
+            yield _text_result(text)
+
+    engine.generate.side_effect = generate
+
+    class Handler(QwenOmniStreamingVideoHandler):
+        async def _preprocess_to_engine_prompt(self, request):
+            return {"prompt": "describe"}
+
+    history: list[dict[str, Any]] = []
+    ws = MockWebSocket()
+    config = StreamingVideoSessionConfig(
+        model="test",
+        modalities=["text"],
+        # 0 is RequestOutputKind.CUMULATIVE; streaming must still emit deltas.
+        sampling_params_list=[{"temperature": 0, "output_kind": 0}] if explicit_sampling else None,
+    )
+    handler = Handler(
+        chat_service=build_serving_chat(engine_client=engine) if explicit_sampling else object(),
+        engine_client=engine,
+    )
+    await handler._process_query_engine(
+        ws,
+        config,
+        [],
+        bytearray(),
+        history,
+        "describe",
+        "repeated-delta",
+        asyncio.Event(),
+        {},
+    )
+
+    assert not any(message["type"] == "error" for message in ws.sent)
+    deltas = [message["delta"] for message in ws.sent if message["type"] == "response.text.delta"]
+    assert "".join(deltas) == _REPEATED_SENTENCE
+    assert next(message["text"] for message in ws.sent if message["type"] == "response.text.done") == _REPEATED_SENTENCE
+    assert history[-1] == {"role": "assistant", "content": _REPEATED_SENTENCE}
 
 
 @pytest.mark.asyncio
