@@ -735,7 +735,7 @@ class DiffusionWorker:
         enabled = self.__dict__.get("_flashinfer_autotune_on")
         if enabled is None:
             enabled = self._flashinfer_autotune_on = _flashinfer_autotune_wanted(od_config)
-        if not enabled:
+        if not enabled or od_config is None:
             return nullcontext()
         cache_path = self.__dict__.get("_flashinfer_autotune_cache_file") or _flashinfer_autotune_cache_path(
             self.od_config, self.rank
@@ -1050,6 +1050,9 @@ class DiffusionWorker:
         if getattr(pipeline, "lora_is_fused", False):
             logger.info("LoRA was fused into the checkpoint at load time; skipping the dynamic LoRA manager.")
             return
+
+        if self.od_config.lora_application == "startup-merge":
+            raise ValueError("startup-merge requires the native MiniMax-H3 loader")
 
         lora_path = self.od_config.lora_path
         if isinstance(lora_path, list) and len(lora_path) == 1:

@@ -666,21 +666,28 @@ def test_rope_accepts_musa_device_and_rejects_cpu():
 
 
 @pytest.mark.parametrize(
-    ("capability", "m", "n", "expected", "expected_musa"),
+    ("is_cuda", "capability", "m", "n", "group_size", "expected", "expected_musa"),
     [
-        ((8, 9), 64, 4096, (16, 64, 64, 4, 2), (16, 128, 64, 4, 1)),
-        ((8, 9), 2048, 4096, (64, 128, 64, 4, 2), (64, 256, 32, 8, 1)),
-        ((8, 9), 8192, 4096, (128, 128, 64, 8, 2), (128, 256, 32, 16, 1)),
-        ((9, 0), 64, 4096, (16, 64, 64, 4, 3), (16, 128, 64, 4, 1)),
-        ((9, 0), 8192, 4096, (64, 128, 64, 4, 3), (128, 256, 32, 16, 1)),
+        (True, (8, 0), 8192, 4096, 64, (128, 128, 64, 8, 2), (128, 256, 32, 16, 1)),
+        (True, (8, 9), 64, 4096, 64, (16, 64, 64, 4, 3), (16, 128, 64, 4, 1)),
+        (True, (8, 9), 2048, 4096, 64, (64, 128, 64, 4, 3), (64, 256, 32, 8, 1)),
+        (True, (8, 9), 8192, 4096, 64, (128, 64, 64, 4, 3), (128, 256, 32, 16, 1)),
+        (True, (8, 9), 2048, 21760, 128, (128, 64, 128, 4, 3), (64, 256, 32, 8, 1)),
+        (True, (8, 9), 2048, 4096, 32, (64, 128, 32, 4, 2), (64, 256, 32, 8, 1)),
+        (True, (9, 0), 64, 4096, 64, (16, 64, 64, 4, 3), (16, 128, 64, 4, 1)),
+        (True, (9, 0), 8192, 4096, 64, (64, 128, 64, 4, 3), (128, 256, 32, 16, 1)),
+        (False, (9, 4), 8192, 4096, 64, (128, 128, 64, 8, 2), (128, 256, 32, 16, 1)),
     ],
 )
-def test_int8_tile_follows_the_product_size_and_the_card(monkeypatch, capability, m, n, expected, expected_musa):
+def test_int8_tile_follows_the_product_size_and_the_card(
+    monkeypatch, is_cuda, capability, m, n, group_size, expected, expected_musa
+):
     from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
 
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
-    assert gemm._int8_tile(m, n, 64, _DeviceDouble("cuda", 0)) == expected
-    assert gemm._int8_tile(m, n, 64, _DeviceDouble("musa", 0)) == expected_musa
+    monkeypatch.setattr(gemm.current_omni_platform, "is_cuda", lambda: is_cuda)
+    monkeypatch.setattr(gemm.current_omni_platform, "get_device_capability", lambda device_id=0: capability)
+    assert gemm._int8_tile(m, n, group_size, _DeviceDouble("cuda", 0)) == expected
+    assert gemm._int8_tile(m, n, group_size, _DeviceDouble("musa", 0)) == expected_musa
 
 
 def test_editing_probe_and_load_video_fallback_to_pyav_without_ffmpeg(tmp_path, monkeypatch):
