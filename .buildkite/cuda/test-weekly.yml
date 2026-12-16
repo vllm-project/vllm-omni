@@ -72,7 +72,8 @@ steps:
         source_file_dependencies: reliability_invalid_param_l4
         timeout_in_minutes: 120
         commands:
-          - pytest -s -v tests/dfx/reliability/invalid_param_test/ -m "slow and L4" --run-level "full_model"
+          - "uv pip install --system --python \"$(command -v python3)\" 'inflect>=7.6.0,<8' 'Unidecode>=1.4.0,<2'"
+          - python3 -m pytest -s -v tests/dfx/reliability/invalid_param_test/ -m "slow and L4" --run-level "full_model"
         mirror_hardwares: l4_1
 
   - group: ":microphone: VoxCPM2 and Voxtral Weekly Test"
