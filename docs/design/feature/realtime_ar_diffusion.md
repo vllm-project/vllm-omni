@@ -11,8 +11,11 @@ latent block per request while retaining model state across requests. The
 generic runtime owns identity, event ordering, session lifecycle, routing, and
 KV allocation. A model adapter owns model-specific controls and conditioning.
 
-LingBot World v2 is the first single-KV-branch integration. DreamZero uses the
-same runner capability with two logical CFG branches.
+Hy-NoMaS and Cosmos3 Nano use this tick path for explicit cross-request
+sessions. DreamZero uses the same runner capability with two logical CFG
+branches. LingBot World v2 no longer uses ticks: it runs on the same runner
+through step execution, where one request covers the whole rollout (see the
+[LingBot World 2.0 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Robbyant/LingBot-World-2.0.md)).
 
 See the [KV backend and compute-member contract](ar_diffusion_kv_backends.md)
 for the storage-independent interfaces beneath the existing Session layer.
@@ -75,12 +78,14 @@ therefore does not require a private entrypoint override.
    `bind_ar_diffusion_state()` exposes it to the pipeline only for the duration
    of `execute_model()`.
 6. The model pipeline validates the tick and generates exactly one latent
-   block. LingBot interprets camera controls in
-   `LingBotCameraControlReducer` and
-   `LingBotWorldCausalDMDPipeline.forward()`; the generic runtime does not parse
-   camera or action schemas.
-7. The pipeline returns one `DiffusionOutput` with the generated payload and an
-   `ARDiffusionChunkMetadata` mapping under `metadata["ar_diffusion"]`.
+   block. Cosmos3 Nano, for example, interprets action controls in
+   `parse_cosmos3_nano_sim_bimanual_tick()` and
+   `Cosmos3NanoSimBimanualPipeline`, and Hy-NoMaS consumes typed ticks in
+   `HyNomasPipeline`; the generic runtime does not parse camera or action
+   schemas.
+7. The pipeline returns one `DiffusionOutput` with the generated payload and a
+   mapping under `metadata["ar_diffusion"]`, serialized from
+   `vllm_omni.diffusion.data.ARDiffusionChunkMetadata`.
    `AsyncOmni` exposes it as
    `OmniRequestOutput.multimodal_output["metadata"]["ar_diffusion"]`.
 8. The consumer parses the standard envelope. The session commits its reducer
@@ -237,13 +242,17 @@ The generic runtime transports controls as opaque
 and reduce those values. This keeps target/velocity, key state, pose,
 intrinsics, and other model-specific conventions out of the session protocol.
 
-For LingBot World v2:
+LingBot World v2 uses the runner through step execution rather than ticks:
 
-- `lingbot_world/actions.py` parses key-state and trajectory controls;
+- `lingbot_world/actions.py` parses request-scoped WASD `camera_action_script`s
+  and integrates them into camera trajectories;
 - `lingbot_world/camera.py` loads or constructs camera trajectories and Plücker embeddings;
 - `lingbot_world/transformer.py` implements checkpoint-compatible causal attention; and
 - `lingbot_world/pipeline.py` constructs conditioning, owns small non-KV session state, and
-  produces one block plus the standard metadata envelope.
+  produces one block per step-execution chunk plus the standard metadata envelope.
+
+For finite LingBot requests, each rank checks the full FP32 initial noise
+shape against a 512 MiB per-request budget before encoding the prompt.
 
 ## Ulysses sequence parallelism
 
@@ -270,6 +279,10 @@ from the CPU-owned forward context into paged attention after preparation.
 Direct replay uses the visible tensor shapes. The NPU custom op declares
 the KV pools as mutable inputs.
 
+LingBot preserves the input residual dtype after self-attention, camera
+modulation and the FFN on Ascend. This keeps BF16 residuals compatible with
+the cross-attention LayerNorm in both eager and leased execution.
+
 ## Non-goals
 
 This contract does not currently provide:
@@ -281,10 +294,31 @@ This contract does not currently provide:
 - session migration or replication across workers;
 - retry of an ambiguous partially executed chunk;
 - cross-stage KV transfer; or
-- stateful streaming VAE decode.
+- decoder state management by the explicit tick protocol.
 
 Those features can be layered on top without adding LingBot-specific identity
 or lifecycle fields to the generic runtime.
+
+## Streaming VAE ownership
+
+For stepwise video output, `SupportsStreamingDecode` defines the common
+`decode_chunk(latent, state)` call. `StreamingDecodeState` tracks progress,
+resident cache bytes, and release. `WanStreamingDecodeState` holds Wan's
+causal-convolution slots and cursor. ABot's TAEW2.2 decoder keeps its MemBlock
+history in its own state. The pipeline owns each session's state and releases
+it on reset or close. LingBot's SP8 output options belong to
+`WanStreamingDecoder`.
+
+`WanStreamingDecoder` supports interleaved sessions sharing a VAE. It advances
+the caller's cache under the VAE execution context and applies the opening
+frame rule once per session. The caller selects the non-tiled path and
+configures any spatial sharding before invoking the adapter.
+
+`DistributedAutoencoderKLWan` owns the module-cache path. Its public decode
+entry points select tiling and distributed execution before calling the
+temporal primitive. Vidu S3 uses that primitive with `keep_cache=True` for
+successive windows of one clip, with the caller managing `clear_cache()` and
+`first_chunk`. This path advances the VAE's own cache.
 
 ## Required regression coverage
 
@@ -297,8 +331,8 @@ CPU contract tests cover:
 - capacity expansion under a tuned fraction;
 - DreamZero model-owned state accounting;
 - runner session reuse, reset, close, LRU eviction, and forward cleanup; and
-- LingBot model registration, imports, camera/action reduction, and one-block
-  output metadata.
+- LingBot model registration, imports, camera action scripts, and stepwise
+  chunk metadata.
 
 GPU validation must additionally exercise real model loading, action input,
 prompt switching, rolling-window replacement, reset, close, finite output

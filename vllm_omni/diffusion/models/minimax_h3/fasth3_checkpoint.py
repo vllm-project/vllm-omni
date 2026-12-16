@@ -13,13 +13,22 @@ from typing import TYPE_CHECKING, ClassVar
 
 import torch
 
+from vllm_omni.diffusion.attention.fasth3_ascend import (
+    require_mindie_vsa_attention,
+    resolve_fasth3_ascend_attention,
+)
 from vllm_omni.diffusion.attention.ops.block_sparse import require_fastvideo_sparse, resolve_block_sparse_provider
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.sched.sigma_schedule import DMD2SigmaSchedule
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 
-from .fasth3 import FASTH3_BASE_MODEL, _resolve_dit_attention_backend, _resolve_dit_attention_spec
+from .fasth3 import (
+    FASTH3_BASE_MODEL,
+    _resolve_dit_attention_backend,
+    _resolve_dit_attention_spec,
+    check_fasth3_vsa_strategy,
+)
 from .variant import FASTH3_OMNI, FASTH3_V2, H3Variant
 
 if TYPE_CHECKING:
@@ -52,10 +61,16 @@ def _scheduled_vsa_specs(od_config: OmniDiffusionConfig) -> list[tuple[str, Atte
 
 def _resolve_vsa_provider(spec: AttentionSpec, dtype: torch.dtype, tile_size: int) -> None:
     """Resolve the sparse provider and precision ``spec`` runs with on this worker's device and tile."""
+    device = get_local_device()
+    if device.type == "npu" and tile_size in (64, 128):
+        mode, _ = resolve_fasth3_ascend_attention()
+        if mode is not None:
+            require_mindie_vsa_attention(validate_signature=True)
+        return
     provider = resolve_block_sparse_provider(
         spec.fastvideo_vsa_provider,
         spec.fastvideo_vsa_precision,
-        get_local_device(),
+        device,
         dtype,
         128,
         block_size=tile_size,
@@ -178,6 +193,7 @@ class FastH3CheckpointSpec:
             raise ValueError(f"{self.name} requires --task-type {self.partition}")
         if getattr(od_config, "lora_path", None):
             raise ValueError(f"{self.name} is a full checkpoint; additional LoRA adapters are unsupported")
+        check_fasth3_vsa_strategy(od_config)
         attention = _resolve_dit_attention_spec(od_config)
         if _resolve_dit_attention_backend(od_config) != "FASTVIDEO_VSA":
             raise ValueError(f"{self.name} requires --diffusion-attention-backend FASTVIDEO_VSA")

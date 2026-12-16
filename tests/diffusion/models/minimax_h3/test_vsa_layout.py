@@ -676,3 +676,182 @@ def test_omni_sm120_missing_flashinfer_has_actionable_error(monkeypatch):
             provider="flashinfer",
             block_size=128,
         )
+
+
+@pytest.mark.parametrize("size, rate", [(64, 0.8), (128, 0.9)])
+@pytest.mark.parametrize("precision, backend", [(None, None), ("bf16", "cann"), ("fp16", "eagle")])
+def test_ascend_vsa_routes_checkpoint_geometry(monkeypatch, size, rate, precision, backend):
+    for name, option in (
+        ("VLLM_OMNI_FASTH3_ASCEND_PRECISION", precision),
+        ("VLLM_OMNI_FASTH3_ASCEND_BSA_BACKEND", backend),
+    ):
+        if option is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, option)
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "vsa")
+    module = types.ModuleType("mindiesd")
+    calls = {}
+
+    def attention(q, k, v, **kwargs):
+        calls.update(kwargs)
+        return q
+
+    monkeypatch.setattr(module, "vsa_attention", attention, raising=False)
+    monkeypatch.setitem(sys.modules, "mindiesd", module)
+    x = torch.ones(1, 67, 2, 8, dtype=torch.bfloat16)
+    metadata = _h3_metadata((3,), (4, 4, 4), gate=x)
+    metadata.extra.update(
+        vsa_h3_tile_size=size,
+        vsa_h3_sparsity=rate,
+        vsa_h3_ref_policy="p2_multi_region" if size == 128 else None,
+    )
+    assert _h3_impl().forward_npu(x, x, x, metadata) is x
+    assert calls["precision"] == (precision or "mix")
+    assert calls["bsa_backend"] == (backend or "cann")
+    assert calls["tile_shape"] == (4, 4, size // 16)
+    assert calls["sparsity"] == rate
+    torch.testing.assert_close(calls["gate_compress"], x)
+
+    metadata.extra.pop("vsa_h3_sparsity")
+    metadata.extra.pop("gate_compress")
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "bsa")
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", "0.85")
+    _h3_impl().forward_npu(x, x, x, metadata)
+    assert calls["mode"] == "bsa"
+    assert calls["sparsity"] == 0.85
+    assert calls["gate_compress"] is None
+
+    metadata.extra["gate_compress"] = x
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "vsa")
+    _h3_impl().forward_npu(x, x, x, metadata)
+    assert calls["mode"] == "vsa"
+    assert calls["sparsity"] == 0.85
+
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "dense")
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY")
+    _h3_impl().forward_npu(x, x, x, metadata)
+    assert calls["mode"] == "dense"
+    assert calls["sparsity"] is None
+    assert calls["gate_compress"] is None
+
+
+def test_ascend_without_experiment_uses_default_sdpa(monkeypatch):
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", raising=False)
+    monkeypatch.setitem(sys.modules, "mindiesd", types.ModuleType("mindiesd"))
+    impl = _h3_impl()
+    x = torch.ones(1, 67, 2, 8, dtype=torch.bfloat16)
+    metadata = _h3_metadata((3,), (4, 4, 4))
+    metadata.extra.update(vsa_h3_tile_size=128, vsa_h3_sparsity=0.9)
+    monkeypatch.setattr(impl.sdpa_fallback, "forward_npu", lambda q, k, v, meta: q)
+    assert impl.forward_npu(x, x, x, metadata) is x
+
+
+def test_ascend_token_refiner_uses_sdpa_without_video_layout(monkeypatch):
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "vsa")
+    impl = _h3_impl()
+    x = torch.ones(1, 7, 2, 8, dtype=torch.bfloat16)
+    metadata = AttentionMetadata(extra={"vsa_h3_tile_size": 64})
+    monkeypatch.setattr(impl.sdpa_fallback, "forward_npu", lambda q, k, v, meta: q)
+    assert impl.forward_npu(x, x, x, metadata) is x
+    metadata.extra["vsa_h3_sparsity"] = 0.8
+    with pytest.raises(ValueError, match="complete packed video layout"):
+        impl.forward_npu(x, x, x, metadata)
+
+
+def test_ascend_explicit_mode_rejects_invalid_mindie_output(monkeypatch):
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "dense")
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", raising=False)
+    module = types.ModuleType("mindiesd")
+    monkeypatch.setattr(module, "vsa_attention", lambda q, k, v, **kwargs: q[:, :1], raising=False)
+    monkeypatch.setitem(sys.modules, "mindiesd", module)
+    x = torch.ones(1, 67, 2, 8, dtype=torch.bfloat16)
+    metadata = _h3_metadata((3,), (4, 4, 4))
+    with pytest.raises(RuntimeError, match="BSND tensor matching the query"):
+        _h3_impl().forward_npu(x, x, x, metadata)
+
+
+def _fake_mindie(monkeypatch, captured):
+    def fake_vsa_attention(query, key, value, **kwargs):
+        captured.update(kwargs)
+        return query
+
+    module = types.ModuleType("mindiesd")
+    monkeypatch.setitem(sys.modules, "mindiesd", module)
+    monkeypatch.setattr(module, "vsa_attention", fake_vsa_attention, raising=False)
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "vsa")
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", raising=False)
+
+
+def test_a_configured_ratio_is_resolved_before_the_ascend_route_returns(monkeypatch):
+    """The configured ratio has to be resolved before the Ascend route returns.
+
+    The MindIE SD route returns from inside ``_forward_h3``, so a ratio applied
+    after that block would never reach ``vsa_attention``: the deployment would
+    ask for a budget and silently get the adapter's unbudgeted default. Nothing
+    else in this suite pins that order, because every other configured-ratio
+    test goes through ``forward_cuda``, which the Ascend block does not touch.
+
+    This pins only that the ratio arrives. The ``Fraction`` correction this
+    option is named for belongs to the in-tree block map, which the Ascend
+    route returns before reaching; MindIE SD selects its own tiles.
+    """
+    captured: dict[str, Any] = {}
+    _fake_mindie(monkeypatch, captured)
+    metadata = _h3_metadata((5,), (2, 4, 4))
+    metadata.extra["vsa_h3_tile_size"] = 64
+    query = torch.randn(1, 5 + 2 * 4 * 4, 2, 8, dtype=torch.bfloat16)
+
+    _h3_impl(sparsity=0.9).forward_npu(query, query, query, metadata)
+
+    assert captured["sparsity"] == 0.9
+
+
+def test_the_ascend_sparsity_override_still_wins_over_a_configured_ratio(monkeypatch):
+    captured: dict[str, Any] = {}
+    _fake_mindie(monkeypatch, captured)
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", "0.5")
+    metadata = _h3_metadata((5,), (2, 4, 4))
+    metadata.extra["vsa_h3_tile_size"] = 64
+    query = torch.randn(1, 5 + 2 * 4 * 4, 2, 8, dtype=torch.bfloat16)
+
+    _h3_impl(sparsity=0.9).forward_npu(query, query, query, metadata)
+
+    assert captured["sparsity"] == 0.5
+
+
+def test_a_checkpoint_pin_still_beats_a_configured_ratio_on_the_ascend_route(monkeypatch):
+    captured: dict[str, Any] = {}
+    _fake_mindie(monkeypatch, captured)
+    metadata = _h3_metadata((5,), (2, 4, 4))
+    metadata.extra.update(vsa_h3_tile_size=64, vsa_h3_sparsity=0.8)
+    query = torch.randn(1, 5 + 2 * 4 * 4, 2, 8, dtype=torch.bfloat16)
+
+    _h3_impl(sparsity=0.9).forward_npu(query, query, query, metadata)
+
+    assert captured["sparsity"] == 0.8
+
+
+def test_the_ascend_override_also_replaces_a_checkpoint_pinned_sparsity(monkeypatch):
+    """Records #11859's precedence, which this merge does not change.
+
+    The route's ``elif override_sparsity is not None`` does not look at where
+    ``sparsity`` came from, so the environment override replaces a trained
+    adapter's pinned budget as well as a deployment-configured one. The full
+    order is environment, then checkpoint, then deployment ratio. Setting the
+    override is a deliberate two-step opt-in -- ``resolve_fasth3_ascend_attention``
+    refuses it without ``VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT`` in vsa or bsa --
+    so this is deliberate on the route's part, but it was unpinned, and this
+    PR is what introduces the idea of precedence into the function.
+    """
+    captured: dict[str, Any] = {}
+    _fake_mindie(monkeypatch, captured)
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", "0.5")
+    metadata = _h3_metadata((5,), (2, 4, 4))
+    metadata.extra.update(vsa_h3_tile_size=64, vsa_h3_sparsity=0.8)
+    query = torch.randn(1, 5 + 2 * 4 * 4, 2, 8, dtype=torch.bfloat16)
+
+    _h3_impl(sparsity=0.9).forward_npu(query, query, query, metadata)
+
+    assert captured["sparsity"] == 0.5
