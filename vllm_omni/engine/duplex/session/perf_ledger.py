@@ -126,7 +126,7 @@ class SessionPerfLedger:
         self.dropped_turns = 0
         self._output_chunk: tuple[int, int] | None = None
         self._speaking_chunks: dict[tuple[int, int], int] = {}
-        self._interrupted_through_ns = 0
+        self._settled_through_ns = 0
         self.dropped_spans = 0
         # Insertion order is turn order; eviction takes the oldest final or cancelled turn.
         self._turns: dict[tuple[int, int], TurnPerfRecord] = {}
@@ -182,12 +182,10 @@ class SessionPerfLedger:
             if found is None:
                 continue
             turn, chunk = found
-            if (
-                self.stages
-                and int(stage_id) == self.stages[-1][0]
-                and chunk.submitted_ns > self._interrupted_through_ns
-            ):
+            if self.stages and int(stage_id) == self.stages[-1][0] and chunk.submitted_ns > self._settled_through_ns:
                 self._speaking_chunks.setdefault((int(epoch), int(seq)), chunk.submitted_ns)
+                if len(self._speaking_chunks) > self.max_turns:
+                    del self._speaking_chunks[next(iter(self._speaking_chunks))]
             if turn.final:
                 # Reported numbers must not move; count the span instead.
                 turn.late_spans += 1
@@ -233,6 +231,12 @@ class SessionPerfLedger:
         taken = [chunk for chunk, submitted_ns in self._speaking_chunks.items() if submitted_ns <= through_ns]
         return min((self._speaking_chunks.pop(chunk) for chunk in taken), default=None)
 
+    def _settle_chunks(self, through_ns: int | None) -> None:
+        """No chunk submitted up to ``through_ns`` opens a later response, even if its last-stage work comes later."""
+        if through_ns is not None:
+            self._settled_through_ns = through_ns
+            self._take_speaking_chunks(through_ns)
+
     def record_audio(self, *, response_id: str, duration_ms: float) -> None:
         """Add one emitted audio delta to the turn its response belongs to.
 
@@ -266,8 +270,10 @@ class SessionPerfLedger:
         Chunks the last stage worked on up to this output were its tail, not the next response's start,
         unless the output itself starts the next one. Outside an output, all the work so far was for it.
         """
-        if not next_started:
-            self._take_speaking_chunks(self._clock() if self._output_chunk is None else self._output_ns())
+        if self._output_chunk is None:
+            self._take_speaking_chunks(self._clock())
+        elif not next_started:
+            self._settle_chunks(self._output_ns())
         turn_key = self._response_turns.get(response_id)
         turn = self._turns.get(turn_key) if turn_key is not None else None
         if turn is not None:
@@ -282,19 +288,13 @@ class SessionPerfLedger:
     def interrupt(self) -> None:
         """The output now being handled confirms an interruption that keeps the epoch.
 
-        Appends reach the model in order, so every chunk up to this output's was for the interrupted reply,
-        including those whose last-stage work is still to come.
+        Appends reach the model in order, so every chunk up to this output's was for the interrupted reply.
         """
-        self._interrupt_through(self._output_ns())
-
-    def _interrupt_through(self, through_ns: int | None) -> None:
-        if through_ns is not None:
-            self._interrupted_through_ns = through_ns
-            self._take_speaking_chunks(through_ns)
+        self._settle_chunks(self._output_ns())
 
     def cancel_epoch(self, epoch: int) -> None:
         """Barge-in: every turn of the old epoch that is not final yet ends cancelled."""
-        self._interrupt_through(self._clock())
+        self._settle_chunks(self._clock())
         for turn in self._turns.values():
             if turn.epoch == epoch and not turn.final:
                 turn.cancelled = True

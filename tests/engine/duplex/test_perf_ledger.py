@@ -313,19 +313,26 @@ def test_first_audio_keeps_the_append_whose_chunk_spoke_first() -> None:
     assert session_stats_speak_open_ttfp_ms(turn, "resp-1") == 1300.0
 
 
-def test_the_silent_tail_of_a_reply_does_not_open_the_next_one() -> None:
-    """Chunk 2's last-stage work flushed no audio; chunk 4 is already vocoded when resp-1 ends on chunk 2's output."""
+@pytest.mark.parametrize("tail", ["before_the_end", "after_the_end"])
+def test_the_silent_tail_of_a_reply_does_not_open_the_next_one(tail) -> None:
+    """Chunk 2's last-stage work flushed no audio; chunk 4 is already vocoded when resp-1 ends on chunk 2's output.
+
+    A listen decision of an earlier stage can end resp-1 before the last stage has worked on chunk 2.
+    """
     ledger, clock = _ledger()
     for seq in (1, 2, 3, 4):
         _open(ledger, seq=seq, turn_id=0 if seq < 4 else 1, at=seq * 1000 * MS)
     ledger.bind_response(epoch=0, turn_id=0, response_id="resp-1")
     _vocode(ledger, 1, at=1200 * MS)
     _emit(ledger, clock, "resp-1", (0, 1), at=1300 * MS)
-    _vocode(ledger, 2, at=2200 * MS)
+    if tail == "before_the_end":
+        _vocode(ledger, 2, at=2200 * MS)
     _vocode(ledger, 4, at=4200 * MS)
     ledger.begin_output((0, 2))
     ledger.end_response("resp-1")
     ledger.begin_output(None)
+    if tail == "after_the_end":
+        _vocode(ledger, 2, at=4250 * MS)
     ledger.bind_response(epoch=0, turn_id=1, response_id="resp-2")
     _emit(ledger, clock, "resp-2", (0, 4), at=4300 * MS)
     assert session_stats_speak_open_ttfp_ms(_turn(ledger, turn_id=1), "resp-2") == 300.0
@@ -378,6 +385,15 @@ def test_a_resubmitted_chunk_keeps_its_place_in_the_order() -> None:
     assert retry[1] < 0
     assert session_stats_speak_open_ttfp_ms(_turn(ledger), "resp-1") == 1250.0
     assert session_stats_speak_open_ttfp_ms(_turn(ledger, turn_id=1), "resp-2") == 300.0
+
+
+def test_chunks_that_never_lead_to_audio_stay_bounded() -> None:
+    """A text-only deployment's last stage works on every listen unit and emits no audio."""
+    ledger, clock = _ledger(max_turns=2)
+    for seq in range(1, 6):
+        _open(ledger, seq=seq, at=seq * 1000 * MS)
+        _vocode(ledger, seq, at=seq * 1000 * MS + MS)
+    assert list(ledger._speaking_chunks) == [(0, 4), (0, 5)]
 
 
 def test_a_chunk_in_a_final_and_later_evicted_turn_still_times_the_next_reply() -> None:

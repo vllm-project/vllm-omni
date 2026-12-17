@@ -2139,9 +2139,10 @@ changing it. An audio piece's `submitted_ns` is when the server took up the
 first append whose chunk the last stage worked on since the previous piece,
 response end or interruption. For a response's first piece that is the append
 that made the model speak; its chunk can belong to an earlier turn, and the field
-is null when no such chunk was recorded. Chunks up to an interruption never count
-for a later response, even when their last-stage work arrives after it. A chunk's `done_ns` is the end of its last stage
-span: the wait for the next input is not engine time. Given the snapshot's
+is null when no such chunk was recorded. Chunks up to the output that ends a
+response or confirms an interruption never count for a later one, even when
+their last-stage work arrives after it. A chunk's `done_ns` is the end of its
+last stage span: the wait for the next input is not engine time. Given the snapshot's
 `stages`, the helper also withholds numbers for a turn that emitted audio but
 has no spans from some stage (`missing_stage_ids`). The server still answers
 while the session closes. Times are comparable only when every stage runs on the
