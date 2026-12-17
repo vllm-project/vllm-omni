@@ -27,6 +27,7 @@ from vllm_omni.entrypoints.openai.tts_adapters.qwen3_tts import Qwen3TTSAdapter
 from vllm_omni.model_executor.stage_input_processors import streaming_text_frontend as frontend_module
 from vllm_omni.model_executor.stage_input_processors.forced_aligner import ALIGNER_WORDS_KEY
 from vllm_omni.model_executor.stage_input_processors.streaming_text_commitment import CommitmentTextFrontend
+from vllm_omni.outputs import OmniRequestOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -50,6 +51,12 @@ def _fill_audio_format(audio_format: dict | None, sample_rate: int = 24000, chan
         audio_format.update(sample_rate=sample_rate, channels=channels)
 
 
+def _mock_speech_service(mocker: MockerFixture):
+    speech_service = mocker.MagicMock(spec=OmniOpenAIServingSpeech)
+    speech_service._length_truncated.return_value = None
+    return speech_service
+
+
 def _build_test_app(
     speech_service=None,
     *,
@@ -60,7 +67,7 @@ def _build_test_app(
 ):
     if speech_service is None:
         assert mocker is not None
-        speech_service = mocker.MagicMock(spec=OmniOpenAIServingSpeech)
+        speech_service = _mock_speech_service(mocker)
         speech_service._generate_audio_bytes = mocker.AsyncMock(return_value=(b"RIFF" + b"\x00" * 32, "audio/wav"))
         speech_service._prepare_speech_generation = mocker.AsyncMock(return_value=("req-1", object(), {}))
         speech_service.forced_aligner_enabled = False
@@ -77,6 +84,7 @@ def _build_test_app(
             collect=None,
             cumulative_audio=False,
             audio_format=None,
+            usage_acc=None,
         ):
             for chunk in (b"\x01\x02", b"\x03\x04\x05"):
                 _fill_audio_format(audio_format)
@@ -927,7 +935,7 @@ class TestStreamingSpeechWebSocket:
             await abort_released_generation.wait()
             raise RuntimeError("engine request aborted")
 
-        speech_service = mocker.MagicMock(spec=OmniOpenAIServingSpeech)
+        speech_service = _mock_speech_service(mocker)
         speech_service._generate_audio_bytes = mocker.AsyncMock(side_effect=abort_induced_failure)
         speech_service.forced_aligner_enabled = False
         handler = OmniStreamingSpeechHandler(speech_service=speech_service)
@@ -971,7 +979,7 @@ class TestStreamingSpeechWebSocket:
             raise RuntimeError("engine request aborted")
             yield b""  # Make this an async generator; no audio is produced.
 
-        speech_service = mocker.MagicMock(spec=OmniOpenAIServingSpeech)
+        speech_service = _mock_speech_service(mocker)
         speech_service._prepare_speech_generation = mocker.AsyncMock(return_value=("req-pcm", object(), {}))
         speech_service._generate_pcm_chunks = blocked_pcm
         speech_service.forced_aligner_enabled = False
@@ -1249,7 +1257,7 @@ class TestStreamingSpeechWebSocket:
         captured_timing = {}
         captured_tts_params = []
 
-        speech_service = mocker.MagicMock(spec=OmniOpenAIServingSpeech)
+        speech_service = _mock_speech_service(mocker)
         speech_service._generate_audio_bytes = mocker.AsyncMock(return_value=(b"", "audio/wav"))
         speech_service.engine_client = mocker.MagicMock()
         speech_service.engine_client.abort = mocker.AsyncMock()
@@ -1273,6 +1281,7 @@ class TestStreamingSpeechWebSocket:
             tts_params=None,
             target_sample_rate=None,
             audio_format=None,
+            usage_acc=None,
         ):
             assert request_start_s is not None
             assert request_arrival_ts is not None
@@ -1332,7 +1341,7 @@ class TestStreamingSpeechWebSocket:
 
     @staticmethod
     def _stream_service(mocker: MockerFixture, generate_pcm_chunks, *, forced_aligner: bool = False):
-        speech_service = mocker.MagicMock(spec=OmniOpenAIServingSpeech)
+        speech_service = _mock_speech_service(mocker)
         speech_service._generate_audio_bytes = mocker.AsyncMock(return_value=(b"", "audio/wav"))
         speech_service._prepare_speech_generation = mocker.AsyncMock(return_value=("req", object(), {}))
         speech_service._generate_pcm_chunks = generate_pcm_chunks
@@ -1496,7 +1505,7 @@ class TestStreamingSpeechWebSocket:
 
     def test_word_timestamps_emit_pipeline_json_frame(self, mocker: MockerFixture):
         captured_requests = []
-        speech_service = mocker.MagicMock(spec=OmniOpenAIServingSpeech)
+        speech_service = _mock_speech_service(mocker)
         speech_service._generate_audio_bytes = mocker.AsyncMock(return_value=(b"", "audio/wav"))
         speech_service.engine_client = mocker.MagicMock()
         speech_service.engine_client.abort = mocker.AsyncMock()
@@ -1526,6 +1535,7 @@ class TestStreamingSpeechWebSocket:
             collect=None,
             cumulative_audio=False,
             audio_format=None,
+            usage_acc=None,
         ):
             assert request_start_s is not None
             assert request_arrival_ts is not None
@@ -1606,7 +1616,7 @@ class TestStreamingSpeechWebSocket:
     def test_word_timestamps_emit_word_dicts(self, mocker: MockerFixture):
         # The streaming layer forwards the aligner's (already monotonic,
         # non-overlapping) words as JSON dicts in the trailing frame.
-        speech_service = mocker.MagicMock(spec=OmniOpenAIServingSpeech)
+        speech_service = _mock_speech_service(mocker)
         speech_service._generate_audio_bytes = mocker.AsyncMock(return_value=(b"", "audio/wav"))
         speech_service.engine_client = mocker.MagicMock()
         speech_service.engine_client.abort = mocker.AsyncMock()
@@ -1625,6 +1635,7 @@ class TestStreamingSpeechWebSocket:
             collect=None,
             cumulative_audio=False,
             audio_format=None,
+            usage_acc=None,
         ):
             chunk = b"\x01" * 1000
             _fill_audio_format(audio_format, sample_rate=1000)
@@ -1769,7 +1780,7 @@ class TestStreamingSpeechWebSocket:
                 assert error == {"type": "error", "message": "Timeout waiting for session.config"}
 
     def test_generation_error_marks_audio_done(self, mocker: MockerFixture):
-        speech_service = mocker.MagicMock(spec=OmniOpenAIServingSpeech)
+        speech_service = _mock_speech_service(mocker)
         speech_service._generate_audio_bytes = mocker.AsyncMock(side_effect=RuntimeError("boom"))
         speech_service._prepare_speech_generation = mocker.AsyncMock(return_value=("req-err", object(), {}))
         speech_service._generate_pcm_chunks = mocker.AsyncMock()
@@ -1800,7 +1811,7 @@ class TestStreamingSpeechWebSocket:
                 assert ws.receive_json() == {"type": "session.done", "utterance_index": 0, "total_sentences": 1}
 
     def test_streaming_generation_error_marks_audio_done(self, mocker: MockerFixture):
-        speech_service = mocker.MagicMock(spec=OmniOpenAIServingSpeech)
+        speech_service = _mock_speech_service(mocker)
         speech_service._generate_audio_bytes = mocker.AsyncMock(return_value=(b"", "audio/wav"))
         speech_service._prepare_speech_generation = mocker.AsyncMock(return_value=("req-stream-err", object(), {}))
         speech_service.engine_client = mocker.MagicMock()
@@ -1817,6 +1828,7 @@ class TestStreamingSpeechWebSocket:
             tts_params=None,
             target_sample_rate=None,
             audio_format=None,
+            usage_acc=None,
         ):
             _fill_audio_format(audio_format)
             yield b"\x01\x02"
@@ -1907,7 +1919,7 @@ class TestStreamingSpeechWebSocket:
                 }
 
     def test_disconnect_aborts_streaming_request(self, mocker: MockerFixture):
-        speech_service = mocker.MagicMock(spec=OmniOpenAIServingSpeech)
+        speech_service = _mock_speech_service(mocker)
         speech_service._generate_audio_bytes = mocker.AsyncMock(return_value=(b"", "audio/wav"))
         speech_service._prepare_speech_generation = mocker.AsyncMock(return_value=("req-abort", object(), {}))
         speech_service.engine_client = mocker.MagicMock()
@@ -1924,6 +1936,7 @@ class TestStreamingSpeechWebSocket:
             tts_params=None,
             target_sample_rate=None,
             audio_format=None,
+            usage_acc=None,
         ):
             _fill_audio_format(audio_format)
             yield b"\x01\x02"
@@ -2422,3 +2435,116 @@ class TestGeneratePcmChunksContract:
         assert asyncio.iscoroutinefunction(OmniOpenAIServingSpeech._generate_pcm_chunks) or callable(
             OmniOpenAIServingSpeech._generate_pcm_chunks
         )
+
+
+class TestAudioDoneTruncation:
+    @staticmethod
+    def _stage0_finished(usage_acc, finish_reason: str) -> None:
+        usage_acc.observe(OmniRequestOutput(metrics={"stage_metrics": {"0": {"finish_reason": finish_reason}}}))
+
+    @staticmethod
+    def _service(mocker: MockerFixture, generate_pcm_chunks=None, *, reports: bool = True, forced_aligner=False):
+        speech_service = TestStreamingSpeechWebSocket._stream_service(
+            mocker, generate_pcm_chunks, forced_aligner=forced_aligner
+        )
+        adapter = mocker.MagicMock(spec=TTSModelAdapter)
+        adapter.reports_length_truncation = reports
+        speech_service._get_tts_adapter.return_value = adapter
+        speech_service._length_truncated = OmniOpenAIServingSpeech._length_truncated.__get__(speech_service)
+        return speech_service
+
+    @staticmethod
+    def _audio_done(ws) -> dict:
+        while True:
+            message = ws.receive()
+            if message.get("text") is None:
+                continue
+            event = json.loads(message["text"])
+            assert event["type"] != "session.done", "session ended without audio.done"
+            if event["type"] == "audio.done":
+                return event
+
+    @pytest.mark.parametrize("truncated", [True, False])
+    def test_non_streaming_reports_collected_truncation(self, mocker: MockerFixture, truncated):
+        audio = b"RIFF" + b"\x00" * 32
+
+        async def generate_audio_bytes(_request, *, collect=None, **_kwargs):
+            if collect is not None:
+                collect["audio_truncated"] = truncated
+            return audio, "audio/wav"
+
+        speech_service = self._service(mocker)
+        speech_service._generate_audio_bytes = mocker.AsyncMock(side_effect=generate_audio_bytes)
+        app, _ = _build_test_app(speech_service)
+
+        with TestClient(app) as client, client.websocket_connect("/v1/audio/speech/stream") as ws:
+            ws.send_json({"type": "session.config", "voice": "Vivian"})
+            ws.send_json({"type": "input.text", "text": "Hello world. "})
+            ws.send_json({"type": "input.done"})
+            assert self._audio_done(ws) == {
+                "type": "audio.done",
+                "utterance_index": 0,
+                "sentence_index": 0,
+                "total_bytes": len(audio),
+                "error": False,
+                "truncated": truncated,
+            }
+
+    @pytest.mark.parametrize("word_timestamps", [False, True])
+    @pytest.mark.parametrize(("finish_reason", "truncated"), [("length", True), ("stop", False)])
+    def test_streaming_reports_stage0_finish_reason(
+        self, mocker: MockerFixture, word_timestamps, finish_reason, truncated
+    ):
+        async def generate_pcm_chunks(
+            _generator, _request_id, *, include_sample_rate=False, audio_format=None, usage_acc=None, **_kwargs
+        ):
+            _fill_audio_format(audio_format)
+            yield (b"\x01\x02", 24000) if include_sample_rate else b"\x01\x02"
+            if usage_acc is not None:
+                self._stage0_finished(usage_acc, finish_reason)
+
+        speech_service = self._service(mocker, generate_pcm_chunks, forced_aligner=word_timestamps)
+        app, _ = _build_test_app(speech_service)
+
+        with TestClient(app) as client, client.websocket_connect("/v1/audio/speech/stream") as ws:
+            TestStreamingSpeechWebSocket._send_pcm_session(ws, word_timestamps=word_timestamps)
+            assert self._audio_done(ws) == {
+                "type": "audio.done",
+                "utterance_index": 0,
+                "sentence_index": 0,
+                "total_bytes": 2,
+                "error": False,
+                "truncated": truncated,
+            }
+
+    @pytest.mark.parametrize(("reports", "finish_reason"), [(False, "length"), (True, None)])
+    def test_streaming_omits_truncation_when_unknown(self, mocker: MockerFixture, reports, finish_reason):
+        async def generate_pcm_chunks(_generator, _request_id, *, audio_format=None, usage_acc=None, **_kwargs):
+            _fill_audio_format(audio_format)
+            yield b"\x01\x02"
+            if usage_acc is not None and finish_reason is not None:
+                self._stage0_finished(usage_acc, finish_reason)
+
+        app, _ = _build_test_app(self._service(mocker, generate_pcm_chunks, reports=reports))
+
+        with TestClient(app) as client, client.websocket_connect("/v1/audio/speech/stream") as ws:
+            TestStreamingSpeechWebSocket._send_pcm_session(ws)
+            done = self._audio_done(ws)
+            assert done["error"] is False
+            assert "truncated" not in done
+
+    def test_failed_generation_omits_truncation(self, mocker: MockerFixture):
+        async def generate_pcm_chunks(_generator, _request_id, *, audio_format=None, usage_acc=None, **_kwargs):
+            _fill_audio_format(audio_format)
+            yield b"\x01\x02"
+            if usage_acc is not None:
+                self._stage0_finished(usage_acc, "length")
+            raise RuntimeError("stream boom")
+
+        app, _ = _build_test_app(self._service(mocker, generate_pcm_chunks))
+
+        with TestClient(app) as client, client.websocket_connect("/v1/audio/speech/stream") as ws:
+            TestStreamingSpeechWebSocket._send_pcm_session(ws)
+            done = self._audio_done(ws)
+            assert done["error"] is True
+            assert "truncated" not in done

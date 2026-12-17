@@ -188,6 +188,7 @@ class _IncrementalUtterance:
     request_id: str | None = None
     start_sent: bool = False
     total_bytes: int = 0
+    truncated: bool | None = None
 
 
 class OmniStreamingSpeechHandler:
@@ -622,7 +623,7 @@ class OmniStreamingSpeechHandler:
 
     async def _incremental_audio_worker(
         self, websocket: WebSocket, state: _IncrementalUtterance, generator, tts_params
-    ) -> str | None:
+    ) -> SpeechOutputTokenCounter:
         assert state.request_id is not None
         audio_format: dict[str, int] = {}
         usage_acc = SpeechOutputTokenCounter()
@@ -641,7 +642,7 @@ class OmniStreamingSpeechHandler:
                     await self._send_incremental_start(websocket, state, audio_format)
                     await websocket.send_bytes(chunk)
                     state.total_bytes += len(chunk)
-        return usage_acc.stage0_finish_reason
+        return usage_acc
 
     async def _run_incremental_utterance(
         self,
@@ -686,14 +687,15 @@ class OmniStreamingSpeechHandler:
                     await task
                 if consumer in done and not producer.done():
                     message = "Incremental generation ended before closing its text input"
-                    finish_reason = consumer.result()
+                    finish_reason = consumer.result().stage0_finish_reason
                     if finish_reason is not None:
                         message += f" (finish_reason={finish_reason})"
                     raise RuntimeError(message)
                 await producer
-                await consumer
+                usage_acc = await consumer
                 if not state.total_bytes:
                     raise RuntimeError("Incremental generation produced no audio")
+                state.truncated = self._speech_service._length_truncated(usage_acc)
             finally:
                 for task in (producer, consumer):
                     if not task.done():
@@ -746,15 +748,17 @@ class OmniStreamingSpeechHandler:
                 partial_audio=state.total_bytes > 0,
             )
         if state.request_id is not None:
-            await websocket.send_json(
-                {
-                    "type": "audio.done",
-                    "utterance_index": state.index,
-                    "sentence_index": 0,
-                    "total_bytes": state.total_bytes,
-                    "error": state.failure.done(),
-                }
-            )
+            failed = state.failure.done()
+            done_payload: dict[str, object] = {
+                "type": "audio.done",
+                "utterance_index": state.index,
+                "sentence_index": 0,
+                "total_bytes": state.total_bytes,
+                "error": failed,
+            }
+            if state.truncated is not None and not failed:
+                done_payload["truncated"] = state.truncated
+            await websocket.send_json(done_payload)
         await asyncio.shield(state.closed)
         await websocket.send_json(
             {"type": "session.done", "utterance_index": state.index, "total_sentences": int(state.start_sent)}
@@ -1258,6 +1262,7 @@ class OmniStreamingSpeechHandler:
         total_bytes = 0
         generation_failed = False
         generation_cancelled = False
+        truncated: bool | None = None
         request_id = f"speech-stream-{random_uuid()}"
         if active_request_ids is not None:
             active_request_ids.add(request_id)
@@ -1273,6 +1278,7 @@ class OmniStreamingSpeechHandler:
                         active_request_ids.discard(request_id)
                         active_request_ids.add(prepared_request_id)
                     request_id = prepared_request_id
+                usage_acc = SpeechOutputTokenCounter()
                 if config.word_timestamps:
                     total_bytes = await self._stream_audio_with_alignments(
                         websocket=websocket,
@@ -1288,6 +1294,7 @@ class OmniStreamingSpeechHandler:
                         target_sample_rate=config.sample_rate,
                         audio_format=audio_format,
                         send_start=send_start,
+                        usage_acc=usage_acc,
                     )
                 else:
                     wav_header_pending = response_format == "wav"
@@ -1300,6 +1307,7 @@ class OmniStreamingSpeechHandler:
                             tts_params=tts_params,
                             target_sample_rate=config.sample_rate,
                             audio_format=audio_format,
+                            usage_acc=usage_acc,
                         )
                     ) as stream:
                         async for chunk in stream:
@@ -1323,17 +1331,21 @@ class OmniStreamingSpeechHandler:
                                 wav_header_pending = False
                             total_bytes += len(chunk)
                             await websocket.send_bytes(chunk)
+                truncated = self._speech_service._length_truncated(usage_acc)
             else:
+                collect: dict = {}
                 audio_bytes, _ = await self._speech_service._generate_audio_bytes(
                     request,
                     request_id=request_id,
                     request_arrival_ts=request_arrival_ts,
+                    collect=collect,
                 )
                 # This call leaves base64_encode=False, so the serving helper
                 # returns bytes rather than its optional base64 string form.
                 audio_bytes = cast(bytes, audio_bytes)
                 total_bytes = len(audio_bytes)
                 await websocket.send_bytes(audio_bytes)
+                truncated = collect.get("audio_truncated")
         except WebSocketDisconnect:
             if request_id is not None:
                 await self._abort_request_once(
@@ -1373,15 +1385,16 @@ class OmniStreamingSpeechHandler:
                     if not start_sent:
                         # Keep audio.start/audio.done paired when no audio was produced.
                         await send_start()
-                    await websocket.send_json(
-                        {
-                            "type": "audio.done",
-                            "utterance_index": utterance_index,
-                            "sentence_index": sentence_index,
-                            "total_bytes": total_bytes,
-                            "error": generation_failed,
-                        }
-                    )
+                    done_payload: dict[str, object] = {
+                        "type": "audio.done",
+                        "utterance_index": utterance_index,
+                        "sentence_index": sentence_index,
+                        "total_bytes": total_bytes,
+                        "error": generation_failed,
+                    }
+                    if truncated is not None:
+                        done_payload["truncated"] = truncated
+                    await websocket.send_json(done_payload)
             except Exception:
                 logger.debug("Failed to send audio.done for sentence %d", sentence_index, exc_info=True)
         return not generation_failed and not generation_cancelled
@@ -1402,6 +1415,7 @@ class OmniStreamingSpeechHandler:
         target_sample_rate: int | None = None,
         audio_format: dict[str, int] | None = None,
         send_start: Callable[[], Awaitable[None]] | None = None,
+        usage_acc: SpeechOutputTokenCounter | None = None,
     ) -> int:
         """Stream PCM as JSON ``audio.chunk`` frames, aligned per sentence.
 
@@ -1462,6 +1476,7 @@ class OmniStreamingSpeechHandler:
                 target_sample_rate=target_sample_rate,
                 cumulative_audio=True,
                 audio_format=audio_format,
+                usage_acc=usage_acc,
             )
         ) as stream:
             async for chunk, chunk_sample_rate in stream:

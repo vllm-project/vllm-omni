@@ -276,6 +276,7 @@ def test_native_ws_streams_before_eof_and_reuses_connection(native_app, text_tok
         events, _ = _finish_utterance(ws)
         assert [event["type"] for event in events] == ["audio.done", "session.done"]
         assert not events[0]["error"]
+        assert events[0]["truncated"] is (finish_reason == "length")
         assert events[1] == {"type": "session.done", "utterance_index": 0, "total_sentences": 1}
         assert len(engine.submissions) == 1
         submitted = engine.submissions[0]
@@ -421,6 +422,7 @@ def test_native_generation_ending_before_eof_reports_error_and_rejects_more_text
         assert error["partial_audio"] and error["action"] == "discard"
         done = ws.receive_json()
         assert done["type"] == "audio.done" and done["error"]
+        assert "truncated" not in done
         ws.send_json({"type": "input.text", "text": "more text"})
         assert "failed" in ws.receive_json()["message"]
         ws.send_json({"type": "input.done"})
@@ -651,6 +653,42 @@ async def test_native_failed_input_skips_generation(native_app, mocker, input_cl
             {"type": "session.done", "utterance_index": 0, "total_sentences": 0},
         ]
         assert not native_app.engine.submissions
+    finally:
+        await native_app.handler._cleanup_incremental_utterance(state)
+
+
+@pytest.mark.asyncio
+async def test_native_failure_recorded_as_generation_ends_omits_truncation(native_app, mocker):
+    async def finish_truncated_while_input_fails(_websocket, state, *_args):
+        state.request_id = "speech-native-cut"
+        state.start_sent = True
+        state.total_bytes = 4
+        state.truncated = True
+        native_app.handler._record_incremental_failure(state, ValueError("input rejected"))
+
+    mocker.patch.object(
+        native_app.handler, "_run_incremental_utterance", side_effect=finish_truncated_while_input_fails
+    )
+    events: list[dict] = []
+    raw_websocket = mocker.Mock(spec=WebSocket)
+    raw_websocket.send_json = mocker.AsyncMock(side_effect=events.append)
+    websocket = stream_module._SerializedWebSocket(raw_websocket)
+    config = StreamingSpeechSessionConfig(**_NATIVE_CONFIG)
+    state = stream_module._IncrementalUtterance(
+        index=0, config=config, frontend=native_app.handler._create_commitment_frontend(config)
+    )
+    state.closed.set_result(None)
+    state.worker = asyncio.create_task(native_app.handler._incremental_worker(websocket, state, "Hello ", True))
+    try:
+        await asyncio.wait_for(state.worker, timeout=3)
+        done = next(event for event in events if event["type"] == "audio.done")
+        assert done == {
+            "type": "audio.done",
+            "utterance_index": 0,
+            "sentence_index": 0,
+            "total_bytes": 4,
+            "error": True,
+        }
     finally:
         await native_app.handler._cleanup_incremental_utterance(state)
 

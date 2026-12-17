@@ -2005,9 +2005,6 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             audio_chunk_arrivals_s.append(max(arrival_s, 0.0))
             audio_chunk_bytes.append(len(audio_bytes))
 
-        # SSE supplies an accumulator for usage output. Raw-audio and WebSocket
-        # streams retain terminal metrics only when their model adapter needs
-        # generation validation.
         adapter = self._get_tts_adapter()
         if tts_params is not None and usage_acc is None and adapter is not None and adapter.validates_generation:
             usage_acc = SpeechOutputTokenCounter()
