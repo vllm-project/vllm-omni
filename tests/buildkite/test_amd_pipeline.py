@@ -4509,6 +4509,25 @@ WAN22_2GPU_NODES = (
 )
 
 
+def test_wan22_ti2v_collects_the_single_gpu_cuda_workload_on_rocm() -> None:
+    step = _find_step("Diffusion X2V · Perf · Wan2.2 TI2V-5B · 1-GPU", AMD_NIGHTLY_PIPELINE)
+    assert (step["agent_pool"], step["grade"]) == ("mi300_1", "NonBlocking")
+    _assert_build_scoped_aiter_mha_cache(step, "run-rocm-diffusion-nightly.sh", publishes=False)
+    args = split(step["commands"][-1])
+    assert args[2:4] == ["1", "1"]
+    assert args[args.index("-m") + 1] == "full_model and diffusion and rocm and MI325 and cards_1"
+    config = Path(args[args.index("--test-config-file") + 1])
+    (case,) = [
+        c for c in json.loads(config.read_text(encoding="utf-8")) if c["test_name"] == "test_wan22_ti2v_single_device"
+    ]
+    hardware = case["mark"][0]["hardware_marks"]
+    assert hardware["res"]["cuda"] == "H100"
+    assert hardware["res"]["rocm"] == "MI325" and hardware["num_cards"] == 1
+    (params,) = [p for p in case["benchmark_params"] if p.get("enabled", True)]
+    body = params["extra_body"]
+    assert (body["width"], body["height"], body["num_frames"], body["num_inference_steps"]) == (1280, 704, 121, 50)
+
+
 def test_wan22_accuracy_has_one_blocking_comparison_job() -> None:
     two = _find_step("Wan2.2 I2V Accuracy 2 GPU", AMD_NIGHTLY_PIPELINE)
     group = _find_group(":full_moon: Wan2.2 Accuracy MI300 Nightly", AMD_NIGHTLY_PIPELINE)
