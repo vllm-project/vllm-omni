@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections import OrderedDict
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -32,7 +33,9 @@ _default_tts_model_paths: dict[str, str | None] = {
 }
 _qwen3_tts_prompt_len_cache: dict[str, tuple[Any, Mapping[str, int] | None, Mapping[str, object] | None]] = {}
 _tokenizer_cache: dict[tuple[str, bool], Any] = {}
-_ref_audio_registry: dict[str, tuple[torch.Tensor, int, str]] = {}
+_ref_audio_registry: OrderedDict[str, tuple[torch.Tensor, int, str]] = OrderedDict()
+_ref_audio_owners: dict[str, set[str]] = {}
+_MAX_UNOWNED_REF_AUDIO = 32
 
 _FISH_CONTROL_TOKEN_RE = re.compile(r"<\|[^>]+\|>")
 _FISH_ALLOWED_TAG_RE = re.compile(r"<\|(?:speaker:\d+|phoneme_(?:start|end))\|>")
@@ -44,15 +47,54 @@ def set_default_tts_model_path(backend: str, model_path: str | None) -> None:
     _default_tts_model_paths[str(backend)] = clean
 
 
-def register_ref_audio(voice_name: str, wav: np.ndarray | torch.Tensor, sr: int, ref_text: str) -> None:
-    """Register a decoded reference voice clip for S2-Pro consistent speaker cloning."""
+def release_session_ref_audio(session_id: str, *, keep_voice_name: str | None = None) -> None:
+    """Release reference-voice entries owned by ``session_id`` and evict any with no live owners."""
+    if not session_id:
+        return
+    to_remove: list[str] = []
+    for voice_name, owners in list(_ref_audio_owners.items()):
+        if voice_name == keep_voice_name or session_id not in owners:
+            continue
+        owners.discard(session_id)
+        if not owners:
+            to_remove.append(voice_name)
+    for voice_name in to_remove:
+        _ref_audio_owners.pop(voice_name, None)
+        _ref_audio_registry.pop(voice_name, None)
+
+
+def register_ref_audio(
+    voice_name: str,
+    wav: np.ndarray | torch.Tensor,
+    sr: int,
+    ref_text: str,
+    *,
+    session_id: str | None = None,
+) -> None:
+    """Register a decoded reference voice clip for S2-Pro speaker cloning.
+
+    When ``session_id`` is provided, retention is tied to live session ownership
+    and released via :func:`release_session_ref_audio`. Unowned entries are
+    bounded by an LRU cap so long-lived servers never leak reference clips.
+    """
     wav_t = (
         wav.detach().to(dtype=torch.float32).reshape(-1).cpu()
         if isinstance(wav, torch.Tensor)
         else torch.from_numpy(np.asarray(wav, dtype=np.float32).reshape(-1))
     )
-    if wav_t.numel() > 0 and int(sr) > 0 and ref_text.strip():
-        _ref_audio_registry[str(voice_name)] = (wav_t, int(sr), ref_text.strip())
+    key = str(voice_name)
+    if wav_t.numel() <= 0 or int(sr) <= 0 or not ref_text.strip():
+        return
+    if session_id:
+        release_session_ref_audio(session_id, keep_voice_name=key)
+        _ref_audio_owners.setdefault(key, set()).add(session_id)
+    _ref_audio_registry[key] = (wav_t, int(sr), ref_text.strip())
+    _ref_audio_registry.move_to_end(key)
+    if not session_id:
+        unowned = [k for k in _ref_audio_registry if not _ref_audio_owners.get(k)]
+        while len(unowned) > _MAX_UNOWNED_REF_AUDIO:
+            evict_key = unowned.pop(0)
+            _ref_audio_registry.pop(evict_key, None)
 
 
 def set_default_qwen3_tts_model_path(model_path: str | None) -> None:
