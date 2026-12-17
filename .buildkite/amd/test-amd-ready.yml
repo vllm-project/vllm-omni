@@ -99,8 +99,7 @@ steps:
           --deselect='tests/diffusion/distributed/test_wan_vae_fastpath_install.py::test_omni_wan_vae_decode_override_is_bitwise_exact[dtype0]'
           --deselect='tests/diffusion/distributed/test_wan_vae_fastpath_install.py::test_omni_wan_vae_decode_override_is_bitwise_exact[dtype1]'
           --deselect='tests/diffusion/distributed/test_wan_decoder_fast_path.py::test_sharded_fast_path_on_every_rank[True-exact]'
-          --deselect='tests/diffusion/models/lingbot_world/test_pipeline_lingbot_world.py::test_condition_continues_real_causal_vae_beyond_initial_horizon[realtime]'
-          --deselect='tests/diffusion/models/lingbot_world/test_pipeline_lingbot_world.py::test_condition_continues_real_causal_vae_beyond_initial_horizon[stepwise]'
+          --deselect='tests/diffusion/models/lingbot_world/test_pipeline_lingbot_world.py::test_condition_continues_real_causal_vae_beyond_initial_horizon'
           --deselect='tests/diffusion/models/lingbot_world/test_pipeline_lingbot_world.py::test_condition_encoder_stops_at_its_fixed_point_and_restarts_with_the_session'
 
     # Hash sharding put these six CPU cases on shard 2/5. Main builds 13600 and
@@ -130,8 +129,7 @@ steps:
           'tests/diffusion/distributed/test_wan_vae_fastpath_install.py::test_omni_wan_vae_decode_override_is_bitwise_exact[dtype0]'
           'tests/diffusion/distributed/test_wan_vae_fastpath_install.py::test_omni_wan_vae_decode_override_is_bitwise_exact[dtype1]'
           'tests/diffusion/distributed/test_wan_decoder_fast_path.py::test_sharded_fast_path_on_every_rank[True-exact]'
-          'tests/diffusion/models/lingbot_world/test_pipeline_lingbot_world.py::test_condition_continues_real_causal_vae_beyond_initial_horizon[realtime]'
-          'tests/diffusion/models/lingbot_world/test_pipeline_lingbot_world.py::test_condition_continues_real_causal_vae_beyond_initial_horizon[stepwise]'
+          'tests/diffusion/models/lingbot_world/test_pipeline_lingbot_world.py::test_condition_continues_real_causal_vae_beyond_initial_horizon'
           'tests/diffusion/models/lingbot_world/test_pipeline_lingbot_world.py::test_condition_encoder_stops_at_its_fixed_point_and_restarts_with_the_session'
           -m 'core_model and cpu and not (cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)'
 
@@ -605,7 +603,7 @@ steps:
       commands:
         - eval "$$(python .buildkite/amd/scripts/aiter_mha_cache.py prepare)"
         - >-
-          bash .buildkite/amd/scripts/assert-pytest-collection.sh 61
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 62
           tests/diffusion/models/flux3/test_flux3_transformer.py
           tests/diffusion/models/vidu_s3/test_cuda_kernels.py
           -m 'core_model and rocm and MI325 and cards_1 and not nvidia_only'
@@ -933,7 +931,7 @@ steps:
     # Keep the initial ROCm burn-in scoped to tests/model_executor/.
     - |
       if [[ "$${BUILDKITE_PARALLEL_JOB:-0}" == "0" ]]; then
-        bash .buildkite/amd/scripts/assert-pytest-collection.sh 1556 \
+        bash .buildkite/amd/scripts/assert-pytest-collection.sh 1558 \
           tests/model_executor/ \
           -m 'core_model and rocm and MI325 and not nvidia_only and not (cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)' \
           --run-level "core_model"
@@ -1116,7 +1114,7 @@ steps:
   commands:
     - >-
       bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-      2 7 30m rocm-diffusion-distributed-2gpu
+      2 11 30m rocm-diffusion-distributed-2gpu
       tests/diffusion/ar_diffusion/test_noisy_kv_transport_cuda.py
       tests/diffusion/attention/test_attention_sp.py::test_packed_allgather_matches_unsplit_flash_varlen
       tests/diffusion/distributed/test_boogu_image_sp.py
