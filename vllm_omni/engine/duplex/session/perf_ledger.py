@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from vllm_omni.core.sched.duplex_stage_work import PERF_CHUNK_KEY
@@ -37,6 +38,8 @@ TURN_OPEN = "open"
 TURN_DONE = "done"
 TURN_CANCELLED = "cancelled"
 TURN_LISTEN = "listen"
+
+_output_chunk: ContextVar[tuple[int, int] | None] = ContextVar("duplex_perf_output_chunk", default=None)
 
 
 @dataclass
@@ -124,7 +127,6 @@ class SessionPerfLedger:
         self.max_turns = max(1, int(max_turns))
         self.max_spans_per_chunk = max(1, int(max_spans_per_chunk))
         self.dropped_turns = 0
-        self._output_chunk: tuple[int, int] | None = None
         self._speaking_chunks: dict[tuple[int, int], int] = {}
         self._settled_through_ns = 0
         self.dropped_spans = 0
@@ -211,15 +213,19 @@ class SessionPerfLedger:
                 chunk.handled_ns = now
 
     def begin_output(self, chunk: tuple[int, int] | None) -> None:
-        """Name the chunk whose step produced the stage output now being handled, or None after it."""
-        self._output_chunk = chunk
+        """Name the chunk whose step produced the stage output now being handled, or None after it.
+
+        The name is context-local: a task spawned while handling an output keeps that output's chunk.
+        """
+        _output_chunk.set(chunk)
 
     def _output_ns(self) -> int | None:
         """When the chunk of the output now being handled was submitted, or None if it is unknown."""
-        if self._output_chunk is None:
+        output_chunk = _output_chunk.get()
+        if output_chunk is None:
             return None
-        found = self._chunk(*self._output_chunk)
-        return self._speaking_chunks.get(self._output_chunk) if found is None else found[1].submitted_ns
+        found = self._chunk(*output_chunk)
+        return self._speaking_chunks.get(output_chunk) if found is None else found[1].submitted_ns
 
     def _take_speaking_chunks(self, through_ns: int | None) -> int | None:
         """Forget the chunks submitted up to ``through_ns`` that the last stage worked on; return the first one's time.
@@ -270,7 +276,7 @@ class SessionPerfLedger:
         Chunks the last stage worked on up to this output were its tail, not the next response's start,
         unless the output itself starts the next one. Outside an output, all the work so far was for it.
         """
-        if self._output_chunk is None:
+        if _output_chunk.get() is None:
             self._take_speaking_chunks(self._clock())
         elif not next_started:
             self._settle_chunks(self._output_ns())

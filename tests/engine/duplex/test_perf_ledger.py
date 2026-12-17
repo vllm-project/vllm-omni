@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """The per-session ledger behind ``session.stats`` (RFC #8325)."""
 
+import asyncio
+
 import pytest
 
 from vllm_omni.benchmarks.duplex_session_metrics import (
@@ -385,6 +387,46 @@ def test_a_resubmitted_chunk_keeps_its_place_in_the_order() -> None:
     assert retry[1] < 0
     assert session_stats_speak_open_ttfp_ms(_turn(ledger), "resp-1") == 1250.0
     assert session_stats_speak_open_ttfp_ms(_turn(ledger, turn_id=1), "resp-2") == 300.0
+
+
+def test_a_reply_that_ends_the_previous_one_counts_every_chunk_since_its_last_piece() -> None:
+    """Chunk 3's output ends resp-1 and starts resp-2; nothing tells which of them chunk 2's silent work was for."""
+    ledger, clock = _ledger()
+    for seq in (1, 2, 3):
+        _open(ledger, seq=seq, at=seq * 1000 * MS)
+    ledger.bind_response(epoch=0, turn_id=0, response_id="resp-1")
+    _vocode(ledger, 1, at=1200 * MS)
+    _emit(ledger, clock, "resp-1", (0, 1), at=1300 * MS)
+    _vocode(ledger, 2, at=2200 * MS)
+    _vocode(ledger, 3, at=3200 * MS)
+    ledger.begin_output((0, 3))
+    ledger.end_response("resp-1", next_started=True)
+    ledger.bind_response(epoch=0, turn_id=1, response_id="resp-2")
+    _emit(ledger, clock, "resp-2", (0, 3), at=3300 * MS)
+    assert session_stats_speak_open_ttfp_ms(_turn(ledger, turn_id=1), "resp-2") == 1300.0
+
+
+@pytest.mark.asyncio
+async def test_a_response_ended_by_a_spawned_task_is_settled_at_the_output_that_spawned_it() -> None:
+    """Chunk 1's output spawns the task that ends resp-1; it runs while chunk 3's output is being handled."""
+    ledger, clock = _ledger()
+    for seq in (1, 2, 3):
+        _open(ledger, seq=seq, at=seq * 1000 * MS)
+    ledger.bind_response(epoch=0, turn_id=0, response_id="resp-1")
+    _vocode(ledger, 1, at=1200 * MS)
+
+    async def finish() -> None:
+        ledger.end_response("resp-1")
+
+    ledger.begin_output((0, 1))
+    task = asyncio.create_task(finish())
+    ledger.begin_output((0, 3))
+    _vocode(ledger, 2, at=2200 * MS)
+    _vocode(ledger, 3, at=3200 * MS)
+    await task
+    ledger.bind_response(epoch=0, turn_id=1, response_id="resp-2")
+    _emit(ledger, clock, "resp-2", (0, 3), at=3300 * MS)
+    assert session_stats_speak_open_ttfp_ms(_turn(ledger, turn_id=1), "resp-2") == 1300.0
 
 
 def test_chunks_that_never_lead_to_audio_stay_bounded() -> None:

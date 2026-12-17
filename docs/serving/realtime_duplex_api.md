@@ -2141,7 +2141,8 @@ response end or interruption. For a response's first piece that is the append
 that made the model speak; its chunk can belong to an earlier turn, and the field
 is null when no such chunk was recorded. Chunks up to the output that ends a
 response or confirms an interruption never count for a later one, even when
-their last-stage work arrives after it. A chunk's `done_ns` is the end of its
+their last-stage work arrives after it. When the next response's own first output
+ends the previous one, every chunk since the previous piece counts for the next. A chunk's `done_ns` is the end of its
 last stage span: the wait for the next input is not engine time. Given the snapshot's
 `stages`, the helper also withholds numbers for a turn that emitted audio but
 has no spans from some stage (`missing_stage_ids`). The server still answers
