@@ -127,6 +127,43 @@ def with_trust_remote_code_override(
     return merged
 
 
+def _configure_talker_prefill_grid(config: VllmOmniConfig) -> None:
+    """Extend only the implicit Qwen3-TTS NPU prefill grid after CLI resolution."""
+    from vllm.config import CUDAGraphMode
+
+    from vllm_omni.platforms import current_omni_platform
+
+    stage = config.stage_configs[0]
+    compilation = stage.compilation_config
+    if (
+        (current_omni_platform.device_name or "").lower() != "npu"
+        or stage.stage_id != 0
+        or not stage.connector_config.async_chunk
+        or stage.compilation_config_overridden
+        or compilation is None
+        or compilation.cudagraph_mode != CUDAGraphMode.FULL_AND_PIECEWISE
+        or compilation.prefill_cudagraph_capture_token_sizes is not None
+        or compilation.max_prefill_cudagraph_capture_tokens is not None
+        or compilation.cudagraph_capture_sizes is not None
+        or compilation.max_cudagraph_capture_size is not None
+        or compilation.decode_cudagraph_capture_request_sizes is not None
+        or compilation.max_decode_cudagraph_capture_requests is not None
+        or compilation.max_decode_cudagraph_capture_tokens is not None
+        or stage.model_config.enforce_eager
+        or not stage.model_config.use_v2_model_runner
+        or stage.scheduler_config.max_num_seqs != 64
+        or stage.scheduler_config.max_num_batched_tokens != 512
+        or stage.speculative_config is not None
+        or stage.lora_config is not None
+        or stage.parallel_config.tensor_parallel_size != 1
+        or stage.parallel_config.pipeline_parallel_size != 1
+        or stage.parallel_config.data_parallel_size != 1
+    ):
+        return
+    # Keep all original token buckets. Decode and MTP remain capped at 64 requests.
+    compilation.prefill_cudagraph_capture_token_sizes = [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 96, 128, 160]
+
+
 class StageConfigFactory:
     """Factory that loads pipeline YAML and merges CLI overrides.
 
@@ -500,6 +537,7 @@ class StageConfigFactory:
         strategy_specs: Mapping[Any, Any] | None = None,
     ) -> VllmOmniConfig | None:
         """Build the structured Omni config for a model/deploy pair."""
+        implicit_deploy = deploy_config_path is None
         user_deploy_config = cls._load_user_deploy_config(deploy_config_path)
         pipeline_cfg = cls.get_pipeline_config(
             model=model,
@@ -532,13 +570,22 @@ class StageConfigFactory:
             {**cli_overrides, "model": model},
             trust_remote_code,
         )
-        return VllmOmniConfig.from_pipeline_config(
+        config = VllmOmniConfig.from_pipeline_config(
             pipeline_cfg,
             user_deploy_config=user_deploy_config,
             deploy_config_path=deploy_config_path,
             cli_overrides=registry_cli_overrides,
             strategy_specs=strategy_specs,
         )
+        if (
+            implicit_deploy
+            and pipeline_cfg.model_type == "qwen3_tts"
+            and pipeline_cfg.default_deploy_config_name == "qwen3_tts.yaml"
+            and not strategy_specs
+            and len(config.stage_configs) == 2
+        ):
+            _configure_talker_prefill_grid(config)
+        return config
 
     @classmethod
     def create_legacy_stage_configs_from_model(

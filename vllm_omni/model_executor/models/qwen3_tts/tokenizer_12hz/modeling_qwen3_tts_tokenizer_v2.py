@@ -232,8 +232,30 @@ class Qwen3TTSTokenizerV2CausalTransConvNet(nn.Module):
         self.left_pad = 0
         self.right_pad = int(pad)
 
+    def _use_npu_batch_four(self, x: torch.Tensor) -> bool:
+        # The last 3x upsampler has a slow 2/3-row ConvTranspose1d on Ascend.
+        # Its 37/73-frame inputs have already been upsampled by 640.
+        return (
+            x.device.type == "npu"
+            and x.dtype == torch.bfloat16
+            and not self.training
+            and not torch.is_grad_enabled()
+            and x.ndim == 3
+            and x.shape[0] in (2, 3)
+            and x.shape[1] == 192
+            and x.shape[2] in (37 * 640, 73 * 640)
+            and self.conv.out_channels == 96
+            and self.conv.kernel_size == (6,)
+            and self.conv.stride == (3,)
+        )
+
     def forward(self, hidden_state):
-        hidden_state = self.conv(hidden_state)
+        if self._use_npu_batch_four(hidden_state):
+            # Independent rows. Drop repeated rows before trimming or updating stream state.
+            rows = hidden_state.shape[0]
+            hidden_state = self.conv(torch.cat((hidden_state, hidden_state[: 4 - rows]), dim=0))[:rows]
+        else:
+            hidden_state = self.conv(hidden_state)
         if self.right_pad > 0:
             hidden_state = hidden_state[..., : hidden_state.shape[-1] - self.right_pad]
         return hidden_state.contiguous()
