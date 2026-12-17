@@ -167,6 +167,7 @@ from vllm_omni.model_executor.models.qwen3_omni.pipeline import (
 from vllm_omni.model_executor.models.qwen3_tts.pipeline import QWEN3_TTS_FUSED_PIPELINE, QWEN3_TTS_PIPELINE
 from vllm_omni.model_executor.models.realtime_venus.pipeline import REALTIME_VENUS_OMNI_PIPELINE
 from vllm_omni.model_executor.models.sage_interaction.pipeline import SAGE_INTERACTION_PIPELINE
+from vllm_omni.model_executor.models.self_forcing.pipeline import SELF_FORCING_PIPELINE
 from vllm_omni.model_executor.models.step_audio2.pipeline import (
     STEP_AUDIO2_ASR_PIPELINE,
     STEP_AUDIO2_PIPELINE,
@@ -314,6 +315,7 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "qwen3_tts_fused": QWEN3_TTS_FUSED_PIPELINE,
     "realtime_venus_omni": REALTIME_VENUS_OMNI_PIPELINE,
     "sage_interaction": SAGE_INTERACTION_PIPELINE,
+    "self_forcing": SELF_FORCING_PIPELINE,
     "step_audio_2": STEP_AUDIO2_PIPELINE,
     "step_audio_2_asr": STEP_AUDIO2_ASR_PIPELINE,
     "step_audio_2_think": STEP_AUDIO2_THINK_PIPELINE,

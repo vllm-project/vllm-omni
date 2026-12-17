@@ -243,6 +243,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     ),
     # World requires causal multi-frame blocks and does not support Video's T2I mode.
     "LingBotWorldCausalDMDPipeline": DiffusionModelMetadata(final_output_type="video"),
+    "SelfForcingPipeline": DiffusionModelMetadata(final_output_type="video"),
     "LongCatVideoAvatarPipeline": DiffusionModelMetadata(final_output_type="video"),
     "MagiHumanPipeline": DiffusionModelMetadata(final_output_type="video"),
     "DreamIDOmniPipeline": DiffusionModelMetadata(final_output_type="video"),
