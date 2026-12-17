@@ -62,6 +62,26 @@ class _Row:
     sample: int
 
 
+class _ActionCache(DynamicCache):
+    """Every Euler step attends to the same prefix and replaces the entire action suffix."""
+
+    def __init__(self, prefix_len: int) -> None:
+        super().__init__()
+        self.prefix_len = prefix_len
+        self.storage: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    def get_seq_length(self, layer_idx: int = 0) -> int:
+        return self.prefix_len
+
+    def update(
+        self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int, *args: Any, **kwargs: Any
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        key, value = self.storage[layer_idx]
+        key[:, :, self.prefix_len :].copy_(key_states)
+        value[:, :, self.prefix_len :].copy_(value_states)
+        return key, value
+
+
 class Alpamayo2SuperPipeline(nn.Module):
     """Flow-matching trajectory expert conditioned on a transferred VLM KV prefix.
 
@@ -165,25 +185,26 @@ class Alpamayo2SuperPipeline(nn.Module):
         torch.accelerator.empty_cache()
         return outputs
 
-    def _batched_prefix(self, rows: list[_Row]) -> tuple[DynamicCache, torch.Tensor, int]:
+    def _batched_prefix(self, rows: list[_Row]) -> tuple[_ActionCache, torch.Tensor, int]:
         """Right-pad the rows' prefixes into one cache; returns it, the lengths and the padded length."""
         # forward() has checked that each transfer covers exactly its prefix.
         lengths = [int(row.metadata["prefix_len"]) for row in rows]
         padded_len = max(lengths)
         received = [row.kv for row in rows]
-        cache = DynamicCache()
+        cache = _ActionCache(padded_len)
+        num_waypoints, _ = self.expert.action_space.get_action_space_dims()
         for layer in range(len(received[0].key_cache)):
             # Received per layer as [seq_len, kv_heads, head_dim]; the expert's
             # Hugging Face attention takes [batch, kv_heads, seq_len, head_dim].
             heads, head_dim = received[0].key_cache[layer].shape[1:]
-            dtype = received[0].key_cache[layer].dtype
-            key = torch.zeros(len(rows), heads, padded_len, head_dim, dtype=dtype, device=self.device)
+            dtype = torch.promote_types(received[0].key_cache[layer].dtype, self.expert.action_out_proj.weight.dtype)
+            key = torch.zeros(len(rows), heads, padded_len + num_waypoints, head_dim, dtype=dtype, device=self.device)
             value = torch.zeros_like(key)
             for position, (kv, length) in enumerate(zip(received, lengths, strict=True)):
                 key[position, :, :length] = kv.key_cache[layer][:length].transpose(0, 1)
                 value[position, :, :length] = kv.value_cache[layer][:length].transpose(0, 1)
                 kv.key_cache[layer] = kv.value_cache[layer] = None  # release as we copy
-            cache.update(key, value, layer)
+            cache.storage.append((key, value))
         return cache, torch.tensor(lengths, device=self.device), padded_len
 
     def _sample(self, rows: list[_Row], num_steps: int) -> list[torch.Tensor]:
@@ -216,7 +237,6 @@ class Alpamayo2SuperPipeline(nn.Module):
                 use_cache=True,
                 is_causal=not expert.non_causal,
             ).last_hidden_state
-            prefix.crop(padded_len - prefix.get_seq_length())
             velocity = expert.action_out_proj(hidden).view(batch, num_waypoints, action_dim)
             # A (1, 1, 1) step keeps the update in float32, as in the reference.
             action = action + (time_steps[i + 1] - time_steps[i]).view(1, 1, 1) * velocity
