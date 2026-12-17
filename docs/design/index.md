@@ -50,8 +50,7 @@ implementation contract; it is not, by itself, a general support claim.
 ### Quantization
 
 - [Quantization](feature/quantization.md)
-
-- [Cosmos3 Action Inference and Readiness](feature/cosmos3_action_inference.md)
+- [MiniMax-H3 QAT and SLA Inference](feature/minimax_h3_qat_sla.md)
 
 ### Diffusion acceleration
 
@@ -78,6 +77,7 @@ The design contracts separate selection mechanics from backend algorithms:
 
 - [Attention Backend Selection](feature/attention_backend_selection.md)
 - [Attention Execution Contract PoC](feature/attention_execution_contract_poc.md)
+- [MiniMax H3 Attention Strategies](feature/minimax_h3_attention_strategies.md)
 - [Skip-Softmax](feature/skip_softmax.md)
 
 #### CPU offloading

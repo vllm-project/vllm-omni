@@ -5,12 +5,9 @@
 
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 import torch
 
-from vllm_omni.diffusion.models.cosmos3.action_ready_stream import ActionReadyPublisher
-from vllm_omni.diffusion.models.cosmos3.has_schedule import compute_has_local_times
 from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3 import (
     Cosmos3OmniDiffusersPipeline,
     get_cosmos3_post_process_func,
@@ -77,7 +74,7 @@ class Harness:
         return iterable
 
 
-def denoise(harness, *, stream=None, device="cpu", schedule="has_euler", metrics=None):
+def denoise(harness, *, device="cpu", schedule="has_euler", stream=None):
     return Cosmos3OmniDiffusersPipeline.diffuse(
         harness,
         latents=torch.zeros(1, 1, 2, 1, 1, device=device),
@@ -87,11 +84,9 @@ def denoise(harness, *, stream=None, device="cpu", schedule="has_euler", metrics
         uncond_ids=torch.zeros(1, 1, dtype=torch.long, device=device),
         uncond_mask=torch.ones(1, 1, device=device),
         guidance_scale=1,
-        shared_kwargs={
-            "_action_schedule": schedule,
-            "_action_stream": stream,
-            "_sampler_metrics": metrics,
-        },
+        shared_kwargs={},
+        action_schedule=schedule,
+        action_stream=stream,
         action_latents=torch.zeros(1, 16, 64, device=device),
         action_velocity_mask=torch.ones(1, 16, 1, device=device),
         raw_action_dim=10,
@@ -99,79 +94,25 @@ def denoise(harness, *, stream=None, device="cpu", schedule="has_euler", metrics
 
 
 def test_paper_schedule_finalizes_first_action_in_one_step():
-    rho = torch.linspace(1, 0, 11)[:, None, None]
-    times = compute_has_local_times(rho, torch.zeros(1, dtype=torch.long), 16, alpha=0.6, u0=0.9, formula="paper_v3")
-    assert torch.equal(times[0], torch.ones(1, 16))
-    assert times[1, 0, 0] == 0 and bool((times[1, 0, 1:] > 0).all())
-    assert torch.equal(times[-1], torch.zeros(1, 16))
+    harness = Harness()
+    denoise(harness)
+    times = torch.cat([times for times, _ in harness.calls]) / 1000
+    assert torch.equal(times[0], torch.ones(16))
+    assert times[1, 0] == 0 and bool((times[1, 1:] > 0).all())
     assert bool((times[1:] <= times[:-1]).all())
-    assert bool((times[:, :, 1:] >= times[:, :, :-1]).all())
-    torch.testing.assert_close(times[:, 0, -1], rho[:, 0, 0])
+    assert bool((times[:, 1:] >= times[:, :-1]).all())
+    torch.testing.assert_close(times[:, -1], torch.linspace(1, 0, 11)[:-1])
+    duration = 0.1 + 0.9 * (8 / 15) ** 0.6
+    assert times[3, 8].item() == pytest.approx(1 - 0.3 / duration)
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_production_loop_streams_after_update_and_matches_nonstream(monkeypatch, device):
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA unavailable")
-    baseline = Harness()
-    _, expected = denoise(baseline, device=device)
+def test_finalized_actions_are_frozen_until_the_end():
     harness = Harness()
-    events = []
-    closed = []
-
-    class Session:
-        def post(self, url, *, json, timeout, allow_redirects):
-            events.append(json)
-            return SimpleNamespace(status_code=200, raise_for_status=lambda: None)
-
-        def close(self):
-            closed.append(True)
-
-    original_init = ActionReadyPublisher.__init__
-
-    def initialize(self, *args):
-        original_init(self, *args)
-        self.session.close()
-        self.session = Session()
-
-    monkeypatch.setattr(ActionReadyPublisher, "__init__", initialize)
-    _, actual = denoise(harness, stream={"version": 1, "token": "a" * 32}, device=device)
-    assert len(harness.calls) == 10 and harness.reset_count == 1
-    assert events[0]["step"] == 1 and events[0]["action_indices"] == [0]
-    assert [event["step"] for event in events] == sorted({event["step"] for event in events})
-    merged = np.zeros((16, 10), dtype=np.float32)
-    seen: set[int] = set()
-    for event in events:
-        indices = event["action_indices"]
-        assert not seen.intersection(indices)
-        seen.update(indices)
-        merged[indices] = event["actions"]
-
-        for _, later_actions in harness.calls[event["step"] :]:
-            np.testing.assert_array_equal(later_actions[0, indices, :10].cpu(), event["actions"])
-    assert seen == set(range(16)) and closed == [True]
-    np.testing.assert_array_equal(merged, actual[0, :, :10].cpu())
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    assert bool((actual[..., 10:] == 0).all())
-
-
-def test_callback_failure_closes_publisher_and_resets_pipeline(monkeypatch):
-    harness = Harness()
-    closed = []
-
-    def fail(*args):
-        raise RuntimeError("callback failed")
-
-    monkeypatch.setattr(ActionReadyPublisher, "after_step", fail)
-
-    def close(self):
-        self.session.close()
-        closed.append(True)
-
-    monkeypatch.setattr(ActionReadyPublisher, "close", close)
-    with pytest.raises(RuntimeError, match="callback failed"):
-        denoise(harness, stream={"version": 1, "token": "a" * 32})
-    assert closed == [True] and harness.reset_count == 1
+    _, actions = denoise(harness)
+    assert len(harness.calls) == 10
+    for times, before in harness.calls[1:]:
+        torch.testing.assert_close(before[times == 0], actions[times == 0], rtol=0, atol=0)
+    assert not torch.equal(actions[:, 0], actions[:, -1])
 
 
 def test_constant_baseline_shares_time_and_runs_all_steps():
@@ -193,7 +134,7 @@ def test_legacy_default_keeps_original_scheduler_path():
             return (latents - 0.1 * prediction,)
 
     harness.scheduler = Scheduler()
-    _, legacy = denoise(harness, schedule="default")
+    _, legacy = denoise(harness, schedule=None)
     _, constant = denoise(Harness(), schedule="constant_euler")
     assert len(steps) == 10 and steps == list(range(1000, 0, -100))
     torch.testing.assert_close(legacy, constant, rtol=1e-5, atol=1e-6)

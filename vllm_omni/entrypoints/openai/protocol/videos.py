@@ -15,17 +15,7 @@ from enum import Enum
 from functools import lru_cache
 from typing import Annotated, Any, Literal
 
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    PrivateAttr,
-    SerializerFunctionWrapHandler,
-    StringConstraints,
-    field_validator,
-    model_serializer,
-    model_validator,
-)
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StringConstraints, field_validator, model_validator
 
 from vllm_omni.entrypoints.openai.image_api_utils import parse_size
 from vllm_omni.entrypoints.openai.protocol.images import SegmentationRLE
@@ -194,6 +184,8 @@ class VideoGenerationRequest(BaseModel):
         default=None,
         description="Video dimensions in WIDTHxHEIGHT format (e.g., '1280x720')",
     )
+
+    output_size: SizeStr | None = Field(default=None, description="Delivery size for source-video refinement.")
 
     image_reference: ImageReference | list[ImageReference] | None = Field(
         default=None,
@@ -448,27 +440,6 @@ class VideoAction(BaseModel):
     raw_action_dim: int | None = Field(default=None, description="Raw action dimension requested by the model")
     action_mode: str | None = Field(default=None, description="Action generation mode")
     domain_id: int | None = Field(default=None, description="Action embodiment domain id")
-    policy_profile: str | None = Field(default=None, description="Policy preprocessing and sampling profile executed")
-    denoise_steps: int | None = Field(default=None, description="Actual Euler sampling iterations executed")
-    requested_denoise_steps: int | None = Field(default=None, description="Original sampling grid length")
-    policy_timing: dict[str, float] | None = Field(
-        default=None, description="Worker sampler and optional post-sampling callback drain times in milliseconds"
-    )
-    timing_contract: str | None = Field(default=None, description="Versioned model timing boundary")
-
-    @model_serializer(mode="wrap")
-    def serialize_action(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        data = handler(self)
-        for field in (
-            "policy_profile",
-            "denoise_steps",
-            "requested_denoise_steps",
-            "policy_timing",
-            "timing_contract",
-        ):
-            if data.get(field) is None:
-                data.pop(field, None)
-        return data
 
 
 class VideoData(BaseModel):

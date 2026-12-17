@@ -138,6 +138,14 @@ the PDD configuration and fused heads, tokenizer, processor, and VAE. Finding
 `model_index.json` in a cold or partially populated cache does not establish
 that these other required assets are available.
 
+## Regenerate IC
+
+IC owns its Ref2VA checkpoint, HyperFlow endpoints, silence and window schedule.
+It shares the H3 draft, token budget, denoise and decode paths with the FL2VA
+refiner. Both the draft and aligned output count toward each window's budget.
+For variable-length MP4s, IC blends matching frames before the shared encoder
+and copies AAC once. The HTTP layer passes `output_size` separately from `size`.
+
 ## HunyuanImage3 AR KV token identity
 
 The HunyuanImage3 AR-to-DiT bridge carries the original prompt and generated
@@ -230,6 +238,3 @@ It does not reduce weight residency or cancel layerwise prefetch. A future
 integration that skips weight transfers must coordinate with `OffloadPlan`
 before prefetch and provide a safe miss path; moving weight storage currently
 causes conservative cache invalidation.
-
-Cosmos3 opt-in action schedules and worker callback ownership are described in
-[Cosmos3 action inference](../../feature/cosmos3_action_inference.md).

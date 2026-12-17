@@ -182,7 +182,7 @@ def stage0_request(variant: str, external_id: str) -> tuple[dict, SamplingParams
     return build_prompt([5, 6, 7], random_voice(150, 250), ChatterboxConfig()), greedy(), external_id
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("variant", ["turbo", "original"])
 def test_forward_returns_the_backbones_tensor_unwrapped(runners: Callable[[str], Runner], variant: str) -> None:
     """Model Runner V2 sizes its CUDA graph's output from what ``forward`` returns.
@@ -218,7 +218,7 @@ def test_forward_returns_the_backbones_tensor_unwrapped(runners: Callable[[str],
     assert 0 <= sampled[0][0] <= STOP_SPEECH_TOKEN
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_model_runner_v2_embeds_a_mixed_step_through_the_hooks(runners: Callable[[str], Runner]) -> None:
     """V2 orders decode rows first, embeds every row itself, then calls the hooks.
 
@@ -292,7 +292,7 @@ def test_model_runner_v2_embeds_a_mixed_step_through_the_hooks(runners: Callable
     assert buffers == dict.fromkeys(req.values(), {"req_id", "sampling_params", "ids", "embed"})
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("variant", ["turbo", "original"])
 def test_mrv2_sampling_transports_tokens_without_unused_hidden_states(
     runners: Callable[[str], Runner], variant: str
@@ -341,7 +341,7 @@ def guided_step(runner: OmniARModelRunner, config: VllmConfig, name: str, seed: 
     return runner.execute_model_state.input_batch, [data.req_id for data in new]
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_mrv2_guidance_precedes_delegate_and_tokens_follow_conditional(runners: Callable[[str], Runner]) -> None:
     """Both rows sample the guided logits, and the companion takes the conditional's token.
 
@@ -374,7 +374,7 @@ def test_mrv2_guidance_precedes_delegate_and_tokens_follow_conditional(runners: 
             assert tokens[rows[uncond_id]] == tokens[rows[cond_id]] == delegate[rows[cond_id]]
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_mrv2_warmup_rows_sample_unpaired_and_masked(runners: Callable[[str], Runner]) -> None:
     """The runner's own warmup batches carry random ids and no prompt; kernel warmup uses ``_warmup_`` ids.
 
@@ -405,7 +405,7 @@ def test_mrv2_warmup_rows_sample_unpaired_and_masked(runners: Callable[[str], Ru
             sampler(logits[:1].clone(), real)
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_stage_1_noise_is_the_same_draw_when_built_on_the_gpu(model_dir: str) -> None:
     """vLLM's loader builds stage 1 inside a GPU default-device context; its flow noise is the CPU's draw."""
     config = stage_vllm_config(model_dir, DEPLOY["turbo"], 1)

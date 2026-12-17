@@ -82,6 +82,10 @@ class OmniPlatform(Platform):
     def is_cuda(self) -> bool:
         return self._omni_enum == OmniPlatformEnum.CUDA
 
+    @classmethod
+    def is_ppu(cls) -> bool:
+        return False
+
     def is_rocm(self) -> bool:
         return self._omni_enum == OmniPlatformEnum.ROCM
 
@@ -348,7 +352,6 @@ class OmniPlatform(Platform):
     def init_diffusion_worker_vllm_config(
         cls,
         vllm_config: Any,
-        od_config: Any = None,
     ) -> None:
         """Initialize platform-specific state for diffusion worker VllmConfig."""
         return None
