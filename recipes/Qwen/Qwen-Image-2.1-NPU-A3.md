@@ -28,7 +28,7 @@ resolution and the condition-image count.
 | Tasks | Text-to-image (t2i), multi-image edit (i2i) |
 | Condition images | 1–10 per request; this test uses the 1/2/3/4 ladder |
 | Output size | Multiples of 32; this test uses 512², 1024², 1280×704, 1536², plus a 2048² extreme probe |
-| Steps | base 20 (plus a 50-step anchor); Turbo's fixed 8-step distilled grid |
+| Steps | base 50; Turbo's fixed 8-step distilled grid |
 | CFG | `true_cfg_scale=1.0`; Turbo is not meaningful above 1 |
 | Deployment profiles | TP1 (1 die), TP2 (2-die TP), SP2/SP4 (Ulysses SP) |
 | Server | `vllm serve <model> --omni --enforce-eager --trust-remote-code` |
@@ -40,7 +40,6 @@ resolution and the condition-image count.
 | T2I resolution ladder (512²/1024²/1280×704/1536²) | `t2i.jsonl` (20) | 42–61 | 20 | 1 |
 | 2048² extreme probe (separate run) | `t2i.jsonl` (first 5) | 42–46 | 5 | 1 |
 | Teapot anchor | `anchor_teapot.jsonl` (1) | 42 | 5 | 1 |
-| Teapot 50-step anchor (base only) | `anchor_teapot.jsonl` | 42 | 5 | 1 |
 | Multi-image edit, 1 image | `edit1.jsonl` (5) | 1234–1238 | 10 | 1 |
 | Multi-image edit, 2 images | `edit2.jsonl` (3) | 1334–1336 | 10 | 1 |
 | Multi-image edit, 3 images | `edit3.jsonl` (3) | 2334–2336 | 10 | 1 |
@@ -52,10 +51,8 @@ the prompts when `N` is larger than the manifest size.
 The teapot anchor is a **fixed-input control**, not a prompt-diversity or
 quality sample: one prompt (`A ceramic teapot on a wooden table`), seed 42,
 1024×1024. Because every TP/SP profile sees the same input, latency changes
-can be attributed to the parallel configuration rather than prompt content;
-it also provides the direct link to the historical 910B1 recipe numbers. The
-50-step base variant measures step-count sensitivity. Both anchors use N=5
-because they are controls, not the headline latency distribution.
+can be attributed to the parallel configuration rather than prompt content.
+It uses N=5 because it is a control, not the headline latency distribution.
 
 The prompts and condition images used for the tables are internal test assets;
 the automation harness is not synced to the repository.
@@ -155,7 +152,7 @@ vllm serve Qwen/Qwen-Image-2.1 \
   --num-gpus 1 --enforce-eager --trust-remote-code
 ```
 
-This is the 20-step base model. For the Turbo comparison, replace the model
+This is the 50-step base model. For the Turbo comparison, replace the model
 with `Qwen/Qwen-Image-2.1-Turbo`, use revision
 `fc13ba1986fcb905854dc8de2f52eee395f49b5b`, update
 `--served-model-name`, and set 8 steps per request.
@@ -199,7 +196,7 @@ visible dies and recreate the container with the matching
 
 This section reports measured online-serving performance on one A3 node with 16
 physical cards; each profile uses 1, 2, or 4 visible dies. It covers
-Qwen-Image-2.1 (20 steps) and Qwen-Image-2.1-Turbo (fixed 8-step schedule).
+Qwen-Image-2.1 (50 steps) and Qwen-Image-2.1-Turbo (fixed 8-step schedule).
 
 **Purpose**: quantify text-to-image and multi-image edit latency and speedups
 across TP1, TP2, SP2, and SP4, verify the Turbo-versus-base gain, and show how
@@ -233,7 +230,7 @@ Only rows with collected `npu-smi` evidence are listed.
 
 | Hardware | Image | digest | vllm-omni tag | commit | CANN | torch_npu | Measured at |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Atlas 800I A3 | quay.io/ascend/vllm-omni:v0.34.0-a3 | sha256:584e105786b352505427ef81b9080b90267e12114462221f3db41b7988eb044b | v0.34.0 | 06a28821a7f7 | CANN 9.3.0 | 2.10.0.post7 | 2026-12-07 |
+| Atlas 800I A3 | quay.io/ascend/vllm-omni:v0.34.0-a3 | sha256:584e105786b352505427ef81b9080b90267e12114462221f3db41b7988eb044b | v0.34.0 | 06a28821a7f7 | CANN 9.3.0 | 2.10.0.post7 | 2026-12-07 / 2026-12-17 |
 
 ### Text-to-image latency (s, median)
 
@@ -253,12 +250,11 @@ Only rows with collected `npu-smi` evidence are listed.
 </tr>
 </thead>
 <tbody>
-<tr><td rowspan="6">Qwen-Image-2.1</td><td>1024x1024</td><td>50</td><td align="right">15.35 s</td><td align="right">9.37 s</td><td align="right">9.39 s</td><td align="right">5.62 s</td></tr>
-<tr><td>512x512</td><td>20</td><td align="right">1.75 s</td><td align="right">1.35 s</td><td align="right">1.37 s</td><td align="right">1.40 s</td></tr>
-<tr><td>1024x1024</td><td>20</td><td align="right">6.34 s</td><td align="right">4.06 s</td><td align="right">4.04 s</td><td align="right">2.52 s</td></tr>
-<tr><td>1280x704</td><td>20</td><td align="right">5.35 s</td><td align="right">3.55 s</td><td align="right">3.49 s</td><td align="right">2.24 s</td></tr>
-<tr><td>1536x1536</td><td>20</td><td align="right">17.19 s</td><td align="right">9.99 s</td><td align="right">9.80 s</td><td align="right">5.31 s</td></tr>
-<tr><td>2048x2048</td><td>20</td><td align="right">39.06 s</td><td align="right">22.09 s</td><td align="right">21.28 s</td><td align="right">11.47 s</td></tr>
+<tr><td rowspan="5">Qwen-Image-2.1</td><td>512x512</td><td>50</td><td align="right">4.19 s</td><td align="right">3.06 s</td><td align="right">3.22 s</td><td align="right">3.14 s</td></tr>
+<tr><td>1024x1024</td><td>50</td><td align="right">15.38 s</td><td align="right">9.51 s</td><td align="right">9.55 s</td><td align="right">5.78 s</td></tr>
+<tr><td>1280x704</td><td>50</td><td align="right">12.98 s</td><td align="right">8.37 s</td><td align="right">8.15 s</td><td align="right">5.01 s</td></tr>
+<tr><td>1536x1536</td><td>50</td><td align="right">41.91 s</td><td align="right">23.88 s</td><td align="right">23.44 s</td><td align="right">12.20 s</td></tr>
+<tr><td>2048x2048</td><td>50</td><td align="right">95.75 s</td><td align="right">53.01 s</td><td align="right">50.89 s</td><td align="right">26.15 s</td></tr>
 <tr><td rowspan="5">Qwen-Image-2.1-Turbo</td><td>512x512</td><td>8</td><td align="right">0.77 s</td><td align="right">0.66 s</td><td align="right">0.70 s</td><td align="right">0.78 s</td></tr>
 <tr><td>1024x1024</td><td>8</td><td align="right">2.71 s</td><td align="right">1.88 s</td><td align="right">1.89 s</td><td align="right">1.28 s</td></tr>
 <tr><td>1280x704</td><td>8</td><td align="right">2.29 s</td><td align="right">1.70 s</td><td align="right">1.67 s</td><td align="right">1.12 s</td></tr>
@@ -285,10 +281,10 @@ Only rows with collected `npu-smi` evidence are listed.
 </tr>
 </thead>
 <tbody>
-<tr><td rowspan="4">Qwen-Image-2.1</td><td>1024x1024, 1 img</td><td>20</td><td align="right">8.14 s</td><td align="right">5.21 s</td><td align="right">5.21 s</td><td align="right">3.55 s</td></tr>
-<tr><td>1024x1024, 2 img</td><td>20</td><td align="right">10.09 s</td><td align="right">6.39 s</td><td align="right">6.46 s</td><td align="right">6.16 s</td></tr>
-<tr><td>1024x1024, 3 img</td><td>20</td><td align="right">12.13 s</td><td align="right">7.74 s</td><td align="right">7.93 s</td><td align="right">7.11 s</td></tr>
-<tr><td>1024x1024, 4 img</td><td>20</td><td align="right">14.23 s</td><td align="right">9.03 s</td><td align="right">9.47 s</td><td align="right">8.79 s</td></tr>
+<tr><td rowspan="4">Qwen-Image-2.1</td><td>1024x1024, 1 img</td><td>50</td><td align="right">19.05 s</td><td align="right">11.51 s</td><td align="right">11.73 s</td><td align="right">7.19 s</td></tr>
+<tr><td>1024x1024, 2 img</td><td>50</td><td align="right">23.00 s</td><td align="right">13.64 s</td><td align="right">14.08 s</td><td align="right">8.68 s</td></tr>
+<tr><td>1024x1024, 3 img</td><td>50</td><td align="right">27.03 s</td><td align="right">15.91 s</td><td align="right">16.47 s</td><td align="right">10.16 s</td></tr>
+<tr><td>1024x1024, 4 img</td><td>50</td><td align="right">31.08 s</td><td align="right">18.36 s</td><td align="right">18.93 s</td><td align="right">11.78 s</td></tr>
 <tr><td rowspan="4">Qwen-Image-2.1-Turbo</td><td>1024x1024, 1 img</td><td>8</td><td align="right">3.77 s</td><td align="right">2.66 s</td><td align="right">2.88 s</td><td align="right">2.10 s</td></tr>
 <tr><td>1024x1024, 2 img</td><td>8</td><td align="right">4.93 s</td><td align="right">3.38 s</td><td align="right">3.71 s</td><td align="right">2.93 s</td></tr>
 <tr><td>1024x1024, 3 img</td><td>8</td><td align="right">6.17 s</td><td align="right">4.39 s</td><td align="right">4.76 s</td><td align="right">3.78 s</td></tr>
@@ -307,14 +303,14 @@ Only rows with collected `npu-smi` evidence are listed.
 <tr><td>TP2</td><td>1024x1024</td><td align="right">2</td><td align="right">37.3 GB</td></tr>
 <tr><td>SP2</td><td>1024x1024</td><td align="right">2</td><td align="right">48.9 GB</td></tr>
 <tr><td>SP4</td><td>1024x1024</td><td align="right">4</td><td align="right">48.2 GB</td></tr>
-<tr><td rowspan="8">Text-to-image</td><td rowspan="2">TP1</td><td>1024x1024</td><td align="right">1</td><td align="right">39.8 GB</td></tr>
-<tr><td>2048x2048</td><td align="right">1</td><td align="right">56.5 GB</td></tr>
+<tr><td rowspan="8">Text-to-image</td><td rowspan="2">TP1</td><td>1024x1024</td><td align="right">1</td><td align="right">39.7 GB</td></tr>
+<tr><td>2048x2048</td><td align="right">1</td><td align="right">56.4 GB</td></tr>
 <tr><td rowspan="2">TP2</td><td>1024x1024</td><td align="right">2</td><td align="right">33.3 GB</td></tr>
-<tr><td>2048x2048</td><td align="right">2</td><td align="right">50.3 GB</td></tr>
+<tr><td>2048x2048</td><td align="right">2</td><td align="right">50.2 GB</td></tr>
 <tr><td rowspan="2">SP2</td><td>1024x1024</td><td align="right">2</td><td align="right">40.2 GB</td></tr>
 <tr><td>2048x2048</td><td align="right">2</td><td align="right">57.2 GB</td></tr>
 <tr><td rowspan="2">SP4</td><td>1024x1024</td><td align="right">4</td><td align="right">40.3 GB</td></tr>
-<tr><td>2048x2048</td><td align="right">4</td><td align="right">58.2 GB</td></tr>
+<tr><td>2048x2048</td><td align="right">4</td><td align="right">57.1 GB</td></tr>
 <tr><td rowspan="12">Qwen-Image-2.1-Turbo</td><td rowspan="4">Multi-image edit</td><td>TP1</td><td>1024x1024</td><td align="right">1</td><td align="right">47.4 GB</td></tr>
 <tr><td>TP2</td><td>1024x1024</td><td align="right">2</td><td align="right">37.3 GB</td></tr>
 <tr><td>SP2</td><td>1024x1024</td><td align="right">2</td><td align="right">48.9 GB</td></tr>
@@ -342,9 +338,9 @@ Only rows with collected `npu-smi` evidence are listed.
 - **Base vs Turbo memory**: measured peaks were close in most rows and can
   round to the same 0.1 GB. The checkpoints share the same architecture and
   input shapes, but this measurement does not isolate the inference schedule
-  as the cause; for example, 2048² SP4 reports 58.2 GB for base and 57.2 GB
-  for Turbo. The TP1 edit rows are backed by separate run receipts in the
-  evidence supplement.
+  as the cause; for example, 2048² rows report 56.4 GB for base and 56.5 GB
+  for Turbo at TP1, and 57.1 GB vs 57.2 GB at SP4. The TP1 edit rows are
+  backed by separate run receipts in the evidence supplement.
 - **Memory vs parallelism**: Ulysses (SP) shards the sequence/tokens, not the weights; every rank still holds the full text encoder/DiT/VAE. At batch 1 the activation share is small, so SP4's per-die peak HBM is close to TP1, while TP2 is clearly lower because it shards weights. SP4 buys latency, not per-die memory.
 - **2048² extreme tier**: run separately. SP4 remains the fastest tier at 2048²; memory is reported from the per-die `npu-smi` peak.
 - **Quality scope**: this recipe covers latency, speedup, and memory only;
