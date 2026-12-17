@@ -620,20 +620,24 @@ def test_native_codec_chunks_deliver_each_frame_once(plane, model, total_frames,
     num_codebooks = 31 if model == "nemotron" else 8
     prompt_len = 3
     expected = torch.arange(total_frames).reshape(-1, 1).expand(-1, num_codebooks)
+    input_rows = expected
+    if model == "higgs" and total_frames:
+        positions = torch.arange(total_frames + num_codebooks + 1)[:, None] - torch.arange(num_codebooks) - 1
+        input_rows = positions.masked_fill(positions < 0, 1024).masked_fill(positions >= total_frames, 1025)
     try:
-        for count in range(1, total_frames + 1):
+        for count in range(1, len(input_rows) + 1):
             if model == "nemotron":
                 # Nemotron supplies cumulative timeline rows, including prompt
                 # context. The independent EOF has neither codes nor metadata.
                 codes = torch.cat([torch.full((prompt_len - 1, num_codebooks), -1), expected[:count]])
                 model_output = {"codes": {"audio": codes}, "meta": {"nvc_logical_prompt_len": prompt_len}}
             else:
-                model_output = {"codes": {"audio": expected[count - 1 : count]}}
+                model_output = {"codes": {"audio": input_rows[count - 1 : count]}}
             plane.reserve_outputs([request.req_id])
-            if terminal_in_flight and count == total_frames:
+            if terminal_in_flight and count == len(input_rows):
                 assert plane.request_terminal({request.req_id}) == 0
             _complete(plane, [model_output])
-            if count < total_frames:
+            if count < len(input_rows):
                 # A wake without a new frame must not replay a chunk boundary.
                 emitted = len(payloads)
                 plane.reserve_outputs([request.req_id])

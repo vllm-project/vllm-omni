@@ -243,6 +243,7 @@ from vllm_omni.entrypoints.openai.video.generation.helpers import (
     validate_latent_continuation_source,
     video_response_from_request,
 )
+from vllm_omni.entrypoints.openai.video.proxy_ingress import live_proxy_spec
 from vllm_omni.entrypoints.openai.video.segmentation.helpers import (
     VIDEO_SEGMENTATION_MAX_BYTES,
     extract_video_segmentation,
@@ -1248,6 +1249,7 @@ async def omni_init_app_state(
                 engine_client=engine_client,
                 model_name=model_name,
                 stage_configs=diffusion_stage_configs,
+                proxy_spec=live_proxy_spec(engine_client, diffusion_stage_configs),
                 allowed_local_media_path=getattr(args, "allowed_local_media_path", "") or "",
             )
             if "x2v" in supported_tasks
