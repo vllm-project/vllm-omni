@@ -557,7 +557,7 @@ steps:
         # H3 VAE ops run on ROCm except the CUDA operator-set cases (nvidia_only).
         # MAGI-2 NPU modules import torch_npu before marker selection.
         - >-
-          bash .buildkite/amd/scripts/assert-pytest-collection.sh 252
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 257
           tests/diffusion/models/
           --ignore=tests/diffusion/models/auk/test_auk_vae_fastpath.py
           --ignore=tests/diffusion/models/flux3/test_flux3_transformer.py
