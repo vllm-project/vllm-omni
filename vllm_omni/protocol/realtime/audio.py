@@ -8,14 +8,22 @@ import binascii
 import io
 import math
 import wave
+from collections.abc import Callable
 
 import numpy as np
 
 from vllm_omni.utils.audio_resample import StreamingAudioResampler
 
+_G711Codec = Callable[[bytes, int], bytes]
+
 try:
-    from audioop import alaw2lin, lin2alaw, lin2ulaw, ulaw2lin
-except ImportError:  # pragma: no cover - audioop is removed in newer Python.
+    import audioop
+
+    alaw2lin: _G711Codec | None = audioop.alaw2lin
+    lin2alaw: _G711Codec | None = audioop.lin2alaw
+    lin2ulaw: _G711Codec | None = audioop.lin2ulaw
+    ulaw2lin: _G711Codec | None = audioop.ulaw2lin
+except (ImportError, AttributeError):  # pragma: no cover - audioop was removed in Python 3.13.
     alaw2lin = lin2alaw = lin2ulaw = ulaw2lin = None
 
 
