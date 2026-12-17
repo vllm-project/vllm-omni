@@ -13,12 +13,11 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
-import sys
 import threading
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -740,40 +739,6 @@ def test_vidu_int8_tile_keeps_small_groups_on_musa_fallback():
     from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
 
     assert gemm._int8_tile(1728, 4096, 16, _DeviceDouble("musa", 0)) == (16, 128, 64, 4, 1, 0)
-
-
-def test_rmsnorm_keeps_aten_on_rocm_when_aiter_cannot_run(monkeypatch):
-    from vllm_omni.diffusion.models.vidu_s3.layers import RMSNorm
-    from vllm_omni.platforms import current_omni_platform
-    from vllm_omni.platforms.rocm.models import vidu_s3 as rocm_vidu_s3
-
-    def unexpected(*args, **kwargs):
-        raise AssertionError("aiter RMSNorm must not run")
-
-    monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: True)
-    monkeypatch.setattr(rocm_vidu_s3, "rms_norm", unexpected)
-    layer = RMSNorm(128, dtype=torch.bfloat16)
-    x = torch.randn(32768, 128, dtype=torch.bfloat16)
-    expected = torch.nn.functional.rms_norm(x.float(), (128,), layer.weight.float(), eps=1e-6).to(x.dtype)
-    assert torch.equal(layer(x), expected)
-
-
-@pytest.mark.parametrize(
-    ("aiter", "capability", "expected"),
-    [(True, (9, 4), True), (True, (9, 5), False), (True, (9, 0), False), (False, (9, 4), False)],
-)
-def test_aiter_rmsnorm_runs_only_on_gfx942_with_aiter(monkeypatch, aiter, capability, expected):
-    from vllm_omni.platforms.rocm.models import vidu_s3 as rocm_vidu_s3
-
-    aiter_ops = ModuleType("vllm._aiter_ops")
-    monkeypatch.setattr(aiter_ops, "is_aiter_found_and_supported", lambda: aiter, raising=False)
-    monkeypatch.setitem(sys.modules, "vllm._aiter_ops", aiter_ops)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
-    rocm_vidu_s3._gfx942_with_aiter.cache_clear()
-    try:
-        assert rocm_vidu_s3._gfx942_with_aiter(0) is expected
-    finally:
-        rocm_vidu_s3._gfx942_with_aiter.cache_clear()
 
 
 def test_editing_probe_and_load_video_fallback_to_pyav_without_ffmpeg(tmp_path, monkeypatch):

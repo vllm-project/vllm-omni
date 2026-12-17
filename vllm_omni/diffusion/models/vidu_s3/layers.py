@@ -214,16 +214,7 @@ class RMSNorm(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         weight = self.weight.float() if self.weight is not None else None
-        x32 = x.float()
-        if weight is not None and x32.shape[-1] == 128 and x32.numel() // x32.shape[-1] >= 32768:
-            from vllm_omni.platforms import current_omni_platform
-
-            if current_omni_platform is not None and current_omni_platform.is_rocm():
-                from vllm_omni.platforms.rocm.models import vidu_s3 as rocm_vidu_s3
-
-                if rocm_vidu_s3.supports_rms_norm(x32):
-                    return rocm_vidu_s3.rms_norm(x32, weight, eps=1e-6).to(x.dtype)
-        return F.rms_norm(x32, (x.shape[-1],), weight, eps=1e-6).to(x.dtype)
+        return F.rms_norm(x.float(), (x.shape[-1],), weight, eps=1e-6).to(x.dtype)
 
 
 class Int8Linear(nn.Module):
