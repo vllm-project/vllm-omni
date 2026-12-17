@@ -22,11 +22,13 @@ from vllm.model_executor.layers.linear import (
 
 from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionBackend,
+    AttentionImpl,
     AttentionMetadata,
     PackedPaddingMetadata,
     VideoTokenLayout,
 )
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
+from vllm_omni.diffusion.attention.backends.utils.rocm_h3_bounds import has_packed_fmha_bounds
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
 from vllm_omni.diffusion.attention.fasth3_ascend import resolve_fasth3_ascend_attention
 from vllm_omni.diffusion.attention.layer import Attention, ScheduleCandidate, StrategyAttention, build_attention
@@ -46,6 +48,7 @@ from vllm_omni.diffusion.offloader.module_residency import BoundedAllocatorCache
 from vllm_omni.platforms import current_omni_platform
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache
+from .attention.flash_h3 import MiniMaxH3FlashAttentionImpl, grouped_fmha_requested
 from .ops.fc1_swiglu import fc1_swiglu, fc1_swiglu_supported
 from .vdnh3 import VDNConfig, VDNH3HybridAttention
 
@@ -268,6 +271,11 @@ class MiniMaxH3Attention(nn.Module):
             if role_category is None:
                 role_category = "self"
 
+        impl_overrides: dict[str, type[AttentionImpl]] = {"FASTVIDEO_VSA": MiniMaxH3VSAImpl}
+        # Only an explicit opt-in replaces FLASH_ATTN; the override then decides
+        # whether the platform can run it and warns when it cannot.
+        if grouped_fmha_requested(role, role_category):
+            impl_overrides["FLASH_ATTN"] = MiniMaxH3FlashAttentionImpl
         self.attention = build_attention(
             operation=operation,
             num_heads=self.num_heads,
@@ -281,7 +289,7 @@ class MiniMaxH3Attention(nn.Module):
             role_category=role_category,
             skip_sequence_parallel=skip_sequence_parallel,
             prefix=prefix,
-            impl_overrides={"FASTVIDEO_VSA": MiniMaxH3VSAImpl},
+            impl_overrides=impl_overrides,
         )
         self.sla_module: nn.Module | None = None
         if isinstance(self.attention, StrategyAttention):
@@ -433,7 +441,34 @@ class MiniMaxH3Attention(nn.Module):
         # Read once per forward: during an active scheduled denoise step this is
         # the candidate the layer dispatches to, and the packed layout below
         # must match that backend rather than the baseline.
-        backend = attention.attn_backend if strategy else attention.effective_attention()[1]
+        if strategy:
+            impl, backend = None, attention.attn_backend
+        else:
+            impl, backend, _ = attention.effective_attention()
+        # Strategy executors never carry the grouped opt-in (see
+        # grouped_fmha_requested), so the grouped layout stays fixed-path only.
+        grouped_fmha = (
+            not strategy
+            and isinstance(impl, MiniMaxH3FlashAttentionImpl)
+            and impl.rocm_h3_grouped_fmha
+            and not attention.is_paged_kv_active()
+            and attention._effective_kv_cache_dtype() is None
+            and not use_ring
+            and q.device.type == "cuda"
+            and q.dtype == k.dtype == v.dtype == torch.bfloat16
+            and not (q.requires_grad or k.requires_grad or v.requires_grad)
+            and num_requests == 1
+            and reference_kv_state is None
+            and reference_isolation is None
+            and not reference_kv_compact
+            and gate_compress is None
+            and vdn_window is None
+            and self.vsa_sparsity is None
+            and packed_total == 37760
+            and q.shape == k.shape == v.shape == (9440, 56, 128)
+            and attention._get_active_parallel_strategy().name == "ulysses"
+            and has_packed_fmha_bounds(cu_seqlens, max_seqlen)
+        )
         if getattr(self, "sla_module", None) is not None and (
             reference_kv_state is not None
             or reference_kv_compact
@@ -456,7 +491,8 @@ class MiniMaxH3Attention(nn.Module):
             used_q = min(max_seqlen, packed_total)
             used_kv = min(kv_max_seqlen, kv_total)
             mask_free_packed_padding = not use_ring and (
-                (reference_isolation is not None and reference_isolation.reference_rows > 0)
+                grouped_fmha
+                or (reference_isolation is not None and reference_isolation.reference_rows > 0)
                 or backend.supports_packed_mask_free()
                 or (
                     reference_kv_compact
@@ -486,6 +522,9 @@ class MiniMaxH3Attention(nn.Module):
             "vsa_h3_ref_policy": self.vsa_ref_policy,
             "vsa_h3_ref_keep_rate": self.vsa_ref_keep_rate,
         }
+        if grouped_fmha:
+            extra["minimax_h3_grouped_fmha"] = True
+            extra["accepts_strided_ulysses_qkv"] = True
         if gate_compress is not None:
             extra["gate_compress"] = gate_compress.unsqueeze(0)
         ascend_vsa = current_omni_platform.is_npu() and resolve_fasth3_ascend_attention()[0] is not None
