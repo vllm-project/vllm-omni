@@ -58,7 +58,7 @@ _E2E_MODELS = re.compile(
     r"minicpm(?:o|v)?(?:\d+)?)($|_)"
 )
 _E2E_RUNNER = re.compile(
-    r"^\s*(?:timeout\s+\S+\s+)?(?:uv\s+run\s+)?(?:(?:python3?\s+-m\s+)?pytest|"
+    r"^\s*(?:uv\s+run\s+)?(?:(?:python3?\s+-m\s+)?pytest|"
     r"(?:bash\s+)?(?:\./)?\.buildkite/common/scripts/run_cov_split\.sh)(?:\s|$)"
 )
 
@@ -158,6 +158,8 @@ def _strip_shell_prefix(command: list[str]) -> list[str]:
     for index, token in enumerate(command):
         if token in {"if", "elif", "then", "else", "env"} or re.match(r"[A-Za-z_][A-Za-z0-9_]*=", token):
             continue
+        if token == "timeout":
+            return command[index + 2 :]
         return command[index:]
     return []
 
@@ -175,7 +177,9 @@ def _e2e_targets(step: dict[str, Any]) -> Iterator[str]:
         for token in [*tokens, ";"]:
             if token and all(char in ";&|" for char in token):
                 command = _strip_shell_prefix(command)
-                if runner := _E2E_RUNNER.match(" ".join(command)):
+                if len(command) >= 3 and command[:2] == ["bash", "-c"]:
+                    yield from _e2e_targets({"command": command[2]})
+                elif runner := _E2E_RUNNER.match(" ".join(command)):
                     arguments = command[len(runner[0].split()) :]
                     targets = [
                         arg.removeprefix("./")
