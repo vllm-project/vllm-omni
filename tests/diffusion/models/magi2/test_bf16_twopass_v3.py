@@ -346,9 +346,17 @@ def test_local_forward_threshold_and_v3_fallback_dispatch(monkeypatch):
     monkeypatch.setattr(layer, "_get_bf16_v3_route_buffers", lambda *a, **kw: ())
     monkeypatch.setattr(layer, "_get_bf16_route_buffers", lambda *a, **kw: ())
     monkeypatch.setattr(moe, "global_sort_routes", lambda *a, **kw: (None, None, None))
-    monkeypatch.setattr(moe, "triton_mh_moe_forward", lambda x, *a, **kw: (calls.append("triton"), x)[1])
-    monkeypatch.setattr(moe, "_bf16_twopass_v3_forward", lambda x, *a, **kw: (calls.append("v3"), x)[1])
-    monkeypatch.setattr(moe, "_bf16_fused_moe_forward", lambda x, *a, **kw: (calls.append("legacy"), x)[1])
+
+    def _record_call(tag: str):
+        def _fn(x, *a, **kw):
+            calls.append(tag)
+            return x
+
+        return _fn
+
+    monkeypatch.setattr(moe, "triton_mh_moe_forward", _record_call("triton"))
+    monkeypatch.setattr(moe, "_bf16_twopass_v3_forward", _record_call("v3"))
+    monkeypatch.setattr(moe, "_bf16_fused_moe_forward", _record_call("legacy"))
     monkeypatch.setattr(moe, "_DEFAULT_BF16_FUSED_MOE_FORWARD", moe._bf16_fused_moe_forward)
 
     # S=63 stays on triton_mh_moe_forward; S=64 enters v3 when supported.
