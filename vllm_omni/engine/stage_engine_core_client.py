@@ -230,11 +230,12 @@ class StageEngineCoreClientBase(StageClientBase):
                 client_index=client_index,
                 renderer=renderer,
             )
+            client = cast(MPClient, self)
             if engine_manager is not None:
-                self.resources.engine_manager = engine_manager
-                self.start_engine_core_monitor()
+                client.resources.engine_manager = engine_manager
+                client.start_engine_core_monitor()
             if coordinator is not None:
-                self.resources.coordinator = coordinator
+                client.resources.coordinator = coordinator
         except Exception:
             logger.exception(
                 "[%s] stage-%s [rep-%s] EngineCore init failed",
@@ -270,7 +271,7 @@ class StageEngineCoreClientBase(StageClientBase):
         Called by ``OmniBase.check_health()`` and transitively by the
         ``/health`` HTTP endpoint.
         """
-        if self.resources.engine_dead:
+        if cast(MPClient, self).resources.engine_dead:
             raise EngineDeadError(f"Stage-{self.stage_id} engine core is dead")
 
     def _apply_ready_response(self, payload: bytes) -> None:
@@ -287,7 +288,7 @@ class StageEngineCoreClientBase(StageClientBase):
             self.replica_id,
             request.request_id,
         )
-        await super().add_request_async(request)
+        await cast(AsyncMPClient, super()).add_request_async(request)
 
     # ==================== Stage Methods ====================
 
@@ -320,7 +321,7 @@ class StageEngineCoreClientBase(StageClientBase):
             if not address:
                 continue
             host = urlparse(address).hostname
-            if host in {None, "", "*", "0.0.0.0", "::"}:
+            if not host or host in {"*", "0.0.0.0", "::"}:
                 continue
             if _is_loopback_host(host):
                 detected = self._detect_local_ip()
@@ -577,7 +578,7 @@ class StageEngineCoreClientBase(StageClientBase):
         control operations should be executed here and then fanned in-core
         across the workers managed by this EngineCore client.
         """
-        return await super().collective_rpc_async(
+        return await cast(AsyncMPClient, super()).collective_rpc_async(
             method=method,
             timeout=timeout,
             args=args,
