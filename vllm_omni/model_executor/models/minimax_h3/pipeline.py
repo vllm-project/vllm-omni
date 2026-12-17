@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""MiniMax H3 disaggregated encoder and decoder topologies."""
 
 from __future__ import annotations
 
@@ -116,7 +115,6 @@ MINIMAX_H3_S0_ONLY_PIPELINE = PipelineConfig(
 
 
 def distribute_component_offload(stages: tuple[StageConfigType, ...]) -> None:
-    """Carry the resolved DiT policy to the stages owning its auxiliary components."""
     from vllm_omni.config.omni_config import VllmOmniARStageConfig, VllmOmniDiffusionStageConfig
     from vllm_omni.diffusion.offloader.config import (
         TEXT_ENCODER_COMPONENT,
