@@ -183,6 +183,7 @@ def _load_mmap_transform_and_reconstruct(
         backend._using_rank_local_mmap = False
         backend._mmap_transforms_by_tensor_id = {}
         backend._mmap_fused_by_tensor_id = {}
+        backend._mmap_expected_metadata_by_tensor_id = {}
         backend._load_weights_via_mmap(
             pipeline,
             (ResolvedComponent(path="transformer", module=target, selected=True),),
