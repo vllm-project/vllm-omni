@@ -116,7 +116,7 @@ def try_mhc_sinkhorn(
     """
     if (
         gated.device.type != "npu"
-        or epsilon > SINKHORN_OP_MAX_EPSILON
+        or not 0.0 <= epsilon <= SINKHORN_OP_MAX_EPSILON
         or torch.compiler.is_compiling()
         or torch.is_autocast_enabled(gated.device.type)
         or (torch.is_grad_enabled() and gated.requires_grad)
