@@ -60,12 +60,13 @@ class _LazyScale(nn.Module):
 
 
 @hardware_test(res={"cuda": "L4"})
+@pytest.mark.parametrize("warmup_iters", [1, 2])
 @torch.inference_mode()
-def test_one_time_host_sync_in_first_forward_does_not_disable_graphs() -> None:
+def test_one_time_host_sync_in_first_forward_does_not_disable_graphs(warmup_iters: int) -> None:
     device = torch.device(current_omni_platform.device_type, 0)
     torch.manual_seed(0)
     model = _LazyScale().to(device, torch.bfloat16)
-    graph = current_omni_platform.get_graphed_forward_cls()(model, device=device)
+    graph = current_omni_platform.get_graphed_forward_cls()(model, device=device, warmup_iters=warmup_iters)
     x = torch.randn(64, 256, device=device, dtype=torch.bfloat16)
 
     out = graph(x=x)

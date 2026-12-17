@@ -286,8 +286,6 @@ class GraphedForward:
                     for _ in range(warmups):
                         self.module(**static)
                 if self._probe_pending:
-                    # A synchronizing operator raises here on every rank at
-                    # the same point, before any capture starts.
                     with _sync_debug_mode("error"):
                         self.module(**static)
                     self._probe_pending = False
