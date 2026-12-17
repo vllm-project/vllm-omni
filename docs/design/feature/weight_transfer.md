@@ -79,8 +79,9 @@ flag alone does not establish support for every DiT model or backend.
 4. `finish_weight_update()` completes loading before generation resumes.
 
 One publisher owns the session. A named start reserves an `update_id` before
-the first RPC. Finish and abort must carry that ID. Chunks may include it in
-`update_info`. The frontend checks it before forwarding the backend payload.
+the first RPC. Each chunk must carry that ID in `update_info`. The frontend
+checks ownership and removes the ID before forwarding the backend payload.
+Finish and abort must carry the same ID at the top level.
 Legacy clients can still omit the ID throughout. They must serialize requests
 and drain outstanding chunks before retrying.
 
@@ -89,6 +90,15 @@ count for each replica throughout the session. A successful worker method can
 return `None`. Empty replies, explicit rejection, an error on any rank, or a
 changed replica set prevent publication. Replaying a committed finish with a
 different target version returns HTTP 409.
+
+Within one frontend lifetime, each version identifies a single publication.
+The frontend remembers the initial version and all versions published by
+named and anonymous sessions. Automatic assignment skips used versions.
+An explicit conflict returns HTTP 409 before the finish RPC. Since chunks
+may already have modified live weights, the session stays active and
+inference stays blocked until the owner finishes with a fresh version or
+aborts and follows the recovery protocol. A matching committed retry still
+returns the original receipt. The history is in memory and resets on restart.
 
 Abort distinguishes three worker results. `True` confirms untouched weights,
 `False` rejects the session ID, and `None` means the worker cannot establish

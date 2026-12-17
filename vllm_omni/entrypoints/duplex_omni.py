@@ -514,8 +514,7 @@ class DuplexOmni(AsyncOmni):
         """
         if fence.failed:
             raise DuplexSessionError(
-                f"{operation} refused: a weight update failed and the weights are mixed; "
-                f"complete or restart the weight update through finish_weight_update before {operation}",
+                f"{operation} refused: {fence.RECOVERY_MESSAGE}",
                 code="weight_sync_dirty",
                 retryable=True,
             )

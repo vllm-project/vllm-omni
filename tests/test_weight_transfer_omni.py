@@ -611,7 +611,7 @@ def test_orchestrator_abort_never_claims_rollback():
     """An unconfirmed abort must report RELOAD_REQUIRED, not a rolled-back version."""
     omni = _omni_with_rpc(AsyncMock(return_value=[True]))
     asyncio.run(omni.start_weight_update(update_id="A"))
-    asyncio.run(omni.update_weights({"names": []}))
+    asyncio.run(omni.update_weights({"update_id": "A", "names": []}))
 
     omni.collective_rpc = AsyncMock(return_value=[None])
     report = asyncio.run(omni.abort_weight_update(update_id="A"))
@@ -666,7 +666,7 @@ def test_orchestrator_chunk_failure_closes_session_on_both_sides():
     asyncio.run(omni.start_weight_update(update_id="A"))
 
     with pytest.raises(RuntimeError, match="nccl abort"):
-        asyncio.run(omni.update_weights({"names": []}))
+        asyncio.run(omni.update_weights({"update_id": "A", "names": []}))
 
     assert omni._active_update_id is None
     assert omni.get_weight_version() == "0"
@@ -681,7 +681,7 @@ def test_orchestrator_finish_forwards_session_id_to_stages():
     omni = _omni_with_rpc(AsyncMock(return_value=[True]))
     asyncio.run(omni.start_weight_update(update_id="A"))
 
-    asyncio.run(omni.update_weights({"names": ["w"]}))
+    asyncio.run(omni.update_weights({"update_id": "A", "names": ["w"]}))
     omni.collective_rpc.reset_mock()
     info = asyncio.run(omni.finish_weight_update(update_id="A"))
     omni.collective_rpc.assert_awaited_once_with(
@@ -697,7 +697,7 @@ def test_orchestrator_finish_is_idempotent_per_update_id():
     """Replaying finish must not bump the version a second time."""
     omni = _omni_with_rpc(AsyncMock(return_value=[True]))
     asyncio.run(omni.start_weight_update(update_id="A"))
-    asyncio.run(omni.update_weights({"names": ["w"]}))
+    asyncio.run(omni.update_weights({"update_id": "A", "names": ["w"]}))
     asyncio.run(omni.finish_weight_update(weight_version="18", update_id="A"))
 
     omni.collective_rpc.reset_mock()
@@ -710,13 +710,77 @@ def test_orchestrator_finish_is_idempotent_per_update_id():
     assert omni.get_weight_version() == "18"
 
 
+@pytest.mark.asyncio
+async def test_named_session_rejects_untagged_chunk_before_rpc():
+    from vllm_omni.errors import WeightUpdateConflictError
+
+    rpc = AsyncMock(return_value=[True])
+    omni = _omni_with_rpc(rpc)
+    await omni.start_weight_update("B")
+    rpc.reset_mock()
+    with pytest.raises(WeightUpdateConflictError):
+        await omni.update_weights({"names": ["late"]})
+    rpc.assert_not_awaited()
+    assert not omni._weight_chunk_received
+    assert omni.weight_transfer_status()["active_update_id"] == "B"
+
+    await omni.update_weights({"update_id": "B", "names": ["w"]})
+    rpc.assert_awaited_once_with(method="update_weights", args=({"names": ["w"]},), stage_ids=[0])
+
+
+@pytest.mark.asyncio
+async def test_version_reuse_keeps_new_owner_fenced_until_corrected():
+    from vllm_omni.errors import WeightUpdateConflictError
+
+    rpc = AsyncMock(return_value=[True])
+    omni = _omni_with_rpc(rpc)
+    await omni.start_weight_update("A")
+    await omni.update_weights({"update_id": "A", "names": ["w"]})
+    receipt = await omni.finish_weight_update("18", "A")
+    rpc.reset_mock()
+    assert await omni.finish_weight_update("18", "A") == receipt
+    rpc.assert_not_awaited()
+
+    await omni.start_weight_update("B")
+    await omni.update_weights({"update_id": "B", "names": ["w"]})
+    rpc.reset_mock()
+    with pytest.raises(WeightUpdateConflictError):
+        await omni.finish_weight_update("18", "B")
+    rpc.assert_not_awaited()
+    assert omni.weight_transfer_status() == {
+        "weight_version": "18",
+        "active_update_id": "B",
+        "inference_ready": False,
+        "requires_recovery": False,
+    }
+    assert (await omni.finish_weight_update("19", "B"))["weight_version"] == "19"
+    assert omni.weight_transfer_status()["inference_ready"]
+
+
+@pytest.mark.asyncio
+async def test_anonymous_updates_skip_previously_published_versions():
+    from vllm_omni.errors import WeightUpdateConflictError
+
+    omni = _omni_with_rpc(AsyncMock(return_value=[True]))
+    for version in ("2", "1"):
+        await omni.start_weight_update()
+        await omni.update_weights({"names": ["w"]})
+        await omni.finish_weight_update(version)
+    await omni.start_weight_update()
+    await omni.update_weights({"names": ["w"]})
+    for used in ("0", "2"):
+        with pytest.raises(WeightUpdateConflictError):
+            await omni.finish_weight_update(used)
+    assert (await omni.finish_weight_update())["weight_version"] == "3"
+
+
 def test_orchestrator_failed_finish_does_not_advance_version():
     """A lost finish reply says nothing about the live weights, so keep the version."""
     rpc = AsyncMock(side_effect=[[True], [None], RuntimeError("reply lost"), [True]])
     omni = _omni_with_rpc(rpc)
     asyncio.run(omni.start_weight_update(update_id="A"))
 
-    asyncio.run(omni.update_weights({"names": ["w"]}))
+    asyncio.run(omni.update_weights({"update_id": "A", "names": ["w"]}))
     with pytest.raises(RuntimeError, match="reply lost"):
         asyncio.run(omni.finish_weight_update(update_id="A"))
 
@@ -733,7 +797,7 @@ async def test_finish_requires_all_worker_replies(reply):
     rpc = AsyncMock(side_effect=[[[None, None]], [[None, None]], reply, [[True, True]]])
     omni = _omni_with_rpc(rpc)
     await omni.start_weight_update("A")
-    await omni.update_weights({"names": ["w"]})
+    await omni.update_weights({"update_id": "A", "names": ["w"]})
     with pytest.raises((RuntimeError, WeightUpdateUnavailableError)):
         await omni.finish_weight_update("18", "A")
     assert omni.get_weight_version() == "0"
@@ -746,7 +810,7 @@ async def test_replaced_replica_cannot_confirm_an_update():
 
     omni = _omni_with_rpc(AsyncMock(return_value=[None]))
     await omni.start_weight_update("A")
-    await omni.update_weights({"names": ["w"]})
+    await omni.update_weights({"update_id": "A", "names": ["w"]})
     omni.engine.stage_pools[0].clients[0] = object()
     with pytest.raises(WeightUpdateUnavailableError):
         await omni.finish_weight_update("18", "A")
@@ -798,7 +862,7 @@ async def test_partial_write_blocks_admission_and_resume():
     await omni.update_weights({"names": ["first"], "update_id": "A"})
     engine.update_weights.assert_called_once_with({"names": ["first"]})
     with pytest.raises(RuntimeError, match="failed second chunk"):
-        await omni.update_weights({"names": ["second"]})
+        await omni.update_weights({"update_id": "A", "names": ["second"]})
     assert live.tolist() == [10, 2, 3]
     assert not worker._weight_update_active
     assert (await omni.abort_weight_update("A"))["outcome"] == "RELOAD_REQUIRED"

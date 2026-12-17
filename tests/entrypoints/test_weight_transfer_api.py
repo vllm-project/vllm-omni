@@ -181,6 +181,8 @@ def test_named_session_abort_retry_and_commit():
         for path in ("/finish_weight_update", "/abort_weight_update"):
             assert client.post(path, json={"update_id": "A"}).status_code == 409
             assert client.post(path).status_code == 409
+        for chunk in ({"names": ["w"]}, {"names": ["w"], "update_id": "A"}):
+            assert client.post("/update_weights", json={"update_info": chunk}).status_code == 409
         body = {"update_id": "B", "weight_version": "18"}
         assert client.post("/finish_weight_update", json=body).status_code == 409
         for name in ("weight", "bias"):
@@ -191,6 +193,12 @@ def test_named_session_abort_retry_and_commit():
             assert client.post("/finish_weight_update", json=body).json()["weight_version"] == "18"
         assert client.post("/finish_weight_update", json={**body, "weight_version": "19"}).status_code == 409
         assert client.get("/get_weight_version").json()["inference_ready"]
+
+        assert client.post("/start_weight_update", json={"update_id": "C"}).status_code == 200
+        chunk = {"names": ["weight"], "update_id": "C"}
+        assert client.post("/update_weights", json={"update_info": chunk}).status_code == 200
+        assert client.post("/finish_weight_update", json={**body, "update_id": "C"}).status_code == 409
+        assert not client.get("/get_weight_version").json()["inference_ready"]
 
 
 def test_http_client_can_abort_after_lost_start_response(monkeypatch):

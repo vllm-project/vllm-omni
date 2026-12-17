@@ -2017,6 +2017,10 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
     def _committed_update_ids(self) -> dict[str, str]:
         return {}
 
+    @cached_property
+    def _published_weight_versions(self) -> set[str]:
+        return {self.get_weight_version()}
+
     @contextmanager
     def _weight_operation(self) -> Iterator[None]:
         if self._weight_rpc_busy:
@@ -2164,13 +2168,13 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             return {"outcome": "IN_PROGRESS", "weight_version": self.get_weight_version(), "update_id": session}
 
     async def update_weights(self, update_info: dict) -> None:
-        """Forward an upstream chunk, validating an optional session token."""
+        """Check chunk ownership before forwarding the backend payload."""
         with self._weight_operation():
             self._check_weight_health()
             if self._active_update_id is None:
                 raise WeightUpdateConflictError("No weight update session is active")
+            self._check_update_owner(update_info.get("update_id"))
             if "update_id" in update_info:
-                self._check_update_owner(update_info["update_id"])
                 update_info = {key: value for key, value in update_info.items() if key != "update_id"}
             try:
                 await self._weight_transfer_rpc("update_weights", (update_info,))
@@ -2196,10 +2200,13 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 return {"outcome": "COMMITTED", "weight_version": version, "update_id": update_id}
             if not self._weight_chunk_received:
                 raise WeightUpdateConflictError("Cannot publish a weight update without a chunk")
-            current = self.get_weight_version()
             version = str(weight_version) if weight_version is not None else ""
             if not version.strip():
-                version = str(int(current) + 1) if current.isdecimal() else f"{current}+1"
+                version = self.get_weight_version()
+                while version in self._published_weight_versions:
+                    version = str(int(version) + 1) if version.isdecimal() else f"{version}+1"
+            elif version in self._published_weight_versions:
+                raise WeightUpdateConflictError("This weight version has already been published")
             try:
                 if update_id is None:
                     await self._weight_transfer_rpc("finish_weight_update")
@@ -2208,6 +2215,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             except BaseException:
                 await self._fail_weight_update(finishing=True)
                 raise
+            self._published_weight_versions.add(version)
             self._weight_version = version
             if update_id is not None:
                 self._committed_update_ids[update_id] = version

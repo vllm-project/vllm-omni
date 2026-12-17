@@ -688,7 +688,7 @@ async def test_duplex_committed_receipt_does_not_rearm_fence(monkeypatch) -> Non
     monkeypatch.setattr(omni, "_weight_transfer_rpc", rpc)
     try:
         await omni.start_weight_update("first")
-        await omni.update_weights({"chunk": 0})
+        await omni.update_weights({"update_id": "first", "chunk": 0})
         receipt = await omni.finish_weight_update("7", update_id="first")
         assert receipt == await omni.start_weight_update("first")
         with pytest.raises(WeightUpdateConflictError):
@@ -702,6 +702,8 @@ async def test_duplex_committed_receipt_does_not_rearm_fence(monkeypatch) -> Non
 @pytest.mark.asyncio
 @pytest.mark.parametrize("untouched", [True, False])
 async def test_duplex_chunk_failure_tracks_automatic_abort(monkeypatch, untouched: bool) -> None:
+    from vllm_omni.errors import WeightUpdateUnavailableError
+
     omni, engine = _make_omni(monkeypatch)
 
     async def rpc(method, args=()):
@@ -713,9 +715,18 @@ async def test_duplex_chunk_failure_tracks_automatic_abort(monkeypatch, untouche
     try:
         await omni.start_weight_update("first")
         with pytest.raises(RuntimeError, match="chunk failed"):
-            await omni.update_weights({"names": ["weight"]})
+            await omni.update_weights({"update_id": "first", "names": ["weight"]})
         assert omni.weight_transfer_status()["inference_ready"] is untouched
-        assert (engine.duplex_weight_sync_fence.refusal() is None) is untouched
+        refusal = engine.duplex_weight_sync_fence.refusal()
+        if untouched:
+            assert refusal is None
+        else:
+            assert omni.weight_transfer_status()["requires_recovery"]
+            assert "recreate the rollout engine" in str(refusal)
+            with pytest.raises(DuplexSessionError, match="recreate the rollout engine"):
+                await omni.add_lora(*_WEIGHT_SYNC_CALLS["add_lora"])
+            with pytest.raises(WeightUpdateUnavailableError):
+                await omni.start_weight_update("retry")
     finally:
         omni.shutdown()
 
