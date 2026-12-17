@@ -455,7 +455,9 @@ def main():
     video_frames = _flatten_to_array(output.images)
     # postprocess_video returns float32 in [0,1]; mux_video_audio_bytes needs uint8
     if isinstance(video_frames, np.ndarray) and video_frames.dtype != np.uint8:
-        video_frames = (np.clip(video_frames, 0, 1) * 255).astype(np.uint8)
+        np.clip(video_frames, 0, 1, out=video_frames)
+        video_frames *= 255
+        video_frames = video_frames.astype(np.uint8)
     num_frames = video_frames.shape[0] if isinstance(video_frames, np.ndarray) else len(video_frames)
 
     from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
