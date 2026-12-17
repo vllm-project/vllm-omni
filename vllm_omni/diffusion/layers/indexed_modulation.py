@@ -519,6 +519,27 @@ def _indexed_gate_impl(
     return output
 
 
+def _torch_rms_norm_indexed_scale_shift(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    normalized = x.float()
+    variance = normalized.pow(2).mean(-1, keepdim=True)
+    normalized = normalized * torch.rsqrt(variance + eps)
+    normalized = weight.float() * normalized
+    if x.device.type == "mps":
+        gain = (1.0 + scale.float()).index_select(0, indices)
+        bias = shift.float().index_select(0, indices)
+        return bias.addcmul_(normalized, gain).to(x.dtype)
+
+    normalized = normalized.to(x.dtype)
+    return (normalized * (1.0 + scale.index_select(0, indices)) + shift.index_select(0, indices)).to(x.dtype)
+
+
 def _rms_norm_indexed_scale_shift_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -529,12 +550,7 @@ def _rms_norm_indexed_scale_shift_impl(
 ) -> torch.Tensor:
     """Fuse RMSNorm with an indexed affine transform."""
     if x.device.type in ("cpu", "mps"):
-        input_dtype = x.dtype
-        normalized = x.float()
-        variance = normalized.pow(2).mean(-1, keepdim=True)
-        normalized = normalized * torch.rsqrt(variance + eps)
-        normalized = (weight.float() * normalized).to(input_dtype)
-        return (normalized * (1.0 + scale.index_select(0, indices)) + shift.index_select(0, indices)).to(input_dtype)
+        return _torch_rms_norm_indexed_scale_shift(x, weight, shift, scale, indices, eps)
     if current_omni_platform.is_npu():
         if x.shape[0] == 0:
             return torch.empty_like(x)
@@ -581,15 +597,13 @@ def _indexed_gate_rms_norm_scale_shift_impl(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fuse gated residual, the following RMSNorm, and AdaLN affine."""
     if residual.device.type in ("cpu", "mps"):
-        input_dtype = residual.dtype
-        residual_out = (residual + gate.index_select(0, indices) * branch).to(input_dtype)
-        normalized = residual_out.float()
-        variance = normalized.pow(2).mean(-1, keepdim=True)
-        normalized = normalized * torch.rsqrt(variance + eps)
-        normalized = (weight.float() * normalized).to(input_dtype)
-        modulated_out = (normalized * (1.0 + scale.index_select(0, indices)) + shift.index_select(0, indices)).to(
-            input_dtype
-        )
+        if residual.device.type == "mps":
+            residual_out = torch.addcmul(residual.float(), gate.float().index_select(0, indices), branch.float()).to(
+                residual.dtype
+            )
+        else:
+            residual_out = (residual + gate.index_select(0, indices) * branch).to(residual.dtype)
+        modulated_out = _torch_rms_norm_indexed_scale_shift(residual_out, weight, shift, scale, indices, eps)
         return residual_out, modulated_out
     rows, hidden_size = residual.shape
     if _supports_eagle_indexed_gate_norm_modulate(residual.device, hidden_size):

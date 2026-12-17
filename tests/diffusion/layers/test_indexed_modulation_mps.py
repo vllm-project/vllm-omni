@@ -35,6 +35,12 @@ def _assert_matches_cpu(actual: torch.Tensor, expected: torch.Tensor, device: st
     torch.testing.assert_close(actual.cpu(), expected)
 
 
+def _rms_norm_affine_fp32_reference(x, weight, shift, scale, indices, eps):
+    x_fp32 = x.float()
+    normalized = x_fp32 * torch.rsqrt(x_fp32.square().mean(-1, keepdim=True) + eps) * weight.float()
+    return (normalized * (1.0 + scale.float()[indices]) + shift.float()[indices]).to(x.dtype)
+
+
 def test_indexed_scale_shift_in_place(device, modulation_inputs):
     x, _, _, shift, scale, _, indices = modulation_inputs
     expected = im.indexed_scale_shift_(x.clone(), shift, scale, indices)
@@ -55,7 +61,10 @@ def test_indexed_gate(device, modulation_inputs):
 def test_rms_norm_indexed_scale_shift(device, modulation_inputs):
     x, _, weight, shift, scale, _, indices = modulation_inputs
     args = (x, weight, shift, scale, indices)
-    expected = im.rms_norm_indexed_scale_shift(*args, eps=1e-5)
+    if device == "mps":
+        expected = _rms_norm_affine_fp32_reference(*args, eps=1e-5)
+    else:
+        expected = im.rms_norm_indexed_scale_shift(*args, eps=1e-5)
     actual = im.rms_norm_indexed_scale_shift(*(tensor.to(device) for tensor in args), eps=1e-5)
     _assert_matches_cpu(actual, expected, device)
 
@@ -63,7 +72,34 @@ def test_rms_norm_indexed_scale_shift(device, modulation_inputs):
 def test_indexed_gate_rms_norm_scale_shift(device, modulation_inputs):
     x, branch, weight, shift, scale, gate, indices = modulation_inputs
     args = (x, gate, branch, weight, shift, scale, indices)
-    expected = im.indexed_gate_rms_norm_scale_shift(*args, eps=1e-5)
-    actual = im.indexed_gate_rms_norm_scale_shift(*(tensor.to(device) for tensor in args), eps=1e-5)
-    for output, reference in zip(actual, expected, strict=True):
-        _assert_matches_cpu(output, reference, device)
+    if device == "mps":
+        expected_residual = (x.float() + gate.float()[indices] * branch.float()).to(x.dtype)
+        expected_modulated = _rms_norm_affine_fp32_reference(expected_residual, weight, shift, scale, indices, eps=1e-5)
+    else:
+        expected_residual, expected_modulated = im.indexed_gate_rms_norm_scale_shift(*args, eps=1e-5)
+
+    residual, modulated = im.indexed_gate_rms_norm_scale_shift(*(tensor.to(device) for tensor in args), eps=1e-5)
+    assert residual.device.type == device
+    torch.testing.assert_close(residual.cpu(), expected_residual, rtol=0, atol=0)
+    _assert_matches_cpu(modulated, expected_modulated, device)
+
+
+@pytest.mark.parametrize("table_dtype", [torch.bfloat16, torch.float32], ids=["bf16_table", "fp32_table"])
+@pytest.mark.parametrize("fused_gate", [False, True], ids=["standalone", "fused_gate"])
+def test_rms_norm_affine_rounding_boundary(device, table_dtype, fused_gate):
+    x = torch.ones((2, 5376), dtype=torch.bfloat16, device=device)
+    weight = torch.full((x.shape[1],), 1.125, dtype=x.dtype, device=device)
+    shift = torch.zeros((1, x.shape[1]), dtype=table_dtype, device=device)
+    scale = torch.full_like(shift, 0.09375)
+    indices = torch.zeros(x.shape[0], dtype=torch.long, device=device)
+    if fused_gate:
+        _, actual = im.indexed_gate_rms_norm_scale_shift(
+            x, torch.zeros_like(shift), x, weight, shift, scale, indices, eps=1e-6
+        )
+    else:
+        actual = im.rms_norm_indexed_scale_shift(x, weight, shift, scale, indices, eps=1e-6)
+
+    expected_value = 1.2265625 if device == "mps" else 1.234375
+    expected = torch.full(x.shape, expected_value, dtype=x.dtype, device="cpu")
+    assert actual.device == x.device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
