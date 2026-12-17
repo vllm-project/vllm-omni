@@ -114,9 +114,13 @@ def _parse_session_ref_audio(
 ) -> tuple[str, bytes, int, str] | None:
     """Validate and decode ``ref_audio`` + ``ref_text`` into an immutable session-owned payload.
 
-    Returns ``None`` when ``ref_audio`` is omitted or explicitly cleared (``None`` / ``""``).
-    Raises :class:`DuplexRuntimeConfigError` when ``ref_audio`` is provided but malformed or
-    missing its companion ``ref_text``.
+    Resolution order: an ``extra_body.ref_audio`` key (present but ``None``/empty means an
+    explicit clear) overrides the typed top-level ``config.ref_audio``; without the key the
+    top-level value applies. Returns ``None`` when no reference is requested, and raises
+    :class:`DuplexRuntimeConfigError` (``invalid_ref_audio``) when ``ref_audio`` is provided
+    but malformed, oversized (decoded bytes > 16 MiB), or missing its companion ``ref_text``.
+    Raising from ``prepare_runtime_config`` / ``runtime_config_for_update`` rejects the open /
+    update atomically: nothing is registered or adopted.
     """
     raw_audio = getattr(config, "ref_audio", None)
     raw_text: object = None
@@ -158,6 +162,8 @@ def _parse_session_ref_audio(
         raise DuplexRuntimeConfigError(
             "Fish Realtime ref_audio must be a valid WAV file", code="invalid_ref_audio"
         ) from exc
+    if sr <= 0:
+        raise DuplexRuntimeConfigError("Fish Realtime ref_audio contains no audio samples", code="invalid_ref_audio")
     if sw == 2:
         arr = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
     elif sw == 4:
@@ -169,7 +175,7 @@ def _parse_session_ref_audio(
         )
     if ch > 1:
         arr = arr.reshape(-1, ch).mean(axis=1)
-    if arr.size == 0 or sr <= 0:
+    if arr.size == 0:
         raise DuplexRuntimeConfigError("Fish Realtime ref_audio contains no audio samples", code="invalid_ref_audio")
     ref_text = raw_text.strip()
     digest = hashlib.sha256(wav_bytes + ref_text.encode("utf-8")).hexdigest()[:12]

@@ -35,6 +35,13 @@ _qwen3_tts_prompt_len_cache: dict[str, tuple[Any, Mapping[str, int] | None, Mapp
 _tokenizer_cache: dict[tuple[str, bool], Any] = {}
 _ref_audio_registry: OrderedDict[str, tuple[torch.Tensor, int, str]] = OrderedDict()
 _ref_audio_owners: dict[str, set[str]] = {}
+#: Bounded drain tail. Retention guarantee: an entry owned by at least one live
+#: session is pinned and never evicted, so active sessions keep a stable voice.
+#: When the last owner goes away (replace/clear/close), the entry lingers in
+#: this best-effort LRU tail so in-flight stage prompts that already carry its
+#: ``voice_name`` usually still resolve it — this is NOT a hard guarantee: under
+#: eviction pressure beyond this cap the entry is dropped and ``thinker2s2pro``
+#: falls back to a text-only prompt for the units still referencing it.
 _MAX_UNOWNED_REF_AUDIO = 32
 
 _FISH_CONTROL_TOKEN_RE = re.compile(r"<\|[^>]+\|>")
@@ -54,20 +61,41 @@ def is_session_ref_audio_registered(session_id: str, voice_name: str) -> bool:
     return voice_name in _ref_audio_registry and session_id in _ref_audio_owners.get(voice_name, ())
 
 
+def _evict_unowned_ref_audio_over_cap() -> None:
+    """Evict oldest unowned registry entries beyond the drain-tail cap.
+
+    Entries owned by at least one live session are pinned and never evicted, so
+    an active session's voice stays stable. Unowned entries linger in LRU order
+    only up to :data:`_MAX_UNOWNED_REF_AUDIO`, keeping in-flight downstream work
+    resolvable while bounding long-lived servers.
+    """
+    unowned = [k for k in _ref_audio_registry if not _ref_audio_owners.get(k)]
+    while len(unowned) > _MAX_UNOWNED_REF_AUDIO:
+        evict_key = unowned.pop(0)
+        _ref_audio_registry.pop(evict_key, None)
+
+
 def release_session_ref_audio(session_id: str, *, keep_voice_name: str | None = None) -> None:
-    """Release reference-voice entries owned by ``session_id`` and evict any with no live owners."""
+    """Release reference-voice entries owned by ``session_id``.
+
+    Entries whose last owner goes away are not dropped immediately: they stay in the
+    bounded LRU drain tail (see :data:`_MAX_UNOWNED_REF_AUDIO`) so stage prompts already
+    carrying their ``voice_name`` usually still resolve during replace/clear/close drain.
+    The tail is best-effort and capped; once evicted, ``thinker2s2pro`` falls back to a
+    text-only prompt for that voice. Owned entries remain pinned and are never evicted.
+    """
     if not session_id:
         return
-    to_remove: list[str] = []
+    released_unowned = False
     for voice_name, owners in list(_ref_audio_owners.items()):
         if voice_name == keep_voice_name or session_id not in owners:
             continue
         owners.discard(session_id)
         if not owners:
-            to_remove.append(voice_name)
-    for voice_name in to_remove:
-        _ref_audio_owners.pop(voice_name, None)
-        _ref_audio_registry.pop(voice_name, None)
+            _ref_audio_owners.pop(voice_name, None)
+            released_unowned = True
+    if released_unowned:
+        _evict_unowned_ref_audio_over_cap()
 
 
 def register_ref_audio(
@@ -81,8 +109,10 @@ def register_ref_audio(
     """Register a decoded reference voice clip for S2-Pro speaker cloning.
 
     When ``session_id`` is provided, retention is tied to live session ownership
-    and released via :func:`release_session_ref_audio`. Unowned entries are
-    bounded by an LRU cap so long-lived servers never leak reference clips.
+    and released via :func:`release_session_ref_audio`; owned entries are pinned
+    against eviction. Entries with no live owner linger in a bounded LRU drain
+    tail so long-lived servers never leak reference clips while in-flight stage
+    work can still resolve recently released ones.
     """
     wav_t = (
         wav.detach().to(dtype=torch.float32).reshape(-1).cpu()
@@ -97,11 +127,7 @@ def register_ref_audio(
         _ref_audio_owners.setdefault(key, set()).add(session_id)
     _ref_audio_registry[key] = (wav_t, int(sr), ref_text.strip())
     _ref_audio_registry.move_to_end(key)
-    if not session_id:
-        unowned = [k for k in _ref_audio_registry if not _ref_audio_owners.get(k)]
-        while len(unowned) > _MAX_UNOWNED_REF_AUDIO:
-            evict_key = unowned.pop(0)
-            _ref_audio_registry.pop(evict_key, None)
+    _evict_unowned_ref_audio_over_cap()
 
 
 def set_default_qwen3_tts_model_path(model_path: str | None) -> None:
