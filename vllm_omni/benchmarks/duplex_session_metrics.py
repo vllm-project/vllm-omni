@@ -496,12 +496,15 @@ def print_duplex_response_latency_metrics(metrics: Mapping[str, object]) -> None
             printed_digits = 2 if unit == "ms" else digits
             print(f"{{:<40}} {{:<10.{printed_digits}f}}".format(heading, metrics[f"{stat}_{name}"]))
     for _bucket, name, label, count_heading in _DUPLEX_RESPONSE_TTFT_ORIGIN_FIELDS:
-        if f"num_{name}_samples" in metrics:
-            print(f"{count_heading:<40} {int(metrics[f'num_{name}_samples']):<10d}")
+        count = metrics.get(f"num_{name}_samples")
+        if isinstance(count, int) and not isinstance(count, bool):
+            print(f"{count_heading:<40} {count:<10d}")
         if f"mean_{name}" not in metrics:
             continue
         for stat, title in (("mean", "Mean"), ("median", "Median"), ("p99", "P99")):
-            print(f"{f'{title} {label} (ms):':<40} {metrics[f'{stat}_{name}']:<10.2f}")
+            value = metrics.get(f"{stat}_{name}")
+            if isinstance(value, int | float) and not isinstance(value, bool):
+                print(f"{f'{title} {label} (ms):':<40} {value:<10.2f}")
     factor = metrics.get("real_time_factor")
     if isinstance(factor, dict) and factor["p90"] is not None:
         print(f"Audio Delivery RTF P90: {factor['p90']:.4f} ({factor['count']} replies)")
