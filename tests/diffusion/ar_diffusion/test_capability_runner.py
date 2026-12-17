@@ -14,7 +14,7 @@ import torch
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.request import OmniDiffusionRequest
-from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput
+from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput, NewRequestData
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, RunnerOutput
 from vllm_omni.experimental.ar_diffusion.capability import (
@@ -757,6 +757,38 @@ def _use_main_runner_step_dispatch(runner: ARDiffusionModelRunner) -> None:
     runner.od_config.streaming_output = False
 
 
+def test_full_forward_in_step_mode_binds_and_closes_the_session_once(monkeypatch, platform_synchronize_calls):
+    pipeline = StepCapablePipeline(lingbot_like_spec())
+    runner = make_runner(pipeline, step_execution=True)
+    _use_main_runner_step_dispatch(runner)
+    request = OmniDiffusionRequest(
+        prompt={"prompt": "render"},
+        sampling_params=OmniDiffusionSamplingParams(
+            extra_args={"session_id": "file", "reset": True, "close_session": True}
+        ),
+        request_id="file",
+        use_step_execution=False,
+    )
+    scheduled = scheduler_output(request_ids=())
+    scheduled.scheduled_new_reqs.append(NewRequestData(request.request_id, request))
+    scheduled.num_running_reqs = 1
+    expected = DiffusionOutput()
+
+    def forward(self, req, **kwargs):
+        assert req is request
+        assert pipeline.bound_state is runner._sessions["file"]
+        return expected
+
+    monkeypatch.setattr(DiffusionModelRunner, "execute_model", forward)
+    output = runner.execute_stepwise(scheduled).get_request_output("file")
+
+    assert output.finished and output.result is expected
+    assert pipeline.binds == ["file"] and pipeline.closes == ["file"]
+    assert platform_synchronize_calls == [None]
+    assert len(runner._perf_e2e_times) == 1
+    assert not runner._sessions and not runner._stepwise_chunk_started
+
+
 @pytest.mark.parametrize("reason", ["interaction", "timeout"])
 def test_execute_stepwise_resumes_inside_bound_session_before_batch(monkeypatch, reason):
     from vllm_omni.diffusion.data import DiffusionOutput
@@ -770,6 +802,7 @@ def test_execute_stepwise_resumes_inside_bound_session_before_batch(monkeypatch,
 
     def resume(request_state, received_reason):
         assert request_state is state
+        assert not request_state.ready
         assert received_reason == reason
         assert pipeline.bound_state is not None
         request_state.ready = True
