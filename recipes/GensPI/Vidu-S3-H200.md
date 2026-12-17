@@ -137,7 +137,8 @@ For realtime Mini with default INT8 on one NVIDIA GPU, `cpu_offload` keeps the b
 refiner weights in host memory and loads only the active stage onto the GPU.
 Switching stages discards the device copy without copying weights back to the
 host. Budget host RAM for both stages throughout the worker lifetime. Set
-`pin_cpu_memory: false` at the stage level to use pageable host memory.
+`pin_cpu_memory: false` at the stage level to use pageable host memory; if
+host pinning fails at startup, the worker falls back to pageable CPU masters.
 Multi-GPU deployments, other platforms, FP8 conversion and the opt-in
 SM90 INT8 kernel retain the original two-way transfers.
 
