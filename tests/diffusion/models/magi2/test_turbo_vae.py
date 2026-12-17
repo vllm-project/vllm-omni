@@ -86,6 +86,7 @@ def test_turbo_norm_cpu_fallback(activation):
 
 @pytest.mark.parametrize("package", [None, ModuleType("mindiesd")])
 def test_turbo_norm_missing_mindiesd_api(monkeypatch, package):
+    pytest.importorskip("torch_npu")
     from vllm_omni.diffusion.models.magi2.layers.npu import turbo_vae_norm
 
     monkeypatch.setitem(sys.modules, "mindiesd", package)
@@ -94,6 +95,7 @@ def test_turbo_norm_missing_mindiesd_api(monkeypatch, package):
 
 @pytest.mark.parametrize(("activation", "name"), [(None, None), (nn.SiLU(), "silu"), (nn.ReLU(), "relu")])
 def test_turbo_norm_mindiesd_dispatch(monkeypatch, activation, name):
+    pytest.importorskip("torch_npu")
     from vllm_omni.diffusion.models.magi2.layers.npu import turbo_vae_norm
 
     sd = ModuleType("mindiesd")
