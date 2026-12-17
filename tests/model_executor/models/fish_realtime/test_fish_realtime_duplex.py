@@ -2527,11 +2527,7 @@ async def test_fish_realtime_duplex_tool_calling_lifecycle():
 
     # 2. Repeated XML tool calls generate distinct call_ids (no call_0 ledger collision).
     xml_call = (
-        "<tool_call>\n"
-        "<function=get_weather>\n"
-        "<parameter=location>\nMadrid\n</parameter>\n"
-        "</function>\n"
-        "</tool_call>"
+        "<tool_call>\n<function=get_weather>\n<parameter=location>\nMadrid\n</parameter>\n</function>\n</tool_call>"
     )
     c1 = plugin.parse_function_call({"tool_call": xml_call})
     c2 = plugin.parse_function_call({"tool_call": xml_call})
@@ -2634,3 +2630,121 @@ async def test_fish_realtime_runner_accepts_tool_followup_response_create():
         assert plugin.has_pending_tool_followup(harness.session.runtime_config) is False
     finally:
         await close_harness(harness)
+
+
+@pytest.mark.asyncio
+async def test_fish_realtime_tool_update_clear_and_post_init_rejection():
+    """Tools can be updated or cleared with null before the first append, and changes after init are rejected."""
+    from vllm_omni.engine.duplex.config import DuplexSessionConfig
+    from vllm_omni.engine.duplex.contracts import DuplexFence
+    from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
+    from vllm_omni.model_executor.models.fish_realtime.duplex.plugin import FishRealtimeDuplexPlugin
+
+    plugin = FishRealtimeDuplexPlugin(lambda *_a, **_kw: "B64")
+    tool_a = {
+        "type": "function",
+        "name": "get_weather",
+        "description": "Weather",
+        "parameters": {"type": "object", "properties": {}},
+    }
+    tool_b = {
+        "type": "function",
+        "name": "calculate",
+        "description": "Math",
+        "parameters": {"type": "object", "properties": {}},
+    }
+
+    cfg = DuplexSessionConfig(model="fishaudio/realtime1-mini-thinker", extra_body={"realtime_tools": [tool_a]})
+    rt = await plugin.prepare_runtime_config(cfg, model_config=None)
+    assert [t["function"]["name"] for t in rt["realtime_tools"]] == ["get_weather"]
+
+    # Clearing tools with null before first append clears runtime_config["realtime_tools"].
+    cfg.apply_realtime_update({"tools": None}, session_id="s-tools")
+    rt = plugin.runtime_config_for_update(cfg, rt)
+    assert rt["realtime_tools"] == []
+
+    # Re-adding a tool before first append succeeds and is rendered into the first prompt.
+    cfg.apply_realtime_update({"tools": [tool_a]}, session_id="s-tools")
+    rt = plugin.runtime_config_for_update(cfg, rt)
+    assert [t["function"]["name"] for t in rt["realtime_tools"]] == ["get_weather"]
+
+    state = plugin.create_session_state()
+    fence = DuplexFence(session_id="s-tools", epoch=0, turn_id=0)
+    plugin._fish_data_plane.bind_session_state("s-tools", state)
+    plan = plugin.plan_append(
+        request_id="req-tools-0",
+        fence=fence,
+        session_config={},
+        runtime_config=rt,
+        seq=0,
+        turn_seq=0,
+        payload={"text": "hello"},
+        final=True,
+        sampling_params=None,
+    )
+    patch = plugin.runtime_patch_for_submitted_prompt(plan.prompt)
+    assert patch == {"fish_system_prompt_sent": True}
+    rt = {**rt, **patch}
+
+    # Same tools after init is a no-op.
+    rt_same = plugin.runtime_config_for_update(cfg, rt)
+    assert rt_same["realtime_tools"] == rt["realtime_tools"]
+
+    # Adding a new tool after init is explicitly rejected.
+    cfg_add = DuplexSessionConfig(
+        model="fishaudio/realtime1-mini-thinker",
+        extra_body={"realtime_tools": [tool_a, tool_b]},
+    )
+    with pytest.raises(DuplexRuntimeConfigError) as exc_add:
+        plugin.runtime_config_for_update(cfg_add, rt)
+    assert exc_add.value.code == "tools_update_unsupported"
+
+    # Clearing tools with null after init is also explicitly rejected.
+    cfg_clear = DuplexSessionConfig(model="fishaudio/realtime1-mini-thinker")
+    with pytest.raises(DuplexRuntimeConfigError) as exc_clear:
+        plugin.runtime_config_for_update(cfg_clear, rt)
+    assert exc_clear.value.code == "tools_update_unsupported"
+
+
+@pytest.mark.asyncio
+async def test_fish_realtime_eager_draft_delivers_all_buffered_tool_calls():
+    """Multiple tool calls completed during EAGER_DRAFTING are all emitted in order on TURN_END."""
+    from vllm_omni.model_executor.models.fish_realtime.duplex.plugin import FishRealtimeDuplexPlugin
+
+    plugin = FishRealtimeDuplexPlugin(lambda *_a, **_kw: "B64")
+    state = plugin.create_session_state()
+    state.coordinator.turn_controller = _ScriptedTurnController(
+        [
+            [TurnControllerOutput(TurnControllerEvent.TAKEN, chunk_index=0)],
+            [TurnControllerOutput(TurnControllerEvent.EAGER_END, chunk_index=1)],
+            [TurnControllerOutput(TurnControllerEvent.TURN_END, chunk_index=2)],
+        ]
+    )
+    plugin._fish_data_plane.bind_session_state("eager-multi-tool", state)
+    fake_sess = SimpleNamespace(
+        session_id="eager-multi-tool",
+        active_request_id="req-eager-multi",
+        turn_id=1,
+        config=SimpleNamespace(response_format="pcm", speed=None, modalities=("text", "audio")),
+    )
+    noop_port = SimpleNamespace(turn_controller_stage_id=lambda: None)
+
+    await plugin.step_control_plane_audio(
+        state, noop_port, {"audio": np.zeros(5120, dtype=np.float32)}, assistant_playing=False, session=fake_sess
+    )
+    await plugin.step_control_plane_audio(
+        state, noop_port, {"audio": np.zeros(5120, dtype=np.float32)}, assistant_playing=False, session=fake_sess
+    )
+    assert state.coordinator.eager_gate.is_holding is True
+
+    xml_1 = "<tool_call>\n<function=get_weather>\n<parameter=location>\nMadrid\n</parameter>\n</function>\n</tool_call>"
+    xml_2 = "<tool_call>\n<function=get_weather>\n<parameter=location>\nParis\n</parameter>\n</function>\n</tool_call>"
+    _, held = state.coordinator.on_thinker_delta(f"plan</think>\n{xml_1}\n{xml_2}", is_final=True)
+    assert held is True
+
+    cp_promote = await plugin.step_control_plane_audio(
+        state, noop_port, {"audio": np.zeros(5120, dtype=np.float32)}, assistant_playing=False, session=fake_sess
+    )
+    promoted = cp_promote.get("promoted_model_events")
+    assert isinstance(promoted, list) and len(promoted) == 2
+    assert [ev.get("tool_call") for ev in promoted] == [xml_1, xml_2]
