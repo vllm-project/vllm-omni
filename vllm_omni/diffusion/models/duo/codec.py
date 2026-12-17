@@ -259,7 +259,7 @@ class DuoCodecPipeline(nn.Module):
         device = self.device
         if mode == "duo_5_17":
             pixels = torch.as_tensor(rgb.copy()).permute(2, 0, 1)[None, :, None].to(device).float() / 255
-            with torch.inference_mode(), torch.autocast("cuda", enabled=False):
+            with torch.inference_mode(), torch.autocast(self.device.type, enabled=False):
                 x = self.video.processor.transform_tensor(pixels)
                 moments = self.video._adaptive_encode(x)
                 z = moments.chunk(2, dim=1)[0][0].float()
@@ -267,7 +267,7 @@ class DuoCodecPipeline(nn.Module):
             with (
                 torch.random.fork_rng(devices=[device.index]),
                 torch.inference_mode(),
-                torch.autocast("cuda", dtype=torch.float16),
+                torch.autocast(self.device.type, dtype=torch.float16),
             ):
                 torch.manual_seed(seed)
                 z = self.video.encode_images([rgb])[0].float()
@@ -355,7 +355,7 @@ class DuoCodecPipeline(nn.Module):
                         window * self.video.latents_std[None, :, None, None, None]
                         + self.video.latents_mean[None, :, None, None, None]
                     )
-                    with torch.autocast("cuda", dtype=torch.float16):
+                    with torch.autocast(self.device.type, dtype=torch.float16):
                         raw = self._decode_video_window(z)
                     if audio_root and async_audio:
                         with torch.cuda.stream(self._audio_stream), torch.jit.optimized_execution(False):

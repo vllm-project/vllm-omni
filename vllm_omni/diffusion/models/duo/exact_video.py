@@ -30,7 +30,7 @@ class DuoExactVideoDecoder:
         device = next(model.parameters()).device
         z = torch.cat(parts, dim=1)[None].to(device).float()
         z = z * model.latents_std[None, :, None, None, None] + model.latents_mean[None, :, None, None, None]
-        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16):
             if self.cache_temporal_overlap and self.next_block_lookahead:
                 # decode_temporal(12) executes [0:7] and [5:12]. The former
                 # is the exact seven-code window decoded on the previous push.
