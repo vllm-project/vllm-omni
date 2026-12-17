@@ -568,7 +568,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
             if any(bool(flag.item()) for flag in fast_path):
                 multimodal_outputs["nvc_function_fast_path"] = fast_path
             ack_continuations = []
-            for info in info_dicts:
+            for info, fast_flag in zip(info_dicts, fast_path):
                 session = self._sessions.get(info.get("request_id"), {}) if isinstance(info, dict) else {}
                 queues = session.get("nvc_tool_ack_queues")
                 order = session.get("nvc_tool_ack_order")
@@ -581,8 +581,11 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                     )
                 # This metadata is assembled immediately before sample() consumes
                 # one token. More than one token means the ACK needs another
-                # paced frame even if the client's microphone is paused.
-                ack_continuations.append(torch.tensor([int(remaining > 1)], dtype=torch.int64))
+                # paced frame even if the client's microphone is paused. A
+                # function fast-path frame cannot consume that ACK token, so it
+                # must not charge the ACK budget or request a paced continuation.
+                owns_frame = bool(fast_flag.item())
+                ack_continuations.append(torch.tensor([int(remaining > 1 and not owns_frame)], dtype=torch.int64))
             if any(bool(flag.item()) for flag in ack_continuations):
                 multimodal_outputs["nvc_ack_continuation"] = ack_continuations
             if len(info_dicts) == 1:
