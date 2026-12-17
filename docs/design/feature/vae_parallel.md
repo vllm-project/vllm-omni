@@ -10,6 +10,7 @@ We use **Qwen-Image** as the reference implementation for decode parallel, and *
 - [Overview](#overview)
 - [Step-by-Step Implementation (Decode)](#step-by-step-implementation-decode)
 - [Encode Parallel Implementation](#encode-parallel-implementation)
+- [Hunyuan image tile execution](#hunyuan-image-tile-execution)
 - [Testing](#testing)
 - [Reference Implementations](#reference-implementations)
 - [Summary](#summary)
@@ -439,6 +440,41 @@ def tiled_encode(self, x: torch.Tensor) -> torch.Tensor:
 | `broadcast_result` | Often `False` (only rank 0 needs output) | `True` (all ranks need latents for diffusion) |
 | Patchify | Applied in merge (unpatchify) | Handled by parent `_encode()` before `tiled_encode()` |
 | Temporal chunking | Frame-by-frame | Chunk-based (e.g., 1 + 4n frames) |
+
+## Hunyuan image tile execution
+
+Enable spatial tiling with `--vae-use-tiling`. The default K=1 with graphs off
+keeps the native loop. Set `--vae-tile-batch-size auto` to estimate a limit per
+compatible group, or supply a positive integer for a fixed maximum. Add
+`--vae-tile-graph` to request graph replay independently. A single tile, including
+a tail of one, is eligible for replay.
+
+The Worker asks opted-in VAEs for `get_tile_operations`. Each operation supplies
+an independent image forward, lazy local examples and an attachment callback.
+Hunyuan registers decode first, then conditioning-image encode under the same
+device budget. The encoder restores its expanded temporal view after packing.
+Temporal sequences, posterior sampling, blending and collectives stay outside
+the graph. Models with mutable caches must qualify their own adapter.
+
+After loading weights, the Worker drains submissions and asynchronous copies.
+The default budget reserves 1 GiB for the pipeline and includes 1 GiB of peak
+headroom per operation. Preparation uses a 1024 x 1024 image unless both
+`diffusion_kv_profile_height` and `diffusion_kv_profile_width` are supplied.
+Each rank uses the same assignment as serving. Auto screens candidates using
+a singleton measurement and checks actual full and tail batch costs. Earlier
+groups keep their limits while later groups have space reserved for K=1.
+This is a conservative capacity estimate for prepared examples, not a latency
+search or a hard bound on larger requests. Capture costs are checked again
+and the larger estimate is charged before preparing another operation.
+
+The local planner groups tensors by shape, strides, dtype and device. It packs
+one batch at a time and preserves real edge shapes and original batch extents.
+All forwards use the caller stream. Each graph signature owns one static input
+and output. The runner copies outputs before reuse. Unknown groups in auto mode
+use K=1. Missing graph signatures run eagerly without new profiling or capture.
+Weight changes invalidate prepared resources. Until preparation runs again,
+replay is disabled. Failed preparation can fall back to native tiling only after
+successful cleanup. Errors during inference propagate to the caller.
 
 ## Testing
 

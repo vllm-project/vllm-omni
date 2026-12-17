@@ -10,7 +10,7 @@ import warnings
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import diffusers
 import huggingface_hub
@@ -1122,9 +1122,6 @@ class OmniDiffusionConfig:
     # diffusion VllmConfig is built. ``None`` disables weight transfer.
     weight_transfer_config: dict[str, Any] | None = None
 
-    if TYPE_CHECKING:
-        weight_sharing: SharedWeightGroupConfig = field(init=False)
-
     # Engine backend selection, resolved by ``DiffusionEngine.resolve_engine_class``
     # (mirrors ``DiffusionExecutor.get_class``). Config files use a string:
     # "default" -> DiffusionEngine, or an import path (set e.g. by a deploy
@@ -1212,6 +1209,8 @@ class OmniDiffusionConfig:
     vae_use_slicing: bool = False
     vae_use_tiling: bool = False
     vae_stack_tiles: bool = True
+    vae_tile_batch_size: int | Literal["auto"] = 1
+    vae_tile_graph: bool = False
     # Wan VAE decoder fast path. ``"lossless"`` installs the bit-exact fused
     # kernels on every diffusers Wan VAE, ``"channels_last"`` additionally
     # converts decoder convolution weights to channels-last memory format and
@@ -1539,6 +1538,16 @@ class OmniDiffusionConfig:
         self.stage_input_payload_keys = tuple(self.stage_input_payload_keys)
         self.stage_input_optional_payload_keys = tuple(self.stage_input_optional_payload_keys)
         self.stage_output_payload_keys = tuple(self.stage_output_payload_keys)
+        if self.vae_tile_batch_size != "auto" and (
+            type(self.vae_tile_batch_size) is not int or self.vae_tile_batch_size < 1
+        ):
+            raise ValueError("vae_tile_batch_size must be a positive integer or 'auto'")
+        if not isinstance(self.vae_tile_graph, bool):
+            raise TypeError(f"vae_tile_graph must be a bool, got {type(self.vae_tile_graph)!r}")
+        if self.vae_tile_graph and not self.vae_use_tiling:
+            raise ValueError("vae_tile_graph=True requires vae_use_tiling=True")
+        if self.vae_tile_batch_size != 1 and not self.vae_use_tiling:
+            raise ValueError("Tile batching requires vae_use_tiling=True")
         if self.vae_spatial_temporal_chunk_size is not None and (
             isinstance(self.vae_spatial_temporal_chunk_size, bool)
             or not isinstance(self.vae_spatial_temporal_chunk_size, int)

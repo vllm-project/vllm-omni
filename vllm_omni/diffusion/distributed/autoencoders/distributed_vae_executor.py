@@ -222,6 +222,21 @@ class DistributedVaeExecutor:
 
 
 class DistributedVaeMixin:
+    def attach_vae_tile_runner(self, runner) -> None:
+        self.vae_tile_runner = runner
+
+    def attach_vae_tile_encoder(self, runner) -> None:
+        self.vae_tile_encode_runner = runner
+
+    def _execute_image_tiles(self, tensor, split, execute, merge, runner):
+        """Share splitting, local planning and result assembly for both directions."""
+        if self.is_distributed_enabled():
+            op = DistributedOperator(split, execute, merge, runner.run if runner is not None else None)
+            return self.distributed_executor.execute(tensor, op, broadcast_result=True)
+        tasks, grid = split(tensor)
+        outputs = dict(runner.run(tasks))
+        return merge({task.grid_coord: outputs[task.tile_id] for task in tasks}, grid)
+
     def init_distributed(self):
         self.distributed_executor = DistributedVaeExecutor()
 
