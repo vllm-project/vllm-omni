@@ -192,7 +192,7 @@ def test_soc_gate_resolves_a_part_that_becomes_readable(mocker) -> None:
 
 def test_op_keeps_the_whole_row_kernel_on_an_unmeasured_part(mocker) -> None:
     """A part whose parity was not measured keeps the whole-row kernel at three tiles."""
-    mocker.patch.object(torch.npu, "get_device_name", return_value="Ascend910B3")
+    mocker.patch.object(torch.npu, "get_device_name", return_value="Ascend910C")
     whole_row = mocker.patch.object(im, "_indexed_gate_rms_norm_scale_shift_kernel")
     tiled = mocker.patch.object(im, "_indexed_gate_rms_norm_scale_shift_npu_kernel")
     _op(_inputs(37, _TILED_HIDDEN))

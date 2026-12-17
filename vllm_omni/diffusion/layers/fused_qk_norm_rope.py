@@ -820,6 +820,11 @@ def _fused_npu_supported(
     )
 
 
+# The per-tensor and token-path kernels must agree bit for bit. AMDGPU contracts
+# their RoPE multiply-adds into different FMAs, so keep them unfused on ROCm.
+_TOKEN_PATH_FP_FUSION = not current_platform.is_rocm()
+
+
 def _launch_fused_rms_norm_rope(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -850,6 +855,7 @@ def _launch_fused_rms_norm_rope(
         eps=eps,
         heads_per_program=_HEADS_PER_PROGRAM,
         num_warps=8,
+        enable_fp_fusion=_TOKEN_PATH_FP_FUSION,
     )
     return out
 
@@ -898,6 +904,7 @@ def _launch_token_qk_norm_rope(
         eps=eps,
         heads_per_program=_HEADS_PER_PROGRAM,
         num_warps=8,
+        enable_fp_fusion=_TOKEN_PATH_FP_FUSION,
     )
     return out_q, out_k
 
