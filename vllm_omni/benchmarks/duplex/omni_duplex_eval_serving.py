@@ -205,35 +205,19 @@ def _evaluate_published_samples(
     return summary
 
 
-def finalize_duplex_eval(samples: list[SampleRequest], outputs: list[RequestFuncOutput]) -> dict[str, object] | None:
-    """Publish and optionally score measured sessions, off the timed event-loop path."""
-    rows = [
-        (sample, output)
-        for sample, output in zip(samples, outputs, strict=True)
-        if isinstance(sample, OmniDuplexEvalSampleRequest)
-    ]
-    if not rows:
-        return None
+def publish_duplex_results(root: Path, outputs: list[RequestFuncOutput]) -> tuple[dict[str, object], list[int]]:
+    """Publish measured sessions and return their summary and successfully written indices."""
     request_metrics: list[dict[str, object]] = []
     session_metrics: list[dict[str, object]] = []
     errors: list[str] = []
-    published: list[OmniDuplexEvalSampleRequest] = []
+    published: list[int] = []
     published_with_unfinished_responses = 0
     failed_diagnostics = 0
-    admission_without_result = []
-    for sample, output in rows:
+    failed_without_result = 0
+    for index, output in enumerate(outputs):
         result = getattr(output, "duplex_eval_result", None)
         if not isinstance(result, GenerateSampleResult):
-            if sample.sample is None:
-                continue
-            admission_without_result.append(
-                {
-                    "split": sample.sample.split,
-                    "id": sample.sample.id,
-                    "admission_retry_count": getattr(output, "duplex_admission_retries", 0),
-                    "admission_wait_ms": getattr(output, "duplex_admission_wait_ms", 0.0),
-                }
-            )
+            failed_without_result += 1
             continue
         if not output.success:
             try:
@@ -248,14 +232,13 @@ def finalize_duplex_eval(samples: list[SampleRequest], outputs: list[RequestFunc
         session_metrics.append(result.session_metrics)
         try:
             write_sample_result(result)
-            published.append(sample)
+            published.append(index)
             if result.metadata.get("unfinished_response_ids"):
                 published_with_unfinished_responses += 1
         except OSError as exc:
             message = f"Cannot publish {result.output}: {exc}"
             errors.append(message)
             logger.exception(message)
-    root = rows[0][0].response_root
     report = build_duplex_metrics_report(request_metrics=request_metrics, session_metrics=session_metrics)
     try:
         (root / "duplex_metrics.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -267,9 +250,39 @@ def finalize_duplex_eval(samples: list[SampleRequest], outputs: list[RequestFunc
         "published": len(published),
         "published_with_unfinished_responses": published_with_unfinished_responses,
         "failed_diagnostics": failed_diagnostics,
-        "admission_without_result": admission_without_result,
+        "failed_without_result": failed_without_result,
         "artifact_errors": errors,
     }
+    return summary, published
+
+
+def finalize_duplex_eval(samples: list[SampleRequest], outputs: list[RequestFuncOutput]) -> dict[str, object] | None:
+    """Publish and optionally score measured sessions, off the timed event-loop path."""
+    rows = [
+        (sample, output)
+        for sample, output in zip(samples, outputs, strict=True)
+        if isinstance(sample, OmniDuplexEvalSampleRequest)
+    ]
+    if not rows:
+        return None
+    root = rows[0][0].response_root
+    summary, indices = publish_duplex_results(root, [output for _, output in rows])
+    published = [rows[index][0] for index in indices]
+    admission_without_result = []
+    for sample, output in rows:
+        if not isinstance(getattr(output, "duplex_eval_result", None), GenerateSampleResult):
+            if sample.sample is None:
+                continue
+            admission_without_result.append(
+                {
+                    "split": sample.sample.split,
+                    "id": sample.sample.id,
+                    "admission_retry_count": getattr(output, "duplex_admission_retries", 0),
+                    "admission_wait_ms": getattr(output, "duplex_admission_wait_ms", 0.0),
+                }
+            )
+    summary["admission_without_result"] = admission_without_result
+    published_with_unfinished_responses = summary["published_with_unfinished_responses"]
     if published_with_unfinished_responses:
         logger.warning(
             "Published Omni-DuplexEval samples with unfinished responses: %d/%d; "
