@@ -12,7 +12,7 @@ from typing import Any, Protocol
 
 import torch
 
-from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import TileTask
+from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import TileTask, dispatch_tiles
 from vllm_omni.diffusion.vae_tile_admission import (
     AdmissionReport,
     BatchSize,
@@ -219,7 +219,7 @@ class VaeTileRunner:
             for start in range(0, len(group), k):
                 yield k, group[start : start + k]
 
-    def _pack(self, tasks: Sequence[TileTask]) -> _PackedBatch:
+    def pack(self, tasks: Sequence[TileTask]) -> _PackedBatch:
         tensors = []
         extents: list[int] = []
         for task in tasks:
@@ -232,7 +232,7 @@ class VaeTileRunner:
         packed = tensors[0].contiguous() if len(tensors) == 1 else torch.cat(tensors, dim=self.batch_axis)
         return _PackedBatch(tuple(tasks), packed, tuple(extents))
 
-    def _unpack(self, output: torch.Tensor, packed: _PackedBatch) -> list[torch.Tensor]:
+    def unpack(self, output: torch.Tensor, packed: _PackedBatch) -> list[torch.Tensor]:
         if len(packed.tile_batch_extents) == 1:
             return [output.detach().clone()]
         parts = output.split(list(packed.tile_batch_extents), dim=self.batch_axis)
@@ -290,7 +290,7 @@ class VaeTileRunner:
             raise VaeTileAdmissionError("No local preparation examples")
 
         def measure(key: Hashable, count: int) -> SignatureCost:
-            packed = self._pack(groups[key][:count])
+            packed = self.pack(groups[key][:count])
             return self.backend.measure(packed.tensor, self._execute_tensor, auth)
 
         report = plan_batches(
@@ -300,12 +300,12 @@ class VaeTileRunner:
         for key, lengths in counts.items():
             for count in batch_extents(lengths, report.batch_sizes[key]):
                 chunk = groups[key][:count]
-                samples.setdefault(packed_signature(self._pack(chunk).tensor), chunk)
+                samples.setdefault(packed_signature(self.pack(chunk).tensor), chunk)
         if self.contract.capture_safe:
             auth.require_active()
             measured = 0
             for chunk in samples.values():
-                packed = self._pack(chunk).tensor
+                packed = self.pack(chunk).tensor
                 resident = self.backend.capture(packed, self._execute_tensor, auth)
                 del packed
                 measured = max(measured, report.capture_headroom_bytes + resident)
@@ -321,7 +321,9 @@ class VaeTileRunner:
     def _run_tensor(self, packed: torch.Tensor) -> torch.Tensor:
         """Execute exactly one packed input. Never plan, profile or capture here."""
         prepared = self._prepared
-        if prepared and self.contract.capture_safe and packed_signature(packed) in prepared.signatures:
+        if prepared and packed_signature(packed) not in prepared.signatures:
+            self._signature_miss = True
+        elif prepared and self.contract.capture_safe:
             self._replays += 1
             return self.backend.replay(packed)
         return self._execute_tensor(packed)
@@ -334,40 +336,32 @@ class VaeTileRunner:
         return self._run_tensor(task.tensor)
 
     def run(self, tasks: list[TileTask]) -> list[tuple[int, torch.Tensor]]:
-        """Plan local batches before dispatch. Only this entry point owns the device lease."""
+        return dispatch_tiles(tasks, self.exec, self.exec_many, self)
+
+    @contextmanager
+    def plan_batches(self, tasks: list[TileTask]) -> Iterator[Iterator[list[TileTask]]]:
         lease = self._gate.lease() if self._gate is not None else nullcontext()
         with lease, self._exclusive():
             self._check_live()
             if len({t.tile_id for t in tasks}) != len(tasks):
                 raise ValueError("Duplicate tile IDs")
-            return self._run_locked(tasks)
+            try:
+                yield self._planned_groups(tasks)
+            finally:
+                self.backend.synchronize()
 
-    def _run_locked(self, tasks: list[TileTask]) -> list[tuple[int, torch.Tensor]]:
+    def _planned_groups(self, tasks: list[TileTask]) -> Iterator[list[TileTask]]:
         prepared = self._prepared
         sizes = prepared.report.batch_sizes if prepared else {}
         reason = None if prepared else "unprepared"
-        outputs = {}
         full = tail = self._replays = 0
-        try:
-            for k, group in self._plan(tasks, sizes):
-                packed = self._pack(group)
-                if prepared and packed_signature(packed.tensor) not in prepared.signatures:
-                    reason = "signature_miss"
-                with torch.inference_mode():
-                    raw = (
-                        self.exec(replace(group[0], tensor=packed.tensor))
-                        if len(group) == 1
-                        else self.exec_many(packed.tensor)
-                    )
-                with torch.inference_mode(False):
-                    parts = self._unpack(raw, packed)
-                for task, value in zip(group, parts, strict=True):
-                    outputs[task.tile_id] = value
-                full += int(len(group) == k)
-                tail += int(len(group) < k)
-                del raw, packed
-        finally:
-            self.backend.synchronize()
+        self._signature_miss = False
+        for k, group in self._plan(tasks, sizes):
+            yield group
+            full += int(len(group) == k)
+            tail += int(len(group) < k)
+        if self._signature_miss:
+            reason = "signature_miss"
         total = full + tail
         self.last_run = dict(
             tiles=len(tasks),
@@ -382,7 +376,6 @@ class VaeTileRunner:
             fallback_reason=reason,
             mode=("graph" if total == self._replays else "mixed") if self._replays else "eager",
         )
-        return [(task.tile_id, outputs[task.tile_id]) for task in tasks]
 
     def invalidate(self, reason: str = "manual", generation: int | None = None) -> None:
         """Advance to a new weight generation and drop prepared state.
