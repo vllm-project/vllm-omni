@@ -1274,3 +1274,36 @@ def test_a_kernel_that_advertises_nothing_is_an_error_not_a_guess():
 
     with pytest.raises(ValueError, match="no legal block size"):
         paging_block_size(1560, [])
+
+
+def test_flashinfer_paged_workspace_is_created_before_the_kv_budget(monkeypatch):
+    """On devices that run FlashInfer's paged prefill, the runner owns its workspace and
+    sizes the KV pools without it; elsewhere nothing is allocated."""
+    import importlib
+
+    # The module the runner imports from (sys.modules), not a package attribute another test may have rebound.
+    paged_attention = importlib.import_module("vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention")
+
+    created: list[torch.device] = []
+
+    class FakeWorkspace:
+        device_bytes = 3 << 20
+
+        def __init__(self, device):
+            created.append(device)
+
+    supported = False
+    monkeypatch.setattr(paged_attention, "flashinfer_paged_supported", lambda device, head_size: supported)
+    monkeypatch.setattr(paged_attention, "FlashInferPagedWorkspace", FakeWorkspace)
+
+    runner = make_runner(CapablePipeline(lingbot_like_spec()))
+    assert runner.kv_cache.available_memory_bytes == 1 << 28
+    assert getattr(runner, "flashinfer_paged_workspace", None) is None
+
+    supported = True
+    runner = make_runner(CapablePipeline(lingbot_like_spec()))
+    assert isinstance(runner.flashinfer_paged_workspace, FakeWorkspace)
+    assert runner.kv_cache.available_memory_bytes == (1 << 28) - (3 << 20)
+    # Once per runner; a budget the runner measures itself is taken after the allocation.
+    assert runner._attach_flashinfer_paged_workspace(128, None) is None
+    assert len(created) == 1

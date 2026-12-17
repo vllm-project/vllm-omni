@@ -18,6 +18,7 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.paged import (
 )
 
 if TYPE_CHECKING:
+    from flashinfer import BatchPrefillWithPagedKVCacheWrapper
     from vllm.v1.attention.backend import MultipleOf
 
 _LAYER_IDX_TENSORS: dict[int, torch.Tensor] = {}
@@ -729,6 +730,146 @@ def _resolve_fa_version(head_size: int) -> int:
     return version
 
 
+# FlashInfer's paged prefill replaces FA2 for non-causal paged attention on SM12x.
+_FLASHINFER_PAGED_HEAD_SIZES = (64, 128, 256)
+_FLASHINFER_WORKSPACE_BYTES = 128 << 20
+
+
+def _cuda_device(device: torch.device | str) -> torch.device:
+    device = torch.device(device)
+    return torch.device("cuda", torch.accelerator.current_device_index() if device.index is None else device.index)
+
+
+def flashinfer_paged_supported(device: torch.device | str, head_size: int) -> bool:
+    """Whether non-causal paged attention on ``device`` should run FlashInfer's paged prefill.
+
+    SM12x has no FA3/FA4, so vLLM's FlashAttention resolves to FA2, whose paged-KV
+    path always launches its split-KV kernel. FlashInfer's paged prefill reads the
+    same pages faster at AR-Diffusion block shapes. Other architectures keep
+    FA2/FA3/FA4.
+    """
+    if torch.device(device).type != "cuda" or head_size not in _FLASHINFER_PAGED_HEAD_SIZES:
+        return False
+    from vllm_omni.platforms import current_omni_platform
+
+    capability = current_omni_platform.get_device_capability(_cuda_device(device).index)
+    if capability is None or capability.major != 12:
+        return False
+    try:
+        import flashinfer  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+class FlashInferPagedWorkspace:
+    """FlashInfer paged-prefill state for one device, owned by the AR-Diffusion runner.
+
+    The runner creates it before it measures free memory for the KV pools, so the
+    workspace is outside the KV budget and is never allocated during warmup,
+    CUDA-graph capture or a forward. Attention finds it through a weak reference:
+    it goes away with its owner, and a device without one keeps FA2.
+    """
+
+    def __init__(self, device: torch.device | str) -> None:
+        import flashinfer
+
+        self.device = _cuda_device(device)
+        before = torch.cuda.memory_allocated(self.device)
+        self.workspace = torch.empty(_FLASHINFER_WORKSPACE_BYTES, dtype=torch.uint8, device=self.device)
+        self.wrapper: BatchPrefillWithPagedKVCacheWrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            self.workspace, "NHD"
+        )
+        # The workspace plus the buffers the wrapper allocates itself.
+        self.device_bytes = torch.cuda.memory_allocated(self.device) - before
+        # (block_table, kv_len, geometry) of a plan that may be reused, or None. The
+        # tensor is held so that the identity check cannot match a new tensor at a
+        # freed one's address.
+        self.planned_for: tuple[torch.Tensor, int, tuple[Any, ...]] | None = None
+        _FLASHINFER_PAGED_WORKSPACES[self.device] = weakref.ref(self)
+
+
+_FLASHINFER_PAGED_WORKSPACES: dict[torch.device, weakref.ReferenceType[FlashInferPagedWorkspace]] = {}
+
+
+def _flashinfer_paged_workspace(device: torch.device) -> FlashInferPagedWorkspace | None:
+    ref = _FLASHINFER_PAGED_WORKSPACES.get(device)
+    return None if ref is None else ref()
+
+
+def _use_flashinfer_paged(query: torch.Tensor, block_table: torch.Tensor, causal: bool) -> bool:
+    """Whether this call runs FlashInfer's paged prefill instead of FA2.
+
+    Only where the runner has created a workspace (see ``flashinfer_paged_supported``).
+    ``plan`` needs the K/V length on the host, which cannot be read while a CUDA
+    graph is being captured, so capture keeps FA2.
+    """
+    if causal or block_table.shape[0] != 1 or query.shape[-1] not in _FLASHINFER_PAGED_HEAD_SIZES:
+        return False
+    if _flashinfer_paged_workspace(query.device) is None:
+        return False
+    return not torch.cuda.is_current_stream_capturing()
+
+
+def _flashinfer_paged_attention(
+    query_flat: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    softmax_scale: float,
+) -> torch.Tensor:
+    """FlashInfer paged prefill over one sequence's block table (NHD pages).
+
+    ``plan`` takes the K/V length on the host, so it is read from ``seq_lens`` on
+    every call: noisy-KV preparation rewrites ``seq_lens`` and ``block_table`` in
+    place between tasks, so neither the tensor objects nor an earlier read can
+    stand in for it. A plan is reused only while the length, the block-table
+    tensor and the geometry are unchanged, and only if FlashInfer kept the
+    block table's own page ids rather than a copy: then page ids rewritten in
+    place are read at run time. Otherwise every call plans again.
+    """
+    state = _flashinfer_paged_workspace(query_flat.device)
+    if state is None:
+        raise RuntimeError(f"No FlashInfer paged-prefill workspace for {query_flat.device}")
+    num_q_tokens, num_heads, head_size = query_flat.shape
+    page_size, num_kv_heads = key_cache.shape[1], key_cache.shape[2]
+    geometry = (
+        num_q_tokens,
+        num_heads,
+        num_kv_heads,
+        head_size,
+        page_size,
+        float(softmax_scale),
+        query_flat.dtype,
+        key_cache.dtype,
+    )
+    kv_len = int(seq_lens[0])
+    planned = state.planned_for
+    if planned is None or planned[0] is not block_table or planned[1] != kv_len or planned[2] != geometry:
+        num_pages = -(-kv_len // page_size)
+        page_ids = block_table[0, :num_pages]
+        borrowable = page_ids.dtype == torch.int32 and page_ids.is_contiguous()
+        state.wrapper.plan(
+            torch.tensor([0, num_q_tokens], dtype=torch.int32),
+            torch.tensor([0, num_pages], dtype=torch.int32),
+            page_ids if borrowable else page_ids.to(torch.int32).contiguous(),
+            torch.tensor([kv_len - (num_pages - 1) * page_size], dtype=torch.int32),
+            num_heads,
+            num_kv_heads,
+            head_size,
+            page_size,
+            causal=False,
+            sm_scale=float(softmax_scale),
+            q_data_type=query_flat.dtype,
+            kv_data_type=key_cache.dtype,
+        )
+        held = getattr(state.wrapper, "_paged_kv_indices_buf", None)
+        borrowed = borrowable and held is not None and held.data_ptr() == page_ids.data_ptr()
+        state.planned_for = (block_table, kv_len, geometry) if borrowed else None
+    return state.wrapper.run(query_flat, (key_cache, value_cache))
+
+
 def supported_kernel_block_sizes() -> list[int | MultipleOf]:
     """Block sizes the kernel this module dispatches to will accept.
 
@@ -737,12 +878,14 @@ def supported_kernel_block_sizes() -> list[int | MultipleOf]:
     multiple of ``b`` -- but answered here rather than read off a backend,
     because AR-Diffusion does not go through backend selection. It calls
     ``flash_attn_varlen_func`` itself, choosing between vLLM's CUDA build and
-    ROCm's AITER a few lines below, and only this module knows which.
+    ROCm's AITER a few lines below, or FlashInfer's paged prefill on SM12x, and
+    only this module knows which.
 
     It lives next to that choice so there is one place to change. The
     constraint is a property of the kernel, not of the card, and the kernels
     reachable from here agree on 16 today: vLLM's CUDA FlashAttention, ROCm
-    AITER, and upstream ``flash_attn`` all advertise ``MultipleOf(16)``. Other
+    AITER, and upstream ``flash_attn`` all advertise ``MultipleOf(16)``, and
+    FlashInfer's paged prefill takes any page size. Other
     backends in the same tree do not -- ``hpc_attn`` accepts only 64, and
     FlashInfer advertises pages of 128 or more solely on Blackwell -- so a
     caller must treat this as data to be queried, never as the number 16.
@@ -983,6 +1126,8 @@ def ar_diffusion_paged_attention(
             causal=causal,
             fa_version=fa_version,
         )
+    elif _use_flashinfer_paged(query_flat, block_table, causal):
+        out = _flashinfer_paged_attention(query_flat, key_cache, value_cache, block_table, seq_lens, softmax_scale)
     else:
         from vllm.vllm_flash_attn import flash_attn_varlen_func as paged_flash_attn_varlen_func
 
