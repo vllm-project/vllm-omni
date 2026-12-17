@@ -1330,6 +1330,20 @@ output can vary slightly with concurrency and cache state; see the
 See the [online examples](../user_guide/examples/online_serving/text_to_speech.md#chatterbox-turbo-and-original)
 and the [H100 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/ResembleAI/Chatterbox-H100.md).
 
+### IndexTTS-2 and IndexTTS-2.5
+
+| Model | Description |
+| ------- | ------------- |
+| `IndexTeam/IndexTTS-2` | Two-stage TTS: an autoregressive talker feeds an S2Mel decoder that renders 22.05 kHz mono speech. Voice cloning needs `ref_audio` or an uploaded voice. |
+| `IndexTeam/IndexTTS-2.5` | The 2.5 pipeline: multilingual text processing, emotion control, and model-native `speed` control (0.5 to 2.0). |
+
+`max_new_tokens` accepts 2 to 4096 decode steps. One step is rejected with 400:
+Stage 0 passes its reference conditioning to Stage 1 on the first decode step,
+so a request that ends before that step cannot be turned into audio and used to
+fail the shared engine instead of the request.
+
+See the [IndexTTS-2.5 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/IndexTeam/IndexTTS-2_5.md).
+
 ## Error Responses
 
 ### 400 Bad Request

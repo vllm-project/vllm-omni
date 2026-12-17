@@ -139,6 +139,8 @@ class IndexTTS2Adapter(ARTTSAdapter):
     stage_keys = frozenset({"indextts2_talker"})
     name = "indextts2"
 
+    max_new_tokens_min = 2
+
     def validate(self, request: OpenAICreateSpeechRequest) -> str | None:
         server = self.ctx.server
         if not request.input or not request.input.strip():
