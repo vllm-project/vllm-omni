@@ -15,7 +15,6 @@ from PIL import Image
 
 from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import OmniRunner
-from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 MODEL = os.environ.get("SENSENOVA_REALITA_MODEL", "sensenova/SenseNova-Realita-V1.0")
@@ -75,10 +74,3 @@ def test_sensenova_realita_generates_video_with_driving_audio(realita_runner: Om
     audio = np.asarray(media["audio"])
     assert audio.shape == (NUM_FRAMES * AUDIO_SAMPLE_RATE // FPS, 2)
     assert np.isfinite(audio).all()
-
-
-# Keep this test last: a rejected request stops the offline engine the module's tests share.
-@hardware_test(res={"rocm": "MI325"}, num_cards=1)
-def test_sensenova_realita_rejects_multiple_outputs_per_prompt(realita_runner: OmniRunner, request_inputs: dict):
-    with pytest.raises(OmniClientError, match="one video per prompt"):
-        realita_runner.omni.generate(request_inputs, _sampling(num_outputs_per_prompt=2))

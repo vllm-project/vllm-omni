@@ -487,7 +487,6 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
                 audio_state = audio_encoder.encode_until(audio_slice.stop)
                 state = H3State(noise_video[:, video_slice].to(self.device), audio_state)
                 for step_index in range(num_steps):
-                    # RefA2V keeps the driving audio clean: its sigma is zero and it is restored after each step.
                     sigma = scheduler.sigma_at(step_index, 1)
                     next_sigma = scheduler.sigma_at(step_index + 1, 1)
                     sigma = H3Sigma(sigma.video, torch.zeros_like(sigma.audio))

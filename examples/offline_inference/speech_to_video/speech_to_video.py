@@ -415,6 +415,15 @@ def main():
     if not output.images:
         raise ValueError("No video frames found in OmniRequestOutput.")
 
+    output_path = Path(args.output)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # preencode_mp4 makes the worker return finished MP4 containers with the audio already muxed.
+    if isinstance(output.images[0], bytes):
+        output_path.write_bytes(output.images[0])
+        print(f"Saved worker-encoded video to {output_path}")
+        return
+
     # Extract audio from multimodal_output (set by pipeline post-processor)
     mm = output.multimodal_output or {}
     audio_waveform = mm.get("audio")
@@ -449,10 +458,6 @@ def main():
     if isinstance(video_frames, np.ndarray) and video_frames.dtype != np.uint8:
         video_frames = (np.clip(video_frames, 0, 1) * 255).astype(np.uint8)
     num_frames = video_frames.shape[0] if isinstance(video_frames, np.ndarray) else len(video_frames)
-
-    # Save output video with audio
-    output_path = Path(args.output)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
 
     from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
 
