@@ -151,8 +151,9 @@ def test_check_video_safety_checks_a_4d_video_once(monkeypatch: pytest.MonkeyPat
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("flipped", [False, True])
 def test_check_video_safety_keeps_the_bytes_at_every_rounding_tie(
-    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, flipped: bool
 ) -> None:
     """Values at and next to every rounding tie give the bytes and floats of the NumPy conversion."""
     ties = ((torch.arange(255, dtype=torch.float64) * 2 + 1) / 255 - 1).float()
@@ -162,6 +163,8 @@ def test_check_video_safety_keeps_the_bytes_at_every_rounding_tie(
     video = values.to(dtype).view(1, -1, 1, 1).expand(3, -1, 2, 2).clone()
     original = video.clone()
     returned = np.arange(256 * 3, dtype=np.int64).astype(np.uint8).reshape(1, 16, 16, 3)
+    if flipped:
+        returned = returned[:, :, ::-1, :]
     captured: list[np.ndarray] = []
 
     def check(frames: np.ndarray) -> np.ndarray:
