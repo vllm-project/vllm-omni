@@ -576,6 +576,14 @@ def test_mooncake_preflight_ignores_edges_of_other_stages(hunyuan_transfer_confi
     assert get_stage_connector_config(hunyuan_transfer_config, 2) == {}
 
 
+def test_mooncake_default_connector_requires_capability():
+    config = OmniTransferConfig(
+        default_connector=ConnectorSpec(name="MooncakeTransferEngineConnector")
+    )
+    with pytest.raises(ValueError, match="native_tcp_proto_version=2"):
+        get_stage_connector_config(config, 0)
+
+
 @pytest.mark.parametrize("name", ["SharedMemoryConnector", "MoriTransferEngineConnector", "MooncakeStoreConnector"])
 def test_stage_preflight_preserves_other_backend_defaults(name):
     config = OmniTransferConfig(connectors={("0", "1"): ConnectorSpec(name=name)})

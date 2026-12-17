@@ -497,6 +497,11 @@ def get_stage_connector_config(
     for edge, spec in transfer_config.connectors.items():
         if str(stage_id) in edge and spec.name == "MooncakeTransferEngineConnector":
             validate_mooncake_completion_config(spec.extra)
+    if (
+        transfer_config.default_connector is not None
+        and transfer_config.default_connector.name == "MooncakeTransferEngineConnector"
+    ):
+        validate_mooncake_completion_config(transfer_config.default_connector.extra)
 
     try:
         return get_connectors_config_for_stage(transfer_config, stage_id)
