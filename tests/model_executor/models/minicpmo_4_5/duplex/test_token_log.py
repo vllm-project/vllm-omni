@@ -415,7 +415,12 @@ def test_stale_unterminated_stop_projects_identically_with_logging_on_and_off(
         resumed = _snapshot([SPEAK, TEXT, TURN_EOS, TEXT, TEXT, LISTEN, SPEAK, TEXT + 1, CHUNK_EOS])
         resumed.multimodal_output["meta.duplex_turn_id"] = 1
         events = _project(plane, resumed, **ctx)
-        text = "".join(event.get("text", "") for event in events)
+        text_parts: list[str] = []
+        for event in events:
+            part = event.get("text", "")
+            assert isinstance(part, str)
+            text_parts.append(part)
+        text = "".join(text_parts)
         assert f"t{TEXT + 1}" in text
         assert f"t{TEXT}" not in text
         assert not state.stage0_skip_open_unit
@@ -503,11 +508,11 @@ def test_input_append_logs_envelope_turn_across_multiple_turns(records: list[str
     state = _MiniCPMO45Stage0SessionState(session_id="session")
     state.token_log = TokenLogConfig(max_ids=0)
 
-    current_seq = {"seq": 1, "ids": [10, 11]}
+    seq, token_ids = 1, [10, 11]
     helper.take_staged_prefill = lambda *args: {
         "success": True,
-        "inputs_embeds": torch.stack([torch.full((4,), float(i)) for i in current_seq["ids"]]),
-        "input_token_ids": list(current_seq["ids"]),
+        "inputs_embeds": torch.stack([torch.full((4,), float(i)) for i in token_ids]),
+        "input_token_ids": list(token_ids),
         "units_built": 1,
     }
     model = SimpleNamespace(
@@ -516,7 +521,7 @@ def test_input_append_logs_envelope_turn_across_multiple_turns(records: list[str
         _minicpmo45_duplex_session_state=lambda *args: state,
         _minicpmo45_duplex_prefill_kwargs=lambda *args: {
             "epoch": 0,
-            "seq": current_seq["seq"],
+            "seq": seq,
             "force_listen": False,
         },
         _commit_minicpmo45_duplex_pending_samples=lambda **kwargs: None,
@@ -532,7 +537,7 @@ def test_input_append_logs_envelope_turn_across_multiple_turns(records: list[str
         _omni_num_computed_tokens=0,
         duplex={"session_id": "session", "data_plane": True, "payload": {}, "turn_id": 0},
     )
-    current_seq.update(seq=2, ids=[LISTEN, UNIT_END, UNIT])
+    seq, token_ids = 2, [LISTEN, UNIT_END, UNIT]
     MiniCPMO45OmniForConditionalGeneration.preprocess(
         model,
         torch.zeros(3, dtype=torch.long),
