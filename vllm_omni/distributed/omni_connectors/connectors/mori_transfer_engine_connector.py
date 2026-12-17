@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """OmniConnector backed by the Mori RDMA transfer engine.
 
@@ -503,18 +503,21 @@ class MoriTransferEngineConnector(OmniConnectorBase):
 
     # ------------------------------------------------ query (no-metadata get)
     def _query_metadata_from_sender(self, get_key: str) -> dict[str, Any] | None:
-        zmq_addr = f"tcp://{self.sender_host}:{self.sender_zmq_port}"
-        req_socket = self._get_req_socket(zmq_addr, timeout_ms=5000)
+        return self._query_metadata_at(get_key, self.sender_host, self.sender_zmq_port)
+
+    def _query_metadata_at(self, get_key: str, host: str, port: int) -> dict[str, Any] | None:
+        zmq_addr = f"tcp://{host}:{port}"
         try:
+            req_socket = self._get_req_socket(zmq_addr, timeout_ms=5000)
             q = QueryRequest(request_id=get_key)
             req_socket.send(QUERY_INFO + msgspec.msgpack.encode(q))
             resp = req_socket.recv()
             if resp == INFO_NOT_FOUND:
                 return None
-            qr = msgspec.msgpack.decode(resp, type=QueryResponse)
+            qr: QueryResponse = msgspec.msgpack.decode(resp, type=QueryResponse)
             return {
-                "source_host": self.sender_host,
-                "source_port": self.sender_zmq_port,
+                "source_host": host,
+                "source_port": port,
                 "data_size": qr.data_size,
                 "is_fast_path": qr.is_fast_path,
             }
@@ -545,17 +548,20 @@ class MoriTransferEngineConnector(OmniConnectorBase):
             if not metadata:
                 return None
 
-        _t1 = _time_mod.perf_counter()
-        _query_ms = (_t1 - _t0) * 1000
-
         src_host = metadata.get("source_host")
         src_port = metadata.get("source_port")
-        data_size = metadata.get("data_size", 0)
-        is_fast_path = metadata.get("is_fast_path", False)
-
         if not src_host or not src_port or str(src_host).lower() == "auto":
             logger.error(f"Invalid metadata for {get_key}")
             return None
+        if "data_size" not in metadata:
+            metadata = self._query_metadata_at(get_key, src_host, src_port)
+            if not metadata:
+                return None
+
+        _t1 = _time_mod.perf_counter()
+        _query_ms = (_t1 - _t0) * 1000
+        data_size = metadata["data_size"]
+        is_fast_path = metadata.get("is_fast_path", False)
         if data_size == 0:
             logger.warning(f"Skipping get for {get_key}: data_size is 0")
             return None
@@ -815,6 +821,7 @@ class MoriTransferEngineConnector(OmniConnectorBase):
                     if sock in events:
                         frames = sock.recv_multipart()
                         if len(frames) >= 2:
+                            assert self._sender_executor is not None
                             self._sender_executor.submit(
                                 self._handle_pull_request,
                                 response_queue,
@@ -850,7 +857,7 @@ class MoriTransferEngineConnector(OmniConnectorBase):
                 )
                 return
 
-            pull = msgspec.msgpack.decode(payload, type=MoriPullRequest)
+            pull: MoriPullRequest = msgspec.msgpack.decode(payload, type=MoriPullRequest)
 
             with self._local_buffers_lock:
                 item = self._local_buffers.get(pull.request_id)
@@ -925,7 +932,7 @@ class MoriTransferEngineConnector(OmniConnectorBase):
         payload: bytes,
     ) -> None:
         try:
-            q = msgspec.msgpack.decode(payload, type=QueryRequest)
+            q: QueryRequest = msgspec.msgpack.decode(payload, type=QueryRequest)
             with self._local_buffers_lock:
                 item = self._local_buffers.get(q.request_id)
             if not item:
