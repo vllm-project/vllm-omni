@@ -63,6 +63,7 @@ class SequentialOffloadHook(ModelHook):
         use_hsdp: bool = False,
         offload_after_context: bool = True,
         persistent_staging: bool = False,
+        immutable: bool = False,
     ):
         # Modules to offload to CPU before this module runs
         self.offload_targets = offload_targets
@@ -71,19 +72,20 @@ class SequentialOffloadHook(ModelHook):
         self.use_hsdp = use_hsdp
         self.offload_after_context = offload_after_context
         self.persistent_staging = persistent_staging
+        self.immutable = immutable and offload_after_context
         self._stager: PinnedModuleStager | None = None
 
     def initialize_hook(self, module: nn.Module) -> nn.Module:
-        if self.persistent_staging and not self.use_hsdp:
-            # Fixed staging storage keeps CUDA-graph-captured weight pointers
-            # valid across offload/load swaps. HSDP keeps the plain move
-            # semantics (decode graphs refuse HSDP anyway).
+        """Snapshot immutable modules, retaining device storage only for graph replay."""
+        if (self.persistent_staging or self.immutable) and not self.use_hsdp:
             self._stager = PinnedModuleStager(
                 module,
                 self.device,
                 pin_memory=self.pin_memory,
-                retain_device_storage=True,
+                retain_device_storage=self.persistent_staging,
             )
+            if not self.persistent_staging:
+                logger.info("Reusing immutable CPU storage for %s", module.__class__.__name__)
         return module
 
     @staticmethod
@@ -123,7 +125,7 @@ class SequentialOffloadHook(ModelHook):
 
     @staticmethod
     def _module_stager(module: nn.Module) -> PinnedModuleStager | None:
-        """The persistent stager owned by ``module``'s own sequential hook, if any.
+        """The stager owned by ``module``'s own sequential hook, if any.
 
         Cross-module swaps call ``_to_cpu(target)`` through the *running*
         module's hook, so staging state must be resolved on the target's hook
@@ -188,6 +190,7 @@ def apply_sequential_offload(
     offload_dit_modules: Collection[nn.Module] | None = None,
     offload_encoder_modules: Collection[nn.Module] | None = None,
     persistent_dit_staging: bool = False,
+    immutable_modules: Collection[nn.Module] = (),
 ) -> None:
     """Apply sequential offloading hooks to DiT and encoder modules.
 
@@ -208,8 +211,9 @@ def apply_sequential_offload(
             None selects every supplied module for backward compatibility.
         persistent_dit_staging: Keep DiT weights on fixed device staging
             storage across swaps, so CUDA-graph-captured weight pointers stay
-            valid. Encoders keep plain move semantics so their memory is
-            actually freed while the DiT runs.
+            valid.
+        immutable_modules: Selected components whose parameters and buffers
+            can be restored from a CPU master without device-to-host copies.
 
     Example:
         >>> apply_sequential_offload(
@@ -224,6 +228,11 @@ def apply_sequential_offload(
         id(module) for module in (encoder_modules if offload_encoder_modules is None else offload_encoder_modules)
     }
 
+    immutable_ids = (
+        {id(module) for module in immutable_modules}
+        if immutable_modules and pin_memory and is_pin_memory_available()
+        else set()
+    )
     all_modules = [*dit_modules, *encoder_modules]
     initial_devices = _capture_tensor_devices(dit_modules) if offload_initial_dits else []
     try:
@@ -239,6 +248,7 @@ def apply_sequential_offload(
                 use_hsdp=use_hsdp,
                 offload_after_context=id(dit_mod) in selected_dit_ids,
                 persistent_staging=persistent_dit_staging,
+                immutable=id(dit_mod) in immutable_ids,
             )
             registry.register_hook(SequentialOffloadHook._HOOK_NAME, hook)
             logger.debug("Registered offload hook for %s", dit_mod.__class__.__name__)
@@ -254,6 +264,7 @@ def apply_sequential_offload(
                 pin_memory=pin_memory,
                 use_hsdp=use_hsdp,
                 offload_after_context=id(enc) in selected_encoder_ids,
+                immutable=id(enc) in immutable_ids,
             )
             registry.register_hook(SequentialOffloadHook._HOOK_NAME, hook)
             logger.debug("Registered offload hook for %s", enc.__class__.__name__)
@@ -313,7 +324,8 @@ def sequential_offload_staging_active(module: nn.Module) -> bool:
     Fixed staging storage keeps CUDA-graph-captured weight pointers valid
     across offload/load swaps.
     """
-    return SequentialOffloadHook._module_stager(module) is not None
+    stager = SequentialOffloadHook._module_stager(module)
+    return stager is not None and stager.retain_device_storage
 
 
 @contextmanager
@@ -422,6 +434,7 @@ class ModelLevelOffloadBackend(OffloadBackend):
                 use_hsdp=self.config.use_hsdp,
                 offload_dit_modules=selected_dits,
                 offload_encoder_modules=selected_encoders,
+                immutable_modules=resolved.immutable_modules,
                 # Fixed DiT staging keeps decode-graph weight pointers valid;
                 # only models that capture weight pointers (Qwen-Image-2.1's
                 # CUDA-graph decode) pay for it — every other model keeps

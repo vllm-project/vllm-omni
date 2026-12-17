@@ -9,6 +9,7 @@ import pytest
 import torch
 from vllm.platforms import current_platform
 
+from tests.diffusion.offloader.helpers import patch_offload_runtime
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.hooks import HookRegistry, ModelHook
@@ -16,6 +17,7 @@ from vllm_omni.diffusion.models.qwen_image_21 import decode_graph
 from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import QwenImage21Pipeline
 from vllm_omni.diffusion.models.qwen_image_21.qwen_image_21_transformer import QwenImage21Transformer2DModel
 from vllm_omni.diffusion.offloader.sequential_backend import SequentialOffloadHook
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
@@ -338,17 +340,17 @@ def test_attention_quantization_disables_decode_graphs(monkeypatch, global_dtype
 
 
 @pytest.mark.cpu
-def test_persistent_staging_makes_model_level_offload_graph_eligible():
+@pytest.mark.parametrize("persistent", [False, True])
+def test_only_persistent_staging_makes_model_level_offload_graph_eligible(monkeypatch, persistent):
+    patch_offload_runtime(monkeypatch, current_omni_platform)
     model = DecodeModel()
     manager = decode_graph.QwenImage21DecodeGraphManager(model, model_level_offload=True)
-    hook = SequentialOffloadHook(offload_targets=[], device=torch.device("cpu"))
+    hook = SequentialOffloadHook(
+        offload_targets=[], device=torch.device("cpu"), pin_memory=False, persistent_staging=persistent, immutable=True
+    )
     HookRegistry.get_or_create(model).register_hook(SequentialOffloadHook._HOOK_NAME, hook)
-    # No staging storage yet: a swap would allocate fresh storage per generation.
-    assert manager._offload_reason() is not None
-    # Staging established: fixed device storage keeps captured pointers valid.
-    hook._stager = object()
-    assert manager._offload_reason() is None
-    # A second, non-offload hook on the top-level module still disqualifies.
+    assert hook._stager is not None
+    assert (manager._offload_reason() is None) is persistent
     model._hook_registry.register_hook("teacache", ModelHook())
     assert manager._offload_reason() is not None
 

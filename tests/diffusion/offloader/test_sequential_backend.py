@@ -284,6 +284,89 @@ def test_component_selective_model_offload_requires_swap_counterpart(component, 
         backend.enable(pipeline)
 
 
+@pytest.mark.parametrize("component", ["dit", "text_encoder", "both"])
+@torch.inference_mode()
+def test_immutable_offload_reuses_selected_cpu_storage(accelerator_device, component):
+    pipeline = nn.Module()
+    pipeline.transformer = nn.Linear(4, 4)
+    pipeline.text_encoder = nn.Linear(4, 4)
+    pipeline._offload_plan = OffloadPlan(immutable_component_paths=frozenset({"transformer", "text_encoder"}))
+    selected = frozenset({"dit", "text_encoder"} if component == "both" else {component})
+    backend = ModelLevelOffloadBackend(
+        OffloadConfig(strategy=OffloadStrategy.MODEL_LEVEL, components=selected), accelerator_device
+    )
+    backend.enable(pipeline)
+    x = torch.ones(1, 4, device=accelerator_device)
+    try:
+        for name, module, other in (
+            ("dit", pipeline.transformer, pipeline.text_encoder),
+            ("text_encoder", pipeline.text_encoder, pipeline.transformer),
+        ):
+            stager = SequentialOffloadHook._module_stager(module)
+            if name not in selected:
+                assert stager is None and module.weight.device == accelerator_device
+                continue
+            assert stager is not None and not stager.retain_device_storage
+            other(x)
+            master = module.weight.data_ptr()
+            expected = module(x)
+            for _ in range(2):
+                other(x)
+                assert module.weight.device.type == "cpu" and module.weight.data_ptr() == master
+                assert not stager._device_storages
+                torch.testing.assert_close(module(x), expected)
+    finally:
+        backend.disable()
+    assert SequentialOffloadHook._module_stager(pipeline.transformer) is None
+    assert SequentialOffloadHook._module_stager(pipeline.text_encoder) is None
+
+
+@torch.inference_mode()
+def test_undeclared_components_preserve_device_updates(accelerator_device):
+    pipeline = nn.Module()
+    pipeline.transformer = nn.Linear(4, 4)
+    pipeline.text_encoder = nn.Linear(4, 4)
+    pipeline.text_encoder.register_buffer("counter", torch.zeros(1))
+    pipeline._offload_plan = OffloadPlan(immutable_component_paths=frozenset({"transformer"}))
+    backend = ModelLevelOffloadBackend(OffloadConfig(strategy=OffloadStrategy.MODEL_LEVEL), accelerator_device)
+    backend.enable(pipeline)
+    try:
+        assert SequentialOffloadHook._module_stager(pipeline.transformer) is not None
+        encoder = pipeline.text_encoder
+        assert SequentialOffloadHook._module_stager(encoder) is None
+        x = torch.ones(1, 4, device=accelerator_device)
+        encoder(x)
+        encoder.weight.fill_(2)
+        encoder.counter.add_(1)
+        pipeline.transformer(x)
+        assert encoder.weight.device.type == "cpu"
+        encoder(x)
+        assert torch.all(encoder.weight == 2) and encoder.counter.item() == 1
+    finally:
+        backend.disable()
+
+
+@pytest.mark.parametrize(
+    ("pin_memory", "pin_available", "hsdp"), [(False, True, False), (True, False, False), (True, True, True)]
+)
+def test_immutable_offload_falls_back_without_pinning_or_with_hsdp(monkeypatch, pin_memory, pin_available, hsdp):
+    from vllm_omni.diffusion.offloader import sequential_backend
+
+    monkeypatch.setattr(sequential_backend, "is_pin_memory_available", lambda: pin_available)
+    pipeline = nn.Module()
+    pipeline.transformer = nn.Linear(4, 4)
+    pipeline.text_encoder = nn.Linear(4, 4)
+    pipeline._offload_plan = OffloadPlan(immutable_component_paths=frozenset({"transformer", "text_encoder"}))
+    config = OffloadConfig(strategy=OffloadStrategy.MODEL_LEVEL, pin_cpu_memory=pin_memory, use_hsdp=hsdp)
+    backend = ModelLevelOffloadBackend(config, torch.device("cpu"))
+    backend.enable(pipeline)
+    try:
+        assert SequentialOffloadHook._module_stager(pipeline.transformer) is None
+        assert SequentialOffloadHook._module_stager(pipeline.text_encoder) is None
+    finally:
+        backend.disable()
+
+
 def test_persistent_dit_staging_reuses_fixed_device_storage(accelerator_device) -> None:
     dit = _create_simple_module().to(accelerator_device)
     encoder = _create_simple_module().to(accelerator_device)
