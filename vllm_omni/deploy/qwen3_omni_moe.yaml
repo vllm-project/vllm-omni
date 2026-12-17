@@ -166,8 +166,8 @@ platforms:
         gpu_memory_utilization: 0.6
         tensor_parallel_size: 2
         max_num_batched_tokens: 8192
-        additional_config_defaults:
-          prefer_hccl_aiv: true
+        env:
+          HCCL_OP_EXPANSION_MODE: AIV
         compilation_config:
           cudagraph_mode: PIECEWISE   # Qwen3-Omni not FULL-cudagraph-safe on NPU
         devices: "0,1"
