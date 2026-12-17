@@ -2507,6 +2507,79 @@ def test_decode_ragged_batch_mixed_onset_and_continuation():
     assert len(next_states) == 2
 
 
+@pytest.mark.parametrize(
+    "widths,finals,padded_rows",
+    [
+        ([2], [True], [0]),  # A lone tail keeps the original padded route.
+        ([3, 2], [False, True], [0, 1]),
+        ([1, 3], [True, False], []),  # A one-token tail cannot use the padded CNN cache.
+        ([2, 3, 3], [True, False, False], [0, 1, 2]),
+        ([3, 2, 3, 3], [False, True, True, False], [0, 1, 2, 3]),
+        ([3, 3], [False, False], []),
+        ([2, 3], [True, True], [0, 1]),
+        ([2, 2], [True, False], [0]),  # Short continuation.
+        ([2, 3, 3, 3, 3], [True, False, False, False, False], [0]),
+    ],
+)
+def test_ragged_padded_flow_routes(monkeypatch, widths, finals, padded_rows):
+    _check_padded_flow_route(monkeypatch, widths, finals, padded_rows)
+
+
+@pytest.mark.parametrize(
+    "history,lookahead",
+    [
+        (0, 1),  # No history.
+        (3, 1),  # The two encoder rates require an even history.
+        (6, 1),  # History exceeds the captured capacity.
+        (4, 2),  # Only one valid frame remains for the continuation CNN cache.
+    ],
+)
+def test_ragged_padded_flow_ineligible_continuation(monkeypatch, history, lookahead):
+    # A rejected continuation must not prevent the other row from using the padded tail graph.
+    _check_padded_flow_route(monkeypatch, [3, 2], [False, True], [1], history=history, lookahead=lookahead)
+
+
+@torch.inference_mode()
+def _check_padded_flow_route(monkeypatch, widths, finals, padded_rows, *, history=None, lookahead=1):
+    adapter = BatchedToken2Wav(_FakeToken2Wav()).eval()
+    _enable_fake_ragged_kernel(adapter)
+    prompt = adapter.prepare_prompt("shared", "/fake/prompt.wav")
+    states = adapter.setup_batch(prompt, len(widths))
+    if history is not None:
+        # setup_batch shares a read-only prompt state. Change only the first row.
+        flow = states[0].flow_cache.copy()
+        att = flow["conformer_att_cache"]
+        flow["conformer_att_cache"] = att.new_zeros((*att.shape[:3], history, att.shape[4]))
+        states[0] = token2wav_module.BatchedToken2WavState(flow, states[0].hift_cache)
+    tokens = [torch.arange(width) + 10 * (row + 1) for row, width in enumerate(widths)]
+    monkeypatch.setattr(adapter, "_pre_lookahead_len", lambda: lookahead)
+    adapter._chunk_encoder_steady_width = 3
+    adapter._padded_flow_history = 4
+    adapter._padded_flow_encoder = Mock()
+    adapter._tail_encoder_graph = Mock()
+    calls = []
+
+    def padded(ids, group_states, flags):
+        calls.append([int(code[0]) for code in ids])
+        assert flags == [finals[i] for i in padded_rows]
+        return [
+            adapter._encode_chunk_eager(
+                code.unsqueeze(0),
+                last_chunk=last,
+                cnn_cache=state.flow_cache["conformer_cnn_cache"],
+                att_cache=state.flow_cache["conformer_att_cache"],
+            )
+            for code, state, last in zip(ids, group_states, flags, strict=True)
+        ]
+
+    monkeypatch.setattr(adapter, "_encode_padded_flow_chunks", padded)
+    _, outputs = adapter.decode_ragged_batch(tokens, prompt, states, last_chunks=finals)
+    adapter._tail_encoder_graph.run.assert_not_called()
+    assert calls == ([[int(tokens[i][0]) for i in padded_rows]] if padded_rows else [])
+    for code, state in zip(tokens, outputs, strict=True):
+        assert state.flow_cache["conformer_cnn_cache"].item() == code[0].item()
+
+
 def test_row_offset_fallback_reaches_eager_when_replay_declines():
     """Declined Whole-Euler replay must eager-solve, not recurse through per-offset grouping."""
     adapter = BatchedToken2Wav(_FakeToken2Wav(), cfm_graph_config={"row_offset_merge": True})
