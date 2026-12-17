@@ -1210,6 +1210,57 @@ async def test_audio_decoded_alongside_a_fast_step_is_not_delivered(harness):
 
 
 @pytest.mark.asyncio
+async def test_ack_playback_continues_paced_when_the_microphone_pauses(monkeypatch):
+    paced: list[dict[str, object]] = []
+
+    def immediate_deadline(**kwargs):
+        paced.append(kwargs)
+        return 0.0, 0.0
+
+    monkeypatch.setattr(runner_module, "compute_silence_continuation_deadline", immediate_deadline)
+    tools = [{"type": "function", "name": "lookup", "ack_messages": ["One moment."]}]
+    async with open_nemotron_harness(monkeypatch, extra_body={"realtime_tools": tools}) as h:
+        await h.run(append_audio(samples=1280))
+        await open_speaking_response(h)
+        call_id = await prepare(h)
+        before = len(h.port.submissions)
+
+        # No client frame follows EOTC. The ACK flag nevertheless asks the
+        # runner for one paced silence unit so the first ACK word can advance.
+        events = await deliver(h, token_id=0, nvc_ack_continuation=1)
+        assert error_codes(events) == []
+        assert h.runner.run.ack_path_active is True
+        assert len(h.port.submissions) == before + 1
+        payload = submitted_payloads(h)[-1]
+        assert payload.get("fast_path") is not True
+        assert not any(decode_pcm_f32le(payload))
+
+        # Deliver only the output for the frame the runner scheduled. Its text
+        # must be audible before the client returns the tool result.
+        real_decode = h.tokenizer.decode
+
+        def decode(ids, **kwargs):
+            return "One moment." if list(ids) == [101] else real_decode(ids, **kwargs)
+
+        h.tokenizer.decode = decode
+        events = await deliver(h, token_id=101, nvc_ack_continuation=1)
+        assert error_codes(events) == []
+        text = "".join(
+            str(value)
+            for event in events
+            for value in (getattr(event, "delta", None), getattr(event, "text", None))
+            if isinstance(value, str)
+        )
+        assert "One moment." in text
+        assert paced
+        assert h.runner.run.ack_path_active is True
+
+        result = await answer(h, call_id)
+        assert error_codes(result) == []
+        assert h.runner.tool_calls.record(call_id).state is ToolCallState.ACCEPTED
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("extra_body", [{"silence_continuation": False}, {"clock": "input"}])
 async def test_disallowed_fast_continuation_keeps_real_client_frames(monkeypatch, extra_body):
     # Nemotron currently rejects input-clock admission. Exercise the generic

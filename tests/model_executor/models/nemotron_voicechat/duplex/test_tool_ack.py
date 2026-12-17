@@ -384,19 +384,85 @@ def test_sampler_preserves_ack_on_active_function_frames() -> None:
         assert int(out.sampled_token_ids[0, 0].item()) == 12
         assert session["nvc_tool_ack_queues"]["call_1"] == [101, 102]
 
-    # EOTC leaves the function span. Playback resumes with the first token that
-    # was not consumed on a muted frame.
+    # EOTC can speak an ACK that was already adopted before this second call.
+    # Arming the publication fence after that decision keeps a FIFO-queued
+    # N+1 frame muted until the session publishes the new call.
+    session["nvc_tool_ack_generation"] = 1
     model._duplex_sampling_rows = {0: "req-1"}
     model._nvc_function_sampling_tokens = torch.tensor([21], dtype=torch.int64)
     out = model.sample(logits, None)
     assert int(out.sampled_token_ids[0, 0].item()) == 101
     assert session["nvc_tool_ack_queues"]["call_1"] == [102]
+    assert session["nvc_awaiting_publication"] is True
 
+    same_publication = {
+        "nvc_outstanding_tool_calls": ["call_1"],
+        "nvc_tool_ack_batches": [],
+        "nvc_function_publication_generation": 0,
+    }
+    NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, same_publication)
+    model._duplex_sampling_rows = {0: "req-1"}
+    model._nvc_function_sampling_tokens = torch.tensor([12], dtype=torch.int64)
+    out = model.sample(logits, None)
+    assert int(out.sampled_token_ids[0, 0].item()) == 12
+    assert session["nvc_tool_ack_queues"]["call_1"] == [102]
+
+    published = {**same_publication, "nvc_function_publication_generation": 1}
+    NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, published)
+    assert session["nvc_awaiting_publication"] is False
     model._duplex_sampling_rows = {0: "req-1"}
     model._nvc_function_sampling_tokens = torch.tensor([12], dtype=torch.int64)
     out = model.sample(logits, None)
     assert int(out.sampled_token_ids[0, 0].item()) == 102
     assert session["nvc_tool_ack_queues"]["call_1"] == []
+
+
+def test_prequeued_frame_waits_for_function_call_publication() -> None:
+    import torch
+
+    session = _sampler_session(None, outstanding=["call_1"], active=True)
+    session["nvc_function_publication_generation"] = 0
+    session["nvc_publication_fence"] = 0
+    session["nvc_awaiting_publication"] = False
+    model = _sampler_model(session)
+    logits = torch.zeros(1, 1000)
+    logits[0, 999] = 10.0
+
+    # EOTC is sampled before model-channel publication. Arm the fence at the
+    # publication generation this worker has already seen.
+    model._nvc_function_sampling_tokens = torch.tensor([21], dtype=torch.int64)
+    out = model.sample(logits, None)
+    assert int(out.sampled_token_ids[0, 0].item()) == 12
+    assert session["nvc_awaiting_publication"] is True
+
+    # A FIFO-queued N+1 append carries the pre-publication runtime snapshot.
+    # It must remain muted even though ordinary speech has the highest logit.
+    stale_runtime = {
+        "nvc_outstanding_tool_calls": [],
+        "nvc_tool_ack_batches": [],
+        "nvc_function_publication_generation": 0,
+    }
+    NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, stale_runtime)
+    model._duplex_sampling_rows = {0: "req-1"}
+    model._nvc_function_sampling_tokens = torch.tensor([12], dtype=torch.int64)
+    out = model.sample(logits, None)
+    assert int(out.sampled_token_ids[0, 0].item()) == 12
+    assert session["nvc_tool_ack_queues"] == {}
+
+    # The next snapshot carries both the publication decision and the ACK batch.
+    # The fence releases, the ACK is adopted, and speech resumes from ACK text.
+    published_runtime = {
+        "nvc_outstanding_tool_calls": ["call_1"],
+        "nvc_tool_ack_batches": [{"generation": 1, "call_id": "call_1", "name": "lookup", "tokens": [101, 102, 103]}],
+        "nvc_function_publication_generation": 1,
+    }
+    NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, published_runtime)
+    assert session["nvc_awaiting_publication"] is False
+    model._duplex_sampling_rows = {0: "req-1"}
+    model._nvc_function_sampling_tokens = torch.tensor([12], dtype=torch.int64)
+    out = model.sample(logits, None)
+    assert int(out.sampled_token_ids[0, 0].item()) == 101
+    assert session["nvc_tool_ack_queues"]["call_1"] == [102, 103]
 
 
 def test_sampler_prefers_a_forced_result_over_pending_ack() -> None:
@@ -438,6 +504,43 @@ def test_sampler_speaks_ack_then_pads_while_call_is_outstanding() -> None:
     out = model.sample(logits, None)
     # The ack clip has drained, but the external tool is still outstanding.
     assert int(out.sampled_token_ids[0, 0].item()) == 12
+
+
+def test_ack_messages_do_not_change_the_model_visible_tool_prompt() -> None:
+    plugin = _plugin()
+    plugin.data_plane = SimpleNamespace(configure_runtime=lambda *_args, **_kwargs: None)
+    special = {
+        "nvc_text_bos_id": 1,
+        "nvc_text_eos_id": 2,
+        "nvc_text_pad_id": 12,
+    }
+
+    async def tokenizer_runtime(_model_config):
+        return special, _Tokenizer()
+
+    plugin._tokenizer_runtime = tokenizer_runtime
+
+    def runtime(include_ack: bool) -> dict[str, object]:
+        tool: dict[str, object] = {
+            "type": "function",
+            "name": "generate_random_number",
+            "description": "Generate an integer.",
+        }
+        if include_ack:
+            tool["ack_messages"] = ["One moment."]
+        config = DuplexSessionConfig(
+            extra_body={"auto_response": True, "realtime_tools": [tool]},
+        )
+        return asyncio.run(plugin.prepare_runtime_config(config, model_config=SimpleNamespace(max_model_len=4096)))
+
+    without_ack = runtime(False)
+    with_ack = runtime(True)
+    assert with_ack["nvc_prompt_token_ids"] == without_ack["nvc_prompt_token_ids"]
+    ack_tokens = with_ack["nvc_tool_ack_tokens"]
+    assert isinstance(ack_tokens, dict)
+    assert ack_tokens["generate_random_number"]
+    assert "nvc_tool_ack_tokens" not in without_ack
+    assert with_ack["nvc_tools_signature"] != without_ack["nvc_tools_signature"]
 
 
 def test_prepare_runtime_config_rejects_mixed_ack_message_types() -> None:

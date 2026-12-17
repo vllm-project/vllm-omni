@@ -3436,6 +3436,7 @@ class DuplexSessionRunner:
         # client frames are appended again instead of dropped.
         self.run.fast_path_active = False
         self.run.fast_path_dropped_frames = 0
+        self.run.ack_path_active = False
         should_commit = self.model.should_commit_response_to_history(session, old_response_id)
         # The terminating funnel owns the scope's status; ``barge_in`` then finds
         # no open scope to seal.
