@@ -15,6 +15,8 @@ steps:
             tests/platforms/npu/test_v2_kv_transfer.py
             tests/platforms/npu/test_minicpmo_shared_kv.py
             tests/platforms/npu/test_minicpmo_graph_qualification.py
+            tests/platforms/npu/test_minicpmo_kstep_gate.py
+            tests/platforms/npu/test_minicpmo_talker_graph_cleanup.py
             tests/platforms/npu/test_npu_device_copy.py
             -m 'core_model and npu and A3 and omni'
             --run-level 'core_model'
@@ -125,6 +127,8 @@ steps:
             tests/diffusion/layers/test_indexed_modulation_npu.py
             tests/diffusion/models/minimax_h3/test_minimax_h3_qwen3vl_swiglu.py
             tests/diffusion/models/minimax_h3/test_minimax_h3_modulation.py
+            tests/diffusion/attention/test_vdnh3_attn_npu.py
+            tests/diffusion/models/minimax_h3/test_vdnh3_npu.py
             tests/diffusion/models/qwen_image_21/test_rope_device_qualification.py
             tests/diffusion/models/lingbot_video/test_lingbot_video_transformer_npu.py
             -m 'core_model and npu and A3'
