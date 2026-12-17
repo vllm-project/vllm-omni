@@ -39,6 +39,7 @@ class DistributedOperator:
     split: Callable[[torch.Tensor], tuple[list[TileTask], GridSpec]]
     exec: Callable[[TileTask], torch.Tensor]
     merge: Callable[[dict[tuple[int, ...], torch.Tensor], GridSpec], torch.Tensor]
+    execute_local: Callable[[list[TileTask]], list[tuple[int, torch.Tensor]]] | None = None
 
 
 class DistributedVaeExecutor:
@@ -153,15 +154,24 @@ class DistributedVaeExecutor:
 
         return assigned
 
-    def execute(self, z: torch.Tensor, operator: DistributedOperator, broadcast_result: bool = True):
-        pp_size = min(self.parallel_size, self.world_size)
+    def local_tasks(self, tasks: list[TileTask]) -> list[TileTask]:
+        """Assign the same local work for bounded examples and real requests."""
+        size = min(self.parallel_size, self.world_size)
+        if self.rank >= size:
+            return []
+        return self._balance_tasks(tasks, size)[self.rank]
 
+    def execute(self, z: torch.Tensor, operator: DistributedOperator, broadcast_result: bool = True):
         with self._sync_errors("tile decode"):
             tiletask_list, grid_spec = operator.split(z)
             tid_coord_map = {task.tile_id: task.grid_coord for task in tiletask_list}
-            assigned = self._balance_tasks(tiletask_list, pp_size)
-            local_tasks = assigned[self.rank] if self.rank < pp_size else []
-            local_results = [(t.tile_id, operator.exec(t)) for t in local_tasks]
+            local_tasks = self.local_tasks(tiletask_list)
+            execute_local = getattr(operator, "execute_local", None)
+            local_results = (
+                execute_local(local_tasks)
+                if execute_local is not None
+                else [(t.tile_id, operator.exec(t)) for t in local_tasks]
+            )
 
         # 3. compute shape per rank
         global_padding_shape = self._compute_global_padding_shape(local_results, z.ndim, z.device)
