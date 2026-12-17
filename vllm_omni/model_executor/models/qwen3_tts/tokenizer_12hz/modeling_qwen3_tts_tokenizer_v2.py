@@ -233,8 +233,6 @@ class Qwen3TTSTokenizerV2CausalTransConvNet(nn.Module):
         self.right_pad = int(pad)
 
     def _use_npu_batch_four(self, x: torch.Tensor) -> bool:
-        # The last 3x upsampler has a slow 2/3-row ConvTranspose1d on Ascend.
-        # Its 37/73-frame inputs have already been upsampled by 640.
         return (
             x.device.type == "npu"
             and x.dtype == torch.bfloat16
@@ -251,7 +249,6 @@ class Qwen3TTSTokenizerV2CausalTransConvNet(nn.Module):
 
     def forward(self, hidden_state):
         if self._use_npu_batch_four(hidden_state):
-            # Independent rows. Drop repeated rows before trimming or updating stream state.
             rows = hidden_state.shape[0]
             hidden_state = self.conv(torch.cat((hidden_state, hidden_state[: 4 - rows]), dim=0))[:rows]
         else:
@@ -1045,9 +1042,6 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
 
     def _first_conv_lengths(self) -> tuple[int, ...]:
         """Minimum trailing input lengths for each upsampling block and final activation."""
-        # Work backwards from the requested samples. Each causal residual branch
-        # needs its left context. A transposed convolution also needs the overlap
-        # discarded on the right, then divides the length by its stride.
         need = int(self.total_upsample) + self.decoder[-1].padding
         lengths = [need]
         for i in range(len(self.decoder) - 3, 0, -1):
@@ -1059,7 +1053,6 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
             stride = up.conv.stride[0]
             need = (need + up.right_pad + stride - 1) // stride
             lengths.append(need)
-        # Round up only after propagation to keep aligned tiles without losing context.
         return tuple((n + 15) // 16 * 16 for n in reversed(lengths))
 
     def _conv_decode(self, hidden: torch.Tensor, *, keep: tuple[int, ...] = ()) -> torch.Tensor:
@@ -1201,7 +1194,6 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
         caches.update({"prefix_hidden": prefix_hidden})
 
         if trim_first_audio:
-            # Only the eager batch caller consumes just the final frame.
             wav = self._conv_decode(hidden, keep=self._first_conv_lengths())
             return wav[..., -self.total_upsample :].clamp(min=-1, max=1)
         return self._conv_decode(hidden).clamp(min=-1, max=1)

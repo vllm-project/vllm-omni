@@ -160,7 +160,6 @@ def _configure_talker_prefill_grid(config: VllmOmniConfig) -> None:
         or stage.parallel_config.data_parallel_size != 1
     ):
         return
-    # Keep all original token buckets. Decode and MTP remain capped at 64 requests.
     compilation.prefill_cudagraph_capture_token_sizes = [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 96, 128, 160]
 
 
