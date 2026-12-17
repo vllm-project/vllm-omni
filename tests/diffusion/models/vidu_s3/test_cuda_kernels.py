@@ -587,9 +587,7 @@ def test_gelu_w4a8_linear_matches_eager_with_nan_smooth_tail(k: int, n: int, dty
 
     x_3d = torch.randn((2, m, k * 2), generator=gen).to("cuda", dtype)[:, :, ::2]
     x_3d[:, 1] = float("nan")
-    out_3d = w4a8_linear(
-        x_3d, layer.weight, layer.group_scale, layer.channel_scale, layer.inv_smooth, apply_gelu=True
-    )
+    out_3d = w4a8_linear(x_3d, layer.weight, layer.group_scale, layer.channel_scale, layer.inv_smooth, apply_gelu=True)
     assert out_3d.shape == (2, m, n)
     assert torch.isfinite(out_3d[:, 0]).all()
     torch.testing.assert_close(out_3d[:, 0], _oracle(x_3d[:, 0], apply_gelu=True), rtol=tol, atol=tol)
