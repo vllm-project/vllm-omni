@@ -31,6 +31,7 @@ from vllm.model_executor.model_loader.weight_utils import (
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.torch_utils import set_default_torch_dtype
 
+from vllm_omni.diffusion import envs
 from vllm_omni.diffusion.attention.backends.trtllm_calibration import apply_skip_softmax_calibration
 from vllm_omni.diffusion.attention.layer import validate_attention_schedule_candidates
 from vllm_omni.diffusion.config import set_current_diffusion_config
@@ -226,6 +227,27 @@ def _dit_modules_for_mmap_plan(modules: PipelineModules, plan: OffloadPlan | Non
         for name, dit in zip(modules.dit_names, modules.dits)
         if declared.get(name, BackingKind.CHECKPOINT_MMAP) is BackingKind.CHECKPOINT_MMAP
     )
+
+
+def _supports_page_cache_eviction() -> bool:
+    return getattr(os, "posix_fadvise", None) is not None and getattr(os, "POSIX_FADV_DONTNEED", None) is not None
+
+
+def _evict_file_page_cache(filename: str) -> None:
+    posix_fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if posix_fadvise is None or dontneed is None:
+        return
+    try:
+        fd = os.open(filename, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        posix_fadvise(fd, 0, 0, dontneed)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 class DiffusersPipelineLoader(HWRLoaderMixin):
@@ -455,11 +477,19 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         hf_folder, hf_weights_files, use_safetensors = self.prepare_source(source)
         source._prepared_weights = None
         self._notify_weight_source_resolved(model, source.prefix, hf_folder, hf_weights_files)
+        strategy = self.load_config.safetensors_load_strategy
+        evict_shard_cache = (
+            use_safetensors
+            and bool(envs.VLLM_OMNI_EVICT_SHARD_CACHE)
+            and _supports_page_cache_eviction()
+            and strategy in (None, "lazy")
+        )
         use_multithread = (
             use_safetensors
             and source.weight_name_patterns is None
             and self.od_config.enable_multithread_weight_load
-            and self.load_config.safetensors_load_strategy != "torchao"
+            and strategy != "torchao"
+            and not evict_shard_cache
         )
         if use_multithread:
             num_threads = self.od_config.num_weight_load_threads
@@ -479,7 +509,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 self.load_config.pt_load_map_location,
             )
         elif use_safetensors and source.weight_name_patterns is not None:
-            if self.load_config.safetensors_load_strategy == "torchao":
+            if strategy == "torchao":
                 raise ValueError("Tensor-name filtered loading does not support safetensors_load_strategy='torchao'.")
 
             from safetensors import safe_open
@@ -492,13 +522,26 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                         for name in handle.keys():  # noqa: SIM118
                             if any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns):
                                 yield name, handle.get_tensor(name)
+                    if evict_shard_cache:
+                        _evict_file_page_cache(filename)
 
             weights_iterator = filtered_safetensors_iterator()
+        elif evict_shard_cache:
+            from safetensors import safe_open
+
+            def evicting_safetensors_iterator():
+                for filename in sorted(hf_weights_files, key=_natural_sort_key):
+                    with safe_open(filename, framework="pt") as handle:
+                        for name in handle.keys():  # noqa: SIM118
+                            yield name, handle.get_tensor(name)
+                    _evict_file_page_cache(filename)
+
+            weights_iterator = evicting_safetensors_iterator()
         else:
             weights_iterator = safetensors_weights_iterator(
                 hf_weights_files,
                 self.load_config.use_tqdm_on_load,
-                self.load_config.safetensors_load_strategy,
+                strategy,
             )
 
         if self.counter_before_loading_weights == 0.0:

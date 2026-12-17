@@ -3765,3 +3765,118 @@ def test_fused_source_shapes_must_match_each_projection(tmp_path, keys, source_s
         expected_shapes=expected_shapes,
     )
     _validate_source_metadata({"encoder.proj.weight": target}, {"encoder.proj.weight": aligned})
+
+
+@pytest.mark.parametrize("weight_name_patterns", [None, ("a.*",)])
+def test_evict_shard_cache_env_evicts_each_shard_after_loading(tmp_path, monkeypatch, weight_name_patterns):
+    t_a = torch.tensor([1.0, 2.0])
+    t_b = torch.tensor([3.0, 4.0])
+    shard1 = tmp_path / "model-00001-of-00002.safetensors"
+    shard2 = tmp_path / "model-00002-of-00002.safetensors"
+    save_file({"a.weight": t_a}, str(shard1))
+    save_file({"b.weight": t_b}, str(shard2))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"a.weight": shard1.name, "b.weight": shard2.name}})
+    )
+
+    evicted: list[str] = []
+    monkeypatch.setenv("VLLM_OMNI_EVICT_SHARD_CACHE", "1")
+    monkeypatch.setattr(loader_module, "_supports_page_cache_eviction", lambda: True)
+    monkeypatch.setattr(loader_module, "_evict_file_page_cache", evicted.append)
+
+    loader = DiffusersPipelineLoader(LoadConfig(), OmniDiffusionConfig(model=str(tmp_path)))
+    source = DiffusersPipelineLoader.ComponentSource(
+        str(tmp_path),
+        None,
+        None,
+        prefix="transformer.",
+        weight_name_patterns=weight_name_patterns,
+    )
+    loaded = dict(loader._get_weights_iterator(source))
+
+    assert evicted == [str(shard1), str(shard2)]
+    torch.testing.assert_close(loaded["transformer.a.weight"], t_a, atol=0, rtol=0)
+    if weight_name_patterns is None:
+        assert set(loaded) == {"transformer.a.weight", "transformer.b.weight"}
+        torch.testing.assert_close(loaded["transformer.b.weight"], t_b, atol=0, rtol=0)
+    else:
+        assert set(loaded) == {"transformer.a.weight"}
+
+
+@pytest.mark.parametrize("strategy", ["eager", "prefetch"])
+def test_evict_shard_cache_preserves_explicit_load_strategy(tmp_path, monkeypatch, strategy):
+    shard = tmp_path / "model.safetensors"
+    t_a = torch.tensor([1.0, 2.0])
+    save_file({"a.weight": t_a}, str(shard))
+
+    called: dict[str, object] = {}
+    evicted: list[str] = []
+
+    def fake_st_iter(files, use_tqdm, load_strategy):
+        called["files"] = list(files)
+        called["strategy"] = load_strategy
+        yield "a.weight", t_a
+
+    monkeypatch.setenv("VLLM_OMNI_EVICT_SHARD_CACHE", "1")
+    monkeypatch.setattr(loader_module, "_supports_page_cache_eviction", lambda: True)
+    monkeypatch.setattr(loader_module, "_evict_file_page_cache", evicted.append)
+    monkeypatch.setattr(loader_module, "safetensors_weights_iterator", fake_st_iter)
+
+    od_config = OmniDiffusionConfig(model=str(tmp_path), enable_multithread_weight_load=False)
+    loader = DiffusersPipelineLoader(LoadConfig(safetensors_load_strategy=strategy), od_config)
+    source = DiffusersPipelineLoader.ComponentSource(str(tmp_path), None, None, prefix="transformer.")
+    loaded = dict(loader._get_weights_iterator(source))
+
+    assert called == {"files": [str(shard)], "strategy": strategy}
+    assert evicted == []
+    torch.testing.assert_close(loaded["transformer.a.weight"], t_a, atol=0, rtol=0)
+
+
+def test_evict_shard_cache_is_noop_when_posix_fadvise_unavailable(tmp_path, monkeypatch):
+    shard = tmp_path / "model.safetensors"
+    t_a = torch.tensor([1.0, 2.0])
+    save_file({"a.weight": t_a}, str(shard))
+
+    mt_called: list[list[str]] = []
+    evicted: list[str] = []
+
+    def fake_mt_iter(files, use_tqdm, max_workers=None):
+        del use_tqdm, max_workers
+        mt_called.append(list(files))
+        yield "a.weight", t_a
+
+    monkeypatch.setenv("VLLM_OMNI_EVICT_SHARD_CACHE", "1")
+    monkeypatch.setattr(loader_module.os, "posix_fadvise", None, raising=False)
+    monkeypatch.setattr(loader_module, "_evict_file_page_cache", evicted.append)
+    monkeypatch.setattr(loader_module, "multi_thread_safetensors_weights_iterator", fake_mt_iter)
+
+    od_config = OmniDiffusionConfig(model=str(tmp_path), enable_multithread_weight_load=True)
+    loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+    source = DiffusersPipelineLoader.ComponentSource(str(tmp_path), None, None, prefix="transformer.")
+    loaded = dict(loader._get_weights_iterator(source))
+
+    assert mt_called == [[str(shard)]]
+    assert evicted == []
+    torch.testing.assert_close(loaded["transformer.a.weight"], t_a, atol=0, rtol=0)
+
+
+def test_evict_shard_cache_disabled_by_default(tmp_path, monkeypatch):
+    shard = tmp_path / "model.safetensors"
+    save_file({"a.weight": torch.tensor([1.0, 2.0])}, str(shard))
+
+    evicted: list[str] = []
+    monkeypatch.delenv("VLLM_OMNI_EVICT_SHARD_CACHE", raising=False)
+    monkeypatch.setattr(loader_module, "_evict_file_page_cache", evicted.append)
+
+    loader = DiffusersPipelineLoader(LoadConfig(), OmniDiffusionConfig(model=str(tmp_path)))
+    source = DiffusersPipelineLoader.ComponentSource(
+        str(tmp_path),
+        None,
+        None,
+        prefix="transformer.",
+        weight_name_patterns=("a.*",),
+    )
+    loaded = dict(loader._get_weights_iterator(source))
+
+    assert evicted == []
+    assert set(loaded) == {"transformer.a.weight"}
