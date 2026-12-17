@@ -176,12 +176,15 @@ reference. Unqualified profiles remain outside this recipe's support claim.
 
 ## Optional fused QKV post-processing on Ascend 950
 
-Set `MAGI2_NORM_ROPE=1` before starting the server to try the Triton Ascend
-kernel. The default is off. In eager BF16 inference with TP1, it reads the
+Set `MAGI2_NORM_ROPE=1` before starting the server to try the Triton kernel
+`indexed_split_qkv_norm_rope` from [MindIE-SD !1178](https://gitcode.com/Ascend/MindIE-SD/pull/1178).
+The default is off. In eager BF16 inference with TP1, it reads the
 grouped QKV projection, restores token order, normalizes each Q/K head in
 FP32 and rotates its first 96 of 128 channels. The gate stays in grouped order.
+The adapter trusts the maps built by `ModalityDispatcher` and passes
+`validate_indices=False` to avoid copying them to the host in every block.
 
 This path requires 24 Q and KV heads, FP32 norm weights and angles, and
 Triton Ascend with CANN slice intrinsics. Unsupported layouts, deterministic
-mode and installations without those intrinsics use the existing operators.
+mode and installations without this MindIE-SD API or its slice intrinsics use the existing operators.
 Validate generated audio and video for the target workload before deployment.

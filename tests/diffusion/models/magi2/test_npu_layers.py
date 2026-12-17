@@ -207,8 +207,6 @@ def test_npu_fused_qkv_project(monkeypatch, npu_runtime, num_modality):
 
     if not norm_rope.is_a5():
         pytest.skip("requires Ascend 950")
-    if norm_rope.extract_slice is None or norm_rope.insert_slice is None:
-        pytest.skip("requires Triton Ascend slice intrinsics")
 
     gen = torch.Generator().manual_seed(42)
     dispatcher = ModalityDispatcher(torch.tensor([2, 0, 1, 0, 2], device="npu"), 3)
@@ -240,7 +238,7 @@ def test_npu_fused_qkv_project(monkeypatch, npu_runtime, num_modality):
     expected = project()
     monkeypatch.setattr(modeling_magi2, "try_fused_qkv", norm_rope.try_fused_qkv)
     with monkeypatch.context() as mp:
-        mp.setattr(norm_rope, "extract_slice", None)
+        mp.setattr(norm_rope, "indexed_split_qkv_norm_rope", None)
         torch.testing.assert_close(project(), expected, rtol=0, atol=0)
     assert norm_rope.try_fused_qkv(packed, rope[:, :48], dispatcher, *norms, packed.dtype) is None
     assert norm_rope.try_fused_qkv(packed, rope, dispatcher, *norms, torch.float32) is None
@@ -249,6 +247,15 @@ def test_npu_fused_qkv_project(monkeypatch, npu_runtime, num_modality):
     with monkeypatch.context() as mp:
         mp.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
         torch.testing.assert_close(project(), expected, rtol=0, atol=0)
+
+    def unsupported(*args, **kwargs):
+        raise NotImplementedError("missing backend")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(norm_rope, "indexed_split_qkv_norm_rope", unsupported)
+        torch.testing.assert_close(project(), expected, rtol=0, atol=0)
+    if norm_rope.indexed_split_qkv_norm_rope is None:
+        pytest.skip("requires MindIE-SD with indexed_split_qkv_norm_rope")
     monkeypatch.setattr(dispatcher, "inverse_permute", lambda x: pytest.fail("unexpected native fallback"))
     actual = project()
     assert actual[3].shape == (5, 24, 1)

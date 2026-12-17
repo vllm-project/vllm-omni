@@ -1,73 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Opt-in MAGI-2 Preview QKV post-processing for Ascend 950."""
+"""Optional MindIE-SD adapter for MAGI-2 Preview on Ascend 950."""
 
 import torch
-from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_omni.platforms.npu import is_a5
 
 from ...common_layers import ModalityDispatcher
 from .normalization import MultiModalityRMSNorm
 
-_cann = getattr(tl.extra, "cann", None) if HAS_TRITON else None
-_extension = getattr(_cann, "extension", None)
-extract_slice = getattr(_extension, "extract_slice", None)
-insert_slice = getattr(_extension, "insert_slice", None)
-
-
-@triton.jit
-def _residual(a, b, c):
-    """Compute a*b-c with a Dekker split to retain low-order product bits."""
-    ah = ((a.to(tl.int32, bitcast=True) + 2048) & -4096).to(tl.float32, bitcast=True)
-    bh = ((b.to(tl.int32, bitcast=True) + 2048) & -4096).to(tl.float32, bitcast=True)
-    al = a - ah
-    bl = b - bh
-    return (((ah * bh - c) + ah * bl) + al * bh) + al * bl
-
-
-@triton.jit
-def _norm_rotate(x_ptr, w_ptr, y_ptr, sin, cos, eps: tl.constexpr):
-    """Compensate FP32 RMS scale rounding, then rotate channels 0:48 against 48:96."""
-    d = tl.arange(0, 128)
-    offsets = tl.arange(0, 24)[:, None] * 128 + d[None, :]
-    x = tl.load(x_ptr + offsets).to(tl.float32)
-    gamma = tl.load(w_ptr + d).to(tl.float32) + 1.0
-    s = tl.sum(x * x, axis=1) / 128.0 + eps
-    r = 1.0 / s
-    y0 = tl.sqrt(r)
-    sigma = -0.5 * _residual(s, r, tl.full((24,), 1.0, tl.float32))
-    tau = _residual(y0, y0, r)
-    correction = sigma - 0.5 * s * tau
-    inv = y0 + y0 * correction
-    z = (x * inv[:, None]) * gamma[None, :]
-    a = extract_slice(z, offsets=(0, 0), sizes=(24, 48), strides=(1, 1))
-    b = extract_slice(z, offsets=(0, 48), sizes=(24, 48), strides=(1, 1))
-    lo = a * cos[None, :] - b * sin[None, :]
-    hi = b * cos[None, :] + a * sin[None, :]
-    y = insert_slice(z, lo, offsets=(0, 0), sizes=(24, 48), strides=(1, 1))
-    y = insert_slice(y, hi, offsets=(0, 48), sizes=(24, 48), strides=(1, 1))
-    tl.store(y_ptr + offsets, y.to(tl.bfloat16))
-
-
-@triton.jit
-def _magi2_norm_rope(
-    x_ptr, wq_ptr, wk_ptr, rope_ptr, inv_ptr, mods_ptr, q_ptr, k_ptr, v_ptr, multi: tl.constexpr, eps: tl.constexpr
-):
-    """Read grouped row inv[t] using the angle and modality at original row t."""
-    t = tl.program_id(0)
-    src = tl.load(inv_ptr + t).to(tl.int32)
-    m = 0
-    if multi:
-        m = tl.load(mods_ptr + t).to(tl.int32)
-    j = tl.arange(0, 48)
-    sin = tl.load(rope_ptr + t * 96 + j)
-    cos = tl.load(rope_ptr + t * 96 + 48 + j)
-    x = x_ptr + src * 9216
-    _norm_rotate(x, wq_ptr + m * 128, q_ptr + t * 3072, sin, cos, eps)
-    _norm_rotate(x + 3072, wk_ptr + m * 128, k_ptr + t * 3072, sin, cos, eps)
-    i = tl.arange(0, 3072)
-    tl.store(v_ptr + t * 3072 + i, tl.load(x + 6144 + i))
+try:
+    from mindiesd import indexed_split_qkv_norm_rope
+except ImportError:
+    indexed_split_qkv_norm_rope = None
 
 
 def try_fused_qkv(
@@ -80,9 +25,8 @@ def try_fused_qkv(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
     """Read grouped QKV and emit original-order THD tensors, or defer to the existing path."""
     if (
-        extract_slice is None
-        or insert_slice is None
-        or "ascend" not in triton.backends.backends
+        indexed_split_qkv_norm_rope is None
+        or qkv.ndim != 2
         or torch.is_grad_enabled()
         or torch.are_deterministic_algorithms_enabled()
         or not is_a5(qkv.device)
@@ -109,7 +53,7 @@ def try_fused_qkv(
         and q_norm.dim == k_norm.dim == 128
         and q_norm.out_dtype == k_norm.out_dtype == torch.float32
         and q_norm.num_modality == k_norm.num_modality in (1, 3)
-        and wq.numel() == wk.numel() == q_norm.num_modality * 128
+        and wq.shape == wk.shape == (q_norm.num_modality * 128,)
         and q_norm.eps == k_norm.eps
         and all(
             t.device == qkv.device and t.is_contiguous() and torch_npu.get_npu_format(t) == 2
@@ -118,6 +62,7 @@ def try_fused_qkv(
     ):
         return None
 
-    q, k, v = (qkv.new_empty((n, 24, 128)) for _ in range(3))
-    _magi2_norm_rope[(n,)](qkv, wq, wk, rope, inv, mods, q, k, v, q_norm.num_modality == 3, q_norm.eps)
-    return q, k, v
+    try:
+        return indexed_split_qkv_norm_rope(qkv, wq, wk, rope, inv, mods, eps=q_norm.eps, validate_indices=False)
+    except NotImplementedError:
+        return None
