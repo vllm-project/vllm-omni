@@ -335,7 +335,11 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             self._compile_transformer(attr_name)
 
     def _compile_transformer(self, attr_name: str) -> None:
-        """Compile a transformer attribute on the pipeline with torch.compile."""
+        """Compile a transformer attribute on the pipeline with torch.compile.
+
+        A transformer may expose an ``inductor_compile_options`` dict to add
+        Inductor options; options set here take precedence.
+        """
         model = getattr(self.pipeline, attr_name, None)
         if model is None:
             return
@@ -355,6 +359,9 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 "triton.cudagraph_trees": False,
             }
             logger.info("Model runner: %s combines %s with torch.compile.", attr_name, graph_layer)
+        model_options = getattr(model, "inductor_compile_options", None)
+        if model_options:
+            compile_kwargs["options"] = {**model_options, **compile_kwargs.get("options", {})}
 
         compile_granularity = self.od_config.diffusion_compile_granularity
         compile_dynamic = self.od_config.diffusion_compile_dynamic
