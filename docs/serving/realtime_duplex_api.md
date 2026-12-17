@@ -493,8 +493,19 @@ for the command and configuration requirements.
 
 #### Compare MiniCPM-o attention backends
 
-The default `minicpmo_4_5.yaml` selects Triton attention for the CUDA Thinker
-(stage 0) and FlashAttention for the CUDA Talker (stage 1). The vision tower defaults to reference attention for CUDA BF16 duplex sessions to
+The CUDA Thinker (stage 0) backend depends on the selected deployment.
+The [automatic selection rules](../design/fullduplex.md#minicpm-o-cuda-duplex-capacity)
+apply only to the built-in MiniCPM-o deployment.
+
+| CUDA duplex deployment | Sessions | Thinker attention |
+| --- | ---: | --- |
+| `minicpmo_4_5.yaml` without the high-memory profile | 16 | `TRITON_ATTN` |
+| `minicpmo_4_5.yaml` with automatic selection at 80 GiB free or more | 64 | `FLASH_ATTN` |
+| `minicpmo_4_5_duplex_c8.yaml` | 8 | `FLASH_ATTN` |
+| `minicpmo_4_5_duplex_c64.yaml` | 64 | `TRITON_ATTN` |
+
+The CUDA Talker (stage 1) uses FlashAttention in all four deployments.
+The vision tower defaults to reference attention for CUDA BF16 duplex sessions to
 preserve long-video scene recognition. Turn-mode and non-CUDA vision use
 SDPA by default; explicit engine or vision overrides still win. The turn-mode
 profile also inherits the CUDA Thinker's Triton backend from the base
@@ -514,22 +525,26 @@ vision CUDA graphs and the fused scaled softmax remain enabled in that profile.
 Selecting SDPA explicitly allows fused encoder layers, but can change BF16 vision
 outputs and requires rechecking long-video recognition for the workload.
 
-To compare vLLM's automatic Thinker backend selection, save the following as
-`minicpmo_thinker_auto.yaml`, replacing the base path with your checkout:
+To isolate the Thinker backend, start both runs from the same fixed profile.
+For example, on a GPU with at least 80 GiB free, use
+`minicpmo_4_5_duplex_c64.yaml` for the Triton run. Save the following as
+`minicpmo_thinker_flash.yaml` for the FlashAttention run, replacing the base
+path with your checkout:
 
 ```yaml
-base_config: /path/to/vllm-omni/vllm_omni/deploy/minicpmo_4_5.yaml
+base_config: /path/to/vllm-omni/vllm_omni/deploy/minicpmo_4_5_duplex_c64.yaml
 platforms:
   cuda:
     stages:
       - stage_id: 0
-        attention_backend: null
+        attention_backend: FLASH_ATTN
 ```
 
-Pass `--deploy-config minicpmo_thinker_auto.yaml` to the server command above.
-A server-wide `--attention-backend` override also affects the Talker, so it is
-a different experiment. Check each stage's startup log for the actual backend
-and graph mode.
+Pass each file to `--deploy-config` with otherwise identical server arguments.
+Both runs keep 64 session slots, 26 GiB of Thinker KV and a three-step decode
+burst. To test vLLM's automatic backend choice, set `attention_backend: null`
+in the derived file. A server-wide `--attention-backend` override also affects
+the Talker. Check each stage's startup log for the actual backend and graph mode.
 
 For a quality comparison, keep the source and model revisions, reference audio,
 input audio/video, frame rate, pacing, window settings and sampling parameters
@@ -1942,7 +1957,7 @@ formats (`pcm16`, `pcm_s16le`, `s16le`, `pcm_f32le`, `g711_ulaw`,
 | --- | --- | --- |
 | `session.update` | 2 | Open handshake on first send (creates the session); later sends reconfigure it. OpenAI name; `session` object carries vLLM-Omni keys (`ref_audio`, `overlap_policy`, `playback_commit_policy`, `extra_body`, ...). |
 | `session.heartbeat` | 3 | Keepalive; refreshes the engine session lease. |
-| `session.stats.get` | 3 | Ask for the session's server-side stage work and audio by turn (no fields; returns every retained turn, up to the last 256); answered with `session.stats`. Needs `capabilities.supports_session_stats` (deploy `duplex_session.collect_stats: true`, single-host deployments only), otherwise `error` `session_stats_disabled`. |
+| `session.stats.get` | 3 | Ask for the session's server-side stage work and audio by turn (no fields; returns every retained turn, up to the last 256); answered with `session.stats`. Needs `capabilities.supports_session_stats` (enable `--duplex-collect-stats` or `duplex_session.collect_stats: true` outside distributed stage mode), otherwise `error` `session_stats_disabled`. |
 | `session.event_ack` | 3 | Acknowledges received server events by `server_event_seq`; trims the resume replay journal. |
 | `session.close` | 3 | Graceful close; answered with `session.closed`. |
 | `session.resume` | 3 | Re-attach a live session on a new socket (`session_id`, `resume_token`, `last_received_server_event_seq`). |

@@ -20,7 +20,7 @@ from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler as AsyncVLLMScheduler
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.sched.request_queue import RequestQueue, create_request_queue
+from vllm.v1.core.sched.request_queue import RequestQueue, SchedulingPolicy, create_request_queue
 from vllm.v1.core.sched.scheduler import Scheduler as VLLMScheduler
 from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs, FinishReason
 from vllm.v1.metrics.perf import PerfStats
@@ -681,6 +681,16 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
     def _init_prefill_admission_policy(self, extra: Mapping[str, Any]) -> None:
         """Initialize optional prefill admission."""
+        self._prioritize_streaming_turns = extra.get("ar_prioritize_streaming_turns") is True
+        self._priority_steps = 0
+        self._prefer_waiting = False
+        self._decode_burst = extra.get("ar_decode_burst", 0)
+        if type(self._decode_burst) is not int or self._decode_burst < 0:
+            raise ValueError("ar_decode_burst must be a non-negative integer")
+        self._decode_steps = 0
+        self._max_prefill_rows = int(extra.get("ar_max_prefill_rows_per_step", 0) or 0)
+        if self._max_prefill_rows < 0:
+            raise ValueError("ar_max_prefill_rows_per_step must be >= 0")
         self._prefill_admission_min_batch = int(extra.get("ar_prefill_admission_min_batch", 0) or 0)
         self._prefill_admission_max_wait_s = float(extra.get("ar_prefill_admission_max_wait_ms", 0) or 0) / 1000
         self._prefill_admission_min_running = int(extra.get("ar_prefill_admission_min_running", 0) or 0)
@@ -1379,6 +1389,61 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         unit = self._isolation_unit(request)
         return None if unit is None else len(unit)
 
+    def _has_waiting_prefill_candidate(self) -> bool:
+        """Give upstream a turn to resume preempted rows or skip blocked heads.
+
+        Keep KV holders eligible when every waiter is parked or compiling a grammar.
+        """
+        for request in self.waiting:
+            if not self._request_is_runnable(request):
+                continue
+            if request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
+                output = request.structured_output_request
+                if output is None or output.grammar is None:
+                    continue
+            return True
+        return False
+
+    def _prefer_decode(self, running: int) -> bool:
+        prefer = getattr(self._window_policy, "prefer_decode", None)
+        if prefer is None or self._pause_state != PauseState.UNPAUSED or self.policy != SchedulingPolicy.FCFS:
+            return False
+        ready = (r for r in self.kv_holding_waiting if r.status == RequestStatus.WAITING and r.resumable)
+        return prefer(running, ready)
+
+    def _prioritize_continuations(self, slots: int) -> None:
+        """Prefer a model's latency-sensitive continuations, retaining FIFO service under load."""
+        queue = self.kv_holding_waiting
+        if slots <= 0 or len(queue) <= 1 or self.policy != SchedulingPolicy.FCFS:
+            return
+        priority = getattr(self._window_policy, "continuation_priority", None)
+        if priority is None or self._pause_state != PauseState.UNPAUSED:
+            return
+        eligible = (r for r in queue if r.status == RequestStatus.WAITING and r.resumable)
+        # Give speech a bounded burst to catch up through queued media.
+        # A promoted append that did not fit the previous token budget can
+        # still be at the head. Serve the oldest input explicitly on step 16.
+        if self._priority_steps >= 15:
+            self._priority_steps = 0
+            oldest = min(eligible, key=lambda request: request.arrival_time, default=None)
+            if oldest is not None and oldest is not queue.peek_request():
+                queue.remove_requests([oldest])
+                queue.prepend_request(oldest)
+            return
+        ranked = []
+        for request in eligible:
+            rank = priority(request)
+            if rank is not None:
+                ranked.append((rank, request))
+        if ranked:
+            self._priority_steps += 1
+            # Stable sort preserves arrival order within each rank. Never
+            # dequeue an update from a session or change its append order.
+            selected = [r for _, r in sorted(ranked, key=lambda item: item[0])[:slots]]
+            queue.remove_requests(selected)
+            for request in reversed(selected):
+                queue.prepend_request(request)
+
     def _begin_seeded_isolation(
         self,
         *,
@@ -1506,6 +1571,42 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             if seeded_solo and not drain_kv and not seeded_defer
             else active_cap
         )
+        # Streaming media costs a full encoder invocation even if the token
+        # budget happens to fit only the first few tokens of the append. Bound
+        # newly scheduled rows without splitting units or capping live sessions.
+        # Preserve atomic admissions (e.g. a seeded CFG pair) and drain steps.
+        max_prefill_rows = getattr(self, "_max_prefill_rows", 0)
+        if max_prefill_rows and not (seeded_solo or deferred or drain_kv):
+            occupied = len(self.running) + parked_streaming_sessions
+            prioritize_turns = getattr(self, "_prioritize_streaming_turns", False)
+            running = len(self.running)
+            burst = prioritize_turns and running > 0 and self._decode_burst > 0
+            if burst and self._decode_steps < self._decode_burst and self._prefer_decode(running):
+                self._decode_steps += 1
+                allowance = 0
+            else:
+                self._decode_steps = 0
+                if prioritize_turns and running:
+                    pair = running == 1 or (burst and running <= 3)
+                    allowance = min(max_prefill_rows, 2 if pair else 1)
+                else:
+                    allowance = max(1, max_prefill_rows - running)
+            limit = min(limit, occupied + allowance)
+            if (
+                occupied < limit
+                and self.waiting
+                and self.kv_holding_waiting
+                and self.policy == SchedulingPolicy.FCFS
+                and self._pause_state == PauseState.UNPAUSED
+                and self.kv_cache_manager.usage < 0.8
+                and self._has_waiting_prefill_candidate()
+            ):
+                self._prefer_waiting = not self._prefer_waiting
+                if self._prefer_waiting:
+                    original_wait_queues = self.waiting, self.kv_holding_waiting
+                    self.kv_holding_waiting = create_request_queue(self.policy)
+            if prioritize_turns:
+                self._prioritize_continuations(limit - occupied)
         async_chunk_transport = self._async_chunk_transport_enabled()
         reserved_running_slots = self._get_async_chunk_reserved_running_slots() if async_chunk_transport else 0
         if reserved_running_slots:

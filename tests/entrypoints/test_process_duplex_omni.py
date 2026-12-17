@@ -125,22 +125,17 @@ async def test_worker_death_closes_handles(process_omni):
 
 
 @pytest.mark.asyncio
-async def test_cli_backend_selection_and_turn_rejection(monkeypatch):
-    from argparse import Namespace
-
+@pytest.mark.parametrize("flag", ["--duplex-engine-backend-as-process", "--duplex-collect-stats"])
+async def test_cli_duplex_flags_and_turn_rejection(monkeypatch, flag):
     from tests.entrypoints.test_serve import _parse_serve_args
-    from vllm_omni.utils.tracking_parser import TrackingNamespace
 
+    name = flag.removeprefix("--").replace("-", "_")
     default_args = _parse_serve_args(["serve", "fake", "--omni"])
-    assert default_args.duplex_engine_backend_as_process is False
-    assert "duplex_engine_backend_as_process" not in default_args.get_explicit_kwargs_dict()
-    args = _parse_serve_args(["serve", "fake", "--omni", "--duplex-engine-backend-as-process"])
-    assert args.get_explicit_kwargs_dict()["duplex_engine_backend_as_process"] is True
+    assert getattr(default_args, name) is False
+    assert name not in default_args.get_explicit_kwargs_dict()
+    args = _parse_serve_args(["serve", "fake", "--omni", flag])
+    assert args.get_explicit_kwargs_dict()[name] is True
     monkeypatch.setattr(api_server, "_should_serve_duplex", lambda *_: False)
-    args = TrackingNamespace(
-        Namespace(model="fake", disable_log_stats=True, duplex_engine_backend_as_process=True),
-        frozenset({"model", "duplex_engine_backend_as_process"}),
-    )
     with pytest.raises(ValueError, match="session_mode: duplex"):
         async with api_server.build_async_omni_from_stage_config(args):
             pytest.fail("A turn-based deployment must not create a process duplex client")

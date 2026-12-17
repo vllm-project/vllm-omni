@@ -200,8 +200,10 @@ class VisionGraphEncoder:
         *,
         batch_sizes: Sequence[int] = DEFAULT_GRAPH_BATCH_SIZES,
         vllm_config: VllmConfig | None = None,
+        allow_eviction: bool = True,
     ):
         self.vpm, self.resampler, self.vllm_config = vpm, resampler, vllm_config
+        self._allow_eviction = allow_eviction
         self.batch_sizes = tuple(sorted({int(b) for b in batch_sizes if int(b) > 0}))
         # (h, w, bucket) -> EncoderCudaGraphManager, least recently used first.
         self._managers: OrderedDict[tuple[int, int, int], EncoderCudaGraphManager] = OrderedDict()
@@ -217,7 +219,9 @@ class VisionGraphEncoder:
         key = (int(height), int(width), bucket)
         manager = self._managers.get(key)
         if manager is None:
-            if key in self._failed:
+            # Alternating grids in a live duplex stream can exhaust the
+            # pool. Keep captured graphs alive and run overflow shapes eagerly.
+            if key in self._failed or (not self._allow_eviction and len(self._managers) >= _MAX_GRAPHS):
                 return None
             seen = self._seen.get(key, 0)
             if seen < _CAPTURE_AFTER:

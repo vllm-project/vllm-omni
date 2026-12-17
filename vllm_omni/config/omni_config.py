@@ -2703,6 +2703,11 @@ class VllmOmniConfig:
             user_deploy_config,
             deploy_config_path,
         )
+        # Headless replicas resolve their deployment without constructing a DuplexOmniEngine.
+        if cli_overrides.get("headless"):
+            deploy.duplex_session.validate_distributed_stats(
+                collect_stats=bool(cli_overrides.get("duplex_collect_stats"))
+            )
 
         for name in _PIPELINE_DEPLOY_CLI_FIELDS:
             if cli_overrides.get(name) is not None:

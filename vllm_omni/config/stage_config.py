@@ -953,6 +953,14 @@ class DuplexSessionRuntimeConfig:
     # per-session knob, so the gate defaults to true.
     allow_action_capture: bool = True
 
+    def validate_distributed_stats(self, *, collect_stats: bool) -> None:
+        """Remote stages cannot share the frontend's monotonic clock."""
+        if collect_stats or self.collect_stats:
+            raise ValueError(
+                "Duplex session statistics require a shared monotonic clock. Remote replicas can join in "
+                "distributed stage mode. Remove --duplex-collect-stats and disable duplex_session.collect_stats."
+            )
+
     def __post_init__(self) -> None:
         if not isinstance(self.model_custom_options, dict):
             raise ValueError("duplex_session.model_custom_options must be a mapping")

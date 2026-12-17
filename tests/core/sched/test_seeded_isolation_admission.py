@@ -20,13 +20,23 @@ parked (review P2 on #9937).
 
 from __future__ import annotations
 
+from concurrent.futures import Future
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
-from vllm.v1.request import RequestStatus
+from vllm.v1.request import Request, RequestStatus
+from vllm.v1.structured_output.backend_types import StructuredOutputGrammar
 
 import vllm_omni.core.sched.omni_ar_scheduler as ar_sched_mod
+from tests.helpers.duplex_scheduler import (
+    append_duplex_frame,
+    engine_step,
+    join_duplex_sessions,
+    make_engine_duplex_scheduler,
+)
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -56,6 +66,8 @@ class _StubRequest:
     ) -> None:
         self.request_id = request_id
         self.status = status
+        self.resumable = False
+        self.rank: int | None = None
         self.num_computed_tokens = num_computed_tokens
         self.priority = 0
         self.arrival_time = 0.0
@@ -602,3 +614,286 @@ def test_restore_uses_current_kv_ownership(monkeypatch) -> None:
 
     assert [request.request_id for request in scheduler.kv_holding_waiting] == ["seeded"]
     assert [request.request_id for request in scheduler.waiting] == []
+
+
+@pytest.mark.parametrize(
+    "parked, running, rows, limit",
+    [(0, 0, 1, 1), (3, 2, 1, 6), (3, 0, 2, 5), (3, 1, 2, 5), (3, 2, 2, 6), (0, 1, 4, 4), (5, 2, 4, 8), (2, 2, 0, 8)],
+)
+def test_bound_new_prefill_rows_preserves_parked_and_decoding_requests(monkeypatch, parked, running, rows, limit):
+    scheduler = _make_scheduler(parked=parked, waiting=[_StubRequest("next")])
+    scheduler.running = [_StubRequest(f"r{i}", status=RequestStatus.RUNNING) for i in range(running)]
+    scheduler._init_prefill_admission_policy({"ar_max_prefill_rows_per_step": rows})
+    assert _run_schedule(scheduler, monkeypatch)["limit"] == limit
+    assert scheduler.max_num_active_reqs == 8
+
+
+@pytest.mark.parametrize(
+    "running,burst,prioritize,admissions",
+    [
+        (2, 0, True, [1] * 4),
+        (1, 3, True, [0, 0, 0, 2]),
+        (2, 3, True, [0, 0, 0, 2] * 2),
+        (3, 1, True, [0, 2] * 2),
+        (4, 1, True, [0, 1] * 2),
+        (2, 3, False, [1] * 4),
+    ],
+)
+def test_decode_burst_bounds_media_wait(monkeypatch, running, burst, prioritize, admissions):
+    scheduler = _make_scheduler(parked=1, waiting=[_StubRequest("next")])
+    scheduler.running = [_StubRequest(f"r{i}", status=RequestStatus.RUNNING) for i in range(running)]
+    scheduler._init_prefill_admission_policy(
+        {"ar_max_prefill_rows_per_step": 2, "ar_prioritize_streaming_turns": prioritize, "ar_decode_burst": burst}
+    )
+    scheduler._window_policy = SimpleNamespace(
+        prefer_decode=lambda running, ready: True, on_schedule=lambda requests, output: []
+    )
+    scheduler._pause_state = ar_sched_mod.PauseState.UNPAUSED
+    for allowed in admissions:
+        result = _run_schedule(scheduler, monkeypatch)
+        assert result["limit"] == 1 + running + allowed
+        assert result["admitted"] == ("next" if allowed else None)
+        if allowed:
+            # Restore the same queue depth for the next scheduler tick.
+            scheduler.waiting.add_request(scheduler.running.pop())
+    assert scheduler.max_num_active_reqs == 8
+
+
+def test_queued_media_resets_decode_burst_and_skips_ineligible_rows():
+    ready = _StubRequest("ready")
+    idle = _StubRequest("idle", status=RequestStatus.WAITING_FOR_STREAMING_REQ)
+    other = _StubRequest("other")
+    scheduler = _continuation_scheduler(ready, idle, other)
+    other.resumable = False
+    scheduler._init_prefill_admission_policy(
+        {"ar_max_prefill_rows_per_step": 2, "ar_prioritize_streaming_turns": True, "ar_decode_burst": 2}
+    )
+    scheduler.running = [_StubRequest("running", status=RequestStatus.RUNNING)]
+    calls = []
+
+    def prefer(running, requests):
+        calls.append((running, list(requests)))
+        return len(calls) != 2
+
+    scheduler._window_policy = SimpleNamespace(prefer_decode=prefer)
+    for expected in (1, 3, 1, 1, 3):
+        assert scheduler._begin_seeded_isolation().limit == expected
+    assert calls == [(1, [ready])] * 4
+
+
+def test_decode_burst_requires_a_model_policy():
+    scheduler = _continuation_scheduler()
+    scheduler._init_prefill_admission_policy(
+        {"ar_max_prefill_rows_per_step": 2, "ar_prioritize_streaming_turns": True, "ar_decode_burst": 2}
+    )
+    scheduler.running = [_StubRequest("running", status=RequestStatus.RUNNING)]
+    assert scheduler._begin_seeded_isolation().limit == 3
+
+
+@pytest.mark.parametrize("invalid", [-1, True, 1.5])
+def test_decode_burst_requires_nonnegative_integer(invalid):
+    scheduler = _make_scheduler(parked=0, waiting=[])
+    with pytest.raises(ValueError, match="ar_decode_burst"):
+        scheduler._init_prefill_admission_policy({"ar_decode_burst": invalid})
+
+
+def test_prefill_row_cap_rejects_negative_values():
+    scheduler = _make_scheduler(parked=0, waiting=[])
+    with pytest.raises(ValueError, match="ar_max_prefill_rows_per_step"):
+        scheduler._init_prefill_admission_policy({"ar_max_prefill_rows_per_step": -1})
+
+
+@pytest.mark.parametrize(
+    "rows,usage,resumable,expected",
+    [
+        (1, 0.1, True, [0, 1, 0, 1]),
+        (1, 0.8, True, [1] * 4),
+        (0, 0.1, True, [1] * 4),
+        (1, 0.1, False, [0, 1, 0, 1]),
+    ],
+)
+def test_prefill_row_cap_allows_new_requests_to_progress(rows, usage, resumable, expected):
+    from types import SimpleNamespace
+
+    newcomer = _StubRequest("new")
+    newcomer.resumable = resumable
+    scheduler = _make_scheduler(parked=0, waiting=[newcomer], kv_holding=[_StubRequest("resume")])
+    scheduler._init_prefill_admission_policy({"ar_max_prefill_rows_per_step": rows})
+    scheduler._pause_state = ar_sched_mod.PauseState.UNPAUSED
+    scheduler.kv_cache_manager = SimpleNamespace(usage=usage)
+    original = scheduler.kv_holding_waiting
+    for count in expected:
+        step = scheduler._begin_seeded_isolation()
+        assert len(scheduler.kv_holding_waiting) == count
+        scheduler._finish_seeded_isolation(step, scheduled_any=True)
+        assert scheduler.kv_holding_waiting is original
+        assert original.peek_request().request_id == "resume"
+
+
+@pytest.mark.parametrize(
+    ("policy", "pause"),
+    [
+        (SchedulingPolicy.FCFS, ar_sched_mod.PauseState.PAUSED_NEW),
+        (SchedulingPolicy.PRIORITY, ar_sched_mod.PauseState.UNPAUSED),
+    ],
+)
+def test_prefill_fairness_preserves_pause_and_priority(policy, pause):
+    scheduler = _make_scheduler(parked=0, waiting=[_StubRequest("chat")], kv_holding=[_StubRequest("resume")])
+    scheduler._init_prefill_admission_policy({"ar_max_prefill_rows_per_step": 1})
+    scheduler.policy = policy
+    scheduler._pause_state = pause
+    scheduler.kv_cache_manager = SimpleNamespace(usage=0.1)
+    step = scheduler._begin_seeded_isolation()
+    assert scheduler.kv_holding_waiting.peek_request().request_id == "resume"
+    scheduler._finish_seeded_isolation(step, scheduled_any=True)
+
+
+def test_chat_and_new_stream_progress_against_continuous_kv_appends(monkeypatch):
+    chat, stream, resume = (_StubRequest(name) for name in ("chat", "stream", "resume"))
+    stream.resumable = resume.resumable = True
+    scheduler = _make_scheduler(parked=0, waiting=[chat, stream], kv_holding=[resume])
+    scheduler._init_prefill_admission_policy({"ar_max_prefill_rows_per_step": 1, "ar_prioritize_streaming_turns": True})
+    scheduler._pause_state = ar_sched_mod.PauseState.UNPAUSED
+    scheduler.kv_cache_manager = SimpleNamespace(usage=0.1)
+    admitted = []
+
+    def admit_kv_first(self, throttle_prefills=False):
+        assert self.max_num_active_reqs == 1
+        request = (self.kv_holding_waiting or self.waiting).pop_request()
+        admitted.append(request.request_id)
+        return SimpleNamespace(num_scheduled_tokens={request.request_id: 1})
+
+    monkeypatch.setattr(ar_sched_mod.VLLMScheduler, "schedule", admit_kv_first)
+    for _ in range(4):
+        scheduler.schedule()
+        if not scheduler.kv_holding_waiting:
+            scheduler.kv_holding_waiting.add_request(resume)
+    assert admitted == ["chat", "resume", "stream", "resume"]
+
+
+@pytest.mark.parametrize("rows", [1, 2])
+@pytest.mark.parametrize("head", ["preempted", "grammar_ready", "grammar_pending"])
+def test_prefill_fairness_visits_waiters_with_continuous_kv_appends(tmp_path, rows, head):
+    """Let upstream resume, promote or skip the head before holders consume every slot."""
+    scheduler = make_engine_duplex_scheduler(tmp_path, max_num_seqs=8)
+    scheduler._init_prefill_admission_policy({"ar_max_prefill_rows_per_step": rows})
+    streams = {f"stream-{i}": 5 for i in range(rows)}
+    join_duplex_sessions(scheduler, streams)
+    if head == "preempted":
+        chat = Request("chat", [1, 2], SamplingParams(max_tokens=4), None)
+        scheduler.add_request(chat)
+        engine_step(scheduler)
+        scheduler.running.remove(chat)
+        scheduler._preempt_request(chat, 1.0)
+        assert chat.status == RequestStatus.PREEMPTED
+    else:
+        params = SamplingParams(max_tokens=4, structured_outputs=StructuredOutputsParams(regex="[ab]"))
+        chat = Request("chat", [1, 2], params, None)
+        scheduler.add_request(chat)
+        grammar: Future[StructuredOutputGrammar] = Future()
+        chat.structured_output_request.grammar = grammar
+        if head == "grammar_ready":
+            grammar.set_result(Mock(spec=StructuredOutputGrammar))
+        else:
+            sampled, _ = append_duplex_frame(scheduler)
+            assert set(sampled) == set(streams)
+        assert chat.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    scheduler.add_request(Request("next", [3], SamplingParams(max_tokens=1), None))
+    expected = "next" if head == "grammar_pending" else "chat"
+    for _ in range(2):
+        sampled, _ = append_duplex_frame(scheduler)
+        if expected in sampled:
+            break
+        assert set(sampled) == set(streams)
+    assert expected in sampled
+    if head == "grammar_pending":
+        assert chat.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+
+
+def _continuation_scheduler(*requests, enabled=True, rows=2):
+    scheduler = _make_scheduler(parked=0, waiting=[], kv_holding=requests)
+    scheduler._init_prefill_admission_policy(
+        {"ar_max_prefill_rows_per_step": rows, "ar_prioritize_streaming_turns": enabled}
+    )
+    scheduler._pause_state = ar_sched_mod.PauseState.UNPAUSED
+    scheduler._window_policy = SimpleNamespace(continuation_priority=lambda request: request.rank)
+    for request in requests:
+        request.resumable = True
+    return scheduler
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_turn_priority_is_opt_in_stable_and_scoped_to_continuations(enabled):
+    requests = [_StubRequest(str(i)) for i in range(5)]
+    for req, rank in zip(requests, [None, 3, 1, 0, 0], strict=True):
+        req.rank = rank
+    scheduler = _continuation_scheduler(*requests, enabled=enabled)
+    requests[3].resumable = False
+    scheduler._begin_seeded_isolation()
+    expected = [4, 2, 0, 1, 3] if enabled else range(5)
+    assert list(scheduler.kv_holding_waiting) == [requests[i] for i in expected]
+
+
+def test_turn_priority_keeps_oldest_append_moving_under_continuous_speech():
+    listener, reply = _StubRequest("listen"), _StubRequest("reply")
+    listener.rank, reply.rank = None, 0
+    scheduler = _continuation_scheduler(listener, reply)
+    queue = scheduler.kv_holding_waiting
+    for expected in [reply] * 15 + [listener]:
+        scheduler._prioritize_continuations(1)
+        assert queue.pop_request() is expected
+        queue.add_request(expected)
+
+
+@pytest.mark.parametrize("parked", [False, True])
+def test_turn_priority_serves_oldest_after_partial_admission(parked):
+    listener, reply, spoken = (_StubRequest(name) for name in ("listener", "reply", "spoken"))
+    listener.rank, reply.rank, spoken.rank = 2, 0, 1
+    listener.arrival_time, reply.arrival_time, spoken.arrival_time = 1.0, 2.0, 3.0
+    idle = _StubRequest("idle", status=RequestStatus.WAITING_FOR_STREAMING_REQ)
+    idle.arrival_time = 0.0
+    requests = [listener, reply, spoken]
+    if parked:
+        requests.insert(0, idle)
+    scheduler = _continuation_scheduler(*requests)
+    scheduler._priority_steps = 14
+    queue = scheduler.kv_holding_waiting
+    scheduler._prioritize_continuations(2)
+    assert queue.pop_request() is reply
+    # Only one append fit. The other promoted row is still at the head.
+    assert queue.peek_request() is spoken
+    scheduler._prioritize_continuations(1)
+    assert queue.pop_request() is listener
+    assert queue.pop_request() is spoken
+    if parked:
+        assert queue.pop_request() is idle
+
+
+def test_turn_priority_keeps_order_when_all_streams_are_parked():
+    parked = [_StubRequest(name, status=RequestStatus.WAITING_FOR_STREAMING_REQ) for name in ("a", "b")]
+    parked[0].arrival_time, parked[1].arrival_time = 2.0, 1.0
+    scheduler = _continuation_scheduler(*parked)
+    scheduler._priority_steps = 15
+    scheduler._prioritize_continuations(1)
+    assert list(scheduler.kv_holding_waiting) == parked
+
+
+@pytest.mark.parametrize(
+    ("priority", "rows", "running", "allowance"),
+    [
+        (False, 2, 1, 1),
+        (False, 4, 1, 3),
+        (True, 1, 1, 1),
+        (True, 2, 0, 2),
+        (True, 2, 1, 2),
+        (True, 2, 2, 1),
+        (True, 2, 4, 1),
+        (True, 4, 0, 4),
+        (True, 4, 1, 2),
+        (True, 4, 2, 1),
+    ],
+)
+def test_streaming_turns_limit_mixed_prefill(priority, rows, running, allowance):
+    scheduler = _continuation_scheduler(*[_StubRequest(str(i)) for i in range(4)], enabled=priority, rows=rows)
+    scheduler.running = [_StubRequest(str(i), status=RequestStatus.RUNNING) for i in range(running)]
+    assert scheduler._begin_seeded_isolation().limit == running + allowance
