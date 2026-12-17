@@ -2636,3 +2636,16 @@ async def test_fish_realtime_s2_pro_ref_audio_speaker_locking():
     assert "voice_name" not in plan_cleared.prompt["additional_information"]
     assert voice_b not in fish_sip._ref_audio_registry
     plugin.data_plane.close_session("ref-sess-2")
+
+    # extra_body.ref_audio=None overrides a top-level config.ref_audio set at session open.
+    top_cfg = DuplexSessionConfig(
+        model="fishaudio/realtime1-mini-thinker",
+        ref_audio=ref_url_a,
+        extra_body={"ref_text": "Hello, I am voice A."},
+    )
+    rt_top = await plugin.prepare_runtime_config(top_cfg, model_config=None)
+    assert rt_top["voice_name"] == voice_a
+    top_cfg.apply_realtime_update({"extra_body": {"ref_audio": None}}, session_id="ref-sess-3")
+    rt_top_cleared = plugin.runtime_config_for_update(top_cfg, rt_top)
+    assert "voice_name" not in rt_top_cleared
+    assert "_fish_ref_audio" not in rt_top_cleared

@@ -47,6 +47,13 @@ def set_default_tts_model_path(backend: str, model_path: str | None) -> None:
     _default_tts_model_paths[str(backend)] = clean
 
 
+def is_session_ref_audio_registered(session_id: str, voice_name: str) -> bool:
+    """Return True when ``session_id`` already owns ``voice_name`` in the live registry."""
+    if not session_id or not voice_name:
+        return False
+    return voice_name in _ref_audio_registry and session_id in _ref_audio_owners.get(voice_name, ())
+
+
 def release_session_ref_audio(session_id: str, *, keep_voice_name: str | None = None) -> None:
     """Release reference-voice entries owned by ``session_id`` and evict any with no live owners."""
     if not session_id:

@@ -121,7 +121,7 @@ def _parse_session_ref_audio(
     raw_audio = getattr(config, "ref_audio", None)
     raw_text: object = None
     if isinstance(extra, Mapping):
-        if raw_audio is None or (isinstance(raw_audio, str) and not raw_audio.strip()):
+        if "ref_audio" in extra:
             raw_audio = extra.get("ref_audio")
         raw_text = extra.get("ref_text")
     if raw_audio is None or (isinstance(raw_audio, str) and not raw_audio.strip()):
@@ -1973,15 +1973,19 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
         if isinstance(ref_payload, tuple) and len(ref_payload) == 4:
             voice_name, pcm_bytes, ref_sr, ref_text = ref_payload
             if isinstance(voice_name, str) and isinstance(pcm_bytes, bytes) and isinstance(ref_text, str):
-                from vllm_omni.model_executor.stage_input_processors.fish_realtime import register_ref_audio
-
-                register_ref_audio(
-                    voice_name,
-                    np.frombuffer(pcm_bytes, dtype=np.float32).copy(),
-                    int(ref_sr),
-                    ref_text,
-                    session_id=fence.session_id,
+                from vllm_omni.model_executor.stage_input_processors.fish_realtime import (
+                    is_session_ref_audio_registered,
+                    register_ref_audio,
                 )
+
+                if not is_session_ref_audio_registered(fence.session_id, voice_name):
+                    register_ref_audio(
+                        voice_name,
+                        np.frombuffer(pcm_bytes, dtype=np.float32).copy(),
+                        int(ref_sr),
+                        ref_text,
+                        session_id=fence.session_id,
+                    )
                 addl["voice_name"] = voice_name
                 addl["voice_created_at"] = int(runtime_config.get("voice_created_at") or 1)
                 addl["ref_text"] = ref_text
