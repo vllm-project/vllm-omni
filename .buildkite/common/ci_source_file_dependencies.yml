@@ -1000,6 +1000,7 @@ source_file_dependencies:
     - vllm_omni/platforms/npu/attention/
     - vllm_omni/platforms/npu/native_rejection_sampler.py
     - docker/Dockerfile.npu.ci
+    - docker/check_npu_vllm.py
     - requirements/npu.txt
     - requirements/npu-test.txt
     - .buildkite/npu/scripts/build-npu-image.sh

@@ -218,7 +218,17 @@ cd vllm-omni
 ```
 
 All hardware variants use `docker/Dockerfile.npu`, which defaults to the
-published vLLM-Ascend `v0.35.0` base. Choose the device suffix for your hardware:
+published vLLM-Ascend `v0.35.0` base.
+
+To validate a candidate base, pass `--build-arg VLLM_ASCEND_VERSION=<published-tag>`
+without the device suffix. Set `--build-arg NPU_EXPECTED_VLLM_VERSION=0.36.0rc0`
+when testing the 0.36 release candidate with a matching Omni checkout. This checks
+the installed vLLM version, ignoring local build labels such as `+empty`. It does
+not install vLLM. Both NPU Dockerfiles also check the KV planning functions
+imported by Omni before the image can be used for tests. Run NPU Ready on the
+target hardware to validate the Ascend plugin.
+
+Choose the device suffix for your hardware:
 
 `requirements/npu.txt` includes `cann-shmem` for `--ulysses-a2a-backend copy_engine`.
 The backend loads the wheel's native libraries automatically; no separate

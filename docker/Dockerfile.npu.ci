@@ -85,4 +85,7 @@ ARG APP_DIR=/vllm-workspace/vllm-omni
 WORKDIR ${APP_DIR}
 COPY --link . .
 
+ARG NPU_EXPECTED_VLLM_VERSION=
+RUN python3 docker/check_npu_vllm.py "${NPU_EXPECTED_VLLM_VERSION}"
+
 ENTRYPOINT []

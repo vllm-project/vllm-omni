@@ -26,6 +26,9 @@ if ! command -v buildctl &> /dev/null; then
 fi
 
 build_args=()
+if [[ -n "${NPU_EXPECTED_VLLM_VERSION:-}" ]]; then
+  build_args+=(--opt "build-arg:NPU_EXPECTED_VLLM_VERSION=${NPU_EXPECTED_VLLM_VERSION}")
+fi
 if [[ -n "${device_suffix}" ]]; then
   build_args+=(--opt "build-arg:VLLM_ASCEND_DEVICE_SUFFIX=${device_suffix}")
 fi

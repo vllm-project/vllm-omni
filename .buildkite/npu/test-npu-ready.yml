@@ -92,6 +92,7 @@ steps:
         source_file_dependencies:
           - "docker/Dockerfile.npu"
           - "docker/Dockerfile.npu.ci"
+          - "docker/check_npu_vllm.py"
           - "requirements/npu.txt"
           - "requirements/npu-test.txt"
           - "vllm_omni/diffusion/attention/parallel/"
