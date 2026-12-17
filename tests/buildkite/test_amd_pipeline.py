@@ -2287,19 +2287,11 @@ def test_weekly_omni_e2e_is_full_weight_and_weekly_only() -> None:
             195,
             "cards_2",
             "tests/e2e/online_serving/test_qwen2_5_omni_expansion.py",
-            (
-                "test_audio_in_video_boundaries[False-omni_server0]",
-                "test_audio_in_video_boundaries[True-omni_server0]",
-                "test_text_to_text_001[omni_server0]",
-                "test_speaker_001[Chelsie-omni_server0]",
-                "test_speaker_001[ETHAN-omni_server0]",
-                "test_mix_to_audio[omni_runner0-rocm]",
-                "test_text_to_text[omni_runner0-rocm]",
-            ),
+            _QWEN25_OMNI_NODES,
             "artifacts/rocm-qwen25-omni-weekly/**/*",
-            "Expected exactly seven Qwen2.5-Omni weekly ROCm nodes",
+            "Expected exactly eight Qwen2.5-Omni weekly ROCm nodes",
             "omni_qwen2_5_omni_expansion",
-            "Expected exactly seven executed Qwen2.5-Omni weekly tests",
+            "Expected exactly eight executed Qwen2.5-Omni weekly tests",
         ),
     }
 
@@ -2355,9 +2347,13 @@ def test_weekly_omni_e2e_is_full_weight_and_weekly_only() -> None:
     qwen_deps = dependencies["omni_qwen2_5_omni_expansion"]
     for dependency in (
         "tests/e2e/offline_inference/test_qwen2_5_omni_expansion.py",
+        "tests/assets/minicpmo_4_5/text_stream_number_16k.wav",
+        "tests/assets/wan22_i2v/rabbit.png",
         "tests/conftest.py",
+        "tests/helpers/assertions.py",
         "tests/helpers/client.py",
         "tests/helpers/fixtures/runtime.py",
+        "tests/helpers/media.py",
         "tests/helpers/runtime.py",
         "tests/helpers/stage_config.py",
     ):
@@ -2370,10 +2366,10 @@ def test_weekly_omni_e2e_is_full_weight_and_weekly_only() -> None:
         "MKL_NUM_THREADS": "1",
         "NUMEXPR_NUM_THREADS": "1",
     }
-    known_red = "tests/e2e/online_serving/test_qwen2_5_omni_expansion.py::test_mix_to_text_audio_001[omni_server0]"
     assert 'collection_status="$${PIPESTATUS[0]}"' in qwen_weekly
-    assert qwen_weekly.count(f"--deselect='{known_red}'") == 2
-    assert qwen_weekly.count(known_red) == 2
+    assert "--deselect" not in qwen_weekly
+    assert qwen_weekly.count("test_qwen2_5_omni_expansion.py::") == len(_QWEN25_OMNI_NODES)
+    assert qwen_weekly.count("--run-level full_model") == 2
     merge_qwen = "\n".join(_find_step("Omni Model Test Qwen2-5-Omni", AMD_MERGE_PIPELINE)["commands"])
     assert len(re.findall(r"--run-level\s+['\"]?core_model['\"]?", merge_qwen)) == 2
     merge_text = AMD_MERGE_PIPELINE.read_text(encoding="utf-8")
@@ -5500,7 +5496,7 @@ def test_qwen_image_expansion_has_separate_blocking_card_jobs() -> None:
         assert "Qwen-Image Expansion 2 GPU" not in text
 
 
-_QWEN25_OMNI_MERGE_NODES = (
+_QWEN25_OMNI_NODES = (
     "tests/e2e/online_serving/test_qwen2_5_omni_expansion.py::test_mix_to_text_audio_001[omni_server0]",
     "tests/e2e/online_serving/test_qwen2_5_omni_expansion.py::test_audio_in_video_boundaries[False-omni_server0]",
     "tests/e2e/online_serving/test_qwen2_5_omni_expansion.py::test_audio_in_video_boundaries[True-omni_server0]",
@@ -5531,9 +5527,9 @@ def test_qwen25_omni_merge_selects_eight_marked_nodes() -> None:
     assert "pytest.log" in command
     assert "pytest-summary.txt" in command
     assert "Expected exactly eight executed Qwen2.5-Omni MERGE tests" in command
-    for node in _QWEN25_OMNI_MERGE_NODES:
+    for node in _QWEN25_OMNI_NODES:
         assert node in command
-    assert command.count("test_qwen2_5_omni_expansion.py::") == len(_QWEN25_OMNI_MERGE_NODES)
+    assert command.count("test_qwen2_5_omni_expansion.py::") == len(_QWEN25_OMNI_NODES)
 
     source = Path("tests/e2e/online_serving/test_qwen2_5_omni_expansion.py").read_text(encoding="utf-8")
     text_test_marks = source.split("def test_text_to_text_001", maxsplit=1)[0].rsplit("@pytest.mark.slow", maxsplit=1)[
@@ -6877,9 +6873,9 @@ class _JunitGuardJob:
             pipeline_path=AMD_READY_PIPELINE,
         ),
         _JunitGuardJob(
-            expected_tests=7,
+            expected_tests=8,
             step_label="Qwen2.5-Omni expansion · 2-GPU",
-            expected_message="Expected exactly seven executed Qwen2.5-Omni weekly tests",
+            expected_message="Expected exactly eight executed Qwen2.5-Omni weekly tests",
             artifact_env="ROCM_QWEN25_WEEKLY_ARTIFACT_DIR",
             job_id_prefix="qwen25-omni-weekly-guard",
             pipeline_path=AMD_WEEKLY_PIPELINE,
