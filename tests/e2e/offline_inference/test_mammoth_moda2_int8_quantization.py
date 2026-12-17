@@ -843,9 +843,7 @@ def test_int8_checkpoint_quantization_scales(version: str):
         "generation experts must stay unquantized (listed under quant ignore)"
     )
     for key in gen_expert_weights:
-        assert metadata[key][0] == expected_gen_dtype, (
-            f"{key} must remain {expected_gen_dtype}, got {metadata[key][0]}"
-        )
+        assert metadata[key][0] == expected_gen_dtype, f"{key} must remain {expected_gen_dtype}, got {metadata[key][0]}"
 
     # 3. Generation embeddings have no scale. The head must stay BF16 or
     #    carry a valid per-channel scale to avoid zeroing visual-token logits.
