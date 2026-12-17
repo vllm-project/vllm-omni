@@ -29,7 +29,7 @@ SERVER = OmniServerParams(
 )
 
 
-@pytest.mark.advanced_model
+@pytest.mark.slow
 @pytest.mark.tts
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", [SERVER], indirect=True)
@@ -58,7 +58,7 @@ def test_speech_response_and_concurrent_streaming(omni_server, openai_client, st
         assert_wav_sample_rate(responses[0].audio_bytes, 24000)
 
 
-@pytest.mark.advanced_model
+@pytest.mark.slow
 @pytest.mark.omni
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", [SERVER], indirect=True)

@@ -13,6 +13,7 @@ import math
 from bisect import bisect_left
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -73,6 +74,8 @@ if TYPE_CHECKING:
 
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache import MiniMaxH3ReferenceKVTier2State
+
+    from .startup_lora import MiniMaxH3StartupLoRA
 
 logger = init_logger(__name__)
 
@@ -589,6 +592,8 @@ class MiniMaxH3TokenRefiner(nn.Module):
         num_requests: int = 1,
         attention_layout: int | None = None,
     ) -> torch.Tensor:
+        if x.shape[0] == 0:
+            return x
         for block in self.blocks:
             x = block(
                 x,
@@ -1328,6 +1333,8 @@ class MiniMaxH3DiTModel(nn.Module):
     def load_weights(
         self,
         weights: Iterable[tuple[str, torch.Tensor]],
+        *,
+        startup_lora: MiniMaxH3StartupLoRA | None = None,
     ) -> set[str]:
         """Load native or Diffusers H3 weights with the existing TP-aware loaders."""
         adaln_cache = getattr(self, "adaln_cache", None)
@@ -1345,6 +1352,10 @@ class MiniMaxH3DiTModel(nn.Module):
             else frozenset()
         )
         for name, loaded_weight in weights:
+            if startup_lora is not None and name.endswith(
+                (".weight_scale", ".weight_scale_inv", ".input_scale", ".qweight", ".wscales", ".wcscales", ".proj_up")
+            ):
+                raise ValueError("startup-merge requires original floating checkpoint weights")
             layout = "plain"
             if ".attn.sla_module." in name:
                 if name not in params:
@@ -1360,6 +1371,8 @@ class MiniMaxH3DiTModel(nn.Module):
                 source_names.add(name)
                 serialized_target = self._serialized_weight_map.get(name)
                 if serialized_target is not None:
+                    if startup_lora is not None:
+                        raise ValueError("startup-merge does not support serialized quantized checkpoints")
                     param = params[serialized_target]
                     param.weight_loader(param, loaded_weight)
                     loaded.add(serialized_target)
@@ -1382,6 +1395,13 @@ class MiniMaxH3DiTModel(nn.Module):
                 logger.warning("Skipping MiniMax H3 weight not present in model: %s", name)
                 continue
             weight_loader = getattr(param, "weight_loader", default_weight_loader)
+            if startup_lora is not None:
+                module_name, _, parameter_name = name.rpartition(".")
+                module = self.get_submodule(module_name)
+                current_parameter = getattr(module, parameter_name)
+                load_device = getattr(module, "_load_device", current_parameter.device)
+                weight_loader = partial(startup_lora.load_weight, name, weight_loader, device=load_device)
+
             if layout in {"q", "k", "v"}:
                 # vLLM can load each projection directly into its packed QKV
                 # parameter, including TP slicing and online quantization.
@@ -1572,6 +1592,7 @@ class MiniMaxH3DiTModel(nn.Module):
         refiner_max_seqlen: int,
         seq_len: int,
         device: torch.device,
+        endpoint_timesteps: torch.Tensor | None = None,
         local_span: tuple[int, int],
         num_requests: int = 1,
         global_positions: torch.Tensor | None = None,
@@ -1676,6 +1697,11 @@ class MiniMaxH3DiTModel(nn.Module):
         )
 
         t_emb = self.time_embedder(unique_timesteps) if timestep_embedding is None else timestep_embedding
+        if hasattr(self, "hyperflow_endpoint"):
+            if endpoint_timesteps is None or endpoint_timesteps.shape != unique_timesteps.shape:
+                raise ValueError("HyperFlow needs one endpoint for each unique timestep")
+            endpoint = self.hyperflow_endpoint(endpoint_timesteps.to(device))
+            t_emb = t_emb + self.hyperflow_gate * (endpoint - t_emb)
         return embeddings, t_emb
 
     def create_reference_kv_state(
@@ -1730,6 +1756,7 @@ class MiniMaxH3DiTModel(nn.Module):
         *,
         attention_layout: int | None = None,
         pdd_step: int | None = None,
+        endpoint_timesteps: torch.Tensor | None = None,
         refined_text: MiniMaxH3RefinedText | None = None,
         adaln_step: MiniMaxH3AdalnStep | None = None,
         **kwargs: Any,
@@ -1922,6 +1949,7 @@ class MiniMaxH3DiTModel(nn.Module):
             audio_x=audio_x,
             text_embeddings_selected=text_selected,
             unique_timesteps=unique_timesteps.view(-1).to(device),
+            endpoint_timesteps=endpoint_timesteps,
             img_pos=img_pos.to(device),
             audio_pos=audio_pos.to(device),
             text_pos=text_pos.to(device),

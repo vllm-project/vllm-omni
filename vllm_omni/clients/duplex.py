@@ -247,6 +247,8 @@ class SessionConfig:
     voice: str | None = None
     auto_response: bool = True
     temperature: float | None = None
+    top_p: float | None = None
+    top_k: int | None = None
     overlap_policy: str | None = None
     playback_commit_policy: str | None = None
     turn_detection: dict[str, object] | None = None
@@ -282,6 +284,10 @@ class SessionConfig:
             payload["voice"] = self.voice
         if self.temperature is not None:
             payload["temperature"] = self.temperature
+        if self.top_p is not None:
+            payload["top_p"] = self.top_p
+        if self.top_k is not None:
+            payload["top_k"] = self.top_k
         if self.overlap_policy is not None:
             payload["overlap_policy"] = self.overlap_policy
         if self.playback_commit_policy is not None:
