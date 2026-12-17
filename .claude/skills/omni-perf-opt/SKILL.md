@@ -132,12 +132,12 @@ only on P0 measurement or instrumentation fixes.
   When the talker saturates, add talker replicas before raising thinker batch
   limits.
 - Prefix caching is stage- and profile-specific. Default `qwen3_omni_moe.yaml`
-  uses MRv2 on CUDA with Thinker prefix caching on; Talker and Code2Wav keep it
-  off. The specialized `qwen3_omni_moe_mrv2.yaml` overlay and non-CUDA platform
-  sections disable Thinker caching. Talker first-frame and fused MTP fast paths
+  uses MRv2 with the Thinker prefix cache on for CUDA only and prefix caching
+  off on Talker and Code2Wav. The duplex and H200 profiles keep the Thinker
+  cache off. Talker first-frame and fused MTP fast paths
   require caching off on the Talker, independently of Thinker caching.
-  MiniCPM-o's default duplex deploy keeps caching off; its CUDA turn profile
-  enables it for `llm` (stage 0), while the turn MRv2 overlay disables it again.
+  MiniCPM-o's default duplex and turn profiles both keep stage-0 prefix caching
+  off. The CUDA turn profile inherits ngram speculation from the duplex profile.
   Inspect the effective YAML before changing it.
 - MRv2 output is not bitwise identical to V1. Re-measure MRv2 numbers after
   any runner change; MiniCPM-o's earlier MRv2 numbers were invalidated. MRv2
@@ -197,8 +197,8 @@ Isolation: [metric that stayed unchanged, isolating the gain to <stage>]
 - `.claude/skills/vllm-omni/references/models/qwen3-omni.md`,
   `.claude/skills/vllm-omni/references/models/minicpm-o.md`: model profiles
 - `docs/design/qwen3_omni_tts_performance_optimization.md`,
-  `docs/design/qwen3_omni_mrv2_performance.md`,
-  `docs/design/minicpm_o45_mrv2_performance.md`: design evidence
+  `docs/design/qwen3_omni_streaming_performance.md`,
+  `docs/design/minicpm_o45_turn_performance.md`: design evidence
 - `docs/contributing/profiling.md` (sections on Omni AR/TTS stages and the
   orchestrator monitor), `docs/contributing/metrics.md`
 - `.claude/skills/review-pr/references/checks/perf-verification.md`: what
