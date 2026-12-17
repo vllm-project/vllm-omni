@@ -2945,6 +2945,18 @@ async def edit_images(
             extra_args.update(parsed_extra_params)
         if extra_args:
             gen_params.extra_args = extra_args
+        try:
+            # Same as /v1/images/generations: the sampling params were built
+            # before extra_args was set, and the inline stage client's clone()
+            # does not re-run __post_init__, so move any schedule carried in
+            # extra_params onto the typed field here. Without this, an explicit
+            # attention_schedule in extra_params cannot override the server
+            # default.
+            absorb_attention_schedule_extra_args(gen_params, override=True)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=HTTPStatus.BAD_REQUEST.value, detail=str(exc)
+            ) from exc
 
         # 4. Generate images
         request_id = f"img_edit-{random_uuid()}"
@@ -3004,6 +3016,13 @@ async def edit_images(
                 extra_body["return_stage_metrics"] = return_stage_metrics
             if parsed_extra_params:
                 extra_body["extra_params"] = parsed_extra_params
+                # The multi-stage chat handler reads stage options (e.g.
+                # cfg_text_scale for two-stage BAGEL) from the top level of
+                # extra_body - the generations path forwards request.model_extra
+                # the same way. setdefault keeps fields set from the form
+                # intact.
+                for extra_key, extra_value in parsed_extra_params.items():
+                    extra_body.setdefault(extra_key, extra_value)
 
             prompt_text = omni_prompt.get("prompt", "")
             generation_result = await chat_handler.generate_diffusion_images(
