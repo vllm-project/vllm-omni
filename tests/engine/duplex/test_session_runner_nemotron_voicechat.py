@@ -59,7 +59,7 @@ from vllm_omni.model_executor.models.nemotron_voicechat.nemotron_voicechat_think
 )
 from vllm_omni.model_executor.models.nemotron_voicechat.pipeline import NEMOTRON_VOICECHAT_PIPELINE
 from vllm_omni.protocol.realtime.items import normalize_conversation_item
-from vllm_omni.utils.mm_outputs import build_mm_cpu
+from vllm_omni.utils.mm_outputs import build_mm_cpu, partition_flat_payload
 from vllm_omni.worker.output.payload_build import build_omni_mm_payload
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -1062,6 +1062,43 @@ async def test_an_accepted_result_reaches_the_next_model_turn_after_the_call_bec
 # --------------------------------------------------------------------------- #
 
 
+def thinker_ack_client_payload(*, remaining: int) -> dict[str, object]:
+    """Build a real Thinker ACK payload and split it the way MRv2 does."""
+    thinker = sampler_shell()
+    session = thinker._sessions["one"]
+    session.update(
+        nvc_tool_ack_queues={"call": [101] * remaining},
+        nvc_tool_ack_order=["call"],
+    )
+    hidden = torch.zeros((1, 32), dtype=torch.float32)
+    hidden[0, 12] = 1.0
+    envelope = thinker.make_omni_output(
+        hidden,
+        model_intermediate_buffer=[{"request_id": "one"}],
+        request_token_spans=[(0, 1)],
+    )
+    assert int(envelope.multimodal_outputs["nvc_function_token"]) == 12
+    if remaining > 1:
+        assert int(envelope.multimodal_outputs["nvc_ack_continuation"][0]) == 1
+    else:
+        assert "nvc_ack_continuation" not in envelope.multimodal_outputs
+
+    payload = build_omni_mm_payload(
+        combined_multimodal_outputs=None,
+        mm_cpu=build_mm_cpu(envelope.multimodal_outputs),
+        rid="one",
+        idx=0,
+        start=0,
+        end=1,
+        audio_sparse_output=False,
+        sparse_mm_index={},
+        hidden_seq_len=1,
+        scheduled_seq_len=1,
+    )
+    _, client = partition_flat_payload(payload, Thinker.omni_client_multimodal_output_keys)
+    return client
+
+
 def submitted_payloads(h: Harness) -> list[dict]:
     return [
         dict(submission.prompt["model_intermediate_buffer"]["duplex"]["payload"]) for submission in h.port.submissions
@@ -1283,7 +1320,9 @@ async def test_ack_playback_continues_paced_when_the_microphone_pauses(monkeypat
 
         # No client frame follows EOTC. The ACK flag nevertheless asks the
         # runner for one paced silence unit so the first ACK word can advance.
-        events = await deliver(h, token_id=0, nvc_ack_continuation=1)
+        client_payload = thinker_ack_client_payload(remaining=2)
+        assert "nvc_ack_continuation" in client_payload
+        events = await deliver(h, token_id=0, **client_payload)
         assert error_codes(events) == []
         assert h.runner.run.ack_path_active is True
         assert len(h.port.submissions) == before + 1
@@ -1299,7 +1338,8 @@ async def test_ack_playback_continues_paced_when_the_microphone_pauses(monkeypat
             return "One moment." if list(ids) == [101] else real_decode(ids, **kwargs)
 
         h.tokenizer.decode = decode
-        events = await deliver(h, token_id=101, nvc_ack_continuation=1)
+        client_payload = thinker_ack_client_payload(remaining=2)
+        events = await deliver(h, token_id=101, **client_payload)
         assert error_codes(events) == []
         text = "".join(
             str(value)
@@ -1314,6 +1354,13 @@ async def test_ack_playback_continues_paced_when_the_microphone_pauses(monkeypat
         result = await answer(h, call_id)
         assert error_codes(result) == []
         assert h.runner.tool_calls.record(call_id).state is ToolCallState.ACCEPTED
+
+        # A later real Thinker frame without the flag clears the paced ACK signal.
+        client_payload = thinker_ack_client_payload(remaining=1)
+        assert "nvc_ack_continuation" not in client_payload
+        events = await deliver(h, token_id=12, **client_payload)
+        assert error_codes(events) == []
+        assert h.runner.run.ack_path_active is False
 
 
 @pytest.mark.asyncio

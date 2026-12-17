@@ -287,6 +287,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
         "nvc_function_token",
         "nvc_function_response_consumed_generation",
         "nvc_function_fast_path",
+        "nvc_ack_continuation",
     )
 
     @classmethod

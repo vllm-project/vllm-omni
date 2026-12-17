@@ -81,6 +81,28 @@ def test_multi_request_projection_keeps_each_local_row():
         assert int(output["nvc_prev_function_token"]) == index
 
 
+def test_ack_continuation_survives_the_client_payload_split():
+    thinker = thinker_shell()
+    thinker._sessions["one"].update(
+        nvc_text_pad_id=12,
+        nvc_function_sotc_id=0,
+        nvc_function_eotc_id=1,
+        nvc_tool_ack_queues={"call": [101, 102]},
+        nvc_tool_ack_order=["call"],
+        sampling_frame_eligible=True,
+    )
+    hidden = torch.tensor([[1.0, 0.0]])
+    envelope = thinker.make_omni_output(
+        hidden,
+        model_intermediate_buffer=[{"request_id": "one"}],
+        request_token_spans=[(0, 1)],
+    )
+    assert int(envelope.multimodal_outputs["nvc_ack_continuation"][0]) == 1
+
+    payload = request_payload(envelope, ["one"], [(0, 1)], 0)
+    assert int(payload["nvc_ack_continuation"]) == 1
+
+
 def test_intermediate_prefill_does_not_publish_or_consume_a_forced_token():
     thinker = thinker_shell(forced=99)
     hidden = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
