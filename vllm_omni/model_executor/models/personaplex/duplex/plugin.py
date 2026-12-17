@@ -200,6 +200,9 @@ class PersonaPlexDuplexPlugin(DuplexModelPlugin):
     def create_session_state(self) -> PersonaPlexSessionState:
         return PersonaPlexSessionState()
 
+    def project_intermediate_output(self, *, stage_id: int, output: object, context: object) -> bool:
+        return stage_id == 0
+
     def capabilities(self, *, max_sessions: int) -> DuplexCapabilities:
         return personaplex_capabilities(max_sessions=max_sessions)
 
@@ -223,16 +226,23 @@ class PersonaPlexDuplexPlugin(DuplexModelPlugin):
     async def _prefill_slots_for(self, model_path: str, voice: str, persona: str) -> int:
         key = (model_path, voice, persona)
         cached = self._prefill_slots.get(key)
-        if cached is not None:
+        if cached is not None and self.data_plane.tokenizer_loaded:
             return cached
         from vllm_omni.model_executor.models.personaplex.duplex.stage0 import personaplex_prefill_slots
 
         async with self._prefill_lock:
+            if not self.data_plane.tokenizer_loaded:
+                try:
+                    await asyncio.to_thread(self.data_plane.load_tokenizer, model_path)
+                except Exception as exc:
+                    raise DuplexRuntimeConfigError(
+                        f"PersonaPlex caption tokenizer could not be loaded: {exc}",
+                        code="caption_tokenizer_unavailable",
+                    ) from exc
             cached = self._prefill_slots.get(key)
             if cached is not None:
                 return cached
             try:
-                # Reads the voice bundle and the tokenizer: off the orchestrator loop.
                 slots = await asyncio.to_thread(personaplex_prefill_slots, model_path, voice, persona)
             except Exception as exc:
                 raise DuplexRuntimeConfigError(
