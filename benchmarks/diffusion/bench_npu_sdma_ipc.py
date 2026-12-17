@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import argparse
 import os
+import statistics
 import time
 from collections.abc import Callable
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -111,6 +113,16 @@ def _verify_graph_full_payload_replays(
     return max_abs
 
 
+def _summarize_ms(samples_ms: list[float]) -> dict[str, float]:
+    ordered = sorted(samples_ms)
+    return {
+        "mean": statistics.fmean(ordered),
+        "min": ordered[0],
+        "p50": statistics.median(ordered),
+        "max": ordered[-1],
+    }
+
+
 def _benchmark_mode(
     local_packs: list[torch.Tensor],
     base_mod: torch.Tensor,
@@ -121,8 +133,9 @@ def _benchmark_mode(
     warmup: int,
     iters: int,
     verify_replays: int,
-) -> dict[str, float | str]:
-    nbytes_per_layer = local_packs[0].numel() * local_packs[0].element_size()
+) -> dict[str, Any]:
+    elems_per_layer = int(local_packs[0].numel())
+    nbytes_per_layer = elems_per_layer * local_packs[0].element_size()
     num_layers = len(local_packs)
     peer_rank = 1 - rank
     cap_stream = torch.npu.Stream(device=device)
@@ -136,14 +149,16 @@ def _benchmark_mode(
         if eager_max_abs != 0.0:
             raise RuntimeError(f"Eager verification failed for {ring.backend}: max_abs={eager_max_abs}")
 
-        dist.barrier()
-        torch.npu.synchronize(device)
-        t0 = time.perf_counter()
-        with torch.npu.stream(cap_stream):
-            for _ in range(iters):
+        eager_samples_ms: list[float] = []
+        for _ in range(iters):
+            dist.barrier()
+            torch.npu.synchronize(device)
+            t0 = time.perf_counter()
+            with torch.npu.stream(cap_stream):
                 _run_ring_pass(ring, stream=cap_stream, capturing=False)
-        cap_stream.synchronize()
-        eager_ms_per_layer = (time.perf_counter() - t0) * 1000.0 / (iters * num_layers)
+            cap_stream.synchronize()
+            eager_samples_ms.append((time.perf_counter() - t0) * 1000.0 / num_layers)
+        eager_stats = _summarize_ms(eager_samples_ms)
 
         graph_max_abs = _verify_graph_full_payload_replays(
             ring,
@@ -181,25 +196,30 @@ def _benchmark_mode(
         if graph_max_abs != 0.0:
             raise RuntimeError(f"Timed graph tail verification failed for {ring.backend}: max_abs={graph_max_abs}")
 
-        dist.barrier()
-        torch.npu.synchronize(device)
-        t1 = time.perf_counter()
-        with torch.npu.stream(cap_stream):
-            for _ in range(iters):
+        graph_samples_ms: list[float] = []
+        for _ in range(iters):
+            dist.barrier()
+            torch.npu.synchronize(device)
+            t1 = time.perf_counter()
+            with torch.npu.stream(cap_stream):
                 graph.replay()
-        cap_stream.synchronize()
-        graph_ms_per_layer = (time.perf_counter() - t1) * 1000.0 / (iters * num_layers)
+            cap_stream.synchronize()
+            graph_samples_ms.append((time.perf_counter() - t1) * 1000.0 / num_layers)
+        graph_stats = _summarize_ms(graph_samples_ms)
 
         graph.reset()
         gb_per_layer = nbytes_per_layer / 1e9
         return {
             "backend": ring.backend,
-            "rank": float(rank),
-            "eager_ms": eager_ms_per_layer,
-            "eager_gbps": gb_per_layer / (eager_ms_per_layer / 1000.0),
-            "graph_ms": graph_ms_per_layer,
-            "graph_gbps": gb_per_layer / (graph_ms_per_layer / 1000.0),
+            "rank": rank,
+            "eager_stats": eager_stats,
+            "eager_gbps": gb_per_layer / (eager_stats["mean"] / 1000.0),
+            "graph_stats": graph_stats,
+            "graph_gbps": gb_per_layer / (graph_stats["mean"] / 1000.0),
             "capture_ms": capture_ms,
+            "verify_replays": verify_replays,
+            "layers_checked": num_layers,
+            "elems_per_layer": elems_per_layer,
             "eager_max_abs": float(eager_max_abs),
             "graph_max_abs": float(graph_max_abs),
         }
@@ -258,16 +278,24 @@ def main() -> None:
     )
 
     if rank == 0:
+        effective_replays = max(2, args.verify_replays)
         print(
             f"[NPU SDMA IPC Bench] payload={args.bytes_mb:.2f} MiB x {args.num_layers} layers "
-            f"(warmup={args.warmup}, iters={args.iters}, verify_replays={max(2, args.verify_replays)})"
+            f"(elems_per_layer={num_elems}, warmup={args.warmup}, iters={args.iters}, "
+            f"verify_replays={effective_replays})"
         )
         for r in (res_a2a, res_sdma):
+            es = r["eager_stats"]
+            gs = r["graph_stats"]
             print(
                 f"  backend={r['backend']:<18s} "
-                f"eager={r['eager_ms']:.3f} ms ({r['eager_gbps']:.1f} GB/s/dir, max_abs={r['eager_max_abs']:.6f}) | "
-                f"graph={r['graph_ms']:.3f} ms ({r['graph_gbps']:.1f} GB/s/dir, cap={r['capture_ms']:.1f} ms, "
-                f"max_abs={r['graph_max_abs']:.6f})"
+                f"eager_ms(mean/min/p50/max)={es['mean']:.3f}/{es['min']:.3f}/{es['p50']:.3f}/{es['max']:.3f} "
+                f"({r['eager_gbps']:.1f} GB/s/dir) | "
+                f"graph_ms(mean/min/p50/max)={gs['mean']:.3f}/{gs['min']:.3f}/{gs['p50']:.3f}/{gs['max']:.3f} "
+                f"({r['graph_gbps']:.1f} GB/s/dir, cap={r['capture_ms']:.1f} ms) | "
+                f"verify(replays={r['verify_replays']}, layers_checked={r['layers_checked']}, "
+                f"elems_per_layer={r['elems_per_layer']}, "
+                f"eager_max_abs={r['eager_max_abs']:.6f}, graph_max_abs={r['graph_max_abs']:.6f})"
             )
     del backing_refs
     dist.destroy_process_group()

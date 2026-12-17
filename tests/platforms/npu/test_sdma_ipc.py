@@ -106,12 +106,16 @@ class _FakeAscendClState:
         npu_ns: _FakeNpuNs | None = None,
         fail_export: tuple[int, int] | None = None,
         fail_import: tuple[int, int] | None = None,
+        raise_export: tuple[int, int] | None = None,
+        raise_import: tuple[int, int] | None = None,
         fail_memcpy_rc: int = 0,
     ) -> None:
         self.lock = threading.Lock()
         self.npu_ns = npu_ns
         self.fail_export = fail_export
         self.fail_import = fail_import
+        self.raise_export = raise_export
+        self.raise_import = raise_import
         self.fail_memcpy_rc = fail_memcpy_rc
         self.active_keys: dict[bytes, tuple[int, int, int]] = {}
         self.peer_access_calls: list[tuple[int, int]] = []
@@ -136,6 +140,8 @@ class _FakeAscendClState:
             with state.lock:
                 idx = state.export_counts[rank]
                 state.export_counts[rank] += 1
+                if state.raise_export == (rank, idx):
+                    raise RuntimeError(f"injected export exception rank={rank} idx={idx}")
                 if state.fail_export == (rank, idx):
                     return 107001
                 state._seq += 1
@@ -149,6 +155,8 @@ class _FakeAscendClState:
             with state.lock:
                 idx = state.import_counts[rank]
                 state.import_counts[rank] += 1
+                if state.raise_import == (rank, idx):
+                    raise RuntimeError(f"injected import exception rank={rank} idx={idx}")
                 if state.fail_import == (rank, idx):
                     return 107002
                 entry = state.active_keys.get(key)
@@ -498,6 +506,36 @@ def test_cross_die_ipc_group_asymmetric_local_failure_no_deadlock(asymmetric_cas
             allreduce_min_fn=fake_dist.allreduce_min_fn(rank),
         )
         ok = group.setup(bufs, device=dev)
+        assert group.is_ready is False
+        return ok
+
+    results = _run_two_ranks(_worker, timeout=5.0)
+    assert results == {0: False, 1: False}
+    assert fake_dist.allgather_calls == 1
+    assert len(cl_state.active_keys) == 0
+
+
+@pytest.mark.parametrize("exc_case", ["export_raises_after_first_slot", "import_raises_after_first_slot"])
+def test_cross_die_ipc_group_exception_after_first_slot_no_deadlock(exc_case: str):
+    cl_state = _FakeAscendClState(
+        raise_export=(0, 1) if exc_case == "export_raises_after_first_slot" else None,
+        raise_import=(0, 1) if exc_case == "import_raises_after_first_slot" else None,
+    )
+    fake_dist = _FakeTwoRankDist(barrier_timeout=3.0)
+    allocs = {
+        r: [allocate_2m_aligned_tensor(128, dtype=torch.bfloat16, device="cpu") for _ in range(3)] for r in (0, 1)
+    }
+
+    def _worker(rank: int) -> bool:
+        rt = AclSdmaIpcRuntime(lib_loader=lambda _n: cl_state.make_lib(rank))
+        group = CrossDieSdmaIpcGroup(
+            runtime=rt,
+            rank=rank,
+            world_size=2,
+            allgather_object_fn=fake_dist.allgather_fn(rank),
+            allreduce_min_fn=fake_dist.allreduce_min_fn(rank),
+        )
+        ok = group.setup([b for b, _raw, _eb in allocs[rank]], device=torch.device("cpu"))
         assert group.is_ready is False
         return ok
 
