@@ -28,6 +28,21 @@ from vllm_omni.diffusion.models.sparkstreamer_h3.quantization import QATMixedCon
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
+def test_ar_rejects_pacing_before_delayed_eos():
+    from vllm_omni.diffusion.models.sparkstreamer_h3.pipeline import SparkStreamerH3Pipeline
+
+    # The VAE emits nothing until the second chunk flushes all 22 frames.
+    pipe = object.__new__(SparkStreamerH3Pipeline)
+    pipe._ar_state = SimpleNamespace(session_id="short")
+    pipe._stage_spec = SimpleNamespace(sampler="sgf")
+    state = SimpleNamespace(
+        prompt={"prompt": "hi"},
+        sampling=SimpleNamespace(num_frames=22, streaming_buffer_seconds=1.0),
+    )
+    with pytest.raises(ValueError, match="streaming_buffer_seconds"):
+        pipe.prepare_encode(state)
+
+
 def test_plan_matches_native_chunk_assignment():
     plan = av.SparkARAVPlan.build(10, lag_latents=12)
     assert plan.num_latents == 271 == av.audio_latents_for_chunks(10, lag_latents=12)
