@@ -22,6 +22,7 @@ from vllm_omni.engine.duplex.session.context import DuplexRunState, DuplexSessio
 from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession
 from vllm_omni.engine.duplex.session.manager import DuplexSessionManager
 from vllm_omni.engine.duplex.session.model_channel import ModelChannel
+from vllm_omni.engine.duplex.session.weight_sync_fence import DuplexWeightSyncFence
 from vllm_omni.engine.duplex_orchestrator import DuplexOrchestratorRequestState
 from vllm_omni.model_executor.models.aura_omni.duplex.data_plane import AuraDataPlaneSession
 from vllm_omni.model_executor.models.aura_omni.duplex.plugin import AuraDuplexPlugin
@@ -54,6 +55,9 @@ class _StagePort:
 class _Manager:
     stage_request_id = staticmethod(DuplexSessionManager.stage_request_id)
     runtime_config = DuplexSessionRuntimeConfig()
+
+    def __init__(self) -> None:
+        self.weight_sync_fence = DuplexWeightSyncFence()
 
     def ensure_stage_request(self, session, *, stage_id: int, fence, final_stage_id: int | None = None):
         request_id = self.stage_request_id(
