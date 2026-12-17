@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Single-stream graph replay on accelerator backends."""
+
+import pytest
+import torch
+
+from tests.helpers.mark import hardware_test
+from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import TileTask
+from vllm_omni.diffusion.vae_tile_admission import VaeTileBudget
+from vllm_omni.diffusion.vae_tile_backend import create_vae_tile_backend
+from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
+from vllm_omni.diffusion.vae_tile_runtime import DeviceSubmissionGate
+from vllm_omni.platforms import current_omni_platform
+
+pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
+
+
+@hardware_test(res={"cuda": "L4", "npu": "A2", "xpu": "B60"}, num_cards=1)
+@pytest.mark.parametrize("graph,k", [(False, "auto"), (True, 1), (True, 3), (True, "auto")])
+def test_single_stream_replay_and_ownership(graph, k):
+    device = current_omni_platform.get_torch_device(0)
+    backend = create_vae_tile_backend(device, enable_graph=graph)
+    if graph and not backend.enable_graph:
+        pytest.skip("Graph APIs unavailable")
+    tasks = [TileTask(i, (i,), torch.randn(1, 2, 1, 4, 4, device=device)) for i in range(7)]
+    runner = VaeTileRunner(
+        runner_id="single",
+        device=device,
+        execute_fn=lambda x: x * 2 + 1,
+        contract=VaeTileContract("decode", True, graph, "none", True, 0),
+        backend=backend,
+        limits=VaeTileLimits(k),
+    )
+    try:
+        with DeviceSubmissionGate().authorize_capture("prepare") as auth:
+            report = runner.prepare([tasks], VaeTileBudget(1024**3), auth)
+        if k == "auto":
+            assert list(report.batch_sizes.values()) == [7]
+        first = runner.run(tasks)
+        assert runner.last_run["graph_batches"] == (runner.last_run["units"] if graph else 0)
+        runner.run(list(reversed(tasks)))
+        for i, out in first:
+            torch.testing.assert_close(out, tasks[i].tensor * 2 + 1)
+        runner.invalidate()
+        runner.run(tasks)
+        assert runner.last_run["graph_batches"] == 0
+    finally:
+        runner.close()
