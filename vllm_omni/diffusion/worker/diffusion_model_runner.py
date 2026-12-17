@@ -1041,6 +1041,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         # Refresh cache context if needed. Batch admission groups requests by
         # RequestBatchSamplingParamsKey, so the first request's num_inference_steps applies
         # to the whole runner batch.
+        resolve_steps = getattr(self.pipeline, "resolve_cache_num_inference_steps", None)
+        if callable(resolve_steps):
+            self.cache_backend.refresh(self.pipeline, resolve_steps(first_req.sampling_params))
+            return
         num_inference_steps = first_req.sampling_params.num_inference_steps
         if num_inference_steps is None and first_req.sampling_params.timesteps is not None:
             num_inference_steps = len(first_req.sampling_params.timesteps)

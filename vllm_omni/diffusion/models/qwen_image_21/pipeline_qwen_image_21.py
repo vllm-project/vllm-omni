@@ -68,7 +68,7 @@ from vllm_omni.diffusion.utils.size_utils import (
 )
 from vllm_omni.diffusion.utils.tf_utils import get_transformer_config_kwargs
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch, split_diffusion_output_by_request
-from vllm_omni.inputs.data import OmniTextPrompt
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniTextPrompt
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.quantization import resolve_component_quant_config
 from vllm_omni.quantization.component_config import resolve_encoder_quant_config
@@ -135,6 +135,11 @@ def _read_vae_scale_factor(od_config: OmniDiffusionConfig) -> int:
     if vae_config.get("scale_factor_spatial"):
         return int(vae_config["scale_factor_spatial"])
     return 16
+
+
+def _resolve_vae_dtype(dtype: torch.dtype) -> torch.dtype:
+    """Use BF16's wider exponent range to avoid FP16 VAE decode overflow."""
+    return torch.bfloat16 if dtype == torch.float16 else dtype
 
 
 def _resolve_text_encoder_quant_config(
@@ -463,6 +468,7 @@ class QwenImage21Pipeline(
             subfolder="vae",
             prefetch_list=qwen_subfolders,
             local_files_only=local_files_only,
+            torch_dtype=_resolve_vae_dtype(od_config.dtype),
         ).to(self.device)
         transformer_kwargs = get_transformer_config_kwargs(od_config.tf_model_config, QwenImage21Transformer2DModel)
         with _transformer_config(od_config) as transformer_config:
@@ -912,8 +918,11 @@ class QwenImage21Pipeline(
         if vae_images is not None:
             all_image_latents = []
             for image in vae_images:
-                image = image.to(device=device, dtype=dtype)
-                encoded = image if image.shape[1] == self.latent_channels else self._encode_vae_image(image, generator)
+                if image.shape[1] == self.latent_channels:
+                    encoded = image.to(device=device, dtype=dtype)
+                else:
+                    image = image.to(device=device, dtype=self.vae.dtype)
+                    encoded = self._encode_vae_image(image, generator).to(dtype=dtype)
                 if batch_size > encoded.shape[0]:
                     if batch_size % encoded.shape[0] != 0:
                         raise ValueError(
@@ -968,17 +977,22 @@ class QwenImage21Pipeline(
     def attention_kwargs(self):
         return self._attention_kwargs
 
+    def resolve_cache_num_inference_steps(self, params: OmniDiffusionSamplingParams) -> int:
+        sigmas = params.sigmas if params.sigmas is not None else self.sample_sigmas
+        return len(sigmas) if sigmas is not None else params.num_inference_steps or 50
+
     @property
     def default_num_inference_steps(self):
-        """Step count implied by the model-level sampling grid, when present.
+        """Default step count from the sampling grid or the 50-step fallback.
 
         The model runner falls back to this when the request carries neither
-        num_inference_steps, timesteps, nor sigmas.
+        num_inference_steps, timesteps, nor sigmas. Keep the fallback aligned
+        with forward so request-boundary cache refresh is never skipped.
         """
         sample_sigmas = getattr(self, "sample_sigmas", None)
         if sample_sigmas is not None:
             return len(sample_sigmas)
-        return None
+        return 50
 
     @property
     def num_timesteps(self):
@@ -1094,6 +1108,11 @@ class QwenImage21Pipeline(
             negative_prompt_embeds = None
             negative_prompt_embeds_mask = None
             negative_image_pad_mask = None
+
+        # Match the transformer dtype without mutating cached encoder outputs.
+        prompt_embeds = prompt_embeds.to(dtype=self.od_config.dtype)
+        if negative_prompt_embeds is not None:
+            negative_prompt_embeds = negative_prompt_embeds.to(dtype=self.od_config.dtype)
 
         # Collate condition images per input slot across requests. Batched VAE
         # encoding requires every request to share the same per-slot sizes.
