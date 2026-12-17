@@ -38,6 +38,10 @@ from tests.engine.duplex.test_session_runner import (
     types,
 )
 from tests.engine.duplex.test_tool_call_ledger import FakeTimerScheduler
+from tests.model_executor.models.nemotron_voicechat.duplex.test_function_sampling import (
+    sample_frame,
+    sampler_shell,
+)
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.engine.duplex import commands
 from vllm_omni.engine.duplex.config import DuplexSessionConfig, DuplexSessionState
@@ -331,6 +335,58 @@ def generation(h: Harness) -> int:
 
 def batches(h: Harness) -> list:
     return list(h.session.runtime_config.get("nvc_function_response_batches") or [])
+
+
+@pytest.mark.asyncio
+async def test_stray_eotc_does_not_arm_the_publication_fence(monkeypatch):
+    async with open_nemotron_harness(monkeypatch) as h:
+        await h.run(append_audio(samples=1280))
+
+        events = await deliver(h, nvc_function_token=[21])
+
+        assert not [event for event in events if event.type == "response.function_call_arguments.done"]
+        assert error_codes(events) == []
+        assert h.session.runtime_config.get("nvc_function_publication_generation", 0) == 0
+
+        model = sampler_shell()
+        session = model._sessions["one"]
+        text, functions = sample_frame(model, [21])
+        assert text == [17]
+        assert functions == [21]
+        assert session.get("nvc_awaiting_publication", False) is False
+        text, functions = sample_frame(model, [7])
+        assert text == [17]
+        assert functions == [7]
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_call_releases_the_publication_fence(monkeypatch):
+    async with open_nemotron_harness(monkeypatch) as h:
+        await h.run(append_audio(samples=1280))
+        assert h.tokenizer is not None
+        h.tokenizer.decode = lambda _ids, **_kwargs: "not-json"
+
+        events: list = []
+        for token_id in (20, 7, 21):
+            events.extend(await deliver(h, nvc_function_token=[token_id]))
+
+        assert not [event for event in events if event.type == "response.function_call_arguments.done"]
+        assert error_codes(events) == ["nemotron_function_call_parse_error"]
+        runtime = dict(h.session.runtime_config)
+        assert runtime["nvc_function_publication_generation"] == 1
+
+        model = sampler_shell()
+        session = model._sessions["one"]
+        for token_id in (20, 7, 21):
+            text, functions = sample_frame(model, [token_id])
+        assert session["nvc_awaiting_publication"] is True
+
+        Thinker._sync_tool_ack(session, runtime)
+        assert session["nvc_awaiting_publication"] is False
+
+        text, functions = sample_frame(model, [7])
+        assert text == [17]
+        assert functions == [7]
 
 
 @pytest.mark.asyncio

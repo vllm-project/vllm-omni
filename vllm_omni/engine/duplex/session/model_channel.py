@@ -1860,6 +1860,14 @@ class ModelChannel:
         data_plane_request_id = model_result.get("data_plane_request_id")
         if isinstance(data_plane_request_id, str) and data_plane.is_terminal(data_plane_request_id):
             return close_reason, emitted_response
+        if model_result.get("function_call_rejected") is True:
+            model_result = dict(model_result)
+            model_result.pop("function_call_rejected", None)
+            note_decision = getattr(self._ctx.plugin, "note_function_call_decision", None)
+            if callable(note_decision):
+                decision_runtime = note_decision(session.runtime_config)
+                if decision_runtime is not None:
+                    session.replace_runtime_config(decision_runtime)
         auto_response = self._out.auto_responds()
         draining = session.is_draining_request(
             data_plane_request_id if isinstance(data_plane_request_id, str) else None
@@ -2614,7 +2622,7 @@ class ModelChannel:
         expected_epoch: int | None,
         model_turn_id: int | None,
     ) -> None:
-        """Submit one 80 ms silence frame so an ACK clip can continue speaking."""
+        """Submit one paced silence frame so an ACK clip can continue speaking."""
         session = self._ctx.session
         if session.state == DuplexSessionState.CLOSED or self._ctx.run.closing:
             return
@@ -2656,7 +2664,7 @@ class ModelChannel:
             raise
         except Exception:
             self._ctx.run.ack_path_active = False
-            logger.exception("Failed to schedule a paced Nemotron ACK continuation: %s")
+            logger.exception("Failed to schedule a paced ACK continuation for request %s", request_id)
 
     async def _continue_fast_path(
         self,
