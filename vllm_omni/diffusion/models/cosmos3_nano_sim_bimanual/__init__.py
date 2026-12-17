@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Cosmos3-Nano-Sim-Bimanual diffusion model family."""
 
 from vllm_omni.diffusion.models.cosmos3_nano_sim_bimanual.action_schema import Cosmos3NanoSimBimanualActionSchema
@@ -15,6 +16,7 @@ __all__ = [
     "Cosmos3NanoSimBimanualManifest",
     "Cosmos3NanoSimBimanualPipeline",
     "Cosmos3NanoSimBimanualResolutionPolicy",
+    "Cosmos3NanoSimTransferPipeline",
     "get_cosmos3_nano_sim_bimanual_pre_process_func",
     "resolve_cosmos3_nano_sim_bimanual_geometry",
 ]
@@ -28,4 +30,8 @@ def __getattr__(name: str):
         from vllm_omni.diffusion.models.cosmos3_nano_sim_bimanual import pipeline_cosmos3_nano_sim_bimanual
 
         return getattr(pipeline_cosmos3_nano_sim_bimanual, name)
+    if name == "Cosmos3NanoSimTransferPipeline":
+        from vllm_omni.diffusion.models.cosmos3_nano_sim_bimanual import pipeline_cosmos3_nano_sim_transfer
+
+        return getattr(pipeline_cosmos3_nano_sim_transfer, name)
     raise AttributeError(name)

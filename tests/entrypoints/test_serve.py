@@ -8,7 +8,6 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import os
 from dataclasses import dataclass
 from multiprocessing.reduction import ForkingPickler
 from types import SimpleNamespace
@@ -72,6 +71,43 @@ def _resolved(*stages: SimpleNamespace) -> OmniConfigResolution:
     return OmniConfigResolution(config_path="/fake/stages.yaml", stage_configs=tuple(stages))
 
 
+@pytest.mark.parametrize("stage_value", [False, True])
+@pytest.mark.parametrize("flag", [None, "--enable-moe-lora", "--no-enable-moe-lora"])
+def test_enable_moe_lora_cli_can_override_stage_opt_in(tmp_path, stage_value, flag) -> None:
+    import yaml
+
+    from vllm_omni.config.omni_config import VllmOmniConfig
+    from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
+    from vllm_omni.entrypoints.utils import mark_serve_cli_args
+
+    deploy_path = tmp_path / "moe_lora.yaml"
+    deploy_path.write_text(
+        yaml.safe_dump(
+            {
+                "pipeline": "hunyuan_image3_dit",
+                "stages": [{"stage_id": 0, "enable_moe_lora": stage_value}],
+            }
+        )
+    )
+    parser = TrackingArgumentParser()
+    OmniServeCommand().subparser_init(parser.add_subparsers(dest="subparser"))
+    parsed = parser.parse_args(["serve", "fake-model", "--omni"] + ([flag] if flag else []))
+    mark_serve_cli_args(parsed)
+    explicit = parsed.get_explicit_kwargs_dict()
+    if flag is None:
+        assert "enable_moe_lora" not in explicit
+    inputs = prepare_stage_config_inputs("fake-model", explicit, trust_remote_code=False, snapshot_model=False)
+    pipeline = resolve_pipeline_config("hunyuan_image3_dit")
+    assert pipeline is not None
+    stage = VllmOmniConfig.from_pipeline_config(
+        pipeline,
+        deploy_config_path=str(deploy_path),
+        cli_overrides=inputs.kwargs,
+    ).stage_by_id(0)
+    expected = stage_value if flag is None else flag == "--enable-moe-lora"
+    assert _project_omni_stage_engine_args(stage)["enable_moe_lora"] is expected
+
+
 def test_serve_parser_accepts_nested_watermark_config() -> None:
     """Ensure the CLI parses Omni's nested watermark config."""
     parser = TrackingArgumentParser()
@@ -84,6 +120,18 @@ def test_serve_parser_accepts_nested_watermark_config() -> None:
 
     assert args.watermark_config == WatermarkConfig({"audio": {"algorithm": "audioseal"}})
     assert args.get_explicit_kwargs_dict()["watermark_config"] == args.watermark_config
+
+
+def test_serve_parser_ulysses_a2a_backend_choices_match_config() -> None:
+    """The CLI keeps its own copy of the backend names so the docs build need not import vllm."""
+    from vllm_omni.diffusion.data import ULYSSES_A2A_BACKENDS
+
+    parser = TrackingArgumentParser()
+    subparsers = parser.add_subparsers(dest="subcommand")
+    serve_parser = OmniServeCommand().subparser_init(subparsers)
+    action = next(a for a in serve_parser._actions if "--ulysses-a2a-backend" in a.option_strings)
+
+    assert tuple(action.choices) == ULYSSES_A2A_BACKENDS
 
 
 def test_watermark_config_collision_uses_omni_validation(capsys: pytest.CaptureFixture[str]) -> None:
@@ -200,6 +248,33 @@ def _parse_serve_args(argv: list[str]) -> TrackingNamespace:
     return parser.parse_args(argv)
 
 
+def test_serve_parser_exposes_parallel_stage_init() -> None:
+    argv = ["serve", "fake-model", "--omni"]
+    assert _parse_serve_args(argv).parallel_stage_init is False
+    assert _parse_serve_args([*argv, "--parallel-stage-init"]).parallel_stage_init is True
+
+
+def test_serve_validate_accepts_parallel_stage_init_with_headless() -> None:
+    """Headless launch logs a warning and keeps serial init instead of failing validation."""
+    args = _parse_serve_args(
+        [
+            "serve",
+            "fake-model",
+            "--omni",
+            "--headless",
+            "--parallel-stage-init",
+            "--stage-id",
+            "1",
+            "--omni-master-address",
+            "127.0.0.1",
+            "--omni-master-port",
+            "20000",
+        ]
+    )
+    OmniServeCommand().validate(args)
+    assert args.parallel_stage_init is True
+
+
 def test_video_output_warmup_cli_options() -> None:
     argv = ["serve", "fake-model", "--omni"]
     args = _parse_serve_args(argv)
@@ -302,6 +377,26 @@ def test_serve_validate_rejects_stage_id_none_combinations(extra_argv: list[str]
         ]
     )
     with pytest.raises(ValueError, match=match):
+        OmniServeCommand().validate(args)
+
+
+def test_serve_validate_accepts_stage_id_without_master(mocker: MockerFixture) -> None:
+    """Ensure --stage-id N is valid without a master, so the server runs only stage N."""
+    mocker.patch("vllm_omni.diffusion.utils.hf_utils.is_diffusion_model", return_value=False)
+    mocker.patch("vllm_omni.entrypoints.cli.serve.validate_parsed_serve_args")
+    args = _parse_serve_args(["serve", "fake-model", "--omni", "--stage-id", "0"])
+
+    OmniServeCommand().validate(args)
+
+
+@pytest.mark.parametrize(
+    "stage_argv",
+    [["--stage-id", "none"], ["--stage-id", "0", "--omni-dp-size-local", "2"]],
+)
+def test_serve_validate_requires_master_for_remote_stages_or_local_replicas(stage_argv: list[str]) -> None:
+    """Ensure a master is still required when every stage is remote, or when adding local replicas."""
+    args = _parse_serve_args(["serve", "fake-model", "--omni", *stage_argv])
+    with pytest.raises(ValueError, match="--omni-master-address and --omni-master-port to be set"):
         OmniServeCommand().validate(args)
 
 
@@ -620,16 +715,13 @@ def test_build_multi_api_stage_runtime_rejects_sleep_enabled_in_stage_config(
 
 
 def test_run_multi_api_server_omni_starts_workers_after_shared_engine_launch(
-    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+    mocker: MockerFixture,
 ) -> None:
     from vllm_omni.entrypoints.cli import serve as serve_module
 
-    marker_keys = ("MINICPMO_NPU_THINKER_PREFILL_STARTUP", "MINICPMO_NPU_TALKER_PREFILL_STARTUP")
-    for key in marker_keys:
-        monkeypatch.delenv(key, raising=False)
     mocker.patch.object(platforms, "current_omni_platform", SimpleNamespace(is_npu=lambda: True))
     args = TrackingNamespace(
-        argparse.Namespace(api_server_count=2, shutdown_timeout=1, deploy_config="minicpmo_4_5_2gpu.yaml"),
+        argparse.Namespace(api_server_count=2, shutdown_timeout=1, deploy_config="minicpmo_4_5_2device.yaml"),
         frozenset({"api_server_count", "shutdown_timeout", "deploy_config"}),
     )
     socket = mocker.Mock()
@@ -642,13 +734,6 @@ def test_run_multi_api_server_omni_starts_workers_after_shared_engine_launch(
         resources=[StageReplicaResources(addresses=primary_addresses)],
     )
     runtime = mocker.MagicMock()
-    inherited_markers: dict[str, str] = {}
-
-    def launch_engines(_count):
-        inherited_markers.update((key, os.environ[key]) for key in marker_keys)
-        return runtime.launch_stage_engines.return_value
-
-    runtime.launch_stage_engines.side_effect = launch_engines
     runtime.launch_stage_engines.return_value.__enter__.return_value = engine_launch
     runtime.launch_stage_engines.return_value.__exit__.return_value = False
 
@@ -661,11 +746,7 @@ def test_run_multi_api_server_omni_starts_workers_after_shared_engine_launch(
     mocker.patch("vllm.entrypoints.launchers.launcher.setup_server", return_value=("127.0.0.1:8000", socket))
     mocker.patch("vllm.v1.metrics.prometheus.setup_multiprocess_prometheus")
 
-    def start_frontends(**_kwargs):
-        assert inherited_markers == {key: os.environ[key] for key in marker_keys}
-        return manager
-
-    start_manager = mocker.patch.object(serve_module, "_start_api_server_process_manager", side_effect=start_frontends)
+    start_manager = mocker.patch.object(serve_module, "_start_api_server_process_manager", return_value=manager)
 
     serve_module.run_multi_api_server_omni(args)
 
@@ -679,7 +760,6 @@ def test_run_multi_api_server_omni_starts_workers_after_shared_engine_launch(
     assert engine_launch.watched_frontend_processes == manager.processes
     runtime.shutdown.assert_called_once_with()
     socket.close.assert_called_once_with()
-    assert not any(key in os.environ for key in marker_keys)
 
 
 def test_start_api_server_process_manager_cleans_up_partial_start(mocker: MockerFixture) -> None:
@@ -776,15 +856,14 @@ def test_serve_parser_rejects_negative_robot_openpi_idle_timeout() -> None:
         parser.parse_args(["serve", "fake-model", "--omni", "--robot-openpi-idle-timeout", "-1"])
 
 
-def test_serve_parser_accepts_ulysses_a2a_permute() -> None:
+@pytest.mark.parametrize("flag", ["--ulysses-a2a-permute", "--no-ulysses-a2a-permute"])
+def test_serve_parser_rejects_removed_ulysses_a2a_permute(flag: str) -> None:
     parser = TrackingArgumentParser()
     subparsers = parser.add_subparsers(dest="subcommand")
     OmniServeCommand().subparser_init(subparsers)
 
-    args = parser.parse_args(["serve", "fake-model", "--omni", "--ulysses-a2a-permute"])
-
-    assert args.ulysses_a2a_permute is True
-    assert args.get_explicit_kwargs_dict()["ulysses_a2a_permute"] is True
+    with pytest.raises(SystemExit):
+        parser.parse_args(["serve", "fake-model", "--omni", flag])
 
 
 def test_serve_parser_accepts_ulysses_overlap_chunks() -> None:
@@ -793,7 +872,7 @@ def test_serve_parser_accepts_ulysses_overlap_chunks() -> None:
     OmniServeCommand().subparser_init(subparsers)
 
     args = parser.parse_args(
-        ["serve", "fake-model", "--omni", "--ulysses-a2a-permute", "--ulysses-overlap-chunks", "4"]
+        ["serve", "fake-model", "--omni", "--ulysses-a2a-backend", "copy_engine", "--ulysses-overlap-chunks", "4"]
     )
 
     assert args.ulysses_overlap_chunks == 4
@@ -941,6 +1020,24 @@ def test_run_headless_rejects_non_multiprocess_worker_backend() -> None:
     args = _make_headless_args(worker_backend="ray")
     with pytest.raises(ValueError, match="worker_backend=multi_process"):
         run_headless(args)
+
+
+def test_run_headless_warns_and_drops_parallel_stage_init(
+    mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+) -> None:
+    captured_kwargs: dict[str, object] = {}
+
+    def _capture_and_stop(model, kwargs, **_extra):
+        captured_kwargs.update(kwargs)
+        raise RuntimeError("captured")
+
+    mocker.patch("vllm_omni.entrypoints.cli.serve.prepare_stage_config_inputs", side_effect=_capture_and_stop)
+    args = _make_headless_args(parallel_stage_init=True)
+    with caplog.at_level("WARNING"), pytest.raises(RuntimeError, match="captured"):
+        run_headless(args)
+
+    assert "parallel_stage_init has no effect in single-stage mode" in caplog.text
+    assert "parallel_stage_init" not in captured_kwargs
 
 
 # ---------------------------------------------------------------------------
@@ -1257,6 +1354,18 @@ def _make_stage_cfg(stage_id: int, stage_type: str) -> SimpleNamespace:
     )
 
 
+_HEADLESS_DEPLOYMENT_ID = "test-deployment-id"
+
+
+def _patch_headless_deployment_id(mocker: MockerFixture, *, module: Any | None = None) -> None:
+    """Headless tests mock registration; also stub the deployment-id prefetch."""
+    target = module if module is not None else "vllm_omni.engine.stage_engine_startup.fetch_deployment_id"
+    if module is None:
+        mocker.patch(target, return_value=_HEADLESS_DEPLOYMENT_ID)
+    else:
+        mocker.patch.object(module, "fetch_deployment_id", return_value=_HEADLESS_DEPLOYMENT_ID)
+
+
 def test_run_headless_llm_registers_with_auto_assigned_replica_id(mocker: MockerFixture) -> None:
     """LLM headless: each loop iteration registers with auto-assigned
     replica_id (master picks a free slot) and spawns one
@@ -1280,6 +1389,7 @@ def test_run_headless_llm_registers_with_auto_assigned_replica_id(mocker: Mocker
     )
     mocker.patch("vllm_omni.engine.stage_init_utils.prepare_engine_environment")
     mocker.patch("vllm_omni.engine.stage_init_utils.load_omni_transfer_config_for_model", return_value=None)
+    _patch_headless_deployment_id(mocker)
     mocker.patch(
         "vllm_omni.distributed.omni_connectors.utils.initialization.resolve_omni_kv_config_for_stage",
         return_value=(None, None, None),
@@ -1301,6 +1411,7 @@ def test_run_headless_llm_registers_with_auto_assigned_replica_id(mocker: Mocker
             output_address="tcp://127.0.0.1:26003",
             replica_id=0,
             coordinator_router_address="tcp://127.0.0.1:26100",
+            deployment_id=_HEADLESS_DEPLOYMENT_ID,
         ),
     )
     mock_manager_cls = mocker.patch(
@@ -1366,6 +1477,7 @@ def test_run_headless_llm_launches_one_manager_per_omni_dp_size_local(
     )
     mocker.patch("vllm_omni.engine.stage_init_utils.prepare_engine_environment")
     mocker.patch("vllm_omni.engine.stage_init_utils.load_omni_transfer_config_for_model", return_value=None)
+    _patch_headless_deployment_id(mocker)
     mocker.patch(
         "vllm_omni.distributed.omni_connectors.utils.initialization.resolve_omni_kv_config_for_stage",
         return_value=(None, None, None),
@@ -1388,6 +1500,7 @@ def test_run_headless_llm_launches_one_manager_per_omni_dp_size_local(
                 output_address=f"tcp://127.0.0.1:2720{idx}",
                 replica_id=idx,
                 coordinator_router_address=None,
+                deployment_id=_HEADLESS_DEPLOYMENT_ID,
             )
             for idx in (0, 1)
         ],
@@ -1429,6 +1542,7 @@ def test_run_headless_diffusion_registers_and_spawns_proc(mocker: MockerFixture)
     )
     mocker.patch("vllm_omni.engine.stage_init_utils.prepare_engine_environment")
     mocker.patch("vllm_omni.engine.stage_init_utils.load_omni_transfer_config_for_model", return_value=None)
+    _patch_headless_deployment_id(mocker)
     mocker.patch(
         "vllm_omni.distributed.omni_connectors.utils.initialization.resolve_omni_kv_config_for_stage",
         return_value=(None, None, None),
@@ -1447,6 +1561,7 @@ def test_run_headless_diffusion_registers_and_spawns_proc(mocker: MockerFixture)
             output_address="tcp://127.0.0.1:26003",
             replica_id=0,
             coordinator_router_address="tcp://127.0.0.1:26100",
+            deployment_id=_HEADLESS_DEPLOYMENT_ID,
         ),
     )
     fake_manager = SimpleNamespace(
@@ -1504,6 +1619,7 @@ def test_run_headless_generic_diffusion_launches_structured_stage(mocker: Mocker
     )
     mocker.patch("vllm_omni.engine.stage_init_utils.prepare_engine_environment")
     mocker.patch.object(startup_module.stage_init_utils, "load_omni_transfer_config_for_model", return_value=None)
+    _patch_headless_deployment_id(mocker, module=startup_module)
     mocker.patch.object(
         startup_module.initialization,
         "resolve_omni_kv_config_for_stage",
@@ -1580,6 +1696,7 @@ def test_run_headless_diffusion_raises_on_nonzero_proc_exit(mocker: MockerFixtur
     )
     mocker.patch("vllm_omni.engine.stage_init_utils.prepare_engine_environment")
     mocker.patch("vllm_omni.engine.stage_init_utils.load_omni_transfer_config_for_model", return_value=None)
+    _patch_headless_deployment_id(mocker)
     mocker.patch(
         "vllm_omni.distributed.omni_connectors.utils.initialization.resolve_omni_kv_config_for_stage",
         return_value=(None, None, None),
@@ -1598,6 +1715,7 @@ def test_run_headless_diffusion_raises_on_nonzero_proc_exit(mocker: MockerFixtur
             output_address="tcp://127.0.0.1:26003",
             replica_id=0,
             coordinator_router_address=None,
+            deployment_id=_HEADLESS_DEPLOYMENT_ID,
         ),
     )
     mocker.patch(
@@ -1631,6 +1749,17 @@ def test_tracking_namespace_copy_preserves_tracking(deep):
     restored = copy.deepcopy(namespace) if deep else copy.copy(namespace)
     assert restored.get_explicit_kwargs_dict() == {"api_server_count": 2}
     assert restored.model == "example"
+
+
+def test_serve_parser_accepts_vae_spatial_temporal_chunk_size() -> None:
+    parser = TrackingArgumentParser()
+    subparsers = parser.add_subparsers(dest="subcommand")
+    OmniServeCommand().subparser_init(subparsers)
+    args = parser.parse_args(["serve", "fake-model", "--omni"])
+    assert args.vae_spatial_temporal_chunk_size is None
+    assert "vae_spatial_temporal_chunk_size" not in args.get_explicit_kwargs_dict()
+    args = parser.parse_args(["serve", "fake-model", "--omni", "--vae-spatial-temporal-chunk-size", "2"])
+    assert args.get_explicit_kwargs_dict()["vae_spatial_temporal_chunk_size"] == 2
 
 
 def test_serve_parser_rejects_removed_shm_threshold_bytes() -> None:

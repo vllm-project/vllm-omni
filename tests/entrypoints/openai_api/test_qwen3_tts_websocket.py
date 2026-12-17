@@ -191,7 +191,7 @@ async def _run_ws_commitment_session(host: str, port: int, model: str) -> tuple[
 class TestQwen3TTSWebSocket:
     @pytest.mark.advanced_model
     @pytest.mark.tts
-    @hardware_test(res={"cuda": "L4"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
     @pytest.mark.parametrize("omni_server", tts_ws_server_params, indirect=True)
     def test_streaming_pcm_output(self, omni_server) -> None:
         result = asyncio.run(_run_ws_session(omni_server.host, omni_server.port, omni_server.model))
@@ -224,7 +224,7 @@ class TestQwen3TTSWebSocket:
 
     @pytest.mark.advanced_model
     @pytest.mark.tts
-    @hardware_test(res={"cuda": "L4"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
     @pytest.mark.parametrize("omni_server", tts_ws_server_params, indirect=True)
     def test_input_done_flushes_without_closing_connection(self, omni_server) -> None:
         # input.done must flush the buffer and leave the connection usable:
@@ -253,7 +253,7 @@ class TestQwen3TTSWebSocket:
 
     @pytest.mark.advanced_model
     @pytest.mark.tts
-    @hardware_test(res={"cuda": "L4"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
     @pytest.mark.parametrize("omni_server", tts_ws_server_params, indirect=True)
     def test_commitment_mode_streams_before_input_done_and_reuses_connection(self, omni_server) -> None:
         first_result, reused_result, first_pcm_bytes = asyncio.run(
