@@ -24,6 +24,12 @@ from vllm_omni.outputs.duplex import get_duplex_output_decision
 
 logger = init_logger(__name__)
 
+THINKER_FIRST_TEXT_TTFT_ORIGIN = (
+    "accepted native-append start to first non-empty Thinker text "
+    "(before protocol emission); pending turns keep the latest append before first output, "
+    "so overlapping user speech shortens TTFT"
+)
+
 EncodeAudio = Callable[[object, int, str, float | None], str | None]
 
 
@@ -788,6 +794,7 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
             yield runtime_result(
                 observes_first_text=True,
                 requires_stage_handoff=True,
+                ttft_origin=THINKER_FIRST_TEXT_TTFT_ORIGIN,
                 text=text,
                 audio_data="",
                 data_plane_request_id=request_id,

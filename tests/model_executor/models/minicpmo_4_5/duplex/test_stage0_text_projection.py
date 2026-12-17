@@ -14,6 +14,7 @@ from transformers import PreTrainedTokenizerFast
 from vllm_omni.engine.duplex.plugin import DuplexDataPlaneContext
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex import data_plane as data_plane_module
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.data_plane import (
+    THINKER_FIRST_TEXT_TTFT_ORIGIN,
     MiniCPMO45DataPlaneSession,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import INTERRUPTION_KEY
@@ -154,6 +155,7 @@ def test_full_pipeline_stage0_observes_first_text_without_encoding_latent() -> N
     assert len(results) == 1
     assert results[0]["observes_first_text"] is True
     assert results[0]["requires_stage_handoff"] is True
+    assert results[0]["ttft_origin"] == THINKER_FIRST_TEXT_TTFT_ORIGIN
     assert results[0]["text"] == "一"
     assert not results[0].get("audio_data")
     assert session.has_observed_first_text(REQUEST_ID)

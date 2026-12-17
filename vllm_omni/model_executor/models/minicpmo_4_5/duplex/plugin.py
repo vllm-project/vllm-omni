@@ -1050,7 +1050,8 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             return False
         # Keep hopping after the first stamp so the cumulative Stage-0 cursor
         # advances; otherwise leftover tokens of this turn become the next
-        # turn's first-text. Data plane emits observes_first_text once per turn.
+        # turn's first-text. Data plane emits observes_first_text once per turn
+        # with an explicit Thinker ttft_origin; handoff is independent.
         text = getattr(completion, "text", "") if completion is not None else ""
         if isinstance(text, str) and text:
             return True
