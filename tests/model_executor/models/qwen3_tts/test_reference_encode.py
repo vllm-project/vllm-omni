@@ -123,11 +123,14 @@ def test_talker_reference_encoder_loading(mocker, variant, stage, silence, cuda,
 
     from vllm_omni.config.model import OmniModelConfig
     from vllm_omni.model_executor.models.qwen3_tts import qwen3_tts_talker as module
+    from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import PRECOMPUTED_TEXT_IDS_KEY
     from vllm_omni.platforms import current_omni_platform
 
     hf_config = module.Qwen3TTSConfig(
         tts_model_type=variant,
         tts_pad_token_id=0,
+        tts_bos_token_id=1,
+        tts_eos_token_id=2,
         talker_config={"hidden_size": 16, "text_hidden_size": 16, "text_vocab_size": 16, "codec_eos_token_id": 2150},
     )
     config = mocker.Mock(
@@ -176,5 +179,15 @@ def test_talker_reference_encoder_loading(mocker, variant, stage, silence, cuda,
         assert torch.all(encoder.weight == 1)
     else:
         assert talker.encoder is None
-        with pytest.raises(ValueError, match="Base checkpoint"):
-            talker._encode_ref_audio_batch([], 24000, device=torch.device("cpu"))
+        talker.model.embed_input_ids = torch.nn.Embedding(8192, 16)
+        talker.talker_config.spk_id = {"vivian": 5}
+        prompt = {"text": ["hello"], PRECOMPUTED_TEXT_IDS_KEY: torch.arange(12).unsqueeze(0)}
+        ids = torch.zeros(4, dtype=torch.long)
+        _, embeds, updates = talker.preprocess(
+            ids, None, task_type=["Base"], ref_audio=[[[0.0] * 1920, 24000]], ref_text=["hi"], **prompt
+        )
+        assert "Base checkpoint" in updates["request_error"]
+        assert embeds.shape == (4, 16)
+        _, embeds, updates = talker.preprocess(ids, None, task_type=["CustomVoice"], speaker=["vivian"], **prompt)
+        assert "request_error" not in updates
+        assert embeds.shape == (4, 16)

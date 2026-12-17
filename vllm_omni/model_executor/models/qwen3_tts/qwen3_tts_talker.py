@@ -71,6 +71,10 @@ _QWEN3_TTS_GPU_RESIDENT_BUFFER_KEYS = frozenset(
 )
 
 
+class _MissingReferenceEncoderError(ValueError):
+    pass
+
+
 def _materialize_span_scalars(
     values: Sequence[int],
     span_lengths: Sequence[int],
@@ -949,9 +953,13 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
             # Subsequent chunks slice the buffer stored by the first round.
             is_first_prefill = not isinstance(prompt_embeds_buffer, torch.Tensor) or prompt_embeds_buffer.ndim != 2
             if is_first_prefill:
-                full_prompt_embeds, tailing_text_hidden, ref_code_len, ref_code = (
-                    self._prompt_builder.build_prompt_embeds(task_type=task_type, info_dict=info_dict)
-                )
+                try:
+                    full_prompt_embeds, tailing_text_hidden, ref_code_len, ref_code = (
+                        self._prompt_builder.build_prompt_embeds(task_type=task_type, info_dict=info_dict)
+                    )
+                except _MissingReferenceEncoderError as exc:
+                    input_ids.fill_(int(self.talker_config.codec_pad_id))
+                    return input_ids, tts_pad_embed.expand(span_len, -1), {"request_error": str(exc)}
                 prompt_embeds_buffer = full_prompt_embeds.detach().contiguous()
                 info_update: OmniPayload = {
                     "embed": {"prefill": prompt_embeds_buffer},
@@ -1464,7 +1472,9 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
 
     def _encode_ref_audio_batch(self, wavs: list[np.ndarray], sr: int, *, device: torch.device) -> list[torch.Tensor]:
         if self.encoder is None:
-            raise ValueError("Qwen3-TTS CustomVoice does not support reference audio encoding. Use a Base checkpoint.")
+            raise _MissingReferenceEncoderError(
+                "Qwen3-TTS CustomVoice does not support reference audio encoding. Use a Base checkpoint."
+            )
         fe = self._encoder_feature_extractor
         target_sr = int(fe.sampling_rate)
         if int(sr) != target_sr:
