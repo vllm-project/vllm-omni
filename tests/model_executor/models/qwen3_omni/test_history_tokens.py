@@ -25,7 +25,7 @@ from tests.model_executor.models.qwen3_omni.test_history_policy import (
     sync_history,
 )
 from vllm_omni.config.stage_config import load_deploy_config
-from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import AudioEntry, HistoryLimits
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import AudioEntry
 from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDuplexPlugin
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -107,38 +107,50 @@ def turn(width):
     ]
 
 
-def test_token_options_preserve_positional_message_limit_arguments():
-    limits = HistoryLimits(2, 4, 128, recent_tokens=1000, chunk_tokens=256)
-    assert (limits.recent_messages, limits.chunk_messages, limits.summary_tokens) == (2, 4, 128)
-    assert (limits.recent_tokens, limits.chunk_tokens) == (1000, 256)
-
-
 @pytest.mark.asyncio
 async def test_deployment_overlay_loads_token_targets_into_compression(tmp_path):
     config_path = tmp_path / "tokens.yaml"
     base = Path(__file__).resolve().parents[4] / "vllm_omni/deploy/qwen3_omni_duplex.yaml"
     config_path.write_text(
-        f"base_config: {base}\n"
-        "duplex_session:\n  model_custom_options:\n    history_policy: incremental\n"
-        "    history_limits:\n      recent_messages: 1\n      chunk_messages: 1\n"
-        "      recent_tokens: 1000\n      chunk_tokens: 230\n      summary_tokens: 64\n"
-        "      visual_summary_tokens: 512\n"
+        f"""base_config: {base}
+duplex_session:
+  model_custom_options:
+    history_policy: incremental
+    history_limits:
+      recent_messages: 1
+      chunk_messages: 1
+      compression_trigger_tokens: 1000
+      keep_recent_image_tokens: 200
+      chunk_tokens: 230
+      max_dialogue_summary_tokens: 64
+      max_visual_summary_tokens: 512
+      max_images_per_summary: 12
+      visual_summaries_per_merge: 3
+      max_long_term_visual_summaries: 7
+"""
     )
     plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
     plugin.configure_server(load_deploy_config(config_path).duplex_session)
     plugin._history_runtime.bind(Processor(), Mock(spec=ModelConfig, max_model_len=4096, multimodal_config=None))
     state = plugin.create_session_state()
+    limits = state.history_policy_state.limits
+    assert limits.compression_trigger_tokens == 1000
+    assert limits.keep_recent_image_tokens == 200
+    memory = state.history_policy_state.visual.memory
+    assert (memory.chunk_frames, memory.mid_group, memory.max_long) == (12, 3, 7)
+    assert memory.mid_max_tokens == memory.long_max_tokens == 512
     history = [message for _ in range(10) for message in turn(300)]
     sync_history(state.history_policy_state, history)
     plugin.prepare_prompt_config({"conversation": history}, state=state, payload={})
     request = await plugin.prepare_auxiliary_request(state=state, history=(), runtime_config={})
     assert request is not None and request.model_source.end == 4
+    assert request.sampling_params.max_tokens == 64
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("turns", "width", "compress"), [(12, 1, False), (1, 2400, True)])
 async def test_token_trigger_distinguishes_many_short_and_few_long_messages(turns, width, compress):
-    owner = runtime(recent_messages=1, recent_tokens=512)
+    owner = runtime(recent_messages=1, compression_trigger_tokens=512)
     state = owner.create_state()
     sync_history(state, [message for _ in range(turns) for message in turn(width)])
     request = await owner.prepare(state)
@@ -153,7 +165,7 @@ async def test_token_trigger_counts_rendered_originals_and_requires_exceeding_ta
     history = turn(200)
     original = owner.processor.apply_chat_template(history)
     count = len(owner.processor.tokenizer(text=[original])["input_ids"][0])
-    owner = runtime(recent_messages=1, recent_tokens=count + margin)
+    owner = runtime(recent_messages=1, compression_trigger_tokens=count + margin)
     state = owner.create_state()
     sync_history(state, history)
     assert (await owner.prepare(state) is not None) is (margin < 0)
@@ -163,13 +175,17 @@ async def test_token_trigger_counts_rendered_originals_and_requires_exceeding_ta
 @pytest.mark.parametrize(
     ("limits", "end", "more"),
     [
-        ({"recent_messages": 1000, "recent_tokens": 1000, "chunk_messages": 1, "chunk_tokens": 230}, 4, False),
+        (
+            {"recent_messages": 1000, "compression_trigger_tokens": 1000, "chunk_messages": 1, "chunk_tokens": 230},
+            4,
+            False,
+        ),
         ({"recent_messages": 2, "chunk_messages": 1, "chunk_tokens": 230}, 4, True),
-        ({"recent_messages": 1000, "recent_tokens": 200, "chunk_messages": 2}, 2, True),
+        ({"recent_messages": 1000, "compression_trigger_tokens": 200, "chunk_messages": 2}, 2, True),
     ],
 )
 async def test_token_targets_independently_replace_their_message_targets(limits, end, more):
-    owner = runtime(summary_tokens=64, **limits)
+    owner = runtime(max_dialogue_summary_tokens=64, **limits)
     state = owner.create_state()
     sync_history(state, [message for _ in range(10) for message in turn(300)])
     request = await owner.prepare(state)
@@ -182,7 +198,7 @@ async def test_token_targets_independently_replace_their_message_targets(limits,
 
 @pytest.mark.asyncio
 async def test_token_batch_folds_a_single_turn_that_fits_the_model_context():
-    owner = runtime(recent_tokens=128, chunk_tokens=160, summary_tokens=64)
+    owner = runtime(compression_trigger_tokens=128, chunk_tokens=160, max_dialogue_summary_tokens=64)
     state = owner.create_state()
     history = turn(1800)
     history[0]["content"][0]["text"] += " USER_TAIL"
@@ -207,7 +223,7 @@ async def test_token_batch_folds_a_single_turn_that_fits_the_model_context():
 @pytest.mark.parametrize("kind", ["audio", "image"])
 @pytest.mark.parametrize(("target", "compress"), [(80, True), (10000, False)])
 async def test_token_trigger_counts_expanded_media_without_early_message_compression(kind, target, compress):
-    owner = runtime(recent_messages=1, recent_tokens=target, chunk_tokens=64)
+    owner = runtime(recent_messages=1, compression_trigger_tokens=target, chunk_tokens=64)
     state = owner.create_state()
     if kind == "audio":
         message, payload = audio_message(0)
@@ -225,7 +241,7 @@ async def test_token_trigger_counts_expanded_media_without_early_message_compres
 
 @pytest.mark.asyncio
 async def test_source_edit_during_token_counting_discards_the_old_plan(monkeypatch):
-    owner = runtime(recent_tokens=128, chunk_tokens=256)
+    owner = runtime(compression_trigger_tokens=128, chunk_tokens=256)
     state = owner.create_state()
     sync_history(state, turn(1600))
     entered, release = threading.Event(), threading.Event()
@@ -255,7 +271,7 @@ async def test_source_edit_during_token_counting_discards_the_old_plan(monkeypat
 @pytest.mark.asyncio
 @pytest.mark.parametrize("frames,chunk_tokens,timestamped", [(3, 200, False), (3, 200, True), (100, 3328, True)])
 async def test_visual_batch_ignores_dialogue_chunk_tokens(mocker, frames, chunk_tokens, timestamped):
-    owner = runtime(recent_tokens=1, chunk_tokens=chunk_tokens, model_context_tokens=65536)
+    owner = runtime(compression_trigger_tokens=1, chunk_tokens=chunk_tokens, model_context_tokens=65536)
     owner.bind(
         Processor(),
         mocker.Mock(
@@ -283,7 +299,9 @@ async def test_visual_batch_ignores_dialogue_chunk_tokens(mocker, frames, chunk_
 
 @pytest.mark.asyncio
 async def test_visual_note_merge_ignores_dialogue_chunk_tokens():
-    owner = runtime(recent_tokens=1, chunk_tokens=64, visual_chunk_images=1, visual_mid_group=2)
+    owner = runtime(
+        compression_trigger_tokens=1, chunk_tokens=64, max_images_per_summary=1, visual_summaries_per_merge=2
+    )
     state = owner.create_state()
     sync_history(state, [image_message(), image_message("blue"), {"role": "assistant", "content": "seen"}])
     for _ in range(2):
@@ -301,16 +319,16 @@ async def test_visual_note_merge_ignores_dialogue_chunk_tokens():
 
 @pytest.mark.asyncio
 async def test_visual_batch_still_fits_context_and_preserves_the_remaining_frames():
-    owner = runtime(recent_tokens=1, chunk_tokens=64)
+    owner = runtime(compression_trigger_tokens=1, chunk_tokens=64)
     state = owner.create_state()
     sync_history(state, [image_message() for _ in range(3)] + [{"role": "assistant", "content": "seen"}])
     request = await owner.prepare(state)
     entries = tuple(state.visual.memory.pending)
     assert len(request.model_source.source.covered_ids) == 3
     _, count, _, _ = owner._render_visual(request.model_source, entries[:2])
-    owner.max_model_len = count + owner.limits.visual_summary_tokens
+    owner.max_model_len = count + owner.limits.max_visual_summary_tokens
     prompt, actual, _, work = owner._render_visual(request.model_source, entries)
-    assert actual + owner.limits.visual_summary_tokens <= owner.max_model_len
+    assert actual + owner.limits.max_visual_summary_tokens <= owner.max_model_len
     assert len(prompt["multi_modal_data"]["image"]) == len(work.source.covered_ids) == 2
     assert owner.apply(state, replace(request, prompt=prompt, model_source=work), completion("Two events."))
     assert state.visual.covered == 2 and len(state.visual.memory.pending) == 1
@@ -322,7 +340,7 @@ async def test_visual_batch_still_fits_context_and_preserves_the_remaining_frame
 
 @pytest.mark.asyncio
 async def test_fitted_token_batch_keeps_retry_evidence_and_rejects_changed_sources():
-    owner = runtime(recent_tokens=1000, chunk_tokens=230, summary_tokens=64)
+    owner = runtime(compression_trigger_tokens=1000, chunk_tokens=230, max_dialogue_summary_tokens=64)
     state = owner.create_state()
     history = [message for _ in range(10) for message in turn(300)]
     sync_history(state, history)
@@ -347,7 +365,7 @@ async def test_fitted_token_batch_keeps_retry_evidence_and_rejects_changed_sourc
 
 @pytest.mark.asyncio
 async def test_cached_token_plan_respects_custom_policy_deferral_after_rejection():
-    owner = runtime(recent_tokens=128, chunk_tokens=256)
+    owner = runtime(compression_trigger_tokens=128, chunk_tokens=256)
     owner.policy = IdleHistoryPolicy()
     state = owner.create_state()
     sync_history(state, turn(1600))
@@ -361,7 +379,7 @@ async def test_cached_token_plan_respects_custom_policy_deferral_after_rejection
 
 @pytest.mark.asyncio
 async def test_counting_preserves_retained_audio_when_the_selected_batch_is_text_only():
-    owner = runtime(recent_tokens=10000, chunk_tokens=200, max_audio_items=2)
+    owner = runtime(compression_trigger_tokens=10000, chunk_tokens=200, max_audio_items=2)
     state = owner.create_state()
     history, entries = turn(500), []
     for index in range(3):
@@ -379,7 +397,7 @@ async def test_counting_preserves_retained_audio_when_the_selected_batch_is_text
 
 @pytest.mark.asyncio
 async def test_ready_text_batch_does_not_count_unrelated_later_media(monkeypatch):
-    owner = runtime(recent_tokens=1000, chunk_tokens=400)
+    owner = runtime(compression_trigger_tokens=1000, chunk_tokens=400)
     state = owner.create_state()
     history = [message for _ in range(10) for message in turn(1200)]
     history.extend([image_message(), {"role": "assistant", "content": "image"}])
@@ -406,7 +424,7 @@ async def test_session_rechecks_token_trigger_after_growth_without_recounting_un
 
     h = await open_qwen()
     try:
-        owner = runtime(recent_tokens=512, chunk_tokens=chunk_tokens)
+        owner = runtime(compression_trigger_tokens=512, chunk_tokens=chunk_tokens)
         h.runner.plugin._history_runtime = owner
         h.runner.plugin.supports_auxiliary_requests = True
         for _ in range(4):
@@ -438,7 +456,7 @@ async def test_session_rechecks_token_trigger_after_growth_without_recounting_un
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["text", "audio", "reused_audio", "image"])
 async def test_unchanged_turn_costs_are_reused_after_appends_and_only_changed_sources_recount(kind, mocker):
-    owner = runtime(recent_tokens=100000, chunk_tokens=512)
+    owner = runtime(compression_trigger_tokens=100000, chunk_tokens=512)
     state = owner.create_state()
     count = mocker.spy(owner, "_source_tokens")
     history = []
@@ -480,7 +498,7 @@ async def test_unchanged_turn_costs_are_reused_after_appends_and_only_changed_so
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["text", "audio", "image"])
 async def test_estimation_keeps_media_revision_when_owned_allocations_do_not_change(kind):
-    owner = runtime(recent_tokens=100000, chunk_tokens=512)
+    owner = runtime(compression_trigger_tokens=100000, chunk_tokens=512)
     state = owner.create_state()
     if kind == "text":
         history = turn(100)
@@ -500,7 +518,7 @@ async def test_estimation_keeps_media_revision_when_owned_allocations_do_not_cha
 
 @pytest.mark.asyncio
 async def test_compression_reuses_the_measured_original_turn_cost(mocker):
-    owner = runtime(recent_tokens=1, chunk_tokens=512)
+    owner = runtime(compression_trigger_tokens=1, chunk_tokens=512)
     state = owner.create_state()
     sync_history(state, turn(400))
     count = mocker.spy(owner, "_source_tokens")
@@ -512,7 +530,7 @@ async def test_compression_reuses_the_measured_original_turn_cost(mocker):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("decodable", [False, True])
 async def test_visual_token_cost_expires_when_the_same_source_becomes_summary_or_omission(decodable, mocker):
-    owner = runtime(recent_tokens=100000, chunk_tokens=512)
+    owner = runtime(compression_trigger_tokens=100000, chunk_tokens=512)
     state = owner.create_state()
     message = image_message()
     if not decodable:
@@ -538,7 +556,7 @@ async def test_visual_token_cost_expires_when_the_same_source_becomes_summary_or
 @pytest.mark.asyncio
 @pytest.mark.parametrize("extra_observations", [1, 4])
 async def test_camera_appends_during_counting_preserve_eligible_original_prefix(monkeypatch, extra_observations):
-    owner = runtime(recent_tokens=128, chunk_tokens=512)
+    owner = runtime(compression_trigger_tokens=128, chunk_tokens=512)
     state = owner.create_state()
     history = turn(1600)
     sync_history(state, history)

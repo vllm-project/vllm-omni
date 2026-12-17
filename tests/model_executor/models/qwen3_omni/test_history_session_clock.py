@@ -25,31 +25,17 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import His
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def test_history_limit_names():
-    limits = HistoryLimits.from_options(
-        dict(
-            compression_trigger_tokens=15360,
-            keep_recent_dialogue_tokens=8192,
-            keep_recent_image_tokens=2048,
-            max_dialogue_summary_tokens=4096,
-            max_visual_summary_tokens=4096,
-            max_images_per_summary=100,
-            visual_summaries_per_merge=3,
-            max_long_term_visual_summaries=15,
-        )
-    )
-    assert (limits.recent_tokens, limits.keep_recent_dialogue_tokens, limits.visual_tail_tokens) == (15360, 8192, 2048)
-    assert limits.summary_tokens == limits.visual_summary_tokens == 4096
-    assert (limits.visual_chunk_images, limits.visual_mid_group, limits.visual_max_long) == (100, 3, 15)
-    assert limits.chunk_tokens is None
-    for bad in [
+@pytest.mark.parametrize(
+    "options",
+    [
         dict(keep_recent_dialogue_tokens=10),
         dict(compression_trigger_tokens=50, keep_recent_dialogue_tokens=10, chunk_tokens=30),
         dict(compression_trigger_tokens=50, keep_recent_dialogue_tokens=40, keep_recent_image_tokens=10),
-        dict(compression_trigger_tokens=50, recent_tokens=200),
-    ]:
-        with pytest.raises(ValueError):
-            HistoryLimits.from_options(bad)
+    ],
+)
+def test_invalid_retention_limits(options):
+    with pytest.raises(ValueError):
+        HistoryLimits(**options)
 
 
 def test_timestamp_survives_deletion_and_does_not_change_protocol_or_pcm():

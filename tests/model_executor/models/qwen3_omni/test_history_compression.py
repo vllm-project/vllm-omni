@@ -49,7 +49,7 @@ def test_default_compression_separates_roles_from_visual_source_text():
 
 def test_visual_frames_and_visual_note_merges_share_the_same_compression_contract():
     policy = IncrementalHistoryPolicy()
-    limits = HistoryLimits(summary_tokens=4096, summary_target_tokens=768)
+    limits = HistoryLimits(max_dialogue_summary_tokens=4096, summary_target_tokens=768)
     frame = policy.build_compression(
         (CompressionMessage("user", ("Visual source message 1:", CompressionImageRef(0))),), "", limits
     )
@@ -67,16 +67,16 @@ def test_visual_frames_and_visual_note_merges_share_the_same_compression_contrac
 
 
 def test_quoted_visual_label_keeps_dialogue_instructions():
-    limits = HistoryLimits(summary_tokens=4096, summary_target_tokens=768)
+    limits = HistoryLimits(max_dialogue_summary_tokens=4096, summary_target_tokens=768)
     dialogue = CompressionMessage("user", ("Visual source messages 1–8: please keep these in English.",))
     prompt = IncrementalHistoryPolicy().build_compression((dialogue,), "", limits)
     assert "at most 768 tokens" in prompt.instructions
 
 
 def test_visual_defaults_are_independent_of_dialogue_summary_size():
-    limits = HistoryLimits(summary_tokens=64)
-    assert limits.visual_chunk_images == 100
-    assert limits.visual_summary_tokens == 4096
+    limits = HistoryLimits(max_dialogue_summary_tokens=64)
+    assert limits.max_images_per_summary == 100
+    assert limits.max_visual_summary_tokens == 4096
     assert limits.visual_summary_repetition_penalty == 1.05
 
 
@@ -84,7 +84,7 @@ def test_visual_defaults_are_independent_of_dialogue_summary_size():
 def test_visual_summary_capacity_rejects_unusable_effective_context(mocker, model_limit, configured_limit):
     owner = QwenHistoryRuntime("incremental", {"max_context_tokens": configured_limit})
     model = mocker.Mock(spec=ModelConfig, max_model_len=model_limit, multimodal_config=None)
-    with pytest.raises(DuplexRuntimeConfigError, match="visual_summary_tokens"):
+    with pytest.raises(DuplexRuntimeConfigError, match="max_visual_summary_tokens"):
         owner.bind(Processor(), model)
 
 
@@ -96,7 +96,7 @@ def test_visual_summary_capacity_does_not_restrict_noncompressing_policies(mocke
 
 
 def test_visual_summary_capacity_allows_an_explicit_smaller_output_limit(mocker):
-    owner = QwenHistoryRuntime("incremental", {"visual_summary_tokens": 512})
+    owner = QwenHistoryRuntime("incremental", {"max_visual_summary_tokens": 512})
     owner.bind(Processor(), mocker.Mock(spec=ModelConfig, max_model_len=4096, multimodal_config=None))
     assert owner.max_model_len == 4096
 
@@ -114,11 +114,11 @@ async def test_visual_generation_and_commit_use_the_visual_limit(kind, penalty):
     from tests.model_executor.models.qwen3_omni.test_history_multimodal import image_message
 
     owner = runtime(
-        summary_tokens=64,
-        visual_summary_tokens=256,
+        max_dialogue_summary_tokens=64,
+        max_visual_summary_tokens=256,
         visual_summary_repetition_penalty=penalty,
-        visual_chunk_images=1,
-        visual_mid_group=1,
+        max_images_per_summary=1,
+        visual_summaries_per_merge=1,
         recent_messages=2,
     )
     state = owner.create_state()
@@ -146,7 +146,9 @@ async def test_visual_generation_and_commit_use_the_visual_limit(kind, penalty):
 async def test_visual_capacity_reserves_its_output_limit_and_dialogue_keeps_its_own():
     from tests.model_executor.models.qwen3_omni.test_history_multimodal import image_message
 
-    owner = runtime(summary_tokens=64, visual_summary_tokens=512, visual_chunk_images=1, recent_messages=2)
+    owner = runtime(
+        max_dialogue_summary_tokens=64, max_visual_summary_tokens=512, max_images_per_summary=1, recent_messages=2
+    )
     state = owner.create_state()
     sync_history(state, [image_message(), {"role": "assistant", "content": "seen"}, *text_history(4)])
     request = await owner.prepare(state)
@@ -154,10 +156,10 @@ async def test_visual_capacity_reserves_its_output_limit_and_dialogue_keeps_its_
     entries = tuple(state.visual.memory.pending)
     _, count, _, _ = owner._render_visual(work, entries)
     owner.max_model_len = count + 511
-    assert count + owner.limits.summary_tokens < owner.max_model_len
+    assert count + owner.limits.max_dialogue_summary_tokens < owner.max_model_len
     assert owner._render_visual(work, entries) is None
 
-    owner = runtime(summary_tokens=64, visual_summary_tokens=512)
+    owner = runtime(max_dialogue_summary_tokens=64, max_visual_summary_tokens=512)
     state = owner.create_state()
     sync_history(state, text_history())
     request = await owner.prepare(state)
@@ -168,12 +170,12 @@ async def test_visual_capacity_reserves_its_output_limit_and_dialogue_keeps_its_
 
 @pytest.mark.asyncio
 async def test_summary_length_target_leaves_room_below_generation_and_storage_limit():
-    owner = runtime(summary_tokens=512)
+    owner = runtime(max_dialogue_summary_tokens=512)
     state = owner.create_state()
     sync_history(state, text_history())
     request = await owner.prepare(state)
     assert "at most 384 tokens" in request.prompt["prompt"]
-    assert request.sampling_params.max_tokens == owner.limits.summary_tokens == 512
+    assert request.sampling_params.max_tokens == owner.limits.max_dialogue_summary_tokens == 512
     rejected = completion("A valid-looking but truncated memory.", reason="length")
     assert not owner.apply(state, request, rejected)
     assert state.processed == 0 and not state.summary
@@ -182,7 +184,7 @@ async def test_summary_length_target_leaves_room_below_generation_and_storage_li
 @pytest.mark.asyncio
 @pytest.mark.parametrize("hard_limit", [2048, 4096])
 async def test_larger_hard_limit_keeps_fixed_target_and_stores_complete_unclipped_memory(hard_limit):
-    owner = runtime(summary_tokens=hard_limit, summary_target_tokens=768, model_context_tokens=65536)
+    owner = runtime(max_dialogue_summary_tokens=hard_limit, summary_target_tokens=768, model_context_tokens=65536)
     state = owner.create_state()
     sync_history(state, text_history())
     request = await owner.prepare(state)
@@ -200,7 +202,7 @@ async def test_larger_hard_limit_keeps_fixed_target_and_stores_complete_unclippe
 @pytest.mark.parametrize("target", [0, -1, True, "768", 1024, 2048])
 def test_summary_target_requires_positive_integer_below_hard_limit(target):
     with pytest.raises(ValueError, match="summary_target_tokens"):
-        HistoryLimits(summary_tokens=1024, summary_target_tokens=target)
+        HistoryLimits(max_dialogue_summary_tokens=1024, summary_target_tokens=target)
 
 
 @pytest.mark.parametrize(
@@ -271,7 +273,7 @@ async def test_external_compressor_config_to_prompt_to_stored_memory():
     assert "JSON object" in request.prompt["prompt"]
     assert "Maintain a durable" not in request.prompt["prompt"]
     assert request.sampling_params.temperature == 0.2
-    assert request.sampling_params.max_tokens == owner.limits.summary_tokens
+    assert request.sampling_params.max_tokens == owner.limits.max_dialogue_summary_tokens
     assert owner.apply(state, request, completion('{"facts": ["budget 3000"], "discard": true}'))
     assert state.summary == '{"facts":["budget 3000"]}'
     assert state.processed == 8
@@ -302,7 +304,7 @@ async def test_invalid_custom_output_keeps_memory_and_batch_for_retry(text):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("result", [None, " ", "x" * 4096])
 async def test_parsed_memory_cannot_bypass_nonempty_or_output_limit(mocker, result):
-    owner = runtime(summary_tokens=64)
+    owner = runtime(max_dialogue_summary_tokens=64)
     state = owner.create_state()
     sync_history(state, text_history())
     request = await owner.prepare(state)
@@ -340,7 +342,7 @@ async def test_invalid_parser_type_is_counted_and_keeps_batch_retryable(mocker, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["truncated", "oversize", "edited_source"])
 async def test_public_guards_reject_before_custom_parser(mocker, failure):
-    owner = runtime(__name__ + ":StructuredMemoryPolicy", summary_tokens=64)
+    owner = runtime(__name__ + ":StructuredMemoryPolicy", max_dialogue_summary_tokens=64)
     state = owner.create_state()
     sync_history(state, text_history())
     request = await owner.prepare(state)
@@ -365,12 +367,12 @@ async def test_public_guards_reject_before_custom_parser(mocker, failure):
 
 @pytest.mark.asyncio
 async def test_capacity_reduction_rebuilds_custom_prompt_for_actual_batch(mocker):
-    owner = runtime(__name__ + ":StructuredMemoryPolicy", summary_tokens=64)
+    owner = runtime(__name__ + ":StructuredMemoryPolicy", max_dialogue_summary_tokens=64)
     state = owner.create_state()
     sync_history(state, text_history())
     first_turn = owner.group(state, 0, 2)
     _, count, _ = owner._render_compression(first_turn, "")
-    owner.max_model_len = count + owner.limits.summary_tokens
+    owner.max_model_len = count + owner.limits.max_dialogue_summary_tokens
     build = mocker.spy(owner.policy, "build_compression")
     request = await owner.prepare(state)
     assert build.call_count > 1

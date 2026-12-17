@@ -248,7 +248,7 @@ async def test_camera_traffic_does_not_clear_a_pending_question(history_session,
 @pytest.mark.asyncio
 async def test_response_after_camera_only_history_is_fully_processed(history_session):
     h = history_session
-    owner = runtime(recent_tokens=32)
+    owner = runtime(compression_trigger_tokens=32)
     owner.max_images = 1
     h.runner.plugin._history_runtime = owner
     await append_camera(h, 0, integer_time=True)

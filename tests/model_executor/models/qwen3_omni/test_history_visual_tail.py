@@ -27,16 +27,16 @@ def camera(index: int) -> dict:
 
 
 def test_visual_tail_is_optional_and_requires_a_larger_trigger():
-    assert HistoryLimits().visual_tail_tokens is None
-    assert HistoryLimits(recent_tokens=500, visual_tail_tokens=200).visual_tail_tokens == 200
+    assert HistoryLimits().keep_recent_image_tokens is None
+    assert HistoryLimits(compression_trigger_tokens=500, keep_recent_image_tokens=200).keep_recent_image_tokens == 200
     for trigger, target in [(None, 100), (100, 100), (100, 101), (100, 0), (100, -1), (100, True)]:
-        with pytest.raises(ValueError, match="visual_tail_tokens"):
-            HistoryLimits(recent_tokens=trigger, visual_tail_tokens=target)
+        with pytest.raises(ValueError, match="keep_recent_image_tokens"):
+            HistoryLimits(compression_trigger_tokens=trigger, keep_recent_image_tokens=target)
 
 
 @pytest.mark.asyncio
 async def test_camera_burst_retains_short_qa_across_dialogue_chunk_boundary():
-    owner = runtime(recent_tokens=1200, visual_tail_tokens=350, chunk_tokens=32)
+    owner = runtime(compression_trigger_tokens=1200, keep_recent_image_tokens=350, chunk_tokens=32)
     owner.max_images = 100
     state = owner.create_state()
     qa = [
@@ -69,7 +69,7 @@ async def test_camera_burst_retains_short_qa_across_dialogue_chunk_boundary():
 
 @pytest.mark.asyncio
 async def test_visual_tail_preserves_current_and_ignores_failed_candidates():
-    owner = runtime(recent_tokens=1200, visual_tail_tokens=350, chunk_tokens=250)
+    owner = runtime(compression_trigger_tokens=1200, keep_recent_image_tokens=350, chunk_tokens=250)
     owner.max_images = 100
     state = owner.create_state()
     history = [camera(i) for i in range(10)]
@@ -99,7 +99,7 @@ async def test_visual_tail_preserves_current_and_ignores_failed_candidates():
 
 @pytest.mark.asyncio
 async def test_small_tail_keeps_the_most_recent_observation_for_a_camera_only_response():
-    owner = runtime(recent_tokens=220, visual_tail_tokens=1, chunk_tokens=200)
+    owner = runtime(compression_trigger_tokens=220, keep_recent_image_tokens=1, chunk_tokens=200)
     state = owner.create_state()
     sync_history(state, [camera(0), camera(1)])
     request = await owner.prepare(state)
@@ -111,7 +111,7 @@ async def test_small_tail_keeps_the_most_recent_observation_for_a_camera_only_re
 
 @pytest.mark.asyncio
 async def test_old_image_does_not_block_fixed_dialogue_batch():
-    owner = runtime(recent_tokens=800, chunk_tokens=1024, model_context_tokens=16384)
+    owner = runtime(compression_trigger_tokens=800, chunk_tokens=1024, model_context_tokens=16384)
     state = owner.create_state()
     history = [image_message(), {"role": "assistant", "content": "OK"}, *text_history(48)]
     sync_history(state, history)
@@ -127,7 +127,7 @@ async def test_old_image_does_not_block_fixed_dialogue_batch():
 
 @pytest.mark.asyncio
 async def test_text_dominates_after_camera_compression():
-    owner = runtime(recent_tokens=800, visual_tail_tokens=350, chunk_tokens=1024)
+    owner = runtime(compression_trigger_tokens=800, keep_recent_image_tokens=350, chunk_tokens=1024)
     state = owner.create_state()
     history = [camera(0), *text_history(48), {"role": "user", "content": "New question"}]
     sync_history(state, history)
@@ -144,7 +144,9 @@ async def test_text_dominates_after_camera_compression():
 
 @pytest.mark.asyncio
 async def test_audio_pressure_below_the_token_trigger_keeps_priority():
-    owner = runtime(recent_tokens=6000, visual_tail_tokens=200, chunk_tokens=256, audio_summary_trigger_bytes=10)
+    owner = runtime(
+        compression_trigger_tokens=6000, keep_recent_image_tokens=200, chunk_tokens=256, audio_summary_trigger_bytes=10
+    )
     state = owner.create_state()
     message, payload = audio_message(0)
     state.retain([((message["content"],), payload)], owner.limits)
@@ -156,7 +158,9 @@ async def test_audio_pressure_below_the_token_trigger_keeps_priority():
 
 @pytest.mark.asyncio
 async def test_partial_and_damaged_camera_inputs_keep_their_markers():
-    owner = runtime(recent_tokens=650, visual_tail_tokens=170, chunk_tokens=256, visual_chunk_images=2)
+    owner = runtime(
+        compression_trigger_tokens=650, keep_recent_image_tokens=170, chunk_tokens=256, max_images_per_summary=2
+    )
     state = owner.create_state()
     history = [camera(i) for i in range(5)]
     history[0]["content"][1]["image_url"]["url"] = "data:image/png;base64,YnJva2Vu"
@@ -178,7 +182,7 @@ async def test_partial_and_damaged_camera_inputs_keep_their_markers():
 
 @pytest.mark.asyncio
 async def test_deleting_later_text_restores_a_covered_camera_as_the_latest_input():
-    owner = runtime(recent_tokens=220, visual_tail_tokens=1, chunk_tokens=200)
+    owner = runtime(compression_trigger_tokens=220, keep_recent_image_tokens=1, chunk_tokens=200)
     state = owner.create_state()
     first = camera(0)
     sync_history(state, [first, *text_history(12)])

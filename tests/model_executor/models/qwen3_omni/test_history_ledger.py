@@ -110,7 +110,9 @@ async def test_omitted_audio_is_not_claimed_as_summary_evidence():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mutation", ["caption", "delete"])
 async def test_visual_merge_inherits_sources_l1_coexists_and_old_nodes_are_cleaned(mutation):
-    owner = runtime(recent_messages=2, visual_chunk_images=1, visual_mid_group=2, visual_max_long=1)
+    owner = runtime(
+        recent_messages=2, max_images_per_summary=1, visual_summaries_per_merge=2, max_long_term_visual_summaries=1
+    )
     messages = []
     for color in ("red", "blue", "green", "yellow"):
         messages.extend([image_message(color), {"role": "assistant", "content": color}])

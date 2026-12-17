@@ -20,7 +20,7 @@ def camera_frames(count):
 
 @pytest.mark.asyncio
 async def test_truncated_visual_batch_retries_a_smaller_prefix_and_preserves_remaining_images():
-    owner = runtime(recent_messages=2, visual_chunk_images=8, model_context_tokens=16384)
+    owner = runtime(recent_messages=2, max_images_per_summary=8, model_context_tokens=16384)
     state = state_for(owner)
     history = camera_frames(8)
     history.extend(text_history(4))
@@ -78,15 +78,20 @@ async def test_visual_summary_preserves_source_video_time_in_its_input():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("max_images", "recent_tokens", "retained"),
+    ("max_images", "compression_trigger_tokens", "retained"),
     [
         pytest.param(100, 1000, 4, id="token-pressure"),
         pytest.param(16, 1000, 6, id="image-and-token-pressure"),
         pytest.param(16, 7680, 15, id="image-pressure"),
     ],
 )
-async def test_recent_visual_retention(max_images, recent_tokens, retained):
-    owner = runtime(recent_tokens=recent_tokens, chunk_tokens=3328, visual_chunk_images=100, model_context_tokens=65536)
+async def test_recent_visual_retention(max_images, compression_trigger_tokens, retained):
+    owner = runtime(
+        compression_trigger_tokens=compression_trigger_tokens,
+        chunk_tokens=3328,
+        max_images_per_summary=100,
+        model_context_tokens=65536,
+    )
     owner.max_images = max_images
     state = state_for(owner)
     sync_history(state, [*camera_frames(20), *text_history(4)])
@@ -145,7 +150,11 @@ async def test_repeated_length_failures_are_bounded_without_publishing_or_discar
 
 
 async def stalled_dialogue(*, tokens=False):
-    owner = runtime(recent_tokens=32, chunk_tokens=256) if tokens else runtime(recent_messages=2, chunk_messages=4)
+    owner = (
+        runtime(compression_trigger_tokens=32, chunk_tokens=256)
+        if tokens
+        else runtime(recent_messages=2, chunk_messages=4)
+    )
     state = state_for(owner)
     history = text_history(8)
     sync_history(state, history)
@@ -189,7 +198,7 @@ async def test_unrelated_append_does_not_reset_a_stalled_dialogue_batch():
 
 @pytest.mark.asyncio
 async def test_mixed_question_stays_in_dialogue_and_fits_one_visual_frame():
-    owner = runtime(recent_tokens=200, model_context_tokens=8192, visual_summary_tokens=4096)
+    owner = runtime(compression_trigger_tokens=200, model_context_tokens=8192, max_visual_summary_tokens=4096)
     state = state_for(owner)
     message = camera_frames(1)[0]
     question = "Describe the object. " * 850
@@ -230,7 +239,7 @@ async def test_stalled_dialogue_allows_independent_visual_work(tokens):
 
 @pytest.mark.asyncio
 async def test_standalone_frame_cost_is_shared_with_visual_retention(mocker):
-    owner = runtime(recent_tokens=200, chunk_tokens=256)
+    owner = runtime(compression_trigger_tokens=200, chunk_tokens=256)
     state = state_for(owner)
     sync_history(state, camera_frames(2))
     count = mocker.spy(owner, "_source_tokens")
@@ -240,7 +249,7 @@ async def test_standalone_frame_cost_is_shared_with_visual_retention(mocker):
 
 @pytest.mark.asyncio
 async def test_reply_after_processed_camera_can_be_rendered_and_summarized():
-    owner = runtime(recent_tokens=32)
+    owner = runtime(compression_trigger_tokens=32)
     owner.max_images = 1
     state = state_for(owner)
     history = camera_frames(1)

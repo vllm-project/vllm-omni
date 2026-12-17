@@ -147,7 +147,7 @@ class QwenHistoryRuntime:
         self.summary_during_audio = summary_during_audio
         self.policy = load_history_policy(name)
         self.behavior = self.policy.behavior
-        self.limits = HistoryLimits.from_options(options)
+        self.limits = HistoryLimits(**options)
         self.processor: ProcessorMixin | None = None
         self.max_model_len = 0
         self.max_audio = self.limits.max_audio_items
@@ -170,15 +170,17 @@ class QwenHistoryRuntime:
                 self.max_images = image_limit if image_cap is None else min(image_cap, image_limit)
         if self.limits.max_context_tokens is not None:
             self.max_model_len = min(self.max_model_len, self.limits.max_context_tokens)
-        if self.uses_history_context and self.max_model_len <= self.limits.summary_tokens:
-            raise DuplexRuntimeConfigError("Qwen history policy requires a context limit larger than the summary")
+        if self.uses_history_context and self.max_model_len <= self.limits.max_dialogue_summary_tokens:
+            raise DuplexRuntimeConfigError(
+                "Qwen history requires max_dialogue_summary_tokens below the effective model context limit"
+            )
         if (
             self.uses_history_context
             and self.policy.compress_visual_history
-            and self.max_model_len <= self.limits.visual_summary_tokens
+            and self.max_model_len <= self.limits.max_visual_summary_tokens
         ):
             raise DuplexRuntimeConfigError(
-                "Qwen visual history requires visual_summary_tokens below the effective model context limit"
+                "Qwen visual history requires max_visual_summary_tokens below the effective model context limit"
             )
 
     @property
@@ -235,7 +237,7 @@ class QwenHistoryRuntime:
         made a previously summarized or omitted image current again.
         """
         messages, audio, seen, images = [], [], set(), []
-        compact_camera = self.limits.visual_tail_tokens is not None and not preserve_images
+        compact_camera = self.limits.keep_recent_image_tokens is not None and not preserve_images
         for index, message in enumerate(state.history[start:end], start):
             if (for_compression or compact_camera) and is_camera_observation(
                 message, require_timestamp=not for_compression
@@ -686,6 +688,7 @@ class QwenHistoryRuntime:
         costs = []
         total_tokens = batch_tokens = 0
         batch_end, batch_ready = work.start, False
+        trigger = self.limits.compression_trigger_tokens
         keep = self.limits.keep_recent_dialogue_tokens
         for start, end in turn_ranges(state.history):
             if end <= work.start:
@@ -693,7 +696,7 @@ class QwenHistoryRuntime:
             # A later assistant item can extend an already summarized turn.
             # Count only its unprocessed suffix, never the published prefix.
             start = max(start, work.start)
-            if self.limits.recent_tokens is None and end > work.end:
+            if trigger is None and end > work.end:
                 break
             group = self.group(state, start, end, audio_provider() if audio_provider else ())
             count = 0
@@ -738,18 +741,14 @@ class QwenHistoryRuntime:
                     batch_ready = end == work.end or (
                         self.limits.chunk_tokens is not None and batch_tokens >= self.limits.chunk_tokens
                     )
-            if (
-                keep is None
-                and batch_ready
-                and (self.limits.recent_tokens is None or total_tokens > self.limits.recent_tokens)
-            ):
+            if keep is None and batch_ready and (trigger is None or total_tokens > trigger):
                 break  # Later sources cannot change this trigger or batch.
         cutoff = work.end
-        if self.limits.recent_tokens is not None:
+        if trigger is not None:
             # Once triggered, fill the independent batch target rather than
-            # summarizing only the small amount just above the recent target.
+            # summarizing only the small amount above the trigger.
             # Media pressure can still require a prefix below the token trigger.
-            if total_tokens <= self.limits.recent_tokens:
+            if total_tokens <= trigger:
                 cutoff = audio_pressure_cutoff(state, self.limits, self.max_audio)
             elif keep is not None:
                 cutoff = audio_pressure_cutoff(state, self.limits, self.max_audio)
@@ -802,7 +801,7 @@ class QwenHistoryRuntime:
             )
             if source_fits:
                 prompt, count, temperature = self._render_compression(group, previous)
-                if count + self.limits.summary_tokens <= self.max_model_len:
+                if count + self.limits.max_dialogue_summary_tokens <= self.max_model_len:
                     return prompt, count, temperature, work
         if not allow_fold or group.audio or group.images:
             return prompt, count, temperature, work
@@ -834,7 +833,7 @@ class QwenHistoryRuntime:
             max_chars=None,
             render=render,
             fits=lambda result: (
-                result[1] + self.limits.summary_tokens <= self.max_model_len
+                result[1] + self.limits.max_dialogue_summary_tokens <= self.max_model_len
                 and (self.limits.chunk_tokens is None or result[3] <= self.limits.chunk_tokens)
             ),
         )
@@ -859,7 +858,7 @@ class QwenHistoryRuntime:
         original visual suffix independently, including images beyond a fitted
         dialogue batch. Cache only source references and numeric costs.
         """
-        remaining = self.limits.visual_tail_tokens or self.limits.recent_tokens
+        remaining = self.limits.keep_recent_image_tokens or self.limits.compression_trigger_tokens
         if remaining is None:
             return work.end
         end, seen = work.end, set()
@@ -907,7 +906,9 @@ class QwenHistoryRuntime:
             required_end=work.end
             if work
             else (
-                0 if self.limits.recent_tokens is not None else max(0, len(state.history) - self.limits.recent_messages)
+                0
+                if self.limits.compression_trigger_tokens is not None
+                else max(0, len(state.history) - self.limits.recent_messages)
             ),
             completed_end=completed_end,
             max_images=self.max_images,
@@ -924,7 +925,7 @@ class QwenHistoryRuntime:
     def _planning_key(self, state: QwenHistoryState, work: HistoryWork | VisualWork) -> Hashable:
         """Include every source whose growth can change an unmeasured token trigger."""
         key = self._source_key(work)
-        if self.limits.recent_tokens is not None and isinstance(work, HistoryWork):
+        if self.limits.compression_trigger_tokens is not None and isinstance(work, HistoryWork):
             # The message batch may stay unchanged while later originals push
             # the total over the token trigger. A completed no-op must wake again.
             # An all-corrupt visual admission can also finish without a model
@@ -975,7 +976,10 @@ class QwenHistoryRuntime:
             text_work = self.work(state)
             # Token eligibility is measured off-loop during prepare(). Do not
             # use unmeasured candidates to compress images before the trigger.
-            work = self._visual_work(state, None if self.limits.recent_tokens is not None else text_work) or text_work
+            work = (
+                self._visual_work(state, None if self.limits.compression_trigger_tokens is not None else text_work)
+                or text_work
+            )
             source = None if work is None else self._planning_key(state, work)
             selected = work
         retry = self._retry_for(state, selected) if selected is not None else None
@@ -1078,7 +1082,7 @@ class QwenHistoryRuntime:
                 messages.append({"role": "user", "content": content})
             group = PromptGroup(tuple(messages), (), tuple(images))
             prompt, count, temperature = self._render_compression(group, "", visual_notes=work.source.kind == "long")
-            if count + self.limits.visual_summary_tokens <= self.max_model_len:
+            if count + self.limits.max_visual_summary_tokens <= self.max_model_len:
                 source = replace(work.source, covered_ids=work.source.covered_ids[: len(entries)])
                 return prompt, count, temperature, replace(work, source=source)
             entries = entries[:-1]
@@ -1135,7 +1139,7 @@ class QwenHistoryRuntime:
             prompt=prompt,
             sampling_params=SamplingParams(
                 temperature=temperature,
-                max_tokens=self.limits.visual_summary_tokens,
+                max_tokens=self.limits.max_visual_summary_tokens,
                 repetition_penalty=self._retry_penalty(state, work, self.limits.visual_summary_repetition_penalty),
                 output_kind=RequestOutputKind.FINAL_ONLY,
                 detokenize=True,
@@ -1215,17 +1219,20 @@ class QwenHistoryRuntime:
                 return await self._prepare_visual(state, plan[1])
             work = plan[1] if plan is not None else self.work(state)
             assert work is None or isinstance(work, HistoryWork)
-            token_targets = self.limits.recent_tokens is not None or self.limits.chunk_tokens is not None
+            token_targets = self.limits.compression_trigger_tokens is not None or self.limits.chunk_tokens is not None
             proposal_key = plan[0] if plan is not None else None
             if token_targets and plan is None:
-                proposal = self._visual_work(state, None if self.limits.recent_tokens is not None else work) or work
+                proposal = (
+                    self._visual_work(state, None if self.limits.compression_trigger_tokens is not None else work)
+                    or work
+                )
                 if proposal is not None:
                     proposal_key = self._planning_key(state, proposal)
             visual_candidate = work
             if work is not None and plan is None and token_targets:
                 work = await self._token_work(state, work, audio_provider)
             prefer_visual = (
-                self.limits.visual_tail_tokens is not None
+                self.limits.keep_recent_image_tokens is not None
                 and work is not None
                 and work.previous_partial is None
                 and audio_pressure_cutoff(state, self.limits, self.max_audio) == state.processed
@@ -1326,7 +1333,7 @@ class QwenHistoryRuntime:
                 )
                 if not state.matches(candidate, state.history):
                     return None
-                if count + self.limits.summary_tokens <= self.max_model_len:
+                if count + self.limits.max_dialogue_summary_tokens <= self.max_model_len:
                     if token_targets:
                         state.token_plan = (
                             proposal_key if proposal_key is not None else self._planning_key(state, candidate),
@@ -1344,7 +1351,7 @@ class QwenHistoryRuntime:
                         prompt=prompt,
                         sampling_params=SamplingParams(
                             temperature=temperature,
-                            max_tokens=self.limits.summary_tokens,
+                            max_tokens=self.limits.max_dialogue_summary_tokens,
                             repetition_penalty=self._retry_penalty(state, candidate, 1.0),
                             output_kind=RequestOutputKind.FINAL_ONLY,
                             detokenize=True,
@@ -1372,7 +1379,9 @@ class QwenHistoryRuntime:
         if not self.source_matches(state, work):
             return False
         summary_limit = (
-            self.limits.visual_summary_tokens if isinstance(work, VisualWork) else self.limits.summary_tokens
+            self.limits.max_visual_summary_tokens
+            if isinstance(work, VisualWork)
+            else self.limits.max_dialogue_summary_tokens
         )
         completion = next(iter(getattr(output, "outputs", ()) or ()), None)
         text = (getattr(completion, "text", "") or "").strip()

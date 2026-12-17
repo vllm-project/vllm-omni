@@ -39,7 +39,7 @@ def visual_snapshot(state):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["frames", "long"])
 async def test_ledger_rejection_keeps_visual_sources_and_allows_retry(monkeypatch, kind):
-    owner = runtime(recent_messages=2, visual_mid_group=1)
+    owner = runtime(recent_messages=2, visual_summaries_per_merge=1)
     state = state_for(owner)
     sync_history(state, [image_message(), {"role": "assistant", "content": "red"}, *text_history(4)])
     request = await owner.prepare(state)
@@ -115,7 +115,7 @@ async def test_marker_only_summary_keeps_evidence_pending_for_retry(visual, text
 @pytest.mark.asyncio
 @pytest.mark.parametrize("visual", [False, True])
 async def test_framing_only_replacement_preserves_published_memory(visual):
-    owner = runtime(recent_messages=2, visual_mid_group=1)
+    owner = runtime(recent_messages=2, visual_summaries_per_merge=1)
     state = state_for(owner)
     history = [image_message(), {"role": "assistant", "content": "red"}] if visual else []
     history.extend(text_history(4))
@@ -143,7 +143,7 @@ async def test_admitted_corrupt_image_does_not_block_valid_visual_or_dialogue(ca
 
     h = await open_qwen()
     try:
-        owner = runtime(recent_messages=2, **({"recent_tokens": 1, "chunk_tokens": 256} if tokens else {}))
+        owner = runtime(recent_messages=2, **({"compression_trigger_tokens": 1, "chunk_tokens": 256} if tokens else {}))
         h.runner.plugin._history_runtime = owner
         broken = "data:image/png;base64," + pybase64.b64encode(b"\x89PNG\r\n\x1a\nbroken body").decode()
         if corruption == "metadata":
@@ -191,7 +191,9 @@ async def test_admitted_corrupt_image_does_not_block_valid_visual_or_dialogue(ca
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reason", ["retention", "prompt_budget"])
 async def test_original_image_marker_does_not_reference_missing_memory(reason):
-    owner = runtime(recent_messages=2, visual_chunk_images=1, visual_mid_group=1, visual_max_long=1)
+    owner = runtime(
+        recent_messages=2, max_images_per_summary=1, visual_summaries_per_merge=1, max_long_term_visual_summaries=1
+    )
     state = state_for(owner)
     history = [image_message(), {"role": "assistant", "content": "first"}]
     if reason == "retention":
@@ -213,14 +215,14 @@ async def test_original_image_marker_does_not_reference_missing_memory(reason):
 
 def test_visual_limits_are_installed_when_session_state_is_created():
     owner = runtime(
-        visual_chunk_images=2,
-        visual_mid_group=3,
-        visual_max_long=4,
+        max_images_per_summary=2,
+        visual_summaries_per_merge=3,
+        max_long_term_visual_summaries=4,
         max_visual_items=9,
         max_visual_bytes=5000,
         max_visual_pixel_bytes=6000,
-        summary_tokens=64,
-        visual_summary_tokens=256,
+        max_dialogue_summary_tokens=64,
+        max_visual_summary_tokens=256,
     )
     state = state_for(owner)
     memory = state.visual.memory
@@ -293,7 +295,7 @@ async def test_all_corrupt_visual_batch_allows_runtime_to_schedule_dialogue(toke
     h = await open_qwen()
     try:
         h.runner.plugin._history_runtime = runtime(
-            recent_messages=2, **({"recent_tokens": 1, "chunk_tokens": 256} if tokens else {})
+            recent_messages=2, **({"compression_trigger_tokens": 1, "chunk_tokens": 256} if tokens else {})
         )
         h.runner.plugin.supports_auxiliary_requests = True
         broken = "data:image/png;base64," + pybase64.b64encode(b"\x89PNG\r\n\x1a\nbroken body").decode()

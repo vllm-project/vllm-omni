@@ -440,7 +440,10 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
 
     @property
     def uses_history_context(self) -> bool:
-        return self._history_runtime.uses_history_context or self._history_runtime.limits.visual_tail_tokens is not None
+        return (
+            self._history_runtime.uses_history_context
+            or self._history_runtime.limits.keep_recent_image_tokens is not None
+        )
 
     def bind_history_context(
         self, *, state: QwenDuplexSessionState, snapshot: DuplexHistorySnapshot, ledger: DuplexContextLedger

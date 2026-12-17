@@ -49,7 +49,7 @@ class Processor:
 
 
 def runtime(name="incremental", *, model_context_tokens=4096, **limits):
-    limits.setdefault("visual_summary_tokens", limits.get("summary_tokens", 512))
+    limits.setdefault("max_visual_summary_tokens", limits.get("max_dialogue_summary_tokens", 512))
     result = QwenHistoryRuntime(name, limits)
     media = MultiModalConfig(limit_per_prompt={"audio": 4, "image": 8})
     result.bind(Processor(), Mock(spec=ModelConfig, max_model_len=model_context_tokens, multimodal_config=media))
@@ -168,7 +168,7 @@ async def test_configured_media_capacity_triggers_before_sources_are_lost(limit,
     if limit == "bytes_between_item_sizes":
         limits["max_audio_bytes"] = 3 * len(payload["audio"]) // 2
     if tokens:
-        limits.update(recent_tokens=1000000, chunk_tokens=1000)
+        limits.update(compression_trigger_tokens=1000000, chunk_tokens=1000)
     plugin._history_runtime = runtime(recent_messages=100, **limits)
     state, history = plugin.create_session_state(), []
     planned = []
@@ -296,7 +296,7 @@ def test_unchanged_history_reconsiders_new_media_pressure():
 
 
 def test_foreground_clipping_records_one_degradation_event(caplog):
-    owner = runtime(summary_tokens=32)
+    owner = runtime(max_dialogue_summary_tokens=32)
     state = owner.create_state()
     sync_history(state, text_history(20))
     context = owner.foreground(state, {})
@@ -421,7 +421,7 @@ def test_policy_accepts_images_but_rejects_tools_and_video_files():
 
 @pytest.mark.asyncio
 async def test_expanded_audio_context_limit_and_oversize_batch_progress():
-    owner = runtime(summary_tokens=64, recent_messages=2)
+    owner = runtime(max_dialogue_summary_tokens=64, recent_messages=2)
     state = owner.create_state()
     owner.max_model_len = 400
     owner.processor.audio_tokens = 500
@@ -439,7 +439,7 @@ async def test_expanded_audio_context_limit_and_oversize_batch_progress():
 
 def test_configuration_rejects_nonintegral_and_unbounded_values():
     for value in (0, -1, True, 0.5):
-        for name in ("max_audio_bytes", "audio_summary_trigger_bytes", "recent_tokens", "chunk_tokens"):
+        for name in ("max_audio_bytes", "audio_summary_trigger_bytes", "compression_trigger_tokens", "chunk_tokens"):
             with pytest.raises(ValueError):
                 replace(HistoryLimits(), **{name: value})
 
@@ -471,7 +471,9 @@ async def test_cancelled_preparation_keeps_media_charged_until_cpu_worker_finish
     import threading
 
     owner = runtime(
-        recent_messages=2, max_audio_items=1, **({"recent_tokens": 1, "chunk_tokens": 128} if tokens else {})
+        recent_messages=2,
+        max_audio_items=1,
+        **({"compression_trigger_tokens": 1, "chunk_tokens": 128} if tokens else {}),
     )
     state = owner.create_state()
     owner.policy = IdleHistoryPolicy()
