@@ -367,6 +367,77 @@ def test_immutable_offload_falls_back_without_pinning_or_with_hsdp(monkeypatch, 
         backend.disable()
 
 
+@pytest.mark.parametrize(
+    ("fail_at", "error"),
+    [(1, torch.OutOfMemoryError("out of memory")), (2, RuntimeError("aclrtMallocHost failed"))],
+)
+@torch.inference_mode()
+def test_immutable_pin_failure_falls_back_for_all_swaps(monkeypatch, accelerator_device, fail_at, error):
+    from vllm_omni.diffusion.offloader import sequential_backend
+
+    pipeline = nn.Module()
+    pipeline.transformer = nn.Linear(4, 4, bias=False)
+    pipeline.text_encoder = nn.Linear(4, 4, bias=False).to(accelerator_device)
+    modules = (pipeline.transformer, pipeline.text_encoder)
+    pipeline._offload_plan = OffloadPlan(immutable_component_paths=frozenset({"transformer", "text_encoder"}))
+    config = OffloadConfig(strategy=OffloadStrategy.MODEL_LEVEL)
+    backend = ModelLevelOffloadBackend(config, accelerator_device)
+    original = [module.weight.data_ptr() for module in modules]
+    x = torch.ones(1, 4, device=accelerator_device)
+    expected = [x @ module.weight.to(accelerator_device).T for module in modules]
+    calls = 0
+
+    def fail_pin(tensor):
+        nonlocal calls
+        calls += 1
+        if calls >= fail_at:
+            raise error
+        return tensor.clone()
+
+    monkeypatch.setattr(sequential_backend, "is_pin_memory_available", lambda: True)
+    monkeypatch.setattr(torch.Tensor, "pin_memory", fail_pin)
+    backend.enable(pipeline)
+    try:
+        assert config.pin_cpu_memory
+        assert [module.weight.data_ptr() for module in modules] == original
+        for module in modules:
+            hook = module._hook_registry.get_hook(SequentialOffloadHook._HOOK_NAME)
+            assert hook._stager is None and not hook.pin_memory
+        for _ in range(2):
+            torch.testing.assert_close(pipeline.transformer(x), expected[0])
+            assert pipeline.text_encoder.weight.device.type == "cpu"
+            assert not pipeline.text_encoder.weight.is_pinned()
+            torch.testing.assert_close(pipeline.text_encoder(x), expected[1])
+            assert pipeline.transformer.weight.device.type == "cpu"
+            assert not pipeline.transformer.weight.is_pinned()
+        assert calls == fail_at
+    finally:
+        backend.disable()
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_immutable_fallback_propagates_other_failures(monkeypatch, persistent):
+    from tests.diffusion.offloader.helpers import patch_offload_runtime
+    from vllm_omni.diffusion.offloader import sequential_backend
+
+    patch_offload_runtime(monkeypatch, current_omni_platform)
+    monkeypatch.setattr(sequential_backend, "is_pin_memory_available", lambda: True)
+    monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: False)
+    dit = nn.Linear(4, 4)
+    encoder = nn.Linear(4, 4)
+    error = torch.OutOfMemoryError("out of memory") if persistent else RuntimeError("unexpected pin error")
+
+    def fail_pin(tensor):
+        raise error
+
+    monkeypatch.setattr(torch.Tensor, "pin_memory", fail_pin)
+    with pytest.raises(type(error), match=str(error)):
+        apply_sequential_offload(
+            [dit], [encoder], torch.device("cpu"), immutable_modules=[dit, encoder], persistent_dit_staging=persistent
+        )
+    assert SequentialOffloadHook._module_stager(dit) is None
+
+
 def test_persistent_dit_staging_reuses_fixed_device_storage(accelerator_device) -> None:
     dit = _create_simple_module().to(accelerator_device)
     encoder = _create_simple_module().to(accelerator_device)

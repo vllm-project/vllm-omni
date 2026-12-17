@@ -16,6 +16,7 @@ from vllm_omni.diffusion.hooks import HookRegistry, ModelHook
 from vllm_omni.diffusion.models.qwen_image_21 import decode_graph
 from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import QwenImage21Pipeline
 from vllm_omni.diffusion.models.qwen_image_21.qwen_image_21_transformer import QwenImage21Transformer2DModel
+from vllm_omni.diffusion.offloader.module_residency import PinnedModuleStager
 from vllm_omni.diffusion.offloader.sequential_backend import SequentialOffloadHook
 from vllm_omni.platforms import current_omni_platform
 
@@ -345,8 +346,13 @@ def test_only_persistent_staging_makes_model_level_offload_graph_eligible(monkey
     patch_offload_runtime(monkeypatch, current_omni_platform)
     model = DecodeModel()
     manager = decode_graph.QwenImage21DecodeGraphManager(model, model_level_offload=True)
+    device = torch.device("cpu")
     hook = SequentialOffloadHook(
-        offload_targets=[], device=torch.device("cpu"), pin_memory=False, persistent_staging=persistent, immutable=True
+        offload_targets=[],
+        device=device,
+        pin_memory=False,
+        persistent_staging=persistent,
+        stager=None if persistent else PinnedModuleStager(model, device, pin_memory=False),
     )
     HookRegistry.get_or_create(model).register_hook(SequentialOffloadHook._HOOK_NAME, hook)
     assert hook._stager is not None

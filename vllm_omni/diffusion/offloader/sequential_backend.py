@@ -63,7 +63,7 @@ class SequentialOffloadHook(ModelHook):
         use_hsdp: bool = False,
         offload_after_context: bool = True,
         persistent_staging: bool = False,
-        immutable: bool = False,
+        stager: PinnedModuleStager | None = None,
     ):
         # Modules to offload to CPU before this module runs
         self.offload_targets = offload_targets
@@ -72,20 +72,19 @@ class SequentialOffloadHook(ModelHook):
         self.use_hsdp = use_hsdp
         self.offload_after_context = offload_after_context
         self.persistent_staging = persistent_staging
-        self.immutable = immutable and offload_after_context
-        self._stager: PinnedModuleStager | None = None
+        self._stager = stager
 
     def initialize_hook(self, module: nn.Module) -> nn.Module:
         """Snapshot immutable modules, retaining device storage only for graph replay."""
-        if (self.persistent_staging or self.immutable) and not self.use_hsdp:
+        if self.persistent_staging and not self.use_hsdp:
             self._stager = PinnedModuleStager(
                 module,
                 self.device,
                 pin_memory=self.pin_memory,
-                retain_device_storage=self.persistent_staging,
+                retain_device_storage=True,
             )
-            if not self.persistent_staging:
-                logger.info("Reusing immutable CPU storage for %s", module.__class__.__name__)
+        elif self._stager is not None:
+            logger.info("Reusing immutable CPU storage for %s", module.__class__.__name__)
         return module
 
     @staticmethod
@@ -105,6 +104,8 @@ class SequentialOffloadHook(ModelHook):
         https://github.com/vipshop/cache-dit/blob/v1.2.3/src/cache_dit/caching/cache_blocks/__init__.py#L83
         """
         pin = pin_memory and target_device.type == "cpu" and is_pin_memory_available()
+        if target_device.type == "cpu" and not pin:
+            non_blocking = False
         if pin and current_omni_platform.is_rocm():
             moved = _move_module_to_packed_pinned_cpu(module, non_blocking=non_blocking)
             if moved is not None:
@@ -228,14 +229,25 @@ def apply_sequential_offload(
         id(module) for module in (encoder_modules if offload_encoder_modules is None else offload_encoder_modules)
     }
 
-    immutable_ids = (
-        {id(module) for module in immutable_modules}
-        if immutable_modules and pin_memory and is_pin_memory_available()
-        else set()
-    )
     all_modules = [*dit_modules, *encoder_modules]
     initial_devices = _capture_tensor_devices(dit_modules) if offload_initial_dits else []
     try:
+        stagers: dict[int, PinnedModuleStager] = {}
+        if (
+            immutable_modules
+            and pin_memory
+            and not use_hsdp
+            and not persistent_dit_staging
+            and is_pin_memory_available()
+        ):
+            selected_ids = selected_dit_ids | selected_encoder_ids
+            prepared = PinnedModuleStager.try_stage_modules(
+                (module for module in immutable_modules if id(module) in selected_ids), device
+            )
+            if prepared is None:
+                pin_memory = False
+            else:
+                stagers = prepared
         selected_encoders = [encoder for encoder in encoder_modules if id(encoder) in selected_encoder_ids]
         # Register hooks on DiT modules (offload selected encoders and other selected DiTs).
         for i, dit_mod in enumerate(dit_modules):
@@ -248,7 +260,7 @@ def apply_sequential_offload(
                 use_hsdp=use_hsdp,
                 offload_after_context=id(dit_mod) in selected_dit_ids,
                 persistent_staging=persistent_dit_staging,
-                immutable=id(dit_mod) in immutable_ids,
+                stager=stagers.get(id(dit_mod)),
             )
             registry.register_hook(SequentialOffloadHook._HOOK_NAME, hook)
             logger.debug("Registered offload hook for %s", dit_mod.__class__.__name__)
@@ -264,7 +276,7 @@ def apply_sequential_offload(
                 pin_memory=pin_memory,
                 use_hsdp=use_hsdp,
                 offload_after_context=id(enc) in selected_encoder_ids,
-                immutable=id(enc) in immutable_ids,
+                stager=stagers.get(id(enc)),
             )
             registry.register_hook(SequentialOffloadHook._HOOK_NAME, hook)
             logger.debug("Registered offload hook for %s", enc.__class__.__name__)
