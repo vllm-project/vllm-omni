@@ -1099,6 +1099,44 @@ def thinker_ack_client_payload(*, remaining: int) -> dict[str, object]:
     return client
 
 
+def thinker_ack_client_payload_from_runtime(runtime_config: dict[str, object], *, forced: bool) -> dict[str, object]:
+    """Build a real Thinker ACK payload from the session's runtime config."""
+    thinker = sampler_shell()
+    session = thinker._sessions["one"]
+    Thinker._sync_tool_ack(session, runtime_config)
+    if forced:
+        Thinker._sync_forced_function_response(session, runtime_config)
+
+    hidden = torch.zeros((1, 32), dtype=torch.float32)
+    hidden[0, 12] = 1.0
+    envelope = thinker.make_omni_output(
+        hidden,
+        model_intermediate_buffer=[{"request_id": "one"}],
+        request_token_spans=[(0, 1)],
+    )
+    if forced:
+        assert int(envelope.multimodal_outputs["nvc_function_fast_path"][0]) == 2
+        assert "nvc_ack_continuation" not in envelope.multimodal_outputs
+    else:
+        assert "nvc_function_fast_path" not in envelope.multimodal_outputs
+        assert int(envelope.multimodal_outputs["nvc_ack_continuation"][0]) == 1
+
+    payload = build_omni_mm_payload(
+        combined_multimodal_outputs=None,
+        mm_cpu=build_mm_cpu(envelope.multimodal_outputs),
+        rid="one",
+        idx=0,
+        start=0,
+        end=1,
+        audio_sparse_output=False,
+        sparse_mm_index={},
+        hidden_seq_len=1,
+        scheduled_seq_len=1,
+    )
+    _, client = partition_flat_payload(payload, Thinker.omni_client_multimodal_output_keys)
+    return client
+
+
 def submitted_payloads(h: Harness) -> list[dict]:
     return [
         dict(submission.prompt["model_intermediate_buffer"]["duplex"]["payload"]) for submission in h.port.submissions
@@ -1361,6 +1399,78 @@ async def test_ack_playback_continues_paced_when_the_microphone_pauses(monkeypat
         events = await deliver(h, token_id=12, **client_payload)
         assert error_codes(events) == []
         assert h.runner.run.ack_path_active is False
+
+
+@pytest.mark.asyncio
+async def test_a_forced_result_does_not_exhaust_another_call_ack_budget(monkeypatch):
+    paced: list[dict[str, object]] = []
+
+    def immediate_deadline(**kwargs):
+        paced.append(kwargs)
+        return 0.0, 0.0
+
+    monkeypatch.setattr(runner_module, "compute_silence_continuation_deadline", immediate_deadline)
+    monkeypatch.setattr(plugin_module, "_ACK_PATH_MAX_STEPS", 2)
+    tools = [{"type": "function", "name": "lookup", "ack_messages": ["One moment."]}]
+    async with open_nemotron_harness(monkeypatch, extra_body={"realtime_tools": tools}) as h:
+        await h.run(append_audio(samples=1280))
+        await open_speaking_response(h)
+        call_a = await prepare(h)
+
+        # Publish a second call without exposing it on the wire. Its ACK stays
+        # queued while call A's result is forced through the function channel.
+        updated = h.runner.plugin.note_published_function_call(
+            h.session.runtime_config,
+            call_id="call_b",
+            history_len=len(h.session.history),
+            name="lookup",
+        )
+        assert updated is not None
+        h.session.replace_runtime_config(updated)
+        assert set(h.session.runtime_config["nvc_outstanding_tool_calls"]) == {call_a, "call_b"}
+
+        result = await answer(h, call_a)
+        assert error_codes(result) == []
+        runtime = dict(h.session.runtime_config)
+        assert "call_b" in runtime["nvc_outstanding_tool_calls"]
+        assert runtime["nvc_tool_ack_batches"]
+
+        forced_payload = thinker_ack_client_payload_from_runtime(runtime, forced=True)
+        assert "nvc_ack_continuation" not in forced_payload
+        for _ in range(3):
+            events = await deliver(h, token_id=12, **forced_payload)
+            assert error_codes(events) == []
+            assert h.runner.run.fast_path_active is True
+            assert h.runner.run.ack_path_active is False
+        assert h.stage0_request_id() not in h.runner.plugin._ack_path_steps
+
+        # B's BOS still owns the ACK budget and can schedule its first word
+        # without waiting for microphone input.
+        runtime = dict(h.session.runtime_config)
+        ack_payload = thinker_ack_client_payload_from_runtime(runtime, forced=False)
+        before = len(h.port.submissions)
+        events = await deliver(h, token_id=0, **ack_payload)
+        assert error_codes(events) == []
+        assert h.runner.run.ack_path_active is True
+        assert len(h.port.submissions) == before + 1
+        assert not any(decode_pcm_f32le(submitted_payloads(h)[-1]))
+
+        real_decode = h.tokenizer.decode
+
+        def decode(ids, **kwargs):
+            return "One moment." if list(ids) == [101] else real_decode(ids, **kwargs)
+
+        h.tokenizer.decode = decode
+        events = await deliver(h, token_id=101, **ack_payload)
+        assert error_codes(events) == []
+        text = "".join(
+            str(value)
+            for event in events
+            for value in (getattr(event, "delta", None), getattr(event, "text", None))
+            if isinstance(value, str)
+        )
+        assert "One moment." in text
+        assert paced
 
 
 @pytest.mark.asyncio
