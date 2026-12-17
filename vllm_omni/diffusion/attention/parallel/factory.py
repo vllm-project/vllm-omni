@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+"""Build attention parallelism strategies from the diffusion config and active process groups."""
+
 from __future__ import annotations
 
 from vllm.logger import init_logger
@@ -31,6 +33,11 @@ logger = init_logger(__name__)
 
 
 def _npu_head_splits(widths: object, chunks: int, degree: int) -> tuple[int, ...] | None:
+    """Freeze the configured NPU widths in order, or return None for equal chunks.
+
+    Explicit widths raise ValueError unless NPU overlap is enabled and each
+    chunk has one positive integer width. Each layer checks its own head count.
+    """
     if widths is None:
         return None
     if not current_omni_platform.is_npu():

@@ -269,8 +269,11 @@ def run_ulysses_ce_overlap(
     chunks: int,
     head_splits: tuple[int, ...] | None = None,
 ) -> torch.Tensor:
-    """One runner per (group, device), grown to the largest shape seen; growth is collective and happens in lockstep
-    on all ranks."""
+    """Overlap QKV exchange with attn_fn and return the runner's reusable output.
+
+    CUDA workspace growth is collective across ranks. Explicit head_splits
+    select the ordered NPU layout and raise ValueError on other devices.
+    """
     if query.device.type == "npu":
         # Ascend has no copy engines, so the same pipeline is built from asynchronous HCCL collectives.
         from vllm_omni.diffusion.attention.parallel.ulysses_overlap_npu import run_ulysses_overlap_npu

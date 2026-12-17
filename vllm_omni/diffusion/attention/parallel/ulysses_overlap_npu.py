@@ -65,6 +65,11 @@ class NPUOverlapUlysses:
         dtype: torch.dtype,
         head_splits: tuple[int, ...] | None = None,
     ) -> None:
+        """Rebuild the workspace when the QKV shape, dtype or ordered chunk layout changes.
+
+        Raise ValueError if the chunks cannot partition each rank's heads.
+        Drain queued work before replacing the buffers for a valid new layout.
+        """
         layout = (seq_local, heads, head_dim, chunks, dtype, head_splits)
         if layout == self.layout:
             return
@@ -181,6 +186,11 @@ def run_ulysses_overlap_npu(
     chunks: int,
     head_splits: tuple[int, ...] | None = None,
 ) -> torch.Tensor:
+    """Apply attn_fn to each exchanged QKV group and return the runner's reusable output.
+
+    All ranks in pg must use the same chunks and ordered head_splits.
+    Invalid partitions raise ValueError before the first exchange.
+    """
     _, s, h, d = query.shape
     cache_key = (pg.group_name, query.device)
     runner = _RUNNERS.get(cache_key)
