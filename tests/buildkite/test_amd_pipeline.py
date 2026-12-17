@@ -1729,6 +1729,26 @@ def test_lingbot_world_accuracy_runs_the_cuda_tests_with_the_rocm_profile() -> N
     assert "requirements/video-quality-rocm.txt" in AMD_SOURCE_DEPENDENCIES.read_text(encoding="utf-8")
 
 
+def test_minimax_h3_50step_uses_a_separate_nightly_budget() -> None:
+    short = _find_step("Diffusion X2V · Perf · MiniMax-H3 · 4-GPU", AMD_NIGHTLY_PIPELINE)
+    long = _find_step("Diffusion X2V · Perf · MiniMax-H3 50-step · 4-GPU", AMD_NIGHTLY_PIPELINE)
+    assert (long["agent_pool"], long["grade"]) == ("mi300_4", "NonBlocking")
+    assert long["artifact_paths"] != short["artifact_paths"]
+    args = split(long["commands"][-1])
+    short_args = split(short["commands"][-1])
+    assert args[2:4] == ["4", "1"]
+    name = "test_minimax_h3_t2v_50step_4gpu_mi300"
+    assert args[args.index("-k") + 1] == name
+    assert short_args[short_args.index("-k") + 1] == f"not {name}"
+    config = Path(args[args.index("--test-config-file") + 1])
+    cases = {c["test_name"]: c for c in json.loads(config.read_text(encoding="utf-8"))}
+    assert cases[name]["mark"] == cases["test_minimax_h3_t2v_4gpu_mi300"]["mark"]
+    assert cases[name]["server_params"] == cases["test_minimax_h3_t2v_4gpu_mi300"]["server_params"]
+    assert cases[name]["benchmark_params"] == cases["test_minimax_h3_t2v_50step_4gpu"]["benchmark_params"]
+    deps = _load_yaml(AMD_SOURCE_DEPENDENCIES)["source_file_dependencies"]
+    assert cases[name]["benchmark_params"][0]["dataset_path"] in deps["diffusion_minimax_h3_perf"]
+
+
 def test_lingbot_video_perf_job_is_removed() -> None:
     label = "Diffusion X2V · Perf · LingBot-Video Dense · 1-GPU"
     for pipeline_path in (AMD_NIGHTLY_PIPELINE, AMD_WEEKLY_PIPELINE, AMD_READY_PIPELINE, AMD_MERGE_PIPELINE):
