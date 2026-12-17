@@ -130,6 +130,8 @@ def parse_lora_request(lora_body: Any) -> tuple[LoRARequest | None, float | None
             raise ValueError(f"Invalid lora scale: expected a finite number, got {lora_scale!r}.")
     else:
         scale = None
+    if isinstance(lora_int_id, bool) or (isinstance(lora_int_id, float) and not lora_int_id.is_integer()):
+        raise ValueError(f"Invalid lora int_id: expected an integer, got {lora_int_id!r}.")
     try:
         int_id = int(lora_int_id)
     except (TypeError, ValueError, OverflowError) as exc:

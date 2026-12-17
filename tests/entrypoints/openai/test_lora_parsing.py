@@ -45,12 +45,17 @@ class TestParseLoraRequest:
 
     @pytest.mark.parametrize(
         "int_id",
-        [{}, [], "not-an-int", float("inf"), float("-inf"), float("nan")],
-        ids=["dict", "list", "string", "inf", "-inf", "nan"],
+        [{}, [], "not-an-int", float("inf"), float("-inf"), float("nan"), True, False, 1.9, -2.5],
+        ids=["dict", "list", "string", "inf", "-inf", "nan", "true", "false", "fraction", "neg-fraction"],
     )
     def test_rejects_invalid_int_id(self, int_id) -> None:
         with pytest.raises(ValueError, match="Invalid lora int_id"):
             parse_lora_request({"name": "a", "path": "/tmp/a", "int_id": int_id})
+
+    @pytest.mark.parametrize("int_id", ["5", 5, 5.0], ids=["string", "int", "integral-float"])
+    def test_accepts_integer_int_id(self, int_id) -> None:
+        lora_request, _ = parse_lora_request({"name": "a", "path": "/tmp/a", "int_id": int_id})
+        assert lora_request.lora_int_id == 5
 
 
 class TestParseLoraRequests:
@@ -154,6 +159,8 @@ class TestParseLoraRequestsHttpWrapper:
             {"name": "a", "path": "/tmp/a", "int_id": {}},
             {"name": "a", "path": "/tmp/a", "scale": float("inf")},
             {"name": "a", "path": "/tmp/a", "int_id": float("inf")},
+            {"name": "a", "path": "/tmp/a", "int_id": True},
+            {"name": "a", "path": "/tmp/a", "int_id": 1.9},
         ],
     )
     def test_invalid_numeric_field_becomes_http_400(self, lora_body) -> None:
