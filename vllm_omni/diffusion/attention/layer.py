@@ -1392,7 +1392,19 @@ class Attention(nn.Module):
         splits = getattr(strategy, "ce_overlap_head_splits", None)
         world = sp_group.ulysses_world_size
         if splits is not None:
-            if query.device.type != "npu" or len(splits) != chunks or sum(splits) * world != query.shape[2]:
+            if query.device.type != "npu" or len(splits) != chunks:
+                return 0
+            expected = sum(splits)
+            if expected * world != query.shape[2]:
+                logger.warning_once(
+                    "Ulysses head splits %s require %d heads per rank, but this layer has %g "
+                    "(%d heads across %d ranks). Falling back to the standard exchange.",
+                    splits,
+                    expected,
+                    query.shape[2] / world,
+                    query.shape[2],
+                    world,
+                )
                 return 0
         elif query.shape[2] % (world * chunks):
             return 0

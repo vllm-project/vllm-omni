@@ -90,6 +90,25 @@ def test_npu_explicit_widths_must_cover_each_rank(splits, expected):
     assert _gate(attention, strategy, tensor, metadata) == expected
 
 
+def test_explicit_head_count_mismatch_warns_once(monkeypatch):
+    attention, strategy, tensor, metadata = _case(9440, heads=56, head_dim=128, world=4, chunks=3)
+    handle = Mock()
+    monkeypatch.setattr(layer.logger, "handle", handle)
+
+    for splits in (None, (2, 10, 2)):
+        strategy.ce_overlap_head_splits = splits
+        _gate(attention, strategy, tensor, metadata)
+    handle.assert_not_called()
+
+    strategy.ce_overlap_head_splits = (3, 8, 2)
+    for _ in range(2):
+        assert _gate(attention, strategy, tensor, metadata) == 0
+    handle.assert_called_once()
+    message = handle.call_args.args[0].getMessage()
+    assert "(3, 8, 2) require 13 heads per rank, but this layer has 14" in message
+    assert "standard exchange" in message
+
+
 def test_small_equal_groups_require_explicit_widths():
     attention, strategy, tensor, metadata = _case(4720, heads=56, head_dim=128, world=8, chunks=7)
     assert _gate(attention, strategy, tensor, metadata) == 0
