@@ -29,11 +29,19 @@ python speech_to_video.py \
   --output s2v_singing_480p.mp4
 ```
 
+### Other Speech-to-Video Pipelines
+
+`--model-class-name` selects another speech-to-video pipeline, and `--extra-args` passes its pipeline-specific sampling arguments as JSON (or `@path` to a JSON file). Defaults the pipeline declares in `vllm_omni/model_extras/` replace the Wan2.2 S2V defaults below. For SenseNova-Realita V1.0 RefA2V, see the [AMD recipe](../../../recipes/SenseNova/SenseNova-Realita-AMD.md).
+
 ## Key Arguments
+
+The defaults below are those of Wan2.2 S2V.
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `--model` | *(required)* | Path to Wan2.2 S2V model (local path or HuggingFace ID) |
+| `--model` | *(required)* | Model path or HuggingFace ID |
+| `--model-class-name` | `WanS2VPipeline` | Diffusion pipeline class |
+| `--extra-args` | *(none)* | Pipeline-specific sampling arguments as a JSON object, or `@path` to a JSON file |
 | `--image` | *(required)* | Path to reference image (face/portrait) |
 | `--audio` | *(required)* | Path to audio file (wav/mp3) |
 | `--prompt` | `"A person speaking naturally"` | Text prompt describing the scene |
@@ -44,7 +52,7 @@ python speech_to_video.py \
 | `--guidance-scale` | `4.5` | Classifier-free guidance scale |
 | `--flow-shift` | `3.0` | Scheduler flow shift |
 | `--seed` | `42` | Random seed for reproducibility |
-| `--fps` | `16` | Frames per second for the saved MP4 |
+| `--fps` | `16` | Frame rate of the saved MP4 when the pipeline does not report one |
 | `--init-first-frame` | `False` | Use reference image as the first frame |
 | `--output` | `s2v_output.mp4` | Output video file path |
 | `--vae-use-slicing` | `False` | Enable VAE slicing for memory optimization |

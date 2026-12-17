@@ -22,7 +22,7 @@ were not repeated on it.
 
 | Task | Entrypoint | Input | Output |
 | --- | --- | --- | --- |
-| RefA2V | `examples/offline_inference/sensenova_realita/refa2v.py` | `prompt` (global text); `multi_modal_data["image"]` (one PIL image or path); `multi_modal_data["audio"]` (driving speech file path); `extra_args["segments"]` as a list of `{end_frame, motion_text}` | 24 fps video at the requested `height`x`width` (32-aligned), `17n + 5` frames cut to the audio length; 32 kHz stereo audio track reconstructed from the driving speech |
+| RefA2V | `examples/offline_inference/speech_to_video/speech_to_video.py --model-class-name SenseNovaRealitaPipeline` | `prompt` (global text); `multi_modal_data["image"]` (one PIL image or path); `multi_modal_data["audio"]` (driving speech file path); `extra_args["segments"]` as a list of `{end_frame, motion_text}` | 24 fps video at the requested `height`x`width` (32-aligned), `17n + 5` frames cut to the audio length; 32 kHz stereo audio track reconstructed from the driving speech |
 
 Deployment profile: 1x MI325X, BF16, 4 denoising steps, one request, one output
 per prompt. The pipeline rejects TP, Ulysses, ring and CFG parallel degrees
@@ -54,22 +54,35 @@ greater than one and `num_outputs_per_prompt` other than one.
 ## Command
 
 Download the pinned checkpoint and the official repository for its sample
-manifest, then run the shared example from the vLLM-Omni repository root:
+manifest, read the `27_refa2v` item, then run the shared speech-to-video
+example from the vLLM-Omni repository root. Paths in the manifest are relative
+to its directory; `segments` and the manifest frame rate go to the pipeline
+through `--extra-args`.
 
 ```bash
 MODEL=$(hf download sensenova/SenseNova-Realita-V1.0 --revision c251b631 --quiet)
 git clone https://github.com/OpenSenseNova/SenseNova-Realita.git
 git -C SenseNova-Realita checkout a1441c2
 
-python examples/offline_inference/sensenova_realita/refa2v.py \
-    --model "$MODEL" \
-    --manifest SenseNova-Realita/examples/examples.json \
-    --sample 27_refa2v --output 27_refa2v.mp4
+S=SenseNova-Realita/examples
+ITEM=$(jq '.[] | select(.sample_id == "27_refa2v")' "$S/examples.json")
+jq '{segments, source_fps: (.fps // 24)}' <<<"$ITEM" > realita_extra.json
+
+python examples/offline_inference/speech_to_video/speech_to_video.py \
+    --model "$MODEL" --model-class-name SenseNovaRealitaPipeline \
+    --image "$S/$(jq -r '.reference_image | if type == "array" then .[0] else . end' <<<"$ITEM")" \
+    --audio "$S/$(jq -r .audio_path <<<"$ITEM")" \
+    --prompt "$(jq -r .global_text <<<"$ITEM")" \
+    --height "$(jq .height <<<"$ITEM")" --width "$(jq .width <<<"$ITEM")" \
+    --extra-args @realita_extra.json --output 27_refa2v.mp4
 ```
+
+The pipeline's defaults (4 steps, 24 fps) come from
+`vllm_omni/model_extras/sensenova_realita.py`.
 
 ## Verification
 
-The command prints `saved 27_refa2v.mp4: 2147 frames at 24 fps`. The MP4 is
+The command ends with `Video has 2147 frames at 24.0 fps (89.5s)`. The MP4 is
 768x1344, 89.458 s long, with a 32 kHz stereo track of 2863104 samples.
 
 ## Notes

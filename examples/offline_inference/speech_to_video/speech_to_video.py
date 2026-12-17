@@ -2,10 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """
-Speech-to-Video generation example using Wan2.2 S2V.
+Speech-to-Video generation example.
 
-Generates talking-head videos from a reference image and an audio clip
-using the Wan2.2 S2V pipeline with multi-clip autoregressive generation.
+Generates talking-head videos from a reference image and an audio clip.
+The default pipeline is Wan2.2 S2V; other speech-to-video pipelines are
+selected with --model-class-name, and their defaults come from
+vllm_omni/model_extras/.
 
 Usage:
     python speech_to_video.py \
@@ -25,7 +27,28 @@ import torch
 
 from vllm_omni.entrypoints.omni import Omni
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+from vllm_omni.model_extras import get_video_generation_defaults
 from vllm_omni.platforms import current_omni_platform
+
+WAN_S2V_DEFAULTS = {
+    "num_frames": 80,
+    "num_inference_steps": 40,
+    "guidance_scale": 4.5,
+    "flow_shift": 3.0,
+    "fps": 16,
+    "output": "s2v_output.mp4",
+}
+
+
+def parse_extra_args(value: str) -> dict[str, Any]:
+    text = Path(value[1:]).read_text(encoding="utf-8") if value.startswith("@") else value
+    try:
+        extra_args = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise argparse.ArgumentTypeError(f"--extra-args must be valid JSON: {e}") from e
+    if not isinstance(extra_args, dict):
+        raise argparse.ArgumentTypeError("--extra-args must be a JSON object")
+    return extra_args
 
 
 def parse_profiler_config(value: str) -> dict[str, Any]:
@@ -39,13 +62,22 @@ def parse_profiler_config(value: str) -> dict[str, Any]:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Generate a talking-head video from a reference image and audio (Wan2.2 S2V)."
-    )
+    parser = argparse.ArgumentParser(description="Generate a talking-head video from a reference image and audio.")
     parser.add_argument(
         "--model",
         required=True,
-        help="Path to Wan2.2 S2V model (local path or HuggingFace ID).",
+        help="Model path or HuggingFace ID.",
+    )
+    parser.add_argument(
+        "--model-class-name",
+        default="WanS2VPipeline",
+        help="Diffusion pipeline class (default: WanS2VPipeline).",
+    )
+    parser.add_argument(
+        "--extra-args",
+        type=parse_extra_args,
+        default=None,
+        help="Pipeline-specific sampling arguments as a JSON object, or @path to a JSON file.",
     )
     parser.add_argument("--image", required=True, help="Path to reference image.")
     parser.add_argument("--audio", required=True, help="Path to audio file (wav/mp3).")
@@ -63,8 +95,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--guidance-scale",
         type=float,
-        default=4.5,
-        help="CFG scale (default: 4.5).",
+        default=None,
+        help="CFG scale (Wan2.2 S2V default: 4.5).",
     )
     parser.add_argument(
         "--height",
@@ -81,20 +113,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--num-frames",
         type=int,
-        default=80,
-        help="Frames per clip (should be divisible by 4, default: 80).",
+        default=None,
+        help="Frames per clip (Wan2.2 S2V: divisible by 4, default 80).",
     )
     parser.add_argument(
         "--num-inference-steps",
         type=int,
-        default=40,
-        help="Number of denoising steps (default: 40).",
+        default=None,
+        help="Number of denoising steps (Wan2.2 S2V default: 40).",
     )
     parser.add_argument(
         "--flow-shift",
         type=float,
-        default=3.0,
-        help="Scheduler flow shift (default: 3.0).",
+        default=None,
+        help="Scheduler flow shift (Wan2.2 S2V default: 3.0).",
     )
     parser.add_argument(
         "--boundary-ratio",
@@ -105,14 +137,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output",
         type=str,
-        default="s2v_output.mp4",
-        help="Path to save the output video.",
+        default=None,
+        help="Path to save the output video (Wan2.2 S2V default: s2v_output.mp4).",
     )
     parser.add_argument(
         "--fps",
-        type=int,
-        default=16,
-        help="Frames per second for the output video (default: 16).",
+        type=float,
+        default=None,
+        help="Output frame rate when the pipeline does not report one (Wan2.2 S2V default: 16).",
     )
     parser.add_argument(
         "--init-first-frame",
@@ -235,7 +267,13 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help='Quantization JSON, e.g. \'{"method":"mxfp8"}\'.',
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    model_defaults = get_video_generation_defaults(args.model_class_name, args.extra_args, model=args.model)
+    defaults = model_defaults.cli_defaults() if model_defaults is not None else WAN_S2V_DEFAULTS
+    for name, value in defaults.items():
+        if getattr(args, name) is None:
+            setattr(args, name, value)
+    return args
 
 
 def main():
@@ -267,8 +305,7 @@ def main():
 
     omni_kwargs = dict(
         model=args.model,
-        model_class_name="WanS2VPipeline",
-        flow_shift=args.flow_shift,
+        model_class_name=args.model_class_name,
         vae_use_slicing=args.vae_use_slicing,
         vae_use_tiling=args.vae_use_tiling,
         enable_cpu_offload=args.enable_cpu_offload,
@@ -288,6 +325,8 @@ def main():
         enable_cache_dit_summary=args.enable_cache_dit_summary,
         profiler_config=args.profiler_config,
     )
+    if args.flow_shift is not None:
+        omni_kwargs["flow_shift"] = args.flow_shift
     if args.boundary_ratio is not None:
         omni_kwargs["boundary_ratio"] = args.boundary_ratio
     if args.quantization is not None:
@@ -319,6 +358,12 @@ def main():
         print("[Profiler] Starting profiling...")
         omni.start_profile()
 
+    sampling_kwargs: dict[str, Any] = {}
+    if args.guidance_scale is not None:
+        sampling_kwargs["guidance_scale"] = args.guidance_scale
+    if args.extra_args is not None:
+        sampling_kwargs["extra_args"] = args.extra_args
+
     generation_start = time.perf_counter()
 
     result = omni.generate(
@@ -336,9 +381,9 @@ def main():
             width=args.width,
             num_frames=args.num_frames,
             num_inference_steps=args.num_inference_steps,
-            guidance_scale=args.guidance_scale,
             seed=args.seed,
             generator=generator,
+            **sampling_kwargs,
         ),
     )
 
