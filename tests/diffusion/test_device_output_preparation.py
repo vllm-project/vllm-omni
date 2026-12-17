@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -458,3 +460,63 @@ def test_prepared_media_rejects_non_compact_request_storage() -> None:
 
     with pytest.raises(ValueError, match="request-local storage"):
         media.validate()
+
+
+class _FakeDeviceTensor:
+    def __init__(self, *, supports_record_stream: bool) -> None:
+        self.device = SimpleNamespace(type="fake_accelerator")
+        self.recorded_streams: list[object] = []
+        self._supports_record_stream = supports_record_stream
+
+    def record_stream(self, stream: object) -> None:
+        if not self._supports_record_stream:
+            raise RuntimeError("operator 'aten::record_stream' is not implemented")
+        self.recorded_streams.append(stream)
+
+
+def test_wait_device_ready_records_consumer_stream_after_device_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda device=None: "consumer-stream")
+    event = Mock()
+    tensor = _FakeDeviceTensor(supports_record_stream=True)
+    output = DiffusionOutput()
+    output._ready_event = event
+    output._ready_tensors = (tensor,)  # type: ignore[assignment]
+
+    output._wait_device_ready()
+
+    event.wait.assert_called_once_with()
+    assert tensor.recorded_streams == ["consumer-stream"]
+    assert output._ready_event is None
+    assert output._ready_tensors == ()
+
+
+def test_wait_device_ready_skips_record_stream_without_device_event() -> None:
+    tensor = _FakeDeviceTensor(supports_record_stream=False)
+    output = DiffusionOutput()
+    output._ready_tensors = (tensor,)  # type: ignore[assignment]
+
+    output._wait_device_ready()
+
+    assert tensor.recorded_streams == []
+    assert output._ready_event is None
+    assert output._ready_tensors == ()
+
+
+def test_record_device_ready_synchronizes_without_device_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The record_stream skip in _wait_device_ready relies on this producer-side sync.
+    import vllm_omni.platforms as omni_platforms
+
+    platform = Mock()
+    platform.record_device_event.return_value = None
+    monkeypatch.setattr(omni_platforms, "current_omni_platform", platform, raising=False)
+    tensor = Mock(spec=torch.Tensor)
+    tensor.device.type = "fake_accelerator"
+    output = DiffusionOutput()
+    output.output = tensor
+
+    output._record_device_ready()
+
+    assert output._ready_tensors == (tensor,)
+    assert output._ready_event is None
+    platform.record_device_event.assert_called_once_with()
+    platform.synchronize.assert_called_once_with()
