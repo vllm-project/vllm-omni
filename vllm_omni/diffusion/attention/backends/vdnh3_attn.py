@@ -177,7 +177,7 @@ class VDNAttentionBackend(FlashAttentionBackend):
 
     supports_paged_kv: bool = False
     supports_piecewise_spans: bool = False
-    supported_platforms = ("cuda", "xpu")
+    supported_platforms = ("cuda", "xpu", "npu")
 
     @classmethod
     def supports_multi_doc_packed_varlen(cls, kv_cache_dtype: str | None = None) -> bool:
@@ -315,3 +315,23 @@ class VDNAttentionImpl(FlashAttentionImpl):
         if window is None:
             return self._dense_xpu(query, key, value, attn_metadata)
         return self._forward_window(query, key, value, window, self._dense_window_xpu)
+
+    def forward_npu(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AttentionMetadata | None = None,
+    ) -> torch.Tensor:
+        window = attn_metadata.extra.get("vdn_window") if attn_metadata is not None else None
+        if window is None:
+            return super().forward_npu(query, key, value, attn_metadata)
+        from vllm_omni.diffusion.models.minimax_h3.npu.vdn_npu import bsnd_attention_npu
+
+        return self._forward_window(
+            query,
+            key,
+            value,
+            window,
+            functools.partial(bsnd_attention_npu, softmax_scale=self.softmax_scale),
+        )

@@ -239,6 +239,7 @@ class Qwen3TTSAdapter(ARTTSAdapter):
     supports_incremental_input = True
     # Length limits return the generated audio with a truncation signal.
     reports_length_truncation = True
+    sequential_full_payload = True
     stage_keys = frozenset({"qwen3_tts"})
     name = "qwen3_tts"
     text_commitment = TextCommitmentCapabilities(

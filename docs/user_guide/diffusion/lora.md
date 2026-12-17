@@ -9,6 +9,45 @@ LoRA adapters are lightweight, model-specific fine-tuning weights that can be ap
 - **PEFT backend** (`--lora-backend peft`, default): Loads a PEFT-format adapter folder via `DiffusionLoRAManager`. Adapters are cached (LRU) and activated per request via `LoRARequest`. It uses a unified LoRA handling mechanisms similar to vLLM with LRU cache management.
 - **Distill backend** (`--lora-backend distill`): Calls `pipeline.load_lora_weights` once at initialization to fuse one or more concrete checkpoint files directly into the base weights. Typically used for distilled few-step LoRAs (e.g. Lightning, LightX2V).
 
+### MoE expert adapters
+
+MoE diffusion stages keep expert LoRA **off by default** so vLLM can select native
+MoE kernels for base-model serving. Expert LoRA is enabled when either:
+
+- a startup `--lora-path` / `lora_path` is set, or
+- `--enable-moe-lora` is set before model load, or `enable_moe_lora: true` is
+  set under the diffusion stage in the deploy YAML's `stages` list.
+
+Use `--enable-moe-lora` when the server starts without an adapter but must
+accept request-time expert `LoRARequest`s later. Use `--no-enable-moe-lora`
+to turn a stage YAML opt-in back off. Dense-only adapters need neither flag. On XPU,
+`--enable-moe-lora` alone does not install `LoRAConfig`: a startup
+`--lora-path` is still required, and without it the experts stay on the native
+XPU backend instead of moving to EMULATION.
+
+**Why a separate flag?** On AR/LLM stages, vLLM's `--enable-lora` enables
+runtime LoRA for the whole stage. On diffusion stages, the PEFT backend
+wraps dense layers when an adapter is loaded, so existing dense-only requests
+work without a startup flag. Routed experts need LoRA support before model
+loading because it affects kernel selection and token buffer allocation.
+Reusing `--enable-lora` would either disable dense adapters by default or
+give the same flag a different meaning on diffusion stages. The
+`--enable-moe-lora` flag controls only routed experts.
+
+!!! note "Migration"
+    Before this change, a MoE stage on the PEFT backend installed `lora_config`
+    by default, so request-time expert adapters worked with no flag. That
+    default covered non-quantized MoE, including BF16, and quantized MoE other
+    than native online MXFP4 or native ModelOpt NVFP4. Those FP4 paths also
+    installed `lora_config` when `moe_backend` was `marlin` on non-XPU devices.
+    XPU already left expert LoRA off unless a startup adapter was set, and it
+    still does: `--enable-moe-lora` alone does not opt XPU in. After
+    this change, request-time expert adapters on other platforms need
+    `--enable-moe-lora` or a startup `--lora-path` / `lora_path`. Sending one
+    without either raises
+    `MOE_LORA_UNAVAILABLE_ERROR`. `moe_backend`, including `marlin`, does not
+    enable expert LoRA.
+
 ### Global merged policy
 
 `--lora-application merged` with `--lora-backend peft` merges a single startup
@@ -20,6 +59,80 @@ not supported by this generic path.
 
 For adapter-only RL updates and memory/validation requirements, see
 [engine-side LoRA merge](../weight_transfer.md#engine-side-lora-merge).
+
+### Fixed startup fusion before quantization (MiniMax-H3)
+
+Set `--lora-backend peft --lora-application startup-merge` with one `--lora-path`
+and a finite `--lora-scale`. Use a native H3 pipeline, an original floating
+checkpoint and one partition (`--task-type fl2va` or `ref2va`). With separately
+launched split stages, configure the adapter on the DiT process or its deploy
+stage. Frontend-only `--stage-id none` rejects the top-level flags.
+
+Startup normalizes the base QKV and MLP layout, applies
+`lora_scale * target_scaling * (B @ A)` in FP32, and casts once to the target
+weight dtype before TP or online quantization. PEFT scaling follows the loaded
+adapter, including `alpha/r` and rsLoRA's `alpha/sqrt(r)`. Ascend performs the
+FP32 update in 4,096-row tiles on the layer's load device and then calls the
+existing loader on that device. Other backends perform CPU fusion.
+
+For a single-stage FL2VA deployment with online DiT MXFP8, set `MODEL` to the
+original H3 checkpoint and `LORA` to the FlashGen adapter file:
+
+```bash
+vllm-omni serve "$MODEL" --omni --task-type fl2va \
+  --lora-backend peft \
+  --lora-application startup-merge \
+  --lora-path "$LORA" \
+  --lora-scale 1.0 \
+  --diffusion-quantization-config '{"transformer":{"method":"mxfp8"}}'
+```
+
+To launch the encoder, DiT, and VAE decoder together from a checkout, use
+`minimax_h3_disaggregated_decode.yaml`. Set the partition on each stage and
+scope MXFP8 to the DiT on stage 1. The topology routes the fixed LoRA flags
+to stage 1. This example uses a four-step FlashGen adapter.
+
+```bash
+vllm-omni serve "$MODEL" --omni \
+  --deploy-config vllm_omni/deploy/minimax_h3_disaggregated_decode.yaml \
+  --lora-backend peft \
+  --lora-application startup-merge \
+  --lora-path "$LORA" \
+  --lora-scale 1.0 \
+  --default-sampling-params '{"1":{"num_inference_steps":4}}' \
+  --stage-overrides '{
+    "0":{"task_type":"fl2va"},
+    "1":{"task_type":"fl2va","quantization_config":{"transformer":{"method":"mxfp8"}}},
+    "2":{"task_type":"fl2va"}
+  }'
+```
+
+Requests omit `lora`. Change the fixed adapter or scale by restarting. Native
+FlashGen, LightX2V Turbo, and Pika Flex Turbo keep their task, schedule and
+sampling constraints. Startup rejects a nonzero Turbo adapter whose required
+step count conflicts with the checkpoint's pinned `base_schedule`. The standard
+split deployment YAMLs keep their 50-step DiT default. If the adapter requires a
+different count, set it for stage 1 as shown above or in each request.
+
+Pass the published Pika Flex Turbo filename or a directory containing just that file;
+its name selects the partition, step count and flow shifts. PEFT directories use
+`adapter_config.json` and A/B factors with native or Diffusers H3 target names. PEFT bias, `modules_to_save`, PiSSA, aLoRA, prequantized
+and already fused checkpoints, HSDP, sleep mode, shared backbones, weight transfer,
+and Host Weight Runtime are unsupported. Request-mode DLO uses the ordinary
+loader. Module and layer offload can select the text encoder alone. Startup
+fusion skips original-weight AdaLN sidecars.
+
+In a historical four-step FlashGen benchmark on eight Ascend 950PR NPUs
+with online DiT MXFP8, runtime LoRA (`d896cbae`) and startup fusion
+(`11538506`) generated 15-second, 1344x768 videos in 18.020 s and 16.326 s,
+respectively (median of three requests after two warmups). Rank 0's peak
+reserved memory was 59,304 MiB and 57,986 MiB, respectively.
+
+Under MXFP8, startup fusion changed the paired output for the same prompts
+and seeds. Historical video SSIM was approximately 0.59–0.67 and mono audio
+cosine similarity was approximately 0.23–0.49. The
+[benchmark records](https://github.com/vllm-project/vllm-omni/pull/11494#historical-benchmark)
+include the revisions, request IDs, seeds, and timings.
 
 ## LoRA Adapter Format
 
@@ -385,16 +498,18 @@ MiniMax-H3 supports the following few-step mechanisms:
   derives the total step count from the request before the adapter schedule is
   known.
 
-FlashGen native adapters require `--lora-application runtime` (the default).
+FlashGen native adapters support `--lora-application runtime` (the default)
+and `startup-merge`.
 The loader rejects `merged` application before reading adapter tensors,
 because a globally merged policy does not select the adapter-declared schedule
 or validate its request contract. Native adapters cannot be stacked with other
 active adapters, including cold-loaded sources that are used transiently
 for composition without entering the adapter cache.
 
-Native v2 FL2VA/Ref2VA exports require request `scale=1.0`, `flow_shift=12`
-and `audio_flow_shift=3`. A zero scale disables the adapter and its sampling
-constraints. See the [MiniMax-H3 recipe](gh-file:recipes/MiniMaxAI/MiniMax-H3.md#flashgen-native-lora)
+Native v2 FL2VA/Ref2VA exports require scale 1.0, `flow_shift=12`
+and `audio_flow_shift=3`. Set the scale in the request for runtime adapters
+or through `--lora-scale` for startup fusion. A zero scale disables the adapter
+and its sampling constraints. See the [MiniMax-H3 recipe](gh-file:recipes/MiniMaxAI/MiniMax-H3.md#flashgen-native-lora)
 for base partitions and the validated conditioning scope.
 
 Native artifacts also declare `qkv_layout=grouped`. The H3 loader reorders fused
