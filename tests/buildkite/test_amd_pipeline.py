@@ -4816,6 +4816,24 @@ def test_minicpmo_accuracy_nightly_jobs_block_on_one_gpu() -> None:
             assert label not in pipeline_path.read_text(encoding="utf-8")
 
 
+def test_minicpmo_perf_collection_matches_enabled_rocm_cases() -> None:
+    step = _find_step("Omni · Perf · MiniCPM-o 4.5 Seed-TTS and Daily-Omni · 2-GPU", AMD_NIGHTLY_PIPELINE)
+    args = split(step["commands"][-1])
+    assert args[args.index("-m") + 1] == "full_model and omni and rocm and MI325 and cards_2"
+    config = Path(args[args.index("--test-config-file") + 1])
+    cases = []
+    for entry in json.loads(config.read_text(encoding="utf-8")):
+        marks = entry["mark"]
+        hardware = next(m["hardware_marks"] for m in marks if isinstance(m, dict) and "hardware_marks" in m)
+        if hardware["res"].get("rocm") != "MI325" or hardware["num_cards"] != 2:
+            continue
+        assert "full_model" in marks and "omni" in marks
+        cases.extend(p.get("name") or p["dataset_name"] for p in entry["benchmark_params"] if p.get("enabled", True))
+
+    assert sorted(cases) == ["daily-omni", "turn-seed-tts-c1", "turn-seed-tts-c16-c32", "turn-seed-tts-c64"]
+    assert args[2:4] == ["2", str(len(cases))]
+
+
 def test_minicpmo_daily_omni_uses_deterministic_half_sample() -> None:
     path = Path("tests/e2e/accuracy/minicpmo_4_5/test_minicpmo_4_5.py")
     tree = ast.parse(path.read_text(encoding="utf-8"))

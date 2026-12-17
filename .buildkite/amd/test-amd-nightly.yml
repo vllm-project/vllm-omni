@@ -2856,7 +2856,7 @@ steps:
           - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-minicpmo-45-2gpu/benchmark-results"
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-            2 7 225m rocm-perf-minicpmo-45-2gpu
+            2 4 225m rocm-perf-minicpmo-45-2gpu
             tests/dfx/perf/scripts/run_benchmark.py
             --test-config-file tests/dfx/perf/tests/test_minicpmo_4_5.json --assert-baseline
             -m 'full_model and omni and rocm and MI325 and cards_2'
