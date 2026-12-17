@@ -408,24 +408,24 @@ class CrossDieSdmaIpcGroup:
         if n_bufs == 0:
             local_ok = 0.0
             err_msg = "empty local_buffers"
-        elif not self._runtime.is_available():
-            local_ok = 0.0
-            err_msg = "libascendcl.so IPC symbols unavailable"
         else:
-            for idx, buf in enumerate(local_buffers):
-                try:
-                    export_bytes = validate_2m_ipc_buffer(buf)
-                except ValueError as exc:
+            try:
+                if not self._runtime.is_available():
                     local_ok = 0.0
-                    err_msg = f"buffer {idx}: {exc}"
-                    break
-                rc, key = self._runtime.ipc_export_key(int(buf.data_ptr()), export_bytes)
-                if rc != 0 or not key:
-                    local_ok = 0.0
-                    err_msg = f"ipc_export_key failed rc={rc} at idx={idx}"
-                    break
-                local_keys.append(key)
-                local_nbytes.append(int(buf.numel()) * int(buf.element_size()))
+                    err_msg = "libascendcl.so IPC symbols unavailable"
+                else:
+                    for idx, buf in enumerate(local_buffers):
+                        export_bytes = validate_2m_ipc_buffer(buf)
+                        rc, key = self._runtime.ipc_export_key(int(buf.data_ptr()), export_bytes)
+                        if rc != 0 or not key:
+                            local_ok = 0.0
+                            err_msg = f"ipc_export_key failed rc={rc} at idx={idx}"
+                            break
+                        local_keys.append(key)
+                        local_nbytes.append(int(buf.numel()) * int(buf.element_size()))
+            except Exception as exc:
+                local_ok = 0.0
+                err_msg = f"ipc export failed ({type(exc).__name__}: {exc})"
 
         gathered: list[Any] = [None, None]
         payload = (True, dev_id, local_keys, local_nbytes) if local_ok > 0.5 else (False, dev_id, [], [])
@@ -447,28 +447,37 @@ class CrossDieSdmaIpcGroup:
             and len(peer_entry[2]) == n_bufs
             and len(peer_entry[3]) == n_bufs
         ):
-            peer_dev_id, peer_keys, raw_peer_nbytes = int(peer_entry[1]), peer_entry[2], peer_entry[3]
-            with suppress(Exception):
-                self._runtime.enable_peer_access(peer_dev_id, 0)
-            for idx, pkey in enumerate(peer_keys):
-                rc, pptr = self._runtime.ipc_import_by_key(pkey)
-                if rc != 0 or pptr == 0:
-                    local_ok = 0.0
-                    err_msg = f"ipc_import_by_key failed rc={rc} at idx={idx}"
-                    break
-                imported_keys.append(pkey)
-                peer_ptrs.append(pptr)
-                resolved_peer_nbytes.append(int(raw_peer_nbytes[idx]))
+            try:
+                peer_dev_id, peer_keys, raw_peer_nbytes = int(peer_entry[1]), peer_entry[2], peer_entry[3]
+                with suppress(Exception):
+                    self._runtime.enable_peer_access(peer_dev_id, 0)
+                for idx, pkey in enumerate(peer_keys):
+                    rc, pptr = self._runtime.ipc_import_by_key(pkey)
+                    if rc != 0 or pptr == 0:
+                        local_ok = 0.0
+                        err_msg = f"ipc_import_by_key failed rc={rc} at idx={idx}"
+                        break
+                    imported_keys.append(pkey)
+                    peer_ptrs.append(pptr)
+                    resolved_peer_nbytes.append(int(raw_peer_nbytes[idx]))
+            except Exception as exc:
+                local_ok = 0.0
+                err_msg = f"ipc import failed ({type(exc).__name__}: {exc})"
         elif local_ok > 0.5:
             local_ok = 0.0
             err_msg = "peer IPC export failed or buffer count mismatch"
 
-        global_ok = self._allreduce_min_fn(local_ok, dev, self._process_group)
+        try:
+            global_ok = self._allreduce_min_fn(local_ok, dev, self._process_group)
+        except Exception:
+            _finalize_ipc_keys(self._runtime, imported_keys, local_keys)
+            raise
         if global_ok < 0.5:
             _finalize_ipc_keys(self._runtime, imported_keys, local_keys)
-            if rank == 0:
+            if rank == 0 or (local_ok < 0.5 and err_msg):
                 logger.warning(
-                    "Ascend SDMA IPC setup rolled back (%s); callers should fall back to collectives.",
+                    "Ascend SDMA IPC setup rolled back on rank %d (%s); callers should fall back to collectives.",
+                    rank,
                     err_msg or "peer rank failed",
                 )
             return False
