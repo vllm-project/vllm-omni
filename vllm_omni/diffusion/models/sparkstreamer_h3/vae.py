@@ -146,7 +146,7 @@ def replica_devices(
     free_by_index = _free_bytes_by_index()
     chosen = []
     for index in range(min(world, current_omni_platform.get_device_count())):
-        device = torch.device("cuda", index)
+        device = torch.device(current_omni_platform.device_type, index)
         if device == media:
             continue
         free = free_by_index.get(index)

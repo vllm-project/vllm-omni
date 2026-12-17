@@ -8,6 +8,8 @@ from __future__ import annotations
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_omni.platforms import current_omni_platform
+
 _ALLOCATOR_SET = False
 
 
@@ -70,7 +72,7 @@ def _ensure_allocator() -> None:
         triton.set_allocator(
             lambda size, alignment, stream: torch.empty(
                 size,
-                device=torch.device("cuda", torch.accelerator.current_device_index()),
+                device=torch.device(current_omni_platform.device_type, torch.accelerator.current_device_index()),
                 dtype=torch.int8,
             )
         )
