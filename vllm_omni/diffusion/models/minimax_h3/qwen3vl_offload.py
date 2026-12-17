@@ -34,7 +34,7 @@ class Qwen3VLBlockOffloader(FileBackedBlockOffloader):
         parameters = dict(encoder.named_parameters())
         mapped_sources: dict[str, dict[str | int | None, dict]] = {name: {} for name in parameters}
         for source_name, source in sources.items():
-            mapped = encoder._map_weight_name(source_name)
+            mapped = encoder.map_weight_name(source_name)
             if mapped is None:
                 continue
             name, shard_id = mapped

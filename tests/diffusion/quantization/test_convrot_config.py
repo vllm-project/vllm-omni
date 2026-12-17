@@ -14,6 +14,8 @@ from vllm_omni.quantization import build_quant_config
 from vllm_omni.quantization.convrot_config import (
     ConvRotInt4OnlineLinearMethod,
     ConvRotInt8OnlineLinearMethod,
+    SerializedConvRotInt8Config,
+    SerializedConvRotInt8LinearMethod,
     pack_int4,
     quantize_int4,
     regular_hadamard,
@@ -190,3 +192,18 @@ class TestCudaConvRot:
         config = build_quant_config({"method": "convrot_int4", "int8_layers": ["attn.to_out"]})
         layer, error = self._quantized_error(ConvRotInt8OnlineLinearMethod(config), weight, x, bias)
         assert layer.weight.dtype == torch.int8 and error < 0.02
+
+    @pytest.mark.parametrize("group", [64, 256])
+    def test_serialized_int8_chunked_forward_matches_dequantized_reference(self, group: int) -> None:
+        torch.manual_seed(7)
+        layer = self._layer(torch.randint(-127, 128, (128, 256), device="cuda", dtype=torch.int8))
+        layer.weight_scale = torch.rand(128, 1, device="cuda") / 1024
+        method = SerializedConvRotInt8LinearMethod(SerializedConvRotInt8Config({"proj": group}), group)
+        method.process_weights_after_loading(layer)
+        x = torch.randn(3, 701, 256, device="cuda", dtype=torch.bfloat16)
+        bias = torch.randn(128, device="cuda", dtype=x.dtype)
+        rotated = rotate(x.float(), regular_hadamard(group).to(x.device))
+        reference = torch.nn.functional.linear(rotated, layer.weight.float() * layer.weight_scale, bias.float())
+        result = method.apply(layer, x, bias)
+        assert result.dtype == x.dtype and result.shape == reference.shape
+        assert self._error(result, reference) < 0.02

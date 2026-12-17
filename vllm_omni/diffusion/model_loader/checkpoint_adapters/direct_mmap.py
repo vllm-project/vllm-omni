@@ -98,6 +98,9 @@ class _MiniMaxH3DirectMmapAdapter:
         transform = None
         suffix = ".qkv_proj.weight"
         if runtime_name.endswith(suffix):
+            if runtime_name.startswith("transformer.") and self.pipeline.transformer.has_contiguous_qkv:
+                return DirectMmapTensorPolicy(allow_custom_loader=True)
+
             from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import (
                 MiniMaxH3Attention,
                 _reorder_grouped_qkv_to_qkv,
