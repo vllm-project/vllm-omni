@@ -3,8 +3,6 @@
 
 """Exercise native policy forwarding with a deterministic production sampler."""
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 
@@ -28,9 +26,7 @@ def run_policy(
     return_video=None,
     seed=0,
     constant=False,
-    stream=None,
     raw_action_dim=10,
-    profiling=False,
     outputs=1,
     image_batch=1,
     latents=None,
@@ -39,7 +35,6 @@ def run_policy(
     pipeline = _make_cosmos3_pipeline()
     pipeline.transformer = pipeline.transformer.__class__(latent_channel_size=2, action_gen=True, action_dim=64)
     ForwardRouting()._install_forward_stubs(pipeline)
-    pipeline.enable_diffusion_pipeline_profiler = profiling
     sampler = Harness()
     pipeline.diffuse = lambda **kwargs: Cosmos3OmniDiffusersPipeline.diffuse(sampler, **kwargs)
     decoded = []
@@ -58,8 +53,6 @@ def run_policy(
     }
     if raw_action_dim is not None:
         extras["raw_action_dim"] = raw_action_dim
-    if stream is not None:
-        extras["action_stream"] = stream
     if return_video is not None:
         extras["return_video"] = return_video
     params = make_sampling_params(
@@ -106,7 +99,7 @@ def test_native_policy_always_returns_full_chunk(return_video):
     full, full_decoded, _ = run_policy()
     payload = result.output["payload"]
     torch.testing.assert_close(payload["actions"], full.output["payload"]["actions"], rtol=0, atol=0)
-    assert len(calls) == result.output["metadata"]["actions"]["denoise_steps"] == 10
+    assert len(calls) == 10
     assert payload["actions"].shape == (1, 16, 10)
     if return_video is False:
         assert not decoded and "video" not in payload
@@ -128,102 +121,12 @@ def test_native_profiles_accept_public_signed_seed_range(seed, constant):
     assert torch.isfinite(result.output["payload"]["actions"]).all()
 
 
-@pytest.mark.parametrize("return_video", [None, True, False])
-def test_streamed_full_chunk_matches_final_with_optional_video(monkeypatch, return_video):
-    from requests import Session
-
-    events = []
-
-    def post(self, url, *, json, timeout, allow_redirects):
-        assert allow_redirects is False
-        events.append(json)
-        return SimpleNamespace(status_code=200, raise_for_status=lambda: None)
-
-    monkeypatch.setattr(Session, "post", post)
-    result, decoded, calls = run_policy(return_video=return_video, stream={"version": 1, "token": "a" * 32})
-    indices = [index for event in events for index in event["action_indices"]]
-    assert indices == list(range(16))
-    actions = [action for event in events for action in event["actions"]]
-    torch.testing.assert_close(torch.tensor(actions), result.output["payload"]["actions"][0], rtol=0, atol=0)
-    assert len(calls) == 10
-    assert events[0]["step"] == 1 and events[-1]["step"] == 10
-    assert bool(decoded) == (return_video is not False)
-
-
 def test_native_policy_defaults_action_dimension():
     implicit, _, _ = run_policy(raw_action_dim=None)
     explicit, _, _ = run_policy(raw_action_dim=10)
     torch.testing.assert_close(
         implicit.output["payload"]["actions"], explicit.output["payload"]["actions"], rtol=0, atol=0
     )
-
-
-@pytest.mark.parametrize("profiling", [False, True])
-def test_disabled_sampler_timing_never_synchronizes(monkeypatch, profiling):
-    from vllm_omni.diffusion.models.cosmos3 import pipeline_cosmos3
-
-    monkeypatch.delenv("COSMOS3_EXECUTION_TIMING", raising=False)
-    monkeypatch.setattr(pipeline_cosmos3, "sampler_timestamp", lambda device: pytest.fail("timing is disabled"))
-    result, _, calls = run_policy(profiling=profiling)
-    assert len(calls) == 10
-    assert result.output["metadata"]["actions"]["policy_timing"] is None
-
-
-def test_enabled_sampler_timing_measures_both_boundaries(monkeypatch):
-    from vllm_omni.diffusion.models.cosmos3 import pipeline_cosmos3
-
-    timestamps = iter([1.0, 1.25])
-    calls = []
-
-    def stamp(device):
-        calls.append(device)
-        return next(timestamps)
-
-    monkeypatch.setenv("COSMOS3_EXECUTION_TIMING", "1")
-    monkeypatch.setattr(pipeline_cosmos3, "sampler_timestamp", stamp)
-    result, _, _ = run_policy()
-    assert calls == ["cpu", "cpu"]
-    timing = result.output["metadata"]["actions"]["policy_timing"]
-    assert timing["infer_ms"] == 250
-    assert "callback_drain_ms" not in timing
-    with pytest.raises(ValueError, match="profiling"):
-        run_policy(profiling=True)
-
-
-@pytest.mark.parametrize("drain_ms", [0, 125])
-def test_streaming_sampler_excludes_callback_drain(monkeypatch, drain_ms):
-    from requests import Session
-
-    from vllm_omni.diffusion.models.cosmos3 import pipeline_cosmos3
-    from vllm_omni.diffusion.models.cosmos3.action_ready_stream import ActionReadyPublisher
-
-    clock = 1.0
-    verify = ActionReadyPublisher.verify_complete
-
-    def stamp(device):
-        nonlocal clock
-        clock += 0.25
-        return clock
-
-    def delayed_verify(publisher):
-        nonlocal clock
-        clock += drain_ms / 1000
-        verify(publisher)
-
-    monkeypatch.setenv("COSMOS3_EXECUTION_TIMING", "1")
-    monkeypatch.setattr(pipeline_cosmos3, "sampler_timestamp", stamp)
-    monkeypatch.setattr(
-        pipeline_cosmos3, "time", SimpleNamespace(time=pipeline_cosmos3.time.time, monotonic=lambda: clock)
-    )
-    monkeypatch.setattr(ActionReadyPublisher, "verify_complete", delayed_verify)
-    monkeypatch.setattr(
-        Session, "post", lambda *a, **kw: SimpleNamespace(status_code=200, raise_for_status=lambda: None)
-    )
-    result, _, calls = run_policy(stream={"version": 1, "token": "a" * 32})
-    assert len(calls) == 10
-    timing = result.output["metadata"]["actions"]["policy_timing"]
-    assert timing["infer_ms"] == 250
-    assert timing["callback_drain_ms"] == drain_ms
 
 
 @pytest.mark.parametrize("constant", [False, True])

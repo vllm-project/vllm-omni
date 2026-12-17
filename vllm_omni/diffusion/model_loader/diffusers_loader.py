@@ -4,6 +4,7 @@ import contextlib
 import dataclasses
 import fnmatch
 import glob
+import inspect
 import json
 import os
 import re
@@ -255,6 +256,10 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         weight_name_patterns: tuple[str, ...] | None = None
         """Optional tensor-name globs applied before safetensor materialization."""
 
+        _prepared_weights: tuple[str, list[str], bool] | None = dataclasses.field(
+            default=None, init=False, repr=False, compare=False
+        )
+
     counter_before_loading_weights: float = 0.0
     counter_after_loading_weights: float = 0.0
 
@@ -421,6 +426,18 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
         return str(hf_folder), hf_weights_files, use_safetensors
 
+    def prepare_source(self, source: "ComponentSource") -> tuple[str, list[str], bool]:
+        """Resolve a component once when construction needs to inspect its checkpoint."""
+        if source._prepared_weights is None:
+            source._prepared_weights = self._prepare_weights(
+                source.model_or_path,
+                source.subfolder,
+                source.revision,
+                source.fall_back_to_pt,
+                source.allow_patterns_overrides,
+            )
+        return source._prepared_weights
+
     @staticmethod
     def _notify_weight_source_resolved(
         model: nn.Module | None, prefix: str, weights_dir: str, weight_files: Sequence[str] | None
@@ -435,13 +452,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         model: nn.Module | None = None,
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
-        hf_folder, hf_weights_files, use_safetensors = self._prepare_weights(
-            source.model_or_path,
-            source.subfolder,
-            source.revision,
-            source.fall_back_to_pt,
-            source.allow_patterns_overrides,
-        )
+        hf_folder, hf_weights_files, use_safetensors = self.prepare_source(source)
+        source._prepared_weights = None
         self._notify_weight_source_resolved(model, source.prefix, hf_folder, hf_weights_files)
         use_multithread = (
             use_safetensors
@@ -496,6 +508,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         if model is not None:
             checkpoint_adapter = self._get_checkpoint_adapter(model, source, use_safetensors)
             if checkpoint_adapter is not None:
+                if getattr(self.od_config, "lora_application", "runtime") == "startup-merge":
+                    raise ValueError("startup-merge requires original floating checkpoints without quantized adapters")
                 return checkpoint_adapter.adapt(prefixed_weights_iterator)
         return prefixed_weights_iterator
 
@@ -853,6 +867,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     model = self._init_from_load_format(load_format, target_device, custom_pipeline_name, is_hsdp=False)
 
                 resolved_offload = resolve_offload(self.od_config)
+                startup_merge = getattr(self.od_config, "lora_application", "runtime") == "startup-merge"
                 distributed_offload = resolved_offload.strategy in (
                     OffloadStrategy.DISTRIBUTED_LAYER_WISE,
                     OffloadStrategy.SUBMODULE,
@@ -945,6 +960,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     and not hwr_active
                     and not self._force_canonical_load
                     and not (plan and plan.independently_managed_submodules)
+                    and not startup_merge
                 ):
                     lora_backend = self.od_config.lora_backend
                     has_distilled_lora = lora_backend in (LoRABackend.DISTILL, "distill") and bool(
@@ -1020,6 +1036,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                             "DLO direct checkpoint mmap unavailable; using ordinary loader: %s",
                             plan_result.fallback_reason,
                         )
+                    if dit_distributed_offload and startup_merge:
+                        logger.info("DLO startup LoRA uses the ordinary loader to fuse weights before offload")
                     logger.debug("Loading weights on %s ...", load_device)
                     if offload_after_quant:
                         marked = self._request_offload_after_quant(model)
@@ -1391,6 +1409,12 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         weight_name_filter: Callable[[str], bool] | None = None,
         disallow_weights: Iterable[str] = (),
     ) -> None:
+        if getattr(self.od_config, "lora_application", "runtime") == "startup-merge":
+            prepare = getattr(model, "prepare_startup_lora", None)
+            model_class = type(model)
+            if model_class.__dict__.get("supports_startup_lora_fusion") is not True or not callable(prepare):
+                raise ValueError(f"startup-merge is not supported by {model_class.__name__}")
+            prepare()
         weights_to_load = self._get_expected_parameter_names(model)
         weights = self.get_all_weights(model) if sources is None else self.get_all_weights(model, sources=sources)
         if weight_name_filter is not None:
@@ -1523,7 +1547,12 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             # tracked by CuMemAllocator.
             model_cls = _resolve_custom_pipeline_cls(custom_pipeline_name)
             with set_current_diffusion_config(self.od_config):
-                model = model_cls(od_config=self.od_config)
+                kwargs = (
+                    {"checkpoint_loader": self}
+                    if "checkpoint_loader" in inspect.signature(model_cls).parameters
+                    else {}
+                )
+                model = model_cls(od_config=self.od_config, **kwargs)
             # HSDP normally defers GPU placement to apply_hsdp_to_model to keep peak
             # load-time memory on CPU. Online quantization (e.g. fp8) runs CUDA-only
             # kernels inside load_weights via the layerwise loader, so when a quant
@@ -1538,7 +1567,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             with device_ctx:
                 if load_format == "default":
                     model_init_kwargs = {"backbone_meta": True} if backbone_meta else None
-                    model = initialize_model(self.od_config, model_init_kwargs=model_init_kwargs)
+                    model = initialize_model(self.od_config, model_init_kwargs=model_init_kwargs, loader=self)
                 elif load_format == "diffusers":
                     model = DiffusersAdapterPipeline(od_config=self.od_config, device=target_device)
                 else:
@@ -1571,10 +1600,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             raise ValueError("shared-backbone loading does not support quantization in v1")
         if self.parallel_config.use_hsdp:
             raise ValueError("shared-backbone loading does not support HSDP in v1")
-        if self.od_config.lora_application == "merged":
-            # Merged adapters copy adapted values into the base parameter in
-            # place, which would write into provider-backed IPC views.
-            raise ValueError("shared-backbone loading does not support merged LoRA adapters")
+        if self.od_config.lora_application in ("merged", "startup-merge"):
+            raise ValueError("shared-backbone loading does not support merged LoRA adapters or startup-merge")
         resolved_offload = resolve_offload(self.od_config)
         if resolved_offload.strategy is not OffloadStrategy.NONE and resolved_offload.offloads(DIT_COMPONENT):
             raise ValueError("shared-backbone loading does not support DiT offload; imported weights must remain bound")

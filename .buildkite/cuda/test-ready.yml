@@ -38,23 +38,6 @@ steps:
           - "pytest -sv tests/ -m 'core_model and cpu' -n 4 --dist loadgroup"
         mirror_hardwares: l4_1
 
-      - label: "Cosmos3 · core CPU contracts"
-        timeout_in_minutes: 15
-        source_file_dependencies:
-          - vllm_omni/diffusion/models/cosmos3/
-          - vllm_omni/diffusion/worker/diffusion_worker.py
-          - vllm_omni/platforms/
-          - tests/diffusion/models/cosmos3/
-          - tests/platforms/test_rocm_diffusion_worker_env.py
-        artifact_paths:
-          - artifacts/cosmos3-core/*
-        commands:
-          - mkdir -p artifacts/cosmos3-core
-          - git rev-parse HEAD > artifacts/cosmos3-core/head.txt
-          - python -m pip freeze > artifacts/cosmos3-core/packages.txt
-          - pytest -sv tests/diffusion/models/cosmos3/ tests/platforms/test_rocm_diffusion_worker_env.py -m 'core_model and cpu' --run-level core_model --junitxml=artifacts/cosmos3-core/junit.xml
-        mirror_hardwares: l4_1
-
       # AMD READY R2-01 is non-blocking, so fail the change that moves its
       # pinned collection here. Some parametrizations need a visible GPU.
       - label: "Simple · ROCm R2-01 Collection Count"
@@ -356,28 +339,6 @@ steps:
           - export BENCHMARK_DIR=tests/dfx/perf/results
           - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_minicpmo_4_5_ready.json -m 'core_model and cuda'
         mirror_hardwares: h100_1
-
-      - label: "TTS · Chatterbox Turbo and Original Test"
-        cancel_on_build_failing: true
-        source_file_dependencies: tts_chatterbox_function
-        timeout_in_minutes: 30
-        commands:
-          - |
-            timeout 25m bash -c "
-              pytest -s -v tests/e2e/online_serving/test_chatterbox.py -m 'core_model and cuda' --run-level 'core_model' &&
-              pytest -s -v tests/model_executor/models/chatterbox/test_chatterbox_gpu.py -m 'advanced_model and cuda' --run-level 'advanced_model'
-            "
-        mirror_hardwares: l4_1
-
-      - label: "TTS · CosyVoice3 DSpark Test"
-        cancel_on_build_failing: true
-        source_file_dependencies:
-          - tts_cosyvoice3_function
-          - omni_worker_runtime
-        timeout_in_minutes: 30
-        commands:
-          - timeout 25m pytest -s -v tests/e2e/online_serving/test_cosyvoice3_dspark.py -m 'advanced_model and cuda' --run-level advanced_model
-        mirror_hardwares: l4_1
 
       - label: "TTS · Qwen3-TTS CustomVoice Test"
         cancel_on_build_failing: true

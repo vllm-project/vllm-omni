@@ -987,14 +987,17 @@ def stub_real_pipeline_init(monkeypatch: pytest.MonkeyPatch):
     class _StubAutoTokenizer:
         @classmethod
         def from_pretrained(cls, *args, **kwargs):
-            return SimpleNamespace()
+            return SimpleNamespace(revision=kwargs.get("revision"))
 
     class _StubDiffusersVAE:
+        revision: str | None
         config = SimpleNamespace(scale_factor_temporal=4, scale_factor_spatial=8)
 
         @classmethod
         def from_pretrained(cls, *args, **kwargs):
-            return cls()
+            vae = cls()
+            vae.revision = kwargs.get("revision")
+            return vae
 
         def to(self, _device):
             return self
@@ -1077,6 +1080,19 @@ def test_pipeline_init_skips_tokenizer_when_sound_disabled(stub_real_pipeline_in
     assert pipeline.transformer.sound_gen is False
     assert not hasattr(pipeline.transformer, "audio_proj_in")
     assert not hasattr(pipeline.transformer, "audio_proj_out")
+
+
+def test_pipeline_init_uses_same_revision_for_components(stub_real_pipeline_init) -> None:
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3 import Cosmos3OmniDiffusersPipeline
+
+    od_config = _make_od_config(sound_gen=False)
+    od_config.revision = "video-checkpoint"
+    pipeline = Cosmos3OmniDiffusersPipeline(od_config=od_config)
+
+    assert stub_real_pipeline_init.load_config_calls[0]["kwargs"]["revision"] == od_config.revision
+    assert pipeline.tokenizer.revision == od_config.revision
+    assert pipeline.vae.revision == od_config.revision
+    assert pipeline.weights_sources[0].revision == od_config.revision
 
 
 def test_pipeline_init_uses_flow_unipc_with_cosmos3_defaults(stub_real_pipeline_init) -> None:
@@ -3401,7 +3417,6 @@ def tiny_real_cosmos3_transformer(monkeypatch: pytest.MonkeyPatch) -> nn.Module:
     from tests.diffusion.models.cosmos3.test_cosmos3_transformer import _tiny_cosmos3_config
     from vllm_omni.diffusion.attention import selector
     from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
-    from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
     from vllm_omni.diffusion.data import OmniDiffusionConfig, TransformerConfig
     from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3
     from vllm_omni.platforms import current_omni_platform
@@ -3416,7 +3431,6 @@ def tiny_real_cosmos3_transformer(monkeypatch: pytest.MonkeyPatch) -> nn.Module:
         "resolve_diffusion_attn_backend",
         lambda **kwargs: DiffusionAttentionBackendEnum.TORCH_SDPA.get_path(),
     )
-    monkeypatch.setattr(SDPAImpl, "forward", SDPAImpl.forward_oot)
     selector._cached_get_backend_cls.cache_clear()
     torch.manual_seed(0)
     model = transformer_cosmos3.Cosmos3VFMTransformer(
@@ -4464,8 +4478,7 @@ class TestForwardRouting:
         assert torch.equal(events[1][1], self._serial_t2i_draws(1)[0])
         assert output.output["image"].shape[0] == 1
 
-    @pytest.mark.parametrize("profiling", [False, True])
-    def test_forward_i2v_sound_and_action_routes(self, make_cosmos3_pipeline, profiling) -> None:
+    def test_forward_i2v_sound_and_action_routes(self, make_cosmos3_pipeline) -> None:
         pipeline = make_cosmos3_pipeline()
         captured = self._install_forward_stubs(pipeline)
         image_tensor = torch.zeros(1, 3, 16, 16)
@@ -4528,7 +4541,6 @@ class TestForwardRouting:
         assert captured["diffuse_calls"][-1]["sound_latents"] is sound_latents
         assert output.output["audio_sample_rate"] == 10
 
-        pipeline.enable_diffusion_pipeline_profiler = profiling
         pipeline.transformer = pipeline.transformer.__class__(latent_channel_size=2, action_gen=True, action_dim=4)
         output = pipeline.forward(
             make_request_batch(
@@ -6144,7 +6156,6 @@ def make_tiny_multiview_transformer(monkeypatch: pytest.MonkeyPatch):
     )
     from vllm_omni.diffusion.attention import selector
     from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
-    from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
     from vllm_omni.diffusion.data import OmniDiffusionConfig, TransformerConfig
     from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3
     from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3_multiview import Cosmos3MultiviewVFMTransformer
@@ -6160,7 +6171,6 @@ def make_tiny_multiview_transformer(monkeypatch: pytest.MonkeyPatch):
         "resolve_diffusion_attn_backend",
         lambda **kwargs: DiffusionAttentionBackendEnum.TORCH_SDPA.get_path(),
     )
-    monkeypatch.setattr(SDPAImpl, "forward", SDPAImpl.forward_oot)
     selector._cached_get_backend_cls.cache_clear()
     config = _tiny_cosmos3_config(
         num_hidden_layers=2,

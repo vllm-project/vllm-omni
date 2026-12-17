@@ -82,8 +82,6 @@ from vllm_omni.diffusion.media import (
     VideoValueRange,
 )
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
-from vllm_omni.diffusion.models.cosmos3.execution_timing import instrument_pipeline
-from vllm_omni.diffusion.models.cosmos3.moh_timing import MOH_TIMING_CONTRACT, sampler_timestamp
 from vllm_omni.diffusion.models.interface import (
     ReferenceVideoDecodeSpec,
     SupportImageInput,
@@ -122,6 +120,7 @@ from .action import (
     resolve_domain_id,
     vision_condition_indexes,
 )
+from .qkv_fusion import parse_qkv_fusion_policy, prepare_qkv_scales, read_qkv_scales
 from .transfer import (
     Cosmos3TransferConfig,
     has_transfer_hints,
@@ -1243,7 +1242,6 @@ def get_cosmos3_ir_op_priority_func(od_config: OmniDiffusionConfig):
 # ---------------------------------------------------------------------------
 # Pipeline
 # ---------------------------------------------------------------------------
-@instrument_pipeline
 class Cosmos3OmniDiffusersPipeline(
     nn.Module,
     PipelineParallelMixin,
@@ -1346,6 +1344,7 @@ class Cosmos3OmniDiffusersPipeline(
         self,
         *,
         od_config: OmniDiffusionConfig,
+        checkpoint_loader: DiffusersPipelineLoader | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -1364,12 +1363,8 @@ class Cosmos3OmniDiffusersPipeline(
         self.device = get_local_device()
         self.dtype = od_config.dtype
 
-        from .numerical_precision import configure_numerical_precision
-
-        if configure_numerical_precision(self.device, self.dtype):
-            logger.info("Cosmos3 strict FP32 precision enabled on %s (TF32/HF32 disabled)", self.device)
-
         model_path = od_config.model
+        revision = getattr(od_config, "revision", None)
         local_files_only = os.path.exists(model_path)
 
         # Validate guidance parallelism from checkpoint metadata before loading
@@ -1377,6 +1372,7 @@ class Cosmos3OmniDiffusersPipeline(
         scheduler_config = FlowUniPCMultistepScheduler.load_config(
             model_path,
             subfolder="scheduler",
+            revision=revision,
             local_files_only=local_files_only,
         )
         self.is_distilled_model = scheduler_config.get("_class_name") == COSMOS3_DISTILLED_CHECKPOINT_SCHEDULER_CLASS
@@ -1390,6 +1386,7 @@ class Cosmos3OmniDiffusersPipeline(
         self.tokenizer = AutoTokenizer.from_pretrained(
             model_path,
             subfolder="text_tokenizer",
+            revision=revision,
             local_files_only=local_files_only,
         )
 
@@ -1397,6 +1394,7 @@ class Cosmos3OmniDiffusersPipeline(
         self.vae = DistributedAutoencoderKLWan.from_pretrained(
             model_path,
             subfolder="vae",
+            revision=revision,
             torch_dtype=self.dtype,
             local_files_only=local_files_only,
         ).to(self.device)
@@ -1418,9 +1416,31 @@ class Cosmos3OmniDiffusersPipeline(
             sound_dim = self._sound_tokenizer.latent_ch
             sound_latent_fps = self._sound_tokenizer.latent_fps
 
+        # --- Weight sources for DiffusersPipelineLoader ---
+        self.weights_sources = [
+            DiffusersPipelineLoader.ComponentSource(
+                model_or_path=model_path,
+                subfolder="transformer",
+                revision=revision,
+                prefix="transformer.",
+                fall_back_to_pt=True,
+            ),
+        ]
+
+        def checkpoint_qkv_scales() -> dict[str, float]:
+            # Direct pipeline constructors have no surrounding model loader.
+            loader = checkpoint_loader
+            if loader is None:
+                from vllm.config.load import LoadConfig
+
+                loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+            _, files, safetensors = loader.prepare_source(self.weights_sources[0])
+            return read_qkv_scales(files, self.remap_checkpoint_key) if safetensors else {}
+
         # --- Transformer (weights loaded later via weights_sources) ---
         transformer_cls = self._transformer_cls_override or resolve_cosmos3_transformer_cls(od_config.tf_model_config)
         self.transformer = transformer_cls(
+            **({"read_qkv_scales": checkpoint_qkv_scales} if transformer_cls is Cosmos3VFMTransformer else {}),
             od_config=od_config,
             temporal_compression_factor=self.vae_scale_factor_temporal,
             sound_gen=sound_gen,
@@ -1474,17 +1494,6 @@ class Cosmos3OmniDiffusersPipeline(
 
         # --- Video processor for post-decode ---
         self.video_processor = VideoProcessor(vae_scale_factor=self.vae_scale_factor_spatial)
-
-        # --- Weight sources for DiffusersPipelineLoader ---
-        self.weights_sources = [
-            DiffusersPipelineLoader.ComponentSource(
-                model_or_path=model_path,
-                subfolder="transformer",
-                revision=None,
-                prefix="transformer.",
-                fall_back_to_pt=True,
-            ),
-        ]
 
         # An engine-level override becomes the video default; otherwise use
         # the matching regular/Edge default. Per-request values still take
@@ -1674,7 +1683,8 @@ class Cosmos3OmniDiffusersPipeline(
         """
         state = self.state_dict()
         allowed = set(state.keys())
-        tp_aware = {n for n, p in self.named_parameters() if hasattr(p, "weight_loader")}
+        parameters = dict(self.named_parameters())
+        tp_aware = {n for n, p in parameters.items() if hasattr(p, "weight_loader")}
         packed = {}
         packed_targets = set()
         for prefix, module in self.named_modules():
@@ -1683,12 +1693,26 @@ class Cosmos3OmniDiffusersPipeline(
                     packed_targets.add(f"{prefix}.{target}.weight")
                     packed[f"{prefix}.{part}.weight"] = (getattr(module, target), shard)
         seen = set()
+        fused_projections = {
+            f"{path}.to_qkv": attn.to_qkv
+            for path, attn in self.named_modules()
+            if getattr(attn, "qkv_layout", "split") == "packed"
+        }
+        shard_targets: dict[str, tuple[str, str]] = {}
+        loaded_shards: dict[str, set[str]] = {}
+        for prefix, projection in fused_projections.items():
+            attention = prefix.removesuffix(".to_qkv")
+            for suffix, _ in projection.named_parameters(recurse=False):
+                target = f"{prefix}.{suffix}"
+                loaded_shards[target] = set()
+                for shard in ("q", "k", "v"):
+                    shard_targets[f"{attention}.to_{shard}.{suffix}"] = (target, shard)
 
         def _remapped_weights() -> Iterable[tuple[str, torch.Tensor]]:
             total = kept = 0
             for name, tensor in weights:
                 total += 1
-                if name not in allowed and name not in tp_aware and name not in packed:
+                if name not in allowed and name not in tp_aware and name not in packed and name not in shard_targets:
                     remapped = self._remap_ckpt_key(name)
                     if remapped is None or is_pp_missing_parameter(remapped, self.transformer):
                         continue
@@ -1702,6 +1726,14 @@ class Cosmos3OmniDiffusersPipeline(
                     param = linear.weight
                     param.weight_loader(param, tensor, shard)
                     seen.add(name)
+                    kept += 1
+                elif name in shard_targets:
+                    target, shard = shard_targets[name]
+                    if shard in loaded_shards[target]:
+                        raise ValueError(f"Duplicate Cosmos3 QKV checkpoint shard {name}")
+                    param = parameters[target]
+                    param.weight_loader(param, tensor, shard)
+                    loaded_shards[target].add(shard)
                     kept += 1
                 elif name in allowed or name in tp_aware:
                     kept += 1
@@ -1718,6 +1750,19 @@ class Cosmos3OmniDiffusersPipeline(
         if missing := packed.keys() - seen:
             raise ValueError(f"Missing FFN shards: {sorted(missing)}")
         loaded.update(packed_targets)
+        for target, shards in loaded_shards.items():
+            if target in loaded and not shards:
+                continue
+            if target in loaded or shards != {"q", "k", "v"}:
+                raise ValueError(
+                    f"Incomplete or conflicting Cosmos3 QKV checkpoint for {target} (shards={sorted(shards)})"
+                )
+            loaded.add(target)
+
+        for prefix, projection in fused_projections.items():
+            if hasattr(projection, "weight_scale"):
+                requantize = parse_qkv_fusion_policy(self.od_config) == "requantize"
+                prepare_qkv_scales(projection, prefix, requantize=requantize)
         self.transformer.post_load_weights()
         self.transformer.eval()
         self.transformer.validate_loaded_weights(loaded)
@@ -3430,6 +3475,7 @@ class Cosmos3OmniDiffusersPipeline(
         session_id: str | None = None,
         generator: torch.Generator | None = None,
         trajectory: dict[str, list] | None = None,
+        action_schedule: str | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         """Denoising loop with 3-mode CFG support (parallel, sequential, none).
 
@@ -3467,64 +3513,21 @@ class Cosmos3OmniDiffusersPipeline(
         cfg_parallel = self._cfg_parallel_active() and do_cfg
         pp_active = self._pp_parallel_active()
         step_scheduler = scheduler if scheduler is not None else self.scheduler
-        shared_kwargs = dict(shared_kwargs)
-        action_schedule = shared_kwargs.pop("_action_schedule", "default")
-        has_alpha = float(shared_kwargs.pop("_has_alpha", 0.6))
-        has_u0 = float(shared_kwargs.pop("_has_u0", 0.9))
-        has_formula = shared_kwargs.pop("_has_formula", "paper_v3")
-        action_stream = shared_kwargs.pop("_action_stream", None)
-        sampler_metrics = shared_kwargs.pop("_sampler_metrics", None)
-        sampling_start = shared_kwargs.pop("_sampling_start", None)
         global_times = action_times = None
-        if action_schedule != "default":
-            if pp_active:
-                raise ValueError("Cosmos3 Euler action schedules currently require pipeline parallel size 1")
-            if action_schedule not in {"constant_euler", "has_euler"} or action_latents is None:
-                raise ValueError("Euler action schedules require action latents and a supported schedule")
-            if not 0 < has_alpha <= 1 or not 0 <= has_u0 < 1 or has_formula not in {"paper_v1", "paper_v3"}:
-                raise ValueError("Invalid HAS parameters")
+        if action_schedule is not None:
+            if pp_active or do_cfg or sound_latents is not None:
+                raise ValueError("Native Euler actions require a single pipeline stage, guidance=1 and no audio")
+            if action_latents is None or action_schedule not in ("has_euler", "constant_euler"):
+                raise ValueError("Expected action latents and a supported Euler schedule")
             global_times = torch.linspace(1, 0, len(timesteps) + 1, device=latents.device, dtype=torch.float32)
+            timesteps = global_times[:-1] * 1000
             horizon = action_latents.shape[1]
-            from .has_schedule import compute_has_local_times
-
-            action_times = compute_has_local_times(
-                global_times[:, None, None],
-                torch.zeros(1, dtype=torch.long, device=latents.device),
-                horizon,
-                alpha=has_alpha,
-                u0=has_u0,
-                formula=has_formula,
-            )[:, 0]
-            if action_schedule == "constant_euler":
-                action_times = global_times[:, None].expand(-1, horizon)
-            timesteps = global_times[:-1] * 1000.0
-        current_step = 0
-        publisher = None
-        ready_schedule = None
-        if action_stream is not None:
-            if torch.distributed.is_initialized() and torch.distributed.get_world_size() != 1:
-                raise ValueError("Cosmos3 action streaming requires a single distributed rank")
-            if action_times is None:
-                raise ValueError("Action readiness requires an Euler action schedule")
-            ready_schedule = (action_times <= 1e-6).detach().cpu()
-            if action_schedule != "has_euler" or action_latents.shape[:2] != (1, 16):
-                raise ValueError("Action streaming requires batch=1, horizon=16 and HAS-Euler")
-            from vllm_omni.diffusion.models.cosmos3.action_ready_stream import (
-                ActionReadyPublisher,
-                validate_action_stream,
-            )
-
-            token = validate_action_stream(action_stream)
-            if _is_rank_zero():
-                publisher = ActionReadyPublisher(token, len(timesteps))
-
-        def _set_action_time(step_index: int) -> None:
-            nonlocal current_step
-            current_step = step_index
+            action_times = global_times[:, None].expand(-1, horizon)
             if action_schedule == "has_euler":
-                shared_kwargs["action_timesteps"] = (
-                    (action_times[step_index] * 1000).unsqueeze(0).expand(action_latents.shape[0], -1)
-                )
+                fraction = torch.arange(horizon, device=latents.device, dtype=torch.float32) / max(1, horizon - 1)
+                cutoff = (1 - fraction.pow(0.6)) * 0.9
+                action_times = ((global_times[:, None] - cutoff) / (1 - cutoff)).clamp_min(0)
+                shared_kwargs = dict(shared_kwargs)
 
         # Session-keyed UND K/V (RFC #4480); None => bespoke transformer-instance cache.
         kv_state = self._new_cosmos3_state(session_id)
@@ -3666,12 +3669,10 @@ class Cosmos3OmniDiffusersPipeline(
                 if raw_action_dim is not None and 0 < raw_action_dim < action_pred.shape[-1]:
                     action_pred[..., raw_action_dim:] = 0
             if global_times is not None:
-                dt = global_times[current_step + 1] - global_times[current_step]
+                dt = global_times[step_index + 1] - global_times[step_index]
                 latents = latents + dt * video_pred.float()
-                action_dt = (action_times[current_step + 1] - action_times[current_step])[None, :, None]
+                action_dt = (action_times[step_index + 1] - action_times[step_index])[None, :, None]
                 action_latents = action_latents + action_dt * action_pred.float()
-                if sound_latents is not None:
-                    sound_latents = sound_latents + dt * sound_pred.float()
             elif action_latents is None and sound_latents is None:
                 latents = self._scheduler_step_via_pp_driver(
                     video_pred, t, latents, step_scheduler=step_scheduler, generator=generator
@@ -3705,11 +3706,6 @@ class Cosmos3OmniDiffusersPipeline(
                 action_latents = (
                     action_velocity_mask * action_latents + (1.0 - action_velocity_mask) * action_condition_latents
                 )
-            if publisher is not None:
-                ready = ready_schedule[current_step + 1]
-                newly_ready = ready & ~ready_schedule[current_step]
-                if bool(newly_ready.any()):
-                    publisher.after_step(current_step, action_latents, ready)
             outputs = [latents]
             if action_latents is not None:
                 outputs.append(action_latents)
@@ -3749,7 +3745,6 @@ class Cosmos3OmniDiffusersPipeline(
                 cfg_rank_is_negative = get_classifier_free_guidance_rank() != 0
                 for step_index, t in enumerate(self.progress_bar(timesteps)):
                     self._set_denoise_step_metadata(step_index, timesteps, step_scheduler)
-                    _set_action_time(step_index)
                     self._set_mixed_precision_step(step_index, len(timesteps))
                     timestep = t.unsqueeze(0)
                     # Outside the interval, scale=1 makes the combined output equal
@@ -3794,7 +3789,6 @@ class Cosmos3OmniDiffusersPipeline(
 
                 for step_index, t in enumerate(self.progress_bar(timesteps)):
                     self._set_denoise_step_metadata(step_index, timesteps, step_scheduler)
-                    _set_action_time(step_index)
                     self._set_mixed_precision_step(step_index, len(timesteps))
                     timestep = t.unsqueeze(0)
                     cfg_active = _cfg_active_at(t)
@@ -3862,7 +3856,8 @@ class Cosmos3OmniDiffusersPipeline(
                 # using the transformer-instance cache exactly as before.
                 for step_index, t in enumerate(self.progress_bar(timesteps)):
                     self._set_denoise_step_metadata(step_index, timesteps, step_scheduler)
-                    _set_action_time(step_index)
+                    if action_schedule == "has_euler":
+                        shared_kwargs["action_timesteps"] = (action_times[step_index] * 1000).unsqueeze(0)
                     self._set_mixed_precision_step(step_index, len(timesteps))
                     timestep = t.unsqueeze(0)
                     self._begin_cache_evaluation(("cond",))
@@ -3880,23 +3875,11 @@ class Cosmos3OmniDiffusersPipeline(
                     if kv_state is not None:
                         self._kv_capture_und(kv_state, is_negative=False)
                     _assign_step_out(_step(noise_pred, t, latents, action_latents, sound_latents), t)
-            if sampler_metrics is not None:
-                sampler_metrics.update(denoise_steps=current_step + 1, requested_denoise_steps=len(timesteps))
-            # Finish device work before waiting for outstanding HTTP acknowledgments.
-            if sampling_start is not None:
-                sampling_end = sampler_timestamp(latents.device.type)
-                sampler_metrics["policy_timing"] = {"infer_ms": (sampling_end - sampling_start) * 1000}
-            if publisher is not None:
-                publisher.verify_complete()
-                if sampling_start is not None:
-                    sampler_metrics["policy_timing"]["callback_drain_ms"] = (time.monotonic() - sampling_end) * 1000
         finally:
             # Conditioning is request-local and no longer needed by VAE decode.
             # Dropping session state alone leaves these transformer aliases live.
             self.transformer.reset_cache()
             self._clear_denoise_step_metadata()
-            if publisher is not None:
-                publisher.close()
             self._reset_mixed_precision()
             # Cosmos3 currently receives a unique request_id rather than a
             # reusable rollout session id. Retaining its state would only pin
@@ -4866,11 +4849,7 @@ class Cosmos3OmniDiffusersPipeline(
         native_policy = policy_profile in {"libero10_native_nonstream_v1", "libero10_native_constant_v1"}
         if policy_profile is not None and not native_policy:
             raise ValueError(f"Unsupported Cosmos3 policy_profile: {policy_profile!r}")
-        measure_sampler = native_policy and os.environ.get("COSMOS3_EXECUTION_TIMING", "0") != "0"
         return_video = bool(self._get_sp_param(sp, "return_video", True))
-        action_stream = self._get_sp_param(sp, "action_stream", None)
-        if action_stream is not None and policy_profile != "libero10_native_nonstream_v1":
-            raise ValueError("Action streaming requires the native LIBERO HAS policy profile")
         native_frame_size = self._get_sp_param(sp, "native_frame_size", None) if native_policy else None
         if native_policy:
             if int(sp.num_outputs_per_prompt or 1) != 1 or any(
@@ -4925,14 +4904,10 @@ class Cosmos3OmniDiffusersPipeline(
             clean_action = None
             action_condition_indexes = None
             if native_policy:
-                if measure_sampler and getattr(self, "enable_diffusion_pipeline_profiler", False):
-                    raise ValueError("Disable diffusion pipeline profiling for MoH policy timing")
                 if action_video_tensor is not None:
                     action_video_tensor = self._to_vae_device(action_video_tensor)
                 elif image_tensor is not None:
                     image_tensor = self._to_vae_device(image_tensor)
-                if measure_sampler:
-                    sampling_start = sampler_timestamp(self.device.type)
             action_prepared = self._prepare_action_latents(
                 mode=action_mode,
                 action_chunk_size=action_chunk_size,
@@ -5034,17 +5009,6 @@ class Cosmos3OmniDiffusersPipeline(
 
         # --- Denoising loop ---
         shared_kwargs = dict(video_shape=video_shape, fps=frame_rate)
-        sampler_metrics = {"policy_timing": None}
-        if native_policy:
-            shared_kwargs.update(
-                _action_schedule=self._get_sp_param(sp, "action_time_schedule", expected_schedule),
-                _has_alpha=self._get_sp_param(sp, "faster_alpha", 0.6),
-                _has_u0=self._get_sp_param(sp, "faster_u0", 0.9),
-                _has_formula=self._get_sp_param(sp, "faster_formula", "paper_v3"),
-                _action_stream=action_stream,
-                _sampler_metrics=sampler_metrics,
-                _sampling_start=sampling_start if measure_sampler else None,
-            )
         if velocity_mask is not None:
             shared_kwargs["noisy_frame_mask"] = velocity_mask
         if action_enabled:
@@ -5084,6 +5048,7 @@ class Cosmos3OmniDiffusersPipeline(
                 session_id=getattr(req, "request_id", None),
                 generator=generator,
                 trajectory=trajectory,
+                action_schedule=expected_schedule if native_policy else None,
             )
 
         if is_t2i and batch_size > 1 and self._can_batch_t2i_outputs():
@@ -5160,15 +5125,7 @@ class Cosmos3OmniDiffusersPipeline(
                                 "raw_action_dim": raw_action_dim,
                                 "action_mode": action_mode,
                                 "domain_id": domain_id,
-                                **(
-                                    {
-                                        "timing_contract": MOH_TIMING_CONTRACT,
-                                        "policy_profile": policy_profile,
-                                        **sampler_metrics,
-                                    }
-                                    if native_policy
-                                    else {}
-                                ),
+                                **({"policy_profile": policy_profile} if native_policy else {}),
                             },
                         },
                     },

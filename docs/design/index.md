@@ -52,8 +52,6 @@ implementation contract; it is not, by itself, a general support claim.
 - [Quantization](feature/quantization.md)
 - [MiniMax-H3 QAT and SLA Inference](feature/minimax_h3_qat_sla.md)
 
-- [Cosmos3 Action Inference and Readiness](feature/cosmos3_action_inference.md)
-
 ### Diffusion acceleration
 
 #### Parallelism
