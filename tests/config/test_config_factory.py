@@ -2172,15 +2172,7 @@ stages:
                 [],
             ),
             (
-                {
-                    "stage_1_enable_distributed_layerwise_offload": False,
-                    "stage_1_diffusion_offload_config": {"mode": "layer", "components": ["text_encoder"]},
-                },
-                ["text_encoder"],
-                [],
-            ),
-            (
-                {"stage_2_diffusion_offload_config": {"mode": "layer", "components": ["dit"]}},
+                {"stage_2_enable_cpu_offload": False},
                 ["vae", "text_encoder"],
                 [],
             ),
@@ -2195,6 +2187,8 @@ stages:
         assert (encoder.runtime_config.additional_config or {}).get("_h3_staged_components", []) == encoder_components
         assert decoder.diffusion_config.additional_config.get("_h3_staged_components", []) == decoder_components
         assert "_h3_staged_components" not in dit.diffusion_config.additional_config
+        if "stage_1_diffusion_offload_config" in overrides:
+            assert dit.diffusion_config.diffusion_offload_config == overrides["stage_1_diffusion_offload_config"]
         assert not decoder.diffusion_config.enable_distributed_layerwise_offload
 
     def test_h3_two_stage_config_preserves_encoder_placement(self):

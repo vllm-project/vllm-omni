@@ -116,11 +116,7 @@ MINIMAX_H3_S0_ONLY_PIPELINE = PipelineConfig(
 
 def distribute_component_offload(stages: tuple[StageConfigType, ...]) -> None:
     from vllm_omni.config.omni_config import VllmOmniARStageConfig, VllmOmniDiffusionStageConfig
-    from vllm_omni.diffusion.offloader.config import (
-        TEXT_ENCODER_COMPONENT,
-        offload_streams_blocks,
-        should_offload_component,
-    )
+    from vllm_omni.diffusion.offloader.config import offload_streams_blocks
 
     by_role = {stage.model_stage: stage for stage in stages}
     encoder, dit, decoder = by_role["encoder"], by_role["dit"], by_role["vae_decode"]
@@ -128,18 +124,13 @@ def distribute_component_offload(stages: tuple[StageConfigType, ...]) -> None:
     assert isinstance(dit, VllmOmniDiffusionStageConfig)
     assert isinstance(decoder, VllmOmniDiffusionStageConfig)
     policy = dit.diffusion_config
-    legacy = policy.diffusion_offload_config is None and offload_streams_blocks(policy)
-    components = ["vae"] if legacy else []
-    if legacy or should_offload_component(policy, TEXT_ENCODER_COMPONENT):
-        components.append("text_encoder")
-    if components:
-        encoder.runtime_config.additional_config = {
-            **(encoder.runtime_config.additional_config or {}),
-            "_h3_staged_components": components,
-        }
+    if policy.diffusion_offload_config is not None or not offload_streams_blocks(policy):
+        return
+    encoder.runtime_config.additional_config = {
+        **(encoder.runtime_config.additional_config or {}),
+        "_h3_staged_components": ["vae", "text_encoder"],
+    }
     decode = decoder.diffusion_config
-    # A decoder-local policy (including an explicit false legacy flag) takes
-    # precedence over inheritance. Its pipeline already handles local offload.
     explicit = getattr(decode, "_omni_explicit_fields", ())
     decoder_owns_placement = any(
         field in explicit
@@ -151,5 +142,5 @@ def distribute_component_offload(stages: tuple[StageConfigType, ...]) -> None:
             "enable_submodule_offload",
         )
     )
-    if legacy and not decoder_owns_placement:
+    if not decoder_owns_placement:
         decode.additional_config = {**decode.additional_config, "_h3_staged_components": ["vae"]}
