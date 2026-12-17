@@ -247,6 +247,8 @@ class SessionConfig:
     voice: str | None = None
     auto_response: bool = True
     temperature: float | None = None
+    top_p: float | None = None
+    top_k: int | None = None
     overlap_policy: str | None = None
     playback_commit_policy: str | None = None
     turn_detection: dict[str, object] | None = None
@@ -282,6 +284,10 @@ class SessionConfig:
             payload["voice"] = self.voice
         if self.temperature is not None:
             payload["temperature"] = self.temperature
+        if self.top_p is not None:
+            payload["top_p"] = self.top_p
+        if self.top_k is not None:
+            payload["top_k"] = self.top_k
         if self.overlap_policy is not None:
             payload["overlap_policy"] = self.overlap_policy
         if self.playback_commit_policy is not None:
@@ -712,6 +718,9 @@ class DuplexClientBase(ABC):
     async def _teardown(self) -> None:
         """Release the transport; must be idempotent."""
 
+    def _abort_transport(self) -> None:
+        """Discard pending network I/O on deadline expiry, if the transport supports it."""
+
     # -- lifecycle ----------------------------------------------------------
 
     async def __aenter__(self) -> DuplexClientBase:
@@ -729,7 +738,9 @@ class DuplexClientBase(ABC):
                 ("session.created",),
                 timeout_s=self._handshake_timeout_s,
             )
-        except BaseException:
+        except BaseException as exc:
+            if isinstance(exc, (asyncio.CancelledError, TimeoutError)):
+                self._abort_transport()
             await self._teardown_quietly()
             raise
         finally:
@@ -739,6 +750,7 @@ class DuplexClientBase(ABC):
         return self
 
     async def __aexit__(self, exc_type, exc, traceback) -> None:
+        expired = isinstance(exc, (asyncio.CancelledError, TimeoutError))
         try:
             if exc_type is None and not self._closed.is_set():
                 await self.close()
@@ -751,10 +763,16 @@ class DuplexClientBase(ABC):
                 # whether or not the close reaches the server.
                 self._closing = True
                 try:
-                    await self.send({"type": "session.close"})
-                except DuplexClientError:
+                    async with asyncio.timeout(0 if expired else None):  # type: ignore[attr-defined]
+                        await self.send({"type": "session.close"})
+                except (DuplexClientError, TimeoutError):
                     pass
+        except asyncio.CancelledError:
+            expired = True
+            raise
         finally:
+            if expired:
+                self._abort_transport()
             await self._teardown_quietly()
 
     async def close(self, *, timeout_s: float = 20.0) -> None:
@@ -1278,6 +1296,11 @@ class DuplexClient(DuplexClientBase):
             raise DuplexConnectionError("send failed: transport is not connected")
         await self._ws.send(json.dumps(payload))
 
+    def _abort_transport(self) -> None:
+        abort = getattr(getattr(self._ws, "transport", None), "abort", None)
+        if callable(abort):
+            abort()
+
     async def _teardown(self) -> None:
         for task in (self._heartbeat_task, self._reader_task):
             if task is not None and not task.done():
@@ -1289,6 +1312,9 @@ class DuplexClient(DuplexClientBase):
         if self._ws is not None:
             try:
                 await self._ws.close()
+            except asyncio.CancelledError:
+                self._abort_transport()
+                raise
             except Exception:  # noqa: BLE001
                 pass
 

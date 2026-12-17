@@ -16,11 +16,13 @@ nav:
         - Image Segmentation: serving/image_segmentation_api.md
         - Video Segmentation: serving/video_segmentation_api.md
         - Video Depth: serving/video_depth_api.md
+        - Video Bodies: serving/video_bodies_api.md
         - Videos: serving/videos_api.md
       - Streaming and Realtime:
         - Full Duplex OpenAI: serving/realtime_openai_duplex_api.md
         - Full Duplex: serving/full_duplex_api.md
         - Realtime Duplex Reference: serving/realtime_duplex_api.md
+        - OpenAI Live Sessions: serving/live_sessions_api.md
         - Streaming Video Input: serving/video_stream_api.md
         - Streaming Video Output: serving/streaming_video_output_api.md
         - OpenPI Robot Policy: serving/openpi_api.md
@@ -99,6 +101,7 @@ nav:
         - CFG Parallel: user_guide/diffusion/parallelism/cfg_parallel.md
         - Expert Parallel: user_guide/diffusion/parallelism/expert_parallel.md
         - Hybrid Sharded Data Parallel: user_guide/diffusion/parallelism/hsdp.md
+        - SAIL PPU Ring Attention: user_guide/diffusion/parallelism/sail.md
         - Sequence Parallel: user_guide/diffusion/parallelism/sequence_parallel.md
         - Tensor Parallel: user_guide/diffusion/parallelism/tensor_parallel.md
         - VAE Parallelism: user_guide/diffusion/parallelism/vae_parallelism.md
