@@ -106,7 +106,7 @@ steps:
 
   - group: ":microphone: Moss Weekly Test"
     depends_on: upload-weekly-pipeline
-    if: build.env("NON_CRITICAL") == "1" || build.pull_request.labels includes "weekly-test"
+    if: build.env("NON_CRITICAL") == "1"
     steps:
 
       - label: "TTS · Moss · L4"

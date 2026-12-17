@@ -299,7 +299,6 @@ def test_comment_tier_upload(monkeypatch, bootstrap, body, tier, image_keys, for
                 assert step.get("depends_on") == upload_key
     if tier == "weekly":
         assert ":card_index_dividers: E2E Tests" not in uploaded_groups
-        assert "TTS · Moss · L4" in uploaded_labels
 
 
 def _leaf_labels(steps: list | None) -> list[str]:
@@ -1183,21 +1182,11 @@ def test_source_filter_nightly_yaml_does_not_select_ready_platform_jobs(
     assert _surviving_labels(doc, [nightly, "pkg/alpha/model.py"], pipeline_path=ready) == {"Alpha"}
 
 
-@pytest.mark.parametrize(
-    "changed_files",
-    [
-        pytest.param(None, id="scheduled"),
-        pytest.param(["tests/e2e/online_serving/test_moss_tts_expansion.py"], id="realtime"),
-        pytest.param(["tests/e2e/online_serving/test_moss_tts_nano_expansion.py"], id="nano"),
-    ],
-)
-def test_moss_weekly_configures_failed_speech_artifacts(
-    monkeypatch: pytest.MonkeyPatch, changed_files: list[str] | None
-) -> None:
+def test_moss_weekly_configures_failed_speech_artifacts(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MIRROR_HW", raising=False)
     path = Path(".buildkite/cuda/test-weekly.yml")
     doc = yaml.safe_load(path.read_text(encoding="utf-8"))
-    rendered = _render_test_pipeline(doc, changed_files, pipeline_path=path)
+    rendered = _render_test_pipeline(doc, changed_files=None, pipeline_path=path)
     (moss,) = [step for step in _leaf_steps(rendered["steps"]) if step.get("label") == "TTS · Moss · L4"]
     assert moss["env"]["VLLM_OMNI_FAILED_SPEECH_AUDIO_DIR"] == "."
     assert "failed_speech_*" in moss["artifact_paths"]
