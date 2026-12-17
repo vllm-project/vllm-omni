@@ -572,6 +572,7 @@ class ModelChannel:
                         stale_ids,
                         exc_info=True,
                     )
+        plan_pending = False
         try:
             session.begin_lease_operation(fence, lease_operation_id)
             operation_started = True
@@ -658,6 +659,7 @@ class ModelChannel:
                 final=final,
                 sampling_params=request_context.stage_sampling_params,
             )
+            plan_pending = True
             # Preparation may yield while cancellation or session teardown runs.
             # Never submit the worker's stale result to the model.
             if session.epoch != fence.epoch or session.state != DuplexSessionState.OPEN:
@@ -794,6 +796,7 @@ class ModelChannel:
                 self._reported_compacted_seq = compacted_seq
                 session.bind_stage_request(stage_id, request_id, fence=fence)
                 self._ctx.plugin.commit_append_plan(request_id)
+                plan_pending = False
                 if interruption:
                     self._ctx.run.submitted_unit_ledger.clear()
                     self._ctx.run.submitted_unit_ledger_generation += 1
@@ -862,6 +865,8 @@ class ModelChannel:
                 self._ctx.plugin.data_plane.close_stream(request_id)
             raise
         finally:
+            if plan_pending:
+                self._ctx.plugin.rollback_append_plan(request_id)
             if operation_started and lease_operation_id in session.lease.active_operations:
                 try:
                     session.end_lease_operation(lease_operation_id)
@@ -2191,6 +2196,10 @@ class ModelChannel:
             sample_rate_hz = model_result.get("sample_rate_hz") or model_result.get("audio_sample_rate_hz")
             if isinstance(sample_rate_hz, int | float) and int(sample_rate_hz) > 0:
                 payload["sample_rate_hz"] = int(sample_rate_hz)
+            video = model_result.get("video")
+            if isinstance(video, Mapping):
+                # Frames that play under this audio chunk (synchronized AV models).
+                payload["video"] = video
             self._attach_runtime_metadata(
                 payload,
                 model_result,

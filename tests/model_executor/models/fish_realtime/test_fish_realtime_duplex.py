@@ -1811,6 +1811,7 @@ async def test_third_round_review_regressions_all_ten():
     built_calls: list[tuple[int, bool]] = []
 
     class _FakePool:
+        stage_type = "llm"
         stage_vllm_config = SimpleNamespace(model_config=SimpleNamespace())
 
         def bind_request_to_replica(self, *_a: Any, **_kw: Any) -> None:

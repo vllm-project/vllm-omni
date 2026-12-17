@@ -39,6 +39,7 @@ from vllm_omni.engine.duplex.contracts import (
     DuplexStageRequestContext,
     DuplexStageSubmission,
     duplex_resource_request_id,
+    duplex_turn_controller_request_id,
 )
 from vllm_omni.engine.duplex.delivery import DuplexOutputBuffer
 from vllm_omni.engine.duplex.messages import (
@@ -714,6 +715,22 @@ async def test_session_update_refreshes_the_next_append_sampling_params() -> Non
 
     assert request_state.sampling_params_list[0].max_tokens == 7
     assert clients[0].add_request_calls[-1][0].sampling_params.max_tokens == 7
+    await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_abort_releases_diffusion_streams_and_skips_turn_controllers(mocker) -> None:
+    orchestrator, *_ = _build()
+    release = mocker.patch.object(orchestrator._diffusion_streams, "release")
+    abort = mocker.patch.object(orchestrator, "_abort_request_ids")
+    controller = duplex_turn_controller_request_id(SESSION_ID)
+    request_id = _stage0_request_id()
+
+    await orchestrator.abort_requests([controller, request_id, request_id])
+    await orchestrator.abort_requests([controller])
+
+    release.assert_awaited_once_with([request_id])
+    abort.assert_awaited_once_with([request_id])
     await orchestrator.session_manager.shutdown()
 
 

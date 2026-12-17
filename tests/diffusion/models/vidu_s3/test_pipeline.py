@@ -1142,7 +1142,7 @@ def _on_two_ranks(run):
 
 
 def _rollout(output_rank: bool):
-    return pipeline_vidu_s3._ViduS3Rollout(
+    return pipeline_vidu_s3.ViduS3Rollout(
         seed=0,
         num_frames=12,
         duration=0.5,

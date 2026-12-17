@@ -43,6 +43,7 @@ from vllm_omni.engine.duplex.contracts import (
     duplex_is_auxiliary_request,
     duplex_is_turn_controller_request,
 )
+from vllm_omni.engine.duplex.diffusion_stream import DuplexDiffusionStreams
 from vllm_omni.engine.duplex.messages import DuplexSessionError
 from vllm_omni.engine.duplex.plugin import (
     DuplexInputCapacityError,
@@ -120,6 +121,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         self.replica_placement: DuplexReplicaPlacement | None = None
         self._window_replicas: dict[str, tuple[int, Any]] = {}
         self._window_releases: dict[str, asyncio.Task] = {}
+        self._diffusion_streams = DuplexDiffusionStreams(self.stage_pools, self._handle_diffusion_stream_error)
         admission_limit = None
         if duplex_session_config.replica_policy == "least_sessions":
             stage_replica_counts = [pool.num_replicas for pool in self.stage_pools]
@@ -570,6 +572,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         if not request_ids:
             return []
         cleanup_ids = list(dict.fromkeys(request_ids))
+        await self._diffusion_streams.release(cleanup_ids)
         closing_session_ids: list[str] = []
         if release_owners:
             closed_sessions = self.session_manager.close_sessions_for_request_ids(
@@ -852,6 +855,8 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
 
     async def submit(self, submission: DuplexStageSubmission) -> DuplexStageSubmissionResult:
         context = submission.context
+        if self.stage_pools[context.stage_id].stage_type == "diffusion":
+            return await self._submit_diffusion_append(submission)
         input_guard = nullcontext() if submission.resumable else self._stage_input_submission(context.stage_id)
         async with input_guard as mark_submitting:
             request_state = self.request_states.get(context.request_id)
@@ -1021,6 +1026,32 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             stage_id=context.stage_id,
             replica_id=replica_id,
         )
+
+    async def _submit_diffusion_append(self, submission: DuplexStageSubmission) -> DuplexStageSubmissionResult:
+        """Feed one append to the session's streaming request on a diffusion stage."""
+        context = submission.context
+        request_state = self.request_states.get(context.request_id)
+        if not isinstance(request_state, DuplexOrchestratorRequestState):
+            raise RuntimeError(f"duplex request was not preregistered: {context.request_id}")
+        replica_id = await self._diffusion_streams.submit(
+            submission, request_state, pinned_replica_id=self._session_route(context.stage_id, request_state)
+        )
+        request_state.stage_fences[context.stage_id] = context.fence
+        request_state.request_timestamp = _time.time()
+        self._register_running_request(request_state)
+        return DuplexStageSubmissionResult(
+            request_id=context.request_id,
+            stage_id=context.stage_id,
+            replica_id=replica_id,
+        )
+
+    async def _handle_processed_outputs(self, stage_id: int, replica_id: int, outputs: list[Any]) -> None:
+        routed = self._diffusion_streams.claim_outputs(outputs)
+        if routed:
+            await super()._handle_processed_outputs(stage_id, replica_id, routed)
+
+    async def _handle_diffusion_stream_error(self, stage_id: int, request_id: str, error: Exception) -> None:
+        await self._handle_stage_error(stage_id, None, error=str(error), request_id=request_id)
 
     def _isolates_draining_requests(self) -> bool:
         """Whether the active plugin explicitly opts into per-turn downstream worker IDs."""
@@ -1339,6 +1370,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
     async def abort_requests(self, request_ids: list[str]) -> None:
         data_plane_ids = [rid for rid in dict.fromkeys(request_ids) if not duplex_is_turn_controller_request(rid)]
         if data_plane_ids:
+            await self._diffusion_streams.release(data_plane_ids)
             await self._abort_request_ids(data_plane_ids)
 
 

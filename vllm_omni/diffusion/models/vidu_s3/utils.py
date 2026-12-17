@@ -78,6 +78,28 @@ def is_gpu_device(device: torch.device) -> bool:
     return device.type in _GPU_DEVICE_TYPES
 
 
+def run_on_rank_zero(group, callback, *, client_error: type[Exception] | None = None):
+    """Run ``callback`` on rank 0 only and broadcast its CPU result to every rank.
+
+    A failure on rank 0 reaches the other ranks instead of leaving them waiting
+    in the broadcast: rank 0 always re-raises the original, and the other ranks
+    raise ``client_error`` when the caller names one, else a ``RuntimeError``.
+    """
+    if group.world_size == 1:
+        return callback()
+    result = None
+    if group.rank_in_group == 0:
+        try:
+            result = callback()
+        except Exception as exc:
+            group.broadcast_object((None, f"{type(exc).__name__}: {exc}"), src=0)
+            raise
+    result, error = group.broadcast_object((result, None), src=0)
+    if error is not None:
+        raise (client_error or RuntimeError)(error)
+    return result
+
+
 def same_device(left: torch.device, right: torch.device) -> bool:
     """Return True when *left* and *right* refer to the same runtime device."""
     if left.type != right.type:
