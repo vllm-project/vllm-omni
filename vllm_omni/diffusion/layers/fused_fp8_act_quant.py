@@ -20,6 +20,7 @@ replacing the separate activation or norm pass and the two-pass quantization
 path are kept: the sum, SiLU, product and normalized output are rounded to the
 activation dtype before quantization. Both return the plain unfused result
 when no fused kernel applies, so a forward can call them unconditionally.
+Used on XPU only for now.
 """
 
 from __future__ import annotations
@@ -146,8 +147,11 @@ if not hasattr(torch.ops.vllm_omni, "add_rms_norm_fp8_per_token"):
 
 
 def _fusable(x: torch.Tensor, linears: Sequence[torch.nn.Module]) -> bool:
+    # XPU only for now: CUDA and ROCm FP8 kernels also accept a per-token FP8
+    # input, but this path has not been validated there.
     return (
-        HAS_TRITON
+        current_platform.is_xpu()
+        and HAS_TRITON
         and x.dtype in (torch.bfloat16, torch.float16)
         and x.shape[-1] <= _MAX_HIDDEN
         and all(get_input_quant_key(linear) == kFp8DynamicTokenSym for linear in linears)
