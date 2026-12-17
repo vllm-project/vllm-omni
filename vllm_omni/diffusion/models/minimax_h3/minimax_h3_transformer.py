@@ -592,6 +592,8 @@ class MiniMaxH3TokenRefiner(nn.Module):
         num_requests: int = 1,
         attention_layout: int | None = None,
     ) -> torch.Tensor:
+        if x.shape[0] == 0:
+            return x
         for block in self.blocks:
             x = block(
                 x,

@@ -490,6 +490,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "HyNomasModularPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "HyNomasPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "InternVLAA1Pipeline": _not_capable("VLA action pipeline; no merged-LoRA contract"),
+    "InvokerRenderPipeline": _not_capable("rejects LoRA requests and has no merged-LoRA adapter mapping"),
     "Kandinsky6TI2VAPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "Krea2Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "KyutaiAuraPipeline": _not_capable(
@@ -506,6 +507,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "LancePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "LingBotVideoPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "LingBotWorldCausalDMDPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
+    "LongCatAudioDiT": _not_capable("external LongCat runtime has no merged-LoRA contract"),
     "LongCatImageEditPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "LongCatImagePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "LongCatVideoAvatarPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),

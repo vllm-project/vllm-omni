@@ -70,7 +70,7 @@ from vllm_omni.entrypoints.openai.serving_video import (
 )
 from vllm_omni.entrypoints.openai.storage import STORAGE_MANAGER
 from vllm_omni.entrypoints.openai.stores import VIDEO_STORE
-from vllm_omni.entrypoints.openai.utils import get_stage_type
+from vllm_omni.entrypoints.openai.utils import get_stage_type, resolve_diffusion_od_config
 from vllm_omni.entrypoints.openai.video_api_utils import (
     VideoFrames,
     _decode_image_bytes,
@@ -80,6 +80,7 @@ from vllm_omni.entrypoints.openai.video_api_utils import (
     validate_control_media_file,
 )
 from vllm_omni.errors import OmniClientError
+from vllm_omni.model_extras import get_proxy_stream_spec_resolver
 from vllm_omni.model_extras.cosmos3 import admit_multiview_uploads, has_multiview_upload_indexes
 
 logger = init_logger(__name__)
@@ -957,6 +958,8 @@ def _validate_minimax_h3_image_payload(
 async def _persist_uploaded_media_references(
     uploads: list[UploadFile],
     resources: VideoRequestResources,
+    *,
+    proxy_video: bool = False,
 ) -> tuple[list[Image.Image], list[str], list[str]]:
     """Persist a mixed MiniMax H3 multipart reference list.
 
@@ -967,6 +970,9 @@ async def _persist_uploaded_media_references(
     images: list[Image.Image] = []
     videos: list[str] = []
     audios: list[str] = []
+    if proxy_video and sorted(_uploaded_media_kind(upload) for upload in uploads) != ["image", "video"]:
+        raise HTTPException(400, detail="Proxy video rendering requires one reference image and one proxy video.")
+    video_suffixes = MINIMAX_H3_REFERENCE_VIDEO_SUFFIXES | ({".mkv"} if proxy_video else set())
     if len(uploads) > MINIMAX_H3_MAX_REFERENCE_COUNT:
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
@@ -988,10 +994,14 @@ async def _persist_uploaded_media_references(
                 raise HTTPException(HTTPStatus.BAD_REQUEST.value, detail=str(exc)) from exc
             continue
         suffix = Path(upload.filename or "").suffix.lower()
-        if kind == "video" and suffix and suffix not in MINIMAX_H3_REFERENCE_VIDEO_SUFFIXES:
+        if kind == "video" and suffix and suffix not in video_suffixes:
             raise HTTPException(
                 status_code=HTTPStatus.BAD_REQUEST.value,
-                detail="MiniMax H3 reference videos must use an MP4 or MOV file.",
+                detail=(
+                    "Proxy videos must use an MKV, MP4 or MOV file."
+                    if proxy_video
+                    else "MiniMax H3 reference videos must use an MP4 or MOV file."
+                ),
             )
         if kind == "audio" and suffix and suffix not in MINIMAX_H3_REFERENCE_AUDIO_SUFFIXES:
             raise HTTPException(
@@ -1409,6 +1419,18 @@ async def _parse_video_form(
             # until reference parsing succeeds, preserving failure cleanup.
             _attach_control_upload(request, normalized_control_type)
 
+        proxy_video = False
+        if input_references or num_frames == 1:
+            config = resolve_diffusion_od_config(None, getattr(handler, "_engine_client", None))
+            architecture = _config_get(config, "model_class_name")
+            if architecture is None:
+                stage = next((s for s in stage_configs or () if get_stage_type(s) == "diffusion"), None)
+                architecture = _stage_diffusion_model_class_name(stage)
+            proxy_video = get_proxy_stream_spec_resolver(architecture) is not None
+            if proxy_video:
+                if num_frames == 1:
+                    raise HTTPException(400, detail="Omit num_frames or match the proxy video frame count.")
+                handler.set_stage_configs_if_missing(stage_configs)
         supports_mixed_reference_inputs = handler.supports_mixed_reference_inputs
         if input_reference is not None:
             input_reference_bytes = await _read_upload_limited(
@@ -1435,7 +1457,11 @@ async def _parse_video_form(
                 images: list[Image.Image] = []
                 audio_paths: list[str] = []
             else:
-                images, video_paths, audio_paths = await _persist_uploaded_media_references(input_references, resources)
+                images, video_paths, audio_paths = await _persist_uploaded_media_references(
+                    input_references,
+                    resources,
+                    proxy_video=proxy_video,
+                )
             if images:
                 reference_image = ReferenceImage(data=images if len(images) > 1 else images[0])
             if video_paths:
