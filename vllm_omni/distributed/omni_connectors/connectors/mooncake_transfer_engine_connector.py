@@ -595,7 +595,7 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
             resp = req_socket.recv()
             if resp == INFO_NOT_FOUND:
                 return None
-            query_resp = msgspec.msgpack.decode(resp, type=QueryResponse)
+            query_resp: QueryResponse = msgspec.msgpack.decode(resp, type=QueryResponse)
             return {
                 "source_host": host,
                 "source_port": port,
@@ -722,7 +722,7 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
         rdma_ms = (_t3 - _t2) * 1000
         if resp != TRANS_DONE:
             self._metrics["errors"] += 1
-            logger.error(f"RDMA Get failed: received {resp} instead of TRANS_DONE")
+            logger.error("RDMA Get failed: received %r instead of TRANS_DONE", resp)
             recv_buffer.release()
             return None
 
@@ -1036,6 +1036,7 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
                 logger.warning(f"TTL expired ({self.buffer_ttl_seconds}s): cleaned up stale buffer for {k}")
 
     def _zmq_listener_loop(self):
+        assert self._sender_executor is not None
         socket = self.zmq_ctx.socket(zmq.ROUTER)
         try:
             socket.bind(f"tcp://{self.host}:{self.zmq_port}")
@@ -1128,7 +1129,7 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
                 return
 
             # Normal RDMA transfer request
-            meta = msgspec.msgpack.decode(payload, type=MooncakeAgentMetadata)
+            meta: MooncakeAgentMetadata = msgspec.msgpack.decode(payload, type=MooncakeAgentMetadata)
 
             with self._local_buffers_lock:
                 item = self._local_buffers.get(meta.request_id)
@@ -1173,7 +1174,7 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
     def _handle_query_request(self, response_queue: queue.Queue, notify_addr: str, identity, payload):
         """Handle metadata query request."""
         try:
-            query = msgspec.msgpack.decode(payload, type=QueryRequest)
+            query: QueryRequest = msgspec.msgpack.decode(payload, type=QueryRequest)
 
             with self._local_buffers_lock:
                 item = self._local_buffers.get(query.request_id)
