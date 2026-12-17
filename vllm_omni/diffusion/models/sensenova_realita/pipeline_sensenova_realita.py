@@ -467,7 +467,16 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
         audio_encoder = CausalAudioEncoder(self.codecs.audio_vae, prepared.target_audio)
         video_decoder = self.codecs.create_video_decoder(prepared.geometry, prepared.num_frames)
         audio_decoder = self.codecs.create_audio_decoder(plan.num_audio_latents)
-        video_outputs: list[torch.Tensor] = []
+        video: torch.Tensor | None = None
+        written = 0
+
+        def store(frames: torch.Tensor) -> None:
+            nonlocal video, written
+            if video is None:
+                video = torch.empty((*frames.shape[:2], prepared.num_frames, *frames.shape[3:]), dtype=frames.dtype)
+            video[:, :, written : written + frames.shape[2]].copy_(frames)
+            written += frames.shape[2]
+
         audio_outputs: list[torch.Tensor] = []
         active_segment = None
         try:
@@ -504,12 +513,13 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
                 clean_sigma = H3Sigma(torch.zeros(1, device=self.device), torch.zeros(1, device=self.device))
                 self._forward_chunk(cache, plan, state, clean_sigma, chunk_index, clean=True, empty_prompt=empty_prompt)
                 cache.finish_chunk(chunk_index)
-                video_outputs.extend(frames.cpu() for frames in video_decoder.push(state.video))
+                for frames in video_decoder.push(state.video):
+                    store(frames)
                 audio_outputs.extend(audio.cpu() for _, audio in audio_decoder.push(state.audio))
 
-            video_outputs.append(video_decoder.finish().cpu())
+            store(video_decoder.finish())
             audio_outputs.append(audio_decoder.finish()[1].cpu())
-            return torch.cat(video_outputs, dim=2), torch.cat(audio_outputs, dim=-1)
+            return video, torch.cat(audio_outputs, dim=-1)
         finally:
             cache.clear()
 
