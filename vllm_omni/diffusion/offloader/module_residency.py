@@ -113,12 +113,47 @@ class _PinnedSlabPlan:
         return sum(self.allocations)
 
 
-class _PinnedMasterAllocationError(RuntimeError):
-    """An optional CPU master could not be pinned."""
-
-
 class _PinnedSlabAllocationError(RuntimeError):
     """A packed pinned allocation failed before any module storage changed."""
+
+
+class PinnedHostAllocationError(RuntimeError):
+    """Host memory pinning allocation failed before module storage was rebound."""
+
+
+_HOST_PIN_ERROR_MARKERS = (
+    "out of memory",
+    "cannot allocate memory",
+    "not enough memory",
+    "memory allocation",
+    "failed to allocate",
+    "bad_alloc",
+    "host memory",
+    "mallochost",
+    "os call failed",
+    "mlock",
+    "rlimit",
+    "enomem",
+)
+_UNPIN_FLUSH_BYTES = 64 * 1024 * 1024
+
+
+def _is_host_pinning_allocation_error(exc: BaseException) -> bool:
+    if isinstance(exc, (MemoryError, torch.OutOfMemoryError)):
+        return True
+    if not isinstance(exc, RuntimeError):
+        return False
+    message = str(exc).lower()
+    return any(marker in message for marker in _HOST_PIN_ERROR_MARKERS)
+
+
+def _empty_host_cache() -> None:
+    empty_host_cache = getattr(torch.accelerator, "empty_host_cache", None)
+    if callable(empty_host_cache):
+        empty_host_cache()
+    empty_c_host_cache = getattr(torch._C, "_host_emptyCache", None)
+    if callable(empty_c_host_cache):
+        empty_c_host_cache()
 
 
 def _power_of_two_backing(size: int) -> int:
@@ -274,13 +309,11 @@ def _copy_groups_to_cpu(
                 try:
                     master = master.pin_memory()
                 except (RuntimeError, MemoryError) as exc:
-                    if not optional_pinning or not (
-                        isinstance(exc, (MemoryError, torch.OutOfMemoryError))
-                        or "out of memory" in str(exc).lower()
-                        or "MallocHost" in str(exc)
-                    ):
+                    if not optional_pinning or not _is_host_pinning_allocation_error(exc):
                         raise
-                    raise _PinnedMasterAllocationError from exc
+                    groups.clear()
+                    _empty_host_cache()
+                    raise PinnedHostAllocationError(f"Host memory pinning allocation failed: {exc}") from exc
             groups.append(_StorageGroup(master=master, bindings=group.bindings))
         return groups
 
@@ -468,6 +501,7 @@ class PinnedModuleStager:
         copy_stream: Any | None = None,
         cache_retention: BoundedAllocatorCache | None = None,
         retain_device_storage: bool = False,
+        optional_pinning: bool = False,
         _prepared_groups: list[_StorageGroup] | None = None,
     ) -> None:
         modules = (module,) if isinstance(module, nn.Module) else tuple(module)
@@ -485,6 +519,7 @@ class PinnedModuleStager:
                 modules,
                 pin_memory=pin_memory,
                 pack_pinned=pin_memory and current_omni_platform.is_rocm(),
+                optional_pinning=optional_pinning,
             )
         self._groups = _prepared_groups
         self._device_storages: list[torch.Tensor] = []
@@ -505,7 +540,9 @@ class PinnedModuleStager:
                     non_blocking=False,
                     optional_pinning=True,
                 )
-            except _PinnedMasterAllocationError:
+            except PinnedHostAllocationError:
+                prepared.clear()
+                _empty_host_cache()
                 logger.warning(
                     "Cannot pin CPU weights for %s; using pageable model offload for this pipeline.",
                     type(module).__name__,
@@ -520,6 +557,7 @@ class PinnedModuleStager:
         *,
         pin_memory: bool,
         pack_pinned: bool = False,
+        optional_pinning: bool = False,
     ) -> list[_StorageGroup]:
         source_groups = _collect_source_groups(modules)
         try:
@@ -528,6 +566,7 @@ class PinnedModuleStager:
                 pin_memory=pin_memory,
                 pack_pinned=pack_pinned,
                 non_blocking=pack_pinned,
+                optional_pinning=optional_pinning,
             )
         except _PinnedSlabAllocationError:
             logger.debug("Packed pinned-host allocation failed; using separate pinned masters", exc_info=True)
@@ -536,6 +575,7 @@ class PinnedModuleStager:
                 pin_memory=pin_memory,
                 pack_pinned=False,
                 non_blocking=False,
+                optional_pinning=optional_pinning,
             )
 
     @staticmethod
@@ -557,6 +597,34 @@ class PinnedModuleStager:
 
     def _restore_masters(self) -> None:
         self._bind([group.master for group in self._groups])
+
+    def unpin_masters(self) -> None:
+        """Replace pinned CPU masters with pageable copies to release locked host memory."""
+        if self.loaded:
+            current_omni_platform.synchronize()
+        pending_flush_bytes = 0
+        try:
+            for group in self._groups:
+                if not group.master.is_pinned():
+                    continue
+                group_bytes = group.master.nbytes
+                with torch.inference_mode(False), torch.no_grad():
+                    pageable = torch.empty(group.master.shape, dtype=group.master.dtype, device="cpu")
+                    pageable.copy_(group.master)
+                group.master = pageable
+                if not self.loaded:
+                    for binding in group.bindings:
+                        _set_storage_preserving_inference(
+                            binding.target,
+                            _view_preserving_inference(pageable, binding),
+                        )
+                pending_flush_bytes += group_bytes
+                if pending_flush_bytes >= _UNPIN_FLUSH_BYTES:
+                    _empty_host_cache()
+                    pending_flush_bytes = 0
+        finally:
+            if pending_flush_bytes > 0:
+                _empty_host_cache()
 
     def set_cache_retention(self, cache_retention: BoundedAllocatorCache | None) -> None:
         self.cache_retention = cache_retention
@@ -635,4 +703,4 @@ class PinnedModuleStager:
         self._release_cache()
 
 
-__all__ = ["BoundedAllocatorCache", "PinnedModuleStager"]
+__all__ = ["BoundedAllocatorCache", "PinnedHostAllocationError", "PinnedModuleStager"]
