@@ -3830,6 +3830,128 @@ class TestDistributedComponentSelection:
         with pytest.raises(RuntimeError, match="recreate the backend"):
             backend.enable(pipeline)
 
+    def _rank_local_mmap_pipeline(self, tmp_path, *, dp_size, dlo_transfers):
+        class Pipeline(_GenericDistributedEncoderPipeline):
+            _offload_plan = replace(
+                _GenericDistributedEncoderPipeline._offload_plan,
+                component_backing={"text_encoder": BackingKind.CHECKPOINT_MMAP},
+            )
+
+        pipeline = Pipeline()
+        pipeline.transformer = _SingleBlockModel(num_blocks=2)
+        expected = {}
+        for name, parameter in pipeline.named_parameters():
+            parameter.data.copy_(torch.arange(parameter.numel(), dtype=torch.float32).view_as(parameter) + 1)
+            expected[name] = parameter.detach().clone()
+        checkpoint_file = tmp_path / "model.safetensors"
+        save_file(expected, str(checkpoint_file))
+        backend = DistributedLayerwiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                pin_cpu_memory=False,
+                dp_size=dp_size,
+                components=frozenset({"dit", "text_encoder"}),
+                dlo_transfers=dlo_transfers,
+            ),
+            torch.device("cpu"),
+            host_weight_plan=HostWeightPlan(
+                backing_kind="checkpoint_mmap",
+                bindings={
+                    name: TensorBinding(checkpoint_key=name, file_path=str(checkpoint_file)) for name in expected
+                },
+                planned_source_prefixes=frozenset({"transformer.", "text_encoder."}),
+            ),
+        )
+        return pipeline, backend
+
+    def test_enable_offload_backend_cleanup_retry_keeps_no_restore(
+        self, tmp_path, patched_offload_runtime, monkeypatch
+    ):
+        import vllm_omni.diffusion.offloader as offloader_module
+
+        pipeline, backend = self._rank_local_mmap_pipeline(
+            tmp_path,
+            dp_size=2,
+            dlo_transfers={"dit": "allgather", "text_encoder": "rank-local"},
+        )
+        backend.dp_group = object()
+        restore = Mock()
+        monkeypatch.setattr(DistributedLayerwiseOffloadHook, "restore_next_block_to_cpu", restore)
+
+        sync_failing = {"armed": False}
+
+        def failing_sync():
+            if sync_failing["armed"]:
+                raise RuntimeError("injected sync failure")
+
+        def failing_cleanup(_backend):
+            sync_failing["armed"] = True
+            raise RuntimeError("injected late startup failure")
+
+        monkeypatch.setattr(dist_backend_module.current_omni_platform, "synchronize", failing_sync)
+        monkeypatch.setattr(DistributedLayerwiseOffloadBackend, "_cleanup_after_loading", failing_cleanup)
+        monkeypatch.setattr(offloader_module, "get_offload_backend", lambda *args, **kwargs: backend)
+
+        with pytest.raises(RuntimeError, match="injected late startup failure"):
+            offloader_module.enable_offload_backend(SimpleNamespace(), pipeline, device=torch.device("cpu"))
+
+        restore.assert_not_called()
+        assert backend._all_hook_groups
+        assert backend._poisoned_reason is not None
+        with pytest.raises(RuntimeError, match="recreate the backend"):
+            backend.enable(pipeline)
+
+    def test_first_hook_failure_after_mmap_load_poisons_backend(self, tmp_path, patched_offload_runtime, monkeypatch):
+        pipeline, backend = self._rank_local_mmap_pipeline(
+            tmp_path,
+            dp_size=2,
+            dlo_transfers={"dit": "allgather", "text_encoder": "rank-local"},
+        )
+        backend.dp_group = object()
+        restore = Mock()
+        monkeypatch.setattr(DistributedLayerwiseOffloadHook, "restore_next_block_to_cpu", restore)
+        monkeypatch.setattr(
+            dist_backend_module,
+            "apply_distributed_block_hook",
+            Mock(side_effect=RuntimeError("injected first hook failure")),
+        )
+
+        with pytest.raises(RuntimeError, match="injected first hook failure"):
+            backend.enable(pipeline)
+
+        restore.assert_not_called()
+        assert not backend._all_hook_groups
+        assert backend.host_weight_plan is None
+        assert backend._poisoned_reason is not None
+        with pytest.raises(RuntimeError, match="recreate the backend"):
+            backend.enable(pipeline)
+
+    def test_first_hook_failure_after_rank_local_mmap_load_poisons_backend(
+        self, tmp_path, patched_offload_runtime, monkeypatch
+    ):
+        pipeline, backend = self._rank_local_mmap_pipeline(
+            tmp_path,
+            dp_size=1,
+            dlo_transfers={"dit": "rank-local", "text_encoder": "rank-local"},
+        )
+        restore = Mock()
+        monkeypatch.setattr(DistributedLayerwiseOffloadHook, "restore_next_block_to_cpu", restore)
+        monkeypatch.setattr(
+            dist_backend_module,
+            "apply_distributed_block_hook",
+            Mock(side_effect=RuntimeError("injected first hook failure")),
+        )
+
+        with pytest.raises(RuntimeError, match="injected first hook failure"):
+            backend.enable(pipeline)
+
+        restore.assert_not_called()
+        assert not backend._all_hook_groups
+        assert backend.host_weight_plan is None
+        assert backend._poisoned_reason is not None
+        with pytest.raises(RuntimeError, match="recreate the backend"):
+            backend.enable(pipeline)
+
     def test_submodule_backend_streams_a_planned_encoder_including_vision_blocks(
         self, tmp_path, patched_offload_runtime
     ):

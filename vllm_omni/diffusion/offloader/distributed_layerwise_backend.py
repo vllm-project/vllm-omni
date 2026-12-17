@@ -2553,6 +2553,14 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         restore_allgather_weights: bool,
         restore_host_weights: bool = True,
     ) -> None:
+        if self._poisoned_reason is not None:
+            # A poisoned backend has already discarded the host masters a
+            # restoration would need. A cleanup retry (the startup boundary
+            # re-disables after a failed rollback) must keep skipping
+            # restoration instead of re-materializing mmap blocks in host
+            # memory.
+            restore_allgather_weights = False
+            restore_host_weights = False
         has_open_lease = self._host_weight_lease is not None and not self._host_weight_lease.closed
         has_registration = self._host_registration is not None
         has_carrier = (
@@ -2596,19 +2604,32 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         allgather_hooks = [hook for hook in unique_hooks if hook.dp_size > 1]
         rank_local_hooks = [hook for hook in unique_hooks if hook.dp_size <= 1]
         skipped_allgather = bool(allgather_hooks) and not restore_allgather_weights
-        if skipped_allgather:
+        orphaned_allgather_sources = (
+            not restore_allgather_weights and self._using_mmap and not self._using_rank_local_mmap
+        )
+        if self._poisoned_reason is None and (skipped_allgather or orphaned_allgather_sources):
             # Startup rollback cannot safely enter a collective that a failed
             # peer may never reach, and shutdown has no later user. Those blocks
             # cannot be reconstructed, so make accidental reuse explicit
-            # instead of accepting zero weights.
+            # instead of accepting zero weights. The orphaned-source case also
+            # covers a failure before the first hook completed: cleanup drops
+            # the plan and fusion map, so a direct retry would otherwise treat
+            # the empty fused placeholders as ordinary weights.
             self._poisoned_reason = (
                 "Distributed layerwise offload skipped AllGather weight restoration; "
                 "recreate the backend and reload the pipeline before retrying"
             )
-        elif not restore_host_weights and (rank_local_hooks or self._resident_layer_group is not None):
+        elif (
+            self._poisoned_reason is None
+            and not restore_host_weights
+            and (rank_local_hooks or self._resident_layer_group is not None or self._using_rank_local_mmap)
+        ):
             # Shutdown has no later user either. Restoring a rank-local mmap
             # block re-materializes its runtime weights, fused ones included,
             # in host memory. Leave the placeholders and poison the backend.
+            # The mmap flag also covers a failure before the first hook
+            # completed, when cleanup drops the fused sources with nothing to
+            # restore through.
             self._poisoned_reason = (
                 "Distributed layerwise offload skipped rank-local weight restoration; "
                 "recreate the backend and reload the pipeline before retrying"
