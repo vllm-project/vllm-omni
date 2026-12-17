@@ -604,12 +604,13 @@ def _speech_projection(source: dict, spec: dict, target: dict, root: Path) -> tu
 
 
 def _qwen3_tts_projection(source: dict, target: dict, expected: dict, *, ascend: bool) -> dict:
-    """Audit the shared two-card Qwen3-TTS stage split. There is no base deploy YAML."""
+    """Audit Qwen3-TTS stage placement against the source. There is no base deploy YAML."""
     params = source["server_params"]
     if set(params) - {"model", "stage_overrides"}:
         raise ValueError("Unsupported Qwen3-TTS source server fields; review the adapter")
     if params.get("stage_overrides") != expected["stage_overrides"]:
         raise ValueError("Qwen3-TTS source stage placement changed; review the adapter")
+    vocoder_gpu = int(expected["stage_overrides"]["1"]["devices"])
     stages = target["stages"]
     engine = stages["tts_engine"]
     vocoder = stages["vocoder"]
@@ -618,8 +619,8 @@ def _qwen3_tts_projection(source: dict, target: dict, expected: dict, *, ascend:
         or set(stages) != {"tts_engine", "vocoder"}
         or engine.get("gpu") != 0
         or engine.get("process") != "pipeline"
-        or vocoder.get("gpu") != 1
-        or vocoder.get("process") != "vocoder"
+        or vocoder.get("gpu") != vocoder_gpu
+        or vocoder.get("process") != ("pipeline" if vocoder_gpu == 0 else "vocoder")
         or (ascend and engine.get("engine", {}).get("attention_backend") != "ascend")
         or (not ascend and "engine" in engine)
     ):

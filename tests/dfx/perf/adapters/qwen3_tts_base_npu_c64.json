@@ -83,7 +83,6 @@
     "comparison_gaps": [
       "The source sweep is concurrency 8/16/64 with prompt counts 80/128/128. This route keeps the C64 point and its paired 128 prompts.",
       "The dataset is linyueqian/seed-tts-eval-subset, the in-repo Qwen3-TTS-Base case, not the 1088-utterance MiniCPM Seed-TTS repo.",
-      "No 1-card 2-stage source exists for the issue's C1 row, so that row is not this adapter.",
       "Ascend attention is set on the TTS engine. Device execution is not validated."
     ],
     "inference_devices": 2

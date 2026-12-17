@@ -32,6 +32,7 @@ DIFFUSION_IMAGE_KEY = "image-build-sglang-diffusion"
 WEEKLY_MODEL_KEYS = {
     "qwen3-omni-seed-tts": "perf-sglang-qwen3-omni-seed-tts",
     "qwen3-tts-base-c64": "perf-sglang-qwen3-tts-base-c64",
+    "qwen3-tts-base-c1": "perf-sglang-qwen3-tts-base-c1",
     "minicpm-o-seed-tts": "perf-sglang-minicpm-o-seed-tts",
     "minicpm-o-duplex-eval-c1": "perf-sglang-minicpm-o-duplex-eval-c1",
     "qwen3-omni-duplex-eval-c1": "perf-sglang-qwen3-omni-duplex-eval-c1",

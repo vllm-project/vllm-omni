@@ -133,6 +133,7 @@ def test_targeted_refresh_builds_image_only_for_explicit_valid_selection(
     ("case", "adapter", "cards"),
     [
         ("qwen3-tts-base-c64", "qwen3_tts_base_h100_c64.json", 2),
+        ("qwen3-tts-base-c1", "qwen3_tts_base_h100_c1.json", 1),
         ("minicpm-o-seed-tts", "minicpmo_seed_tts_h100.json", 1),
     ],
 )
@@ -261,6 +262,7 @@ def test_schedule_first_uploads_cuda_image_and_npu_cases(comparison_runner, tmp_
         "perf-sglang-npu-minicpm-o-duplex-eval-c1",
         "perf-sglang-npu-minicpm-o-duplex-eval-c8",
         "perf-sglang-npu-qwen3-tts-base-c64",
+        "perf-sglang-npu-qwen3-tts-base-c1",
     ]
     assert all("if" not in step for step in npu_cases)
     minicpm = by_key["perf-sglang-npu-minicpm-o-seed-tts"]
@@ -369,6 +371,7 @@ def test_built_weekly_image_uploads_only_validated_sglang_workloads(comparison_r
     assert set(jobs) == {
         "perf-sglang-qwen3-omni-seed-tts",
         "perf-sglang-qwen3-tts-base-c64",
+        "perf-sglang-qwen3-tts-base-c1",
         "perf-sglang-minicpm-o-seed-tts",
         "perf-sglang-minicpm-o-duplex-eval-c1",
         "perf-sglang-qwen3-omni-duplex-eval-c1",
@@ -378,6 +381,7 @@ def test_built_weekly_image_uploads_only_validated_sglang_workloads(comparison_r
     for key, cards in (
         ("perf-sglang-qwen3-omni-seed-tts", 2),
         ("perf-sglang-qwen3-tts-base-c64", 2),
+        ("perf-sglang-qwen3-tts-base-c1", 1),
         ("perf-sglang-minicpm-o-seed-tts", 1),
         ("perf-sglang-minicpm-o-duplex-eval-c1", 2),
         ("perf-sglang-qwen3-omni-duplex-eval-c1", 3),
@@ -606,6 +610,7 @@ OMNI_FIRST_UPLOAD = {
     "perf-sglang-npu-minicpm-o-duplex-eval-c1",
     "perf-sglang-npu-minicpm-o-duplex-eval-c8",
     "perf-sglang-npu-qwen3-tts-base-c64",
+    "perf-sglang-npu-qwen3-tts-base-c1",
 }
 DIFFUSION_FIRST_UPLOAD = {
     "image-build-sglang-diffusion",
@@ -668,6 +673,7 @@ def test_locked_omni_part_still_uploads_cuda_sglang_omni_jobs(comparison_runner,
     assert uploaded_keys(tmp_path) == {
         "perf-sglang-qwen3-omni-seed-tts",
         "perf-sglang-qwen3-tts-base-c64",
+        "perf-sglang-qwen3-tts-base-c1",
         "perf-sglang-minicpm-o-seed-tts",
         "perf-sglang-minicpm-o-duplex-eval-c1",
         "perf-sglang-qwen3-omni-duplex-eval-c1",
