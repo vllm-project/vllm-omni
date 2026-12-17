@@ -13,6 +13,7 @@ import socket
 
 import pytest
 import torch
+from vllm.model_executor.layers.linear import LinearBase
 
 from vllm_omni.diffusion.attention.backends.sdpa import SDPABackend
 from vllm_omni.diffusion.config import set_current_diffusion_config
@@ -68,6 +69,7 @@ def _reinit_parameters(model: torch.nn.Module) -> None:
         if isinstance(
             module,
             (
+                LinearBase,
                 torch.nn.Linear,
                 torch.nn.Conv1d,
                 torch.nn.Conv2d,
@@ -84,7 +86,7 @@ def _reinit_parameters(model: torch.nn.Module) -> None:
 
     with torch.no_grad():
         model.apply(init_module)
-        for module_name, module in model.named_modules():
+        for module in model.modules():
             weight = getattr(module, "weight", None)
             if (
                 isinstance(weight, torch.nn.Parameter)
@@ -137,6 +139,8 @@ def _tiny_model() -> HeliosTransformer3DModel:
             has_multi_term_memory_patch=True,
         )
         _reinit_parameters(model)
+        for name, parameter in model.named_parameters():
+            assert torch.isfinite(parameter).all(), f"Non-finite fixture parameter: {name}"
         return model.eval()
 
 
