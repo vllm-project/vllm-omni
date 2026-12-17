@@ -289,8 +289,10 @@ Run this block on the Linux Docker host with the server idle. Set
 ffmpeg and ffprobe. Each measurement includes `docker exec`, the synchronous
 request and writing the MP4 inside the container. RTF divides this elapsed
 time by the requested 15 seconds. Server-side inference time excludes some
-of that work. After timing, ffprobe prints each stream's duration and ffmpeg
-decodes both streams.
+of that work. After timing, check the first video and audio streams with
+ffprobe and decode both with ffmpeg. This recipe allows 0.2 s on either
+side of 15 s for frame rounding and audio padding. The measured streams
+were 15.083 s for video and 15.075 s for audio.
 
 ```bash
 export CONTAINER=vllm-omni-npu
@@ -320,7 +322,17 @@ export CONTAINER=vllm-omni-npu
   done
   for run in run1 run2 run3; do
     docker exec "$CONTAINER" ffprobe -v error -show_entries stream=codec_type,duration \
-      -of csv=p=0 "$out/$run.mp4"
+      -of csv=p=0 "$out/$run.mp4" | LC_ALL=C awk -F, -v run="$run" '
+        ($1 == "video" || $1 == "audio") && !($1 in valid) {
+          print run, $1, $2, "s"
+          valid[$1] = ($2 ~ /^[0-9]+([.][0-9]+)?$/ && $2 >= 14.8 && $2 <= 15.2)
+        }
+        END {
+          if (!valid["video"] || !valid["audio"]) {
+            print "FAIL", run, "expected both streams to last 14.8 to 15.2 s"
+            exit 1
+          }
+        }'
     docker exec "$CONTAINER" ffmpeg -v error -xerror -i "$out/$run.mp4" \
       -map 0:v:0 -map 0:a:0 -f null -
   done
@@ -331,11 +343,12 @@ export CONTAINER=vllm-omni-npu
 ```
 
 Exclude both warmups. Report all three times and their median alongside
-the commit, image digest, MindIE-SD build and NPU topology. Count the target
-as met only if all three responses decode with video and audio and each
-takes strictly less than 15 seconds. Inspect motion, audio level and sync
-on representative prompts and seeds. Sparse attention and quantizing the
-fused weights can change both the picture and the sound.
+the commit, image digest, MindIE-SD build and NPU topology. Each of the
+three requests must take strictly less than 15 seconds. Both streams in
+each response must decode and last 14.8 to 15.2 seconds, inclusive.
+Inspect motion, audio level and sync on representative prompts and seeds.
+Sparse attention and quantizing the fused weights can change both the
+picture and the sound.
 
 #### Four-step T2VA results
 
