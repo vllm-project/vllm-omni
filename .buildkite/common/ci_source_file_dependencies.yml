@@ -1012,6 +1012,18 @@ source_file_dependencies:
     - requirements/npu-test.txt
     - .buildkite/npu/scripts/build-npu-image.sh
 
+  diffusion_ulysses_symmetric_memory_npu:
+    - docker/Dockerfile.npu
+    - docker/Dockerfile.npu.ci
+    - docker/check_npu_vllm.py
+    - requirements/npu.txt
+    - requirements/npu-test.txt
+    - vllm_omni/diffusion/attention/parallel/
+    - vllm_omni/diffusion/distributed/
+    - tests/diffusion/distributed/test_ulysses_symmetric_memory_npu.py
+    - tests/helpers/mark.py
+    - .buildkite/npu/test-npu-ready.yml
+
   ci_rocm:
     - *ci_common
     - tools/build_gradio_pillow13.py
