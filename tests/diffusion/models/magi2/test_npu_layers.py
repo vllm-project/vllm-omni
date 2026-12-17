@@ -294,6 +294,43 @@ def test_add_rms_norm_cast_falls_back_to_native_without_capability_or_flag(monke
 
 
 @pytest.mark.cpu
+def test_sinkhorn_op_epsilon_eligibility_boundary(mocker, monkeypatch):
+    """The SK op stays eligible for epsilons below fp32 resolution and yields
+    to the eager fallback once the requested damping could change results.
+
+    Pins the ``SINKHORN_OP_MAX_EPSILON`` boundary of ``try_mhc_sinkhorn``:
+    0 and 1e-12 (the shipped ``sinkhorn_epsilon``) reach the op; anything
+    above the tolerance returns ``None`` so the eager iteration applies it.
+    """
+    fake_result = torch.empty(8, 4, 4, dtype=torch.float32)
+    fake_op = mocker.patch(
+        "torch_npu.npu_mhc_sinkhorn",
+        create=True,
+        return_value=(fake_result,),
+    )
+    monkeypatch.setattr(npu_mhc, "is_contiguous_nd", lambda t: True)
+    monkeypatch.setattr(npu_mhc, "_FAILED_MHC_KERNELS", set())
+    monkeypatch.setattr(npu_mhc, "_mhc_kernel_key", lambda t, name: "probe-key")
+
+    def eligible(epsilon):
+        gated = mocker.MagicMock()
+        gated.device.type = "npu"
+        gated.dtype = torch.float32
+        gated.ndim = 3
+        gated.requires_grad = False
+        gated.shape = torch.Size([8, 4, 4])
+        gated.transpose.return_value.contiguous.return_value.transpose.return_value.contiguous.return_value = gated
+        return npu_mhc.try_mhc_sinkhorn(gated, iterations=8, epsilon=epsilon) is not None
+
+    assert eligible(0.0)
+    assert eligible(1e-12)
+    assert eligible(npu_mhc.SINKHORN_OP_MAX_EPSILON)
+    assert not eligible(npu_mhc.SINKHORN_OP_MAX_EPSILON * 2)
+    assert not eligible(1e-3)
+    assert fake_op.call_count == 3
+
+
+@pytest.mark.cpu
 def test_overlap_mismatch_flag_agreed_over_ulysses_group(monkeypatch):
     """The plain-vs-overlap fallback decision must be collective.
 

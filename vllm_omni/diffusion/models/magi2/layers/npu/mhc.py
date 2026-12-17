@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """Fused four-stream MAGI-2 mHC post-processing for Ascend."""
 
@@ -10,6 +12,8 @@ import torch_npu
 from vllm.triton_utils import HAS_TRITON, triton
 
 HAS_ADD_RMS_NORM_CAST = hasattr(torch_npu, "npu_add_rms_norm_cast")
+
+SINKHORN_OP_MAX_EPSILON = 1e-9
 
 from vllm_omni.diffusion.layers.mhc import (
     _FAILED_MHC_KERNELS,
@@ -103,13 +107,16 @@ def try_mhc_sinkhorn(
 ) -> torch.Tensor | None:
     """Run the Sinkhorn projection through ``torch_npu.npu_mhc_sinkhorn``.
 
-    The op path requires ``epsilon == 0`` (its calibrated contract); any other
-    ``epsilon`` returns ``None`` so callers fall back to the eager iteration,
-    which applies the requested value.
+    The op is calibrated for ``epsilon == 0``; ``epsilon`` values up to
+    ``SINKHORN_OP_MAX_EPSILON`` are below fp32 resolution for the O(1)
+    probability sums the op consumes, so the op stays the faithful
+    evaluation of the requested iteration. Larger ``epsilon`` returns
+    ``None`` so callers fall back to the eager iteration, which applies
+    the requested value.
     """
     if (
         gated.device.type != "npu"
-        or epsilon != 0.0
+        or epsilon > SINKHORN_OP_MAX_EPSILON
         or torch.compiler.is_compiling()
         or torch.is_autocast_enabled(gated.device.type)
         or (torch.is_grad_enabled() and gated.requires_grad)
