@@ -840,6 +840,16 @@ class DiffusionEngine:
                     # The gate closed while the batching wait released the lock.
                     continue
 
+                if self._wait_for_stream_pre_encode_coalesce_locked() and (
+                    self.stop_event.is_set()
+                    or self._scheduling_paused
+                    or self._playback_blocked()
+                    or not self.scheduler.has_requests()
+                    or not self._rpc_queue.empty()
+                    or not self.abort_queue.empty()
+                ):
+                    continue
+
                 try:
                     sched_output = self.scheduler.schedule()
                     for request_id in sched_output.scheduled_request_ids:
@@ -1004,6 +1014,63 @@ class DiffusionEngine:
         dp_size = int(getattr(parallel_config, "data_parallel_size", 1) or 1)
         return dp_size == 1
 
+    def _count_eligible_pure_text_waiting_locked(self, exclude_rids: set[str]) -> int:
+        count = 0
+        for wid in getattr(self.scheduler, "_waiting", ()):
+            if wid in exclude_rids:
+                continue
+            state = self.scheduler.get_request_state(wid)
+            if state is None or state.is_finished():
+                continue
+            if _extract_pure_text_prompt(state.req) is not None:
+                count += 1
+                if count >= _STREAM_PRE_ENCODE_MAX_BATCH:
+                    break
+        return count
+
+    def _wait_for_stream_pre_encode_coalesce_locked(self) -> bool:
+        """Briefly coalesce initial idle pure-text arrivals before scheduling."""
+        if (
+            not self._stream_pre_encode_was_idle
+            or self._stream_pre_encoded_rids
+            or _STREAM_PRE_ENCODE_INIT_WAIT_MS <= 0.0
+            or not self._is_stream_pre_encode_enabled()
+        ):
+            return False
+        first_prompt = None
+        for wid in getattr(self.scheduler, "_waiting", ()):
+            state = self.scheduler.get_request_state(wid)
+            if state is not None and not state.is_finished():
+                first_prompt = _extract_pure_text_prompt(state.req)
+                break
+        if first_prompt is None:
+            return False
+
+        pre_rids = self._stream_pre_encoded_rids or set()
+        eligible = self._count_eligible_pure_text_waiting_locked(pre_rids)
+        if eligible <= 0 or eligible >= _STREAM_PRE_ENCODE_MAX_BATCH:
+            return False
+
+        deadline = time.monotonic() + _STREAM_PRE_ENCODE_INIT_WAIT_MS / 1000.0
+        stop_event = self.stop_event
+        waited = False
+        while (
+            (stop_event is None or not stop_event.is_set())
+            and not self._scheduling_paused
+            and self.abort_queue.empty()
+            and self._rpc_queue.empty()
+            and 0 < eligible < _STREAM_PRE_ENCODE_MAX_BATCH
+        ):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            self._cv.wait(timeout=min(remaining, 0.002))
+            waited = True
+            eligible = self._count_eligible_pure_text_waiting_locked(pre_rids)
+        if waited:
+            self._stream_pre_encode_was_idle = False
+        return waited or not self.abort_queue.empty()
+
     def _maybe_stream_pre_encode_for_wave(self, sched_output: DiffusionSchedulerOutput) -> None:
         """Batch-encode current and waiting pure-text requests per request_id before a wave."""
         if not self._is_stream_pre_encode_enabled():
@@ -1027,52 +1094,33 @@ class DiffusionEngine:
             if prompt is not None:
                 curr_items.append((rid, prompt))
 
-        if not curr_items:
-            self._stream_pre_encode_was_idle = False
-            return
-
-        was_idle = self._stream_pre_encode_was_idle
         self._stream_pre_encode_was_idle = False
+        if not curr_items:
+            return
 
         max_batch = max(2, len(curr_items), _STREAM_PRE_ENCODE_MAX_BATCH)
         max_waiting = max(0, max_batch - len(curr_items))
 
-        def _collect_waiting_locked() -> list[tuple[str, str]]:
-            if max_waiting <= 0:
-                return []
-            found: list[tuple[str, str]] = []
-            for wid in getattr(self.scheduler, "_waiting", ()):
-                if wid in curr_rids or wid in pre_rids:
-                    continue
-                state = self.scheduler.get_request_state(wid)
-                if state is None or state.is_finished():
-                    continue
-                prompt = _extract_pure_text_prompt(state.req)
-                if prompt is not None:
-                    found.append((wid, prompt))
-                    if len(found) >= max_waiting:
-                        break
-            return found
-
         with self._cv:
+            if not self.abort_queue.empty():
+                return
             if pre_rids:
                 stale = [rid for rid in pre_rids if self.scheduler.get_request_state(rid) is None]
                 for rid in stale:
                     pre_rids.discard(rid)
-            waiting_items = _collect_waiting_locked()
-            if was_idle and not pre_rids and _STREAM_PRE_ENCODE_INIT_WAIT_MS > 0.0 and len(waiting_items) < max_waiting:
-                deadline = time.monotonic() + _STREAM_PRE_ENCODE_INIT_WAIT_MS / 1000.0
-                stop_event = self.stop_event
-                while (
-                    (stop_event is None or not stop_event.is_set())
-                    and not self._scheduling_paused
-                    and len(waiting_items) < max_waiting
-                ):
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0.0:
-                        break
-                    self._cv.wait(timeout=min(remaining, 0.002))
-                    waiting_items = _collect_waiting_locked()
+            waiting_items: list[tuple[str, str]] = []
+            if max_waiting > 0:
+                for wid in getattr(self.scheduler, "_waiting", ()):
+                    if wid in curr_rids or wid in pre_rids:
+                        continue
+                    state = self.scheduler.get_request_state(wid)
+                    if state is None or state.is_finished():
+                        continue
+                    prompt = _extract_pure_text_prompt(state.req)
+                    if prompt is not None:
+                        waiting_items.append((wid, prompt))
+                        if len(waiting_items) >= max_waiting:
+                            break
 
         items: list[tuple[str, str]] = [*curr_items, *waiting_items]
         if len(items) < 2:

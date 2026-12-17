@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 from collections import deque
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -14,11 +15,18 @@ from typing import Any
 import pytest
 import torch
 
+from vllm_omni.diffusion import diffusion_engine as de_mod
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_image as h3i
 from vllm_omni.diffusion.models.minimax_h3.encoder import (
     MiniMaxH3Qwen3VLEncoder,
     MiniMaxH3Qwen3VLTextModel,
+)
+from vllm_omni.diffusion.sched.interface import (
+    CachedRequestData,
+    DiffusionRequestStatus,
+    DiffusionSchedulerOutput,
+    _AdmissionWaitDecision,
 )
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
@@ -27,7 +35,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
 def _build_toy_qwen_encoder() -> MiniMaxH3Qwen3VLEncoder:
-    torch.manual_seed(0)
+    torch.manual_seed(23)
     cfg = SimpleNamespace(
         vocab_size=128,
         hidden_size=32,
@@ -71,7 +79,7 @@ def test_encode_ids_batch_causal_parity_and_multimodal_fallback(monkeypatch: pyt
     for got, ref in zip(batched, serial, strict=True):
         assert got.shape == ref.shape
         assert got.dtype == torch.bfloat16
-        torch.testing.assert_close(got, ref, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(got, ref, atol=1e-5, rtol=1e-4)
 
     seq_c_alt = seq_c.clone()
     seq_c_alt[5:] = 99
@@ -229,3 +237,200 @@ def test_stream_pre_encode_end_to_end_serving_wave_and_abort(monkeypatch: pytest
     eng._maybe_stream_pre_encode_for_wave(sched_out)
     assert eng._stream_pre_encode_supported is False
     assert worker.drop_pre_encoded_texts(["r0"]) == 0
+
+
+class _MinimalScheduler:
+    def __init__(self) -> None:
+        self._waiting: deque[str] = deque()
+        self._running: list[str] = []
+        self._states: dict[str, Any] = {}
+        self._finished: set[str] = set()
+        self._kv_draining_requests: dict[str, Any] = {}
+        self._step_id = 0
+
+    def add(self, rid: str, prompt: str) -> None:
+        req = SimpleNamespace(
+            request_id=rid,
+            prompt=prompt,
+            sampling_params=SimpleNamespace(emit_request_lifecycle=False),
+            is_dummy_run_request_id=lambda _id: False,
+        )
+        state = SimpleNamespace(
+            request_id=rid,
+            req=req,
+            status=DiffusionRequestStatus.WAITING,
+            is_finished=lambda: DiffusionRequestStatus.is_finished(state.status),
+        )
+        self._states[rid] = state
+        self._waiting.append(rid)
+
+    def has_requests(self) -> bool:
+        return bool(self._waiting or self._running)
+
+    def pending_finished_request_ids(self) -> set[str]:
+        return {rid for rid in self._finished if rid in self._states and self._states[rid].is_finished()}
+
+    def get_execution_wait_timeout(self, now: float) -> float | None:
+        del now
+        return 0.0
+
+    def get_admission_wait_decision(self, *, now: float, dp_concurrent: bool = False) -> _AdmissionWaitDecision:
+        del now, dp_concurrent
+        return _AdmissionWaitDecision(should_wait=False)
+
+    def get_request_state(self, rid: str) -> Any:
+        return self._states.get(rid)
+
+    def finish_requests(self, rid: str, status: DiffusionRequestStatus) -> None:
+        state = self._states.get(rid)
+        if state is None:
+            return
+        state.status = status
+        if rid in self._waiting:
+            self._waiting.remove(rid)
+        if rid in self._running:
+            self._running.remove(rid)
+        self._finished.add(rid)
+
+    def schedule(self) -> DiffusionSchedulerOutput:
+        scheduled_new: list[Any] = []
+        while self._waiting and not scheduled_new:
+            rid = self._waiting.popleft()
+            state = self._states[rid]
+            if state.is_finished():
+                continue
+            state.status = DiffusionRequestStatus.RUNNING
+            self._running.append(rid)
+            scheduled_new.append(SimpleNamespace(request_id=rid, req=state.req))
+        out = DiffusionSchedulerOutput(
+            step_id=self._step_id,
+            scheduled_new_reqs=scheduled_new,
+            scheduled_cached_reqs=CachedRequestData.make_empty(),
+            finished_req_ids=set(self._finished),
+            num_running_reqs=len(self._running),
+            num_waiting_reqs=len(self._waiting),
+        )
+        self._step_id += 1
+        self._finished.clear()
+        return out
+
+    def update_from_output(self, sched_output: DiffusionSchedulerOutput, _output: Any) -> set[str]:
+        done: set[str] = set()
+        for rid in sched_output.scheduled_request_ids:
+            self.finish_requests(rid, DiffusionRequestStatus.FINISHED_COMPLETED)
+            done.add(rid)
+        return done
+
+
+class _SignalingCondition:
+    def __init__(self, entered: threading.Event) -> None:
+        self._cond = threading.Condition()
+        self._entered = entered
+
+    def __enter__(self) -> _SignalingCondition:
+        self._cond.acquire()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._cond.release()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        self._entered.set()
+        return self._cond.wait(timeout=timeout)
+
+    def notify_all(self) -> None:
+        self._cond.notify_all()
+
+
+@pytest.mark.parametrize("with_second_request", [False, True])
+def test_stream_pre_encode_abort_during_coalesce_wait_skips_execution(
+    monkeypatch: pytest.MonkeyPatch, with_second_request: bool
+) -> None:
+    monkeypatch.setenv("VLLM_OMNI_STREAM_PRE_ENCODE", "1")
+    monkeypatch.setattr(de_mod, "_STREAM_PRE_ENCODE_INIT_WAIT_MS", 500.0)
+
+    wait_entered = threading.Event()
+    aborted_emitted = threading.Event()
+    second_executed = threading.Event()
+    pre_encoded_rids: list[str] = []
+    executed_rids: list[str] = []
+
+    scheduler = _MinimalScheduler()
+    scheduler.add("r0", "sunset")
+    if with_second_request:
+        scheduler.add("r1", "mountain")
+
+    eng = object.__new__(DiffusionEngine)
+    eng.od_config = SimpleNamespace(step_execution=False, parallel_config=SimpleNamespace(data_parallel_size=1))
+    eng.dp_concurrent = False
+    eng._closed = False
+    eng._cv = _SignalingCondition(wait_entered)
+    eng.stop_event = threading.Event()
+    eng._rpc_queue = queue.Queue()
+    eng.abort_queue = queue.Queue()
+    eng._scheduling_paused = False
+    eng._streaming_playback = {}
+    eng._request_cancellations = None
+    eng._stream_pre_encoded_rids = set()
+    eng._stream_pre_encode_was_idle = True
+    eng._stream_pre_encode_supported = None
+    eng.scheduler = scheduler
+
+    def fake_rpc(method: str, *, args: tuple[Any, ...] = (), **_kw: Any) -> int:
+        if method == "pre_encode_texts":
+            pre_encoded_rids.extend(rid for rid, _ in args[0])
+            return len(args[0])
+        return 0
+
+    def fake_execute(sched_output: DiffusionSchedulerOutput) -> Any:
+        executed_rids.extend(sched_output.scheduled_request_ids)
+        if "r1" in sched_output.scheduled_request_ids:
+            second_executed.set()
+        return SimpleNamespace()
+
+    def fake_emit_finished(finished_ids: set[str], _runner_output: Any) -> None:
+        if "r0" in finished_ids:
+            aborted_emitted.set()
+
+    def fake_emit_outputs(finished_ids: set[str], *_a: Any, **_kw: Any) -> None:
+        if "r0" in finished_ids:
+            aborted_emitted.set()
+
+    eng.executor = SimpleNamespace(collective_rpc=fake_rpc)
+    eng.execute_fn = fake_execute
+    eng._process_rpc_queue = lambda: None
+    eng._expire_streaming_idle = lambda: None
+    eng._prepare_kv_for_forward = lambda _sched: None
+    eng._poll_native_kv = lambda **_kw: None
+    eng._cancel_request_chunk_states_locked = lambda _ids: None
+    eng._remove_diffusion_kv_requests = lambda _ids: None
+    eng._emit_finished_outputs = fake_emit_finished
+    eng._emit_outputs = fake_emit_outputs
+    eng._fail_pending_rpcs = lambda _exc: None
+    eng._fail_engine = lambda exc: (_ for _ in ()).throw(exc)
+
+    loop_thread = threading.Thread(target=eng._busy_loop, daemon=True)
+    loop_thread.start()
+    try:
+        assert wait_entered.wait(timeout=5.0)
+        t_abort = time.monotonic()
+        eng.abort("r0")
+        if with_second_request:
+            assert second_executed.wait(timeout=5.0)
+        else:
+            assert aborted_emitted.wait(timeout=5.0)
+        assert (time.monotonic() - t_abort) < 0.4
+    finally:
+        eng.stop_event.set()
+        with eng._cv:
+            eng._cv.notify_all()
+        loop_thread.join(timeout=5.0)
+
+    assert not loop_thread.is_alive()
+    assert "r0" not in pre_encoded_rids
+    assert "r0" not in executed_rids
+    assert scheduler.get_request_state("r0").status == DiffusionRequestStatus.FINISHED_ABORTED
+    if with_second_request:
+        assert executed_rids == ["r1"]
+    else:
+        assert executed_rids == []
