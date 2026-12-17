@@ -181,6 +181,15 @@ def test_runtime_scope_rejection(options):
         OmniDiffusionConfig(**kwargs)
 
 
+@pytest.mark.parametrize(
+    ("options", "flag"),
+    [({"kv_isolate": True}, "--kv-isolate"), ({"kv_offload_config": {"mode": "on"}}, "--kv-offload-config")],
+)
+def test_strategy_rejects_reference_kv_at_startup(options, flag):
+    with pytest.raises(ValueError, match=flag):
+        OmniDiffusionConfig(model="unused", diffusion_attention_config=recipe(), **options)
+
+
 def test_strategy_rejects_a_second_attention_schedule():
     with pytest.raises(ValueError, match="cannot be combined with diffusion_attention_schedule"):
         OmniDiffusionConfig(

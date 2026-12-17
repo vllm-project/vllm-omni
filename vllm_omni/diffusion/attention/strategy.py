@@ -67,6 +67,8 @@ class AttentionStrategy:
     def __init__(self, presets, layout, layouts, schedule, small_request=None, additional_schedules=None):
         if not presets:
             raise ValueError("An attention strategy requires presets")
+        if any(spec.backend.upper() == "SLA_ATTN" for spec in presets.values()):
+            raise ValueError("SLA_ATTN does not support attention strategies; select a fixed per-role backend.")
         self.presets = deepcopy(dict(presets))
         if layout is not None:
             if layouts is not None or schedule is not None:
@@ -221,6 +223,10 @@ def validate_strategy_runtime(config):
         unsupported.append(f"KV mode {config.diffusion_kv_mode.value}")
     if config.diffusion_kv_cache_dtype not in (None, "auto", "float"):
         unsupported.append(f"KV quantization ({config.diffusion_kv_cache_dtype})")
+    if getattr(config, "kv_isolate", False):
+        unsupported.append("reference KV isolation (--kv-isolate)")
+    if getattr(config, "kv_offload_config", None) is not None:
+        unsupported.append("reference KV offload (--kv-offload-config)")
     if unsupported:
         raise ValueError("Attention strategies do not support: " + ", ".join(unsupported))
 
@@ -405,6 +411,8 @@ class AttentionStrategyRunner:
                 raise ValueError("Ulysses attention strategies require regional compilation or eager execution")
         if type(recompile_limit) is not int or recompile_limit < 1:
             raise ValueError("Attention strategy recompile_limit must be a positive integer")
+        options = getattr(self._model, "_attention_strategy_inductor_options", None) if backend == "inductor" else None
+        compile_kwargs = {"options": options} if options is not None else {}
         if granularity == "regional":
             from vllm_omni.diffusion.compile import regionally_compile
 
@@ -414,6 +422,7 @@ class AttentionStrategyRunner:
             regionally_compile(
                 self._model,
                 backend=backend,
+                **compile_kwargs,
                 dynamic=dynamic,
                 fullgraph=False,
                 recompile_limit=recompile_limit,
@@ -426,6 +435,7 @@ class AttentionStrategyRunner:
                 torch.compile(
                     forward,
                     backend=backend,
+                    **compile_kwargs,
                     fullgraph=False,
                     dynamic=dynamic,
                     recompile_limit=recompile_limit,
