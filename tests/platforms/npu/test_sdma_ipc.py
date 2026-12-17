@@ -100,8 +100,6 @@ class _FakeNpuNs:
 
 
 class _FakeAscendClState:
-    """Shared fake ``libascendcl.so`` backing two simulated Ascend dies."""
-
     def __init__(
         self,
         *,
@@ -213,8 +211,8 @@ class _FakeAscendClState:
 
 
 class _FakeTwoRankDist:
-    def __init__(self, npu_ns: _FakeNpuNs | None = None) -> None:
-        self.barrier = threading.Barrier(2)
+    def __init__(self, npu_ns: _FakeNpuNs | None = None, barrier_timeout: float = 5.0) -> None:
+        self.barrier = threading.Barrier(2, timeout=barrier_timeout)
         self.lock = threading.Lock()
         self.npu_ns = npu_ns
         self.ag_objs: list[Any] = [None, None]
@@ -266,7 +264,7 @@ class _FakeTwoRankDist:
             _swap()
 
 
-def _run_two_ranks(fn) -> dict[int, Any]:
+def _run_two_ranks(fn, *, timeout: float = 5.0) -> dict[int, Any]:
     results: dict[int, Any] = {}
     errors: list[BaseException] = []
 
@@ -276,11 +274,13 @@ def _run_two_ranks(fn) -> dict[int, Any]:
         except BaseException as exc:
             errors.append(exc)
 
-    threads = [threading.Thread(target=_worker, args=(r,)) for r in (0, 1)]
+    threads = [threading.Thread(target=_worker, args=(r,), daemon=True) for r in (0, 1)]
     for t in threads:
         t.start()
     for t in threads:
-        t.join()
+        t.join(timeout=timeout)
+    if any(t.is_alive() for t in threads):
+        raise TimeoutError("Two-rank collective deadlocked")
     if errors:
         raise errors[0]
     return results
@@ -302,12 +302,10 @@ def test_align_up_2m_and_allocate_2m_aligned_tensor():
     assert int(view.data_ptr()) % IPC_MEM_ALIGN_BYTES == 0
     assert export_bytes == IPC_MEM_ALIGN_BYTES
     assert validate_2m_ipc_buffer(view) == IPC_MEM_ALIGN_BYTES
-    # Buffer allocated outside inference_mode remains writable outside inference_mode.
     view.fill_(3.0)
     assert float(view[0].item()) == 3.0
     assert backing.untyped_storage().nbytes() >= view.storage_offset() * 2 + export_bytes
 
-    # Misaligned sub-slice and non-contiguous tensor must be rejected.
     with pytest.raises(ValueError, match="2 MiB aligned"):
         validate_2m_ipc_buffer(view[1:])
     with pytest.raises(ValueError, match="contiguous"):
@@ -389,7 +387,6 @@ def test_cross_die_ipc_group_happy_path_eager_and_graph_capture():
         comm_s = _FakeStream()
         dst = torch.zeros_like(local_bufs[0])
 
-        # Eager mode (capturing=False) must synchronize both streams around aclrtMemcpyAsync.
         group.pull_async(
             1,
             int(dst.data_ptr()),
@@ -399,11 +396,9 @@ def test_cross_die_ipc_group_happy_path_eager_and_graph_capture():
             compute_stream=comp_s,
             comm_stream=comm_s,
         )
-        expected_1 = allocs[1 - rank][1][0]
-        assert torch.equal(dst, expected_1)
+        assert torch.equal(dst, allocs[1 - rank][1][0])
         assert comp_s.sync_calls == 1 and comm_s.sync_calls == 1
 
-        # Graph capture mode (capturing=True) must emit 0 stream syncs and replay bit-exactly.
         graph = npu_ns.NPUGraph()
         graph.capture_begin()
         group.pull_async(
@@ -420,11 +415,9 @@ def test_cross_die_ipc_group_happy_path_eager_and_graph_capture():
 
         dst.zero_()
         graph.replay()
-        expected_2 = allocs[1 - rank][2][0]
-        assert torch.equal(dst, expected_2)
+        assert torch.equal(dst, allocs[1 - rank][2][0])
         assert comp_s.sync_calls == 1 and comm_s.sync_calls == 1
 
-        # Bounds validation
         with pytest.raises(IndexError):
             group.pull_async(3, int(dst.data_ptr()), 16, comm_s.npu_stream)
         with pytest.raises(ValueError):
@@ -432,7 +425,7 @@ def test_cross_die_ipc_group_happy_path_eager_and_graph_capture():
 
         fake_dist.barrier.wait()
         group.close()
-        group.close()  # idempotent
+        group.close()
         assert group.is_ready is False
 
     _run_two_ranks(_worker)
@@ -467,6 +460,50 @@ def test_cross_die_ipc_group_single_rank_failure_consensus_rollback(fail_stage: 
 
     results = _run_two_ranks(_worker)
     assert results == {0: False, 1: False}
+    assert len(cl_state.active_keys) == 0
+
+
+@pytest.mark.parametrize("asymmetric_case", ["empty_buffers", "unaligned_buffer", "missing_lib", "count_mismatch"])
+def test_cross_die_ipc_group_asymmetric_local_failure_no_deadlock(asymmetric_case: str):
+    cl_state = _FakeAscendClState()
+    fake_dist = _FakeTwoRankDist(barrier_timeout=3.0)
+    allocs = {
+        r: [allocate_2m_aligned_tensor(128, dtype=torch.bfloat16, device="cpu") for _ in range(3)] for r in (0, 1)
+    }
+
+    def _worker(rank: int) -> bool:
+        if rank == 0 and asymmetric_case == "missing_lib":
+            rt = AclSdmaIpcRuntime(lib_loader=lambda _n: (_ for _ in ()).throw(OSError("missing libascendcl.so")))
+        else:
+            rt = AclSdmaIpcRuntime(lib_loader=lambda _n: cl_state.make_lib(rank))
+
+        if rank == 0 and asymmetric_case == "empty_buffers":
+            bufs: list[torch.Tensor] = []
+            dev: torch.device | None = None
+        elif rank == 0 and asymmetric_case == "unaligned_buffer":
+            bufs = [allocs[0][0][0][1:]] + [b for b, _raw, _eb in allocs[0][1:]]
+            dev = torch.device("cpu")
+        elif rank == 0 and asymmetric_case == "count_mismatch":
+            bufs = [b for b, _raw, _eb in allocs[0][:2]]
+            dev = torch.device("cpu")
+        else:
+            bufs = [b for b, _raw, _eb in allocs[rank]]
+            dev = torch.device("cpu")
+
+        group = CrossDieSdmaIpcGroup(
+            runtime=rt,
+            rank=rank,
+            world_size=2,
+            allgather_object_fn=fake_dist.allgather_fn(rank),
+            allreduce_min_fn=fake_dist.allreduce_min_fn(rank),
+        )
+        ok = group.setup(bufs, device=dev)
+        assert group.is_ready is False
+        return ok
+
+    results = _run_two_ranks(_worker, timeout=5.0)
+    assert results == {0: False, 1: False}
+    assert fake_dist.allgather_calls == 1
     assert len(cl_state.active_keys) == 0
 
 
@@ -508,7 +545,6 @@ def test_double_buffered_weight_ring_sdma_and_fallback_lifecycle(mode: str):
             assert ring.uses_sdma is (mode == "sdma")
             comp_s = npu_ns.current_stream()
 
-            # Eager pass across all 4 layers
             eager_outputs: list[torch.Tensor] = []
             ring.prefetch(0, compute_stream=comp_s, capturing=False)
             for li in range(num_layers):
@@ -521,7 +557,6 @@ def test_double_buffered_weight_ring_sdma_and_fallback_lifecycle(mode: str):
             for li in range(num_layers):
                 assert torch.equal(eager_outputs[li], allocs[1 - rank][li][0])
 
-            # Verify strict 1:1 per-layer event bijection (zero dangling events!).
             for li in range(num_layers):
                 assert ring._ev_comm_start[li].recorded == 1 and ring._ev_comm_start[li].waited == 1
                 assert ring._ev_comm_ready[li].recorded == 1 and ring._ev_comm_ready[li].waited == 1
@@ -530,7 +565,6 @@ def test_double_buffered_weight_ring_sdma_and_fallback_lifecycle(mode: str):
                 else:
                     assert ring._ev_slot_free[li].recorded == 0 and ring._ev_slot_free[li].waited == 0
 
-            # Captured NPUGraph replay pass (zero peer slots before replay!)
             captured_outputs = [torch.zeros_like(local_packs[0]) for _ in range(num_layers)]
             graph = npu_ns.NPUGraph()
             graph.capture_begin()
@@ -551,7 +585,7 @@ def test_double_buffered_weight_ring_sdma_and_fallback_lifecycle(mode: str):
 
             fake_dist.barrier.wait()
             ring.close()
-            ring.close()  # idempotent
+            ring.close()
 
     _run_two_ranks(_worker)
     assert len(cl_state.active_keys) == 0

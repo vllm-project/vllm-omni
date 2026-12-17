@@ -2,12 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Lock-free cross-die SDMA IPC runtime and double-buffered weight ring for Ascend NPU.
 
-Provides a lightweight pure-Python ``ctypes`` binding over ``libascendcl.so``
-for cross-die HBM memory sharing (``aclrtIpcMemGetExportKey`` /
-``aclrtIpcMemImportByKey`` / ``aclrtIpcMemClose``) and one-sided asynchronous
-SDMA pulls (``aclrtMemcpyAsync``), paired with a model-agnostic 2-slot
-double-buffered weight prefetch ring that is safe under ``torch.npu.NPUGraph``
-capture and gracefully falls back to ``torch.distributed.all_to_all_single``.
+Provides a pure-Python ``ctypes`` binding over ``libascendcl.so`` for cross-die
+HBM memory sharing (``aclrtIpcMemGetExportKey`` / ``aclrtIpcMemImportByKey`` /
+``aclrtIpcMemClose``) and one-sided asynchronous SDMA pulls
+(``aclrtMemcpyAsync``), paired with a model-agnostic 2-slot double-buffered
+weight prefetch ring that is safe under ``torch.npu.NPUGraph`` capture and
+falls back to ``torch.distributed.all_to_all_single``.
 """
 
 from __future__ import annotations
@@ -26,12 +26,35 @@ try:
     from vllm.logger import init_logger
 
     logger = init_logger(__name__)
-except ImportError:  # pragma: no cover - fallback for minimal CPU test environments
+except ImportError:
     logger = logging.getLogger(__name__)
 
-# CANN ``aclrtIpcMemGetExportKey`` requires 2 MiB alignment and 2 MiB-multiple
-# export size on Ascend HBM allocations.
 IPC_MEM_ALIGN_BYTES: int = 2 * 1024 * 1024
+
+_ACL_SYMBOL_SPECS: tuple[tuple[str, str, list[Any]], ...] = (
+    ("_fn_enable_peer", "aclrtDeviceEnablePeerAccess", [ctypes.c_int32, ctypes.c_uint32]),
+    (
+        "_fn_export_key",
+        "aclrtIpcMemGetExportKey",
+        [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint64],
+    ),
+    (
+        "_fn_import_key",
+        "aclrtIpcMemImportByKey",
+        [ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p, ctypes.c_uint64],
+    ),
+    ("_fn_close_key", "aclrtIpcMemClose", [ctypes.c_char_p]),
+    (
+        "_fn_memcpy_async",
+        "aclrtMemcpyAsync",
+        [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int32, ctypes.c_void_p],
+    ),
+    (
+        "_fn_memcpy_sync",
+        "aclrtMemcpy",
+        [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int32],
+    ),
+)
 
 __all__ = [
     "IPC_MEM_ALIGN_BYTES",
@@ -62,11 +85,10 @@ def allocate_2m_aligned_tensor(
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
     """Allocate a 2 MiB-aligned contiguous 1D tensor suitable for CANN IPC export.
 
-    Allocates ``align_up_2m(payload_bytes) + 2 MiB`` backing storage so the
-    returned view starts on an exact 2 MiB address AND the entire rounded export
-    region ``[aligned_ptr, aligned_ptr + export_bytes)`` lies strictly within
-    the backing storage. Callers MUST keep the returned ``backing_tensor`` alive
-    for as long as the view or its IPC handle is in use.
+    Allocates ``align_up_2m(payload_bytes) + 2 MiB`` backing storage outside
+    ``inference_mode`` so the view starts on a 2 MiB boundary, remains writable
+    across graph replay boundaries, and covers the rounded export range. Callers
+    must keep the returned backing tensor alive while the IPC handle is open.
 
     Returns:
         ``(aligned_view, backing_tensor, export_bytes)``.
@@ -78,32 +100,20 @@ def allocate_2m_aligned_tensor(
     if IPC_MEM_ALIGN_BYTES % elem_size != 0:
         raise ValueError(f"dtype element size {elem_size} does not divide 2 MiB")
 
-    payload_bytes = n_elems * elem_size
-    export_bytes = align_up_2m(payload_bytes)
+    export_bytes = align_up_2m(n_elems * elem_size)
     raw_elems = (export_bytes + IPC_MEM_ALIGN_BYTES) // elem_size
 
-    # Allocate outside inference_mode so the static buffer remains writable
-    # across inference_mode / no_grad and NPUGraph replay boundaries.
     with torch.inference_mode(False), torch.no_grad():
         backing = torch.empty((raw_elems,), dtype=dtype, device=device)
         raw_ptr = int(backing.data_ptr())
-        aligned_ptr = align_up_2m(raw_ptr)
-        elem_off = (aligned_ptr - raw_ptr) // elem_size
+        elem_off = (align_up_2m(raw_ptr) - raw_ptr) // elem_size
         aligned_view = backing[elem_off : elem_off + n_elems]
 
     return aligned_view, backing, export_bytes
 
 
 def validate_2m_ipc_buffer(tensor: torch.Tensor) -> int:
-    """Validate that ``tensor`` satisfies CANN 2 MiB IPC alignment and bounds.
-
-    Returns:
-        The 2 MiB-rounded ``export_bytes`` size to pass to ``ipc_export_key``.
-
-    Raises:
-        ValueError: If the tensor is empty, non-contiguous, misaligned, or its
-            backing storage cannot cover the 2 MiB-rounded export length.
-    """
+    """Validate CANN 2 MiB IPC alignment and backing bounds, returning ``export_bytes``."""
     if not tensor.is_contiguous():
         raise ValueError("IPC buffer must be contiguous")
     nbytes = int(tensor.numel()) * int(tensor.element_size())
@@ -131,6 +141,22 @@ def _stream_handle(stream: Any) -> int:
     if isinstance(stream, int):
         return stream
     return int(getattr(stream, "npu_stream", getattr(stream, "cuda_stream", 0)))
+
+
+def _resolve_fallback_device(
+    local_buffers: Sequence[torch.Tensor],
+    device: torch.device | None,
+) -> torch.device:
+    if device is not None:
+        return device
+    if local_buffers:
+        return local_buffers[0].device
+    npu = getattr(torch, "npu", None)
+    if npu is not None and callable(getattr(npu, "is_available", None)):
+        with suppress(Exception):
+            if npu.is_available():
+                return torch.device("npu", int(npu.current_device()))
+    return torch.device("cpu")
 
 
 def _default_allgather_object(out_list: list[Any], obj: Any, group: Any) -> None:
@@ -179,11 +205,7 @@ def _finalize_ipc_keys(
 
 
 class AclSdmaIpcRuntime:
-    """Lazy ``ctypes`` binding over ``libascendcl.so`` for cross-die SDMA IPC.
-
-    No NPU device context is initialized on import or construction; the shared
-    library is resolved lazily on first use.
-    """
+    """Lazy ``ctypes`` binding over ``libascendcl.so`` for cross-die SDMA IPC."""
 
     ACL_MEMCPY_DEVICE_TO_DEVICE: int = 3
     ACL_RT_IPC_MEM_EXPORT_FLAG_DISABLE_PID_VALIDATION: int = 1
@@ -214,73 +236,17 @@ class AclSdmaIpcRuntime:
         self._load_attempted = True
         try:
             lib = self._lib_loader(self._lib_name)
-            fn_enable_peer = getattr(lib, "aclrtDeviceEnablePeerAccess", None)
-            fn_export_key = getattr(lib, "aclrtIpcMemGetExportKey", None)
-            fn_import_key = getattr(lib, "aclrtIpcMemImportByKey", None)
-            fn_close_key = getattr(lib, "aclrtIpcMemClose", None)
-            fn_memcpy_async = getattr(lib, "aclrtMemcpyAsync", None)
-            fn_memcpy_sync = getattr(lib, "aclrtMemcpy", None)
-            if any(
-                fn is None
-                for fn in (
-                    fn_enable_peer,
-                    fn_export_key,
-                    fn_import_key,
-                    fn_close_key,
-                    fn_memcpy_async,
-                    fn_memcpy_sync,
-                )
-            ):
-                return False
-
-            fn_enable_peer.argtypes = [ctypes.c_int32, ctypes.c_uint32]
-            fn_enable_peer.restype = ctypes.c_int
-
-            fn_export_key.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_size_t,
-                ctypes.c_char_p,
-                ctypes.c_size_t,
-                ctypes.c_uint64,
-            ]
-            fn_export_key.restype = ctypes.c_int
-
-            fn_import_key.argtypes = [
-                ctypes.POINTER(ctypes.c_void_p),
-                ctypes.c_char_p,
-                ctypes.c_uint64,
-            ]
-            fn_import_key.restype = ctypes.c_int
-
-            fn_close_key.argtypes = [ctypes.c_char_p]
-            fn_close_key.restype = ctypes.c_int
-
-            fn_memcpy_async.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_size_t,
-                ctypes.c_void_p,
-                ctypes.c_size_t,
-                ctypes.c_int32,
-                ctypes.c_void_p,
-            ]
-            fn_memcpy_async.restype = ctypes.c_int
-
-            fn_memcpy_sync.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_size_t,
-                ctypes.c_void_p,
-                ctypes.c_size_t,
-                ctypes.c_int32,
-            ]
-            fn_memcpy_sync.restype = ctypes.c_int
-
+            resolved: dict[str, Any] = {}
+            for attr_name, sym_name, argtypes in _ACL_SYMBOL_SPECS:
+                fn = getattr(lib, sym_name, None)
+                if fn is None:
+                    return False
+                fn.argtypes = argtypes
+                fn.restype = ctypes.c_int
+                resolved[attr_name] = fn
             self._lib = lib
-            self._fn_enable_peer = fn_enable_peer
-            self._fn_export_key = fn_export_key
-            self._fn_import_key = fn_import_key
-            self._fn_close_key = fn_close_key
-            self._fn_memcpy_async = fn_memcpy_async
-            self._fn_memcpy_sync = fn_memcpy_sync
+            for attr_name, fn in resolved.items():
+                setattr(self, attr_name, fn)
             self._available = True
         except Exception as exc:
             logger.debug("Ascend SDMA IPC runtime unavailable (%s: %s).", type(exc).__name__, exc)
@@ -364,12 +330,13 @@ class AclSdmaIpcRuntime:
 
 
 class CrossDieSdmaIpcGroup:
-    """Two-rank cross-die NPU IPC session with atomic consensus rollback.
+    """Two-rank cross-die NPU IPC session with deadlock-free consensus rollback.
 
-    Exports a sequence of 2 MiB-aligned local buffers, exchanges keys in a
-    single ``all_gather_object``, imports peer device pointers, and verifies
-    both ranks succeeded via a ``float32 MIN`` consensus vote. Any single-rank
-    failure cleanly closes all opened handles on both ranks with zero leaks.
+    Exports 2 MiB-aligned local buffers, exchanges keys in one
+    ``all_gather_object``, imports peer device pointers, and confirms both ranks
+    via ``float32 MIN`` reduction. Both ranks always participate in the
+    collective handshake regardless of local validation failures, closing all
+    opened handles on rollback.
     """
 
     def __init__(
@@ -421,27 +388,27 @@ class CrossDieSdmaIpcGroup:
     ) -> bool:
         """Export ``local_buffers`` and import peer pointers across both ranks."""
         self.close()
-        n_bufs = len(local_buffers)
-        if n_bufs == 0:
-            return False
-
         rank, world = self._resolve_rank_world()
         if world != 2 or rank not in (0, 1):
             return False
 
-        dev = device if device is not None else local_buffers[0].device
+        dev = _resolve_fallback_device(local_buffers, device)
         dev_id = (
             int(local_device_id) if local_device_id is not None else (int(dev.index) if dev.index is not None else rank)
         )
+        n_bufs = len(local_buffers)
 
         local_keys: list[bytes] = []
         imported_keys: list[bytes] = []
         peer_ptrs: list[int] = []
-        peer_nbytes: list[int] = []
+        local_nbytes: list[int] = []
         local_ok = 1.0
         err_msg = ""
 
-        if not self._runtime.is_available():
+        if n_bufs == 0:
+            local_ok = 0.0
+            err_msg = "empty local_buffers"
+        elif not self._runtime.is_available():
             local_ok = 0.0
             err_msg = "libascendcl.so IPC symbols unavailable"
         else:
@@ -458,11 +425,11 @@ class CrossDieSdmaIpcGroup:
                     err_msg = f"ipc_export_key failed rc={rc} at idx={idx}"
                     break
                 local_keys.append(key)
-                peer_nbytes.append(int(buf.numel()) * int(buf.element_size()))
+                local_nbytes.append(int(buf.numel()) * int(buf.element_size()))
 
         gathered: list[Any] = [None, None]
+        payload = (True, dev_id, local_keys, local_nbytes) if local_ok > 0.5 else (False, dev_id, [], [])
         try:
-            payload = (dev_id, local_keys, peer_nbytes) if local_ok > 0.5 else None
             self._allgather_object_fn(gathered, payload, self._process_group)
         except Exception as exc:
             local_ok = 0.0
@@ -473,14 +440,14 @@ class CrossDieSdmaIpcGroup:
         if (
             local_ok > 0.5
             and isinstance(peer_entry, tuple)
-            and len(peer_entry) == 3
-            and isinstance(peer_entry[1], list)
+            and len(peer_entry) == 4
+            and peer_entry[0] is True
             and isinstance(peer_entry[2], list)
-            and len(peer_entry[1]) == n_bufs
+            and isinstance(peer_entry[3], list)
             and len(peer_entry[2]) == n_bufs
+            and len(peer_entry[3]) == n_bufs
         ):
-            peer_dev_id, peer_keys, raw_peer_nbytes = int(peer_entry[0]), peer_entry[1], peer_entry[2]
-            # Best-effort: HCCL may have already enabled peer access between the two dies.
+            peer_dev_id, peer_keys, raw_peer_nbytes = int(peer_entry[1]), peer_entry[2], peer_entry[3]
             with suppress(Exception):
                 self._runtime.enable_peer_access(peer_dev_id, 0)
             for idx, pkey in enumerate(peer_keys):
@@ -494,7 +461,7 @@ class CrossDieSdmaIpcGroup:
                 resolved_peer_nbytes.append(int(raw_peer_nbytes[idx]))
         elif local_ok > 0.5:
             local_ok = 0.0
-            err_msg = "peer IPC export failed"
+            err_msg = "peer IPC export failed or buffer count mismatch"
 
         global_ok = self._allreduce_min_fn(local_ok, dev, self._process_group)
         if global_ok < 0.5:
@@ -532,12 +499,10 @@ class CrossDieSdmaIpcGroup:
     ) -> None:
         """Issue a one-sided asynchronous SDMA pull from peer buffer ``slot_idx``.
 
-        Under ``TASK_QUEUE_ENABLE=1`` in eager mode (``capturing=False``),
-        ``torch.npu.Event`` waits execute on PyTorch's async task queue while
-        direct ``ctypes`` calls to ``aclrtMemcpyAsync`` submit immediately;
-        synchronizing ``compute_stream`` before and ``comm_stream`` after the
-        copy eliminates that race in eager mode while emitting zero host syncs
-        during ``NPUGraph`` capture (``capturing=True``).
+        When ``capturing=False`` (eager mode), synchronizes ``compute_stream``
+        before and ``comm_stream`` after ``aclrtMemcpyAsync`` to avoid
+        ``TASK_QUEUE_ENABLE=1`` ordering races with direct ``ctypes`` calls.
+        When ``capturing=True``, emits zero host stream synchronizations.
         """
         if not self._peer_ptrs:
             raise RuntimeError("CrossDieSdmaIpcGroup is not initialized")
@@ -577,15 +542,10 @@ class CrossDieSdmaIpcGroup:
 class DoubleBufferedSdmaWeightRing:
     """Model-agnostic 2-slot double-buffered peer weight prefetch ring.
 
-    Prefetches peer layer shard ``layer_idx`` into ``peer_slots[layer_idx & 1]``
-    on a dedicated communication stream while the compute stream processes the
-    current layer. Uses lock-free one-sided SDMA pulls via
-    :class:`CrossDieSdmaIpcGroup` when available and automatically falls back
-    to NPUGraph-safe ``dist.all_to_all_single`` otherwise.
-
-    Maintains a strict 1:1 per-layer event bijection (``ev_comm_start``,
-    ``ev_comm_ready``, ``ev_slot_free``) with zero reused or dangling events so
-    an entire multi-layer loop can be captured inside a single ``NPUGraph``.
+    Prefetches peer shard ``layer_idx`` into ``peer_slots[layer_idx & 1]`` on a
+    dedicated communication stream with 1:1 per-layer events (graph-capture
+    safe), using :class:`CrossDieSdmaIpcGroup` when available and falling back
+    to ``dist.all_to_all_single`` otherwise.
     """
 
     def __init__(
@@ -770,11 +730,7 @@ class DoubleBufferedSdmaWeightRing:
         return self._peer_slots[k & 1]
 
     def mark_slot_free(self, layer_idx: int, *, compute_stream: Any = None) -> None:
-        """Signal that compute finished reading ``slot = layer_idx & 1``.
-
-        Records ``ev_slot_free[layer_idx]`` only when ``layer_idx + 2 < num_layers``
-        so every recorded event is paired 1:1 with ``prefetch(layer_idx + 2)``.
-        """
+        """Signal that compute finished reading ``slot = layer_idx & 1``."""
         if self._closed:
             raise RuntimeError("DoubleBufferedSdmaWeightRing is closed")
         k = int(layer_idx)
