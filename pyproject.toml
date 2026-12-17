@@ -215,6 +215,7 @@ include = ["vllm_omni*"]
 "vllm_omni" = [
     "_version.py",
     "py.typed",
+    "benchmarks/c3/LICENSE",
     "benchmarks/realtime_video/*.json",
     "deploy/*.md",
     "deploy/*.yaml",
