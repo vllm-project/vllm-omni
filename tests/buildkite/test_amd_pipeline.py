@@ -4925,6 +4925,24 @@ def test_qwen_image_21_accuracy_nightly_splits_the_qualified_case(case: str, gra
         assert f"Qwen-Image 2.1 {case} Accuracy" not in pipeline_path.read_text(encoding="utf-8")
 
 
+def test_omni_duplex_eval_c1_is_separate_from_the_completion_guard() -> None:
+    perf = _find_step("MiniCPM-o Omni-DuplexEval C1 Perf", AMD_NIGHTLY_PIPELINE)
+    guard = _find_step("MiniCPM-o Omni-DuplexEval CI Guard", AMD_NIGHTLY_PIPELINE)
+    assert (perf["agent_pool"], perf["grade"]) == ("mi300_2", "NonBlocking")
+    assert perf["artifact_paths"] == ["artifacts/rocm-omni-duplex-eval-c1/**/*"]
+    assert perf["env"]["BENCHMARK_DIR"] != guard["env"]["BENCHMARK_DIR"]
+    args = split(perf["commands"][-1])
+    guard_args = split(guard["commands"][-1])
+    assert args[2:4] == ["2", "1"]
+    assert args[args.index("-k") + 1] == "c1_perf"
+    assert guard_args[guard_args.index("-k") + 1] == "not c1_perf"
+    for key in ("-m", "--test-config-file"):
+        assert args[args.index(key) + 1] == guard_args[guard_args.index(key) + 1]
+    (entry,) = json.loads(Path(args[args.index("--test-config-file") + 1]).read_text(encoding="utf-8"))
+    (c1,) = [p for p in entry["benchmark_params"] if p.get("enabled", True) and p.get("name") == "c1_perf"]
+    assert (c1["max_concurrency"], c1["num_prompts"], c1["duplex_eval_evaluate"]) == ([1], [15], False)
+
+
 def test_omni_duplex_eval_is_one_blocking_nightly_completion_job() -> None:
     step = _find_step("MiniCPM-o Omni-DuplexEval CI Guard", AMD_NIGHTLY_PIPELINE)
     assert step["grade"] == "Blocking"

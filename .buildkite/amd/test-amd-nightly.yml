@@ -2102,6 +2102,27 @@ steps:
 
   - group: ":full_moon: Omni-DuplexEval MI300 Nightly"
     steps:
+      - label: "MiniCPM-o Omni-DuplexEval C1 Perf"
+        agent_pool: mi300_2
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: NonBlocking
+        timeout_in_minutes: 120
+        source_file_dependencies: [omni_duplex_eval_ci, ci_rocm, rocm_diffusion_nightly_runner, omni_gpu_workers]
+        env:
+          BENCHMARK_DIR: "$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-omni-duplex-eval-c1/benchmark-results"
+          ACC_BENCH_RESULT_DIR: "$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-omni-duplex-eval-c1/accuracy"
+        artifact_paths:
+          - artifacts/rocm-omni-duplex-eval-c1/**/*
+        commands:
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            2 1 105m rocm-omni-duplex-eval-c1
+            tests/dfx/perf/scripts/run_benchmark.py
+            --test-config-file tests/dfx/perf/tests/test_minicpmo_4_5_omni_duplex_eval.json --assert-baseline
+            -m "full_model and omni and rocm and MI325 and cards_2"
+            -k "c1_perf"
+
       - label: "MiniCPM-o Omni-DuplexEval CI Guard"
         agent_pool: mi300_2
         mirror_hardwares: [amdproduction]
