@@ -38,7 +38,7 @@
           1
         ],
         "seed_tts_locale": "en",
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
+        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_underrun",
         "baseline": {
           "MI300": {
             "median_audio_ttfp_ms": [
@@ -129,7 +129,7 @@
           64
         ],
         "seed_tts_locale": "en",
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl",
+        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl,audio_underrun",
         "baseline": {
           "MI300": {
             "median_audio_ttfp_ms": [
