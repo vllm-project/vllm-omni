@@ -4661,6 +4661,26 @@ def test_minimax_h3_accuracy_jobs_are_blocking() -> None:
         assert "MiniMax-H3 I2VA Ref2VA Accuracy" not in text
 
 
+def test_qwen3_tts_base_single_card_c1_collects_one_latency_result() -> None:
+    step = _find_step("Qwen3-TTS Base C1 Latency · 1-GPU", AMD_NIGHTLY_PIPELINE)
+    assert (step["agent_pool"], step["grade"]) == ("mi300_1", "NonBlocking")
+    assert step["artifact_paths"] == ["artifacts/rocm-qwen3-tts-base-c1/**/*"]
+    (command,) = step["commands"]
+    args = split(command)
+    assert args[args.index("--gpus") + 1] == "1"
+    assert args[args.index("--baseline") + 1] == "collect"
+    model = "test_qwen3_tts_base_single_card_c1"
+    config = json.loads(Path("tests/dfx/perf/tests/test_tts.json").read_text(encoding="utf-8"))
+    (case,) = [entry for entry in config if entry["test_name"] == model]
+    hardware = case["mark"][0]["hardware_marks"]
+    assert (hardware["res"]["rocm"], hardware["num_cards"]) == ("MI325", 1)
+    assert case["server_params"]["stage_overrides"] == {"0": {"devices": "0"}, "1": {"devices": "0"}}
+    (phase,) = [p for p in case["benchmark_params"] if p.get("enabled", True)]
+    assert phase["max_concurrency"] == [1]
+    suffix = "_".join(phase[k] for k in ("task", "eval_phase", "dataset_name"))
+    assert args[args.index("--expect-results") :] == ["--expect-results", model, "1", "--cases", f"{model}-{suffix}"]
+
+
 def test_qwen3_tts_nightly_splits_c1_latency_from_throughput_and_stress() -> None:
     latency = _find_step("Qwen3-TTS C1 Latency Qualification", AMD_NIGHTLY_PIPELINE)
     remaining = _find_step("Qwen3-TTS Perf", AMD_NIGHTLY_PIPELINE)

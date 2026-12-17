@@ -1807,6 +1807,27 @@ steps:
             test_qwen3_tts_customvoice-default_voice_latency_seed-tts-text
             test_qwen3_tts_voicedesign-voice_design_latency_seed-tts-design
 
+      - label: "Qwen3-TTS Base C1 Latency · 1-GPU"
+        agent_pool: mi300_1
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: NonBlocking
+        timeout_in_minutes: 180
+        source_file_dependencies: [tts_qwen3_tts_perf, rocm_tts_perf_runner, ci_rocm, omni_gpu_workers]
+        retry: *tts_perf_retry
+        env:
+          MIOPEN_FIND_MODE: "FAST"
+          VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
+        artifact_paths:
+          - artifacts/rocm-qwen3-tts-base-c1/**/*
+        commands:
+          - >-
+            python3 .buildkite/amd/scripts/run_rocm_tts_perf.py
+            --gpus 1 --artifact-name rocm-qwen3-tts-base-c1
+            --baseline collect
+            --expect-results test_qwen3_tts_base_single_card_c1 1
+            --cases test_qwen3_tts_base_single_card_c1-voice_clone_latency_seed-tts
+
       - label: "Qwen3-TTS Perf"
         agent_pool: mi300_2
         depends_on: amd-build
