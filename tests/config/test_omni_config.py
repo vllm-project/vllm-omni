@@ -1824,7 +1824,8 @@ def test_qwen3_omni_default_keeps_throughput_settings_cuda_only(platform):
     deploy = _apply_platform_overrides(load_deploy_config(_DEPLOY_DIR / "qwen3_omni_moe.yaml"), platform)
     extra = deploy.connectors["connector_of_shared_memory"]["extra"]
     assert extra["codec_chunk_ramp"] == [1, 2, 4, 8, 16, 25]
-    assert extra["talker_first_audio"] is True
+    assert extra["talker_first_audio"] is (platform != "rocm")
+    assert extra["codec_fused_snake"] is (platform != "rocm")
     expected = {"npu": ("2", 0.3), "xpu": ("4", 0.3)}.get(platform, ("1", 0.1))
     assert (deploy.stages[2].devices, deploy.stages[2].gpu_memory_utilization) == expected
     assert not deploy.cuda_mps

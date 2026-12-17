@@ -8,8 +8,8 @@ from tests.helpers.mark import hardware_marks
 
 pytestmark = [
     pytest.mark.core_model,
-    *hardware_marks(res={"cuda": "L4"}, num_cards=1),
-    pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="requires CUDA"),
+    *hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1),
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm"),
 ]
 
 

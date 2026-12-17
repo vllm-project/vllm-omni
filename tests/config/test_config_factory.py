@@ -1957,9 +1957,12 @@ stages:
         cuda_turn = platform == "cuda" and session_mode == "turn"
         assert stages[0].yaml_engine_args["enable_prefix_caching"] is cuda_turn
         assert "limit_mm_per_prompt" not in stages[0].yaml_engine_args
-        assert deploy.connectors["connector_of_shared_memory"]["extra"]["talker_first_audio"] is (not cuda_turn)
+        assert deploy.connectors["connector_of_shared_memory"]["extra"]["talker_first_audio"] is (
+            not cuda_turn and platform != "rocm"
+        )
 
         if platform == "rocm":
+            assert deploy.connectors["connector_of_shared_memory"]["extra"]["codec_fused_snake"] is False
             assert deploy.stages[0].engine_extras["enable_prefix_caching"] is False
             assert deploy.stages[2].enforce_eager is True
             assert stages[2].yaml_engine_args["enforce_eager"] is True

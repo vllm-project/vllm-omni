@@ -10,7 +10,7 @@ different reduction orders.
 """
 
 import torch
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl, tldevice, triton
 
 
 @triton.jit
@@ -40,7 +40,7 @@ def _sorted_nucleus_gumbel(
     else:
         ids = offsets
     noise = tl.load(uniforms + row * uniform_stride + ids, valid, other=0.5)
-    score = values - tl.extra.cuda.libdevice.log(-tl.extra.cuda.libdevice.log(noise))
+    score = values - tldevice.log(-tldevice.log(noise))
     # torch.argmax returns the first original token for a tie or NaN.
     first_nan = tl.min(tl.where(valid & (score != score), ids, 2147483647), 0)
     maximum = tl.max(tl.where(valid, score, -float("inf")), 0)
@@ -51,15 +51,15 @@ def _sorted_nucleus_gumbel(
 def sample_top_k_top_p_gumbel(
     logits: torch.Tensor, uniforms: torch.Tensor, *, top_k: int, top_p: float
 ) -> torch.Tensor:
-    """Sample CUDA rows without scattering sorted logits back to the vocabulary.
+    """Sample CUDA or ROCm rows without scattering sorted logits back to the vocabulary.
 
     Uniforms are caller-owned FP32 values with the same shape as logits; their
     generation and generator advancement are deliberately outside this kernel.
     Softmax/scan use the reference ATen operations. The Gumbel logarithms
-    still use libdevice, so this is not a universal bitwise-equivalence claim.
+    use Triton's device math library, so this is not a universal bitwise-equivalence claim.
     """
-    if logits.ndim != 2 or not logits.is_cuda or uniforms.device != logits.device or torch.version.hip is not None:
-        raise ValueError("fused sampling requires two-dimensional CUDA logits and uniforms")
+    if logits.ndim != 2 or not logits.is_cuda or uniforms.device != logits.device:
+        raise ValueError("fused sampling requires two-dimensional GPU logits and uniforms")
     if uniforms.shape != logits.shape or uniforms.dtype != torch.float32 or uniforms.stride(1) != 1:
         raise ValueError("uniforms must be FP32 with the logits shape and contiguous rows")
     rows, vocab = logits.shape
