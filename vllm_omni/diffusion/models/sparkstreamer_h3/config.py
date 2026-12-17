@@ -164,6 +164,7 @@ class SparkStreamerConfig:
 
     # RoLA sparse attention controls
     rola_enabled: bool = False
+    rola_enabled_explicit: bool = False
     rola_rank: int = 128
     rola_topk_ratio: float = 0.1
     rola_block_size: int = 64
@@ -256,6 +257,7 @@ class SparkStreamerConfig:
             qat_gemm=_as_str(cfg.get("sparkstreamer_qat_gemm"), default="auto").lower() or "auto",
             qat_triton=_as_bool(cfg.get("sparkstreamer_h3_qat_triton"), default=True),
             qat_cache_dequant=_as_bool(cfg.get("sparkstreamer_qat_cache_dequant"), default=True),
+            rola_enabled_explicit=cfg.get("sparkstreamer_rola_enabled") is not None,
             rola_enabled=_as_bool(cfg.get("sparkstreamer_rola_enabled"), default=False),
             rola_rank=_as_int(cfg.get("sparkstreamer_rola_rank"), default=128, name="sparkstreamer_rola_rank"),
             rola_topk_ratio=_as_float(topk_raw, default=0.1, name="sparkstreamer_rola_topk_ratio"),
@@ -369,10 +371,11 @@ class SparkStreamerConfig:
             "sparkstreamer_offload_min_free": self.offload_min_free,
             "sparkstreamer_vae_layerwise": self.vae_layerwise,
         }
+        if self.rola_enabled or self.rola_enabled_explicit:
+            overrides["sparkstreamer_rola_enabled"] = self.rola_enabled
         if self.rola_enabled:
             overrides.update(
                 {
-                    "sparkstreamer_rola_enabled": True,
                     "sparkstreamer_rola_rank": self.rola_rank,
                     "sparkstreamer_rola_topk_ratio": self.rola_topk_ratio,
                     "sparkstreamer_rola_block_size": self.rola_block_size,

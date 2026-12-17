@@ -27,7 +27,7 @@ from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineL
 from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery
 from vllm_omni.diffusion.models.minimax_h3.encoder import MiniMaxH3Qwen3VLEncoder
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import (
-    _broadcast_rank0_exception,
+    _broadcast_rank0_result,
     _broadcast_tensor,
     _dit_rank_world,
     _SingleRankEncoderGroup,
@@ -891,7 +891,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
                 self.decoder = SparkARStreamingDecoder(self.video_vae, device=vae_device)
             except Exception as exc:
                 error = exc
-        _broadcast_rank0_exception(error)
+        _broadcast_rank0_result(None, error)
         if self._cfg.vae_tiling and self.video_vae is not None:
             self.video_vae.model.use_tiling = True
         self._vae_tile_parallel = False
@@ -1287,7 +1287,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
             except Exception as exc:
                 error = exc
         if condition is None:
-            _broadcast_rank0_exception(error)
+            _broadcast_rank0_result(None, error)
             prompt = _broadcast_tensor(prompt, dtype=torch.bfloat16, device=self.device)
             anchor = _broadcast_tensor(anchor, dtype=torch.bfloat16, device=self.device).reshape(1, -1, 96)
             tags = _broadcast_tensor(tags, dtype=torch.long, device=self.device)
