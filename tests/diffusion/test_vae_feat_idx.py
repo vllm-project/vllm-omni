@@ -12,7 +12,7 @@ from vllm_omni.diffusion.models.lance.wan_vae import Resample
 from vllm_omni.diffusion.models.qwen_image.autoencoder_kl_qwenimage import QwenImageResample
 from vllm_omni.diffusion.models.qwen_image_21.autoencoder_kl_qwenimage21 import QwenImage21Resample
 
-pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
+pytestmark = [pytest.mark.cpu, pytest.mark.core_model, pytest.mark.diffusion]
 
 
 @pytest.mark.parametrize(
