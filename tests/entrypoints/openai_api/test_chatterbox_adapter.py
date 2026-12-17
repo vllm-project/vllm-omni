@@ -49,7 +49,8 @@ from vllm_omni.model_executor.models.chatterbox.conditioning import VoiceConditi
 from vllm_omni.model_executor.models.chatterbox.pipeline import CHATTERBOX_TURBO_PIPELINE
 from vllm_omni.transformers_utils.configs.chatterbox import ChatterboxConfig
 
-pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+# The real reference encoders share the CI host's CPU cores with other xdist workers.
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.usefixtures("single_threaded_cpu")]
 
 BUILTIN = {
     "t3": {"cond_prompt_speech_tokens": torch.tensor([[1, 2, 3]]), "speaker_emb": torch.ones(1, 256)},
