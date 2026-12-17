@@ -103,6 +103,7 @@ PRIVATE_RUNTIME_CONFIG_KEYS = frozenset(
         "nvc_tool_ack_generation",
         "nvc_tool_ack_batch",
         "nvc_tool_ack_batches",
+        "nvc_function_publication_generation",
         "nvc_outstanding_tool_calls",
     }
 )
@@ -132,6 +133,11 @@ _MAX_PENDING_FUNCTION_RESPONSE_BATCHES = 8
 #: Back-to-back silence frames one tool call may decode, like NVIDIA's
 #: ``MAX_TOOL_TOKENS``. Past it the call finishes at the client frame rate again.
 _FAST_PATH_MAX_STEPS = 512
+
+#: Paced ACK frames are bounded independently of client input. The smallest ACK
+#: clip is BOS + phrase + 64 PAD + EOS, so 128 leaves headroom for longer
+#: phrases without letting a malformed queue spin forever.
+_ACK_PATH_MAX_STEPS = 128
 
 
 def _stt_config(model_config: Any) -> dict[str, Any]:
@@ -222,6 +228,16 @@ def _tool_on_hold_messages(definition: Mapping[str, object]) -> tuple[str, ...]:
 #: on silence until the tool result can arrive.
 _MIN_ACK_PAD_TOKENS = 64
 _ACK_PAD_RATIO = 0.5
+
+
+def _model_visible_tools(tools: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Return the tool schema rendered into Stage 0's prompt.
+
+    ``ack_messages`` is session-owned waiting speech, not model context. It is
+    retained in the normalized tools and session signature, but excluded from
+    the prompt copy exactly as NeMo's realtime server does.
+    """
+    return [{key: value for key, value in tool.items() if key != "ack_messages"} for tool in tools]
 
 
 def _tool_ack_phrases(tools: list[dict[str, object]]) -> dict[str, list[str]]:
@@ -357,6 +373,8 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         self._tokenizer_lock = asyncio.Lock()
         # Fast-path steps already issued per request, reset when its call ends.
         self._fast_path_steps: dict[str, int] = {}
+        # Paced ACK steps already issued per request, reset when ACK drains.
+        self._ack_path_steps: dict[str, int] = {}
 
     # ---- engine policy (the frame-locked resumable Stage-0 request) ----
 
@@ -502,6 +520,33 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         self._fast_path_steps[request_id] = steps + 1
         return True
 
+    def ack_path_active(self, request_id: str, output_metadata: Mapping[str, object]) -> bool:
+        """Whether the current ACK clip needs another paced model frame.
+
+        Unlike the tool-call fast path, this path is paced and yields to real
+        microphone input. The flag is separate from
+        ``nvc_function_fast_path`` so the data plane does not suppress the ACK
+        audio it is supposed to play.
+        """
+        flag = output_metadata.get("nvc_ack_continuation")
+        if isinstance(flag, list | tuple):
+            flag = flag[-1] if flag else 0
+        item = getattr(flag, "item", None)
+        if callable(item):
+            flag = item()
+        try:
+            active = int(flag) == 1
+        except (TypeError, ValueError):
+            active = False
+        if not active:
+            self._ack_path_steps.pop(request_id, None)
+            return False
+        steps = self._ack_path_steps.get(request_id, 0)
+        if steps >= _ACK_PATH_MAX_STEPS:
+            return False
+        self._ack_path_steps[request_id] = steps + 1
+        return True
+
     # ---- session policy ----
 
     def create_session_state(self) -> DefaultDuplexModelSessionState:
@@ -542,7 +587,7 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         _require_native_full_duplex(config)
         instructions = str(config.instructions or _DEFAULT_SYSTEM_PROMPT)
         tools, tools_signature = _normalized_tools(config)
-        rendered_prompt = _render_tool_prompt(instructions, tools)
+        rendered_prompt = _render_tool_prompt(instructions, _model_visible_tools(tools))
         special, tokenizer = await self._tokenizer_runtime(model_config)
         prompt_ids = await asyncio.to_thread(
             _render_prompt_ids,
@@ -654,6 +699,18 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         if not isinstance(arguments, str):
             arguments = json.dumps(arguments if arguments is not None else {}, ensure_ascii=False)
         return {"call_id": call_id, "name": name, "arguments": arguments}
+
+    def note_function_call_decision(self, runtime_config: Mapping[str, object]) -> dict[str, object]:
+        """Record that the session decided one projected function-call span.
+
+        The decision may accept, suppress, reject, or fail to register the
+        call. Every outcome advances the publication fence so a worker holding
+        a pre-EOTC runtime snapshot can stop waiting once a newer snapshot
+        reaches it; accepted-call bookkeeping is layered on top of this result.
+        """
+        updated = dict(runtime_config)
+        updated["nvc_function_publication_generation"] = int(updated.get("nvc_function_publication_generation", 0)) + 1
+        return updated
 
     def note_published_function_call(
         self,

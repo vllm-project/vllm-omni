@@ -113,6 +113,10 @@ class DuplexRunState:
     fast_path_dropped_frames: int = 0
     submitted_unit_ledger: list[SubmittedUnitAudioSpan] = field(default_factory=list)
     submitted_unit_ledger_generation: int = 0
+    #: Plugin signaled that an ACK clip needs another paced silence frame.
+    ack_path_active: bool = False
+    #: Invalidate queued ACK appends across session updates.
+    ack_path_config_generation: int | None = None
 
     @property
     def interruption_pending(self) -> bool:

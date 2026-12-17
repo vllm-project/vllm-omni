@@ -418,13 +418,18 @@ async def test_keep_policy_removes_an_explicitly_cancelled_call_and_keeps_a_pend
         call_a = await prepare(h)
         decode_a_different_call(h)
         call_b = await prepare(h)
+        observed = install_recorder(monkeypatch, h)
 
-        events = await h.run(commands.CancelFunctionCall(call_id=call_a, reason="failed"))
-        assert error_codes(events) == []
+        # Queue both commands before yielding: A's settlement must land behind
+        # CancelInput, so epoch reconciliation--not the abandonment handler--
+        # is what removes the terminal call from the retained set.
+        h.submit(commands.CancelFunctionCall(call_id=call_a, reason="failed"))
         h.submit(commands.CancelInput())
-        await h.settle()
+        events = await h.settle()
+        assert error_codes(events) == []
 
         assert h.runner.tool_calls.record(call_a).state is ToolCallState.CANCELLED
+        assert observed == []
         assert h.runner.tool_calls.record(call_b).state is ToolCallState.PENDING
         runtime = h.session.runtime_config
         outstanding = runtime["nvc_outstanding_tool_calls"]

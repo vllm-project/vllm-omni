@@ -739,6 +739,16 @@ class DuplexModelPlugin(ABC):
         del request_id, output_metadata
         return False
 
+    def ack_path_active(self, request_id: str, output_metadata: Mapping[str, object]) -> bool:
+        """Whether this decoded Stage-0 frame needs another paced silence unit.
+
+        Unlike the tool-call fast path, this continuation is paced and must
+        yield to real client input. Models with model-owned waiting speech
+        override it; default is off.
+        """
+        del request_id, output_metadata
+        return False
+
     def startup_warmup_turn(self) -> dict[str, object] | None:
         """One spoken warmup append, or None to keep the shared probe.
 
