@@ -159,7 +159,6 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
         ]
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
-        # Source iterators are ordered by weights_sources; split without retaining a checkpoint in RAM.
         for prefix, group in groupby(weights, key=lambda item: item[0].partition(".")[0]):
             entries = ((name.partition(".")[2], tensor) for name, tensor in group)
             if prefix == "transformer":
@@ -169,10 +168,8 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
             else:
                 raise ValueError(f"Unknown SenseNova-Realita checkpoint source {prefix}")
         self.text_encoder.eval().requires_grad_(False).to(self.device)
-        # Both components check their own completeness; the VAEs loaded eagerly.
         return None
 
-    # ----------------------------------------------------------------------------------- inputs
     def _request(self, req: DiffusionRequestBatch) -> tuple[dict[str, Any], int, int]:
         """Mirror the official manifest reader: the segment schedule, cut to the driving audio."""
         entry = req.prompts[0] if req.prompts else None
@@ -309,7 +306,6 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
             target_audio=audio.unsqueeze(1).contiguous(),
         )
 
-    # ------------------------------------------------------------------------------- generation
     def _plan(self, prepared: PreparedInput) -> StreamingPlan:
         nlf, height, width, audio = map(int, prepared.geometry.tolist())
         return build_streaming_plan(
@@ -523,7 +519,6 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
         finally:
             cache.clear()
 
-    # ---------------------------------------------------------------------------------- serving
     @torch.no_grad()
     def forward(self, req: DiffusionRequestBatch) -> list[DiffusionOutput]:
         if req.is_dummy_run():

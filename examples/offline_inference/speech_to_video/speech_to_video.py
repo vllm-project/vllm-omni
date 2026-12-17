@@ -418,7 +418,6 @@ def main():
     output_path = Path(args.output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # preencode_mp4 makes the worker return finished MP4 containers with the audio already muxed.
     if isinstance(output.images[0], bytes):
         output_path.write_bytes(output.images[0])
         print(f"Saved worker-encoded video to {output_path}")
