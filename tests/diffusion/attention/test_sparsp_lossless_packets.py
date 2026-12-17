@@ -7,7 +7,7 @@ import torch
 from tests.helpers.mark import hardware_marks
 from vllm_omni.diffusion.attention.sparsp.kernels import kv_block_bytes, pack_kv
 
-pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res={"cuda": ["L4", "H100"]})]
+pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res={"cuda": "L4"})]
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
