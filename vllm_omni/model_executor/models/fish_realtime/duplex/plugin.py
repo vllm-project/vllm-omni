@@ -17,6 +17,7 @@ import asyncio
 import json
 import logging
 import math
+import uuid
 from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -58,6 +59,7 @@ from vllm_omni.engine.duplex.pcm_reservation import commit_ordered_reservation
 from vllm_omni.engine.duplex.plugin import (
     DefaultDuplexModelSessionState,
     DuplexDataPlane,
+    DuplexRuntimeConfigError,
     DuplexModelPlugin,
     EncodeAudio,
     PartialStageForward,
@@ -99,6 +101,59 @@ def _estimate_spoken_duration_ms(text: str) -> float:
         else:
             total += 65.0
     return total
+
+
+
+def _normalize_fish_tools(raw_tools: object) -> list[dict[str, Any]]:
+    """Normalize flat Realtime or OpenAI-nested tool definitions into chat-template tool dicts."""
+    if not isinstance(raw_tools, list):
+        return []
+    normalized: list[dict[str, Any]] = []
+    for tool in raw_tools:
+        if not isinstance(tool, Mapping):
+            continue
+        if tool.get("type") == "function" and isinstance(tool.get("function"), Mapping):
+            normalized.append(dict(tool))
+        elif isinstance(tool.get("name"), str) and tool["name"].strip():
+            fn: dict[str, Any] = {
+                "name": tool["name"].strip(),
+                "description": str(tool.get("description") or ""),
+                "parameters": (
+                    dict(tool["parameters"])
+                    if isinstance(tool.get("parameters"), Mapping)
+                    else {"type": "object", "properties": {}}
+                ),
+            }
+            normalized.append({"type": "function", "function": fn})
+    return normalized
+
+
+def _render_fish_system_prompt(instructions: str, tools: list[dict[str, Any]]) -> str:
+    """Render initial system prompt matching ``FISH_REALTIME_THINKER_CHAT_TEMPLATE``."""
+    if not tools:
+        return f"<|im_start|>system\n{instructions}<|im_end|>\n" if instructions else ""
+    tool_lines = "\n".join(json.dumps(t, ensure_ascii=False) for t in tools)
+    body = (
+        "# Tools\n\n"
+        "You have access to the following functions:\n\n"
+        f"<tools>\n{tool_lines}\n</tools>\n\n"
+        "If you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+        "<tool_call>\n<function=example_function_name>\n"
+        "<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+        "<parameter=example_parameter_2>\nThis is the value for the second parameter\n"
+        "that can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n"
+        "<IMPORTANT>\nReminder:\n"
+        "- Function calls MUST follow the specified format: an inner <function=...></function> "
+        "block must be nested within <tool_call></tool_call> XML tags\n"
+        "- Required parameters MUST be specified\n"
+        "- You may provide optional reasoning for your function call in natural language "
+        "BEFORE the function call, but NOT after\n"
+        "- If there is no function call available, answer the question like normal with your "
+        "current knowledge and do not tell the user about function calls\n</IMPORTANT>"
+    )
+    if instructions:
+        body = f"{body}\n\n{instructions}"
+    return f"<|im_start|>system\n{body}<|im_end|>\n"
 
 
 THINKER_BLOCK_SAMPLES = 16000  # 1.0 s @ 16 kHz -> 100 mel frames -> 13 audio tokens
@@ -156,6 +211,7 @@ class FishRealtimeDuplexSession:
         self._encoder_cursor: int = 0
         self._user_pcm_buf: np.ndarray = np.zeros(0, dtype=np.float32)
         self._eager_pending_pcm: list[np.ndarray] = []
+        self._eager_pending_tool_calls: list[str] = []
         self._generated_audio_ms: float = 0.0
         self._audio_turn_complete: bool = False
         self._has_floor_checkpoint: bool = False
@@ -303,6 +359,7 @@ class FishRealtimeDuplexSession:
                 # (without emitting EV_TAKEN) and later close with EAGER_END/TURN_END.
                 # Transition IDLE -> USER_SPEAKING and recover onset lookback audio.
                 self._eager_pending_pcm.clear()
+                self._eager_pending_tool_calls.clear()
                 self._reset_playback_marks()
                 self.output_router.reset(starts_in_think=True)
                 self.turn_state = DuplexTurnState.USER_SPEAKING
@@ -329,6 +386,7 @@ class FishRealtimeDuplexSession:
                 self.epoch += 1
                 self.eager_gate.discard()
                 self._eager_pending_pcm.clear()
+                self._eager_pending_tool_calls.clear()
                 self._reset_playback_marks()
                 self.output_router.reset(starts_in_think=True)
                 self.assistant_playing = False
@@ -385,6 +443,7 @@ class FishRealtimeDuplexSession:
                     draft_id = f"draft-{self.epoch}-{self._draft_counter}"
                     self.eager_gate.start_draft(draft_id=draft_id, epoch=self.epoch)
                     self._eager_pending_pcm.clear()
+                    self._eager_pending_tool_calls.clear()
                     self._reset_playback_marks()
                     self.output_router.reset(starts_in_think=True)
                     self.turn_state = DuplexTurnState.EAGER_DRAFTING
@@ -425,6 +484,7 @@ class FishRealtimeDuplexSession:
                             metadata={"dropped_items": dropped},
                         )
                     )
+                    self._eager_pending_tool_calls.clear()
                     if self._eager_pending_pcm:
                         resumed_pcm = np.concatenate(self._eager_pending_pcm)
                         self._eager_pending_pcm.clear()
@@ -440,6 +500,8 @@ class FishRealtimeDuplexSession:
             if ev == TurnControllerEvent.TURN_END:
                 self._eager_pending_pcm.clear()
                 if self.turn_state == DuplexTurnState.EAGER_DRAFTING and self.eager_gate.is_holding:
+                    promoted_tools = tuple(self._eager_pending_tool_calls)
+                    self._eager_pending_tool_calls.clear()
                     release = self.eager_gate.promote()
                     self.turn_state = DuplexTurnState.ASSISTANT_GENERATING
                     tail_pcm = self._user_pcm_buf.copy()
@@ -451,14 +513,25 @@ class FishRealtimeDuplexSession:
                             pcm=tail_pcm,
                             advance_encoder_cache=True,
                             promoted_release=release,
+                            metadata={"promoted_tool_calls": promoted_tools} if promoted_tools else {},
                         )
                     )
-                    if release.is_complete:
+                    if promoted_tools and not self.output_router.spoken_full:
+                        self.eager_gate.finish()
+                        self.assistant_playing = False
+                        self.turn_state = DuplexTurnState.IDLE
+                    elif release.is_complete:
                         self.mark_audio_turn_complete()
-                        actions.append(self.on_assistant_turn_complete())
+                        if self.output_router.tool_calls_full:
+                            self.eager_gate.finish()
+                            self.assistant_playing = False
+                            self.turn_state = DuplexTurnState.IDLE
+                        else:
+                            actions.append(self.on_assistant_turn_complete())
                 elif self.turn_state == DuplexTurnState.USER_SPEAKING or (
                     self.turn_state == DuplexTurnState.IDLE and not self.assistant_playing
                 ):
+                    self._eager_pending_tool_calls.clear()
                     if self.turn_state == DuplexTurnState.IDLE:
                         self._user_pcm_buf = self.lookback.slice_lookback(out.onset_lookback_ms or 640).copy()
                     self._reset_playback_marks()
@@ -500,6 +573,8 @@ class FishRealtimeDuplexSession:
             held = True
             if routed.spoken_delta:
                 self.eager_gate.push_text(routed.spoken_delta)
+            if routed.tool_calls:
+                self._eager_pending_tool_calls.extend(routed.tool_calls)
             if token_ids:
                 self.eager_gate.push_tokens(token_ids)
         return routed, held
@@ -1186,6 +1261,7 @@ class FishRealtimeDataPlane(DuplexDataPlane):
         response_format: str = "pcm",
         speed: float | None = None,
         modalities: Iterable[object] = ("text", "audio"),
+        tool_call: str | None = None,
     ) -> dict[str, object] | None:
         """Convert a promoted ``EagerDraftRelease`` into a standard ``ModelChannel`` event."""
         norm_fmt = self._normalize_audio_format(response_format)
@@ -1199,7 +1275,7 @@ class FishRealtimeDataPlane(DuplexDataPlane):
             pcm_f32 = np.frombuffer(raw_pcm16, dtype=np.int16).astype(np.float32) / 32768.0
             dur_ms = pcm_f32.size * 1000.0 / float(sr)
             joined_audio_b64 = self._encode_audio(pcm_f32, sr, norm_fmt, speed) or "" if pcm_f32.size > 0 else ""
-        if not joined_text and not joined_audio_b64 and not release.is_complete:
+        if not joined_text and not joined_audio_b64 and not tool_call and not release.is_complete:
             return None
         return self._build_channel_event(
             request_id=request_id,
@@ -1212,6 +1288,7 @@ class FishRealtimeDataPlane(DuplexDataPlane):
             end_of_turn=bool(release.is_complete),
             audio_complete=bool(release.is_complete and "audio" in set(mods)),
             modalities=mods,
+            tool_call=tool_call,
             model_context_text=joined_text if (release.is_complete and joined_text) else None,
         )
 
@@ -1431,6 +1508,14 @@ class FishRealtimeDataPlane(DuplexDataPlane):
                             tool_call_xml = routed.tool_calls[-1]
                         if thinker_finished and spoken_full:
                             model_context_text = spoken_full
+                        if (
+                            thinker_finished
+                            and state is not None
+                            and state.coordinator.output_router.tool_calls_full
+                            and not spoken_full
+                        ):
+                            state.coordinator.assistant_playing = False
+                            state.coordinator.turn_state = DuplexTurnState.IDLE
 
                 encoded_audio = ""
                 audio_duration_ms = 0.0
@@ -1477,7 +1562,12 @@ class FishRealtimeDataPlane(DuplexDataPlane):
                         state.coordinator.eager_gate.mark_complete()
                         held_by_gate = True
                     else:
-                        state._pending_post_turn_actions.append(state.coordinator.on_assistant_turn_complete())
+                        if state.coordinator.output_router.tool_calls_full:
+                            state.coordinator.eager_gate.finish()
+                            state.coordinator.assistant_playing = False
+                            state.coordinator.turn_state = DuplexTurnState.IDLE
+                        else:
+                            state._pending_post_turn_actions.append(state.coordinator.on_assistant_turn_complete())
 
                 if (
                     not held_by_gate
@@ -1708,10 +1798,14 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
         model_config: Any | None,
     ) -> dict[str, object]:
         del model_config
+        extra = getattr(config, "extra_body", None)
+        raw_tools = extra.get("realtime_tools") if isinstance(extra, Mapping) else None
         cfg: dict[str, object] = {
             "tts_mode": self._tts_mode,
             "voice": getattr(config, "voice", None) or "Vivian",
             "instructions": getattr(config, "instructions", None) or "",
+            "realtime_tools": _normalize_fish_tools(raw_tools),
+            "fish_tool_pending": [],
         }
         if self._tts_model_path:
             cfg["tts_model"] = self._tts_model_path
@@ -1727,7 +1821,47 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
             updated["voice"] = config.voice
         if getattr(config, "instructions", None) is not None:
             updated["instructions"] = config.instructions
+        extra = getattr(config, "extra_body", None)
+        if isinstance(extra, Mapping) and "realtime_tools" in extra:
+            updated["realtime_tools"] = _normalize_fish_tools(extra.get("realtime_tools"))
         return updated
+
+    def has_pending_tool_followup(self, runtime_config: Mapping[str, object]) -> bool:
+        pending = runtime_config.get("fish_tool_pending")
+        return isinstance(pending, list) and len(pending) > 0
+
+    def runtime_config_for_function_output(
+        self,
+        config: DuplexSessionConfig,
+        current: Mapping[str, object],
+        item: Mapping[str, object],
+        *,
+        history_len: int | None = None,
+    ) -> dict[str, object]:
+        del config, history_len
+        call_id = item.get("call_id")
+        output = item.get("output")
+        if not isinstance(call_id, str) or not call_id:
+            raise DuplexRuntimeConfigError(
+                "function_call_output requires call_id",
+                code="invalid_function_call_output",
+            )
+        if not isinstance(output, str):
+            raise DuplexRuntimeConfigError(
+                "function_call_output requires string output",
+                code="invalid_function_call_output",
+            )
+        updated = dict(current)
+        prev = current.get("fish_tool_pending")
+        pending = list(prev) if isinstance(prev, list) else []
+        pending.append({"call_id": call_id, "name": item.get("name"), "output": output})
+        updated["fish_tool_pending"] = pending
+        return updated
+
+    def runtime_patch_for_submitted_prompt(self, prompt: dict[str, object]) -> Mapping[str, object] | None:
+        if prompt.pop("_fish_tool_pending_consumed", False):
+            return {"fish_tool_pending": []}
+        return None
 
     async def step_control_plane_audio(
         self,
@@ -1809,6 +1943,14 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
                         if callable(abort_ds) and self.tts_stage_id is not None:
                             await abort_ds(active_req_id, from_stage_id=self.tts_stage_id)
                 elif act.kind == "promote_eager_draft" and act.promoted_release is not None:
+                    promoted_tools = (
+                        act.metadata.get("promoted_tool_calls") if isinstance(act.metadata, Mapping) else None
+                    )
+                    promoted_tool_xml = (
+                        promoted_tools[-1]
+                        if isinstance(promoted_tools, (list, tuple)) and promoted_tools
+                        else None
+                    )
                     if isinstance(active_req_id, str) and active_req_id:
                         ev = self._fish_data_plane.build_promoted_release_event(
                             act.promoted_release,
@@ -1817,6 +1959,7 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
                             response_format=sess_fmt,
                             speed=float(sess_speed) if isinstance(sess_speed, (int, float)) else None,
                             modalities=sess_mods,
+                            tool_call=promoted_tool_xml,
                         )
                         if ev is not None:
                             promoted_model_events.append(ev)
@@ -1881,12 +2024,15 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
         is_generating = bool(final)
 
         instructions = str(runtime_config.get("instructions") or "").strip()
+        raw_tools = runtime_config.get("realtime_tools")
+        tools_list = raw_tools if isinstance(raw_tools, list) else []
+        rendered_sys = _render_fish_system_prompt(instructions, tools_list)
         if state is not None and not state._system_prompt_sent:
-            if instructions:
-                prompt_text += f"<|im_start|>system\n{instructions}<|im_end|>\n"
+            if rendered_sys:
+                prompt_text += rendered_sys
             state._system_prompt_sent = True
-        elif state is None and seq == 0 and instructions:
-            prompt_text += f"<|im_start|>system\n{instructions}<|im_end|>\n"
+        elif state is None and seq == 0 and rendered_sys:
+            prompt_text += rendered_sys
 
         def _ensure_user_turn_open() -> None:
             nonlocal prompt_text
@@ -1992,6 +2138,27 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
                     mm_streaming_block_flags.append(False)
                     pending_reset = False
                     prompt_text += "<|audio_start|><|audio_pad|><|audio_end|>"
+            consumed_tool_pending = False
+            if (
+                payload.get("type") == "conversation"
+                and isinstance(runtime_config.get("fish_tool_pending"), list)
+                and runtime_config["fish_tool_pending"]
+            ):
+                pending_items = runtime_config["fish_tool_pending"]
+                tool_blocks = "".join(
+                    f"\n<tool_response>\n{entry.get('output', '')}\n</tool_response>"
+                    for entry in pending_items
+                    if isinstance(entry, Mapping)
+                )
+                # Append after Thinker's prior <|im_end|> matching FISH_REALTIME_THINKER_CHAT_TEMPLATE.
+                prompt_text += f"\n<|im_start|>user{tool_blocks}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+                if state is not None:
+                    state._user_turn_open = False
+                    state._audio_start_open = False
+                    state.coordinator.output_router.reset(starts_in_think=True)
+                    state.coordinator.turn_state = DuplexTurnState.ASSISTANT_GENERATING
+                is_generating = True
+                consumed_tool_pending = True
             if isinstance(payload.get("text"), str) and payload["text"]:
                 _ensure_user_turn_open()
                 prompt_text += str(payload["text"])
@@ -2031,6 +2198,8 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
             "prompt": prompt_text or "<|im_start|>user\n",
             "additional_information": addl,
         }
+        if isinstance(payload, Mapping) and locals().get("consumed_tool_pending"):
+            prompt["_fish_tool_pending_consumed"] = True
         if ckpt_buf:
             prompt["model_intermediate_buffer"] = ckpt_buf
         if mm_audio:
@@ -2243,7 +2412,7 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
                     parsed_val = raw_val
                 parsed_args[key] = parsed_val
             return {
-                "call_id": "call_0",
+                "call_id": f"call_{uuid.uuid4().hex[:12]}",
                 "name": func_name,
                 "arguments": json.dumps(parsed_args, ensure_ascii=False),
             }
@@ -2256,7 +2425,7 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
             return None
         args = doc.get("arguments", {})
         return {
-            "call_id": str(doc.get("id") or doc.get("call_id") or "call_0"),
+            "call_id": str(doc.get("id") or doc.get("call_id") or f"call_{uuid.uuid4().hex[:12]}"),
             "name": str(doc["name"]),
             "arguments": args if isinstance(args, str) else json.dumps(args, ensure_ascii=False),
         }

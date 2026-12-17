@@ -3863,9 +3863,10 @@ class DuplexSessionRunner:
                 unanswered_source_ids=unanswered_source_ids,
             )
             return
-        if session.capabilities.supports_text_only_turn and self.plugin.has_pending_tool_followup(
-            session.runtime_config
-        ):
+        if (
+            session.capabilities.supports_text_only_turn
+            or session.capabilities.function_call_output_continuation == "client_response_create"
+        ) and self.plugin.has_pending_tool_followup(session.runtime_config):
             # The plugin drops the waiting result only after this append is
             # accepted, so a failed submit leaves the next response.create armed.
             await self._start_append({"type": "conversation"}, final=True, precreate_response=True)
