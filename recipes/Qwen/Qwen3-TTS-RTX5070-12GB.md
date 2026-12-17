@@ -25,7 +25,6 @@ and API contract. This profile qualifies only the 0.6B CustomVoice checkpoint.
 | Task | Model | Profile status | Topology |
 | --- | --- | --- | --- |
 | CustomVoice synthesis in English and Chinese | `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice` | Online requests completed; review audio for application-specific pronunciation and style quality | Two stages share GPU 0; TP=1 per stage |
-| VoiceDesign, Base, and 1.7B checkpoints | Other Qwen3-TTS checkpoints | Not tested on this profile | — |
 
 ## References
 
