@@ -503,9 +503,17 @@ class MoriTransferEngineConnector(OmniConnectorBase):
 
     # ------------------------------------------------ query (no-metadata get)
     def _query_metadata_from_sender(self, get_key: str) -> dict[str, Any] | None:
+        """Return the configured sender's metadata for ``get_key``, or ``None`` if unavailable."""
         return self._query_metadata_at(get_key, self.sender_host, self.sender_zmq_port)
 
     def _query_metadata_at(self, get_key: str, host: str, port: int) -> dict[str, Any] | None:
+        """Query the sender at ``host:port`` for the transfer identified by ``get_key``.
+
+        Return the source endpoint, data size and fast-path flag as a dict.
+        A missing key returns ``None`` and leaves the cached socket intact.
+        Timeouts, other transport errors and malformed replies invalidate
+        the endpoint's cached socket and return ``None``.
+        """
         zmq_addr = f"tcp://{host}:{port}"
         try:
             req_socket = self._get_req_socket(zmq_addr, timeout_ms=5000)
