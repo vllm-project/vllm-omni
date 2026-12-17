@@ -2748,3 +2748,61 @@ async def test_fish_realtime_eager_draft_delivers_all_buffered_tool_calls():
     promoted = cp_promote.get("promoted_model_events")
     assert isinstance(promoted, list) and len(promoted) == 2
     assert [ev.get("tool_call") for ev in promoted] == [xml_1, xml_2]
+
+
+@pytest.mark.asyncio
+async def test_fish_realtime_spoken_prefix_and_deferred_promotion_preserve_tool_calls():
+    """Spoken text/audio and tool calls emit as separate ModelChannel events; deferred queue and retire work."""
+    from vllm_omni.engine.duplex.config import DuplexSessionConfig
+    from vllm_omni.engine.duplex.contracts import DuplexFence, duplex_ephemeral_stage_request_id
+    from vllm_omni.model_executor.models.fish_realtime.duplex.plugin import FishRealtimeDuplexPlugin
+
+    plugin = FishRealtimeDuplexPlugin(lambda *_a, **_kw: "B64")
+    state = plugin.create_session_state()
+    state.coordinator.turn_controller = _ScriptedTurnController(
+        [
+            [TurnControllerOutput(TurnControllerEvent.TAKEN, chunk_index=0)],
+            [TurnControllerOutput(TurnControllerEvent.EAGER_END, chunk_index=1)],
+            [TurnControllerOutput(TurnControllerEvent.TURN_END, chunk_index=2)],
+        ]
+    )
+    plugin._fish_data_plane.bind_session_state("deferred-tool-sess", state)
+    # active_request_id=None forces the queue_promoted_release() deferred flush path.
+    fake_sess = SimpleNamespace(
+        session_id="deferred-tool-sess",
+        active_request_id=None,
+        turn_id=1,
+        config=SimpleNamespace(response_format="pcm", speed=None, modalities=("text", "audio")),
+    )
+    noop_port = SimpleNamespace(turn_controller_stage_id=lambda: None)
+
+    await plugin.step_control_plane_audio(
+        state, noop_port, {"audio": np.zeros(5120, dtype=np.float32)}, assistant_playing=False, session=fake_sess
+    )
+    await plugin.step_control_plane_audio(
+        state, noop_port, {"audio": np.zeros(5120, dtype=np.float32)}, assistant_playing=False, session=fake_sess
+    )
+    xml_1 = "<tool_call>\n<function=get_weather>\n<parameter=location>\nMadrid\n</parameter>\n</function>\n</tool_call>"
+    state.coordinator.on_thinker_delta(f"plan</think>\nChecking now. {xml_1}", is_final=True)
+    cp = await plugin.step_control_plane_audio(
+        state, noop_port, {"audio": np.zeros(5120, dtype=np.float32)}, assistant_playing=False, session=fake_sess
+    )
+    assert "promoted_model_events" not in cp
+
+    # When the first stage output arrives, deferred flush emits text event AND dedicated tool_call event separately.
+    rid = duplex_ephemeral_stage_request_id(
+        DuplexFence(session_id="deferred-tool-sess", epoch=0, turn_id=1), stage_id=0
+    )
+    out_dummy = SimpleNamespace(request_id=rid, stage_id=0, finished=False, outputs=[SimpleNamespace(text="")])
+    flushed = list(plugin.data_plane.project({"data_plane_outputs": [out_dummy]}))
+    assert len(flushed) == 2
+    assert flushed[0]["text"] == "Checking now. " and "tool_call" not in flushed[0]
+    assert flushed[1]["text"] == "" and flushed[1]["tool_call"] == xml_1
+
+    # retire_pending_function_output clears stale queued tool outputs on epoch cancel.
+    cfg = DuplexSessionConfig(model="fishaudio/realtime1-mini-thinker")
+    rt = await plugin.prepare_runtime_config(cfg, model_config=None)
+    rt = plugin.runtime_config_for_function_output(cfg, rt, {"call_id": "call_x", "output": "stale"})
+    assert plugin.has_pending_tool_followup(rt) is True
+    retired = plugin.retire_pending_function_output(cfg, rt)
+    assert retired is not None and plugin.has_pending_tool_followup(retired) is False

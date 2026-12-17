@@ -1121,7 +1121,7 @@ class FishRealtimeDataPlane(DuplexDataPlane):
         self._segment_queue: dict[str, deque[str]] = {}
         self._downstream_suppressed: set[str] = set()
         self._session_states: dict[str, FishRealtimeSessionState] = {}
-        self._pending_promoted_releases: dict[str, list[EagerDraftRelease]] = {}
+        self._pending_promoted_releases: dict[str, list[tuple[EagerDraftRelease, tuple[str, ...]]]] = {}
         self.thinker_stage_id: int = 0
         self.audio_stage_id: int = 3
         self.default_audio_sample_rate_hz: int = 44100
@@ -1129,8 +1129,14 @@ class FishRealtimeDataPlane(DuplexDataPlane):
     def bind_session_state(self, session_id: str, state: FishRealtimeSessionState) -> None:
         self._session_states[session_id] = state
 
-    def queue_promoted_release(self, session_id: str, release: EagerDraftRelease) -> None:
-        self._pending_promoted_releases.setdefault(session_id, []).append(release)
+    def queue_promoted_release(
+        self,
+        session_id: str,
+        release: EagerDraftRelease,
+        *,
+        tool_calls: tuple[str, ...] = (),
+    ) -> None:
+        self._pending_promoted_releases.setdefault(session_id, []).append((release, tuple(tool_calls)))
 
     def begin_request(self, request_id: str) -> None:
         # ModelChannel calls begin_request() on EVERY accepted append of a resumable
@@ -1250,6 +1256,51 @@ class FishRealtimeDataPlane(DuplexDataPlane):
         if raw in ("", "pcm16", "pcm_16", "pcm_s16le", "s16le"):
             return "pcm"
         return raw
+
+    def build_promoted_release_events(
+        self,
+        release: EagerDraftRelease,
+        *,
+        request_id: str,
+        model_turn_id: int | None = None,
+        response_format: str = "pcm",
+        speed: float | None = None,
+        modalities: Iterable[object] = ("text", "audio"),
+        tool_calls: Iterable[str] = (),
+    ) -> list[dict[str, object]]:
+        """Build ordered ModelChannel events for a promoted draft without letting tool_call shadow text/audio."""
+        out: list[dict[str, object]] = []
+        base_ev = self.build_promoted_release_event(
+            release,
+            request_id=request_id,
+            model_turn_id=model_turn_id,
+            response_format=response_format,
+            speed=speed,
+            modalities=modalities,
+        )
+        if base_ev is not None:
+            out.append(base_ev)
+        norm_fmt = self._normalize_audio_format(response_format)
+        mods = tuple(modalities) or ("text", "audio")
+        sr = int(release.sample_rate_hz) if int(release.sample_rate_hz) > 0 else self.default_audio_sample_rate_hz
+        for tc_xml in tool_calls:
+            if isinstance(tc_xml, str) and tc_xml:
+                out.append(
+                    self._build_channel_event(
+                        request_id=request_id,
+                        model_turn_id=model_turn_id,
+                        text="",
+                        audio_data="",
+                        audio_format=norm_fmt,
+                        audio_duration_ms=0.0,
+                        sample_rate_hz=sr,
+                        end_of_turn=False,
+                        audio_complete=False,
+                        modalities=mods,
+                        tool_call=tc_xml,
+                    )
+                )
+        return out
 
     def build_promoted_release_event(
         self,
@@ -1404,17 +1455,18 @@ class FishRealtimeDataPlane(DuplexDataPlane):
 
                 # Flush any EagerDraftGate release promoted for this session before live deltas.
                 if session_id is not None and session_id in self._pending_promoted_releases:
-                    for rel in self._pending_promoted_releases.pop(session_id):
-                        promoted_ev = self.build_promoted_release_event(
-                            rel,
-                            request_id=rid,
-                            model_turn_id=model_turn_id,
-                            response_format=response_format,
-                            speed=speed,
-                            modalities=modalities,
+                    for rel, rel_tools in self._pending_promoted_releases.pop(session_id):
+                        events.extend(
+                            self.build_promoted_release_events(
+                                rel,
+                                request_id=rid,
+                                model_turn_id=model_turn_id,
+                                response_format=response_format,
+                                speed=speed,
+                                modalities=modalities,
+                                tool_calls=rel_tools,
+                            )
                         )
-                        if promoted_ev is not None:
-                            events.append(promoted_ev)
 
                 stage_id_raw = getattr(output, "stage_id", None)
                 stage_id = int(stage_id_raw) if isinstance(stage_id_raw, int) else self.thinker_stage_id
@@ -1462,7 +1514,7 @@ class FishRealtimeDataPlane(DuplexDataPlane):
                     continue
 
                 emitted_text = ""
-                tool_call_xml: str | None = None
+                routed_tool_calls: tuple[str, ...] = ()
                 model_context_text: str | None = None
                 held_by_gate = False
 
@@ -1501,12 +1553,10 @@ class FishRealtimeDataPlane(DuplexDataPlane):
                         spoken_full = router.spoken_full
                         if thinker_finished:
                             router.reset(starts_in_think=True)
-                    extra_tool_calls: tuple[str, ...] = ()
                     if not held_by_gate:
                         emitted_text = routed.spoken_delta
                         if routed.tool_calls:
-                            tool_call_xml = routed.tool_calls[0]
-                            extra_tool_calls = routed.tool_calls[1:]
+                            routed_tool_calls = tuple(routed.tool_calls)
                         if thinker_finished and spoken_full:
                             model_context_text = spoken_full
                         if (
@@ -1570,30 +1620,24 @@ class FishRealtimeDataPlane(DuplexDataPlane):
                         else:
                             state._pending_post_turn_actions.append(state.coordinator.on_assistant_turn_complete())
 
-                if (
-                    not held_by_gate
-                    and not is_holding
-                    and (
-                        emitted_text or encoded_audio or tool_call_xml or model_context_text is not None or end_of_turn
-                    )
-                ):
-                    events.append(
-                        self._build_channel_event(
-                            request_id=rid,
-                            model_turn_id=model_turn_id,
-                            text=emitted_text,
-                            audio_data=encoded_audio,
-                            audio_format=response_format,
-                            audio_duration_ms=audio_duration_ms,
-                            sample_rate_hz=sample_rate_hz,
-                            end_of_turn=end_of_turn,
-                            audio_complete=audio_complete,
-                            modalities=modalities,
-                            tool_call=tool_call_xml,
-                            model_context_text=model_context_text,
+                if not held_by_gate and not is_holding:
+                    if emitted_text or encoded_audio or model_context_text is not None or end_of_turn:
+                        events.append(
+                            self._build_channel_event(
+                                request_id=rid,
+                                model_turn_id=model_turn_id,
+                                text=emitted_text,
+                                audio_data=encoded_audio,
+                                audio_format=response_format,
+                                audio_duration_ms=audio_duration_ms,
+                                sample_rate_hz=sample_rate_hz,
+                                end_of_turn=end_of_turn,
+                                audio_complete=audio_complete,
+                                modalities=modalities,
+                                model_context_text=model_context_text,
+                            )
                         )
-                    )
-                    for extra_tc in extra_tool_calls:
+                    for tc_xml in routed_tool_calls:
                         events.append(
                             self._build_channel_event(
                                 request_id=rid,
@@ -1606,7 +1650,7 @@ class FishRealtimeDataPlane(DuplexDataPlane):
                                 end_of_turn=False,
                                 audio_complete=False,
                                 modalities=modalities,
-                                tool_call=extra_tc,
+                                tool_call=tc_xml,
                             )
                         )
             return events
@@ -1892,6 +1936,18 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
             patch["fish_system_prompt_sent"] = True
         return patch or None
 
+    def retire_pending_function_output(
+        self,
+        config: DuplexSessionConfig,
+        current: Mapping[str, object],
+    ) -> dict[str, object] | None:
+        del config
+        if not current.get("fish_tool_pending"):
+            return None
+        updated = dict(current)
+        updated["fish_tool_pending"] = []
+        return updated
+
     async def step_control_plane_audio(
         self,
         state: FishRealtimeSessionState,
@@ -1980,38 +2036,25 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
                         if isinstance(raw_promoted_tools, (list, tuple))
                         else ()
                     )
-                    first_tool_xml = promoted_tools[0] if promoted_tools else None
                     if isinstance(active_req_id, str) and active_req_id:
                         turn_id_val = int(active_turn_id) if isinstance(active_turn_id, int) else None
-                        ev = self._fish_data_plane.build_promoted_release_event(
-                            act.promoted_release,
-                            request_id=active_req_id,
-                            model_turn_id=turn_id_val,
-                            response_format=sess_fmt,
-                            speed=float(sess_speed) if isinstance(sess_speed, (int, float)) else None,
-                            modalities=sess_mods,
-                            tool_call=first_tool_xml,
-                        )
-                        if ev is not None:
-                            promoted_model_events.append(ev)
-                        for extra_tool_xml in promoted_tools[1:]:
-                            promoted_model_events.append(
-                                self._fish_data_plane._build_channel_event(
-                                    request_id=active_req_id,
-                                    model_turn_id=turn_id_val,
-                                    text="",
-                                    audio_data="",
-                                    audio_format=sess_fmt,
-                                    audio_duration_ms=0.0,
-                                    sample_rate_hz=self._fish_data_plane.default_audio_sample_rate_hz,
-                                    end_of_turn=False,
-                                    audio_complete=False,
-                                    modalities=sess_mods,
-                                    tool_call=extra_tool_xml,
-                                )
+                        promoted_model_events.extend(
+                            self._fish_data_plane.build_promoted_release_events(
+                                act.promoted_release,
+                                request_id=active_req_id,
+                                model_turn_id=turn_id_val,
+                                response_format=sess_fmt,
+                                speed=float(sess_speed) if isinstance(sess_speed, (int, float)) else None,
+                                modalities=sess_mods,
+                                tool_calls=promoted_tools,
                             )
+                        )
                     else:
-                        self._fish_data_plane.queue_promoted_release(session_id, act.promoted_release)
+                        self._fish_data_plane.queue_promoted_release(
+                            session_id,
+                            act.promoted_release,
+                            tool_calls=promoted_tools,
+                        )
         result: dict[str, object] = {
             "control_plane_payload": {"control_plane_actions": actions},
             "fish_realtime_actions": actions,
