@@ -49,6 +49,7 @@ if TYPE_CHECKING:
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.cache.cachedit import CacheDiTAdapterConfig
+from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 from vllm_omni.diffusion.distributed.hsdp_utils import is_transformer_block_module
 from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
 from vllm_omni.diffusion.distributed.sp_plan import SequenceParallelInput, SequenceParallelOutput
@@ -374,6 +375,8 @@ class _LTX2ParallelAttention(Attention):
             )
         super().__init__(*args, **kwargs)
         self.ltx_sp_mode = ltx_sp_mode
+        if ltx_sp_mode != "video_self":
+            self.use_ring = False
         self._video_to_audio_strategy = None
 
     def _get_active_parallel_strategy(self):
@@ -382,6 +385,12 @@ class _LTX2ParallelAttention(Attention):
             return self._no_parallel_strategy
         if self.ltx_sp_mode == "video_self":
             return base_strategy
+        if base_strategy.name == "ring":
+            from vllm_omni.diffusion.attention.parallel.cross import ReplicatedQShardedKVParallelAttention
+
+            if self._video_to_audio_strategy is None:
+                self._video_to_audio_strategy = ReplicatedQShardedKVParallelAttention(get_sp_group())
+            return self._video_to_audio_strategy
         if base_strategy.name != "ulysses":
             raise NotImplementedError(
                 f"LTX video-to-audio sequence parallelism requires pure Ulysses; got strategy={base_strategy.name!r}."
@@ -756,6 +765,8 @@ class LTX2Attention(torch.nn.Module):
             causal=False,
             prefix=prefix,
             disable_kv_quant=disable_kv_quant,
+            role="ltx2.video_self" if sequence_parallel_mode == "video_self" else "self",
+            role_category="self",
             ltx_sp_mode=sequence_parallel_mode,
         )
 
@@ -1899,6 +1910,14 @@ class LTX2VideoTransformer3DModel(nn.Module):
 
         self.gradient_checkpointing = False
         self._sp_plan = self._build_sp_plan(rope_type)
+        config = get_current_diffusion_config_or_none()
+        attention_config = config.diffusion_attention_config if config is not None else None
+        video_spec = attention_config.per_role.get("ltx2.video_self") if attention_config is not None else None
+        sparsp = getattr(video_spec, "sparsp", None)  # Absent from block_sparse specs.
+        if sparsp is not None and sparsp.placement != "none":
+            from vllm_omni.diffusion.models.ltx2.sparsp_layout import LTX2SparSPLayout
+
+            self._sparsp_layout = LTX2SparSPLayout(self)
 
     def _gradient_checkpointing_func(self, module: nn.Module, *inputs: Any):
         def custom_forward(*checkpoint_inputs: Any):

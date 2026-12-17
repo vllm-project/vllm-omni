@@ -8,6 +8,8 @@ import torch
 from torch import nn
 
 from vllm_omni.diffusion.cache.cachedit import CacheDiTAdapterConfig
+from vllm_omni.diffusion.config import set_current_diffusion_config
+from vllm_omni.diffusion.data import AttentionConfig
 from vllm_omni.diffusion.models.ltx2 import ltx2_transformer
 from vllm_omni.diffusion.models.ltx2.ltx2_transformer import (
     LTX2FeedForward,
@@ -490,6 +492,61 @@ def test_ltx25_static_prompt_table_is_used_without_prompt_adaln():
 
     torch.testing.assert_close(block.attn2.encoder_hidden_states, torch.tensor([[[5.0, 7.0]]]))
     torch.testing.assert_close(block.audio_attn2.encoder_hidden_states, torch.tensor([[[3.0, 4.0]]]))
+
+
+@pytest.mark.parametrize(
+    ("spec", "installed"),
+    [
+        ({"backend": "SPARSP_ATTN", "sparsp": {"placement": "auto"}}, True),
+        ({"backend": "SPARSP_ATTN", "sparsp": {"placement": "none"}}, False),
+        ({"name": "block_sparse", "config": {"backend": {"require": "FLASH_ATTN"}}}, False),
+    ],
+    ids=["auto", "none", "block-sparse"],
+)
+def test_ltx_installs_sparsp_layout_only_for_placement(monkeypatch, spec, installed):
+    config = SimpleNamespace(diffusion_attention_config=AttentionConfig(per_role={"ltx2.video_self": spec}))
+    with set_current_diffusion_config(config):
+        model = _build_tiny_ltx_transformer(monkeypatch)
+
+    assert hasattr(model, "_sparsp_layout") is installed
+
+
+def test_ltx_only_video_self_attention_has_a_model_specific_role(monkeypatch):
+    specs: dict[str, list[str]] = {}
+
+    class FakeParallelAttention(nn.Module):
+        def __init__(self, *, prefix, role="self", role_category=None, **_kwargs):
+            super().__init__()
+            name = prefix.rsplit(".", 1)[-1]
+            specs[name] = [config.resolve_with_source(role, role_category)[0].backend for config in configs]
+
+    # Existing per_role.self configs keep covering every layer, and per_role.cross still covers none.
+    configs = [
+        AttentionConfig(default="FLASH_ATTN", per_role={"self": "TORCH_SDPA", "cross": "SAGE_ATTN"}),
+        AttentionConfig(default="FLASH_ATTN", per_role={"ltx2.video_self": "SPARSP_ATTN"}),
+    ]
+    monkeypatch.setattr(ltx2_transformer, "_LTX2ParallelAttention", FakeParallelAttention)
+    monkeypatch.setattr(ltx2_transformer, "get_tensor_model_parallel_world_size", lambda: 1)
+    for name in ("ColumnParallelLinear", "RowParallelLinear", "QKVParallelLinear", "LTX2FeedForward"):
+        monkeypatch.setattr(ltx2_transformer, name, lambda *_args, **_kwargs: nn.Identity())
+
+    LTX2VideoTransformerBlock(
+        dim=8,
+        num_attention_heads=2,
+        attention_head_dim=4,
+        cross_attention_dim=8,
+        audio_dim=8,
+        audio_num_attention_heads=2,
+        audio_attention_head_dim=4,
+        audio_cross_attention_dim=8,
+        prefix="transformer_blocks.0",
+    )
+
+    assert specs.pop("attn1") == ["TORCH_SDPA", "SPARSP_ATTN"]
+    assert specs == {
+        name: ["TORCH_SDPA", "FLASH_ATTN"]
+        for name in ("audio_attn1", "attn2", "audio_attn2", "audio_to_video_attn", "video_to_audio_attn")
+    }
 
 
 def test_ltx_gated_attention_uses_tp_sharded_projection(monkeypatch):

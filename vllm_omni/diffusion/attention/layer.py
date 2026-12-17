@@ -1585,6 +1585,10 @@ class Attention(nn.Module):
             output = try_distributed_sparse_attention(self, query, key, value, attn_metadata)
             if output is not None:
                 return output
+        if self.attn_backend is not None and getattr(self.attn_backend, "owns_sequence_parallel", False):
+            if use_paged_attention or not strategy.enabled or strategy.name != "ring":
+                raise ValueError("Backend-owned sequence parallelism requires an active pure Ring region")
+            return self.attention.forward(query, key, value, self._with_kv_cache_dtype(attn_metadata))
         chunks = self._ulysses_ce_overlap_chunks(strategy, query, key, value, attn_metadata, use_paged_attention)
         if chunks:
             output = self._ulysses_ce_overlap_or_none(strategy, query, key, value, attn_metadata, chunks)
