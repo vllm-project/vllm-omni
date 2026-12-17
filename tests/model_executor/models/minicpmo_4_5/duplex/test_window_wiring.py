@@ -1991,6 +1991,64 @@ def rollback_runtime():
     return runtime
 
 
+@pytest.mark.parametrize("idle", [True, False])
+def test_dual_span_late_eviction_respects_playback(rollback_runtime, idle):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_plan import record_window_eviction
+
+    rt = rollback_runtime
+    session = SimpleNamespace(
+        request_id="duplex-s.dGVzdA.e.0.r.stage0",
+        num_prompt_tokens=6,
+        _minicpmo45_window_open_start=5,
+        _minicpmo45_window_units=[{"seq": 27, "length": 4, "input_length": 1, "generated_token_ids": [27]}],
+        model_intermediate_buffer={"duplex": {"seq": 28}},
+    )
+
+    def unit(seq, ids):
+        return _MiniCPMO45WindowUnit(
+            [rt._embed_token(t) for t in ids], ids, seq=seq, input_len=1, history_before=[seq - 1]
+        )
+
+    worker = _MiniCPMO45Stage0SessionState(
+        session_id="test",
+        window_enabled=True,
+        context_embeds=[rt._embed_token(8)],
+        context_token_ids=[8],
+        window_units=[unit(27, [11, 27, rt.chunk_eos_token_id, rt.unit_end_token_id])],
+        pending_window_unit=unit(28, [12]),
+    )
+
+    def evict(seqs, floor, gaps):
+        record_window_eviction(session, [{"seq": seq} for seq in seqs], floor, gaps)
+        rt._retain_evicted_history(
+            worker,
+            [unit(seq, [seq]) for seq in seqs],
+            {"playback_rollback_floor_seq": floor, "playback_rollback_idle_ranges": gaps},
+        )
+
+    # Unit 18 survives the first trim. Idle decisions are delivered only once.
+    evict(range(19, 25), 17, [(18, 19)] if idle else [])
+    evict([18, 25, 26], 17, [])
+    if not idle:
+        assert 18 in session._minicpmo45_evicted_previous and 18 in worker.evicted_sampling_history
+        evict([], 18, [])
+    assert list(session._minicpmo45_evicted_previous) == list(worker.evicted_sampling_history) == list(range(19, 27))
+
+    ctrl = _rollback_update(
+        {"duplex_window_config": {"sliding_window_mode": "basic"}, "duplex_first_append_context_tokens": 1}
+    )
+    control = ctrl.model_intermediate_buffer["duplex"]
+    control["seq"] = 29
+    control["payload"]["rollback_after_seq"] = 17 if idle else 18
+    MiniCPMO45SchedulerWindowPolicy().prepare_append(
+        _rollback_scheduler(None), session, ctrl, segment_output_ids=[28], completed_terminator=rt.chunk_eos_token_id
+    )
+    rollback = control["stage0_window"]["tail_rollback"]
+    assert rollback["first_rolled_evicted_seq"] == 19
+    rt._build_tail_rollback_prefill(worker, rollback, seq=29, append_identity=(0, 29), start_time=0.0)
+    assert worker.generated_tokens == [18]
+
+
 def test_long_passive_listen_releases_evicted_scheduler_and_worker_checkpoints():
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_plan import record_window_eviction
 
