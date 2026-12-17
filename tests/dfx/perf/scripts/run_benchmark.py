@@ -228,10 +228,9 @@ def _cli_flag_value(args: tuple[str, ...] | list[str], flag: str) -> str | None:
 
 
 def _resolve_offline_model(model: str, revision: str | None = None) -> str:
-    """Resolve HF ids / MiniMax env overrides the same way as the diffusion runner."""
-    import huggingface_hub
-
-    from vllm_omni.transformers_utils.repo_utils import hf_api
+    """Resolve model IDs through the selected hub, preserving local overrides."""
+    import vllm.envs as envs
+    from huggingface_hub import constants as hf_constants
 
     if not model or os.path.isdir(model):
         return model
@@ -248,17 +247,31 @@ def _resolve_offline_model(model: str, revision: str | None = None) -> str:
             return env_model
 
     parts = model.split("/")
+    if envs.VLLM_USE_MODELSCOPE:
+        from modelscope.hub.snapshot_download import snapshot_download
+
+        subfolder = "/".join(parts[2:])
+        snapshot_root = snapshot_download(
+            "/".join(parts[:2]),
+            revision=revision,
+            local_files_only=hf_constants.HF_HUB_OFFLINE,
+            allow_file_pattern=[f"{subfolder}/**"] if subfolder else None,
+        )
+        return str(Path(snapshot_root) / subfolder) if subfolder else snapshot_root
+
+    from vllm_omni.transformers_utils.repo_utils import hf_api
+
     if len(parts) >= 3:
         repo_id = "/".join(parts[:2])
         subfolder = "/".join(parts[2:])
         snapshot_root = hf_api().snapshot_download(
             repo_id,
             allow_patterns=[f"{subfolder}/**"],
-            local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+            local_files_only=hf_constants.HF_HUB_OFFLINE,
         )
         return str(Path(snapshot_root) / subfolder)
 
-    if not huggingface_hub.constants.HF_HUB_OFFLINE:
+    if not hf_constants.HF_HUB_OFFLINE:
         return model
     # A pinned download (``hf download --revision <sha>``) caches no refs/main.
     return hf_api().snapshot_download(model, revision=revision, local_files_only=True)
