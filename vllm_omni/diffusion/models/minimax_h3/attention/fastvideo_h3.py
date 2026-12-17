@@ -18,6 +18,7 @@ from vllm_omni.diffusion.attention.backends.fastvideo_vsa import (
     FastVideoVSAImpl,
     _get_gate_compress,
 )
+from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
 from vllm_omni.diffusion.attention.fasth3_ascend import (
     require_mindie_vsa_attention,
     resolve_fasth3_ascend_attention,
@@ -171,19 +172,24 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
         self.block_sparse = options
         skip_layers = options.get("skip_layers")
         self._skip_sparse_layer = bool(skip_layers) and extract_layer_index(prefix) in skip_layers
+        self.dense_fallback = FlashAttentionBackend.get_impl_cls()(
+            num_heads=self.num_heads,
+            head_size=self.head_size,
+            softmax_scale=self.softmax_scale,
+            causal=self.causal,
+            num_kv_heads=self.num_kv_heads,
+            prefix=prefix,
+            qkv_layout=self.qkv_layout,
+        )
 
     def ascend_mode(self) -> str | None:
         bs = self.block_sparse
         if bs is None:
             return resolve_fasth3_ascend_attention()[0]
-        if self._skip_sparse_layer:
-            return "dense"
-        start, end = bs["start_step"], bs["end_step"]
-        if start or end:
-            ctx = get_forward_context() if is_forward_context_available() else None
-            if not block_sparse_step_enabled(start, end, ctx):
-                return "dense"
-        return bs["sparse_type"]
+        ctx = get_forward_context() if is_forward_context_available() else None
+        if self._skip_sparse_layer or not block_sparse_step_enabled(bs["start_step"], bs["end_step"], ctx):
+            return "flash"
+        return "vsa"
 
     def _forward_h3(
         self,
@@ -422,6 +428,8 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
             or _get_gate_compress(attn_metadata) is not None
         ):
             return super().forward_npu(query, key, value, attn_metadata)
+        if mode == "flash":
+            return self.dense_fallback.forward_npu(query, key, value, attn_metadata)
         if extra.get("vsa_h3_tile_size", 64) not in (64, 128):
             raise ValueError(f"unsupported VSA-H3 tile size: {extra['vsa_h3_tile_size']}")
         return self._forward_h3_device(

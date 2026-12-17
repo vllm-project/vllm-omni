@@ -173,14 +173,14 @@ class FastVideoVSAImpl(AttentionImpl):
         **extra_impl_args,
     ) -> None:
         backend_kwargs = backend_kwargs or {}
-        if "block_sparse" in backend_kwargs:
-            self._configure_block_sparse(backend_kwargs["block_sparse"], prefix)
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads if num_kv_heads is not None else num_heads
         self.head_size = head_size
         self.softmax_scale = softmax_scale
         self.causal = causal
         self.qkv_layout = qkv_layout
+        if "block_sparse" in backend_kwargs:
+            self._configure_block_sparse(backend_kwargs["block_sparse"], prefix)
 
         self.provider = backend_kwargs.get("provider", "auto")
         self.precision = backend_kwargs.get("precision", "bf16")

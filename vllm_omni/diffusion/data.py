@@ -2705,7 +2705,7 @@ class SpargeAttnSpec:
 # a ``block_sparse`` spec. Each maps the same knobs onto its own kernel.
 _BLOCK_SPARSE_TYPES = {
     "RAINFUSION_ATTN": ("rf_v2", "rf_v3"),
-    "FASTVIDEO_VSA": ("vsa", "bsa", "dense"),
+    "FASTVIDEO_VSA": ("vsa",),
 }
 BLOCK_SPARSE_BACKENDS = frozenset(_BLOCK_SPARSE_TYPES)
 
@@ -2781,10 +2781,6 @@ class BlockSparseSpec:
             valid = {"bf16", "fp16", "mix"}
             if self.parallel is not None:
                 raise ValueError("FastH3 does not support block_sparse.parallel")
-            if self.sparse_type == "dense" and self.sparsity is not None:
-                raise ValueError("dense does not take block_sparse.sparsity")
-            if self.sparse_type == "bsa" and self.sparsity is None:
-                raise ValueError("bsa requires block_sparse.sparsity")
             if self.sparsity == 1.0:
                 raise ValueError("FastH3 block_sparse.sparsity must be in [0, 1)")
         elif self.sparse_type in _BLOCK_SPARSE_TYPES["RAINFUSION_ATTN"]:
@@ -2966,7 +2962,7 @@ class AttentionSpec:
             kw["start_step"] = bs.start_step
             kw["end_step"] = bs.end_step
             kw["precision"] = bs.precision
-            if bs.sparse_type != "rf_v2":
+            if bs.sparse_type == "rf_v3":
                 kw["sparse_type"] = bs.sparse_type
             if bs.bsa_backend is not None:
                 kw["bsa_backend"] = bs.bsa_backend

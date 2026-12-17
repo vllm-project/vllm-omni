@@ -278,15 +278,15 @@ class TestAttentionSpec:
         spec = AttentionSpec(backend="FASTVIDEO_VSA", block_sparse={})
         assert spec.block_sparse.sparsity is None
         assert spec.block_sparse.precision == "mix"
-        assert spec.block_sparse.sparse_type == "vsa"
+        assert "sparse_type" not in spec.backend_kwargs()["block_sparse"]
         assert AttentionSpec(**asdict(spec)).backend_kwargs() == spec.backend_kwargs()
 
     @pytest.mark.parametrize(
         "options",
         [
             {"sparsity": 1.0},
-            {"sparse_type": "bsa"},
-            {"sparse_type": "dense", "sparsity": 0.8},
+            {"sparse_type": "bsa", "sparsity": 0.8},
+            {"sparse_type": "dense"},
             {"sparse_type": "rf_v2"},
             {"precision": "fp8"},
             {"parallel": {}},

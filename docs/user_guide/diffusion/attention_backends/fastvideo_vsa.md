@@ -101,20 +101,17 @@ stages:
 
 ### FastH3 on Ascend
 
-Set `block_sparse` to run MindIE SD with the trained VSA gate (default) or BSA without the gate.
+Set `block_sparse` on `FASTVIDEO_VSA` to run MindIE SD VSA with the trained gate.
+For BSA on supported models, select [`RAINFUSION_ATTN`](rainfusion.md).
 
 ```bash
-# VSA
---diffusion-attention-config '{"default":{"backend":"FASTVIDEO_VSA","block_sparse":{"sparsity":0.8,"precision":"mix"}}}'
-
-# BSA
---diffusion-attention-config '{"default":{"backend":"FASTVIDEO_VSA","block_sparse":{"sparse_type":"bsa","sparsity":0.8,"precision":"mix"}}}'
+--diffusion-attention-config '{"default":{"backend":"FASTVIDEO_VSA","block_sparse":{"sparsity":0.8,"precision":"mix","start_step":1,"end_step":2}}}'
 ```
 
-`precision` defaults to `mix` and also accepts `bf16` or `fp16`.
-`bsa_backend` accepts `cann` (default) or `eagle`. Mixed precision uses EagleQBSA.
-As with RainFusion, `start_step` and `end_step` count the initial and final dense
-steps. Layers in `skip_layers` stay dense. Set `sparse_type` to `dense` for all steps.
+On an eight-step run, this uses VSA on steps 1–5 (zero-based). The first step,
+the last two steps and layers in `skip_layers` use FlashAttention. Omit
+`sparsity` to use the checkpoint value. Sparse attention `precision` defaults
+to `mix` and also accepts `bf16` or `fp16`.
 
 An explicit `block_sparse` overrides all four environment variables below.
 Without it, existing startup settings still apply.
