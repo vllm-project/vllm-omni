@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.config import DeviceConfig, VllmConfig
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.lora.manager import LoRABackend
@@ -14,6 +15,15 @@ from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+def _make_cpu_model_runner() -> DiffusionModelRunner:
+    """Construct a real CPU runner without loading a diffusion model."""
+    return DiffusionModelRunner(
+        VllmConfig(device_config=DeviceConfig(device="cpu")),
+        OmniDiffusionConfig(model="test"),
+        torch.device("cpu"),
+    )
 
 
 @pytest.mark.parametrize("method", ["handle_sleep_task", "handle_wake_task"])
@@ -57,8 +67,7 @@ def test_dynamic_peft_rejects_multiple_static_adapters(path, scale, mocker):
 
 
 def test_worker_initializes_seeded_generator_on_requested_device():
-    worker = object.__new__(DiffusionModelRunner)
-    worker.device = "cpu"
+    worker = _make_cpu_model_runner()
     params = OmniDiffusionSamplingParams(seed=123, generator_device="cpu")
 
     worker._initialize_generator(params)
@@ -69,8 +78,7 @@ def test_worker_initializes_seeded_generator_on_requested_device():
 
 
 def test_worker_preserves_explicit_generator_and_seedless_request():
-    worker = object.__new__(DiffusionModelRunner)
-    worker.device = "cpu"
+    worker = _make_cpu_model_runner()
     explicit = torch.Generator(device="cpu").manual_seed(456)
     supplied = OmniDiffusionSamplingParams(seed=123, generator=explicit, generator_device="cpu")
     seedless = OmniDiffusionSamplingParams(generator_device="cpu")

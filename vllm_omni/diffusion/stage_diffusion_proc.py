@@ -200,7 +200,6 @@ class StageDiffusionProc:
         # Non-streaming callers share the streaming engine path but only
         # return the final output.
         result = None
-        assert self._engine is not None
         async for results in self._engine.step_streaming(request):
             output = results[0]
             if is_diffusion_request_started_output(output) and on_request_started is not None:
@@ -236,7 +235,6 @@ class StageDiffusionProc:
             payload_sender_info=payload_sender_info,
         )
 
-        assert self._engine is not None
         async for results in self._engine.step_streaming(request):  # pyright: ignore[reportOptionalMemberAccess]
             result = results[0]
             if not result.request_id:
@@ -276,7 +274,6 @@ class StageDiffusionProc:
             assert self._engine is not None
             return getattr(self._engine, method)(*args, **(kwargs or {}))
 
-        assert self._engine is not None
         loop = asyncio.get_running_loop()
 
         async def run_executor(method: Callable[..., Any], *method_args: Any) -> Any:
@@ -617,7 +614,6 @@ class StageDiffusionProc:
                     tasks[request_id] = task
 
                 elif msg_type == "abort":
-                    assert self._engine is not None
                     for rid in msg.get("request_ids", []):
                         # Let the request task consume the terminal abort
                         # output so it can publish the scheduler snapshot.

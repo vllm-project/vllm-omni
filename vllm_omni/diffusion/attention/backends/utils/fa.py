@@ -17,6 +17,7 @@
 # Adapted from https://github.com/huggingface/transformers/blob/main/src/transformers/modeling_flash_attention_utils.py
 import inspect
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import cache, lru_cache
 from typing import Any
 
@@ -94,19 +95,22 @@ def is_flash_attn_4_available() -> bool:
 # Flash Attention implementation discovery. All candidates implement the same
 # logical FLASH_ATTN backend; this never substitutes SDPA at runtime.
 # Bind via aliases so mypy does not treat each candidate import as a redefinition.
-_FLASH_ATTN_BINDINGS = (
-    "flash_attn_func",
-    "flash_attn_varlen_func",
-    "optional_fa3_fwd_dense_func",
-    "FLASH_ATTN_SUPPORTS_FP8",
-    "IS_FLASH_ATTN_4",
-    "IS_AITER",
-    "HAS_FLASH_ATTN",
-)
+@dataclass(frozen=True)
+class _FlashAttentionBindings:
+    flash_attn_func: FlashAttnFn | None
+    flash_attn_varlen_func: FlashAttnFn | None
+    optional_fa3_fwd_dense_func: FlashAttnFn | None
+    FLASH_ATTN_SUPPORTS_FP8: bool
+    IS_FLASH_ATTN_4: bool
+    IS_AITER: bool
+    HAS_FLASH_ATTN: bool
+
+
+_FLASH_ATTN_BINDINGS = frozenset(_FlashAttentionBindings.__annotations__)
 
 
 @cache
-def _initialize_flash_attention() -> None:
+def _initialize_flash_attention() -> _FlashAttentionBindings:
     """Resolve real hardware/backend bindings on first use, not utility import."""
     flash_attn_func: FlashAttnFn | None = None
     flash_attn_varlen_func: FlashAttnFn | None = None
@@ -222,14 +226,21 @@ def _initialize_flash_attention() -> None:
     HAS_FLASH_ATTN = (
         flash_attn_func is not None or flash_attn_varlen_func is not None or optional_fa3_fwd_dense_func is not None
     )
-    globals().update({name: value for name, value in locals().items() if name in _FLASH_ATTN_BINDINGS})
+    return _FlashAttentionBindings(
+        flash_attn_func=flash_attn_func,
+        flash_attn_varlen_func=flash_attn_varlen_func,
+        optional_fa3_fwd_dense_func=optional_fa3_fwd_dense_func,
+        FLASH_ATTN_SUPPORTS_FP8=FLASH_ATTN_SUPPORTS_FP8,
+        IS_FLASH_ATTN_4=IS_FLASH_ATTN_4,
+        IS_AITER=IS_AITER,
+        HAS_FLASH_ATTN=HAS_FLASH_ATTN,
+    )
 
 
 def __getattr__(name: str) -> object:
     """Resolve backend bindings on first attribute access."""
     if name in _FLASH_ATTN_BINDINGS:
-        _initialize_flash_attention()
-        return globals()[name]
+        return getattr(_initialize_flash_attention(), name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -240,11 +251,11 @@ def dense_flash_attn_func_for(dtype: torch.dtype) -> FlashAttnFn | None:
     FP16 falls through so the caller can use vLLM varlen (#9100); ``fa3-fwd``
     0.0.3 ships with FP16 kernels disabled.
     """
-    _initialize_flash_attention()
-    optional_dense = globals()["optional_fa3_fwd_dense_func"]
+    bindings = _initialize_flash_attention()
+    optional_dense = bindings.optional_fa3_fwd_dense_func
     if optional_dense is not None and dtype != torch.float16:
         return optional_dense
-    return globals()["flash_attn_func"]
+    return bindings.flash_attn_func
 
 
 def validate_fa4_head_dims(head_dim: int, head_dim_v: int, alignment: int) -> bool:
