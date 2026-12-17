@@ -40,6 +40,7 @@ from tests.engine.test_duplex_orchestrator import (
     _submit,
 )
 from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import _residual_unit_decided
+from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.engine.duplex import commands
 from vllm_omni.engine.duplex.config import (
     DuplexConfigError,
@@ -70,6 +71,7 @@ async def h(request):
         plugin=_plugin(options.get("thinker_only", False)),
         stage_count=options.get("stages", 2),
         extra_body={"silence_continuation": False, **options.get("extra_body", {})},
+        runtime_config=DuplexSessionRuntimeConfig(collect_stats=options.get("collect_stats", False)),
     )
     try:
         yield harness
@@ -793,6 +795,39 @@ def test_silence_lead_config_accepts_false_and_rejects_true_and_negative_limits(
         with pytest.raises(DuplexConfigError) as error:
             DuplexSessionConfig.from_event({"session": {"extra_body": {key: value}}})
         assert error.value.code == "invalid_silence_continuation_max_lead_units"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("h", [{"stages": 3, "collect_stats": True}], indirect=True)
+@pytest.mark.parametrize("vocoded", ["before_control", "after_control"])
+async def test_session_stats_time_the_followup_from_its_own_append(h, vocoded):
+    """Chunk 2 speaks for the cancelled reply; its last-stage work can arrive on either side of the control."""
+    ledger = h.session.perf
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    await h.deliver_and_settle(
+        tts_output(request_id), stage_id=2, stage_work=[(2, 0, 1, ledger.now_ns(), 1)], output_chunk=(0, 1)
+    )
+    await h.run(append_audio())
+    await h.run(commands.CancelResponse())
+    late_work = [(2, 0, 2, ledger.now_ns(), 1)]
+    if vocoded == "before_control":
+        h.runner.on_stage_work(late_work)
+    await h.deliver_and_settle(
+        _control(request_id), stage_id=0, segment_finished=True, model_turn_id=0, output_chunk=(0, 3)
+    )
+    if vocoded == "after_control":
+        h.runner.on_stage_work(late_work)
+    await h.run(append_audio())
+    await h.deliver_and_settle(
+        tts_output(request_id, samples=48000, text="new", turn_id=1),
+        stage_id=2,
+        stage_work=[(2, 0, 4, ledger.now_ns(), 1)],
+        output_chunk=(0, 4),
+    )
+    turns = ledger.snapshot()["turns"]
+    submitted = {chunk["seq"]: chunk["submitted_ns"] for turn in turns for chunk in turn["chunks"]}
+    assert [piece["submitted_ns"] for turn in turns for piece in turn["audio"]] == [submitted[1], submitted[4]]
 
 
 @pytest.mark.asyncio

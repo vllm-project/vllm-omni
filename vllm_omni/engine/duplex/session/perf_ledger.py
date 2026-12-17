@@ -126,6 +126,7 @@ class SessionPerfLedger:
         self.dropped_turns = 0
         self._output_chunk: tuple[int, int] | None = None
         self._speaking_chunks: dict[tuple[int, int], int] = {}
+        self._interrupted_through_ns = 0
         self.dropped_spans = 0
         # Insertion order is turn order; eviction takes the oldest final or cancelled turn.
         self._turns: dict[tuple[int, int], TurnPerfRecord] = {}
@@ -181,7 +182,11 @@ class SessionPerfLedger:
             if found is None:
                 continue
             turn, chunk = found
-            if self.stages and int(stage_id) == self.stages[-1][0] and not turn.cancelled:
+            if (
+                self.stages
+                and int(stage_id) == self.stages[-1][0]
+                and chunk.submitted_ns > self._interrupted_through_ns
+            ):
                 self._speaking_chunks.setdefault((int(epoch), int(seq)), chunk.submitted_ns)
             if turn.final:
                 # Reported numbers must not move; count the span instead.
@@ -270,9 +275,23 @@ class SessionPerfLedger:
             if turn.epoch == epoch and turn.turn_id <= up_to_turn_id:
                 turn.closed = True
 
+    def interrupt(self) -> None:
+        """The output now being handled confirms an interruption that keeps the epoch.
+
+        Appends reach the model in order, so every chunk up to this output's was for the interrupted reply,
+        including those whose last-stage work is still to come.
+        """
+        found = self._chunk(*self._output_chunk) if self._output_chunk is not None else None
+        if found is not None:
+            self._drop_speaking_chunks(found[1].submitted_ns)
+
+    def _drop_speaking_chunks(self, through_ns: int) -> None:
+        self._interrupted_through_ns = through_ns
+        self._speaking_chunks = {chunk: ns for chunk, ns in self._speaking_chunks.items() if ns > through_ns}
+
     def cancel_epoch(self, epoch: int) -> None:
         """Barge-in: every turn of the old epoch that is not final yet ends cancelled."""
-        self._speaking_chunks.clear()
+        self._drop_speaking_chunks(self._clock())
         for turn in self._turns.values():
             if turn.epoch == epoch and not turn.final:
                 turn.cancelled = True

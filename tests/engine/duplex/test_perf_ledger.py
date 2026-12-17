@@ -331,27 +331,35 @@ def test_the_silent_tail_of_a_reply_does_not_open_the_next_one() -> None:
     assert session_stats_speak_open_ttfp_ms(_turn(ledger, turn_id=1), "resp-2") == 300.0
 
 
-@pytest.mark.parametrize("cancel", ["barge_in", "response_cancel"])
+@pytest.mark.parametrize("cancel", ["new_epoch", "same_epoch"])
 def test_an_interrupted_reply_does_not_open_the_next_one(cancel) -> None:
-    """Chunk 2 was vocoded for a reply the user interrupted before its audio was handled.
+    """Chunks 2 and 3 were for a reply the user interrupted; chunk 3 reaches the last stage only afterwards.
 
-    A barge-in advances the epoch, and a span of the old epoch can still arrive after it. A cancel that
-    keeps the request ends the response outside any stage output, in the same epoch.
+    A barge-in advances the epoch. A model that keeps its request confirms the interruption with the output of
+    a control chunk (4) instead, in the same epoch, and chunk 5 can already be queued behind it.
     """
     ledger, clock = _ledger()
     _open(ledger, seq=2, at=2000 * MS)
+    _open(ledger, seq=3, at=3000 * MS)
     ledger.bind_response(epoch=0, turn_id=0, response_id="resp-1")
-    _vocode(ledger, 2, at=2200 * MS)
+    _vocode(ledger, 2, at=3100 * MS)
     ledger.end_response("resp-1")
-    epoch = 0
-    if cancel == "barge_in":
+    clock.now = ledger.opened_at_ns + 3200 * MS
+    epoch, seq = 1, 0
+    if cancel == "new_epoch":
         ledger.cancel_epoch(0)
-        _vocode(ledger, 2, at=2300 * MS)
-        epoch = 1
-    _open(ledger, seq=9, turn_id=1, epoch=epoch, at=10_000 * MS)
+    else:
+        epoch, seq = 0, 5
+        _open(ledger, seq=4, at=3200 * MS)
+    _open(ledger, seq=seq, turn_id=1, epoch=epoch, at=10_000 * MS)
+    if cancel == "same_epoch":
+        ledger.begin_output((0, 4))
+        ledger.interrupt()
+        ledger.begin_output(None)
+    _vocode(ledger, 3, at=3300 * MS)
     ledger.bind_response(epoch=epoch, turn_id=1, response_id="resp-2")
-    _vocode(ledger, 9, at=11_200 * MS, epoch=epoch)
-    _emit(ledger, clock, "resp-2", (epoch, 9), at=11_300 * MS)
+    _vocode(ledger, seq, at=11_200 * MS, epoch=epoch)
+    _emit(ledger, clock, "resp-2", (epoch, seq), at=11_300 * MS)
     assert session_stats_speak_open_ttfp_ms(_turn(ledger, turn_id=1, epoch=epoch), "resp-2") == 1300.0
 
 

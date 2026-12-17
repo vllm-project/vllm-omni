@@ -1289,6 +1289,8 @@ class ModelChannel:
             result_turn = coerce_int(model_result.get("model_turn_id"))
             if model_result.get("interruption_completed") is True and run.interruption_pending:
                 run.pending_interruptions -= 1
+                if session.perf is not None:
+                    session.perf.interrupt()
                 self._deferred_text_listen = None
                 if result_turn is not None:
                     run.interrupted_through_turn = (session.epoch, result_turn)
