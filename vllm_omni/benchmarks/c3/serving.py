@@ -898,8 +898,9 @@ async def score_c3_predictions_async(
         for jn in judge_names:
             verdicts_by_key.setdefault(m_key, {})[jn] = m_val
 
+    all_languages: tuple[LanguageCode, ...] = ("english", "chinese")
     present_langs: list[LanguageCode] = [
-        lang for lang in ("english", "chinese") if any(inst.language == lang for inst in instances)
+        lang for lang in all_languages if any(inst.language == lang for inst in instances)
     ]
     incomplete_langs: set[str] = set()
     for inst in instances:
@@ -1120,7 +1121,7 @@ def _narrow_saved_instance_keys(
     mini: bool,
     max_instances_per_subtask: int | None,
     categories_filter: tuple[str, ...] | None,
-) -> tuple[list[str], LanguageSelection, tuple[str, ...]]:
+) -> tuple[list[str], LanguageSelection, tuple[str, ...], dict[tuple[LanguageCode, str], set[int]]]:
     """Filter saved ``selected_instance_keys`` strictly by explicit offline selectors while preserving order."""
     if max_instances_per_subtask is not None and max_instances_per_subtask < 1:
         raise ValueError("max_instances_per_subtask must be >= 1 when provided")
@@ -1134,7 +1135,8 @@ def _narrow_saved_instance_keys(
         allowed_cats = None
 
     narrowed: list[str] = []
-    subtask_counts: dict[tuple[str, str], int] = {}
+    subtask_counts: dict[tuple[LanguageCode, str], int] = {}
+    selected_indices_by_subtask: dict[tuple[LanguageCode, str], set[int]] = {}
     needed_langs: set[LanguageCode] = set()
     needed_cats: list[str] = []
     seen_cats: set[str] = set()
@@ -1157,6 +1159,7 @@ def _narrow_saved_instance_keys(
         if max_instances_per_subtask is not None and current_count >= max_instances_per_subtask:
             continue
         subtask_counts[pair] = current_count + 1
+        selected_indices_by_subtask.setdefault(pair, set()).add(item_index)
         narrowed.append(key)
         needed_langs.add(spec.language)
         if spec.category not in seen_cats:
@@ -1172,7 +1175,7 @@ def _narrow_saved_instance_keys(
         needed_lang_sel = "chinese"
     else:
         needed_lang_sel = "all"
-    return narrowed, needed_lang_sel, tuple(needed_cats)
+    return narrowed, needed_lang_sel, tuple(needed_cats), selected_indices_by_subtask
 
 
 async def evaluate_saved_c3_output_dir_async(
@@ -1253,7 +1256,7 @@ async def evaluate_saved_c3_output_dir_async(
         else:
             effective_scope = scope if _SCOPE_RANK[scope] <= _SCOPE_RANK[base_scope] else base_scope
 
-        narrowed_keys, needed_lang, needed_cats = _narrow_saved_instance_keys(
+        narrowed_keys, needed_lang, needed_cats, selected_indices_by_subtask = _narrow_saved_instance_keys(
             saved_selected_keys,
             language=language,
             scope=scope,
@@ -1267,6 +1270,7 @@ async def evaluate_saved_c3_output_dir_async(
             language=needed_lang,
             scope="full",
             categories_filter=needed_cats,
+            selected_indices_by_subtask=selected_indices_by_subtask,
             enforce_expected_counts=(effective_scope != "partial"),
         )
         candidate_by_key = {inst.key: inst for inst in candidate_instances}

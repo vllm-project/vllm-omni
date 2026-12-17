@@ -61,11 +61,11 @@ if not _HAS_REAL_VLLM:  # pragma: no cover
     for _attr in ("lora_request", "request_overrides", "chat_messages"):
         if not hasattr(_sample_cls, _attr):
             setattr(_sample_cls, _attr, None)
-    for _anc in ("vllm.transformers_utils", "vllm.entrypoints", "vllm.entrypoints.cli", "vllm.utils"):
-        if _anc not in sys.modules:
-            _anc_mod = types.ModuleType(_anc)
-            _anc_mod.__path__ = []
-            sys.modules[_anc] = _anc_mod
+    for _parent_name in ("vllm.transformers_utils", "vllm.entrypoints", "vllm.entrypoints.cli", "vllm.utils"):
+        if _parent_name not in sys.modules:
+            _parent_mod = types.ModuleType(_parent_name)
+            _parent_mod.__path__ = []
+            sys.modules[_parent_name] = _parent_mod
     for _leaf, _sym, _val in (
         ("vllm.transformers_utils.repo_utils", "hf_fs", lambda: None),
         ("vllm.entrypoints.cli.types", "CLISubcommand", object),
@@ -1321,5 +1321,111 @@ async def test_c3_end_to_end_serve_dispatcher_secret_redaction_model_discovery_a
             len(fail_sum["failed_generations"]),
             fail_sum["status"],
         ) == (2, 1, 1, "incomplete")
+
+        # Partial local dataset with 5 JSON records and only selected audio clips on disk:
+        heterograph_spec = c3_data.classify_c3_instance_key("english/ambiguity/phonological/heterograph/0")
+        partial_dataset = tmp_path / "partial_heterograph_dataset"
+        _write_json_fixture(
+            partial_dataset / heterograph_spec.source_json_relpath,
+            [
+                {"content": f"Homophone {idx}.", "problem": f"Word {idx}?", "notation": f"Ans {idx}."}
+                for idx in range(5)
+            ],
+        )
+        speech_dir = partial_dataset / heterograph_spec.speech_dir_relpath
+        speech_dir.mkdir(parents=True, exist_ok=True)
+        clip_bytes = _make_audio_bytes()
+        for present_idx in (0, 1):
+            (speech_dir / f"{present_idx}.mp3").write_bytes(clip_bytes)
+
+        mini_partial_out = tmp_path / "e2e_mini_partial_clips"
+        mini_samples = _c3_samples(
+            partial_dataset,
+            "--c3-language english --c3-categories /ambiguity/phonological/heterograph --c3-mini --c3-no-retain-audio --c3-evaluate --c3-judge-model Qwen/Qwen3-235B-A22B-Instruct-2507",
+            (
+                "--c3-output-dir",
+                str(mini_partial_out),
+                "--c3-judge-base-url",
+                judge_url,
+                "--c3-judge-api-key",
+                judge_secret,
+            ),
+        )
+        assert [s.instance.key for s in mini_samples] == [
+            "english/ambiguity/phonological/heterograph/0",
+            "english/ambiguity/phonological/heterograph/1",
+        ]
+        await _drive_c3_samples(
+            mini_samples, lambda *a, **kw: asyncio.sleep(0, result=_StubTurnOutput(generated_text="Resolved"))
+        )
+        for offline_flags in ("summarize --no-strict-checksums --mini", "summarize --no-strict-checksums"):
+            mini_summary = await _run_c3_cli(
+                offline_flags, ("--output-dir", str(mini_partial_out), "--dataset-path", str(partial_dataset))
+            )
+            assert (
+                mini_summary["selected_instances"],
+                mini_summary["generated_instances"],
+                mini_summary["status"],
+            ) == (
+                2,
+                2,
+                "complete",
+            )
+
+        # Also verify noncontiguous shuffled saved indices ([4, 0] via --seed 7 --num-prompts 2) when 1..3.mp3 are absent:
+        for idx in range(5):
+            (speech_dir / f"{idx}.mp3").write_bytes(clip_bytes)
+        noncontiguous_out = tmp_path / "e2e_noncontiguous_clips"
+        noncontiguous_samples = _c3_samples(
+            partial_dataset,
+            "--c3-language english --c3-categories /ambiguity/phonological/heterograph --seed 7 --num-prompts 2 --c3-no-retain-audio --c3-evaluate --c3-judge-model Qwen/Qwen3-235B-A22B-Instruct-2507",
+            (
+                "--c3-output-dir",
+                str(noncontiguous_out),
+                "--c3-judge-base-url",
+                judge_url,
+                "--c3-judge-api-key",
+                judge_secret,
+            ),
+        )
+        assert [s.instance.instance_index for s in noncontiguous_samples] == [4, 0]
+        await _drive_c3_samples(
+            noncontiguous_samples, lambda *a, **kw: asyncio.sleep(0, result=_StubTurnOutput(generated_text="Resolved"))
+        )
+        for unselected_idx in (1, 2, 3):
+            (speech_dir / f"{unselected_idx}.mp3").unlink()
+        noncontiguous_summary = await _run_c3_cli(
+            "summarize --no-strict-checksums",
+            ("--output-dir", str(noncontiguous_out), "--dataset-path", str(partial_dataset)),
+        )
+        assert (noncontiguous_summary["selected_instances"], noncontiguous_summary["status"]) == (2, "complete")
+        assert [
+            inst.instance_index
+            for inst in c3_data.load_c3_instances(
+                partial_dataset,
+                language="english",
+                categories_filter=("/ambiguity/phonological/heterograph",),
+                selected_indices_by_subtask={("english", "/ambiguity/phonological/heterograph"): {4}},
+                max_instances_per_subtask=1,
+            )
+        ] == [4]
+        assert [
+            inst.instance_index
+            for inst in c3_data.load_c3_instances(
+                partial_dataset,
+                language="english",
+                categories_filter=("/ambiguity/phonological/heterograph",),
+                selected_indices_by_subtask={("english", "/ambiguity/phonological/heterograph"): {0, 4}},
+                max_instances_per_subtask=2,
+            )
+        ] == [0, 4]
+
+        # Since 1.mp3 was removed above, summarizing mini_partial_out (which selected 0 and 1) must fail cleanly:
+        for offline_flags in ("summarize --no-strict-checksums --mini", "summarize --no-strict-checksums"):
+            with pytest.raises(FileNotFoundError, match=r"1\.mp3"):
+                await _run_c3_cli(
+                    offline_flags,
+                    ("--output-dir", str(mini_partial_out), "--dataset-path", str(partial_dataset)),
+                )
     finally:
         await runner.cleanup()

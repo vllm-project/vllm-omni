@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Literal
@@ -693,6 +694,7 @@ def load_c3_instances(
     mini: bool = False,
     max_instances_per_subtask: int | None = None,
     categories_filter: tuple[str, ...] | None = None,
+    selected_indices_by_subtask: Mapping[tuple[LanguageCode, str], Collection[int]] | None = None,
     enforce_expected_counts: bool = False,
 ) -> list[C3InstanceRecord]:
     if max_instances_per_subtask is not None and max_instances_per_subtask < 1:
@@ -704,17 +706,16 @@ def load_c3_instances(
         categories_filter=categories_filter,
     )
 
-    per_subtask_cap: int | None = C3_MINI_PER_SUBTASK if mini else None
-    if max_instances_per_subtask is not None:
-        per_subtask_cap = (
-            min(per_subtask_cap, max_instances_per_subtask)
-            if per_subtask_cap is not None
-            else max_instances_per_subtask
-        )
-
     json_cache: dict[str, list[JsonValue]] = {}
     instances: list[C3InstanceRecord] = []
     for spec in specs:
+        allowed_indices: set[int] | None = None
+        if selected_indices_by_subtask is not None:
+            subtask_indices = selected_indices_by_subtask.get((spec.language, spec.category))
+            if not subtask_indices:
+                continue
+            allowed_indices = set(subtask_indices)
+
         if spec.source_json_relpath not in json_cache:
             json_path = resolve_safe_dataset_file(resolved_root, spec.source_json_relpath, must_exist=True)
             raw_list = read_json_file(json_path)
@@ -729,8 +730,13 @@ def load_c3_instances(
                 f"expected {spec.expected_count}, got {len(records)}"
             )
 
-        limit = min(len(records), per_subtask_cap) if per_subtask_cap is not None else len(records)
-        for index in range(limit):
+        index_limit = min(len(records), C3_MINI_PER_SUBTASK) if mini else len(records)
+        loaded_count = 0
+        for index in range(index_limit):
+            if allowed_indices is not None and index not in allowed_indices:
+                continue
+            if max_instances_per_subtask is not None and loaded_count >= max_instances_per_subtask:
+                break
             turn_texts, reference_dict = _validate_and_normalize_source_item(spec, index, records[index])
             if spec.is_multiturn:
                 audio_relpaths = tuple(
@@ -760,6 +766,7 @@ def load_c3_instances(
                     requires_manual_audio_judgment=spec.requires_manual_audio_judgment,
                 )
             )
+            loaded_count += 1
     return instances
 
 
