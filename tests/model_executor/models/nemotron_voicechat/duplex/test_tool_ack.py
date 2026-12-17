@@ -42,22 +42,23 @@ def _plugin() -> NemotronVoiceChatDuplexPlugin:
     return object.__new__(NemotronVoiceChatDuplexPlugin)
 
 
-def test_ack_tokens_are_bos_phrase_pads_eos() -> None:
+def test_ack_tokens_are_bos_phrase_and_pads_without_eos() -> None:
     tokenizer = _Tokenizer()
     phrase = "One moment while I generate a number."
-    tokens = _ack_token_sequence(tokenizer, phrase, bos_id=1, eos_id=2, pad_id=12)
+    tokens = _ack_token_sequence(tokenizer, phrase, bos_id=1, pad_id=12)
 
     body = tokenizer.encode(phrase)
     assert tokens[0] == 1
     assert tokens[1 : 1 + len(body)] == body
-    assert tokens[-1] == 2
-    pads = tokens[1 + len(body) : -1]
+    assert tokens[-1] == 12
+    pads = tokens[1 + len(body) :]
+    assert 2 not in tokens
     assert pads and set(pads) == {12}
     assert len(pads) == _MIN_ACK_PAD_TOKENS
 
 
 def test_ack_tokens_are_empty_when_the_phrase_tokenises_to_nothing() -> None:
-    assert _ack_token_sequence(_Tokenizer(), "   ", bos_id=1, eos_id=2, pad_id=12) == []
+    assert _ack_token_sequence(_Tokenizer(), "   ", bos_id=1, pad_id=12) == []
 
 
 def test_phrases_are_read_per_tool() -> None:
@@ -605,5 +606,6 @@ def test_prepare_runtime_config_tokenizes_ack_messages() -> None:
     body = tokenizer.encode("One moment.")
     assert tokens[0] == 1
     assert tokens[1 : 1 + len(body)] == body
-    assert tokens[-1] == 2
-    assert tokens[1 + len(body) : -1] == [12] * _MIN_ACK_PAD_TOKENS
+    assert tokens[-1] == 12
+    assert 2 not in tokens
+    assert tokens[1 + len(body) :] == [12] * _MIN_ACK_PAD_TOKENS
