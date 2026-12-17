@@ -782,7 +782,8 @@ flatten keys are omitted. Compare them only on a single-host deployment that col
 When the server falls more than one input period behind, the appends that arrive after the one that made the model
 speak move that start forward, so all of these read short by whole periods (a 2.3 s reply on 1 s units reads 0.3 s).
 `duplex_stats_ttfp_ms` starts at the append that made the model speak (RFC #8283, origin 2). `session.stats` records
-it with each audio piece as `submitted_ns`, so the key needs `collect_stats` but not a final turn. Unlike the server
+it with each audio piece as `submitted_ns`, so the key needs `collect_stats` but not a final turn. It takes the last
+stage's work as the sign of speech, so it fits pipelines whose last stage runs only for spoken units. Unlike the server
 key it also counts the plugin's prompt preparation for that append. OmniInteract, Omni-DuplexEval and the
 long-video runner report it; the Seed-TTS per-turn stats do not.
 Qwen3-Omni duplex reports no per-token timing, so TPOT and ITL are unavailable. A turn-based model acknowledges a proactive request right away but does not speak again when the
