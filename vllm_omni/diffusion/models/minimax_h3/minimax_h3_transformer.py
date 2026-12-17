@@ -1123,6 +1123,25 @@ class MiniMaxH3DiTModel(nn.Module):
             prefix="token_refiner",
             attention_component=attention_component,
         )
+        requested_path = (getattr(od_config, "additional_config", None) or {}).get("rocm_h3_wide_fmha_path")
+        if requested_path is not None and (not isinstance(requested_path, str) or not requested_path):
+            raise ValueError("rocm_h3_wide_fmha_path must be a non-empty path to a gfx950 code object")
+        parallel = getattr(od_config, "parallel_config", None)
+        # Attention strategies own per-layout executors; keep this opt-in
+        # kernel on the fixed-attention path, as with SLA and Ring.
+        attention_config = getattr(od_config, "diffusion_attention_config", None)
+        self._wide_fmha_path = (
+            requested_path
+            if requested_path
+            and attention_cls is MiniMaxH3Attention
+            and getattr(attention_config, "strategy", None) is None
+            and current_omni_platform.is_rocm()
+            and parallel is not None
+            and parallel.ulysses_degree == 4
+            and parallel.ring_degree == parallel.allgather_degree == 1
+            and parallel.ulysses_mode == "strict"
+            else None
+        )
         self.blocks = nn.ModuleList(
             [
                 MiniMaxH3DiTBlock(
@@ -1135,6 +1154,7 @@ class MiniMaxH3DiTModel(nn.Module):
                     operation=AttentionOperation(
                         f"dit.{i}", i, "minimax_h3.dit", "self", component=attention_component
                     ),
+                    wide_fmha=self._wide_fmha_path is not None,
                 )
                 for i in range(arch.num_layers)
             ]
@@ -2067,6 +2087,24 @@ class MiniMaxH3DiTModel(nn.Module):
             key = adaln_step.digest if adaln_step is not None else self._adaln_cache_key(unique_timesteps, t_emb)
             self.adaln_cache.prepare(t_emb, key=key)
 
+        wide_fmha_kwargs = {}
+        if (
+            (wide_fmha_path := getattr(self, "_wide_fmha_path", None)) is not None
+            and num_requests == 1
+            and reference_kv_state is None
+            and reference_isolation is None
+            and vdn_window is None
+            and hidden.device.type == "cuda"
+            and hidden.dtype == torch.bfloat16
+            and hidden.shape[0] == 9440
+            and not torch.is_grad_enabled()
+            and torch.get_device_module(hidden.device).get_device_properties(hidden.device).gcnArchName.split(":")[0]
+            == "gfx950"
+        ):
+            from .attention.wide_fmha import verified_wide_cut
+
+            if verified_wide_cut(cu_seqlens, block_max_seqlen, block_packed_total):
+                wide_fmha_kwargs["wide_fmha_path"] = wide_fmha_path
         last_block = len(self.blocks) - 1
         handover = {}
         for block_index, block in enumerate(self.blocks):
@@ -2086,6 +2124,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 reference_kv_compact=compact_reference,
                 reference_isolation=reference_isolation,
                 vdn_window=vdn_window,
+                **wide_fmha_kwargs,
                 **handover,
                 **({"defer_gate": True} if defer_gate else {}),
                 **({"attention_layout": attention_layout} if attention_layout is not None else {}),

@@ -22,6 +22,7 @@ from vllm.model_executor.layers.linear import (
 
 from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionBackend,
+    AttentionImpl,
     AttentionMetadata,
     PackedPaddingMetadata,
     VideoTokenLayout,
@@ -219,6 +220,7 @@ class MiniMaxH3Attention(nn.Module):
         role_category: str | None = None,
         operation: AttentionOperation | None = None,
         skip_sequence_parallel: bool = False,
+        wide_fmha: bool = False,
     ) -> None:
         super().__init__()
         self.total_num_heads = arch.num_attention_heads
@@ -268,6 +270,11 @@ class MiniMaxH3Attention(nn.Module):
             if role_category is None:
                 role_category = "self"
 
+        impl_overrides: dict[str, type[AttentionImpl]] = {"FASTVIDEO_VSA": MiniMaxH3VSAImpl}
+        if wide_fmha:
+            from .attention.wide_fmha import MiniMaxH3WideFlashImpl
+
+            impl_overrides["FLASH_ATTN"] = MiniMaxH3WideFlashImpl
         self.attention = build_attention(
             operation=operation,
             num_heads=self.num_heads,
@@ -281,7 +288,7 @@ class MiniMaxH3Attention(nn.Module):
             role_category=role_category,
             skip_sequence_parallel=skip_sequence_parallel,
             prefix=prefix,
-            impl_overrides={"FASTVIDEO_VSA": MiniMaxH3VSAImpl},
+            impl_overrides=impl_overrides,
         )
         self.sla_module: nn.Module | None = None
         if isinstance(self.attention, StrategyAttention):
@@ -386,6 +393,7 @@ class MiniMaxH3Attention(nn.Module):
         max_seqlen: int,
         packed_total: int,
         num_requests: int = 1,
+        wide_fmha_path: str | None = None,
         video_layout: VideoTokenLayout | None = None,
         vsa_prefix_segments: tuple[int, ...] = (),
         gate_compress: torch.Tensor | None = None,
@@ -433,7 +441,26 @@ class MiniMaxH3Attention(nn.Module):
         # Read once per forward: during an active scheduled denoise step this is
         # the candidate the layer dispatches to, and the packed layout below
         # must match that backend rather than the baseline.
-        backend = attention.attn_backend if strategy else attention.effective_attention()[1]
+        if strategy:
+            impl, backend = None, attention.attn_backend
+        else:
+            impl, backend, _ = attention.effective_attention()
+        # Like Ring and SLA, the wide BF16 kernel is limited to fixed attention.
+        use_wide_fmha = (
+            wide_fmha_path is not None
+            and not strategy
+            and backend is FlashAttentionBackend
+            and getattr(impl, "_kernel_variant", None) == "aiter"
+            and num_requests == 1
+            and not use_ring
+            and attention._get_active_parallel_strategy().name == "ulysses"
+            and gate_compress is None
+            and self.vsa_sparsity is None
+            and reference_isolation is None
+            and reference_kv_state is None
+            and not reference_kv_compact
+            and vdn_window is None
+        )
         if getattr(self, "sla_module", None) is not None and (
             reference_kv_state is not None
             or reference_kv_compact
@@ -464,7 +491,7 @@ class MiniMaxH3Attention(nn.Module):
                     and FlashAttentionBackend.supports_packed_mask_free()
                 )
             )
-            no_mask = not use_ring and (backend.supports_prefix_kv_slicing or mask_free_packed_padding)
+            no_mask = not use_ring and (backend.supports_prefix_kv_slicing or mask_free_packed_padding or use_wide_fmha)
             # Hybrid Ulysses reshards Q to one ring partition before the ring
             # kernel runs, so a global key mask cannot pass its query-length
             # check. Ring consumes valid_kv_length directly.
@@ -486,6 +513,8 @@ class MiniMaxH3Attention(nn.Module):
             "vsa_h3_ref_policy": self.vsa_ref_policy,
             "vsa_h3_ref_keep_rate": self.vsa_ref_keep_rate,
         }
+        if use_wide_fmha:
+            extra["rocm_h3_wide_fmha_path"] = wide_fmha_path
         if gate_compress is not None:
             extra["gate_compress"] = gate_compress.unsqueeze(0)
         ascend_vsa = current_omni_platform.is_npu() and resolve_fasth3_ascend_attention()[0] is not None
@@ -569,6 +598,7 @@ class MiniMaxH3Attention(nn.Module):
         max_seqlen: int,
         packed_total: int | None = None,
         num_requests: int = 1,
+        wide_fmha_path: str | None = None,
         sp_seq_lens: list[int] | None = None,
         video_layout: VideoTokenLayout | None = None,
         vsa_prefix_segments: tuple[int, ...] = (),
@@ -634,6 +664,7 @@ class MiniMaxH3Attention(nn.Module):
             video_layout=video_layout,
             vsa_prefix_segments=vsa_prefix_segments,
             gate_compress=gate_compress,
+            wide_fmha_path=wide_fmha_path,
             reference_kv_state=reference_kv_state,
             reference_kv_layer_index=reference_kv_layer_index,
             reference_kv_compact=reference_kv_compact,
@@ -862,6 +893,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         adaln_cache: MiniMaxH3RuntimeAdalnCache | None = None,
         operation: AttentionOperation | None = None,
         attention_cls: type[MiniMaxH3Attention] = MiniMaxH3Attention,
+        wide_fmha: bool = False,
     ) -> None:
         super().__init__()
         self.layer_index = int(layer_index)
@@ -879,6 +911,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             operation=operation,
             role="minimax_h3.dit",
             role_category="self",
+            **({"wide_fmha": True} if wide_fmha else {}),
         )
         # Startup checks for attention schedule candidates. Only DiT blocks see
         # padded packed documents and can carry a VSA gate. The token refiner's
@@ -913,6 +946,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         max_seqlen: int,
         packed_total: int,
         num_requests: int = 1,
+        wide_fmha_path: str | None = None,
         sp_seq_lens: list[int] | None = None,
         video_layout: VideoTokenLayout | None = None,
         vsa_prefix_segments: tuple[int, ...] = (),
@@ -971,6 +1005,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             sp_seq_lens=sp_seq_lens,
             video_layout=video_layout,
             vsa_prefix_segments=vsa_prefix_segments,
+            **({"wide_fmha_path": wide_fmha_path} if wide_fmha_path is not None else {}),
             reference_kv_state=reference_kv_state,
             reference_kv_layer_index=self.layer_index if reference_kv_state is not None else None,
             reference_kv_compact=reference_kv_compact,
