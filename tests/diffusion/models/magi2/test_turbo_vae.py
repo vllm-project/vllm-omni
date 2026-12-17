@@ -89,11 +89,7 @@ def test_turbo_norm_missing_mindiesd_api(monkeypatch, package):
     from vllm_omni.diffusion.models.magi2.layers.npu import turbo_vae_norm
 
     monkeypatch.setitem(sys.modules, "mindiesd", package)
-    turbo_vae_norm._get_mindiesd.cache_clear()
-    try:
-        assert turbo_vae_norm.try_rmsnorm_activation(torch.ones(1), 1e-8, None) is None
-    finally:
-        turbo_vae_norm._get_mindiesd.cache_clear()
+    assert turbo_vae_norm.try_rmsnorm_activation(torch.ones(1), 1e-8, None) is None
 
 
 @pytest.mark.parametrize(("activation", "name"), [(None, None), (nn.SiLU(), "silu"), (nn.ReLU(), "relu")])
@@ -105,14 +101,11 @@ def test_turbo_norm_mindiesd_dispatch(monkeypatch, activation, name):
     monkeypatch.setattr(sd, "channel_rms_norm_act", op, raising=False)
     monkeypatch.setitem(sys.modules, "mindiesd", sd)
     x = torch.ones(1, 64, 1, 1, 1)
-    turbo_vae_norm._get_mindiesd.cache_clear()
-    try:
-        assert turbo_vae_norm.try_rmsnorm_activation(x, 1e-8, nn.GELU()) is None
-        op.assert_not_called()
-        assert turbo_vae_norm.try_rmsnorm_activation(x, 1e-8, activation) is op.return_value
-        op.assert_called_once_with(x, 1e-8, name, fused=None)
-        op.side_effect = RuntimeError("launch failed")
-        with pytest.raises(RuntimeError, match="launch failed"):
+    assert turbo_vae_norm.try_rmsnorm_activation(x, 1e-8, nn.GELU()) is None
+    op.assert_not_called()
+    assert turbo_vae_norm.try_rmsnorm_activation(x, 1e-8, activation) is op.return_value
+    op.assert_called_once_with(x, 1e-8, name, fused=None)
+    for error in (RuntimeError, ImportError):
+        op.side_effect = error("launch failed")
+        with pytest.raises(error, match="launch failed"):
             turbo_vae_norm.try_rmsnorm_activation(x, 1e-6, None)
-    finally:
-        turbo_vae_norm._get_mindiesd.cache_clear()

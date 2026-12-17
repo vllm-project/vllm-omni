@@ -52,15 +52,18 @@ def main() -> None:
         raise ValueError(f"Expected a BF16 latent with shape {shape}")
     z = z.to("npu:0")
     if not args.base_only:
+        import mindiesd as sd
+
         from vllm_omni.diffusion.models.magi2.layers.npu import turbo_vae_norm
 
-        sd = turbo_vae_norm._get_mindiesd()
-        if sd is None:
+        if not hasattr(sd, "channel_rms_norm_act"):
             raise RuntimeError("Install MindIE-SD with channel_rms_norm_act support")
 
     def decode(auto: bool) -> tuple[torch.Tensor, float, int]:
         context = (
-            nullcontext() if args.base_only or auto else patch.object(turbo_vae_norm, "_get_mindiesd", lambda: None)
+            nullcontext()
+            if args.base_only or auto
+            else patch.object(turbo_vae_norm, "try_rmsnorm_activation", lambda *_: None)
         )
         with context:
             torch.npu.synchronize()

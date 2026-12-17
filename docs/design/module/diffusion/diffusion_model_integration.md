@@ -168,16 +168,21 @@ boundary for that case. Calls without a residual still use `npu_rms_norm`.
 
 ## MAGI-2 TurboVAE on Ascend
 
-During eager NPU inference the video decoder uses MindIE-SD's
-`channel_rms_norm_act(..., fused=None)` when available. MindIE-SD selects
+Acceleration requires a MindIE-SD build that includes
+[MindIE-SD !1174](https://gitcode.com/Ascend/MindIE-SD/merge_requests/1174).
+The pinned `mindiesd==3.3.4` CPython 3.12 aarch64 wheel lacks
+`channel_rms_norm_act`, so a standard installation uses PyTorch.
+
+With a compatible build, eager NPU inference calls
+`channel_rms_norm_act(..., fused=None)` automatically. MindIE-SD selects
 the fused kernel or its PyTorch implementation for each call. The kernel
 targets BF16 NCTHW tensors with 64, 128, 256 or 512 channels. It rounds
 normalized values to BF16 before optional SiLU or ReLU. Small numerical
 differences are possible.
 
-Older packages without the operator use the original PyTorch path, as do
-other devices, gradient-enabled execution and `torch.compile` tracing.
-Operator errors propagate. No configuration is required.
+The decoder keeps its original PyTorch path when the operator cannot be
+imported, on other devices, with gradients enabled and during `torch.compile`
+tracing. Errors from the operator propagate.
 
 ## Weight reloading
 

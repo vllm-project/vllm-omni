@@ -13,17 +13,21 @@ from vllm_omni.diffusion.models.magi2.turbo_vae import _RMSNorm
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
 
 
+@pytest.fixture
+def sd():
+    mindiesd = pytest.importorskip("mindiesd")
+    if not hasattr(mindiesd, "channel_rms_norm_act"):
+        pytest.skip("MindIE-SD with channel_rms_norm_act is required")
+    return mindiesd
+
+
 @hardware_test(res={"npu": "A5"})
 @pytest.mark.parametrize("channels", [64, 128, 256, 512])
 @pytest.mark.parametrize("activation", [None, nn.SiLU(), nn.ReLU()])
 @pytest.mark.parametrize("tail", [False, True])
 @torch.inference_mode()
-def test_turbo_norm_on_ascend(channels, activation, tail):
+def test_turbo_norm_on_ascend(sd, channels, activation, tail):
     from vllm_omni.diffusion.models.magi2.layers.npu import turbo_vae_norm
-
-    sd = turbo_vae_norm._get_mindiesd()
-    if sd is None:
-        pytest.skip("MindIE-SD with channel_rms_norm_act is required")
 
     eps = 1e-6 if activation is None else 1e-8
     torch.manual_seed(77)
@@ -36,7 +40,7 @@ def test_turbo_norm_on_ascend(channels, activation, tail):
 
     from mindiesd.layers import _channel_rms_norm_triton as backend
 
-    with patch.object(turbo_vae_norm, "_get_mindiesd", return_value=None):
+    with patch.object(turbo_vae_norm, "try_rmsnorm_activation", return_value=None):
         reference = _RMSNorm(eps)(x, activation)
     with patch.object(backend, "launch_channel_rms", wraps=backend.launch_channel_rms) as launch:
         actual = _RMSNorm(eps)(x, activation)
@@ -52,18 +56,15 @@ def test_turbo_norm_on_ascend(channels, activation, tail):
 
 @hardware_test(res={"npu": "A5"})
 @torch.inference_mode()
-def test_turbo_norm_unsupported_inputs():
-    from vllm_omni.diffusion.models.magi2.layers.npu import turbo_vae_norm
-
-    sd = turbo_vae_norm._get_mindiesd()
-    if sd is None:
-        pytest.skip("MindIE-SD with channel_rms_norm_act is required")
+def test_turbo_norm_unsupported_inputs(sd):
     from mindiesd.layers import _channel_rms_norm_triton as backend
+
+    from vllm_omni.diffusion.models.magi2.layers.npu import turbo_vae_norm
 
     norm = _RMSNorm()
     for dtype, channels in ((torch.float32, 64), (torch.bfloat16, 48)):
         x = torch.randn(1, channels, 2, 3, 5, dtype=dtype, device="npu")
-        with patch.object(turbo_vae_norm, "_get_mindiesd", return_value=None):
+        with patch.object(turbo_vae_norm, "try_rmsnorm_activation", return_value=None):
             expected = norm(x)
         with (
             patch.object(sd, "channel_rms_norm_act", wraps=sd.channel_rms_norm_act) as op,
@@ -76,17 +77,13 @@ def test_turbo_norm_unsupported_inputs():
 
 @hardware_test(res={"npu": "A5"})
 @torch.inference_mode()
-def test_turbo_norm_compile_fallback():
+def test_turbo_norm_compile_fallback(sd):
     from vllm_omni.diffusion.models.magi2.layers.npu import turbo_vae_norm
-
-    sd = turbo_vae_norm._get_mindiesd()
-    if sd is None:
-        pytest.skip("MindIE-SD with channel_rms_norm_act is required")
 
     x = torch.randn(1, 64, 2, 3, 5, dtype=torch.bfloat16, device="npu")
     activation = nn.SiLU()
 
-    with patch.object(turbo_vae_norm, "_get_mindiesd", return_value=None):
+    with patch.object(turbo_vae_norm, "try_rmsnorm_activation", return_value=None):
         reference = _RMSNorm()(x, activation)
 
     norm = _RMSNorm()
