@@ -71,6 +71,43 @@ def _resolved(*stages: SimpleNamespace) -> OmniConfigResolution:
     return OmniConfigResolution(config_path="/fake/stages.yaml", stage_configs=tuple(stages))
 
 
+@pytest.mark.parametrize("stage_value", [False, True])
+@pytest.mark.parametrize("flag", [None, "--enable-moe-lora", "--no-enable-moe-lora"])
+def test_enable_moe_lora_cli_can_override_stage_opt_in(tmp_path, stage_value, flag) -> None:
+    import yaml
+
+    from vllm_omni.config.omni_config import VllmOmniConfig
+    from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
+    from vllm_omni.entrypoints.utils import mark_serve_cli_args
+
+    deploy_path = tmp_path / "moe_lora.yaml"
+    deploy_path.write_text(
+        yaml.safe_dump(
+            {
+                "pipeline": "hunyuan_image3_dit",
+                "stages": [{"stage_id": 0, "enable_moe_lora": stage_value}],
+            }
+        )
+    )
+    parser = TrackingArgumentParser()
+    OmniServeCommand().subparser_init(parser.add_subparsers(dest="subparser"))
+    parsed = parser.parse_args(["serve", "fake-model", "--omni"] + ([flag] if flag else []))
+    mark_serve_cli_args(parsed)
+    explicit = parsed.get_explicit_kwargs_dict()
+    if flag is None:
+        assert "enable_moe_lora" not in explicit
+    inputs = prepare_stage_config_inputs("fake-model", explicit, trust_remote_code=False, snapshot_model=False)
+    pipeline = resolve_pipeline_config("hunyuan_image3_dit")
+    assert pipeline is not None
+    stage = VllmOmniConfig.from_pipeline_config(
+        pipeline,
+        deploy_config_path=str(deploy_path),
+        cli_overrides=inputs.kwargs,
+    ).stage_by_id(0)
+    expected = stage_value if flag is None else flag == "--enable-moe-lora"
+    assert _project_omni_stage_engine_args(stage)["enable_moe_lora"] is expected
+
+
 def test_serve_parser_accepts_nested_watermark_config() -> None:
     """Ensure the CLI parses Omni's nested watermark config."""
     parser = TrackingArgumentParser()
@@ -209,6 +246,33 @@ def _parse_serve_args(argv: list[str]) -> TrackingNamespace:
     subparsers = parser.add_subparsers(dest="subcommand")
     OmniServeCommand().subparser_init(subparsers)
     return parser.parse_args(argv)
+
+
+def test_serve_parser_exposes_parallel_stage_init() -> None:
+    argv = ["serve", "fake-model", "--omni"]
+    assert _parse_serve_args(argv).parallel_stage_init is False
+    assert _parse_serve_args([*argv, "--parallel-stage-init"]).parallel_stage_init is True
+
+
+def test_serve_validate_accepts_parallel_stage_init_with_headless() -> None:
+    """Headless launch logs a warning and keeps serial init instead of failing validation."""
+    args = _parse_serve_args(
+        [
+            "serve",
+            "fake-model",
+            "--omni",
+            "--headless",
+            "--parallel-stage-init",
+            "--stage-id",
+            "1",
+            "--omni-master-address",
+            "127.0.0.1",
+            "--omni-master-port",
+            "20000",
+        ]
+    )
+    OmniServeCommand().validate(args)
+    assert args.parallel_stage_init is True
 
 
 def test_video_output_warmup_cli_options() -> None:
@@ -956,6 +1020,24 @@ def test_run_headless_rejects_non_multiprocess_worker_backend() -> None:
     args = _make_headless_args(worker_backend="ray")
     with pytest.raises(ValueError, match="worker_backend=multi_process"):
         run_headless(args)
+
+
+def test_run_headless_warns_and_drops_parallel_stage_init(
+    mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+) -> None:
+    captured_kwargs: dict[str, object] = {}
+
+    def _capture_and_stop(model, kwargs, **_extra):
+        captured_kwargs.update(kwargs)
+        raise RuntimeError("captured")
+
+    mocker.patch("vllm_omni.entrypoints.cli.serve.prepare_stage_config_inputs", side_effect=_capture_and_stop)
+    args = _make_headless_args(parallel_stage_init=True)
+    with caplog.at_level("WARNING"), pytest.raises(RuntimeError, match="captured"):
+        run_headless(args)
+
+    assert "parallel_stage_init has no effect in single-stage mode" in caplog.text
+    assert "parallel_stage_init" not in captured_kwargs
 
 
 # ---------------------------------------------------------------------------
