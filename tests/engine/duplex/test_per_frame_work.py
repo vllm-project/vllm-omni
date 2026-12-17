@@ -29,6 +29,7 @@ from tests.engine.duplex.test_session_runner_personaplex import (
 )
 from vllm_omni.model_executor.models.personaplex.duplex import stage0
 from vllm_omni.model_executor.models.personaplex.duplex.config import FRAME_SIZE
+from vllm_omni.model_executor.models.personaplex.duplex.data_plane import PersonaPlexDataPlaneSession
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -82,6 +83,7 @@ def _fake_prefill(monkeypatch: pytest.MonkeyPatch) -> None:
     # Opening a session sizes the prefill from the voice prompt on disk; the
     # harness has no model directory.
     monkeypatch.setattr(stage0, "personaplex_prefill_slots", lambda model_path, voice, persona: PREFILL_SLOTS)
+    monkeypatch.setattr(PersonaPlexDataPlaneSession, "load_tokenizer", lambda self, path: None)
 
 
 async def _drive_frames(h, work: LoopWork, frames: int) -> tuple[LoopWork, int]:
