@@ -10,7 +10,7 @@ import weakref
 from collections.abc import Callable
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 import torch.nn as nn
@@ -85,18 +85,26 @@ def bind_block_exec_context(varlen_handler: VarlenHandler, cp_split_sizes: list[
         _BLOCK_EXEC_CTX.cp_split_sizes = prev_splits
 
 
+def _make_weak_callable(fn: Callable[..., torch.Tensor]) -> Callable[[], Callable[..., torch.Tensor] | None]:
+    if hasattr(fn, "__self__") and hasattr(fn, "__func__") and getattr(fn, "__self__") is not None:
+        return weakref.WeakMethod(fn)  # type: ignore[arg-type,return-value]
+    return lambda _fn=fn: _fn
+
+
 @dataclass
 class _AttnBoundaryEntry:
     attn_ref: weakref.ReferenceType[nn.Module]
-    orig_attend: Callable[
-        [torch.Tensor, torch.Tensor, torch.Tensor, VarlenHandler, list[int] | torch.Tensor], torch.Tensor
+    orig_attend_ref: Callable[
+        [],
+        Callable[[torch.Tensor, torch.Tensor, torch.Tensor, VarlenHandler, list[int] | torch.Tensor], torch.Tensor]
+        | None,
     ]
 
 
 @dataclass
 class _MoeBoundaryEntry:
     moe_ref: weakref.ReferenceType[nn.Module]
-    orig_forward: Callable[[torch.Tensor], torch.Tensor]
+    orig_forward_ref: Callable[[], Callable[[torch.Tensor], torch.Tensor] | None]
     slots: tuple[tuple[weakref.ReferenceType[nn.Module], str, bool], ...]
 
 
@@ -127,7 +135,8 @@ def _run_attend_boundary_impl(
 ) -> torch.Tensor:
     entry = _ATTN_BOUNDARY_REGISTRY.get(attn_id)
     attn_mod = None if entry is None else entry.attn_ref()
-    if entry is None or attn_mod is None:
+    orig_attend = None if entry is None else entry.orig_attend_ref()
+    if entry is None or attn_mod is None or orig_attend is None:
         raise RuntimeError(f"Invalid or expired MAGI-2 attention boundary id={attn_id}")
     ctx_varlen, cp_splits = _BLOCK_EXEC_CTX.varlen_handler, _BLOCK_EXEC_CTX.cp_split_sizes
     if cp_splits is None:
@@ -166,7 +175,7 @@ def _run_attend_boundary_impl(
     if swapped:
         attn_mod._parameters["sinks"] = sinks  # type: ignore[assignment]
     try:
-        return entry.orig_attend(q, k, v, varlen, cp_splits)
+        return orig_attend(q, k, v, varlen, cp_splits)
     finally:
         if swapped:
             attn_mod._parameters["sinks"] = orig_sinks
@@ -184,7 +193,8 @@ def _clear_derived_moe_caches(moe_mod: nn.Module) -> None:
 def _run_moe_boundary_impl(routed: torch.Tensor, tensors: list[torch.Tensor], moe_id: int) -> torch.Tensor:
     entry = _MOE_BOUNDARY_REGISTRY.get(moe_id)
     moe_mod = None if entry is None else entry.moe_ref()
-    if entry is None or moe_mod is None:
+    orig_forward = None if entry is None else entry.orig_forward_ref()
+    if entry is None or moe_mod is None or orig_forward is None:
         raise RuntimeError(f"Invalid or expired MAGI-2 MoE boundary id={moe_id}")
     if _BLOCK_EXEC_CTX.cp_split_sizes is None:
         raise RuntimeError("MAGI-2 block execution context is not bound for moe_boundary")
@@ -205,7 +215,7 @@ def _run_moe_boundary_impl(routed: torch.Tensor, tensors: list[torch.Tensor], mo
                     swapped_from_cpu = True
                 saved.append((owner, attr_name, is_param, orig_val))
                 table[attr_name] = tensor  # type: ignore[assignment]
-        return entry.orig_forward(routed).contiguous()
+        return orig_forward(routed).contiguous()
     finally:
         for owner, attr_name, is_param, orig_val in reversed(saved):
             (owner._parameters if is_param else owner._buffers)[attr_name] = orig_val  # type: ignore[assignment]
@@ -215,11 +225,12 @@ def _run_moe_boundary_impl(routed: torch.Tensor, tensors: list[torch.Tensor], mo
 
 def _run_moe_resident_boundary_impl(routed: torch.Tensor, moe_id: int) -> torch.Tensor:
     entry = _MOE_BOUNDARY_REGISTRY.get(moe_id)
-    if entry is None or entry.moe_ref() is None:
+    orig_forward = None if entry is None else entry.orig_forward_ref()
+    if entry is None or entry.moe_ref() is None or orig_forward is None:
         raise RuntimeError(f"Invalid or expired MAGI-2 MoE boundary id={moe_id}")
     if _BLOCK_EXEC_CTX.cp_split_sizes is None:
         raise RuntimeError("MAGI-2 block execution context is not bound for moe_resident_boundary")
-    return entry.orig_forward(routed).contiguous()
+    return orig_forward(routed).contiguous()
 
 
 def ensure_boundary_custom_ops_registered() -> None:
@@ -336,8 +347,10 @@ def install_layer_boundary_ops(layer: Magi2TransformerLayer, *, pass_moe_weights
     if not getattr(attn_mod, "_magi2_boundary_installed", False):
         attn_id = _allocate_boundary_id()
         orig_attend = attn_mod.attend
+        orig_attend_ref = _make_weak_callable(orig_attend)
+        attn_mod_ref = weakref.ref(attn_mod, lambda _ref, _id=attn_id: _ATTN_BOUNDARY_REGISTRY.pop(_id, None))
         with _BOUNDARY_LOCK:
-            _ATTN_BOUNDARY_REGISTRY[attn_id] = _AttnBoundaryEntry(weakref.ref(attn_mod), orig_attend)
+            _ATTN_BOUNDARY_REGISTRY[attn_id] = _AttnBoundaryEntry(attn_mod_ref, orig_attend_ref)
 
         def _wrapped_attend(
             q: torch.Tensor,
@@ -345,16 +358,24 @@ def install_layer_boundary_ops(layer: Magi2TransformerLayer, *, pass_moe_weights
             v: torch.Tensor,
             varlen_handler: VarlenHandler | None,
             cp_split_sizes: list[int] | torch.Tensor,
-            _attn_mod: nn.Module = attn_mod,
+            _attn_ref: weakref.ReferenceType[nn.Module] = attn_mod_ref,
             _attn_id: int = attn_id,
-            _orig: Callable[
-                [torch.Tensor, torch.Tensor, torch.Tensor, VarlenHandler, list[int] | torch.Tensor],
-                torch.Tensor,
-            ] = orig_attend,
+            _orig_ref: Callable[
+                [],
+                Callable[
+                    [torch.Tensor, torch.Tensor, torch.Tensor, VarlenHandler, list[int] | torch.Tensor], torch.Tensor
+                ]
+                | None,
+            ] = orig_attend_ref,
         ) -> torch.Tensor:
+            attn_owner = _attn_ref()
+            orig_fn = _orig_ref()
+            if attn_owner is None or orig_fn is None:
+                raise RuntimeError(f"Expired MAGI-2 attention boundary id={_attn_id}")
             if _BLOCK_EXEC_CTX.varlen_handler is None:
                 assert varlen_handler is not None
-                return _orig(q, k, v, varlen_handler, cp_split_sizes)
+                return orig_fn(q, k, v, varlen_handler, cp_split_sizes)
+            sinks = cast(torch.Tensor, attn_owner.sinks)
             if (
                 varlen_handler is not None
                 and varlen_handler.cu_seqlens_q is not None
@@ -366,14 +387,14 @@ def install_layer_boundary_ops(layer: Magi2TransformerLayer, *, pass_moe_weights
                     q,
                     k,
                     v,
-                    _attn_mod.sinks,
+                    sinks,
                     _attn_id,
                     varlen_handler.cu_seqlens_q,
                     varlen_handler.cu_seqlens_k,
                     max_q,
                     max_k,
                 )
-            return torch.ops.magi2_compile.attend_boundary(q, k, v, _attn_mod.sinks, _attn_id)
+            return torch.ops.magi2_compile.attend_boundary(q, k, v, sinks, _attn_id)
 
         attn_mod.attend = _wrapped_attend  # type: ignore[method-assign]
         attn_mod._magi2_boundary_installed = True  # type: ignore[attr-defined]
@@ -383,6 +404,8 @@ def install_layer_boundary_ops(layer: Magi2TransformerLayer, *, pass_moe_weights
     if isinstance(moe_mod, nn.Module) and not getattr(moe_mod, "_magi2_boundary_installed", False):
         moe_id = _allocate_boundary_id()
         orig_moe_forward = moe_mod.forward
+        orig_moe_forward_ref = _make_weak_callable(orig_moe_forward)
+        moe_mod_ref = weakref.ref(moe_mod, lambda _ref, _id=moe_id: _MOE_BOUNDARY_REGISTRY.pop(_id, None))
         slots: list[tuple[weakref.ReferenceType[nn.Module], str, bool]] = []
         for _, submod in moe_mod.named_modules():
             for p_name, param in submod._parameters.items():
@@ -393,17 +416,20 @@ def install_layer_boundary_ops(layer: Magi2TransformerLayer, *, pass_moe_weights
                     slots.append((weakref.ref(submod), b_name, False))
         slot_tuple = tuple(slots)
         with _BOUNDARY_LOCK:
-            _MOE_BOUNDARY_REGISTRY[moe_id] = _MoeBoundaryEntry(weakref.ref(moe_mod), orig_moe_forward, slot_tuple)
+            _MOE_BOUNDARY_REGISTRY[moe_id] = _MoeBoundaryEntry(moe_mod_ref, orig_moe_forward_ref, slot_tuple)
 
         def _wrapped_moe_forward(
             routed: torch.Tensor,
             _slots: tuple[tuple[weakref.ReferenceType[nn.Module], str, bool], ...] = slot_tuple,
             _moe_id: int = moe_id,
-            _orig: Callable[[torch.Tensor], torch.Tensor] = orig_moe_forward,
+            _orig_ref: Callable[[], Callable[[torch.Tensor], torch.Tensor] | None] = orig_moe_forward_ref,
             _pass_weights: bool = pass_moe_weights,
         ) -> torch.Tensor:
             if _BLOCK_EXEC_CTX.cp_split_sizes is None:
-                return _orig(routed)
+                orig_fn = _orig_ref()
+                if orig_fn is None:
+                    raise RuntimeError(f"Expired MAGI-2 MoE boundary id={_moe_id}")
+                return orig_fn(routed)
             if not _pass_weights:
                 return torch.ops.magi2_compile.moe_resident_boundary(routed, _moe_id)
             current_tensors: list[torch.Tensor] = []

@@ -65,6 +65,7 @@ from .configuration_magi2 import (
     MAGI2_PREVIEW_CONFIG,
 )
 from .magi_compile_integration import (
+    ensure_magi2_compiler_available,
     install_magi2_preload_cpu_guard,
     is_magi2_whole_block_enabled,
     maybe_compile_magi2_transformer,
@@ -323,10 +324,19 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
             "MAGI-2 MagiCompiler whole-block compilation and CPU offload cannot be combined with "
             f"cache_backend={getattr(od_config, 'cache_backend', None)!r}"
         )
-    if magi_cpu_offload and strategy is not OffloadStrategy.NONE:
-        raise ValueError("MAGI-2 MagiCompiler CPU offload cannot be combined with vLLM-Omni offload strategies")
-    if magi_cpu_offload and getattr(parallel, "use_hsdp", False):
-        raise ValueError("MAGI-2 MagiCompiler CPU offload cannot be combined with HSDP")
+    if (magi_cpu_offload or magi_whole_block) and strategy is not OffloadStrategy.NONE:
+        raise ValueError(
+            "MAGI-2 MagiCompiler whole-block compilation and CPU offload cannot be combined with "
+            "vLLM-Omni offload strategies"
+        )
+    if (magi_cpu_offload or magi_whole_block) and getattr(parallel, "use_hsdp", False):
+        raise ValueError("MAGI-2 MagiCompiler whole-block compilation and CPU offload cannot be combined with HSDP")
+    if magi_cpu_offload or magi_settings.backend == "magi":
+        if not current_omni_platform.supports_torch_inductor():
+            raise ValueError(
+                "MAGI-2 MagiCompiler compilation and CPU offload require a TorchInductor-capable platform."
+            )
+        ensure_magi2_compiler_available(magi_settings)
     if strategy is OffloadStrategy.MODEL_LEVEL:
         raise ValueError(
             "MAGI-2 already stages its auxiliary components from CPU, while "
@@ -633,6 +643,7 @@ class Magi2Pipeline(
             # detach branch.
             self.transformer.requires_grad_(False)
         elif self._transformer_is_magi_offloaded:
+            ensure_magi2_compiler_available(self._magi_compiler_settings)
             with torch.device("cpu"):
                 self.transformer = Magi2PreviewTransformer(MAGI2_PREVIEW_CONFIG)
             self.transformer.pre_adapter.to(self.device_str)
@@ -785,6 +796,8 @@ class Magi2Pipeline(
         if not hasattr(self.transformer, "load_weights"):
             raise RuntimeError("Native MAGI-2 transformer has no strict weight loader")
         loaded = self.transformer.load_weights(stripped_weights())
+        if getattr(self, "_transformer_is_magi_offloaded", False):
+            self.setup_compile()
         return {prefix + name for name in loaded}
 
     @contextmanager
@@ -972,6 +985,10 @@ class Magi2Pipeline(
         height: int,
         num_inference_steps: int,
     ) -> tuple[np.ndarray | None, np.ndarray | None]:
+        if getattr(self, "_transformer_is_magi_offloaded", False) and not getattr(
+            self.transformer.block, "_magi2_cpu_offload_compiled", False
+        ):
+            raise RuntimeError("MAGI-2 MagiCompiler CPU offload was not initialized during startup.")
         ref_image_feat = None
         ref_image_feat_len = None
         if image is not None:

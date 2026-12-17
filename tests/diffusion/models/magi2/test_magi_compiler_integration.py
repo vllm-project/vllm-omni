@@ -255,6 +255,10 @@ def test_validate_native_topology_allows_1_2_4_8_workers_under_magi_cpu_offload(
             _validate_native_topology(stub)  # type: ignore[arg-type]
 
     monkeypatch.setenv("MAGI2_MAGI_CPU_OFFLOAD", "1")
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.magi2.pipeline_magi2.ensure_magi2_compiler_available",
+        lambda _settings: None,
+    )
     _validate_native_topology(stub)  # type: ignore[arg-type]
 
 
@@ -263,6 +267,10 @@ def test_validate_native_topology_rejects_invalid_combinations_under_magi_cpu_of
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("MAGI2_MAGI_CPU_OFFLOAD", "1")
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.magi2.pipeline_magi2.ensure_magi2_compiler_available",
+        lambda _settings: None,
+    )
 
     with pytest.raises(ValueError, match="qualified for one worker"):
         _validate_native_topology(
@@ -294,6 +302,21 @@ def test_validate_native_topology_rejects_invalid_combinations_under_magi_cpu_of
                 cache_backend="cache_dit",
             )
         )
+    with pytest.raises(ValueError, match="cannot be combined with vLLM-Omni offload"):
+        _validate_native_topology(_TopologyStub(enable_layerwise_offload=True))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="cannot be combined with vLLM-Omni offload"):
+        _validate_native_topology(
+            _TopologyStub(  # type: ignore[arg-type]
+                parallel_config=_ParallelStub(data_parallel_size=2, sequence_parallel_size=4, ulysses_degree=4),
+                enable_distributed_layerwise_offload=True,
+            )
+        )
+    with pytest.raises(ValueError, match="cannot be combined with HSDP"):
+        _validate_native_topology(
+            _TopologyStub(  # type: ignore[arg-type]
+                parallel_config=_ParallelStub(sequence_parallel_size=4, ulysses_degree=4, use_hsdp=True)
+            )
+        )
 
 
 @pytest.mark.cpu
@@ -320,6 +343,32 @@ def test_pipeline_setup_compile_routes_magi_none_and_torch(monkeypatch: pytest.M
     monkeypatch.setenv("MAGI2_COMPILER_BACKEND", "none")
     pipe.setup_compile()
     assert len(torch_calls) == 1
+
+    real_model = _tiny_magi_model(seed=13)
+    real_pipe = object.__new__(Magi2Pipeline)
+    nn.Module.__init__(real_pipe)
+    real_pipe.device_str = "cpu"
+    real_pipe.od_config = OmniDiffusionConfig(
+        model="sand-ai/MAGI-2-preview",
+        model_class_name="Magi2Pipeline",
+        diffusion_compile_dynamic=True,
+        custom_pipeline_args={"magi2_compiler_backend": "torch"},
+    )
+    real_pipe.transformer = real_model
+    compile_calls: list[object] = []
+
+    def _fake_torch_compile(fn: object, **kw: object) -> object:
+        compile_calls.append(kw)
+        return fn
+
+    monkeypatch.setattr(torch, "compile", _fake_torch_compile)
+    monkeypatch.setenv("MAGI2_COMPILER_BACKEND", "none")
+    real_pipe.setup_compile()
+    assert len(compile_calls) == 7
+    compile_calls.clear()
+    monkeypatch.setenv("MAGI2_COMPILER_BACKEND", "magi")
+    real_pipe.setup_compile()
+    assert len(compile_calls) == 7
 
 
 @pytest.mark.cpu
@@ -392,6 +441,26 @@ def test_boundary_custom_ops_work_without_magi_compiler(monkeypatch: pytest.Monk
     assert MOE_BOUNDARY_OP in magi_compile_boundaries.MAGI2_SPLITTING_OPS
     assert MOE_RESIDENT_BOUNDARY_OP in magi_compile_boundaries.MAGI2_SPLITTING_OPS
 
+    import gc
+    import weakref
+
+    ephemeral_model = _tiny_magi_model(seed=29)
+    attn_weak = weakref.ref(ephemeral_model.block.layers[0].attention)
+    moe_weak = weakref.ref(ephemeral_model.block.layers[1].mlp.moe_mlp)  # type: ignore[arg-type]
+    attn_count_before = len(magi_compile_boundaries._ATTN_BOUNDARY_REGISTRY)
+    moe_count_before = len(magi_compile_boundaries._MOE_BOUNDARY_REGISTRY)
+    for layer in ephemeral_model.block.layers:
+        install_layer_boundary_ops(layer, pass_moe_weights=True)
+    assert len(magi_compile_boundaries._ATTN_BOUNDARY_REGISTRY) > attn_count_before
+    assert len(magi_compile_boundaries._MOE_BOUNDARY_REGISTRY) > moe_count_before
+    del layer
+    del ephemeral_model
+    gc.collect()
+    assert attn_weak() is None
+    assert moe_weak() is None
+    assert len(magi_compile_boundaries._ATTN_BOUNDARY_REGISTRY) == attn_count_before
+    assert len(magi_compile_boundaries._MOE_BOUNDARY_REGISTRY) == moe_count_before
+
 
 @pytest.mark.cpu
 def test_preload_cpu_guard_and_conditioning_memory_window_without_magi_compiler() -> None:
@@ -444,6 +513,53 @@ def test_missing_magi_compiler_raises_clear_import_error(monkeypatch: pytest.Mon
     monkeypatch.setattr(builtins, "__import__", _deny_magi)
     with pytest.raises(ImportError, match="MagiCompiler is required"):
         _import_magi_compiler()
+
+    monkeypatch.setenv("MAGI2_MAGI_CPU_OFFLOAD", "1")
+    with pytest.raises(ImportError, match="MagiCompiler is required"):
+        _validate_native_topology(_TopologyStub())  # type: ignore[arg-type]
+
+    monkeypatch.delenv("MAGI2_MAGI_CPU_OFFLOAD", raising=False)
+    monkeypatch.setenv("MAGI2_COMPILER_BACKEND", "magi")
+    with pytest.raises(ImportError, match="MagiCompiler is required"):
+        _validate_native_topology(
+            _TopologyStub(parallel_config=_ParallelStub(sequence_parallel_size=4, ulysses_degree=4))  # type: ignore[arg-type]
+        )
+
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "supports_torch_inductor", lambda: False)
+    with pytest.raises(ValueError, match="TorchInductor-capable platform"):
+        _validate_native_topology(
+            _TopologyStub(parallel_config=_ParallelStub(sequence_parallel_size=4, ulysses_degree=4))  # type: ignore[arg-type]
+        )
+
+    class _DummyOffloadTransformer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.block = nn.Module()
+
+        def load_weights(self, weights: object) -> set[str]:
+            del weights
+            return {"pre_adapter.weight"}
+
+    fail_pipe = object.__new__(Magi2Pipeline)
+    nn.Module.__init__(fail_pipe)
+    fail_pipe._transformer_is_magi_offloaded = True
+    fail_pipe.transformer = _DummyOffloadTransformer()  # type: ignore[assignment]
+    setup_called = 0
+
+    def _boom() -> None:
+        nonlocal setup_called
+        setup_called += 1
+        raise RuntimeError("simulated cpu offload setup failure")
+
+    fail_pipe.setup_compile = _boom  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="simulated cpu offload setup failure"):
+        fail_pipe.load_weights([("transformer.pre_adapter.weight", torch.zeros(1))])
+    assert setup_called == 1
+
+    with pytest.raises(RuntimeError, match="CPU offload was not initialized"):
+        fail_pipe._evaluate_preview(prompt="test", image=None, width=448, height=256, num_inference_steps=1)
 
 
 @pytest.mark.cpu
