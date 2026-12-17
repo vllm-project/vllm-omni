@@ -24,7 +24,7 @@ keys (`eef_9d`, `gripper_position`, `joint_position`) with action horizon 40.
 - OpenPI client library: <https://github.com/Physical-Intelligence/openpi>
 - Pipeline: `vllm_omni.diffusion.models.gr00t.pipeline_gr00t.Gr00tN1d7Pipeline`
 - Deploy config: [`vllm_omni/deploy/Gr00tN1d7.yaml`](../../vllm_omni/deploy/Gr00tN1d7.yaml)
-- E2E test: [`tests/e2e/online_serving/test_gr00t_openpi.py`](../../tests/e2e/online_serving/test_gr00t_openpi.py)
+- E2E test: [`tests/e2e/online_serving/test_gr00t_openpi_expansion.py`](../../tests/e2e/online_serving/test_gr00t_openpi_expansion.py)
 
 ## Environment
 
@@ -117,7 +117,7 @@ assert response.operation_responses[-1]["status"] == "reset successful"
 Or run the e2e test suite:
 
 ```bash
-python -m pytest tests/e2e/online_serving/test_gr00t_openpi.py -v
+python -m pytest tests/e2e/online_serving/test_gr00t_openpi_expansion.py -v
 ```
 
 The test sends a synthetic two-frame DROID observation and checks:

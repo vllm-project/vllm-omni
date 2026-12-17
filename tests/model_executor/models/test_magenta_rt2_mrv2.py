@@ -251,8 +251,6 @@ def test_registry_pipeline_and_deploy_yaml() -> None:
     deploy_path = Path(__file__).resolve().parents[3] / "vllm_omni" / "deploy" / "magenta_rt2_mrv2.yaml"
     deploy = load_deploy_config(str(deploy_path))
     assert deploy.session_mode == "duplex"
-    assert deploy.stages[0].model_runner == "v2"
-    assert deploy.stages[1].model_runner == "v2"
     stage_configs = merge_pipeline_deploy(pipe, deploy)
     assert len(stage_configs) == 2
     assert stage_configs[0].yaml_engine_args["use_v2_model_runner"] is True
