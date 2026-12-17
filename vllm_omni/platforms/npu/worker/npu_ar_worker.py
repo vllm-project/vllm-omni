@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import os
+from collections.abc import Mapping
+
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.logger import init_logger
 from vllm.v1.worker.workspace import init_workspace_manager
+from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
 from vllm_omni.platforms.npu.ascend_warmup_patch import apply_ascend_warmup_patch
-from vllm_omni.platforms.npu.minicpmo_shared_kv import install_minicpmo_shared_kv
 from vllm_omni.platforms.npu.worker.base import OmniNPUWorkerBase
 from vllm_omni.platforms.npu.worker.npu_omni_model_runner import NPUOmniARModelRunner
 from vllm_omni.worker.mixins import OmniWorkerMixin
@@ -20,16 +24,31 @@ logger = init_logger(__name__)
 apply_ascend_warmup_patch()
 
 
+def _configure_hccl(config: VllmConfig) -> None:
+    options = config.additional_config
+    if (
+        isinstance(options, Mapping)
+        and options.get("prefer_hccl_aiv") is True
+        and "HCCL_OP_EXPANSION_MODE" not in os.environ
+        and config.parallel_config.tensor_parallel_size == 2
+        and not config.model_config.enforce_eager
+        and config.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
+        and get_ascend_device_type() == AscendDeviceType.A3
+    ):
+        os.environ["HCCL_OP_EXPANSION_MODE"] = "AIV"
+        logger.info("Using HCCL AIV for TP2 piecewise graphs on A3.")
+
+
 class NPUARWorker(OmniWorkerMixin, OmniNPUWorkerBase):
     """NPU AR worker for thinker/talker stages in Omni model."""
 
     model_runner_cls = NPUOmniARModelRunner
 
     def init_device(self):
+        _configure_hccl(self.vllm_config)
         self.device = self._init_device()
-        install_minicpmo_shared_kv(self.vllm_config)
         num_ubatches = 1
         init_workspace_manager(self.device, num_ubatches)
 
-        logger.info("Using MR v2 NPUOmniARModelRunner.")
+        logger.info("Using MRv2 %s", self.model_runner_cls.__name__)
         self.model_runner = self.model_runner_cls(self.vllm_config, self.device)

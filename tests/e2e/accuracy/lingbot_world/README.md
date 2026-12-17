@@ -12,28 +12,23 @@ floors is rejected.
 - NPU (`configs/npu.json`): vllm-omni-npu-ci build 11412 at
   `49a7059849dd235e26ce43221bf33c06ea2f7ba7` (A2 generation, H100 scoring).
   The largest per-dimension difference against CUDA build 19532 was 0.0499.
+- ROCm (`configs/rocm.json`): vllm-omni-amd-ci builds 18874 and 18782 (MI300X
+  generation, MI325X scoring), the lower of the two scores minus 0.05. The
+  largest per-dimension spread across these and two MI325X captures was 0.0339.
 
-### Qualify ROCm accuracy
+## ROCm scoring
 
-AMD NIGHTLY captures the same pinned checkpoint, three scenes, SP2 topology and
-fixed-input VAE replay on two MI300-family GPUs. The advisory step publishes
-the generation manifest, checksums and raw outputs. The pinned WBench/VBench
-environment uses CUDA wheels. To score a capture, use an H100 checkout at its
-exact Git commit and set `AMD_BUILD_ID` to the source Buildkite build UUID:
-
-```bash
-buildkite-agent artifact download 'artifacts/rocm-lingbot-world-capture/**/*' . \
-    --build "$AMD_BUILD_ID" --step rocm-lingbot-world-capture
-python -m tests.e2e.accuracy.lingbot_world.prepare measure \
-    --profile tests/e2e/accuracy/lingbot_world/configs/rocm.json \
-    --generation artifacts/rocm-lingbot-world-capture --output artifacts/lingbot-rocm-scores \
-    --root "$HOME/.cache/lingbot-rocm-qualification/evaluators"
-```
-
-The three measurement reports are written under `artifacts/lingbot-rocm-scores`.
-Compare independent captures across workers before recording ROCm score floors
-and a ROCm precision baseline with its source artifact. The normal accuracy
-tests require those baselines for a blocking verdict.
+AMD NIGHTLY runs the same three tests on two MI300-family GPUs, generation and
+scoring in one step. The evaluator lock `requirements/video-quality-rocm.txt`
+is the CUDA lock with the PyTorch 2.4.0 ROCm 6.1 stack in place of the CUDA
+one; provisioning selects it from the inference PyTorch build. The evaluator
+subprocess drops the inference image's ROCm runtime settings (`HIP_*`,
+`HSA_*`, `MIOPEN_*`, `ROCM_*`, `ROCBLAS_*`, `HIPBLASLT_*`, `PYTORCH_ROCM_*`,
+`LD_LIBRARY_PATH`, `PYTHONPATH`), which target the image's own ROCm and
+PyTorch and crash or misconfigure the older evaluator stack. WBench turns off
+the memory-efficient and flash SDPA kernels on ROCm: with them, HPSv3's BF16
+Qwen2-VL returns NaN rewards. The ROCm precision baseline comes from build
+18874's `precision.npz`; all four ROCm captures reproduce its samples exactly.
 
 The numerical profiles contain recorded `precision_baseline` values from
 successful CUDA build [19900](https://buildkite.com/vllm/vllm-omni/builds/19900)
@@ -98,16 +93,31 @@ model and workload are separate from the CUDA evaluator hardware.
 Capture records the installed vLLM and PyTorch versions in `model.json` and
 `generation.json`. NPU capture also records `torch-npu` and `vllm-ascend`.
 
-CUDA generation uses two H100 GPUs with Ulysses/SP=2. NPU uses the existing
-four-device A2 configuration, followed by the same scorers on a CUDA worker.
+CUDA, ROCm and NPU performance and accuracy runs share
+`vllm_omni/deploy/lingbot_world_v2_stepwise.yaml`. Each case passes its
+`lingbot_profile` as a stage override. The accuracy profiles select `sm90_sp2`
+on CUDA, `bf16_sp2` on ROCm and `a2_sp4` on NPU. CUDA uses two H100 GPUs
+with Ulysses SP=2. The CUDA serving workers require SageAttention built for
+SM90 with the `_fused` and `_qattn_sm90` extensions, plus Triton with Gluon.
+Both CUDA nightly jobs run `bash .buildkite/cuda/scripts/install_lingbot_sage.sh`
+to build the pinned extensions against the installed PyTorch and CUDA toolkit.
+The single-device Wan VAE probe checks the deployment geometry and BF16
+dtype against the fixed-latent baseline.
+
+On Ascend, `platforms.npu` selects four A2 devices with BF16, Ulysses SP=4,
+eager execution and text encoder offload. The NPU workers use the standard
+width-sharded decoder. A CUDA worker scores the captured videos against
+the NPU floors.
+
 Evaluator dependencies, source revisions and weight checksums remain pinned.
 `requirements/video-quality.in` and `requirements/video-quality.txt` describe
 the independent WBench/VBench evaluator environment. They are not model
 documentation or default inference dependencies; provisioning syncs the lock
 into a separate Python 3.12 virtual environment for the older evaluator APIs.
 
-CUDA check (requires two H100 GPUs, pinned model assets and evaluator cache
-or network access for initial provisioning):
+Run the CUDA check with two H100 GPUs, the worker dependencies above, and
+the pinned model assets and evaluator cache. Initial provisioning may need
+network access.
 
 ```bash
 python -m pytest -sv --run-level full_model \
