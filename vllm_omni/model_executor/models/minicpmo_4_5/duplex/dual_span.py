@@ -7,8 +7,9 @@ from collections import deque
 from dataclasses import dataclass, field
 from heapq import nsmallest
 from itertools import accumulate
-from typing import Any
+from typing import Any, TypeVar
 
+_Unit = TypeVar("_Unit")
 BUDGET = 800
 PAIR_LIMIT = 24
 Gaps = list[tuple[int, int]]
@@ -119,11 +120,14 @@ def choose_gaps(units: list[dict], prefix: int, computed: int, projected: int, l
     return []
 
 
-def retained_indices(lengths: list[int], prefix: int, gaps: Gaps) -> list[int]:
-    retained = []
-    for i, length in enumerate(lengths):
+def partition_units(units: list[_Unit], lengths: list[int], prefix: int, gaps: Gaps) -> tuple[list[_Unit], list[_Unit]]:
+    """Split whole units in playback order, including evictions needed for rollback."""
+    retained, evicted = [], []
+    for unit, length in zip(units, lengths, strict=True):
         end = prefix + length
-        if not any(prefix < b and a < end for a, b in gaps):
-            retained.append(i)
+        if any(prefix < b and a < end for a, b in gaps):
+            evicted.append(unit)
+        else:
+            retained.append(unit)
         prefix = end
-    return retained
+    return retained, evicted

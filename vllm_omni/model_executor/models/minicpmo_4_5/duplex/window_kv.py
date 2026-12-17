@@ -1102,51 +1102,48 @@ class MiniCPMO45SchedulerWindowPolicy:
 
                 score_unit(session, units[-1])
         if gaps:
-            from .dual_span import retained_indices
+            from .dual_span import partition_units
 
             duplex["stage0_reanchor"]["span_gaps"] = gaps
             logger.info("MiniCPM-o dual-span trim: gaps=%d dropped=%d", len(gaps), freed_tokens)
-            kept = retained_indices([u["length"] for u in units], preserve_len, gaps)
-            session._minicpmo45_window_units = [units[i] for i in kept]
-            session._minicpmo45_window_open_start = boundary_before - freed_tokens
-            return plan
+            new_units, evicted_units = partition_units(units, [u["length"] for u in units], preserve_len, gaps)
+        else:
+            # Prune units dropped by compaction
+            drop_start = max(0, plan.sink_end - preserve_len)
+            drop_end = drop_start + freed_tokens
 
-        # Prune units dropped by compaction
-        drop_start = max(0, plan.sink_end - preserve_len)
-        drop_end = drop_start + freed_tokens
+            new_units = []
+            evicted_units = []
+            curr_offset = 0
+            for u in units:
+                u_len = int(u.get("length", 0))
+                u_start = curr_offset
+                u_end = curr_offset + u_len
+                curr_offset = u_end
 
-        new_units: list[dict[str, Any]] = []
-        evicted_units: list[dict[str, Any]] = []
-        curr_offset = 0
-        for u in units:
-            u_len = int(u.get("length", 0))
-            u_start = curr_offset
-            u_end = curr_offset + u_len
-            curr_offset = u_end
+                local_drop_start = max(0, drop_start - u_start)
+                local_drop_end = min(u_len, drop_end - u_start)
 
-            local_drop_start = max(0, drop_start - u_start)
-            local_drop_end = min(u_len, drop_end - u_start)
-
-            if local_drop_start >= local_drop_end:
-                new_units.append(u)
-            elif local_drop_start == 0 and local_drop_end == u_len:
-                evicted_units.append(u)
-            else:
-                new_len = u_len - (local_drop_end - local_drop_start)
-                gen_ids = u.get("generated_token_ids", [])
-                kept_gen_ids = gen_ids if local_drop_end < u_len else []
-                tail_dropped = local_drop_end == u_len
-                sliced_rec: dict[str, object] = {
-                    "length": new_len,
-                    "generated_token_ids": kept_gen_ids,
-                    "partial_fragment" if tail_dropped else "partial_head": True,
-                }
-                if isinstance(u.get("seq"), int):
-                    sliced_rec["seq"] = int(u["seq"])
-                if not tail_dropped:
-                    sliced_rec["turn_closed"] = bool(u.get("turn_closed", False))
-                    sliced_rec["is_interruption"] = bool(u.get("is_interruption", False))
-                new_units.append(sliced_rec)
+                if local_drop_start >= local_drop_end:
+                    new_units.append(u)
+                elif local_drop_start == 0 and local_drop_end == u_len:
+                    evicted_units.append(u)
+                else:
+                    new_len = u_len - (local_drop_end - local_drop_start)
+                    gen_ids = u.get("generated_token_ids", [])
+                    kept_gen_ids = gen_ids if local_drop_end < u_len else []
+                    tail_dropped = local_drop_end == u_len
+                    sliced_rec: dict[str, object] = {
+                        "length": new_len,
+                        "generated_token_ids": kept_gen_ids,
+                        "partial_fragment" if tail_dropped else "partial_head": True,
+                    }
+                    if isinstance(u.get("seq"), int):
+                        sliced_rec["seq"] = int(u["seq"])
+                    if not tail_dropped:
+                        sliced_rec["turn_closed"] = bool(u.get("turn_closed", False))
+                        sliced_rec["is_interruption"] = bool(u.get("is_interruption", False))
+                    new_units.append(sliced_rec)
         floor = duplex.get("playback_rollback_floor_seq")
         idle_ranges = duplex.get("playback_rollback_idle_ranges", [])
         record_window_eviction(session, evicted_units, seq if floor is None else floor, idle_ranges)
@@ -1156,7 +1153,7 @@ class MiniCPMO45SchedulerWindowPolicy:
                 playback_rollback_idle_ranges=idle_ranges,
             )
         session._minicpmo45_window_units = new_units
-        session._minicpmo45_reanchor_sink_end = plan.sink_end
+        session._minicpmo45_reanchor_sink_end = preserve_len if gaps else plan.sink_end
 
         # Rebase open_start into compacted coordinates
         if seq > 1:

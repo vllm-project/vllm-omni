@@ -1646,7 +1646,7 @@ def test_flattened_layout_preflight_preserves_storage():
     torch.testing.assert_close(storage, before)
 
 
-def test_dual_span_preserves_the_same_units_on_scheduler_and_worker(monkeypatch, mocker):
+def test_dual_span_preserves_the_same_units_on_scheduler_and_worker(monkeypatch, mocker, rollback_runtime):
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex import window_kv
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import MiniCPMO45DuplexWindowConfig
 
@@ -1654,6 +1654,8 @@ def test_dual_span_preserves_the_same_units_on_scheduler_and_worker(monkeypatch,
     monkeypatch.setattr(window_kv, "current_platform", platform)
     cfg = MiniCPMO45DuplexWindowConfig.from_mapping({"basic_dual_span": True}).as_dict()
     units = [{"length": 100, "input_seq": i, "score": float(i in (5, 6, 7, 15, 16, 17))} for i in range(80)]
+    for seq, unit in enumerate(units, 1):
+        unit.update(seq=seq, input_length=98)
     prefix = 16
     size = prefix + 8000
     pages = [SimpleNamespace(ref_cnt=1) for _ in range(size // BLOCK_SIZE)]
@@ -1707,6 +1709,7 @@ def test_dual_span_preserves_the_same_units_on_scheduler_and_worker(monkeypatch,
         assert policy.apply_session_window(scheduler, session, update) is None
         assert manager.compact_request_blocks.call_count == 2
         assert "stage0_reanchor" not in duplex
+    duplex.update(playback_rollback_floor_seq=19, playback_rollback_idle_ranges=[(22, 23)])
     plan = policy.apply_session_window(scheduler, session, update)
     assert plan is not None
     command = duplex["stage0_reanchor"]
@@ -1718,10 +1721,25 @@ def test_dual_span_preserves_the_same_units_on_scheduler_and_worker(monkeypatch,
     assert session.num_computed_tokens + 50 <= 6600
     assert session.prompt_token_ids == session._all_token_ids
     assert session.prompt_token_ids[:prefix] == list(range(prefix))
-    state = SimpleNamespace(
-        window_units=[SimpleNamespace(token_ids=list(range(i, i + 100))) for i in range(prefix, size, 100)]
+    rt = rollback_runtime
+
+    def make_unit(seq, start, length, input_len):
+        return _MiniCPMO45WindowUnit(
+            [torch.zeros(length, 8)],
+            list(range(start, start + length)),
+            seq=seq,
+            input_len=input_len,
+            history_before=[seq - 1],
+        )
+
+    state = _MiniCPMO45Stage0SessionState(
+        session_id="r",
+        window_enabled=True,
+        context_token_ids=list(range(prefix)),
+        context_embeds=[torch.zeros(prefix, 8)],
+        window_units=[make_unit(seq, i, 100, 98) for seq, i in enumerate(range(prefix, size, 100), 1)],
     )
-    MiniCPMO45Stage0DuplexRuntime._evict_window_units_for_reanchor(None, state, command)
+    rt._evict_window_units_for_reanchor(state, command)
     ids = [token for u in state.window_units for token in u.token_ids]
     assert ids[:-2] == session.prompt_token_ids[prefix:]
     assert len(state.window_units) == len(session._minicpmo45_window_units)
@@ -1738,6 +1756,25 @@ def test_dual_span_preserves_the_same_units_on_scheduler_and_worker(monkeypatch,
 
     assert moved_rows(raw) == 5898
     assert moved_rows(command["span_gaps"]) == 6398
+
+    # Playback stopped at 19. Units 20-24 are gone, so unit 25's history is too late.
+    assert list(session._minicpmo45_evicted_previous) == list(state.evicted_sampling_history) == [20, 21, 23, 24]
+    session.num_prompt_tokens += len(update.prompt_token_ids)
+    session.model_intermediate_buffer = update.model_intermediate_buffer
+    # The first two appended rows close unit 80.
+    pending = len(update.prompt_token_ids) - 2
+    state.pending_window_unit = make_unit(81, size, pending, pending)
+    ctrl = _rollback_update(runtime)
+    control = ctrl.model_intermediate_buffer["duplex"]
+    control["seq"] = 82
+    control["payload"]["rollback_after_seq"] = 19
+    policy().prepare_append(
+        _rollback_scheduler(None), session, ctrl, segment_output_ids=[], completed_terminator=rt.listen_token_id
+    )
+    rollback = control["stage0_window"]["tail_rollback"]
+    assert rollback["first_rolled_evicted_seq"] == 20
+    rt._build_tail_rollback_prefill(state, rollback, seq=82, append_identity=(0, 82), start_time=0.0)
+    assert state.generated_tokens == [19]
 
 
 def test_opening_budget_includes_the_entire_selected_run():
