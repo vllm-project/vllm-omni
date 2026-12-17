@@ -92,7 +92,7 @@ def test_first_conv_trim_preserves_requested_waveform() -> None:
         if isinstance(m, (torch.nn.Conv1d, torch.nn.ConvTranspose1d)):
             torch.nn.init.kaiming_uniform_(m.weight, a=1.5)
     hidden = torch.randn(2, 78, decoder.config.latent_dim)[:, -73:, :]
-    keep = decoder._first_conv_lengths()
+    keep = decoder.compute_first_frame_conv_lengths()
     assert keep == (32, 64, 192, 672, 1936)
     samples = int(decoder.total_upsample)
     expected = decoder._conv_decode(hidden)[..., -samples:]

@@ -12,13 +12,16 @@ from pathlib import Path
 from typing import Any
 
 from transformers import PretrainedConfig
+from vllm.config import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.transformers_utils.config import get_config
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 from vllm.transformers_utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
 
+from vllm_omni import platforms
 from vllm_omni.config.endpoint_policy import EndpointRestriction
 from vllm_omni.config.omni_config import (
+    BaseVllmOmniStageConfig,
     VllmOmniConfig,
     normalize_and_validate_diffusion_engine_ingress_kwargs,
 )
@@ -127,16 +130,11 @@ def with_trust_remote_code_override(
     return merged
 
 
-def _configure_talker_prefill_grid(config: VllmOmniConfig) -> None:
+def configure_talker_prefill_grid(stage: BaseVllmOmniStageConfig) -> None:
     """Extend only the implicit Qwen3-TTS NPU prefill grid after CLI resolution."""
-    from vllm.config import CUDAGraphMode
-
-    from vllm_omni.platforms import current_omni_platform
-
-    stage = config.stage_configs[0]
     compilation = stage.compilation_config
     if (
-        (current_omni_platform.device_name or "").lower() != "npu"
+        platforms.current_omni_platform.device_name != "npu"
         or stage.stage_id != 0
         or not stage.connector_config.async_chunk
         or stage.compilation_config_overridden
@@ -583,7 +581,7 @@ class StageConfigFactory:
             and not strategy_specs
             and len(config.stage_configs) == 2
         ):
-            _configure_talker_prefill_grid(config)
+            configure_talker_prefill_grid(config.stage_configs[0])
         return config
 
     @classmethod
