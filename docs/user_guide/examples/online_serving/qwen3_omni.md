@@ -68,6 +68,11 @@ some GPUs.
 Asynchronous chunk streaming is **enabled by default** within the bundled configuration.
 On CUDA and NPU the same file selects model runner v2 for all three stages. The Thinker prefix cache is enabled on CUDA only; the Talker and Code2Wav keep prefix caching disabled.
 
+All three CUDA stages set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` to
+reduce memory fragmentation as batch sizes change. The duplex and single-H200
+profiles inherit this setting. It replaces the same shell variable in each stage.
+To use custom allocator options, edit the `env` entries under `platforms.cuda.stages`.
+
 The bundled NPU Thinker sets `HCCL_OP_EXPANSION_MODE: AIV` in its stage `env`.
 The duplex profile inherits this setting. It takes precedence over the shell environment
 for the Thinker at any tensor parallel size. To use another mode, change the value in
