@@ -817,11 +817,7 @@ class MiniMaxH3ImagePipeline(
 
     @torch.no_grad()
     def pre_encode_texts(self, items: Sequence[tuple[str, str]]) -> int:
-        """Batch-encode waiting pure-T2I requests keyed strictly by unique request_id.
-
-        Entries are popped and freed as soon as their owning request enters
-        ``forward()``; there is zero cross-request prompt caching.
-        """
+        """Batch-encode waiting pure-T2I requests keyed by unique request_id."""
         if (
             len(items) < 2
             or getattr(self, "_model_cpu_offload_modules", None)

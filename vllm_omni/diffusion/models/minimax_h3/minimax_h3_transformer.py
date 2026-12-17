@@ -10,9 +10,8 @@ layout.
 from __future__ import annotations
 
 import math
-import os
 from bisect import bisect_left
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -79,17 +78,6 @@ if TYPE_CHECKING:
     from .startup_lora import MiniMaxH3StartupLoRA
 
 logger = init_logger(__name__)
-
-_PACKED_REFINER_TND_ENV = "VLLM_OMNI_PACKED_REFINER_TND"
-_PACKED_REFINER_TND_MAX_SEQLEN = 256
-
-
-def _packed_refiner_tnd_enabled() -> bool:
-    return os.environ.get(_PACKED_REFINER_TND_ENV, "0").strip().lower() in ("1", "true", "yes", "on")
-
-
-def _is_npu_device(device: torch.device) -> bool:
-    return device.type == "npu"
 
 
 @dataclass(slots=True, eq=False)
@@ -569,86 +557,6 @@ class MiniMaxH3TokenRefinerBlock(nn.Module):
             return (x.float() + update.float()).to(x.dtype)
         return x + update
 
-    def forward_packed_batch(
-        self,
-        x_cat: torch.Tensor,
-        lengths: Sequence[int],
-        cu_seqlens_list: Sequence[torch.Tensor],
-    ) -> torch.Tensor:
-        """Packed multi-prompt TokenRefiner block with isolated per-prompt self-attention.
-
-        Batches token-wise norm/QKV/OUT/MLP projections across all prompts in one pass
-        while keeping each prompt's self-attention strictly isolated. On Ascend NPU,
-        when ``VLLM_OMNI_PACKED_REFINER_TND=1`` and every prompt length is ``< 256``,
-        dispatches a single packed ``torch_npu.npu_fusion_attention(..., input_layout="TND")``
-        kernel and falls back automatically to isolated per-slice ``_run_packed_attention``
-        on other devices, longer sequences, or backend errors.
-        """
-        h = self.norm1(x_cat)
-        q, k, v, _, _ = self.attn._project_qkv(h, rope_table=None)
-        attn_out: torch.Tensor | None = None
-        if (
-            _packed_refiner_tnd_enabled()
-            and _is_npu_device(q.device)
-            and len(lengths) >= 2
-            and max(int(ln) for ln in lengths) < _PACKED_REFINER_TND_MAX_SEQLEN
-            and getattr(self.attn, "vdn", None) is None
-        ):
-            try:
-                import torch_npu
-
-                fa_fn = getattr(torch_npu, "npu_fusion_attention", None)
-                if callable(fa_fn):
-                    actual_seq: list[int] = []
-                    acc = 0
-                    for ln in lengths:
-                        acc += int(ln)
-                        actual_seq.append(acc)
-                    tnd_out = fa_fn(
-                        q.contiguous(),
-                        k.contiguous(),
-                        v.contiguous(),
-                        head_num=int(self.attn.num_heads),
-                        input_layout="TND",
-                        scale=float(self.attn.softmax_scale),
-                        keep_prob=1.0,
-                        sparse_mode=0,
-                        actual_seq_qlen=actual_seq,
-                        actual_seq_kvlen=actual_seq,
-                        inner_precise=0,
-                    )[0]
-                    attn_out = tnd_out.reshape(int(x_cat.shape[0]), -1)
-            except Exception as exc:
-                logger.warning_once(
-                    "TokenRefiner batched TND npu_fusion_attention failed (%s: %s); falling back to per-slice SDPA.",
-                    type(exc).__name__,
-                    exc,
-                )
-                attn_out = None
-        if attn_out is None:
-            attn_slices: list[torch.Tensor] = []
-            offset = 0
-            for length, cu in zip(lengths, cu_seqlens_list, strict=True):
-                length_i = int(length)
-                end = offset + length_i
-                attn_slices.append(
-                    self.attn._run_packed_attention(
-                        q[offset:end].contiguous(),
-                        k[offset:end].contiguous(),
-                        v[offset:end].contiguous(),
-                        cu_seqlens=cu,
-                        max_seqlen=length_i,
-                        packed_total=length_i,
-                        num_requests=1,
-                    )
-                )
-                offset = end
-            attn_out = torch.cat(attn_slices, dim=0).reshape(int(x_cat.shape[0]), -1)
-        attn_proj, _ = self.attn.out_proj(attn_out)
-        x_cat = self._add_residual(x_cat, attn_proj)
-        mlp_out = self.mlp(self.norm2(x_cat))
-        return self._add_residual(x_cat, mlp_out)
-
 
 class MiniMaxH3TokenRefiner(nn.Module):
     def __init__(
@@ -693,31 +601,6 @@ class MiniMaxH3TokenRefiner(nn.Module):
                 **({"attention_layout": attention_layout} if attention_layout is not None else {}),
             )
         return self.final_norm(x)
-
-    def can_run_packed_batch(self) -> bool:
-        """Return True when every TokenRefiner block supports packed batching safely."""
-        for block in self.blocks:
-            if (
-                getattr(block, "_forward_hooks", None)
-                or getattr(block, "_forward_pre_hooks", None)
-                or getattr(block.attn, "_forward_hooks", None)
-                or getattr(block.attn, "_forward_pre_hooks", None)
-                or block.attn.vdn is not None
-                or block.attn.to_gate_compress is not None
-            ):
-                return False
-        return True
-
-    def forward_packed_batch(
-        self,
-        x_cat: torch.Tensor,
-        lengths: Sequence[int],
-        cu_seqlens_list: Sequence[torch.Tensor],
-    ) -> torch.Tensor:
-        """Run all TokenRefiner blocks over concatenated prompt embeddings."""
-        for block in self.blocks:
-            x_cat = block.forward_packed_batch(x_cat, lengths, cu_seqlens_list)
-        return self.final_norm(x_cat)
 
 
 class MiniMaxH3FinalLayer(nn.Module):
@@ -1692,82 +1575,6 @@ class MiniMaxH3DiTModel(nn.Module):
         except RuntimeError:
             return None
         return (host_key, t_emb.dtype, tuple(t_emb.shape), signature)
-
-    def encode_text_condition(
-        self,
-        text_embeddings_selected: torch.Tensor,
-        *,
-        refiner_cu_seqlens: torch.Tensor,
-        refiner_max_seqlen: int,
-        num_requests: int = 1,
-        attention_layout: int | None = None,
-    ) -> torch.Tensor:
-        """Project and refine text condition rows through ``condition_proj`` and ``token_refiner``."""
-        cond_weight = getattr(self.condition_proj, "weight", None)
-        if isinstance(cond_weight, torch.Tensor) and not cond_weight.is_meta:
-            device = cond_weight.device
-        else:
-            device = text_embeddings_selected.device
-        text_rows = text_embeddings_selected.to(device=device, dtype=_BF16_DTYPE)
-        text_embed, _ = self.condition_proj(text_rows)
-        return self.token_refiner(
-            text_embed,
-            cu_seqlens=refiner_cu_seqlens.to(device=device, dtype=torch.int32),
-            max_seqlen=int(refiner_max_seqlen),
-            num_requests=int(num_requests),
-            **({"attention_layout": attention_layout} if attention_layout is not None else {}),
-        )
-
-    def encode_text_condition_batch(
-        self,
-        text_embeddings_list: Sequence[torch.Tensor],
-        *,
-        refiner_cu_seqlens_list: Sequence[torch.Tensor],
-        refiner_max_seqlens_list: Sequence[int],
-    ) -> list[torch.Tensor]:
-        """Run ``condition_proj`` + ``token_refiner`` for a batch of independent prompts.
-
-        Packs token-wise projections across all prompts while keeping each prompt's
-        self-attention isolated (via packed TND on NPU when enabled, or per-slice
-        isolated attention fallback otherwise).
-        """
-        n_items = len(text_embeddings_list)
-        if n_items == 0:
-            return []
-        if n_items == 1 or not self.token_refiner.can_run_packed_batch():
-            return [
-                self.encode_text_condition(
-                    text_embeddings_list[i],
-                    refiner_cu_seqlens=refiner_cu_seqlens_list[i],
-                    refiner_max_seqlen=int(refiner_max_seqlens_list[i]),
-                    num_requests=1,
-                )
-                for i in range(n_items)
-            ]
-
-        lengths = [int(t.shape[0]) for t in text_embeddings_list]
-        if any(length <= 0 for length in lengths):
-            return [
-                self.encode_text_condition(
-                    text_embeddings_list[i],
-                    refiner_cu_seqlens=refiner_cu_seqlens_list[i],
-                    refiner_max_seqlen=int(refiner_max_seqlens_list[i]),
-                    num_requests=1,
-                )
-                for i in range(n_items)
-            ]
-
-        cond_weight = getattr(self.condition_proj, "weight", None)
-        if isinstance(cond_weight, torch.Tensor) and not cond_weight.is_meta:
-            device = cond_weight.device
-        else:
-            device = text_embeddings_list[0].device
-
-        cu_dev = [cu.to(device=device, dtype=torch.int32) for cu in refiner_cu_seqlens_list]
-        x_cat = torch.cat([t.to(device=device, dtype=_BF16_DTYPE) for t in text_embeddings_list], dim=0)
-        text_embed_cat, _ = self.condition_proj(x_cat)
-        refined_cat = self.token_refiner.forward_packed_batch(text_embed_cat, lengths, cu_dev)
-        return list(refined_cat.split(lengths, dim=0))
 
     def _embed(
         self,

@@ -1005,12 +1005,7 @@ class DiffusionEngine:
         return dp_size == 1
 
     def _maybe_stream_pre_encode_for_wave(self, sched_output: DiffusionSchedulerOutput) -> None:
-        """Batch-encode current + already-waiting pure-text requests before executing the wave.
-
-        Stores encoded text states strictly per ``request_id`` on every worker so each
-        request pops its own state once on entering ``forward()`` with zero cross-request
-        prompt caching.
-        """
+        """Batch-encode current and waiting pure-text requests per request_id before a wave."""
         if not self._is_stream_pre_encode_enabled():
             return
         if not sched_output.scheduled_new_reqs:
