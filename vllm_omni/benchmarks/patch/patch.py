@@ -96,6 +96,7 @@ from vllm_omni.benchmarks.duplex.omni_duplex_eval_serving import (
     finalize_duplex_eval,
     get_duplex_eval_samples,
     prepare_duplex_eval_sample,
+    update_delivery_rtf_coverage,
 )
 from vllm_omni.benchmarks.duplex_session_inputs import TURN_DETECTION_NONE
 from vllm_omni.benchmarks.omniinteract import (
@@ -4724,9 +4725,8 @@ async def benchmark(
         from vllm_omni.benchmarks.duplex_session_metrics import duplex_stream_metrics
 
         result.update(duplex_stream_metrics(duplex_session_metrics))
-        if coverage := result.get("real_time_factor_coverage"):
-            coverage["sessions_attempted"] = len(outputs)
-            coverage["sessions_successful"] = sum(output.success for output in outputs)
+    if duplex_eval_summary is not None:
+        update_delivery_rtf_coverage(result, input_requests, outputs)
     if long_video_summary is not None:
         from vllm_omni.clients.duplex import distribution_summary
 

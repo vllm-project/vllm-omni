@@ -150,7 +150,8 @@ def test_last_audio_survives_benchmark_export(monkeypatch, tmp_path, backend, in
     assert cell["little_residual"] == pytest.approx(0)
 
 
-def test_qwen_rtf_coverage_survives_benchmark_export(monkeypatch, tmp_path):
+@pytest.mark.parametrize("timeout_only,turn_detection", [(False, "server_vad"), (True, "server_vad"), (True, "none")])
+def test_qwen_rtf_coverage_survives_benchmark_export(monkeypatch, tmp_path, timeout_only, turn_detection):
     from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import GenerateSampleResult
     from vllm_omni.benchmarks.duplex_session_metrics import collect_duplex_session_metrics
     from vllm_omni.clients.duplex import EventCollector
@@ -209,8 +210,10 @@ def test_qwen_rtf_coverage_survives_benchmark_export(monkeypatch, tmp_path):
             model_name="test-model",
             tokenizer=None,
             input_requests=[
-                patch.OmniDuplexEvalSampleRequest(prompt=p, prompt_len=1, expected_output_len=1, response_root=tmp_path)
-                for p in ("normal", "single", "silent", "failed", "timeout")
+                patch.OmniDuplexEvalSampleRequest(
+                    prompt=p, prompt_len=1, expected_output_len=1, response_root=tmp_path, turn_detection=turn_detection
+                )
+                for p in (("timeout",) if timeout_only else ("normal", "single", "silent", "failed", "timeout"))
             ],
             logprobs=None,
             request_rate=float("inf"),
@@ -230,6 +233,17 @@ def test_qwen_rtf_coverage_survives_benchmark_export(monkeypatch, tmp_path):
         )
     )
     saved = json.loads(json.dumps(result, allow_nan=False))
+    report = json.loads((tmp_path / "duplex_metrics.json").read_text())
+    if timeout_only:
+        for export in (saved, report):
+            if turn_detection == "none":
+                assert "real_time_factor" not in export and "real_time_factor_coverage" not in export
+                continue
+            coverage = export["real_time_factor_coverage"]
+            assert coverage["sessions_attempted"] == 1
+            assert coverage["sessions_successful"] == coverage["measured"] == 0
+            assert export["real_time_factor"] == {"count": 0, "p50": None, "p90": None, "p99": None, "max": None}
+        return
     assert saved["completed"] == 3
     assert saved["real_time_factor"] == {"count": 1, "p50": 0.5, "p90": 0.5, "p99": 0.5, "max": 0.5}
     assert saved["real_time_factor_coverage"] == {
@@ -243,7 +257,6 @@ def test_qwen_rtf_coverage_survives_benchmark_export(monkeypatch, tmp_path):
         "interrupted": 0,
         "unfinished": 1,
     }
-    report = json.loads((tmp_path / "duplex_metrics.json").read_text())
     assert report["real_time_factor_coverage"] == saved["real_time_factor_coverage"]
     assert report["real_time_factor"] == saved["real_time_factor"]
     assert not (tmp_path / "split" / "failed.json").exists()
