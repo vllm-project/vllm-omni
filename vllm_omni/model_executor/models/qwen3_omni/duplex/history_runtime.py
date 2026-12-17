@@ -688,6 +688,7 @@ class QwenHistoryRuntime:
         costs = []
         total_tokens = batch_tokens = 0
         batch_end, batch_ready = work.start, False
+        input_target = self.limits.dialogue_input_tokens_per_summary
         trigger = self.limits.compression_trigger_tokens
         keep = self.limits.keep_recent_dialogue_tokens
         for start, end in turn_ranges(state.history):
@@ -729,18 +730,12 @@ class QwenHistoryRuntime:
             costs.append((start, end, count))
             total_tokens += count
             if not batch_ready and end <= work.end:
-                if (
-                    self.limits.chunk_tokens is not None
-                    and batch_end > work.start
-                    and batch_tokens + count > self.limits.chunk_tokens
-                ):
+                if input_target is not None and batch_end > work.start and batch_tokens + count > input_target:
                     batch_ready = True
                 else:
                     batch_end = end
                     batch_tokens += count
-                    batch_ready = end == work.end or (
-                        self.limits.chunk_tokens is not None and batch_tokens >= self.limits.chunk_tokens
-                    )
+                    batch_ready = end == work.end or (input_target is not None and batch_tokens >= input_target)
             if keep is None and batch_ready and (trigger is None or total_tokens > trigger):
                 break  # Later sources cannot change this trigger or batch.
         cutoff = work.end
@@ -765,15 +760,11 @@ class QwenHistoryRuntime:
         for start, stop, count in costs:
             if start >= cutoff or stop > work.end:
                 break
-            if (
-                self.limits.chunk_tokens is not None
-                and end > work.start
-                and batch_tokens + count > self.limits.chunk_tokens
-            ):
+            if input_target is not None and end > work.start and batch_tokens + count > input_target:
                 break
             end = stop
             batch_tokens += count
-            if self.limits.chunk_tokens is not None and batch_tokens >= self.limits.chunk_tokens:
+            if input_target is not None and batch_tokens >= input_target:
                 break
         return (
             replace(
@@ -790,14 +781,15 @@ class QwenHistoryRuntime:
         self, group: PromptGroup, work: HistoryWork, *, allow_fold: bool
     ) -> tuple[dict, int, float, HistoryWork]:
         """Fit an indivisible text turn by privately folding labeled excerpts."""
+        input_target = self.limits.dialogue_input_tokens_per_summary
         previous = work.previous_partial.text if work.previous_partial else work.previous_summary
         prompt, count, temperature = {}, self.max_model_len + 1, 0.0
         if work.previous_partial is None:
             source_fits = (
-                self.limits.chunk_tokens is None
+                input_target is None
                 or bool(group.audio or group.images)
                 or (work.source_tokens if work.source_tokens is not None else self._source_tokens(group))
-                <= self.limits.chunk_tokens
+                <= input_target
             )
             if source_fits:
                 prompt, count, temperature = self._render_compression(group, previous)
@@ -820,8 +812,8 @@ class QwenHistoryRuntime:
 
         def render(excerpt: str) -> tuple[dict, int, float, int]:
             quoted = PromptGroup(({"role": "user", "content": [{"type": "text", "text": excerpt}]},), ())
-            source_tokens = self._source_tokens(quoted) if self.limits.chunk_tokens is not None else 0
-            if self.limits.chunk_tokens is not None and source_tokens > self.limits.chunk_tokens:
+            source_tokens = self._source_tokens(quoted) if input_target is not None else 0
+            if input_target is not None and source_tokens > input_target:
                 return {}, self.max_model_len + 1, 0.0, source_tokens
             prompt, count, temperature = self._render_compression(quoted, previous)
             return prompt, count, temperature, source_tokens
@@ -834,17 +826,17 @@ class QwenHistoryRuntime:
             render=render,
             fits=lambda result: (
                 result[1] + self.limits.max_dialogue_summary_tokens <= self.max_model_len
-                and (self.limits.chunk_tokens is None or result[3] <= self.limits.chunk_tokens)
+                and (input_target is None or result[3] <= input_target)
             ),
         )
         if fitted is None:
             # An already partial turn must remain pending when even one source
             # character no longer fits; it must never publish partial coverage.
-            if self.limits.chunk_tokens is not None:
+            if input_target is not None:
                 logger.warning(
-                    "Qwen history cannot fit a labeled excerpt with chunk_tokens=%d and context=%d; "
-                    "sources remain pending",
-                    self.limits.chunk_tokens,
+                    "Qwen history cannot fit a labeled excerpt with dialogue_input_tokens_per_summary=%d "
+                    "and context=%d. Sources remain pending.",
+                    input_target,
                     self.max_model_len,
                 )
             return {}, self.max_model_len + 1, temperature, work
@@ -1219,7 +1211,10 @@ class QwenHistoryRuntime:
                 return await self._prepare_visual(state, plan[1])
             work = plan[1] if plan is not None else self.work(state)
             assert work is None or isinstance(work, HistoryWork)
-            token_targets = self.limits.compression_trigger_tokens is not None or self.limits.chunk_tokens is not None
+            token_targets = (
+                self.limits.compression_trigger_tokens is not None
+                or self.limits.dialogue_input_tokens_per_summary is not None
+            )
             proposal_key = plan[0] if plan is not None else None
             if token_targets and plan is None:
                 proposal = (

@@ -480,11 +480,9 @@ caps context below the resolved model limit, including reserved output.
 When the combined cost of remaining originals crosses 15360 tokens, Qwen
 tries old images first. If the dialogue still needs compression, Qwen selects
 the older completed turns outside the recent dialogue target, subject to
-model capacity. This replaces the fixed dialogue batch size. Omit
-`chunk_tokens` when setting `keep_recent_dialogue_tokens`. Recent dialogue
-includes audio. The two retention targets are soft and their sum must be
-below the trigger. Output limits apply per generation. Summary tokens and
-new input still need room in the model context.
+model capacity. Recent dialogue includes audio. The two retention targets
+are soft and their sum must be below the trigger. Output limits apply per
+generation. Summary tokens and new input still need room in the model context.
 
 Setting `keep_recent_image_tokens` enables event-oriented visual summaries
 and server timing. In both `full_history` and `incremental`, Qwen labels
@@ -501,12 +499,22 @@ input again, Qwen sends the original image. When the browser demo runs with
 `--server-camera-history`, it leaves old frames in the session so the server
 can validate their summaries.
 
-To limit each dialogue batch to a fixed token count, set `chunk_tokens`
-and omit `keep_recent_dialogue_tokens`. For example, with
-`compression_trigger_tokens: 6000` and `chunk_tokens: 2000`, a history of
-roughly 7000 original tokens can produce a batch of roughly 2000 tokens,
-leaving 5000 original tokens alongside the new summary. Qwen can start
-compression before a full batch is available.
+For a fixed input target, set `dialogue_input_tokens_per_summary` and omit
+`keep_recent_dialogue_tokens`. The target counts original dialogue, including
+audio, selected for one summary. It excludes the previous summary, the
+compression instructions and the generated output. A single audio turn can
+exceed the target if it fits the model context and media limits.
+
+For example, these settings trigger compression above 6000 original tokens.
+With 7000 tokens of dialogue, Qwen selects roughly 2000 tokens from the
+oldest turns and generates at most 512 summary tokens. About 5000 original
+tokens remain alongside the summary.
+
+```yaml
+compression_trigger_tokens: 6000
+dialogue_input_tokens_per_summary: 2000
+max_dialogue_summary_tokens: 512
+```
 
 `max_dialogue_summary_tokens` limits dialogue and audio summary output
 (default 512). The built-in compressor asks for 75% of that limit by
@@ -575,8 +583,8 @@ must be measured for the actual stage placement.
 
 With no token targets, Qwen uses `recent_messages` and `chunk_messages`
 (both default to 8). `compression_trigger_tokens` overrides `recent_messages`.
-Either `chunk_tokens` or `keep_recent_dialogue_tokens` overrides
-`chunk_messages`. Token targets must be positive integers. Audio count,
+Either `dialogue_input_tokens_per_summary` or `keep_recent_dialogue_tokens`
+overrides `chunk_messages`. Token targets must be positive integers. Audio count,
 audio bytes and image count can independently trigger compression.
 
 The image retention target controls how many original frames Qwen tries
@@ -606,10 +614,11 @@ adds CPU preparation work and does not bound total Session storage.
 An append during counting preserves the captured original prefix; edits or
 removals of captured sources discard the plan. This lets continuous camera
 observations arrive without repeatedly invalidating older eligible material.
-Visual frame batches and visual-note merges do not use `chunk_tokens` as an
-input limit. Their eligible source range is preserved before fitting the
-dialogue/audio batch, then their image-count or summary-group limits and the
-effective model context determine the actual visual batch. The full visual
+
+Visual frame batches and visual-note merges ignore
+`dialogue_input_tokens_per_summary`. Qwen selects eligible visual sources
+before fitting the dialogue batch. The image count or summary group size
+and the effective model context determine the visual batch size. The full visual
 prompt plus `max_visual_summary_tokens` must fit the model context; remaining
 sources stay pending. `compression_trigger_tokens` still counts visual inputs when deciding
 whether retained history needs compression. Visual planning also counts original
@@ -620,12 +629,13 @@ suffix as far as the per-request image capacity permits. Camera observations
 already covered by visual memory are excluded from dialogue compression, so
 their timestamps and image-omission markers do not produce redundant dialogue
 summaries. A camera-only dialogue prefix advances using its published visual
-evidence without creating an empty dialogue summary. Indivisible audio turns may exceed
-the dialogue batch target when they fit the hard model/media limits. An oversized
-text turn uses the existing private excerpt-folding path, even when the whole
-turn would fit the model context. No partial excerpt publishes summary coverage.
-An unusably small `chunk_tokens` value can leave no room for excerpt labels;
-preparation logs the capacity issue and keeps the original source pending.
+evidence without creating an empty dialogue summary.
+
+Qwen splits an oversized text turn into labeled excerpts even when the
+entire turn fits the model context. It publishes the updated summary only
+after processing all excerpts.
+If `dialogue_input_tokens_per_summary` leaves no room for excerpt labels,
+Qwen logs the capacity issue and keeps the original source pending.
 
 Incomplete implementations fail at server initialization. Selection is
 stateless and may be cached while

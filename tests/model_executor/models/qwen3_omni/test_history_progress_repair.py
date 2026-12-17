@@ -88,7 +88,7 @@ async def test_visual_summary_preserves_source_video_time_in_its_input():
 async def test_recent_visual_retention(max_images, compression_trigger_tokens, retained):
     owner = runtime(
         compression_trigger_tokens=compression_trigger_tokens,
-        chunk_tokens=3328,
+        dialogue_input_tokens_per_summary=3328,
         max_images_per_summary=100,
         model_context_tokens=65536,
     )
@@ -151,7 +151,7 @@ async def test_repeated_length_failures_are_bounded_without_publishing_or_discar
 
 async def stalled_dialogue(*, tokens=False):
     owner = (
-        runtime(compression_trigger_tokens=32, chunk_tokens=256)
+        runtime(compression_trigger_tokens=32, dialogue_input_tokens_per_summary=256)
         if tokens
         else runtime(recent_messages=2, chunk_messages=4)
     )
@@ -239,7 +239,7 @@ async def test_stalled_dialogue_allows_independent_visual_work(tokens):
 
 @pytest.mark.asyncio
 async def test_standalone_frame_cost_is_shared_with_visual_retention(mocker):
-    owner = runtime(compression_trigger_tokens=200, chunk_tokens=256)
+    owner = runtime(compression_trigger_tokens=200, dialogue_input_tokens_per_summary=256)
     state = state_for(owner)
     sync_history(state, camera_frames(2))
     count = mocker.spy(owner, "_source_tokens")

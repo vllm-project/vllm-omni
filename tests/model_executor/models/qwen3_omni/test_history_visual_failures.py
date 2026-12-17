@@ -143,7 +143,10 @@ async def test_admitted_corrupt_image_does_not_block_valid_visual_or_dialogue(ca
 
     h = await open_qwen()
     try:
-        owner = runtime(recent_messages=2, **({"compression_trigger_tokens": 1, "chunk_tokens": 256} if tokens else {}))
+        owner = runtime(
+            recent_messages=2,
+            **({"compression_trigger_tokens": 1, "dialogue_input_tokens_per_summary": 256} if tokens else {}),
+        )
         h.runner.plugin._history_runtime = owner
         broken = "data:image/png;base64," + pybase64.b64encode(b"\x89PNG\r\n\x1a\nbroken body").decode()
         if corruption == "metadata":
@@ -295,7 +298,8 @@ async def test_all_corrupt_visual_batch_allows_runtime_to_schedule_dialogue(toke
     h = await open_qwen()
     try:
         h.runner.plugin._history_runtime = runtime(
-            recent_messages=2, **({"compression_trigger_tokens": 1, "chunk_tokens": 256} if tokens else {})
+            recent_messages=2,
+            **({"compression_trigger_tokens": 1, "dialogue_input_tokens_per_summary": 256} if tokens else {}),
         )
         h.runner.plugin.supports_auxiliary_requests = True
         broken = "data:image/png;base64," + pybase64.b64encode(b"\x89PNG\r\n\x1a\nbroken body").decode()

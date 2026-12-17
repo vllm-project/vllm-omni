@@ -168,7 +168,7 @@ async def test_configured_media_capacity_triggers_before_sources_are_lost(limit,
     if limit == "bytes_between_item_sizes":
         limits["max_audio_bytes"] = 3 * len(payload["audio"]) // 2
     if tokens:
-        limits.update(compression_trigger_tokens=1000000, chunk_tokens=1000)
+        limits.update(compression_trigger_tokens=1000000, dialogue_input_tokens_per_summary=1000)
     plugin._history_runtime = runtime(recent_messages=100, **limits)
     state, history = plugin.create_session_state(), []
     planned = []
@@ -439,7 +439,12 @@ async def test_expanded_audio_context_limit_and_oversize_batch_progress():
 
 def test_configuration_rejects_nonintegral_and_unbounded_values():
     for value in (0, -1, True, 0.5):
-        for name in ("max_audio_bytes", "audio_summary_trigger_bytes", "compression_trigger_tokens", "chunk_tokens"):
+        for name in (
+            "max_audio_bytes",
+            "audio_summary_trigger_bytes",
+            "compression_trigger_tokens",
+            "dialogue_input_tokens_per_summary",
+        ):
             with pytest.raises(ValueError):
                 replace(HistoryLimits(), **{name: value})
 
@@ -473,7 +478,7 @@ async def test_cancelled_preparation_keeps_media_charged_until_cpu_worker_finish
     owner = runtime(
         recent_messages=2,
         max_audio_items=1,
-        **({"compression_trigger_tokens": 1, "chunk_tokens": 128} if tokens else {}),
+        **({"compression_trigger_tokens": 1, "dialogue_input_tokens_per_summary": 128} if tokens else {}),
     )
     state = owner.create_state()
     owner.policy = IdleHistoryPolicy()

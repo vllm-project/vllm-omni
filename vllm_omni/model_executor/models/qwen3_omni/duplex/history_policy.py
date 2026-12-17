@@ -160,7 +160,8 @@ class HistoryLimits:
     compression_trigger_tokens: int | None = None
     keep_recent_image_tokens: int | None = None
     keep_recent_dialogue_tokens: int | None = None
-    chunk_tokens: int | None = None
+    # An indivisible audio turn may exceed this source target.
+    dialogue_input_tokens_per_summary: int | None = None
     max_dialogue_summary_tokens: int = 512
     summary_target_tokens: int | None = None
     max_visual_summary_tokens: int = 4096
@@ -180,7 +181,7 @@ class HistoryLimits:
 
     @property
     def batch_by_messages(self) -> bool:
-        return self.chunk_tokens is None and self.keep_recent_dialogue_tokens is None
+        return self.dialogue_input_tokens_per_summary is None and self.keep_recent_dialogue_tokens is None
 
     def __post_init__(self) -> None:
         """Validate token/media budgets and visual decoding settings."""
@@ -200,8 +201,10 @@ class HistoryLimits:
         ):
             raise ValueError("keep_recent_image_tokens must be below compression_trigger_tokens")
         if self.keep_recent_dialogue_tokens is not None:
-            if self.chunk_tokens is not None:
-                raise ValueError("keep_recent_dialogue_tokens replaces chunk_tokens")
+            if self.dialogue_input_tokens_per_summary is not None:
+                raise ValueError(
+                    "keep_recent_dialogue_tokens and dialogue_input_tokens_per_summary are mutually exclusive"
+                )
             if self.compression_trigger_tokens is None or (
                 self.keep_recent_dialogue_tokens + (self.keep_recent_image_tokens or 0)
                 >= self.compression_trigger_tokens

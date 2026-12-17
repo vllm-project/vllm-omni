@@ -29,7 +29,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
     "options",
     [
         dict(keep_recent_dialogue_tokens=10),
-        dict(compression_trigger_tokens=50, keep_recent_dialogue_tokens=10, chunk_tokens=30),
+        dict(compression_trigger_tokens=50, keep_recent_dialogue_tokens=10, dialogue_input_tokens_per_summary=30),
         dict(compression_trigger_tokens=50, keep_recent_dialogue_tokens=40, keep_recent_image_tokens=10),
     ],
 )
