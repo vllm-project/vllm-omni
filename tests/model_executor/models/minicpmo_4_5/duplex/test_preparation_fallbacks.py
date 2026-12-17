@@ -317,3 +317,23 @@ def test_batch_vision_capture_failure_propagates():
         MiniCPMO45OmniForConditionalGeneration.preprocess_batch(
             model, req_ids=list(requests), model_intermediate_buffer=requests, device=torch.device("cpu")
         )
+
+
+def test_grouped_vision_failure_retries_without_cached_graph():
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
+        MiniCPMO45OmniLLMForConditionalGeneration as Thinker,
+    )
+    from vllm_omni.platforms.npu.graph_tools import NPUGraphCaptureError
+
+    grouped = Mock(side_effect=RuntimeError("grouped matmul unavailable"))
+    vision = SimpleNamespace(_grouped_vision_weights=object(), _encoder_graph=Mock())
+    model = SimpleNamespace(vpm=vision, _colocated_npu_duplex=True, _fixed_grid_vision=grouped)
+    ordinary = Mock()
+    model._vision_reference = lambda data: (vision._encoder_graph or ordinary)(data)
+    assert Thinker.get_vision_hidden_states(model, {}) is ordinary.return_value
+    grouped.assert_called_once()
+    assert vision._grouped_vision_weights is None
+    grouped.side_effect = NPUGraphCaptureError("restart")
+    with pytest.raises(NPUGraphCaptureError):
+        Thinker.get_vision_hidden_states(model, {})
+    ordinary.assert_called_once()

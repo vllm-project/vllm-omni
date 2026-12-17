@@ -3686,7 +3686,9 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             raise
         except (RuntimeError, ValueError, AttributeError, TypeError):
             self._fixed_grid_runner = None
-            logger.warning_once("Fixed-grid vision unavailable, using the regular encoder")
+            self.vpm._encoder_graph = None
+            self.vpm._grouped_vision_weights = None
+            logger.warning_once("Grouped vision unavailable, using the ordinary encoder")
             return self._vision_reference(data)
 
     def _fixed_grid_vision(self, data):

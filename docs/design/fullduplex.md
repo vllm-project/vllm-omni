@@ -1906,13 +1906,15 @@ buckets of 80, 96, 160, 240, 320 and 400 tokens. It clears the stock seven-token
 ngram configuration. Explicit compilation overrides, eager execution, custom
 prefill buckets and turn deployments keep their resolved graph settings.
 
-At load time the BF16 Thinker packs additional INT8 gate/up weights for layers
+The Thinker keeps BF16 by default. To opt in to online W8A8, set
+`enable_prefill_w8a8: true` in the NPU Thinker stage's `engine_extras.additional_config`.
+At load time the BF16 Thinker then packs additional INT8 gate/up weights for layers
 9 through 26 (zero-based). This costs about 1.69 GiB per worker in addition to
 graph, vision and audio buffers. Batches with at least 79 rows use dynamic
 activation quantization. Smaller batches keep BF16. No quantized checkpoint is
 needed. Quantization can change generated tokens. Check correction quality and
-first-audio latency as well as Busy RTF before deploying. Set the Thinker opt-out
-above to retain the original precision. Sampling graphs cover top-k 20, top-p
+first-audio latency as well as Busy RTF before deploying.
+Sampling graphs cover top-k 20, top-p
 0.8 and widths 1 through 8. These graph widths do not limit the 16 sessions.
 The Talker checks fused native decode against ordinary decode before committing.
 

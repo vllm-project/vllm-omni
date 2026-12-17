@@ -322,14 +322,22 @@ def test_npu_deploy_disables_fused_batch_decode_by_default(monkeypatch, deploy_n
     assert stages[1].yaml_engine_args["additional_config"]["fused_batch_decode"] is False
 
 
-def test_npu_deploy_can_enable_fused_batch_decode(monkeypatch, tmp_path) -> None:
+def test_npu_deploy_can_enable_stage_optimizations(monkeypatch, tmp_path) -> None:
     profile = {
         "base_config": get_deploy_config_path(_DEPLOY),
-        "platforms": {"npu": {"stages": [{"stage_id": 1, "additional_config": {"fused_batch_decode": True}}]}},
+        "platforms": {
+            "npu": {
+                "stages": [
+                    {"stage_id": 0, "additional_config": {"enable_prefill_w8a8": True}},
+                    {"stage_id": 1, "additional_config": {"fused_batch_decode": True}},
+                ]
+            }
+        },
     }
     path = tmp_path / "derived.yaml"
     path.write_text(yaml.safe_dump(profile))
     _, stages = _resolve_stages(monkeypatch, "npu", str(path))
+    assert stages[0].yaml_engine_args["additional_config"]["enable_prefill_w8a8"] is True
     assert stages[1].yaml_engine_args["additional_config"]["fused_batch_decode"] is True
 
 
@@ -339,6 +347,7 @@ def test_duplex_mrv2_profile_npu_full_mrv2(monkeypatch) -> None:
     assert [s.yaml_engine_args["use_v2_model_runner"] for s in stages] == [True, True, True]
     assert [s.yaml_runtime["devices"] for s in stages] == ["0", "0", "0"]
     assert thinker.yaml_engine_args["worker_cls"] == talker.yaml_engine_args["worker_cls"] == MINICPMO_NPU_AR_WORKER
+    assert thinker.yaml_engine_args["additional_config"]["enable_prefill_w8a8"] is False
     assert thinker.yaml_engine_args["additional_config"]["vision_resampler_max_frames"] == 16
     assert talker.yaml_engine_args["kv_cache_memory_bytes"] == 4 * 1024**3
     extra = config.connectors["connector_of_shared_memory"]["extra"]
