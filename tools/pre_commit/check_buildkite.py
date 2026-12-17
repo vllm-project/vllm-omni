@@ -154,6 +154,14 @@ def _policy_pipeline(path: str) -> bool:
     return path.startswith(".buildkite/") and not path.startswith(".buildkite/amd/") and path not in SKIP_FILES
 
 
+def _strip_shell_prefix(command: list[str]) -> list[str]:
+    for index, token in enumerate(command):
+        if token in {"if", "elif", "then", "else", "env"} or re.match(r"[A-Za-z_][A-Za-z0-9_]*=", token):
+            continue
+        return command[index:]
+    return []
+
+
 def _e2e_targets(step: dict[str, Any]) -> Iterator[str]:
     command_text = re.sub(r"\\\r?\n", " ", _parse_command_text(step))
     for line in command_text.splitlines():
@@ -166,6 +174,7 @@ def _e2e_targets(step: dict[str, Any]) -> Iterator[str]:
         command = []
         for token in [*tokens, ";"]:
             if token and all(char in ";&|" for char in token):
+                command = _strip_shell_prefix(command)
                 if runner := _E2E_RUNNER.match(" ".join(command)):
                     arguments = command[len(runner[0].split()) :]
                     targets = [
