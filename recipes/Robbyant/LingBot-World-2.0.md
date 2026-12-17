@@ -59,6 +59,77 @@ generator. The request owns a temporary FP32 buffer proportional to its
 latent frame count (about 18.8 MiB per rank for the 201-frame, 464×832
 Example 03 workload). The buffer is released after use or request cleanup.
 
+## Experimental SM90 serving
+
+The [stepwise deployment](../../vllm_omni/deploy/lingbot_world_v2_stepwise.yaml)
+selects a profile from the visible devices. A single visible GPU uses eager BF16
+without SageAttention. On CUDA the optimized profiles require every selected
+device to be SM90 and the SageAttention and Gluon dependencies to be available.
+Automatic A2 selection requires every visible NPU to report an Ascend 910B model.
+
+Explicit topology takes precedence over automatic selection. Device assignments,
+parallel settings and parallel strategies set in the deploy YAML, including a
+`base_config` overlay, or on the command line are preserved as written. On CUDA,
+automatic selection falls back to `single` (eager BF16) if the NVML capability
+lookup fails or FlashAttention resolves to FA2.
+It also keeps `single` when stage 0 sets a LoRA adapter, weight transfer, CPU offload,
+a size other than 480x832 or KV reuse, which the SM90 profiles would override or reject.
+
+| Visible devices | Automatic profile | Execution |
+| --- | --- | --- |
+| 2 or 4 compatible SM90 GPUs | `sm90_sp2` or `sm90_sp4` | Compiled, selective FP8, SageAttention |
+| 2 ROCm GPUs | `bf16_sp2` | Compiled BF16 |
+| 4 Ascend A2 devices | `a2_sp4` | Eager BF16, text encoder offload |
+| 8 Ascend A2 devices | `a2_sp8` | Eager BF16, resident weights |
+| Other counts, unsupported devices, missing dependencies, failed NVML lookup or FA2 | `single` | One device, eager BF16 |
+
+Each three-latent block uses four denoising probes and a full clean KV
+writeback. The SM90 profiles reject last-step KV reuse.
+
+The tested stack used vLLM 0.35.0, torch 2.14.0+cu132, Triton 3.8.0
+with Gluon, and [SageAttention](https://github.com/thu-ml/SageAttention/tree/eed55afe8c3213a2e32a7d6aec150fd79d6e49f5)
+built for SM90. Install the matching `_fused` and `_qattn_sm90`
+extensions in each worker's Python environment. Check them before starting
+the server.
+
+```bash
+python -c 'import torch; from sageattention import _fused, _qattn_sm90; from triton.experimental import gluon'
+vllm serve robbyant/lingbot-world-v2-14b-causal-fast-diffusers \
+  --omni --deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise.yaml
+```
+
+To pin a profile regardless of how many cards are visible, append this option.
+For a one-GPU launch on a larger host use `single`. The historical two-GPU BF16
+control uses `bf16_sp2` on CUDA as well as ROCm.
+
+```bash
+--stage-overrides '{"0":{"lingbot_profile":"sm90_sp4"}}'
+```
+
+The optimized path requires local multiprocessing,
+resident immutable weights, width-sharded VAE decoding and 160-token pages.
+An SM90 profile requires FA3 or FA4 and effective 160-token KV pages at
+startup. It fails with an explicit error if either is incompatible, instead of
+reducing the page size or changing profile.
+Automatic selection keeps `single` on CUDA when a LoRA adapter or weight transfer is configured.
+Startup rejects a configured LoRA adapter, and requests with LoRA fail before
+generation. The deployment uses online FP8 projections with BF16 camera injectors and C2WS layers.
+Persistent KV stays BF16. Steady attention packs fresh temporary INT8 Q/K
+and FP8 V on each forward. Expect numerical differences from BF16.
+The four-entry camera history adds about 5.45 GiB per session per rank.
+Use regional block compilation or eager execution. Full-transformer compilation
+is unsupported. Validate quality and memory on the intended trajectories and
+session lengths before deployment.
+
+## Ascend A2 stepwise serving
+
+Use the same `--deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise.yaml`
+on four A2 devices. The `platforms.npu` section selects BF16 Ulysses SP4
+and eager execution. It offloads the text encoder before denoising and
+reserves a smaller KV budget to leave space for VAE activations. Each block
+retains three latent frames and a full clean KV writeback. The standard
+width-sharded decoder runs without the CUDA optimizations.
+
 ## Experimental KV writeback reuse
 
 To reuse KV from the final denoising step instead of running the additional
@@ -173,8 +244,8 @@ steps followed by one streamed chunk. Identity metadata uses
 Camera motion can be request-scoped (`camera_action_script` / `action_path`) or
 updated mid-session via `session.interaction`.
 
-Serve it with the AR-Diffusion deploy config, which selects the AR-Diffusion
-engine and enables streamed step execution:
+With one visible GPU the command below runs in eager BF16 without SageAttention.
+The same command [selects a profile](#experimental-sm90-serving) on multi-device hosts.
 
 ```bash
 vllm serve robbyant/lingbot-world-v2-14b-causal-fast-diffusers \
@@ -330,9 +401,11 @@ tested commit.
   routing across replicas is not implemented.
 - Stepwise mode generates many AR blocks in one request; `max_num_seqs` must
   be one.
-- SP/USP, pipeline/CFG parallelism, HSDP, VAE parallelism, quantization methods other than online FP8,
+- The multi-device profiles use width-sharded streaming VAE decode with
+  Ulysses SP2 or SP4 on CUDA, SP2 on ROCm and SP4 or SP8 on Ascend A2.
+  Other parallel layouts, pipeline/CFG parallelism, HSDP, quantization methods other than online FP8,
   Cache-DiT, TeaCache, causal-pretrain, and the 1.3B checkpoint are not claimed.
-- No AMD GPU, Ascend NPU, or Intel GPU support is claimed.
+- The Ascend A2 configuration is experimental. The ROCm profile targets MI325. No Intel GPU support is claimed.
 
 ## References
 
