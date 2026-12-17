@@ -71,11 +71,14 @@ def test_wait_for_metadata_stops_at_deadline(monkeypatch):
 
 
 @pytest.mark.parametrize("async_chunk", [False, True])
+@pytest.mark.parametrize("use_advertised_endpoint", [False, True])
 @pytest.mark.parametrize(
     ("host", "sender_host"),
     [("127.0.0.1", None), (None, None), (" AUTO ", None), ("127.0.0.1", " AUTO ")],
 )
-def test_three_stage_incoming_and_outgoing_endpoints(nixl_connector_cls, monkeypatch, async_chunk, host, sender_host):
+def test_three_stage_incoming_and_outgoing_endpoints(
+    nixl_connector_cls, monkeypatch, async_chunk, host, sender_host, use_advertised_endpoint
+):
     from vllm_omni.distributed.omni_connectors.utils import initialization
     from vllm_omni.distributed.omni_connectors.utils.config import ConnectorSpec, OmniTransferConfig
     from vllm_omni.engine.stage_engine_core_client import StageEngineCoreClient
@@ -118,12 +121,14 @@ def test_three_stage_incoming_and_outgoing_endpoints(nixl_connector_cls, monkeyp
         assert middle._sender_zmq_port == PORT
         assert middle._serving_handshake
         assert middle._zmq_port == PORT + 11
+        assert (middle._sender_host, middle._sender_zmq_port) == (first.host, first._zmq_port)
+        assert (last._sender_host, last._sender_zmq_port) == (middle.host, middle._zmq_port)
         first.put("0", "1", "incoming", torch.ones(1))
-        incoming = _wait_for_metadata(middle, "incoming", endpoints[0])
+        incoming = _wait_for_metadata(middle, "incoming", endpoints[0] if use_advertised_endpoint else None)
         assert incoming["sender_zmq_port"] == PORT
         assert incoming["generation"] == first._published["incoming"]["generation"]
         middle.put("1", "2", "outgoing", torch.ones(1))
-        outgoing = _wait_for_metadata(last, "outgoing", endpoints[1])
+        outgoing = _wait_for_metadata(last, "outgoing", endpoints[1] if use_advertised_endpoint else None)
         assert outgoing["sender_zmq_port"] == PORT + 11
         assert outgoing["generation"] == middle._published["outgoing"]["generation"]
     finally:
