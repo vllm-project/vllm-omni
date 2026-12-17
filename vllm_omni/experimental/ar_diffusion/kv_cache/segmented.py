@@ -326,14 +326,24 @@ class ARDiffusionSegmentedKVState:
         """Release committed and pending allocations; safe to call twice."""
         if self._closed:
             return
-        self.rollback()
+        # Pending and committed handles share the same allocation ledger.
+        self._pending = None
+        self._assembled.clear()
+        error = None
         for handle in tuple(self._allocations):
-            self._release(handle)
+            try:
+                self._release(handle)
+            except Exception as exc:  # noqa: BLE001 - visit every allocation before reporting failure
+                if error is None:
+                    error = exc
         staging = self._staging()
         if staging.owner is self:
             staging.owner, staging.revision = None, -1
         self._retained = ()
         self._prepared = None
+        if error is not None:
+            self._poisoned = error
+            raise error
         self._closed = True
 
     def _validate_layer(self, layer_idx: int) -> None:
