@@ -4541,8 +4541,10 @@ async def test_pre_protocol_first_text_stamps_ttft_without_stage_handoff() -> No
         metrics = _response_request_metrics_of(find(events, "response.output_audio.delta"))
         assert metrics["ttft_ms"] == pytest.approx(200.0)
         assert metrics["ttfp_ms"] == pytest.approx(1300.0)
-        assert metrics["measurement_origin"]["ttft"] == "plugin-pre-protocol-origin"
-        assert metrics["measurement_origin"]["ttft"] != RESPONSE_REQUEST_MEASUREMENT_ORIGIN["ttft"]
+        origin = metrics["measurement_origin"]
+        assert isinstance(origin, dict)
+        assert origin["ttft"] == "plugin-pre-protocol-origin"
+        assert origin["ttft"] != RESPONSE_REQUEST_MEASUREMENT_ORIGIN["ttft"]
     finally:
         await close_harness(h)
 
