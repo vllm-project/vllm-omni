@@ -83,9 +83,11 @@ ENV VLLM_WORKER_MULTIPROC_METHOD=spawn
 FROM deps
 ARG APP_DIR=/vllm-workspace/vllm-omni
 WORKDIR ${APP_DIR}
-COPY --link . .
 
 ARG NPU_EXPECTED_VLLM_VERSION=
-RUN python3 docker/check_npu_vllm.py "${NPU_EXPECTED_VLLM_VERSION}"
+RUN --mount=type=bind,source=docker/check_npu_vllm.py,target=/tmp/check_npu_vllm.py \
+    --mount=type=bind,source=vllm_omni/diffusion/diffusion_kv/initialization.py,target=vllm_omni/diffusion/diffusion_kv/initialization.py \
+    python3 /tmp/check_npu_vllm.py "${NPU_EXPECTED_VLLM_VERSION}"
 
+COPY --link . .
 ENTRYPOINT []
