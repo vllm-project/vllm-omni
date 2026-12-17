@@ -243,7 +243,7 @@ class VideoDecoder:
         latents = self.handler.video_latents_from_rows(rows, 7, self.latent_height, self.latent_width)
         vae = self.handler.vae
         parameter = next(vae.parameters())
-        with torch.autocast(device_type="cuda", dtype=torch.float16):
+        with torch.autocast(device_type=parameter.device.type, dtype=torch.float16):
             decoded = vae._decode_clip(latents.to(parameter.dtype))
         if decoded.shape[2] != 28:
             raise RuntimeError("a 7-latent H3 window must decode to 28 frames")

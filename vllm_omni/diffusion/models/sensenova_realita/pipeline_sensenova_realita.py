@@ -122,7 +122,11 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
         self.attention = AttentionConfig()
         root = Path(od_config.model)
         if not root.is_dir():
-            root = Path(hf_api().snapshot_download(od_config.model, allow_patterns=CHECKPOINT_PATTERNS))
+            root = Path(
+                hf_api().snapshot_download(
+                    od_config.model, revision=od_config.revision, allow_patterns=CHECKPOINT_PATTERNS
+                )
+            )
         config = json.loads((root / TRANSFORMER_SUBFOLDER / "config.json").read_text(encoding="utf-8"))
         self.transformer = RealitaTransformer(od_config, config)
         self.tokenizer = Qwen2TokenizerFast.from_pretrained(str(root), subfolder="tokenizer")
@@ -182,6 +186,11 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
                 "SenseNova-Realita RefA2V needs a prompt, multi_modal_data['image'] and an audio file path"
             )
         params = req.sampling_params
+        if params.num_outputs_per_prompt != 1:
+            raise OmniClientError(
+                f"SenseNova-Realita generates one video per prompt, got num_outputs_per_prompt="
+                f"{params.num_outputs_per_prompt}"
+            )
         height, width = params.height, params.width
         if not height or not width or height % 32 or width % 32:
             raise OmniClientError(f"height and width must be set and 32-aligned, got {height}x{width}")
@@ -315,7 +324,7 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
             policy=self.attention,
         )
 
-    def _noise_state(self, prepared: PreparedInput, generator: torch.Generator) -> tuple[H3State, torch.Tensor]:
+    def _noise_state(self, prepared: PreparedInput, generator: torch.Generator) -> tuple[torch.Tensor, torch.Tensor]:
         reference_noise = []
         for reference in prepared.references:
             noise = torch.randn(

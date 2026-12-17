@@ -171,6 +171,7 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`Qwen/Qwen3-TTS-RTX4070TiSUPER.md`](./Qwen/Qwen3-TTS-RTX4070TiSUPER.md) | Text-to-speech serving on a 16 GB consumer card (0.6B CustomVoice) | 1x RTX 4070 Ti SUPER 16GB |
 | [`Qwen/Qwen3-TTS-Ascend910B3.md`](./Qwen/Qwen3-TTS-Ascend910B3.md) | Text-to-speech serving (1.7B CustomVoice / VoiceDesign / Base), qualified on v0.28.0 | 1x Ascend 910B3 64GB |
 | [`ResembleAI/Chatterbox-H100.md`](./ResembleAI/Chatterbox-H100.md) | English text-to-speech with a built-in or reference voice: one profile per model, with the upstream comparison | 1x H100 SXM, 80 GB |
+| [`SenseNova/SenseNova-Realita-AMD.md`](./SenseNova/SenseNova-Realita-AMD.md) | Offline RefA2V talking video from a reference image, driving speech and per-segment motion prompts | 1x AMD Instinct MI325X 256 GiB |
 | [`SenseNova/SenseNova-U1.md`](./SenseNova/SenseNova-U1.md) | Unified image generation and understanding | 1x or 2x H200 / 1x AMD MI300X |
 | [`SenseNova/SenseNova-U1.5-AMD.md`](./SenseNova/SenseNova-U1.5-AMD.md) | Unified image generation and understanding, with the 8-step distilled LoRA | 1x AMD Instinct MI325X 256 GiB |
 | [`SenseNova/SenseNova-U1.5.md`](./SenseNova/SenseNova-U1.5.md) | Unified image generation and understanding, with an 8-step distilled LoRA | 1x A800 80GB |
