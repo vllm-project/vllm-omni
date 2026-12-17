@@ -1351,3 +1351,69 @@ def test_prompt_att_cache_respects_setup_cache_size_lru_bound(monkeypatch) -> No
     _, s2_next = bounded.decode_batch(torch.full((1, 5), 14, dtype=torch.long), f2, s2, last_chunk=True)
     assert isinstance(s2_next[0].flow_cache["estimator_att_cache"], torch.Tensor)
     assert f2.cache_key not in bounded._prompt_att_rejected
+
+
+def test_decode_ragged_batch_npu_discard_att_rows_skips_prompt_sharing(monkeypatch) -> None:
+    """NPU ragged final rows reuse the setup flow dict and must not be popped twice by prompt sharing."""
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import token2wav as btw_mod
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import (
+        _pack_att_cache,
+        _packed_att_buffer,
+        _unpack_att_cache,
+    )
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav
+
+    monkeypatch.setattr(btw_mod, "_CACHE_TRIM_SUFFIX", 6)
+
+    def _mock_ragged_body(estimator, x, time_emb, mask, old_cnn, old_att, cnn_out, att_out, valid_lengths):
+        del valid_lengths
+        packed_out = _packed_att_buffer(att_out)
+        out = estimator.blocks_forward_chunk(x, time_emb, mask, old_cnn, _pack_att_cache(old_att), cnn_out, packed_out)
+        _unpack_att_cache(packed_out, att_out)
+        return out
+
+    shared = BatchedToken2Wav(
+        _make_history_preserving_token2wav(prompt_len=8),
+        setup_cache_size=2,
+        cfm_graph_config={"prompt_att_sharing": True},
+    )
+    monkeypatch.setattr(shared, "_ragged_body", _mock_ragged_body)
+
+    class _FakeNpuTensor(torch.Tensor):
+        @property
+        def device(self):  # type: ignore[override]
+            return SimpleNamespace(type="npu")
+
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            kwargs = kwargs or {}
+            plain_args = tuple(a.as_subclass(torch.Tensor) if isinstance(a, cls) else a for a in args)
+            return func(*plain_args, **kwargs)
+
+    orig_pad = btw_mod._pad_hidden_rows
+    monkeypatch.setattr(
+        btw_mod,
+        "_pad_hidden_rows",
+        lambda rows, lengths: orig_pad(rows, lengths).as_subclass(_FakeNpuTensor),
+    )
+
+    feat = shared.prepare_prompt("voice-npu-discard", "/fake/npu.wav")
+    states = shared.setup_batch(feat, 2)
+    assert states[0].flow_cache is states[1].flow_cache
+    orig_att = states[0].flow_cache["estimator_att_cache"]
+
+    ragged_toks = [torch.tensor([11, 12, 13]), torch.tensor([21, 22, 23, 24])]
+    _, next_states = shared.decode_ragged_batch(
+        ragged_toks, feat, states, last_chunks=[True, True], discard_final=False
+    )
+    assert next_states[0].flow_cache["estimator_att_cache"] is orig_att
+    assert next_states[1].flow_cache["estimator_att_cache"] is orig_att
+    assert states[0].flow_cache["estimator_att_cache"] is orig_att
+
+    # The cached setup state remains intact and usable for subsequent requests.
+    followup_states = shared.setup_batch(feat, 1)
+    assert followup_states[0].flow_cache["estimator_att_cache"] is orig_att
+    _, followup_next = shared.decode_batch(
+        torch.full((1, 4), 31, dtype=torch.long), feat, followup_states, last_chunk=False
+    )
+    assert isinstance(followup_next[0].flow_cache["estimator_att_cache"], SharedPromptAttCache)

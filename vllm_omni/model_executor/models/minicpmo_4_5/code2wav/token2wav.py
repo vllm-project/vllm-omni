@@ -3747,10 +3747,12 @@ class BatchedToken2Wav(nn.Module):
         )
         assert isinstance(estimator_att, list)
         new_flow: list[dict[str, torch.Tensor | SharedPromptAttCache]] = []
+        active_rows: list[int] = []
         for row, row_estimator_att in enumerate(estimator_att):
             if (discard_att_rows is not None and discard_att_rows[row]) or (discard_final and last_chunks[row]):
                 new_flow.append(states[row].flow_cache)
                 continue
+            active_rows.append(row)
             conformer_cnn = conformer_cnn_rows[row]
             conformer_att = conformer_att_rows[row]
             assert conformer_cnn is not None and conformer_att is not None
@@ -3773,20 +3775,16 @@ class BatchedToken2Wav(nn.Module):
                 }
             )
         del estimator_att
-        if self._prompt_att_sharing:
-            active_rows = [row for row in range(batch_size) if not (discard_final and last_chunks[row])]
-            if active_rows:
-                active_features = [features[row] for row in active_rows] if isinstance(features, list) else features
-                active_generations = (
-                    [row_generations[row] for row in active_rows] if row_generations is not None else None
-                )
-                shared_att = self._apply_prompt_att_sharing(
-                    active_features,
-                    [new_flow[row].pop("estimator_att_cache") for row in active_rows],
-                    row_generations=active_generations,
-                )
-                for row, shared in zip(active_rows, shared_att, strict=True):
-                    new_flow[row]["estimator_att_cache"] = shared
+        if self._prompt_att_sharing and active_rows:
+            active_features = [features[row] for row in active_rows] if isinstance(features, list) else features
+            active_generations = [row_generations[row] for row in active_rows] if row_generations is not None else None
+            shared_att = self._apply_prompt_att_sharing(
+                active_features,
+                [new_flow[row].pop("estimator_att_cache") for row in active_rows],
+                row_generations=active_generations,
+            )
+            for row, shared in zip(active_rows, shared_att, strict=True):
+                new_flow[row]["estimator_att_cache"] = shared
 
         audios: list[torch.Tensor | None] = [None] * batch_size
         next_states: list[BatchedToken2WavState | None] = [None] * batch_size
