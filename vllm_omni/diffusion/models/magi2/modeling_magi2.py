@@ -733,15 +733,6 @@ class Magi2PreviewTransformer(nn.Module):
         disable: bool = False,
     ) -> None:
         """Compile the dense compute between the eager attention and MoE kernels."""
-        from .magi_compile_integration import maybe_compile_magi2_transformer  # noqa: PLC0415
-
-        if maybe_compile_magi2_transformer(
-            self,
-            dynamic=True if dynamic is None else bool(dynamic),
-            options=options,
-        ):
-            return
-
         compile_fn = partial(
             torch.compile,
             fullgraph=fullgraph,

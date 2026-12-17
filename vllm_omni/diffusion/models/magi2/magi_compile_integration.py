@@ -180,6 +180,13 @@ def resolve_magi2_compiler_settings(od_config: object | None = None) -> Magi2Com
     )
 
 
+def ensure_magi2_compiler_available(settings: Magi2CompilerSettings) -> None:
+    """Validate that ``magi_compiler`` is importable when *settings* requires it."""
+
+    if settings.backend == "magi" or settings.cpu_offload:
+        _import_magi_compiler()
+
+
 def is_magi2_cpu_offload_enabled(od_config: object | None = None) -> bool:
     """Return whether MagiCompiler CPU weight offload is enabled."""
 
@@ -949,7 +956,6 @@ def _compile_magi2_cpu_offload(
     target_device: str | torch.device | None = None,
 ) -> None:
     block = transformer.block
-    _remove_preload_cpu_guard(block)
     if getattr(block, "_magi2_cpu_offload_compiled", False):
         if target_device is not None:
             transformer.to(target_device)
@@ -965,15 +971,16 @@ def _compile_magi2_cpu_offload(
     _wrap_post_adapter_region(transformer.post_adapter, settings)
 
     resident_count = _count_prefix_resident_layers(block.layers, settings.keep_on_device_mib)
+    _remove_preload_cpu_guard(block)
     if resident_count >= len(block.layers):
         for idx, layer in enumerate(block.layers):
             _compile_layer_regions(layer, idx, settings)
     else:
         _install_offloaded_block_layers(block, resident_count, settings)
 
-    block._magi2_cpu_offload_compiled = True  # type: ignore[attr-defined]
     if inferred_device is not None:
         transformer.to(inferred_device)
+    block._magi2_cpu_offload_compiled = True  # type: ignore[attr-defined]
 
 
 def maybe_compile_magi2_transformer(
@@ -1054,6 +1061,7 @@ __all__ = [
     "MOE_BOUNDARY_OP",
     "MOE_RESIDENT_BOUNDARY_OP",
     "Magi2CompilerSettings",
+    "ensure_magi2_compiler_available",
     "install_magi2_preload_cpu_guard",
     "is_magi2_cpu_offload_enabled",
     "is_magi2_whole_block_enabled",
