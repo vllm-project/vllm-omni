@@ -529,18 +529,32 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
     def _claim_condition_kv(self, session_id: str, condition_rows: int) -> bool:
         if not self._r1_condition_kv_enabled:
             return False
-        if self._r1_condition_kv is None:
-            self._r1_condition_kv = R1ConditionKVCache(**self._condition_kv_shape(), device=self.device)
-        claimed = self._r1_condition_kv.claim(session_id, condition_rows)
-        if not claimed:
-            logger.warning(
-                "TaoMate-R1 session %s has %d condition rows, more than the %d the condition K/V cache holds "
-                "(taomate_r1_condition_tokens); it recomputes them in every forward",
-                session_id,
-                condition_rows,
-                self._r1_condition_tokens,
-            )
-        return claimed
+        pool = self._bound_segmented_cache(session_id).cache
+        error: Exception | None = None
+        claimed = False
+        try:
+            if self._r1_condition_kv is None:
+                self._r1_condition_kv = R1ConditionKVCache(**self._condition_kv_shape(), device=self.device)
+            claimed = self._r1_condition_kv.claim(session_id, condition_rows)
+        except Exception as exc:
+            error = exc
+        if pool.agree_segmented_allocation(claimed):
+            return True
+        capacity_miss = pool.agree_segmented_allocation(error is None)
+        if claimed:
+            assert self._r1_condition_kv is not None
+            self._r1_condition_kv.release(session_id)
+        if not capacity_miss:
+            self._r1_condition_kv = None
+            raise RuntimeError("TaoMate-R1 condition K/V allocation failed on a worker") from error
+        logger.warning(
+            "TaoMate-R1 session %s exceeds condition K/V capacity on a worker (%d rows, "
+            "taomate_r1_condition_tokens=%d); recomputing on all ranks",
+            session_id,
+            condition_rows,
+            self._r1_condition_tokens,
+        )
+        return False
 
     def _release_session(self, session_id: str) -> None:  # type: ignore[override]
         session = self._r1_sessions.pop(session_id, None)
@@ -709,6 +723,7 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
             self._release_session(session_id)
             bound.reset()
         self._reserve_condition_staging(self._bound_segmented_cache(session_id), text_len + reference_rows)
+        condition_cached = self._claim_condition_kv(session_id, text_len + reference_rows)
         session = _R1Session(
             session_id=session_id,
             canvas=canvas,
@@ -729,7 +744,7 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
             audio_decoder=StreamingAudioDecoder(self.audio_vae, device=self.device),
         )
         self._r1_sessions[session_id] = session
-        session.condition_cached = self._claim_condition_kv(session_id, text_len + reference_rows)
+        session.condition_cached = condition_cached
         state.prompt_embeds = hidden
         state.chunk_num_steps = STUDENT_STEPS
         state.total_chunks = plan.total_chunks

@@ -631,6 +631,43 @@ def _segmented_state(*, capacity: int, heads=1, head_dim=2):
     return ARDiffusionKVState(pool, "test", {"main": pool.begin_request("test")}, num_layers=1)
 
 
+@pytest.mark.parametrize("local_failure", [True, False])
+def test_condition_kv_allocation_failure_aborts_all_ranks_and_retries(monkeypatch, local_failure):
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.models.taomate_r1.condition_kv import R1ConditionKVCache
+
+    state = _segmented_state(capacity=64)
+    pool = state.segmented("main").cache
+    vote = Mock(return_value=False)
+    monkeypatch.setattr(pool, "_agree_staging_allocation", vote)
+    shape = dict(phases=1, num_layers=1, capacity_rows=8, heads=1, head_dim=2, dtype=torch.float32)
+    cache = R1ConditionKVCache(**shape, device="cpu")
+    pipeline = _r1_pipeline(
+        _ar_diffusion_kv_state=state,
+        _r1_condition_kv_enabled=True,
+        _r1_condition_kv=cache,
+        _r1_condition_tokens=8,
+        device=torch.device("cpu"),
+    )
+    monkeypatch.setattr(pipeline, "_condition_kv_shape", lambda: shape)
+    if local_failure:
+        monkeypatch.setattr(cache, "_allocate", Mock(side_effect=RuntimeError("host registration failed")))
+    with pytest.raises(RuntimeError, match="condition K/V allocation failed") as exc:
+        pipeline._claim_condition_kv("test", 4)
+    assert vote.call_args_list[0].args == (not local_failure,)
+    assert (exc.value.__cause__ is not None) == local_failure
+    assert not cache.owns("test")
+    assert pipeline._r1_condition_kv is not cache
+
+    vote.side_effect = bool
+    assert pipeline._claim_condition_kv("test", 4)
+    assert pipeline._r1_condition_kv.owns("test")
+    pipeline._r1_condition_kv.release("test")
+    assert not pipeline._claim_condition_kv("test", 9)
+    assert not pipeline._r1_condition_kv.owns("test")
+
+
 def test_default_condition_staging_covers_two_release_references() -> None:
     from vllm_omni.diffusion.models.taomate_r1.conditioning import default_condition_tokens
 
