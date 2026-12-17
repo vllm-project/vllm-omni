@@ -177,6 +177,7 @@ class Cosmos3NanoSimAutoTransformer(Cosmos3VFMTransformer):
 
     _hsdp_forward_methods = ("encode_und_kv",)
     _inductor_cudagraphs = False
+    _supports_packed_ffn = False
     #: Strict Ulysses group of the worker (``None`` without context parallelism); the
     #: inherited ``_sp_plan`` hooks target ``gen_sp_prepare``, which this forward never calls.
     ulysses: UlyssesGroup | None = None

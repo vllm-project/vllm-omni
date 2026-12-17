@@ -29,7 +29,7 @@ AMD_WEEKLY_PIPELINE = Path(".buildkite/amd/test-amd-weekly.yml")
 AMD_READY_PIPELINE = Path(".buildkite/amd/test-amd-ready.yml")
 AMD_BOOTSTRAP = Path(".buildkite/amd/scripts/bootstrap-amd-omni.sh")
 AMD_COLLECTION_GUARD = Path(".buildkite/amd/scripts/assert-pytest-collection.sh")
-R2_01_EXPECTED_COUNT = 1549
+R2_01_EXPECTED_COUNT = 1558
 AMD_SOURCE_DEPENDENCIES = Path(".buildkite/common/ci_source_file_dependencies.yml")
 AMD_SUITE_COMBINER = Path(__file__).resolve().parents[2] / ".buildkite/amd/scripts/combine_test_suites.py"
 AMD_RUNNER = Path(".buildkite/amd/scripts/run-amd-test.sh")
@@ -58,9 +58,7 @@ DIFFUSION_SLOW_CPU_NODES = [
     "::test_omni_wan_vae_decode_override_is_bitwise_exact[dtype1]",
     "tests/diffusion/distributed/test_wan_decoder_fast_path.py::test_sharded_fast_path_on_every_rank[True-exact]",
     "tests/diffusion/models/lingbot_world/test_pipeline_lingbot_world.py"
-    "::test_condition_continues_real_causal_vae_beyond_initial_horizon[realtime]",
-    "tests/diffusion/models/lingbot_world/test_pipeline_lingbot_world.py"
-    "::test_condition_continues_real_causal_vae_beyond_initial_horizon[stepwise]",
+    "::test_condition_continues_real_causal_vae_beyond_initial_horizon",
     "tests/diffusion/models/lingbot_world/test_pipeline_lingbot_world.py"
     "::test_condition_encoder_stops_at_its_fixed_point_and_restarts_with_the_session",
 ]
@@ -858,7 +856,7 @@ _ROCM_MIGRATED_AMD_GPU_JOBS = (
         "Diffusion · Model Test",
         AMD_READY_PIPELINE,
         "Blocking",
-        215,
+        252,
         "core_model and rocm and MI325 and not nvidia_only and not "
         "(cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)",
     ),
@@ -903,7 +901,7 @@ _ROCM_MIGRATED_AMD_GPU_JOBS = (
         "Omni Model Test Qwen3-Omni",
         AMD_MERGE_PIPELINE,
         "Blocking",
-        11,
+        10,
         "advanced_model and rocm and MI325 and not nvidia_only",
     ),
     (
@@ -1194,8 +1192,15 @@ def test_wan_sdpa_alignment_cpu_case_stays_shared_and_cuda_kernel_stays_nvidia()
     )
     assert "pytest.mark.cpu" in cpu_case
     assert "rocm" not in cpu_case
+    # Only the channels-last alignment case runs on MI325; ROCm memory-efficient
+    # SDPA has no kernel for the real Wan head, so that case is nvidia_only.
     assert 'res={"cuda": "L4"}' in cuda_case
-    assert "rocm" not in cuda_case
+    assert cuda_case.count('"rocm": "MI325"') == 1
+    rocm_mark = cuda_case.index('"rocm": "MI325"')
+    assert cuda_case.index("def test_alignment_keeps_channels_last_spatial_local_queries") > rocm_mark
+    real_kernel = cuda_case.index("def test_real_wan_attention_memory_efficient_sdpa")
+    assert real_kernel < rocm_mark
+    assert cuda_case.rindex("@pytest.mark.nvidia_only", 0, real_kernel) > cuda_case.rindex("\n\n\n", 0, real_kernel)
 
 
 @pytest.mark.parametrize("label", ["Diffusion · Batch Test", "Diffusion · Offloader Test", "Diffusion · Cache Test"])
@@ -1526,11 +1531,12 @@ def test_cosyvoice_full_default_backend_suite_runs_nightly() -> None:
             "Blocking",
             [
                 "tests/e2e/offline_inference/test_qwen3_omni_colocate_async.py",
-                "13",
+                "14",
                 "omni",
                 "rocm-omni-full-model-additions",
                 "tests/e2e/online_serving/test_minicpmo_4_5_expansion.py",
                 "tests/e2e/online_serving/test_joyai_vl_interaction.py",
+                "tests/e2e/offline_inference/test_qwen3_omni.py",
             ],
         ),
         (
@@ -1709,6 +1715,18 @@ def test_diffusion_perf_nightly_jobs_mirror_cuda_perf(
         f"--test-config-file tests/dfx/perf/tests/{config}.json{baseline_flag} "
         f"-m 'full_model and diffusion and rocm and MI325 and cards_{cards}'"
     ) in command
+
+
+def test_lingbot_world_accuracy_runs_the_cuda_tests_with_the_rocm_profile() -> None:
+    step = _find_step("LingBot World Accuracy · 2-GPU", AMD_NIGHTLY_PIPELINE)
+    assert (step["agent_pool"], step["grade"]) == ("mi300_2", "Blocking")
+    command = step["commands"][-1]
+    for test in ("test_precision", "test_wbench", "test_vbench"):
+        assert f"tests/e2e/accuracy/lingbot_world/{test}.py" in command
+    assert "--lingbot-profile=tests/e2e/accuracy/lingbot_world/configs/rocm.json" in command
+    assert "--lingbot-output=tests/e2e/accuracy/results/lingbot_world/rocm" in command
+    assert "tests/e2e/accuracy/results/lingbot_world/rocm/**/*" in step["artifact_paths"]
+    assert "requirements/video-quality-rocm.txt" in AMD_SOURCE_DEPENDENCIES.read_text(encoding="utf-8")
 
 
 def test_lingbot_video_perf_job_is_removed() -> None:
@@ -1909,11 +1927,11 @@ def test_weekly_reliability_is_distinct_from_nightly() -> None:
         "Reliability Test · Invalid parameters · MI300 · Single-GPU": {
             "artifact_path": "artifacts/rocm-invalid-parameters-single/**/*",
             "artifact_env": "ROCM_INVALID_PARAMETERS_SINGLE_ARTIFACT_DIR",
-            "expected_nodes": 37,
+            "expected_nodes": 38,
             "expected_skipped": 5,
             "timeout": "75m",
-            "collection_message": "Expected exactly 37 single-GPU invalid-parameter nodes",
-            "junit_message": "Expected exactly 37 single-GPU invalid-parameter tests with 5 known skips",
+            "collection_message": "Expected exactly 38 single-GPU invalid-parameter nodes",
+            "junit_message": "Expected exactly 38 single-GPU invalid-parameter tests with 5 known skips",
         },
         "Reliability Test · Invalid parameters · MI300 · 2-GPU": {
             "artifact_path": "artifacts/rocm-invalid-parameters-reliability/**/*",
@@ -2079,9 +2097,9 @@ def test_weekly_invalid_parameter_single_gpu_jobs_use_sdpa() -> None:
             "Reliability Test · Invalid parameters · MI300 · Single-GPU",
             "ROCM_INVALID_PARAMETERS_SINGLE_ARTIFACT_DIR",
             "invalid-parameters-single-reliability-guard",
-            37,
+            38,
             5,
-            "Expected exactly 37 single-GPU invalid-parameter tests with 5 known skips",
+            "Expected exactly 38 single-GPU invalid-parameter tests with 5 known skips",
         ),
         (
             "Reliability Test · Invalid parameters · MI300 · 2-GPU",
@@ -4684,7 +4702,12 @@ def test_qwen3_tts_nightly_splits_c1_latency_from_throughput_and_stress() -> Non
         assert step["depends_on"] == "amd-build"
         assert step["mirror_hardwares"] == ["amdproduction"]
         assert step["timeout_in_minutes"] == 180
-        assert step["source_file_dependencies"] == ["tts_qwen3_tts_perf", "rocm_tts_perf_runner"]
+        assert step["source_file_dependencies"] == [
+            "tts_qwen3_tts_perf",
+            "rocm_tts_perf_runner",
+            "ci_rocm",
+            "omni_gpu_workers",
+        ]
         assert step["env"] == {
             "MIOPEN_FIND_MODE": "FAST",
             "VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1",
@@ -4758,7 +4781,7 @@ def test_minicpmo_accuracy_nightly_jobs_block_on_one_gpu() -> None:
         assert step["agent_pool"] == "mi300_1"
         assert step["mirror_hardwares"] == ["amdproduction"]
         assert step["timeout_in_minutes"] == 180
-        assert step["source_file_dependencies"] == "omni_minicpmo_4_5_accuracy"
+        assert step["source_file_dependencies"] == ["omni_minicpmo_4_5_accuracy", "ci_rocm", "omni_gpu_workers"]
         assert step["artifact_paths"] == [f"artifacts/{artifact}/**/*"]
         assert step["env"]["ROCM_E2E_TIMEOUT_MINUTES"] == "165"
         commands = "\n".join(step["commands"])
@@ -4863,7 +4886,7 @@ def test_qwen_image_21_accuracy_nightly_splits_the_qualified_case(case: str, gra
     assert step["agent_pool"] == "mi300_1"
     assert step["mirror_hardwares"] == ["amdproduction"]
     assert step["timeout_in_minutes"] == 180
-    assert step["source_file_dependencies"] == "diffusion_qwen_image_21_accuracy"
+    assert step["source_file_dependencies"] == ["diffusion_qwen_image_21_accuracy", "ci_rocm"]
     commands = "\n".join(step["commands"])
     assert "full_model and diffusion and rocm and MI325 and cards_1" in commands
     assert step["env"]["QWEN_IMAGE_21_CALIBRATE"] == "0"
@@ -4929,7 +4952,7 @@ def test_qwen_image_backend_similarity_is_one_blocking_nightly_job() -> None:
     assert step["agent_pool"] == "mi300_1"
     assert step["mirror_hardwares"] == ["amdproduction"]
     assert step["timeout_in_minutes"] == 180
-    assert step["source_file_dependencies"] == "diffusion_qwen_image_accuracy"
+    assert step["source_file_dependencies"] == ["diffusion_qwen_image_accuracy", "ci_rocm"]
     assert step["env"]["DIFFUSION_ATTENTION_BACKEND"] == "TORCH_SDPA"
     assert step["artifact_paths"] == ["artifacts/rocm-qwen-image-backend-similarity/**/*"]
     commands = "\n".join(step["commands"])
@@ -5274,6 +5297,15 @@ _LINGBOT_EXPANSION_NIGHTLY_JOBS = (
         ("tests/e2e/online_serving/test_lingbot_video.py::test_batch_cfg_extra_params",),
     ),
     (
+        "LingBot-Video Dense Image and Video Modes",
+        2,
+        "rocm-lingbot-dense-modes",
+        (
+            "tests/e2e/online_serving/test_lingbot_video.py::test_text_to_image_001",
+            "tests/e2e/online_serving/test_lingbot_video.py::test_video_generation_modes_001",
+        ),
+    ),
+    (
         "LingBot-Video MoE Image and Video Modes",
         2,
         "rocm-lingbot-moe-modes",
@@ -5590,7 +5622,7 @@ def test_qwen3_omni_shm_leak_is_a_separate_blocking_merge_job() -> None:
 
     assert blocking_step["agent_pool"] == "mi300_2"
     assert blocking_step["grade"] == "Blocking"
-    assert "assert-pytest-collection.sh 11" in blocking_commands
+    assert "assert-pytest-collection.sh 10" in blocking_commands
     assert shm_path not in blocking_commands
     assert "test_qwen3_omni_colocate_async.py" not in blocking_commands
 
@@ -6064,6 +6096,8 @@ def test_customvoice_merge_restores_async_chunk_to_the_blocking_shard() -> None:
 _WORKER_ONE_CARD_MARKER = "core_model and rocm and MI325 and cards_1"
 _WORKER_ONE_CARD_FILES = (
     "tests/worker/test_batched_omni_output.py",
+    "tests/worker/test_process_gpu_memory_cuda.py",
+    "tests/worker/test_talker_cuda_graph.py",
     "tests/worker_v2/test_eager_frame_kernels.py",
 )
 _WORKER_ONE_CARD_EXCLUDED = (
@@ -6072,6 +6106,10 @@ _WORKER_ONE_CARD_EXCLUDED = (
 )
 _WORKER_ONE_CARD_NODES = (
     "tests/worker/test_batched_omni_output.py::test_mixed_stop_flags_do_not_synchronize_cuda",
+    "tests/worker/test_process_gpu_memory_cuda.py::test_returns_memory_for_current_process",
+    "tests/worker/test_talker_cuda_graph.py::test_real_cuda_fused_first_capture_and_replay_match_eager_frames[False]",
+    "tests/worker/test_talker_cuda_graph.py::test_real_cuda_fused_first_capture_and_replay_match_eager_frames[True]",
+    "tests/worker/test_talker_cuda_graph.py::test_narrow_metadata_group_refresh_and_cache_reuse_cuda",
     "tests/worker_v2/test_eager_frame_kernels.py::test_settled_frames_match_torch[step_dtype0]",
     "tests/worker_v2/test_eager_frame_kernels.py::test_settled_frames_match_torch[step_dtype1]",
     "tests/worker_v2/test_eager_frame_kernels.py::test_codec_graph_inputs_match_the_copies[3-8-1]",
@@ -6110,7 +6148,7 @@ def test_worker_one_card_ready_stays_outside_r2_01() -> None:
     ]
     assert command.count('--run-level "core_model"') == 2
     assert quoted == _WORKER_ONE_CARD_NODES
-    assert len(_WORKER_ONE_CARD_NODES) == 12
+    assert len(_WORKER_ONE_CARD_NODES) == 16
     for path in _WORKER_ONE_CARD_FILES:
         assert sum(node.startswith(path + "::") for node in quoted) >= 1
         assert command.count(f"\n  {path} \\\n") == 2
@@ -6119,7 +6157,7 @@ def test_worker_one_card_ready_stays_outside_r2_01() -> None:
         assert "MI325" not in Path(path).read_text(encoding="utf-8")
     assert "diff -u /tmp/worker-ready-expected.txt" in command
     assert "--junitxml=" in command
-    assert "Expected exactly 12 executed one-card worker GPU tests" in command
+    assert "Expected exactly 16 executed one-card worker GPU tests" in command
     assert "pytest.log" not in command
     assert "pytest-summary.txt" not in command
     assert "PIPESTATUS" not in command
@@ -6131,7 +6169,9 @@ def test_worker_one_card_ready_stays_outside_r2_01() -> None:
     # The Intel single-card lane selects some cases of this file too, so their
     # res dicts name a third platform. The AMD node list is unchanged: the marker
     # expression for this step is still core_model and rocm and MI325 and cards_1.
-    eager = Path(_WORKER_ONE_CARD_FILES[1]).read_text(encoding="utf-8")
+    talker = Path("tests/worker/test_talker_cuda_graph.py").read_text(encoding="utf-8")
+    assert talker.count('res={"cuda": "L4", "rocm": "MI325"}, num_cards=1') == 2
+    eager = Path("tests/worker_v2/test_eager_frame_kernels.py").read_text(encoding="utf-8")
     assert eager.count('res={"cuda": "L4", "rocm": "MI325", "xpu": "B60"}, num_cards=1') == 3
     assert eager.count('res={"cuda": "L4", "rocm": "MI325"}, num_cards=1') == 4
 
@@ -6759,7 +6799,7 @@ def test_device_reduction_ready_renders_blocking() -> None:
     [
         (
             "ROCm · One-Card Worker GPU Test",
-            "Expected exactly 12 executed one-card worker GPU tests",
+            "Expected exactly 16 executed one-card worker GPU tests",
         ),
         (
             "ROCm · One-Card Worker Copy Test",
@@ -6806,7 +6846,7 @@ def test_weekly_final_diffusion_parity_qualifiers_are_blocking() -> None:
         "Bagel online · 2-GPU",
         "Bagel multi-replica · 4-GPU",
     }
-    assert len(steps) == 76
+    assert len(steps) == 77
     assert len(promoted_labels) == 13
     assert {step["label"] for step in steps if step["label"] in promoted_labels} == promoted_labels
     assert all(step["grade"] == "Blocking" for step in steps)
@@ -7022,9 +7062,9 @@ class _JunitGuardJob:
             command_fragment="pytest -s -v",
         ),
         _JunitGuardJob(
-            expected_tests=12,
+            expected_tests=16,
             step_label="ROCm · One-Card Worker GPU Test",
-            expected_message="Expected exactly 12 executed one-card worker GPU tests",
+            expected_message="Expected exactly 16 executed one-card worker GPU tests",
             artifact_env="WORKER_READY_ARTIFACT_DIR",
             job_id_prefix="worker-ready-guard",
             pipeline_path=AMD_READY_PIPELINE,
