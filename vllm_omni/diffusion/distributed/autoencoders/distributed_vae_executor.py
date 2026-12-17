@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -12,6 +13,9 @@ from vllm.logger import init_logger
 
 from vllm_omni.diffusion.distributed.parallel_state import get_world_group
 from vllm_omni.diffusion.distributed.utils import sync_stage_errors
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.vae_tile_runner import VaeTileRunner
 
 logger = init_logger(__name__)
 
@@ -39,7 +43,33 @@ class DistributedOperator:
     split: Callable[[torch.Tensor], tuple[list[TileTask], GridSpec]]
     exec: Callable[[TileTask], torch.Tensor]
     merge: Callable[[dict[tuple[int, ...], torch.Tensor], GridSpec], torch.Tensor]
-    execute_local: Callable[[list[TileTask]], list[tuple[int, torch.Tensor]]] | None = None
+    exec_many: Callable[[torch.Tensor], torch.Tensor] | None = None
+    planner: VaeTileRunner | None = None
+
+
+def dispatch_tiles(
+    tasks: list[TileTask],
+    exec_one: Callable[[TileTask], torch.Tensor],
+    exec_many: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    planner: VaeTileRunner | None = None,
+) -> list[tuple[int, torch.Tensor]]:
+    if planner is None and exec_many is None:
+        return [(task.tile_id, exec_one(task)) for task in tasks]
+    if planner is None or exec_many is None:
+        raise ValueError("Tile batching requires both planner and exec_many")
+
+    outputs = {}
+    with planner.plan_batches(tasks) as batches:
+        for group in batches:
+            packed = planner.pack(group)
+            with torch.inference_mode():
+                raw = exec_one(replace(group[0], tensor=packed.tensor)) if len(group) == 1 else exec_many(packed.tensor)
+            with torch.inference_mode(False):
+                parts = planner.unpack(raw, packed)
+            for task, value in zip(group, parts, strict=True):
+                outputs[task.tile_id] = value
+            del raw, packed
+    return [(task.tile_id, outputs[task.tile_id]) for task in tasks]
 
 
 class DistributedVaeExecutor:
@@ -166,11 +196,8 @@ class DistributedVaeExecutor:
             tiletask_list, grid_spec = operator.split(z)
             tid_coord_map = {task.tile_id: task.grid_coord for task in tiletask_list}
             local_tasks = self.local_tasks(tiletask_list)
-            execute_local = getattr(operator, "execute_local", None)
-            local_results = (
-                execute_local(local_tasks)
-                if execute_local is not None
-                else [(t.tile_id, operator.exec(t)) for t in local_tasks]
+            local_results = dispatch_tiles(
+                local_tasks, operator.exec, getattr(operator, "exec_many", None), getattr(operator, "planner", None)
             )
 
         # 3. compute shape per rank

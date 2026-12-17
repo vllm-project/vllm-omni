@@ -356,22 +356,44 @@ def test_execute_releases_copied_buffers(monkeypatch, boundary: str, return_view
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
-def test_execute_dispatches_local_tiles_through_execute_local(monkeypatch):
+def test_execute_dispatches_packed_batches_and_single_tail(monkeypatch):
+    from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
+
     executor = DistributedVaeExecutor()
     executor.world_size = 1
     monkeypatch.setattr(executor, "gather_tensors", lambda tensor: [tensor.clone()])
-    batches: list[list[int]] = []
+    calls = []
 
     class BatchOperator(E2EOperator):
+        planner = VaeTileRunner(
+            runner_id="dispatch",
+            device=torch.device("cpu"),
+            execute_fn=lambda x: x,
+            contract=VaeTileContract("decode", True, False, "none", True, 0),
+            limits=VaeTileLimits(batch_size=5),
+        )
+
+        def split(self, z):
+            tasks, grid = super().split(z[0, 0, 0])
+            grid.split_dims = (3, 4)
+            for task in tasks:
+                task.tensor = task.tensor.reshape(1, 1, 1, 2, 2)
+            return tasks, grid
+
         def exec(self, task):
-            pytest.fail("single-tile path invoked despite execute_local")
+            calls.append(("single", task.tile_id))
+            return task.tensor + 1
 
-        def execute_local(self, tasks):
-            batches.append([task.tile_id for task in tasks])
-            return [(task.tile_id, torch.full_like(task.tensor, task.tile_id)) for task in tasks]
+        def exec_many(self, packed):
+            calls.append(("many", tuple(packed.shape)))
+            return packed + 1
 
-    result = executor.execute(torch.zeros(4, 6), BatchOperator(), broadcast_result=False)
+        def merge(self, outputs, grid):
+            return (
+                super().merge({key: value.reshape(2, 2) for key, value in outputs.items()}, grid).reshape(1, 1, 1, 4, 6)
+            )
 
-    assert batches == [list(range(6))]
-    expected = torch.arange(6, dtype=torch.float32).reshape(2, 3).repeat_interleave(2, 0).repeat_interleave(2, 1)
-    torch.testing.assert_close(result, expected)
+    inputs = torch.arange(24, dtype=torch.float32).reshape(1, 1, 1, 4, 6)
+    result = executor.execute(inputs, BatchOperator(), broadcast_result=False)
+    assert calls == [("many", (5, 1, 1, 2, 2)), ("single", 5)]
+    torch.testing.assert_close(result, inputs + 1)

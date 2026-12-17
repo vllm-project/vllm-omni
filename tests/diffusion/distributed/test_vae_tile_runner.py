@@ -70,13 +70,13 @@ def test_pack_only_on_dispatch(monkeypatch):
         return x
 
     runner = _runner(batch_size=2, execute_fn=decode)
-    pack = runner._pack
+    pack = runner.pack
 
     def track(tasks):
         events.append(("pack", len(tasks)))
         return pack(tasks)
 
-    monkeypatch.setattr(runner, "_pack", track)
+    monkeypatch.setattr(runner, "pack", track)
     runner.run(_tiles(5))
     assert events == [(step, size) for size in (2, 2, 1) for step in ("pack", "decode")]
 
@@ -152,6 +152,7 @@ def test_duplicate_ids_reentry_invalidation_and_close():
 def test_exec_many_hook_matches_per_tile_loop():
     from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import (
         DistributedOperator,
+        dispatch_tiles,
     )
 
     runner = _runner(batch_size=3)
@@ -160,9 +161,10 @@ def test_exec_many_hook_matches_per_tile_loop():
         split=lambda z: ([], None),
         exec=lambda task: task.tensor * 2 + 1,
         merge=lambda *_: None,
-        execute_local=runner.run,
+        exec_many=runner.exec_many,
+        planner=runner,
     )
-    via_hook = operator.execute_local(tasks)
+    via_hook = dispatch_tiles(tasks, operator.exec, operator.exec_many, operator.planner)
     via_loop = [(task.tile_id, operator.exec(task)) for task in tasks]
     assert [tile_id for tile_id, _ in via_hook] == [tile_id for tile_id, _ in via_loop]
     for (_, left), (_, right) in zip(via_hook, via_loop):
@@ -174,14 +176,14 @@ def test_exec_many_hook_matches_per_tile_loop():
 def test_run_completes_owned_copies_before_return(monkeypatch):
     runner = _runner(batch_size=2)
     events = []
-    unpack = runner._unpack
+    unpack = runner.unpack
 
     def unpack_and_record(raw, packed):
         values = unpack(raw, packed)
         events.append("copy")
         return values
 
-    monkeypatch.setattr(runner, "_unpack", unpack_and_record)
+    monkeypatch.setattr(runner, "unpack", unpack_and_record)
     monkeypatch.setattr(runner.backend, "synchronize", lambda: events.append("sync"))
     with torch.inference_mode():
         outputs = runner.run(_tiles(3))
