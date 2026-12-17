@@ -2621,12 +2621,12 @@ steps:
           - bash .buildkite/amd/scripts/record-rocm-diagnostics.sh "$$ROCM_MINICPMO_DUPLEX_ARTIFACT_DIR" before || true
           - |
             nodes=(
-              "tests/e2e/online_serving/test_minicpmo_4_5_duplex_expansion.py::test_duplex_admission_and_expiry_reaper"
-              "tests/e2e/online_serving/test_minicpmo_4_5_duplex_expansion.py::test_duplex_soft_interrupt"
-              "tests/e2e/online_serving/test_minicpmo_4_5_duplex_expansion.py::test_duplex_server_vad_hard_interrupt"
-              "tests/e2e/online_serving/test_minicpmo_4_5_window.py::test_window_continuous_input[basic-False-three-stage-single-gpu]"
-              "tests/e2e/online_serving/test_minicpmo_4_5_window.py::test_window_continuous_input[context-False-three-stage-single-gpu]"
-              "tests/e2e/online_serving/test_minicpmo_4_5_window.py::test_window_continuous_input[context-True-three-stage-single-gpu]"
+              "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_duplex_admission_and_expiry_reaper"
+              "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_duplex_soft_interrupt"
+              "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_duplex_server_vad_hard_interrupt"
+              "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_window_continuous_input[basic-False-three-stage-single-gpu]"
+              "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_window_continuous_input[context-False-three-stage-single-gpu]"
+              "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_window_continuous_input[context-True-three-stage-single-gpu]"
             )
             pytest --collect-only -q "$${nodes[@]}" \
               --shard-id=0 --num-shards=1 \
@@ -2651,12 +2651,12 @@ steps:
               trap - ERR
               set +e
               nodes=(
-                "tests/e2e/online_serving/test_minicpmo_4_5_duplex_expansion.py::test_duplex_admission_and_expiry_reaper"
-                "tests/e2e/online_serving/test_minicpmo_4_5_duplex_expansion.py::test_duplex_soft_interrupt"
-                "tests/e2e/online_serving/test_minicpmo_4_5_duplex_expansion.py::test_duplex_server_vad_hard_interrupt"
-                "tests/e2e/online_serving/test_minicpmo_4_5_window.py::test_window_continuous_input[basic-False-three-stage-single-gpu]"
-                "tests/e2e/online_serving/test_minicpmo_4_5_window.py::test_window_continuous_input[context-False-three-stage-single-gpu]"
-                "tests/e2e/online_serving/test_minicpmo_4_5_window.py::test_window_continuous_input[context-True-three-stage-single-gpu]"
+                "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_duplex_admission_and_expiry_reaper"
+                "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_duplex_soft_interrupt"
+                "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_duplex_server_vad_hard_interrupt"
+                "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_window_continuous_input[basic-False-three-stage-single-gpu]"
+                "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_window_continuous_input[context-False-three-stage-single-gpu]"
+                "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_window_continuous_input[context-True-three-stage-single-gpu]"
               )
               timeout --signal=TERM --kill-after=2m 165m \
                 pytest -s -v "$${nodes[@]}" \

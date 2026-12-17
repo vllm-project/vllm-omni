@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""CI coverage for the MiniCPM-o 4.5 native-duplex Realtime API."""
+"""MiniCPM-o 4.5 duplex tests sharing the three-stage, single-GPU startup.
+
+All cases use SERVER_PARAMS: minicpmo_4_5.yaml and --trust-remote-code.
+Request-level window, reference-audio and VAD options reuse that same server.
+The standard module-scoped omni_server fixture owns its lifetime."""
 
 from __future__ import annotations
 
@@ -10,6 +14,7 @@ import base64
 import json
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TypedDict
 
 import pytest
@@ -18,26 +23,41 @@ import websockets
 
 from tests.e2e.online_serving.helpers.minicpmo_4_5_duplex import (
     SERVER_PARAMS,
+    SOFT_INTERRUPT_SHA256,
     demo_args,
+    deploy_max_sessions,
     duplex_camera_frames,
     multi_session_args,
     realtime_url,
     resolve_ref_audio,
     validated_input_wav,
+    validated_soft_interrupt_wav,
     validated_wav,
 )
 from tests.e2e.online_serving.helpers.minicpmo_realtime_duplex_scenarios import (
     _read_wav_pcm16,
     _ref_audio_data_url,
+    _run_seeded_text_to_audio,
     _send_pcm16,
     run_demo,
 )
+from tests.e2e.online_serving.helpers.minicpmo_window_e2e import run_window_turn
 from tests.e2e.online_serving.run_minicpmo_realtime_duplex_multi_session import (
+    run_lifecycle_probes,
     run_multi_session,
+)
+from tests.e2e.online_serving.run_minicpmo_realtime_duplex_server_vad import run_server_vad_interrupt
+from tests.e2e.online_serving.run_minicpmo_realtime_duplex_soft_interrupt import (
+    run_soft_interrupt,
 )
 from tests.helpers.mark import hardware_test
 from vllm_omni.clients.duplex import build_realtime_url, metric_mean
 from vllm_omni.clients.video_stacking import concat_frames_b64
+from vllm_omni.engine.duplex.vad import (
+    SILERO_VAD_FILENAME,
+    SILERO_VAD_REPO_ID,
+    SILERO_VAD_REVISION,
+)
 
 pytestmark = pytest.mark.omni
 
@@ -240,13 +260,13 @@ async def _run_streaming_text_input(
 
 @pytest.mark.advanced_model
 @hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
-@pytest.mark.parametrize("minicpmo_4_5_omni_server", SERVER_PARAMS, indirect=True)
+@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
 @pytest.mark.parametrize("with_audio", [False, True], ids=["text", "text-and-speech"])
-def test_duplex_streaming_text_input(minicpmo_4_5_omni_server, tmp_path: Path, with_audio: bool) -> None:
+def test_duplex_streaming_text_input(omni_server, tmp_path: Path, with_audio: bool) -> None:
     asyncio.run(
         _run_streaming_text_input(
-            url=realtime_url(minicpmo_4_5_omni_server),
-            model=minicpmo_4_5_omni_server.model,
+            url=realtime_url(omni_server),
+            model=omni_server.model,
             output_dir=tmp_path,
             with_audio=with_audio,
         )
@@ -313,13 +333,6 @@ async def _run_text_only_response_create(
         return await asyncio.wait_for(receive_outcome(), timeout=timeout_s)
 
 
-class _SeededAudioResult(TypedDict):
-    audio_bytes: int
-    transcript: str
-    output_text: str
-    event_types: list[str]
-
-
 class _SeededTurnResult(TypedDict):
     audio_bytes: int
     transcript: str
@@ -327,119 +340,15 @@ class _SeededTurnResult(TypedDict):
     event_types: list[str]
 
 
-async def _run_seeded_text_to_audio(
-    *,
-    url: str,
-    model: str,
-    ref_audio: Path | None,
-    text: str,
-    modalities: tuple[str, ...] = ("audio", "text"),
-    silence_seconds: float = 12.0,
-    timeout_s: float = 180.0,
-) -> _SeededAudioResult:
-    """Speak a seeded text: the duplex route's text-to-speech shape.
-
-    A model-native session takes its text once, in the session context
-    (``duplex_initial_user_text``), and then generates per audio unit. Silence
-    carries no content of its own, so it only advances the clock and lets the
-    model answer the seeded turn.
-    """
-    websocket_url = build_realtime_url(url, model, autostart=False)
-    audio_bytes = 0
-    transcript: list[str] = []
-    output_text: list[str] = []
-    seen: list[str] = []
-    session_payload: dict[str, object] = {
-        "model": model,
-        "modalities": list(modalities),
-        "input_audio_format": "pcm16",
-        "output_audio_format": "pcm16",
-        "turn_detection": None,
-        "temperature": 0.0,
-        "extra_body": {
-            "auto_response": True,
-            "force_listen_count": 0,
-            "duplex_initial_user_text": text,
-        },
-    }
-    if ref_audio is not None:
-        session_payload["ref_audio"] = _ref_audio_data_url(str(ref_audio))
-    async with websockets.connect(websocket_url, max_size=64 * 1024 * 1024) as ws:
-        await ws.send(json.dumps({"type": "session.update", "session": session_payload}))
-
-        async def reader() -> None:
-            nonlocal audio_bytes
-            while True:
-                raw = await ws.recv()
-                if not isinstance(raw, str):
-                    continue
-                event = json.loads(raw)
-                if not isinstance(event, dict):
-                    continue
-                event_type = event.get("type")
-                if isinstance(event_type, str):
-                    seen.append(event_type)
-                delta = event.get("delta")
-                if event_type == "response.output_audio.delta" and isinstance(delta, str):
-                    audio_bytes += len(base64.b64decode(delta))
-                elif event_type == "response.output_audio_transcript.delta" and isinstance(delta, str):
-                    transcript.append(delta)
-                elif event_type == "response.output_text.delta" and isinstance(delta, str):
-                    output_text.append(delta)
-                elif event_type == "error":
-                    raise AssertionError(f"seeded text turn received an error: {event}")
-
-        reader_task = asyncio.create_task(reader())
-        silence = bytes(2 * 16_000 * 200 // 1000)
-        sent_ms = 0
-        try:
-            while sent_ms < silence_seconds * 1000 and "response.done" not in seen:
-                sent_ms += 200
-                await ws.send(
-                    json.dumps(
-                        {
-                            "type": "input_audio_buffer.append",
-                            "audio": base64.b64encode(silence).decode("ascii"),
-                            "input_audio_format": "pcm16",
-                            "sample_rate_hz": 16_000,
-                            "duration_ms": 200,
-                            "audio_end_ms": sent_ms,
-                        }
-                    )
-                )
-                await asyncio.sleep(0.2)
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + timeout_s
-            while loop.time() < deadline and "response.done" not in seen:
-                await asyncio.sleep(0.5)
-            if reader_task.done():
-                await reader_task
-            # Close explicitly. Dropping the socket parks the session in its
-            # disconnect grace, where it keeps holding an admission slot and
-            # starves the tests that follow.
-            await ws.send(json.dumps({"type": "session.close"}))
-            deadline = loop.time() + 30
-            while loop.time() < deadline and "session.closed" not in seen:
-                await asyncio.sleep(0.25)
-        finally:
-            reader_task.cancel()
-    return {
-        "audio_bytes": audio_bytes,
-        "transcript": "".join(transcript),
-        "output_text": "".join(output_text),
-        "event_types": seen,
-    }
-
-
 @pytest.mark.core_model
 @hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize("minicpmo_4_5_omni_server", SERVER_PARAMS, indirect=True)
-def test_duplex_websocket_protocol_smoke(minicpmo_4_5_omni_server) -> None:
+@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
+def test_duplex_websocket_protocol_smoke(omni_server) -> None:
     ref_audio = resolve_ref_audio()
     events = asyncio.run(
         _run_protocol_smoke(
-            url=realtime_url(minicpmo_4_5_omni_server),
-            model=minicpmo_4_5_omni_server.model,
+            url=realtime_url(omni_server),
+            model=omni_server.model,
             ref_audio=ref_audio,
         )
     )
@@ -451,10 +360,10 @@ def test_duplex_websocket_protocol_smoke(minicpmo_4_5_omni_server) -> None:
 
 @pytest.mark.advanced_model
 @hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
-@pytest.mark.parametrize("minicpmo_4_5_omni_server", SERVER_PARAMS, indirect=True)
-def test_duplex_single_session_response_required(minicpmo_4_5_omni_server, tmp_path: Path) -> None:
+@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
+def test_duplex_single_session_response_required(omni_server, tmp_path: Path) -> None:
     args = demo_args(
-        omni_server=minicpmo_4_5_omni_server,
+        omni_server=omni_server,
         input_wav=validated_input_wav(),
         ref_audio=resolve_ref_audio(),
         output_dir=tmp_path / "single_session",
@@ -476,8 +385,8 @@ def test_duplex_single_session_response_required(minicpmo_4_5_omni_server, tmp_p
 
 @pytest.mark.advanced_model
 @hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
-@pytest.mark.parametrize("minicpmo_4_5_omni_server", SERVER_PARAMS, indirect=True)
-def test_duplex_single_session_video_input(minicpmo_4_5_omni_server, tmp_path: Path) -> None:
+@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
+def test_duplex_single_session_video_input(omni_server, tmp_path: Path) -> None:
     """Audio plus a 1 fps camera track, the omni-duplex video contract.
 
     Frames ride the audio appends, so the response contract is unchanged: what
@@ -485,7 +394,7 @@ def test_duplex_single_session_video_input(minicpmo_4_5_omni_server, tmp_path: P
     of stalling or erroring out mid-segment.
     """
     args = demo_args(
-        omni_server=minicpmo_4_5_omni_server,
+        omni_server=omni_server,
         input_wav=validated_input_wav(),
         ref_audio=resolve_ref_audio(),
         output_dir=tmp_path / "video_input",
@@ -663,8 +572,8 @@ async def _run_video_only_then_audio(
 
 @pytest.mark.advanced_model
 @hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
-@pytest.mark.parametrize("minicpmo_4_5_omni_server", SERVER_PARAMS, indirect=True)
-def test_duplex_video_only_units_then_audio_input(minicpmo_4_5_omni_server, tmp_path: Path) -> None:
+@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
+def test_duplex_video_only_units_then_audio_input(omni_server, tmp_path: Path) -> None:
     """Frame-only VISION units, then the speech turn the audio duplex test uses.
 
     A muted camera and a clip with no soundtrack send frames without PCM. The
@@ -677,8 +586,8 @@ def test_duplex_video_only_units_then_audio_input(minicpmo_4_5_omni_server, tmp_
     speech = _read_wav_pcm16(validated_input_wav())
     result = asyncio.run(
         _run_video_only_then_audio(
-            url=realtime_url(minicpmo_4_5_omni_server),
-            model=minicpmo_4_5_omni_server.model,
+            url=realtime_url(omni_server),
+            model=omni_server.model,
             ref_audio=resolve_ref_audio(),
             frames=frames,
             speech_pcm16=speech,
@@ -692,7 +601,7 @@ def test_duplex_video_only_units_then_audio_input(minicpmo_4_5_omni_server, tmp_
 
 @pytest.mark.advanced_model
 @hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
-@pytest.mark.parametrize("minicpmo_4_5_omni_server", SERVER_PARAMS, indirect=True)
+@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
 @pytest.mark.parametrize(
     ("locale", "text"),
     [
@@ -700,7 +609,7 @@ def test_duplex_video_only_units_then_audio_input(minicpmo_4_5_omni_server, tmp_
         ("zh", "请朗读：今天天气很好，我们一起去公园散步。"),
     ],
 )
-def test_duplex_seeded_text_to_audio(minicpmo_4_5_omni_server, locale: str, text: str) -> None:
+def test_duplex_seeded_text_to_audio(omni_server, locale: str, text: str) -> None:
     """text -> audio over the duplex route, in both locales.
 
     This is the case the deleted turn-based ``text -> audio`` tests covered.
@@ -709,8 +618,8 @@ def test_duplex_seeded_text_to_audio(minicpmo_4_5_omni_server, locale: str, text
     """
     result = asyncio.run(
         _run_seeded_text_to_audio(
-            url=realtime_url(minicpmo_4_5_omni_server),
-            model=minicpmo_4_5_omni_server.model,
+            url=realtime_url(omni_server),
+            model=omni_server.model,
             ref_audio=resolve_ref_audio(),
             text=text,
         )
@@ -723,13 +632,13 @@ def test_duplex_seeded_text_to_audio(minicpmo_4_5_omni_server, locale: str, text
 
 @pytest.mark.advanced_model
 @hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
-@pytest.mark.parametrize("minicpmo_4_5_omni_server", SERVER_PARAMS, indirect=True)
-def test_duplex_seeded_text_to_audio_uses_model_default_reference_audio(minicpmo_4_5_omni_server) -> None:
+@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
+def test_duplex_seeded_text_to_audio_uses_model_default_reference_audio(omni_server) -> None:
     """Audio-output sessions can use the prompt bundled with the model."""
     result = asyncio.run(
         _run_seeded_text_to_audio(
-            url=realtime_url(minicpmo_4_5_omni_server),
-            model=minicpmo_4_5_omni_server.model,
+            url=realtime_url(omni_server),
+            model=omni_server.model,
             ref_audio=None,
             text="Please say: the quick brown fox jumps over the lazy dog.",
         )
@@ -742,8 +651,8 @@ def test_duplex_seeded_text_to_audio_uses_model_default_reference_audio(minicpmo
 
 @pytest.mark.advanced_model
 @hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
-@pytest.mark.parametrize("minicpmo_4_5_omni_server", SERVER_PARAMS, indirect=True)
-def test_duplex_seeded_text_to_text_needs_no_reference_voice(minicpmo_4_5_omni_server) -> None:
+@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
+def test_duplex_seeded_text_to_text_needs_no_reference_voice(omni_server) -> None:
     """Text-only sessions do not need to load or send a reference voice.
 
     The model is model-native and may still speak its answer, so this checks the
@@ -752,8 +661,8 @@ def test_duplex_seeded_text_to_text_needs_no_reference_voice(minicpmo_4_5_omni_s
     """
     result = asyncio.run(
         _run_seeded_text_to_audio(
-            url=realtime_url(minicpmo_4_5_omni_server),
-            model=minicpmo_4_5_omni_server.model,
+            url=realtime_url(omni_server),
+            model=omni_server.model,
             ref_audio=None,
             text="What is the capital of France? Answer in one short sentence.",
             modalities=("text",),
@@ -767,8 +676,8 @@ def test_duplex_seeded_text_to_text_needs_no_reference_voice(minicpmo_4_5_omni_s
 
 @pytest.mark.advanced_model
 @hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
-@pytest.mark.parametrize("minicpmo_4_5_omni_server", SERVER_PARAMS, indirect=True)
-def test_duplex_seeded_text_to_long_audio_output(minicpmo_4_5_omni_server) -> None:
+@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
+def test_duplex_seeded_text_to_long_audio_output(omni_server) -> None:
     """A longer answer, so Code2Wav runs across many frames rather than one.
 
     Replaces the deleted ``text_to_audio_long_output`` case. The assertion is
@@ -777,8 +686,8 @@ def test_duplex_seeded_text_to_long_audio_output(minicpmo_4_5_omni_server) -> No
     """
     result = asyncio.run(
         _run_seeded_text_to_audio(
-            url=realtime_url(minicpmo_4_5_omni_server),
-            model=minicpmo_4_5_omni_server.model,
+            url=realtime_url(omni_server),
+            model=omni_server.model,
             ref_audio=resolve_ref_audio(),
             text="What is the capital of China? Answer in about 40 words.",
             silence_seconds=30.0,
@@ -795,13 +704,13 @@ def test_duplex_seeded_text_to_long_audio_output(minicpmo_4_5_omni_server) -> No
 
 @pytest.mark.advanced_model
 @hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
-@pytest.mark.parametrize("minicpmo_4_5_omni_server", SERVER_PARAMS, indirect=True)
-def test_duplex_seeded_long_form_generation(minicpmo_4_5_omni_server) -> None:
+@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
+def test_duplex_seeded_long_form_generation(omni_server) -> None:
     """Long-form Chinese generation, replacing the deleted long-form case."""
     result = asyncio.run(
         _run_seeded_text_to_audio(
-            url=realtime_url(minicpmo_4_5_omni_server),
-            model=minicpmo_4_5_omni_server.model,
+            url=realtime_url(omni_server),
+            model=omni_server.model,
             ref_audio=resolve_ref_audio(),
             text="帮我讲一个100字的故事。",
             silence_seconds=30.0,
@@ -816,8 +725,8 @@ def test_duplex_seeded_long_form_generation(minicpmo_4_5_omni_server) -> None:
 
 @pytest.mark.advanced_model
 @hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
-@pytest.mark.parametrize("minicpmo_4_5_omni_server", SERVER_PARAMS, indirect=True)
-def test_duplex_sequential_sessions_are_independent(minicpmo_4_5_omni_server) -> None:
+@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
+def test_duplex_sequential_sessions_are_independent(omni_server) -> None:
     """A second session must answer its own prompt, not replay the first one.
 
     Replaces the deleted ``sequential_requests_independent`` case. Sessions are
@@ -826,16 +735,16 @@ def test_duplex_sequential_sessions_are_independent(minicpmo_4_5_omni_server) ->
     """
     first = asyncio.run(
         _run_seeded_text_to_audio(
-            url=realtime_url(minicpmo_4_5_omni_server),
-            model=minicpmo_4_5_omni_server.model,
+            url=realtime_url(omni_server),
+            model=omni_server.model,
             ref_audio=resolve_ref_audio(),
             text="What is the capital of France? Answer in one short sentence.",
         )
     )
     second = asyncio.run(
         _run_seeded_text_to_audio(
-            url=realtime_url(minicpmo_4_5_omni_server),
-            model=minicpmo_4_5_omni_server.model,
+            url=realtime_url(omni_server),
+            model=omni_server.model,
             ref_audio=resolve_ref_audio(),
             text="What is the capital of China? Answer in one short sentence.",
         )
@@ -853,8 +762,8 @@ def test_duplex_sequential_sessions_are_independent(minicpmo_4_5_omni_server) ->
 
 @pytest.mark.advanced_model
 @hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
-@pytest.mark.parametrize("minicpmo_4_5_omni_server", SERVER_PARAMS, indirect=True)
-def test_duplex_text_only_response_create_is_rejected(minicpmo_4_5_omni_server) -> None:
+@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
+def test_duplex_text_only_response_create_is_rejected(omni_server) -> None:
     """A duplex session generates from audio: a text-only prompt is refused, not ignored.
 
     Every session on this route is model-native, and such a model decides per
@@ -867,8 +776,8 @@ def test_duplex_text_only_response_create_is_rejected(minicpmo_4_5_omni_server) 
     """
     outcome = asyncio.run(
         _run_text_only_response_create(
-            url=realtime_url(minicpmo_4_5_omni_server),
-            model=minicpmo_4_5_omni_server.model,
+            url=realtime_url(omni_server),
+            model=omni_server.model,
             ref_audio=resolve_ref_audio(),
             text="Please say: the quick brown fox jumps over the lazy dog.",
         )
@@ -883,8 +792,8 @@ def test_duplex_text_only_response_create_is_rejected(minicpmo_4_5_omni_server) 
 
 @pytest.mark.advanced_model
 @hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
-@pytest.mark.parametrize("minicpmo_4_5_omni_server", SERVER_PARAMS, indirect=True)
-def test_duplex_single_session_still_image_input(minicpmo_4_5_omni_server, tmp_path: Path) -> None:
+@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
+def test_duplex_single_session_still_image_input(omni_server, tmp_path: Path) -> None:
     """A spoken turn with one still image attached.
 
     The still-image case is a one-element frame list, which the client repeats
@@ -893,7 +802,7 @@ def test_duplex_single_session_still_image_input(minicpmo_4_5_omni_server, tmp_p
     used to cover.
     """
     args = demo_args(
-        omni_server=minicpmo_4_5_omni_server,
+        omni_server=omni_server,
         input_wav=validated_input_wav(),
         ref_audio=resolve_ref_audio(),
         output_dir=tmp_path / "still_image",
@@ -918,12 +827,12 @@ def test_duplex_single_session_still_image_input(minicpmo_4_5_omni_server, tmp_p
 
 @pytest.mark.advanced_model
 @hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize("minicpmo_4_5_omni_server", SERVER_PARAMS, indirect=True)
-def test_duplex_two_sessions_resume_and_takeover(minicpmo_4_5_omni_server, tmp_path: Path) -> None:
+@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
+def test_duplex_two_sessions_resume_and_takeover(omni_server, tmp_path: Path) -> None:
     result = asyncio.run(
         run_multi_session(
             multi_session_args(
-                omni_server=minicpmo_4_5_omni_server,
+                omni_server=omni_server,
                 input_wav=validated_input_wav(),
                 ref_audio=resolve_ref_audio(),
                 output_dir=tmp_path / "multi_session",
@@ -942,3 +851,166 @@ def test_duplex_two_sessions_resume_and_takeover(minicpmo_4_5_omni_server, tmp_p
     for session in result["sessions"]:
         _assert_request_metrics(session["request_metrics"], expected_count=1)
         _assert_session_metrics(session["session_metrics"], expected_count=1)
+
+
+def _assert_complete(result, *, require_audio=False):
+    assert result["created"] == 1
+    assert result["committed"] > 0
+    assert result["done"] > 0
+    assert result["closed"] == 1
+    assert result["errors"] == []
+    if require_audio:
+        assert result["audio_bytes"] > 0
+
+
+@hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
+@pytest.mark.advanced_model
+@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
+@pytest.mark.parametrize("mode,reference", [("basic", False), ("context", False), ("context", True)])
+def test_window_rebuild_and_next_session(omni_server, mode, reference):
+    # Two independent sessions exercise admission after final-unit execution.
+    for _ in range(2):
+        result = asyncio.run(
+            run_window_turn(
+                url=realtime_url(omni_server),
+                model=omni_server.model,
+                input_wav=validated_input_wav(),
+                mode=mode,
+                ref_audio=resolve_ref_audio() if reference else None,
+            )
+        )
+        _assert_complete(result, require_audio=reference)
+
+
+@hardware_test(res={"cuda": ["H100", "B200"], "npu": "A3", "rocm": "MI325"}, num_cards=1)
+@pytest.mark.full_model
+@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
+@pytest.mark.parametrize("mode,camera", [("basic", False), ("context", False), ("context", True)])
+def test_window_continuous_input(omni_server, tmp_path, mode, camera):
+    # 24 repeats cover over two minutes and many canonical KV replacements.
+    frames = duplex_camera_frames(seconds=4, cache_dir=tmp_path / "camera") if camera else None
+    result = asyncio.run(
+        run_window_turn(
+            url=realtime_url(omni_server),
+            model=omni_server.model,
+            input_wav=validated_input_wav(),
+            mode=mode,
+            repeats=24,
+            ref_audio=resolve_ref_audio(),
+            video_frames=frames,
+        )
+    )
+    _assert_complete(result, require_audio=True)
+    assert isinstance(result["input_seconds"], (int, float)) and result["input_seconds"] > 120
+    if camera:
+        assert isinstance(result["frames_sent"], int) and result["frames_sent"] >= 120
+
+
+@hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
+@pytest.mark.advanced_model
+@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
+@pytest.mark.parametrize("mode", ["off", "basic", "context"])
+def test_window_buffered_flush(omni_server, mode):
+    # Burst appends cross processor chunk boundaries and leave a final tail.
+    result = asyncio.run(
+        run_window_turn(
+            url=realtime_url(omni_server),
+            model=omni_server.model,
+            input_wav=validated_input_wav(),
+            mode=mode,
+            ref_audio=resolve_ref_audio(),
+            buffered_flush=True,
+        )
+    )
+    _assert_complete(result, require_audio=True)
+
+
+@pytest.fixture(scope="module")
+def _cached_server_vad_artifact() -> None:
+    """Cache the pinned ONNX artifact before the server-VAD probe runs."""
+    from huggingface_hub import hf_hub_download
+
+    hf_hub_download(
+        repo_id=SILERO_VAD_REPO_ID,
+        filename=SILERO_VAD_FILENAME,
+        revision=SILERO_VAD_REVISION,
+    )
+
+
+@pytest.mark.full_model
+@hardware_test(res={"cuda": ["H100", "B200"], "npu": "A3", "rocm": "MI325"}, num_cards=1)
+@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
+def test_duplex_admission_and_expiry_reaper(omni_server, tmp_path: Path) -> None:
+    args = multi_session_args(
+        omni_server=omni_server,
+        input_wav=validated_input_wav(),
+        ref_audio=resolve_ref_audio(),
+        output_dir=tmp_path / "admission_expiry",
+        response_required=False,
+    )
+    args.sessions = 1
+    args.disconnect_session_index = None
+    args.takeover_session_index = None
+    args.expire_session_index = 0
+    args.verify_admission_limit = deploy_max_sessions()
+    result = asyncio.run(run_lifecycle_probes(args))
+
+    assert result["ok"] is True, json.dumps(result, ensure_ascii=False, indent=2)
+    assert result["expiry"]["ok"] is True
+    assert result["expiry"]["error_code"] == "session_resume_expired"
+    assert result["admission"]["ok"] is True
+    assert result["admission"]["overflow_error_code"] == "resource_exhausted"
+
+
+@pytest.mark.full_model
+@hardware_test(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=1)
+@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
+def test_duplex_soft_interrupt(omni_server, tmp_path: Path) -> None:
+    input_wav = validated_soft_interrupt_wav()
+    result = asyncio.run(
+        run_soft_interrupt(
+            SimpleNamespace(
+                url=realtime_url(omni_server),
+                model=omni_server.model,
+                input_wav=str(input_wav),
+                ref_audio=str(resolve_ref_audio()),
+                output_dir=str(tmp_path / "soft_interrupt"),
+                summary_output=None,
+                chunk_ms=200,
+                timeout_s=180.0,
+                require_audio=True,
+                no_realtime_pacing=False,
+                validation_mode="response-required",
+                min_responses=2,
+                min_audio_deltas_per_response=2,
+                input_sha256=SOFT_INTERRUPT_SHA256,
+                expect_followup_response_substring=None,
+            )
+        )
+    )
+
+    assert result["ok"] is True, json.dumps(result, ensure_ascii=False, indent=2)
+    assert result["error_count"] == 0
+    assert result["response_lifecycle_ok"] is True
+    assert result["response_audio_contract_ok"] is True
+    assert result["followup_response_transcript_ok"] is True
+
+
+@pytest.mark.full_model
+@hardware_test(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=1)
+@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
+def test_duplex_server_vad_hard_interrupt(_cached_server_vad_artifact, omni_server) -> None:
+    result = asyncio.run(
+        run_server_vad_interrupt(
+            SimpleNamespace(
+                url=realtime_url(omni_server),
+                model=omni_server.model,
+                input_wav=str(validated_input_wav()),
+                interrupt_wav=str(validated_soft_interrupt_wav()),
+                ref_audio=str(resolve_ref_audio()),
+                chunk_ms=200,
+                timeout_s=180.0,
+            )
+        )
+    )
+    assert result["ok"] is True, json.dumps(result, ensure_ascii=False, indent=2)
