@@ -1800,6 +1800,7 @@ class DuplexEngineSession:
         playback_commit_policy: str | None = None,
         preserve_request: bool = False,
         seal_status: str = STATUS_COMPLETED,
+        next_started: bool = False,
     ) -> dict[str, object] | None:
         self._log_response_aggregator()
         response_id = self._response.active_response_id
@@ -1808,7 +1809,7 @@ class DuplexEngineSession:
             if ended_metrics:
                 self._ended_response_stage_metrics[response_id] = ended_metrics
         if self.perf is not None and response_id is not None:
-            self.perf.end_response(response_id)
+            self.perf.end_response(response_id, next_started=next_started)
         if self.actions is not None and response_id is not None:
             # The response boundary seals with the terminating funnel's status;
             # another response's open scope seals nothing and needs no room.

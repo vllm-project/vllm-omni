@@ -461,6 +461,34 @@ async def test_session_stats_time_first_audio_from_the_append_that_made_the_mode
         await close_harness(h)
 
 
+@pytest.mark.asyncio
+async def test_session_stats_keep_the_opening_append_of_a_reply_that_ends_the_previous_one() -> None:
+    """Model turn 1's first audio ends turn 0's response; its speaking chunks 2 and 3 open the new one."""
+    h = await open_harness(runtime_config=DuplexSessionRuntimeConfig(collect_stats=True))
+    try:
+        ledger = h.session.perf
+        assert ledger is not None
+        last_stage = ledger.stages[-1][0]
+        await h.run(append_audio())
+        request_id = h.stage0_request_id()
+        await h.deliver_and_settle(
+            tts_output(request_id, text="one"), stage_work=[(last_stage, 0, 1, ledger.now_ns(), 1)], output_chunk=(0, 1)
+        )
+        await h.run(append_audio())
+        await h.run(append_audio())
+        events = await h.deliver_and_settle(
+            tts_output(request_id, samples=48000, text="one two", turn_id=1),
+            stage_work=[(last_stage, 0, 2, ledger.now_ns(), 1), (last_stage, 0, 3, ledger.now_ns(), 1)],
+            output_chunk=(0, 3),
+        )
+        assert types(events).index("response.done") < types(events).index("response.created")
+        turns = ledger.snapshot()["turns"]
+        submitted = {chunk["seq"]: chunk["submitted_ns"] for turn in turns for chunk in turn["chunks"]}
+        assert [piece["submitted_ns"] for turn in turns for piece in turn["audio"]] == [submitted[1], submitted[2]]
+    finally:
+        await close_harness(h)
+
+
 def test_output_context_keeps_an_immutable_snapshot_of_the_segment_metadata() -> None:
     metadata = {"meta.listen_token_id": 1}
     context = DuplexOutputContext(

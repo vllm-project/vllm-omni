@@ -216,15 +216,21 @@ class SessionPerfLedger:
         """Name the chunk whose step produced the stage output now being handled, or None after it."""
         self._output_chunk = chunk
 
-    def _take_speaking_chunks(self) -> int | None:
-        """Forget the chunks the last stage worked on up to the output's; return the first one's submission time.
+    def _output_ns(self) -> int | None:
+        """When the chunk of the output now being handled was submitted, or None if it is unknown."""
+        if self._output_chunk is None:
+            return None
+        found = self._chunk(*self._output_chunk)
+        return self._speaking_chunks.get(self._output_chunk) if found is None else found[1].submitted_ns
+
+    def _take_speaking_chunks(self, through_ns: int | None) -> int | None:
+        """Forget the chunks submitted up to ``through_ns`` that the last stage worked on; return the first one's time.
 
         Outputs are handled in chunk order but spans arrive as steps finish, so later chunks stay.
         """
-        if self._output_chunk is None:
+        if through_ns is None:
             return None
-        epoch, seq = self._output_chunk
-        taken = [chunk for chunk in self._speaking_chunks if chunk[0] == epoch and chunk[1] <= seq]
+        taken = [chunk for chunk, submitted_ns in self._speaking_chunks.items() if submitted_ns <= through_ns]
         return min((self._speaking_chunks.pop(chunk) for chunk in taken), default=None)
 
     def record_audio(self, *, response_id: str, duration_ms: float) -> None:
@@ -243,7 +249,7 @@ class SessionPerfLedger:
                 response_id=response_id,
                 emitted_ns=self._clock(),
                 duration_ms=float(duration_ms),
-                submitted_ns=self._take_speaking_chunks(),
+                submitted_ns=self._take_speaking_chunks(self._output_ns()),
             )
         )
 
@@ -254,16 +260,14 @@ class SessionPerfLedger:
             turn.open_responses.add(response_id)
             self._response_turns[response_id] = turn.key
 
-    def end_response(self, response_id: str) -> None:
+    def end_response(self, response_id: str, *, next_started: bool = False) -> None:
         """The response finished (``response.done``); its turn may now become final.
 
-        Chunks the last stage worked on up to this output were its tail, not the next response's start.
-        Outside an output the client ended it, and all the work so far was for it.
+        Chunks the last stage worked on up to this output were its tail, not the next response's start,
+        unless the output itself starts the next one. Outside an output, all the work so far was for it.
         """
-        if self._output_chunk is None:
-            self._speaking_chunks.clear()
-        else:
-            self._take_speaking_chunks()
+        if not next_started:
+            self._take_speaking_chunks(self._clock() if self._output_chunk is None else self._output_ns())
         turn_key = self._response_turns.get(response_id)
         turn = self._turns.get(turn_key) if turn_key is not None else None
         if turn is not None:
@@ -281,17 +285,16 @@ class SessionPerfLedger:
         Appends reach the model in order, so every chunk up to this output's was for the interrupted reply,
         including those whose last-stage work is still to come.
         """
-        found = self._chunk(*self._output_chunk) if self._output_chunk is not None else None
-        if found is not None:
-            self._drop_speaking_chunks(found[1].submitted_ns)
+        self._interrupt_through(self._output_ns())
 
-    def _drop_speaking_chunks(self, through_ns: int) -> None:
-        self._interrupted_through_ns = through_ns
-        self._speaking_chunks = {chunk: ns for chunk, ns in self._speaking_chunks.items() if ns > through_ns}
+    def _interrupt_through(self, through_ns: int | None) -> None:
+        if through_ns is not None:
+            self._interrupted_through_ns = through_ns
+            self._take_speaking_chunks(through_ns)
 
     def cancel_epoch(self, epoch: int) -> None:
         """Barge-in: every turn of the old epoch that is not final yet ends cancelled."""
-        self._drop_speaking_chunks(self._clock())
+        self._interrupt_through(self._clock())
         for turn in self._turns.values():
             if turn.epoch == epoch and not turn.final:
                 turn.cancelled = True

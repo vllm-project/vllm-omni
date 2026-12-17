@@ -2033,7 +2033,7 @@ class ModelChannel:
             # Draining requests are exempt: resolve ownership before this filter.
             return close_reason, emitted_response
         if draining_response_id is None:
-            self._end_active_response_before_future_model_turn(model_turn_id=model_turn_id)
+            self._end_active_response_before_future_model_turn(model_turn_id=model_turn_id, next_started=True)
         if self._ctx.run.closing:
             return close_reason, emitted_response
         if (
@@ -2322,7 +2322,9 @@ class ModelChannel:
         )
         return committed
 
-    def _end_active_response_before_future_model_turn(self, *, model_turn_id: int | None) -> None:
+    def _end_active_response_before_future_model_turn(
+        self, *, model_turn_id: int | None, next_started: bool = False
+    ) -> None:
         session = self._ctx.session
         if not self._out.auto_responds():
             return
@@ -2334,7 +2336,9 @@ class ModelChannel:
             return
         session.complete_model_turn(int(model_turn_id) - 1)
         should_commit = self.should_commit_response_to_history(session, response_id)
-        committed_message = session.end_response(commit_text=should_commit, preserve_request=True)
+        committed_message = session.end_response(
+            commit_text=should_commit, preserve_request=True, next_started=next_started
+        )
         committed = self._settle_finished_response(
             session,
             response_id,

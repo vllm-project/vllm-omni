@@ -29,8 +29,8 @@ def _ledger(**kwargs) -> tuple[SessionPerfLedger, _Clock]:
     return ledger, clock
 
 
-def _open(ledger: SessionPerfLedger, *, seq: int, turn_id: int = 0, epoch: int = 0, at: int = 0) -> None:
-    ledger.open_chunk(epoch=epoch, seq=seq, turn_id=turn_id, turn_seq=seq, submitted_ns=ledger.opened_at_ns + at)
+def _open(ledger: SessionPerfLedger, *, seq: int, turn_id: int = 0, epoch: int = 0, at: int = 0) -> tuple[int, int]:
+    return ledger.open_chunk(epoch=epoch, seq=seq, turn_id=turn_id, turn_seq=seq, submitted_ns=ledger.opened_at_ns + at)
 
 
 def _handle(ledger: SessionPerfLedger, clock: _Clock, chunk: tuple[int, int], *, at: int) -> None:
@@ -361,6 +361,23 @@ def test_an_interrupted_reply_does_not_open_the_next_one(cancel) -> None:
     _vocode(ledger, seq, at=11_200 * MS, epoch=epoch)
     _emit(ledger, clock, "resp-2", (epoch, seq), at=11_300 * MS)
     assert session_stats_speak_open_ttfp_ms(_turn(ledger, turn_id=1, epoch=epoch), "resp-2") == 1300.0
+
+
+def test_a_resubmitted_chunk_keeps_its_place_in_the_order() -> None:
+    """Chunk 2's submit was compensated and its seq reused, so the retry carries a negative id."""
+    ledger, clock = _ledger()
+    _open(ledger, seq=1, at=1000 * MS)
+    ledger.drop_chunk((0, 2))
+    retry = _open(ledger, seq=2, turn_id=1, at=2000 * MS)
+    ledger.bind_response(epoch=0, turn_id=0, response_id="resp-1")
+    ledger.bind_response(epoch=0, turn_id=1, response_id="resp-2")
+    _vocode(ledger, 1, at=1200 * MS)
+    _vocode(ledger, retry[1], at=2200 * MS)
+    _emit(ledger, clock, "resp-1", (0, 1), at=2250 * MS)
+    _emit(ledger, clock, "resp-2", retry, at=2300 * MS)
+    assert retry[1] < 0
+    assert session_stats_speak_open_ttfp_ms(_turn(ledger), "resp-1") == 1250.0
+    assert session_stats_speak_open_ttfp_ms(_turn(ledger, turn_id=1), "resp-2") == 300.0
 
 
 def test_a_chunk_in_a_final_and_later_evicted_turn_still_times_the_next_reply() -> None:
