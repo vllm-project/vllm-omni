@@ -63,7 +63,7 @@ from vllm_omni.diffusion.diffusion_kv.paged_attention_adapter import (
 from vllm_omni.diffusion.distributed.member_batch import BatchMember, ExecutionBatch
 from vllm_omni.diffusion.distributed.parallel_state import get_classifier_free_guidance_rank
 from vllm_omni.diffusion.forward_context import bind_attention_schedule, set_forward_context
-from vllm_omni.diffusion.graph import warn_if_denoise_graph_unsupported
+from vllm_omni.diffusion.graph import release_pipeline_denoise_graphs, warn_if_denoise_graph_unsupported
 from vllm_omni.diffusion.interaction.coordinator import InteractionCoordinator
 from vllm_omni.diffusion.interaction.types import InteractionPayload
 from vllm_omni.diffusion.mixfusion.scheduling import fits_chunk_budget
@@ -441,7 +441,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             max_size=self.od_config.prompt_embed_cache_size,
         )
         resolved_offload = resolve_offload(self.od_config)
-        dp_size = int(self.od_config.parallel_config.data_parallel_size)
+        dp_size = self.od_config.parallel_config.data_parallel_size
+        assert dp_size is not None
         if (
             enable_pec
             and dp_size > 1
@@ -462,11 +463,6 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
 
         load_device = "cpu" if offload_enabled(self.od_config) else str(self.device)
 
-        # Built inline: ``load_class_methods`` executes this method with a
-        # whitelisted namespace, so module-level helpers are not reachable here.
-        get_memory_context = (
-            partial(memory_pool_context_fn, "weights") if memory_pool_context_fn is not None else nullcontext
-        )
         # Load model within forward context
         weight_sharing_backend = None
         if shared_group is not None:
@@ -482,7 +478,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         model_loader = DiffusersPipelineLoader(load_config, od_config=self.od_config)
         time_before_load = time.perf_counter()
 
-        with get_memory_context():
+        with memory_pool_context_fn("weights") if memory_pool_context_fn is not None else nullcontext():
             with DeviceMemoryProfiler() as m:
                 self.pipeline = model_loader.load_model(
                     load_device=load_device,
@@ -803,18 +799,15 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             self.prompt_embed_cache.clear()
 
     def release_captured_graphs(self) -> None:
-        """Drop every CUDA graph held for this model, wherever it is kept.
+        """Drop this model's graphs after the worker drains and before freeing weights.
 
-        Sleep level 2 discards the memory a capture was recorded against, so a
-        graph that outlives it replays over freed storage. The runner owns
-        compilation and execution resources, so it owns the release: a pipeline
-        that captures graphs of its own implements ``release_captured_graphs``
-        and is collected here, instead of every caller having to know which
-        pipelines have one.
+        Release the pipeline's standard denoise runner here. Its optional
+        ``release_captured_graphs`` hook handles any additional graphs.
         """
         runners = getattr(self, "graph_runners", None)
         if runners is not None:
             runners.clear()
+        release_pipeline_denoise_graphs(self.pipeline)
         release = getattr(self.pipeline, "release_captured_graphs", None)
         if callable(release):
             release()
