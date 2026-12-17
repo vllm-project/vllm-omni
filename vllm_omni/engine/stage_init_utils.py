@@ -2225,6 +2225,11 @@ def build_diffusion_config(
                 f"Stage {metadata.stage_id} uses CPU execution, which currently requires world_size=1; "
                 f"got {od_config.parallel_config.world_size}"
             )
+        if od_config.distributed_executor_backend == "ray":
+            raise ValueError(
+                f"Stage {metadata.stage_id} uses CPU execution, which does not support "
+                f"distributed_executor_backend='ray'"
+            )
         od_config.execution_device = "cpu"
 
     for dimension in ("height", "width"):

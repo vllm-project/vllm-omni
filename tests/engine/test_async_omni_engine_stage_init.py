@@ -166,15 +166,16 @@ def test_build_diffusion_config_preserves_cpu_stage_execution(monkeypatch, stage
 
 
 @pytest.mark.parametrize(
-    ("stage_role", "model_stage", "world_size", "error"),
+    ("stage_role", "model_stage", "world_size", "backend", "error"),
     [
-        ("denoise", None, 1, "supported only for diffusion encode stages"),
-        (None, "dit", 1, "supported only for diffusion encode stages"),
-        ("encode", None, 2, "requires world_size=1"),
+        ("denoise", None, 1, "mp", "supported only for diffusion encode stages"),
+        (None, "dit", 1, "mp", "supported only for diffusion encode stages"),
+        ("encode", None, 2, "mp", "requires world_size=1"),
+        ("encode", None, 1, "ray", "does not support distributed_executor_backend='ray'"),
     ],
 )
 def test_build_diffusion_config_rejects_unsupported_cpu_stage(
-    monkeypatch, stage_role, model_stage, world_size, error
+    monkeypatch, stage_role, model_stage, world_size, backend, error
 ):
     from vllm_omni.engine import stage_init_utils as init_mod
 
@@ -188,7 +189,7 @@ def test_build_diffusion_config_rejects_unsupported_cpu_stage(
         execution_device=None,
         stage_role=stage_role,
         model_stage=model_stage,
-        distributed_executor_backend="mp",
+        distributed_executor_backend=backend,
         parallel_config=types.SimpleNamespace(world_size=world_size),
     )
     monkeypatch.setattr(init_mod, "build_engine_args_dict", lambda *args: {})
