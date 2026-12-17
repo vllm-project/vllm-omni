@@ -144,21 +144,54 @@ async def test_continue_with_an_idle_digital_silence_tail(h, monkeypatch, tail):
 
 
 @pytest.mark.parametrize("h", [{"stages": 3, "extra_body": {"silence_continuation": True}}], indirect=True)
-async def test_padded_silence_tail_starts_a_new_continuation_period(h, monkeypatch):
+@pytest.mark.parametrize("clear_at", ["never", "idle", "append"])
+async def test_silence_tail_wait_starts_a_new_continuation_period(h, monkeypatch, clear_at):
     await h.run(append_audio())
     await h.deliver_and_settle(tts_output(h.stage0_request_id()), stage_id=2)
     await h.run(append_audio(samples=4800, value=0.0, is_speech=False))
     runner = h.runner
     state = runner.model_state
     clock = FakeClock(start=100.98)
-    _install_fake_clock(monkeypatch, clock=clock, real_sleep=asyncio.sleep)
+    sleep = asyncio.sleep
+    cleared = []
+
+    def clear_tail():
+        assert h.session.pending_input_bytes == 19_200
+        runner._on_clear_input()
+        cleared.append(clock.value)
+
+    async def during_wait(delay):
+        if clear_at == "idle" and clock.value > 101.0 and not cleared:
+            clear_tail()
+        await sleep(delay)
+
+    if clear_at == "append":
+        original = AppendAttempt._run
+
+        async def clear_before_append(attempt, predecessor):
+            if not cleared:
+                clear_tail()
+            return await original(attempt, predecessor)
+
+        monkeypatch.setattr(AppendAttempt, "_run", clear_before_append)
+
+    _install_fake_clock(monkeypatch, clock=clock, real_sleep=during_wait)
     state.last_native_submit_monotonic = 100.0
     state.silence_deadline_monotonic = 101.0
     runner._last_buffered_pcm_at = 100.95
 
-    assert await schedule_silence(h)
+    before = len(h.port.submissions)
+    assert await schedule_silence(h) is (clear_at != "append")
+    if clear_at == "append":
+        await h.settle()
+    assert await runner.tasks.append_tail
+    assert cleared == ([] if clear_at == "never" else [pytest.approx(101.95)])
     tail_submitted_at = state.last_native_submit_monotonic
-    assert tail_submitted_at == pytest.approx(101.95)
+    assert len(h.port.submissions) == before + 1
+    if clear_at == "append":
+        assert tail_submitted_at >= cleared[0]
+    else:
+        assert tail_submitted_at == pytest.approx(101.95)
     assert h.session.pending_input_bytes == 0
 
     assert await schedule_silence(h)
@@ -1096,14 +1129,74 @@ def test_silence_lead_config_accepts_false_and_rejects_true_and_negative_limits(
         assert error.value.code == "invalid_silence_continuation_max_lead_units"
 
 
+async def _append_partial_during_playback_resume(h, monkeypatch, ack, arrival):
+    paused = asyncio.get_running_loop().create_future()
+    resume = asyncio.Event()
+    real_sleep = asyncio.sleep
+
+    async def pause():
+        paused.set_result(asyncio.current_task())
+        await resume.wait()
+
+    if arrival == "before_append":
+        original = AppendAttempt._run
+
+        async def hold_append(attempt, predecessor):
+            if not paused.done():
+                await pause()
+            return await original(attempt, predecessor)
+
+        monkeypatch.setattr(AppendAttempt, "_run", hold_append)
+    else:
+
+        async def hold_idle_wait(delay):
+            if delay > 0.1 and not paused.done():
+                await pause()
+            else:
+                await real_sleep(delay)
+
+        monkeypatch.setattr(asyncio, "sleep", hold_idle_wait)
+
+    h.submit(ack)
+    try:
+        task = await asyncio.wait_for(paused, 2)
+        if arrival in ("queued", "competing"):
+            append = h.runner._on_append_audio
+
+            async def wait_for_resume(*args, **kwargs):
+                await asyncio.shield(task)
+                await append(*args, **kwargs)
+
+            monkeypatch.setattr(h.runner, "_on_append_audio", wait_for_resume)
+        h.submit(append_audio(samples=1600, value=0.001, is_speech=False))
+        if arrival in ("queued", "competing"):
+            assert h.runner._pending_input_appends == 1
+            if arrival == "competing":
+                await h.runner.model.maybe_continue_response(
+                    expected_epoch=h.session.epoch, expected_response_id=h.session.active_response_id
+                )
+        else:
+            while h.runner._pending_input_appends:
+                await real_sleep(0)
+    finally:
+        resume.set()
+    await asyncio.wait_for(task, 2)
+    await h.settle()
+    assert h.session.pending_input_bytes == 22_400
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "h",
     [{"stages": 3, "extra_body": {"silence_continuation": True, "silence_continuation_max_lead_units": 1}}],
     indirect=True,
 )
-@pytest.mark.parametrize("partial_input", [False, True])
-async def test_silence_continuation_pauses_at_playback_lead_limit_and_resumes_on_ack(h, mocker, partial_input):
+@pytest.mark.parametrize(
+    "partial_input", ["none", "speech", "silence", "late_audio", "queued", "before_append", "competing"]
+)
+async def test_silence_continuation_pauses_at_playback_lead_limit_and_resumes_on_ack(
+    h, mocker, monkeypatch, partial_input
+):
     mocker.patch(
         "vllm_omni.engine.duplex.session.runner.compute_silence_continuation_deadline", return_value=(0.0, 0.0)
     )
@@ -1120,10 +1213,21 @@ async def test_silence_continuation_pauses_at_playback_lead_limit_and_resumes_on
     assert h.runner._deferred_silence is not None
     assert h.runner._deferred_silence.playback_backpressured is True
 
-    if partial_input:
+    if partial_input == "speech":
         await h.run(append_audio(samples=4000))
-    await h.run(commands.AckPlayback(response_id=response_id, played_ms=1000))
-    if partial_input:
+    elif partial_input != "none":
+        await h.run(append_audio(samples=4000, value=0.0, is_speech=False))
+        if partial_input in ("silence", "before_append"):
+            _expired_silent_tail_deadline(h, monkeypatch)
+        assert len(h.port.submissions) == 1
+        assert h.session.pending_input_bytes == 16_000
+    ack = commands.AckPlayback(response_id=response_id, played_ms=1000)
+    late = partial_input in ("late_audio", "queued", "before_append", "competing")
+    if late:
+        await _append_partial_during_playback_resume(h, monkeypatch, ack, partial_input)
+    else:
+        await h.run(ack)
+    if partial_input == "speech" or late:
         assert len(h.port.submissions) == 1
         await h.run(commands.ClearInput())
     await h.settle()
@@ -1132,6 +1236,7 @@ async def test_silence_continuation_pauses_at_playback_lead_limit_and_resumes_on
     assert duplex_env.get("silence_continuation") is True
     assert h.runner._deferred_silence is None
     assert h.session.playback.played_ms == h.session.playback.sent_ms == 1000
+    assert h.session.pending_input_bytes == 0
     assert h.runner.model.silence_continuation_playback_backpressured()
 
 

@@ -197,6 +197,7 @@ class SilenceContinuationScheduler(Protocol):
         expected_epoch: int | None,
         expected_model_turn_id: int | None,
         fast_path: bool = False,
+        waited_for_tail: bool = False,
     ) -> bool: ...
 
 
@@ -3014,6 +3015,7 @@ class ModelChannel:
         expected_response_id: str | None = None,
         finished_segment: bool = False,
         finished_request_id: str | None = None,
+        waited_for_tail: bool = False,
     ) -> None:
         if self._ctx.run.interruption_pending:
             return
@@ -3137,6 +3139,7 @@ class ModelChannel:
                 response_owned=response_owned,
                 expected_epoch=expected_epoch,
                 expected_model_turn_id=expected_model_turn_id,
+                waited_for_tail=waited_for_tail,
             )
         except asyncio.CancelledError:
             raise
