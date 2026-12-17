@@ -244,6 +244,8 @@ The following tables show which models support each feature:
 | **MAGI-2 Preview**           |     ❌     |     ✅      |      ✅ (Ulysses)       |    ✅ (2-way)   |         ✅         |         ❌         |   ✅    | ✅ (1-GPU/LW; DLO DP-AG/SP no-AG) |       ✅ (tile)       |       ❌        |        ❌         |
 | **SANA-WM**                  |     ❌     |     ❌      |          ❌<sup>5</sup> |       ✅        |         ✅         |         ❌         |   ❌    |             ❌             |          ❌           |       ❌        |        ❌         |
 | **[Hy-Nomas](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Tencent/Hy-Nomas.md)** (Diffusers-format weights) | ❌ | ❌ | ✅ (Ulysses only) | ❌ | ❌ | ❌ | ❌ | ✅ (module only) | ❌ | ✅ (PixelUMM FP8 only) | ❌ |
+| **Self-Forcing**             |     ❌     |     ❌      |           ❌           |       ❌        |         ❌         |         ❌         |   ❌    |     ✅ (request mode)      |          ❌           |       ❓        |        ✅*        |
+| **minWM Action2V**           |     ❌     |     ❌      |          ❌<sup>8</sup> |       ❌        |         ❌         |         ❌         |   ❌    |             ❓             |          ❌           |       ❓        |        ✅*        |
 
 > Notes:
 > Cosmos3-Nano-Transfer-Auto runs CFGP and strict Ulysses CP on GB200; HSDP and TP are configuration-only;
@@ -282,13 +284,20 @@ The following tables show which models support each feature:
 > generated window through `/v1/realtime/video`. See the
 > [H200 realtime recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-H200.md)
 > and the [RTX 5090 offline recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-RTX-5090.md).
+>
+> 8\. minWM Action2V's PRoPE self-attention rejects Ulysses sequence
+> parallelism when the model loads, so `--usp` above 1 fails at startup even if
+> no request carries a trajectory.
 
 > **Step execution note:** Helios supports single-request step execution only;
-> use `max_num_seqs=1`.
+> use `max_num_seqs=1`. Self-Forcing streams one AR block per chunk only with
+> `self_forcing_stepwise.yaml` (`ARDiffusionModelRunner`, `max_num_seqs=1`); its four
+> fixed DMD steps leave nothing for TeaCache or Cache-DiT to skip. minWM Action2V
+> streams the same way with `minwm_action2v_stepwise.yaml`.
 **Frame Interpolation Support**
 
 - **Supported**: Wan2.2 text-to-video, image-to-video, and TI2V pipelines; SANA-Video-2B native text-to-video and image-to-video pipelines
-- **Not supported**: Wan2.1-VACE, LTX-2, LTX-2.3, LTX-2.5, Helios, HunyuanVideo-1.5, DreamID-Omni, SANA-WM; SANA-Video-2B Diffusers-adapter text-to-video and image-to-video pipelines
+- **Not supported**: Wan2.1-VACE, LTX-2, LTX-2.3, LTX-2.5, Helios, HunyuanVideo-1.5, DreamID-Omni, SANA-WM, Self-Forcing, minWM Action2V; SANA-Video-2B Diffusers-adapter text-to-video and image-to-video pipelines
 
 ### AudioGen
 
