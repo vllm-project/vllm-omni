@@ -25,7 +25,7 @@ from tests.model_executor.models.qwen3_omni.test_history_policy import (
     sync_history,
 )
 from vllm_omni.config.stage_config import load_deploy_config
-from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import AudioEntry
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import AudioEntry
 from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDuplexPlugin
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -323,7 +323,7 @@ async def test_visual_note_merge_ignores_dialogue_input_target():
         assert owner.apply(state, request, completion("A person places a red cup on a shelf. " * 10))
     request = await owner.prepare(state)
     assert request.model_source.source.kind == "long"
-    assert "visual event memory" in request.prompt["prompt"]
+    assert "compact timeline" in request.prompt["prompt"]
     assert len(request.model_source.source.covered_ids) == 2
     assert owner.apply(state, request, completion("A person places a cup on a shelf."))
     assert not state.visual.memory.mid_term

@@ -43,15 +43,17 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import (
     DEFAULT_HISTORY_POLICY,
     RECENT_MESSAGE_WINDOW,
     RECENT_PROMPT_IMAGES,
+)
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_prompt import format_qwen_history
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_runtime import (
+    HISTORY_PROMPT,
+    QwenHistoryRuntime,
+)
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
     Message,
     is_camera_observation,
     live_audio_bindings,
     select_committed_audio_sources,
-)
-from vllm_omni.model_executor.models.qwen3_omni.duplex.history_runtime import (
-    HISTORY_PROMPT,
-    QwenHistoryRuntime,
-    format_qwen_history,
 )
 from vllm_omni.model_executor.models.qwen3_omni.duplex.session import QwenDuplexSessionState
 from vllm_omni.model_executor.models.qwen3_omni.duplex.tools_utils import (
@@ -431,7 +433,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             policy_name, history_limits, summary_during_audio=summary_during_audio
         )
         self._history_configuration = (policy_name, dict(history_limits), summary_during_audio)
-        self.supports_auxiliary_requests = self._history_runtime.uses_history_context
+        self.supports_auxiliary_requests = self._history_runtime.uses_budgeted_renderer
 
     @property
     def _tool_anchor_window(self) -> int | None:
@@ -440,10 +442,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
 
     @property
     def uses_history_context(self) -> bool:
-        return (
-            self._history_runtime.uses_history_context
-            or self._history_runtime.limits.keep_recent_image_tokens is not None
-        )
+        return self._history_runtime.uses_budgeted_renderer or self._history_runtime.behavior.camera_timeline
 
     def bind_history_context(
         self, *, state: QwenDuplexSessionState, snapshot: DuplexHistorySnapshot, ledger: DuplexContextLedger
@@ -454,7 +453,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         self, *, state: QwenDuplexSessionState, history_revision: int, history: Sequence[Message]
     ) -> DuplexAuxiliaryPolicy | None:
         """Reconcile changed Session sources; unchanged stream events reuse planning."""
-        if not self._history_runtime.uses_history_context:
+        if not self._history_runtime.uses_budgeted_renderer:
             return None
         return self._history_runtime.policy_for(state.history_policy_state, history, history_revision)
 
@@ -486,7 +485,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         state: QwenDuplexSessionState,
     ) -> DuplexAuxiliaryRequest | None:
         """Build one bounded summary from effective history and still-readable audio."""
-        if not self._history_runtime.uses_history_context:
+        if not self._history_runtime.uses_budgeted_renderer:
             return None
         return await self._history_runtime.prepare(state.history_policy_state, lambda: state.audio_history)
 
@@ -585,7 +584,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
     def validate_client_extra_body(self, extra_body):
         if not isinstance(extra_body, Mapping):
             return
-        if self._history_runtime.uses_history_context and extra_body.get("realtime_tools"):
+        if self._history_runtime.uses_budgeted_renderer and extra_body.get("realtime_tools"):
             raise DuplexRuntimeConfigError("Experimental Qwen history policies do not support tools")
         if extra_body.get("auto_response"):
             raise DuplexRuntimeConfigError(
@@ -1056,7 +1055,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         self, config: dict[str, object], *, state: QwenDuplexSessionState, payload: dict[str, object]
     ) -> dict[str, object]:
         """Capture effective input on the session loop before offloading rendering."""
-        if not self._history_runtime.uses_history_context:
+        if not self._history_runtime.uses_budgeted_renderer:
             return self._prepare_original_prompt_config(config, state=state, payload=payload)
         self._history_runtime.validate_history(config.get("conversation", ()))
         previous_audio = list(state.audio_history)

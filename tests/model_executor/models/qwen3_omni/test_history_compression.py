@@ -20,7 +20,6 @@ from tests.model_executor.models.qwen3_omni.test_history_policy import (
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import (
-    AudioEntry,
     CompressionAudioRef,
     CompressionImageRef,
     CompressionMessage,
@@ -30,7 +29,9 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import (
     QwenHistoryPolicy,
     load_history_policy,
 )
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_prompt import PromptGroup
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_runtime import QwenHistoryRuntime
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import AudioEntry
 from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDuplexPlugin
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -93,6 +94,21 @@ def test_visual_summary_capacity_does_not_restrict_noncompressing_policies(mocke
     owner = QwenHistoryRuntime(policy, {})
     owner.bind(Processor(), mocker.Mock(spec=ModelConfig, max_model_len=4096, multimodal_config=None))
     assert owner.max_model_len == 4096
+
+
+def test_audio_only_deployment_does_not_reserve_visual_output(mocker):
+    owner = QwenHistoryRuntime("incremental", {})
+    media = mocker.Mock(get_limit_per_prompt=lambda kind: {"audio": 4, "image": 0}[kind])
+    owner.bind(Processor(), mocker.Mock(spec=ModelConfig, max_model_len=4096, multimodal_config=media))
+    assert owner.max_images == 0
+    assert owner.max_audio == 4
+
+
+def test_unreachable_compression_trigger_warns_at_bind(caplog):
+    with caplog.at_level("WARNING", logger="vllm_omni.model_executor.models.qwen3_omni.duplex.history_runtime"):
+        runtime(model_context_tokens=8192, max_context_tokens=4096, compression_trigger_tokens=4096)
+    assert "compression_trigger_tokens=4096" in caplog.text
+    assert "effective context capacity of 4096" in caplog.text
 
 
 def test_visual_summary_capacity_allows_an_explicit_smaller_output_limit(mocker):
@@ -370,7 +386,7 @@ async def test_capacity_reduction_rebuilds_custom_prompt_for_actual_batch(mocker
     owner = runtime(__name__ + ":StructuredMemoryPolicy", max_dialogue_summary_tokens=64)
     state = owner.create_state()
     sync_history(state, text_history())
-    first_turn = owner.group(state, 0, 2)
+    first_turn = PromptGroup.from_history(state, 0, 2)
     _, count, _ = owner._render_compression(first_turn, "")
     owner.max_model_len = count + owner.limits.max_dialogue_summary_tokens
     build = mocker.spy(owner.policy, "build_compression")

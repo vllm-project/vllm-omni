@@ -21,6 +21,7 @@ from vllm_omni.engine.duplex.config import DuplexSessionConfig
 from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession
 from vllm_omni.engine.duplex.session.visual_history import VisualWork
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import HistoryLimits
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_prompt import PromptGroup
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -102,7 +103,7 @@ async def test_retention_works_past_eight_messages_and_preserves_whole_turns():
     probe = runtime()
     s = probe.create_state()
     sync_history(s, history)
-    costs = [probe._source_tokens(probe.group(s, i, i + 2)) for i in range(0, len(history), 2)]
+    costs = [probe._source_tokens(PromptGroup.from_history(s, i, i + 2)) for i in range(0, len(history), 2)]
     owner = runtime(
         compression_trigger_tokens=sum(costs) - 1, keep_recent_dialogue_tokens=sum(costs[-4:]), chunk_messages=1
     )
@@ -141,7 +142,11 @@ async def test_audio_pressure_and_unanswered_turn_take_priority():
     assert "Current question" not in req.prompt["prompt"]
 
 
-def test_timed_images_are_identical_before_compression_on_both_policies():
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"compression_trigger_tokens": 1536}, {"compression_trigger_tokens": 1536, "keep_recent_image_tokens": 512}],
+)
+def test_timed_images_are_identical_before_compression_on_both_policies(options):
     clock = Mock(return_value=30.25)
     session = DuplexEngineSession(
         session_id="same", config=DuplexSessionConfig(model="test"), _clock=clock, created_monotonic=30.0
@@ -153,12 +158,7 @@ def test_timed_images_are_identical_before_compression_on_both_policies():
     session.context_ledger.refresh(snapshot)
     rendered = []
     for policy in ("full_history", "incremental"):
-        plugin = plugin_for(
-            policy,
-            history_limits=dict(
-                compression_trigger_tokens=1536, keep_recent_image_tokens=512, keep_recent_dialogue_tokens=400
-            ),
-        )
+        plugin = plugin_for(policy, history_limits=options)
         state = plugin.create_session_state()
         assert plugin.uses_history_context
         plugin.bind_history_context(state=state, snapshot=snapshot, ledger=session.context_ledger)
@@ -195,3 +195,47 @@ async def test_retention_makes_progress_after_repeated_camera_batches_and_merge(
     assert owner.apply(state, req, completion("Two blue objects"))
     assert state.visual.covered == 8
     assert not state.summary
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"compression_trigger_tokens": 600}, {"compression_trigger_tokens": 600, "keep_recent_image_tokens": 200}],
+)
+async def test_camera_retention_changes_only_the_window(options):
+    owner = runtime(**options)
+    owner.max_images = 100
+    state = owner.create_state()
+    frames = [image_message("blue") for _ in range(12)]
+    sync_history(state, frames)
+    request = await owner.prepare(state)
+    assert request is not None and isinstance(request.model_source, VisualWork)
+    assert "compact timeline" in request.prompt["prompt"]
+    assert "seconds>" in request.prompt["prompt"]
+    assert 0 < len(request.prompt["multi_modal_data"]["image"]) < len(frames)
+    assert owner.apply(state, request, completion("Blue tiles."))
+    sync_history(state, [*frames, {"role": "user", "content": "What color?"}])
+    prompt = owner.build_foreground(owner.foreground(state, {}), {}, 64)
+    assert "Blue tiles." in prompt["prompt"]
+    assert "Original image" not in prompt["prompt"]
+    assert len(prompt["multi_modal_data"]["image"]) == len(frames) - state.visual.covered
+    assert all(len(frame["content"]) == 1 for frame in frames)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", [{}, {"keep_recent_image_tokens": 220}])
+async def test_visual_priority_does_not_depend_on_image_retention(options):
+    owner = runtime(compression_trigger_tokens=1100, dialogue_input_tokens_per_summary=100, **options)
+    owner.max_images = 100
+    state = owner.create_state()
+    # The old dialogue alone fits. A burst of observations crosses the shared trigger.
+    dialogue = text_history(4)
+    frames = [image_message("red") for _ in range(12)]
+    sync_history(state, [*dialogue, *frames])
+    request = await owner.prepare(state)
+    assert request is not None and isinstance(request.model_source, VisualWork)
+    assert owner.apply(state, request, completion("A red square appeared."))
+    assert not state.summary and state.processed == 0
+    prompt = owner.build_foreground(owner.foreground(state, {}), {}, 64)["prompt"]
+    assert "message 0" in prompt and "message 3" in prompt
+    assert "Original image from source" not in prompt

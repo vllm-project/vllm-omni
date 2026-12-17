@@ -308,18 +308,20 @@ interruptions, and audio-buffer clears. Remove them with `conversation.item.dele
 By default, the browser retains eight camera items and deletes the oldest before adding a
 ninth. Camera-off stops capture but leaves those items in the conversation.
 
-This deployment accepts JPEG/PNG Base64 data URLs with a total image-context
-budget of eight images and 4 MiB; external image URLs are not supported. Clients
-must delete old image items when reaching the limit. There is no precise
-video/audio timestamp alignment or native streaming-video KV update.
+Qwen accepts JPEG/PNG Base64 data URLs. External image URLs are unsupported.
+The server defaults to 200 stored images and 32 MiB of encoded URLs for
+`full_history` and `incremental`. The legacy `recent` policy accepts eight
+images and 4 MiB. These limits are independent of browser eviction.
 
-For long Qwen camera sessions, start the web server with
-`--server-camera-history` to disable browser eviction. Configure the backend
-[history policy](../../../docs/design/fullduplex.md) for the entire session.
-For example, 600 frames need at least 600 session image slots and sufficient
-image bytes. Compression reduces the model input while the session retains
-the original items. With `keep_recent_image_tokens` configured, the backend
-adds session-relative arrival times to standalone frames automatically.
+For long camera sessions, enable the [continuous video overlay](../../../docs/design/fullduplex.md#continuous-video-overlay)
+on the backend and start the web server with `--server-camera-history`.
+The browser then leaves frames in the Session. Compression reduces the model
+input while the server retains the original items. At 1 fps, ten minutes
+requires 600 image slots and enough bytes for all encoded URLs.
+
+Both `full_history` and `incremental` automatically label standalone images
+with Session-relative arrival times. This timing includes network delays
+and does not provide precise audio/video alignment.
 
 ### Protocol compatibility boundary
 

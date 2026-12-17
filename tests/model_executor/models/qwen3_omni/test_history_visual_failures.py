@@ -193,7 +193,8 @@ async def test_admitted_corrupt_image_does_not_block_valid_visual_or_dialogue(ca
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reason", ["retention", "prompt_budget"])
-async def test_original_image_marker_does_not_reference_missing_memory(reason):
+@pytest.mark.parametrize("standalone", [False, True])
+async def test_original_image_marker_does_not_reference_missing_memory(reason, standalone):
     owner = runtime(
         recent_messages=2, max_images_per_summary=1, visual_summaries_per_merge=1, max_long_term_visual_summaries=1
     )
@@ -201,6 +202,9 @@ async def test_original_image_marker_does_not_reference_missing_memory(reason):
     history = [image_message(), {"role": "assistant", "content": "first"}]
     if reason == "retention":
         history += [image_message("blue"), {"role": "assistant", "content": "second"}]
+    if not standalone:
+        for message in history[::2]:
+            message["content"].append({"type": "text", "text": "What color?"})
     history += text_history(4)
     sync_history(state, history)
     for _ in range(2 if reason == "prompt_budget" else 4):
@@ -211,7 +215,7 @@ async def test_original_image_marker_does_not_reference_missing_memory(reason):
         owner.max_model_len = 300
     prompt = owner.build_foreground(context, {}, 128)["prompt"]
     assert "see visual memory" not in prompt
-    assert "Original image from source message" in prompt
+    assert ("Original image from source message" in prompt) is not standalone
     if reason == "prompt_budget":
         assert "Earlier visual memory" not in prompt
 

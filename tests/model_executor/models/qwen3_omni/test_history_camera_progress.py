@@ -198,10 +198,11 @@ def test_many_camera_groups_fit_without_preprocessing_every_prefix(monkeypatch, 
 
 
 @pytest.mark.asyncio
-async def test_timestamped_camera_makes_progress_before_first_question(history_session):
+@pytest.mark.parametrize("timestamped", [False, True])
+async def test_camera_makes_progress_before_first_question(history_session, timestamped):
     h = history_session
     for index in range(4):
-        await append_camera(h, index, integer_time=True)
+        await append_camera(h, index, integer_time=True, timestamped=timestamped)
     assert len(h.session.history) == 4
     await wait_until(lambda: bool(auxiliary_submissions(h)))
     first = auxiliary_submissions(h)[0]

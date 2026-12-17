@@ -11,7 +11,7 @@ from PIL import Image
 from vllm.multimodal.image import open_image
 
 from vllm_omni.engine.duplex.session.visual_history import SessionVisualHistory
-from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import camera_timestamp
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import camera_timestamp
 
 
 def decode_image(url: str) -> Image.Image:

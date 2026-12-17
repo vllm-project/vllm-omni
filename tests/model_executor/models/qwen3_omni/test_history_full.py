@@ -814,5 +814,9 @@ def test_compressed_memory_stays_separate_from_current_frame_and_question():
     assert messages[2]["content"].endswith("Score 30.")
     assert messages[3] == {
         "role": "user",
-        "content": [{"type": "image"}, {"type": "text", "text": "What is the score?"}],
+        "content": [
+            {"type": "image"},
+            {"type": "text", "text": f"<{state.snapshot.source_times_s[0]:.6f} seconds>"},
+            {"type": "text", "text": "What is the score?"},
+        ],
     }

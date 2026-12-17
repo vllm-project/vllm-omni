@@ -245,6 +245,23 @@ playback calibration still determine the effective Session records.
 | `bounded_recent` | Recent complete turns under the configured context/media budget. | Remove older turns until the request fits. |
 | `incremental` | Published memory plus selected uncompressed turns. | Compress older sources and fit the foreground request to budget. |
 
+To enable background compression, add this to a Qwen duplex deployment.
+
+```yaml
+duplex_session:
+  model_custom_options:
+    history_policy: incremental
+```
+
+By default Qwen keeps the latest eight messages and summarizes older complete
+turns in batches of up to eight messages. Media pressure can trigger earlier
+work. Standalone camera frames can be summarized before the first question.
+Clients can continue sending ordinary image items without timestamps.
+
+For longer video sessions see the [continuous video overlay](#continuous-video-overlay).
+The server keeps the original Session items so that edits and deletions can
+invalidate summaries. Size Session storage for the full recording.
+
 Only `recent` applies the legacy four-audio/eight-image window. The budgeted
 policies use the deployment's media counts, with audio additionally bounded by
 `history_limits.max_audio_items`. Their retained-media byte budgets and
@@ -331,6 +348,15 @@ publishes/retires visual summaries. Models supply decoded batches and prompt
 formatting. `SessionMemoryRuntime` executes private requests with the Thinker
 as both entry and final stage.
 
+The Qwen implementation separates the following responsibilities.
+
+| Module | Responsibility |
+| --- | --- |
+| `history_policy.py` | Select eligible turns, apply trigger and retention rules, and specify compression instructions and parsing. |
+| `history_state.py` | Track source revisions, camera times, audio bindings, incomplete work and summary publication for one Session. |
+| `history_prompt.py` | Format originals, memories and ordered media references for foreground and compression requests. |
+| `history_runtime.py` | Share a proposal between scheduling and preparation, measure model inputs, fit requests and validate completions. |
+
 Each Session holds `QwenDuplexSessionState.history_policy_state`. This state keeps
 summary node IDs, selection progress, retained media and unfinished text excerpts.
 Summary text is read from the Session ledger. Qwen's visual store keeps batch
@@ -355,8 +381,9 @@ Foreground fitting preserves that complete turn, including original media, or
 returns a recoverable capacity error. After removing oversized source items,
 clients can retry the remaining input without submitting a new user item.
 Background dialogue and visual compression preserve a question until its
-assistant reply. Timestamped camera observations are independently complete
-groups while no question is pending. The foreground builder tries the complete
+assistant reply. Standalone camera observations are independently complete
+groups while no question is pending. When a question follows a camera frame,
+background compression protects the latest frame along with the question. The foreground builder tries the complete
 selected suffix once, then bisects its length if it exceeds token or media
 limits. Each check uses the exact Qwen template and expanded media tokens;
 images are not preprocessed once per intermediate prefix. For image-only
@@ -447,8 +474,14 @@ The default compression prompt separates role labels from source text. For
 images, it requests observable content even without a stated user preference
 and combines repeated observations across frames into one memory.
 
-For continuous video, configure the compression trigger and the amount of
-original dialogue and imagery to retain in a deployment overlay.
+### Continuous video overlay
+
+For ten minutes at one frame per second, allow at least 600 stored images.
+This example allows 640 images and 128 MiB of encoded image URLs per Session.
+The byte limit must also fit the actual frames. The model context must have
+room for the trigger, memories, the current question and output. The example
+assumes a 65536-token model context. Check these limits when changing the
+input resolution, frame rate or model deployment.
 
 ```yaml
 base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml
@@ -466,6 +499,11 @@ duplex_session:
       max_images_per_summary: 100
       visual_summaries_per_merge: 3
       max_long_term_visual_summaries: 15
+      max_session_images: 640
+      max_session_image_bytes: 134217728
+      max_visual_items: 640
+      max_visual_bytes: 134217728
+      max_visual_pixel_bytes: 536870912
 ```
 
 Pass the overlay with `vllm serve ... --omni --deploy-config /path/to/history.yaml`.
@@ -484,20 +522,21 @@ model capacity. Recent dialogue includes audio. The two retention targets
 are soft and their sum must be below the trigger. Output limits apply per
 generation. Summary tokens and new input still need room in the model context.
 
-Setting `keep_recent_image_tokens` enables event-oriented visual summaries
-and server timing. In both `full_history` and `incremental`, Qwen labels
-standalone camera images in the model input
-with elapsed time from session creation to item registration. Network and
-queueing delays affect this time. Mixed messages, including images with
-client timestamps, keep their original content. The stored conversation
-and client API stay unchanged. Deleting source items can invalidate
-summaries, so size session storage for the whole stream.
+Both `full_history` and `incremental` label standalone camera images in
+model input using elapsed time from Session creation to registration.
+Network and queueing delays affect this time. Mixed messages and client
+timestamps keep their original content. The stored conversation and
+client API stay unchanged. The browser demo's `--server-camera-history`
+option leaves old frames in the Session so the server can validate summaries.
 
-A camera frame covered by a visual summary no longer consumes space in the
-original dialogue window. If deleting later turns makes that frame the current
-input again, Qwen sends the original image. When the browser demo runs with
-`--server-camera-history`, it leaves old frames in the session so the server
-can validate their summaries.
+`keep_recent_image_tokens` only sets the desired size of the recent image
+window. When omitted, token-based compression uses the shared trigger as
+the image retention target. The event timeline, visual priority and removal
+of fully summarized observations also apply with the default message window.
+A trigger at or above the effective context limit produces a startup warning
+because a foreground request can lose older turns before compression starts.
+
+### Dialogue and visual summary limits
 
 For a fixed input target, set `dialogue_input_tokens_per_summary` and omit
 `keep_recent_dialogue_tokens`. The target counts original dialogue, including
@@ -541,7 +580,7 @@ length-truncated result. Visual prompts do not specify a token-length target.
 `max_visual_summary_tokens` independently bounds generation, raw and parsed output,
 and storage for both frame summaries and visual-note consolidation. Changing
 `max_dialogue_summary_tokens` or `summary_target_tokens` does not change those visual limits.
-For a policy that compresses visual history, `max_visual_summary_tokens` must be
+When image input and visual compression are enabled, `max_visual_summary_tokens` must be
 below the effective context limit (the smaller of model capacity and
 `max_context_tokens`). Initialization rejects an unusable reservation. Smaller
 contexts therefore need an explicit smaller visual limit; noncompressing
@@ -595,12 +634,11 @@ unfinished dialogue folds retain priority. The newest camera observation
 can exceed the soft target, and a frame blocking a required dialogue fold
 can be summarized earlier. The hard request limits still apply.
 
-With `keep_recent_image_tokens`, fully summarized camera observations no longer
-add per-frame placeholders to the foreground prompt or the source count.
-Mixed user questions, decoding failures and partially covered observations
-retain their text and markers. The Session still owns the original records,
-so this does not limit total Session storage. Leaving the option unset keeps
-the original visual target and rendering behavior.
+Fully summarized standalone camera observations add no per-frame placeholders
+to the foreground prompt or the source count. Mixed questions, decoding
+failures and partially covered observations retain their text and markers.
+If a deletion makes an earlier frame current again, Qwen uses the original
+image for that response.
 
 Counting runs in joined CPU workers. Dialogue targets sum the rendered token
 costs of complete original turns, including their chat templates and expanded
@@ -699,8 +737,8 @@ Visual summaries are separate from dialogue memory. Source images remain
 available until a valid visual result commits; dialogue compression waits for
 its visual sources to be summarized or explicitly marked unavailable. Foreground requests include visual memories
 and uncompressed images. A camera-only response can still use the last original
-frame after the entire history has been summarized. Consumed originals use a neutral “original image omitted”
-marker, which remains accurate if visual memory is retired or excluded from this
+frame after the entire history has been summarized. Consumed images in
+mixed messages use a neutral “original image omitted” marker, which remains accurate if visual memory is retired or excluded from this
 request. If current input plus memories exceeds capacity, the
 runtime removes dialogue memory and then oldest visual memories before failing
 the current request. It subsequently adds older whole turns while they fit.
@@ -1326,10 +1364,11 @@ park background scheduling. An optional exact `<12.500 seconds>` text part is
 also treated as observation metadata. Text questions, mixed image/question
 messages, audio commits and `response.create` retain interaction priority;
 observations arriving afterward do not clear an already pending question.
-Within Qwen's summary-aware history, timestamped image observations form separate
-completed source groups while no question is pending. This lets compression make
-progress before the first answer. Unanswered text, audio and unlabelled images
-remain protected until an assistant reply. The default `full_history` renderer
+Within Qwen's summary-aware history, standalone images with or without
+timestamps form separate completed groups while no question is pending.
+This lets compression progress before the first answer. Pending text, audio,
+mixed image questions and the latest frame preceding a question stay
+protected until an assistant reply. The default `full_history` renderer
 continues to submit all originals and uses its original grouping rules.
 Requests may specify short retry delays and a cooldown for subsequent attempts;
 failures remain keyed to the same source as newer observations arrive. Background
