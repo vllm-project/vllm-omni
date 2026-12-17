@@ -69,6 +69,7 @@ from vllm_omni.diffusion.offloader.config import (
     DIT_COMPONENT,
     TEXT_ENCODER_COMPONENT,
     OffloadStrategy,
+    offload_enabled,
     offload_streams_blocks,
     resolve_offload,
     resolve_offload_strategy,
@@ -433,9 +434,8 @@ def _minimax_h3_output_canvas(
     target: MiniMaxH3LatentUpscaleTarget | None,
 ) -> tuple[int, int]:
     """The decoded frame size, which the upscaler moves when it runs."""
-    if target is None:
-        return int(shape["height"]), int(shape["width"])
-    return target.height, target.width
+    height, width = (int(shape["height"]), int(shape["width"])) if target is None else (target.height, target.width)
+    return height - 2 * shape.get("crop_top", 0), width
 
 
 def _minimax_h3_execution_facts(height: int, width: int, context: Mapping[str, Any]) -> dict[str, Any]:
@@ -1666,7 +1666,7 @@ class MiniMaxH3Pipeline(
             # The hybrid modules must exist before the branch tensors stream in.
             self.transformer.enable_vdn(self._vdn.config)
         if self._vdn is None and not modular:
-            self._regenerate = resolve_regenerate_adapter(od_config, self.transformer)
+            self._regenerate = self._load_refinement_adapter(od_config)
         if self._regenerate is not None:
             self._regenerate.check_serving_contract(partition=self.partition, od_config=od_config)
         self._fasth3 = (
@@ -2599,10 +2599,12 @@ class MiniMaxH3Pipeline(
         """
         video_latent, audio_latent = init_latents
         video_prior = minimax_h3_patchify_video_latent(
-            video_latent.detach().to(device="cpu", dtype=torch.float32),
+            video_latent.detach().to(device=noise_video.device, dtype=torch.float32),
             patch_size=(1, 2, 2),
         )
-        audio_prior = minimax_h3_pack_audio_latent(audio_latent.detach().to(device="cpu", dtype=torch.float32))
+        audio_prior = minimax_h3_pack_audio_latent(
+            audio_latent.detach().to(device=noise_audio.device, dtype=torch.float32)
+        )
         if video_prior.shape != noise_video.shape:
             raise ValueError(
                 f"refine video rows {tuple(video_prior.shape)} do not match the "
@@ -2624,7 +2626,7 @@ class MiniMaxH3Pipeline(
         if offloader is not None and enabled:
             try:
                 offloader.activate()
-                yield
+                yield offloader
             finally:
                 offloader.deactivate()
             return
@@ -2636,6 +2638,12 @@ class MiniMaxH3Pipeline(
         finally:
             if controller is not None and enabled:
                 controller.offload_resident_layers()
+
+    def _load_refinement_adapter(self, od_config):
+        return resolve_regenerate_adapter(od_config, self.transformer)
+
+    def _refinement_noise(self, **kwargs):
+        return None
 
     def _build_denoise_inputs(
         self,
@@ -2709,7 +2717,19 @@ class MiniMaxH3Pipeline(
             shift_scale=audio_shift,
             base_schedule=base_schedule,
         )
-        if precomputed_initial_noise is None:
+        refinement_anchor = None
+        refinement_noise = self._refinement_noise(
+            visual_condition=visual_condition,
+            init_latents=init_latents,
+            locked_audio_rows=locked_audio_rows,
+            num_steps=num_steps,
+            rows=latent_t * (latent_h // 2) * (latent_w // 2),
+            audio_t=audio_t,
+            seed=seed,
+        )
+        if refinement_noise is not None:
+            refinement_anchor, initial_video, initial_audio, video_sigmas = refinement_noise
+        elif precomputed_initial_noise is None:
             initial_video, initial_audio = self._initial_noise(
                 seed=seed,
                 latent_t=latent_t,
@@ -2799,7 +2819,7 @@ class MiniMaxH3Pipeline(
             )
 
         visual_anchor = visual_condition
-        if visual_anchor is not None:
+        if visual_anchor is not None and refinement_anchor is None:
             condition_shapes = visual_condition_shapes
             if condition_shapes is None and visual_condition_shape is not None:
                 condition_shapes = [visual_condition_shape]
@@ -2815,10 +2835,14 @@ class MiniMaxH3Pipeline(
                 precomputed_noise_rows=precomputed_visual_condition_noise,
                 guided=bool(guide_blocks),
             )
+        if refinement_anchor is not None:
+            visual_anchor = refinement_anchor
+        if visual_anchor is not None:
             full_video = torch.zeros(
                 branch.img_pos.shape[0],
                 96,
                 dtype=torch.float32,
+                device=initial_video.device,
             )
             full_video[branch.update_mask] = initial_video
             initial_video = full_video
@@ -2917,6 +2941,7 @@ class MiniMaxH3Pipeline(
                 branch.audio_pos.shape[0],
                 32,
                 dtype=torch.float32,
+                device=initial_audio.device,
             )
             full_audio[branch.audio_update_mask] = initial_audio
             initial_audio = full_audio
@@ -3121,7 +3146,14 @@ class MiniMaxH3Pipeline(
         cache_runtime = getattr(self, "_cache_dit_runtime", None)
         if cache_runtime is not None:
             cache_runtime.refresh(len(inputs["sigmas_video"]) - 1)
-        with self._resident_dit_layers_on_device(enabled=transformer is self.transformer):
+        with self._resident_dit_layers_on_device(enabled=transformer is self.transformer) as offloader:
+            workspaces = None
+            if offloader is not None and request_context is not None:
+                layout = (task, latent_t, latent_h, latent_w, audio_t, branch.seq_len, branch.used_len)
+                workspaces = request_context.setdefault("dit_workspace_bytes", {})
+                begin_step = partial(offloader.begin_step, workspace=workspaces.get(layout))
+            else:
+                begin_step = offloader.begin_step if offloader is not None else None
             with self.progress_bar(total=len(inputs["sigmas_video"]) - 1) as progress:
                 video_rows, audio_rows = minimax_h3_denoise_loop(
                     sampler=inputs["sampler"],
@@ -3141,8 +3173,11 @@ class MiniMaxH3Pipeline(
                     base=inputs.get("base_branch"),
                     keep_steps=inputs.get("keep_steps"),
                     base_cond_rows=inputs.get("base_cond_rows"),
+                    begin_step=begin_step,
                     update_progress=lambda step, video, audio: progress.update(),
                 )
+            if workspaces is not None and offloader.cache is not None:
+                workspaces[layout] = offloader.cache.workspace
 
         # keep_steps: after the mid-loop switch the running rows live on the
         # image-only base layout, so unpack against the branch that was
@@ -3168,6 +3203,7 @@ class MiniMaxH3Pipeline(
         width: int,
         max_pending: int = 2,
         batch_frames: int = 17,
+        crop_top: int = 0,
         video_codec_options: dict[str, str] | None = None,
         frame_counts: list[int] | None = None,
         trim: Mapping[str, Any] | None = None,
@@ -3209,6 +3245,7 @@ class MiniMaxH3Pipeline(
                     max_pending=max_pending,
                     video_codec_options=video_codec_options,
                     crop=(height, width),
+                    crop_top=crop_top,
                     skip_frames=0 if trim is None else int(trim["frames"]),
                 )
                 start_error: BaseException | None = None
@@ -3722,11 +3759,14 @@ class MiniMaxH3Pipeline(
         header = [(media.to_metadata(), [value.dtype for value in tensors])] if media is not None else [None]
         dist.broadcast_object_list(header, src=0, group=group)
         metadata, dtypes = header[0]
+        on_device = range(metadata["image_count"], metadata["image_count"] + metadata["video_count"])
+        if offload_enabled(self.od_config):
+            on_device = range(0)
         received = []
         for index, dtype in enumerate(dtypes):
             value = _broadcast_tensor(tensors[index] if rank == 0 else None, dtype=dtype, device=self.device)
             if rank != 0:
-                received.append(value.cpu())
+                received.append(value if index in on_device and dtype == torch.uint8 else value.cpu())
             del value
         if rank == 0:
             assert media is not None
@@ -3933,6 +3973,7 @@ class MiniMaxH3Pipeline(
         sampling: Any,
         *,
         require_external_text: bool = False,
+        refine_source_video: bool = False,
         request_context: dict[str, Any] | None = None,
     ) -> tuple[MiniMaxH3EncoderConditioning, list[tuple[torch.Tensor, torch.Tensor]] | None]:
         """Prepare media once and encode either shared text or each window's text.
@@ -3985,6 +4026,7 @@ class MiniMaxH3Pipeline(
                     sampling,
                     task=task,
                     prepared_reference_videos=self._extract_prepared_reference_videos(raw_prompt),
+                    refine_source_video=refine_source_video,
                 )
                 # CodeVideoModel keep_steps: validate and normalize before any
                 # encoder work, then encode the image-only presentation only
@@ -4064,6 +4106,7 @@ class MiniMaxH3Pipeline(
                 if (
                     request_context is not None
                     and task == "ref2va"
+                    and not refine_source_video
                     and continuation is None
                     and resolve_continuation_request(sampling.extra_args or {}) is None
                 ):
@@ -4785,6 +4828,17 @@ class MiniMaxH3Pipeline(
         num_steps = self._regenerate.check_request(sampling)
         if conditioning.task not in REGENERATE_SUPPORTED_TASKS:
             raise OmniClientError(f"Open-H3-Regenerate refines T2VA drafts, got task={conditioning.task!r}")
+        return self._prepare_refinement_inputs(conditioning, sampling, num_steps=num_steps)
+
+    def _prepare_refinement_inputs(
+        self,
+        conditioning: MiniMaxH3EncoderConditioning,
+        sampling: Any,
+        *,
+        num_steps: int,
+        output_size: tuple[int, int] | None = None,
+    ) -> dict[str, Any]:
+        extra = sampling.extra_args or {}
         source = conditioning.video_edit_clean_rows
         if source is None or conditioning.video_edit_mask is None or bool(conditioning.video_edit_mask.any()):
             raise OmniClientError("Open-H3-Regenerate needs the draft as source_video and no video_noise_mask")
@@ -4814,6 +4868,8 @@ class MiniMaxH3Pipeline(
         upscale_extra = (
             extra if extra.get("latent_upscale") is not None else {"latent_upscale": REGENERATE_DEFAULT_UPSCALE}
         )
+        if output_size is not None:
+            upscale_extra = {"latent_upscale": {"width": output_size[0], "height": output_size[1], "align": 32}}
         target = self._resolve_latent_upscale(upscale_extra, latent_h=latent_h, latent_w=latent_w)
         if target is not None and (target.latent_height % 2 or target.latent_width % 2):
             # Regenerate always refines the upscaled draft, which patchifies 2x2.
@@ -4821,6 +4877,16 @@ class MiniMaxH3Pipeline(
                 "Open-H3-Regenerate refines the upscaled draft, so latent_upscale must give a latent height and "
                 "width divisible by 2 (32 pixels); use align=32 or a compatible target size"
             )
+        blocks = None
+        crop_top = 0
+        if output_size is not None:
+            width, height = output_size
+            if target is None or target.width != width or target.height < height:
+                raise OmniClientError("IC cannot prepare the requested output canvas")
+            crop_top = (target.height - height) // 2
+            blocks = [
+                {"kind": "video", "latent_t": latent_t, "latent_h": latent_h, "latent_w": latent_w, "ref_audio_t": 0}
+            ]
         self._validate_refine_token_budget(
             task=conditioning.task,
             target=target,
@@ -4830,7 +4896,7 @@ class MiniMaxH3Pipeline(
             audio_t=conditioning.audio_t,
             text_len=int(conditioning.hidden_states.shape[0]),
             keyframe_count=0,
-            ref_blocks=None,
+            ref_blocks=blocks,
         )
         quality_plan = self._quality_policy.resolve(
             quality=sampling.quality,
@@ -4849,7 +4915,8 @@ class MiniMaxH3Pipeline(
             "control_rows": None,
             "control_context_scale": 1.0,
             "regenerate_source": (video_latent, audio_latent),
-            "regenerate_output_audio": draft_audio,
+            "regenerate_output_audio": draft_audio.to(device=self.device) if draft_audio is not None else None,
+            "crop_top": crop_top,
             "task": conditioning.task,
             "latent_upscale": target,
             "latent_refine": MiniMaxH3LatentRefineSpec(strength=1.0),
@@ -4863,12 +4930,12 @@ class MiniMaxH3Pipeline(
             "audio_t": conditioning.audio_t,
             "text_embeddings": conditioning.hidden_states.to(device=self.device, dtype=torch.bfloat16),
             "text_tags": conditioning.token_tags.to(device=self.device, dtype=torch.long),
-            "visual_condition": None,
-            "visual_condition_shape": None,
+            "visual_condition": source.to(device=self.device) if blocks else None,
+            "visual_condition_shape": (latent_t, latent_h, latent_w) if blocks else None,
             "audio_condition": None,
             "ref_audio_t": None,
-            "ref_blocks": None,
-            "visual_condition_shapes": None,
+            "ref_blocks": blocks,
+            "visual_condition_shapes": [(latent_t, latent_h, latent_w)] if blocks else None,
             "audio_condition_lengths": None,
             "locked_audio_rows": silence.to(device=self.device),
             "keyframe_frame_indices": None,
@@ -4877,9 +4944,11 @@ class MiniMaxH3Pipeline(
             "seed": int(sampling.seed if sampling.seed is not None else 42),
             "sampler": "euler",
             "num_steps": num_steps,
-            "video_shift": REGENERATE_VIDEO_SHIFT,
+            "video_shift": self._regenerate.video_shift if blocks else REGENERATE_VIDEO_SHIFT,
             "audio_shift": self.default_audio_shift,
-            "base_schedule": regenerate_schedule(num_steps).base_schedule,
+            "base_schedule": (
+                self._regenerate.schedule(num_steps) if blocks else regenerate_schedule(num_steps)
+            ).base_schedule,
             "num_outputs": _resolve_minimax_h3_num_outputs(sampling.num_outputs_per_prompt),
             "preencode_mp4": bool(extra.get("preencode_mp4", False)),
             "preencode_batch_frames": (
@@ -5081,6 +5150,7 @@ class MiniMaxH3Pipeline(
         upscale_target = context.get("latent_upscale")
         latent_refine = context.get("latent_refine")
         height, width = _minimax_h3_output_canvas(context, upscale_target)
+        crop_top = context.get("crop_top", 0)
         latent_continuation = context.get("latent_continuation")
         prefix = None if latent_continuation is None else _device_prefix(latent_continuation, self.device)
         trim = _continuation_trim(latent_continuation)
@@ -5153,6 +5223,7 @@ class MiniMaxH3Pipeline(
                             audio_latent,
                             height=height,
                             width=width,
+                            crop_top=crop_top,
                             video_codec_options=context["video_codec_options"],
                             batch_frames=context["preencode_batch_frames"],
                             frame_counts=frame_counts,
@@ -5164,9 +5235,11 @@ class MiniMaxH3Pipeline(
                     video, audio = self.decode(
                         video_latent,
                         audio_latent,
-                        height=height,
+                        height=height + 2 * crop_top,
                         width=width,
                     )
+                    if crop_top:
+                        video = video[..., crop_top : crop_top + height, :]
                     if trim is not None:
                         # Decode keeps the real tail as causal context; return only new frames.
                         video, audio = trim_decoded_overlap(video, audio, **trim)

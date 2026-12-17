@@ -426,6 +426,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     ),
     "Flux3Pipeline": _runtime_only("uses custom _load_diffusion_lora_adapter and binding validator"),
     "MiniMaxH3Pipeline": _runtime_only("uses custom _load_diffusion_lora_adapter and MoE routing"),
+    "RegenerateH3Pipeline": _runtime_only("uses fixed, load-time IC/HyperFlow/Sharp adapter fusion"),
     "MiniMaxH3ModularPipeline": _runtime_only("uses custom _load_diffusion_lora_adapter and MoE routing"),
     "BagelPipeline": _runtime_only("uses layer-level _create_omni_lora_layer factory; pending spec migration"),
     # Structural / declaration defects named in RFC #10444 §2.3 & §4
@@ -486,6 +487,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "HyNomasModularPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "HyNomasPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "InternVLAA1Pipeline": _not_capable("VLA action pipeline; no merged-LoRA contract"),
+    "InvokerRenderPipeline": _not_capable("rejects LoRA requests and has no merged-LoRA adapter mapping"),
     "Kandinsky6TI2VAPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "Krea2Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "KyutaiAuraPipeline": _not_capable(
@@ -502,6 +504,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "LancePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "LingBotVideoPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "LingBotWorldCausalDMDPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
+    "LongCatAudioDiT": _not_capable("external LongCat runtime has no merged-LoRA contract"),
     "LongCatImageEditPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "LongCatImagePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "LongCatVideoAvatarPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
