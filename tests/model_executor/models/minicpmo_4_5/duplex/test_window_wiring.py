@@ -1646,7 +1646,7 @@ def test_flattened_layout_preflight_preserves_storage():
     torch.testing.assert_close(storage, before)
 
 
-def test_dual_span_preserves_the_same_units_on_scheduler_and_worker(monkeypatch):
+def test_dual_span_preserves_the_same_units_on_scheduler_and_worker(monkeypatch, mocker):
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex import window_kv
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import MiniCPMO45DuplexWindowConfig
 
@@ -1673,15 +1673,12 @@ def test_dual_span_preserves_the_same_units_on_scheduler_and_worker(monkeypatch)
         _minicpmo45_window_units=units[:-1],
         _minicpmo45_window_open_start=size - 100,
     )
-    duplex = {
-        "seq": 81,
-        "data_plane": True,
-        "runtime_config": {
-            "duplex_window_config": cfg,
-            "duplex_first_append_context_tokens": prefix,
-            "duplex_window_prefix_tokens": prefix,
-        },
+    runtime = {
+        "duplex_window_config": cfg,
+        "duplex_first_append_context_tokens": prefix,
+        "duplex_window_prefix_tokens": prefix,
     }
+    duplex = {"seq": 81, "data_plane": True, "runtime_config": runtime}
     update = SimpleNamespace(prompt_token_ids=[0] * 50, model_intermediate_buffer={"duplex": duplex})
     manager.compact_request_blocks = lambda *args, **kwargs: 0
     scheduler.cache_config = SimpleNamespace(block_size=BLOCK_SIZE, cache_dtype="fp8")
@@ -1697,19 +1694,19 @@ def test_dual_span_preserves_the_same_units_on_scheduler_and_worker(monkeypatch)
     assert "stage0_reanchor" not in duplex
     platform.is_cuda = lambda: True
     # A missing prefix can balance if the ledger counted the prefix in unit 1.
-    calls = []
-    manager.compact_request_blocks = lambda *args, **kwargs: calls.append(kwargs) or 0
-    runtime = duplex["runtime_config"]
+    manager.compact_request_blocks = mocker.Mock(return_value=0)
     del runtime["duplex_first_append_context_tokens"]
     units[0]["length"] += prefix
     assert policy.apply_session_window(scheduler, session, update) is None
-    assert len(calls) == 1 and "stage0_reanchor" not in duplex
+    manager.compact_request_blocks.assert_called_once()
+    assert "stage0_reanchor" not in duplex
     runtime["duplex_first_append_context_tokens"] = prefix
     units[0]["length"] -= prefix
     with monkeypatch.context() as patch:
         patch.setitem(cfg, "basic_window_low_tokens", 1000)
         assert policy.apply_session_window(scheduler, session, update) is None
-        assert len(calls) == 2 and "stage0_reanchor" not in duplex
+        assert manager.compact_request_blocks.call_count == 2
+        assert "stage0_reanchor" not in duplex
     plan = policy.apply_session_window(scheduler, session, update)
     assert plan is not None
     command = duplex["stage0_reanchor"]
