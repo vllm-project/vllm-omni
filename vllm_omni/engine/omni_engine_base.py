@@ -297,8 +297,7 @@ class OmniEngineBase:
                     exc_info=True,
                 )
 
-        # Subclasses check deployment invariants here, before any stage
-        # process is launched (a failure is cheap at this point).
+        self._apply_deployment_defaults(kwargs)
         self._validate_deployment()
 
         # Tri-state: None means "not specified" — the deploy yaml's per-stage
@@ -610,6 +609,9 @@ class OmniEngineBase:
                 loop.close()
                 if self.tracer_provider is not None:
                     self.tracer_provider.shutdown()
+
+    def _apply_deployment_defaults(self, kwargs: dict[str, Any]) -> None:
+        """Select a deployment before plugin validation and stage resolution."""
 
     def _validate_deployment(self) -> None:
         """Seam: check ``pipeline_config`` / ``deploy_config`` before stages start (default: nothing)."""

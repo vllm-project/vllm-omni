@@ -1252,7 +1252,8 @@ for queue updates and the final validity check before delivery.
   handled; cancelled turns never become final, and later spans are counted in
   `late_spans`. With the flag off nothing is stamped or attached, and stage
   schedulers check only newly scheduled requests. Single-host only: the API and
-  stage processes must share one `CLOCK_MONOTONIC`. The engine rejects
+  stage processes must share one `CLOCK_MONOTONIC`. Both the head and
+  headless replicas reject
   `--duplex-collect-stats` and `duplex_session.collect_stats: true` in
   distributed stage mode before starting workers. A distributed head can
   accept remote replicas after startup even if all initial replicas are local.
@@ -1895,7 +1896,10 @@ inherit the MiniCPM-o deployment. Derived deploy files, distributed
 stages, explicit stage overrides (including SDK
 `stage_<id>_*` arguments), strategy overrides,
 custom parallelism and explicit `max_num_seqs` or `gpu_memory_utilization`
-bypass the automatic selection. In local deployments,
+bypass the automatic selection. Disabling chunked prefill or setting
+`disable_chunked_mm_input=True` also bypasses it. A single video can
+require 4,096 tokens, more than the automatic profile's 320-token budget.
+In local deployments,
 `--duplex-collect-stats` enables the session statistics used for busy RTF.
 
 For the automatic 64-session setting, the Thinker uses FlashAttention and decodes
@@ -1962,7 +1966,9 @@ do not guarantee space for all active histories. Duplex sessions retain KV
 between appends. Check the stage-0 KV utilization, running requests and
 capacity waiters together when sizing the pool for a different workload.
 
-The automatic 64-session setting admits up to two appends per step with a
+The automatic 64-session setting uses the fixed C64 deployment with
+overrides for Thinker attention, decode burst and optional CPU placement.
+It admits up to two appends per step with a
 320-token budget, including space for typical session prefixes.
 Longer prompts can span steps. During decode, `ar_decode_burst: 2`
 defers new media for up to two consecutive scheduler steps. When
@@ -1975,8 +1981,9 @@ turn priority, a positive prefill row cap and the model's decode policy.
 Parked sessions retain their KV blocks but release their runner rows.
 Below 80% KV usage, when both queues have work and the prefill row cap
 allows admission, the FCFS scheduler alternates between KV holders and
-the waiting queue. An ordinary chat request at the front of that queue
-gets the same opportunity as a new duplex stream.
+the waiting queue. On the waiting queue's turn, vLLM can resume a
+preempted request, admit a request whose grammar has finished compiling,
+or skip a pending grammar and continue to the next request.
 
 The optional `minicpmo_4_5_duplex_c64.yaml` fixes capacity at 64,
 uses Triton attention for the Thinker text decoder and permits up to

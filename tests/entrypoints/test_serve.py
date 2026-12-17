@@ -17,6 +17,7 @@ import pytest
 from pytest_mock import MockerFixture
 from vllm.v1.engine.utils import EngineZmqAddresses
 
+from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni import platforms
 from vllm_omni.config.omni_config import (
     VllmOmniDiffusionStageConfig,
@@ -959,6 +960,45 @@ def _make_headless_args(*, explicit_keys: frozenset[str] | None = None, **kwargs
         unfiltered_ns=ns,
         explicit_keys=frozenset(ns.__dict__.keys()) if explicit_keys is None else explicit_keys,
     )
+
+
+@pytest.mark.parametrize("source", ["cli", "yaml", "off"])
+def test_headless_duplex_stats_rejected_before_worker_startup(tmp_path, mocker, source):
+    (tmp_path / "config.json").write_text('{"model_type":"minicpmo_4_5"}')
+    deploy = get_deploy_config_path("minicpmo_4_5.yaml")
+    if source == "yaml":
+        overlay = tmp_path / "stats.yaml"
+        overlay.write_text(f"base_config: {deploy}\nduplex_session:\n  collect_stats: true\n")
+        deploy = overlay
+    argv = [
+        "serve",
+        str(tmp_path),
+        "--omni",
+        "--headless",
+        "--stage-id",
+        "1",
+        "--omni-master-address",
+        "127.0.0.1",
+        "--omni-master-port",
+        "26000",
+        "--deploy-config",
+        str(deploy),
+    ]
+    if source == "cli":
+        argv.append("--duplex-collect-stats")
+    args = _parse_serve_args(argv)
+    startup = mocker.patch("vllm_omni.engine.stage_init_utils.prepare_engine_environment", side_effect=StopIteration)
+    cmd = OmniServeCommand()
+    if source == "off":
+        cmd.validate(args)
+        with pytest.raises(StopIteration):
+            cmd.cmd(args)
+        startup.assert_called_once()
+    else:
+        with pytest.raises(ValueError, match="distributed stage mode"):
+            cmd.validate(args)
+            cmd.cmd(args)
+        startup.assert_not_called()
 
 
 def test_run_headless_requires_stage_id() -> None:

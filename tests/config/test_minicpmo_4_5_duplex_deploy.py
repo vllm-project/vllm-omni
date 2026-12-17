@@ -8,7 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, SchedulerConfig
+from vllm.v1.core.encoder_cache_manager import compute_mm_encoder_budget
 
 from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.config.omni_config import VllmOmniConfig
@@ -123,6 +124,11 @@ def test_duplex_cpu_locality(monkeypatch, available, allowed, nodes, expected):
         (_DEPLOY, 80, {}, 64),
         ("./" + _DEPLOY, 80, {}, 64),
         (_DEPLOY, 79, {}, 16),
+        (_DEPLOY, 79, {"disable_chunked_mm_input": True}, 16),
+        (_DEPLOY, 80, {"disable_chunked_mm_input": True}, 16),
+        (_DEPLOY, 80, {"disable_chunked_mm_input": False}, 64),
+        (_DEPLOY, 80, {"enable_chunked_prefill": False}, 16),
+        (_DEPLOY, 80, {"stage_overrides": {"0": {"disable_chunked_mm_input": True}}}, 16),
         ("sage_interaction.yaml", 80, {}, 16),
         ("realtime_venus_omni.yaml", 80, {}, 16),
         (_DEPLOY, 80, {"stage_overrides": {"0": {"kv_cache_memory_bytes": 12 * 1024**3}}}, 16),
@@ -163,8 +169,10 @@ def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, over
     engine._client_config = None
     engine._single_stage_id_filter = None
     engine.single_stage_mode = False
-    engine._validate_deployment()
     kwargs = {"deploy_config": path, **override}
+    engine._apply_deployment_defaults(kwargs)
+    engine._validate_deployment()
+    assert engine.duplex_session_config.max_sessions == capacity
     config_path, stages = engine._resolve_stage_configs(str(tmp_path), kwargs, trust_remote_code=True)
     engine._set_pipeline_runtime_config(engine.pipeline_config, config_path)
     assert engine.duplex_session_config.collect_stats
@@ -172,6 +180,17 @@ def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, over
     assert all(s.model_config.duplex_max_sessions == capacity for s in stages)
     assert all(_project_omni_stage_engine_args(s).get("quantization") is None for s in stages)
     thinker = _project_omni_stage_engine_args(stages[0])
+    thinker_overrides = override.get("stage_overrides", {}).get("0", override)
+    if "disable_chunked_mm_input" in thinker_overrides:
+        assert thinker["disable_chunked_mm_input"] is thinker_overrides["disable_chunked_mm_input"]
+        scheduler = SchedulerConfig(
+            max_model_len=40960,
+            is_encoder_decoder=False,
+            max_num_seqs=thinker["max_num_seqs"],
+            max_num_batched_tokens=thinker["max_num_batched_tokens"],
+            disable_chunked_mm_input=thinker["disable_chunked_mm_input"],
+        )
+        compute_mm_encoder_budget(scheduler, {"image": 640, "video": 4096, "audio": 300})
     for key in ("max_num_seqs", "gpu_memory_utilization"):
         if key in override:
             assert thinker[key] == override[key]
@@ -199,7 +218,7 @@ def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, over
             assert [_project_omni_stage_engine_args(s)["max_num_seqs"] for s in stages] == [16, 16, 8]
         assert "duplex_cache_default_reference" not in thinker.get("hf_overrides", {})
         assert thinker["speculative_config"]["num_speculative_tokens"] == 7
-        custom_kv = "stage_overrides" in override or "stage_0_kv_cache_memory_bytes" in override
+        custom_kv = "kv_cache_memory_bytes" in thinker_overrides or "stage_0_kv_cache_memory_bytes" in override
         assert thinker["kv_cache_memory_bytes"] == (12 if custom_kv else 8) * 1024**3
         if "stage_0_max_num_batched_tokens" in override:
             assert thinker["max_num_batched_tokens"] == 512

@@ -1372,6 +1372,21 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         unit = self._isolation_unit(request)
         return None if unit is None else len(unit)
 
+    def _has_waiting_prefill_candidate(self) -> bool:
+        """Give upstream a turn to resume preempted rows or skip blocked heads.
+
+        Keep KV holders eligible when every waiter is parked or compiling a grammar.
+        """
+        for request in self.waiting:
+            if not self._request_is_runnable(request):
+                continue
+            if request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
+                output = request.structured_output_request
+                if output is None or output.grammar is None:
+                    continue
+            return True
+        return False
+
     def _prefer_decode(self, running: int) -> bool:
         prefer = getattr(self._window_policy, "prefer_decode", None)
         if prefer is None or self._pause_state != PauseState.UNPAUSED or self.policy != SchedulingPolicy.FCFS:
@@ -1565,9 +1580,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 and self.waiting
                 and self.kv_holding_waiting
                 and self.policy == SchedulingPolicy.FCFS
-                and self.waiting.peek_request().status == RequestStatus.WAITING
                 and self._pause_state == PauseState.UNPAUSED
                 and self.kv_cache_manager.usage < 0.8
+                and self._has_waiting_prefill_candidate()
             ):
                 self._prefer_waiting = not self._prefer_waiting
                 if self._prefer_waiting:

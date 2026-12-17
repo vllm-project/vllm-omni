@@ -23,7 +23,12 @@ from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
 
-from vllm_omni.config.stage_config import _DEPLOY_DIR, _STAGE_OVERRIDE_PATTERN, DuplexSessionRuntimeConfig
+from vllm_omni.config.stage_config import (
+    _DEPLOY_DIR,
+    _STAGE_OVERRIDE_PATTERN,
+    DuplexSessionRuntimeConfig,
+    load_deploy_config,
+)
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
 from vllm_omni.engine.duplex.config import (
     DuplexCapabilities,
@@ -156,11 +161,8 @@ class DuplexOmniEngine(AsyncOmniEngine):
                 "DuplexOmniEngine requires a deploy config with session_mode: duplex "
                 f"(got {getattr(deploy_config, 'session_mode', None)!r})"
             )
-        if self.single_stage_mode and (self._collect_stats or deploy_config.duplex_session.collect_stats):
-            raise ValueError(
-                "Duplex session statistics require a shared monotonic clock. Remote replicas can join in "
-                "distributed stage mode. Remove --duplex-collect-stats and disable duplex_session.collect_stats."
-            )
+        if self.single_stage_mode:
+            deploy_config.duplex_session.validate_distributed_stats(collect_stats=self._collect_stats)
         if self._collect_stats:
             deploy_config.duplex_session = replace(deploy_config.duplex_session, collect_stats=True)
         self.duplex_session_config = deploy_config.duplex_session
@@ -169,18 +171,14 @@ class DuplexOmniEngine(AsyncOmniEngine):
         self.plugin.configure_server(self.duplex_session_config)
         validate_duplex_replica_policy(self.plugin, self.duplex_session_config)
 
-    def _resolve_stage_configs(
-        self,
-        model: str,
-        kwargs: dict[str, Any],
-        *,
-        trust_remote_code: bool | None,
-    ) -> tuple[str, list[Any]]:
+    def _apply_deployment_defaults(self, kwargs: dict[str, Any]) -> None:
+        """Use the same deploy YAML for plugin validation and stage resolution."""
         deploy = self.deploy_config
         pipeline = self.pipeline_config
-        assert deploy is not None and pipeline is not None
+        if deploy is None or pipeline is None:
+            return
         default_name = pipeline.default_deploy_config_name
-        defaults = (deploy.platforms or {}).get("cuda", {}).get("duplex_memory_defaults")
+        defaults = ((deploy.platforms or {}).get("cuda") or {}).get("duplex_memory_defaults")
         if (
             not defaults
             or defaults.get("pipeline") != pipeline.model_type
@@ -193,7 +191,9 @@ class DuplexOmniEngine(AsyncOmniEngine):
             or kwargs.get("strategy_config")
             or kwargs.get("stage_overrides")
             or any(value is not None and _STAGE_OVERRIDE_PATTERN.fullmatch(key) for key, value in kwargs.items())
-            or any(kwargs.get(key) is not None for stage in defaults["stage_overrides"].values() for key in stage)
+            # The small prefill budget requires splitting large image/video items.
+            or kwargs.get("disable_chunked_mm_input")
+            or kwargs.get("enable_chunked_prefill") is False
             or any(
                 kwargs.get(key) is not None
                 for key in (
@@ -203,11 +203,19 @@ class DuplexOmniEngine(AsyncOmniEngine):
                     "tensor_parallel_size",
                     "pipeline_parallel_size",
                     "data_parallel_size",
+                    "kv_cache_memory_bytes",
+                    "max_num_batched_tokens",
+                    "attention_backend",
+                    "speculative_config",
+                    "compilation_config",
+                    "async_scheduling",
+                    "additional_config",
+                    "hf_overrides",
                 )
             )
             or _free_cuda_memory() < defaults["min_free_gib"] * 1024**3
         ):
-            return super()._resolve_stage_configs(model, kwargs, trust_remote_code=trust_remote_code)
+            return
         bind = defaults.get("prefer_gpu_local_cpus") and all(
             kwargs.get(k) is None for k in ("numa_bind", "numa_bind_nodes", "numa_bind_cpus")
         )
@@ -223,21 +231,11 @@ class DuplexOmniEngine(AsyncOmniEngine):
                 }
                 for stage in deploy.stages
             }
-        path, stages = super()._resolve_stage_configs(
-            model, {**kwargs, "stage_overrides": overrides}, trust_remote_code=trust_remote_code
-        )
-        cap = defaults["max_sessions"]
-        deploy.duplex_session = replace(deploy.duplex_session, max_sessions=cap)
-        self.duplex_session_config = deploy.duplex_session
-        for stage in stages:
-            stage.model_config.duplex_max_sessions = cap
-            # A null override is omitted by the generic config merge. In this
-            # built-in profile it explicitly clears inherited speculation.
-            options = defaults["stage_overrides"].get(str(stage.stage_id), {})
-            if "speculative_config" in options and options["speculative_config"] is None:
-                stage.speculative_config = None
-        logger.info("Selected CUDA duplex capacity of %d sessions", cap)
-        return path, stages
+        path = str(_DEPLOY_DIR / defaults["deploy_config"])
+        self.deploy_config = load_deploy_config(path)
+        self._deploy_config_source = path
+        kwargs.update(deploy_config=path, stage_overrides=overrides)
+        logger.info("Selected CUDA duplex capacity of %d sessions", self.deploy_config.duplex_session.max_sessions)
 
     def _initialize_stages(self, stage_init_timeout: int) -> None:
         assert self.plugin is not None, "_validate_deployment() must run before the stages are initialized"

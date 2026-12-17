@@ -20,13 +20,23 @@ parked (review P2 on #9937).
 
 from __future__ import annotations
 
+from concurrent.futures import Future
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
-from vllm.v1.request import RequestStatus
+from vllm.v1.request import Request, RequestStatus
+from vllm.v1.structured_output.backend_types import StructuredOutputGrammar
 
 import vllm_omni.core.sched.omni_ar_scheduler as ar_sched_mod
+from tests.helpers.duplex_scheduler import (
+    append_duplex_frame,
+    engine_step,
+    join_duplex_sessions,
+    make_engine_duplex_scheduler,
+)
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -759,6 +769,45 @@ def test_chat_and_new_stream_progress_against_continuous_kv_appends(monkeypatch)
         if not scheduler.kv_holding_waiting:
             scheduler.kv_holding_waiting.add_request(resume)
     assert admitted == ["chat", "resume", "stream", "resume"]
+
+
+@pytest.mark.parametrize("rows", [1, 2])
+@pytest.mark.parametrize("head", ["preempted", "grammar_ready", "grammar_pending"])
+def test_prefill_fairness_visits_waiters_with_continuous_kv_appends(tmp_path, rows, head):
+    """Let upstream resume, promote or skip the head before holders consume every slot."""
+    scheduler = make_engine_duplex_scheduler(tmp_path, max_num_seqs=8)
+    scheduler._init_prefill_admission_policy({"ar_max_prefill_rows_per_step": rows})
+    streams = {f"stream-{i}": 5 for i in range(rows)}
+    join_duplex_sessions(scheduler, streams)
+    if head == "preempted":
+        chat = Request("chat", [1, 2], SamplingParams(max_tokens=4), None)
+        scheduler.add_request(chat)
+        engine_step(scheduler)
+        scheduler.running.remove(chat)
+        scheduler._preempt_request(chat, 1.0)
+        assert chat.status == RequestStatus.PREEMPTED
+    else:
+        params = SamplingParams(max_tokens=4, structured_outputs=StructuredOutputsParams(regex="[ab]"))
+        chat = Request("chat", [1, 2], params, None)
+        scheduler.add_request(chat)
+        grammar: Future[StructuredOutputGrammar] = Future()
+        chat.structured_output_request.grammar = grammar
+        if head == "grammar_ready":
+            grammar.set_result(Mock(spec=StructuredOutputGrammar))
+        else:
+            sampled, _ = append_duplex_frame(scheduler)
+            assert set(sampled) == set(streams)
+        assert chat.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    scheduler.add_request(Request("next", [3], SamplingParams(max_tokens=1), None))
+    expected = "next" if head == "grammar_pending" else "chat"
+    for _ in range(2):
+        sampled, _ = append_duplex_frame(scheduler)
+        if expected in sampled:
+            break
+        assert set(sampled) == set(streams)
+    assert expected in sampled
+    if head == "grammar_pending":
+        assert chat.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
 
 
 def _continuation_scheduler(*requests, enabled=True, rows=2):

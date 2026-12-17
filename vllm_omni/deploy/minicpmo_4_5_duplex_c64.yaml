@@ -7,6 +7,7 @@ platforms:
     stages:
       - stage_id: 0
         kv_cache_memory_bytes: 27917287424
+        # Two typical first appends, including their session prefixes.
         max_num_batched_tokens: 320
         attention_backend: TRITON_ATTN
         speculative_config: null

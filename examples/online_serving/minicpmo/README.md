@@ -67,6 +67,8 @@ The default single-GPU CUDA deployment uses 64 duplex sessions when at
 least 80 GiB is free at startup. It reserves 26 GiB for Thinker KV and
 keeps the checkpoint precision. With less free memory or an unavailable
 memory reading, it keeps 16 sessions and 8 GiB of Thinker KV.
+The automatic profile requires chunked prefill and chunked multimodal
+inputs because a single video can exceed its 320-token step budget.
 To measure busy RTF in a local deployment, add `--duplex-collect-stats`.
 Distributed stage mode cannot use this option because remote replicas
 can join after startup.
