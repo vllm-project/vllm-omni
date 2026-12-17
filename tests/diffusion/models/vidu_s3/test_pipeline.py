@@ -80,6 +80,7 @@ def _batch(tmp_path, *, task, extra_overrides=None, num_frames=None, prompt="A t
                     str(video),
                 ],
                 check=True,
+                stdin=subprocess.DEVNULL,
             )
         else:
             from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
