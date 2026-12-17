@@ -24,7 +24,7 @@ and API contract. This profile qualifies only the 0.6B CustomVoice checkpoint.
 
 | Task | Model | Profile status | Topology |
 | --- | --- | --- | --- |
-| CustomVoice synthesis in English and Chinese | `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice` | Online requests completed; review audio for application-specific pronunciation and style quality | Two stages share GPU 0; TP=1 per stage |
+| CustomVoice synthesis in English and Chinese | `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice` | Online requests completed | Two stages share GPU 0; TP=1 per stage |
 
 ## References
 
@@ -94,25 +94,9 @@ curl -X POST http://localhost:8091/v1/audio/speech \
     --output chinese.wav
 ```
 
-Emotion/style instruction with the same text and speaker as a neutral control:
-
-```bash
-curl -X POST http://localhost:8091/v1/audio/speech \
-    -H 'Content-Type: application/json' \
-    -d '{"input":"I am delighted to share this result with you.","voice":"vivian","language":"English"}' \
-    --output neutral.wav
-
-curl -X POST http://localhost:8091/v1/audio/speech \
-    -H 'Content-Type: application/json' \
-    -d '{"input":"I am delighted to share this result with you.","voice":"vivian","language":"English","instructions":"Speak with excitement"}' \
-    --output excited.wav
-```
-
-English and Chinese requests, the neutral/excited pair, a second preset speaker,
-longer text, repeated requests, and a WebSocket streaming request returned
-audio. The returned files were 24 kHz mono 16-bit PCM WAV. These checks confirm
-request completion and audio output; listen to the files to assess pronunciation,
-voice quality, and whether the style instruction is perceptible.
+English and Chinese requests, a second preset speaker, longer text, repeated
+requests, and a WebSocket streaming request returned audio. The returned files
+were 24 kHz mono 16-bit PCM WAV.
 
 ## Notes
 
@@ -146,8 +130,7 @@ voice quality, and whether the style instruction is perceptible.
   divided by generated audio duration.
 - Known limitations: tested only on the RTX 5070 Laptop GPU and the software
   and model revisions above. Latency and whole-device memory vary with host
-  load. Subjective audio quality and emotion/style perception require listening
-  review. VoiceDesign, Base, 1.7B variants, and concurrency above 4 were not
+  load. VoiceDesign, Base, 1.7B variants, and concurrency above 4 were not
   tested.
 
 ## Supported features
@@ -155,6 +138,6 @@ voice quality, and whether the style instruction is perceptible.
 | Feature | Status on this profile | Topology / guide |
 | --- | --- | --- |
 | Online CustomVoice synthesis | English and Chinese requests completed | Two stages on one GPU; see [Qwen3-TTS API and examples](./Qwen3-TTS.md) |
-| Preset speaker and style instruction | Requests returned audio; perceptual effect awaits listening review | CustomVoice; see [Qwen3-TTS guide](./Qwen3-TTS.md) |
+| Preset speaker selection | Requests with a second preset speaker returned audio | CustomVoice; see [Qwen3-TTS guide](./Qwen3-TTS.md) |
 | Chunked audio streaming | WebSocket client received four chunks | Single server; see [Qwen3-TTS guide](./Qwen3-TTS.md) |
 | VoiceDesign and Base tasks; 1.7B checkpoints | Not tested | Not qualified on this profile |
