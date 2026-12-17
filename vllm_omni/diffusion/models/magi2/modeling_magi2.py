@@ -496,9 +496,8 @@ class Magi2TransformerLayer(nn.Module):
             sinkhorn_iterations=self.config.mhc.sinkhorn_iterations,
             sinkhorn_epsilon=self.config.mhc.sinkhorn_epsilon,
         )
-        # Derived inference-only state keeps the eager and compiled paths free
-        # of version counters and per-forward Python caches. Only the MLP
-        # branch is folded; attention needs the cross-layer interface.
+        # Derived inference-only state (no version counters or per-forward caches);
+        # only the MLP branch is folded.
         self.register_buffer(
             "mhc_phi_scaled_mlp",
             torch.empty(0, dtype=torch.float32),
@@ -511,17 +510,15 @@ class Magi2TransformerLayer(nn.Module):
         )
         self._phi_scaled_source_dtype: tuple[torch.dtype, torch.dtype] | None = None
         self._phi_scaled_ready = False
-        # The fused MLP logits path replaces the add+RMSNorm gamma with a
-        # unit-gamma folded projection, which changes rounding versus the
-        # eager chain. Keep the whole branch strictly opt-in and NPU-only so
-        # the default path matches the native eager pipeline bit for bit.
+        # The fused MLP path replaces the add+RMSNorm gamma with a unit-gamma
+        # folded projection (different rounding): strictly opt-in and NPU-only
+        # so the default path stays bit-exact with the native pipeline.
         self._npu_add_rms_norm_cast = HAS_ADD_RMS_NORM_CAST and os.environ.get(
             "MAGI2_NPU_ADD_RMS_NORM_CAST", "0"
         ).strip().lower() in ("1", "true", "yes", "on")
 
-        # npu_mhc_pre consumes a single static gamma [streams, hidden]; the
-        # multimodal layers dispatch per-modality gammas by token and cannot use
-        # it. Eligible layers cache their transposed phi per branch.
+        # npu_mhc_pre consumes a single static gamma [streams, hidden];
+        # multimodal layers dispatch per-modality gammas and cannot use it.
         self._mhc_pre_op_ok = num_modality == 1
         self._mhc_pre_op_phi: dict[str, torch.Tensor] = {}
 
@@ -535,9 +532,8 @@ class Magi2TransformerLayer(nn.Module):
     def _sync_phi_scaled(self, *, force: bool = False) -> None:
         """Fold the norm gamma into ``phi_fused`` once after loading or a move.
 
-        The buffers are non-persistent, so ``state_dict``/``load_weights`` keep
-        the checkpoint contract. Callers invoke this outside the compiled
-        regions; the fused region only reads the resulting tensors.
+        Buffers are non-persistent (checkpoint contract); called outside the
+        compiled regions, the fused region only reads the result.
         """
 
         phi = self.mhc_phi_fused_mlp
@@ -564,10 +560,8 @@ class Magi2TransformerLayer(nn.Module):
     def _try_mhc_pre_op(self, streams: torch.Tensor, branch: str) -> MHCFusedPre | None:
         """One-call fused mHC pre stage (``MAGI2_NPU_MHC_PRE=1``) or ``None``.
 
-        The op computes the same single `[T, 24]` projection the native chain
-        runs and returns the pre-gated branch input plus the already-gated
-        post/residual gates, so `apply_pre` and the `compute_post_residual`
-        gating stage are both skipped on this path.
+        The op returns the pre-gated branch input plus the already-gated
+        post/residual gates, skipping ``apply_pre`` and the gating stage.
         """
         if not self._mhc_pre_op_ok:
             return None

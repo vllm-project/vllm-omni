@@ -12,9 +12,8 @@ import torch
 import torch_npu
 from vllm.triton_utils import HAS_TRITON, triton
 
-# Vendor-op capability is a property of the installed CANN build, not of the
-# runtime call: probe it once so callers can keep the unfused path when the op
-# is missing instead of failing on the first fused invocation.
+# Vendor-op capability depends on the installed CANN build: probe once so
+# callers keep the unfused path when the op is missing.
 HAS_ADD_RMS_NORM_CAST = hasattr(torch_npu, "npu_add_rms_norm_cast")
 
 from vllm_omni.diffusion.layers.mhc import (
@@ -110,11 +109,7 @@ def try_mhc_sinkhorn(
     iterations: int,
     epsilon: float,
 ) -> torch.Tensor | None:
-    """Run the Sinkhorn projection through ``torch_npu.npu_mhc_sinkhorn``.
-
-    The op consumes FP32 gated logits ``[T, 4, 4]`` and applies ``exp(x - amax)``
-    plus row/column normalization internally, matching ``sinkhorn_knopp``.
-    """
+    """Run the Sinkhorn projection through ``torch_npu.npu_mhc_sinkhorn``."""
     if (
         gated.device.type != "npu"
         or torch.compiler.is_compiling()
@@ -134,16 +129,11 @@ def try_mhc_sinkhorn(
         return None
 
     try:
-        # The CANN op starts its iteration with softmax(dim=-1) (row-wise),
-        # while sinkhorn_knopp normalizes columns first (sum over dim=-2).
-        # Transposing input/output aligns the first normalization direction.
-        # eps must be 0: sinkhorn_knopp adds eps=1e-12 to O(1) sums, which
-        # rounds away in fp32 (a no-op), but the op applies eps differently
-        # (empirically an entry clamp), where 1e-12 is significant and
-        # catastrophic on real value ranges (gated absmax 10-42, many
-        # near-zero column sums). Calibrated on 384 real gated matrices:
-        # transpose + eps=0 -> bf16 mismatch 5.7e-4 overall (fp32-noise
-        # level); direct call with eps=1e-12 -> 76% mismatch.
+        # The CANN op iterates row-wise (softmax(dim=-1)) while sinkhorn_knopp
+        # normalizes columns first: transpose aligns the direction. eps must be
+        # 0 -- the op applies eps as an entry clamp where 1e-12 is significant
+        # (calibrated: transpose+eps=0 -> 5.7e-4 bf16 noise, eps=1e-12 -> 76%
+        # mismatch).
         gated_t = gated.transpose(-1, -2).contiguous()
         result_t = torch_npu.npu_mhc_sinkhorn(
             gated_t,
@@ -151,9 +141,8 @@ def try_mhc_sinkhorn(
             num_iters=int(iterations),
             out_flag=0,
         )[0]
-        # Contiguity matters downstream: hyper_connect's try_mhc_post_op
-        # guard rejects non-contiguous residual_matrix, which would silently
-        # disable the aclnnMhcPost write-back fusion.
+        # Stay contiguous: try_mhc_post_op rejects non-contiguous
+        # residual_matrix, silently disabling the post fusion.
         return result_t.transpose(-1, -2).contiguous()
     except Exception as error:
         if _is_mhc_oom_error(error):
@@ -171,11 +160,10 @@ def try_mhc_post_residual_split(
     epsilon: float,
     out_dtype: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Eager gating, then SK-op Sinkhorn projection.
+    """Eager gating, then SK-op Sinkhorn projection (``MAGI2_NPU_MHC_SINKHORN=1``).
 
-    Enabled with ``MAGI2_NPU_MHC_SINKHORN=1``. The op stage falls back to its
-    eager equivalent when unavailable, so this never hard-fails; it returns
-    ``None`` only when the tensors are ineligible.
+    The op stage falls back to eager when unavailable; returns ``None`` only
+    when the tensors are ineligible.
     """
     alpha_post, bias_post, post_logits = post
     alpha_residual, bias_residual, residual_logits = residual
@@ -197,8 +185,6 @@ def try_mhc_post_residual_split(
     post = 2.0 * torch.sigmoid(alpha_post * scale * post_logits + bias_post.unsqueeze(0))
     gated = alpha_residual * scale * residual_logits.float() + bias_residual.unsqueeze(0).float()
 
-    # Stage 2: Sinkhorn projection (SK op, falling back to the eager
-    # iteration when the op is unavailable).
     residual = try_mhc_sinkhorn(gated, iterations=iterations, epsilon=epsilon)
     if residual is not None:
         return post.to(out_dtype), residual.to(out_dtype)
@@ -214,25 +200,13 @@ def try_mhc_pre_op(
     *,
     norm_eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-    """Run RMSNorm + mHC projection + all three gate stages via ``torch_npu.mhc_pre``.
+    """RMSNorm + mHC projection + all three gate stages via ``torch_npu.mhc_pre``.
 
-    Replaces 18 eager device kernels per branch (the "mHC Pre" block plus the
-    post/residual gate slices of "Post 系数和指数矩阵"): the op consumes the same
-    single ``[T, 24]`` projection internally and emits
-
-    - ``hin``  ``[T, H]``       bf16, pre-gated stream mix (``apply_pre`` result)
-    - ``hpost`` ``[T, 4]``      fp32, post coefficients (``2*sigmoid`` gating applied)
-    - ``hres``  ``[T, 4, 4]``   fp32, gated residual logits (linear gating applied,
-      direct ``try_mhc_sinkhorn`` input)
-
-    Calibration (2026-12-11, random data, NPU6): the op's gate formulas match the
-    native math bitwise (hpre 1.8e-7, hpost 3.6e-7, hres 7.2e-7) when ``alpha`` is
-    pre-multiplied by ``matmul_scale`` — the op does NOT apply the scale itself.
-    ``bias`` is passed unscaled, matching the native formula. ``hc_eps`` uses 0.0
-    for the same reason ``npu_mhc_sinkhorn`` requires eps=0 (the op applies eps as
-    an entry clamp; the native gating math has no epsilon at all).
-
-    Returns ``None`` when ineligible (caller falls back to the eager chain).
+    Returns ``(hin, hpost, hres)`` or ``None`` when ineligible (caller falls
+    back to the eager chain). ``alpha`` must be pre-multiplied by
+    ``matmul_scale`` (the op does not apply the scale); ``hc_eps`` is 0.0
+    because the op applies eps as an entry clamp (native gating has none).
+    Gate formulas match native bitwise (<=7.2e-7) under these conventions.
     """
     if (
         streams.device.type != "npu"
@@ -259,10 +233,7 @@ def try_mhc_pre_op(
     if failure_key in _FAILED_MHC_KERNELS:
         return None
 
-    # Real-input calibration showed that random-data calibration missed both
-    # the sinkhorn transpose/eps semantics and may hide pre-op quirks; the
-    # shipped guards below were calibrated against real dumps before this
-    # fusion was trusted numerically.
+    # Guards calibrated against real-input dumps, not random data.
     try:
         result = torch_npu.npu_mhc_pre(
             streams,
@@ -274,8 +245,7 @@ def try_mhc_pre_op(
             hc_eps=0.0,
             out_flag=0,
         )
-        # out_flag=0 populates (hin, hpost, hres); the op may return the full
-        # 6-tuple with the debug slots set to None depending on the build.
+        # out_flag=0 returns (hin, hpost, hres); some builds append None debug slots.
         hin, hpost, hres = result[0], result[1], result[2]
     except Exception as error:
         if _is_mhc_oom_error(error):
@@ -296,13 +266,9 @@ class MHCHandler(NativeMHCHandler):
         eps: float,
         ones: torch.Tensor,
     ) -> tuple[MHCTensorTuple, torch.Tensor]:
-        """NPU fused add+RMSNorm+cast.
-
-        ``npu_add_rms_norm_cast`` computes ``rms_norm(x1 + x2)`` with a unit
-        gamma in one op (fp32 internally), replacing the eager square/mean/rsqrt
-        chain in ``NativeMHCHandler.compute_logits_fused``. Gated by
-        ``MAGI2_NPU_ADD_RMS_NORM_CAST`` (opt-in, default off; set ``1`` to
-        enable, otherwise fall back to the native eager chain).
+        """Fused add+RMSNorm+cast via ``npu_add_rms_norm_cast`` (unit gamma, fp32
+        internally), gated by ``MAGI2_NPU_ADD_RMS_NORM_CAST`` (default off);
+        falls back to the native eager chain otherwise.
         """
         if (
             x1.device.type != "npu"
@@ -328,11 +294,9 @@ class MHCHandler(NativeMHCHandler):
         gamma: torch.Tensor,
         norm_eps: float,
     ) -> MHCFusedPre | None:
-        """Fused mHC pre stage (``MAGI2_NPU_MHC_PRE=1``), only for single-gamma layers.
+        """Fused mHC pre stage (``MAGI2_NPU_MHC_PRE=1``), single-gamma layers only.
 
-        ``alphas`` are the raw ``mhc_alpha_{pre,post,res}`` parameters; the
-        ``matmul_scale`` fold happens here so the op's unscaled gate math matches
-        the native ``alpha * scale * logits + bias`` formulas.
+        ``alphas`` are the raw parameters; the ``matmul_scale`` fold happens here.
         """
         if os.environ.get("MAGI2_NPU_MHC_PRE", "0").lower() not in ("1", "true"):
             return None
@@ -366,11 +330,9 @@ class MHCHandler(NativeMHCHandler):
         *,
         out_dtype: torch.dtype,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Assemble the post/residual pair from ``npu_mhc_pre`` outputs.
-
-        Both arrive with gating already applied by the op, so only the Sinkhorn
-        projection remains. Honors ``MAGI2_NPU_MHC_SINKHORN`` like the split
-        path; the gate stage is moot here (the op gated already).
+        """Assemble the post/residual pair from ``npu_mhc_pre`` outputs
+        (gating already applied); honors ``MAGI2_NPU_MHC_SINKHORN`` like the
+        split path.
         """
         residual = None
         if (
@@ -394,7 +356,6 @@ class MHCHandler(NativeMHCHandler):
         out_dtype: torch.dtype,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if not torch.compiler.is_compiling():
-            # Two-stage split: eager gating, then SK-op Sinkhorn.
             if os.environ.get("MAGI2_NPU_MHC_SINKHORN", "0").strip().lower() in ("1", "true", "yes", "on"):
                 output = try_mhc_post_residual_split(
                     post,

@@ -26,11 +26,9 @@ from .parallel import (
 
 logger = logging.getLogger(__name__)
 
-# Overlap the QKV pre all-to-all with attention by splitting the Ulysses
-# head exchange into ``chunks`` groups on a side stream. Disabled by default
-# (0/1 = off). Only the forward (pre) exchange is overlapped; ``post`` stays a
-# single collective because its per-peer slice is below the ~3 MiB crossover
-# where HCCL's fixed per-collective cost stops dominating.
+# Overlap the QKV pre all-to-all with attention via ``chunks`` side-stream
+# groups (``MAGI2_ULYSSES_OVERLAP_CHUNKS``, default off); post stays unchunked
+# (below the HCCL per-collective cost crossover).
 _MAGI2_OVERLAP_CHUNKS_ENV = "MAGI2_ULYSSES_OVERLAP_CHUNKS"
 _MAGI2_OVERLAP_CHECK_ENV = "MAGI2_ULYSSES_OVERLAP_CHECK"
 
@@ -38,10 +36,9 @@ _SIDE_STREAMS: dict = {}
 _OVERLAP_VALIDATED: set = set()
 _OVERLAP_BAD_LAYOUTS: set = set()
 
-# CCU scheduling (Ascend 950): the overlapped pre all-to-all otherwise runs as an
-# ``AivKernel`` on the AIV core and preempts the concurrent QKV ``Slice`` copies.
-# ``hccl_op_expansion_mode=5`` (CCU_SCHED) moves it onto the CCU. Opt in with
-# ``MAGI2_EP_CCU_SCHED=1``.
+# CCU scheduling (Ascend 950): ``hccl_op_expansion_mode=5`` (CCU_SCHED) moves the
+# overlapped pre all-to-all off the AIV core, where it preempts the concurrent
+# QKV copies (``MAGI2_EP_CCU_SCHED=1``).
 _CCU_SCHED_ENV = "MAGI2_EP_CCU_SCHED"
 _CCU_GROUPS: dict[tuple[int, ...], dist.ProcessGroup] = {}
 _CCU_DISABLED = False
@@ -49,11 +46,8 @@ _CCU_SUBGROUP_WARNED = False
 
 
 def _ccu_alltoall_group(group: Magi2ParallelGroup) -> dist.ProcessGroup:
-    """Return a CCU-scheduled HCCL group for the overlapped pre exchange.
-
-    Falls back to ``group.group`` when disabled, unsupported, capturing a graph, or
-    when the subgroup is not the full world (``dist.new_group`` is WORLD-wide).
-    """
+    """Return a CCU-scheduled HCCL group, or ``group.group`` when disabled,
+    unsupported, graph-capturing, or not the full world."""
 
     global _CCU_DISABLED, _CCU_SUBGROUP_WARNED
     if _CCU_DISABLED or os.environ.get(_CCU_SCHED_ENV, "").strip().lower() not in ("1", "true", "yes", "on"):
@@ -164,11 +158,9 @@ def _exactness_check_from_env() -> bool:
 def _overlap_mismatch_agreed(mismatch: bool, device: torch.device, group: Magi2ParallelGroup | None) -> bool:
     """Reduce the local exactness-mismatch flag over the Ulysses group.
 
-    ``torch.equal`` only sees this rank's output shard, so the fallback
-    decision must be collective: without the reduction, a rank whose shard
-    matched would keep the chunked exchange while a mismatching rank falls
-    back to ``plain()``, splitting the group across two different collective
-    sequences and hanging the next all-to-all.
+    ``torch.equal`` only sees this rank's shard: divergent fallback decisions
+    would split the group across two collective sequences and hang the next
+    all-to-all.
     """
 
     if group is None or group.world_size <= 1 or group.group is None:
@@ -265,11 +257,9 @@ def _ulysses_packed_attention_overlap(
 ) -> torch.Tensor:
     """Chunked QKV pre exchange overlapped with attention; single post at the end.
 
-    Mirrors ``scatter_heads_gather_seqlen`` but only for a head sub-range per
-    chunk, keeping Q/K/V fused into one ``all_to_all_single`` per chunk and the
-    uneven sequence ``split_sizes``. The attention output of every chunk keeps
-    the framework's ``[S_total, heads_per_rank, D]`` layout so the existing
-    ``scatter_seqlen_gather_heads`` post exchange stays unchanged.
+    Q/K/V head sub-ranges are fused into one ``all_to_all_single`` per chunk;
+    chunk outputs keep the per-rank head layout so the unchunked post exchange
+    applies unchanged.
     """
 
     world = group.world_size
@@ -286,22 +276,17 @@ def _ulysses_packed_attention_overlap(
     side = _get_side_stream(device)
     # Inputs were produced on the compute stream; make the side stream observe them.
     side.wait_stream(compute)
-    # Optionally move the collective off the AIV core (CCU scheduling). Resolve
-    # before entering the side stream so any process-group creation stays off it.
+    # Resolve CCU scheduling before entering the side stream (no group creation on it).
     comm_group = _ccu_alltoall_group(group)
 
     outs = [torch.empty((s_total, fused_hc, head_dim), dtype=q.dtype, device=device) for _ in range(chunks)]
     works: list = []
-    # Keep every fused pre-input alive until the matching async exchange is
-    # waited on; ``permute().reshape()`` + ``torch.cat`` materialises a fresh
-    # buffer per chunk, so the tensor must outlive the in-flight all-to-all.
+    # Each fused buffer must outlive its in-flight async all-to-all.
     pre_inputs: list[torch.Tensor] = []
     with torch.npu.stream(side):
         for c in range(chunks):
-            # Fuse this chunk's Q/K/V head range into one contiguous pre buffer.
-            # ``permute().reshape()`` + ``torch.cat`` is cheaper on NPU than a
-            # strided ``copy_`` into a persistent buffer (which lowers to a slow
-            # ViewCopy), so keep the materialising path.
+            # Fuse this chunk's Q/K/V head range into one contiguous buffer;
+            # permute+cat is cheaper on NPU than a strided copy_ (slow ViewCopy).
             parts = [
                 tensor.view(s_rank, world, hpr, head_dim)[:, :, c * hc : (c + 1) * hc, :]
                 .permute(1, 0, 2, 3)
@@ -325,9 +310,8 @@ def _ulysses_packed_attention_overlap(
     for c in range(chunks):
         works[c].wait()
         block = outs[c]
-        # Keep the three cheap slice copies. A single permute-copy to
-        # [3, S_total, hc, D] lowers to a bandwidth-poor Transpose kernel on NPU
-        # (measured ~1 ms/op, ~+90 ms/step), far worse than these slices.
+        # Keep the three slice copies: a single permute-copy lowers to a
+        # bandwidth-poor Transpose kernel on NPU (~+90 ms/step measured).
         q_c = block[:, :hc_q, :].contiguous()
         k_c = block[:, hc_q : hc_q + hc_k, :].contiguous()
         v_c = block[:, hc_q + hc_k :, :].contiguous()
@@ -337,8 +321,7 @@ def _ulysses_packed_attention_overlap(
             sink_c = sink[:, base + c * hc_q : base + (c + 1) * hc_q].contiguous()
         chunk_outputs.append(packed_attention_with_sink(q_c, k_c, v_c, varlen, softcap=softcap, sink=sink_c))
 
-    # Concatenating the per-chunk outputs restores the plain-Ulysses per-rank
-    # head layout, so the existing (unchunked) post exchange applies as-is.
+    # Concatenation restores the per-rank head layout for the unchunked post exchange.
     merged = torch.cat(chunk_outputs, dim=1).contiguous()
     return scatter_seqlen_gather_heads(merged, split_sizes, group)
 
@@ -356,10 +339,9 @@ def ulysses_packed_attention_with_sink(
 ) -> torch.Tensor:
     """MAGI-2 attention with Ulysses CP/head exchange.
 
-    Set ``MAGI2_ULYSSES_OVERLAP_CHUNKS=N`` (N>1, NPU) to hide the QKV pre
-    all-to-all behind attention; default off keeps the synchronous path.
-    ``MAGI2_ULYSSES_OVERLAP_CHECK=1`` runs the plain path per new shape and
-    falls back for that shape on any mismatch (bit-exact guard).
+    ``MAGI2_ULYSSES_OVERLAP_CHUNKS=N`` (N>1, NPU) overlaps the QKV pre
+    all-to-all with attention (default off); ``MAGI2_ULYSSES_OVERLAP_CHECK=1``
+    adds a per-shape bit-exact guard with fallback.
     """
 
     group = group or get_magi2_ulysses_group()
