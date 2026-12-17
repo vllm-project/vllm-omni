@@ -148,6 +148,7 @@ def build_parallel_attention_strategy(
             gather_idx=gather_idx,
             use_sync=use_sync,
             ulysses_a2a_permute=ulysses_a2a_permute,
+            strict_pure=strict_pure,
             # On CUDA the overlap runs on the copy-engine exchange only.
             ce_overlap_chunks=ulysses_overlap_chunks if (ulysses_a2a_permute or npu_overlap) else 0,
         )
