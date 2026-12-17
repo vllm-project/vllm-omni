@@ -215,12 +215,11 @@ below. Never apply the adapter twice.
 
 #### Four-step T2VA targeting RTF < 1 on eight 950PRs
 
-This experimental profile targets a complete 15-second video with audio in
-under 15 seconds. On eight 950PRs reporting 86,016 MiB of HBM each, the
-upstream build completed all six measured requests but none met the target.
-Eight of nine requests met it with the audio VAE optimization from
-[#8813](https://github.com/vllm-project/vllm-omni/pull/8813).
-See the [timings by build](#four-step-t2va-results) before comparing runs.
+This profile uses a fixed FlashGen adapter to generate a 15-second video
+with audio. The server runs without [#8813](https://github.com/vllm-project/vllm-omni/pull/8813),
+but only the build with that audio VAE optimization reached RTF < 1 in
+these tests. See the [sample request](#four-step-t2va-request) and
+[timings by build](#four-step-t2va-results).
 
 Use an [A5 build from source](../../docs/getting_started/installation/npu.md)
 that includes [distributed RainFusion](https://github.com/vllm-project/vllm-omni/pull/10352)
@@ -281,103 +280,6 @@ and restart to change the adapter or scale. At a sparse step of a warm-up
 request, check the MindIE-SD logs for ranks 0 through 7 reporting
 `world=8 mode=rf_v3/mix`. A successful import or health check alone cannot
 verify the native operators.
-
-#### Measure end-to-end RTF
-
-Run this block on the Linux Docker host with the server idle. Set
-`CONTAINER` to the running container name. The container needs curl,
-ffmpeg and ffprobe. Each measurement includes `docker exec`, the synchronous
-request and writing the MP4 inside the container. RTF divides this elapsed
-time by the requested 15 seconds. Server-side inference time excludes some
-of that work. After timing, check the first video and audio streams with
-ffprobe and decode both with ffmpeg. This recipe allows 0.2 s on either
-side of 15 s for frame rounding and audio padding. The measured streams
-were 15.083 s for video and 15.075 s for audio.
-
-```bash
-export CONTAINER=vllm-omni-npu
-(
-  set -euo pipefail
-  out=$(docker exec "$CONTAINER" mktemp -d)
-  measured=()
-  echo "Output directory in $CONTAINER: $out"
-  for run in warmup1 warmup2 run1 run2 run3; do
-    start=$(date +%s%N)
-    status=$(docker exec "$CONTAINER" curl -fsS --max-time 600 \
-      http://127.0.0.1:9098/v1/videos/sync \
-      -F 'prompt=A golden retriever running through a sunflower field at sunset' \
-      -F width=1344 -F height=768 -F aspect_ratio=16:9 -F fps=24 \
-      -F seed=1101 -F num_inference_steps=4 -F flow_shift=12.0 \
-      -F 'extra_params={"task":"t2va","duration":15,"audio_flow_shift":3.0,"preencode_mp4":true}' \
-      -D "$out/$run.headers" -o "$out/$run.mp4" -w '%{http_code}')
-    elapsed=$(( $(date +%s%N) - start ))
-    test "$status" = 200
-    test "$elapsed" -gt 0
-    docker exec "$CONTAINER" test -s "$out/$run.mp4"
-    awk -v run="$run" -v ns="$elapsed" \
-      'BEGIN {printf "%s %.6f s  RTF %.6f\n", run, ns/1e9, ns/15e9}'
-    if [[ $run == run* ]]; then
-      measured+=("$elapsed")
-    fi
-  done
-  for run in run1 run2 run3; do
-    docker exec "$CONTAINER" ffprobe -v error -show_entries stream=codec_type,duration \
-      -of csv=p=0 "$out/$run.mp4" | LC_ALL=C awk -F, -v run="$run" '
-        ($1 == "video" || $1 == "audio") && !($1 in valid) {
-          print run, $1, $2, "s"
-          valid[$1] = ($2 ~ /^[0-9]+([.][0-9]+)?$/ && $2 >= 14.8 && $2 <= 15.2)
-        }
-        END {
-          if (!valid["video"] || !valid["audio"]) {
-            print "FAIL", run, "expected both streams to last 14.8 to 15.2 s"
-            exit 1
-          }
-        }'
-    docker exec "$CONTAINER" ffmpeg -v error -xerror -i "$out/$run.mp4" \
-      -map 0:v:0 -map 0:a:0 -f null -
-  done
-  printf '%s\n' "${measured[@]}" | sort -n | awk '
-    NR == 2 {printf "Median %.6f s  RTF %.6f\n", $1/1e9, $1/15e9}
-    END {ok = (NR == 3 && $1 < 15e9); print (ok ? "PASS" : "FAIL"); exit !ok}'
-)
-```
-
-Exclude both warmups. Report all three times and their median alongside
-the commit, image digest, MindIE-SD build and NPU topology. Each of the
-three requests must take strictly less than 15 seconds. Both streams in
-each response must decode and last 14.8 to 15.2 seconds, inclusive.
-Inspect motion, audio level and sync on representative prompts and seeds.
-Sparse attention and quantizing the fused weights can change both the
-picture and the sound.
-
-#### Four-step T2VA results
-
-The test host had two four-NPU UB domains connected over SYS. Both builds
-used vLLM-Omni `f9f402038c9e`, vLLM 0.35.0, PyTorch and torch-npu 2.13.0,
-CANN 9.3.0 and MindIE-SD 3.3.4. Each row includes three timed requests after
-two warm-ups. All measured outputs decoded with both audio and video.
-
-| Audio VAE | Run 1 (s) | Run 2 (s) | Run 3 (s) | Median RTF | Under 15 s |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Upstream | 16.248 | 16.418 | 16.651 | 1.095 | 0/3 |
-| Upstream, repeat | 16.246 | 16.396 | 16.663 | 1.093 | 0/3 |
-| With #8813 | 13.350 | 13.603 | 13.870 | 0.907 | 3/3 |
-| With #8813, immediately repeated | 14.272 | 14.532 | 17.839 | 0.969 | 2/3 |
-| With #8813, after cooling and restarting | 13.337 | 13.669 | 13.737 | 0.911 | 3/3 |
-
-The launch command works with either decoder. To reproduce the optimized
-rows, apply the [full #8813 diff](https://github.com/vllm-project/vllm-omni/pull/8813/files)
-(all five commits through `e3911729c9e7`) to the tested revision before
-building. When resolving the import in
-`vae.py`, keep both existing imports from `.ops` and add the import from
-`.npu.audio_tconv`. Some development builds already include an earlier
-version. Check the startup log for `7 stage ConvTranspose1d + 127 UpSample1d`
-on each rank before applying the change again.
-
-In the first group for each build, median `MiniMaxH3Pipeline.audio_vae.decode_latent`
-in the `x-stage-durations` response header fell from 3.039 s to 0.120 s.
-The immediate repeat missed the target despite a median RTF below 1.
-Record starting temperatures and whether requests ran back to back.
 
 ### Ref2VA on a 950PR that reports ~86 GB HBM
 
@@ -477,9 +379,24 @@ and remove `--enable-distributed-layerwise-offload`.
 
 ## Request examples
 
-Identical to the eight-card recipe; see
-[MiniMax-H3-NPU.md § FastH3 HTTP API examples](MiniMax-H3-NPU.md#fasth3-http-api-examples)
-and the GPU recipe's full parameter table.
+For task selection and reference inputs, see the
+[FastH3 HTTP API examples](MiniMax-H3-NPU.md#fasth3-http-api-examples)
+and the [full parameter table](MiniMax-H3.md#key-parameters).
+
+### Four-step T2VA request
+
+With the fixed FlashGen adapter loaded at startup, run this request in
+a second shell inside the server container. The response includes audio.
+
+```bash
+curl -fsS --max-time 600 \
+  http://127.0.0.1:9098/v1/videos/sync \
+  -F 'prompt=A golden retriever running through a sunflower field at sunset' \
+  -F width=1344 -F height=768 -F aspect_ratio=16:9 -F fps=24 \
+  -F seed=1101 -F num_inference_steps=4 -F flow_shift=12.0 \
+  -F 'extra_params={"task":"t2va","duration":15,"audio_flow_shift":3.0,"preencode_mp4":true}' \
+  -o t2va-15s.mp4
+```
 
 ## Benchmarks (Ascend 950PR)
 
@@ -533,6 +450,44 @@ so they are not an equal-step comparison against the 50-step BF16 rows.
 | Ref2VA | 124 | RainFusion + MXFP8 (mix) | USP8 | 50 | 213.919 | 202.815 | 4.056 | 58,290 |
 | Ref2VA | 362 | BF16 dense | TP8 | 50 | 2,802.427 | 2,771.573 | 55.431 | 41,215 |
 | Ref2VA | 362 | RainFusion + MXFP8 (mix) | USP8 | 50 | 1,389.345 | 1,358.997 | 27.180 | 59,978 |
+
+### Four-step T2VA results
+
+The [15-second request](#four-step-t2va-request) ran on eight 950PRs with
+86,016 MiB of HBM each and two four-NPU UB domains connected over SYS.
+Both builds used vLLM-Omni `f9f402038c9e`, vLLM 0.35.0, PyTorch and
+torch-npu 2.13.0, CANN 9.3.0 and MindIE-SD 3.3.4.
+
+After two warm-ups, time three serial requests from `docker exec` through
+the MP4 write. Divide each wall time by 15 s to get end-to-end RTF.
+All three requests must finish in under 15 s. After timing, verify that
+both streams in every file decode and last 14.8 to 15.2 s inclusive.
+The [timing script in PR #12416](https://github.com/vllm-project/vllm-omni/pull/12416)
+checks these conditions.
+
+| Audio VAE | Run 1 (s) | Run 2 (s) | Run 3 (s) | Median RTF | Under 15 s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Upstream | 16.248 | 16.418 | 16.651 | 1.095 | 0/3 |
+| Upstream, repeat | 16.246 | 16.396 | 16.663 | 1.093 | 0/3 |
+| With #8813 | 13.350 | 13.603 | 13.870 | 0.907 | 3/3 |
+| With #8813, immediately repeated | 14.272 | 14.532 | 17.839 | 0.969 | 2/3 |
+| With #8813, after cooling and restarting | 13.337 | 13.669 | 13.737 | 0.911 | 3/3 |
+
+The upstream build met the time target in 0/6 requests and the build
+with #8813 in 8/9. The immediate repeat failed the three-run check
+despite a median RTF below 1. All outputs passed the stream checks.
+
+The launch command works with either decoder. To reproduce the optimized
+rows, apply the [full #8813 diff](https://github.com/vllm-project/vllm-omni/pull/8813/files)
+(all five commits through `e3911729c9e7`) to the tested revision before
+building. In `vae.py`, keep both names imported from `.ops` and add the
+import from `.npu.audio_tconv`. Some development builds already include
+an earlier version. Check for `7 stage ConvTranspose1d + 127 UpSample1d`
+on each rank before applying the change again.
+
+In the first group for each build, median `MiniMaxH3Pipeline.audio_vae.decode_latent`
+in the `x-stage-durations` response header fell from 3.039 s to 0.120 s.
+Record starting temperatures and whether requests ran back to back.
 
 ## Known limitations
 
