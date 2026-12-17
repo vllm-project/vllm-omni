@@ -329,6 +329,9 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch, deploy_name, 
     thinker_options = thinker.yaml_engine_args["additional_config"]
     assert thinker_options["encoder_max_npu_graphs"] == 4
     assert thinker.yaml_engine_args["hf_overrides"]["rope_parameters"]["rope_type"] == "yarn"
+    speculation = thinker.yaml_engine_args["speculative_config"]
+    assert speculation["num_speculative_tokens"] == (15 if mode == "turn" else 7)
+    assert speculation["prompt_lookup_max"] == (4 if mode == "turn" else 1)
     if mode == "turn":
         assert thinker_options["per_request_rope"] is False
         assert talker.yaml_engine_args["additional_config"]["replica_routing_policy"] == "alternate"
@@ -360,8 +363,8 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch, deploy_name, 
     # Talker also reads shared connector extras when initializing its scheduler.
     coalescing = {
         "generation_max_regular_batch": 16,
-        "generation_min_batch_size": 8,
-        "generation_max_wait_ms": 12,
+        "generation_min_batch_size": 4,
+        "generation_max_wait_ms": 25,
         "generation_first_chunk_express": True,
         "generation_first_chunk_express_min_slack_s": 0.30,
     }
@@ -372,7 +375,7 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch, deploy_name, 
         assert vocoder_options == {"replica_routing_policy": "reference"}
     else:
         assert vocoder_options["replica_routing_policy"] == "adaptive_secondary"
-        assert vocoder_options["code2wav_primary_weight"] == 1.45
+        assert "code2wav_primary_weight" not in vocoder_options
         assert "code2wav_secondary_max_inflight" not in vocoder_options
         assert {key: vocoder_options[key] for key in coalescing} == coalescing
 

@@ -303,12 +303,11 @@ class TestDeployTopology:
         assert all(stage.yaml_engine_args["use_v2_model_runner"] for stage in stages)
         thinker_args = stages[0].yaml_engine_args
         assert thinker_args["async_scheduling"] is False
-        two_device = filename == "minicpmo_4_5_2device.yaml"
         assert thinker_args["speculative_config"] == {
             "method": "ngram",
-            "num_speculative_tokens": 15 if two_device else 7,
+            "num_speculative_tokens": 7,
             "prompt_lookup_min": 1,
-            "prompt_lookup_max": 4 if two_device else 1,
+            "prompt_lookup_max": 1,
         }
         assert stages[1].yaml_engine_args["speculative_config"]["method"] == "ngram"
 

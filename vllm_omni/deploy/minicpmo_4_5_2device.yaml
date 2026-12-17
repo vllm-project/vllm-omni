@@ -28,11 +28,6 @@ platforms:
         devices: "1"
         max_num_seqs: 16
         max_model_len: 40960
-        speculative_config:
-          method: ngram
-          num_speculative_tokens: 15
-          prompt_lookup_min: 1
-          prompt_lookup_max: 4
         kv_cache_memory_bytes: 17179869184  # 16 GiB
         hf_overrides:
           rope_parameters:
@@ -58,11 +53,10 @@ platforms:
           cfm_graph_batch_buckets: [1, 2, 4, 8]
           code2wav_max_npu_graphs: 96
           replica_routing_policy: adaptive_secondary
-          code2wav_primary_weight: 1.45
           # Scope generation coalescing to Code2Wav so Talker can use refill coalescing.
           generation_max_regular_batch: 16
-          generation_min_batch_size: 8
-          generation_max_wait_ms: 12
+          generation_min_batch_size: 4
+          generation_max_wait_ms: 25
           generation_first_chunk_express: true
           generation_first_chunk_express_min_slack_s: 0.30
     connectors:

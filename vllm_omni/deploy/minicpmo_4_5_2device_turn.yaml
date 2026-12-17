@@ -7,6 +7,11 @@ platforms:
     stages:
       - stage_id: 0
         enable_prefix_caching: true
+        speculative_config:
+          method: ngram
+          num_speculative_tokens: 15
+          prompt_lookup_min: 1
+          prompt_lookup_max: 4
         engine_extras:
           additional_config:
             per_request_rope: false
