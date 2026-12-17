@@ -256,7 +256,6 @@ def _ack_token_sequence(
     phrase: str,
     *,
     bos_id: int,
-    eos_id: int,
     pad_id: int,
 ) -> list[int]:
     """Tokenise one on-hold phrase into the text timeline the talker speaks."""
@@ -264,7 +263,7 @@ def _ack_token_sequence(
     if not ids:
         return []
     pads = max(_MIN_ACK_PAD_TOKENS, int(math.ceil(_ACK_PAD_RATIO * len(phrase))))
-    return [bos_id, *ids, *([pad_id] * pads), eos_id]
+    return [bos_id, *ids, *([pad_id] * pads)]
 
 
 def _render_tool_response(output: str) -> str:
@@ -614,15 +613,13 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
             # Tokenise once per session: the publish path runs inside the
             # session mailbox and must not touch the tokenizer.
             bos_id = int(special["nvc_text_bos_id"])
-            eos_id = int(special["nvc_text_eos_id"])
             pad_id = int(special["nvc_text_pad_id"])
             tokenized = await asyncio.to_thread(
                 lambda: {
                     name: [
                         tokens
                         for tokens in (
-                            _ack_token_sequence(tokenizer, phrase, bos_id=bos_id, eos_id=eos_id, pad_id=pad_id)
-                            for phrase in phrases
+                            _ack_token_sequence(tokenizer, phrase, bos_id=bos_id, pad_id=pad_id) for phrase in phrases
                         )
                         if tokens
                     ]
