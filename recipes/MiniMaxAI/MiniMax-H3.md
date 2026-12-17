@@ -1655,11 +1655,10 @@ evaluations.
 
 ### FlashGen native LoRA
 
-The example below uses `--lora-application runtime` (the default). For a
-fixed adapter, use [startup fusion](../../docs/user_guide/diffusion/lora.md#fixed-startup-fusion-before-quantization-minimax-h3)
-and omit the request `lora` field. The separate `--lora-application merged`
-mode cannot enforce the native sampling contract and is rejected. An active
-native adapter cannot be stacked with other adapters.
+FlashGen native adapters require `--lora-application runtime` (the default).
+`--lora-application merged` is rejected during loading because the adapter's
+schedule and request validation require runtime activation. An active native
+adapter cannot be stacked with other adapters.
 
 The FlashGen 4-step T2VA artifact uses the native MiniMax-H3 module layout and
 declares its distilled sigma schedule in safetensors metadata. It is published on

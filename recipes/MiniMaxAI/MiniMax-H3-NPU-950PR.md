@@ -10,7 +10,7 @@
 - Tasks: T2VA, FL2VA, and Ref2VA
 - Mode: OpenAI-compatible `/v1/videos` HTTP serving
 - Hardware: 4x Ascend 950PR / 950DT, or 8x Ascend 950PR
-  (128 GB HBM per device unless otherwise specified)
+  (128 GB HBM per device)
 - Maintainer: Community
 
 This recipe covers four-card 950PR / 950DT and eight-card 950PR
@@ -132,7 +132,7 @@ window; see below for more aggressive settings.
 
 ### Eight-card configuration on a split-domain 950PR host
 
-The BF16 profile was qualified on an x86_64 Atlas 150 host with eight 128 GB
+This profile was qualified on an x86_64 Atlas 150 host with eight 128 GB
 Ascend 950PR NPUs. NPU 0-3 form one UB domain and NPU 4-7 form the other;
 communication between the domains traverses SYS/NUMA.
 
@@ -209,82 +209,16 @@ export MODEL=/path/to/MiniMax-H3-FlashGen4-Merged
 --diffusion-quantization-config '{"transformer":{"method":"mxfp8"},"video_vae":{"method":"mxfp8"}}'
 ```
 
-For a separate adapter, use [runtime LoRA](MiniMax-H3.md#flashgen-native-lora)
-and pass the adapter in the request, or follow the fixed adapter profile
-below. Never apply the adapter twice.
-
-#### Four-step T2VA targeting RTF < 1 on eight 950PRs
-
-This profile uses a fixed FlashGen adapter to generate a 15-second video
-with audio. The server runs without [#8813](https://github.com/vllm-project/vllm-omni/pull/8813),
-but only the build with that audio VAE optimization reached RTF < 1 in
-these tests. See the [sample request](#four-step-t2va-request) and
-[timings by build](#four-step-t2va-results).
-
-Use an [A5 build from source](../../docs/getting_started/installation/npu.md)
-that includes [distributed RainFusion](https://github.com/vllm-project/vllm-omni/pull/10352)
-and [startup LoRA fusion](https://github.com/vllm-project/vllm-omni/pull/11494)
-(tested at `f9f402038c9e`). Mount all eight devices. The older images above
-predate startup fusion. Install a matching [MindIE-SD SDK and native operators](../../docs/user_guide/diffusion/parallelism/mindiesd.md)
-for RFv3 Mix/Eagle. Check the Python interface inside the container first:
-
-```bash
-python - <<'PY'
-from inspect import signature
-from mindiesd import build_rf_attention_plan
-from mindiesd.parallel import ParallelState, distributed_sparse_attention
-
-signature(ParallelState).bind(
-    group=None, cp_group=None, overlap_comm=True,
-    optimize_attention_pipeline=True, bsa_backend="eagle", quantized_comm=False,
-)
-PY
-```
-
-Set `MODEL` to the original floating-point checkpoint without a pinned
-`base_schedule`. Download the [FlashGen v1 768p adapter](MiniMax-H3.md#flashgen-native-lora)
-and keep its original filename. Start the server inside the container:
-
-```bash
-export MODEL=/path/to/MiniMax-H3
-export FLASHGEN_LORA=/path/to/minimax_h3_t2va_flashgen_4step_v1.0_768p_bf16.safetensors
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-export VLLM_WORKER_MULTIPROC_METHOD=spawn
-export VLLM_OMNI_VIDEO_SYNC_TIMEOUT=4000
-export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-unset HCCL_NPU_SOCKET_PORT_RANGE
-
-attention='{"default":{"backend":"RAINFUSION_ATTN","block_sparse":{
-  "sparse_type":"rf_v3","bsa_backend":"eagle","precision":"mix",
-  "sparsity":0.9,"start_step":0,"parallel":{
-    "overlap_comm":true,"rainfusion_reorder_hoist":true,
-    "optimize_attention_pipeline":true,"quantized_comm":false
-  }
-}}}'
-
-vllm-omni serve "$MODEL" --omni --host 127.0.0.1 --port 9098 --trust-remote-code \
-  --task-type fl2va --num-gpus 8 --usp 8 --ring 1 --text-encoder-tp-size 8 \
-  --vae-parallel-mode tile --vae-use-tiling --vae-patch-parallel-size 8 \
-  --lora-backend peft --lora-path "$FLASHGEN_LORA" \
-  --lora-application startup-merge --lora-scale 1.0 \
-  --diffusion-attention-config "$attention" \
-  --diffusion-quantization-config '{"transformer":{"method":"mxfp8"},"video_vae":{"method":"mxfp8"}}' \
-  --cache-config '{"minimax_h3_adaln_cache":true}' \
-  --additional-config '{"video_vae_fused_ops":true}' \
-  --enable-diffusion-pipeline-profiler
-```
-
-`fl2va` selects the checkpoint partition for T2VA. Startup fusion applies the
-fixed adapter before online MXFP8 quantization. Omit `lora` from requests
-and restart to change the adapter or scale. At a sparse step of a warm-up
-request, check the MindIE-SD logs for ranks 0 through 7 reporting
-`world=8 mode=rf_v3/mix`. A successful import or health check alone cannot
-verify the native operators.
+If the FlashGen adapter has not been merged into the checkpoint, use the
+online-LoRA path instead (`--lora-backend peft --lora-path /path/to/adapter`)
+and pass the adapter in the request. Do not combine the merged and online
+paths.
 
 ### Ref2VA on a 950PR that reports ~86 GB HBM
 
-On a 950PR whose `npu-smi` reports 86016 MB, `--usp 4` shards the sequence
-and each card holds a full copy of the weights. The Ref2VA DiT is about 62 GB in
+The sections above match a 128 GB part. On a 950PR whose `npu-smi` reports
+86016 MB, `--usp 4` does not shard the DiT: Ulysses shards the sequence, and
+each card holds a full copy of the weights. The Ref2VA DiT is about 62 GB in
 bf16, and `vllm serve` with `--usp 4` and no quantization raises
 `torch.OutOfMemoryError` after about 79 GiB is already allocated. Tensor
 parallel 4 in bf16 uses about 15.5 GB per card. USP4 plus MXFP8 uses about
@@ -331,6 +265,75 @@ versus the dense run: 0.924 sharpness / 0.950 flicker / 0.984 luma.
   --enable-cache-dit-summary \
   --cache-config '{"Fn_compute_blocks":2,"Bn_compute_blocks":1,"max_warmup_steps":4,"residual_diff_threshold":0.07,"max_continuous_cached_steps":3,"enable_taylorseer":true,"taylorseer_order":1}'
 ```
+
+### Four-step T2VA targeting RTF < 1 on eight 950PRs
+
+This four-step profile was tested on eight 950PRs reporting 86016 MB of HBM
+per device in `npu-smi`. It uses a fixed FlashGen adapter to generate a
+15-second video with audio. The server runs without [#8813](https://github.com/vllm-project/vllm-omni/pull/8813),
+but only the build with that audio VAE optimization reached RTF < 1 in
+these tests. See the [sample request](#four-step-t2va-request) and
+[timings by build](#four-step-t2va-results).
+
+Use an [A5 build from source](../../docs/getting_started/installation/npu.md)
+that includes [distributed RainFusion](https://github.com/vllm-project/vllm-omni/pull/10352)
+and [startup LoRA fusion](https://github.com/vllm-project/vllm-omni/pull/11494)
+(tested at `f9f402038c9e`). Mount all eight devices. The older images above
+predate startup fusion. Install a matching [MindIE-SD SDK and native operators](../../docs/user_guide/diffusion/parallelism/mindiesd.md)
+for RFv3 Mix/Eagle. Check the Python interface inside the container first:
+
+```bash
+python - <<'PY'
+from inspect import signature
+from mindiesd import build_rf_attention_plan
+from mindiesd.parallel import ParallelState, distributed_sparse_attention
+
+signature(ParallelState).bind(
+    group=None, cp_group=None, overlap_comm=True,
+    optimize_attention_pipeline=True, bsa_backend="eagle", quantized_comm=False,
+)
+PY
+```
+
+Set `MODEL` to the original floating-point checkpoint without a pinned
+`base_schedule`. Download the [FlashGen v1 768p adapter](https://modelscope.cn/models/FlashGen/Minimax-H3-4step-lora-flashgen)
+and keep its original filename. Start the server inside the container:
+
+```bash
+export MODEL=/path/to/MiniMax-H3
+export FLASHGEN_LORA=/path/to/minimax_h3_t2va_flashgen_4step_v1.0_768p_bf16.safetensors
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
+export VLLM_OMNI_VIDEO_SYNC_TIMEOUT=4000
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+unset HCCL_NPU_SOCKET_PORT_RANGE
+
+attention='{"default":{"backend":"RAINFUSION_ATTN","block_sparse":{
+  "sparse_type":"rf_v3","bsa_backend":"eagle","precision":"mix",
+  "sparsity":0.9,"start_step":0,"parallel":{
+    "overlap_comm":true,"rainfusion_reorder_hoist":true,
+    "optimize_attention_pipeline":true,"quantized_comm":false
+  }
+}}}'
+
+vllm-omni serve "$MODEL" --omni --host 127.0.0.1 --port 9098 --trust-remote-code \
+  --task-type fl2va --num-gpus 8 --usp 8 --ring 1 --text-encoder-tp-size 8 \
+  --vae-parallel-mode tile --vae-use-tiling --vae-patch-parallel-size 8 \
+  --lora-backend peft --lora-path "$FLASHGEN_LORA" \
+  --lora-application startup-merge --lora-scale 1.0 \
+  --diffusion-attention-config "$attention" \
+  --diffusion-quantization-config '{"transformer":{"method":"mxfp8"},"video_vae":{"method":"mxfp8"}}' \
+  --cache-config '{"minimax_h3_adaln_cache":true}' \
+  --additional-config '{"video_vae_fused_ops":true}' \
+  --enable-diffusion-pipeline-profiler
+```
+
+`fl2va` selects the checkpoint partition for T2VA. [Startup fusion](../../docs/user_guide/diffusion/lora.md#fixed-startup-fusion-before-quantization-minimax-h3)
+applies the fixed adapter before online MXFP8 quantization. Omit `lora` from requests
+and restart to change the adapter or scale. At a sparse step of a warm-up
+request, check the MindIE-SD logs for ranks 0 through 7 reporting
+`world=8 mode=rf_v3/mix`. A successful import or health check alone cannot
+verify the native operators.
 
 ### Optional optimizations
 
@@ -379,9 +382,9 @@ and remove `--enable-distributed-layerwise-offload`.
 
 ## Request examples
 
-For task selection and reference inputs, see the
-[FastH3 HTTP API examples](MiniMax-H3-NPU.md#fasth3-http-api-examples)
-and the [full parameter table](MiniMax-H3.md#key-parameters).
+Identical to the eight-card recipe; see
+[MiniMax-H3-NPU.md § FastH3 HTTP API examples](MiniMax-H3-NPU.md#fasth3-http-api-examples)
+and the GPU recipe's full parameter table.
 
 ### Four-step T2VA request
 
@@ -453,8 +456,8 @@ so they are not an equal-step comparison against the 50-step BF16 rows.
 
 ### Four-step T2VA results
 
-The [15-second request](#four-step-t2va-request) ran on eight 950PRs with
-86,016 MiB of HBM each and two four-NPU UB domains connected over SYS.
+The [15-second request](#four-step-t2va-request) ran on eight 950PRs in
+two four-NPU UB domains connected over SYS.
 Both builds used vLLM-Omni `f9f402038c9e`, vLLM 0.35.0, PyTorch and
 torch-npu 2.13.0, CANN 9.3.0 and MindIE-SD 3.3.4.
 
