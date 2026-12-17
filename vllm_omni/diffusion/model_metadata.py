@@ -8,6 +8,7 @@ from vllm_omni.diffusion.capability_resolvers import (
     MINIMAX_H3_CAPABILITIES,
     MINIMAX_H3_CAPABILITIES_RESOLVER,
 )
+from vllm_omni.diffusion.models.invoker_render import assets as invoker_assets
 from vllm_omni.request_capabilities import (
     InputConstraint,
     MaskConstraint,
@@ -240,6 +241,28 @@ def _flux3_profile(profile: CapabilityProfile) -> CapabilityProfile:
     )
 
 
+def _invoker_render_capabilities() -> ServingCapabilities:
+    reason = "requires_frozen_prompt_image_and_proxy"
+    width, height = invoker_assets.VIDEO_SIZE
+    request = RequestConstraints(
+        parameters={
+            "width": ParameterConstraint(support="supported", type="integer", enum=(width,)),
+            "height": ParameterConstraint(support="supported", type="integer", enum=(height,)),
+            "fps": ParameterConstraint(support="supported", type="number", enum=(invoker_assets.FPS,)),
+            # File requests must match the proxy length. Live sessions end at EOS.
+            "num_frames": ParameterConstraint(support="unknown", type="integer"),
+        }
+    )
+    return declare_capabilities(
+        *(
+            replace(profile, support="unknown", reason_code=reason, request=request)
+            for profile in (TEXT_TO_VIDEO, IMAGE_TO_VIDEO, VIDEO_TO_VIDEO)
+        ),
+        unknown_reason=reason,
+        sources=("vllm_omni/diffusion/models/invoker_render/pipeline.py",),
+    )
+
+
 _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     "ViduS3Pipeline": DiffusionModelMetadata(
         final_output_type="video",
@@ -450,11 +473,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         final_output_type="video",
         attention_mask_free=True,
         native_transformer_config_path="transformer/config.json",
-        serving_capabilities=declare_capabilities(
-            unknown_operations=("video_generation",),
-            unknown_reason="requires_frozen_prompt_image_and_proxy",
-            sources=("vllm_omni/diffusion/models/invoker_render/pipeline.py",),
-        ),
+        serving_capabilities=_invoker_render_capabilities(),
     ),
     "Magi2Pipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,

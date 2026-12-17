@@ -114,6 +114,16 @@ def test_video_transport_does_not_claim_offline_last_frame_or_widen_fixed_frames
     assert magi.parameters["fps"].enum == (12.5,)
 
 
+@pytest.mark.parametrize("path", ["/v1/videos", "/v1/videos/sync", "/v1/realtime/video"])
+def test_invoker_render_keeps_fixed_output_and_source_driven_timing(path):
+    profile = _profile("InvokerRenderPipeline", "video_generation", "video_to_video")
+    parameters = _route(profile, path).parameters
+    assert parameters["width"].enum == (1344,)
+    assert parameters["height"].enum == (768,)
+    assert parameters["fps"].enum == (24,)
+    assert parameters["num_frames"].support == "unknown"
+
+
 @pytest.mark.parametrize("architecture", ["WanImageToVideoPipeline", "Wan22I2VPipeline", "WanI2VDMD2Pipeline"])
 def test_wan_first_frame_describes_existing_required_image(architecture):
     profile = _profile(architecture, "video_generation", "image_to_video")
