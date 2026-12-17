@@ -10,6 +10,7 @@ the runner's buffer reuse across repeated calls with changing shapes.
 
 from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest.mock import ANY, Mock
 
 import pytest
 import torch
@@ -102,6 +103,20 @@ def test_explicit_narrow_edge_groups_keep_other_guards(monkeypatch):
     assert _gate(attention, strategy, tensor, metadata) == 3
     monkeypatch.setattr(layer, "_stream_capture_active", lambda device_type: True)
     assert _gate(attention, strategy, tensor, metadata) == 0
+
+
+def test_layer_forwards_ordered_widths_to_npu_runner(monkeypatch):
+    attention, strategy, tensor, metadata = _case(8, heads=56, world=4, chunks=3)
+    attention._with_kv_cache_dtype = lambda m: m
+    strategy._ulysses_pg = object()
+    strategy.ce_overlap_head_splits = (2, 9, 3)
+    runner = Mock(return_value=tensor)
+    monkeypatch.setattr(npu_overlap, "run_ulysses_overlap_npu", runner)
+
+    chunks = _gate(attention, strategy, tensor, metadata)
+    layer.Attention._forward_ulysses_ce_overlap(attention, strategy, tensor, tensor, tensor, metadata, chunks)
+
+    runner.assert_called_once_with(strategy._ulysses_pg, tensor, tensor, tensor, ANY, chunks=3, head_splits=(2, 9, 3))
 
 
 def _stub_npu(monkeypatch):
