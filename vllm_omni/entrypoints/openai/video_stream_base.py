@@ -977,7 +977,14 @@ class OmniStreamingVideoHandler:
             model_selected_ts_ms = _time.monotonic() * 1000
 
             interrupted = interrupt_event.is_set()
-            if not interrupted:
+
+            def _is_interrupted() -> bool:
+                nonlocal interrupted
+                if interrupt_event.is_set():
+                    interrupted = True
+                return interrupted
+
+            if not _is_interrupted():
                 await websocket.send_json({"type": "response.start"})
             text_parts: list[str] = []
             text_done_sent = False
@@ -1089,41 +1096,38 @@ class OmniStreamingVideoHandler:
                             if streaming:
                                 await websocket.send_json({"type": "response.text.delta", "delta": delta_text})
 
-                if interrupt_event.is_set():
-                    interrupted = True
+                if not _is_interrupted() and not text_done_sent:
+                    full_text = "".join(text_parts)
+                    await websocket.send_json({"type": "response.text.done", "text": full_text})
+                    text_done_sent = True
 
-                if not interrupted:
-                    if not text_done_sent:
-                        full_text = "".join(text_parts)
-                        await websocket.send_json({"type": "response.text.done", "text": full_text})
-                        text_done_sent = True
-
-                    if not streaming and audio_tail_tensors:
-                        try:
-                            coalesced = audio_tail_tensors[0]
-                            if len(audio_tail_tensors) != 1:
-                                coalesced = torch.cat(audio_tail_tensors, dim=-1)
-                            tail_np = self._tensor_to_1d_np(coalesced)
-                            b64, _ = self._encode_tail(
-                                tail_np,
-                                0,
-                                new_drained=len(audio_tail_tensors),
-                                is_first=True,
+                if not _is_interrupted() and not streaming and audio_tail_tensors:
+                    try:
+                        coalesced = audio_tail_tensors[0]
+                        if len(audio_tail_tensors) != 1:
+                            coalesced = torch.cat(audio_tail_tensors, dim=-1)
+                        tail_np = self._tensor_to_1d_np(coalesced)
+                        b64, _ = self._encode_tail(
+                            tail_np,
+                            0,
+                            new_drained=len(audio_tail_tensors),
+                            is_first=True,
+                        )
+                        if b64 and not _is_interrupted():
+                            await websocket.send_json(
+                                {
+                                    "type": "response.output_audio.delta",
+                                    "data": b64,
+                                    "format": "wav",
+                                }
                             )
-                            if b64:
-                                await websocket.send_json(
-                                    {
-                                        "type": "response.output_audio.delta",
-                                        "data": b64,
-                                        "format": "wav",
-                                    }
-                                )
-                        except Exception:
-                            logger.exception("Failed to coalesce off-path audio")
+                    except Exception:
+                        logger.exception("Failed to coalesce off-path audio")
 
-                    if audio_chunk_count > 0:
-                        await websocket.send_json({"type": "response.output_audio.done"})
+                if not _is_interrupted() and audio_chunk_count > 0:
+                    await websocket.send_json({"type": "response.output_audio.done"})
 
+                if not _is_interrupted():
                     response_text = "".join(text_parts)
                     self.on_turn_complete(message_history, user_message, response_text)
 
@@ -1141,7 +1145,7 @@ class OmniStreamingVideoHandler:
                 logger.exception("Engine query failed")
                 await self._send_error(websocket, "Query processing failed")
 
-            if not text_done_sent and not interrupted and not interrupt_event.is_set():
+            if not text_done_sent and not _is_interrupted():
                 full_text = "".join(text_parts)
                 await websocket.send_json({"type": "response.text.done", "text": full_text})
 

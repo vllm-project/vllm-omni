@@ -1999,3 +1999,81 @@ async def test_soft_interrupt_latches_even_if_event_cleared_during_drain(monkeyp
     else:
         assert [msg["delta"] for msg in ws.sent if msg["type"] == "response.text.delta"] == ["partial"]
     assert history == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("async_chunk_mode", "pause_on_event"),
+    [
+        ("off", "response.text.done"),
+        ("off", "response.output_audio.delta"),
+        ("on", "response.output_audio.done"),
+    ],
+    ids=["off-pause-text-done", "off-pause-audio-delta", "on-pause-audio-done"],
+)
+async def test_soft_interrupt_during_completion_send_skips_remaining_events_and_history(
+    monkeypatch,
+    async_chunk_mode,
+    pause_on_event,
+):
+    interrupt_event = asyncio.Event()
+    send_paused = asyncio.Event()
+    release_send = asyncio.Event()
+
+    class PausingWebSocket(MockWebSocket):
+        async def send_json(self, data: dict[str, Any]):
+            if data.get("type") == pause_on_event:
+                send_paused.set()
+                await release_send.wait()
+            await super().send_json(data)
+
+    class AudioTextEngine:
+        def generate(self, **_kwargs):
+            async def _gen():
+                yield _text_result("Hello world")
+                yield _audio_result([torch.zeros(1)])
+
+            return _gen()
+
+    class InterruptHandler(QwenOmniStreamingVideoHandler):
+        async def _preprocess_to_engine_prompt(self, request):
+            return {"prompt": "x"}
+
+    monkeypatch.setenv("VLLM_VIDEO_ASYNC_CHUNK", async_chunk_mode)
+    monkeypatch.setattr(
+        OmniStreamingVideoHandler,
+        "_encode_audio_wav_b64",
+        staticmethod(lambda _audio: "audio-b64"),
+    )
+
+    ws = PausingWebSocket()
+    history: list[dict[str, Any]] = []
+    handler = InterruptHandler(chat_service=object(), engine_client=AudioTextEngine())
+    config = StreamingVideoSessionConfig(model="test", modalities=["text", "audio"])
+
+    task = asyncio.create_task(
+        handler._process_query_engine(
+            ws,
+            config,
+            [_b64(_make_jpeg())],
+            bytearray(),
+            history,
+            "describe",
+            "req-pause-completion",
+            interrupt_event,
+            {},
+        )
+    )
+    await asyncio.wait_for(send_paused.wait(), timeout=2.0)
+    interrupt_event.set()
+    release_send.set()
+    await asyncio.wait_for(task, timeout=2.0)
+
+    sent_types = [msg["type"] for msg in ws.sent]
+    assert pause_on_event in sent_types
+    if pause_on_event == "response.text.done":
+        assert "response.output_audio.delta" not in sent_types
+        assert "response.output_audio.done" not in sent_types
+    elif pause_on_event == "response.output_audio.delta":
+        assert "response.output_audio.done" not in sent_types
+    assert history == []
