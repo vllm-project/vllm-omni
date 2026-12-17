@@ -506,7 +506,7 @@ class OmniServeCommand(CLISubcommand):
         omni_config_group.add_argument(
             "--duplex-collect-stats",
             action="store_true",
-            help="Collect single-host duplex session statistics, including per-turn stage work.",
+            help="Collect duplex session statistics and per-turn stage work. All stage replicas must launch locally.",
         )
         omni_config_group.add_argument(
             "--duplex-engine-backend-as-process",

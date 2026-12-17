@@ -12,7 +12,7 @@ from vllm.config import CUDAGraphMode
 
 from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.config.omni_config import VllmOmniConfig
-from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
+from vllm_omni.config.pipeline_registry import OMNI_PIPELINES, resolve_pipeline_config
 from vllm_omni.config.stage_config import (
     _apply_platform_overrides,
     load_deploy_config,
@@ -123,6 +123,8 @@ def test_duplex_cpu_locality(monkeypatch, available, allowed, nodes, expected):
         (_DEPLOY, 80, {}, 64),
         ("./" + _DEPLOY, 80, {}, 64),
         (_DEPLOY, 79, {}, 16),
+        ("sage_interaction.yaml", 80, {}, 16),
+        ("realtime_venus_omni.yaml", 80, {}, 16),
         (_DEPLOY, 80, {"stage_overrides": {"0": {"kv_cache_memory_bytes": 12 * 1024**3}}}, 16),
         (_DEPLOY, 80, {"stage_0_kv_cache_memory_bytes": 12 * 1024**3}, 16),
         (_DEPLOY, 80, {"stage_0_max_num_batched_tokens": 512}, 16),
@@ -142,15 +144,19 @@ def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, over
     monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
     monkeypatch.setattr("vllm_omni.engine.duplex_omni_engine._free_cuda_memory", lambda: free_gib * 1024**3)
     monkeypatch.setattr("vllm_omni.engine.duplex_omni_engine._duplex_numa_node", lambda: 0)
-    (tmp_path / "config.json").write_text('{"model_type":"minicpmo_4_5"}')
     path = str(get_deploy_config_path(deploy_name))
+    deploy = load_deploy_config(path)
+    assert deploy.pipeline is not None
+    pipeline = resolve_pipeline_config(deploy.pipeline)
+    assert pipeline is not None
+    (tmp_path / "config.json").write_text(f'{{"model_type":"{pipeline.model_type}"}}')
     if deploy_name.startswith("./"):
         monkeypatch.chdir(Path(path).parent)
         path = deploy_name
     engine = DuplexOmniEngine.__new__(DuplexOmniEngine)
     engine.model = str(tmp_path)
-    engine.pipeline_config = MINICPMO_4_5_PIPELINE
-    engine.deploy_config = load_deploy_config(path)
+    engine.pipeline_config = pipeline
+    engine.deploy_config = deploy
     engine._deploy_config_source = path
     engine._audio_encoder = lambda *_: None
     engine._collect_stats = True
@@ -188,6 +194,9 @@ def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, over
         assert vocoder["additional_config"]["generation_min_batch_size"] == 1
         return
     if capacity == 16:
+        assert thinker["attention_backend"] == "TRITON_ATTN"
+        if pipeline is not MINICPMO_4_5_PIPELINE:
+            assert [_project_omni_stage_engine_args(s)["max_num_seqs"] for s in stages] == [16, 16, 8]
         assert "duplex_cache_default_reference" not in thinker.get("hf_overrides", {})
         assert thinker["speculative_config"]["num_speculative_tokens"] == 7
         custom_kv = "stage_overrides" in override or "stage_0_kv_cache_memory_bytes" in override
@@ -226,6 +235,38 @@ def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, over
     assert thinker["hf_overrides"]["duplex_audio_encoder_pinned_h2d"] is True
     assert thinker["hf_overrides"]["duplex_audio_encoder_cuda_graph_batch_sizes"] == [1, 2]
     assert max(thinker["hf_overrides"]["duplex_audio_encoder_cuda_graph_cache_buckets"]) == 1450
+
+
+@pytest.mark.parametrize("source", ["cli", "yaml", "off"])
+@pytest.mark.parametrize(
+    ("stage_id", "stage_count", "replicas", "remote"),
+    [(None, 3, 1, False), (-1, 3, 1, True), (0, 3, 1, True), (0, 1, 2, True), (0, 1, 1, False)],
+)
+def test_duplex_stats_require_local_replicas(monkeypatch, source, stage_id, stage_count, replicas, remote):
+    from dataclasses import replace
+
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    monkeypatch.setattr(AsyncOmniEngine, "_initialize_stages", lambda self, stage_init_timeout: None)
+    deploy = load_deploy_config(get_deploy_config_path(_DEPLOY))
+    deploy.duplex_session = replace(deploy.duplex_session, collect_stats=source == "yaml")
+    config = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, user_deploy_config=deploy)
+    engine = DuplexOmniEngine.__new__(DuplexOmniEngine)
+    engine.pipeline_config = MINICPMO_4_5_PIPELINE
+    engine.deploy_config = deploy
+    engine._audio_encoder = lambda *_: None
+    engine._collect_stats = source == "cli"
+    engine.single_stage_mode = True
+    engine._single_stage_id_filter = stage_id
+    engine._omni_dp_size_local = 1
+    engine.stage_configs = config.stage_configs[:stage_count]
+    engine.stage_configs[0].runtime_config.num_replicas = replicas
+    engine._validate_deployment()
+    if remote and source != "off":
+        with pytest.raises(ValueError, match="local stage replicas"):
+            engine._initialize_stages(stage_init_timeout=1)
+    else:
+        engine._initialize_stages(stage_init_timeout=1)
+        assert engine.duplex_capabilities.supports_session_stats is (source != "off")
 
 
 @pytest.mark.parametrize("platform", ["cpu", "cuda", "npu", "rocm", "xpu", "musa"])

@@ -699,10 +699,10 @@ def test_prefill_row_cap_rejects_negative_values():
         (1, 0.1, True, [0, 1, 0, 1]),
         (1, 0.8, True, [1] * 4),
         (0, 0.1, True, [1] * 4),
-        (1, 0.1, False, [1] * 4),
+        (1, 0.1, False, [0, 1, 0, 1]),
     ],
 )
-def test_prefill_row_cap_allows_new_streams_to_progress(rows, usage, resumable, expected):
+def test_prefill_row_cap_allows_new_requests_to_progress(rows, usage, resumable, expected):
     from types import SimpleNamespace
 
     newcomer = _StubRequest("new")
@@ -718,6 +718,47 @@ def test_prefill_row_cap_allows_new_streams_to_progress(rows, usage, resumable, 
         scheduler._finish_seeded_isolation(step, scheduled_any=True)
         assert scheduler.kv_holding_waiting is original
         assert original.peek_request().request_id == "resume"
+
+
+@pytest.mark.parametrize(
+    ("policy", "pause"),
+    [
+        (SchedulingPolicy.FCFS, ar_sched_mod.PauseState.PAUSED_NEW),
+        (SchedulingPolicy.PRIORITY, ar_sched_mod.PauseState.UNPAUSED),
+    ],
+)
+def test_prefill_fairness_preserves_pause_and_priority(policy, pause):
+    scheduler = _make_scheduler(parked=0, waiting=[_StubRequest("chat")], kv_holding=[_StubRequest("resume")])
+    scheduler._init_prefill_admission_policy({"ar_max_prefill_rows_per_step": 1})
+    scheduler.policy = policy
+    scheduler._pause_state = pause
+    scheduler.kv_cache_manager = SimpleNamespace(usage=0.1)
+    step = scheduler._begin_seeded_isolation()
+    assert scheduler.kv_holding_waiting.peek_request().request_id == "resume"
+    scheduler._finish_seeded_isolation(step, scheduled_any=True)
+
+
+def test_chat_and_new_stream_progress_against_continuous_kv_appends(monkeypatch):
+    chat, stream, resume = (_StubRequest(name) for name in ("chat", "stream", "resume"))
+    stream.resumable = resume.resumable = True
+    scheduler = _make_scheduler(parked=0, waiting=[chat, stream], kv_holding=[resume])
+    scheduler._init_prefill_admission_policy({"ar_max_prefill_rows_per_step": 1, "ar_prioritize_streaming_turns": True})
+    scheduler._pause_state = ar_sched_mod.PauseState.UNPAUSED
+    scheduler.kv_cache_manager = SimpleNamespace(usage=0.1)
+    admitted = []
+
+    def admit_kv_first(self, throttle_prefills=False):
+        assert self.max_num_active_reqs == 1
+        request = (self.kv_holding_waiting or self.waiting).pop_request()
+        admitted.append(request.request_id)
+        return SimpleNamespace(num_scheduled_tokens={request.request_id: 1})
+
+    monkeypatch.setattr(ar_sched_mod.VLLMScheduler, "schedule", admit_kv_first)
+    for _ in range(4):
+        scheduler.schedule()
+        if not scheduler.kv_holding_waiting:
+            scheduler.kv_holding_waiting.add_request(resume)
+    assert admitted == ["chat", "resume", "stream", "resume"]
 
 
 def _continuation_scheduler(*requests, enabled=True, rows=2):

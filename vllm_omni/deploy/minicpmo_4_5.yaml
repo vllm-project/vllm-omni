@@ -173,6 +173,7 @@ stages:
 platforms:
   cuda:
     duplex_memory_defaults:
+      pipeline: minicpmo_4_5
       min_free_gib: 80
       # Request GPU-local launch only for an unrestricted CPU set.
       prefer_gpu_local_cpus: true

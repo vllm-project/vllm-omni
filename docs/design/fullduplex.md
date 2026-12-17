@@ -1252,7 +1252,10 @@ for queue updates and the final validity check before delivery.
   handled; cancelled turns never become final, and later spans are counted in
   `late_spans`. With the flag off nothing is stamped or attached, and stage
   schedulers check only newly scheduled requests. Single-host only: the API and
-  stage processes must share one `CLOCK_MONOTONIC`.
+  stage processes must share one `CLOCK_MONOTONIC`. The engine rejects
+  `--duplex-collect-stats` and `duplex_session.collect_stats: true` before
+  worker startup if any stage replica attaches remotely, since it cannot
+  verify a shared clock for those replicas.
 
 Model plugins may opt into one bounded auxiliary request per Session. The
 Session-owned `SessionMemoryRuntime` gives it a separate resource identity,
@@ -1884,8 +1887,11 @@ enables incremental audio features and BF16 camera packing. It keeps
 the checkpoint weight precision, original image resolution and the
 default Thinker temperature of 0.7. Explicit session sampling settings
 still take precedence. Smaller devices and failed memory
-queries retain 16 sessions and 8 GiB of Thinker KV. Derived deploy
-files, distributed stages, explicit stage overrides (including SDK
+queries retain 16 sessions and 8 GiB of Thinker KV. Only the pipeline
+named in `duplex_memory_defaults.pipeline` can select this profile.
+Sage-Interaction and Realtime-Venus keep their own defaults when they
+inherit the MiniCPM-o deployment. Derived deploy files, distributed
+stages, explicit stage overrides (including SDK
 `stage_<id>_*` arguments), strategy overrides,
 custom parallelism and explicit `max_num_seqs` or `gpu_memory_utilization`
 bypass the automatic selection. On a single host,
@@ -1966,8 +1972,10 @@ alongside one to three running rows, or one alongside more. A zero
 burst restores continuous admission. The option requires streaming
 turn priority, a positive prefill row cap and the model's decode policy.
 Parked sessions retain their KV blocks but release their runner rows.
-The scheduler alternates resumable new streams with KV holders below
-80% KV usage to prevent starvation.
+Below 80% KV usage, when both queues have work and the prefill row cap
+allows admission, the FCFS scheduler alternates between KV holders and
+the waiting queue. An ordinary chat request at the front of that queue
+gets the same opportunity as a new duplex stream.
 
 The optional `minicpmo_4_5_duplex_c64.yaml` fixes capacity at 64,
 uses Triton attention for the Thinker text decoder and permits up to
@@ -2032,11 +2040,11 @@ nonzero windows still processed by the checkpoint. The Thinker can pass prompt
 IDs as a little-endian byte snapshot. The Talker accepts both packed snapshots
 and legacy lists.
 
-MiniCPM-o deployments select `TRITON_ATTN` for CUDA stage 0, including the
-standalone 2-GPU, 3-GPU and 8x4090 layouts and inherited replica and turn-mode
-profiles. Talker and NPU attention settings are unchanged. This aligns the
-Thinker backend selection; it does not establish accuracy or performance parity
-across GPU types and layouts.
+The 16-session default and fixed 64-session MiniCPM-o profiles use
+`TRITON_ATTN` for CUDA stage 0. The automatic 64-session and fixed
+eight-session profiles use `FLASH_ATTN`. The standalone 2-GPU, 3-GPU
+and 8x4090 layouts and inherited replica and turn-mode profiles retain
+`TRITON_ATTN`. Talker and NPU attention settings are unchanged.
 
 The inherited CUDA duplex profile uses upstream `vllm_c` RMSNorm and fused
 add-RMSNorm, `silu_and_mul`, and QK-normalization/RoPE fusion for Thinker stage 0.

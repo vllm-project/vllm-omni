@@ -682,6 +682,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         """Initialize optional prefill admission."""
         self._prioritize_streaming_turns = extra.get("ar_prioritize_streaming_turns") is True
         self._priority_steps = 0
+        self._prefer_waiting = False
         self._decode_burst = extra.get("ar_decode_burst", 0)
         if type(self._decode_burst) is not int or self._decode_burst < 0:
             raise ValueError("ar_decode_burst must be a non-negative integer")
@@ -1559,20 +1560,17 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 else:
                     allowance = max(1, max_prefill_rows - running)
             limit = min(limit, occupied + allowance)
-            # A continuous supply of streaming continuations otherwise
-            # starves new sessions when only one append fits per step.
-            # Keep upstream's KV-first policy under memory pressure.
             if (
                 occupied < limit
                 and self.waiting
                 and self.kv_holding_waiting
-                and getattr(self.waiting.peek_request(), "resumable", False)
+                and self.policy == SchedulingPolicy.FCFS
                 and self.waiting.peek_request().status == RequestStatus.WAITING
                 and self._pause_state == PauseState.UNPAUSED
                 and self.kv_cache_manager.usage < 0.8
             ):
-                self._prefer_new_stream = not getattr(self, "_prefer_new_stream", False)
-                if self._prefer_new_stream:
+                self._prefer_waiting = not self._prefer_waiting
+                if self._prefer_waiting:
                     original_wait_queues = self.waiting, self.kv_holding_waiting
                     self.kv_holding_waiting = create_request_queue(self.policy)
             if prioritize_turns:
