@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Hashable, Iterable, Mapping
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from importlib import import_module
@@ -43,6 +43,7 @@ from vllm_omni.engine.duplex.contracts import (
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
 
+    from vllm_omni.config.omni_config import StageConfigType
     from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig, PipelineConfig
     from vllm_omni.engine.duplex.session.context_ledger import DuplexContextLedger
     from vllm_omni.engine.duplex.session.history_calibration import HistoryCalibrationPolicy
@@ -468,6 +469,7 @@ class PartialStageForward:
     close_only: bool = False
     queue_close_after: bool = False
     source_stage_id: int | None = None
+    target_stage_id: int | None = None
 
 
 def duplex_text_history(conversation: Iterable[Mapping[str, object]]) -> tuple[tuple[str, str], ...]:
@@ -574,6 +576,7 @@ class DuplexModelPlugin(ABC):
     #: its input's acknowledgement was fixed and is reported with the next
     #: client input; a plugin that relies on those paths does not opt in yet.
     supports_input_clock: bool = False
+    input_audio_channels: int = 1
     #: Input modalities an input-clocked session of this model accepts, or
     #: ``None`` for the model's usual ones. A model whose committed turn can
     #: split into several Stage-0 submissions for some modality (vision units
@@ -604,6 +607,10 @@ class DuplexModelPlugin(ABC):
     def configure_pipeline(self, pipeline_config: PipelineConfig) -> None:
         """Bind model policy to the resolved deployment topology before admission."""
         self._pipeline_config = pipeline_config
+
+    def configure_resolved_stages(self, stages: Sequence[StageConfigType], *, local_full_pipeline: bool) -> None:
+        """Configure model-owned stage options after deployment resolution and before worker startup."""
+        del stages, local_full_pipeline
 
     def deployment_capabilities(self, *, max_sessions: int) -> DuplexCapabilities:
         """Resolve model capabilities against the topology bound at startup.
@@ -935,6 +942,10 @@ class DuplexModelPlugin(ABC):
         """Stages that keep a turn-commit request open across downstream segments."""
         del stage_count
         return frozenset()
+
+    # A resident request can restart its draining stages for each utterance.
+    # Opt in when those stages form an independent async-chunk chain.
+    isolate_draining_requests: bool = False
 
     def draining_stage_ids(self, *, stage_count: int) -> frozenset[int]:
         """Output stages that may keep running after the next user turn starts.

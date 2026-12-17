@@ -48,6 +48,20 @@ outputs before using timings as performance evidence.
 Test workload parsing and metric calculations with deterministic fixtures. Do
 not compare materially different workloads or runtime settings.
 
+The DFX Omni runner resolves model IDs through ModelScope when vLLM's
+`VLLM_USE_MODELSCOPE` setting is enabled. It forwards the requested revision and
+`HF_HUB_OFFLINE` policy to ModelScope's snapshot resolver, so offline runs reuse
+that backend's cache instead of querying the Hugging Face cache. Subfolder model
+paths retain their suffix and filter the selected snapshot. Existing local model
+directories and explicit MiniMax model-path overrides take precedence. When
+ModelScope is disabled, the existing Hugging Face resolution behavior is retained.
+
+The WAN2.2 NPU job uses the image's ModelScope SDK and resolves the preloaded
+checkpoint offline. ModelScope 1.37.1 needs writable cache metadata even for an
+offline lookup. The custom dataset repeats SGLang's fixed text prompt and skips
+client tokenizer initialization, so the job needs no separate GPT-2 snapshot.
+The server still uses the checkpoint's own tokenizer.
+
 The DFX Omni runner validates the local Silero backend before model startup
 when an enabled workload requires `server_vad`. This CPU preflight uses the
 effective deploy configuration, including inherited VAD model paths. It does
@@ -117,19 +131,10 @@ matching baseline. Existing `--assert-baseline` callers retain their warning and
 skip behavior for missing calibration. Baselines are selected by runtime device
 labels; a pytest selection marker does not establish physical hardware identity.
 
-An opt-in baseline confirmation repeats only the configured request-rate or
-max-concurrency sweep point and metrics. Repeated attempts are internal
-evidence, not independent report rows:
-the runner replaces the first attempt's JSON with one canonical result whose
-configured metrics contain the confirmed median and whose
-`baseline_confirmation_result` records every attempt value, applied tolerance,
-and verdict. Retry
-JSON files are removed after consolidation, so nightly collection observes one
-result for one sweep point. Non-confirmed baseline metrics remain hard failures
-on every attempt at the standard tolerance. A confirmation policy may provide a
-scalar `tolerance` or one value per sweep point; that tolerance applies only to
-the configured metrics after their repeated values have been reduced to the
-confirmed median.
+In Buildkite, a DFX pytest run exits with status 42 when all reported failures
+are performance metrics exceeding baseline thresholds. Hardware steps using
+the shared retry policy and opted-in AMD nightly steps rerun the job up to twice
+for that status. Benchmark sweeps evaluate each point once per job.
 
 ## Qwen3-Omni dataset accuracy and performance
 
