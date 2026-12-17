@@ -82,6 +82,7 @@ class DiffusionModelMetadata:
     preencode_mp4_default_fps: float | None = None
     # Leave seconds-to-frames conversion to the pipeline when FPS is omitted.
     uses_model_fps_for_video_duration: bool = False
+    native_transformer_config_path: str | None = None
     serving_capabilities: ServingCapabilities | None = None
     serving_capabilities_resolver: str | None = None
 
@@ -441,6 +442,14 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
             TEXT_TO_VIDEO,
             sources=("vllm_omni/diffusion/models/taomate_h3/pipeline.py",),
         ),
+    ),
+    "InvokerRenderPipeline": DiffusionModelMetadata(
+        supports_multimodal_inputs=True,
+        max_multimodal_image_inputs=1,
+        supports_mixed_reference_inputs=True,
+        final_output_type="video",
+        attention_mask_free=True,
+        native_transformer_config_path="transformer/config.json",
     ),
     "Magi2Pipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,

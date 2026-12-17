@@ -49,6 +49,7 @@ from PIL import Image
 from starlette.websockets import WebSocketState
 from vllm.logger import init_logger
 
+from vllm_omni.diffusion.interaction.proxy import ProxyStreamSpec
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.async_omni_base import ABORT_TIMEOUT_S
 from vllm_omni.entrypoints.openai.app_state import _is_served_model
@@ -61,6 +62,7 @@ from vllm_omni.entrypoints.openai.stage_params import (
     resolve_diffusion_sampling_params,
 )
 from vllm_omni.entrypoints.openai.utils import parse_lora_requests
+from vllm_omni.entrypoints.openai.video.proxy_ingress import ProxyIngress
 from vllm_omni.entrypoints.openai.video_api_utils import (
     FragmentedMP4VideoEncoder,
     StreamingVideoFormat,
@@ -115,12 +117,14 @@ class OmniStreamingVideoOutputHandler:
         start_timeout: float = _DEFAULT_START_TIMEOUT,
         *,
         allowed_local_media_path: str = "",
+        proxy_spec: ProxyStreamSpec | None = None,
     ) -> None:
         self._engine_client = engine_client
         self._model_name = model_name
         self._stage_configs = stage_configs
         self._stall_timeout = stall_timeout
         self._start_timeout = start_timeout
+        self._proxy_spec = proxy_spec
         self._local_media_root = Path(allowed_local_media_path).resolve() if allowed_local_media_path else None
 
     async def warmup(self, request_path: str, *, timeout: float = 180.0) -> None:
@@ -214,6 +218,22 @@ class OmniStreamingVideoOutputHandler:
                 return
             request, output_format = start
             pacing = request.streaming_pacing
+            proxy = None
+            if self._proxy_spec is not None:
+                try:
+                    proxy = ProxyIngress(self._proxy_spec.for_session(request.extra_params))
+                except ValueError as exc:
+                    await self._send_error(transport, str(exc))
+                    return
+                video_params = request.resolve_video_params()
+                start_error = proxy.validate_start(
+                    num_frames=video_params.num_frames,
+                    fps=video_params.fps,
+                    streaming_buffer_seconds=request.streaming_buffer_seconds,
+                )
+                if start_error is not None:
+                    await self._send_error(transport, start_error)
+                    return
             # Unpaced sessions keep the pre-backpressure unbounded sends.
             idle_timeout = pacing.idle_timeout_s if pacing is not None and pacing.enabled else None
             if request.streaming_buffer_seconds is not None:
@@ -235,6 +255,7 @@ class OmniStreamingVideoOutputHandler:
                         "request_id": request_id,
                         "format": output_format,
                         "config": self._public_start_config(request),
+                        **({"proxy": proxy.start_metadata()} if proxy is not None else {}),
                     },
                     send_lock,
                 ),
@@ -256,6 +277,7 @@ class OmniStreamingVideoOutputHandler:
                     progress=progress,
                     interaction_event_ids=interaction_event_ids,
                     track_playback=request.streaming_buffer_seconds is not None,
+                    proxy=proxy,
                 )
             )
             control_task = asyncio.create_task(
@@ -270,24 +292,32 @@ class OmniStreamingVideoOutputHandler:
                     request.streaming_buffer_seconds is not None,
                     stop_received_at=stop_received_at,
                     response_queue=response_queue,
+                    proxy=proxy,
                 )
             )
-            async for chunk, metadata in self._stream_video_bytes(
-                request, request_id, output_format, progress, stop_event=stop_event
-            ):
-                if stop_event.is_set():
-                    stopped = True
-                    break
+            if proxy is not None:
+                await proxy.wait_for_bootstrap(stop_event, self._stall_timeout)
+            stream = self._stream_video_bytes(
+                request, request_id, output_format, progress, stop_event=stop_event, proxy=proxy
+            )
+            async with aclosing(stream) as chunks:
+                async for chunk, metadata in chunks:
+                    if stop_event.is_set():
+                        stopped = True
+                        break
 
-                async def send_chunk() -> None:
-                    async with send_lock:
-                        metadata["transport_chunk_index"] = chunks_sent
-                        await transport.send_json(metadata)
-                        await transport.send_bytes(chunk)
+                    async def send_chunk() -> None:
+                        async with send_lock:
+                            metadata["transport_chunk_index"] = chunks_sent
+                            await transport.send_json(metadata)
+                            await transport.send_bytes(chunk)
 
-                await asyncio.wait_for(send_chunk(), timeout=idle_timeout)
-                chunks_sent += 1
-                progress.touch()
+                    await asyncio.wait_for(send_chunk(), timeout=idle_timeout)
+                    chunks_sent += 1
+                    progress.touch()
+                    if proxy is not None and "source_frames_consumed" in metadata:
+                        if proxy.sequence.consume(metadata["source_frames_consumed"]):
+                            response_queue.put_nowait(proxy.credit_message())
 
             if not stop_event.is_set():
 
@@ -620,6 +650,7 @@ class OmniStreamingVideoOutputHandler:
         *,
         stop_received_at: list[float],
         response_queue: asyncio.Queue[dict[str, Any]],
+        proxy: ProxyIngress | None = None,
     ) -> None:
         try:
             while not stop_event.is_set():
@@ -637,7 +668,9 @@ class OmniStreamingVideoOutputHandler:
                 poll_timeout = min(_CONTROL_POLL_INTERVAL, self._stall_timeout)
                 try:
                     raw = await receive_text_with_timeout(websocket, poll_timeout)
-                except WebSocketDisconnect:
+                except (WebSocketDisconnect, KeyError) as exc:
+                    if isinstance(exc, KeyError):
+                        await self._send_error(websocket, "Expected a JSON control message", send_lock=send_lock)
                     stop_event.set()
                     await self._abort_request(request_id)
                     return
@@ -678,6 +711,30 @@ class OmniStreamingVideoOutputHandler:
                 if msg_type == "session.ping":
                     progress.touch()
                     response_queue.put_nowait({"type": "session.pong"})
+                    continue
+                if msg_type == "session.proxy.append" and proxy is not None:
+                    try:
+                        rgb = await asyncio.wait_for(websocket.receive_bytes(), timeout=self._start_timeout)
+                        packet = proxy.receive(msg, rgb)
+                    except (ValueError, OverflowError) as exc:
+                        await self._send_error(websocket, str(exc), send_lock=send_lock, response_queue=response_queue)
+                        continue
+                    except (asyncio.TimeoutError, WebSocketDisconnect, KeyError):
+                        stop_event.set()
+                        await self._abort_request(request_id)
+                        return
+                    if packet is not None:
+                        interaction_queue.put_nowait(proxy.interaction_prompt(packet))
+                    response_queue.put_nowait(proxy.credit_message())
+                    progress.touch()
+                    continue
+                if proxy is not None and msg_type in ("session.interaction", "session.playback"):
+                    await self._send_error(
+                        websocket,
+                        "Proxy sessions accept structural video controls",
+                        send_lock=send_lock,
+                        response_queue=response_queue,
+                    )
                     continue
                 if msg_type == "session.playback":
                     position = msg.get("position_seconds")
@@ -747,6 +804,7 @@ class OmniStreamingVideoOutputHandler:
         progress: _SessionProgress,
         interaction_event_ids: set[str],
         track_playback: bool,
+        proxy: ProxyIngress | None = None,
     ) -> None:
         """Deliver accepted interactions in ingress order without blocking the reader."""
 
@@ -764,12 +822,17 @@ class OmniStreamingVideoOutputHandler:
                 send_lock=send_lock,
                 response_queue=response_queue,
             )
+            if proxy is not None:
+                stop_event.set()
+                await self._abort_request(request_id)
 
         try:
             while True:
                 interaction = await interaction_queue.get()
                 try:
                     try:
+                        if proxy is not None:
+                            await proxy.engine_ready.wait()
                         if track_playback:
                             await self._engine_client.submit_interaction_async(
                                 request_id,
@@ -800,6 +863,10 @@ class OmniStreamingVideoOutputHandler:
                             send_lock=send_lock,
                             response_queue=response_queue,
                         )
+                        if proxy is not None:
+                            stop_event.set()
+                            await self._abort_request(request_id)
+                            return
                 finally:
                     interaction_queue.task_done()
 
@@ -1061,6 +1128,7 @@ class OmniStreamingVideoOutputHandler:
         output_format: StreamingVideoFormat,
         progress: _SessionProgress,
         *,
+        proxy: ProxyIngress | None = None,
         stop_event: asyncio.Event | None = None,
     ) -> AsyncGenerator[tuple[bytes, dict[str, Any]], None]:
         """Yield encoded video bytes from diffusion streaming outputs."""
@@ -1081,6 +1149,11 @@ class OmniStreamingVideoOutputHandler:
                     if not task.done():
                         task.cancel()
                 await asyncio.gather(prep_task, stop_task, return_exceptions=True)
+        if proxy is not None:
+            media = prompt.get("multi_modal_data") or {}
+            prompt["multi_modal_data"] = {**media, **proxy.bootstrap_media()}
+            gen_params.fps = gen_params.frame_rate = proxy.spec.fps
+            vp.fps = proxy.spec.fps
         video_codec_options = {"preset": "ultrafast", "threads": "0", "tune": "zerolatency"}
         if isinstance(request.extra_params, dict) and "video_codec_options" in request.extra_params:
             video_codec_options = request.extra_params["video_codec_options"]
@@ -1111,6 +1184,8 @@ class OmniStreamingVideoOutputHandler:
             async for result in self._iter_generation_outputs(prompt, gen_params, request_id, progress):
                 if result.error:
                     raise RuntimeError(str(result.error))
+                if proxy is not None:
+                    proxy.engine_ready.set()
                 encoded_chunks = await loop.run_in_executor(
                     executor, lambda: list(self._encode_generation_result(result, request_id, encoder))
                 )
@@ -1426,7 +1501,15 @@ class OmniStreamingVideoOutputHandler:
             **{key: stream_metadata[key] for key in ("pacing", "output_chunk_index") if key in stream_metadata},
             **{
                 key: stream_metadata[key]
-                for key in ("frame_start", "generated_raw_frames", "generated_frames", "withheld_frames")
+                for key in (
+                    "frame_start",
+                    "generated_raw_frames",
+                    "generated_frames",
+                    "withheld_frames",
+                    "source_frame_start",
+                    "source_frame_count",
+                    "source_frames_consumed",
+                )
                 if key in stream_metadata
             },
             **(

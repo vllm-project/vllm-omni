@@ -2843,7 +2843,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 240
-        source_file_dependencies: [omni_minicpmo_4_5_turn_perf, omni_minicpmo_4_5_duplex_perf, rocm_diffusion_nightly_runner, ci_rocm, omni_gpu_workers]
+        source_file_dependencies: [omni_minicpmo_4_5_turn_perf, rocm_diffusion_nightly_runner, ci_rocm, omni_gpu_workers]
         env:
           SEED_TTS_WER_EVAL: "1"
           SEED_TTS_SIM_EVAL: "1"
