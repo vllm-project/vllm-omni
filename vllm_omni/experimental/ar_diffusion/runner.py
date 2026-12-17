@@ -796,6 +796,8 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 "AR-Diffusion step execution supports one request at a time; "
                 f"got {len(request_ids)} scheduled requests."
             )
+        if scheduler_output.scheduled_new_reqs and not scheduler_output.scheduled_new_reqs[0].req.use_step_execution:
+            return super().execute_stepwise(scheduler_output)
         request_id = request_ids[0]
         session_id = request_id
         chunk_started = self._stepwise_chunk_started.setdefault(request_id, time.perf_counter())

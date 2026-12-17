@@ -48,6 +48,20 @@ outputs before using timings as performance evidence.
 Test workload parsing and metric calculations with deterministic fixtures. Do
 not compare materially different workloads or runtime settings.
 
+The DFX Omni runner resolves model IDs through ModelScope when vLLM's
+`VLLM_USE_MODELSCOPE` setting is enabled. It forwards the requested revision and
+`HF_HUB_OFFLINE` policy to ModelScope's snapshot resolver, so offline runs reuse
+that backend's cache instead of querying the Hugging Face cache. Subfolder model
+paths retain their suffix and filter the selected snapshot. Existing local model
+directories and explicit MiniMax model-path overrides take precedence. When
+ModelScope is disabled, the existing Hugging Face resolution behavior is retained.
+
+The WAN2.2 NPU job uses the image's ModelScope SDK and resolves the preloaded
+checkpoint offline. ModelScope 1.37.1 needs writable cache metadata even for an
+offline lookup. The custom dataset repeats SGLang's fixed text prompt and skips
+client tokenizer initialization, so the job needs no separate GPT-2 snapshot.
+The server still uses the checkpoint's own tokenizer.
+
 The DFX Omni runner validates the local Silero backend before model startup
 when an enabled workload requires `server_vad`. This CPU preflight uses the
 effective deploy configuration, including inherited VAD model paths. It does

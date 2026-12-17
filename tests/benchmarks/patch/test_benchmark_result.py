@@ -119,13 +119,9 @@ def test_last_audio_survives_benchmark_export(monkeypatch, tmp_path, backend, in
     assert saved["completed"] == 1
     assert saved["mean_e2el_ms"] == 3000
     assert saved["mean_audio_rtf"] == 0.5
-    if backend == "chat":
-        assert saved["num_audio_icl_samples"] == 1
-        assert saved["mean_audio_icl_ms"] == 500.0
-        assert saved["p50_audio_icl_ms"] == 500.0
-    else:
-        assert saved["num_audio_icl_samples"] == 0
-        assert "mean_audio_icl_ms" not in saved
+    assert saved["num_audio_icl_samples"] == 1
+    assert saved["mean_audio_icl_ms"] == 500.0
+    assert saved["p50_audio_icl_ms"] == 500.0
     expected_audio: list[dict[str, float] | None] = [{"audio_duration_s": 2.0, "audio_latency_s": 1.0}]
     if include_failed:
         expected_audio.append(None)
