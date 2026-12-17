@@ -1660,6 +1660,14 @@ def test_distributed_ready_jobs_mirror_cuda_scopes(label: str, pool: str, expect
             "NonBlocking",
         ),
         (
+            "Diffusion X2I · Perf · Qwen-Image-2.1 Ulysses · 4-GPU",
+            "mi300_4",
+            "4 1 25m rocm-perf-qwen-image-21-4gpu",
+            "test_qwen_image_21_vllm_omni",
+            4,
+            "NonBlocking",
+        ),
+        (
             "Diffusion X2I · Perf · MiniMax-H3-Image · 4-GPU",
             "mi300_4",
             "4 2 165m rocm-perf-minimax-h3-image-4gpu",
@@ -1715,6 +1723,26 @@ def test_diffusion_perf_nightly_jobs_mirror_cuda_perf(
         f"--test-config-file tests/dfx/perf/tests/{config}.json{baseline_flag} "
         f"-m 'full_model and diffusion and rocm and MI325 and cards_{cards}'"
     ) in command
+
+
+def test_qwen_image_21_ulysses_nightly_shares_the_cuda_workload() -> None:
+    step = _find_step("Diffusion X2I · Perf · Qwen-Image-2.1 Ulysses · 4-GPU", AMD_NIGHTLY_PIPELINE)
+    assert step["timeout_in_minutes"] == 60
+    assert step["env"]["NCCL_DEBUG"] == "INFO"
+    assert step["env"]["NCCL_DEBUG_SUBSYS"] == "INIT,COLL"
+    assert step["env"]["DIFFUSION_ATTENTION_BACKEND"] == "TORCH_SDPA"
+    log = "$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-qwen-image-21-4gpu/rccl-%h-%p.log"
+    assert f'export NCCL_DEBUG_FILE="{log}"' in step["commands"]
+
+    config = Path("tests/dfx/perf/tests/test_qwen_image_21_vllm_omni.json")
+    cases = json.loads(config.read_text(encoding="utf-8"))
+    (case,) = [case for case in cases if case["test_name"] == "test_qwen_image_21_ulysses4"]
+    hardware = {"res": {"cuda": ["H100", "B200"], "rocm": "MI325"}, "num_cards": 4}
+    assert {"hardware_marks": hardware} in case["mark"]
+    assert "full_model" in case["mark"] and "diffusion" in case["mark"]
+    assert case["server_params"]["serve_args"]["ulysses-degree"] == 4
+    assert case["server_params"]["model"] == step["env"]["VLLM_CI_PREWARM_HF_MODELS"]
+    assert [p["name"] for p in case["benchmark_params"] if p.get("enabled", True)] == ["512x512_steps20"]
 
 
 def test_lingbot_world_accuracy_runs_the_cuda_tests_with_the_rocm_profile() -> None:
