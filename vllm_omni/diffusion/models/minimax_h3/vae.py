@@ -1044,10 +1044,11 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
 
     def _stream_video_prep_metadata(
         self,
-        frames: np.ndarray,
+        frames: np.ndarray | torch.Tensor,
     ) -> tuple[int, int, Any, Any] | None:
         """Return the shared stream-prep clip, pad, mean, and std metadata."""
-        if frames.dtype != np.uint8 or frames.ndim != 4 or frames.shape[-1] != 3:
+        uint8 = torch.uint8 if isinstance(frames, torch.Tensor) else np.uint8
+        if frames.dtype != uint8 or frames.ndim != 4 or frames.shape[-1] != 3:
             return None
         if int(frames.shape[0]) == 0:
             return None
@@ -1105,7 +1106,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
 
     def _stream_prepare_video_tensor(
         self,
-        frames: np.ndarray,
+        frames: np.ndarray | torch.Tensor,
         device: torch.device,
     ) -> torch.Tensor | None:
         """Upload a uint8 ``(T, H, W, 3)`` video as one normalized FP32 tensor.
@@ -1113,12 +1114,13 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         The checkpoint's numpy path uploads the whole video as FP32, then
         ``transform_tensor`` materializes a second normalized copy, then
         ``encode_temporal`` pads through a full-video ``torch.cat``: three
-        resident pixel-scale copies on the device. Here the padding is
-        replicated on the host, a single preallocated ``(3, T', H, W)`` tensor
-        receives clip-by-clip uploads, and the ``÷255 → (x-mean)/std`` chain
-        runs in place on each clip's staging buffer in the same op order as
-        ``convert_numpy_to_tensor`` → ``transform_tensor``, so peak device
-        memory is the output tensor plus one clip instead of three copies.
+        resident pixel-scale copies on the device. Here the uint8 frames are
+        padded where they live (host array or device tensor), a single
+        preallocated ``(3, T', H, W)`` tensor receives them clip by clip, and
+        the ``÷255 → (x-mean)/std`` chain runs in place on each clip's staging
+        buffer in the same op order as ``convert_numpy_to_tensor`` →
+        ``transform_tensor``, so besides the uint8 frames, peak device memory
+        is the output tensor plus one clip instead of three copies.
 
         Returns ``None`` whenever the checkpoint contract this mirrors (uint8
         frames, ``clip_length`` alignment, processor ``transform`` constants)
@@ -1130,7 +1132,10 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         clip_length, pad, mean, std = prep_metadata
         num_frames = int(frames.shape[0])
         if pad:
-            frames = np.concatenate([frames, np.repeat(frames[-1:], pad, axis=0)])
+            if isinstance(frames, torch.Tensor):
+                frames = torch.cat([frames, frames[-1:].expand(pad, -1, -1, -1)])
+            else:
+                frames = np.concatenate([frames, np.repeat(frames[-1:], pad, axis=0)])
             num_frames += pad
         mean_t = torch.as_tensor(mean, dtype=torch.float32, device=device).view(3, 1, 1, 1)
         std_t = torch.as_tensor(std, dtype=torch.float32, device=device).view(3, 1, 1, 1)
@@ -1147,7 +1152,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             # traffic than the legacy FP32 upload) before the in-place
             # normalization chain. permute lands on the checkpoint's
             # (3, T, H, W) layout directly.
-            chunk = torch.from_numpy(frames[start:end]).to(device=device)
+            chunk = torch.as_tensor(frames[start:end]).to(device=device)
             chunk = chunk.permute(3, 0, 1, 2).to(torch.float32).div_(255.0)
             chunk = chunk.sub_(mean_t).div_(std_t)
             out[:, start:end].copy_(chunk)
@@ -1183,13 +1188,15 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                     with self.device_module.device(device):
                         self.device_module.manual_seed(MINIMAX_H3_KEYFRAME_ENCODE_SEED)
                 prepared = None
-                if isinstance(frames, np.ndarray) and not _legacy_encode_prep_enabled():
+                if isinstance(frames, (np.ndarray, torch.Tensor)) and not _legacy_encode_prep_enabled():
                     prepared = self._stream_prepare_video_tensor(frames, parameter.device)
                 if prepared is not None:
                     # Tensor inputs already carry the checkpoint's expected
                     # (3, T, H, W) normalized-FP32 contract, so encode_videos
                     # skips its own convert/transform/pad whole-video copies.
                     frames = [prepared]
+                elif isinstance(frames, torch.Tensor):
+                    frames = frames.cpu().numpy()
                 latent = self.model.encode_videos(
                     frames,
                     use_fp16_latent=True,

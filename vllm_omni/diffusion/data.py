@@ -82,13 +82,13 @@ HSDP_DATA_PARALLEL_DEFAULT_BATCH_WAIT_MS = 500.0
 
 def uses_rank_local_dp_concurrency(od_config: object) -> bool:
     """Whether sharded weights serve different requests on each rank."""
-    from vllm_omni.diffusion.offloader.config import any_selected_component_uses_allgather
+    from vllm_omni.diffusion.weight_management.startup import execution_offload_facts
 
     parallel_config = getattr(od_config, "parallel_config", None)
     if (getattr(parallel_config, "data_parallel_size", 1) or 1) <= 1:
         return False
     return bool(
-        getattr(parallel_config, "hsdp_data_parallel", False) or any_selected_component_uses_allgather(od_config)
+        getattr(parallel_config, "hsdp_data_parallel", False) or execution_offload_facts(od_config).weight_collectives
     )
 
 
@@ -138,6 +138,9 @@ def validate_weight_backend(config: object) -> str:
     stack = parse_weight_stack(values.get("weight_backend"))
     if stack is WeightStack.UNIFIED:
         unsupported = [name for name in _UNIFIED_UNSUPPORTED_FLAGS if _as_bool(values.get(name, False))]
+        additional = values.get("additional_config")
+        if isinstance(additional, Mapping) and additional.get("minimax_h3_file_backed_offload"):
+            unsupported.append("minimax_h3_file_backed_offload")
         if values.get("diffusion_offload_config", None) is not None:
             unsupported.append("diffusion_offload_config")
         limit = values.get("dlo_host_registration_limit_gib", 0)
@@ -1122,9 +1125,6 @@ class OmniDiffusionConfig:
     # diffusion VllmConfig is built. ``None`` disables weight transfer.
     weight_transfer_config: dict[str, Any] | None = None
 
-    if TYPE_CHECKING:
-        weight_sharing: SharedWeightGroupConfig = field(init=False)
-
     # Engine backend selection, resolved by ``DiffusionEngine.resolve_engine_class``
     # (mirrors ``DiffusionExecutor.get_class``). Config files use a string:
     # "default" -> DiffusionEngine, or an import path (set e.g. by a deploy
@@ -1165,6 +1165,7 @@ class OmniDiffusionConfig:
     lora_scale: float | list[float] = 1.0
     lora_backend: LoRABackend = LoRABackend.PEFT  # available choices: ["peft", "distill"]
     lora_application: str = "runtime"
+    enable_moe_lora: bool = False
     max_cpu_loras: int | None = None
 
     output_type: str = "pil"
@@ -2017,9 +2018,9 @@ class OmniDiffusionConfig:
     def enrich_config(self) -> None:
         """Load model metadata from HuggingFace and populate config fields.
 
-        Diffusers-style models expose a pipeline index with ``_class_name``.
-        Non-diffusers models (e.g. Bagel, NextStep) only have ``config.json``,
-        so we fall back to reading that and mapping model_type manually.
+        Diffusers models expose a pipeline index with ``_class_name``. Native
+        checkpoints can resolve their pipeline from their layout. Other models
+        fall back to their root ``config.json``.
         """
         from vllm.transformers_utils.config import get_hf_file_to_dict
 
@@ -2104,13 +2105,22 @@ class OmniDiffusionConfig:
                     "that require additional inputs."
                 )
             else:
-                cfg = get_hf_file_to_dict("config.json", self.model, revision=self.revision)
                 native_model_class = resolve_native_diffusion_model_class(self.model)
                 if native_model_class is not None:
-                    self.model_class_name = native_model_class
-                    self.set_tf_model_config(TransformerConfig())
+                    if self.model_class_name is None:
+                        self.model_class_name = native_model_class
+                    config_path = get_diffusion_model_metadata(self.model_class_name).native_transformer_config_path
+                    if config_path is not None:
+                        transformer_config = get_hf_file_to_dict(config_path, self.model, revision=self.revision)
+                        if transformer_config is None:
+                            raise ValueError(f"{self.model_class_name} requires {config_path}")
+                        self.set_tf_model_config(TransformerConfig.from_dict(transformer_config))
+                    elif self.model_class_name == native_model_class or not self._load_component_transformer_config():
+                        self.set_tf_model_config(TransformerConfig())
                     self.update_multimodal_support()
                     return
+
+                cfg = get_hf_file_to_dict("config.json", self.model, revision=self.revision)
                 if cfg is None:
                     # Lance ships its top-level config.json one directory above
                     # the per-checkpoint subfolders (``Lance_3B/`` or
@@ -2361,7 +2371,7 @@ class DiffusionOutput:
     # Streaming info (the defaults should make sense for non-streaming mode)
     finished: bool = True
     chunk_index: int = 0
-    total_chunks: int = 1
+    total_chunks: int | None = 1
     started_event_ids: list[str] = field(default_factory=list)
     active_event_ids: list[str] = field(default_factory=list)
     completed_event_ids: list[str] = field(default_factory=list)
