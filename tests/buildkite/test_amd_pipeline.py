@@ -1704,7 +1704,10 @@ def test_diffusion_perf_nightly_jobs_mirror_cuda_perf(
     assert step["grade"] == grade
     assert step["artifact_paths"] == [f"artifacts/{artifact}/**/*"]
     _assert_build_scoped_aiter_mha_cache(step, "run-rocm-diffusion-nightly.sh", publishes=False)
-    baseline_flag = "" if config == "test_minimax_h3_image_vllm_omni" else " --assert-baseline"
+    baseline_flag = {
+        "test_minimax_h3_image_vllm_omni": "",
+        "test_wan22_i2v_vllm_omni": " --require-baseline",
+    }.get(config, " --assert-baseline")
     # Results land in the uploaded artifact directory.
     assert (
         f'export BENCHMARK_DIR="$${{BUILDKITE_BUILD_CHECKOUT_PATH:?}}/artifacts/{artifact}/benchmark-results"'
@@ -1752,6 +1755,23 @@ def test_voxtral_and_chatterbox_perf_jobs_are_removed() -> None:
     cases = {case["test_name"] for case in json.loads(Path("tests/dfx/perf/tests/test_tts.json").read_text())}
     assert cases.isdisjoint(removed_cases)
     assert {"test_qwen3_tts_base", "test_qwen3_tts_customvoice", "test_qwen3_tts_voicedesign"} <= cases
+
+
+def test_wan22_i2v_has_mi300_references_for_every_nightly_shape() -> None:
+    configs = json.loads(Path("tests/dfx/perf/tests/test_wan22_i2v_vllm_omni.json").read_text(encoding="utf-8"))
+    cards = []
+    for config in configs:
+        hardware = config["mark"][0]["hardware_marks"]
+        if hardware["res"].get("rocm") != "MI325":
+            continue
+        for params in config["benchmark_params"]:
+            if not params.get("enabled", True):
+                continue
+            cards.append(hardware["num_cards"])
+            baseline = params["baseline"]["MI300"]
+            assert {"request_throughput", "mean_e2el_ms", "mean_peak_memory_mb"} <= baseline.keys()
+            assert all(value > 0 for value in baseline.values())
+    assert sorted(cards) == [1, 2, 2]
 
 
 def test_wan22_autoround_nightly_job_mirrors_cuda_function_test() -> None:
