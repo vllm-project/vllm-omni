@@ -94,7 +94,7 @@ def _assert_answered(session: LiveSession) -> None:
         assert session.answered(utterance), f"{session.name}: no voiced reply to {utterance}"
 
 
-@pytest.mark.advanced_model
+@pytest.mark.slow
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
 def test_personaplex_live_conversation(omni_server) -> None:
@@ -116,7 +116,7 @@ def test_personaplex_live_conversation(omni_server) -> None:
     assert session.close_code == 1000
 
 
-@pytest.mark.advanced_model
+@pytest.mark.slow
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
 def test_personaplex_live_long_session(omni_server) -> None:
@@ -143,7 +143,7 @@ def test_personaplex_live_long_session(omni_server) -> None:
     ]
 
 
-@pytest.mark.advanced_model
+@pytest.mark.slow
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
 def test_personaplex_live_concurrent_sessions(omni_server) -> None:
@@ -183,7 +183,7 @@ def test_personaplex_live_concurrent_sessions(omni_server) -> None:
         _assert_answered(session)
 
 
-@pytest.mark.advanced_model
+@pytest.mark.slow
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", STARVE_SERVER_PARAMS, indirect=True)
 def test_personaplex_live_kv_exhaustion_ends_stalled_sessions(omni_server) -> None:

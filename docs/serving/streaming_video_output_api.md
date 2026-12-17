@@ -125,6 +125,9 @@ metadata followed by an empty binary frame (`byte_length: 0`). This preserves
 source counts and interaction events. Empty binary frames add no media to the
 stream and do not indicate completion; wait for `session.done`.
 
+A control reply waits until both frames have been sent. If the connection drops
+between them, the server stops sending and aborts unfinished generation.
+
 An append-only decoder can produce a generation chunk with no stable frames
 yet. Its metadata is still sent with `num_frames=0` and `byte_length=0`, followed
 by an empty binary frame. This preserves chunk positions and interaction
@@ -309,8 +312,11 @@ tokens are not admitted:
 be combined in one interaction event.
 
 ABot-World instead conditions on W/A/S/D/I/J/K/L key actions, sent in `state`
-or `script` mode, and registers only the camera modality; see the
+or `script` mode; see the
 [ABot-World recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/ACVLab/ABot-World.md#realtime-serving).
+ABot-World 0.5 Iris also takes prompt switches, a `skill` modality and text
+action keys; see
+[ABot-World 0.5 Iris](https://github.com/vllm-project/vllm-omni/blob/main/recipes/ACVLab/ABot-World.md#abot-world-05-iris).
 
 The example client's `--prompt-updates` and `--camera-updates` schedules assign
 a distinct `event_id` to each entry within the session, including entries with

@@ -449,6 +449,10 @@ def _frame_statistics(k: torch.Tensor, v: torch.Tensor, beta: torch.Tensor) -> t
 
 def _delta_factors(a: torch.Tensor, b: torch.Tensor, alpha: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """S' = (S diag(alpha) + B)(I + A)^-1 as S' = S @ transition + injection (a, b = A, B)."""
+    if a.device.type == "npu":
+        from .npu.vdn_npu import delta_factors_npu
+
+        return delta_factors_npu(a, b, alpha)
     eye = torch.eye(a.shape[-1], device=a.device, dtype=a.dtype).expand_as(a)
     if a.device.type == "xpu":
         # XPU has no native triangular solve in this stack; solve() is native.
