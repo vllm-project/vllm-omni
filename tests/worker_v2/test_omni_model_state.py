@@ -1594,6 +1594,25 @@ def test_first_audio_marker_requires_accepted_delivery(monkeypatch, accepted, re
     assert outputs["meta"]["first_audio"].tolist() == ["r0" in accepted, "r1" in accepted]
 
 
+def test_fused_first_audio_skips_failed_prefills():
+    from vllm_omni.worker_v2.streaming_audio import StreamingAudioBuffer
+
+    state = _make_mtp_state()
+    state.model.stream_sample_rate = 24000
+    state._preprocess_error = (torch.tensor([True, False]), {"r0": "invalid prompt"})
+    mtp = state._mtp_state
+    mtp._audio_buffer = StreamingAudioBuffer(samples_per_frame=2, chunk_frames=1)
+    failed, valid = mtp._audio_buffer.add("r0"), mtp._audio_buffer.add("r1")
+    sender = mtp.first_audio_sender = MagicMock()
+    sender.submit.return_value = ["r1"]
+    entries = [(0, 1, "r0", True), (1, 0, "r1", True)]
+    pcm = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    mtp._send_stream_first_frames(entries, pcm, torch.tensor([True, True]), [0, 1])
+    assert sender.submit.call_args.args[0] == ["r1"]
+    torch.testing.assert_close(sender.submit.call_args.args[1], pcm[1:])
+    assert valid.direct_first_pending and not failed.direct_first_pending
+
+
 class _FakeEvent:
     def record(self, stream=None) -> None:
         self.stream = stream

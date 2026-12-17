@@ -702,6 +702,10 @@ class MTPState:
         sender = self.first_audio_sender
         if sender is None or not first_rows:
             return
+        if (errors := self.owner._preprocess_error) is not None:
+            first_rows = [row for row in first_rows if entries[row][2] not in errors[1]]
+            if not first_rows:
+                return
         rows = index_to_device(first_rows, pcm.device)
         request_ids = [entries[row][2] for row in first_rows]
         sample_rate = torch.tensor(int(self.owner.model.stream_sample_rate), dtype=torch.int32)
