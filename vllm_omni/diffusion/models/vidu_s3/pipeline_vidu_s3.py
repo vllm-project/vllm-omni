@@ -520,7 +520,16 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 audio_device = self.text_encoder_device
             else:
                 audio_device = torch.device("cpu")
-            self.audio_vae = DacAudioVAE(self.model_root / "audio_vae", device=audio_device)
+            use_native_cpu_convolutions = False
+            if self.device.type == "npu" and audio_device.type == "cpu":
+                from vllm_omni.platforms.npu.models.vidu_s3 import needs_native_cpu_dac
+
+                use_native_cpu_convolutions = needs_native_cpu_dac(self.device)
+            self.audio_vae = DacAudioVAE(
+                self.model_root / "audio_vae",
+                device=audio_device,
+                use_native_cpu_convolutions=use_native_cpu_convolutions,
+            )
             local_w2v = self.model_root / "local" / "wav2vec"
             w2v_path = str(local_w2v) if local_w2v.is_dir() else HF_WAV2VEC
             self.speech_encoder = Wav2Vec2Encoder(w2v_path, device=self.device)

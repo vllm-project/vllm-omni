@@ -34,11 +34,11 @@ def supports_avatar_acceleration(device: torch.device, *, variant: str) -> bool:
     return name.startswith("Ascend910B4") or (name == "Ascend910_9382" and variant == "mini")
 
 
-def needs_native_cpu_dac() -> bool:
+def needs_native_cpu_dac(device: torch.device) -> bool:
     """The A3 host's oneDNN dilated Conv1d can corrupt even silent DAC inputs."""
     import torch_npu
 
-    return torch_npu.npu.get_device_name() == "Ascend910_9382"
+    return torch_npu.npu.get_device_name(device) == "Ascend910_9382"
 
 
 @contextmanager

@@ -2388,13 +2388,10 @@ class _AudioVAEDouble(torch.nn.Module):
         return self
 
 
-def test_avatar_audio_vae_stays_off_gpu_until_audio_encoding(tmp_path, monkeypatch):
+@pytest.fixture
+def avatar_pipeline_with_stubbed_text_encoder(tmp_path, monkeypatch) -> ViduS3Pipeline:
     pipeline = ViduS3Pipeline(od_config=_config_for(tmp_path, "avatar-mini"))
-    target_device = _DeviceDouble("musa", 1)
     pipeline.ascend_avatar_fast = False
-    pipeline.device = target_device
-    pipeline.text_encoder_device = _DeviceDouble("npu", 1)
-    recorded: dict[str, object] = {}
 
     class _StubCheckpoint:
         @staticmethod
@@ -2402,7 +2399,6 @@ def test_avatar_audio_vae_stays_off_gpu_until_audio_encoding(tmp_path, monkeypat
             return None
 
     pipeline.checkpoint = _StubCheckpoint()
-    monkeypatch.setattr(pipeline_vidu_s3.current_omni_platform, "get_free_memory", lambda device: 8 << 30)
     monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: _Group(0, {}))
     monkeypatch.setattr(pipeline_vidu_s3, "text_encoder_path", lambda *args: str(tmp_path))
     monkeypatch.setattr(pipeline_vidu_s3.AutoTokenizer, "from_pretrained", lambda *args, **kwargs: object())
@@ -2425,11 +2421,22 @@ def test_avatar_audio_vae_stays_off_gpu_until_audio_encoding(tmp_path, monkeypat
         _FakeT5,
     )
     monkeypatch.setattr(pipeline_vidu_s3, "load_t5gemma_weights", lambda *args, **kwargs: None)
+    return pipeline
 
-    def _fake_dac(path, device="cpu", dtype="fp32"):
+
+def test_avatar_audio_vae_stays_off_gpu_until_audio_encoding(avatar_pipeline_with_stubbed_text_encoder, monkeypatch):
+    pipeline = avatar_pipeline_with_stubbed_text_encoder
+    target_device = _DeviceDouble("musa", 1)
+    pipeline.device = target_device
+    pipeline.text_encoder_device = _DeviceDouble("npu", 1)
+    recorded: dict[str, object] = {}
+    monkeypatch.setattr(pipeline_vidu_s3.current_omni_platform, "get_free_memory", lambda device: 8 << 30)
+
+    def _fake_dac(path, device="cpu", dtype="fp32", *, use_native_cpu_convolutions=False):
         recorded["dac_path"] = path
         recorded["dac_device"] = device
         recorded["dac_dtype"] = dtype
+        assert use_native_cpu_convolutions is False
         return _AudioVAEDouble(device)
 
     def _fake_w2v(path, device="cpu", dtype="bf16"):
@@ -2486,6 +2493,39 @@ def test_avatar_audio_vae_stays_off_gpu_until_audio_encoding(tmp_path, monkeypat
     assert recorded["dac_device"] == pipeline.text_encoder_device
     pipeline._encode_avatar_audio(torch.zeros((1, 2, 48_000)), 1.0)
     assert pipeline.audio_vae.moves == []
+
+
+@pytest.mark.parametrize(
+    ("current_name", "pipeline_name", "expected"),
+    [
+        ("Ascend910B4", "Ascend910_9382", True),
+        ("Ascend910_9382", "Ascend910B4", False),
+        ("Ascend910_9382", "Ascend910_9381", False),
+    ],
+)
+def test_avatar_cpu_dac_uses_pipeline_npu(
+    avatar_pipeline_with_stubbed_text_encoder, monkeypatch, current_name, pipeline_name, expected
+):
+    pipeline = avatar_pipeline_with_stubbed_text_encoder
+    current_device = _DeviceDouble("npu", 0)
+    pipeline.device = _DeviceDouble("npu", 1)
+    pipeline.text_encoder_device = torch.device("cpu")
+    device_names = {current_device: current_name, pipeline.device: pipeline_name}
+    npu = SimpleNamespace(get_device_name=lambda device=current_device: device_names[device])
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu=npu))
+    monkeypatch.setattr(
+        pipeline_vidu_s3,
+        "DacAudioVAE",
+        lambda _path, *, device, use_native_cpu_convolutions: SimpleNamespace(
+            device=device, use_native_cpu_convolutions=use_native_cpu_convolutions
+        ),
+    )
+    monkeypatch.setattr(pipeline_vidu_s3, "Wav2Vec2Encoder", lambda *_args, **_kwargs: object())
+
+    pipeline.ensure_loaded()
+
+    assert pipeline.audio_vae.device == torch.device("cpu")
+    assert pipeline.audio_vae.use_native_cpu_convolutions is expected
 
 
 @pytest.mark.parametrize(("free", "stage"), [(0, False), (None, False), (100 + 8 + 3, False), (100 + 8 + 4, True)])
@@ -2687,8 +2727,7 @@ def test_dac_audio_vae_encode_disables_miopen_on_rocm(tmp_path, monkeypatch, roc
         str(tmp_path / "model.safetensors"),
     )
     vae = DacAudioVAE(str(tmp_path), device="cpu")
-    platform = SimpleNamespace(is_rocm=lambda: rocm, is_npu=lambda: False)
-    monkeypatch.setattr(conditioning, "current_omni_platform", platform)
+    monkeypatch.setattr(conditioning, "current_omni_platform", SimpleNamespace(is_rocm=lambda: rocm))
 
     seen: list[bool] = []
     orig_forward = vae.encoder.forward
@@ -2706,21 +2745,13 @@ def test_dac_audio_vae_encode_disables_miopen_on_rocm(tmp_path, monkeypatch, roc
 
 
 @pytest.mark.parametrize(
-    ("name", "device", "expected"),
-    [
-        ("Ascend910_9382", "cpu", False),
-        ("Ascend910_9382", "privateuseone", True),
-        ("Ascend910_9381", "cpu", True),
-        ("Ascend910B4", "cpu", True),
-    ],
+    ("use_native_cpu_convolutions", "device", "expected"),
+    [(True, "cpu", False), (True, "privateuseone", True), (False, "cpu", True)],
 )
-def test_dac_native_cpu_convolutions_on_a3(monkeypatch, name, device, expected):
+def test_dac_native_cpu_convolutions_on_a3(monkeypatch, use_native_cpu_convolutions, device, expected):
     from vllm_omni.diffusion.models.vidu_s3 import conditioning
 
-    platform = SimpleNamespace(is_rocm=lambda: False, is_npu=lambda: True)
-    monkeypatch.setattr(conditioning, "current_omni_platform", platform)
-    npu = SimpleNamespace(get_device_name=lambda: name)
-    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu=npu))
+    monkeypatch.setattr(conditioning, "current_omni_platform", SimpleNamespace(is_rocm=lambda: False))
 
     class Encoder:
         proj_out = SimpleNamespace(weight=torch.zeros(1))
@@ -2729,7 +2760,12 @@ def test_dac_native_cpu_convolutions_on_a3(monkeypatch, name, device, expected):
             assert torch.backends.mkldnn.enabled is expected
             raise RuntimeError("encoder failed")
 
-    vae = SimpleNamespace(device=torch.device(device), io_channels=2, encoder=Encoder())
+    vae = SimpleNamespace(
+        device=torch.device(device),
+        io_channels=2,
+        encoder=Encoder(),
+        use_native_cpu_convolutions=use_native_cpu_convolutions,
+    )
     with torch.backends.mkldnn.flags(enabled=True):
         with pytest.raises(RuntimeError, match="encoder failed"):
             conditioning.DacAudioVAE.encode(vae, torch.zeros(1, 2, 8000))
