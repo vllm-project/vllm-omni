@@ -148,3 +148,32 @@ def test_check_video_safety_checks_a_4d_video_once(monkeypatch: pytest.MonkeyPat
     assert checked.dtype == torch.float32
     assert checked.device == video.device
     torch.testing.assert_close(checked, video, atol=1 / 127.5, rtol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_check_video_safety_keeps_the_bytes_at_every_rounding_tie(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype
+) -> None:
+    """Values at and next to every rounding tie give the bytes and floats of the NumPy conversion."""
+    ties = ((torch.arange(255, dtype=torch.float64) * 2 + 1) / 255 - 1).float()
+    edges = torch.tensor([-0.0, 1.4, -1.4, float("inf"), float("-inf")])
+    above, below = torch.nextafter(ties, torch.tensor(2.0)), torch.nextafter(ties, torch.tensor(-2.0))
+    values = torch.cat([ties, above, below, edges])
+    video = values.to(dtype).view(1, -1, 1, 1).expand(3, -1, 2, 2).clone()
+    original = video.clone()
+    returned = np.arange(256 * 3, dtype=np.int64).astype(np.uint8).reshape(1, 16, 16, 3)
+    captured: list[np.ndarray] = []
+
+    def check(frames: np.ndarray) -> np.ndarray:
+        captured.append(frames.copy())
+        return returned
+
+    monkeypatch.setattr(guardrails, "_video_guardrail", check)
+    checked = guardrails.check_video_safety(video)
+
+    sample = video.detach().cpu().float().clamp(-1, 1)
+    expected_input = ((sample * 0.5 + 0.5).permute(1, 2, 3, 0).numpy() * 255).round().astype(np.uint8)
+    np.testing.assert_array_equal(captured[0], expected_input)
+    expected_output = (torch.from_numpy(returned.copy()).float() / 127.5 - 1.0).permute(3, 0, 1, 2)
+    torch.testing.assert_close(checked, expected_output, rtol=0, atol=0)
+    assert torch.equal(video, original)
