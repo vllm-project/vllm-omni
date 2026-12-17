@@ -1595,7 +1595,7 @@ Models that support input-clocked sessions, and how each maps onto units:
 
 | Model | Unit | Decision | A speaking unit is complete when | Input |
 | --- | --- | --- | --- | --- |
-| MiniCPM-o 4.5 | 1 s audio chunk (an append submits every whole chunk it completes) | Stage 0 `listen` ends the unit; any other Stage-0 segment end makes it a speaking unit | its Talker segment has ended and Code2Wav has emitted the chunk that flushes the unit's remaining codes (`tts_is_last_chunk`) | audio only |
+| MiniCPM-o 4.5 | 1 s audio chunk (an append submits every whole chunk it completes) | Stage 0 `listen` ends the unit; any other Stage-0 segment end makes it a speaking unit | its Talker segment has ended and Code2Wav has emitted the chunk that flushes the unit's remaining codes (`tts_is_last_chunk`) | audio, with optional frames in the same append |
 
 For a speaking MiniCPM-o 4.5 unit, the acknowledgement guarantees that the
 unit's text (unless the unit has 5 or fewer codec frames in all, whose text
@@ -1613,12 +1613,14 @@ open to `<|tts_bos|>`; a model change that allowed a listen mid-turn would
 let the tail wait across listen units. The unit that ends the turn is
 flushed completely before its acknowledgement.
 
-An input-clocked MiniCPM-o 4.5 session takes audio only: its capabilities
-list no `video` input modality, and an `input_audio_buffer.append` with
-`video_frames` is refused with `invalid_input_modality` and acknowledged as
-`rejected`. A committed turn with video frames is split into separate vision
-units, which the clock does not account for when the commit is deferred
-behind a response. Sessions without the clock are unchanged.
+With `auto_response=true`, an input-clocked MiniCPM-o 4.5 session accepts
+`video_frames` alongside audio in the same `input_audio_buffer.append`.
+Manual commits and deferred appends support audio only in this mode. Send at most one frame group per model unit, aligned with that unit's
+audio. The buffer queues frame groups in append order and attaches one group
+per unit; its acknowledgement waits for that unit's output.
+A frame-only append is refused with `invalid_input_modality` and acknowledged
+as `rejected`: independent vision units have no audio-clock boundary.
+Sessions without the clock retain their independent vision input support.
 
 An input-clocked session never overlaps turns: a commit during a response
 waits for that response, also on a model that otherwise runs concurrent turn

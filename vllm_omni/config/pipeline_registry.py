@@ -33,6 +33,7 @@ from vllm.logger import init_logger
 from vllm_omni.config.stage_config import (
     PipelineConfig,
 )
+from vllm_omni.diffusion.models.invoker_render.pipeline_config import INVOKER_RENDER_PIPELINE
 from vllm_omni.diffusion.models.mossimage_pipeline_config import MOSS_IMAGE_PIPELINE
 from vllm_omni.diffusion.models.motubrain2_pipeline_config import MOTUBRAIN2_PIPELINE
 from vllm_omni.diffusion.models.physis.h3.pipeline_config import PHYSIS_H3_PIPELINE
@@ -140,7 +141,11 @@ from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import (
     MINICPMO_4_5_PIPELINE,
     MINICPMO_4_5_THINKER_ONLY_PIPELINE,
 )
-from vllm_omni.model_executor.models.minimax_h3.pipeline import MINIMAX_H3_DECODE_PIPELINE, MINIMAX_H3_PIPELINE
+from vllm_omni.model_executor.models.minimax_h3.pipeline import (
+    MINIMAX_H3_DECODE_PIPELINE,
+    MINIMAX_H3_PIPELINE,
+    MINIMAX_H3_S0_ONLY_PIPELINE,
+)
 from vllm_omni.model_executor.models.minimax_music3.pipeline import MINIMAX_MUSIC3_PIPELINE
 from vllm_omni.model_executor.models.miso_tts.pipeline import MISO_TTS_PIPELINE
 from vllm_omni.model_executor.models.moss_tts.pipeline import (
@@ -247,6 +252,7 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "hunyuan_video_15": HUNYUAN_VIDEO_15_PIPELINE,
     "indextts2": INDEXTTS2_PIPELINE,
     "indextts2_5": INDEXTTS25_PIPELINE,
+    "invoker_render": INVOKER_RENDER_PIPELINE,
     "joyai_vl_interaction": JOYAI_VL_INTERACTION_PIPELINE,
     "joyai_vl_interaction_asr": JOYAI_VL_INTERACTION_ASR_PIPELINE,
     "kimi_audio": KIMI_AUDIO_PIPELINE,
@@ -276,6 +282,7 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "minicpmo_4_5_thinker_only": MINICPMO_4_5_THINKER_ONLY_PIPELINE,
     "minimax_h3_disaggregated": MINIMAX_H3_PIPELINE,
     "minimax_h3_disaggregated_decode": MINIMAX_H3_DECODE_PIPELINE,
+    "minimax_h3_s0_only": MINIMAX_H3_S0_ONLY_PIPELINE,
     "minimax_music3": MINIMAX_MUSIC3_PIPELINE,
     "miso_tts": MISO_TTS_PIPELINE,
     "moss_image": MOSS_IMAGE_PIPELINE,

@@ -487,6 +487,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "HyNomasModularPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "HyNomasPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "InternVLAA1Pipeline": _not_capable("VLA action pipeline; no merged-LoRA contract"),
+    "InvokerRenderPipeline": _not_capable("rejects LoRA requests and has no merged-LoRA adapter mapping"),
     "Kandinsky6TI2VAPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "Krea2Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "KyutaiAuraPipeline": _not_capable(
@@ -660,6 +661,7 @@ AR_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "MingLLMModel": _not_capable(_PENDING_AR_MAPPING),
     "MingTTSForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "MiniMaxH3Encoder": _not_capable(_NON_LLM_STAGE),
+    "MiniMaxH3StandaloneEncoder": _not_capable(_NON_LLM_STAGE),
     "MiniMaxMusic3AcousticForConditionalGeneration": _not_capable(_NON_LLM_STAGE),
     "MiniMaxMusic3TalkerForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "MisoTTSForCausalLM": _not_capable(_PENDING_AR_MAPPING),
