@@ -262,6 +262,14 @@ def test_npu_routed_experts_dequantize_on_cpu_when_fp8_matmul_unsupported(monkey
             bf16_processed.append(layer)
 
     class _UpstreamFp8BlockMoE:
+        _bf16_method: _Bf16Method | None
+        use_mxfp8: bool
+        mxfp8_method: object | None
+        block_n: int
+        block_k: int
+        group_size: int
+        model_dtype: torch.dtype
+
         def __init__(self, weight_block_size, moe_config):
             raise NotImplementedError("Native block-wise FP8 checkpoints run on Ascend 950 only")
 
