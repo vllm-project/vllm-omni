@@ -20,8 +20,10 @@ from vllm.model_executor.layers.linear import (
     UnquantizedLinearMethod,
 )
 
+from vllm_omni.diffusion import envs
 from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionBackend,
+    AttentionImpl,
     AttentionMetadata,
     PackedPaddingMetadata,
     VideoTokenLayout,
@@ -35,6 +37,10 @@ from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION
 from vllm_omni.diffusion.layers.activation import SiluAndMul
 from vllm_omni.diffusion.layers.fused_qk_norm_rope import fused_qkv_split_norm_rope
+from vllm_omni.diffusion.layers.fused_qkv_norm_rope_wire import (
+    fused_qkv_norm_rope_wire,
+    fused_qkv_norm_rope_wire_supported,
+)
 from vllm_omni.diffusion.layers.indexed_modulation import (
     indexed_gate,
     indexed_gate_rms_norm_scale_shift,
@@ -46,6 +52,7 @@ from vllm_omni.diffusion.offloader.module_residency import BoundedAllocatorCache
 from vllm_omni.platforms import current_omni_platform
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache
+from .attention.rocm_sp8 import MiniMaxH3SP8FlashAttentionImpl
 from .ops.fc1_swiglu import fc1_swiglu, fc1_swiglu_supported
 from .vdnh3 import VDNConfig, VDNH3HybridAttention
 
@@ -261,6 +268,7 @@ class MiniMaxH3Attention(nn.Module):
         # VDN-H3 hybrid attention; built by enable_vdn for a VDN checkpoint.
         self.vdn: VDNH3HybridAttention | None = None
         self._prefix = prefix
+        self._fuse_qkv_wire = envs.VLLM_OMNI_H3_SP8_QKV_FUSION
         from .attention.fastvideo_h3 import MiniMaxH3VSAImpl
 
         if role == "self" and prefix.startswith("blocks."):
@@ -268,6 +276,9 @@ class MiniMaxH3Attention(nn.Module):
             if role_category is None:
                 role_category = "self"
 
+        implementations: dict[str, type[AttentionImpl]] = {"FASTVIDEO_VSA": MiniMaxH3VSAImpl}
+        if envs.VLLM_OMNI_H3_SP8_FAST_ATTENTION and current_omni_platform.is_rocm():
+            implementations["FLASH_ATTN"] = MiniMaxH3SP8FlashAttentionImpl
         self.attention = build_attention(
             operation=operation,
             num_heads=self.num_heads,
@@ -281,7 +292,7 @@ class MiniMaxH3Attention(nn.Module):
             role_category=role_category,
             skip_sequence_parallel=skip_sequence_parallel,
             prefix=prefix,
-            impl_overrides={"FASTVIDEO_VSA": MiniMaxH3VSAImpl},
+            impl_overrides=implementations,
         )
         self.sla_module: nn.Module | None = None
         if isinstance(self.attention, StrategyAttention):
@@ -395,6 +406,7 @@ class MiniMaxH3Attention(nn.Module):
         reference_isolation: MiniMaxH3ReferenceIsolation | None = None,
         vdn_window: VDNLayout | None = None,
         attention_layout: int | None = None,
+        prepared_qkv_wire: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Build packed metadata and run the selected attention executor.
 
@@ -433,7 +445,12 @@ class MiniMaxH3Attention(nn.Module):
         # Read once per forward: during an active scheduled denoise step this is
         # the candidate the layer dispatches to, and the packed layout below
         # must match that backend rather than the baseline.
-        backend = attention.attn_backend if strategy else attention.effective_attention()[1]
+        # Strategy executors keep their concrete backend; the SP8 kernel's
+        # mask-free layout is limited to the fixed-attention path.
+        if strategy:
+            implementation, backend = None, attention.attn_backend
+        else:
+            implementation, backend, _ = attention.effective_attention()
         if getattr(self, "sla_module", None) is not None and (
             reference_kv_state is not None
             or reference_kv_compact
@@ -458,6 +475,7 @@ class MiniMaxH3Attention(nn.Module):
             mask_free_packed_padding = not use_ring and (
                 (reference_isolation is not None and reference_isolation.reference_rows > 0)
                 or backend.supports_packed_mask_free()
+                or isinstance(implementation, MiniMaxH3SP8FlashAttentionImpl)
                 or (
                     reference_kv_compact
                     and backend.get_name() == "RAINFUSION_ATTN"
@@ -509,6 +527,7 @@ class MiniMaxH3Attention(nn.Module):
                     extra["minimax_h3_reference_kv_video_layout"] = kv_video_layout
 
         metadata = AttentionMetadata(
+            prepared_qkv_wire=prepared_qkv_wire,
             attn_mask=attn_mask,
             packed_padding=(
                 PackedPaddingMetadata(
@@ -535,6 +554,12 @@ class MiniMaxH3Attention(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Project/normalize/rotate QKV, retaining raw Q/K for the VDN branch."""
         qkv, _ = self.qkv_proj(x)
+        return self._normalize_qkv(qkv, rope_table, vdn_window)
+
+    def _normalize_qkv(
+        self, qkv: torch.Tensor, rope_table: torch.Tensor | None, vdn_window: VDNLayout | None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Normalize a projection, also serving the unsupported-fusion fallback."""
         if self.vdn is not None and vdn_window is None:
             raise ValueError(f"{self._prefix} is VDN-H3 hybrid attention but received no VDN window")
         head_counts = [self.num_heads, self.num_kv_heads, self.num_kv_heads]
@@ -599,7 +624,37 @@ class MiniMaxH3Attention(nn.Module):
                 reference_kv_state.local_sequence_rows,
                 projected_rows=total,
             )
-        q, k, v, q_raw, k_raw = self._project_qkv(x, rope_table, vdn_window)
+        prepared_wire = None
+        may_fuse_wire = (
+            self._fuse_qkv_wire
+            and torch.compiler.is_compiling()
+            and rope_table is not None
+            and self.vdn is None
+            and self.to_gate_compress is None
+            and reference_kv_state is None
+            and reference_isolation is None
+            and vdn_window is None
+            and num_requests == 1
+            and self.num_heads == self.num_kv_heads == 56
+            and self.head_dim == 128
+            and not isinstance(self.attention, StrategyAttention)
+            and self.attention.prepared_qkv_world_size() == 8
+        )
+        if may_fuse_wire:
+            assert rope_table is not None
+            qkv, _ = self.qkv_proj(x)
+            if fused_qkv_norm_rope_wire_supported(
+                qkv, self.q_norm.weight, self.k_norm.weight, rope_table, self.q_norm.variance_epsilon, 8
+            ):
+                prepared_wire = fused_qkv_norm_rope_wire(
+                    qkv, self.q_norm.weight, self.k_norm.weight, rope_table, self.q_norm.variance_epsilon, 8
+                )
+                q, k, v = qkv.unflatten(-1, (-1, self.head_dim)).split([self.num_heads] * 3, dim=1)
+                q_raw, k_raw = q, k
+            else:
+                q, k, v, q_raw, k_raw = self._normalize_qkv(qkv, rope_table, vdn_window)
+        else:
+            q, k, v, q_raw, k_raw = self._project_qkv(x, rope_table, vdn_window)
 
         # The gate is projected from the same local rows as Q. Pure Ulysses
         # reshards it alongside Q/K/V in UlyssesParallelAttention so each VSA
@@ -640,6 +695,7 @@ class MiniMaxH3Attention(nn.Module):
             reference_isolation=reference_isolation,
             vdn_window=vdn_window,
             **({"attention_layout": attention_layout} if attention_layout is not None else {}),
+            prepared_qkv_wire=prepared_wire,
         )
         if self.vdn is not None:
             out = self.vdn.gate_softmax(out, x)
