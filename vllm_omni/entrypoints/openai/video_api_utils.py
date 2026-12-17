@@ -486,7 +486,17 @@ async def decode_input_reference(
 
 
 def _normalize_video_tensor(video_tensor: torch.Tensor) -> np.ndarray:
-    """Normalize a torch video tensor into a numpy array of frames (F, H, W, C)."""
+    """Normalize a torch video tensor into a numpy array of frames (F, H, W, C).
+
+    Floating-point payloads follow the shared range convention used for numpy
+    and frame-list payloads: values are treated as unit-range ``[0, 1]`` unless
+    any sample is outside that interval, in which case the clip is treated as
+    signed ``[-1, 1]`` and clamped/remapped to ``[0, 1]``. An all-zero float
+    tensor is therefore black (0), not mid-gray. Producers of signed clips that
+    happen to contain no negative samples must normalize to ``[0, 1]`` before
+    calling this helper (typed video media outputs declare their range
+    explicitly via ``VideoValueRange``).
+    """
     video_tensor = video_tensor.detach().cpu()
     if video_tensor.dim() == 5:
         raise ValueError("Batched video tensors are not supported for single-video encoding.")
@@ -504,7 +514,12 @@ def _normalize_video_tensor(video_tensor: torch.Tensor) -> np.ndarray:
 
 
 def _normalize_single_video_array(video_array: np.ndarray) -> np.ndarray:
-    """Normalize a single video array into shape (F, H, W, C)."""
+    """Normalize a single video array into shape (F, H, W, C).
+
+    Float arrays are assumed to be in ``[0, 1]`` unless any sample falls
+    outside that range; out-of-range floats are treated as ``[-1, 1]`` and
+    clamped/remapped to ``[0, 1]``.
+    """
     if video_array.ndim == 5:
         raise ValueError("Batched video arrays are not supported for single-video encoding.")
 

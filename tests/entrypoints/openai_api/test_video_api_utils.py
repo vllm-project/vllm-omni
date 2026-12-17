@@ -506,6 +506,14 @@ def test_unit_range_bfloat16_video_tensor_matches_numpy_payload():
     np.testing.assert_array_equal(from_tensor, expected)
 
 
+def test_all_zero_float_video_tensor_stays_black():
+    video = torch.zeros(2, 4, 5, 3, dtype=torch.float32)
+
+    frames = video_api_utils._coerce_video_to_uint8_frames(video)
+
+    assert frames.min() == frames.max() == 0
+
+
 def test_negative_range_float_video_tensor_maps_to_unit_range():
     video = torch.linspace(-1.0, 1.0, 2 * 4 * 5 * 3, dtype=torch.float32).reshape(2, 4, 5, 3)
 
