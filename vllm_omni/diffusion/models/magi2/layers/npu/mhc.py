@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """Fused four-stream MAGI-2 mHC post-processing for Ascend."""
 
@@ -11,8 +9,6 @@ import torch
 import torch_npu
 from vllm.triton_utils import HAS_TRITON, triton
 
-# Vendor-op capability depends on the installed CANN build: probe once so
-# callers keep the unfused path when the op is missing.
 HAS_ADD_RMS_NORM_CAST = hasattr(torch_npu, "npu_add_rms_norm_cast")
 
 from vllm_omni.diffusion.layers.mhc import (
@@ -37,7 +33,6 @@ def triton_ascend_ready() -> bool:
 
 
 def is_contiguous_nd(tensor: torch.Tensor) -> bool:
-    # torch_npu can report contiguous tensors with blocked physical storage.
     return tensor.is_contiguous() and torch_npu.get_npu_format(tensor) == 2
 
 
@@ -70,8 +65,6 @@ def try_mhc_post_op(
     if failure_key in _FAILED_MHC_KERNELS:
         return None
 
-    # npu_mhc_post consumes fp32 hRes/hPost; upcast the out_dtype-rounded coefficients exactly.
-    # The op contracts h_res[input, output] with streams, so transpose MAGI-2's [output, input] layout.
     h_res = residual_matrix.float().transpose(-2, -1).contiguous()
     h_post = post_coefficients.float()
     try:
@@ -134,11 +127,6 @@ def try_mhc_sinkhorn(
         return None
 
     try:
-        # The CANN op iterates row-wise (softmax(dim=-1)) while sinkhorn_knopp
-        # normalizes columns first: transpose aligns the direction. eps must be
-        # 0 -- the op applies eps as an entry clamp where 1e-12 is significant
-        # (calibrated: transpose+eps=0 -> 5.7e-4 bf16 noise, eps=1e-12 -> 76%
-        # mismatch).
         gated_t = gated.transpose(-1, -2).contiguous()
         result_t = torch_npu.npu_mhc_sinkhorn(
             gated_t,
@@ -146,8 +134,6 @@ def try_mhc_sinkhorn(
             num_iters=int(iterations),
             out_flag=0,
         )[0]
-        # Stay contiguous: try_mhc_post_op rejects non-contiguous
-        # residual_matrix, silently disabling the post fusion.
         return result_t.transpose(-1, -2).contiguous()
     except Exception as error:
         if _is_mhc_oom_error(error):
@@ -186,7 +172,6 @@ def try_mhc_post_residual_split(
     ):
         return None
 
-    # Eager gate, verbatim from MHCPostResidual.forward_native.
     post = 2.0 * torch.sigmoid(alpha_post * scale * post_logits + bias_post.unsqueeze(0))
     gated = alpha_residual * scale * residual_logits.float() + bias_residual.unsqueeze(0).float()
 
@@ -238,7 +223,6 @@ def try_mhc_pre_op(
     if failure_key in _FAILED_MHC_KERNELS:
         return None
 
-    # Guards calibrated against real-input dumps, not random data.
     try:
         result = torch_npu.npu_mhc_pre(
             streams,
@@ -250,7 +234,6 @@ def try_mhc_pre_op(
             hc_eps=0.0,
             out_flag=0,
         )
-        # out_flag=0 returns (hin, hpost, hres); some builds append None debug slots.
         hin, hpost, hres = result[0], result[1], result[2]
     except Exception as error:
         if _is_mhc_oom_error(error):
@@ -304,8 +287,6 @@ class MHCHandler(NativeMHCHandler):
         """
         if not env_flag("MAGI2_NPU_MHC_PRE"):
             return None
-        # The bmm stream-contraction path reorders the GEMM reduction; the op
-        # only replicates the plain `normed @ phi` formulation.
         if self.fp32_stream_contractions:
             return None
         alpha_pre, alpha_post, alpha_res = alphas

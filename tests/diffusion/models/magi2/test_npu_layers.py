@@ -117,10 +117,8 @@ def test_real_npu_rmsnorm_bf16_input_flag_parity(mocker, npu_runtime, monkeypatc
         monkeypatch.setenv("MAGI2_NPU_RMS_NORM_BF16", "1")
         flag_on = adapter(x.to("npu"))
 
-    # Flag off feeds fp32 (the eager-pipeline input); flag on feeds bf16.
     assert provider.call_args_list[0].args[0].dtype == torch.float32
     assert provider.call_args_list[-1].args[0].dtype == torch.bfloat16
-    # The bf16 input path is bit-exact against the fp32 input path.
     assert torch.equal(flag_on, flag_off)
     torch.testing.assert_close(flag_off.cpu(), expected, rtol=1e-2, atol=2e-3)
 
@@ -233,7 +231,7 @@ def test_real_npu_mhc_post_residual_split_matches_native(monkeypatch, mocker, np
     if not npu_mhc.triton_ascend_ready():
         pytest.skip("requires Triton Ascend")
 
-    tokens = 37  # Exercise a partial token tile and strided views from the same projection.
+    tokens = 37
     rng = torch.Generator().manual_seed(17)
     projection = torch.randn(tokens, 24, generator=rng)
     projection[-1, -1] = float("nan")
@@ -256,9 +254,6 @@ def test_real_npu_mhc_post_residual_split_matches_native(monkeypatch, mocker, np
         split.assert_called_once()
         sinkhorn.assert_called_once()
 
-    # The post coefficients take the same eager gate on both paths; the
-    # residual comes from the SK op, whose fp32 summation order differs
-    # slightly from the eager Sinkhorn iteration.
     torch.testing.assert_close(actual[0], reference[0], rtol=0, atol=0, equal_nan=True)
     torch.testing.assert_close(actual[1], reference[1], rtol=2e-3, atol=1e-4, equal_nan=True)
 
@@ -282,16 +277,13 @@ def test_add_rms_norm_cast_falls_back_to_native_without_capability_or_flag(monke
     handler = npu_mhc.MHCHandler(streams, hidden)
 
     with torch.inference_mode():
-        # Flag off: the default path stays on the native eager chain.
         monkeypatch.delenv("MAGI2_NPU_ADD_RMS_NORM_CAST", raising=False)
         reference = handler.compute_logits_fused(x1, x2, phi, 1e-5, ones)
 
-        # Flag on but this CANN build does not expose the vendor op.
         monkeypatch.setenv("MAGI2_NPU_ADD_RMS_NORM_CAST", "1")
         monkeypatch.setattr(npu_mhc, "HAS_ADD_RMS_NORM_CAST", False)
         without_op = handler.compute_logits_fused(x1, x2, phi, 1e-5, ones)
 
-        # Flag on and the op exists but the tensors are not on an NPU.
         monkeypatch.setattr(npu_mhc, "HAS_ADD_RMS_NORM_CAST", True)
         off_device = handler.compute_logits_fused(x1, x2, phi, 1e-5, ones)
 
@@ -327,20 +319,15 @@ def test_overlap_mismatch_flag_agreed_over_ulysses_group(monkeypatch):
 
         return reduce
 
-    # Two-rank check where only the peer's shard differs: this rank must
-    # record the mismatch too.
     monkeypatch.setattr(magi2_attention.dist, "all_reduce", fake_all_reduce(1))
     assert magi2_attention._overlap_mismatch_agreed(False, device, group) is True
 
-    # Every shard matches: overlap stays enabled on every rank.
     monkeypatch.setattr(magi2_attention.dist, "all_reduce", fake_all_reduce(0))
     assert magi2_attention._overlap_mismatch_agreed(False, device, group) is False
 
-    # A local mismatch is never silently dropped by the reduction.
     monkeypatch.setattr(magi2_attention.dist, "all_reduce", fake_all_reduce(0))
     assert magi2_attention._overlap_mismatch_agreed(True, device, group) is True
 
-    # Single-rank group and uninitialized distributed: local decision applies.
     solo = SimpleNamespace(world_size=1, group=None)
     assert magi2_attention._overlap_mismatch_agreed(True, device, solo) is True
     monkeypatch.setattr(magi2_attention.dist, "is_initialized", lambda: False)

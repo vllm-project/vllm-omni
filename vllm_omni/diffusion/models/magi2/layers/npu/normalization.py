@@ -24,10 +24,6 @@ class MultiModalityRMSNorm(NativeMultiModalityRMSNorm):
             return super().forward(tensor, modality_dispatcher)
 
         out_dtype = self.out_dtype or tensor.dtype
-        # For a bf16 input with an fp32 gamma, ``npu_rms_norm`` reproduces the
-        # explicit fp32 pipeline bit-for-bit while skipping the large input cast.
-        # Opt-in via ``MAGI2_NPU_RMS_NORM_BF16``: the default keeps the fp32
-        # input so the flag-off pipeline matches the eager path exactly.
         fused_bf16 = (
             env_flag("MAGI2_NPU_RMS_NORM_BF16")
             and tensor.dtype == torch.bfloat16

@@ -27,9 +27,6 @@ from .parallel import (
 
 logger = logging.getLogger(__name__)
 
-# Overlap the QKV pre all-to-all with attention via ``chunks`` side-stream
-# groups (``MAGI2_ULYSSES_OVERLAP_CHUNKS``, default off); post stays unchunked
-# (below the HCCL per-collective cost crossover).
 _MAGI2_OVERLAP_CHUNKS_ENV = "MAGI2_ULYSSES_OVERLAP_CHUNKS"
 _MAGI2_OVERLAP_CHECK_ENV = "MAGI2_ULYSSES_OVERLAP_CHECK"
 
@@ -37,9 +34,6 @@ _SIDE_STREAMS: dict = {}
 _OVERLAP_VALIDATED: set = set()
 _OVERLAP_BAD_LAYOUTS: set = set()
 
-# CCU scheduling (Ascend 950): ``hccl_op_expansion_mode=5`` (CCU_SCHED) moves the
-# overlapped pre all-to-all off the AIV core, where it preempts the concurrent
-# QKV copies (``MAGI2_EP_CCU_SCHED=1``).
 _CCU_SCHED_ENV = "MAGI2_EP_CCU_SCHED"
 _CCU_GROUPS: dict[tuple[int, ...], dist.ProcessGroup] = {}
 _CCU_DISABLED = False
@@ -56,7 +50,6 @@ def _ccu_alltoall_group(group: Magi2ParallelGroup) -> dist.ProcessGroup:
     if group.group is None or group.world_size <= 1 or not (dist.is_available() and dist.is_initialized()):
         return group.group
     if torch.npu.is_current_stream_capturing():
-        # Never construct a process group while capturing a graph.
         return group.group
     try:
         from torch_npu._C._distributed_c10d import ProcessGroupHCCL
@@ -275,19 +268,14 @@ def _ulysses_packed_attention_overlap(
 
     compute = torch.npu.current_stream(device)
     side = _get_side_stream(device)
-    # Inputs were produced on the compute stream; make the side stream observe them.
     side.wait_stream(compute)
-    # Resolve CCU scheduling before entering the side stream (no group creation on it).
     comm_group = _ccu_alltoall_group(group)
 
     outs = [torch.empty((s_total, fused_hc, head_dim), dtype=q.dtype, device=device) for _ in range(chunks)]
     works: list = []
-    # Each fused buffer must outlive its in-flight async all-to-all.
     pre_inputs: list[torch.Tensor] = []
     with torch.npu.stream(side):
         for c in range(chunks):
-            # Fuse this chunk's Q/K/V head range into one contiguous buffer;
-            # permute+cat is cheaper on NPU than a strided copy_ (slow ViewCopy).
             parts = [
                 tensor.view(s_rank, world, hpr, head_dim)[:, :, c * hc : (c + 1) * hc, :]
                 .permute(1, 0, 2, 3)
@@ -312,8 +300,6 @@ def _ulysses_packed_attention_overlap(
     for c in range(chunks):
         works[c].wait()
         block = outs[c]
-        # Keep the three slice copies: a single permute-copy lowers to a
-        # bandwidth-poor Transpose kernel on NPU (~+90 ms/step measured).
         q_c = block[:, :hc_q, :].contiguous()
         k_c = block[:, hc_q : hc_q + hc_k, :].contiguous()
         v_c = block[:, hc_q + hc_k :, :].contiguous()
@@ -323,7 +309,6 @@ def _ulysses_packed_attention_overlap(
             sink_c = sink[:, base + c * hc_q : base + (c + 1) * hc_q].contiguous()
         chunk_outputs.append(packed_attention_with_sink(q_c, k_c, v_c, varlen, softcap=softcap, sink=sink_c))
 
-    # Concatenation restores the per-rank head layout for the unchunked post exchange.
     merged = torch.cat(chunk_outputs, dim=1).contiguous()
     return scatter_seqlen_gather_heads(merged, split_sizes, group)
 

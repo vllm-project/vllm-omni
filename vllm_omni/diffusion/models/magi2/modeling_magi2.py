@@ -169,7 +169,6 @@ class Magi2Attention(nn.Module):
         v = modality_dispatcher.inverse_permute(v)
 
         sin, cos = rope.tensor_split(2, dim=-1)
-        # Normalize and rotate Q/K in FP32 before converting at the attention boundary.
         q = apply_rotary_emb(q.unsqueeze(0), cos, sin).squeeze(0).to(self.config.params_dtype)
         k = apply_rotary_emb(k.unsqueeze(0), cos, sin).squeeze(0).to(self.config.params_dtype)
         v = v.to(self.config.params_dtype)
@@ -504,8 +503,6 @@ class Magi2TransformerLayer(nn.Module):
             sinkhorn_iterations=self.config.mhc.sinkhorn_iterations,
             sinkhorn_epsilon=self.config.mhc.sinkhorn_epsilon,
         )
-        # Derived inference-only state (no version counters or per-forward caches);
-        # only the MLP branch is folded.
         self.register_buffer(
             "mhc_phi_scaled_mlp",
             torch.empty(0, dtype=torch.float32),
@@ -518,17 +515,12 @@ class Magi2TransformerLayer(nn.Module):
         )
         self._phi_scaled_source_dtype: tuple[torch.dtype, torch.dtype] | None = None
         self._phi_scaled_ready = False
-        # The fused MLP path replaces the add+RMSNorm gamma with a unit-gamma
-        # folded projection (different rounding): strictly opt-in and NPU-only
-        # so the default path stays bit-exact with the native pipeline.
         self._npu_add_rms_norm_cast = (
             current_omni_platform.is_npu()
             and _has_npu_add_rms_norm_cast()
             and env_flag("MAGI2_NPU_ADD_RMS_NORM_CAST")
         )
 
-        # npu_mhc_pre consumes a single static gamma [streams, hidden];
-        # multimodal layers dispatch per-modality gammas and cannot use it.
         self._mhc_pre_op_ok = num_modality == 1
         self._mhc_pre_op_phi: dict[str, torch.Tensor] = {}
 
@@ -581,7 +573,6 @@ class Magi2TransformerLayer(nn.Module):
             return None
         phi_t = self._mhc_pre_op_phi.get(branch)
         if phi_t is None:
-            # The op contracts against the transposed [24, streams*hidden] phi.
             phi_t = getattr(self, f"mhc_phi_fused_{branch}").detach().t().contiguous()
             self._mhc_pre_op_phi[branch] = phi_t
         num_streams = self.config.mhc.num_streams
@@ -655,7 +646,6 @@ class Magi2TransformerLayer(nn.Module):
         out_dtype: torch.dtype,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if isinstance(logits, MHCFusedPre):
-            # Gating already happened inside npu_mhc_pre; only Sinkhorn remains.
             return self.mhc_handler.compute_post_residual_from_gates(
                 logits.post_coefficients,
                 logits.gated_residual,
