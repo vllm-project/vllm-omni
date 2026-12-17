@@ -14,6 +14,9 @@ Connects:
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import io
+import wave
 import json
 import logging
 import math
@@ -99,6 +102,54 @@ def _estimate_spoken_duration_ms(text: str) -> float:
         else:
             total += 65.0
     return total
+
+
+
+def _register_session_ref_audio(
+    config: DuplexSessionConfig,
+    extra: object,
+) -> tuple[str, str] | None:
+    """Decode base64/data-URL WAV ``ref_audio`` + ``ref_text`` and register it for S2-Pro speaker locking."""
+    raw_audio = getattr(config, "ref_audio", None)
+    raw_text: object = None
+    if isinstance(extra, Mapping):
+        if not isinstance(raw_audio, str) or not raw_audio.strip():
+            raw_audio = extra.get("ref_audio")
+        raw_text = extra.get("ref_text")
+    if not isinstance(raw_audio, str) or not raw_audio.strip():
+        return None
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return None
+    b64 = raw_audio.strip()
+    if "," in b64 and b64.startswith("data:"):
+        b64 = b64.split(",", 1)[1]
+    try:
+        wav_bytes = base64.b64decode(b64)
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wav_file:
+            sr = wav_file.getframerate()
+            ch = wav_file.getnchannels()
+            sw = wav_file.getsampwidth()
+            frames = wav_file.readframes(wav_file.getnframes())
+        if sw == 2:
+            arr = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+        elif sw == 4:
+            arr = np.frombuffer(frames, dtype=np.int32).astype(np.float32) / 2147483648.0
+        else:
+            return None
+        if ch > 1:
+            arr = arr.reshape(-1, ch).mean(axis=1)
+    except Exception:
+        logger.warning("Failed to decode Fish Realtime ref_audio WAV", exc_info=True)
+        return None
+    if arr.size == 0 or sr <= 0:
+        return None
+    ref_text = raw_text.strip()
+    digest = hashlib.sha256(wav_bytes + ref_text.encode("utf-8")).hexdigest()[:12]
+    voice_name = f"fish_ref_{digest}"
+    from vllm_omni.model_executor.stage_input_processors.fish_realtime import register_ref_audio
+
+    register_ref_audio(voice_name, arr, sr, ref_text)
+    return voice_name, ref_text
 
 
 THINKER_BLOCK_SAMPLES = 16000  # 1.0 s @ 16 kHz -> 100 mel frames -> 13 audio tokens
@@ -1715,6 +1766,10 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
         }
         if self._tts_model_path:
             cfg["tts_model"] = self._tts_model_path
+        ref_reg = _register_session_ref_audio(config, getattr(config, "extra_body", None))
+        if ref_reg is not None:
+            cfg["voice_name"], cfg["ref_text"] = ref_reg
+            cfg["voice_created_at"] = 1
         return cfg
 
     def runtime_config_for_update(
@@ -1727,6 +1782,10 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
             updated["voice"] = config.voice
         if getattr(config, "instructions", None) is not None:
             updated["instructions"] = config.instructions
+        ref_reg = _register_session_ref_audio(config, getattr(config, "extra_body", None))
+        if ref_reg is not None:
+            updated["voice_name"], updated["ref_text"] = ref_reg
+            updated["voice_created_at"] = 1
         return updated
 
     async def step_control_plane_audio(
@@ -1870,6 +1929,12 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
         tts_model = runtime_config.get("tts_model") or self._tts_model_path
         if isinstance(tts_model, str) and tts_model.strip():
             addl["tts_model"] = tts_model.strip()
+        voice_name = runtime_config.get("voice_name")
+        ref_text = runtime_config.get("ref_text")
+        if isinstance(voice_name, str) and voice_name.strip() and isinstance(ref_text, str) and ref_text.strip():
+            addl["voice_name"] = voice_name.strip()
+            addl["voice_created_at"] = int(runtime_config.get("voice_created_at") or 1)
+            addl["ref_text"] = ref_text.strip()
         prompt_text = ""
         mm_audio: list[tuple[np.ndarray, int]] = []
         mm_advance_flags: list[bool] = []

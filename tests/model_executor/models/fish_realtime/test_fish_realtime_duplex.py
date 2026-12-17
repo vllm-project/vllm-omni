@@ -2472,3 +2472,87 @@ def test_fish_realtime_plugin_disables_text_only_turns():
     plugin = FishRealtimeDuplexPlugin(encode_audio=lambda *_a, **_kw: (b"", "pcm"))
     caps = plugin.capabilities(max_sessions=4)
     assert caps.supports_text_only_turn is False
+
+
+@pytest.mark.asyncio
+async def test_fish_realtime_s2_pro_ref_audio_speaker_locking():
+    """Session ref_audio + ref_text register a deterministic voice_name resolved by thinker2s2pro."""
+    import base64 as std_base64
+    import io
+    import wave
+
+    from vllm_omni.engine.duplex.config import DuplexSessionConfig
+    from vllm_omni.engine.duplex.contracts import DuplexFence
+    from vllm_omni.model_executor.models.fish_realtime.duplex.plugin import FishRealtimeDuplexPlugin
+    from vllm_omni.model_executor.stage_input_processors.fish_realtime import thinker2s2pro
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav_out:
+        wav_out.setnchannels(1)
+        wav_out.setsampwidth(2)
+        wav_out.setframerate(44100)
+        wav_out.writeframes((np.zeros(4410, dtype=np.int16)).tobytes())
+    ref_data_url = "data:audio/wav;base64," + std_base64.b64encode(buf.getvalue()).decode("ascii")
+
+    plugin = FishRealtimeDuplexPlugin(lambda *_a, **_kw: "B64")
+    cfg = DuplexSessionConfig(
+        model="fishaudio/realtime1-mini-thinker",
+        extra_body={"ref_audio": ref_data_url, "ref_text": "Hello, I am your assistant."},
+    )
+    rt = await plugin.prepare_runtime_config(cfg, model_config=None)
+    assert isinstance(rt.get("voice_name"), str) and rt["voice_name"].startswith("fish_ref_")
+    assert rt.get("ref_text") == "Hello, I am your assistant."
+    assert rt.get("voice_created_at") == 1
+
+    # Stage 0 plan carries lightweight voice_name/ref_text metadata (no large raw waveform in Stage 0 prompt).
+    plan = plugin.plan_append(
+        request_id="req-ref-0",
+        fence=DuplexFence(session_id="ref-test", epoch=0, turn_id=0),
+        session_config={},
+        runtime_config=rt,
+        seq=0,
+        turn_seq=0,
+        payload={"text": "Hi"},
+        final=True,
+        sampling_params=None,
+    )
+    addl = plan.prompt["additional_information"]
+    assert addl["voice_name"] == rt["voice_name"]
+    assert addl["ref_text"] == "Hello, I am your assistant."
+    assert "ref_audio_wav" not in addl
+
+    # thinker2s2pro resolves the registered waveform and enables structured voice cloning + speaker cache key.
+    class _FakeS2Tok:
+        unk_token_id = 0
+        _sp = {
+            "<|im_start|>": 10,
+            "<|im_end|>": 11,
+            "<|voice|>": 12,
+            "<|audio_start|>": 13,
+            "<|audio_end|>": 14,
+        }
+
+        def convert_tokens_to_ids(self, tok: str) -> int:
+            return self._sp.get(tok, 0)
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            del add_special_tokens
+            return [20] * max(1, len(text))
+
+    fake_out = SimpleNamespace(request_id="req-ref-0", outputs=[SimpleNamespace(text="plan</think>Hello there!")])
+    s2_prompts = thinker2s2pro([fake_out], prompt={"additional_information": {**addl, "_tts_tokenizer": _FakeS2Tok()}})
+    assert len(s2_prompts) == 1
+    s2_addl = s2_prompts[0]["additional_information"]
+    assert s2_addl["fish_structured_voice_clone"] is True
+    assert s2_addl["voice_name"] == rt["voice_name"]
+    assert s2_addl["voice_created_at"] == 1
+    assert s2_addl["ref_audio_sr"] == 44100
+    assert s2_addl["ref_audio_wav"].numel() == 4410
+
+    # Invalid ref_audio falls back gracefully without crashing session setup.
+    bad_cfg = DuplexSessionConfig(
+        model="fishaudio/realtime1-mini-thinker",
+        extra_body={"ref_audio": "not-valid-base64!!!", "ref_text": "ignored"},
+    )
+    bad_rt = await plugin.prepare_runtime_config(bad_cfg, model_config=None)
+    assert "voice_name" not in bad_rt

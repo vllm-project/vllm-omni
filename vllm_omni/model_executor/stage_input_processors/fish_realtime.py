@@ -32,6 +32,7 @@ _default_tts_model_paths: dict[str, str | None] = {
 }
 _qwen3_tts_prompt_len_cache: dict[str, tuple[Any, Mapping[str, int] | None, Mapping[str, object] | None]] = {}
 _tokenizer_cache: dict[tuple[str, bool], Any] = {}
+_ref_audio_registry: dict[str, tuple[torch.Tensor, int, str]] = {}
 
 _FISH_CONTROL_TOKEN_RE = re.compile(r"<\|[^>]+\|>")
 _FISH_ALLOWED_TAG_RE = re.compile(r"<\|(?:speaker:\d+|phoneme_(?:start|end))\|>")
@@ -41,6 +42,17 @@ def set_default_tts_model_path(backend: str, model_path: str | None) -> None:
     """Register the resolved TTS stage model path for a Fish Realtime duplex backend."""
     clean = model_path.strip() if isinstance(model_path, str) and model_path.strip() else None
     _default_tts_model_paths[str(backend)] = clean
+
+
+def register_ref_audio(voice_name: str, wav: np.ndarray | torch.Tensor, sr: int, ref_text: str) -> None:
+    """Register a decoded reference voice clip for S2-Pro consistent speaker cloning."""
+    wav_t = (
+        wav.detach().to(dtype=torch.float32).reshape(-1).cpu()
+        if isinstance(wav, torch.Tensor)
+        else torch.from_numpy(np.asarray(wav, dtype=np.float32).reshape(-1))
+    )
+    if wav_t.numel() > 0 and int(sr) > 0 and ref_text.strip():
+        _ref_audio_registry[str(voice_name)] = (wav_t, int(sr), ref_text.strip())
 
 
 def set_default_qwen3_tts_model_path(model_path: str | None) -> None:
@@ -281,6 +293,13 @@ def thinker2s2pro(
         max_new_tokens = _unwrap_scalar(info.get("tts_max_new_tokens"))
         ref_audio = _extract_ref_audio_wav_sr(info)
         ref_text = _unwrap_scalar(info.get("ref_text", info.get("tts_ref_text")))
+        if ref_audio is None:
+            vname = _unwrap_scalar(info.get("voice_name"))
+            if isinstance(vname, str) and vname in _ref_audio_registry:
+                reg_wav, reg_sr, reg_text = _ref_audio_registry[vname]
+                ref_audio = (reg_wav, reg_sr)
+                if not isinstance(ref_text, str) or not ref_text.strip():
+                    ref_text = reg_text
         if ref_audio is None or not isinstance(ref_text, str) or not ref_text.strip():
             prompt_ids, normalized_text = build_fish_text_only_prompt_ids(tokenizer, spoken)
             s2_info: dict[str, Any] = {"text": [normalized_text]}
