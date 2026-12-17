@@ -687,6 +687,9 @@ async def omni_run_server_worker(
             serving_speech = getattr(state, "openai_serving_speech", None) if state is not None else None
             if serving_speech is not None:
                 serving_speech.shutdown()
+            serving_transcription = getattr(state, "openai_serving_transcription", None)
+            if serving_transcription is not None:
+                serving_transcription.shutdown()
 
 
 @asynccontextmanager
@@ -1420,6 +1423,8 @@ async def omni_init_app_state(
         default_chat_template_kwargs=default_chat_template_kwargs,
         trust_request_chat_template=args.trust_request_chat_template,
     )
+    from vllm_omni.entrypoints.openai.hy_simulmt_realtime import is_hy_simulmt_model
+
     state.openai_serving_transcription = (
         OpenAIServingTranscription(
             engine_client,
@@ -1427,7 +1432,7 @@ async def omni_init_app_state(
             request_logger=request_logger,
             enable_force_include_usage=args.enable_force_include_usage,
         )
-        if "transcription" in supported_tasks
+        if "transcription" in supported_tasks or is_hy_simulmt_model(engine_client.model_config)
         else None
     )
     state.openai_serving_translation = (

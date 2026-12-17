@@ -52,8 +52,6 @@ def test_peer_disconnect_during_server_close(monkeypatch, transport):
     close = WebSocket.close
 
     async def peer_closed(ws, *args, **kwargs):
-        # Let TestClient exit its receive loop, then simulate the transport
-        # reporting that the peer has gone away during the close send.
         await close(ws, *args, **kwargs)
         raise WebSocketDisconnect(code=1006)
 
@@ -64,6 +62,27 @@ def test_peer_disconnect_during_server_close(monkeypatch, transport):
         assert ws.receive_json()["type"] == "transcription.done"
         with pytest.raises(WebSocketDisconnect):
             ws.receive_json()
+
+
+def test_stalled_append_acknowledgement_aborts_backend(monkeypatch, transport):
+    client, backend, _ = transport
+    send_json = WebSocket.send_json
+
+    async def stall_acknowledgement(ws, data, mode="text"):
+        if data["type"] == "input_audio_buffer.appended":
+            await asyncio.Event().wait()
+        await send_json(ws, data, mode)
+
+    monkeypatch.setattr(WebSocket, "send_json", stall_acknowledgement)
+    monkeypatch.setattr(HySimulMTRealtimeConnection, "SEND_TIMEOUT_SECONDS", 0.2)
+    with client.websocket_connect("/v1/realtime") as ws:
+        configure(ws)
+        command(ws, {"type": "input_audio_buffer.append", "audio": pybase64.b64encode(bytes(32)).decode()})
+        request = backend.started.get(timeout=5)
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_json()
+    assert backend.cancelled == [request.request_id]
+    assert not backend.pending
 
 
 class Backend:
@@ -401,7 +420,6 @@ async def test_revision_revalidated_after_transport_write_wait(final):
     connection._controller = controller
     async with connection._writes:
         controller.append_pcm(b"\0" * 32)
-        # Wait for the inference task to start without polling or sleeps.
         request = await asyncio.to_thread(backend.started.get, True, 5)
         await backend.finish(request.request_id, "stale")
         await asyncio.wait_for(blocked.wait(), 5)

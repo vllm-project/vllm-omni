@@ -66,6 +66,8 @@ not interpret them as `transcription.delta`.
 - `response.cancel` aborts the session, awaits engine cleanup, emits
   `response.done` with `response.status: cancelled`, and closes. Disconnect
   also aborts and releases buffers. Neither produces a successful final.
+  If a WebSocket send stalls for 10 seconds, the server ends the session and
+  aborts outstanding work.
 - Errors retain the upstream STT envelope: `type: error`, `code`, and an
   `error` string, with `request_event_id`, `retryable`, `epoch`, `segment_id`
   and `remaining_samples` extensions. `backpressure` means retry after capacity
@@ -86,7 +88,8 @@ of the entire connection.
 
 Install `websockets`, save this snippet as `translate.py`, and run
 `python translate.py ws://localhost:8000/v1/realtime?model=MODEL audio.wav zh`.
-Use a PCM16 mono 16 kHz WAV. This deliberately waits for each partial to keep
+Use a PCM16 mono 16 kHz WAV. Set `VLLM_API_KEY` in the client environment
+when the server requires a bearer token. This deliberately waits for each partial to keep
 the example small; production clients can send while inference runs and must
 handle explicit finalization backpressure.
 
@@ -94,6 +97,7 @@ handle explicit finalization backpressure.
 import asyncio
 import base64
 import json
+import os
 import sys
 import wave
 from uuid import uuid4
@@ -104,7 +108,9 @@ from websockets.asyncio.client import connect
 async def translate(url, path, language):
     revisions = {}
     displayed = {}
-    async with connect(url) as ws:
+    api_key = os.getenv("VLLM_API_KEY")
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
+    async with connect(url, additional_headers=headers) as ws:
         async def send(event):
             await ws.send(json.dumps({"event_id": uuid4().hex, **event}))
 
@@ -161,10 +167,11 @@ prepares one engine input; generation uses a unique controller request ID,
 greedy decoding, a 64-token budget and final-only output. Cancellation calls
 the engine's abort API and closes the result iterator.
 
-The model integration must register `HYV3SpeechForCausalLM`, advertise
-`SupportsTranscription` so app initialization creates
-`openai_serving_transcription`, and implement the speech config and prompt
-hooks. In particular, `get_generation_prompt(SpeechToTextParams)` must encode
+App initialization creates the speech serving adapter for
+`HYV3SpeechForCausalLM` even when the engine reports only the `generate` task.
+The model integration must register that architecture, implement
+`SupportsTranscription`, and supply the speech config and prompt hooks.
+In particular, `get_generation_prompt(SpeechToTextParams)` must encode
 the translation history in `request_prompt` alongside the growing waveform,
 using the checkpoint's expected prompt format. It must handle
 `task_type="transcribe"` and the explicit source and target languages for
@@ -196,6 +203,7 @@ python -m benchmarks.hy_simulmt_realtime --url ws://localhost:8000/v1/realtime -
 The harness paces 200 ms PCM chunks and runs separate batches of 1, 4 and 8
 concurrent sessions. It reports completion/failure counts, partial counts,
 backpressure retries, start-to-first-partial and commit-to-final p50/p95.
+With `--url`, it uses `VLLM_API_KEY` from the environment if set.
 Start-to-first-partial includes paced audio time. Commit-to-final includes
 any admission retries. Use a nonempty 16 kHz mono PCM16 WAV up to 30 seconds
 for a served checkpoint. The default fake workload uses one second of silence

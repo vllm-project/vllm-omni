@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 import pybase64
-from anyio import CancelScope, ClosedResourceError
+from anyio import CancelScope, ClosedResourceError, fail_after, move_on_after
 from fastapi import WebSocket
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.websockets import WebSocketDisconnect
@@ -22,6 +22,7 @@ from vllm_omni.entrypoints.hy_simulmt_controller import ControllerEvent, Streami
 from vllm_omni.metrics.hy_simulmt import observe_delivery, observe_result, observe_session
 
 if TYPE_CHECKING:
+    from vllm.config import ModelConfig
     from vllm.entrypoints.speech_to_text.base.serving import SpeechToTextBaseServing
 
 
@@ -59,8 +60,8 @@ class _Session(_Options):
 
 
 class HySimulMTRealtimeConnection:
-    # One maximum PCM segment encoded as base64, plus bounded JSON metadata.
     MAX_MESSAGE_CHARS = 1_280_000 + 4096
+    SEND_TIMEOUT_SECONDS = 10
 
     def __init__(
         self,
@@ -76,8 +77,6 @@ class HySimulMTRealtimeConnection:
         self._last_final = ""
         self._completion_event_id: str | None = None
         self._terminal = asyncio.Event()
-        # Serialize WebSocket writes and admission acknowledgements against
-        # inference callbacks. This is transport backpressure, not an engine lock.
         self._writes = asyncio.Lock()
         self._connected = False
 
@@ -93,10 +92,8 @@ class HySimulMTRealtimeConnection:
             if reader in done:
                 await reader
         except (WebSocketDisconnect, OSError, ClosedResourceError):
-            self._connected = False
+            pass
         finally:
-            # ASGI cancellation scopes can cancel every await after disconnect.
-            # Cleanup must still reach the engine abort and await its release.
             with CancelScope(shield=True):
                 for task in (reader, terminal):
                     if task is not None:
@@ -110,14 +107,20 @@ class HySimulMTRealtimeConnection:
                             observe_session(self._controller.counters)
                 finally:
                     if self._connected:
-                        # The peer can close as soon as it receives the terminal event.
-                        with suppress(WebSocketDisconnect, OSError, ClosedResourceError):
+                        with (
+                            move_on_after(self.SEND_TIMEOUT_SECONDS),
+                            suppress(WebSocketDisconnect, OSError, ClosedResourceError),
+                        ):
                             await self.websocket.close()
                     self._connected = False
 
     async def _send(self, event: dict[str, object]) -> None:
         try:
-            await self.websocket.send_json({"event_id": f"event_{uuid4().hex}", **event})
+            with fail_after(self.SEND_TIMEOUT_SECONDS):
+                await self.websocket.send_json({"event_id": f"event_{uuid4().hex}", **event})
+        except TimeoutError as exc:
+            self._terminal.set()
+            raise WebSocketDisconnect(code=1011) from exc
         except (WebSocketDisconnect, OSError, ClosedResourceError):
             self._connected = False
             self._terminal.set()
@@ -142,6 +145,7 @@ class HySimulMTRealtimeConnection:
         while not self._terminal.is_set():
             incoming = await self.websocket.receive()
             if incoming["type"] == "websocket.disconnect":
+                self._connected = False
                 raise WebSocketDisconnect(incoming.get("code", 1000))
             message = incoming.get("text")
             async with self._writes:
@@ -167,7 +171,6 @@ class HySimulMTRealtimeConnection:
                         raise ValueError("audio commands require event_id")
                     await self._handle(event, event_id)
                 except (ValueError, ValidationError) as exc:
-                    # Do not echo validation input (which can contain PCM data).
                     message = "Invalid session configuration" if isinstance(exc, ValidationError) else str(exc)
                     await self._error(message, "invalid_request", event_id=event_id)
 
@@ -266,8 +269,6 @@ class HySimulMTRealtimeConnection:
             hypothesis = event.hypothesis
             if hypothesis is None:
                 return
-            # A command can admit a newer revision while this callback waits
-            # for a write. Revalidate with the sole revision authority.
             if self._controller is None or not self._controller.session.is_current(hypothesis.revision):
                 return
             await self._send(
@@ -281,8 +282,6 @@ class HySimulMTRealtimeConnection:
             observe_delivery(event, monotonic() - ready_at)
             if hypothesis.revision.status == "final":
                 self._last_final = hypothesis.text
-            # The controller holds the finalization barrier until this callback
-            # returns, so graceful completion is still DRAINING during delivery.
             if (
                 hypothesis.revision.status == "final"
                 and self._controller is not None
@@ -301,9 +300,14 @@ class HySimulMTRealtimeConnection:
         self._terminal.set()
 
 
+def is_hy_simulmt_model(model_config: "ModelConfig | None") -> bool:
+    hf_config = getattr(model_config, "hf_config", None)
+    return "HYV3SpeechForCausalLM" in (getattr(hf_config, "architectures", None) or ())
+
+
 async def handle_hy_simulmt_realtime(websocket: WebSocket, serving: "SpeechToTextBaseServing | None") -> bool:
     """Select only the Hy-SimulMT architecture; leave other routes unchanged."""
-    if serving is None or "HYV3SpeechForCausalLM" not in (serving.model_config.hf_config.architectures or []):
+    if serving is None or not is_hy_simulmt_model(serving.model_config):
         return False
     from vllm_omni.entrypoints.openai.hy_simulmt_backend import HySimulMTBackend
 

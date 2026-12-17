@@ -7,6 +7,7 @@ import argparse
 import asyncio
 import json
 import math
+import os
 import platform
 import socket
 import wave
@@ -31,8 +32,10 @@ def distribution(values: list[float]) -> dict[str, int | float | None]:
     return {"count": len(ordered), "p50_ms": percentile(0.5), "p95_ms": percentile(0.95)}
 
 
-async def run_session(url: str, model: str, language: str, pcm: bytes) -> tuple[list[float], float, int]:
-    async with connect(url) as ws:
+async def run_session(
+    url: str, model: str, language: str, pcm: bytes, *, headers: dict[str, str] | None = None
+) -> tuple[list[float], float, int]:
+    async with connect(url, additional_headers=headers) as ws:
 
         async def receive() -> dict:
             return json.loads(await ws.recv())
@@ -116,7 +119,9 @@ async def run_session(url: str, model: str, language: str, pcm: bytes) -> tuple[
             await asyncio.gather(reader, return_exceptions=True)
 
 
-async def run(url: str, model: str, language: str, pcm: bytes, rounds: int) -> list[dict]:
+async def run(
+    url: str, model: str, language: str, pcm: bytes, rounds: int, *, headers: dict[str, str] | None = None
+) -> list[dict]:
     rows = []
     for concurrency in (1, 4, 8):
         outcomes: Counter[str] = Counter()
@@ -127,7 +132,7 @@ async def run(url: str, model: str, language: str, pcm: bytes, rounds: int) -> l
 
             async def session() -> tuple[list[float], float, int]:
                 async with asyncio.timeout(45):
-                    return await run_session(url, model, language, pcm)
+                    return await run_session(url, model, language, pcm, headers=headers)
 
             results = await asyncio.gather(*(session() for _ in range(concurrency)), return_exceptions=True)
             for result in results:
@@ -170,7 +175,6 @@ async def run_fake(args: argparse.Namespace, pcm: bytes) -> list[dict]:
             return str(request.revision.revision_id)
 
         async def cancel(self, request_id: str) -> None:
-            # Controller task cancellation interrupts fake inference.
             return None
 
     app = FastAPI()
@@ -223,7 +227,12 @@ def main() -> int:
     else:
         pcm = bytes(SAMPLE_RATE * 2)
 
-    rows = asyncio.run(run_fake(args, pcm) if args.fake else run(args.url, args.model, args.language, pcm, args.rounds))
+    if args.fake:
+        rows = asyncio.run(run_fake(args, pcm))
+    else:
+        api_key = os.getenv("VLLM_API_KEY")
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
+        rows = asyncio.run(run(args.url, args.model, args.language, pcm, args.rounds, headers=headers))
     print(
         json.dumps(
             {

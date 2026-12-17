@@ -60,11 +60,14 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.types import ASGIApp
 from starlette.websockets import WebSocketDisconnect
+from vllm.config.speech_to_text import SpeechToTextConfig
 from vllm.entrypoints.anthropic import api_router as anthropic_api_router
 from vllm.entrypoints.serve.instrumentator import metrics as metrics_api_router
 from vllm.entrypoints.serve.tokenize import api_router as tokenization_api_router
 from vllm.entrypoints.serve.tokenize.protocol import DetokenizeResponse, TokenizeResponse, TokenizerInfoResponse
+from vllm.entrypoints.speech_to_text.transcription.serving import OpenAIServingTranscription
 from vllm.exceptions import RetryableRequestError
+from vllm.model_executor import model_loader
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
 from vllm_omni.config.config_factory import StageConfigFactory
@@ -91,6 +94,9 @@ class _FakeModels:
 
     async def init_static_loras(self):
         return None
+
+    def is_base_model(self, name: str) -> bool:
+        return any(model.name == name for model in self.base_model_paths)
 
 
 @pytest.fixture
@@ -1973,6 +1979,34 @@ async def test_multistage_app_state_key_snapshot(
         assert state.openai_serving_responses.args[2] is state.online_renderer
     else:
         assert state.openai_serving_responses is None
+
+
+def test_hy_simulmt_realtime_activates_from_app_startup(multistage_handler, monkeypatch):
+    engine = _FakeEngineClient(stage_configs=[object()], supported_tasks=("generate",))
+    engine.model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=["HYV3SpeechForCausalLM"]),
+        get_diff_sampling_param=dict,
+    )
+    model = SimpleNamespace(
+        supports_segment_timestamp=False,
+        get_speech_to_text_config=lambda config, task: SpeechToTextConfig(),
+        get_streaming_post_processor_cls=lambda: None,
+    )
+    monkeypatch.setattr(model_loader, "get_model_cls", lambda config: model)
+    monkeypatch.setattr(api_server, "OpenAIServingTranscription", OpenAIServingTranscription)
+    app = FastAPI()
+    args = _minimal_args()
+    asyncio.run(api_server.omni_init_app_state(engine, app.state, args))
+    assert isinstance(app.state.openai_serving_transcription, OpenAIServingTranscription)
+    assert app.state.openai_serving_translation is None
+    app.add_api_websocket_route("/v1/realtime", api_server.realtime_websocket)
+    try:
+        with TestClient(app) as client, client.websocket_connect(f"/v1/realtime?model={args.model}") as ws:
+            assert ws.receive_json()["type"] == "session.created"
+            ws.send_json({"type": "session.update", "session": {"translation": {"language": "en"}}})
+            assert ws.receive_json()["type"] == "session.updated"
+    finally:
+        app.state.openai_serving_transcription.shutdown()
 
 
 _CHAT_HANDLERS = {"openai_serving_chat", "openai_serving_chat_batch"}
