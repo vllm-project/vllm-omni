@@ -19,15 +19,13 @@ Coverage:
   + MAE).
 * ``test_bf16_vs_int8_t2i_image_consistency`` — t2i (AR→DiT): drives the AR
   stage to emit visual tokens, which exercises the generation experts
-  (``gen_mlp``, kept in BF16 by the checkpoint's ``ignore`` list) and the extra
-  vocabulary/head (``gen_embed_tokens`` stays BF16; ``gen_head`` must either
-  stay BF16 or carry a valid per-channel scale). The decoded-image quality
-  gate uses LPIPS.
+  (``gen_mlp``), generation embeddings (``gen_embed_tokens``) and generation
+  head (``gen_head``). The decoded-image quality gate uses LPIPS.
 * ``test_int8_checkpoint_quantization_scales`` — checkpoint-loading metadata +
   quantization scales: the serialized checkpoint declares compressed-tensors
   W8A8 (int8 weights, per-channel symmetric; dynamic per-token int8
   activations), carries a finite, positive per-channel ``weight_scale`` for
-  every quantized layer, and keeps the ignored generation experts in BF16.
+  every quantized layer, and preserves the generation expert and embedding dtypes.
 
 Checkpoint metadata checks run on CPU, using the same snapshots as inference.
 """
@@ -62,7 +60,7 @@ _BF16_CHECKPOINTS = {
     ),
 }
 # Immutable user-published W8A8 artifacts. Both pinned revisions contain the
-# model config, safetensors weight index and all five weight shards.
+# model config, safetensors weight index and all weight shards.
 _INT8_CHECKPOINTS = {
     "preview": (
         "wenjyanasd/MammothModa2-Preview-W8A8",
@@ -70,7 +68,7 @@ _INT8_CHECKPOINTS = {
     ),
     "dev": (
         "wenjyanasd/MammothModa2-Dev-W8A8",
-        "17e114cdff9648d64c5d6dee19c134c320699d5a",
+        "18c1d050a28fc9a57fd8541d6ca09567a80bd7d3",
     ),
 }
 _MODEL_VERSIONS = [pytest.param("preview", id="preview"), pytest.param("dev", id="dev")]
@@ -330,7 +328,7 @@ def test_bf16_vs_int8_generation_consistency(checkpoint_pair: tuple[str, str]):
 # (``input_ids >= gen_vocab_start_index == 152064``). The t2i task drives the AR
 # stage to emit visual tokens, exercising the generation experts and the extra
 # vocabulary/head under INT8 end to end. In the serialized W8A8 checkpoint the
-# generation experts are listed under ``ignore`` (kept BF16) while the extra
+# generation experts are listed under ``ignore`` while the extra
 # generation head either stays BF16 or carries its own scale.
 
 _T2I_PROMPT = "A cat sitting on a laptop keyboard"
@@ -796,9 +794,9 @@ def test_int8_checkpoint_quantization_scales(version: str):
 
     Validates that the checkpoint the A/B gate loads is a genuine W8A8
     compressed-tensors checkpoint and that its quantization scales cover exactly
-    the layers it claims to quantize: the ignored generation experts stay in
-    BF16, and the extra generation head is either BF16 or backed by a valid
-    per-channel scale.
+    the layers it claims to quantize. The generation experts and embeddings
+    retain their original storage dtype. The generation head is either BF16
+    or backed by a valid per-channel scale.
     """
     ckpt_dir = _checkpoint_dir(version, INT8_QUANTIZATION)
 
@@ -836,25 +834,27 @@ def test_int8_checkpoint_quantization_scales(version: str):
     actual_scales = {key for key in weight_map if key.endswith(".weight_scale")}
     assert actual_scales == expected_scales, f"scale coverage mismatch: {actual_scales ^ expected_scales}"
 
-    # 2. Generation experts (gen_mlp) are ignored and therefore stay BF16:
-    #    weights present, no quantization scale.
+    # 2. Check storage dtype independently of the runtime inference dtype.
+    #    The ignored experts and generation embeddings retain the source precision.
+    expected_gen_dtype = {"preview": "BF16", "dev": "F32"}[version]
     gen_expert_weights = sorted(key for key in weight_map if ".gen_mlp." in key and key.endswith(".weight"))
     assert gen_expert_weights, "no generation-expert weights found in the checkpoint"
     assert not any(".gen_mlp." in key and key.endswith(".weight_scale") for key in weight_map), (
         "generation experts must stay unquantized (listed under quant ignore)"
     )
     for key in gen_expert_weights:
-        assert metadata[key][0] == "BF16", f"{key} must remain BF16, got {metadata[key][0]}"
+        assert metadata[key][0] == expected_gen_dtype, (
+            f"{key} must remain {expected_gen_dtype}, got {metadata[key][0]}"
+        )
 
-    # 3. Extra vocabulary/head: gen_embed_tokens stays BF16 (embeddings are not
-    #    quant targets). gen_head must be either kept in BF16 (the recipe lists
-    #    it under ``ignore``) or quantized with a *valid* per-channel scale:
-    #    an all-zero scale silently zeroes every visual-token logit and breaks
-    #    t2i, so it is rejected explicitly here.
+    # 3. Generation embeddings have no scale. The head must stay BF16 or
+    #    carry a valid per-channel scale to avoid zeroing visual-token logits.
     embed_key = "llm_model.model.language_model.gen_embed_tokens.weight"
     assert embed_key in weight_map
     assert not any("gen_embed_tokens" in key and key.endswith(".weight_scale") for key in weight_map)
-    assert metadata[embed_key][0] == "BF16", f"{embed_key} must remain BF16, got {metadata[embed_key][0]}"
+    assert metadata[embed_key][0] == expected_gen_dtype, (
+        f"{embed_key} must remain {expected_gen_dtype}, got {metadata[embed_key][0]}"
+    )
     assert "llm_model.gen_head.weight" in weight_map
 
     gen_head_scale_key = "llm_model.gen_head.weight_scale"
