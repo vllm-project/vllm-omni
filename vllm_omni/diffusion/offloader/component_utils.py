@@ -38,14 +38,14 @@ def encoder_component_type(name: str, plan: OffloadPlan | None) -> str | None:
     return None
 
 
-def get_encoder_block_groups(
+def get_encoder_block_groups_with_attrs(
     module: nn.Module,
     name: str,
     plan: OffloadPlan | None,
     *,
     strict: bool = False,
-) -> list[nn.ModuleList]:
-    """Resolve the streamable block lists declared for one encoder."""
+) -> list[tuple[str, nn.ModuleList]]:
+    """Resolve the streamable ``(attr_path, blocks)`` pairs declared for one encoder."""
     if plan is None:
         return []
 
@@ -55,7 +55,7 @@ def get_encoder_block_groups(
     if getattr(module, "is_loaded", True) is False:
         return []
 
-    groups: list[nn.ModuleList] = []
+    groups: list[tuple[str, nn.ModuleList]] = []
     for block_path in plan.encoder_block_attrs.get(name, ()):
         try:
             blocks = attrgetter(block_path)(module)
@@ -69,8 +69,19 @@ def get_encoder_block_groups(
                 raise ValueError(f"Encoder offload path {name}.{block_path} is not a streamable block list")
             logger.warning("Encoder offload path %s.%s is not a streamable block list", name, block_path)
             continue
-        groups.append(blocks)
+        groups.append((block_path, blocks))
     return groups
+
+
+def get_encoder_block_groups(
+    module: nn.Module,
+    name: str,
+    plan: OffloadPlan | None,
+    *,
+    strict: bool = False,
+) -> list[nn.ModuleList]:
+    """Resolve the streamable block lists declared for one encoder."""
+    return [blocks for _, blocks in get_encoder_block_groups_with_attrs(module, name, plan, strict=strict)]
 
 
 def iter_streamable_dits(

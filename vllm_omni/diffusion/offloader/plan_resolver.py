@@ -26,7 +26,7 @@ from vllm.logger import init_logger
 from vllm_omni.diffusion.models.interface import SupportsComponentDiscovery
 
 from .block_discovery import get_blocks_from_dit
-from .component_utils import get_encoder_block_groups, validate_on_demand_component
+from .component_utils import get_encoder_block_groups_with_attrs, validate_on_demand_component
 from .config import DIT_COMPONENT, TEXT_ENCODER_COMPONENT, OffloadStrategy, validate_disk_backing
 from .module_collector import ModuleDiscovery
 from .offload_plan import BackingKind, OffloadPlan, get_offload_plan
@@ -42,10 +42,11 @@ logger = init_logger(__name__)
 class BlockStack:
     """One ring of repeated blocks that a backend streams together.
 
-    ``attrs`` names the owner attributes that contributed blocks; backends use
-    it to skip those children when they place the non-streamed remainder. It is
-    filled for DiT stacks only — encoder stacks are hooked as whole stacks and
-    their remainder is placed by tensor identity.
+    ``attrs`` names the owner attribute paths that contributed blocks. DiT
+    backends use it to skip those children when placing the non-streamed
+    remainder; encoder stacks record their dotted block attribute path for
+    ``resident_encoder_block_attrs`` matching, while their remainder is still
+    placed by tensor identity.
     """
 
     blocks: tuple[nn.Module, ...]
@@ -389,8 +390,44 @@ def _resolve_encoder_stacks(
             "for encoder-TP or rank-specific layouts."
         )
 
-    groups = get_encoder_block_groups(module, path, declaration, strict=explicit or group_size > 1)
-    return tuple(BlockStack(blocks=tuple(blocks)) for blocks in groups)
+    groups = get_encoder_block_groups_with_attrs(module, path, declaration, strict=explicit or group_size > 1)
+    resident_budget = config.resident_layers_for(TEXT_ENCODER_COMPONENT)
+    eligible_attrs = declaration.resident_encoder_block_attrs.get(path)
+    if resident_budget and eligible_attrs is not None:
+        eligible_set = set(eligible_attrs)
+        if explicit and not any(block_path in eligible_set for block_path, _ in groups):
+            raise ValueError(
+                f"resident_layers={resident_budget} was requested for text encoder {path!r}, "
+                "but none of its resolved stacks match resident_encoder_block_attrs"
+            )
+    else:
+        eligible_set = None
+
+    stacks: list[BlockStack] = []
+    remaining_resident = resident_budget
+    for block_path, blocks in groups:
+        resident_head = 0
+        if remaining_resident > 0 and (eligible_set is None or block_path in eligible_set):
+            resident_head = min(remaining_resident, len(blocks))
+            remaining_resident -= resident_head
+
+        if len(blocks) - resident_head == 1:
+            if explicit:
+                raise ValueError(
+                    f"Selected text encoder {path!r} stack {block_path!r} leaves only one streaming block "
+                    f"after resident_layers={resident_head}; choose a resident count that leaves zero or "
+                    "at least two streaming blocks"
+                )
+            logger.warning(
+                "#Streaming target layers (blocks) <= 1. Keeping the final block resident on %s.%s (%s)",
+                path,
+                block_path,
+                type(module).__name__,
+            )
+            resident_head = len(blocks)
+
+        stacks.append(BlockStack(blocks=tuple(blocks), attrs=(block_path,), resident_head=resident_head))
+    return tuple(stacks)
 
 
 def resolve_offload_plan(pipeline: nn.Module, config: OffloadConfig) -> ResolvedOffloadPlan:

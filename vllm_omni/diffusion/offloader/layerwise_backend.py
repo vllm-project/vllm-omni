@@ -331,19 +331,29 @@ def enable_plan_encoder_layerwise_offload(
     if getattr(module, "_omni_layerwise_enabled", False):
         return True
 
-    block_groups = [stack.blocks for stack in component.stacks]
-    if not block_groups:
+    if not component.stacks:
         return False
+
+    resident_blocks: list[nn.Module] = []
+    streaming_groups: list[tuple[nn.Module, ...]] = []
+    for stack in component.stacks:
+        if stack.resident_head:
+            resident_blocks.extend(stack.resident)
+        if stack.streaming:
+            streaming_groups.append(stack.streaming)
 
     hooks: list[LayerwiseOffloadHook] = []
     hooked_blocks: list[nn.Module] = []
     try:
-        for blocks in block_groups:
+        for blocks in streaming_groups:
             group_hooks = _install_layerwise_hook_group(blocks, device, stream, pin_memory)
             hooks.extend(group_hooks)
             hooked_blocks.extend(blocks)
         if not component.on_demand:
-            move_non_block_state_to_device(module, block_groups, device)
+            move_non_block_state_to_device(module, streaming_groups, device)
+        elif resident_blocks:
+            for block in resident_blocks:
+                move_non_block_state_to_device(block, (), device)
     except BaseException:
         run_cleanup_steps(
             [
@@ -358,13 +368,14 @@ def enable_plan_encoder_layerwise_offload(
     set_encoder_layerwise_state(
         module,
         hooks,
-        block_groups,
+        streaming_groups,
     )
     logger.info(
-        "Enabled rank-local layerwise offload for encoder %s (%d blocks across %d stacks)",
+        "Enabled rank-local layerwise offload for encoder %s (%d resident, %d streamed blocks across %d stacks)",
         component.path,
-        sum(len(blocks) for blocks in block_groups),
-        len(block_groups),
+        len(resident_blocks),
+        sum(len(blocks) for blocks in streaming_groups),
+        len(component.stacks),
     )
     return True
 

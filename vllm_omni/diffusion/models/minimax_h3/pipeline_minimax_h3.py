@@ -890,6 +890,7 @@ class MiniMaxH3Pipeline(
         resident_dit_paths=frozenset({"transformer"}),
         encoder_component_types={"text_encoder": TEXT_ENCODER_COMPONENT},
         encoder_block_attrs={"text_encoder": ("vision.blocks", "text_model.layers")},
+        resident_encoder_block_attrs={"text_encoder": ("text_model.layers",)},
         on_demand_component_paths=frozenset({"text_encoder", "video_vae", "audio_vae"}),
     )
     _PROFILER_TARGETS: ClassVar[list[str]] = [
@@ -1367,8 +1368,10 @@ class MiniMaxH3Pipeline(
         self._encoder_modules = ["text_encoder"] if self.load_text_encoder else []
         self._PROFILER_TARGETS = list(type(self)._PROFILER_TARGETS)
         encoder_block_attrs = dict(self._offload_plan.encoder_block_attrs)
+        resident_encoder_block_attrs = dict(self._offload_plan.resident_encoder_block_attrs)
         if not self.load_text_encoder:
             encoder_block_attrs.pop("text_encoder", None)
+            resident_encoder_block_attrs.pop("text_encoder", None)
         on_demand_component_paths = set(self._offload_plan.on_demand_component_paths)
         if not self.load_text_encoder:
             on_demand_component_paths.discard("text_encoder")
@@ -1383,6 +1386,7 @@ class MiniMaxH3Pipeline(
         self._offload_plan = replace(
             self._offload_plan,
             encoder_block_attrs=encoder_block_attrs,
+            resident_encoder_block_attrs=resident_encoder_block_attrs,
             on_demand_component_paths=frozenset(on_demand_component_paths),
         )
         if not self.load_text_encoder:
