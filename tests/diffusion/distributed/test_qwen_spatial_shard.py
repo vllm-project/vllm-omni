@@ -272,7 +272,6 @@ def _ming_pre_vae_preparation_failure_worker(rank, path):
             def forbid_decode(*args, **kwargs):
                 raise AssertionError("vae.decode entered after another rank failed pre-VAE preparation")
 
-            # 1. Rank-local OOM during rescale BEFORE first spatial-shard installation.
             with pytest.MonkeyPatch.context() as patch:
                 patch.setattr(vae, "decode", forbid_decode)
                 patch.setattr(vae.config, "scaling_factor", _FailRescaleFactor(0.5, fail=(rank == 1)))
@@ -280,19 +279,16 @@ def _ming_pre_vae_preparation_failure_worker(rank, path):
                     pipeline._decode_latent_frames(latents)
             assert getattr(vae, "_qwen_spatial_shard_config", None) is None
 
-            # Next decode installs spatial-shard cleanly and matches reference.
             with torch.no_grad():
                 torch.testing.assert_close(pipeline._decode_latent_frames(latents), expected, rtol=1e-4, atol=1e-5)
             assert getattr(vae, "_qwen_spatial_shard_config", None) is not None
 
-            # 2. Rank-local OOM during rescale AFTER spatial-shard installation.
             with pytest.MonkeyPatch.context() as patch:
                 patch.setattr(vae, "decode", forbid_decode)
                 patch.setattr(vae.config, "scaling_factor", _FailRescaleFactor(0.5, fail=(rank == 1)))
                 with pytest.raises(torch.OutOfMemoryError, match="Ming-Image latent preparation"):
                     pipeline._decode_latent_frames(latents)
 
-            # 3. Rank-local non-OOM failure during latent flatten/reshape.
             original_flatten = pipeline._flatten_latent_frames
 
             def fail_flatten(tensor):
@@ -306,7 +302,6 @@ def _ming_pre_vae_preparation_failure_worker(rank, path):
                 with pytest.raises(RuntimeError, match="Ming-Image latent preparation"):
                     pipeline._decode_latent_frames(latents)
 
-            # Recovery: subsequent decode still succeeds and matches reference.
             with torch.no_grad():
                 torch.testing.assert_close(pipeline._decode_latent_frames(latents), expected, rtol=1e-4, atol=1e-5)
     finally:
