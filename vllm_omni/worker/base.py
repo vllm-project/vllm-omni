@@ -654,7 +654,7 @@ class OmniGPUWorkerBase(GPUWorker):
             preprofile_buffers_bytes=preprofile_buffers,
             activation_peak_bytes=profile_result.torch_peak_increase,
             transient_peak_headroom_bytes=profile_result.transient_peak_headroom,
-            non_torch_memory_bytes=non_torch_memory,
+            non_torch_memory_bytes=non_torch_increase,
             cuda_graph_memory_bytes=cudagraph_memory_estimate,
             auxiliary_graph_memory_bytes=auxiliary_graph_memory,
             profiled_usage_bytes=profiled_usage,
