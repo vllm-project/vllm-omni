@@ -239,8 +239,15 @@ class Alpamayo2SuperPipeline(nn.Module):
         if noise is None:
             return None
         shape = (samples, *self.expert.action_space.get_action_space_dims())
-        if not isinstance(noise, torch.Tensor) or noise.layout != torch.strided or tuple(noise.shape) != shape:
-            raise ValueError(f"action_latents must be a dense tensor with shape {shape}.")
+        if (
+            not isinstance(noise, torch.Tensor)
+            or nn.parameter.is_lazy(noise)
+            or noise.is_meta
+            or noise.is_nested
+            or noise.layout != torch.strided
+            or tuple(noise.shape) != shape
+        ):
+            raise ValueError(f"action_latents must be a materialized dense tensor with shape {shape}.")
         if not noise.is_floating_point():
             raise ValueError("action_latents must be floating point.")
         noise = noise.float()

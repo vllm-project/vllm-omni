@@ -324,11 +324,24 @@ def test_supplied_action_noise_replays_seeded_batch():
         torch.testing.assert_close(got, ref.output[ACTIONS_KEY], atol=1e-4, rtol=1e-4)
 
 
-def test_invalid_action_noise_is_request_local():
+@pytest.mark.parametrize(
+    "make_noise",
+    [
+        lambda: torch.zeros(2, 64, 2),
+        lambda: torch.full((1, 64, 2), float("nan")),
+        lambda: torch.ones(1, 64, 2, dtype=torch.long),
+        lambda: torch.empty(1, 64, 2, device="meta"),
+        lambda: torch.nested.nested_tensor([torch.zeros(64, 2)]),
+        nn.parameter.UninitializedParameter,
+    ],
+    ids=["shape", "nonfinite", "integer", "meta", "nested", "uninitialized"],
+)
+def test_invalid_action_noise_is_request_local(make_noise):
     pipeline = _make_pipeline()
-    for noise in (torch.zeros(2, 64, 2), torch.full((1, 64, 2), float("nan")), torch.ones(1, 64, 2).long()):
-        bad = _expert_request(5, 2)
-        bad.sampling_params.action_latents = noise
-        failed, ok = pipeline(DiffusionRequestBatch(requests=[bad, _expert_request(6, 7)]))
-        assert "action_latents" in failed.error
-        assert ok.error is None
+    bad = _expert_request(5, 2)
+    bad.sampling_params.action_latents = make_noise()
+    failed, ok = _run(pipeline, bad, _expert_request(6, 7))
+    assert "action_latents" in failed.error
+    assert ok.error is None
+    (alone,) = _run(pipeline, _expert_request(6, 7))
+    torch.testing.assert_close(ok.output[ACTIONS_KEY], alone.output[ACTIONS_KEY])
