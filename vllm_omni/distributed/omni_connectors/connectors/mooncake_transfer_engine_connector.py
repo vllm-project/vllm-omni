@@ -433,8 +433,10 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
                     # The encoder can grow the buffer before rejecting a later field.
                     self._encode_buffer = bytearray()
                     raise
-                if size > self.allocator.total_size:
-                    # This payload cannot fit even when the pool is empty.
+                pool_size = self.allocator.total_size
+                # Pool allocations round up to the allocator's alignment.
+                usable_pool_size = pool_size - pool_size % self.allocator.alignment
+                if size > usable_pool_size:
                     self._encode_buffer = bytearray()
                     logger.error(f"Pool too small to put data size {size}")
                     return False, 0, None

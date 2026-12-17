@@ -314,6 +314,10 @@ def test_put_non_raw_payload_copies_reusable_encode_buffer(monkeypatch):
     connector = object.__new__(MooncakeTransferEngineConnector)
     connector._closed = False
     connector.can_put = True
+    connector._stop_event = threading.Event()
+    connector._listener_thread = None
+    connector._sender_executor = None
+    connector._req_local = threading.local()
     connector._put_lock = threading.Lock()
     connector._encode_buffer = bytearray()
     connector._serde = OmniSerde()
@@ -357,6 +361,16 @@ def test_put_non_raw_payload_copies_reusable_encode_buffer(monkeypatch):
     assert not connector._local_buffers
     assert connector.allocator.free_blocks == [(0, connector.allocator.total_size)]
 
+    with monkeypatch.context() as patch:
+        unaligned_pool = BufferAllocator(total_size=4095, alignment=64)
+        patch.setattr(connector, "allocator", unaligned_pool)
+        payload_between_limits = {"data": bytes(4070)}
+        assert 4032 < len(connector._serde.serialize(payload_between_limits)) <= 4095
+        assert connector.put("0", "1", "unalignable", payload_between_limits) == (False, 0, None)
+        assert not connector._encode_buffer
+        assert not connector._local_buffers
+        assert unaligned_pool.free_blocks == [(0, 4095)]
+
     invalid = {**oversized, "unsupported": object()}
     assert connector.put("0", "1", "invalid", invalid) == (False, 0, None)
     assert connector._encode_buffer == bytearray()
@@ -376,10 +390,6 @@ def test_put_non_raw_payload_copies_reusable_encode_buffer(monkeypatch):
         assert OmniSerde().deserialize(wire) == bytes(value)
         connector.cleanup(key, "0", "1")
 
-    connector._stop_event = threading.Event()
-    connector._listener_thread = None
-    connector._sender_executor = None
-    connector._req_local = threading.local()
     assert connector._encode_buffer
     make_key = connector._make_key
 
