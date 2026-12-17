@@ -704,13 +704,20 @@ def test_rope_accepts_musa_device_and_rejects_cpu():
     [
         (True, (8, 0), 8192, 4096, 64, (128, 128, 64, 8, 2), (128, 256, 32, 16, 1)),
         (True, (8, 9), 64, 4096, 64, (16, 64, 64, 4, 3), (16, 128, 64, 4, 1)),
-        (True, (8, 9), 2048, 4096, 64, (64, 128, 64, 4, 3), (64, 256, 32, 8, 1)),
+        (True, (8, 9), 511, 4096, 64, (64, 128, 64, 4, 3), (16, 128, 64, 4, 1)),
+        (True, (8, 9), 512, 4096, 64, (64, 128, 64, 4, 3), (128, 256, 32, 16, 1)),
+        (True, (8, 9), 1728, 4095, 64, (64, 128, 64, 4, 3), (64, 256, 32, 8, 1)),
+        (True, (8, 9), 1728, 12288, 64, (64, 128, 64, 4, 3), (128, 256, 32, 16, 1)),
+        (True, (8, 9), 4096, 512, 64, (128, 64, 64, 4, 3), (128, 256, 32, 16, 1)),
+        (True, (8, 9), 2048, 4096, 64, (64, 128, 64, 4, 3), (128, 256, 32, 16, 1)),
         (True, (8, 9), 8192, 4096, 64, (128, 64, 64, 4, 3), (128, 256, 32, 16, 1)),
-        (True, (8, 9), 2048, 21760, 128, (128, 64, 128, 4, 3), (64, 256, 32, 8, 1)),
-        (True, (8, 9), 2048, 4096, 32, (64, 128, 32, 4, 2), (64, 256, 32, 8, 1)),
+        (True, (8, 9), 2048, 21760, 128, (128, 64, 128, 4, 3), (128, 256, 32, 16, 1)),
+        (True, (8, 9), 2048, 4096, 32, (64, 128, 32, 4, 2), (128, 256, 32, 16, 1)),
         (True, (9, 0), 64, 4096, 64, (16, 64, 64, 4, 3), (16, 128, 64, 4, 1)),
+        (True, (9, 0), 1728, 12288, 64, (64, 128, 64, 4, 3), (128, 256, 32, 16, 1)),
         (True, (9, 0), 8192, 4096, 64, (64, 128, 64, 4, 3), (128, 256, 32, 16, 1)),
         (False, (9, 4), 8192, 4096, 64, (128, 128, 64, 8, 2), (128, 256, 32, 16, 1)),
+        (False, (9, 4), 9216, 21760, 64, (128, 128, 64, 8, 2), (128, 256, 32, 16, 1)),
     ],
 )
 def test_int8_tile_follows_the_product_size_and_the_card(
@@ -722,6 +729,12 @@ def test_int8_tile_follows_the_product_size_and_the_card(
     monkeypatch.setattr(gemm.current_omni_platform, "get_device_capability", lambda device_id=0: capability)
     assert gemm._int8_tile(m, n, group_size, _DeviceDouble("cuda", 0)) == expected
     assert gemm._int8_tile(m, n, group_size, _DeviceDouble("musa", 0)) == expected_musa
+
+
+def test_vidu_int8_tile_keeps_small_groups_on_musa_fallback():
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    assert gemm._int8_tile(1728, 4096, 16, _DeviceDouble("musa", 0)) == (16, 128, 64, 4, 1)
 
 
 def test_editing_probe_and_load_video_fallback_to_pyav_without_ffmpeg(tmp_path, monkeypatch):

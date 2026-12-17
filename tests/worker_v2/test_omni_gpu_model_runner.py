@@ -819,6 +819,9 @@ def test_hybrid_state_constructs_and_reuses_request_slots(remove_by_id):
         # MambaHybridModelState reads it unconditionally in __init__.
         use_flashinfer_replayssm=False,
         use_replayssm_trackers=False,
+        # The pin's MambaHybridModelState sizes its accepted-token batch from
+        # this VllmConfig property; 0 is its value without a speculative config.
+        num_spec_tokens_for_verification=0,
     )
     # Exercise both real parent constructors and their lifecycle methods.
     state = OmniMambaHybridModelState(config, torch.nn.Linear(8, 8), None, torch.device("cpu"))

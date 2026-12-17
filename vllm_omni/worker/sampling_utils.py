@@ -4,14 +4,11 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any, Protocol
 
 import torch
 from vllm.logger import init_logger
 from vllm.sampling_params import SamplingParams
-
-if TYPE_CHECKING:
-    from vllm.v1.sample.logits_processor import LogitsProcessors
 
 logger = init_logger(__name__)
 
@@ -145,7 +142,7 @@ def clamp_prompt_ids_to_penalty_padding(prompt_token_ids: torch.Tensor, logits_v
     return prompt_token_ids.clamp(max=logits_vocab)
 
 
-def sanitize_min_tokens_stop_ids(logitsprocs: LogitsProcessors, logits_vocab: int) -> None:
+def sanitize_min_tokens_stop_ids(logitsprocs: Any, logits_vocab: int) -> None:
     """Drop stop ids the model head cannot emit from min-tokens masking state.
 
     vLLM's input processor unconditionally folds the stage tokenizer's EOS id
@@ -160,12 +157,15 @@ def sanitize_min_tokens_stop_ids(logitsprocs: LogitsProcessors, logits_vocab: in
     mutated in place (it is shared with the request's ``SamplingParams``),
     so each request is sanitized at most once; the processor's device-side
     mask slice is rebuilt only when an out-of-range id was found.
-    """
-    from vllm.v1.sample.logits_processor import MinTokensLogitsProcessor
 
+    This helper only ever served vLLM's V1 ``MinTokensLogitsProcessor``, whose
+    module the pinned target removed (MRv2 keeps min-tokens state in
+    ``LogitBiasState``; see ``sanitize_sampling_params_min_tokens_stop_ids``).
+    It therefore identifies the processor structurally — by its ``min_toks``
+    per-request state — instead of importing the retired module, so nothing
+    here depends on an upstream path that no longer exists.
+    """
     for proc in logitsprocs.non_argmax_invariant:
-        if not isinstance(proc, MinTokensLogitsProcessor):
-            continue
         min_toks = getattr(proc, "min_toks", None)
         if not min_toks:
             continue

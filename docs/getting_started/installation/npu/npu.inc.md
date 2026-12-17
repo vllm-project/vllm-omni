@@ -75,14 +75,14 @@ We are keeping [issue #886](https://github.com/vllm-project/vllm-omni/issues/886
 # --8<-- [start:installation-main]
 
 To install vLLM-Omni from the main branch, start with the published vLLM-Ascend
-`v0.35.0` base image for your hardware:
+`v0.36.0rc0` base image for your hardware:
 
 | Hardware | Base image |
 | - | - |
-| A2 | `quay.io/atlas-ci/vllm-ascend:v0.35.0` |
-| A3 | `quay.io/atlas-ci/vllm-ascend:v0.35.0-a3` |
-| A5 | `quay.io/atlas-ci/vllm-ascend:v0.35.0-a5` |
-| 310P (experimental) | `quay.io/atlas-ci/vllm-ascend:v0.35.0-310p` |
+| A2 | `quay.io/atlas-ci/vllm-ascend:v0.36.0rc0` |
+| A3 | `quay.io/atlas-ci/vllm-ascend:v0.36.0rc0-a3` |
+| A5 | `quay.io/atlas-ci/vllm-ascend:v0.36.0rc0-a5` |
+| 310P (experimental) | `quay.io/atlas-ci/vllm-ascend:v0.36.0rc0-310p` |
 
 ```bash
 # Inside a container with matching vLLM and vLLM-Ascend, install Omni from source
@@ -218,7 +218,7 @@ cd vllm-omni
 ```
 
 All hardware variants use `docker/Dockerfile.npu`, which defaults to the
-published vLLM-Ascend `v0.35.0` base.
+published vLLM-Ascend `v0.36.0rc0` base.
 
 To validate a candidate base, pass `--build-arg VLLM_ASCEND_VERSION=<published-tag>`
 without the device suffix. Set `--build-arg NPU_EXPECTED_VLLM_VERSION=0.36.0rc0`

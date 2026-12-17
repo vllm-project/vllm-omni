@@ -310,18 +310,18 @@ class NemotronHAudexForConditionalGeneration(
 
     @classmethod
     def get_mamba_state_shape_from_config(cls, vllm_config):
-        from vllm.model_executor.models.nemotron_h import NemotronHForCausalLM
+        from vllm.models.nemotron_h import NemotronHForCausalLM
 
         return NemotronHForCausalLM.get_mamba_state_shape_from_config(vllm_config)
 
     @classmethod
     def get_mamba_state_dtype_from_config(cls, vllm_config):
-        from vllm.model_executor.models.nemotron_h import NemotronHForCausalLM
+        from vllm.models.nemotron_h import NemotronHForCausalLM
 
         return NemotronHForCausalLM.get_mamba_state_dtype_from_config(vllm_config)
 
     @classmethod
     def get_mamba_state_copy_func(cls):
-        from vllm.model_executor.models.nemotron_h import NemotronHForCausalLM
+        from vllm.models.nemotron_h import NemotronHForCausalLM
 
         return NemotronHForCausalLM.get_mamba_state_copy_func()

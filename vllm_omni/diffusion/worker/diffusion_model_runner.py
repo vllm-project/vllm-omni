@@ -283,6 +283,9 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         self.kv_transfer_manager = payload_transfer_manager if od_config.kv_transfer_config is None else None
         self.init_omni_connectors(od_config, payload_transfer_manager, synchronous=True)  # type: ignore[arg-type]
         self._kv_connector = None
+        # Device-to-host stream owned by the native KV connector, created with
+        # it in ``set_kv_cache_config``.
+        self._kv_output_copy_stream: torch.Stream | None = None
         from vllm_omni.diffusion.diffusion_kv.kv_connector import KVReceiveProgress, native_prefetch_enabled
 
         self._kv_receive_progress = KVReceiveProgress() if native_prefetch_enabled(od_config) else None
@@ -441,7 +444,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             max_size=self.od_config.prompt_embed_cache_size,
         )
         resolved_offload = resolve_offload(self.od_config)
-        dp_size = int(self.od_config.parallel_config.data_parallel_size)
+        data_parallel_size = self.od_config.parallel_config.data_parallel_size
+        if data_parallel_size is None:
+            raise TypeError("parallel_config.data_parallel_size must be an int, not None")
+        dp_size = int(data_parallel_size)
         if (
             enable_pec
             and dp_size > 1
@@ -462,11 +468,6 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
 
         load_device = "cpu" if offload_enabled(self.od_config) else str(self.device)
 
-        # Built inline: ``load_class_methods`` executes this method with a
-        # whitelisted namespace, so module-level helpers are not reachable here.
-        get_memory_context = (
-            partial(memory_pool_context_fn, "weights") if memory_pool_context_fn is not None else nullcontext
-        )
         # Load model within forward context
         weight_sharing_backend = None
         if shared_group is not None:
@@ -482,7 +483,9 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         model_loader = DiffusersPipelineLoader(load_config, od_config=self.od_config)
         time_before_load = time.perf_counter()
 
-        with get_memory_context():
+        # Built inline: ``load_class_methods`` executes this method with a
+        # whitelisted namespace, so module-level helpers are not reachable here.
+        with memory_pool_context_fn("weights") if memory_pool_context_fn is not None else nullcontext():
             with DeviceMemoryProfiler() as m:
                 self.pipeline = model_loader.load_model(
                     load_device=load_device,
@@ -711,9 +714,20 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         self.diffusion_kv_backend.initialize_kv_cache(kv_cache_config)
         self.kv_cache_config = self.diffusion_kv_backend.kv_cache_config
         if self.od_config.kv_transfer_config is not None:
+            from vllm.v1.worker.gpu.async_utils import new_d2h_stream
             from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
-            self._kv_connector = ActiveKVConnector(self.vllm_config, self.diffusion_kv_backend.kv_caches_by_layer)
+            # The connector copies KV checksums off the compute stream, so it
+            # owns a dedicated device-to-host stream, as the native GPU runner
+            # does. Built once: a re-installed cache keeps the same stream.
+            if self._kv_output_copy_stream is None:
+                self._kv_output_copy_stream = new_d2h_stream(self.device)
+            self._kv_connector = ActiveKVConnector(
+                self.vllm_config,
+                self.diffusion_kv_backend.kv_cache_config,
+                self.diffusion_kv_backend.kv_caches_by_layer,
+                self._kv_output_copy_stream,
+            )
 
     def prepare_kv_for_forward(self, scheduler_output: DiffusionSchedulerOutput):
         from vllm_omni.diffusion.diffusion_kv.kv_connector import wait_for_kv_load

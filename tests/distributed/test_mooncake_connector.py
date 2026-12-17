@@ -35,6 +35,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     KeyMetadata,
+    LayerRangeObjects,
+    RankLocalStoreLayout,
     StoreLayout,
     TPShardedStoreLayout,
 )
@@ -113,7 +115,13 @@ class MemoryStore:
 
 
 def token_database(store_layout: StoreLayout | None = None) -> ChunkedTokenDatabase:
-    return ChunkedTokenDatabase(KeyMetadata("test", 0, 0, 0, 0), 4, store_layout=store_layout)
+    # The pin requires an explicit layout and reads store_layout.hash_block_size;
+    # it also carries KeyMetadata inside LayerRangeObjects rather than on the
+    # layout itself. This rebuilds the rank-local default it retired.
+    metadata = KeyMetadata("test", 0, 0, 0, (0, 0))
+    if store_layout is None:
+        store_layout = RankLocalStoreLayout(4, 4, LayerRangeObjects((metadata,), {}))
+    return ChunkedTokenDatabase(metadata, 4, store_layout=store_layout)
 
 
 def kv_key(block_hash: bytes) -> str:
@@ -220,6 +228,10 @@ class ServingConfigSeam:
     speculative_config: object | None = None
     lora_config: object | None = None
     quant_config: object | None = None
+    # Read by the pinned `BaseRenderer._process_mm_uuids`: an EC transfer
+    # instance shares its encoder cache across replicas, so request-local media
+    # names are only safe without one.
+    ec_transfer_config: object | None = None
 
 
 class ManualExecutor:

@@ -237,7 +237,6 @@ def test_partial_prefill_preserves_seeded_streams_with_upstream_sampling_states(
 
     mocker.patch.object(tts, "get_num_sampled_and_rejected", side_effect=counts)
     filtering = mocker.spy(topk_topp_sampler, "apply_top_k_top_p")
-    expected_topp_only = any(k >= _VOCAB and p < 1.0 for k, p in zip(top_k, top_p))
     logits = torch.linspace(-1, 1, _VOCAB).repeat(2, 1)
     # Two discarded chunks, final prefill, then decode: only the decode row
     # advances during the discarded chunks; both streams advance afterwards.
@@ -258,7 +257,20 @@ def test_partial_prefill_preserves_seeded_streams_with_upstream_sampling_states(
         output = wrapped(logits.clone(), batch)
         assert output.num_sampled.tolist() == [1, int(computed >= 4)]
         assert torch.equal(output.sampled_token_ids.flatten(), expected)
-        assert filtering.call_args.kwargs["has_topp_only_rows"] == expected_topp_only
+        # Native masking still runs on this step with the per-row top-k/top-p
+        # the upstream states resolved for the batch (rows are slot-reordered);
+        # an axis every request disables comes back as None.
+        assert filtering.call_args.kwargs == {}
+        assert len(filtering.call_args.args) == 3
+        filtered_k, filtered_p = filtering.call_args.args[1], filtering.call_args.args[2]
+        if all(k >= _VOCAB for k in top_k):
+            assert filtered_k is None
+        else:
+            assert torch.equal(filtered_k, torch.tensor(top_k).flip(0))
+        if all(p >= 1.0 for p in top_p):
+            assert filtered_p is None
+        else:
+            assert torch.equal(filtered_p, torch.tensor(top_p).flip(0))
         for slot in actual:
             assert torch.equal(actual[slot].get_state(), reference[slot].get_state())
 

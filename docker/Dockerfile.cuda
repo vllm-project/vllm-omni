@@ -10,9 +10,9 @@ FROM ${BASE_IMAGE}
 ENV UV_OVERRIDE=""
 
 # Install and verify the same vLLM source and package identity as CUDA CI:
-# v0.35.0, release tag at this commit.
-ARG VLLM_PRECOMPILED_WHEEL_COMMIT=4cc0dd4cb95e7cbe783e2532778520cfda95b914
-ARG VLLM_VERSION=0.35.0
+# v0.36.0rc0 at this commit.
+ARG VLLM_PRECOMPILED_WHEEL_COMMIT=86057816a993ee69884bd171e6dc5def9497b5ac
+ARG VLLM_VERSION=0.36.0rc0
 # CUDA variant directory of https://wheels.vllm.ai/<commit>/. It selects which
 # build of vLLM's compiled extensions is installed; the commit publishes cu132
 # for x86_64 and aarch64 and no cu130 index.
