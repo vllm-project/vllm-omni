@@ -1297,6 +1297,36 @@ def destroy_model_parallel():
     _PP = None
 
 
+class BorrowedWorld:
+    """Track coordinators created while attaching to a caller's default process group."""
+
+    def __enter__(self):
+        self.omni = _WORLD
+        self.vllm = vllm_parallel_state._WORLD
+        self.node_count = vllm_parallel_state._NODE_COUNT
+        self.inner = vllm_parallel_state._INNER_DP_WORLD
+
+    def __exit__(self, *args):
+        self.created_omni = _WORLD if self.omni is None else None
+        self.created_vllm = vllm_parallel_state._WORLD if self.vllm is None else None
+        current = vllm_parallel_state._INNER_DP_WORLD
+        self.created_inner = current if current is not self.inner else None
+
+    def close(self) -> None:
+        global _WORLD
+        if self.created_inner is not None and vllm_parallel_state._INNER_DP_WORLD is self.created_inner:
+            vllm_parallel_state._INNER_DP_WORLD = self.inner
+            if self.created_inner is not vllm_parallel_state._WORLD:
+                self.created_inner.destroy()
+        if self.created_omni is not None and _WORLD is self.created_omni:
+            _WORLD = None
+            self.created_omni.destroy()
+        if self.created_vllm is not None and vllm_parallel_state._WORLD is self.created_vllm:
+            vllm_parallel_state._WORLD = None
+            vllm_parallel_state._NODE_COUNT = self.node_count
+            self.created_vllm.destroy()
+
+
 def destroy_distributed_environment():
     global _WORLD
     if _WORLD:

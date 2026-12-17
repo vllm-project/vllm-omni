@@ -443,7 +443,7 @@ def load_benchmark_configs(
         return configs
     if config_dir is None:
         raise ValueError("load_benchmark_configs requires config_path or config_dir")
-    configs: list[dict[str, Any]] = []
+    configs = []
     for path in sorted(config_dir.glob("*.json")):
         loaded = load_configs(str(path))
         _reject_retired_perf_schema(loaded, str(path.resolve()))
@@ -1084,7 +1084,9 @@ def annotate_dataset_result(
         dataset=dataset.replace("-", "_"),
         dataset_revision=source["revision"],
         dataset_manifest_sha256=source["sha256"],
-        commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+        # The ROCm CI image copies the source tree without .git.
+        commit=os.environ.get("BUILDKITE_COMMIT")
+        or subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         software_versions=versions,
         quality_thresholds=limits,
         benchmark_exit_code=returncode,
@@ -1234,7 +1236,7 @@ def run_benchmark(
     # OmniInteract accuracy is published only in ``result_acc_*.json`` below;
     # its perf result must not carry a second copy. ``result`` keeps it in memory so the
     # caller's IA-QTF1 floor assertions still see it.
-    persisted = result
+    persisted: Mapping[str, object] = result
     if isinstance(omniinteract_summary := result.get("omniinteract"), dict) and "accuracy" in omniinteract_summary:
         persisted = {
             **result,
@@ -1251,6 +1253,19 @@ def run_benchmark(
         persisted = _without_prefixed_keys(persisted, prefix)
     with open(result_path, "w", encoding="utf-8") as f:
         json.dump(persisted, f, ensure_ascii=False, indent=2)
+    if dataset_name in {"ovo-bench", "videomme-streaming"}:
+        from tests.e2e.accuracy.long_video_qa.validation import write_accuracy_result
+
+        accuracy_path = write_accuracy_result(
+            result,
+            args=args,
+            num_prompts=num_prompt,
+            returncode=returncode,
+            test_name=test_name,
+            name=benchmark_params_name,
+            when=started_at,
+        )
+        print(f"Accuracy result saved to {accuracy_path}")
     # Evaluated scores must be published even when no quality baseline is configured.
     if dataset_name == "omni-duplex-eval" and "--duplex-eval-evaluate" in args:
         from tests.e2e.accuracy.helpers import (

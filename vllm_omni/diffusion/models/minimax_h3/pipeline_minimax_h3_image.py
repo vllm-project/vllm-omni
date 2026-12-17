@@ -495,11 +495,14 @@ class MiniMaxH3ImagePipeline(
             raise ValueError("minimax_h3_vae_decode_tile_batch_size must be a positive integer")
         if decode_batch_size > 1 and not current_omni_platform.is_cuda():
             raise ValueError("MiniMax-H3-Image batched VAE decode requires CUDA")
-        # decode_latent only captures graphs on a cuda-like platform (CUDA,
-        # ROCm and MUSA); elsewhere (e.g. XPU) the tiles decode eagerly.
+        # decode_latent only captures graphs on a cuda-like platform (CUDA and
+        # MUSA); elsewhere the tiles decode eagerly. ROCm decodes eagerly too: a
+        # resident one-GPU server stopped in CUDAGraph.replay of the tile graph
+        # with the GPU idle, after a few 2048x2048 requests (#12022).
         self._vae_cuda_graph = (
             decode_batch_size == 1
             and current_omni_platform.is_cuda_alike()
+            and not current_omni_platform.is_rocm()
             and bool(getattr(od_config, "enable_cuda_graph_decode", True))
             and not bool(getattr(od_config, "enforce_eager", False))
         )
