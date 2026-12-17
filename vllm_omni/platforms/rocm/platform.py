@@ -255,6 +255,21 @@ class RocmOmniPlatform(OmniPlatform, RocmPlatform):
         else:
             rms_norm = default
 
+        # Ported from upstream #58838 ([vLLM IR][RoPE] CUDA + ROCm/AITER): the
+        # aiter prepend must stay nested inside the `uses_rope_kernel()` gate.
+        from vllm._aiter_ops import rocm_aiter_ops
+
+        rotary_embedding_query_only = default
+        rotary_embedding = default
+        if cc.uses_rope_kernel():
+            rotary_embedding_query_only = [
+                "vllm_c",
+                *(p for p in default if p != "vllm_c"),
+            ]
+            rotary_embedding = rotary_embedding_query_only
+            if rocm_aiter_ops.is_triton_rotary_embed_enabled():
+                rotary_embedding = ["aiter", *rotary_embedding]
+
         # Mirrors upstream RocmPlatform defaults: `gelu_and_mul_sparse` has no
         # ROCm-specific provider, so it must not fall back to `default` (which
         # contains `vllm_c`) via IrOpPriorityConfig.with_default.
@@ -263,4 +278,6 @@ class RocmOmniPlatform(OmniPlatform, RocmPlatform):
             rms_norm=rms_norm,
             fused_add_rms_norm=rms_norm,
             gelu_and_mul_sparse=["native"],
+            rotary_embedding=rotary_embedding,
+            rotary_embedding_query_only=rotary_embedding_query_only,
         )
