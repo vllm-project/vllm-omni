@@ -249,7 +249,6 @@ def _invoker_render_capabilities() -> ServingCapabilities:
             "width": ParameterConstraint(support="supported", type="integer", enum=(width,)),
             "height": ParameterConstraint(support="supported", type="integer", enum=(height,)),
             "fps": ParameterConstraint(support="supported", type="number", enum=(invoker_assets.FPS,)),
-            # File requests must match the proxy length. Live sessions end at EOS.
             "num_frames": ParameterConstraint(support="unknown", type="integer"),
         }
     )
