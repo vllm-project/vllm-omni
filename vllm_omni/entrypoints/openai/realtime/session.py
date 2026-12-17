@@ -202,13 +202,14 @@ class AudioFullDuplexSessionState:
         candidate = [*self.items]
         candidate.insert(pos, item)
         self._ensure_history_capacity(candidate)
+        prepend_to_full_context = pos == 0 and self._model_context_start_index() == 0
         self.items.insert(pos, item)
         # A past-the-end cursor only advances for an item appended after it.
         # Inserting before the end leaves the cursor past every included item.
         if self.model_context_cursor_at_end and pos == len(self.items) - 1:
             self.model_context_first_item_id = item.id
             self.model_context_cursor_at_end = False
-        elif not self.model_context_cursor_at_end and self.model_context_first_item_id is None:
+        elif prepend_to_full_context:
             self.model_context_first_item_id = item.id
         return pos
 
