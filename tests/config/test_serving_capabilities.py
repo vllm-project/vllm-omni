@@ -92,6 +92,7 @@ def test_estimation_and_robot_outputs_do_not_declare_standard_generation(archite
     [
         ("Cosmos3NanoSimAutoPipeline", "requires_multiview_conditioning", "cosmos3_nano_sim_auto"),
         ("Cosmos3NanoSimTransferPipeline", "requires_control_video", "cosmos3_nano_sim_transfer"),
+        ("InvokerRenderPipeline", "requires_frozen_prompt_image_and_proxy", "invoker_render"),
         ("ViduS3Pipeline", "variant_specific_video_inputs", None),
     ],
 )
@@ -134,6 +135,15 @@ def test_qwen3_thinker_alias_keeps_checkpoint_audio_selection(tmp_path, enabled)
 def test_confucius_aliases_share_speech_without_assuming_chat_inputs():
     declaration = resolve_pipeline_config("confucius4_tts").serving_capabilities
     assert resolve_pipeline_config("confucius4").serving_capabilities is declaration
+    assert _profile(declaration, "speech", "text_to_speech").support == "supported"
+    assert _profile(declaration, "chat", "audio_response").support == "unknown"
+    assert declaration.get("audio_generation").support == "unsupported"
+
+
+def test_longcat_audiodit2_shares_its_speech_contract_across_registrations():
+    declaration = resolve_pipeline_config("longcat_audiodit").serving_capabilities
+    assert get_diffusion_model_metadata("LongCatAudioDiT").serving_capabilities is declaration
+    assert get_diffusion_model_metadata("LongCatAudioDiT2Pipeline").serving_capabilities is declaration
     assert _profile(declaration, "speech", "text_to_speech").support == "supported"
     assert _profile(declaration, "chat", "audio_response").support == "unknown"
     assert declaration.get("audio_generation").support == "unsupported"

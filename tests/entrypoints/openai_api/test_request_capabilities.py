@@ -17,6 +17,7 @@ from vllm_omni.entrypoints.openai.tts_adapters.audex_tta import AudexTTAAdapter
 from vllm_omni.entrypoints.openai.tts_adapters.base import DEFAULT_TTS_LANGUAGES, SpeechServingContext, TTSCapabilities
 from vllm_omni.entrypoints.openai.tts_adapters.cosyvoice3 import CosyVoice3Adapter
 from vllm_omni.entrypoints.openai.tts_adapters.gepard import GepardAdapter
+from vllm_omni.entrypoints.openai.tts_adapters.longcat_audiodit2 import LongCatAudioDiT2Adapter
 from vllm_omni.entrypoints.openai.tts_adapters.minimax_music3 import MiniMaxMusic3Adapter
 from vllm_omni.entrypoints.openai.tts_adapters.qwen3_tts import Qwen3TTSAdapter
 from vllm_omni.entrypoints.openai.tts_adapters.yue2 import Yue2Adapter
@@ -329,7 +330,23 @@ def test_speech_enum_matching_follows_actual_adapter_validation(adapter_type, pa
     assert constraint.enum_normalization == normalization
 
 
-@pytest.mark.parametrize("adapter_type", [AudexAdapter, AudexTTAAdapter, MiniMaxMusic3Adapter, Yue2Adapter])
+def test_longcat_speech_route_keeps_reference_conditioning_optional():
+    profile = _profile("LongCatAudioDiT", "speech", "text_to_speech")
+    adapter = object.__new__(LongCatAudioDiT2Adapter)
+    state = SimpleNamespace(openai_serving_speech=SimpleNamespace(_adapter=adapter))
+    request = _route(profile, "/v1/audio/speech", state=state)
+    assert profile.required_inputs == ("text",)
+    assert not request.required_any_of
+    for role in ("reference_audio", "reference_text"):
+        assert request.inputs[role].support == "supported"
+        assert request.inputs[role].min_count == 0
+    assert request.inputs["speaker_embedding"].support == "unsupported"
+    assert request.parameters["sample_rate"].enum == (24000,)
+
+
+@pytest.mark.parametrize(
+    "adapter_type", [AudexAdapter, AudexTTAAdapter, LongCatAudioDiT2Adapter, MiniMaxMusic3Adapter, Yue2Adapter]
+)
 @pytest.mark.parametrize("voice", [None, "", "  ", "default", " DeFaUlT ", "invalid"])
 def test_placeholder_voice_enum_includes_the_accepted_empty_value(adapter_type, voice):
     adapter = object.__new__(adapter_type)

@@ -450,6 +450,11 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         final_output_type="video",
         attention_mask_free=True,
         native_transformer_config_path="transformer/config.json",
+        serving_capabilities=declare_capabilities(
+            unknown_operations=("video_generation",),
+            unknown_reason="requires_frozen_prompt_image_and_proxy",
+            sources=("vllm_omni/diffusion/models/invoker_render/pipeline.py",),
+        ),
     ),
     "Magi2Pipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,
@@ -864,6 +869,16 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         serving_capabilities=declare_capabilities(
             IMAGE_TO_VIDEO,
             sources=("vllm_omni/diffusion/models/lingbot_world/pipeline.py",),
+        ),
+    ),
+    "LongCatAudioDiT2Pipeline": DiffusionModelMetadata(
+        serving_capabilities=declare_capabilities(
+            TEXT_TO_SPEECH,
+            replace(AUDIO_RESPONSE, support="unknown", reason_code="chat_prompt_contract_undeclared"),
+            sources=(
+                "vllm_omni/entrypoints/openai/tts_adapters/longcat_audiodit2.py",
+                "vllm_omni/diffusion/models/longcat_audiodit2/pipeline_longcat_audiodit2.py",
+            ),
         ),
     ),
     "LongCatImageEditPipeline": DiffusionModelMetadata(
