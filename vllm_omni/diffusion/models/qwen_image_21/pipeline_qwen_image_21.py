@@ -281,6 +281,22 @@ def get_qwen_image_21_post_process_func(
     vae_scale_factor = _read_vae_scale_factor(od_config)
     image_processor = VaeImageProcessor(vae_scale_factor=vae_scale_factor)
 
+    def to_pil(image: torch.Tensor) -> list[PIL.Image.Image]:
+        if (
+            isinstance(image, torch.Tensor)
+            and image.device.type == "cuda"
+            and torch.version.hip is None
+            and image.dtype == torch.bfloat16
+            and not image.requires_grad
+            and image.ndim == 4
+            and image.shape[1] == 4
+        ):
+            # Match VaeImageProcessor: denormalize in the input dtype, then
+            # round to the nearest even integer in FP32 before converting to bytes.
+            pixels = image_processor.postprocess(image, output_type="pt").float().mul_(255).round_().to(torch.uint8)
+            return [PIL.Image.fromarray(array) for array in pixels.permute(0, 2, 3, 1).contiguous().cpu().numpy()]
+        return image_processor.postprocess(image)
+
     def post_process_func(
         images: torch.Tensor | dict[str, Any],
     ):
@@ -289,13 +305,13 @@ def get_qwen_image_21_post_process_func(
             image_payload = payload.get("image")
             if image_payload is None:
                 raise ValueError("Qwen-Image 2.1 postprocess expected payload['image'] in output envelope.")
-            payload["image"] = image_processor.postprocess(image_payload)
+            payload["image"] = to_pil(image_payload)
             metadata = images.get("metadata") or {}
             return {
                 "payload": payload,
                 "metadata": metadata if isinstance(metadata, dict) else {},
             }
-        return image_processor.postprocess(images)
+        return to_pil(images)
 
     return post_process_func
 
@@ -669,6 +685,10 @@ class QwenImage21Pipeline(
             "input_ids": model_inputs.input_ids,
             "attention_mask": model_inputs.attention_mask,
             "output_hidden_states": True,
+            # Conditioning needs all pre-norm hidden states, but neither full
+            # vocabulary logits at each image token nor an autoregressive cache.
+            "logits_to_keep": 1,
+            "use_cache": False,
         }
         if has_images and hasattr(model_inputs, "pixel_values"):
             forward_kwargs.update(

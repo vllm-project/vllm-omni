@@ -75,9 +75,28 @@ def _session_action_capture(value: object) -> bool:
     return value
 
 
+def _session_top_p(value: object) -> float | None:
+    """``top_p`` in ``(0, 1]``; ``None`` keeps the model default."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float) or not 0.0 < value <= 1.0:
+        raise DuplexConfigError(f"top_p must be a number in (0, 1], got {value!r}", code="invalid_top_p", param="top_p")
+    return float(value)
+
+
+def _session_top_k(value: object) -> int | None:
+    """A positive integer ``top_k``; ``None`` keeps the model default."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise DuplexConfigError(f"top_k must be a positive integer, got {value!r}", code="invalid_top_k", param="top_k")
+    return value
+
+
 class DuplexOverlapPolicy(str, Enum):
     LISTEN_ONLY = "listen_only"
     BARGE_IN_ON_SPEECH = "barge_in_on_speech"
+    TURN_CONTROLLER = "turn_controller"
 
 
 class DuplexPlaybackCommitPolicy(str, Enum):
@@ -94,6 +113,7 @@ class DuplexSessionState(str, Enum):
 class DuplexTurnState(str, Enum):
     IDLE = "idle"
     USER_SPEAKING = "user_speaking"
+    EAGER_DRAFTING = "eager_drafting"
     USER_COMMITTED = "user_committed"
     ASSISTANT_GENERATING = "assistant_generating"
     ASSISTANT_PLAYING = "assistant_playing"
@@ -102,7 +122,11 @@ class DuplexTurnState(str, Enum):
 
 class DuplexTurnEventType(str, Enum):
     USER_STARTED = "user_started"
+    EAGER_END = "eager_end"
+    USER_RESUMED = "user_resumed"
     USER_COMMITTED = "user_committed"
+    BACKCHANNEL = "backchannel"
+    THIRD_PARTY = "third_party"
     ASSISTANT_STARTED = "assistant_started"
     ASSISTANT_DONE = "assistant_done"
     BARGE_IN = "barge_in"
@@ -422,6 +446,27 @@ def resolve_tool_result_timeout_s(extra_body: Mapping[str, object] | None) -> fl
     return timeout
 
 
+SILENCE_CONTINUATION_MAX_LEAD_UNITS_KEY = "silence_continuation_max_lead_units"
+DEFAULT_SILENCE_CONTINUATION_MAX_LEAD_UNITS = 2
+
+
+def resolve_silence_continuation_max_lead_units(extra_body: Mapping[str, object] | None) -> int | None:
+    if not extra_body:
+        return None
+    value = extra_body.get(SILENCE_CONTINUATION_MAX_LEAD_UNITS_KEY)
+    if value is None:
+        return None
+    if value is False:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise DuplexConfigError(
+            f"{SILENCE_CONTINUATION_MAX_LEAD_UNITS_KEY} must be a non-negative integer or false, got {value!r}",
+            code="invalid_silence_continuation_max_lead_units",
+            param=SILENCE_CONTINUATION_MAX_LEAD_UNITS_KEY,
+        )
+    return int(value)
+
+
 #: ``extra_body`` keys of the tool-call policies. Like the deadline above, they
 #: are set when the session opens, because pending calls were made under them.
 FUNCTION_CALL_RETRY_POLICY_KEY = "function_call_retry_policy"
@@ -515,6 +560,8 @@ class DuplexSessionConfig:
     ref_audio: str | None = None
     response_format: str = "wav"
     temperature: float | None = None
+    top_p: float | None = None
+    top_k: int | None = None
     max_tokens: int | None = None
     #: Record per-step policy payloads with pre-truncation joint logprobs;
     #: set when the session opens and immutable afterwards.
@@ -537,6 +584,7 @@ class DuplexSessionConfig:
         # validated here; the Realtime path assigns ``extra_body`` after
         # construction and re-validates in ``from_event``.
         resolve_tool_result_timeout_s(self.extra_body)
+        resolve_silence_continuation_max_lead_units(self.extra_body)
         validate_function_call_policies(self.extra_body)
 
     def as_dict(self) -> dict[str, object]:
@@ -549,6 +597,8 @@ class DuplexSessionConfig:
             "ref_audio": self.ref_audio,
             "response_format": self.response_format,
             "temperature": self.temperature,
+            "top_p": self.top_p,
+            "top_k": self.top_k,
             "max_tokens": self.max_tokens,
             "action_capture": self.action_capture,
             "seed": self.seed,
@@ -611,6 +661,10 @@ class DuplexSessionConfig:
             config.use_tts_template = bool(source["use_tts_template"])
         if isinstance(source.get("temperature"), int | float):
             config.temperature = float(source["temperature"])
+        if "top_p" in source:
+            config.top_p = _session_top_p(source["top_p"])
+        if "top_k" in source:
+            config.top_k = _session_top_k(source["top_k"])
         if isinstance(source.get("max_tokens"), int):
             config.max_tokens = int(source["max_tokens"])
         if "action_capture" in source:
@@ -657,6 +711,7 @@ class DuplexSessionConfig:
             if isinstance(playback_commit_policy, str):
                 config.playback_commit_policy = cls._normalize_playback_commit_policy(playback_commit_policy)
         resolve_tool_result_timeout_s(config.extra_body)
+        resolve_silence_continuation_max_lead_units(config.extra_body)
         validate_function_call_policies(config.extra_body)
         return config
 
@@ -764,6 +819,8 @@ class DuplexSessionConfig:
             "ref_audio": payload.get("ref_audio"),
             "response_format": duplex_response_format(defaults.output_audio_format),
             "temperature": payload.get("temperature"),
+            **({"top_p": payload["top_p"]} if "top_p" in payload else {}),
+            **({"top_k": payload["top_k"]} if "top_k" in payload else {}),
             "max_tokens": realtime_max_output_tokens(
                 payload.get("max_response_output_tokens")
                 or payload.get("max_output_tokens")
@@ -878,6 +935,9 @@ class DuplexSessionConfig:
             self.extra_body["realtime_output_audio_format"] = response_format.lower()
         if isinstance(payload.get("temperature"), int | float):
             self.temperature = float(payload["temperature"])
+        top_p = _session_top_p(payload["top_p"]) if "top_p" in payload else self.top_p
+        top_k = _session_top_k(payload["top_k"]) if "top_k" in payload else self.top_k
+        self.top_p, self.top_k = top_p, top_k
         if "action_capture" in payload:
             action_capture_patch = _session_action_capture(payload["action_capture"])
             if action_capture_patch != self.action_capture:
@@ -947,6 +1007,7 @@ class DuplexSessionConfig:
                     param=TOOL_RESULT_TIMEOUT_KEY,
                 )
         if isinstance(extra_body_patch, dict):
+            resolve_silence_continuation_max_lead_units(extra_body_patch)
             for key in _FUNCTION_CALL_POLICIES:
                 if key in extra_body_patch and resolve_function_call_policy(
                     extra_body_patch, key
@@ -1084,6 +1145,8 @@ class ResponseCreateOptions:
             or payload.get("voice") is not None
             or nested_voice is not None
             or payload.get("temperature") is not None
+            or payload.get("top_p") is not None
+            or payload.get("top_k") is not None
             or any(
                 payload.get(field_name) is not None
                 for field_name in ("max_response_output_tokens", "max_output_tokens", "max_tokens")

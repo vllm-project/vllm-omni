@@ -12,6 +12,7 @@ platforms:
     stages:
       - stage_id: 0
         max_num_seqs: 16
+        additional_config_defaults: {}
         speculative_config:
           method: ngram
           num_speculative_tokens: 7
@@ -21,6 +22,7 @@ platforms:
         max_num_seqs: 16
         additional_config: {}
       - stage_id: 2
+        env: {}
         num_replicas: 2
         devices: "0,0"
         max_num_seqs: 8
