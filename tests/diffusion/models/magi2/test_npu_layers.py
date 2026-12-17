@@ -254,8 +254,24 @@ def test_npu_fused_qkv_project(monkeypatch, npu_runtime, num_modality):
     with monkeypatch.context() as mp:
         mp.setattr(norm_rope, "indexed_split_qkv_norm_rope", unsupported)
         torch.testing.assert_close(project(), expected, rtol=0, atol=0)
-    if norm_rope.indexed_split_qkv_norm_rope is None:
+    sd_op = norm_rope.indexed_split_qkv_norm_rope
+    if sd_op is None:
         pytest.skip("requires MindIE-SD with indexed_split_qkv_norm_rope")
+        return
+    try:
+        sd_op(
+            packed,
+            norms[0].weight,
+            norms[1].weight,
+            rope,
+            dispatcher.inv_permute_mapping,
+            dispatcher.modality_mapping,
+            eps=norms[0].eps,
+            validate_indices=False,
+        )
+    except NotImplementedError:
+        torch.testing.assert_close(project(), expected, rtol=0, atol=0)
+        pytest.skip("requires MindIE-SD with the Ascend Triton backend")
     monkeypatch.setattr(dispatcher, "inverse_permute", lambda x: pytest.fail("unexpected native fallback"))
     actual = project()
     assert actual[3].shape == (5, 24, 1)
