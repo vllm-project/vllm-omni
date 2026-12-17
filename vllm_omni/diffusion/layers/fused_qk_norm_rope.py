@@ -40,6 +40,10 @@ per-stream fused path) keep the default.
 
 from __future__ import annotations
 
+import inspect
+from collections.abc import Callable
+from functools import partial
+
 import torch
 import torch.nn.functional as F
 from torch.library import Library
@@ -1450,6 +1454,76 @@ def fused_qk_norm_rope(
         rotary_dim,
         interleaved,
         cuda_rms_norm,
+    )
+
+
+def resolve_full_width_eagle() -> Callable | None:
+    """Resolve the BF16 full-width variant once, independently of H3's compact table."""
+    if not current_omni_platform.is_npu():
+        return None
+    try:
+        from mindiesd.fused_ops import eagle_split_norm_rope_concat
+    except (ImportError, OSError):
+        return None
+
+    # Older wrappers cannot request BF16 rounding between RMSNorm and RoPE.
+    try:
+        signature = inspect.signature(eagle_split_norm_rope_concat)
+        if "norm_out_fp32" not in signature.parameters:
+            return None
+        signature.bind(
+            *([None] * 6),
+            norm_type=3,
+            rope_mode=1,
+            rotary_dim=128,
+            epsilon=1e-6,
+            output_bnsd=False,
+            norm_out_fp32=False,
+        )
+    except (TypeError, ValueError):
+        return None
+    return partial(_try_full_width_eagle, eagle_split_norm_rope_concat)
+
+
+def _try_full_width_eagle(
+    op: Callable,
+    packed: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Input [1, S, 6144]; separate expanded cos/sin, not H3's compact cache."""
+    if (
+        packed.ndim != 3
+        or packed.shape[0] != 1
+        or packed.shape[-1] != 48 * 128
+        or not 0 < packed.numel() <= 2**31 - 1
+        or packed.device.type != "npu"
+        or packed.dtype != torch.bfloat16
+        or not packed.is_contiguous()
+        or not (cos.shape == sin.shape == (1, packed.shape[1], 1, 128))
+        or not (q_weight.shape == k_weight.shape == (128,))
+        or not (q_weight.is_contiguous() and k_weight.is_contiguous())
+        or any(t.device != packed.device or t.dtype != packed.dtype for t in (q_weight, k_weight, cos, sin))
+    ):
+        return None
+
+    # Full-width half-split rotation; V passes through. Never mask a launch failure.
+    return op(
+        packed.unflatten(-1, (48, 128)),
+        q_weight,
+        k_weight,
+        cos.contiguous(),
+        sin.contiguous(),
+        [32, 8, 8],
+        norm_type=3,
+        rope_mode=1,
+        rotary_dim=128,
+        epsilon=eps,
+        output_bnsd=False,
+        norm_out_fp32=False,
     )
 
 

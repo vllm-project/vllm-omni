@@ -80,7 +80,7 @@ from .mixed_precision import (
     resolve_mixed_precision_config,
 )
 from .norm import QKRMSNorm, RMSNorm
-from .qkv_fusion import Cosmos3QKVLayoutResolver, QKVLayout, parse_qkv_fusion_policy
+from .qkv_fusion import Cosmos3QKVLayoutResolver, NPUPackedQKV, QKVSpec, parse_qkv_fusion_policy
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.offloader.sequential_backend import SequentialOffloadHook
@@ -699,7 +699,7 @@ class _Cosmos3AttentionProjections(nn.Module):
         head_dim: int,
         quant_config: QuantizationConfig | None,
         prefix: str,
-        qkv_layout: QKVLayout,
+        qkv_layout: QKVSpec,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -712,8 +712,11 @@ class _Cosmos3AttentionProjections(nn.Module):
         self.num_heads_local = self.num_heads // tp_size
         self.num_kv_heads_local = self.num_kv_heads // tp_size
 
-        self.qkv_layout = qkv_layout
-        if qkv_layout == "packed":
+        plan = qkv_layout if isinstance(qkv_layout, NPUPackedQKV) else None
+        self.eagle_op = plan.eagle if plan is not None else None
+        # The loader and existing consumers still see only "split" or "packed".
+        self.qkv_layout = "packed" if plan is not None else qkv_layout
+        if self.qkv_layout == "packed":
             self.stacked_params_mapping = [(".to_qkv", f".to_{shard}", shard) for shard in ("q", "k", "v")]
             self.to_qkv = QKVParallelLinear(
                 hidden_size,
@@ -722,7 +725,7 @@ class _Cosmos3AttentionProjections(nn.Module):
                 total_num_kv_heads=num_key_value_heads,
                 bias=False,
                 return_bias=False,
-                quant_config=quant_config,
+                quant_config=plan.config if plan is not None else quant_config,
                 prefix=f"{prefix}.to_qkv",
             )
             self.num_kv_heads_local = self.to_qkv.num_kv_heads
@@ -756,19 +759,50 @@ class _Cosmos3AttentionProjections(nn.Module):
             prefix=f"{prefix}.to_v",
         )
 
-    def project_qkv(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def project_qkv(
+        self, hidden_states: torch.Tensor, *, packed: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if self.qkv_layout == "split":
             q, k, v = self.to_q(hidden_states), self.to_k(hidden_states), self.to_v(hidden_states)
         else:
             kv_width = self.num_kv_heads_local * self.head_dim
-            q, k, v = self.to_qkv(hidden_states).split(
-                (self.num_heads_local * self.head_dim, kv_width, kv_width), dim=-1
-            )
+            if packed is None:
+                packed = self.to_qkv(hidden_states)
+            q, k, v = packed.split((self.num_heads_local * self.head_dim, kv_width, kv_width), dim=-1)
         return (
             q.unflatten(-1, (self.num_heads_local, self.head_dim)),
             k.unflatten(-1, (self.num_kv_heads_local, self.head_dim)),
             v.unflatten(-1, (self.num_kv_heads_local, self.head_dim)),
         )
+
+    def _project_with_rope(
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        *,
+        qk_norm: bool,
+        cache_v: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.eagle_op is not None and qk_norm and self.norm_q.variance_epsilon == self.norm_k.variance_epsilon:
+            packed = self.to_qkv(hidden_states)
+            result = self.eagle_op(
+                packed, self.norm_q.weight, self.norm_k.weight, cos, sin, self.norm_q.variance_epsilon
+            )
+            if result is not None:
+                return result
+            # Runtime shape mismatch: reuse the GEMM output rather than projecting twice.
+            q, k, v = self.project_qkv(hidden_states, packed=packed)
+        else:
+            q, k, v = self.project_qkv(hidden_states)
+
+        if cache_v and self.qkv_layout == "packed":
+            # A cached UND view would keep the entire packed tensor alive.
+            v = v.clone(memory_format=torch.contiguous_format)
+        if qk_norm:
+            q, k = self.norm_q(q), self.norm_k(k)
+        q, k = self.rotary_embedding(q, k, cos, sin)
+        return q, k, v
 
 
 class Cosmos3CausalAttention(_Cosmos3AttentionProjections):
@@ -788,7 +822,7 @@ class Cosmos3CausalAttention(_Cosmos3AttentionProjections):
         rms_norm_eps: float,
         use_und_k_norm_for_gen: bool = False,
         quant_config: QuantizationConfig | None = None,
-        qkv_layout: QKVLayout = "split",
+        qkv_layout: QKVSpec = "split",
         prefix: str = "",
         operation: AttentionOperation | None = None,
     ) -> None:
@@ -832,17 +866,7 @@ class Cosmos3CausalAttention(_Cosmos3AttentionProjections):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         B, S, _ = hidden_states.shape
 
-        q, k, v = self.project_qkv(hidden_states)
-        if self.qkv_layout == "packed":
-            # Cached UND values outlive this call. Release the wider packed QKV storage.
-            v = v.clone(memory_format=torch.contiguous_format)
-
-        # Per-head QK norm
-        q = self.norm_q(q)
-        k = self.norm_k(k)
-
-        # Qwen3-style RoPE
-        q, k = self.rotary_embedding(q, k, freqs_cos, freqs_sin)
+        q, k, v = self._project_with_rope(hidden_states, freqs_cos, freqs_sin, qk_norm=True, cache_v=True)
         if self.k_norm_und_for_gen is not None:
             k = F.rms_norm(
                 k,
@@ -879,7 +903,7 @@ class Cosmos3CrossAttention(_Cosmos3AttentionProjections):
         rms_norm_eps: float,
         quant_config: QuantizationConfig | None = None,
         qk_norm: bool = True,
-        qkv_layout: QKVLayout = "split",
+        qkv_layout: QKVSpec = "split",
         prefix: str = "",
         operation: AttentionOperation | None = None,
     ) -> None:
@@ -1126,15 +1150,7 @@ class Cosmos3CrossAttention(_Cosmos3AttentionProjections):
         """
         B, S_gen, _ = hidden_states.shape
 
-        q, k, v = self.project_qkv(hidden_states)
-
-        # Per-head QK norm
-        if self.qk_norm:
-            q = self.norm_q(q)
-            k = self.norm_k(k)
-
-        # Qwen3-style RoPE
-        q, k = self.rotary_embedding(q, k, freqs_cos, freqs_sin)
+        q, k, v = self._project_with_rope(hidden_states, freqs_cos, freqs_sin, qk_norm=self.qk_norm)
 
         if multiview_layout is not None:
             if control_token_sizes is not None or control_weights is not None:
@@ -1179,7 +1195,7 @@ class Cosmos3UndDecoderLayer(nn.Module):
         allow_packed_ffn: bool = True,
         use_und_k_norm_for_gen: bool = False,
         quant_config: QuantizationConfig | None = None,
-        qkv_layout: QKVLayout = "split",
+        qkv_layout: QKVSpec = "split",
         prefix: str = "",
         operation: AttentionOperation | None = None,
     ) -> None:
@@ -1242,7 +1258,7 @@ class Cosmos3GenDecoderLayer(nn.Module):
         allow_packed_ffn: bool = True,
         cross_attention_cls: type[nn.Module] = Cosmos3CrossAttention,
         qk_norm: bool = True,
-        qkv_layout: QKVLayout = "split",
+        qkv_layout: QKVSpec = "split",
         prefix: str = "",
         operation: AttentionOperation | None = None,
     ) -> None:
@@ -1714,7 +1730,33 @@ class Cosmos3VFMTransformer(nn.Module):
             and not release_completed_blocks_to_meta
             and not offload_streams_blocks(od_config)
         ):
-            resolve_qkv = Cosmos3QKVLayoutResolver(policy, dtype, read_qkv_scales)
+            npu_device = eagle = None
+            if (
+                current_omni_platform.is_npu()
+                and dtype == torch.bfloat16
+                and self.qk_norm_for_diffusion
+                and (self.hidden_size, self.num_attention_heads, self.num_key_value_heads, self.head_dim)
+                == (4096, 32, 8, 128)
+                and get_tensor_model_parallel_world_size() == 1
+                and not _pp_parallel_active()
+                and not getattr(od_config, "lora_path", None)
+                and getattr(od_config, "host_weight_runtime_mode", "disabled") == "disabled"
+                and mixed_precision_config is None
+            ):
+                # Query the platform once, not in every attention forward. Sound
+                # generation only changes the token stream, not the QKV geometry.
+                try:
+                    from vllm_ascend.utils import get_ascend_device_type
+                except ImportError:
+                    pass
+                else:
+                    npu_device = get_ascend_device_type().name
+                if npu_device in ("A2", "A3", "A5"):
+                    from vllm_omni.diffusion.layers.fused_qk_norm_rope import resolve_full_width_eagle
+
+                    eagle = resolve_full_width_eagle()
+                    logger.info("Cosmos3 %s: full-width Eagle available=%s", npu_device, eagle is not None)
+            resolve_qkv = Cosmos3QKVLayoutResolver(policy, dtype, read_qkv_scales, npu_device=npu_device, eagle=eagle)
 
         is_pp_first_rank, is_pp_last_rank = _pp_stage_flags()
 
