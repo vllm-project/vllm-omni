@@ -182,9 +182,6 @@ class MembershipController:
         detach_error: BaseException | None = None
         try:
             if client is not None and replica_id is not None and self._replica_removed_callback is not None:
-                # Ordering matters: a session owner closes the sessions pinned to this
-                # replica before the generic per-request cleanup runs, so the client
-                # observes a typed session close rather than an anonymous abort.
                 removed = self._replica_removed_callback(stage_id, replica_id)
                 if inspect.isawaitable(removed):
                     await removed
