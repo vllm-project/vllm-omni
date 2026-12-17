@@ -124,7 +124,7 @@ def _pipeline_policy_findings(path: str, source: bytes) -> Iterator[tuple[int, s
     if not isinstance(doc, dict):
         return
 
-    if path in _CUDA_READY_MERGE:
+    if path in _CUDA_READY_MERGE or path == ".buildkite/npu/test-npu-ready.yml":
         yield from _e2e_model_findings(path, doc)
 
     registry = _load_source_file_dependencies()

@@ -95,7 +95,8 @@ preset or inferred pytest markers. Outside AMD's separate pipeline flow, new
 step-level `source_file_dependencies` entries must name registered keys.
 Keep the actual path prefixes in `.buildkite/common/ci_source_file_dependencies.yml`.
 
-For the CUDA Ready and Merge `E2E Test` groups, new pytest targets must use
+In CUDA Ready, CUDA Merge, and NPU Ready, new pytest targets in the
+`E2E Test` group must use
 model-specific paths for Qwen3-Omni, Qwen3-TTS Base or CustomVoice,
 Hunyuan-Image, MiniMax-H3-Image, MiniMax-H3, Qwen-Image-2.1, Wan 2.2,
 LingBot-World, or MiniCPM. This also applies to explicit paths passed to

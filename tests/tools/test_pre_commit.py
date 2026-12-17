@@ -522,6 +522,23 @@ def test_ready_merge_e2e_model_targets(filename, group, command, expected):
 
 
 @pytest.mark.parametrize(
+    ("group", "target", "rejected"),
+    [
+        ("E2E Test", "test_minimax_h3_image.py", False),
+        ("E2E Test", "test_chatterbox.py", True),
+        ("Simple Test", "test_chatterbox.py", False),
+    ],
+)
+def test_npu_ready_e2e_model_targets(group, target, rejected):
+    step = {"key": "npu", "commands": [f"pytest -sv tests/e2e/online_serving/{target} -m npu"]}
+    doc = {"steps": [{"group": f":card_index_dividers: {group}", "steps": [step]}]}
+    path = ".buildkite/npu/test-npu-ready.yml"
+    findings = list(check_buildkite._pipeline_policy_findings(path, check_buildkite.yaml.safe_dump(doc).encode()))
+
+    assert [key for _, key, _ in findings] == ([f"{path}:npu:tests/e2e/online_serving/{target}"] if rejected else [])
+
+
+@pytest.mark.parametrize(
     ("source", "conflict"),
     [
         ('@hardware_test(res={"cuda": ["L4", "H100"]})\ndef test_case(): pass', True),
