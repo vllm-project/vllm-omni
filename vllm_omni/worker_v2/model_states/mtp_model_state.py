@@ -734,10 +734,12 @@ class MTPState:
         if decoder is None:
             logger.info_once("Talker first-frame audio: no decoder on %s", type(self.owner.model).__name__)
             return
+        errors = self.owner._preprocess_error
         first = [
             (row, i)
             for row, (i, req_idx, _req_id, prefill) in enumerate(entries)
             if prefill
+            and (errors is None or _req_id not in errors[1])
             and _req_id not in self.first_audio_requests
             and not _has_ref_codes(self.owner.intermediate_buffer.buffers[req_idx])
         ]
