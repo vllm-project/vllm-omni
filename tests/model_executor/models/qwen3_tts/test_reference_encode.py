@@ -101,3 +101,80 @@ def test_reference_encoder_loads_flat_mimi_checkpoint_and_encodes():
         codes = encoder.encode(torch.zeros(1, 1, 160), num_quantizers=2, return_dict=True).audio_codes
     assert codes.shape == (1, 2, 20)
     assert torch.all((codes >= 0) & (codes < 8))
+
+
+@pytest.mark.parametrize(
+    "variant,stage,silence,cuda,load_format,needs_encoder",
+    [
+        ("custom_voice", 0, 0, True, "auto", False),
+        ("base", 0, 0, True, "auto", True),
+        ("voice_design", 0, 0, True, "auto", True),
+        (None, 0, 0, True, "auto", True),
+        ("custom_voice", 2, 0, True, "auto", True),
+        ("custom_voice", 0, 2, True, "auto", True),
+        ("custom_voice", 0, 0, False, "auto", True),
+        ("custom_voice", 0, 0, True, "dummy", True),
+    ],
+)
+def test_talker_reference_encoder_loading(mocker, variant, stage, silence, cuda, load_format, needs_encoder):
+    from contextlib import nullcontext
+
+    from vllm.config import CompilationConfig, DeviceConfig, LoadConfig, SchedulerConfig, VllmConfig
+
+    from vllm_omni.config.model import OmniModelConfig
+    from vllm_omni.model_executor.models.qwen3_tts import qwen3_tts_talker as module
+    from vllm_omni.platforms import current_omni_platform
+
+    hf_config = module.Qwen3TTSConfig(
+        tts_model_type=variant,
+        tts_pad_token_id=0,
+        talker_config={"hidden_size": 16, "text_hidden_size": 16, "text_vocab_size": 16, "codec_eos_token_id": 2150},
+    )
+    config = mocker.Mock(
+        spec=VllmConfig,
+        model_config=mocker.Mock(
+            spec=OmniModelConfig,
+            model="unused",
+            hf_config=hf_config,
+            stage_id=stage,
+            silence_ban_frames=silence,
+            revision=None,
+            dtype=torch.bfloat16,
+            stage_connector_config={},
+            subtalker_sampling_params=None,
+        ),
+        load_config=LoadConfig(load_format=load_format),
+        device_config=DeviceConfig(device="cpu"),
+        compilation_config=CompilationConfig(),
+        scheduler_config=mocker.Mock(spec=SchedulerConfig, max_num_seqs=1),
+    )
+    mocker.patch.object(current_omni_platform, "is_cuda", return_value=cuda)
+    mocker.patch.object(module, "talker_first_audio_enabled", return_value=False)
+    mocker.patch.object(module, "get_pp_group").return_value.is_last_rank = False
+    mocker.patch.object(module, "Qwen3Model")
+    mocker.patch.object(module, "ECAPATimeDelayNet")
+    mocker.patch("vllm.config.vllm.set_current_vllm_config", return_value=nullcontext())
+    predictor = mocker.patch.object(module, "Qwen3TTSTalkerCodePredictorForConditionalGenerationVLLM")
+    predictor._stage_connector_extra_config.return_value = {}
+    predictor.return_value.get_input_embeddings.return_value = []
+    tokenizer_config = mocker.patch.object(module.Qwen3TTSTokenizerV2Config, "from_pretrained")
+    extractor = mocker.patch.object(module.AutoFeatureExtractor, "from_pretrained")
+    encoder = torch.nn.Linear(2, 2, bias=False)
+    build = mocker.patch.object(module.Qwen3TTSTokenizerV2Encoder, "_from_config", return_value=encoder)
+    loader = mocker.patch.object(module, "DefaultModelLoader")
+    loader.return_value._get_weights_iterator.return_value = [("encoder.weight", torch.ones(2, 2))]
+
+    talker = module.Qwen3TTSTalkerForConditionalGeneration(vllm_config=config)
+    assert tokenizer_config.called == build.called == extractor.called == needs_encoder
+    if load_format == "dummy":
+        return
+    mocker.patch.object(talker, "_init_silence_mask")
+    loaded = talker.load_weights([])
+    assert loader.called == needs_encoder
+    assert ("encoder.weight" in loaded) == needs_encoder
+    if needs_encoder:
+        assert torch.all(encoder.weight == 1)
+    else:
+        assert talker.encoder is None
+        with pytest.raises(ValueError, match="Base checkpoint"):
+            talker._encode_ref_audio_batch([], 24000, device=torch.device("cpu"))
