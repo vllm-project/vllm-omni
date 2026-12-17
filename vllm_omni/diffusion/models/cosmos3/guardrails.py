@@ -181,9 +181,12 @@ def check_video_safety(video_tensor: torch.Tensor) -> torch.Tensor:
         frames = sample.clamp(-1, 1).mul_(0.5).add_(0.5).mul_(255).round_().to(torch.uint8)
 
         frames_np = _video_guardrail(frames.permute(1, 2, 3, 0).numpy())
+        if not frames_np.flags.writeable or any(s < 0 or s % frames_np.itemsize for s in frames_np.strides):
+            frames_np = frames_np.copy()
 
         # Convert back to [-1, 1] to match the VAE output range.
-        frames_np = np.ascontiguousarray(frames_np)
-        results.append(torch.from_numpy(frames_np).float().div_(127.5).sub_(1.0).permute(3, 0, 1, 2))
+        results.append(
+            torch.from_numpy(frames_np).to(torch.float32, copy=True).div_(127.5).sub_(1.0).permute(3, 0, 1, 2)
+        )
     result = torch.stack(results) if video_tensor.dim() == 5 else results[0]
     return result.to(video_tensor.device)
