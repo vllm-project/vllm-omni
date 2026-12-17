@@ -67,6 +67,7 @@ class AuraPcmAppendBuffer(PcmAppendBuffer):
         self._frame_queue: list[str] = []
         self._reservations: list[AuraPcmAppendReservation] = []
         self._had_speech = False
+        self._last_append_vision_only = False
 
     @property
     def pending_byte_count(self) -> int:
@@ -79,6 +80,7 @@ class AuraPcmAppendBuffer(PcmAppendBuffer):
         self._frame_queue.clear()
         self._reservations.clear()
         self._had_speech = False
+        self._last_append_vision_only = False
 
     def clear_force_listen(self) -> None:
         return
@@ -102,13 +104,17 @@ class AuraPcmAppendBuffer(PcmAppendBuffer):
         sample_rate_hz = payload.get("sample_rate_hz")
         audio = payload.get("audio")
         frames_in = payload.get("video_frames")
+        had_frames = False
         if isinstance(frames_in, list):
             latest = [frame for frame in frames_in if isinstance(frame, str) and frame]
             if latest:
                 self._frame_queue = latest[-2:]
+                had_frames = True
 
         if fmt != "pcm_f32le" or not isinstance(sample_rate_hz, int) or not isinstance(audio, str):
             self._had_speech = self._had_speech or bool(payload.get("is_speech", False))
+            if had_frames:
+                self._last_append_vision_only = True
             return None
 
         try:
@@ -122,6 +128,7 @@ class AuraPcmAppendBuffer(PcmAppendBuffer):
             raise ValueError("AURA duplex audio append sample_rate_hz changed within a session")
         self._sample_rate_hz = sample_rate_hz
         self._buffer.extend(raw)
+        self._last_append_vision_only = False
         self._had_speech = self._had_speech or bool(payload.get("is_speech", True))
         return None
 
@@ -132,6 +139,34 @@ class AuraPcmAppendBuffer(PcmAppendBuffer):
         chunk_period_ms: int,
     ) -> AuraPcmAppendReservation:
         del chunk_period_ms
+        vision_only = self._last_append_vision_only
+        self._last_append_vision_only = False
+        keep_speech = vision_only and (bool(self._buffer) or self._had_speech)
+        if vision_only and self._frame_queue:
+            sample_rate_hz = self._sample_rate_hz or _DEFAULT_SAMPLE_RATE_HZ
+            payload: dict[str, object] = {
+                "type": "audio",
+                "audio": "",
+                "format": "pcm_f32le",
+                "sample_rate_hz": sample_rate_hz,
+                "final": True,
+                "is_speech": False,
+                "aura_turn_commit": True,
+                "video_frames": list(self._frame_queue),
+            }
+            video_bytes = 0 if keep_speech else sum(len(frame) for frame in self._frame_queue)
+            if not keep_speech:
+                self._frame_queue.clear()
+            reservation = AuraPcmAppendReservation(
+                owner=self,
+                operation_id=operation_id,
+                payload=payload,
+                raw=b"",
+                reserved_bytes=video_bytes,
+            )
+            self._reservations.append(reservation)
+            return reservation
+
         if not self._buffer and not self._frame_queue:
             reservation = AuraPcmAppendReservation(
                 owner=self,

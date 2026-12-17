@@ -807,6 +807,17 @@ test('AURA PTT profile sets duplex, is_speech append, commit on release, and she
   assert.equal(update.session.extra_body.auto_response, true);
 });
 
+test('AURA VAD vision-follow commit is non-speech and speech committed still begins', () => {
+  const aura = profiles['aura-ptt']({ turnMode: 'vad' });
+  assert.deepEqual(plain(aura.commitMessages()), []);
+  assert.deepEqual(plain(aura.commitMessages({ visionFollow: true })), [
+    { type: 'input_audio_buffer.commit', create_response: true, is_speech: false },
+  ]);
+  assert.equal(aura.mapEvent({ type: 'input_audio_buffer.committed' }).kind, 'begin');
+  assert.equal(aura.mapEvent({ type: 'input_audio_buffer.speech_started' }).kind, 'interrupt');
+  assert.equal(aura.mapEvent({ type: 'input_audio_buffer.speech_started' }).userSpeech, true);
+});
+
 test('AURA does not open a second bubble for the same sentence after response.done', async () => {
   const app = shell('aura-ptt');
   await app.ui.startSession();

@@ -151,7 +151,9 @@
     },
     commitMessages: (opts) => {
       if (!vad || (opts && opts.visionFollow)) {
-        return [{ type: 'input_audio_buffer.commit', create_response: true }];
+        const message = { type: 'input_audio_buffer.commit', create_response: true };
+        if (opts && opts.visionFollow) message.is_speech = false;
+        return [message];
       }
       return [];
     },

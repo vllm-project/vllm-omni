@@ -884,7 +884,9 @@
         setModel(profile.waiting);
         break;
       case 'begin':
-        userVadActive = false;
+        // Speech-start owns userVadActive. A vision-follow commit also maps
+        // committed→begin; clearing the flag here reopened idle camera commits
+        // in the middle of an utterance and flushed VAD PCM as 1s turns.
         if (profile.halfDuplex) armTurnTimeout();
         if (echoTimer !== null) { clearTimeout(echoTimer); echoTimer = null; }
         beginAssistant(responseId);

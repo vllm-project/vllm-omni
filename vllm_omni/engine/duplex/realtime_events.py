@@ -1439,6 +1439,23 @@ def resolve_commit(state: RealtimeProjectionState, command: Commit) -> ResolvedC
                 )
             ],
         )
+    if command.is_speech is False:
+        # Vision-follow / explicit non-speech commit: do not end an in-progress
+        # VAD utterance. The model still gets this commit (video-only).
+        vision_item_id = command.realtime_item_id or f"item_{uuid4().hex}"
+        if vision_item_id == state.active_input_item_id:
+            vision_item_id = f"item_{uuid4().hex}"
+        state.pending_commit_item_ids.append(vision_item_id)
+        payload = {
+            "type": "input_audio_buffer.commit",
+            "final": command.final,
+            "realtime_item_id": vision_item_id,
+            "response_create": bool(command.create_response) if command.create_response is not None else False,
+            "is_speech": False,
+        }
+        if command.event_id is not None:
+            payload["realtime_event_id"] = command.event_id
+        return ResolvedCommit(payload=payload, events=[], reset_vad=False)
     item_id = command.realtime_item_id or state.active_input_item_id or f"item_{uuid4().hex}"
     state.pending_commit_item_ids.append(item_id)
     events = emit_input_speech_stopped(state, item_id=item_id, audio_end_ms=0)
