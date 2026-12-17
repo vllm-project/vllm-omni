@@ -65,6 +65,11 @@ vllm serve /path/to/model --omni \
   '{"mode":"layer","components":["dit","text_encoder"],"layer_options":{"dit":{"weight_transfer":"allgather"},"text_encoder":{"weight_transfer":"rank-local"}}}' \
   --usp 4
 
+# Require rank-local checkpoint mmap for the DiT with zero resident layers.
+vllm serve /path/to/model --omni \
+  --diffusion-offload-config \
+  '{"mode":"layer","components":["dit"],"layer_options":{"dit":{"backing":"checkpoint_mmap","resident_layers":0}}}'
+
 # Full-topology rank-local DLO for an existing model-specific lifecycle
 vllm serve /path/to/model --omni \
   --enable-distributed-layerwise-offload \
@@ -72,11 +77,16 @@ vllm serve /path/to/model --omni \
   --usp 4
 ```
 
-A compact layer config whose selected components are all `rank-local` and
-whose `resident_layers` is zero resolves to the ordinary layerwise backend. It
-uses the ordinary loader and does not request DLO's direct-checkpoint mmap.
-Keep the compatibility DLO flags for a model-specific full-topology rank-local
-lifecycle; do not add resident layers solely to force backend selection.
+An explicit `layer_options.dit.backing="checkpoint_mmap"` selects distributed
+layerwise offload even when `resident_layers` is zero. DiT transfer defaults to
+`rank-local`. If the loader cannot plan checkpoint mmap for every DiT, it
+reports the reason and stops before ordinary weight loading. The option applies
+to the DiT only.
+
+With backing unspecified, a compact layer config with all `rank-local`
+transfers and zero resident layers selects ordinary layerwise offload. The
+compatibility DLO flags remain available for model-specific full-topology
+rank-local lifecycles.
 
 ```python
 from vllm_omni import Omni
@@ -108,6 +118,7 @@ omni = Omni(
 | `diffusion_offload_config.components` | Non-empty list containing `dit`, `text_encoder`, or both | required |
 | `layer_options.NAME.weight_transfer` | `rank-local` or `allgather` | `rank-local` |
 | `layer_options.dit.resident_layers` | Leading main-DiT blocks kept on device; requires `rank-local` and model-declared resident paths | `0` |
+| `layer_options.dit.backing` | `checkpoint_mmap` requires direct checkpoint mmap for the DiT and rank-local DiT transfer | unset |
 | `diffusion_offload_config.pin_memory` | Pin streamed host memory for faster H2D copies | `true` |
 | `--data-parallel-size N` | DP ranks; DP is the DLO group when greater than one, otherwise SP is used | `1` |
 | `--host-weight-runtime-mode {disabled,preferred,required}` | HWR policy: no interaction, populate on a miss, or require an exact hit | `disabled` |

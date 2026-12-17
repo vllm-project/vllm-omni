@@ -192,10 +192,12 @@ the persistent private full-model copy per pure-DP process, but each process
 still packs and transfers every complete block. Sharing is node-local; each
 node has its own page cache.
 
-When direct mmap preflight fails, the regular model loader remains responsible
-for preparing each rank's weights, including TP-local tensors or HSDP-managed
-parameters. In that fallback, each pure-DP process keeps a private full runtime
-copy.
+When the loader selects backing automatically and direct mmap preflight fails,
+it prepares each rank's ordinary weights, including TP-local tensors or
+HSDP-managed parameters. In that fallback, each pure-DP process keeps a private
+full runtime copy. With an explicit `layer_options.dit.backing="checkpoint_mmap"`
+request, the loader requires a checkpoint mmap plan for every DiT and raises
+before ordinary weight loading if it cannot build one.
 
 This mode means:
 
@@ -535,9 +537,11 @@ AllGather DP multi-concurrency requires:
 The no-AllGather path does not impose these DLO-specific synchronized-wave
 requirements.
 
-Direct checkpoint mmap can back either transfer path. It is currently limited
-to proven TP1, non-HSDP, non-online-quantized layouts. Other layouts use the
-ordinary loader. Per-tensor online FP8, online INT8, and online MXFP8 linears
+Automatic backing selection can use direct checkpoint mmap with either transfer
+path. Explicit checkpoint mmap requires rank-local DiT transfer. Direct
+checkpoint mmap is currently limited to proven TP1, non-HSDP,
+non-online-quantized layouts. With automatic backing selection, other layouts
+use the ordinary loader. Per-tensor online FP8, online INT8, and online MXFP8 linears
 can use DLO AllGather after the ordinary loader finalizes their runtime
 weights and scales; DLO then shards and reconstructs those tensors with their
 recorded layouts (they all keep plain 1-byte dtypes over ordinary strided

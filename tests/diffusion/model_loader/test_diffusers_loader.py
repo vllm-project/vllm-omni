@@ -1042,7 +1042,23 @@ def test_load_model_custom_pipeline_sets_current_diffusion_config(monkeypatch):
     assert get_current_diffusion_config_or_none() is None
 
 
-def test_dlo_transfers_loader_plan_and_skips_ordinary_weight_loading(monkeypatch):
+@pytest.mark.parametrize(
+    "offload",
+    [
+        pytest.param({"enable_distributed_layerwise_offload": True, "dlo_use_allgather": False}, id="legacy"),
+        pytest.param(
+            {
+                "diffusion_offload_config": {
+                    "mode": "layer",
+                    "components": ["dit"],
+                    "layer_options": {"dit": {"backing": "checkpoint_mmap", "resident_layers": 0}},
+                }
+            },
+            id="explicit",
+        ),
+    ],
+)
+def test_dlo_transfers_loader_plan_and_skips_ordinary_weight_loading(monkeypatch, offload):
     import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
 
     od_config = _loader_config(
@@ -1052,9 +1068,8 @@ def test_dlo_transfers_loader_plan_and_skips_ordinary_weight_loading(monkeypatch
         ),
         quantization_config=None,
         diffusion_attention_schedule=None,
-        enable_distributed_layerwise_offload=True,
-        dlo_use_allgather=False,
         model="unused",
+        **offload,
     )
     loader = DiffusersPipelineLoader(LoadConfig(), od_config)
     model = nn.Module()
@@ -1512,7 +1527,19 @@ def test_taomate_inherited_hook_does_not_enable_startup_fusion(mocker, applicati
     prepare.assert_not_called()
 
 
-def test_dlo_mmap_plan_with_distilled_lora_falls_back_to_ordinary_loader(monkeypatch):
+@pytest.mark.parametrize("require_mmap", [False, True])
+def test_dlo_mmap_plan_with_distilled_lora(monkeypatch, require_mmap):
+    offload: dict[str, object] = (
+        {
+            "diffusion_offload_config": {
+                "mode": "layer",
+                "components": ["dit"],
+                "layer_options": {"dit": {"backing": "checkpoint_mmap"}},
+            }
+        }
+        if require_mmap
+        else {"enable_distributed_layerwise_offload": True, "dlo_use_allgather": False}
+    )
     od_config = _loader_config(
         dtype=torch.float32,
         parallel_config=SimpleNamespace(
@@ -1520,11 +1547,10 @@ def test_dlo_mmap_plan_with_distilled_lora_falls_back_to_ordinary_loader(monkeyp
         ),
         quantization_config=None,
         diffusion_attention_schedule=None,
-        enable_distributed_layerwise_offload=True,
-        dlo_use_allgather=False,
         lora_backend=LoRABackend.DISTILL,
         lora_path="/fake/lora.safetensors",
         model="unused",
+        **offload,
     )
     loader = DiffusersPipelineLoader(LoadConfig(), od_config)
     model = nn.Module()
@@ -1537,10 +1563,39 @@ def test_dlo_mmap_plan_with_distilled_lora_falls_back_to_ordinary_loader(monkeyp
     loader._process_weights_after_loading = lambda *_args: calls.append("process")  # type: ignore[method-assign]
     loader._apply_skip_softmax_calibration = lambda _model: None  # type: ignore[method-assign]
 
+    if require_mmap:
+        with pytest.raises(ValueError, match="dit.backing=.*checkpoint_mmap.*[Ll]oRA"):
+            loader.load_model(load_device="cpu")
+        assert calls == []
+        model.load_lora_weights.assert_not_called()
+        return
+
     assert loader.load_model(load_device="cpu") is model
     assert calls == ["load", "process"]
     assert model.load_lora_weights.call_count == 1
     assert loader.take_host_weight_plan() is None
+
+
+@pytest.mark.parametrize("reason", ["startup-merge LoRA", "independently managed submodules"])
+def test_explicit_checkpoint_mmap_rejects_incompatible_loading(monkeypatch, reason):
+    config = _compact_layer_offload_config(["dit"], {"dit": {"backing": "checkpoint_mmap"}})
+    if reason == "startup-merge LoRA":
+        config.lora_application = "startup-merge"
+
+    model = nn.Module()
+    model.transformer = nn.Linear(2, 2, bias=False)
+    if reason == "independently managed submodules":
+        model.transformer.adaln_proj = nn.Linear(2, 2, bias=False)
+        model._offload_plan = OffloadPlan(independently_managed_submodules=frozenset({"transformer.adaln_proj"}))
+
+    loader = DiffusersPipelineLoader(LoadConfig(), config)
+    monkeypatch.setattr(loader, "_init_from_load_format", lambda *_args, **_kwargs: model)
+    load_weights = MagicMock()
+    monkeypatch.setattr(loader, "load_weights", load_weights)
+
+    with pytest.raises(ValueError, match=reason):
+        loader.load_model(load_device="cpu")
+    load_weights.assert_not_called()
 
 
 def test_dlo_allgather_online_fp8_uses_ordinary_loader(monkeypatch):

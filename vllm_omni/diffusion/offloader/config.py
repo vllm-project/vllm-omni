@@ -72,6 +72,7 @@ class LayerOffloadOptions:
 
     weight_transfer: DLOTransfer | None = None
     resident_layers: int = 0
+    backing: BackingKind | None = None
 
 
 @dataclass(frozen=True)
@@ -103,6 +104,11 @@ class ResolvedOffload:
 
     def offloads(self, component: str) -> bool:
         return component in self.components
+
+    @property
+    def requires_dit_checkpoint_mmap(self) -> bool:
+        dit = self.public.layer_options.get(DIT_COMPONENT) if self.public is not None else None
+        return dit is not None and dit.backing is BackingKind.CHECKPOINT_MMAP
 
     def uses_allgather(self, component: str = DIT_COMPONENT) -> bool:
         try:
@@ -157,22 +163,29 @@ def _parse_layer_options(component: str, value: Any) -> LayerOffloadOptions:
             f"diffusion_offload_config.layer_options[{component!r}] must be a mapping, got {type(value).__name__}"
         )
     _validate_string_keys(value, f"diffusion_offload_config.layer_options[{component!r}]")
-    unknown = sorted(set(value) - {"weight_transfer", "resident_layers"})
+    unknown = sorted(set(value) - {"weight_transfer", "resident_layers", "backing"})
     if unknown:
         raise ValueError(
             f"Unknown diffusion offload setting(s) for {component}: {', '.join(unknown)}; "
-            "choose from: weight_transfer, resident_layers"
+            "choose from: weight_transfer, resident_layers, backing"
         )
     weight_transfer = (
         _parse_enum(value["weight_transfer"], DLOTransfer, "offload transfer") if "weight_transfer" in value else None
     )
     resident_layers = value.get("resident_layers", 0)
+    backing = _parse_enum(value["backing"], BackingKind, "offload backing") if "backing" in value else None
 
     if type(resident_layers) is not int or resident_layers < 0:
         raise ValueError(f"resident_layers for {component} must be a non-negative integer")
+    if backing is not None:
+        if component != DIT_COMPONENT or backing is not BackingKind.CHECKPOINT_MMAP:
+            raise ValueError("Explicit backing currently supports only 'checkpoint_mmap' for 'dit'")
+        if weight_transfer is DLOTransfer.ALLGATHER:
+            raise ValueError("dit.backing='checkpoint_mmap' requires dit.weight_transfer='rank-local'")
     parsed = LayerOffloadOptions(
         weight_transfer=weight_transfer,
         resident_layers=resident_layers,
+        backing=backing,
     )
     if component != DIT_COMPONENT and parsed.resident_layers:
         raise ValueError("resident_layers currently supports only the 'dit' component")
@@ -246,7 +259,7 @@ def _public_strategy(public: ParsedDiffusionOffloadConfig) -> OffloadStrategy:
         return OffloadStrategy.MODEL_LEVEL
 
     needs_distributed_backend = any(
-        settings.weight_transfer is DLOTransfer.ALLGATHER or settings.resident_layers
+        settings.weight_transfer is DLOTransfer.ALLGATHER or settings.resident_layers or settings.backing is not None
         for settings in public.layer_options.values()
     )
     return OffloadStrategy.DISTRIBUTED_LAYER_WISE if needs_distributed_backend else OffloadStrategy.LAYER_WISE

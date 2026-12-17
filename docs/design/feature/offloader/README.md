@@ -16,11 +16,13 @@ The offload strategies have separate user and design pages:
 `OffloadStrategy`. The public config separates component selection from
 policy:
 
-- `mode="module"` selects model-level offload;
-- `mode="layer"` with rank-local transfers selects ordinary layerwise
-  offload; and
-- AllGather transfer or resident layers selects the distributed layerwise
-  backend that implements those capabilities.
+- `mode="module"` selects model-level offload.
+- `mode="layer"` selects ordinary layerwise offload when all selected
+  components use rank-local transfer, there are no resident layers, and no
+  backing is specified.
+- AllGather transfer, positive resident layers, or an explicit
+  `layer_options.dit.backing="checkpoint_mmap"` selects distributed layerwise
+  offload. The explicit backing requires rank-local DiT transfer.
 
 The compatibility boolean flags retain their historical priority (distributed
 layerwise, layerwise, then model-level). A compact config rejects a conflicting

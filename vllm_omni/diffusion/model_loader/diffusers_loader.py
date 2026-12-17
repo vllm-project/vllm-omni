@@ -838,7 +838,15 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
         target_device = torch.device(load_device)
 
+        resolved_offload = resolve_offload(self.od_config)
+        require_dit_mmap = resolved_offload.requires_dit_checkpoint_mmap
+        startup_merge = getattr(self.od_config, "lora_application", "runtime") == "startup-merge"
         shared_group = self._get_shared_weight_group()
+        if require_dit_mmap:
+            if self.parallel_config.use_hsdp or shared_group is not None:
+                raise ValueError("dit.backing='checkpoint_mmap' is incompatible with HSDP and shared-backbone loading")
+            if startup_merge:
+                raise ValueError("dit.backing='checkpoint_mmap' is incompatible with startup-merge LoRA")
         if shared_group is not None:
             if weight_sharing_backend is None:
                 raise ValueError("shared-backbone loading requires a runner-owned weight-sharing backend")
@@ -866,8 +874,6 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 with fallback_ctx:
                     model = self._init_from_load_format(load_format, target_device, custom_pipeline_name, is_hsdp=False)
 
-                resolved_offload = resolve_offload(self.od_config)
-                startup_merge = getattr(self.od_config, "lora_application", "runtime") == "startup-merge"
                 distributed_offload = resolved_offload.strategy in (
                     OffloadStrategy.DISTRIBUTED_LAYER_WISE,
                     OffloadStrategy.SUBMODULE,
@@ -926,6 +932,14 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 # backend's per-component eligibility keeps it out of mmap
                 # realization, leaving meta parameters behind.
                 dit_mmap_modules = _dit_modules_for_mmap_plan(modules, plan)
+                independently_managed = bool(plan and plan.independently_managed_submodules)
+                if require_dit_mmap:
+                    if not dit_mmap_modules or len(dit_mmap_modules) != len(modules.dits):
+                        raise ValueError("dit.backing='checkpoint_mmap' requires mmap-compatible backing for every DiT")
+                    if independently_managed:
+                        raise ValueError(
+                            "dit.backing='checkpoint_mmap' is incompatible with independently managed submodules"
+                        )
                 weight_sources = self._get_weight_sources(model)
                 hwr_state = None
                 if not self._force_canonical_load:
@@ -959,7 +973,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     and dit_mmap_modules
                     and not hwr_active
                     and not self._force_canonical_load
-                    and not (plan and plan.independently_managed_submodules)
+                    and not independently_managed
                     and not startup_merge
                 ):
                     lora_backend = self.od_config.lora_backend
@@ -998,6 +1012,15 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     self.host_weight_plan = plan_result.plan
 
                 host_weight_plan = self.host_weight_plan
+
+                if require_dit_mmap and (
+                    host_weight_plan is None or host_weight_plan.backing_kind != "checkpoint_mmap"
+                ):
+                    reason = plan_result.fallback_reason if plan_result is not None else None
+                    raise ValueError(
+                        "dit.backing='checkpoint_mmap' could not be realized: "
+                        f"{reason or 'the loader could not plan checkpoint mmap for this model'}"
+                    )
 
                 if host_weight_plan is not None:
                     logger.info(
