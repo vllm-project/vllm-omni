@@ -1581,6 +1581,27 @@ def test_indextts_adapters_are_versioned():
     assert detect_tts_model_type("indextts2_5_talker", None) == "indextts2_5"
 
 
+@pytest.mark.parametrize("adapter_cls", [IndexTTS2Adapter, IndexTTS25Adapter])
+def test_indextts_adapters_require_at_least_two_decode_steps(adapter_cls):
+    server = SimpleNamespace(
+        uploaded_speakers={},
+        _validate_ref_audio_format=lambda ref_audio: None,
+    )
+    adapter = adapter_cls(SimpleNamespace(server=server))
+    request = SimpleNamespace(
+        input="hello",
+        voice="alloy",
+        ref_audio=object(),
+        max_new_tokens=1,
+        extra_params=None,
+        speed=1.0,
+    )
+    assert adapter.validate(request) == "max_new_tokens must be at least 2"
+
+    request.max_new_tokens = 2
+    assert adapter.validate(request) is None
+
+
 def test_indextts25_validates_explicit_language():
     adapter = IndexTTS25Adapter(type("Context", (), {"server": object()})())
 
