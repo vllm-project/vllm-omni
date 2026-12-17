@@ -734,7 +734,7 @@ async def test_video_output_warmup_gates_http_startup(monkeypatch, warmup):
 @pytest.mark.parametrize("group_count", [0, 1], ids=["no-surviving-group", "surviving-group"])
 async def test_duplex_startup_warmup_requires_an_owned_group(monkeypatch, group_count):
     class _FakeDuplexOmni(_FakeEngineClient):
-        pass
+        duplex_session_config: SimpleNamespace
 
     app = FastAPI()
     engine = _FakeDuplexOmni()
