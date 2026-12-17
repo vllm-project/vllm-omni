@@ -25,7 +25,7 @@ from vllm_omni.engine.duplex.plugin import (
 )
 from vllm_omni.engine.duplex.session.visual_history import VisualWork
 from vllm_omni.engine.duplex.text_folding import fit_text_excerpt
-from vllm_omni.engine.duplex.visual_memory import EncodedVisualImage, VisualFrame, VisualSummary
+from vllm_omni.engine.duplex.visual_memory import EncodedVisualImage
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import (
     HistoryLimits,
     TokenWindow,
@@ -46,18 +46,13 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
     Message,
     QwenHistoryState,
     RetainedAudio,
-    camera_timestamp,
     completed_history_end,
     has_audio,
     has_unanswered_user_input,
     is_camera_observation,
     turn_ranges,
 )
-from vllm_omni.model_executor.models.qwen3_omni.duplex.history_visual import (
-    decode_image,
-    source_video_time_range,
-    visual_summary_text,
-)
+from vllm_omni.model_executor.models.qwen3_omni.duplex.input import decode_image
 
 if TYPE_CHECKING:
     from transformers import ProcessorMixin
@@ -240,7 +235,7 @@ class QwenHistoryRuntime:
                 groups.append(PromptGroup((audio_message,), (encoded,)))
         if not groups:
             raise DuplexRuntimeConfigError("No usable current input for Qwen history policy")
-        return HistoryPrompt(tuple(groups), state.summary, visual_summary_text(state.visual, state.history))
+        return HistoryPrompt.from_state(state, groups)
 
     def _render(
         self, messages: list[dict], encoded: Sequence[str], images: Sequence[str | EncodedVisualImage] = ()
@@ -774,49 +769,15 @@ class QwenHistoryRuntime:
             images.append(encoded)
         return tuple(images)
 
-    def _render_visual(
-        self, work: VisualWork, entries: tuple[VisualFrame | VisualSummary, ...], source_text: tuple[str, ...] = ()
-    ) -> tuple[dict, int, float, VisualWork] | None:
+    def _render_visual(self, work: VisualWork, group: PromptGroup) -> tuple[dict, int, float, VisualWork] | None:
+        """Fit a detached batch without rebuilding labels or touching Session history."""
         assert work.source is not None
-        while entries:
-            messages, images = [], []
-            for entry in entries:
-                if isinstance(entry, VisualFrame):
-                    index = int(entry.source_id)
-                    timestamp = source_text[index] if source_text else ""
-                    content = [
-                        {
-                            "type": "text",
-                            "text": f"Visual source message {work.inputs[index].message_index + 1}:"
-                            + (f"\n{timestamp}" if timestamp else ""),
-                        },
-                        {"type": "image"},
-                    ]
-                    images.append(entry.encoded_image)
-                else:
-                    content = [
-                        {
-                            "type": "text",
-                            "text": "Visual source messages "
-                            f"{work.inputs[int(entry.first_source_id)].message_index + 1}–"
-                            f"{work.inputs[int(entry.last_source_id)].message_index + 1}:\n"
-                            + (
-                                source_video_time_range(
-                                    source_text[int(entry.first_source_id)], source_text[int(entry.last_source_id)]
-                                )
-                                if source_text
-                                else ""
-                            )
-                            + entry.text,
-                        }
-                    ]
-                messages.append({"role": "user", "content": content})
-            group = PromptGroup(tuple(messages), (), tuple(images))
+        while group.messages:
             prompt, count, temperature = self._render_compression(group, "", visual_notes=work.source.kind == "long")
             if count + self.limits.max_visual_summary_tokens <= self.max_model_len:
-                source = replace(work.source, covered_ids=work.source.covered_ids[: len(entries)])
+                source = replace(work.source, covered_ids=work.source.covered_ids[: len(group.messages)])
                 return prompt, count, temperature, replace(work, source=source)
-            entries = entries[:-1]
+            group = replace(group, messages=group.messages[:-1], images=group.images[:-1])
         return None
 
     async def _prepare_visual(self, state: QwenHistoryState, work: VisualWork) -> DuplexAuxiliaryRequest | None:
@@ -854,8 +815,8 @@ class QwenHistoryRuntime:
             if work.source.kind == "frames"
             else visual.resolved(visual.memory.mid_term[:count])
         )
-        source_text = tuple(camera_timestamp(state.history[item.message_index]) for item in work.inputs)
-        result = await self._joined_worker(self._render_visual, work, entries, source_text)
+        group = PromptGroup.from_visual(entries, work.inputs, state.history)
+        result = await self._joined_worker(self._render_visual, work, group)
         if result is None:
             return None
         prompt, count, temperature, work = result

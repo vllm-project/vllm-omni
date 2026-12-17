@@ -108,7 +108,7 @@ def live_audio_bindings(
 
 
 CAMERA_SECONDS = r"[0-9]+(?:\.[0-9]+)?"
-CAMERA_TIMESTAMP = re.compile(rf"<{CAMERA_SECONDS} seconds>")
+CAMERA_TIMESTAMP = re.compile(rf"<({CAMERA_SECONDS}) seconds>")
 
 
 def has_audio(message: Message) -> bool:
@@ -117,18 +117,6 @@ def has_audio(message: Message) -> bool:
     return isinstance(content, list) and any(
         isinstance(part, dict) and part.get("type") == "audio_url" for part in content
     )
-
-
-def camera_timestamp(message: Message) -> str:
-    """Only a standalone timestamp part belongs in a visual frame label."""
-    content = message.get("content")
-    if isinstance(content, list):
-        for part in content:
-            if isinstance(part, Mapping) and part.get("type") == "text":
-                text = str(part.get("text", "")).strip()
-                if CAMERA_TIMESTAMP.fullmatch(text):
-                    return text
-    return ""
 
 
 def is_camera_observation(message: Message) -> bool:

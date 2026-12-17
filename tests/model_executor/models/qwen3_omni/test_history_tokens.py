@@ -25,6 +25,7 @@ from tests.model_executor.models.qwen3_omni.test_history_policy import (
     sync_history,
 )
 from vllm_omni.config.stage_config import load_deploy_config
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_prompt import PromptGroup
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import AudioEntry
 from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDuplexPlugin
 
@@ -301,7 +302,8 @@ async def test_visual_batch_ignores_dialogue_input_target(mocker, frames, input_
     assert request is not None
     assert len(request.prompt["multi_modal_data"]["image"]) == frames
     assert len(request.model_source.source.covered_ids) == frames
-    assert owner._render_visual(request.model_source, tuple(state.visual.memory.pending))[1] > input_target
+    group = PromptGroup.from_visual(state.visual.memory.pending, request.model_source.inputs, state.history)
+    assert owner._render_visual(request.model_source, group)[1] > input_target
     assert owner.policy_for(state, state.history).source_key == key
     assert owner.apply(state, request, completion("visual fact"))
     assert state.visual.covered == frames and not state.omissions
@@ -338,9 +340,11 @@ async def test_visual_batch_still_fits_context_and_preserves_the_remaining_frame
     request = await owner.prepare(state)
     entries = tuple(state.visual.memory.pending)
     assert len(request.model_source.source.covered_ids) == 3
-    _, count, _, _ = owner._render_visual(request.model_source, entries[:2])
+    small = PromptGroup.from_visual(entries[:2], request.model_source.inputs, state.history)
+    _, count, _, _ = owner._render_visual(request.model_source, small)
     owner.max_model_len = count + owner.limits.max_visual_summary_tokens
-    prompt, actual, _, work = owner._render_visual(request.model_source, entries)
+    group = PromptGroup.from_visual(entries, request.model_source.inputs, state.history)
+    prompt, actual, _, work = owner._render_visual(request.model_source, group)
     assert actual + owner.limits.max_visual_summary_tokens <= owner.max_model_len
     assert len(prompt["multi_modal_data"]["image"]) == len(work.source.covered_ids) == 2
     assert owner.apply(state, replace(request, prompt=prompt, model_source=work), completion("Two events."))

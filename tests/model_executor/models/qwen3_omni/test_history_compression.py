@@ -170,10 +170,11 @@ async def test_visual_capacity_reserves_its_output_limit_and_dialogue_keeps_its_
     request = await owner.prepare(state)
     work = request.model_source
     entries = tuple(state.visual.memory.pending)
-    _, count, _, _ = owner._render_visual(work, entries)
+    group = PromptGroup.from_visual(entries, work.inputs, state.history)
+    _, count, _, _ = owner._render_visual(work, group)
     owner.max_model_len = count + 511
     assert count + owner.limits.max_dialogue_summary_tokens < owner.max_model_len
-    assert owner._render_visual(work, entries) is None
+    assert owner._render_visual(work, group) is None
 
     owner = runtime(max_dialogue_summary_tokens=64, max_visual_summary_tokens=512)
     state = owner.create_state()

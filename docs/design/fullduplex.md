@@ -354,7 +354,8 @@ The Qwen implementation separates the following responsibilities.
 | --- | --- |
 | `history_policy.py` | Select eligible turns, apply trigger and retention rules, and specify compression instructions and parsing. |
 | `history_state.py` | Track source revisions, camera times, audio bindings, incomplete work and summary publication for one Session. |
-| `history_prompt.py` | Format originals, memories and ordered media references for foreground and compression requests. |
+| `input.py` | Buffer committed speech and normalize image data URLs for original and compressed history. |
+| `history_prompt.py` | Format originals, ordered media and visual source ranges for both foreground requests and compression. |
 | `history_runtime.py` | Share a proposal between scheduling and preparation, measure model inputs, fit requests and validate completions. |
 
 Each Session holds `QwenDuplexSessionState.history_policy_state`. This state keeps
@@ -570,6 +571,13 @@ separates turns. Dialogue and visual summaries remain separate reference
 messages before the original items, so the template cannot concatenate a
 summary directly with the current question. This formatting only affects
 model input. Session records and the order of images and audio stay intact.
+
+All Qwen duplex policies decode original image data URLs locally, preserve the
+aspect ratio, limit the longest side to 448 pixels and convert to RGB. The
+visual compressor reads timestamps only for the selected frames or the two
+endpoints of each note. Foreground recall and note consolidation use the
+same source ranges. If either endpoint has no timestamp, the label keeps
+the source message positions and omits the time range.
 
 Built-in visual compression records a short chronological account of observed
 events, interactions and state changes. Both original-frame batches and

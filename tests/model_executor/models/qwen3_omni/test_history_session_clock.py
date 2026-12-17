@@ -239,3 +239,25 @@ async def test_visual_priority_does_not_depend_on_image_retention(options):
     prompt = owner.build_foreground(owner.foreground(state, {}), {}, 64)["prompt"]
     assert "message 0" in prompt and "message 3" in prompt
     assert "Original image from source" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_visual_note_ranges_match_in_foreground_and_merge():
+    owner = runtime(recent_messages=2, max_images_per_summary=2, visual_summaries_per_merge=2)
+    state = owner.create_state()
+    history = [camera(i) for i in range(4)]
+    for frame, seconds in zip(history, ("0", "1.2500", "2.00", "3"), strict=True):
+        frame["content"][0]["text"] = f"<{seconds} seconds>"
+    sync_history(state, [*history, *text_history(4)])
+    for note in ("Opened the box.", "Closed the box."):
+        request = await owner.prepare(state)
+        assert owner.apply(state, request, completion(note))
+    foreground = owner.build_foreground(owner.foreground(state, {}), {}, 64)
+    merge = await owner.prepare(state)
+    assert merge.model_source.source.kind == "long"
+    for prompt in (foreground["prompt"], merge.prompt["prompt"]):
+        assert "Source video time range: 0–1.2500 seconds." in prompt
+        assert "Source video time range: 2.00–3 seconds." in prompt
+    assert owner.apply(state, merge, completion("Opened and closed the box."))
+    recalled = owner.build_foreground(owner.foreground(state, {}), {}, 64)
+    assert "Source video time range: 0–3 seconds." in recalled["prompt"]

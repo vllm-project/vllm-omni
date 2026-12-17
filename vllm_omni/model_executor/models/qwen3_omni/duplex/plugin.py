@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
-import io
 import json
 import os
 from collections.abc import Mapping, Sequence
@@ -21,7 +20,6 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pybase64 as base64
 from vllm.logger import init_logger
-from vllm.multimodal.image import open_image
 from vllm.sampling_params import RequestOutputKind
 
 from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexContextViewPolicy, DuplexSessionConfig
@@ -55,6 +53,7 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
     live_audio_bindings,
     select_committed_audio_sources,
 )
+from vllm_omni.model_executor.models.qwen3_omni.duplex.input import decode_image
 from vllm_omni.model_executor.models.qwen3_omni.duplex.session import QwenDuplexSessionState
 from vllm_omni.model_executor.models.qwen3_omni.duplex.tools_utils import (
     ThinkerToolCursor,
@@ -1449,10 +1448,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
                     parts = []
                     for part in content:
                         if part.get("type") == "image_url":
-                            encoded = part["image_url"]["url"].split(",", 1)[1]
-                            with open_image(io.BytesIO(base64.b64decode(encoded, validate=True))) as image:
-                                image.thumbnail((448, 448))
-                                images.append(image.convert("RGB").copy())
+                            images.append(decode_image(part["image_url"]["url"]))
                             parts.append({"type": "image"})
                         elif part.get("type") == "text":
                             parts.append(part)

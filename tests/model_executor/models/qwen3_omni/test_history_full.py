@@ -4,11 +4,13 @@
 
 import json
 from dataclasses import replace
+from io import BytesIO
 from unittest.mock import Mock
 
 import numpy as np
 import pybase64
 import pytest
+from PIL import Image
 from vllm.config import ModelConfig, MultiModalConfig
 from vllm.sampling_params import SamplingParams
 
@@ -216,6 +218,36 @@ def test_full_history_uses_original_images_and_rejects_media_overflow_without_tr
         assert images[0].getpixel((0, 0)) == (255, 0, 0)
         assert images[-1].getpixel((0, 0)) == (128, 128, 128)
         assert prompt["prompt"].count('"type": "image"') == 9
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "format_name,mode,size,expected",
+    [
+        ("PNG", "RGBA", (896, 448), (448, 224)),
+        ("JPEG", "L", (320, 640), (224, 448)),
+        ("PNG", "RGB", (32, 48), (32, 48)),
+    ],
+)
+async def test_original_and_compressed_paths_normalize_the_same_pixels(format_name, mode, size, expected):
+    with BytesIO() as buffer:
+        Image.new(mode, size, "red").save(buffer, format_name)
+        data = pybase64.b64encode(buffer.getvalue()).decode()
+    frame = image_message()
+    frame["content"][0]["image_url"]["url"] = f"data:image/{format_name.lower()};base64,{data}"
+    history = [frame, {"role": "assistant", "content": "seen"}, *text_history(4)]
+    original = plan(plugin_for("full_history"), history)["multi_modal_data"]["image"][0]
+    owner = runtime(recent_messages=2)
+    state = owner.create_state()
+    bind_history(state, history)
+    state.reconcile(history)
+    foreground = owner.build_foreground(owner.foreground(state, {}), {}, 64)
+    summary = await owner.prepare(state)
+    assert original.mode == "RGB" and original.size == expected
+    for prompt in (foreground, summary.prompt):
+        image = prompt["multi_modal_data"]["image"][0]
+        assert image.mode == original.mode and image.size == expected
+        assert image.tobytes() == original.tobytes()
 
 
 @pytest.mark.parametrize("kind", ["text", "audio", "image"])

@@ -12,7 +12,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from vllm_omni.engine.duplex.visual_memory import EncodedVisualImage
+from vllm_omni.engine.duplex.session.visual_history import VisualInput
+from vllm_omni.engine.duplex.visual_memory import EncodedVisualImage, VisualFrame, VisualSummary
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import (
     CompressionAudioRef,
     CompressionImageRef,
@@ -20,6 +21,7 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import (
     CompressionPrompt,
 )
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
+    CAMERA_TIMESTAMP,
     AudioEntry,
     Message,
     QwenHistoryState,
@@ -27,9 +29,33 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
 )
 
 
+def _camera_seconds(message: Message) -> str:
+    """Keep the original precision of a standalone camera timestamp."""
+    content = message.get("content")
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, Mapping) and part.get("type") == "text":
+                text = str(part.get("text", "")).strip()
+                if match := CAMERA_TIMESTAMP.fullmatch(text):
+                    return match[1]
+    return ""
+
+
+def _visual_note(
+    summary: VisualSummary, inputs: Sequence[VisualInput], history: Sequence[Message], *, label: str
+) -> str:
+    """Use the same source positions and elapsed times for recall and consolidation."""
+    first = inputs[int(summary.first_source_id)].message_index
+    last = inputs[int(summary.last_source_id)].message_index
+    start = _camera_seconds(history[first])
+    end = _camera_seconds(history[last])
+    span = f"Source video time range: {start}–{end} seconds.\n" if start and end else ""
+    return f"{label} {first + 1}–{last + 1}:\n{span}{summary.text}"
+
+
 @dataclass(frozen=True)
 class PromptGroup:
-    """An indivisible foreground turn with encoded audio and image inputs."""
+    """A foreground turn or compression batch with ordered, encoded media."""
 
     messages: tuple[dict, ...]
     audio: tuple[str, ...]
@@ -101,6 +127,27 @@ class PromptGroup:
             messages.append({"role": message.get("role", "user"), "content": parts})
         return cls(tuple(messages), tuple(audio), tuple(images))
 
+    @classmethod
+    def from_visual(
+        cls, entries: Sequence[VisualFrame | VisualSummary], inputs: Sequence[VisualInput], history: Sequence[Message]
+    ) -> PromptGroup:
+        """Detach just this batch, one message per frame or prior summary."""
+        messages, images = [], []
+        for entry in entries:
+            if isinstance(entry, VisualFrame):
+                index = inputs[int(entry.source_id)].message_index
+                seconds = _camera_seconds(history[index])
+                label = f"Visual source message {index + 1}:"
+                if seconds:
+                    label += f"\n<{seconds} seconds>"
+                content = [{"type": "text", "text": label}, {"type": "image"}]
+                images.append(entry.encoded_image)
+            else:
+                note = _visual_note(entry, inputs, history, label="Visual source messages")
+                content = [{"type": "text", "text": note}]
+            messages.append({"role": "user", "content": content})
+        return cls(tuple(messages), (), tuple(images))
+
     def compression_sources(self, *, visual_notes: bool) -> tuple[CompressionMessage, ...]:
         """Replace payloads with references that a policy may safely format."""
         batch = []
@@ -164,6 +211,15 @@ class HistoryPrompt:
     groups: tuple[PromptGroup, ...]
     summary: str
     visual_summaries: tuple[str, ...] = ()
+
+    @classmethod
+    def from_state(cls, state: QwenHistoryState, groups: Sequence[PromptGroup]) -> HistoryPrompt:
+        """Resolve published notes before handing the prompt to the worker."""
+        notes = tuple(
+            _visual_note(item, state.visual.inputs, state.history, label="Visual observations from source messages")
+            for item in state.visual.summaries()
+        )
+        return cls(tuple(groups), state.summary, notes)
 
 
 def text_of(message: Message) -> str:
