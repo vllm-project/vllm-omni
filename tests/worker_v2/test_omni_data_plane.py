@@ -96,6 +96,34 @@ def plane():
         p._stop_output_worker()
 
 
+def test_deferred_frame_keeps_other_requests_and_terminal_flush(plane):
+    deferred = []
+
+    def defer(manager, key, payload):
+        deferred.append(key)
+        return True
+
+    plane._custom_process_func = SimpleNamespace(_defer_frame=defer)
+    first = _new_request()
+    first.resumable = False
+    plane.register_request(first)
+    plane.register_request(_new_request("stream", "other"))
+    plane.complete_outputs(
+        req_ids=["internal", "stream"],
+        inter_stage_outputs=[{"codes.audio": [1]}, {"codes.audio": [2]}],
+        sampled_token_ids=[[21], [22]],
+    )
+    assert deferred == ["external"]
+    [(snapshot, _)] = plane.record.batches[0]
+    assert snapshot.external_req_id == "other"
+    assert _complete(plane, [{"codes.audio": [3]}], token=2150) == 0
+    assert plane.request_terminal({"internal"}) == 1
+    [(snapshot, payload)] = plane.record.batches[1]
+    assert payload is None
+    assert snapshot.is_finished() and snapshot.external_req_id == "external"
+    assert deferred == ["external", "external"]
+
+
 def test_full_payload_waits_for_terminal_and_last_deferred_frame(plane):
     plane._async_chunk = False
     plane._full_payload_replace_keys_cached = frozenset({"codes.ref"})
@@ -592,20 +620,24 @@ def test_native_codec_chunks_deliver_each_frame_once(plane, model, total_frames,
     num_codebooks = 31 if model == "nemotron" else 8
     prompt_len = 3
     expected = torch.arange(total_frames).reshape(-1, 1).expand(-1, num_codebooks)
+    input_rows = expected
+    if model == "higgs" and total_frames:
+        positions = torch.arange(total_frames + num_codebooks + 1)[:, None] - torch.arange(num_codebooks) - 1
+        input_rows = positions.masked_fill(positions < 0, 1024).masked_fill(positions >= total_frames, 1025)
     try:
-        for count in range(1, total_frames + 1):
+        for count in range(1, len(input_rows) + 1):
             if model == "nemotron":
                 # Nemotron supplies cumulative timeline rows, including prompt
                 # context. The independent EOF has neither codes nor metadata.
                 codes = torch.cat([torch.full((prompt_len - 1, num_codebooks), -1), expected[:count]])
                 model_output = {"codes": {"audio": codes}, "meta": {"nvc_logical_prompt_len": prompt_len}}
             else:
-                model_output = {"codes": {"audio": expected[count - 1 : count]}}
+                model_output = {"codes": {"audio": input_rows[count - 1 : count]}}
             plane.reserve_outputs([request.req_id])
-            if terminal_in_flight and count == total_frames:
+            if terminal_in_flight and count == len(input_rows):
                 assert plane.request_terminal({request.req_id}) == 0
             _complete(plane, [model_output])
-            if count < total_frames:
+            if count < len(input_rows):
                 # A wake without a new frame must not replay a chunk boundary.
                 emitted = len(payloads)
                 plane.reserve_outputs([request.req_id])

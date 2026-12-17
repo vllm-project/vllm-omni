@@ -56,7 +56,9 @@ from vllm_omni.diffusion.diffusion_kv.kv_connector import (
 )
 from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVMetadata
 from vllm_omni.diffusion.distributed.parallel_state import (
+    BorrowedWorld,
     destroy_distributed_env,
+    destroy_model_parallel,
     get_cfg_group,
     get_dp_group,
     get_fs_group,
@@ -86,6 +88,11 @@ from vllm_omni.diffusion.sched.interface import (
     validate_new_request_data_identity,
 )
 from vllm_omni.diffusion.vllm_config import create_diffusion_vllm_config, resolve_diffusion_moe_lora_token_capacity
+from vllm_omni.diffusion.weight_management.startup import (
+    clear_process_weight_stack,
+    parse_weight_stack,
+    set_process_weight_stack,
+)
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.utils import BaseRunnerOutput, BatchRunnerOutput
 from vllm_omni.engine.stage_init_utils import set_death_signal
@@ -492,9 +499,21 @@ class DiffusionWorker:
         self.stage_id = getattr(od_config, "stage_id", 0)
         self.weight_transfer_engine: WeightTransferEngine | None = None
         self._weight_update_active = False
-        self.init_device()
+        stack = parse_weight_stack(vars(od_config).get("weight_backend"))
+        inherited_group = torch.distributed.is_initialized()
+        inherited_parallel = model_parallel_is_initialized()
+        first_owner = set_process_weight_stack(stack, owner=self)
+        self._owns_world = first_owner and not inherited_group
+        self._owns_parallel = first_owner and not inherited_parallel
+        self._borrowed_world = BorrowedWorld() if first_owner and inherited_group else None
+        device_initialized = False
         try:
-            from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
+            world_context: AbstractContextManager = self._borrowed_world or nullcontext()
+            with world_context:
+                from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
+
+                self.init_device()
+            device_initialized = True
 
             model_runner_cls = DiffusionEngine.resolve_model_runner_class(
                 engine_backend=getattr(self.od_config, "engine_backend", None),
@@ -516,11 +535,16 @@ class DiffusionWorker:
                 # model-touching init steps do.
                 with set_current_vllm_config(self.vllm_config):
                     self.init_lora_manager()
-        except Exception:
-            # init_device() owns process-global distributed state. If anything
-            # after it fails, unwind that state before another inline worker is
-            # allowed to initialize in this process.
-            self.shutdown()
+        except BaseException:
+            created_group = self._owns_world and torch.distributed.is_initialized()
+            created_parallel = self._owns_parallel and model_parallel_is_initialized()
+            if created_group or created_parallel or device_initialized or self._borrowed_world is not None:
+                try:
+                    self.shutdown()
+                except Exception:
+                    logger.exception("Worker %s: cleanup after initialization failure failed", self.rank)
+            else:
+                clear_process_weight_stack(owner=self)
             raise
         logger.info(f"Worker {self.rank}: Initialization complete.")
 
@@ -720,10 +744,10 @@ class DiffusionWorker:
         enabled = self.__dict__.get("_flashinfer_autotune_on")
         if enabled is None:
             enabled = self._flashinfer_autotune_on = _flashinfer_autotune_wanted(od_config)
-        if not enabled:
+        if not enabled or od_config is None:
             return nullcontext()
         cache_path = self.__dict__.get("_flashinfer_autotune_cache_file") or _flashinfer_autotune_cache_path(
-            od_config, self.rank
+            self.od_config, self.rank
         )
         cache_path = self._load_flashinfer_autotune_cache(cache_path)
         seen: set[tuple[str, ...]] = self.__dict__.setdefault("_flashinfer_tuned_signatures", set())
@@ -819,6 +843,8 @@ class DiffusionWorker:
 
     def load_model(self, load_format: str = "default", custom_pipeline_name: str | None = None, **kwargs) -> None:
         """Load the diffusion model using DiffusionModelRunner."""
+        if getattr(self.od_config, "weight_backend", "legacy") == "unified":
+            raise RuntimeError("Unified loader is not available in this build")
         from vllm_omni.distributed.weight_sharing.worker_session import (
             detach_diffusion_runner,
             install_runner_session,
@@ -886,6 +912,13 @@ class DiffusionWorker:
         return _run_and_gather_rank_values(
             "MixFusion capability discovery", lambda: inspect_mixfusion_capability(pipeline)
         )
+
+    def get_denoise_graph_warmup_status(self) -> bool:
+        """Report whether this rank retained a graph after a startup profile."""
+        if self.model_runner is None or self.model_runner.pipeline is None:
+            raise RuntimeError("Model runner must be initialized before graph warmup")
+        runner = getattr(self.model_runner.pipeline, "_denoise_graph_runner", None)
+        return bool(runner and runner.enabled and runner.num_graphs > 0)
 
     def run_helios_vae_warmup(self) -> None:
         """Run the optional, model-owned warmup once startup dummy work completes."""
@@ -1041,11 +1074,14 @@ class DiffusionWorker:
         pipeline = self.model_runner.pipeline
         if pipeline is None:
             return
+        supports_dynamic_lora = getattr(pipeline, "supports_dynamic_lora", True) is not False
         if self.lora_manager is not None:
-            if self.lora_manager.pipeline is pipeline:
+            if self.lora_manager.pipeline is pipeline and supports_dynamic_lora:
                 return
             self.lora_manager.close()
             self.lora_manager = None
+        if not supports_dynamic_lora:
+            return
 
         # A release whose weights cannot be expressed as switchable LoRA layers
         # is fused into the checkpoint while the pipeline loads. There is then
@@ -1054,6 +1090,9 @@ class DiffusionWorker:
         if getattr(pipeline, "lora_is_fused", False):
             logger.info("LoRA was fused into the checkpoint at load time; skipping the dynamic LoRA manager.")
             return
+
+        if self.od_config.lora_application == "startup-merge":
+            raise ValueError("startup-merge requires the native MiniMax-H3 loader")
 
         lora_path = self.od_config.lora_path
         if isinstance(lora_path, list) and len(lora_path) == 1:
@@ -1726,6 +1765,7 @@ class DiffusionWorker:
 
     def shutdown(self) -> None:
         """Shutdown the worker and release process-global resources."""
+        clear_process_weight_stack(owner=self)
         if getattr(self, "_shutdown_complete", False):
             return
         self._shutdown_complete = True
@@ -1776,20 +1816,30 @@ class DiffusionWorker:
             except Exception:
                 logger.exception("Failed to close diffusion KV transfer manager during shutdown")
 
+        owns_parallel = getattr(self, "_owns_parallel", True)
         try:
-            shutdown_kv_connector()
+            if owns_parallel:
+                shutdown_kv_connector()
         except Exception:
             logger.exception("Failed to shutdown diffusion KV connector")
 
         try:
             a2a_permute = sys.modules.get("vllm_omni.diffusion.distributed.a2a_permute")
-            if a2a_permute is not None:
+            if a2a_permute is not None and owns_parallel:
                 a2a_permute.clear_a2a_permute_workspaces()
         except Exception:
             logger.exception("Failed to release fused Ulysses symmetric-memory workspaces")
 
         try:
-            destroy_distributed_env()
+            if getattr(self, "_owns_world", True):
+                destroy_distributed_env()
+            else:
+                try:
+                    if owns_parallel and model_parallel_is_initialized():
+                        destroy_model_parallel()
+                finally:
+                    if self._borrowed_world is not None:
+                        self._borrowed_world.close()
         except Exception:
             logger.exception("Failed to destroy diffusion distributed environment")
 
