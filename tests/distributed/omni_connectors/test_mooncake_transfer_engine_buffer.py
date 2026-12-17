@@ -6,6 +6,7 @@ Unit tests for BufferAllocator and ManagedBuffer.
 These tests do NOT require Mooncake or RDMA environment.
 """
 
+import sys
 import threading
 
 import pytest
@@ -331,12 +332,17 @@ def test_put_non_raw_payload_copies_reusable_encode_buffer(monkeypatch):
     connector.host = "127.0.0.1"
     connector.zmq_port = 1
 
+    scratch = connector._encode_buffer
+    empty_scratch_size = sys.getsizeof(scratch)
     payload = {"text": "hello" * 100}
     ok, size, metadata = connector.put("0", "1", "key-1", payload)
     assert ok
     assert size > 0
     assert metadata is not None
     assert metadata["is_fast_path"] is False
+    assert connector._encode_buffer is scratch
+    encoded_scratch_size = sys.getsizeof(scratch)
+    assert encoded_scratch_size >= empty_scratch_size + size
 
     src_addrs, lengths, holder, _should_release, _is_fast_path, _created = connector._local_buffers[
         connector._make_key("key-1", "0", "1")
@@ -348,16 +354,22 @@ def test_put_non_raw_payload_copies_reusable_encode_buffer(monkeypatch):
     copied = bytes(holder.tensor.cpu().numpy())
     assert OmniSerde().deserialize(copied) == payload
 
-    ok, _size, _metadata = connector.put("0", "1", "key-2", {"text": "world" * 200})
-    assert ok
+    assert connector.put("0", "1", "key-2", {"text": "world" * 100})[0]
+    assert connector._encode_buffer is scratch
+    assert sys.getsizeof(scratch) == encoded_scratch_size
+    assert connector.put("0", "1", "key-3", {"text": "world" * 200})[0]
+    assert connector._encode_buffer is scratch
     copied_after = bytes(holder.tensor.cpu().numpy())
     assert OmniSerde().deserialize(copied_after) == payload
     connector.cleanup("key-1", "0", "1")
     connector.cleanup("key-2", "0", "1")
+    connector.cleanup("key-3", "0", "1")
+    del scratch
 
     oversized = {"data": bytes(2 * connector.allocator.total_size)}
     assert connector.put("0", "1", "oversized", oversized) == (False, 0, None)
     assert connector._encode_buffer == bytearray()
+    assert sys.getsizeof(connector._encode_buffer) == empty_scratch_size
     assert not connector._local_buffers
     assert connector.allocator.free_blocks == [(0, connector.allocator.total_size)]
 
@@ -368,12 +380,14 @@ def test_put_non_raw_payload_copies_reusable_encode_buffer(monkeypatch):
         assert 4032 < len(connector._serde.serialize(payload_between_limits)) <= 4095
         assert connector.put("0", "1", "unalignable", payload_between_limits) == (False, 0, None)
         assert not connector._encode_buffer
+        assert sys.getsizeof(connector._encode_buffer) == empty_scratch_size
         assert not connector._local_buffers
         assert unaligned_pool.free_blocks == [(0, 4095)]
 
     invalid = {**oversized, "unsupported": object()}
     assert connector.put("0", "1", "invalid", invalid) == (False, 0, None)
     assert connector._encode_buffer == bytearray()
+    assert sys.getsizeof(connector._encode_buffer) == empty_scratch_size
     assert not connector._local_buffers
     assert connector.allocator.free_blocks == [(0, connector.allocator.total_size)]
 
