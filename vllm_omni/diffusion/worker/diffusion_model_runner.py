@@ -464,9 +464,6 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
 
         # Built inline: ``load_class_methods`` executes this method with a
         # whitelisted namespace, so module-level helpers are not reachable here.
-        get_memory_context: Callable[[], AbstractContextManager[Any]] = (
-            partial(memory_pool_context_fn, "weights") if memory_pool_context_fn is not None else nullcontext
-        )
         # Load model within forward context
         weight_sharing_backend = None
         if shared_group is not None:
@@ -482,7 +479,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         model_loader = DiffusersPipelineLoader(load_config, od_config=self.od_config)
         time_before_load = time.perf_counter()
 
-        with get_memory_context():
+        with memory_pool_context_fn("weights") if memory_pool_context_fn is not None else nullcontext():
             with DeviceMemoryProfiler() as m:
                 self.pipeline = model_loader.load_model(
                     load_device=load_device,
