@@ -940,7 +940,6 @@ class FishRealtimeSessionState(DefaultDuplexModelSessionState):
         self._active_stage_port: DuplexStagePort | None = None
         self._active_session: Any | None = None
         self._pending_post_turn_actions: list[FishRealtimeDuplexAction] = []
-        self._system_prompt_sent: bool = False
         self._user_turn_open: bool = False
         self._pending_encoder_reset = False
         self._audio_start_open = False
@@ -2092,7 +2091,7 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
         final: bool,
         sampling_params: object,
     ) -> DuplexAppendPlan:
-        del session_config, turn_seq
+        del session_config, turn_seq, seq
         state = self._fish_data_plane._session_states.get(fence.session_id)
         addl: dict[str, Any] = {
             "session_id": fence.session_id,
@@ -2117,15 +2116,17 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
         raw_tools = runtime_config.get("realtime_tools")
         tools_list = raw_tools if isinstance(raw_tools, list) else []
         rendered_sys = _render_fish_system_prompt(instructions, tools_list)
-        sent_system_prompt_now = False
-        if state is not None and not state._system_prompt_sent:
-            if rendered_sys:
-                prompt_text += rendered_sys
-            state._system_prompt_sent = True
-            sent_system_prompt_now = True
-        elif state is None and seq == 0 and rendered_sys:
+        # The runtime flag flips only after a stage accepts the append that
+        # carried the system block (``runtime_patch_for_submitted_prompt``),
+        # so a refused, cancelled or failed first append leaves the block
+        # renderable on retry and tool updates admissible until the model
+        # context really exists. It also replaces the planning-time
+        # ``state._system_prompt_sent`` latch, which a failed first append
+        # set permanently and which a speculative first append never set,
+        # re-rendering the block once the worker state bound.
+        sent_system_prompt_now = not bool(runtime_config.get("fish_system_prompt_sent"))
+        if sent_system_prompt_now and rendered_sys:
             prompt_text += rendered_sys
-            sent_system_prompt_now = True
 
         def _ensure_user_turn_open() -> None:
             nonlocal prompt_text
