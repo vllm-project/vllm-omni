@@ -28,7 +28,7 @@ from vllm_omni.platforms.npu.sdma_ipc import (
 
 def _make_pack_pattern(base_mod: torch.Tensor, *, layer_idx: int, rank: int) -> torch.Tensor:
     offset = (layer_idx * 131 + (rank + 1) * 997) % 251
-    return ((base_mod + offset) % 251).to(torch.bfloat16) * 0.01
+    return ((base_mod.to(torch.int32) + offset) % 251).to(torch.bfloat16) * 0.01
 
 
 def _run_ring_pass(
