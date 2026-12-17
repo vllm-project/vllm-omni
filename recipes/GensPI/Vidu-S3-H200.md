@@ -107,10 +107,11 @@ window. A new connection then completed a 37-frame session.
 | `model_config.stage_residency` | `auto` | Keeps both stages resident on GPUs with at least 64 GiB. `cpu_offload` moves the backbone and refiner between CPU and GPU and requires room for the active stage and AR KV together. |
 | `model_config.expert_int8_weights` | `true` | On NVIDIA CUDA, expand Pro MoE expert weights to INT8 with resident stages (about 12 GiB extra per GPU). Set to `false` to keep the **experts** in packed W4. The video projections `x_qkv` and `x_proj` still use INT8. |
 | `model_config.avatar_cuda_graph` | `false` | Enables reusable static KV buffers and `GraphedForward` capture for `avatar-mini` backbone conditioning and denoising steps (requires resident stages). |
-| `model_config.pro_cuda_graph` | `false` | Enables reusable static KV buffers and `GraphedForward` capture for `avatar-pro` and `editing-pro` MoE backbone steps (requires resident stages and rejects step-dependent attention schedules). |
 | `model_config.refiner_cuda_graph` | `false` | Captures and replays the refiner transformer blocks with `GraphedForward` (requires resident stages; works with realtime serving and resident offline reuse). |
 | `model_config.fp8_linear` | `off` | Convert eligible `Int8Linear` weights to per-channel W8A8 FP8 on NVIDIA SM89+ GPUs. This can reduce latency at the cost of quantization drift relative to INT8. |
 | `model_config.sm90_int8_kernel` | `false` | Opt-in SM90 TMA+WGMMA groupwise INT8 GEMM extension compiled or loaded from the user vLLM cache at model load time (falls back to Triton when unavailable). |
+| `ulysses_degree` | `1` | Sequence-parallel degree for Mini (`1`, `2`, `4`, or `8`, dividing Mini's 32 attention heads across all GPUs). Pro uses `tensor_parallel_size: 4` across four devices. |
+| `vae_patch_parallel_size` | `1` | Mini only; Pro always shards the VAE over its four TP ranks and rejects any other value. On multi-GPU Mini, set it equal to `ulysses_degree` (`2`, `4`, or `8`) to shard VAE encode and decode spatially across all ranks. |
 
 Choose `model_config.fp8_linear` according to the checkpoint precision.
 The pipeline rejects incompatible combinations at startup.

@@ -3,7 +3,7 @@
 """Vidu S3 pipeline for vLLM-Omni.
 
 Supports Avatar (audio-driven talking-head) and Editing (reference-guided
-video editing) for both the Mini (Dense INT8, 1 GPU or CP4) and Pro
+video editing) for both the Mini (Dense INT8, 1/2/4/8 GPUs via Ulysses) and Pro
 (MoE W4A8, TP4) variants.
 
 Supports offline requests and AR-Diffusion realtime streaming. Avatar runs
@@ -265,12 +265,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             Capture and replay the refiner transformer blocks with
             GraphedForward; incompatible with stage_residency="cpu_offload"
             (default: False).
-        pro_cuda_graph (bool):
-            Capture and replay the Pro MoE backbone transformer blocks with
-            GraphedForward over preallocated static KV buffers; only valid for
-            the ``pro`` variant and incompatible with
-            ``stage_residency="cpu_offload"`` or step-dependent attention
-            schedules (default: False).
         enable_vae_fast_path (bool):
             Apply vLLM-Omni's ``vae_fast_path`` and ``vae_encode_fast_path``
             hooks when loading the video VAE codec. Defaults to True for
@@ -285,6 +279,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     dummy_run_num_frames: ClassVar[int] = 0
     support_image_input: ClassVar[bool] = True
     support_audio_input: ClassVar[bool] = True
+    # load_vae wires vae_patch_parallel_size into ViduS3VideoCodec itself, so the
+    # registry must not warn that the knob is ignored.
+    handles_vae_patch_parallel: ClassVar[bool] = True
 
     # Empty: all weights loaded lazily; loader skips the strict check.
     weights_sources: ClassVar[list] = []
@@ -363,14 +360,11 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.avatar_cuda_graph = cfg.get("avatar_cuda_graph", False)
         if type(self.avatar_cuda_graph) is not bool:
             raise ValueError("model_config.avatar_cuda_graph must be a boolean")
-        if self.avatar_cuda_graph and (self.variant != "mini" or self.task != "avatar"):
-            raise ValueError("model_config.avatar_cuda_graph is only supported for avatar-mini")
-        self.pro_cuda_graph = cfg.get("pro_cuda_graph", False)
-        if type(self.pro_cuda_graph) is not bool:
-            raise ValueError("model_config.pro_cuda_graph must be a boolean")
-        if self.pro_cuda_graph and self.variant != "pro":
-            raise ValueError("model_config.pro_cuda_graph is only supported for the pro variant")
-        self._validate_cuda_graph_config(od_config, attn_cfg)
+        if self.avatar_cuda_graph:
+            if self.variant != "mini" or self.task != "avatar":
+                raise ValueError("model_config.avatar_cuda_graph is only supported for avatar-mini")
+            if self.stage_residency == "cpu_offload":
+                raise ValueError("model_config.avatar_cuda_graph cannot be combined with stage_residency='cpu_offload'")
         self.expert_int8_weights = cfg.get("expert_int8_weights", True)
         if type(self.expert_int8_weights) is not bool:
             raise ValueError("model_config.expert_int8_weights must be a boolean")
@@ -533,50 +527,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         self.loaded = True
 
-    def _active_cuda_graph_flag(self) -> str | None:
-        for name in ("avatar_cuda_graph", "pro_cuda_graph"):
-            if getattr(self, name, False):
-                return name
-        return None
-
-    def _reject_cpu_offload_cuda_graph(self) -> None:
-        flag = self._active_cuda_graph_flag()
-        if flag is not None and getattr(self, "stage_residency", "auto") == "cpu_offload":
-            raise ValueError(f"model_config.{flag} cannot be combined with stage_residency='cpu_offload'")
-
-    def _validate_cuda_graph_config(self, od_config: OmniDiffusionConfig | None, attn_cfg) -> None:
-        flag = self._active_cuda_graph_flag()
-        if flag is None:
-            return
-        self._reject_cpu_offload_cuda_graph()
-        from vllm_omni.diffusion.graph import _step_dependent_attention
-
-        if (od_config is not None and _step_dependent_attention(od_config) is not None) or getattr(
-            attn_cfg, "strategy", None
-        ) is not None:
-            raise ValueError(f"model_config.{flag} cannot be combined with step-dependent attention schedules")
-
-    def release_captured_graphs(self) -> None:
-        """Drop captured CUDA graphs and scratch KV buffers on loaded stages."""
-        seen: set[int] = set()
-        for component in (
-            self.backbone,
-            self.refiner,
-            self.resident_models.get("backbone"),
-            self.resident_models.get("refiner"),
-        ):
-            if component is None or id(component) in seen:
-                continue
-            seen.add(id(component))
-            release = getattr(component, "release_captured_graphs", None)
-            if callable(release):
-                release()
-                continue
-            for attr in ("refiner_graph", "avatar_graph", "avatar_cond_graph", "pro_graph"):
-                graph = getattr(component, attr, None)
-                if graph is not None and hasattr(graph, "clear"):
-                    graph.clear()
-
     def agree_on_residency(self, group) -> bool:
         """Whether every rank's device has room for the resident stage models.
 
@@ -590,7 +540,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if not is_gpu_device(self.device):
             return False
         try:
-            extra_working_bytes = (AVATAR_GRAPH_POOL_BYTES if self._active_cuda_graph_flag() is not None else 0) + (
+            extra_working_bytes = (AVATAR_GRAPH_POOL_BYTES if self.avatar_cuda_graph else 0) + (
                 REFINER_GRAPH_POOL_BYTES if self.refiner_cuda_graph else 0
             )
             if extra_working_bytes:
@@ -613,10 +563,16 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
     def load_vae(self) -> ViduS3VideoCodec:
         """Construct the video VAE codec and apply configured Wan VAE fast paths when enabled."""
+        group = None
+        if self.variant == "pro" or self.od_config.parallel_config.vae_patch_parallel_size > 1:
+            # Only a sharded VAE needs the world group; single-rank Mini never initializes it.
+            world_group = get_world_group()
+            if world_group.world_size > 1:
+                group = world_group.device_group
         codec = ViduS3VideoCodec(
             self.wan_vae_path(),
             self.model_root / "lightvae" / "decoder.safetensors",
-            group=get_world_group().device_group if self.variant == "pro" else None,
+            group=group,
             device=self.device,
         )
         enable_vae_fast_path = getattr(self, "enable_vae_fast_path", None)
@@ -627,7 +583,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         return codec
 
     def load_backbone(self) -> nn.Module:
-        self._reject_cpu_offload_cuda_graph()
         if self.variant == "pro":
             from .moe_backbone import ViduS3MoEBackbone
 
@@ -646,13 +601,13 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             ):
                 backbone.use_int8_expert_weights()
                 current_omni_platform.empty_cache()
-            if getattr(self, "pro_cuda_graph", False):
-                backbone.enable_cuda_graph()
             return backbone
         from .dense_backbone import ViduS3DenseBackbone
 
         sp_group = get_sp_group()
         cp_group = sp_group.device_group if sp_group.world_size > 1 else None
+        if getattr(self, "avatar_cuda_graph", False) and getattr(self, "stage_residency", "auto") == "cpu_offload":
+            raise ValueError("model_config.avatar_cuda_graph cannot be combined with stage_residency='cpu_offload'")
         with set_current_diffusion_config(self.od_config):
             backbone = ViduS3DenseBackbone(
                 path=self.checkpoint.backbone,
@@ -710,7 +665,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             if self.stage_residency == "auto":
                 _, total_bytes = current_omni_platform.get_device_memory(self.device)
                 self.stage_residency = "resident" if total_bytes >= 64 * 1024**3 else "cpu_offload"
-            self._reject_cpu_offload_cuda_graph()
+            if self.avatar_cuda_graph and self.stage_residency == "cpu_offload":
+                raise ValueError("model_config.avatar_cuda_graph cannot be combined with stage_residency='cpu_offload'")
             if self.refiner_cuda_graph and self.stage_residency == "cpu_offload":
                 raise ValueError(
                     "model_config.refiner_cuda_graph cannot be combined with stage_residency='cpu_offload'"
@@ -745,11 +701,14 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         config, _ = resolve_checkpoint(self.checkpoint.backbone, None)
         heads = config["num_attention_heads"]
         head_size = config["hidden_size"] // heads
-        heads //= (
+        divisor = (
             self.od_config.parallel_config.ulysses_degree
             if self.variant == "mini"
             else self.od_config.parallel_config.tensor_parallel_size
         )
+        if heads % divisor:
+            raise ValueError(f"Attention heads ({heads}) must be divisible by parallel degree ({divisor})")
+        heads //= divisor
         layers = config["num_layers"]
         sink, limit = CACHE_FRAME_LIMITS[self.task]
         avatar = self.task == "avatar"
@@ -770,22 +729,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         elif avatar and self.variant == "mini" and self.device.type == "musa":
             static_kv_tokens = (limit + frames) * self.ar_grid_tokens + BODY_AUDIO + MAX_TEXT_TOKENS
             graph_kv_bytes = 4 * layers * heads * head_size * static_kv_tokens
-        elif self.variant == "pro":
-            # Eager and graphed Pro runs both hold per-layer scratch K/V of
-            # this capacity until the next request; only graphs add a pool.
-            if avatar:
-                static_kv_tokens = (
-                    (limit + frames) * self.ar_grid_tokens
-                    + HEAD_AUDIO
-                    + (segments + 1) * BODY_AUDIO
-                    + 3 * self.ar_grid_tokens
-                    + MAX_TEXT_TOKENS
-                )
-            else:
-                static_kv_tokens = (limit + 2) * self.ar_grid_tokens + 2 * self.ar_grid_tokens + MAX_TEXT_TOKENS
-            graph_kv_bytes = 4 * layers * heads * head_size * static_kv_tokens + (
-                AVATAR_GRAPH_POOL_BYTES if getattr(self, "pro_cuda_graph", False) else 0
-            )
         refiner_graph_bytes = REFINER_GRAPH_POOL_BYTES if getattr(self, "refiner_cuda_graph", False) else 0
         return ARDiffusionKVCacheSpec(
             num_layers=layers,
@@ -1407,6 +1350,11 @@ def validate_parallelism(od_config: OmniDiffusionConfig, variant: str) -> None:
                 f"tensor_parallel_size=4 on 4 devices, got tensor_parallel_size="
                 f"{parallel.tensor_parallel_size} over {parallel.world_size} devices"
             )
+        if parallel.vae_patch_parallel_size != 1:
+            raise ValueError(
+                "Vidu S3 Pro always shards its VAE over its four TP ranks; leave vae_patch_parallel_size "
+                f"at 1, got {parallel.vae_patch_parallel_size}"
+            )
         return
     if parallel.world_size != parallel.sequence_parallel_size:
         raise ValueError(
@@ -1417,8 +1365,13 @@ def validate_parallelism(od_config: OmniDiffusionConfig, variant: str) -> None:
         )
     if parallel.ring_degree != 1 or parallel.allgather_degree != 1:
         raise ValueError("Vidu S3 Mini supports ulysses_degree only: leave ring_degree and allgather_degree at 1")
-    if parallel.ulysses_degree not in (1, 2, 4):
-        raise ValueError(f"Vidu S3 Mini supports ulysses_degree 1, 2 or 4, got {parallel.ulysses_degree}")
+    if parallel.ulysses_degree not in (1, 2, 4, 8):
+        raise ValueError(f"Vidu S3 Mini supports ulysses_degree 1, 2, 4 or 8, got {parallel.ulysses_degree}")
+    if parallel.vae_patch_parallel_size not in (1, parallel.world_size):
+        raise ValueError(
+            "Vidu S3 Mini supports vae_patch_parallel_size 1 or matching ulysses_degree "
+            f"({parallel.world_size}), got {parallel.vae_patch_parallel_size}"
+        )
 
 
 def build_payload(

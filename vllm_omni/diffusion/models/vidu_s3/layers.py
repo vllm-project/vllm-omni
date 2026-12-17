@@ -13,7 +13,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from .kernels.gemm import expand_w4a8_weight, gelu_w4a8_linear, int8_weight_linear, w4a8_linear
+from .kernels.gemm import expand_w4a8_weight, int8_weight_linear, w4a8_linear
 from .utils import ascend_fast_mode, is_gpu_tensor
 
 if TYPE_CHECKING:
@@ -351,9 +351,9 @@ class W4A8Linear(nn.Module):
         """Apply GELU then W4A8 linear, fusing activation+quantization on GPU."""
         if x.shape[-1] != self.in_features:
             raise ValueError(f"Expected {self.in_features} input channels, got {x.shape[-1]}")
-        if self.weight.dtype in (torch.int8, torch.int32) or x.device.type == "npu":
+        if self.weight.dtype != torch.uint8 or not x.is_cuda:
             return self.forward(F.gelu(x))
-        out = gelu_w4a8_linear(x, self.weight, self.group_scale, self.channel_scale, self.inv_smooth)
+        out = w4a8_linear(x, self.weight, self.group_scale, self.channel_scale, self.inv_smooth, apply_gelu=True)
         return out if self.bias is None else out + self.bias
 
 
