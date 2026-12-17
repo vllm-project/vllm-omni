@@ -101,36 +101,35 @@ stages:
 
 ### FastH3 on Ascend
 
-Use `--diffusion-attention-config` to select MindIE SD attention for FastH3.
-For VSA with the trained gate, 80% target sparsity and mixed precision, use
+Set `block_sparse` to run MindIE SD with the trained VSA gate (default) or BSA without the gate.
 
 ```bash
+# VSA
 --diffusion-attention-config '{"default":{"backend":"FASTVIDEO_VSA","block_sparse":{"sparsity":0.8,"precision":"mix"}}}'
-```
 
-For the same FastH3 layout without the gate, select BSA with `sparse_type`.
-
-```bash
+# BSA
 --diffusion-attention-config '{"default":{"backend":"FASTVIDEO_VSA","block_sparse":{"sparse_type":"bsa","sparsity":0.8,"precision":"mix"}}}'
 ```
 
-- `sparse_type` defaults to `vsa`. Omit `sparsity` to use the checkpoint's
-  target sparsity. In VSA, a value in `[0, 1)` overrides only the
-  target. BSA requires an explicit value and applies it across video regions. `dense` takes no sparsity value.
-- `precision` controls fine attention (`mix` by default, also `bf16` or `fp16`).
-  Keep weight quantization settings separate. `bsa_backend` accepts `cann`
-  (default) or `eagle`. MindIE SD uses EagleQBSA for `mix` regardless of this setting.
-- As with `RAINFUSION_ATTN`, `start_step` and `end_step` count the initial
-  and final dense steps. Both default to zero. For example, on an eight-step
-  run, `start_step=1` and `end_step=2` enable sparse steps 1–5 (zero-based).
-  Layers listed in `skip_layers` stay dense throughout the run.
+`precision` defaults to `mix` and also accepts `bf16` or `fp16`.
+`bsa_backend` accepts `cann` (default) or `eagle`. Mixed precision uses EagleQBSA.
+As with RainFusion, `start_step` and `end_step` count the initial and final dense
+steps. Layers in `skip_layers` stay dense. Set `sparse_type` to `dense` for all steps.
 
-An explicit `block_sparse` replaces all four legacy environment settings
-(`VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT`, `VLLM_OMNI_FASTH3_ASCEND_SPARSITY`,
-`VLLM_OMNI_FASTH3_ASCEND_PRECISION` and `VLLM_OMNI_FASTH3_ASCEND_BSA_BACKEND`).
-Omitting the block preserves those settings and defaults to SDPA when unset.
+An explicit `block_sparse` overrides all four environment variables below.
+Without it, existing startup settings still apply.
 
-Explicit modes use the MindIE SD
+| Mode | Startup environment |
+| --- | --- |
+| Default NPU attention (SDPA) | Leave both variables unset. |
+| MindIE SD dense | `VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT=dense` |
+| VSA with trained gate | `VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT=vsa VLLM_OMNI_FASTH3_ASCEND_SPARSITY=0.9` |
+| BSA | `VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT=bsa VLLM_OMNI_FASTH3_ASCEND_SPARSITY=0.8` |
+
+Sparsity is in `[0, 1)`. BSA requires an explicit value. VSA uses the
+checkpoint's target sparsity if omitted. Dense takes no sparsity value. The
+fine attention precision and backend are set with `VLLM_OMNI_FASTH3_ASCEND_PRECISION`
+and `VLLM_OMNI_FASTH3_ASCEND_BSA_BACKEND`. Explicit modes use the MindIE SD
 `vsa_attention` API from revision `884ea0403ca3ca23d7341f4ec07ac9aa7c67ca69`
 ([MindIE SD PR #1065](https://gitcode.com/Ascend/MindIE-SD/pull/1065)).
 The operator accepts matching BSND Q/K/V and a projected gate in VSA mode,

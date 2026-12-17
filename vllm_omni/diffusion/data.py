@@ -2703,8 +2703,11 @@ class SpargeAttnSpec:
 
 # Backends that select key blocks instead of attending densely, and so accept
 # a ``block_sparse`` spec. Each maps the same knobs onto its own kernel.
-BLOCK_SPARSE_BACKENDS = frozenset({"RAINFUSION_ATTN", "FASTVIDEO_VSA"})
-_FASTH3_SPARSE_TYPES = ("vsa", "bsa", "dense")
+_BLOCK_SPARSE_TYPES = {
+    "RAINFUSION_ATTN": ("rf_v2", "rf_v3"),
+    "FASTVIDEO_VSA": ("vsa", "bsa", "dense"),
+}
+BLOCK_SPARSE_BACKENDS = frozenset(_BLOCK_SPARSE_TYPES)
 
 
 class RainFusionPrecision(str, Enum):
@@ -2774,18 +2777,18 @@ class BlockSparseSpec:
 
     def __post_init__(self) -> None:
         self.sparsity = _in_range(self.sparsity, "block_sparse.sparsity", 0.0, 1.0)
-        if self.sparse_type in _FASTH3_SPARSE_TYPES:
+        if self.sparse_type in _BLOCK_SPARSE_TYPES["FASTVIDEO_VSA"]:
+            valid = {"bf16", "fp16", "mix"}
             if self.parallel is not None:
                 raise ValueError("FastH3 does not support block_sparse.parallel")
-            if self.precision not in ("bf16", "fp16", "mix"):
-                raise ValueError("FastH3 block_sparse.precision must be bf16, fp16 or mix")
             if self.sparse_type == "dense" and self.sparsity is not None:
                 raise ValueError("dense does not take block_sparse.sparsity")
             if self.sparse_type == "bsa" and self.sparsity is None:
                 raise ValueError("bsa requires block_sparse.sparsity")
             if self.sparsity == 1.0:
                 raise ValueError("FastH3 block_sparse.sparsity must be in [0, 1)")
-        elif self.sparse_type in ("rf_v2", "rf_v3"):
+        elif self.sparse_type in _BLOCK_SPARSE_TYPES["RAINFUSION_ATTN"]:
+            valid = {member.value for member in RainFusionPrecision}
             self.sparsity = self.sparsity or 0.0
             if self.parallel is not None:
                 MindIEParallelConfig(**self.parallel)
@@ -2796,7 +2799,6 @@ class BlockSparseSpec:
         if self.end_step < 0:
             raise ValueError(f"block_sparse.end_step must be >= 0; got {self.end_step!r}.")
         precision = self.precision.value if isinstance(self.precision, RainFusionPrecision) else self.precision
-        valid = {member.value for member in RainFusionPrecision}
         if precision not in valid:
             raise ValueError(f"block_sparse.precision must be one of {sorted(valid)}; got {self.precision!r}.")
         self.precision = precision
@@ -2830,7 +2832,6 @@ class AttentionSpec:
         self.sparge = self._coerce(self.sparge, SpargeAttnSpec, "sparge")
         backend = self.backend.upper()
         if backend == "FASTVIDEO_VSA" and isinstance(self.block_sparse, Mapping):
-            # Only an explicit block opts FastH3 into MindIE SD. None preserves checkpoint sparsity.
             self.block_sparse = {"sparse_type": "vsa", "sparsity": None, "precision": "mix", **self.block_sparse}
         self.block_sparse = self._coerce(self.block_sparse, BlockSparseSpec, "block_sparse")
         self.sla = self._coerce(self.sla, SLASpec, "sla")
@@ -2888,24 +2889,23 @@ class AttentionSpec:
                 f"sparge is only supported by the SPARGE_ATTN backend, but backend={self.backend!r}. "
                 "Remove sparge or set backend to SPARGE_ATTN."
             )
-        if self.block_sparse is not None and backend not in BLOCK_SPARSE_BACKENDS:
+        if backend == "RAINFUSION_ATTN":
+            self.block_sparse = self.block_sparse or BlockSparseSpec()
+        if self.block_sparse is None:
+            return
+        if backend not in BLOCK_SPARSE_BACKENDS:
             raise ValueError(
                 f"block_sparse is only supported by the {sorted(BLOCK_SPARSE_BACKENDS)} backends, but "
                 f"backend={self.backend!r}. Remove block_sparse or set a supported backend."
             )
-        if backend == "RAINFUSION_ATTN":
-            self.block_sparse = self.block_sparse or BlockSparseSpec()
-            if self.block_sparse.sparse_type in _FASTH3_SPARSE_TYPES:
-                raise ValueError("RAINFUSION_ATTN block_sparse.sparse_type must be rf_v2 or rf_v3")
-        elif backend == "FASTVIDEO_VSA" and self.block_sparse is not None:
-            if self.block_sparse.sparse_type not in _FASTH3_SPARSE_TYPES:
-                raise ValueError("FASTVIDEO_VSA block_sparse.sparse_type must be vsa, bsa or dense")
-            if (
-                self.fastvideo_vsa_topk is not None
-                or self.fastvideo_vsa_provider != "auto"
-                or self.fastvideo_vsa_precision != "bf16"
-            ):
-                raise ValueError("FastH3 block_sparse cannot be combined with fastvideo_vsa_topk/provider/precision")
+        if self.block_sparse.sparse_type not in _BLOCK_SPARSE_TYPES[backend]:
+            raise ValueError(f"Unsupported block_sparse.sparse_type={self.block_sparse.sparse_type!r} for {backend}")
+        if backend == "FASTVIDEO_VSA" and (
+            self.fastvideo_vsa_topk is not None
+            or self.fastvideo_vsa_provider != "auto"
+            or self.fastvideo_vsa_precision != "bf16"
+        ):
+            raise ValueError("FastH3 block_sparse cannot be combined with fastvideo_vsa_topk/provider/precision")
 
     @staticmethod
     def _coerce(value: Any, cls: type, field_name: str) -> Any:
@@ -2975,7 +2975,6 @@ class AttentionSpec:
             if bs.skip_layer_indices:
                 kw["skip_layers"] = sorted(bs.skip_layer_indices)
             if self.backend.upper() == "FASTVIDEO_VSA":
-                # MindIE precision is independent of the CUDA provider's precision.
                 return {"block_sparse": kw}
 
         return kw or None

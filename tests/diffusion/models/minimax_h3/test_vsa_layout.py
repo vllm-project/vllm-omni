@@ -5,6 +5,7 @@ import math
 import sys
 import types
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -72,10 +73,10 @@ def _fake_block_sparse_kernel(monkeypatch, calls):
     monkeypatch.setitem(sys.modules, "fastvideo_kernel.block_sparse_attn", module)
 
 
-def _h3_impl(**backend_kwargs):
+def _h3_impl(*, prefix="", **backend_kwargs):
     kwargs = {"topk": 1, "min_seq_len": 1, "disable_when_sp_active": False}
     kwargs.update(backend_kwargs)
-    return MiniMaxH3VSAImpl(num_heads=2, head_size=8, softmax_scale=8**-0.5, backend_kwargs=kwargs)
+    return MiniMaxH3VSAImpl(num_heads=2, head_size=8, softmax_scale=8**-0.5, prefix=prefix, backend_kwargs=kwargs)
 
 
 def test_h3_forward_tiles_untiles_and_restores_the_original_row_order(monkeypatch):
@@ -649,22 +650,16 @@ def test_ascend_block_sparse_overrides_environment(monkeypatch, mode, sparsity):
     monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
     monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "dense")
     monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_PRECISION", "bf16")
-    calls = {}
-
-    def attention(q, k, v, **kwargs):
-        calls.update(kwargs)
-        return q
-
+    x = torch.ones(1, 67, 2, 8, dtype=torch.bfloat16)
+    attention = Mock(return_value=x)
     monkeypatch.setitem(sys.modules, "mindiesd", types.SimpleNamespace(vsa_attention=attention))
-    options = {"sparse_type": mode, "precision": "mix", "bsa_backend": "eagle"}
-    if sparsity is not None:
-        options["sparsity"] = sparsity
+    options = {"sparse_type": mode, "sparsity": sparsity, "precision": "mix", "bsa_backend": "eagle"}
     spec = parse_attention_config({"default": {"backend": "FASTVIDEO_VSA", "block_sparse": options}}).default
     impl = _h3_impl(**spec.backend_kwargs())
-    x = torch.ones(1, 67, 2, 8, dtype=torch.bfloat16)
     metadata = _h3_metadata((3,), (4, 4, 4), gate=x)
     metadata.extra.update(vsa_h3_sparsity=0.9, vsa_h3_ref_keep_rate=0.1)
     assert impl.forward_npu(x, x, x, metadata) is x
+    calls = attention.call_args.kwargs
     assert calls["mode"] == mode
     expected = 0.9 if mode == "vsa" and sparsity is None else sparsity
     assert calls["sparsity"] == expected
@@ -680,16 +675,8 @@ def test_ascend_block_sparse_schedule(monkeypatch):
     monkeypatch.setattr(fastvideo_h3.current_omni_platform, "is_npu", lambda: True)
     options = {"sparse_type": "vsa", "start_step": 1, "end_step": 2, "skip_layers": [3]}
 
-    def layer(index):
-        return MiniMaxH3VSAImpl(
-            num_heads=2,
-            head_size=8,
-            softmax_scale=8**-0.5,
-            prefix=f"blocks.{index}.attn",
-            backend_kwargs={"block_sparse": options},
-        )
-
-    active, skipped = layer(2), layer(3)
+    active = _h3_impl(prefix="blocks.2.attn", block_sparse=options)
+    skipped = _h3_impl(prefix="blocks.3.attn", block_sparse=options)
     monkeypatch.setattr(fastvideo_h3, "is_forward_context_available", lambda: False)
     assert active.ascend_mode() == "dense"
     ctx = types.SimpleNamespace(denoise_step_idx=0, total_denoise_steps=5)

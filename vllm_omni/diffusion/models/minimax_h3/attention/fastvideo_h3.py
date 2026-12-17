@@ -34,7 +34,6 @@ from vllm_omni.diffusion.attention.ops.video_tiles import (
     get_tile_partition_indices,
 )
 from vllm_omni.diffusion.attention.schedule import block_sparse_step_enabled
-from vllm_omni.diffusion.data import BlockSparseSpec
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.platforms import current_omni_platform
 
@@ -164,30 +163,27 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
     """Apply release-specific H3 routing after parallel attention dispatch."""
 
     _supports_tile64_provider = True
-    block_sparse: BlockSparseSpec | None = None
-    _skip_sparse_layer = False
+    block_sparse: dict | None = None
 
     def _configure_block_sparse(self, options: dict, prefix: str) -> None:
         if not current_omni_platform.is_npu():
             raise ValueError("FASTVIDEO_VSA block_sparse requires FastH3 on Ascend")
-        self.block_sparse = BlockSparseSpec(**options)
-        if self.block_sparse.skip_layer_indices:
-            self._skip_sparse_layer = extract_layer_index(prefix) in self.block_sparse.skip_layer_indices
+        self.block_sparse = options
+        skip_layers = options.get("skip_layers")
+        self._skip_sparse_layer = bool(skip_layers) and extract_layer_index(prefix) in skip_layers
 
     def ascend_mode(self) -> str | None:
-        """Use the same mode for gate projection and MindIE dispatch."""
         bs = self.block_sparse
         if bs is None:
             return resolve_fasth3_ascend_attention()[0]
         if self._skip_sparse_layer:
             return "dense"
-        if bs.start_step or bs.end_step:
+        start, end = bs["start_step"], bs["end_step"]
+        if start or end:
             ctx = get_forward_context() if is_forward_context_available() else None
-            if ctx is None or not block_sparse_step_enabled(
-                bs.start_step, bs.end_step, ctx.denoise_step_idx, ctx.total_denoise_steps
-            ):
+            if not block_sparse_step_enabled(start, end, ctx):
                 return "dense"
-        return bs.sparse_type
+        return bs["sparse_type"]
 
     def _forward_h3(
         self,
@@ -229,9 +225,9 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
                 precision = os.environ.get("VLLM_OMNI_FASTH3_ASCEND_PRECISION", "mix")
                 bsa_backend = os.environ.get("VLLM_OMNI_FASTH3_ASCEND_BSA_BACKEND", "cann")
             else:
-                override_sparsity = self.block_sparse.sparsity
-                precision = self.block_sparse.precision
-                bsa_backend = self.block_sparse.bsa_backend or "cann"
+                override_sparsity = self.block_sparse["sparsity"]
+                precision = self.block_sparse["precision"]
+                bsa_backend = self.block_sparse.get("bsa_backend", "cann")
             vsa_attention = require_mindie_vsa_attention()
 
             if provider == "dense":

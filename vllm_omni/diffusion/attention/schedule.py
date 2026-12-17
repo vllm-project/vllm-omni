@@ -13,16 +13,17 @@ from vllm_omni.errors import OmniClientError
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.data import AttentionScheduleConfig
+    from vllm_omni.diffusion.forward_context import ForwardContext
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 _RANGE_FIELDS = frozenset({"start", "end", "profile"})
 
 
-def block_sparse_step_enabled(start_step: int, end_step: int, step_idx: int | None, total_steps: int | None) -> bool:
-    """Keep the first start_step and last end_step steps dense, including unknown boundaries."""
-    if step_idx is None:
+def block_sparse_step_enabled(start_step: int, end_step: int, ctx: "ForwardContext | None") -> bool:
+    if ctx is None or ctx.denoise_step_idx is None:
         return not start_step and not end_step
-    return step_idx >= start_step and (not end_step or (total_steps is not None and step_idx < total_steps - end_step))
+    step, total = ctx.denoise_step_idx, ctx.total_denoise_steps
+    return step >= start_step and (not end_step or (total is not None and step < total - end_step))
 
 
 class InvalidAttentionScheduleError(OmniClientError):

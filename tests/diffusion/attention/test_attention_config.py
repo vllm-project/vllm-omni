@@ -275,8 +275,9 @@ class TestAttentionSpec:
 
     def test_fasth3_block_sparse_is_opt_in(self):
         assert AttentionSpec(backend="FASTVIDEO_VSA").backend_kwargs() is None
-        spec = AttentionSpec(backend="FASTVIDEO_VSA", block_sparse={"precision": "mix"})
-        assert spec.block_sparse.sparsity is None  # preserve the checkpoint's target sparsity
+        spec = AttentionSpec(backend="FASTVIDEO_VSA", block_sparse={})
+        assert spec.block_sparse.sparsity is None
+        assert spec.block_sparse.precision == "mix"
         assert spec.block_sparse.sparse_type == "vsa"
         assert AttentionSpec(**asdict(spec)).backend_kwargs() == spec.backend_kwargs()
 

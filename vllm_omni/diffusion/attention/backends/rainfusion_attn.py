@@ -449,11 +449,8 @@ class RainFusionAttentionImpl(AttentionImpl):
             return None
         if self.layer_idx is not None and self.layer_idx in rf.skip_layers:
             return None
-        step_idx = total_steps = None
-        if is_forward_context_available():
-            step_idx = get_forward_context().denoise_step_idx
-            total_steps = get_forward_context().total_denoise_steps
-        if not block_sparse_step_enabled(rf.start_step, rf.end_step, step_idx, total_steps):
+        ctx = get_forward_context() if is_forward_context_available() else None
+        if not block_sparse_step_enabled(rf.start_step, rf.end_step, ctx):
             return None
         return self._resolve_layout_plan(attn_metadata)
 
