@@ -2691,6 +2691,29 @@ async def generate_images(
         )
 
 
+def _parse_form_json_object(value: str | None) -> dict[str, Any] | None:
+    """Parse a JSON-object multipart form field (e.g. `extra_params`).
+
+    Mirrors /v1/images/generations, where `extra_params` is a JSON object
+    merged into the pipeline's extra_args.
+    """
+    if value is None or value == "":
+        return None
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST.value,
+            detail="Invalid JSON in form field.",
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST.value,
+            detail=f"Invalid JSON in form field: expected dict, got {type(parsed).__name__}.",
+        )
+    return parsed
+
+
 @router.post(
     "/v1/images/edits",
     response_model=None,
@@ -2732,6 +2755,9 @@ async def edit_images(
     generator_device: str | None = Form(None),
     # vllm-omni extension for per-request LoRA.
     lora: str | None = Form(None),  # Json string
+    # vllm-omni extension for model-specific parameters, forwarded to the
+    # pipeline like /v1/images/generations `extra_params` (JSON object).
+    extra_params: str | None = Form(None),  # Json string
     # vllm-omni extension for layered models (e.g., Qwen-Image-Layered)
     layers: int | None = Form(None),
     resolution: int | None = Form(None),  # See SUPPORTED_LAYERED_RESOLUTIONS
@@ -2904,6 +2930,10 @@ async def edit_images(
         _update_if_not_none(gen_params, "layers", layers)
         _update_if_not_none(gen_params, "resolution", resolution)
 
+        # /v1/images/generations merges `extra_params` into extra_args; mirror
+        # that here so model-specific params (e.g. cfg_scale for LoRA recipes)
+        # are not silently dropped on the edit path.
+        parsed_extra_params = _parse_form_json_object(extra_params)
         extra_args = dict(getattr(gen_params, "extra_args", {}) or {})
         edit_extra_args = _build_hunyuan_edit_extra_args(
             bot_task=bot_task,
@@ -2911,6 +2941,8 @@ async def edit_images(
             system_prompt=system_prompt,
         )
         extra_args.update(edit_extra_args)
+        if parsed_extra_params:
+            extra_args.update(parsed_extra_params)
         if extra_args:
             gen_params.extra_args = extra_args
 
@@ -2970,6 +3002,8 @@ async def edit_images(
                 extra_body["system_prompt"] = system_prompt
             if return_stage_metrics is not None:
                 extra_body["return_stage_metrics"] = return_stage_metrics
+            if parsed_extra_params:
+                extra_body["extra_params"] = parsed_extra_params
 
             prompt_text = omni_prompt.get("prompt", "")
             generation_result = await chat_handler.generate_diffusion_images(
