@@ -75,7 +75,10 @@ def test_function_channel_projects_completed_call_without_ending_speech() -> Non
     bad_events = []
     for function_token in (20, 98, 21):
         bad_events.extend(projector.project_output(_stage0_output(function_token=function_token)))
-    assert any(event.get("error_code") == "nemotron_function_call_parse_error" for event in bad_events)
+    assert any(
+        event.get("error_code") == "nemotron_function_call_parse_error" and event.get("function_call_rejected") is True
+        for event in bad_events
+    )
 
 
 def test_new_epoch_request_does_not_inherit_partial_function_or_frame_state() -> None:

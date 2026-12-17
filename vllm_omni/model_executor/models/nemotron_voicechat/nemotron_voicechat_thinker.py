@@ -649,6 +649,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                 continue
             pad_id = int(session["nvc_text_pad_id"])
             active = self._use_function_head and bool(session.get("function_call_active", False))
+            span_was_active = active
             forced = self._use_function_head and isinstance(session.get("forced_function_token"), int)
             if function_tokens is not None and not forced:
                 function_token = function_tokens[row_idx]
@@ -664,6 +665,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
             ends_function_call = (
                 function_tokens is not None
                 and not forced
+                and span_was_active
                 and function_tokens[row_idx] == int(session["nvc_function_eotc_id"])
             )
             decisions.append(
