@@ -2130,6 +2130,11 @@ async def realtime_websocket(websocket: WebSocket):
         await websocket.close(code=1008)
         return
 
+    from vllm_omni.entrypoints.openai.hy_simulmt_realtime import handle_hy_simulmt_realtime
+
+    if await handle_hy_simulmt_realtime(websocket, getattr(websocket.app.state, "openai_serving_transcription", None)):
+        return
+
     chat = getattr(websocket.app.state, "openai_serving_chat", None)
     if chat is not None and getattr(chat, "_ming3_speech_service", None) is not None:
         from vllm_omni.entrypoints.openai.ming3_realtime import Ming3RealtimeConnection
