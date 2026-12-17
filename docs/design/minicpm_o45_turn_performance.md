@@ -598,17 +598,57 @@ additional device memory and synchronous capture latency on admitted requests;
 warm representative prompts and tail lengths before measuring steady-state
 performance. A few warmup requests do not guarantee coverage of variable tails.
 
-## NPU Talker decode graph experiment
+## NPU MRv2 Talker decode graphs
+
+Stage 1 in `minicpmo_4_5.yaml` uses `FULL_DECODE_ONLY`. The bundled NPU
+profiles default to `additional_config.fused_batch_decode: false`. Omitting
+the key also keeps the per-frame loop for multi-request K16 decode.
+The single-request path is independent of this setting.
+
+The following deployment override enables batched replay on the NPU Talker stage.
+
+```yaml
+base_config: minicpmo_4_5.yaml
+platforms:
+  npu:
+    stages:
+      - stage_id: 1
+        additional_config:
+          fused_batch_decode: true
+```
+
+Graph capture and qualification can increase first-use latency and device
+memory usage. Faster Talker steps may have little effect on end-to-end audio
+throughput when Code2Wav spends substantial time preparing reference audio.
+Compare both settings with representative concurrency and reference reuse,
+and report warm-up separately from steady-state throughput and latency.
+
+With Triton available, the fused path uses a single NPUGraph to advance
+all 16 codec frames of an eligible static BF16 decode batch of two to eight
+requests. It requires TP=1 and PP=1 and has a 512-token context capacity.
+Codec sampling and feedback stay on the device. The worker reads back the
+packed result after replay. Each batch size first compares codec output,
+stop rows, and committed KV against the reference path. Unsupported steps,
+graph failures, and numerically ambiguous samples fall back to the existing
+frame loop.
+A qualification mismatch logs a warning with the batch size and mismatched
+components and disables fused replay for that size for the worker's lifetime.
+
+Each worker retains at most one fused graph per batch size (seven graphs
+for sizes 2 through 8). The graphs share a capture pool and keep separate
+input and output buffers outside the fixed KV cache budget. After each
+successful qualification, the log lists the qualified sizes and the Talker
+worker's peak allocated and reserved bytes since the last allocator reset.
+For a full-coverage measurement, check for `qualified_rows=[2, 3, 4, 5, 6, 7, 8]`
+and sample device HBM during replay. Compare against the same workload
+with `fused_batch_decode: false` to account for the other colocated stages.
 
 Stage 1 can request `FULL_AND_PIECEWISE` through the NPU stage override's
 `compilation_config.cudagraph_mode`. This requests full decode graphs and
 piecewise prefill execution, subject to backend support and capture buckets.
-The default deployment remains `PIECEWISE` until full-model correctness and
-performance have been validated on the target Ascend stack.
 
-Full replay skips Python `Talker.forward`. The model's batch-preprocess hook
-therefore flushes deferred request cleanup before preprocessing reuses codec
-slots. The forward cleanup remains a fallback for direct callers. The Omni
+Full replay skips Python `Talker.forward`. On NPU, the Talker's request-finished
+hook clears request state before MRv2 releases the runner slot for reuse. The Omni
 NPU forward adapter also passes the attention backend to the full graph
 wrapper, matching Ascend's selection of the updatable attention graph path.
 Dynamic attention parameters keep the upstream update/replay ordering.
@@ -895,8 +935,33 @@ Speaker replay also checks the selected backend, so CPU ONNX Runtime and
 TensorRT overrides remain usable. The development runs used private CUDA MPS
 on one L20X; the CUDA tuning is not qualified for other platforms.
 
-CUDA stages admit up to 64 sequences each. Talker admits fresh prefills in
-groups of four, waiting at most 100 ms while another request is running.
+CUDA stages admit up to 64 sequences each. During decode, Talker batches
+prefills until four requests are waiting or the oldest reaches 100 ms.
+CUDA Turn raises these thresholds to 12 requests or 150 ms at 32 running
+requests (`ar_prefill_admission_high_load`), which can increase first-packet
+latency. Thinker inherits the four-request target with an 8 ms wait threshold.
+
+Use the high-load tier only for throughput-oriented deployments whose
+first-audio budget covers the measured tail. In four C64 Seed-TTS passes,
+mean audio RTF improved from 0.27084 to 0.25114, missing the 0.25 target.
+Mean per-pass P99 first audio rose from 934 to 1034 ms (range 889–1401 ms).
+These results cover the full profile. The 150 ms admission threshold does
+not bound end-to-end latency. If any pass exceeds your service budget, or
+you require no P99 regression, remove `ar_prefill_admission_high_load` from
+CUDA stage 1 in a copy of the Turn YAML. Keep the 4-request / 100 ms
+settings and repeat the same workload before rollout.
+
+CUDA Turn sets `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=50` per Code2Wav worker.
+Other tested caps produced constant PCM despite successful HTTP responses.
+Before rollout and after changing the cap or hardware, decode each complete
+speech response and reject empty audio or samples with `min == max`.
+Compare the same 1088 English Seed-TTS utterances against the baseline.
+Nightly requires WER ≤ 5% and SIM ≥ 0.80. Mean WER rose from 2.187% to
+2.269% (+0.083 percentage points before rounding). The absolute gates
+alone cannot establish quality parity. If no WER increase is acceptable,
+this result fails that criterion. On a waveform or quality failure,
+remove the stage 2 cap, restart the workers and revalidate.
+
 Code2Wav waits up to 12 ms for four ready requests without an additional
 regular-batch cap; sequence and token budgets still apply.
 Refill coalescing keeps its disabled backend default. These existing controls

@@ -735,7 +735,7 @@ class DiffusionWorker:
         enabled = self.__dict__.get("_flashinfer_autotune_on")
         if enabled is None:
             enabled = self._flashinfer_autotune_on = _flashinfer_autotune_wanted(od_config)
-        if not enabled:
+        if not enabled or od_config is None:
             return nullcontext()
         cache_path = self.__dict__.get("_flashinfer_autotune_cache_file") or _flashinfer_autotune_cache_path(
             self.od_config, self.rank
@@ -904,6 +904,13 @@ class DiffusionWorker:
             "MixFusion capability discovery", lambda: inspect_mixfusion_capability(pipeline)
         )
 
+    def get_denoise_graph_warmup_status(self) -> bool:
+        """Report whether this rank retained a graph after a startup profile."""
+        if self.model_runner is None or self.model_runner.pipeline is None:
+            raise RuntimeError("Model runner must be initialized before graph warmup")
+        runner = getattr(self.model_runner.pipeline, "_denoise_graph_runner", None)
+        return bool(runner and runner.enabled and runner.num_graphs > 0)
+
     def run_helios_vae_warmup(self) -> None:
         """Run the optional, model-owned warmup once startup dummy work completes."""
         if self.model_runner is None:
@@ -1037,11 +1044,14 @@ class DiffusionWorker:
         pipeline = self.model_runner.pipeline
         if pipeline is None:
             return
+        supports_dynamic_lora = getattr(pipeline, "supports_dynamic_lora", True) is not False
         if self.lora_manager is not None:
-            if self.lora_manager.pipeline is pipeline:
+            if self.lora_manager.pipeline is pipeline and supports_dynamic_lora:
                 return
             self.lora_manager.close()
             self.lora_manager = None
+        if not supports_dynamic_lora:
+            return
 
         # A release whose weights cannot be expressed as switchable LoRA layers
         # is fused into the checkpoint while the pipeline loads. There is then
@@ -1050,6 +1060,9 @@ class DiffusionWorker:
         if getattr(pipeline, "lora_is_fused", False):
             logger.info("LoRA was fused into the checkpoint at load time; skipping the dynamic LoRA manager.")
             return
+
+        if self.od_config.lora_application == "startup-merge":
+            raise ValueError("startup-merge requires the native MiniMax-H3 loader")
 
         lora_path = self.od_config.lora_path
         if isinstance(lora_path, list) and len(lora_path) == 1:

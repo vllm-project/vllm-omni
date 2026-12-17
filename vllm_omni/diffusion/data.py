@@ -82,13 +82,13 @@ HSDP_DATA_PARALLEL_DEFAULT_BATCH_WAIT_MS = 500.0
 
 def uses_rank_local_dp_concurrency(od_config: object) -> bool:
     """Whether sharded weights serve different requests on each rank."""
-    from vllm_omni.diffusion.offloader.config import any_selected_component_uses_allgather
+    from vllm_omni.diffusion.weight_management.startup import execution_offload_facts
 
     parallel_config = getattr(od_config, "parallel_config", None)
     if (getattr(parallel_config, "data_parallel_size", 1) or 1) <= 1:
         return False
     return bool(
-        getattr(parallel_config, "hsdp_data_parallel", False) or any_selected_component_uses_allgather(od_config)
+        getattr(parallel_config, "hsdp_data_parallel", False) or execution_offload_facts(od_config).weight_collectives
     )
 
 
@@ -138,6 +138,9 @@ def validate_weight_backend(config: object) -> str:
     stack = parse_weight_stack(values.get("weight_backend"))
     if stack is WeightStack.UNIFIED:
         unsupported = [name for name in _UNIFIED_UNSUPPORTED_FLAGS if _as_bool(values.get(name, False))]
+        additional = values.get("additional_config")
+        if isinstance(additional, Mapping) and additional.get("minimax_h3_file_backed_offload"):
+            unsupported.append("minimax_h3_file_backed_offload")
         if values.get("diffusion_offload_config", None) is not None:
             unsupported.append("diffusion_offload_config")
         limit = values.get("dlo_host_registration_limit_gib", 0)
@@ -1162,6 +1165,7 @@ class OmniDiffusionConfig:
     lora_scale: float | list[float] = 1.0
     lora_backend: LoRABackend = LoRABackend.PEFT  # available choices: ["peft", "distill"]
     lora_application: str = "runtime"
+    enable_moe_lora: bool = False
     max_cpu_loras: int | None = None
 
     output_type: str = "pil"
@@ -1527,8 +1531,10 @@ class OmniDiffusionConfig:
                 f"hsdp_weight_load_strategy must be 'full' or 'pre_sharded', got {self.hsdp_weight_load_strategy!r}"
             )
         from vllm_omni.diffusion.offloader.config import (
+            DIT_COMPONENT,
             OffloadStrategy,
             materialize_legacy_offload_flags,
+            resolve_offload,
         )
 
         self.stage_input_payload_keys = tuple(self.stage_input_payload_keys)
@@ -1811,8 +1817,8 @@ class OmniDiffusionConfig:
         self.diffusion_kv_cache_skip_step_indices = parse_kv_cache_skip_selector(self.diffusion_kv_cache_skip_steps)
         self.diffusion_kv_cache_skip_layer_indices = parse_kv_cache_skip_selector(self.diffusion_kv_cache_skip_layers)
 
-        if self.lora_application not in ("runtime", "merged"):
-            raise ValueError("lora_application must be 'runtime' or 'merged'")
+        if self.lora_application not in ("runtime", "merged", "startup-merge"):
+            raise ValueError("lora_application must be runtime, merged, or startup-merge")
         if self.lora_application == "merged":
             if self.lora_backend != LoRABackend.PEFT:
                 raise ValueError("Merged LoRA requires lora_backend='peft'")
@@ -1829,6 +1835,31 @@ class OmniDiffusionConfig:
                 raise ValueError("Merged LoRA weight updates require backend='omni_lora_ipc'")
         elif self.weight_transfer_config is not None and self.weight_transfer_config.get("backend") == "omni_lora_ipc":
             raise ValueError("omni_lora_ipc requires lora_application='merged'")
+        if self.lora_application == "startup-merge":
+            if self.lora_backend != LoRABackend.PEFT:
+                raise ValueError("startup-merge requires lora_backend='peft'")
+            if isinstance(self.lora_path, list) and len(self.lora_path) == 1:
+                self.lora_path = self.lora_path[0]
+            if not isinstance(self.lora_path, str) or not self.lora_path:
+                raise ValueError("startup-merge requires exactly one startup lora_path")
+            if isinstance(self.lora_scale, list) and len(self.lora_scale) == 1:
+                self.lora_scale = self.lora_scale[0]
+            if isinstance(self.lora_scale, list) or not math.isfinite(self.lora_scale):
+                raise ValueError("startup-merge requires one finite lora_scale")
+            if self.parallel_config.use_hsdp or self.enable_sleep_mode:
+                raise ValueError("startup-merge does not support HSDP or sleep mode")
+            if offload_strategy in (
+                OffloadStrategy.MODEL_LEVEL,
+                OffloadStrategy.LAYER_WISE,
+                OffloadStrategy.SUBMODULE,
+            ) and resolve_offload(self).offloads(DIT_COMPONENT):
+                raise ValueError("startup-merge only supports distributed layerwise offload (DLO) for the DiT")
+            if offload_strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE and (
+                self.step_execution or self.streaming_output
+            ):
+                raise ValueError("startup-merge with DLO requires request-mode generation")
+            if self.weight_transfer_config is not None or self.host_weight_runtime_mode != "disabled":
+                raise ValueError("startup-merge does not support weight transfer or host weight artifacts")
         if self.max_cpu_loras is None:
             self.max_cpu_loras = 1
         elif self.max_cpu_loras < 1:
@@ -1987,9 +2018,9 @@ class OmniDiffusionConfig:
     def enrich_config(self) -> None:
         """Load model metadata from HuggingFace and populate config fields.
 
-        Diffusers-style models expose a pipeline index with ``_class_name``.
-        Non-diffusers models (e.g. Bagel, NextStep) only have ``config.json``,
-        so we fall back to reading that and mapping model_type manually.
+        Diffusers models expose a pipeline index with ``_class_name``. Native
+        checkpoints can resolve their pipeline from their layout. Other models
+        fall back to their root ``config.json``.
         """
         from vllm.transformers_utils.config import get_hf_file_to_dict
 
@@ -2069,13 +2100,22 @@ class OmniDiffusionConfig:
                     "that require additional inputs."
                 )
             else:
-                cfg = get_hf_file_to_dict("config.json", self.model, revision=self.revision)
                 native_model_class = resolve_native_diffusion_model_class(self.model)
                 if native_model_class is not None:
-                    self.model_class_name = native_model_class
-                    self.set_tf_model_config(TransformerConfig())
+                    if self.model_class_name is None:
+                        self.model_class_name = native_model_class
+                    config_path = get_diffusion_model_metadata(self.model_class_name).native_transformer_config_path
+                    if config_path is not None:
+                        transformer_config = get_hf_file_to_dict(config_path, self.model, revision=self.revision)
+                        if transformer_config is None:
+                            raise ValueError(f"{self.model_class_name} requires {config_path}")
+                        self.set_tf_model_config(TransformerConfig.from_dict(transformer_config))
+                    elif self.model_class_name == native_model_class or not self._load_component_transformer_config():
+                        self.set_tf_model_config(TransformerConfig())
                     self.update_multimodal_support()
                     return
+
+                cfg = get_hf_file_to_dict("config.json", self.model, revision=self.revision)
                 if cfg is None:
                     # Lance ships its top-level config.json one directory above
                     # the per-checkpoint subfolders (``Lance_3B/`` or
@@ -2326,7 +2366,7 @@ class DiffusionOutput:
     # Streaming info (the defaults should make sense for non-streaming mode)
     finished: bool = True
     chunk_index: int = 0
-    total_chunks: int = 1
+    total_chunks: int | None = 1
     started_event_ids: list[str] = field(default_factory=list)
     active_event_ids: list[str] = field(default_factory=list)
     completed_event_ids: list[str] = field(default_factory=list)

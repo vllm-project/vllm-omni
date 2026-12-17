@@ -735,9 +735,9 @@ class OmniServeCommand(CLISubcommand):
         )
         omni_config_group.add_argument(
             "--lora-application",
-            choices=["runtime", "merged"],
+            choices=["runtime", "merged", "startup-merge"],
             default=None,
-            help="Apply diffusion LoRA per request, or merge one global policy into dense weights.",
+            help=("Apply runtime LoRA, a merged policy, or fixed startup fusion before quantization."),
         )
         omni_config_group.add_argument(
             "--lora-scale",
@@ -749,6 +749,18 @@ class OmniServeCommand(CLISubcommand):
                 "value the reference framework uses (e.g. LightX2V's --lora-scale), "
                 "not the pre-multiplied scale * alpha / rank. Distilled LoRAs are "
                 "fused at their checkpoint scale."
+            ),
+        )
+        omni_config_group.add_argument(
+            "--enable-moe-lora",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help=(
+                "Opt in to MoE expert LoRA before model load. Required for "
+                "request-time expert adapters when no startup --lora-path is set. "
+                "Use --no-enable-moe-lora to override a stage YAML opt-in back to off. "
+                "On XPU this flag alone does not install LoRAConfig; pass a startup "
+                "--lora-path. Default leaves MoE kernel selection to vLLM."
             ),
         )
         omni_config_group.add_argument(

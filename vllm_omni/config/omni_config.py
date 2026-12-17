@@ -1107,7 +1107,8 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     lora_path: str | list[str] | None = None
     lora_scale: float = 1.0
     lora_backend: str = "peft"
-    lora_application: Literal["runtime", "merged"] = "runtime"
+    lora_application: Literal["runtime", "merged", "startup-merge"] = "runtime"
+    enable_moe_lora: bool = False
     max_cpu_loras: int | None = None
     output_type: str = "pil"
     diffusion_offload_config: dict[str, Any] | None = None
@@ -2707,7 +2708,9 @@ class VllmOmniConfig:
             if cli_overrides.get(name) is not None:
                 setattr(deploy, name, _copy_value(cli_overrides[name]))
 
-        deploy = _apply_platform_overrides(deploy)
+        deploy = _apply_platform_overrides(
+            deploy, cli_overrides=cli_overrides, allow_auto_lingbot_profile=not strategy_specs
+        )
 
         cli_async_chunk = cli_overrides.get("async_chunk")
         if cli_async_chunk is not None:

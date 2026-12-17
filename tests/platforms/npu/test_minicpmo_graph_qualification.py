@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Prefill and decode graphs must qualify against the reference path."""
 
+import random
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -17,6 +18,9 @@ from vllm.config import CUDAGraphMode
 from tests.helpers.mark import hardware_marks
 from vllm_omni.platforms.npu.models import (
     minicpmo_talker_batched_decode as talker_batched_decode,
+)
+from vllm_omni.platforms.npu.models import (
+    minicpmo_talker_fused_batch as talker_fused_batch,
 )
 from vllm_omni.platforms.npu.models import (
     minicpmo_talker_fused_decode as talker_fused_decode,
@@ -277,6 +281,204 @@ def test_fused_decode_checks_shadow_before_commit(monkeypatch, matches, mode, ro
     )
     assert commit.call_count == int(matches)
     assert graph.run.call_count == (2 if matches else 1)
+
+
+def _make_fused_batch():
+    rows, width = 2, talker_fused_batch.WIDTH
+    size = rows * width
+    slots = torch.arange(size)
+    metadata = Mock(seq_lens_device=torch.full((rows,), width), block_tables=torch.zeros(rows, 4), slot_mapping=slots)
+    runner = Mock(
+        model=Mock(talker=Mock(batch_stop_logits=torch.tensor([0.0, -torch.inf]).expand(size, -1))),
+        model_state=Mock(attn_metadata={"layer": metadata}),
+        use_aux_hidden_state_outputs=False,
+        vllm_config=Mock(
+            cache_config=Mock(block_size=128),
+            parallel_config=Mock(tensor_parallel_size=1, pipeline_parallel_size=1),
+        ),
+    )
+    runner.model_state._request_token_spans.return_value = [(0, width), (width, size)]
+    batch = Mock(num_reqs=rows, has_prefill=False, seq_lens_np=np.full(rows, width))
+    inputs = {
+        "model_intermediate_buffer": [{} for _ in range(rows)],
+        "inputs_embeds": torch.zeros(size, 2, dtype=torch.bfloat16),
+        "positions": slots,
+    }
+    descriptor = Mock(num_reqs=rows, num_tokens=size)
+    return runner, descriptor, inputs, batch
+
+
+def test_fused_batch_noncontiguous_positions_preserve_cached_graph(monkeypatch):
+    runner, descriptor, inputs, batch = _make_fused_batch()
+    rows = batch.num_reqs
+    packed = torch.zeros(talker_fused_batch.WIDTH, rows, 4, dtype=torch.long)
+    packed[..., 1].fill_(1)
+    graph = Mock(qualified=True, metadata=runner.model_state.attn_metadata, packed=packed)
+    runner._talker_fused_batch_graphs = {rows: graph}
+    monkeypatch.setattr(talker_fused_batch, "prepare_request", Mock(return_value=object()))
+    monkeypatch.setattr(talker_fused_batch, "commit_batch", Mock(return_value="fused"))
+    runner._run_kstep_frames.return_value = "baseline"
+
+    inputs["positions"] = torch.arange(descriptor.num_tokens * 2)[::2]
+    assert not inputs["positions"].is_contiguous()
+    assert talker_fused_batch.run_fused_batch_step(runner, descriptor, inputs, batch, None) == "baseline"
+    graph.bind_step.assert_not_called()
+    graph.graph.replay.assert_not_called()
+    assert runner._talker_fused_batch_graphs[rows] is graph
+
+    inputs["positions"] = inputs["positions"].contiguous()
+    assert talker_fused_batch.run_fused_batch_step(runner, descriptor, inputs, batch, None) == "fused"
+    graph.graph.replay.assert_called_once_with()
+    runner._run_kstep_frames.assert_called_once()
+
+
+@pytest.mark.parametrize("mismatch", ["", "codec", "stops", "kv", "codec,stops,kv"])
+def test_fused_batch_restores_kv_before_qualification(monkeypatch, mismatch):
+    runner, descriptor, inputs, batch = _make_fused_batch()
+    rows, width = batch.num_reqs, talker_fused_batch.WIDTH
+    slots = inputs["positions"]
+    cache = slots.clone()
+    graph = talker_fused_batch.BatchedTalkerGraph.__new__(talker_fused_batch.BatchedTalkerGraph)
+    graph.runner, graph.rows, graph.capacity = runner, rows, talker_fused_batch.CAPACITY
+    graph.graph, graph.qualified = None, False
+    graph.metadata = runner.model_state.attn_metadata
+    graph.step_slots, graph.kv = slots.view(rows, width).t(), [cache]
+    graph.packed = torch.zeros(width, rows, 4, dtype=torch.long)
+    graph.packed[..., 1].fill_(1)
+    runner._talker_fused_batch_graphs = {rows: graph}
+
+    def forward_step():
+        cache.add_(1)
+        graph.packed[..., 0].copy_(cache.view(rows, width).t())
+
+    def baseline(*args, **kwargs):
+        cache.add_(1)
+        codes = cache.view(rows, width).clone()
+        if "codec" in mismatch:
+            codes[0, 0] += 1
+        if "kv" in mismatch:
+            cache[-1] += 1
+        return Mock(
+            multimodal_outputs={
+                "codes": {"audio": codes.unbind(0)},
+                "meta": {"finished": [torch.tensor("stops" in mismatch)] * rows},
+            }
+        )
+
+    replay = Mock(side_effect=forward_step)
+    current = Mock()
+    capture_calls = Mock()
+    capture_calls.restore_kv.side_effect = graph.restore_kv
+    capture_calls.attach_mock(runner._talker_fused_batch_capture_stream.wait_stream, "wait_stream")
+    capture_calls.record_graph.return_value = nullcontext()
+    monkeypatch.setattr(torch.npu, "NPUGraph", lambda: Mock(replay=replay))
+    monkeypatch.setattr(torch.npu, "graph", capture_calls.record_graph)
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: current)
+    monkeypatch.setattr(torch.npu, "stream", lambda _: nullcontext())
+    monkeypatch.setattr(graph, "restore_kv", capture_calls.restore_kv)
+    monkeypatch.setattr(graph, "forward_step", forward_step)
+    monkeypatch.setattr(graph, "bind_step", Mock())
+    monkeypatch.setattr(talker_fused_batch, "prepare_request", Mock(return_value=object()))
+    runner._run_kstep_frames.side_effect = baseline
+
+    logger = Mock()
+    monkeypatch.setattr(talker_fused_batch, "logger", logger)
+    stats = Mock(return_value={"allocated_bytes.all.peak": 100, "reserved_bytes.all.peak": 200})
+    monkeypatch.setattr(torch.npu, "memory_stats", stats)
+    talker_fused_batch.run_fused_batch_step(runner, descriptor, inputs, batch, None)
+
+    assert [name for name, _, _ in capture_calls.mock_calls[:3]] == ["restore_kv", "wait_stream", "record_graph"]
+    capture_calls.wait_stream.assert_called_once_with(current)
+    if mismatch:
+        assert not graph.qualified
+        assert runner._talker_fused_batch_graphs[rows] is None
+        talker_fused_batch.run_fused_batch_step(runner, descriptor, inputs, batch, None)
+        assert runner._run_kstep_frames.call_count == 2
+        logger.warning.assert_called_once()
+        message, *args = logger.warning.call_args.args
+        assert f"rows={rows} mismatch={mismatch}" in message % tuple(args)
+        stats.assert_not_called()
+    else:
+        assert graph.qualified
+        assert torch.equal(cache, slots + 1)
+        logger.warning.assert_not_called()
+        stats.assert_called_once_with()
+        assert logger.info.call_args.args[1:] == ([rows], 100, 200)
+    replay.assert_called_once_with()
+
+
+def test_fused_batch_reports_only_qualified_graphs(monkeypatch):
+    graphs: dict[int, Mock | None] = {rows: Mock(qualified=True) for rows in range(2, 9)}
+    logger = Mock()
+    monkeypatch.setattr(talker_fused_batch, "logger", logger)
+    stats = Mock(return_value={"allocated_bytes.all.peak": 100, "reserved_bytes.all.peak": 200})
+    monkeypatch.setattr(torch.npu, "memory_stats", stats)
+    talker_fused_batch._log_graph_memory(graphs)
+    assert logger.info.call_args.args[1:] == (list(range(2, 9)), 100, 200)
+    graphs[3] = None
+    graphs[5] = Mock(qualified=False)
+    talker_fused_batch._log_graph_memory(graphs)
+    assert logger.info.call_args.args[1:] == ([2, 4, 6, 7, 8], 100, 200)
+    stats.side_effect = RuntimeError("allocator statistics unavailable")
+    talker_fused_batch._log_graph_memory(graphs)
+    logger.warning_once.assert_called_once()
+
+
+def test_fused_batch_commits_per_request_eos_and_rng():
+    width = talker_fused_decode.WIDTH
+    eos = 255
+    requests = []
+    packed = []
+    for row, stop_frame in enumerate((0, 3, width)):
+        step = 50 + row
+        state = {"step": step, "codes": torch.tensor([row]), "last_code": row, "codec_full_ids": []}
+        sampler = {"step": step, "history": [row], "generator": random.Random(row)}
+        requests.append(talker_fused_decode.LiveRequest({}, str(row), state, sampler))
+        packed.append(
+            [
+                [10 + row * width + frame if frame < stop_frame else eos, frame < stop_frame, frame >= stop_frame, 0]
+                for frame in range(width)
+            ]
+        )
+    hidden = torch.arange(width * len(requests) * 2).reshape(width, len(requests), 2).float()
+    talker = Mock()
+    talker._request_codec_history = {}
+    talker._host_sample_device_ids = torch.arange(eos + 1)
+    talker._step_constants.return_value = (
+        torch.tensor([0.0, -torch.inf]),
+        torch.tensor([-torch.inf, 0.0]),
+        torch.tensor(False),
+        torch.tensor(True),
+        torch.empty((0, 1), dtype=torch.long),
+    )
+    output = talker_fused_batch.commit_batch(
+        talker,
+        requests,
+        hidden,
+        torch.tensor(packed).transpose(0, 1),
+        packed,
+        [talker_fused_decode.summarize(frames) for frames in packed],
+    )
+
+    assert torch.equal(output.text_hidden_states, hidden.transpose(0, 1).reshape(-1, 2))
+    stop_ids = talker.set_batch_stop_logits.call_args.args[0].argmax(-1).reshape(len(requests), width).tolist()
+    assert stop_ids == [[1] * width, [0] * 3 + [1] * (width - 3), [0] * width]
+    out = output.multimodal_outputs
+    assert [flag.item() for flag in out["meta"]["finished"]] == [True, True, False]
+    for row, (emitted, draws) in enumerate(((0, 1), (3, 4), (width, width))):
+        live = requests[row]
+        codes = [frame[0] for frame in packed[row][:emitted]]
+        rng = random.Random(row)
+        for _ in range(draws):
+            rng.random()
+        assert live.sampler["generator"].getstate() == rng.getstate()
+        assert live.state["step"] == live.sampler["step"] == 50 + row + draws
+        assert live.state["codec_full_ids"] == [frame[0] for frame in packed[row][:draws]]
+        assert live.state["last_code"] == (codes[-1] if codes else row)
+        assert live.sampler["history"] == ([row] + codes)[-width:]
+        assert live.info["audio_codes"]["current"].item() == packed[row][draws - 1][0]
+        assert out["codes"]["audio"][row].reshape(-1).tolist() == codes
+        assert out["meta"]["codec_frame_valid"][row].tolist() == [True] * emitted
 
 
 @pytest.mark.parametrize(("rows", "frame"), [(14, 0), (14, 5), (16, 15)])
