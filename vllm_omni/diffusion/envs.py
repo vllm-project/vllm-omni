@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     LOCAL_RANK: int = 0
     VLLM_OMNI_PACKED_QKV: bool = False
     VLLM_OMNI_ROCM_FUSED_QKV_PACK: bool = False
+    VLLM_OMNI_ROCM_H3_PACKED_QKV: bool = False
     VLLM_OMNI_FUSED_QK_NORM_ROPE_MIN_TOKENS: str | None = None
     VLLM_OMNI_ROCM_NATIVE_DIFFUSION_OPS: bool = False
 
@@ -36,6 +37,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # when the attention strategy is constructed; all ranks must agree.
     "VLLM_OMNI_PACKED_QKV": lambda: os.environ.get("VLLM_OMNI_PACKED_QKV", "0") == "1",
     "VLLM_OMNI_ROCM_FUSED_QKV_PACK": lambda: os.environ.get("VLLM_OMNI_ROCM_FUSED_QKV_PACK", "0") == "1",
+    "VLLM_OMNI_ROCM_H3_PACKED_QKV": lambda: os.environ.get("VLLM_OMNI_ROCM_H3_PACKED_QKV", "0") == "1",
     # Minimum rotary-table span (B*S positions) at which consumers of the shared
     # fused_qk_norm_rope op take the fused path instead of their eager chain;
     # "0" = always fuse; unset = each consumer's own measured default. Raw

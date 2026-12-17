@@ -70,3 +70,57 @@ def test_packed_qkv_eligibility_preserves_unsupported_paths():
     assert not packed_qkv_eligible(q[:, 0], k[:, 0], v[:, 0], 4)
     assert not packed_qkv_eligible(q[:, :0], k[:, :0], v[:, :0], 4)
     assert not packed_qkv_eligible(q.requires_grad_(), k, v, 4)
+
+
+@pytest.mark.parametrize("generic", ["0", "1"])
+@pytest.mark.parametrize("native", ["0", "1"])
+@pytest.mark.parametrize("platform_kind", [OmniPlatformEnum.UNSPECIFIED, OmniPlatformEnum.ROCM])
+@pytest.mark.parametrize("world_size", [4, 8])
+def test_h3_native_staging_requires_both_flags_and_sp4(monkeypatch, mocker, generic, native, platform_kind, world_size):
+    from vllm_omni.diffusion.distributed import rocm_ulysses
+
+    monkeypatch.setenv("VLLM_OMNI_PACKED_QKV", generic)
+    monkeypatch.setenv("VLLM_OMNI_ROCM_H3_PACKED_QKV", native)
+    platform = OmniPlatform()
+    platform._omni_enum = platform_kind
+    monkeypatch.setattr(ulysses, "current_omni_platform", platform)
+    prepare = mocker.patch.object(rocm_ulysses, "prepare")
+    group = mocker.Mock(spec=SequenceParallelGroupCoordinator)
+    group.ulysses_group = object()
+    group.ulysses_world_size = world_size
+    group.ring_world_size = group.allgather_world_size = 1
+    strategy = ulysses.UlyssesParallelAttention(group, 2, 1, False)
+    enabled = generic == native == "1" and platform_kind is OmniPlatformEnum.ROCM and world_size == 4
+    assert strategy._rocm_h3_packed is enabled
+    assert prepare.call_count == int(enabled)
+
+
+@pytest.mark.parametrize("eligible", [False, True])
+def test_h3_native_staging_keeps_portable_fallback_and_reverse_ownership(monkeypatch, mocker, eligible):
+    from vllm_omni.diffusion.distributed import rocm_ulysses
+
+    monkeypatch.setenv("VLLM_OMNI_PACKED_QKV", "1")
+    monkeypatch.setenv("VLLM_OMNI_ROCM_H3_PACKED_QKV", "1")
+    platform = OmniPlatform()
+    platform._omni_enum = OmniPlatformEnum.ROCM
+    monkeypatch.setattr(ulysses, "current_omni_platform", platform)
+    monkeypatch.setattr(ulysses, "get_ulysses_mode", lambda default="strict": "strict")
+    mocker.patch.object(rocm_ulysses, "prepare")
+    mocker.patch.object(rocm_ulysses, "eligible", return_value=eligible)
+    inputs = tuple(torch.ones((1, 4, 56, 128), dtype=torch.bfloat16) for _ in range(3))
+    native = mocker.patch.object(rocm_ulysses, "exchange_qkv", return_value=inputs)
+    portable = mocker.patch.object(ulysses, "packed_qkv_all_to_all", return_value=inputs)
+    native_reverse = mocker.patch.object(rocm_ulysses, "exchange_output", return_value=inputs[0])
+    portable_reverse = mocker.patch.object(ulysses, "packed_output_all_to_all", return_value=inputs[0])
+    group = mocker.Mock(spec=SequenceParallelGroupCoordinator)
+    group.ulysses_group = object()
+    group.ulysses_world_size = 4
+    group.ring_world_size = group.allgather_world_size = 1
+    strategy = ulysses.UlyssesParallelAttention(group, 2, 1, False)
+    with torch.inference_mode():
+        q, _, _, _, context = strategy.pre_attention(*inputs, None)
+        assert context.rocm_h3_packed is eligible
+        assert context.use_packed_qkv is not eligible
+        assert strategy.post_attention(q, context) is inputs[0]
+    assert native.call_count == native_reverse.call_count == int(eligible)
+    assert portable.call_count == portable_reverse.call_count == int(not eligible)
