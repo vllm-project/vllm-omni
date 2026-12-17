@@ -1,0 +1,174 @@
+{
+  "code_commit": "37d095d66465e19db2a2d644620aab61b8d8c498",
+  "workload": {
+    "source": "t2v_sim200.json",
+    "source_sha256": "18c02746d67745d3114b7a6e81b25f3d5300485a378352ac60efe9c98d6d8205",
+    "total_source_prompts": 200,
+    "selected_zero_based_indices": [
+      0,
+      50,
+      100,
+      150
+    ],
+    "order": "Serial in ascending source index. Each phase used the same four requests."
+  },
+  "environment": {
+    "model": "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+    "platform": "Ascend",
+    "reported_chip_name": "Ascend910",
+    "execution_context": "One serial run on eight Ascend NPU compute devices on a shared host. Other workloads were present on the host.",
+    "accelerator_devices": 8,
+    "tensor_parallel_size": 8,
+    "serving_container": "vllm-ascend:v0.34.0-a3"
+  },
+  "sampling": {
+    "seed": 42,
+    "num_inference_steps": 40,
+    "num_frames": 81,
+    "width": 832,
+    "height": 480,
+    "fps": 24,
+    "guidance_scale": 4.0,
+    "sample_solver": "unipc (pipeline default)",
+    "num_outputs_per_prompt": 1,
+    "negative_prompt": "omitted",
+    "guidance_scale_high": "omitted"
+  },
+  "cache": {
+    "backend": "inter_request",
+    "max_entries": 8,
+    "max_memory_gb_per_rank": 6,
+    "persistent_storage": false,
+    "semantic_resume": "disabled for Wan UniPC",
+    "replay_mode": "exact replay of typed pre-transport video"
+  },
+  "timing": {
+    "clock": "client time.perf_counter_ns()",
+    "unit": "seconds unless suffixed _ms",
+    "client_phase": "Just before the first HTTP POST until the complete body of the fourth HTTP response was read. Serial loopback HTTP, including server MP4/base64 encoding, response transfer and inter-request time. Server startup, client-side media decoding and writing are outside the interval.",
+    "client_request": "Just before each HTTP POST until its complete response body was read.",
+    "server_generate_ms": "Time reported by the example service, from immediately before request logging through the return of omni.generate(), before MP4/base64 encoding.",
+    "warmup": "Each fresh service received its first measured request immediately after its health endpoint became ready. Any first-request initialization is included.",
+    "instrumentation": "A forward hook counted each completed DiT expert call per rank in all phases. The service was restarted between baseline and cold. Replay reused the cold service and the same requests.",
+    "phase_requests_per_second": "4 / client_elapsed_s"
+  },
+  "phases": {
+    "baseline": {
+      "client_elapsed_s": 604.129659,
+      "client_requests_per_second": 0.006621095,
+      "dit_forwards_per_request_on_each_rank": {
+        "ranks": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "transformer": 34,
+        "transformer_2": 46
+      }
+    },
+    "cold": {
+      "client_elapsed_s": 605.496217,
+      "client_requests_per_second": 0.006606152,
+      "dit_forwards_per_request_on_each_rank": {
+        "ranks": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "transformer": 34,
+        "transformer_2": 46
+      }
+    },
+    "replay": {
+      "client_elapsed_s": 5.801032,
+      "client_requests_per_second": 0.68953249,
+      "dit_forwards_per_request_on_each_rank": {
+        "ranks": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "transformer": 0,
+        "transformer_2": 0
+      }
+    }
+  },
+  "per_request": [
+    {
+      "source_index": 0,
+      "client_elapsed_s": {
+        "baseline": 151.539629,
+        "cold": 152.278489,
+        "replay": 1.315393
+      },
+      "server_generate_ms": {
+        "baseline": 150882.752,
+        "cold": 151540.612,
+        "replay": 640.356
+      },
+      "decoded_rgb_sha256": "d4e70b9e1052d0d3d61b84750c0793a0104e9a9b530706a81df1fa9e435ae0be",
+      "baseline_cold_replay_rgb_equal": true
+    },
+    {
+      "source_index": 50,
+      "client_elapsed_s": {
+        "baseline": 151.048933,
+        "cold": 151.186814,
+        "replay": 1.598726
+      },
+      "server_generate_ms": {
+        "baseline": 150359.169,
+        "cold": 150405.674,
+        "replay": 859.73
+      },
+      "decoded_rgb_sha256": "5bada78a155fc5657b98a2535ba80acc31d322119e99e07901d824dfcf09ac50",
+      "baseline_cold_replay_rgb_equal": true
+    },
+    {
+      "source_index": 100,
+      "client_elapsed_s": {
+        "baseline": 151.005004,
+        "cold": 151.126558,
+        "replay": 1.336559
+      },
+      "server_generate_ms": {
+        "baseline": 150382.617,
+        "cold": 150482.643,
+        "replay": 664.394
+      },
+      "decoded_rgb_sha256": "aed35b5b021bc9e182d3ad9d0a2e49242eb0ebee0bdea7a5a7acb648bb7ba824",
+      "baseline_cold_replay_rgb_equal": true
+    },
+    {
+      "source_index": 150,
+      "client_elapsed_s": {
+        "baseline": 150.534292,
+        "cold": 150.902652,
+        "replay": 1.548708
+      },
+      "server_generate_ms": {
+        "baseline": 149875.504,
+        "cold": 150265.006,
+        "replay": 632.051
+      },
+      "decoded_rgb_sha256": "430f098c2709aa3bd0b28e7d10bbb7e405801b1cc2c272cb15732a37e577a2cc",
+      "baseline_cold_replay_rgb_equal": true
+    }
+  ],
+  "baseline_to_exact_replay_client_speedup": 104.141757
+}

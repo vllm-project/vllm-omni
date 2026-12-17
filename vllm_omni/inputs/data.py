@@ -245,6 +245,8 @@ class OmniDiffusionSamplingParams:
     seed: int | None = None
     generator: torch.Generator | list[torch.Generator] | None = None
     generator_device: str | None = None
+    # Stage transport preserves this provenance when it drops the generator object.
+    generator_provided: bool = field(default=False, kw_only=True, repr=False)
 
     # layered info
     layers: int = 4
@@ -358,6 +360,9 @@ class OmniDiffusionSamplingParams:
 
     # VSA parameters
     VSA_sparsity: float = 0.0
+    # Inter-request cache: resume from a cached denoising step
+    resume_from_step: int = 0
+    resume_latents: torch.Tensor | None = None
     # perf_logger: PerformanceLogger | None = None
 
     # stage logging

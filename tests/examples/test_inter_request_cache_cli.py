@@ -1,0 +1,139 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+import runpy
+import sys
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+_EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
+
+
+@pytest.mark.parametrize("example", ["text_to_image", "text_to_video"])
+@pytest.mark.parametrize(
+    ("backend", "lora_backend"),
+    [
+        (None, None),
+        ("cache_dit", None),
+        ("inter_request", None),
+        ("inter_request+cache_dit", None),
+        ("inter_request", "peft"),
+        ("inter_request", "distill"),
+    ],
+)
+def test_offline_cache_seed(example, backend, lora_backend, tmp_path, monkeypatch):
+    from vllm_omni.diffusion.cache.inter_request.cache_store import build_cache_key_from_request
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+
+    class ReachedGenerateError(Exception):
+        pass
+
+    script = _EXAMPLES / "offline_inference" / example / f"{example}.py"
+    argv = [str(script), "--model", str(tmp_path), "--seed", "0"]
+    if backend:
+        argv += ["--cache-backend", backend]
+    if lora_backend:
+        argv += ["--lora-backend", lora_backend, "--lora-path", "adapter", "--lora-scale", "0.5"]
+    main = runpy.run_path(str(script))["main"]
+    if example == "text_to_image":
+        monkeypatch.setitem(main.__globals__, "is_nextstep_model", lambda name: False)
+    else:
+        argv += ["--model-class-name", "WanPipeline"]
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(main.__globals__["current_omni_platform"], "device_type", "cpu")
+    omni = Mock(engine=None, default_sampling_params_list=[])
+    omni.generate.side_effect = ReachedGenerateError
+    factory = Mock(return_value=omni)
+    monkeypatch.setitem(main.__globals__, "Omni", factory)
+    with pytest.raises(ReachedGenerateError):
+        main()
+
+    args, kwargs = omni.generate.call_args
+    params = kwargs["sampling_params_list"][0] if example == "text_to_image" else args[1]
+    if lora_backend == "peft":
+        assert params.lora_request.lora_path == "adapter"
+        assert params.lora_scale == 0.5
+        assert "lora_request" not in params.extra_args
+    if lora_backend:
+        assert factory.call_args.kwargs["lora_scale"] == 0.5
+    if backend in ("inter_request", "inter_request+cache_dit"):
+        assert params.seed == 0
+        assert params.generator is None
+        request = OmniDiffusionRequest(prompt=args[0], sampling_params=params, request_id="offline")
+        key = build_cache_key_from_request(request, pipeline=None)
+        assert key is not None and key.seed == 0
+        assert bool(key.lora_digest) == (lora_backend == "peft")
+    else:
+        assert params.seed == (0 if example == "text_to_image" else None)
+        assert params.generator.initial_seed() == 0
+        assert params.generator.device.type == "cpu"
+
+
+@pytest.mark.parametrize(
+    ("request_body", "expected"),
+    [
+        ({}, (832, 480)),
+        ({"size": "320x192"}, (320, 192)),
+        ({"size": "320x192", "width": 512}, (512, 192)),
+        ({"size": "320x192", "height": 256}, (320, 256)),
+        ({"size": "320x192", "width": 512, "height": 256}, (512, 256)),
+        ({"width": 512}, (512, 480)),
+    ],
+)
+def test_video_http_request_dimensions(request_body, expected):
+    example = runpy.run_path(str(_EXAMPLES / "online_serving/text_to_video/run_server_with_cache_video.py"))
+    assert example["_video_dimensions"](request_body) == expected
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "offline_inference/text_to_image/text_to_image.py",
+        "offline_inference/text_to_video/text_to_video.py",
+        "online_serving/text_to_image/run_server_with_cache.py",
+        "online_serving/text_to_video/run_server_with_cache_video.py",
+    ],
+)
+@pytest.mark.parametrize("explicit", [False, True], ids=["defaults", "overrides"])
+def test_cache_cli_config(script, explicit, tmp_path, monkeypatch):
+    import vllm_omni
+    from vllm_omni.diffusion.data import DiffusionCacheConfig
+
+    class EngineConfiguredError(Exception):
+        pass
+
+    captured = {}
+
+    def capture_engine(**kwargs):
+        captured.update(kwargs)
+        raise EngineConfiguredError
+
+    script_path = _EXAMPLES / script
+    argv = [str(script_path), "--model", str(tmp_path), "--cache-backend", "inter_request"]
+    if explicit:
+        argv += ["--max-stored-steps", "3", "--max-entries", "7", "--max-memory-gb", "0.5"]
+        argv += ["--persistent-cache-dir", str(tmp_path / "snapshots")]
+    monkeypatch.setattr(sys, "argv", argv)
+    main = runpy.run_path(str(script_path))["main"]
+    # Stop at the real example's engine boundary. No checkpoint is loaded.
+    monkeypatch.setattr(vllm_omni, "Omni", capture_engine)
+    if "offline_inference" in script:
+        monkeypatch.setitem(main.__globals__, "Omni", capture_engine)
+        monkeypatch.setattr(main.__globals__["current_omni_platform"], "device_type", "cpu")
+        if "text_to_image" in script:
+            monkeypatch.setitem(main.__globals__, "is_nextstep_model", lambda name: False)
+        else:
+            argv += ["--model-class-name", "WanPipeline"]
+    with pytest.raises(EngineConfiguredError):
+        main()
+    config = DiffusionCacheConfig.from_dict(captured["cache_config"])
+    defaults = DiffusionCacheConfig()
+    assert config.inter_request_max_entries == (7 if explicit else defaults.inter_request_max_entries)
+    assert config.inter_request_max_memory_gb == (0.5 if explicit else defaults.inter_request_max_memory_gb)
+    assert config.inter_request_persistent_cache_dir == (str(tmp_path / "snapshots") if explicit else None)
+    assert config.inter_request_max_stored_steps == (3 if explicit else 0)
+    assert not config.inter_request_lmcache_disk_dir
