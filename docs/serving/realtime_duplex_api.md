@@ -1572,8 +1572,9 @@ open to `<|tts_bos|>`; a model change that allowed a listen mid-turn would
 let the tail wait across listen units. The unit that ends the turn is
 flushed completely before its acknowledgement.
 
-An input-clocked MiniCPM-o 4.5 session accepts audio with optional
-`video_frames` in the same `input_audio_buffer.append`. Send at most one frame group per model unit, aligned with that unit's
+With `auto_response=true`, an input-clocked MiniCPM-o 4.5 session accepts
+`video_frames` alongside audio in the same `input_audio_buffer.append`.
+Manual commits and deferred appends support audio only in this mode. Send at most one frame group per model unit, aligned with that unit's
 audio. The buffer queues frame groups in append order and attaches one group
 per unit; its acknowledgement waits for that unit's output.
 A frame-only append is refused with `invalid_input_modality` and acknowledged

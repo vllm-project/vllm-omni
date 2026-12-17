@@ -496,8 +496,12 @@ def apply_input_clock_capabilities(
         required = capabilities.required_input_modalities & input_modalities
         optional = capabilities.optional_input_modalities & input_modalities
         if "video" in optional and "audio" in optional:
-            required = required | {"audio"}
-            optional = optional - {"audio"}
+            if isinstance(extra_body, Mapping) and extra_body.get("auto_response") is True:
+                required = required | {"audio"}
+                optional = optional - {"audio"}
+            else:
+                # A manual commit can flush several units in one submission.
+                optional = optional - {"video"}
         capabilities = replace(
             capabilities,
             required_input_modalities=required,

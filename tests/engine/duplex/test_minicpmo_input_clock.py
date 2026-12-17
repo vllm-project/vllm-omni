@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from dataclasses import replace
 from types import SimpleNamespace
@@ -22,6 +23,8 @@ from tests.engine.duplex.test_session_runner import (
     tts_output,
     types,
 )
+from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
+from vllm_omni.engine.duplex import commands
 from vllm_omni.engine.duplex.config import apply_input_clock_capabilities
 from vllm_omni.engine.duplex.plugin import DuplexUnitOutputs
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.capabilities import minicpmo45_native_capabilities
@@ -324,6 +327,75 @@ def test_an_input_clocked_session_keeps_only_the_models_clocked_input_modalities
         "video",
         "text",
     }
+
+
+async def test_thinker_only_drain_reports_listen_after_speech() -> None:
+    h = await open_harness(extra_body=INPUT_CLOCK, stage_count=1)
+    try:
+        await h.run(append_audio())
+        rid = h.stage0_request_id()
+        await h.deliver_and_settle(_speak_segment_end(rid), stage_id=0, segment_finished=True)
+        await h.run(append_audio(value=0.0, is_speech=False))
+        listen = listen_output(h.stage0_request_id())
+        listen.outputs[0].token_ids = [SPEAK, 9, CHUNK_EOS, LISTEN_TOKEN_ID]
+        events = await h.deliver_and_settle(listen, stage_id=0, segment_finished=True)
+        assert [e.units for e in events if isinstance(e, InputProcessed)] == [({"end_ms": 2000, "decision": "listen"},)]
+    finally:
+        await close_harness(h)
+
+
+async def test_manual_input_clock_rejects_joint_frames_before_buffering() -> None:
+    h = await open_harness(extra_body=INPUT_CLOCK, auto_response=False)
+    try:
+        for frame in ("YQ==", "Yg=="):
+            events = await h.run(replace(append_audio(), video_frames=(frame,)))
+            assert types(events) == ["error", "input_audio_buffer.processed"]
+            assert events[0].code == "invalid_input_modality"
+            assert events[1].decision == "rejected"
+        await h.run(append_audio())
+        await h.run(commands.Commit(create_response=True))
+        payload = h.port.submissions[0].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+        assert "video_frames" not in payload
+    finally:
+        await close_harness(h)
+
+
+async def test_joint_frame_budget_follows_buffered_pcm_until_clear() -> None:
+    h = await open_harness(
+        extra_body=INPUT_CLOCK,
+        runtime_config=DuplexSessionRuntimeConfig(max_pending_input_bytes_per_session=64_000),
+    )
+    try:
+        await h.run(replace(append_audio(samples=8000), video_frames=("ZnJhbWU=",)))
+        assert h.session.pending_input_bytes == 32_008
+        events = await h.run(append_audio(samples=8000))
+        assert events[0].code == "input_backpressure"
+        assert not h.port.submissions
+        await h.run(commands.ClearInput())
+        assert h.session.pending_input_bytes == 0
+        await h.run(append_audio())
+        events = await h.deliver_and_settle(listen_output(h.stage0_request_id()), stage_id=0, segment_finished=True)
+        assert [e.units for e in events if isinstance(e, InputProcessed)] == [({"end_ms": 1000, "decision": "listen"},)]
+    finally:
+        await close_harness(h)
+
+
+async def test_joint_frames_stay_charged_in_flight_without_advancing_the_clock() -> None:
+    h = await open_harness(extra_body=INPUT_CLOCK)
+    gate = h.port.submit_gate = asyncio.Event()
+    try:
+        frame = "YWJj" * 32
+        h.submit(replace(append_audio(), video_frames=(frame,)))
+        await asyncio.wait_for(h.port.submit_started.wait(), timeout=3)
+        assert h.session.pending_input_bytes == 64_000 + len(frame)
+        gate.set()
+        await h.settle()
+        assert h.session.pending_input_bytes == 0
+        events = await h.deliver_and_settle(listen_output(h.stage0_request_id()), stage_id=0, segment_finished=True)
+        assert [e.unit_end_ms for e in events if isinstance(e, InputProcessed)] == [1000]
+    finally:
+        gate.set()
+        await close_harness(h)
 
 
 async def test_an_input_clocked_session_accepts_joint_frames_and_refuses_standalone_vision() -> None:

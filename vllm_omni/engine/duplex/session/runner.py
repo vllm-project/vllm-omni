@@ -90,6 +90,7 @@ from vllm_omni.engine.duplex.events import (
 from vllm_omni.engine.duplex.plugin import (
     DuplexModelPlugin,
     DuplexModelSessionState,
+    DuplexUnitDecision,
     PcmAppendReservation,
     settle_response_runtime,
 )
@@ -813,18 +814,18 @@ class DuplexSessionRunner:
         final = stage_id >= final_stage_id
         if not (context.segment_finished or final or decision is not None):
             return None
-        # A decision, or a segment end of a stage before the final one: the plugin may classify it.
-        classified = decision is not None or (context.segment_finished and not final)
+        unit_decision = None
+        if decision is not None or (context.segment_finished and not final):
+            unit_decision = clock.unit_decision(stage_id=stage_id, decision=decision, output=output, context=context)
+        elif stage_id == 0 and final and self.plugin.data_plane.final_stage0_is_listen(output):
+            # Projection advances the Thinker's token cursor, so read the outcome first.
+            unit_decision = DuplexUnitDecision(label="listen")
         return StageProgress(
             stage_id=stage_id,
             final_stage_id=final_stage_id,
             epoch=context.identity.fence.epoch,
             segment_finished=context.segment_finished,
-            decision=(
-                clock.unit_decision(stage_id=stage_id, decision=decision, output=output, context=context)
-                if classified
-                else None
-            ),
+            decision=unit_decision,
             output=output if final else None,
             context=context if final else None,
         )
@@ -2178,6 +2179,11 @@ class DuplexSessionRunner:
                 return
         if overlap_policy.should_force_listen_for_auto_response_overlap(event, payload, auto_responds=auto_responds):
             payload["force_listen"] = True
+        if self._input_clock is not None and video_frames and (defer_append or not auto_responds):
+            self._refuse_append(
+                "invalid_input_modality", "Clocked video requires automatic streaming input", event, reset_detector=True
+            )
+            return
         if not buffer_overlap_audio:
             await self._maybe_commit_vad_turn(vad_result)
             return
@@ -2186,13 +2192,16 @@ class DuplexSessionRunner:
             self.session, event, payload
         )
         raw_audio_bytes = helpers.audio_payload_size_bytes(payload)
+        input_bytes = raw_audio_bytes
+        if raw_audio_bytes and video_frames:
+            input_bytes += model_state.audio_buffer.joint_frame_bytes(video_frames)
         pending_before = model_state.audio_buffer.pending_byte_count
         limit = int(self.manager.runtime_config.max_pending_input_bytes_per_session) + queued_tail_bytes
-        # No await between releasing this segment's charge and reserving PCM bytes.
+        # No await between releasing this segment's charge and reserving retained media.
         if release_queued_input is not None:
             release_queued_input()
         try:
-            if not session.reserve_input_bytes(raw_audio_bytes, limit=limit):
+            if not session.reserve_input_bytes(input_bytes, limit=limit):
                 self._refuse_append(
                     "input_backpressure",
                     "Duplex session pending input exceeds server limit",
@@ -2210,7 +2219,7 @@ class DuplexSessionRunner:
                 allow_emit=allow_emit,
             )
         except ValueError as exc:
-            session.release_input_bytes(raw_audio_bytes)
+            session.release_input_bytes(input_bytes)
             self._refuse_append("bad_event", str(exc), event, reset_detector=True)
             return
         # Only audio the buffer actually took counts as input for the next commit.
@@ -2219,9 +2228,9 @@ class DuplexSessionRunner:
         if pcm_reservation is None or pcm_reservation.payload is None:
             # Buffered appends emit no payload. Transactional buffers also
             # return a reservation so a rejected mutation can be rolled back.
-            # Undo the speculative audio reserve and re-apply the exact pending
+            # Undo the speculative media reserve and re-apply the exact pending
             # delta so retained video frames are counted (and later released).
-            session.release_input_bytes(raw_audio_bytes)
+            session.release_input_bytes(input_bytes)
             pending_delta = model_state.audio_buffer.pending_byte_count - pending_before
             if pending_delta > 0 and not session.reserve_input_bytes(pending_delta, limit=limit):
                 if pcm_reservation is not None:
@@ -2247,7 +2256,7 @@ class DuplexSessionRunner:
             await self._maybe_commit_vad_turn(vad_result)
             return
         if pcm_reservation.byte_count == 0:
-            session.release_input_bytes(raw_audio_bytes)
+            session.release_input_bytes(input_bytes)
         append_payload = pcm_reservation.payload
         await self._start_append(append_payload, final=False, pcm_reservation=pcm_reservation)
         if allow_emit:
@@ -2514,10 +2523,14 @@ class DuplexSessionRunner:
             return Fraction(0)
         model_state = self.model_state
         if pcm_reservation is not None:
-            byte_count = pcm_reservation.byte_count
+            byte_count = pcm_reservation.byte_count - model_state.audio_buffer.joint_frame_bytes(
+                payload.get("video_frames")
+            )
         elif retained_committed_payload is not None and model_state.committed_audio_reserved_bytes > 0:
             # The committed payload is padded to a whole unit; count the client's audio only.
-            byte_count = model_state.committed_audio_reserved_bytes
+            byte_count = model_state.committed_audio_reserved_bytes - model_state.audio_buffer.joint_frame_bytes(
+                retained_committed_payload.get("video_frames")
+            )
         else:
             byte_count = helpers.audio_payload_size_bytes(retained_committed_payload or payload)
         return Fraction(

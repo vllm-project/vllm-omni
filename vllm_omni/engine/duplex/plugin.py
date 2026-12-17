@@ -147,6 +147,10 @@ class PcmAppendReservation(ABC):
 
 
 class PcmAppendBuffer(ABC):
+    def joint_frame_bytes(self, frames: object) -> int:
+        """Bytes retained alongside PCM that must not advance the audio clock."""
+        return 0
+
     @property
     @abstractmethod
     def pending_byte_count(self) -> int: ...
