@@ -583,6 +583,18 @@ def test_media_commands_are_bounded(monkeypatch: pytest.MonkeyPatch, tmp_path: P
         bounded_run(["ffmpeg"], timeout_s=3.0)
 
 
+def test_media_commands_do_not_read_the_terminal(monkeypatch: pytest.MonkeyPatch):
+    seen: dict[str, object] = {}
+
+    def run(command, **kwargs):
+        seen.update(kwargs)
+        return subprocess.CompletedProcess(command, 0, b"", b"")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    oi._run_media_command(["ffmpeg"], timeout_s=3.0)
+    assert seen["stdin"] is subprocess.DEVNULL
+
+
 def test_media_duration_is_bounded_before_decode(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     calls = 0
 
