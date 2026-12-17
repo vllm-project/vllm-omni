@@ -257,11 +257,17 @@ class DistributedVaeMixin:
 
     def _execute_image_tiles(self, tensor, split, execute, merge, runner):
         """Share splitting, local planning and result assembly for both directions."""
+        op = DistributedOperator(
+            split=split,
+            exec=runner.exec if runner is not None else execute,
+            merge=merge,
+            exec_many=runner.exec_many if runner is not None else None,
+            planner=runner,
+        )
         if self.is_distributed_enabled():
-            op = DistributedOperator(split, execute, merge, runner.run if runner is not None else None)
             return self.distributed_executor.execute(tensor, op, broadcast_result=True)
         tasks, grid = split(tensor)
-        outputs = dict(runner.run(tasks))
+        outputs = dict(dispatch_tiles(tasks, op.exec, op.exec_many, op.planner))
         return merge({task.grid_coord: outputs[task.tile_id] for task in tasks}, grid)
 
     def init_distributed(self):

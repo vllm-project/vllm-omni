@@ -397,3 +397,37 @@ def test_execute_dispatches_packed_batches_and_single_tail(monkeypatch):
     result = executor.execute(inputs, BatchOperator(), broadcast_result=False)
     assert calls == [("many", (5, 1, 1, 2, 2)), ("single", 5)]
     torch.testing.assert_close(result, inputs + 1)
+
+
+@pytest.mark.parametrize("distributed", [False, True])
+def test_image_tiles_share_dispatch(monkeypatch, distributed):
+    from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
+
+    calls = []
+
+    def forward(tensor):
+        calls.append(tensor.size(0))
+        return tensor + 1
+
+    runner = VaeTileRunner(
+        runner_id="image",
+        device=torch.device("cpu"),
+        execute_fn=forward,
+        contract=VaeTileContract("decode", True, False, "none", True, 0),
+        limits=VaeTileLimits(batch_size=2),
+    )
+    vae = DummyMixin()
+    vae.distributed_executor.world_size = 1
+    monkeypatch.setattr(vae.distributed_executor, "gather_tensors", lambda x: [x.clone()])
+    monkeypatch.setattr(vae, "is_distributed_enabled", lambda: distributed)
+    inputs = torch.arange(3, dtype=torch.float32).reshape(1, 1, 1, 1, 3)
+
+    def split(x):
+        return [TileTask(i, (i,), tile) for i, tile in enumerate(x.split(1, dim=4))], GridSpec((4,), (3,))
+
+    def merge(outputs, grid):
+        return torch.cat([outputs[(i,)] for i in range(grid.grid_shape[0])], dim=4)
+
+    result = vae._execute_image_tiles(inputs, split, lambda _: pytest.fail("native fallback"), merge, runner)
+    assert calls == [2, 1]
+    torch.testing.assert_close(result, inputs + 1)
