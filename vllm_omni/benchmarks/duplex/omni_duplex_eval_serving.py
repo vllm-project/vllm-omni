@@ -22,14 +22,21 @@ from vllm.benchmarks.datasets import SampleRequest
 from vllm.benchmarks.lib.endpoint_request_func import RequestFuncInput, RequestFuncOutput
 
 from vllm_omni.benchmarks.duplex.omni_duplex_eval_dataset import DEFAULT_DATASET, DuplexSample, load_samples
-from vllm_omni.benchmarks.duplex.omni_duplex_eval_eval import evaluate_sample, summarize_scores
+from vllm_omni.benchmarks.duplex.omni_duplex_eval_eval import (
+    DEFAULT_JUDGE_FRAME_MAX_SIDE,
+    evaluate_sample,
+    summarize_scores,
+)
 from vllm_omni.benchmarks.duplex.omni_duplex_eval_judge import DuplexJudge
 from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import (
+    BACKEND_LIVE,
     DEFAULT_INSTRUCTIONS,
+    MIX_QUESTION,
     GenerateSampleResult,
     PreparedReferenceAudio,
     PreparedSample,
     prepare_sample,
+    write_failed_sample_diagnostics,
     write_sample_result,
 )
 from vllm_omni.benchmarks.duplex_session_inputs import TURN_DETECTION_NONE
@@ -48,6 +55,7 @@ class DuplexEvalEvaluation:
     fps: int = 2
     window_size: float = 10.0
     workers: int = 1
+    frame_max_side: int | None = DEFAULT_JUDGE_FRAME_MAX_SIDE
 
 
 @dataclass
@@ -56,6 +64,7 @@ class OmniDuplexEvalSampleRequest(SampleRequest):
     response_root: Path = Path("omni-duplex-eval-output")
     ref_audio: PreparedReferenceAudio | None = field(default=None, repr=False)
     fps: float = 1.0
+    mix: str = MIX_QUESTION
     turn_detection: str = TURN_DETECTION_NONE
     instructions: str | None = DEFAULT_INSTRUCTIONS
     evaluation: DuplexEvalEvaluation | None = field(default=None, repr=False)
@@ -103,9 +112,12 @@ def get_duplex_eval_samples(args: argparse.Namespace) -> list[SampleRequest]:
             fps=args.duplex_eval_judge_fps,
             window_size=args.duplex_eval_window_size,
             workers=args.duplex_eval_eval_workers,
+            frame_max_side=args.duplex_eval_judge_frame_max_side or None,
         )
     requests: list[SampleRequest] = []
     reference = PreparedReferenceAudio.from_path(args.duplex_eval_ref_audio) if args.duplex_eval_ref_audio else None
+    # Live sessions keep the model's own default prompt unless one is given.
+    default_instructions = None if getattr(args, "backend", None) == BACKEND_LIVE else DEFAULT_INSTRUCTIONS
     for index, sample in enumerate(samples):
         requests.append(
             OmniDuplexEvalSampleRequest(
@@ -117,9 +129,10 @@ def get_duplex_eval_samples(args: argparse.Namespace) -> list[SampleRequest]:
                 response_root=root,
                 ref_audio=reference,
                 fps=args.duplex_eval_fps,
+                mix=args.duplex_eval_mix,
                 turn_detection=args.duplex_eval_turn_detection,
                 instructions=(
-                    DEFAULT_INSTRUCTIONS
+                    default_instructions
                     if args.duplex_eval_instructions is None
                     else args.duplex_eval_instructions or None
                 ),
@@ -138,6 +151,7 @@ def prepare_duplex_eval_sample(request: OmniDuplexEvalSampleRequest) -> Prepared
         media_dir=request.response_root / request.sample.split / ".media" / request.sample.id,
         ref_audio=request.ref_audio,
         fps=request.fps,
+        mix=request.mix,
     )
 
 
@@ -165,6 +179,7 @@ def _evaluate_published_samples(
                 judge,
                 judge_fps=options.fps,
                 judge_video_mode=options.video_mode,
+                judge_frame_max_side=options.frame_max_side,
                 window_size=options.window_size,
             )
         except Exception as exc:  # noqa: BLE001 - preserve other cases and completed service measurements
@@ -204,9 +219,30 @@ def finalize_duplex_eval(samples: list[SampleRequest], outputs: list[RequestFunc
     errors: list[str] = []
     published: list[OmniDuplexEvalSampleRequest] = []
     published_with_unfinished_responses = 0
+    failed_diagnostics = 0
+    admission_without_result = []
     for sample, output in rows:
         result = getattr(output, "duplex_eval_result", None)
-        if not output.success or not isinstance(result, GenerateSampleResult):
+        if not isinstance(result, GenerateSampleResult):
+            if sample.sample is None:
+                continue
+            admission_without_result.append(
+                {
+                    "split": sample.sample.split,
+                    "id": sample.sample.id,
+                    "admission_retry_count": getattr(output, "duplex_admission_retries", 0),
+                    "admission_wait_ms": getattr(output, "duplex_admission_wait_ms", 0.0),
+                }
+            )
+            continue
+        if not output.success:
+            try:
+                write_failed_sample_diagnostics(result)
+                failed_diagnostics += 1
+            except OSError as exc:
+                message = f"Cannot publish failed-session diagnostics for {result.output}: {exc}"
+                errors.append(message)
+                logger.exception(message)
             continue
         request_metrics.extend(result.request_metrics)
         session_metrics.append(result.session_metrics)
@@ -230,6 +266,8 @@ def finalize_duplex_eval(samples: list[SampleRequest], outputs: list[RequestFunc
         "response_root": str(root),
         "published": len(published),
         "published_with_unfinished_responses": published_with_unfinished_responses,
+        "failed_diagnostics": failed_diagnostics,
+        "admission_without_result": admission_without_result,
         "artifact_errors": errors,
     }
     if published_with_unfinished_responses:

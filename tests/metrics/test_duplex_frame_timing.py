@@ -439,6 +439,9 @@ def test_audio_emit_site_attributes_overlap_chunk_to_draining_response(
             session=session,
             plugin=SimpleNamespace(data_plane=_Plane()),
             run=SimpleNamespace(closing=False),
+            # The emit path records into the history-calibration ledger
+            # before emitting; this session runs without one.
+            history_calibration=None,
         ),
         out,
         close_from_runtime=_noop,

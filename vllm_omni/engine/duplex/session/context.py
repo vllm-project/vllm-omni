@@ -32,11 +32,42 @@ if TYPE_CHECKING:
     )
     from vllm_omni.engine.duplex.plugin import DuplexModelPlugin, DuplexModelSessionState
     from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession
+    from vllm_omni.engine.duplex.session.history_calibration import HistoryCalibration
     from vllm_omni.engine.duplex.session.manager import DuplexSessionManager
     from vllm_omni.engine.duplex.session.tool_calls import ToolCallLedger
     from vllm_omni.metrics.stats import StageRequestStats
 
 _OffloadT = TypeVar("_OffloadT")
+
+
+@dataclass(slots=True)
+class SubmittedUnitAudioSpan:
+    """Per-unit submission and audio playback window for resident KV rollback."""
+
+    epoch: int
+    seq: int
+    turn_id: int
+    silence_continuation: bool = False
+    stage0_decided: str | None = None
+    audio_start_ms: int | None = None
+    audio_completed: bool = False
+    audio_end_ms: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class InterruptionPlaybackSnapshot:
+    """Playback truth captured before response cancellation clears the active cursor."""
+
+    epoch: int
+    active_turn: int
+    ack_received: bool
+    acked_ms: int
+    playback_owner_turn: int | None
+
+    def heard(self, turn_id: int, audio_start_ms: int | None) -> bool:
+        return audio_start_ms is not None and (
+            not self.ack_received or (turn_id == self.playback_owner_turn and audio_start_ms < self.acked_ms)
+        )
 
 
 @dataclass(slots=True)
@@ -49,6 +80,10 @@ class DuplexRunState:
 
     #: An irreversible close has begun: commands and control ops are refused.
     closing: bool = False
+    #: A close is waiting for admitted audio to reach the action ledger. New
+    #: commands are refused, but ``closing`` stays false so the mailbox keeps
+    #: ingesting the stage outputs in flight.
+    draining: bool = False
     #: ``session.closed`` / ``session.expired`` already left the runner.
     closed_emitted: bool = False
     #: The terminal event is deferred to the manager, which emits it after the
@@ -59,10 +94,29 @@ class DuplexRunState:
     runtime_closed: bool = False
     #: Request id of the resumable data-plane stream currently bound to the session.
     stream_request_id: str | None = None
+    #: Suppress output until the ordered resident interruption reaches Stage 0.
+    pending_interruptions: int = 0
+    #: Late downstream output from these model turns must not reopen a reply.
+    interrupted_through_turn: tuple[int, int] | None = None
+    #: Model-confirmed (epoch, turn) allowed to continue past incomplete PCM.
+    partial_input_continuation_turn: tuple[int, int] | None = None
     #: Plugin signaled that the next user commit may start while the current
     #: assistant audio is still draining. Cleared on barge-in/cancel, or when
-    #: the next ephemeral turn begins. Orthogonal to barge-in (which aborts).
+    #: the next ephemeral turn begins. Orthogonal to barge-in (which cancels the reply).
     concurrent_turn_requests_released: bool = False
+    #: The plugin wants the next silence append issued immediately instead of on
+    #: the 80 ms pacing clock (for example while a model decodes a tool call).
+    fast_path_active: bool = False
+    #: Invalidate queued fast appends and dropping across session updates.
+    fast_path_config_generation: int | None = None
+    #: Client frames dropped because the model was on the fast path.
+    fast_path_dropped_frames: int = 0
+    submitted_unit_ledger: list[SubmittedUnitAudioSpan] = field(default_factory=list)
+    submitted_unit_ledger_generation: int = 0
+
+    @property
+    def interruption_pending(self) -> bool:
+        return self.pending_interruptions > 0
 
 
 class RunnerServices(Protocol):
@@ -105,6 +159,7 @@ class DuplexSessionContext:
     #: ``session.tool_calls``): the calls this session exposed and their one
     #: terminal state each.
     tool_calls: ToolCallLedger
+    history_calibration: HistoryCalibration | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -151,7 +206,8 @@ class DuplexSessionTasks:
         return task is not None and task in self.runner_cancelled
 
     def has_response_bound_append_tasks(self) -> bool:
-        return any(meta.response_bound for meta in self.append_tasks.values())
+        # A finished task can remain tracked until its done callback runs.
+        return any(meta.response_bound and not task.done() for task, meta in self.append_tasks.items())
 
     async def cancel_append_tasks(self, timeout_s: float = 0.25, *, response_bound_only: bool = False) -> bool:
         """Cancel the tracked appends; the caller owns their responses from here on.
@@ -192,10 +248,14 @@ class CommittedInputContinuation:
 
 @dataclass(frozen=True, slots=True)
 class StageOutput:
-    """One stage result, queued for the session that owns the request."""
+    """One stage result, queued for the session that owns the request.
+
+    A capture step (``capture_only``) carries a step's action-capture payload
+    and nothing else: no output, no decision, no projection.
+    """
 
     stage_id: int
-    output: RequestOutput
+    output: RequestOutput | None
     metrics: StageRequestStats | None
     request_id: str
     context: DuplexOutputContext
@@ -203,3 +263,4 @@ class StageOutput:
     input_transcript: str | None = None
     input_item_id: str | None = None
     project_output: bool = True
+    capture_only: bool = False

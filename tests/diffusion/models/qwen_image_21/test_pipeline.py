@@ -6,18 +6,63 @@ order, KV-cache assembly across step phases, and the post-process func."""
 
 import json
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
 from torch import nn
 
-from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+from vllm_omni.diffusion.forward_context import get_forward_context, set_forward_context
+from vllm_omni.diffusion.models.qwen_image_21 import pipeline_qwen_image_21 as pipeline_module
 from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import (
     QwenImage21Pipeline,
     get_qwen_image_21_post_process_func,
 )
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
+
+
+@pytest.mark.parametrize(
+    "cuda,degree,backend,chunks,expected",
+    [
+        (True, 4, "auto", 0, "nccl"),
+        (True, 4, "copy_engine", 0, "copy_engine"),
+        (True, 4, "nccl", 0, "nccl"),
+        (True, 4, "auto", 2, "auto"),
+        (True, 1, "auto", 0, "auto"),
+        (False, 4, "auto", 0, "auto"),
+    ],
+)
+def test_ulysses_transport_default(
+    monkeypatch: pytest.MonkeyPatch, cuda: bool, degree: int, backend: str, chunks: int, expected: str
+) -> None:
+    parallel = DiffusionParallelConfig(
+        ulysses_degree=degree, ulysses_a2a_backend=backend, ulysses_overlap_chunks=chunks
+    )
+    config = OmniDiffusionConfig(model=".", parallel_config=parallel)
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: cuda)
+    monkeypatch.setattr(pipeline_module, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(pipeline_module, "prefetch_subfolders", MagicMock())
+    monkeypatch.setattr(pipeline_module.FlowMatchEulerDiscreteScheduler, "from_pretrained", MagicMock())
+    monkeypatch.setattr(pipeline_module, "from_pretrained_with_prefetch", MagicMock())
+
+    class TransportProbe(nn.Module):
+        def __init__(self, od_config: OmniDiffusionConfig, **kwargs: object) -> None:
+            super().__init__()
+            active = get_forward_context().omni_diffusion_config
+            assert active is not None
+            self.backend = active.parallel_config.ulysses_a2a_backend
+            assert od_config.parallel_config.ulysses_a2a_backend == self.backend
+
+    monkeypatch.setattr(pipeline_module, "QwenImage21Transformer2DModel", TransportProbe)
+    with set_forward_context(omni_diffusion_config=config):
+        pipeline = QwenImage21Pipeline(od_config=config)
+        assert pipeline.transformer.backend == expected
+        assert get_forward_context().omni_diffusion_config is config
+        replacement = TransportProbe(od_config=config)
+        assert replacement.backend == backend
 
 
 def _toy_pipeline() -> QwenImage21Pipeline:
@@ -116,13 +161,14 @@ def test_prepare_latents_rejects_generator_list_length_mismatch():
         )
 
 
-def test_prepare_latents_concatenates_multiple_condition_images():
+@pytest.mark.parametrize("num_images", [2, 4, 5, 10])
+def test_prepare_latents_concatenates_multiple_condition_images(num_images):
     pipeline = _toy_pipeline()
-    first = torch.full((2, 4, 1, 4, 4), 1.0)
-    second = torch.full((2, 4, 1, 2, 2), 3.0)
+    sizes = [4] + [2] * (num_images - 1)
+    images = [torch.full((2, 4, 1, size, size), float(i + 1)) for i, size in enumerate(sizes)]
 
     _, image_latents = pipeline.prepare_latents(
-        [first, second],
+        images,
         batch_size=2,
         num_channels_latents=4,
         height=32,
@@ -132,10 +178,12 @@ def test_prepare_latents_concatenates_multiple_condition_images():
         generator=torch.Generator().manual_seed(0),
     )
 
-    # Token dim concatenates the packed condition images: 16 + 4 per row.
-    assert image_latents.shape == (2, 20, 4)
-    torch.testing.assert_close(image_latents[:, :16].mean(), torch.tensor(1.0))
-    torch.testing.assert_close(image_latents[:, 16:].mean(), torch.tensor(3.0))
+    assert image_latents.shape == (2, sum(size * size for size in sizes), 4)
+    offset = 0
+    for i, size in enumerate(sizes):
+        tokens = image_latents[:, offset : offset + size * size]
+        torch.testing.assert_close(tokens, torch.full_like(tokens, float(i + 1)))
+        offset += size * size
 
 
 # ---------------------------------------------------------------------------
@@ -348,6 +396,44 @@ def test_resolve_prompt_seq_len_keeps_prefill_padding_after_batch_shrink():
 # ---------------------------------------------------------------------------
 
 
+def test_prompt_encoding_keeps_all_hidden_states_without_generation_cache():
+    pipeline = _toy_pipeline()
+    pipeline.device = torch.device("cpu")
+    pipeline.prompt_template_t2i = "{}"
+    pipeline._max_length = 128
+    pipeline._img_token_id = 99
+    pipeline._drop_idx = 1
+    ids = torch.tensor([[1, 2, 3, 4]])
+    mask = torch.ones_like(ids)
+    hidden = torch.arange(12, dtype=torch.float32).view(1, 4, 3)
+
+    class Processor:
+        def tokenizer(self, text, **kwargs):
+            return SimpleNamespace(attention_mask=mask)
+
+        def __call__(self, **kwargs):
+            return SimpleNamespace(to=lambda device: SimpleNamespace(input_ids=ids, attention_mask=mask))
+
+    class Encoder(nn.Module):
+        dtype = torch.float32
+
+        def __init__(self):
+            super().__init__()
+            self.model = SimpleNamespace(norm=nn.LayerNorm(3))
+
+        def forward(self, input_ids, attention_mask, output_hidden_states, logits_to_keep, use_cache):
+            assert output_hidden_states and logits_to_keep == 1 and not use_cache
+            return SimpleNamespace(hidden_states=(self.model.norm(hidden),))
+
+    pipeline.processor = Processor()
+    pipeline.text_encoder = Encoder()
+    embeddings, attention_mask, slots = pipeline._get_qwen_prompt_embeds("sample")
+    assert torch.equal(embeddings, hidden[:, 1:])
+    assert torch.equal(attention_mask, mask[:, 1:])
+    assert not slots.any()
+    assert not pipeline.text_encoder.model.norm._forward_hooks
+
+
 @pytest.fixture
 def postprocess(tmp_path):
     vae_dir = tmp_path / "vae"
@@ -402,3 +488,22 @@ def test_postprocess_envelope_normalizes_non_dict_metadata(postprocess):
     result = postprocess({"payload": {"image": torch.rand(1, 4, 16, 16)}, "metadata": "bogus"})
 
     assert result["metadata"] == {}
+
+
+def test_online_fp8_ignored_layers_become_name_patterns() -> None:
+    """Both quant switches reach an online FP8 config, which matches full prefixes by default."""
+    from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import (
+        _exclude_text_encoder_subtrees_from_quant,
+    )
+    from vllm_omni.diffusion.models.qwen_image_21.qwen_image_21_transformer import (
+        _enable_pattern_ignored_layers,
+    )
+    from vllm_omni.quantization import build_quant_config
+
+    dit_config = build_quant_config("fp8", ignored_layers=["img_mlp"])
+    assert _enable_pattern_ignored_layers(dit_config) is dit_config
+    assert dit_config.ignored_layers_match_mode == "substring"
+
+    text_encoder_config = _exclude_text_encoder_subtrees_from_quant(build_quant_config("fp8"))
+    assert text_encoder_config.ignored_layers == ["model.visual", "lm_head"]
+    assert text_encoder_config.ignored_layers_match_mode == "substring"

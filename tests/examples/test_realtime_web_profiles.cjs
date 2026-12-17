@@ -4,13 +4,67 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const root = path.resolve(__dirname, '../../examples/online_serving/realtime_web/app/static');
-const context = vm.createContext({ URL });
-for (const name of ['common', 'minicpm_native', 'qwen3_turn', 'aura_ptt', 'joyai_turn']) {
+const context = vm.createContext({ URL, btoa: value => Buffer.from(value, 'binary').toString('base64') });
+for (const name of ['common', 'minicpm_native', 'qwen3_turn', 'aura_ptt', 'joyai_turn', 'personaplex_native']) {
   vm.runInContext(fs.readFileSync(path.join(root, `profiles/${name}.js`), 'utf8'), context);
 }
 const profiles = context.OmniRealtimeProfiles;
 const plain = (value) => JSON.parse(JSON.stringify(value));
 const config = { model: 'Qwen/Qwen3-Omni-30B-A3B-Instruct', realtimePath: 'v1/realtime' };
+
+test('PersonaPlex configures native duplex and sends exact float32 frames across capture chunks', () => {
+  const profile = profiles['personaplex-native']();
+  const url = new URL(profile.url({}, 'https://localhost/'));
+  assert.equal(url.searchParams.get('duplex'), '1');
+  assert.equal(url.searchParams.get('autostart'), '0');
+  const [update] = profile.initialMessages({}, 'Help plan a trip.');
+  assert.equal(update.session.model, 'nvidia/personaplex-7b-v1');
+  assert.equal(update.session.instructions, 'Help plan a trip.');
+  assert.equal(update.session.output_audio_format, 'pcm16');
+  assert.equal(update.session.turn_detection, null);
+  assert.equal(profile.appendMessages(new Int16Array(1000).fill(16384)).length, 0);
+  const events = profile.appendMessages(new Int16Array(3000).fill(-16384));
+  assert.equal(events.length, 2);
+  for (const event of events) {
+    assert.equal(event.format, 'pcm_f32le');
+    assert.equal(event.sample_rate_hz, 24000);
+    assert.equal(Buffer.from(event.audio, 'base64').length, 1920 * 4);
+  }
+  const first = Buffer.from(events[0].audio, 'base64');
+  assert.equal(first.readFloatLE(0), 0.5);
+  assert.equal(first.readFloatLE(1000 * 4), -0.5);
+  profile.initialMessages({}, 'New session.');
+  assert.equal(profile.appendMessages(new Int16Array(1760)).length, 0);
+  assert.equal(profile.appendMessages(new Int16Array(160)).length, 1);
+  assert.deepEqual(plain(profile.commitMessages()), []);
+});
+
+test('PersonaPlex caption grouping uses audio time and resets at a new response', () => {
+  const profile = profiles['personaplex-native']();
+  const text = (response_id, delta) => profile.mapEvent({ type: 'response.output_audio_transcript.delta', response_id, delta });
+  assert.equal(text('r1', 'Hello').newTranscript, true);
+  assert.equal(text('r1', ' there.').newTranscript, false);
+  profile.mapEvent({ type: 'response.created', response: { id: 'r2' } });
+  const next = text('r2', 'Hello');
+  assert.equal(next.newTranscript, true);
+  assert.equal(next.transcriptId, 'r2:caption-1');
+  assert.equal(profile.mapEvent({ type: 'response.output_audio_transcript.done', response_id: 'r2', transcript: 'Hello' }).text, 'Hello');
+});
+
+test('PersonaPlex final captions preserve raw streamed spaces and Unicode offsets', () => {
+  const profile = profiles['personaplex-native']();
+  profile.mapEvent({ type: 'response.created', response: { id: 'r1' } });
+  const prefix = ' Hello 🌍.';
+  const suffix = ' Again.';
+  profile.mapEvent({ type: 'response.output_audio_transcript.delta', response_id: 'r1', delta: prefix });
+  profile.mapEvent({ type: 'response.output_audio.delta', response_id: 'r1',
+    sample_rate_hz: 24000, delta: Buffer.alloc(2400 * 24 * 2).toString('base64') });
+  profile.mapEvent({ type: 'response.output_audio_transcript.delta', response_id: 'r1', delta: suffix });
+  const final = profile.mapEvent({ type: 'response.output_audio_transcript.done', response_id: 'r1',
+    transcript: prefix + suffix });
+  assert.equal(final.text, suffix);
+  assert.equal(final.transcriptId, 'r1:caption-2');
+});
 
 test('MiniCPM keeps native flags, reference voice, camera, acknowledgements and no commits', () => {
   const native = profiles['minicpm-native']();
@@ -95,6 +149,22 @@ test('VAD uses nested format and interruptible endpoint detection', () => {
   assert.match(vad.mapEvent({ type: 'error', code: 'server_vad_initialization_failed' }).message, /Silero/);
 });
 
+test('Qwen semantic VAD is explicit and reports its extra dependency and latency', () => {
+  const semantic = profiles['qwen3-turn']({ ...config, turnMode: 'semantic_vad' });
+  const [update] = plain(semantic.initialMessages(config, 'help'));
+  assert.deepEqual(update.session.audio.input.turn_detection, {
+    type: 'semantic_vad', eagerness: 'auto', create_response: true, interrupt_response: true,
+  });
+  assert.equal(new URL(semantic.url(config, 'https://localhost/')).searchParams.get('duplex'), '1');
+  assert.match(semantic.description, /Smart Turn/);
+  assert.match(semantic.description, /1\.2/);
+  const error = semantic.mapEvent({ type: 'error', error: { code: 'semantic_vad_unavailable', message: 'Missing model' } });
+  assert.equal(error.kind, 'error');
+  assert.equal(error.fatal, true);
+  assert.match(error.message, /Smart Turn/);
+  assert.match(error.message, /--vad/);
+});
+
 function shell(profileName, turnMode = 'manual', options = {}) {
   const elements = new Map();
   class Element {
@@ -171,13 +241,13 @@ function shell(profileName, turnMode = 'manual', options = {}) {
     atob: (value) => Buffer.from(value, 'base64').toString('binary'),
   });
   ctx.window = ctx;
-  for (const name of ['common', 'minicpm_native', 'qwen3_turn', 'aura_ptt', 'joyai_turn']) {
+  for (const name of ['common', 'minicpm_native', 'qwen3_turn', 'aura_ptt', 'joyai_turn', 'personaplex_native']) {
     vm.runInContext(fs.readFileSync(path.join(root, `profiles/${name}.js`), 'utf8'), ctx);
   }
   // Expose closure controls only in the test VM; production has no test API.
   const source = fs.readFileSync(path.join(root, 'app.js'), 'utf8').replace(/\}\)\(\);\s*$/, `
     globalThis.testUI = { startSession, stopSession, handleEvent, playbackDrained,
-      microphoneUploadEnabled, flushCapture, setPttHeld, awaitQueue: () => audioChain,
+      microphoneUploadEnabled, flushCapture, setPttHeld, toggleMute, awaitQueue: () => audioChain,
       capture(samples = [100, 200]) { pendingCapture.push(new Int16Array(samples)); },
       setPendingFrame(frame) { cameraPendingFrame = frame; if (profile.stickyCamera) cameraLastFrame = frame; },
       state() { return { running, connectionReady, assistantActive, pttHeld, turnSubmitted, visionTurnLocked }; }
@@ -194,6 +264,19 @@ function shell(profileName, turnMode = 'manual', options = {}) {
     },
   };
 }
+
+test('AURA grounding box is coordinates for the preview, not transcript text', () => {
+  const aura = profiles['aura-ptt']();
+  const only = aura.presentAssistantText('<|box_start|>(712.0,531.0),(888.0,662.0)<|box_end|>');
+  assert.equal(only.displayText, '');
+  assert.deepEqual(plain(only.boxes), [[712, 531, 888, 662]]);
+  const mixed = aura.presentAssistantText('在這裡<|box_start|>10,20,30,40<|box_end|>。');
+  assert.equal(mixed.displayText, '在這裡。');
+  assert.deepEqual(plain(mixed.boxes), [[10, 20, 30, 40]]);
+  const partial = aura.presentAssistantText('看<|box_start|>(1,2)');
+  assert.equal(partial.displayText, '看');
+  assert.deepEqual(plain(partial.boxes), []);
+});
 
 test('JoyAI profile sends camera commits and playback acknowledgements', () => {
   const profile = profiles['joyai-turn']();
@@ -559,6 +642,16 @@ test('VAD handshake errors remain visible after resource cleanup', async () => {
   assert.equal(app.sockets[0].readyState, 3);
 });
 
+test('missing Smart Turn stops the session and preserves actionable guidance', async () => {
+  const app = shell('qwen3-turn', 'semantic_vad');
+  await app.ui.startSession();
+  await app.ui.handleEvent({ type: 'error', error: { code: 'semantic_vad_unavailable', message: 'Missing model' } });
+  assert.equal(app.ui.state().running, false);
+  assert.equal(app.elements.get('connectionState').textContent, 'Error');
+  assert.match(app.elements.get('runtimeDetail').textContent, /Smart Turn/);
+  assert.match(app.elements.get('runtimeDetail').textContent, /--vad/);
+});
+
 test('missing session acknowledgement fails instead of leaving Start disabled forever', async () => {
   const app = shell('qwen3-turn', 'vad', { silent: true });
   const starting = app.ui.startSession();
@@ -568,6 +661,21 @@ test('missing session acknowledgement fails instead of leaving Start disabled fo
   assert.equal(app.ui.state().running, false);
   assert.equal(app.elements.get('callButton').disabled, false);
   assert.match(app.elements.get('runtimeDetail').textContent, /handshake timed out/);
+});
+
+test('AURA hides a box-only reply in the transcript', async () => {
+  const app = shell('aura-ptt');
+  await app.ui.startSession();
+  await app.ui.handleEvent({
+    type: 'response.output_text.delta',
+    delta: '<|box_start|>(712.0,531.0),(888.0,662.0)<|box_end|>',
+    response_id: 'r-box',
+  });
+  const turns = app.elements.get('conversation').children;
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].hidden, true);
+  assert.equal(turns[0].children[1].textContent, '');
+  await app.ui.stopSession({ terminal: false });
 });
 
 test('Qwen does not duplicate text and audio-transcript channels', async () => {
@@ -581,6 +689,57 @@ test('Qwen does not duplicate text and audio-transcript channels', async () => {
   const turns = app.elements.get('conversation').children;
   assert.equal(turns.length, 1);
   assert.equal(turns[0].children[1].textContent, 'Hello');
+  await app.ui.stopSession({ terminal: false });
+});
+
+test('PersonaPlex keeps input clocked while speaking and replaces muted capture with silence', async () => {
+  const app = shell('personaplex-native');
+  await app.ui.startSession();
+  await app.ui.handleEvent({ type: 'response.created', response: { id: 'r1' } });
+  assert.equal(app.ui.microphoneUploadEnabled(), true);
+  const capture = app.nodes.find(node => node.name === 'fullduplex-pcm-capture');
+  const sendFrame = (samples = 1920) => {
+    capture.port.onmessage({ data: new Int16Array(samples).fill(16384).buffer });
+    app.ui.flushCapture();
+    return Buffer.from(app.sockets[0].sent.at(-1).audio, 'base64');
+  };
+  const bufferedSpeechSamples = 480;
+  assert.equal(sendFrame(1920 + bufferedSpeechSamples).readFloatLE(0), 0.5);
+  const sent = app.sockets[0].sent.length;
+  app.elements.get('muteButton').listeners.click();
+  assert.equal(app.ui.microphoneUploadEnabled(), false);
+  assert.equal(sendFrame(1920 - bufferedSpeechSamples).every(byte => byte === 0), true);
+  assert.equal(app.sockets[0].sent.length, sent + 1);
+  app.elements.get('muteButton').listeners.click();
+  assert.equal(sendFrame().readFloatLE(0), 0.5);
+  await app.ui.stopSession({ terminal: false });
+});
+
+test('PersonaPlex opens Assistant rows within one response without clearing playback', async () => {
+  const app = shell('personaplex-native');
+  await app.ui.startSession();
+  const response_id = 'continuous-session-response';
+  await app.ui.handleEvent({ type: 'response.created', response: { id: response_id } });
+  const text = delta => app.ui.handleEvent({ type: 'response.output_audio_transcript.delta', response_id, delta });
+  const audio = ms => app.ui.handleEvent({ type: 'response.output_audio.delta', response_id,
+    format: 'pcm16', sample_rate_hz: 24000, delta: Buffer.alloc(ms * 24 * 2).toString('base64') });
+  await text('First answer.');
+  await audio(400);
+  await text(' More detail.');
+  await audio(2400);
+  await text('Yes.');
+  await audio(2400);
+  await text('Yes.');
+  await app.ui.handleEvent({ type: 'response.output_audio_transcript.done', response_id,
+    transcript: 'First answer. More detail.Yes.Yes.' });
+  const turns = app.elements.get('conversation').children;
+  assert.deepEqual(turns.map(row => row.children[0].textContent), ['Assistant', 'Assistant', 'Assistant']);
+  assert.deepEqual(turns.map(row => row.children[1].textContent), ['First answer. More detail.', 'Yes.', 'Yes.']);
+  assert.equal(app.sockets.length, 1);
+  assert.equal(app.sockets[0].sent.some(event => event.type === 'response.cancel'), false);
+  const playback = app.nodes.find(node => node.name === 'fullduplex-pcm-playback');
+  assert.equal(playback.sent.some(message => message.type === 'clear'), false);
+  assert.ok(playback.sent.filter(message => message.type === 'audio').every(message => message.responseId === response_id));
   await app.ui.stopSession({ terminal: false });
 });
 
@@ -770,6 +929,111 @@ test('AURA does not open a second bubble for the same sentence after response.do
   await app.ui.stopSession({ terminal: false });
 });
 
+test('AURA holds vision-follow from a tool call until its follow-up answers', async () => {
+  const app = shell('aura-ptt');
+  await app.ui.startSession();
+  await app.ui.handleEvent({ type: 'response.created', response_id: 'r1' });
+  assert.equal(app.ui.state().visionTurnLocked, true);
+  await app.ui.handleEvent({
+    type: 'response.done',
+    response_id: 'r1',
+    response: { id: 'r1', output: [{ type: 'function_call', name: 'calculator', call_id: 'c1', arguments: '{}' }] },
+  });
+  assert.equal(app.ui.state().visionTurnLocked, true);
+  const notice = app.elements.get('conversation').children
+    .flatMap(row => row.children.map(child => child.textContent))
+    .join('\n');
+  assert.match(notice, /正在調用計算機，請稍等。/);
+  await app.ui.handleEvent({ type: 'response.created', response_id: 'r2' });
+  await app.ui.handleEvent({ type: 'response.done', response_id: 'r2' });
+  assert.equal(app.ui.state().visionTurnLocked, false);
+  await app.ui.stopSession({ terminal: false });
+});
+
+function tonePcm(rate, hz = 200) {
+  const pcm = new Int16Array(rate);
+  for (let index = 0; index < pcm.length; index += 1) {
+    pcm[index] = Math.round(12000 * Math.sin((2 * Math.PI * hz * index) / rate));
+  }
+  return pcm;
+}
+
+function collectHeard(player, rate) {
+  const heard = [];
+  let silent = 0;
+  for (let frame = 0; frame < 400 && heard.length < rate; frame += 1) {
+    const block = renderPlayback(player);
+    const peak = block.reduce((max, sample) => Math.max(max, Math.abs(sample)), 0);
+    if (peak < 1e-4) {
+      silent += 1;
+      if (heard.length > 0 && silent > 5) break;
+      continue;
+    }
+    silent = 0;
+    for (const sample of block) heard.push(sample);
+  }
+  return heard;
+}
+
+function prefers200Hz(heard) {
+  const body = heard.slice(2000, 10000);
+  const corr = (lag) => {
+    let score = 0;
+    for (let index = 0; index < body.length - lag; index += 4) score += body[index] * body[index + lag];
+    return score;
+  };
+  // 200 Hz period is 120 samples at 24 kHz; 300 Hz would prefer lag 80.
+  return corr(120) > corr(80);
+}
+
+test('AURA playback at 1x plays the full chunk without raising its pitch', async () => {
+  // aura_ptt.js ships playbackSpeed: 1 (real-time). The old 1.5x length bound
+  // fails once the profile stopped time-stretching.
+  const app = shell('aura-ptt', 'manual', { realPlayback: true });
+  await app.ui.startSession();
+  receive(app, { type: 'response.created', response: { id: 'r1' } });
+  const rate = 24000;
+  const pcm = tonePcm(rate);
+  receive(app, {
+    type: 'response.output_audio.delta',
+    response_id: 'r1',
+    delta: Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength).toString('base64'),
+    format: 'pcm16',
+    sample_rate_hz: rate,
+  });
+  await app.ui.awaitQueue();
+  receive(app, { type: 'response.output_audio.done', response_id: 'r1' });
+  receive(app, { type: 'response.done', response: { id: 'r1', status: 'completed' } });
+  await app.ui.awaitQueue();
+  const player = app.nodes.find(node => node.name === 'fullduplex-pcm-playback').player;
+  const heard = collectHeard(player, rate);
+  assert.ok(heard.length > 22000 && heard.length < 26000, `played ${heard.length} samples`);
+  assert.ok(prefers200Hz(heard), 'a 200 Hz tone must stay near 200 Hz at 1x');
+  await app.ui.stopSession({ terminal: false });
+});
+
+test('playback worklet at 1.5x shortens audio without raising its pitch', () => {
+  // Keep time-stretch coverage without changing the shipped AURA profile speed.
+  let Playback;
+  const ctx = vm.createContext({
+    sampleRate: 24000,
+    AudioWorkletProcessor: class {
+      constructor() { this.port = { postMessage() {} }; }
+    },
+    registerProcessor: (_name, cls) => { Playback = cls; },
+  });
+  vm.runInContext(fs.readFileSync(path.join(root, 'playback_worklet.js'), 'utf8'), ctx);
+  const player = new Playback();
+  const rate = 24000;
+  player.handleMessage({
+    type: 'audio', responseId: 'r1', pcm: tonePcm(rate), initialBufferMs: 0, playbackSpeed: 1.5,
+  });
+  player.handleMessage({ type: 'drain', responseId: 'r1' });
+  const heard = collectHeard(player, rate);
+  assert.ok(heard.length > 12000 && heard.length < 19000, `played ${heard.length} samples`);
+  assert.ok(prefers200Hz(heard), 'a 200 Hz tone must not become 300 Hz');
+});
+
 function visionAppends(app) {
   return app.sockets[0].sent.filter(e => e.type === 'input_audio_buffer.append' && e.is_speech === false);
 }
@@ -837,10 +1101,58 @@ test('AURA shell holds speech until PTT and opens one vision turn per two frames
   await app.ui.stopSession({ terminal: false });
 });
 
+test('AURA shows one bubble per item and keeps repeated syllables', async () => {
+  const app = shell('aura-ptt');
+  await app.ui.startSession();
+  const said = '哎，你看到我吗？';
+  const reply = '看到了，我正盯着你呢。';
+  await app.ui.handleEvent({
+    type: 'conversation.item.input_audio_transcription.completed', transcript: said, item_id: 'u1',
+  });
+  await app.ui.handleEvent({
+    type: 'conversation.item.input_audio_transcription.completed', transcript: said, item_id: 'u1',
+  });
+  await app.ui.handleEvent({
+    type: 'conversation.item.input_audio_transcription.completed', transcript: said, item_id: 'u3',
+  });
+  await app.ui.handleEvent({
+    type: 'conversation.item.input_audio_transcription.delta', delta: '哈', item_id: 'u2',
+  });
+  await app.ui.handleEvent({
+    type: 'conversation.item.input_audio_transcription.delta', delta: '哈', item_id: 'u2',
+  });
+  await app.ui.handleEvent({
+    type: 'conversation.item.input_audio_transcription.completed', transcript: '哈哈', item_id: 'u2',
+  });
+  await app.ui.handleEvent({
+    type: 'conversation.item.input_audio_transcription.delta', delta: '哈', item_id: 'u4',
+  });
+  await app.ui.handleEvent({
+    type: 'conversation.item.input_audio_transcription.delta', delta: '哈哈', item_id: 'u4',
+  });
+  await app.ui.handleEvent({
+    type: 'response.output_audio_transcript.delta', delta: reply, response_id: 'a1',
+  });
+  await app.ui.handleEvent({
+    type: 'response.output_audio_transcript.done', transcript: reply, response_id: 'a1',
+  });
+  await app.ui.handleEvent({
+    type: 'conversation.item.done',
+    item: { id: 'item_a1', role: 'assistant', content: [{ type: 'output_audio', transcript: reply }] },
+  });
+  await app.ui.handleEvent({
+    type: 'response.output_audio.delta', text: reply, audio: '', response_id: 'a1',
+  });
+  const turns = [...app.elements.get('conversation').children];
+  assert.deepEqual(turns.map(row => row.children[1].textContent), [said, said, '哈哈', '哈哈哈', reply]);
+  await app.ui.stopSession({ terminal: false });
+});
+
 test('AURA hold-to-talk stops local playback and does not cancel the response', async () => {
   const app = shell('aura-ptt', 'manual', { realPlayback: true });
   await app.ui.startSession();
   receive(app, { type: 'response.created', response: { id: 'old' } });
+  receive(app, audioChunk('old'));
   receive(app, audioChunk('old'));
   await app.ui.awaitQueue();
   const player = app.nodes.find(node => node.name === 'fullduplex-pcm-playback').player;
@@ -1153,4 +1465,62 @@ test('JoyAI camera and PTT profiles keep their existing speech-start handling', 
   for (const config of [{}, { speechInput: true, turnMode: 'manual' }]) {
     assert.equal(profiles['joyai-turn'](config).mapEvent(speech).kind, 'ignore');
   }
+});
+
+
+test('MiniCPM muted microphone sends each fresh camera frame without audio or commit', async () => {
+  const app = shell('minicpm-native');
+  await app.ui.startSession();
+  app.ui.capture();
+  app.ui.flushCapture();
+  app.ui.capture();
+  app.ui.setPendingFrame('PRE_MUTE');
+  app.ui.toggleMute();
+  const audioSamples = app.sockets[0].sent
+    .filter(e => typeof e.audio === 'string')
+    .reduce((total, e) => total + Buffer.from(e.audio, 'base64').length / 2, 0);
+  assert.equal(audioSamples, 16000, 'mute closes the open 1 s unit with silence');
+  assert.deepEqual(app.sockets[0].sent.at(-1).video_frames, ['PRE_MUTE']);
+  app.ui.setPendingFrame('VISION1');
+  app.ui.flushCapture();
+  assert.deepEqual(app.sockets[0].sent.at(-1), {
+    type: 'input_audio_buffer.append', video_frames: ['VISION1'],
+  });
+  const count = app.sockets[0].sent.length;
+  app.ui.flushCapture();
+  assert.equal(app.sockets[0].sent.length, count, 'no repeated frame or empty append');
+  app.ui.setPendingFrame('VISION2');
+  app.ui.flushCapture();
+  assert.deepEqual(app.sockets[0].sent.at(-1).video_frames, ['VISION2']);
+  app.ui.toggleMute();
+  app.ui.flushCapture();
+  assert.equal(app.sockets[0].sent.length, count + 1, 'old captured audio was discarded');
+  app.ui.capture();
+  app.ui.setPendingFrame('OMNI');
+  app.ui.flushCapture();
+  assert.equal(typeof app.sockets[0].sent.at(-1).audio, 'string');
+  assert.deepEqual(app.sockets[0].sent.at(-1).video_frames, ['OMNI']);
+  assert.equal(app.sockets[0].sent.some(e => e.type === 'input_audio_buffer.commit'), false);
+  const sentBeforeBoundaryMute = app.sockets[0].sent.length;
+  app.ui.toggleMute();
+  app.ui.toggleMute();
+  const unitSamples = app.sockets[0].sent
+    .filter(e => typeof e.audio === 'string')
+    .reduce((total, e) => total + Buffer.from(e.audio, 'base64').length / 2, 0);
+  assert.equal(unitSamples % 16000, 0, 'a second mute also lands on a unit boundary');
+  app.ui.toggleMute();
+  assert.equal(
+    app.sockets[0].sent.length,
+    sentBeforeBoundaryMute + 1,
+    'muting on a unit boundary sends no extra silence',
+  );
+});
+
+test('muted Qwen manual profile does not send MiniCPM frame-only input', async () => {
+  const app = shell('qwen3-turn');
+  await app.ui.startSession();
+  app.ui.toggleMute();
+  app.ui.setPendingFrame('FRAME');
+  app.ui.flushCapture();
+  assert.equal(app.sockets[0].sent.some(e => e.type === 'input_audio_buffer.append'), false);
 });

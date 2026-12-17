@@ -93,7 +93,7 @@ class TestWorkerWrapperBaseInitialization:
         )
         init_device = mocker.patch.object(DiffusionWorker, "init_device")
         mocker.patch(
-            "vllm_omni.diffusion.worker.diffusion_worker.resolve_obj_by_qualname",
+            "vllm_omni.diffusion.diffusion_engine.resolve_obj_by_qualname",
             return_value=FakeRunner,
         )
         mocker.patch.object(DiffusionWorker, "_create_profiler", return_value=None)
@@ -319,7 +319,11 @@ class TestWorkerWrapperBaseDelegation:
             kv_transfer_manager=None if native_kv else kv_manager,
             _kv_transfer_manager=kv_manager,
         )
-        worker.lora_manager = object()
+        lora_close = mocker.Mock(side_effect=lambda: events.append("lora"))
+        lora_weights = torch.ones(1)
+        lora_weights_ref = weakref.ref(lora_weights)
+        worker.lora_manager = SimpleNamespace(close=lora_close, pipeline=SimpleNamespace(weights=lora_weights))
+        del lora_weights
         worker.profiler = object()
         worker._sleep_saved_buffers = {"buffer": object()}
         worker._step_lora_state = {"request": (None, 1.0)}
@@ -338,6 +342,7 @@ class TestWorkerWrapperBaseDelegation:
             def release_pools(self):
                 assert worker.model_runner is None
                 assert worker.lora_manager is None
+                assert lora_weights_ref() is None
                 assert worker.profiler is None
                 assert worker._sleep_saved_buffers == {}
                 assert worker._step_lora_state == {}
@@ -348,8 +353,8 @@ class TestWorkerWrapperBaseDelegation:
 
         allocator = FakeAllocator()
         mocker.patch(
-            "vllm_omni.diffusion.worker.diffusion_worker._get_cumem_allocator_class",
-            return_value=SimpleNamespace(get_instance=lambda: allocator),
+            "vllm_omni.diffusion.worker.diffusion_worker._get_mem_allocator_instance",
+            return_value=allocator,
         )
         mocker.patch(
             "vllm_omni.diffusion.worker.diffusion_worker.shutdown_kv_connector",
@@ -385,6 +390,7 @@ class TestWorkerWrapperBaseDelegation:
         worker.shutdown()
 
         assert events == [
+            "lora",
             "offload",
             "kv",
             "connector",
@@ -399,6 +405,7 @@ class TestWorkerWrapperBaseDelegation:
         assert allocator.allocator_and_pools == {}
         assert not worker._owns_sleep_pool
         kv_manager.close.assert_called_once_with()
+        lora_close.assert_called_once_with()
         synchronize.assert_called_once_with()
         assert collect.call_count == 2
 
@@ -433,8 +440,8 @@ class TestWorkerWrapperBaseDelegation:
             release_pools=release_pools,
         )
         mocker.patch(
-            "vllm_omni.diffusion.worker.diffusion_worker._get_cumem_allocator_class",
-            return_value=SimpleNamespace(get_instance=lambda: allocator),
+            "vllm_omni.diffusion.worker.diffusion_worker._get_mem_allocator_instance",
+            return_value=allocator,
         )
         workers = []
         for _ in range(2):
@@ -493,7 +500,8 @@ class TestWorkerWrapperBaseDelegation:
         worker.model_runner = SimpleNamespace(
             pipeline=pipeline, offload_backend=offload_backend, kv_transfer_manager=None
         )
-        worker.lora_manager = SimpleNamespace(pipeline=pipeline)
+        lora_close = mocker.Mock()
+        worker.lora_manager = SimpleNamespace(pipeline=pipeline, close=lora_close)
         worker._sleep_saved_buffers = {"buffer": weights}
         del weights, pipeline
 
@@ -504,14 +512,27 @@ class TestWorkerWrapperBaseDelegation:
         assert worker.lora_manager is None
         assert worker._sleep_saved_buffers == {}
         assert weights_ref() is None
+        lora_close.assert_called_once_with()
 
     @pytest.mark.parametrize("owns_pool", [False, True])
     @pytest.mark.parametrize("cleanup_fails", [False, True])
-    def test_worker_shutdown_releases_only_owned_sleep_pool(self, mocker: MockerFixture, owns_pool, cleanup_fails):
+    @pytest.mark.parametrize("platform", ["cuda", "rocm", "xpu"])
+    def test_worker_shutdown_releases_only_owned_sleep_pool(
+        self, mocker: MockerFixture, owns_pool, cleanup_fails, platform
+    ):
         destroy = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.destroy_distributed_env")
         shutdown_connector = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.shutdown_kv_connector")
-        allocator_class = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker._get_cumem_allocator_class")
-        release = allocator_class.return_value.get_instance.return_value.release_pools
+        allocator = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker._get_mem_allocator_instance").return_value
+        release = allocator.release_pools
+        mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform.is_cuda",
+            return_value=platform == "cuda",
+        )
+        mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform.is_rocm",
+            return_value=platform == "rocm",
+        )
+        retire = mocker.patch("vllm_omni.patch.release_cumem_allocations_for_shutdown", return_value=0)
         if cleanup_fails:
             release.side_effect = RuntimeError("pool release failed")
         worker = DiffusionWorker.__new__(DiffusionWorker)
@@ -521,6 +542,7 @@ class TestWorkerWrapperBaseDelegation:
         worker.shutdown()
 
         assert release.call_count == int(owns_pool)
+        assert retire.call_count == int(owns_pool and platform in ("cuda", "rocm"))
         shutdown_connector.assert_called_once_with()
         destroy.assert_called_once_with()
         if not cleanup_fails:
@@ -882,6 +904,40 @@ class TestCustomPipelineWorkerExtension:
         # Verify load_model was called twice with different pipelines
         assert wrapper.worker.load_model.call_count == 2
         assert wrapper.worker.init_lora_manager.call_count == 2
+
+
+@pytest.mark.parametrize("supports_dynamic_lora", [None, True, False])
+def test_init_lora_manager_respects_pipeline_opt_out(mocker: MockerFixture, supports_dynamic_lora: bool | None) -> None:
+    from vllm_omni.diffusion.worker import diffusion_worker as worker_module
+
+    pipeline = SimpleNamespace()
+    if supports_dynamic_lora is not None:
+        pipeline.supports_dynamic_lora = supports_dynamic_lora
+    previous = mocker.Mock(pipeline=pipeline if supports_dynamic_lora is False else object())
+    manager = mocker.patch.object(worker_module, "DiffusionLoRAManager")
+    worker = object.__new__(DiffusionWorker)
+    worker.model_runner = SimpleNamespace(pipeline=pipeline)
+    worker.lora_manager = previous
+    worker.device = torch.device("cpu")
+    worker.od_config = SimpleNamespace(
+        lora_backend=worker_module.LoRABackend.PEFT,
+        lora_path=None,
+        lora_scale=1.0,
+        max_cpu_loras=1,
+        dtype=torch.float32,
+        lora_application=None,
+    )
+
+    worker.init_lora_manager()
+
+    previous.close.assert_called_once_with()
+    if supports_dynamic_lora is False:
+        manager.assert_not_called()
+        assert worker.lora_manager is None
+    else:
+        manager.assert_called_once()
+        assert manager.call_args.kwargs["pipeline"] is pipeline
+        assert worker.lora_manager is manager.return_value
 
 
 @pytest.mark.parametrize(

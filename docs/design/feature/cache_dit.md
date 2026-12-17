@@ -35,28 +35,29 @@ vLLM-omni integrates cache-dit through the `CacheDiTBackend` class, which provid
 Code outside `vllm_omni/diffusion/cache` must import Cache-DiT symbols from the
 package-level API: `vllm_omni.diffusion.cache.cachedit`.
 
-| Method/Class | Purpose | Behavior |
-|--------------|---------|----------|
-| `CacheDiTBackend` | Unified backend interface | Automatically handles enabler selection and cache refresh |
-| `enable_cache_for_dit()` | Apply caching to transformer | Configures DBCache on transformer blocks |
+| Method/Class             | Purpose                      | Behavior                                                  |
+| ------------------------ | ---------------------------- | --------------------------------------------------------- |
+| `CacheDiTBackend`        | Unified backend interface    | Automatically handles enabler selection and cache refresh |
+| `enable_cache_for_dit()` | Apply caching to transformer | Configures DBCache on transformer blocks                  |
 
 **Key APIs from Cache-DiT:**
 
 [Cache-DiT API Reference](https://cache-dit.readthedocs.io/en/latest/user_guide/CACHE_API/)
 
 | API | Description |
-|-----|-------------|
+| ----- | ------------- |
 | `BlockAdapter` | Core abstraction for applying cache-dit to transformers. Specifies transformer module(s), block list(s), and forward signature pattern(s). |
 | `ForwardPattern` | Defines block forward signature patterns: `Pattern_0`, `Pattern_1`, `Pattern_2` |
 | `ParamsModifier` | Per-transformer or per-block-list cache configuration customization |
 | `DBCacheConfig` | Configuration for DBCache parameters (warmup steps, cached steps, thresholds) |
-| `refresh_context()` | Update cache context | Called at every generation boundary |
+| `refresh_context()` | Update cache context; called at every generation boundary. |
 
 ---
 
 ## Standard Models: Automatic Support
 
 Most DiT models follow this pattern:
+
 - Single transformer with one `ModuleList` of blocks
 - Standard forward signature
 - Compatible with cache-dit's automatic detection
@@ -209,6 +210,27 @@ Per request, the pipeline calls `runtime.prepare(spec)` for CFG requests
 requests (disabling hooks — their single forward per step cannot be expressed
 by the parity accounting).
 
+### Example 4: Per-Request CFG on a Standard Model (Stable Diffusion 3.5)
+
+Stable Diffusion 3.5 uses the default enabler, but how many transformer
+forwards a denoise step runs depends on the request: two with sequential CFG
+(`guidance_scale > 1`), one without CFG, and one per rank with CFG parallel. A
+static `has_separate_cfg` is wrong for some of these requests, and disabling
+the hooks for no-CFG requests would give up their speed-up.
+
+**Key difference:** the hooks stay installed and the pipeline sets the flag
+for every request, after the runner's step refresh and before the denoise loop:
+
+```python
+do_cfg = self.guidance_scale > 1
+set_separate_cfg(self.transformer, do_cfg)
+```
+
+`set_separate_cfg` turns `enable_separate_cfg` on only for sequential CFG,
+since under CFG parallel each rank runs one forward per step. It only changes
+that field in the installed cache context. The value stays until the next call,
+so it has to be called for every request, not only for CFG ones.
+
 ### Registering Custom Implementations
 
 After writing your custom enabler, register it in
@@ -287,6 +309,7 @@ images = omni.generate(
 - **Cache parameters too aggressive:**
 
 **Solution:**
+
 ```python
 cache_config={
     "residual_diff_threshold": 0.12,  # Lower from 0.24 (try 0.12-0.18)
@@ -304,12 +327,13 @@ Check the [user guide for cache_dit](../../user_guide/diffusion/cache_accelerati
 Complete examples in the codebase:
 
 | Model | Path | Pattern | Notes |
-|-------|------|---------|-------|
+| ------- | ------ | --------- | ------- |
 | **Standard DiT** | `cachedit.backend::enable_cache_for_dit` | Default enabler | Single transformer, automatic |
 | **Wan2.2** | `cachedit.model_specific::enable_cache_for_wan22` | Single or dual-transformer | Auto-detects mode based on transformer_2 presence |
 | **LongCat** | `cachedit.config::CacheDiTAdapterConfig` | Declarative block adapter | Two block lists in one transformer |
 | **BAGEL** | `cachedit.model_specific::BagelCachedAdapter` | Custom cached adapter | Complex architecture |
 | **MammothModa2** | `cachedit.model_specific::enable_cache_for_mammothmoda2` | Sub-stack + paired CFG | Generation-runner pipeline; lifecycle owned by `pipeline_mammothmoda2_dit.py` |
+| **Stable Diffusion 3.5** | `cachedit.backend::set_separate_cfg` | Per-request CFG flag | Default enabler; `pipeline_sd3.py` sets the flag for every request |
 
 ---
 

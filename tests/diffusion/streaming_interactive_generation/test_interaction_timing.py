@@ -11,6 +11,7 @@ from vllm_omni.diffusion.interaction.coordinator import InteractionCoordinator
 from vllm_omni.diffusion.interaction.mixin import InteractionMixin
 from vllm_omni.diffusion.interaction.modality_handlers.camera import CameraSession, SE3DeltaCameraHandler
 from vllm_omni.diffusion.interaction.modality_handlers.prompt import PromptInteractionHandler, prompt_update_versions
+from vllm_omni.diffusion.interaction.modality_handlers.taomate_h3_prompt import TaoMateH3PromptInteractionHandler
 from vllm_omni.diffusion.interaction.types import (
     ChunkMediaSpec,
     InteractionBoundaryContext,
@@ -258,6 +259,21 @@ def test_coalesced_metadata_merges_with_deduplication():
     assert result.as_dict()["coalesced_event_ids"] == ["a", "b", "c"]
 
 
+def test_an_event_completes_only_when_no_part_is_still_active():
+    prompt_done = InteractionChunkMetadata(
+        started_event_ids=["both"], active_event_ids=["both"], completed_event_ids=["both"]
+    )
+    skill_running = InteractionChunkMetadata(
+        started_event_ids=["both", "tap"], active_event_ids=["both", "tap"], completed_event_ids=["tap"]
+    )
+    merged = merge_interaction_metadata([prompt_done, skill_running])
+    assert merged.active_event_ids == ["both", "tap"]
+    assert merged.completed_event_ids == ["tap"]
+
+    skill_done = InteractionChunkMetadata(active_event_ids=["both"], completed_event_ids=["both"])
+    assert merge_interaction_metadata([InteractionChunkMetadata(), skill_done]).completed_event_ids == ["both"]
+
+
 def test_target_transition_completes_once_on_media_grid(state):
     handler = SE3DeltaCameraHandler()
     enqueue(handler, state, "target", 0, mode="target", z=1, transition=1)
@@ -269,11 +285,12 @@ def test_target_transition_completes_once_on_media_grid(state):
     assert apply(handler, state).completed_event_ids == []
 
 
-def test_prompt_last_write_uses_ingress_order_and_keeps_revision_updates(state):
+@pytest.mark.parametrize("handler_cls", [PromptInteractionHandler, TaoMateH3PromptInteractionHandler])
+def test_prompt_last_write_uses_ingress_order_and_keeps_revision_updates(state, handler_cls):
     def encode_prompt(*, prompt, **kwargs):
         return torch.full((1, 2, 3), float(prompt)), None
 
-    handler = PromptInteractionHandler(encode_prompt=encode_prompt, device="cpu", dtype=torch.float32)
+    handler = handler_cls(encode_prompt=encode_prompt, device="cpu", dtype=torch.float32)
     state.prompt_embeds = torch.zeros(1, 2, 3)
     for event_id, stamp, prompt in (("first", 0.1, "1"), ("latest", 0.3, "3"), ("reordered", 0.2, "2")):
         handler.enqueue(state, event_id=event_id, received_at=stamp, payload={"prompt": prompt}, transition_chunks=0)
@@ -306,9 +323,10 @@ def test_camera_pending_controls_are_bounded_until_boundary(state, mode):
     assert [event.event_id for event in session.pending_events] == ["after-boundary"]
 
 
-def test_prompt_pending_metadata_is_bounded_before_encoding(state, mocker):
+@pytest.mark.parametrize("handler_cls", [PromptInteractionHandler, TaoMateH3PromptInteractionHandler])
+def test_prompt_pending_metadata_is_bounded_before_encoding(state, mocker, handler_cls):
     encode_prompt = mocker.MagicMock(return_value=(torch.ones(1, 2, 3), None))
-    handler = PromptInteractionHandler(encode_prompt=encode_prompt, device="cpu", dtype=torch.float32)
+    handler = handler_cls(encode_prompt=encode_prompt, device="cpu", dtype=torch.float32)
     state.prompt_embeds = torch.zeros(1, 2, 3)
     for index in range(256):
         handler.enqueue(
