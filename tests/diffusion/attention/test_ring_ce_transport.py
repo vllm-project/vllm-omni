@@ -22,7 +22,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from tests.helpers.mark import hardware_test
+from tests.helpers.mark import hardware_marks, hardware_test
 from tests.helpers.runtime import get_open_port
 from vllm_omni.diffusion.attention.backends import ring_flash_attn
 from vllm_omni.diffusion.attention.backends.ring import ce_transport
@@ -170,11 +170,17 @@ def test_ce_transport_matches_ring_comm_8_ranks():
     _spawn(_run_ce_matches_ring_comm, 8, needs_peer_access=True)
 
 
-@hardware_test(res={"cuda": ["L4", "H100", "B200"]}, num_cards=2)
+@pytest.mark.parametrize(
+    "world_size",
+    [
+        pytest.param(2, marks=hardware_marks(res={"cuda": "L4"}, num_cards=2), id="l4"),
+        pytest.param(2, marks=hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=2), id="h100-b200"),
+    ],
+)
 @pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="the copy-engine transport requires CUDA")
 @pytest.mark.core_model
-def test_ce_transport_falls_back_when_peer_mapping_fails():
-    _spawn(_run_ce_falls_back, 2)
+def test_ce_transport_falls_back_when_peer_mapping_fails(world_size: int):
+    _spawn(_run_ce_falls_back, world_size)
 
 
 @pytest.mark.cpu
