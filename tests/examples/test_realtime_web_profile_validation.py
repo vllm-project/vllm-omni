@@ -22,6 +22,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
         ("aura-ptt", {}),
         ("aura-ptt", {"turnMode": "vad"}),
         ("aura-ptt", {"turnMode": "semantic_vad"}),
+        ("personaplex-native", {}),
         ("qwen3-turn", {"turnMode": "vad"}),
         ("qwen3-turn", {"turnMode": "semantic_vad"}),
     ],

@@ -74,6 +74,7 @@ def _collective_worker(rank, rendezvous, backend):
             def encode_video(self, frames):
                 self.collective()
                 assert frames.shape == (4, 32, 32, 3)
+                self.received = frames
                 if self.fail and rank == 1:
                     raise ValueError("codec failed on rank 1")
                 return torch.full((1, 96), 2.0), (1, 2, 2)
@@ -165,6 +166,8 @@ def _collective_worker(rank, rendezvous, backend):
         )
         torch.testing.assert_close(conditioning.audio_condition.cpu(), torch.full((160, 32), 3.0))
         assert conditioning.audio_condition_lengths == (80,)
+        on_device = rank == 1 and backend == "nccl"
+        assert isinstance(model.video_vae.received, torch.Tensor if on_device else np.ndarray)
 
         model.video_vae.fail = True
         with pytest.raises(OmniClientError, match="codec failed on rank 1"):

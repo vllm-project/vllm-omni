@@ -55,12 +55,11 @@ def _request_config(omni_server, *, run_level: str = "full_model", **overrides) 
     }
     config.update(overrides)
     if run_level != "full_model":
-        # Ready loads real weights and checks payloads; Nightly also runs ASR.
         config["transcript_expected_text"] = ""
     return config
 
 
-@pytest.mark.core_model
+@pytest.mark.slow
 @hardware_test(res={"npu": "A3"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
 def test_text_to_audio_001(omni_server, openai_client, run_level: str) -> None:
@@ -74,7 +73,7 @@ def test_text_to_audio_001(omni_server, openai_client, run_level: str) -> None:
     openai_client.send_audio_speech_request(_request_config(omni_server, run_level=run_level))
 
 
-@pytest.mark.core_model
+@pytest.mark.slow
 @hardware_test(res={"npu": "A3"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
 def test_text_to_audio_002_streaming(omni_server, openai_client, run_level: str) -> None:
