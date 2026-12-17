@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-# Portions derived from https://github.com/step-out/C3
-# (Copyright (c) 2025-2026 C3 Benchmark Authors, MIT License; see vllm_omni/benchmarks/c3/LICENSE).
 """Dataset loader, Hugging Face snapshot resolver, and pinned SHA256SUMS validator for C3."""
 
 from __future__ import annotations
