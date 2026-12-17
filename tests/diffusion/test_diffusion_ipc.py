@@ -919,21 +919,36 @@ def test_shm_ring_bf16_bit_exact_and_reused_pinned_d2h(
     bits2 = torch.flip(bits1, dims=[1]).contiguous()
     bits3 = special.repeat(8).reshape(8, 6)
 
-    for idx, bits in enumerate((bits1, bits2, bits3)):
-        handle = _tensor_to_shm(_DeviceTensorDouble(bits.view(torch.bfloat16)), stream, created=[])
-        assert handle["ring_slot"] is True
-        assert handle["numpy_dtype"] == "uint16"
-        assert handle["torch_dtype_view"] is True
-        restored = _tensor_from_shm(handle)
-        assert restored.dtype == torch.bfloat16
-        assert torch.equal(restored.view(torch.uint16), bits)
-        del restored
-        gc.collect()
-        if idx == 1:
-            # Second transfer of equal size reused the thread-local pinned buffer.
-            assert attempts == [True]
-    # Third transfer grew the cached pinned buffer once.
+    handle1 = _tensor_to_shm(_DeviceTensorDouble(bits1.view(torch.bfloat16)), stream, created=[])
+    handle2 = _tensor_to_shm(_DeviceTensorDouble(bits2.view(torch.bfloat16)), stream, created=[])
+    assert handle1["ring_slot"] is True
+    assert handle2["ring_slot"] is True
+    assert handle1["name"] != handle2["name"]
+    assert handle1["numpy_dtype"] == "uint16"
+    assert handle2["numpy_dtype"] == "uint16"
+    assert handle1["torch_dtype_view"] is True
+    assert handle2["torch_dtype_view"] is True
+    assert attempts == [True]
+
+    restored1 = _tensor_from_shm(handle1)
+    restored2 = _tensor_from_shm(handle2)
+    assert restored1.dtype == torch.bfloat16
+    assert restored2.dtype == torch.bfloat16
+    assert torch.equal(restored1.view(torch.uint16), bits1)
+    assert torch.equal(restored2.view(torch.uint16), bits2)
+    del restored1, restored2
+    gc.collect()
+
+    handle3 = _tensor_to_shm(_DeviceTensorDouble(bits3.view(torch.bfloat16)), stream, created=[])
+    assert handle3["ring_slot"] is True
+    assert handle3["numpy_dtype"] == "uint16"
+    assert handle3["torch_dtype_view"] is True
     assert attempts == [True, True]
+    restored3 = _tensor_from_shm(handle3)
+    assert restored3.dtype == torch.bfloat16
+    assert torch.equal(restored3.view(torch.uint16), bits3)
+    del restored3
+    gc.collect()
 
 
 def test_reuse_pinned_d2h_falls_back_to_pageable_on_oom(
