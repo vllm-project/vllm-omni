@@ -655,7 +655,7 @@ class DiffusionWorker:
             sharing_budget = sharing[1] if sharing else None
             if sharing is not None:
                 # The diffusion loader consumes this rank-local configuration.
-                cast(Any, self.od_config).weight_sharing = sharing[0]
+                self.od_config.weight_sharing = sharing[0]
             if (
                 getattr(self.od_config, "diffusion_kv_mode", DiffusionKVCacheMode.DENSE_LEGACY)
                 is DiffusionKVCacheMode.PAGED_SCHEDULER
