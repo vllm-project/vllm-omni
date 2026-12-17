@@ -786,31 +786,43 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
         iteration_stats: IterationStats | None = None,
         weight_version: str | None = None,
     ) -> OutputProcessorOutput:
+        """Emit each request's pending output before accumulating its next payload."""
         default_mm_type = _modality_to_type_string(self.output_modality)
 
         # Separate outputs that upstream can handle (has detokenizer or
         # pooling) from multimodal-only outputs (no detokenizer, no pooling)
         # that would trigger upstream's `assert detokenizer is not None`.
         upstream_outputs: list[EngineCoreOutput] = []
-        upstream_request_outputs: list[Any] = []
-        upstream_reqs_to_abort: list[str] = []
-        seen_upstream_ids: set[str] = set()
         mm_only_outputs: list[EngineCoreOutput] = []
-        admission_outputs: list[OmniRequestOutput] = []
-        admission_aborts: list[str] = []
+        pending_ids: set[str] = set()
+        processed = OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])
+        process_upstream = super().process_outputs
 
-        for eco in engine_core_outputs:
-            if eco.request_id in seen_upstream_ids:
-                batch_processed = super().process_outputs(
+        def flush_pending() -> None:
+            if mm_only_outputs:
+                outputs, aborts = self._process_mm_only_outputs(
+                    mm_only_outputs,
+                    engine_core_timestamp=engine_core_timestamp,
+                    iteration_stats=iteration_stats,
+                )
+                processed.request_outputs.extend(outputs)
+                processed.reqs_to_abort.extend(aborts)
+                mm_only_outputs.clear()
+            if upstream_outputs:
+                upstream = process_upstream(
                     upstream_outputs,
                     engine_core_timestamp=engine_core_timestamp,
                     iteration_stats=iteration_stats,
                     weight_version=weight_version,
                 )
-                upstream_request_outputs.extend(batch_processed.request_outputs)
-                upstream_reqs_to_abort.extend(batch_processed.reqs_to_abort)
+                processed.request_outputs.extend(upstream.request_outputs)
+                processed.reqs_to_abort.extend(upstream.reqs_to_abort)
                 upstream_outputs.clear()
-                seen_upstream_ids.clear()
+            pending_ids.clear()
+
+        for eco in engine_core_outputs:
+            if eco.request_id in pending_ids:
+                flush_pending()
             req_state = self.request_states.get(eco.request_id)
             if req_state is None:
                 continue
@@ -829,7 +841,7 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
                     message = getattr(error, "message", None)
                     code = getattr(error, "code", None)
                     external_id = getattr(req_state, "external_req_id", None) or eco.request_id
-                    admission_outputs.append(
+                    processed.request_outputs.append(
                         OmniRequestOutput.from_error(
                             external_id,
                             message if isinstance(message, str) and message else str(error),
@@ -837,7 +849,7 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
                         )
                     )
                 if req_state.streaming_input:
-                    admission_aborts.append(eco.request_id)
+                    processed.reqs_to_abort.append(eco.request_id)
                 self._finish_request(req_state)
                 continue
 
@@ -876,29 +888,10 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
                 mm_only_outputs.append(eco)
             else:
                 upstream_outputs.append(eco)
-                seen_upstream_ids.add(eco.request_id)
+            pending_ids.add(eco.request_id)
 
-        # Handle multimodal-only outputs (generation stages) locally.
-        mm_request_outputs, mm_reqs_to_abort = self._process_mm_only_outputs(
-            mm_only_outputs,
-            engine_core_timestamp=engine_core_timestamp,
-            iteration_stats=iteration_stats,
-        )
-
-        # Delegate text/pooling outputs to upstream.
-        if upstream_outputs or not upstream_request_outputs:
-            upstream_processed = super().process_outputs(
-                upstream_outputs,
-                engine_core_timestamp=engine_core_timestamp,
-                iteration_stats=iteration_stats,
-                weight_version=weight_version,
-            )
-            upstream_request_outputs.extend(upstream_processed.request_outputs)
-            upstream_reqs_to_abort.extend(upstream_processed.reqs_to_abort)
-        return OutputProcessorOutput(
-            request_outputs=admission_outputs + mm_request_outputs + upstream_request_outputs,
-            reqs_to_abort=admission_aborts + mm_reqs_to_abort + upstream_reqs_to_abort,
-        )
+        flush_pending()
+        return processed
 
     def _process_mm_only_outputs(
         self,
