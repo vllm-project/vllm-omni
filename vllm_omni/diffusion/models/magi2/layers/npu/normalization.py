@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch_npu
 
@@ -26,7 +28,13 @@ class MultiModalityRMSNorm(NativeMultiModalityRMSNorm):
         out_dtype = self.out_dtype or tensor.dtype
         # For a bf16 input with an fp32 gamma, ``npu_rms_norm`` reproduces the
         # explicit fp32 pipeline bit-for-bit while skipping the large input cast.
-        fused_bf16 = tensor.dtype == torch.bfloat16 and out_dtype == torch.bfloat16
+        # Opt-in via ``MAGI2_NPU_RMS_NORM_BF16``: the default keeps the fp32
+        # input so the flag-off pipeline matches the eager path exactly.
+        fused_bf16 = (
+            os.environ.get("MAGI2_NPU_RMS_NORM_BF16", "0").strip().lower() in ("1", "true", "yes", "on")
+            and tensor.dtype == torch.bfloat16
+            and out_dtype == torch.bfloat16
+        )
         compute = tensor if fused_bf16 else tensor.float()
         weights = (self.weight.view(self.num_modality, self.dim) + 1.0).float()
         if self.num_modality == 1:

@@ -96,6 +96,37 @@ def test_real_npu_rmsnorm_matches_native(mocker, npu_runtime, group_sizes, heads
 
 @hardware_test(res={"npu": "A5"}, num_cards=1)
 @pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
+def test_real_npu_rmsnorm_bf16_input_flag_parity(mocker, npu_runtime, monkeypatch):
+    """``MAGI2_NPU_RMS_NORM_BF16`` must gate the vendor-kernel input dtype.
+
+    Flag off (default): the vendor op receives the fp32 input and the output
+    matches the native eager pipeline. Flag on: the bf16 input path must be
+    bit-exact against the fp32 path on supported CANN builds.
+    """
+    reference, adapter = _norm_pair(dim=64)
+    x = torch.randn(17, 64, generator=torch.Generator().manual_seed(5)).to(torch.bfloat16)
+    adapter = adapter.to("npu")
+    provider = mocker.spy(npu_runtime, "npu_rms_norm")
+
+    with torch.no_grad():
+        expected = reference(x)
+
+        monkeypatch.delenv("MAGI2_NPU_RMS_NORM_BF16", raising=False)
+        flag_off = adapter(x.to("npu"))
+
+        monkeypatch.setenv("MAGI2_NPU_RMS_NORM_BF16", "1")
+        flag_on = adapter(x.to("npu"))
+
+    # Flag off feeds fp32 (the eager-pipeline input); flag on feeds bf16.
+    assert provider.call_args_list[0].args[0].dtype == torch.float32
+    assert provider.call_args_list[-1].args[0].dtype == torch.bfloat16
+    # The bf16 input path is bit-exact against the fp32 input path.
+    assert torch.equal(flag_on, flag_off)
+    torch.testing.assert_close(flag_off.cpu(), expected, rtol=1e-2, atol=2e-3)
+
+
+@hardware_test(res={"npu": "A5"}, num_cards=1)
+@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
 @pytest.mark.parametrize(
     "shape,dim,num_patterns",
     [
