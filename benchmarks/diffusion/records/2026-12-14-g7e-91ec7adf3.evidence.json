@@ -1,5 +1,5 @@
 {
-  "measurement_scope": "PR #5105 load-time evidence on one GPU model. Output files were opened and measured, then kept out of git; only SHA256 values are recorded and no output-parity claim is made. Rows compare main 4a705d423 with PR head 91ec7adf3 and were not re-measured after the rebase moved the base to 21b1ecc08.",
+  "measurement_scope": "PR #5105 load-time evidence on one GPU model. Output files were opened and measured, then kept out of git; only SHA256 values are recorded and no output-parity claim is made. Rows compare main 4a705d423 with PR head 91ec7adf3 and were not re-measured after the rebase moved the base to 21b1ecc08 (later 30dfba221).",
   "environment": {
     "instance_type": "g7e.12xlarge",
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
@@ -13,7 +13,7 @@
   "revisions": {
     "base": "4a705d4231bb9a6fc4772ab8c2153c431b3660d0",
     "head": "91ec7adf313573e4eea1256eef0127117759e0c4",
-    "head_note": "The single-rank staging budget and the download_dir handoff are inside 91ec7adf3; commits above it are comment removal and CI wiring, this record, the rebase onto 21b1ecc08, mypy annotations and the prewarm-handle declaration. Not re-measured on the new base."
+    "head_note": "The single-rank staging budget and the download_dir handoff are inside 91ec7adf3; commits above it are comment removal and CI wiring, this record, the rebase onto 21b1ecc08 (later 30dfba221), mypy annotations and the prewarm-handle declaration. Not re-measured on the new base."
   },
   "protocol": {
     "metric": "LOAD_OK construct_s",
