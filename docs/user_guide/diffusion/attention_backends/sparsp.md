@@ -68,6 +68,14 @@ fully valid caption token budget. Video and caption lengths must each divide
 evenly across ranks, with a combined shard length divisible by 64. The optional
 padded geometry from the standalone SparSP runner is outside this adapter’s scope.
 
+### Failure handling
+
+All ranks agree on buffer allocation before any K/V exchange. If one rank runs
+out of memory there, the request fails on every rank and later requests can
+retry. Any later failure can leave peers partway through an exchange, so the
+failing worker logs the error and exits. The executor then stops the remaining
+workers and marks the engine dead. Restart the deployment to recover.
+
 ## Optional provider
 
 Build the pinned Apache-2.0

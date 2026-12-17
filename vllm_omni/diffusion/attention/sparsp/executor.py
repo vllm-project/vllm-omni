@@ -2,10 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Sparse Ring attention with full or demand-directed NCCL K/V exchange."""
 
-from typing import NamedTuple
+import os
+from typing import NamedTuple, NoReturn
 
 import torch
 import torch.distributed as dist
+from vllm.logger import init_logger
 
 from vllm_omni.diffusion.attention.sparsp.config import SparSPSpec
 from vllm_omni.diffusion.attention.sparsp.kernels import kv_block_bytes, merge_partials, pack_kv, place_kv
@@ -14,6 +16,8 @@ from vllm_omni.diffusion.attention.sparsp.selection import cdf_block_mask
 from vllm_omni.diffusion.distributed.comm import RingComm
 from vllm_omni.diffusion.distributed.utils import sync_stage_errors
 from vllm_omni.platforms import current_omni_platform
+
+logger = init_logger(__name__)
 
 
 class PeerHop(NamedTuple):
@@ -49,7 +53,7 @@ class SparseRingExecutor:
         self.hops = peer_hops(self.rank, self.world, self.slots)
         self.tokens = 0
         self.wire_dtype: torch.dtype | None = None
-        self._closed = self._poisoned = False
+        self._closed = False
         self.payload_bytes = 0
         self.dense_payload_bytes = 0
 
@@ -246,8 +250,8 @@ class SparseRingExecutor:
                 k, v = next_k, next_v
 
     def __call__(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, scale: float) -> torch.Tensor:
-        if self._closed or self._poisoned:
-            raise RuntimeError("SparSP executor is closed or failed in an earlier call; restart the workers")
+        if self._closed:
+            raise RuntimeError("SparSP executor is closed")
         current = torch.cuda.current_stream(self.device)
         self.compute.wait_stream(current)
         for tensor in (query, key, value):
@@ -276,10 +280,25 @@ class SparseRingExecutor:
             result.record_stream(current)
             return result
         except BaseException as error:
-            # Every rank reports a buffer OOM before any K/V exchange, so the next call can retry.
-            # Later failures may leave peers mid-exchange on this group, which a new executor would reuse.
-            self._poisoned = buffers_ready or not isinstance(error, torch.OutOfMemoryError)
+            if buffers_ready or not isinstance(error, torch.OutOfMemoryError):
+                self._abort()
             raise
+
+    @staticmethod
+    def _abort() -> NoReturn:
+        """Terminate a rank that may have left its peers mid-exchange.
+
+        Every rank reports a buffer OOM before any K/V exchange, so that call can be retried.
+        Later failures leave the Ring group unusable. As in ``CeRingComm.abort``, process exit
+        lets the executor's worker monitor tear down the other ranks, and skipping normal
+        shutdown avoids synchronizing streams that still wait on a peer.
+        """
+        try:
+            logger.error(
+                "SparSP execution failed; terminating worker to prevent reuse of the Ring group", exc_info=True
+            )
+        finally:
+            os._exit(1)
 
     def close(self) -> None:
         """Drain the compute/transport streams before the coordinator teardown."""
