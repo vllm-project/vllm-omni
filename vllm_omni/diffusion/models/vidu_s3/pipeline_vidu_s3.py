@@ -533,10 +533,17 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         # ── audio components (Avatar only) ────────────────────────────────────
         if self.task == "avatar" and conditioning_rank:
-            self.audio_vae = self._load_avatar_dac()
+            from vllm_omni.platforms.npu import is_a5
+
+            # On a shared A5, reserve memory for Wav2Vec2 first. Only DAC can fall back to CPU.
+            speech_first = is_a5(self.device) and same_device(self.device, self.text_encoder_device)
+            if not speech_first:
+                self.audio_vae = self._load_avatar_dac()
             local_w2v = self.model_root / "local" / "wav2vec"
             w2v_path = str(local_w2v) if local_w2v.is_dir() else HF_WAV2VEC
             self.speech_encoder = Wav2Vec2Encoder(w2v_path, device=self.device)
+            if speech_first:
+                self.audio_vae = self._load_avatar_dac()
 
         self.loaded = True
 

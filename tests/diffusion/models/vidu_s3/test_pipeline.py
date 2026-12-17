@@ -2475,6 +2475,56 @@ def test_avatar_audio_vae_stays_off_gpu_until_audio_encoding(avatar_audio_pipeli
     assert pipeline.audio_vae.moves == []
 
 
+@pytest.mark.parametrize(
+    ("a5", "dac_index", "budget", "expected"),
+    [
+        (True, 0, 4, ["speech", "dac", "cpu"]),
+        (True, 0, 5, ["speech", "dac"]),
+        (True, 0, 1, ["speech"]),
+        (True, 1, 4, ["dac", "speech"]),
+        (False, 0, 5, ["dac", "speech"]),
+    ],
+)
+def test_avatar_dac_startup_budget(avatar_audio_pipeline, monkeypatch, a5, dac_index, budget, expected):
+    pipeline, _ = avatar_audio_pipeline
+    pipeline.device = _DeviceDouble("npu", 0)
+    pipeline.text_encoder_device = _DeviceDouble("npu", dac_index)
+    pipeline.ascend_avatar_fast = not a5
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: a5)
+    free = [budget, budget]
+    attempts = []
+
+    def reserve(name, device, cost):
+        attempts.append(name)
+        if free[device.index] < cost:
+            raise torch.OutOfMemoryError(name)
+        free[device.index] -= cost
+
+    def load_dac(path, device):
+        if device.type == "cpu":
+            attempts.append("cpu")
+        else:
+            reserve("dac", device, 3)
+        return _AudioVAEDouble(device)
+
+    def load_speech(path, device):
+        assert device == pipeline.device
+        reserve("speech", device, 2)
+        return object()
+
+    monkeypatch.setattr(pipeline_vidu_s3, "DacAudioVAE", load_dac)
+    monkeypatch.setattr(pipeline_vidu_s3, "Wav2Vec2Encoder", load_speech)
+    if budget < 2:
+        with pytest.raises(torch.OutOfMemoryError, match="speech"):
+            pipeline.ensure_loaded()
+        assert not pipeline.loaded
+    else:
+        pipeline.ensure_loaded()
+        assert pipeline.loaded and pipeline.speech_encoder is not None
+        assert pipeline.audio_vae.device == (torch.device("cpu") if "cpu" in expected else pipeline.text_encoder_device)
+    assert attempts == expected
+
+
 @pytest.mark.parametrize("failure", ["oom", "other", "910b4"])
 def test_avatar_dac_load_retries_only_a5_oom(avatar_audio_pipeline, monkeypatch, failure):
     pipeline, recorded = avatar_audio_pipeline
