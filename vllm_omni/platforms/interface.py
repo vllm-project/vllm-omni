@@ -455,6 +455,41 @@ class OmniPlatform(Platform):
         return True
 
     @classmethod
+    def prefers_exact_projection_cache(cls) -> bool:
+        """Whether ``ExactProjectionCache`` defaults to enabled when ``cache_config`` omits it; see
+        ``vllm_omni.diffusion.cache.exact_projection_cache`` for mechanics."""
+        return True
+
+    @classmethod
+    def prefers_precomputed_rope_table(cls) -> bool:
+        """Whether denoise loops should precompute a branch's static RoPE table
+        once per run rather than rebuilding it on every step.
+
+        Defaults to False so platforms remain on the per-step reference path;
+        platforms that benefit from cross-step RoPE table reuse override this
+        to return True."""
+        return False
+
+    @classmethod
+    def prefers_static_timestep_table(cls) -> bool:
+        """Whether per-step unique timestep tables should be padded to a fixed
+        width on the host to avoid per-step shape changes and recompilation.
+
+        Defaults to False so platforms receive the compact unique timestep set;
+        static-shape platforms may override this to return True."""
+        return False
+
+    @classmethod
+    def supports_zero_size_collectives(cls) -> bool:
+        """Whether distributed collectives (such as tensor-parallel all_gather)
+        accept zero-row operands.
+
+        Defaults to True. Platforms whose collective lowering rejects empty
+        tensors may return False so models take full-span paths rather than
+        sharding modalities that can be empty on a rank."""
+        return True
+
+    @classmethod
     def set_device_control_env_var(cls, devices: str | int | None) -> None:
         import os
 

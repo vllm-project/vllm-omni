@@ -457,6 +457,10 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
         return False
 
     @classmethod
+    def prefers_precomputed_rope_table(cls) -> bool:
+        return True
+
+    @classmethod
     def get_torch_device(cls, local_rank: int | None = None) -> torch.device:
         if local_rank is None:
             return torch.device("npu")
