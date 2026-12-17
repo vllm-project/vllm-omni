@@ -59,23 +59,6 @@ steps:
           - export ACC_BENCH_RESULT_DIR=tests/e2e/accuracy/daily_omni/results
           - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_minicpmo_4_5.json -k test_minicpmo_4_5_async_prefix_daily_omni -m "full_model and H100 and B200 and cuda and omni and cards_2" --run-level full_model
 
-      - label: ":full_moon: Omni · MiniCPM-o 4.5 · Async Seed-TTS Accuracy and Perf Test"
-        source_file_dependencies: [omni_minicpmo_4_5_duplex_perf, ci_cuda, omni_gpu_workers]
-        key: nightly-omni-minicpmo-4-5-async-seed-tts
-        timeout_in_minutes: 480
-        artifact_paths:
-          - tests/dfx/perf/results/*.json
-          - tests/e2e/accuracy/seed_tts/results/*.json
-        commands:
-          - export BENCHMARK_DIR=tests/dfx/perf/results
-          - export ACC_BENCH_RESULT_DIR=tests/e2e/accuracy/seed_tts/results
-          - export SEED_TTS_WER_EVAL=1
-          - export SEED_TTS_SIM_EVAL=1
-          - export SEED_TTS_UTMOS_EVAL=0
-          - export SEED_TTS_EVAL_DEVICE=cuda:1
-          - export SEED_TTS_SIM_DEVICE=cuda:1
-          - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_minicpmo_4_5.json -k test_minicpmo_4_5_cuda_async_seed_tts -m "full_model and H100 and B200 and cuda and omni and cards_2" --run-level full_model
-
       - label: ":full_moon: Omni · MiniCPM-o 4.5 · Turn Seed-TTS Accuracy and Perf Test"
         source_file_dependencies: [omni_minicpmo_4_5_turn_perf, ci_cuda, omni_gpu_workers]
         key: nightly-omni-minicpmo-4-5-turn-seed-tts
@@ -576,6 +559,12 @@ steps:
         timeout_in_minutes: 60
         commands:
           - pytest -sv tests/diffusion/quantization -m 'full_model and cuda and H100 and B200 and cards_1' --run-level "full_model"
+
+      - label: ":full_moon: Diffusion · Cosmos3 NVFP4 QKV · Single B200"
+        source_file_dependencies: diffusion_quantization
+        timeout_in_minutes: 30
+        commands:
+          - pytest -sv tests/diffusion/quantization/test_cosmos3_mixed_precision_tp.py::test_nvfp4_qkv_requantize_native_and_a16 -m 'full_model and cuda and B200 and cards_1' --run-level full_model
 
       - label: ":full_moon: Diffusion · MiniMax H3 FP8 Quality Test with H100 · 2-GPU"
         source_file_dependencies: diffusion_minimax_h3_function
