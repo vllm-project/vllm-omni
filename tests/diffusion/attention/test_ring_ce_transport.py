@@ -471,7 +471,7 @@ def test_ce_success_and_nccl_error_behavior_are_preserved(monkeypatch, ce):
             )
 
 
-def _run_ce_fatal_worker(marker_path: str) -> None:
+def _run_ce_fatal_worker(marker_path: str, ready) -> None:
     from pathlib import Path
 
     with pytest.MonkeyPatch.context() as patch:
@@ -486,6 +486,7 @@ def _run_ce_fatal_worker(marker_path: str) -> None:
             return torch.zeros_like(q), torch.zeros(q.shape[0], q.shape[2], q.shape[1])
 
         patch.setattr(ring_flash_attn, "select_flash_attn_impl", lambda *_args, **_kwargs: attention)
+        ready.set()
         try:
             ring_flash_attn.ring_flash_attn_forward(
                 group, qkv, qkv, qkv, softmax_scale=0.25, causal=False, attn_type=AttnType.FA
@@ -549,9 +550,19 @@ def test_ce_rank_local_error_terminates_worker_and_executor_group(tmp_path, monk
     ctx = torch.multiprocessing.get_context("spawn")
     blocked = ctx.Event()
     marker = tmp_path / "reused_worker"
-    failing = ctx.Process(target=_run_ce_fatal_worker, args=(str(marker),))
-    peers = [ctx.Process(target=blocked.wait, args=(60,)) for _ in range(2)]
-    _assert_ce_worker_group_exits([failing, *peers], 0, marker, monkeypatch)
+    ready = ctx.Event()
+    failing = ctx.Process(target=_run_ce_fatal_worker, args=(str(marker), ready))
+    peers = [ctx.Process(target=blocked.wait, args=(180,)) for _ in range(2)]
+
+    def wait_for_worker(completed: threading.Event) -> None:
+        # As in the GPU test, keep spawn and imports out of the teardown deadline.
+        deadline = time.monotonic() + 120
+        while not ready.wait(timeout=0.1):
+            if completed.is_set() and not ready.is_set():
+                pytest.fail("a worker exited before the CPU ring was ready")
+            assert time.monotonic() < deadline, "CPU ring worker did not start within 120 seconds"
+
+    _assert_ce_worker_group_exits([failing, *peers], 0, marker, monkeypatch, on_started=wait_for_worker)
 
 
 class _InjectedCeExecutionError(RuntimeError):
