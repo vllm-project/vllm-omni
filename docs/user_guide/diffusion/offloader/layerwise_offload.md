@@ -95,11 +95,15 @@ The budget limits the capacity requested by the hooks. The host allocator
 may round small allocations up further. A loaded component must have
 streamable blocks to use a budget.
 
-Model-specific staging for non-block weights such as embeddings is outside
-the budget. When MiniMax-H3-Image creates its encoder stager, a zero encoder
-budget disables new pinning there. Existing pinned storage can be reused.
-A positive budget can still allow the stager to pin memory even when no
-encoder block fits.
+MiniMax-H3-Image streams the encoder's vision blocks and language layers.
+Its separate stager handles non-block weights such as embeddings outside
+the block budget. When created, the stager takes its pinning setting from
+the first block hook. A zero budget disables new pinning there. A positive
+budget can allow pinning even if no block fits. The stager can reuse
+already pinned storage.
+
+A loaded encoder that only stages weights and has no streamable blocks
+rejects a block budget, including zero. Omit the option for that encoder.
 
 Only ordinary layerwise offload supports this option. Positive budgets
 require pinning to be enabled. AllGather and resident layers use a different

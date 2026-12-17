@@ -777,6 +777,38 @@ def test_pin_budget_releases_previous_storage_without_gc(patched_offload_runtime
         assert all(ref() is None for ref in allocations)
 
 
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("budget", [0, 1])
+def test_h3_pin_budget_controls_non_block_staging_when_no_block_fits(pinned_requests, monkeypatch, budget, packed):
+    from vllm_omni.diffusion.models.minimax_h3.encoder import MiniMaxH3Qwen3VLEncoder
+
+    pipeline = _ComponentPipeline()
+    encoder = object.__new__(MiniMaxH3Qwen3VLEncoder)
+    nn.Module.__init__(encoder)
+    encoder.device_target = torch.device("cpu")
+    encoder.vision = pipeline.text_encoder.vision
+    encoder.text_model = pipeline.text_encoder.text_model
+    encoder.text_model.block_offloader = None
+    encoder.text_model.embed_tokens = nn.Embedding(3, 4)
+    pipeline.text_encoder = encoder
+    monkeypatch.setattr(layerwise_backend_module.current_omni_platform, "is_rocm", lambda: packed)
+
+    def pin(tensor):
+        pinned_requests.append(tensor.nbytes)
+        return tensor.clone()
+
+    monkeypatch.setattr(torch.Tensor, "pin_memory", pin)
+    backend = LayerWiseOffloadBackend(_resolve_offload_config(_budget_config(0, budget)), torch.device("cpu"))
+    backend.enable(pipeline)
+    try:
+        assert not pinned_requests
+        encoder.load_to_device()
+        assert encoder._omni_non_block_stager.loaded
+        assert len(pinned_requests) == (1 if budget else 0)
+    finally:
+        backend.disable()
+
+
 def test_pin_budget_rejects_stager_only_encoder_but_skips_unloaded_stub(pinned_requests):
     pipeline = _ComponentPipeline()
     pipeline._offload_plan = OffloadPlan(
