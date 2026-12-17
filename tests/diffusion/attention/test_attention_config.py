@@ -273,6 +273,34 @@ class TestAttentionSpec:
             "precision": "bf16",
         }
 
+    def test_fasth3_block_sparse_is_opt_in(self):
+        assert AttentionSpec(backend="FASTVIDEO_VSA").backend_kwargs() is None
+        spec = AttentionSpec(backend="FASTVIDEO_VSA", block_sparse={"precision": "mix"})
+        assert spec.block_sparse.sparsity is None  # preserve the checkpoint's target sparsity
+        assert spec.block_sparse.sparse_type == "vsa"
+        assert AttentionSpec(**asdict(spec)).backend_kwargs() == spec.backend_kwargs()
+
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {"sparsity": 1.0},
+            {"sparse_type": "bsa"},
+            {"sparse_type": "dense", "sparsity": 0.8},
+            {"sparse_type": "rf_v2"},
+            {"precision": "fp8"},
+            {"parallel": {}},
+        ],
+    )
+    def test_fasth3_invalid_block_sparse(self, options):
+        with pytest.raises(ValueError, match="block_sparse"):
+            AttentionSpec(backend="FASTVIDEO_VSA", block_sparse=options)
+
+    def test_block_sparse_backend_mismatch(self):
+        with pytest.raises(ValueError, match="block_sparse"):
+            AttentionSpec(backend="RAINFUSION_ATTN", block_sparse={"sparse_type": "vsa"})
+        with pytest.raises(ValueError, match="block_sparse"):
+            AttentionSpec(backend="FASTVIDEO_VSA", block_sparse={}, fastvideo_vsa_topk=8)
+
     def test_block_sparse_skip_layers_selector_expanded(self):
         spec = AttentionSpec(
             backend="RAINFUSION_ATTN",

@@ -20,6 +20,7 @@ from vllm_omni.diffusion.attention.backends.abstract import (
     PackedPaddingMetadata,
 )
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
+from vllm_omni.diffusion.attention.schedule import block_sparse_step_enabled
 from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 from vllm_omni.diffusion.data import MindIEParallelConfig, resolve_mindie_sparse_backend
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
@@ -452,14 +453,8 @@ class RainFusionAttentionImpl(AttentionImpl):
         if is_forward_context_available():
             step_idx = get_forward_context().denoise_step_idx
             total_steps = get_forward_context().total_denoise_steps
-        if (rf.start_step and step_idx is None) or (rf.end_step and (step_idx is None or total_steps is None)):
+        if not block_sparse_step_enabled(rf.start_step, rf.end_step, step_idx, total_steps):
             return None
-        if step_idx is not None:
-            if step_idx < rf.start_step:
-                return None
-            # Tail fallback: keep the last ``end_step`` denoise steps dense.
-            if rf.end_step > 0 and total_steps is not None and step_idx >= total_steps - rf.end_step:
-                return None
         return self._resolve_layout_plan(attn_metadata)
 
     def _resolve_layout_plan(self, attn_metadata: AttentionMetadata | None) -> RainFusionPlan | None:

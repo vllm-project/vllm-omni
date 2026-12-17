@@ -161,6 +161,10 @@ def test_ascend_startup_only_requires_mindiesd_for_explicit_mode(monkeypatch):
     spec = AttentionSpec(backend="FASTVIDEO_VSA")
     fasth3_checkpoint.check_base_vsa_provider(spec, name="FastH3 Omni", tile_size=128)
 
+    configured = AttentionSpec(backend="FASTVIDEO_VSA", block_sparse={"sparsity": 0.8})
+    with pytest.raises(ValueError, match="vsa_attention"):
+        fasth3_checkpoint.check_base_vsa_provider(configured, name="FastH3 Omni", tile_size=128)
+
     monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "dense")
     with pytest.raises(ValueError, match="vsa_attention"):
         fasth3_checkpoint.check_base_vsa_provider(spec, name="FastH3 Omni", tile_size=128)

@@ -28,7 +28,6 @@ from vllm_omni.diffusion.attention.backends.abstract import (
 )
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
-from vllm_omni.diffusion.attention.fasth3_ascend import resolve_fasth3_ascend_attention
 from vllm_omni.diffusion.attention.layer import Attention, ScheduleCandidate, StrategyAttention, build_attention
 from vllm_omni.diffusion.attention.strategy import AttentionOperation
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
@@ -488,7 +487,7 @@ class MiniMaxH3Attention(nn.Module):
         }
         if gate_compress is not None:
             extra["gate_compress"] = gate_compress.unsqueeze(0)
-        ascend_vsa = current_omni_platform.is_npu() and resolve_fasth3_ascend_attention()[0] is not None
+        ascend_vsa = current_omni_platform.is_npu() and backend.get_name() == "FASTVIDEO_VSA"
         if (gate_compress is not None or ascend_vsa) and video_layout is not None and video_layout.video_spans:
             extra["vsa_h3_prefix_segments"] = vsa_prefix_segments
         if reference_isolation is not None and reference_isolation.reference_rows:
@@ -529,6 +528,16 @@ class MiniMaxH3Attention(nn.Module):
             v.unsqueeze(0),
             metadata,
         ).squeeze(0)
+
+    def _needs_vsa_gate(self) -> bool:
+        if not current_omni_platform.is_npu():
+            return True
+        if isinstance(self.attention, StrategyAttention):
+            return False
+        from .attention.fastvideo_h3 import MiniMaxH3VSAImpl
+
+        impl = self.attention.effective_attention()[0]
+        return isinstance(impl, MiniMaxH3VSAImpl) and impl.ascend_mode() == "vsa"
 
     def _project_qkv(
         self, x: torch.Tensor, rope_table: torch.Tensor | None, vdn_window: VDNLayout | None = None
@@ -605,9 +614,7 @@ class MiniMaxH3Attention(nn.Module):
         # reshards it alongside Q/K/V in UlyssesParallelAttention so each VSA
         # rank receives the full sequence for its local head shard.
         gate_compress = None
-        if self.to_gate_compress is not None and (
-            not current_omni_platform.is_npu() or resolve_fasth3_ascend_attention()[0] == "vsa"
-        ):
+        if self.to_gate_compress is not None and self._needs_vsa_gate():
             gate_result = self.to_gate_compress(x)
             gate_compress = gate_result[0] if isinstance(gate_result, tuple) else gate_result
             gate_compress = gate_compress.view(total, self.num_heads, self.head_dim)

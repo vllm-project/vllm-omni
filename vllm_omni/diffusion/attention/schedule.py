@@ -18,6 +18,13 @@ if TYPE_CHECKING:
 _RANGE_FIELDS = frozenset({"start", "end", "profile"})
 
 
+def block_sparse_step_enabled(start_step: int, end_step: int, step_idx: int | None, total_steps: int | None) -> bool:
+    """Keep the first start_step and last end_step steps dense, including unknown boundaries."""
+    if step_idx is None:
+        return not start_step and not end_step
+    return step_idx >= start_step and (not end_step or (total_steps is not None and step_idx < total_steps - end_step))
+
+
 class InvalidAttentionScheduleError(OmniClientError):
     """A request's schedule failed admission; entrypoints report it as HTTP 400, not as a server error."""
 

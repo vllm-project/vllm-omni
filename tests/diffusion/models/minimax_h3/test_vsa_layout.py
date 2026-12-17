@@ -641,6 +641,66 @@ def test_ascend_vsa_routes_checkpoint_geometry(monkeypatch, size, rate, precisio
     assert calls["gate_compress"] is None
 
 
+@pytest.mark.parametrize("mode, sparsity", [("vsa", 0.8), ("bsa", 0.8), ("vsa", None), ("vsa", 0.0), ("dense", None)])
+def test_ascend_block_sparse_overrides_environment(monkeypatch, mode, sparsity):
+    from vllm_omni.diffusion.attention.backends.fastvideo_vsa import current_omni_platform
+    from vllm_omni.diffusion.data import parse_attention_config
+
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "dense")
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_PRECISION", "bf16")
+    calls = {}
+
+    def attention(q, k, v, **kwargs):
+        calls.update(kwargs)
+        return q
+
+    monkeypatch.setitem(sys.modules, "mindiesd", types.SimpleNamespace(vsa_attention=attention))
+    options = {"sparse_type": mode, "precision": "mix", "bsa_backend": "eagle"}
+    if sparsity is not None:
+        options["sparsity"] = sparsity
+    spec = parse_attention_config({"default": {"backend": "FASTVIDEO_VSA", "block_sparse": options}}).default
+    impl = _h3_impl(**spec.backend_kwargs())
+    x = torch.ones(1, 67, 2, 8, dtype=torch.bfloat16)
+    metadata = _h3_metadata((3,), (4, 4, 4), gate=x)
+    metadata.extra.update(vsa_h3_sparsity=0.9, vsa_h3_ref_keep_rate=0.1)
+    assert impl.forward_npu(x, x, x, metadata) is x
+    assert calls["mode"] == mode
+    expected = 0.9 if mode == "vsa" and sparsity is None else sparsity
+    assert calls["sparsity"] == expected
+    assert calls["reference_keep_rate"] == 0.1
+    assert calls["precision"] == "mix"
+    assert calls["bsa_backend"] == "eagle"
+    assert (calls["gate_compress"] is not None) == (mode == "vsa")
+
+
+def test_ascend_block_sparse_schedule(monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3.attention import fastvideo_h3
+
+    monkeypatch.setattr(fastvideo_h3.current_omni_platform, "is_npu", lambda: True)
+    options = {"sparse_type": "vsa", "start_step": 1, "end_step": 2, "skip_layers": [3]}
+
+    def layer(index):
+        return MiniMaxH3VSAImpl(
+            num_heads=2,
+            head_size=8,
+            softmax_scale=8**-0.5,
+            prefix=f"blocks.{index}.attn",
+            backend_kwargs={"block_sparse": options},
+        )
+
+    active, skipped = layer(2), layer(3)
+    monkeypatch.setattr(fastvideo_h3, "is_forward_context_available", lambda: False)
+    assert active.ascend_mode() == "dense"
+    ctx = types.SimpleNamespace(denoise_step_idx=0, total_denoise_steps=5)
+    monkeypatch.setattr(fastvideo_h3, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(fastvideo_h3, "get_forward_context", lambda: ctx)
+    for step, expected in enumerate(("dense", "vsa", "vsa", "dense", "dense")):
+        ctx.denoise_step_idx = step
+        assert active.ascend_mode() == expected
+        assert skipped.ascend_mode() == "dense"
+
+
 def test_ascend_without_experiment_uses_default_sdpa(monkeypatch):
     monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", raising=False)
     monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", raising=False)

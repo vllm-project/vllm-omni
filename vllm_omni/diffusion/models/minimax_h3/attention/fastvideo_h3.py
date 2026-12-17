@@ -11,6 +11,7 @@ from collections.abc import Callable
 
 import torch
 from vllm.logger import init_logger
+from vllm.model_executor.models.utils import extract_layer_index
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.backends.fastvideo_vsa import (
@@ -32,6 +33,10 @@ from vllm_omni.diffusion.attention.ops.video_tiles import (
     get_non_pad_index,
     get_tile_partition_indices,
 )
+from vllm_omni.diffusion.attention.schedule import block_sparse_step_enabled
+from vllm_omni.diffusion.data import BlockSparseSpec
+from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
+from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
 
@@ -159,6 +164,30 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
     """Apply release-specific H3 routing after parallel attention dispatch."""
 
     _supports_tile64_provider = True
+    block_sparse: BlockSparseSpec | None = None
+    _skip_sparse_layer = False
+
+    def _configure_block_sparse(self, options: dict, prefix: str) -> None:
+        if not current_omni_platform.is_npu():
+            raise ValueError("FASTVIDEO_VSA block_sparse requires FastH3 on Ascend")
+        self.block_sparse = BlockSparseSpec(**options)
+        if self.block_sparse.skip_layer_indices:
+            self._skip_sparse_layer = extract_layer_index(prefix) in self.block_sparse.skip_layer_indices
+
+    def ascend_mode(self) -> str | None:
+        """Use the same mode for gate projection and MindIE dispatch."""
+        bs = self.block_sparse
+        if bs is None:
+            return resolve_fasth3_ascend_attention()[0]
+        if self._skip_sparse_layer:
+            return "dense"
+        if bs.start_step or bs.end_step:
+            ctx = get_forward_context() if is_forward_context_available() else None
+            if ctx is None or not block_sparse_step_enabled(
+                bs.start_step, bs.end_step, ctx.denoise_step_idx, ctx.total_denoise_steps
+            ):
+                return "dense"
+        return bs.sparse_type
 
     def _forward_h3(
         self,
@@ -195,7 +224,14 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
         if block_size == 128 and attn_metadata.extra.get("vsa_h3_ref_policy") != "p2_multi_region":
             raise ValueError("FastH3 Omni tile 128 requires p2_multi_region routing")
         if provider in ("vsa", "bsa", "dense"):
-            _, override_sparsity = resolve_fasth3_ascend_attention()
+            if self.block_sparse is None:
+                _, override_sparsity = resolve_fasth3_ascend_attention()
+                precision = os.environ.get("VLLM_OMNI_FASTH3_ASCEND_PRECISION", "mix")
+                bsa_backend = os.environ.get("VLLM_OMNI_FASTH3_ASCEND_BSA_BACKEND", "cann")
+            else:
+                override_sparsity = self.block_sparse.sparsity
+                precision = self.block_sparse.precision
+                bsa_backend = self.block_sparse.bsa_backend or "cann"
             vsa_attention = require_mindie_vsa_attention()
 
             if provider == "dense":
@@ -217,8 +253,8 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
                 video_regions=regions,
                 tile_shape=(4, 4, 4) if block_size == 64 else (4, 4, 8),
                 mode=provider,
-                precision=os.environ.get("VLLM_OMNI_FASTH3_ASCEND_PRECISION", "mix"),
-                bsa_backend=os.environ.get("VLLM_OMNI_FASTH3_ASCEND_BSA_BACKEND", "cann"),
+                precision=precision,
+                bsa_backend=bsa_backend,
                 scale=self.softmax_scale,
                 sparsity=sparsity,
                 reference_keep_rate=attn_metadata.extra.get("vsa_h3_ref_keep_rate"),
@@ -378,7 +414,7 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
-        mode, _ = resolve_fasth3_ascend_attention()
+        mode = self.ascend_mode()
         if mode is None or attn_metadata is None:
             return super().forward_npu(query, key, value, attn_metadata)
         extra = attn_metadata.extra
