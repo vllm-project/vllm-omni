@@ -1466,7 +1466,6 @@ def resolve_full_width_eagle() -> Callable | None:
     except (ImportError, OSError):
         return None
 
-    # Older wrappers cannot request BF16 rounding between RMSNorm and RoPE.
     try:
         signature = inspect.signature(eagle_split_norm_rope_concat)
         if "norm_out_fp32" not in signature.parameters:
@@ -1510,7 +1509,6 @@ def _try_full_width_eagle(
     ):
         return None
 
-    # Full-width half-split rotation; V passes through. Never mask a launch failure.
     return op(
         packed.unflatten(-1, (48, 128)),
         q_weight,

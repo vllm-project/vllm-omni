@@ -714,7 +714,6 @@ class _Cosmos3AttentionProjections(nn.Module):
 
         plan = qkv_layout if isinstance(qkv_layout, NPUPackedQKV) else None
         self.eagle_op = plan.eagle if plan is not None else None
-        # The loader and existing consumers still see only "split" or "packed".
         self.qkv_layout = "packed" if plan is not None else qkv_layout
         if self.qkv_layout == "packed":
             self.stacked_params_mapping = [(".to_qkv", f".to_{shard}", shard) for shard in ("q", "k", "v")]
@@ -791,13 +790,11 @@ class _Cosmos3AttentionProjections(nn.Module):
             )
             if result is not None:
                 return result
-            # Runtime shape mismatch: reuse the GEMM output rather than projecting twice.
             q, k, v = self.project_qkv(hidden_states, packed=packed)
         else:
             q, k, v = self.project_qkv(hidden_states)
 
         if cache_v and self.qkv_layout == "packed":
-            # A cached UND view would keep the entire packed tensor alive.
             v = v.clone(memory_format=torch.contiguous_format)
         if qk_norm:
             q, k = self.norm_q(q), self.norm_k(k)
@@ -1743,8 +1740,6 @@ class Cosmos3VFMTransformer(nn.Module):
                 and getattr(od_config, "host_weight_runtime_mode", "disabled") == "disabled"
                 and mixed_precision_config is None
             ):
-                # Query the platform once, not in every attention forward. Sound
-                # generation only changes the token stream, not the QKV geometry.
                 try:
                     from vllm_ascend.utils import get_ascend_device_type
                 except ImportError:

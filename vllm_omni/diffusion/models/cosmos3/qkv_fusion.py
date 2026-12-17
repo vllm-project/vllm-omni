@@ -56,7 +56,6 @@ def _online_npu_qkv(
     from vllm_omni.quantization.int8_config import DiffusionInt8Config
     from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
 
-    # Only these online methods consume ordinary floating-point Q/K/V shards.
     if type(leaf) is DiffusionInt8Config:
         if leaf.is_checkpoint_int8_serialized or leaf.activation_scheme != "dynamic":
             return "split", "not online dynamic INT8"
@@ -72,8 +71,6 @@ def _online_npu_qkv(
             options["match_mode"] = leaf.ignored_layers_match_mode
         return is_layer_skipped(prefix=name, ignored_layers=leaf.ignored_layers, fused_mapping={}, **options)
 
-    # Preserve the precision of all three original projections, even for a
-    # rule that only matches the synthetic packed name.
     skips = [ignored(name) for name in names]
     if all(skips):
         return NPUPackedQKV(None, eagle), "all QKV excluded"
@@ -169,7 +166,6 @@ class Cosmos3QKVLayoutResolver:
         leaf = resolve_component_quant_config(quant_config, packed)
         if any(resolve_component_quant_config(quant_config, name) is not leaf for name in names):
             return "split", "different component configurations"
-        # Keep upstream ModelOpt and non-NPU decisions independent of Eagle.
         if (
             self.npu_device in ("A2", "A3", "A5")
             and self.dtype == torch.bfloat16

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from unittest.mock import Mock
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -29,7 +29,7 @@ def test_npu_layout_preserves_original_names(device):
     from vllm_omni.quantization.int8_config import DiffusionInt8Config
     from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
 
-    op = Mock()
+    op = nn.Identity()
     choose = _resolver(device, eagle=op)
     cfg = DiffusionInt8Config()
     assert _resolver(device, "off")(_GEN, cfg) == "split"
@@ -58,17 +58,31 @@ def test_npu_layout_preserves_original_names(device):
 @pytest.mark.cpu
 def test_eagle_miss_reuses_projection_and_releases_cache(monkeypatch):
     monkeypatch.setattr(model, "build_attention", lambda **kwargs: nn.Identity())
-    op = Mock(return_value=None)
+    calls = []
+
+    def miss(*args):
+        calls.append("eagle")
+
+    def launch_error(*args):
+        raise RuntimeError("device launch failed")
+
     attn = model.Cosmos3CausalAttention(
         hidden_size=8,
         num_attention_heads=4,
         num_key_value_heads=2,
         head_dim=2,
         rms_norm_eps=1e-6,
-        qkv_layout=_resolver(eagle=op)("language_model.layers.0.self_attn", None),
+        qkv_layout=_resolver(eagle=miss)("language_model.layers.0.self_attn", None),
     )
     packed = torch.arange(32.0).reshape(1, 2, 16)
-    project = Mock(return_value=packed)
+
+    def project(tensor):
+        assert tensor is x
+        calls.append("projection")
+        return packed
+
+    for layer in (attn.norm_q, attn.norm_k, attn.rotary_embedding):
+        monkeypatch.setattr(layer, "forward", layer.forward_native)
     monkeypatch.setattr(attn.to_qkv, "forward", project)
     attn.norm_q.weight.data.fill_(1)
     attn.norm_k.weight.data.fill_(1)
@@ -76,17 +90,38 @@ def test_eagle_miss_reuses_projection_and_releases_cache(monkeypatch):
     cos = torch.ones(1, 2, 1, 2)
     sin = torch.zeros_like(cos)
     q, k, v = attn._project_with_rope(x, cos, sin, qk_norm=True, cache_v=True)
-    project.assert_called_once_with(x)
-    op.assert_called_once()
+    assert calls == ["projection", "eagle"]
     torch.testing.assert_close(q, attn.norm_q(packed[..., :8].reshape(1, 2, 4, 2)))
     torch.testing.assert_close(k, attn.norm_k(packed[..., 8:12].reshape(1, 2, 2, 2)))
     torch.testing.assert_close(v, packed[..., 12:].reshape(1, 2, 2, 2))
     assert v.untyped_storage().data_ptr() != packed.untyped_storage().data_ptr()
-    op.side_effect = RuntimeError("device launch failed")
+    attn.eagle_op = launch_error
     attn._project_with_rope(x, cos, sin, qk_norm=False)
-    op.assert_called_once()
+    assert calls == ["projection", "eagle", "projection"]
     with pytest.raises(RuntimeError, match="device launch failed"):
         attn._project_with_rope(x, cos, sin, qk_norm=True)
+
+
+def _build_transformer(policy, config=None, **options):
+    od_config = SimpleNamespace(
+        dtype=torch.bfloat16,
+        tf_model_config={"num_hidden_layers": 1, "vocab_size": 16, "intermediate_size": 256},
+        additional_config={"cosmos3_qkv_fusion": policy},
+        quantization_config=config,
+        **options,
+    )
+    return model.Cosmos3VFMTransformer(od_config)
+
+
+@hardware_test(res={"npu": "A5"}, num_cards=1)
+@pytest.mark.parametrize("lora_path", [None, "adapter"])
+def test_qkv_requantize_dispatch(monkeypatch, lora_path):
+    monkeypatch.setattr(model, "build_attention", lambda **kwargs: nn.Identity())
+    with torch.device("meta"):
+        net = _build_transformer("requantize", lora_path=lora_path)
+    for attn in (net.language_model.layers[0].self_attn, net.gen_layers[0].cross_attention):
+        assert attn.qkv_layout == "packed"
+        assert (attn.eagle_op is not None) == (lora_path is None)
 
 
 @hardware_test(res={"npu": "A5"}, num_cards=1)
@@ -94,13 +129,30 @@ def test_eagle_miss_reuses_projection_and_releases_cache(monkeypatch):
 @pytest.mark.parametrize("recipe", ["bf16", "int8", "mxfp8"])
 @torch.no_grad()
 def test_pipeline_to_eagle(monkeypatch, tokens, recipe):
-    from vllm_omni.diffusion.layers.fused_qk_norm_rope import resolve_full_width_eagle
     from vllm_omni.quantization.int8_config import DiffusionInt8Config
     from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
 
     monkeypatch.setattr(model, "build_attention", lambda **kwargs: nn.Identity())
     config = {"bf16": lambda: None, "int8": DiffusionInt8Config, "mxfp8": DiffusionMXFP8Config}[recipe]()
-    op = resolve_full_width_eagle()
+    und = tokens == 28
+    prefix = "language_model.layers.0.self_attn" if und else _GEN
+
+    def attention(policy):
+        net = _build_transformer(policy, config)
+        return net.language_model.layers[0].self_attn if und else net.gen_layers[0].cross_attention
+
+    before = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.bfloat16)
+        with torch.device("npu"):
+            split = attention("off")
+            candidate = attention("auto")
+    finally:
+        torch.set_default_dtype(before)
+
+    assert split.qkv_layout == "split" and split.eagle_op is None
+    assert candidate.qkv_layout == "packed"
+    op = candidate.eagle_op
     assert op is not None, "Requires the full-width MindIE-SD Eagle wrapper"
     hits = []
 
@@ -109,30 +161,7 @@ def test_pipeline_to_eagle(monkeypatch, tokens, recipe):
         hits.append(result is not None)
         return result
 
-    und = tokens == 28
-    prefix = "language_model.layers.0.self_attn" if und else _GEN
-    cls = model.Cosmos3CausalAttention if und else model.Cosmos3CrossAttention
-    plan = _resolver(eagle=capture)(prefix, config)
-    assert isinstance(plan, NPUPackedQKV)
-    kwargs = dict(
-        hidden_size=4096,
-        num_attention_heads=32,
-        num_key_value_heads=8,
-        head_dim=128,
-        rms_norm_eps=1e-6,
-        prefix=prefix,
-        quant_config=config,
-    )
-    before = torch.get_default_dtype()
-    try:
-        torch.set_default_dtype(torch.bfloat16)
-        with torch.device("npu"):
-            split = cls(**kwargs)
-            candidate = cls(**kwargs, qkv_layout=plan)
-    finally:
-        torch.set_default_dtype(before)
-
-    # Exercise the production remapper and shard validation, not just the linear.
+    monkeypatch.setattr(candidate, "eagle_op", capture)
     pipeline = Cosmos3OmniDiffusersPipeline.__new__(Cosmos3OmniDiffusersPipeline)
     nn.Module.__init__(pipeline)
     root = pipeline.transformer = nn.Module()
