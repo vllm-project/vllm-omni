@@ -1234,15 +1234,15 @@ async def test_wer_capture_on_wav_stream_passes_data_chunk_only(mocker: MockerFi
     from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
 
     monkeypatch.setenv("SEED_TTS_WER_EVAL", "1")
-    request_input = RequestFuncInput(
+    request_input = MixRequestFuncInput(
         model="test-model",
         model_name="test-model",
         prompt="wer capture check",
         api_url="http://test.com/v1/audio/speech",
         prompt_len=10,
         output_len=20,
+        seed_tts_row=True,
     )
-    request_input.seed_tts_row = True
     payload = _pcm_s16le_sine(0.5, 0.25)  # 12000 s16 frames
     wav_bytes = _create_wav_header(48000, 1, 16) + payload
     mock_response = MockResponse(200, [wav_bytes[:8], wav_bytes[8:64], wav_bytes[64:]])
