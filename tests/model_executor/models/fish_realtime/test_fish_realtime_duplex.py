@@ -2702,6 +2702,79 @@ async def test_fish_realtime_s2_pro_ref_audio_speaker_locking():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("trunc_bytes", [1, 2], ids=["short-by-one-byte", "short-by-one-frame"])
+async def test_fish_realtime_truncated_ref_audio_rejected_and_previous_voice_kept(trunc_bytes):
+    """A WAV data chunk shorter than its header declares rejects the update with
+    ``invalid_ref_audio`` (never a raw ValueError or a silently shorter clip) and the
+    previously accepted reference/voice stays intact; the untruncated WAV still works."""
+    import base64 as std_base64
+    import io as std_io
+    import wave as std_wave
+
+    from vllm_omni.engine.duplex.config import DuplexSessionConfig
+    from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
+    from vllm_omni.model_executor.models.fish_realtime.duplex.plugin import FishRealtimeDuplexPlugin
+    from vllm_omni.model_executor.stage_input_processors import fish_realtime as fish_sip
+
+    def _make_wav_bytes(fill_value: int) -> bytes:
+        buf = std_io.BytesIO()
+        with std_wave.open(buf, "wb") as wav_out:
+            wav_out.setnchannels(1)
+            wav_out.setsampwidth(2)
+            wav_out.setframerate(44100)
+            wav_out.writeframes(np.full(4410, fill_value, dtype=np.int16).tobytes())
+        return buf.getvalue()
+
+    def _to_data_url(wav_bytes: bytes) -> str:
+        return "data:audio/wav;base64," + std_base64.b64encode(wav_bytes).decode("ascii")
+
+    try:
+        plugin = FishRealtimeDuplexPlugin(lambda *_a, **_kw: "B64")
+        cfg_valid = DuplexSessionConfig(
+            model="fishaudio/realtime1-mini-thinker",
+            extra_body={"ref_audio": _to_data_url(_make_wav_bytes(100)), "ref_text": "Hello, I am voice A."},
+        )
+        rt_a = await plugin.prepare_runtime_config(cfg_valid, model_config=None)
+        voice_a = str(rt_a["voice_name"])
+
+        # Slicing the file keeps the header (frame count) intact but shortens the data
+        # chunk: Python's WAV reader hands back a short buffer instead of raising.
+        truncated_url = _to_data_url(_make_wav_bytes(500)[:-trunc_bytes])
+        cfg_truncated = DuplexSessionConfig(
+            model="fishaudio/realtime1-mini-thinker",
+            extra_body={"ref_audio": truncated_url, "ref_text": "truncated clip"},
+        )
+        with pytest.raises(DuplexRuntimeConfigError) as exc_trunc:
+            plugin.runtime_config_for_update(cfg_truncated, rt_a)
+        assert exc_trunc.value.code == "invalid_ref_audio"
+
+        # The rejected session.update keeps the previously accepted reference/voice.
+        assert rt_a["voice_name"] == voice_a
+        assert rt_a["ref_text"] == "Hello, I am voice A."
+        assert rt_a["_fish_ref_audio"][0] == voice_a
+        assert voice_a not in fish_sip._ref_audio_registry  # nothing registered for the rejected clip
+
+        # A rejected open reports the same contract instead of a raw ValueError.
+        with pytest.raises(DuplexRuntimeConfigError) as exc_open:
+            await plugin.prepare_runtime_config(cfg_truncated, model_config=None)
+        assert exc_open.value.code == "invalid_ref_audio"
+
+        # The untruncated fixture with identical content still parses and switches the voice.
+        cfg_full = DuplexSessionConfig(
+            model="fishaudio/realtime1-mini-thinker",
+            extra_body={"ref_audio": _to_data_url(_make_wav_bytes(500)), "ref_text": "Hello, I am voice B."},
+        )
+        rt_b = plugin.runtime_config_for_update(cfg_full, rt_a)
+        assert str(rt_b["voice_name"]) != voice_a
+        assert rt_b["ref_text"] == "Hello, I am voice B."
+        assert rt_b["_fish_ref_audio"][2] == 44100
+        assert len(rt_b["_fish_ref_audio"][1]) == 4410 * 4  # full float32 PCM payload
+    finally:
+        fish_sip._ref_audio_registry.clear()
+        fish_sip._ref_audio_owners.clear()
+
+
+@pytest.mark.asyncio
 async def test_fish_realtime_ref_audio_session_runner_lifecycle():
     """Real DuplexSessionManager/Runner path: ref_audio open -> append registration -> update
     replace + atomic invalid rejection -> clear -> close releases ownership."""

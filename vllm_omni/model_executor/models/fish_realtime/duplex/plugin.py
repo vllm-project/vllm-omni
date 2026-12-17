@@ -118,9 +118,10 @@ def _parse_session_ref_audio(
     explicit clear) overrides the typed top-level ``config.ref_audio``; without the key the
     top-level value applies. Returns ``None`` when no reference is requested, and raises
     :class:`DuplexRuntimeConfigError` (``invalid_ref_audio``) when ``ref_audio`` is provided
-    but malformed, oversized (decoded bytes > 16 MiB), or missing its companion ``ref_text``.
-    Raising from ``prepare_runtime_config`` / ``runtime_config_for_update`` rejects the open /
-    update atomically: nothing is registered or adopted.
+    but malformed (including a truncated data chunk), oversized (decoded bytes > 16 MiB),
+    or missing its companion ``ref_text``. Raising from ``prepare_runtime_config`` /
+    ``runtime_config_for_update`` rejects the open / update atomically: nothing is
+    registered or adopted.
     """
     raw_audio = getattr(config, "ref_audio", None)
     raw_text: object = None
@@ -157,13 +158,19 @@ def _parse_session_ref_audio(
             sr = wav_file.getframerate()
             ch = wav_file.getnchannels()
             sw = wav_file.getsampwidth()
-            frames = wav_file.readframes(wav_file.getnframes())
+            num_frames = wav_file.getnframes()
+            frames = wav_file.readframes(num_frames)
     except Exception as exc:
         raise DuplexRuntimeConfigError(
             "Fish Realtime ref_audio must be a valid WAV file", code="invalid_ref_audio"
         ) from exc
     if sr <= 0:
         raise DuplexRuntimeConfigError("Fish Realtime ref_audio contains no audio samples", code="invalid_ref_audio")
+    if len(frames) != num_frames * ch * sw:
+        # Python's WAV reader returns a short buffer instead of raising when the
+        # data chunk is truncated; converting it would either crash NumPy with a
+        # raw ValueError (odd byte count) or silently clone a shorter clip.
+        raise DuplexRuntimeConfigError("Fish Realtime ref_audio WAV data is truncated", code="invalid_ref_audio")
     if sw == 2:
         arr = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
     elif sw == 4:
