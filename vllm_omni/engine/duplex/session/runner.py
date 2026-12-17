@@ -918,7 +918,7 @@ class DuplexSessionRunner:
         deferred = self._deferred_stage_metrics
         while deferred and deferred[0][0] <= self._taken:
             _, snapshot = deferred.popleft()
-            payload = {"stage_metrics": snapshot}
+            payload: dict[str, object] = {"stage_metrics": snapshot}
             try:
                 if self.memory.handle_event("stage_metrics", payload):
                     continue
