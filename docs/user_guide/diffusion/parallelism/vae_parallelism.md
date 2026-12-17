@@ -326,12 +326,13 @@ changing the default.
 WARNING: vae_patch_parallel_size=2 is set but VAE patch parallelism is NOT enabled for xxxPipeline; ignoring.
 ```
 
-**Root Cause**: VAE Patch Parallelism requires the model's VAE to implement `DistributedVaeMixin`. At startup, `vllm_omni/diffusion/registry.py` checks whether the instantiated pipeline has a `.vae` attribute that is an instance of `DistributedVaeMixin`. If it does not, the setting is silently ignored:
+**Root Cause**: VAE Patch Parallelism requires the model's VAE to implement `DistributedVaeMixin`. At startup, `vllm_omni/diffusion/registry.py` checks whether the instantiated pipeline has a `.vae` attribute that is an instance of `DistributedVaeMixin`. If it does not, and the pipeline does not set `handles_vae_patch_parallel = True` to declare that it wires the knob into its own codec, the setting is ignored with this warning:
 
 ```python
 vae_pp_size = od_config.parallel_config.vae_patch_parallel_size
 is_distributed_vae = hasattr(model, "vae") and isinstance(model.vae, DistributedVaeMixin)
-if vae_pp_size > 1 and not is_distributed_vae:
+handles_vae_pp = getattr(model, "handles_vae_patch_parallel", False)
+if vae_pp_size > 1 and not is_distributed_vae and not handles_vae_pp:
     logger.warning(
         "vae_patch_parallel_size=%d is set but VAE patch parallelism is NOT enabled for %s; ignoring.",
         vae_pp_size,

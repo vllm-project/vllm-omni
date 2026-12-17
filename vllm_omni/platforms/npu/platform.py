@@ -407,7 +407,7 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
                 )
                 backend_upper = "FLASH_ATTN"
 
-            if backend_upper in ("FLASH_ATTN", "RAINFUSION_ATTN") and find_spec("mindiesd"):
+            if backend_upper in ("FLASH_ATTN", "RAINFUSION_ATTN", "VDNH3_ATTN") and find_spec("mindiesd"):
                 # Eager-import mindiesd only for backends that actually reach
                 # mindiesd kernels: FLASH_ATTN directly, and RAINFUSION_ATTN
                 # via its dense FlashAttention fallback (used before
