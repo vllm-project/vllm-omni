@@ -444,8 +444,16 @@ def test_offload_is_refused_because_it_bypasses_the_fusion(tmp_path):
 def test_adopting_the_contract_refuses_a_vsa_variant_and_ref2va(tmp_path):
     sparse = tmp_path / "vsa" / "adapter_model.safetensors"
     _write_adapter(sparse, tensors={"transformer_blocks.0.attn.to_gate_compress.set_weight": torch.ones((2, 2))})
-    contract = {"od_config": SimpleNamespace(), "video_shift": 12.0, "audio_shift": 3.0}
+    od_config = SimpleNamespace()
+    contract = {"od_config": od_config, "video_shift": 12.0, "audio_shift": 3.0}
     with pytest.raises(ValueError, match="Video Sparse Attention variant"):
+        _load(sparse.parent).check_serving_contract(partition="fl2va", **contract)
+
+    od_config.diffusion_attention_config = AttentionConfig(
+        presets={"dense": {"backend": "FLASH_ATTN"}},
+        layout={"default": "dense"},
+    )
+    with pytest.raises(ValueError, match="Remove the attention strategy and use --diffusion-attention-backend"):
         _load(sparse.parent).check_serving_contract(partition="fl2va", **contract)
 
     with pytest.raises(ValueError, match="cannot serve a Ref2VA partition"):

@@ -72,10 +72,16 @@ You can use `vllm bench serve --omni --help=all` to get descriptions of all para
         "Use \"--percentile-metrics\" to select metrics.
 
 - `--percentile-metrics`
-        "Comma-separated list of selected metrics to report percentiles."
-                    "This argument specifies the metrics to report percentiles."
-                    'Allowed metric names are "ttft", "tpot", "itl", "ttfc", "tpoc", "icl", '
-                    '"tpop", "e2el", "audio_ttfp", "audio_rtf", "audio_duration". '
+  Select the metrics to report as a comma-separated list. Options include
+  `ttft`, `tpot`, `itl`, `ttfc`, `tpoc`, `icl`, `tpop`, `e2el`, `audio_ttfp`,
+  `audio_rtf`, `audio_duration`, and `audio_icl`.
+
+  `audio_icl` measures the time between successive audio arrivals within a successful request.
+  For `openai-audio-speech`, each non-empty PCM read counts as one arrival.
+  A read can combine or split server chunks, so compare runs using the same client and transport.
+  For `openai-chat-omni`, each audio event counts separately, even when events share a read.
+  Fewer than two arrivals yield no interval. If `num_audio_icl_samples` is zero, the benchmark
+  omits ICL latency statistics.
 
 - `--goodput`
   Specify request-level service objectives as space-separated `KEY:VALUE` pairs, with values in milliseconds.
