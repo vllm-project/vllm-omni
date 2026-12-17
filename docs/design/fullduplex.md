@@ -1253,9 +1253,10 @@ for queue updates and the final validity check before delivery.
   `late_spans`. With the flag off nothing is stamped or attached, and stage
   schedulers check only newly scheduled requests. Single-host only: the API and
   stage processes must share one `CLOCK_MONOTONIC`. The engine rejects
-  `--duplex-collect-stats` and `duplex_session.collect_stats: true` before
-  worker startup if any stage replica attaches remotely, since it cannot
-  verify a shared clock for those replicas.
+  `--duplex-collect-stats` and `duplex_session.collect_stats: true` in
+  distributed stage mode before starting workers. A distributed head can
+  accept remote replicas after startup even if all initial replicas are local.
+  Local multi-process deployments can collect statistics.
 
 Model plugins may opt into one bounded auxiliary request per Session. The
 Session-owned `SessionMemoryRuntime` gives it a separate resource identity,
@@ -1894,7 +1895,7 @@ inherit the MiniCPM-o deployment. Derived deploy files, distributed
 stages, explicit stage overrides (including SDK
 `stage_<id>_*` arguments), strategy overrides,
 custom parallelism and explicit `max_num_seqs` or `gpu_memory_utilization`
-bypass the automatic selection. On a single host,
+bypass the automatic selection. In local deployments,
 `--duplex-collect-stats` enables the session statistics used for busy RTF.
 
 For the automatic 64-session setting, the Thinker uses FlashAttention and decodes

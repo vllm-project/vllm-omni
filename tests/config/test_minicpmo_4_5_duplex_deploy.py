@@ -239,33 +239,26 @@ def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, over
 
 @pytest.mark.parametrize("source", ["cli", "yaml", "off"])
 @pytest.mark.parametrize(
-    ("stage_id", "stage_count", "replicas", "remote"),
-    [(None, 3, 1, False), (-1, 3, 1, True), (0, 3, 1, True), (0, 1, 2, True), (0, 1, 1, False)],
+    ("distributed", "stage_id"),
+    [(False, None), (False, 0), (True, None), (True, -1), (True, 0)],
 )
-def test_duplex_stats_require_local_replicas(monkeypatch, source, stage_id, stage_count, replicas, remote):
+def test_duplex_stats_require_local_deployment(source, distributed, stage_id):
     from dataclasses import replace
 
-    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
-    monkeypatch.setattr(AsyncOmniEngine, "_initialize_stages", lambda self, stage_init_timeout: None)
     deploy = load_deploy_config(get_deploy_config_path(_DEPLOY))
     deploy.duplex_session = replace(deploy.duplex_session, collect_stats=source == "yaml")
-    config = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, user_deploy_config=deploy)
     engine = DuplexOmniEngine.__new__(DuplexOmniEngine)
     engine.pipeline_config = MINICPMO_4_5_PIPELINE
     engine.deploy_config = deploy
     engine._audio_encoder = lambda *_: None
     engine._collect_stats = source == "cli"
-    engine.single_stage_mode = True
+    engine.single_stage_mode = distributed
     engine._single_stage_id_filter = stage_id
-    engine._omni_dp_size_local = 1
-    engine.stage_configs = config.stage_configs[:stage_count]
-    engine.stage_configs[0].runtime_config.num_replicas = replicas
-    engine._validate_deployment()
-    if remote and source != "off":
-        with pytest.raises(ValueError, match="local stage replicas"):
-            engine._initialize_stages(stage_init_timeout=1)
+    if distributed and source != "off":
+        with pytest.raises(ValueError, match="distributed stage mode"):
+            engine._validate_deployment()
     else:
-        engine._initialize_stages(stage_init_timeout=1)
+        engine._validate_deployment()
         assert engine.duplex_capabilities.supports_session_stats is (source != "off")
 
 

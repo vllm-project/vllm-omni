@@ -156,6 +156,11 @@ class DuplexOmniEngine(AsyncOmniEngine):
                 "DuplexOmniEngine requires a deploy config with session_mode: duplex "
                 f"(got {getattr(deploy_config, 'session_mode', None)!r})"
             )
+        if self.single_stage_mode and (self._collect_stats or deploy_config.duplex_session.collect_stats):
+            raise ValueError(
+                "Duplex session statistics require a shared monotonic clock. Remote replicas can join in "
+                "distributed stage mode. Remove --duplex-collect-stats and disable duplex_session.collect_stats."
+            )
         if self._collect_stats:
             deploy_config.duplex_session = replace(deploy_config.duplex_session, collect_stats=True)
         self.duplex_session_config = deploy_config.duplex_session
@@ -236,20 +241,6 @@ class DuplexOmniEngine(AsyncOmniEngine):
 
     def _initialize_stages(self, stage_init_timeout: int) -> None:
         assert self.plugin is not None, "_validate_deployment() must run before the stages are initialized"
-        if (
-            self.single_stage_mode
-            and self._single_stage_id_filter is not None
-            and self.duplex_session_config.collect_stats
-            and any(
-                stage.stage_id != self._single_stage_id_filter
-                or stage.runtime_config.num_replicas > self._omni_dp_size_local
-                for stage in self.stage_configs
-            )
-        ):
-            raise ValueError(
-                "Duplex session statistics require local stage replicas sharing the API server's monotonic clock. "
-                "Remove --duplex-collect-stats and set duplex_session.collect_stats to false for remote replicas."
-            )
         self.plugin.configure_resolved_stages(
             self.stage_configs, local_full_pipeline=not self.single_stage_mode and self._single_stage_id_filter is None
         )
