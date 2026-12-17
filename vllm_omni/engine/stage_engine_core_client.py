@@ -43,6 +43,16 @@ if TYPE_CHECKING:
 
     from vllm_omni.inputs.data import OmniTokensPrompt
 
+    class _StageClientBase(StageClientBase, AsyncMPClient):
+        """Typing-only view of the mixin's cooperative MRO.
+
+        Both concrete clients place an ``AsyncMPClient`` after the mixin, so
+        the mixin may use its attributes and ``super()`` methods.
+        """
+
+else:
+    _StageClientBase = StageClientBase
+
 logger = init_logger(__name__)
 
 
@@ -115,7 +125,7 @@ def _resolve_collect_stats(
     return default
 
 
-class StageEngineCoreClientBase(StageClientBase):
+class StageEngineCoreClientBase(_StageClientBase):
     """Shared stage-aware behavior for async EngineCore clients.
 
     The concrete transport/load-balancing behavior is supplied by the
@@ -205,7 +215,7 @@ class StageEngineCoreClientBase(StageClientBase):
                     timeout = configured
         # Both concrete clients place an upstream MPClient after this mixin
         # in their MRO; StageClientBase itself has no process manager.
-        super().shutdown(timeout=timeout)  # type: ignore[misc]
+        super().shutdown(timeout=timeout)
 
     def __init__(
         self,
@@ -298,11 +308,11 @@ class StageEngineCoreClientBase(StageClientBase):
         )
 
         try:
-            # Concrete clients place AsyncMPClient next in the cooperative MRO;
-            # the mixin's declared base exposes only object.__init__ to mypy.
+            # Concrete clients place AsyncMPClient next in the cooperative MRO
+            # (declared to mypy through the typing-only ``_StageClientBase``).
             # vLLM v0.35 renamed the upstream parameter to ``collect_stats``;
             # Omni's legacy ``log_stats`` keyword is resolved above.
-            super().__init__(  # type: ignore[call-arg]
+            super().__init__(
                 vllm_config,
                 executor_class,
                 collect_stats=collect_stats,
@@ -401,7 +411,7 @@ class StageEngineCoreClientBase(StageClientBase):
             if not address:
                 continue
             host = urlparse(address).hostname
-            if host in {None, "", "*", "0.0.0.0", "::"}:
+            if not host or host in {"*", "0.0.0.0", "::"}:
                 continue
             if _is_loopback_host(host):
                 detected = self._detect_local_ip()

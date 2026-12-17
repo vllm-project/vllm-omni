@@ -140,15 +140,16 @@ class GPUARWorker(OmniWorkerMixin, OmniGPUWorkerBase):
                 # _compile_or_warm_up_model's extensible-KV-cache sizing; take it
                 # here so the attribute always exists when the cache is enabled.
                 self.init_free_memory = current_platform.free_device_memory(self.device)
-            self.requested_memory = sharing_memory_request(
+            requested_memory = sharing_memory_request(
                 sharing_budget,
                 role="provider",
                 rank=self.rank,
                 kv_cache_bytes=self.cache_config.kv_cache_memory_bytes,
                 free_bytes=init_snapshot.free_memory,
             )
-            if self.requested_memory is None:
-                self.requested_memory = request_memory_tolerant(init_snapshot, self.cache_config)
+            if requested_memory is None:
+                requested_memory = request_memory_tolerant(init_snapshot, self.cache_config)
+            self.requested_memory = requested_memory
             logger.debug("worker init memory snapshot: %r", self.init_snapshot)
             logger.debug("worker requested memory: %sGiB", format_gib(self.requested_memory))
         else:

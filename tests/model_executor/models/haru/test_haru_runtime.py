@@ -269,7 +269,9 @@ def test_mrv2_sampling_emits_audio_and_preserves_conversations(tiny_haru: _TinyH
         assert [audio.shape for audio in reordered["model_outputs"]] == [(TINY_SPEC.frame_samples,)] * 2
         assert [sr.item() for sr in reordered["sr"]] == [TINY_SPEC.sample_rate] * 2
         assert tiny_haru.runtime._conversations["a"].token.item() == 2
-        assert tiny_haru.runtime._conversations["b"].token.item() == 4
+        conversation_b = tiny_haru.runtime._conversations["b"]
+        assert conversation_b.token is not None
+        assert conversation_b.token.item() == 4
 
         next_frame = run_step(["b"], [1], [1], [PROMPT_LEN + 2, PROMPT_LEN], [3])
         assert next_frame["meta"]["req_id"] == ["b"]

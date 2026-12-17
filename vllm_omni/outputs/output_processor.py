@@ -1045,13 +1045,13 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
         # Pass 2: concatenate in position order, padding the narrow rows.
         for position in range(num_outputs):
             starts.append(total_rows)
-            rows = valid.get(position)
-            if rows is None:
+            entry = valid.get(position)
+            if entry is None:
                 continue
-            token_ids.append(_pad_logprob_columns(rows[0], width, _LOGPROB_PAD_TOKEN_ID))
-            logprobs.append(_pad_logprob_columns(rows[1], width, _LOGPROB_PAD_VALUE))
-            ranks.append(rows[2])
-            total_rows += int(rows[0].shape[0])
+            token_ids.append(_pad_logprob_columns(entry[0], width, _LOGPROB_PAD_TOKEN_ID))
+            logprobs.append(_pad_logprob_columns(entry[1], width, _LOGPROB_PAD_VALUE))
+            ranks.append(entry[2])
+            total_rows += int(entry[0].shape[0])
 
         if dropped:
             logger.warning_once(

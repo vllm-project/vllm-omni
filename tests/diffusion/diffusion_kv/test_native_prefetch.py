@@ -722,14 +722,19 @@ def test_model_runner_builds_the_native_connector_from_its_installed_cache(monke
     monkeypatch.setattr(native_kv_connector, "get_kv_transfer_group", lambda: connector)
     # No accelerator in a CPU test: record the device the stream is built for.
     stream = Mock(spec=torch.Stream)
-    stream_devices = []
-    monkeypatch.setattr(native_async_utils, "new_d2h_stream", lambda device: (stream_devices.append(device), stream)[1])
+    stream_devices: list[torch.device] = []
+
+    def _new_d2h_stream(device: torch.device) -> Mock:
+        stream_devices.append(device)
+        return stream
+
+    monkeypatch.setattr(native_async_utils, "new_d2h_stream", _new_d2h_stream)
 
     engine_kv_cache_config = _native_kv_cache_config()
     backend_kv_cache_config = _native_kv_cache_config()
     assert engine_kv_cache_config is not backend_kv_cache_config
     kv_caches = {"layer0": torch.zeros(1)}
-    installed = []
+    installed: list[KVCacheConfig] = []
     runner = object.__new__(DiffusionModelRunner)
     runner.vllm_config = _native_vllm_config()
     runner.device = torch.device("cpu")
@@ -762,8 +767,10 @@ def test_model_runner_builds_the_native_connector_from_its_installed_cache(monke
 
     # Reinstalling the cache rebuilds the connector on the same copy stream.
     DiffusionModelRunner.set_kv_cache_config(runner, engine_kv_cache_config)
-    assert runner._kv_connector is not active
-    assert runner._kv_connector._output_copy_stream is stream
+    rebuilt = runner._kv_connector
+    assert isinstance(rebuilt, native_kv_connector.ActiveKVConnector)
+    assert rebuilt is not active
+    assert rebuilt._output_copy_stream is stream
     assert stream_devices == [torch.device("cpu")]
     assert checksum_worker.call_count == 2
     assert checksum_worker.call_args.args[1] is backend_kv_cache_config

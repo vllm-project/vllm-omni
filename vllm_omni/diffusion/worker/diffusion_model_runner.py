@@ -444,7 +444,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             max_size=self.od_config.prompt_embed_cache_size,
         )
         resolved_offload = resolve_offload(self.od_config)
-        dp_size = int(self.od_config.parallel_config.data_parallel_size)
+        data_parallel_size = self.od_config.parallel_config.data_parallel_size
+        if data_parallel_size is None:
+            raise TypeError("parallel_config.data_parallel_size must be an int, not None")
+        dp_size = int(data_parallel_size)
         if (
             enable_pec
             and dp_size > 1
@@ -465,11 +468,6 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
 
         load_device = "cpu" if offload_enabled(self.od_config) else str(self.device)
 
-        # Built inline: ``load_class_methods`` executes this method with a
-        # whitelisted namespace, so module-level helpers are not reachable here.
-        get_memory_context = (
-            partial(memory_pool_context_fn, "weights") if memory_pool_context_fn is not None else nullcontext
-        )
         # Load model within forward context
         weight_sharing_backend = None
         if shared_group is not None:
@@ -485,7 +483,9 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         model_loader = DiffusersPipelineLoader(load_config, od_config=self.od_config)
         time_before_load = time.perf_counter()
 
-        with get_memory_context():
+        # Built inline: ``load_class_methods`` executes this method with a
+        # whitelisted namespace, so module-level helpers are not reachable here.
+        with memory_pool_context_fn("weights") if memory_pool_context_fn is not None else nullcontext():
             with DeviceMemoryProfiler() as m:
                 self.pipeline = model_loader.load_model(
                     load_device=load_device,

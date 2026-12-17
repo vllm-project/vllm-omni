@@ -590,7 +590,7 @@ def test_orchestrator_unwraps_typed_request_under_either_keyword(method, primary
         WeightTransferUpdateRequest,
     )
 
-    payload = {"names": []}
+    payload: dict[str, list[str]] = {"names": []}
     # The 0.35 aliases take the raw mapping only, so a typed request is passed
     # positionally or under the RC0 keyword.
     typed_request = (

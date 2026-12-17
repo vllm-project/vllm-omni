@@ -16,7 +16,7 @@ import os
 import time
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
-from contextlib import asynccontextmanager, suppress
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
@@ -62,6 +62,12 @@ if TYPE_CHECKING:
     from vllm.v1.kv_hints import KvHintsEnvelope
 
     from vllm_omni.inputs.data import OmniInteractionPrompt, OmniPromptType
+
+    # mypy targets 3.10, whose typeshed has no ``asyncio.timeout``.
+    def _asyncio_timeout(delay: float | None) -> AbstractAsyncContextManager[object]: ...
+else:
+    from asyncio import timeout as _asyncio_timeout
+
 
 logger = init_logger(__name__)
 IDLE_CONTROL_TIMEOUT_S = 120.0
@@ -289,7 +295,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
     async def _idle_switch(self, *, wake: bool, timer: asyncio.TimerHandle | None = None) -> None:
         started = time.monotonic()
         try:
-            async with asyncio.timeout(_idle_control_timeout_s()):
+            async with _asyncio_timeout(_idle_control_timeout_s()):
                 self._check_idle_available()
                 if wake:
                     await self.wake_up()
