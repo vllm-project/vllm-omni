@@ -11,6 +11,7 @@ import pytest
 
 from vllm_omni.entrypoints.openai.tts_adapters.voxcpm2 import (
     _default_ref_anchor,
+    anchor_cache_created_at,
     resolve_ref_with_default_anchor,
 )
 
@@ -110,3 +111,68 @@ def test_uploaded_voice_profile_beats_the_anchor(monkeypatch, tmp_path):
     assert ref_audio is None
     assert ref_sr is None
     assert ref_text is None
+
+
+def test_named_voice_that_cannot_load_raises_instead_of_anchor(monkeypatch, tmp_path):
+    _write_wav(tmp_path / "anchor.wav")
+    monkeypatch.setenv("VLLM_OMNI_SPEECH_DEFAULT_REF_WAV", str(tmp_path / "anchor.wav"))
+    with pytest.raises(ValueError, match="could not be loaded"):
+        resolve_ref_with_default_anchor(None, None, None, None, request_voice="picked-voice")
+
+
+def test_anchor_cache_key_discriminates_transcripts():
+    assert anchor_cache_created_at(None) == 0
+    assert anchor_cache_created_at("same text") == anchor_cache_created_at("same text")
+    assert anchor_cache_created_at("text a") != anchor_cache_created_at("text b")
+
+
+def _write_stereo_wav(path: Path, seconds: float = 0.1) -> None:
+    n = int(seconds * _SR)
+    t = np.arange(n) / _SR
+    left = (np.sin(2.0 * np.pi * 220.0 * t) * 16000.0).astype(np.int16)
+    right = (np.sin(2.0 * np.pi * 440.0 * t) * 16000.0).astype(np.int16)
+    interleaved = np.empty(n * 2, dtype=np.int16)
+    interleaved[0::2] = left
+    interleaved[1::2] = right
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(_SR)
+        w.writeframes(interleaved.tobytes())
+
+
+def test_loader_mixes_stereo_down_to_mono(monkeypatch, tmp_path):
+    _write_stereo_wav(tmp_path / "stereo.wav", seconds=0.1)
+    monkeypatch.setenv("VLLM_OMNI_SPEECH_DEFAULT_REF_WAV", str(tmp_path / "stereo.wav"))
+    data, sr = _default_ref_anchor()
+    assert sr == _SR
+    frames = len(data) // 4
+    assert frames == int(0.1 * _SR)
+    mono = np.frombuffer(data, dtype=np.float32)
+    assert mono.shape == (frames,)
+    expected = (
+        np.sin(2.0 * np.pi * 220.0 * np.arange(frames) / _SR) * 0.5
+        + np.sin(2.0 * np.pi * 440.0 * np.arange(frames) / _SR) * 0.5
+    ) / 2.0
+    assert mono == pytest.approx(expected.astype(np.float32), abs=1e-4)
+
+
+def test_loader_decodes_24bit(monkeypatch, tmp_path):
+    n = 4800
+    values = np.linspace(-4000000, 4000000, n).astype(np.int64)
+    raw = np.empty(n * 3, dtype=np.uint8)
+    v = values.astype(np.int32)
+    raw[0::3] = (v & 0xFF).astype(np.uint8)
+    raw[1::3] = ((v >> 8) & 0xFF).astype(np.uint8)
+    raw[2::3] = ((v >> 16) & 0xFF).astype(np.uint8)
+    with wave.open(str(tmp_path / "a24.wav"), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(3)
+        w.setframerate(_SR)
+        w.writeframes(raw.tobytes())
+    monkeypatch.setenv("VLLM_OMNI_SPEECH_DEFAULT_REF_WAV", str(tmp_path / "a24.wav"))
+    data, sr = _default_ref_anchor()
+    assert sr == _SR
+    mono = np.frombuffer(data, dtype=np.float32)
+    expected = (values.astype(np.float32) / 8388608.0).reshape(-1, 1).mean(axis=1)
+    assert mono == pytest.approx(expected, abs=1e-6)
