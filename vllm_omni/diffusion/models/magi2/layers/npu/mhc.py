@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import os
 from functools import cache
 
 import torch
@@ -24,7 +23,7 @@ from vllm_omni.diffusion.layers.mhc import (
     sinkhorn_knopp,
 )
 
-from ...common_layers import MHCFusedPre, MHCTensorTuple
+from ...common_layers import MHCFusedPre, MHCTensorTuple, env_flag
 from ..native.mhc import MHCHandler as NativeMHCHandler
 
 @cache
@@ -109,9 +108,15 @@ def try_mhc_sinkhorn(
     iterations: int,
     epsilon: float,
 ) -> torch.Tensor | None:
-    """Run the Sinkhorn projection through ``torch_npu.npu_mhc_sinkhorn``."""
+    """Run the Sinkhorn projection through ``torch_npu.npu_mhc_sinkhorn``.
+
+    The op path requires ``epsilon == 0`` (its calibrated contract); any other
+    ``epsilon`` returns ``None`` so callers fall back to the eager iteration,
+    which applies the requested value.
+    """
     if (
         gated.device.type != "npu"
+        or epsilon != 0.0
         or torch.compiler.is_compiling()
         or torch.is_autocast_enabled(gated.device.type)
         or (torch.is_grad_enabled() and gated.requires_grad)
@@ -273,8 +278,7 @@ class MHCHandler(NativeMHCHandler):
         if (
             x1.device.type != "npu"
             or not HAS_ADD_RMS_NORM_CAST
-            or os.environ.get("MAGI2_NPU_ADD_RMS_NORM_CAST", "0").strip().lower()
-            not in ("1", "true", "yes", "on")
+            or not env_flag("MAGI2_NPU_ADD_RMS_NORM_CAST")
         ):
             return super().compute_logits_fused(x1, x2, phi_scaled, eps, ones)
         self._check_fused_operands(x1, x2, phi_scaled)
@@ -298,7 +302,7 @@ class MHCHandler(NativeMHCHandler):
 
         ``alphas`` are the raw parameters; the ``matmul_scale`` fold happens here.
         """
-        if os.environ.get("MAGI2_NPU_MHC_PRE", "0").lower() not in ("1", "true"):
+        if not env_flag("MAGI2_NPU_MHC_PRE"):
             return None
         # The bmm stream-contraction path reorders the GEMM reduction; the op
         # only replicates the plain `normed @ phi` formulation.
@@ -337,7 +341,7 @@ class MHCHandler(NativeMHCHandler):
         residual = None
         if (
             not torch.compiler.is_compiling()
-            and os.environ.get("MAGI2_NPU_MHC_SINKHORN", "0").strip().lower() in ("1", "true", "yes", "on")
+            and env_flag("MAGI2_NPU_MHC_SINKHORN")
         ):
             residual = try_mhc_sinkhorn(
                 gated_residual,
@@ -356,7 +360,7 @@ class MHCHandler(NativeMHCHandler):
         out_dtype: torch.dtype,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if not torch.compiler.is_compiling():
-            if os.environ.get("MAGI2_NPU_MHC_SINKHORN", "0").strip().lower() in ("1", "true", "yes", "on"):
+            if env_flag("MAGI2_NPU_MHC_SINKHORN"):
                 output = try_mhc_post_residual_split(
                     post,
                     residual,
@@ -377,7 +381,7 @@ class MHCHandler(NativeMHCHandler):
         post_coefficients: torch.Tensor,
         residual_matrix: torch.Tensor,
     ) -> torch.Tensor:
-        if not torch.compiler.is_compiling() and os.environ.get("MAGI2_NPU_MHC_POST", "0").lower() in ("1", "true"):
+        if not torch.compiler.is_compiling() and env_flag("MAGI2_NPU_MHC_POST"):
             self._check_multi(residual_streams)
             output = try_mhc_post_op(residual_streams, branch_output, post_coefficients, residual_matrix)
             if output is not None:

@@ -16,6 +16,7 @@ import torch.nn as nn
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 
+from .common_layers import env_flag
 from .layers import varlen_attention_with_sink
 from .parallel import (
     Magi2ParallelGroup,
@@ -50,7 +51,7 @@ def _ccu_alltoall_group(group: Magi2ParallelGroup) -> dist.ProcessGroup:
     unsupported, graph-capturing, or not the full world."""
 
     global _CCU_DISABLED, _CCU_SUBGROUP_WARNED
-    if _CCU_DISABLED or os.environ.get(_CCU_SCHED_ENV, "").strip().lower() not in ("1", "true", "yes", "on"):
+    if _CCU_DISABLED or not env_flag(_CCU_SCHED_ENV):
         return group.group
     if group.group is None or group.world_size <= 1 or not (dist.is_available() and dist.is_initialized()):
         return group.group
@@ -152,7 +153,7 @@ def _overlap_chunks_from_env() -> int:
 
 
 def _exactness_check_from_env() -> bool:
-    return os.environ.get(_MAGI2_OVERLAP_CHECK_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+    return env_flag(_MAGI2_OVERLAP_CHECK_ENV)
 
 
 def _overlap_mismatch_agreed(mismatch: bool, device: torch.device, group: Magi2ParallelGroup | None) -> bool:
@@ -305,6 +306,7 @@ def _ulysses_packed_attention_overlap(
                     async_op=True,
                 )
             )
+            outs[c].record_stream(side)
 
     chunk_outputs: list[torch.Tensor] = []
     for c in range(chunks):

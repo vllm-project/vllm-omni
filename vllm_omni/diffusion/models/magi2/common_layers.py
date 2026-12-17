@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
+import os
+
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -21,6 +23,12 @@ import torch.nn.functional as F
 from vllm_omni.diffusion.layers.swiglu7 import SwiGLU7
 
 from .parallel import Magi2ParallelGroup, get_magi2_tp_group
+
+
+def env_flag(name: str, default: str = "0") -> bool:
+    """Parse a MAGI2 opt-in environment switch (``1``/``true``/``yes``/``on``)."""
+    return os.environ.get(name, default).strip().lower() in ("1", "true", "yes", "on")
+
 
 _swiglu7_op = SwiGLU7()
 

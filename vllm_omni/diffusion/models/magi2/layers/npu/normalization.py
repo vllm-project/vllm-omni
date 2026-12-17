@@ -5,12 +5,10 @@
 
 from __future__ import annotations
 
-import os
-
 import torch
 import torch_npu
 
-from ...common_layers import ModalityDispatcher
+from ...common_layers import ModalityDispatcher, env_flag
 from ..native.normalization import MultiModalityRMSNorm as NativeMultiModalityRMSNorm
 
 
@@ -31,7 +29,7 @@ class MultiModalityRMSNorm(NativeMultiModalityRMSNorm):
         # Opt-in via ``MAGI2_NPU_RMS_NORM_BF16``: the default keeps the fp32
         # input so the flag-off pipeline matches the eager path exactly.
         fused_bf16 = (
-            os.environ.get("MAGI2_NPU_RMS_NORM_BF16", "0").strip().lower() in ("1", "true", "yes", "on")
+            env_flag("MAGI2_NPU_RMS_NORM_BF16")
             and tensor.dtype == torch.bfloat16
             and out_dtype == torch.bfloat16
         )
