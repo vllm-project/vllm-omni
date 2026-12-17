@@ -107,11 +107,22 @@ def _normalize_prefix_kv_cache_dtype(value: Any) -> str | None:
 
 
 def _apply_qwen_image21_rotary_emb(x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
-    """Rotate interleaved pairs with complex FP32 multiplication.
+    """Rotate interleaved pairs using FP32 arithmetic.
 
     Same contract as the reference `apply_rotary_emb_qwen(..., use_real=False)`:
     `x` is [B, S, H, D]; `freqs` is [S, D // 2] or [B, S, D // 2].
     """
+    # Inductor falls back to an ATen complex multiply. Express the same
+    # rotation in real FP32 so it can fuse with Q/K normalization.
+    if (
+        torch.compiler.is_compiling()
+        and x.device.type == "cuda"
+        and torch.version.hip is None
+        and x.dtype == torch.bfloat16
+        and freqs.dtype == torch.complex64
+        and not torch.is_grad_enabled()
+    ):
+        return _apply_qwen_image21_rotary_emb_native(x, freqs)
     fused = rotary(x, freqs)
     if fused is not None:
         return fused
@@ -166,7 +177,7 @@ def _apply_qwen_image21_rotary_emb_musa(x: torch.Tensor, freqs: torch.Tensor) ->
 
 
 def _apply_qwen_image21_rotary_emb_native(x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
-    """Platform fallback for `_apply_qwen_image21_rotary_emb` without complex tensors.
+    """Real-valued implementation of `_apply_qwen_image21_rotary_emb`.
 
     Algebraically identical to the complex multiplication, computed in fp32:
     (x1 + i x2)(cos + i sin) interleaved back as [x1 cos - x2 sin, x1 sin + x2 cos, ...].
