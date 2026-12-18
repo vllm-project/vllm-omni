@@ -21,7 +21,6 @@ from vllm_omni.diffusion.vae_tile_admission import (
     VaeTileBudget,
     batch_extents,
     check_probe_budget,
-    parse_batch_size,
     plan_batches,
 )
 from vllm_omni.diffusion.vae_tile_runtime import CaptureAuthorization, DeviceSubmissionGate
@@ -43,7 +42,7 @@ class VaeTileLimits:
     batch_size: BatchSize = 1
 
     def __post_init__(self):
-        if parse_batch_size(self.batch_size) != self.batch_size:
+        if self.batch_size != "auto" and (type(self.batch_size) is not int or self.batch_size < 1):
             raise ValueError("batch_size must be a positive integer or auto")
 
 
@@ -104,16 +103,8 @@ class EagerTileBackend:
 
 
 @dataclass(frozen=True)
-class _PackedBatch:
-    tasks: tuple[TileTask, ...]
-    tensor: torch.Tensor
-    tile_batch_extents: tuple[int, ...]
-
-
-@dataclass(frozen=True)
 class _Prepared:
-    generation: int
-    signatures: frozenset[Hashable]
+    replay: Mapping[Hashable, bool]
     report: AdmissionReport
     max_tiles: Mapping[Hashable, int]
     extents: Mapping[Hashable, set[int]]
@@ -130,27 +121,20 @@ class VaeTileRunner:
         execute_fn: Callable[[torch.Tensor], torch.Tensor],
         contract: VaeTileContract,
         limits: VaeTileLimits | None = None,
-        batch_axis: int = 0,
         backend: VaeTileBackend | None = None,
     ) -> None:
         if contract.operation not in ("decode", "encode"):
-            raise ValueError(
-                f"Unqualified operation {contract.operation!r}; image encode/decode only "
-                "(each needs its own cost/concurrency qualification)"
-            )
+            raise ValueError(f"Unqualified operation {contract.operation!r}; image encode/decode only")
         if contract.mutable_state != "none":
             raise ValueError("The runner requires mutable_state='none'")
         if not contract.resident_weights:
             raise ValueError("The runner requires resident weights")
-        if batch_axis != 0:
-            raise ValueError("Concatenation packing only supports batch_axis=0")
 
         self.runner_id = runner_id
         self.device = torch.device(device)
         self.execute_fn = execute_fn
         self.contract = contract
         self.limits = limits or VaeTileLimits()
-        self.batch_axis = batch_axis
         self.backend: VaeTileBackend = backend or EagerTileBackend(self.device)
         self.generation = contract.weight_generation
 
@@ -203,8 +187,6 @@ class VaeTileRunner:
     def batch_key(task: TileTask) -> Hashable:
         """Compatibility key for simple single-tensor image tiles."""
         tensor = task.tensor
-        if isinstance(tensor, list):
-            raise ValueError("The runner does not pack structured/list tile tensors")
         if not isinstance(tensor, torch.Tensor) or tensor.ndim != 5 or tensor.shape[2] != 1:
             raise ValueError("The runner accepts image tiles shaped [B, C, 1, H, W] only")
         return packed_signature(tensor)
@@ -233,23 +215,22 @@ class VaeTileRunner:
             for start in range(0, len(group), k):
                 yield k, group[start : start + k]
 
-    def pack(self, tasks: Sequence[TileTask]) -> _PackedBatch:
+    def pack(self, tasks: Sequence[TileTask]) -> torch.Tensor:
         tensors = []
-        extents: list[int] = []
         for task in tasks:
             tensor = task.tensor
             assert isinstance(tensor, torch.Tensor)
             if tensor.device != self.device:
                 raise ValueError("Tile device does not match runner")
             tensors.append(tensor)
-            extents.append(tensor.shape[self.batch_axis])
-        packed = tensors[0].contiguous() if len(tensors) == 1 else torch.cat(tensors, dim=self.batch_axis)
-        return _PackedBatch(tuple(tasks), packed, tuple(extents))
+        return tensors[0].contiguous() if len(tensors) == 1 else torch.cat(tensors)
 
-    def unpack(self, output: torch.Tensor, packed: _PackedBatch) -> list[torch.Tensor]:
-        if len(packed.tile_batch_extents) == 1:
-            return [output.detach().clone()]
-        parts = output.split(list(packed.tile_batch_extents), dim=self.batch_axis)
+    @staticmethod
+    def unpack(output: torch.Tensor, tasks: Sequence[TileTask]) -> list[torch.Tensor]:
+        # The group key includes the original batch dimension. Replay buffers are reused.
+        first = tasks[0].tensor
+        assert isinstance(first, torch.Tensor)
+        parts = output.split([first.shape[0]] * len(tasks))
         return [part.detach().clone() for part in parts]
 
     def _execute_tensor(self, tensor: torch.Tensor) -> torch.Tensor:
@@ -295,37 +276,46 @@ class VaeTileRunner:
         ratio: float,
         margin: int,
     ) -> AdmissionReport:
-        grouped = [self._groups(tasks) for tasks in examples]
         groups: dict[Hashable, list[TileTask]] = {}
         counts: dict[Hashable, set[int]] = {}
-        for example in grouped:
-            for key, group in example.items():
+        for tasks in examples:
+            for key, group in self._groups(tasks).items():
                 counts.setdefault(key, set()).add(len(group))
                 if len(group) > len(groups.get(key, ())):
                     groups[key] = group
         if not groups:
             raise VaeTileAdmissionError("No local preparation examples")
 
-        def measure(key: Hashable, count: int) -> SignatureCost:
-            packed = self.pack(groups[key][:count])
-            return self.backend.measure(packed.tensor, self._execute_tensor, auth)
+        signatures: dict[tuple[Hashable, int], Hashable] = {}
+
+        def measure(key: Hashable, count: int) -> SignatureCost | None:
+            try:
+                packed = self.pack(groups[key][:count])
+                measured = self.backend.measure(packed, self._execute_tensor, auth)
+                signatures[key, count] = packed_signature(packed)
+                return measured
+            except torch.OutOfMemoryError:
+                packed = None
+            # Leave the exception scope to drop traceback-held tensors before retrying.
+            self.backend.synchronize()
+            if self.device.type != "cpu":
+                torch.accelerator.empty_cache()
+            return None
 
         report = plan_batches(
             counts, measure, self.limits.batch_size, budget, self.contract.capture_safe, ratio, margin
         )
-        samples: dict[Hashable, list[TileTask]] = {}
         extents = {key: batch_extents(lengths, report.batch_sizes[key]) for key, lengths in counts.items()}
-        for key, sizes in extents.items():
-            for count in sizes:
-                chunk = groups[key][:count]
-                samples.setdefault(packed_signature(self.pack(chunk).tensor), chunk)
+        replay = {signatures[key, n]: False for key, sizes in extents.items() for n in sizes}
         if self.contract.capture_safe:
             auth.require_active()
             measured = 0
-            for chunk in samples.values():
-                packed = self.pack(chunk).tensor
-                resident = self.backend.capture(packed, self._execute_tensor, auth)
-                del packed
+            for key, size in report.batch_sizes.items():
+                signature = signatures[key, size]
+                if replay[signature]:
+                    continue
+                resident = self.backend.capture(self.pack(groups[key][:size]), self._execute_tensor, auth)
+                replay[signature] = True
                 measured = max(measured, report.capture_headroom_bytes + resident)
                 if measured > budget.limit_bytes:
                     raise VaeTileAdmissionError(
@@ -333,17 +323,15 @@ class VaeTileRunner:
                         replace(report, measured_peak_bytes=measured, limited_by="memory"),
                     )
             report = replace(report, measured_peak_bytes=measured)
-        self._prepared = _Prepared(
-            self.generation, frozenset(samples), report, {key: max(ns) for key, ns in counts.items()}, extents
-        )
+        self._prepared = _Prepared(replay, report, {key: max(ns) for key, ns in counts.items()}, extents)
         return report
 
     def _run_tensor(self, packed: torch.Tensor) -> torch.Tensor:
         """Execute exactly one packed input. Never plan, profile or capture here."""
-        prepared = self._prepared
-        if prepared and packed_signature(packed) not in prepared.signatures:
+        replay = self._prepared.replay.get(packed_signature(packed)) if self._prepared else False
+        if replay is None:
             raise VaeTileAdmissionError("Packed signature was not prepared")
-        if prepared and self.contract.capture_safe:
+        if replay:
             self._replays += 1
             return self.backend.replay(packed)
         return self._execute_tensor(packed)
@@ -394,15 +382,7 @@ class VaeTileRunner:
         )
 
     def invalidate(self, reason: str = "manual", generation: int | None = None) -> None:
-        """Advance to a new weight generation and drop prepared state.
-
-        The weight owner closes admission and drains active leases first (see
-        ``VaeTileRuntime.weight_mutation``); a runner that is still executing
-        here means that ordering was bypassed and is rejected, not waited on.
-        Afterwards the runner serves without replay until a new
-        authorized preparation re-admits it: replay eligibility is never kept
-        across generations.
-        """
+        """After the owner drains submissions, disable replay until the next authorized preparation."""
         with self._exclusive():
             self._check_live()
             new_generation = self.generation + 1 if generation is None else generation

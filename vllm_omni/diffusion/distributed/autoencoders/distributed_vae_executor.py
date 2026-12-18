@@ -63,9 +63,9 @@ def dispatch_tiles(
         for group in batches:
             packed = planner.pack(group)
             with torch.inference_mode():
-                raw = exec_one(replace(group[0], tensor=packed.tensor)) if len(group) == 1 else exec_many(packed.tensor)
+                raw = exec_one(replace(group[0], tensor=packed)) if len(group) == 1 else exec_many(packed)
             with torch.inference_mode(False):
-                parts = planner.unpack(raw, packed)
+                parts = planner.unpack(raw, group)
             for task, value in zip(group, parts, strict=True):
                 outputs[task.tile_id] = value
             del raw, packed
