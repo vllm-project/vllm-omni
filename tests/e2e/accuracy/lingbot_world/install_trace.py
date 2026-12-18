@@ -10,7 +10,9 @@ loudly instead of silently landing in the wrong place.
 
 Usage: ``python install_trace.py /path/to/isolated/checkout``
 
-Verified against vllm-omni #12116 (7177262ad).
+Verified against vllm-omni #12550 (6c22f5b74); the ``pipeline.py`` anchors are
+checked against that revision, the other two files' anchors are unchanged from
+the previous pin.
 """
 
 from __future__ import annotations
@@ -55,28 +57,22 @@ except ImportError:  # pragma: no cover - checkout root not on sys.path
 # (old, new) replacements per file; each ``old`` must occur exactly once.
 EDITS: dict[str, tuple[tuple[str, str], ...]] = {
     "pipeline.py": (
+        # Request mode's own draw, which this pin is unconditional on: the
+        # pinned source draws it straight into ``initial_noise``.
         (
-            """        initial_noise = (
+            """        initial_noise = randn_tensor(
+            noise_shape,
+            generator=inputs.generator,
+            device=self.device,
+            dtype=torch.float32,
+        )""",
+            """        initial_noise = lingbot_trace.initial(
             randn_tensor(
                 noise_shape,
                 generator=inputs.generator,
                 device=self.device,
                 dtype=torch.float32,
             )
-            if noise_shape is not None
-            else None
-        )""",
-            """        initial_noise = (
-            lingbot_trace.initial(
-                randn_tensor(
-                    noise_shape,
-                    generator=inputs.generator,
-                    device=self.device,
-                    dtype=torch.float32,
-                )
-            )
-            if noise_shape is not None
-            else None
         )""",
         ),
         (

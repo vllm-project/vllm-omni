@@ -2,24 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Temporary #12225 diagnostic: capture one SP4 session, then replay it at SP1.
 
-The arm is built from the exact PR #12116 HEAD source, fetched once into a
-temporary checkout: `post` is that source unchanged, `pre` is the inverse of
-#10621 applied to it. One invocation runs that single arm twice, from two
-separate fresh copies of the same checkout, inside the same job and the same
-four-card allocation:
+The arm is built from the exact PR #12550 HEAD source, fetched once into a
+temporary checkout, and run unchanged -- `post` is that source as fetched,
+including its SP4 head fix, which is what this diagnostic exercises. One
+invocation runs that single arm for the one case named on the command line, as
+two stages, each from its own fresh copy of the same checkout, inside the same
+job and the same four-card allocation:
 
   1. `sp4` -- the fetched `a2_sp4` profile. Generation output `post/` (the mode
      directory) and trace `trace/`, both exactly as this helper always wrote
      them. Rank 0 records the session's noise draws.
-  2. `gather` -- the same `a2_sp4` profile, unchanged, on the same four cards,
-     replaying the recorded noise, with the temporary head probe gathering the
-     hidden states before the head. Generation output `gather/` and trace
-     `trace_gather/`.
-  3. `pad` -- the same `a2_sp4` profile again, on the same four cards, replaying
-     the same recorded noise, with the stock phase 4 and gather left in place and
-     only the head's own GEMM padded from this rank's 1170 tokens to the global
-     4680. Generation output `pad/` and trace `trace_pad/`.
-  4. `sp1` -- a derived explicit `a2_sp1` profile on one card, replaying that
+  2. `sp1` -- a derived explicit `a2_sp1` profile on one card, replaying that
      recorded noise. Generation output `sp1/` and trace `trace_sp1/`.
 
 Each stage runs the unchanged capture entrypoint inside its own hash-checked
@@ -27,21 +20,17 @@ copy of that checkout, so this working tree and every product file stay
 untouched. `install_trace.install` wraps the denoising loop inside that copy,
 dumping per-chunk tensors into the stage's trace directory;
 `sp1_stage.install_staging` additionally stages the SP1 copy, and
-`head_probe.install_head` instruments the head in every copy -- only the
-`gather` copy additionally gathers before it, and only the `pad` copy pads the
-head's GEMM. `timed.install_timing` is installed in the three SP4-topology
-stages, which also run with `LB_TIMED=1`; the SP1 stage runs with `LB_TIMED=0`
-and no timing patch. All four stages keep all four cards visible: only the
-deploy profile narrows the engine to one rank, so the hardware contract, the
-allocation and the cleanup gate are unchanged.
+`head_probe.install_head` instruments the head in both copies without changing
+the product's own phase 4, head or gather. Both stages keep all four cards
+visible: only the deploy profile narrows the engine to one rank, so the hardware
+contract, the allocation and the cleanup gate are unchanged.
 
-Captures one boardwalk-42 video per stage plus all four traces: no score gate
-is applied here. The run fails unless every generation is complete and clean,
-the expected trace file sets are exact, every rank wrote one head record per
-measured probe, the allocation is identical across stages, and all thirteen rank
-manifests (four SP4 ranks, four gather ranks, four pad ranks and the single SP1
-rank) agree on every normalized noise hash. Remove this helper with the
-diagnostic PR.
+Captures one video of the selected case per stage plus both traces: no score
+gate is applied here. The run fails unless every generation is complete and
+clean, the expected trace file sets are exact, every rank wrote one head record
+per measured probe, the allocation is identical across stages, and all five rank
+manifests (four SP4 ranks and the single SP1 rank) agree on every normalized
+noise hash. Remove this helper with the diagnostic PR.
 """
 
 from __future__ import annotations
@@ -71,17 +60,16 @@ SP1_DEPLOY_NAME = "lingbot_world_v2_stepwise_a2_sp1_12225.yaml"
 # The only three settings `a2_sp1` changes, and the `a2_sp4` values it requires.
 SP4_TOPOLOGY = {"devices": "0,1,2,3", "sequence_parallel_size": 4, "ulysses_degree": 4}
 SP1_TOPOLOGY = {"devices": "0", "sequence_parallel_size": 1, "ulysses_degree": 1}
-MODES = ("post", "pre")
-# The capture first, then the three replays of it; no replay may run before the
+# The one arm this helper runs, and the directory its SP4 generation lands in.
+MODE = "post"
+# The capture first, then the replay of it; the replay may not run before the
 # noise it replays exists.
-STAGES = ("sp4", "gather", "pad", "sp1")
-# The stages that keep the SP4 topology. They carry the timing patch and run
-# with LB_TIMED=1; the SP1 stage takes neither.
-TIMED_STAGES = ("sp4", "gather", "pad")
-# PR #12116 HEAD; `post` is this source unchanged, `pre` is the #10621 inverse.
-SOURCE_URL = "https://github.com/vllm-project/vllm-omni.git"
-SOURCE_REVISION = "7177262ad8d75b5d793c2492bd2f0c370285f708"
-TEMPLATE_CASE = "boardwalk-42"
+STAGES = ("sp4", "sp1")
+# PR #12550 HEAD, carrying the SP4 head fix; `post` is this source unchanged.
+SOURCE_URL = "https://github.com/tzhouam/vllm-omni.git"
+SOURCE_REVISION = "6c22f5b74ab5aa6241d7f4f7b906bb9f8ce86d9f"
+# The cases this diagnostic is run for, one per invocation.
+CASES = ("blossom-42", "street-42")
 EXPECTED_FRAMES = 477
 # The one session each stage traces: 40 chunks of 4 denoising steps, one clean
 # latent per chunk, one dump per rank, the initial latent and the 120 inter-step
@@ -222,14 +210,14 @@ def apply_delta(source: Path, delta: dict) -> dict[str, str]:
     return applied
 
 
-def ablation_profile(checkout: Path) -> dict:
+def ablation_profile(checkout: Path, case: str) -> dict:
     """The fetched NPU profile, settings kept, narrowed to the traced session."""
     profile = read_json(checkout / PROFILE)
     if not profile:
         raise RuntimeError(f"{PROFILE} is missing from {checkout}")
-    templates = [case for case in profile.get("cases", []) if case.get("id") == TEMPLATE_CASE]
+    templates = [entry for entry in profile.get("cases", []) if entry.get("id") == case]
     if len(templates) != 1:
-        raise RuntimeError(f"{PROFILE} does not define exactly one {TEMPLATE_CASE} case")
+        raise RuntimeError(f"{PROFILE} does not define exactly one {case} case")
     if profile.get("num_chunks") != TRACE_CHUNKS:
         raise RuntimeError(f"{PROFILE} sets num_chunks {profile.get('num_chunks')}, expected {TRACE_CHUNKS}")
     if profile.get("lingbot_profile") != LINGBOT_PROFILE:
@@ -410,12 +398,11 @@ def verify_trace(trace: Path, *, ranks: int, noise: bool) -> dict:
 
 
 def compare_hashes(plans: dict[str, dict]) -> dict:
-    """Compare the normalized noise hashes of all thirteen traced ranks.
+    """Compare the normalized noise hashes of all five traced ranks.
 
-    The four SP4 capture ranks, the four gather replay ranks, the four pad
-    replay ranks and the single SP1 replay rank must record the same initial
-    draw and the same 120 re-noise draws; the manifests are also checked for the
-    rank, world size and mode each stage must report.
+    The four SP4 capture ranks and the single SP1 replay rank must record the
+    same initial draw and the same 120 re-noise draws; the manifests are also
+    checked for the rank, world size and mode each stage must report.
     """
     records = {
         f"{name}:rank{rank}": read_json(plans[name]["trace"] / f"rank{rank}.json")
@@ -503,12 +490,12 @@ def summarize(output: Path, exit_code: int, cases: list[dict]) -> dict:
     }
 
 
-def stage_plans(mode: str, output: Path, profiles: dict[str, dict]) -> dict[str, dict]:
+def stage_plans(output: Path, profiles: dict[str, dict]) -> dict[str, dict]:
     """Per-stage output, trace root, replay source and expected topology.
 
-    The SP4 stage keeps this helper's original layout -- `<mode>/` beside
-    `trace/` -- so only the gather, pad and SP1 stages add paths. All three
-    replays read their pinned noise from the capture's trace root.
+    The SP4 stage keeps this helper's original layout -- `post/` beside
+    `trace/` -- so only the SP1 stage adds paths, and it reads its pinned noise
+    from the capture's trace root.
     """
     output = output.resolve()
     capture_trace = output / "trace"
@@ -516,39 +503,12 @@ def stage_plans(mode: str, output: Path, profiles: dict[str, dict]) -> dict[str,
         "sp4": {
             "stage": "sp4",
             "profile": profiles["sp4"],
-            "output": output / mode,
+            "output": output / MODE,
             "trace": capture_trace,
             "replay": None,
             "world_size": TRACE_RANKS,
             "ranks": TRACE_RANKS,
             "noise": True,
-        },
-        # Byte-identical to the SP4 stage apart from the pinned noise and the
-        # paths: the same `a2_sp4` profile, deploy config and four-card topology,
-        # so only the head probe's gather distinguishes the two.
-        "gather": {
-            "stage": "gather",
-            "profile": profiles["gather"],
-            "output": output / "gather",
-            "trace": output / "trace_gather",
-            "replay": capture_trace,
-            "world_size": TRACE_RANKS,
-            "ranks": TRACE_RANKS,
-            "noise": False,
-        },
-        # Also byte-identical to the SP4 stage apart from the pinned noise and
-        # the paths -- the same `a2_sp4` profile, deploy config and four-card
-        # topology, and the product's own phase 4 and gather -- so only the
-        # head probe's padded GEMM distinguishes the two.
-        "pad": {
-            "stage": "pad",
-            "profile": profiles["pad"],
-            "output": output / "pad",
-            "trace": output / "trace_pad",
-            "replay": capture_trace,
-            "world_size": TRACE_RANKS,
-            "ranks": TRACE_RANKS,
-            "noise": False,
         },
         "sp1": {
             "stage": "sp1",
@@ -564,22 +524,23 @@ def stage_plans(mode: str, output: Path, profiles: dict[str, dict]) -> dict[str,
     }
 
 
-def run_stage(plan: dict, mode: str, checkout: Path, args: argparse.Namespace) -> dict:
+def run_stage(plan: dict, checkout: Path, args: argparse.Namespace) -> dict:
     """Run one stage of the arm in its own fresh copy of the checkout."""
     stage = plan["stage"]
-    label = f"{mode}/{stage}"
+    label = f"{MODE}/{stage}"
     profile = plan["profile"]
-    delta = read_json(DELTAS / f"{mode}.json")
+    delta = read_json(DELTAS / f"{MODE}.json")
     if not delta:
-        raise RuntimeError(f"Missing delta for {mode}; regenerate with .lbinput/generate.py")
-    work = Path(tempfile.mkdtemp(prefix=f"lingbot-12225-{mode}-{stage}-", dir=args.work_dir))
+        raise RuntimeError(f"Missing delta for {MODE}; regenerate with .lbinput/generate.py")
+    work = Path(tempfile.mkdtemp(prefix=f"lingbot-12225-{MODE}-{stage}-", dir=args.work_dir))
     source = work / "source"
     try:
         print(f"[{label}] copying {checkout} -> {source}", flush=True)
         shutil.copytree(checkout, source, symlinks=True, ignore=_ignore)
         record: dict[str, object] = {
             "stage": stage,
-            "mode": mode,
+            "mode": MODE,
+            "case": args.case,
             "source_revision": SOURCE_REVISION,
             "build_commit": BUILD_COMMIT,
             "lingbot_profile": profile["lingbot_profile"],
@@ -600,27 +561,13 @@ def run_stage(plan: dict, mode: str, checkout: Path, args: argparse.Namespace) -
 
             install_staging(source)
         # After the trace and staging patches, so every anchor is matched
-        # against the fully patched copy. Only the gather stage moves the SP
-        # output gather ahead of the head and only the pad stage pads the head's
-        # own GEMM -- the two are mutually exclusive and no stage takes both;
-        # every stage records the head's exact input, conditioning and output
-        # bytes.
+        # against the fully patched copy. Both stages keep the product's own
+        # phase 4, head and gather -- the fetched source's SP4 fix is what this
+        # run exercises -- and only record the head's exact input, conditioning
+        # and output bytes.
         from .head_probe import install_head
 
-        gather_first = stage == "gather"
-        pad = stage == "pad"
-        install_head(source, gather_first=gather_first, pad=pad)
-        record["gather_first"] = gather_first
-        record["pad"] = pad
-        # Last, and only for the three stages that keep the SP4 topology. The
-        # timing patch is owned by its own assignment; this helper only installs
-        # it and arms it through LB_TIMED.
-        timed = stage in TIMED_STAGES
-        if timed:
-            from .timed import install_timing
-
-            install_timing(source)
-        record["timed"] = timed
+        install_head(source)
         trace = plan["trace"]
         record["trace"] = trace.as_posix()
         profile_path = source / PROFILE
@@ -641,8 +588,7 @@ def run_stage(plan: dict, mode: str, checkout: Path, args: argparse.Namespace) -
         record["expect_sp"] = plan["world_size"]
         if args.dry_run:
             print(
-                f"[{label}] dry run: deltas verified, trace and head probe"
-                f"{' and timing' if timed else ''} installed, profile written, capture skipped",
+                f"[{label}] dry run: deltas verified, trace and head probe installed, profile written, capture skipped",
                 flush=True,
             )
             return {**record, "dry_run": True}
@@ -659,9 +605,9 @@ def run_stage(plan: dict, mode: str, checkout: Path, args: argparse.Namespace) -
             "LB_TRACE": str(trace),
             "LB_CHUNKS": str(TRACE_CHUNKS),
             "LB_EXPECT_SP": str(plan["world_size"]),
-            # Armed for the three SP4-topology stages, explicitly disarmed for
-            # SP1, so no stage falls back to an inherited setting.
-            "LB_TIMED": "1" if timed else "0",
+            # No stage is timed here, and neither may fall back to an inherited
+            # setting: both traces must be written in full.
+            "LB_TIMED": "0",
         }
         if plan["replay"] is None:
             # A capture must draw its own noise, even if the job inherited a pin.
@@ -669,8 +615,6 @@ def run_stage(plan: dict, mode: str, checkout: Path, args: argparse.Namespace) -
         else:
             environment["LB_REPLAY"] = str(plan["replay"])
         result = subprocess.run(command, cwd=source, env=environment, check=False)
-        if timed:
-            record["timing"] = read_json(output / "candidate" / "boardwalk-42" / "timing-status.json")
         return {**record, **summarize(output, result.returncode, profile["cases"])}
     finally:
         if args.keep_work:
@@ -682,7 +626,7 @@ def run_stage(plan: dict, mode: str, checkout: Path, args: argparse.Namespace) -
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True, help="Capture root; one subdirectory per stage")
-    parser.add_argument("--modes", default="post", help=f"Exactly one of: {', '.join(MODES)}")
+    parser.add_argument("--case", required=True, choices=CASES, help="The one case both stages generate")
     parser.add_argument(
         "--work-dir",
         type=Path,
@@ -698,15 +642,8 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="Copy and verify deltas without capturing")
     parser.add_argument("--keep-work", action="store_true", help="Keep the temporary copies for inspection")
     args = parser.parse_args()
-    modes = [mode.strip() for mode in args.modes.split(",") if mode.strip()]
-    if unknown := [mode for mode in modes if mode not in MODES]:
-        parser.error(f"Unknown modes: {', '.join(unknown)}")
-    # One pair of trace roots per invocation: a second arm would overwrite them.
-    if len(modes) != 1:
-        parser.error("Exactly one mode runs per invocation; each trace root holds a single arm")
     if args.source is not None and not args.dry_run:
         parser.error("--source is only accepted with --dry-run")
-    (mode,) = modes
     args.output.mkdir(parents=True, exist_ok=True)
     if args.work_dir is None:
         args.work_dir = default_work_dir()
@@ -719,22 +656,22 @@ def main() -> int:
         # capture can be traced back to the build that produced it.
         "build": BUILD_METADATA,
         "dry_run": args.dry_run,
-        "mode": mode,
+        "mode": MODE,
+        "case": args.case,
         "stages": {},
     }
     summary_path = args.output / "summary.json"
     write_json(summary_path, summary)
     checkout = verified_source(args.source.resolve()) if args.source else fetch_source(args.work_dir)
-    profile = ablation_profile(checkout)
-    # `gather` and `pad` are the SP4 profile itself, not copies of it.
-    profiles = {"sp4": profile, "gather": profile, "pad": profile, "sp1": sp1_profile(profile)}
+    profile = ablation_profile(checkout, args.case)
+    profiles = {"sp4": profile, "sp1": sp1_profile(profile)}
     summary["cases"] = [case["id"] for case in profile["cases"]]
     summary["lingbot_profiles"] = {name: profiles[name]["lingbot_profile"] for name in STAGES}
     # Both profiles are saved so the uploaded captures can be scored later with
     # the same profile content each `generation.json` records in its contract.
     write_json(args.output / "npu.json", profiles["sp4"])
     write_json(args.output / "npu_sp1.json", profiles["sp1"])
-    plans = stage_plans(mode, args.output, profiles)
+    plans = stage_plans(args.output, profiles)
     stages: dict[str, dict] = {}
     summary["stages"] = stages
     write_json(summary_path, summary)
@@ -742,25 +679,31 @@ def main() -> int:
         for name in STAGES:
             plan = plans[name]
             plan["trace"].mkdir(parents=True, exist_ok=True)
-            print(f"=== {mode} {name} ({plan['profile']['lingbot_profile']}) ===", flush=True)
+            print(f"=== {MODE} {name} {args.case} ({plan['profile']['lingbot_profile']}) ===", flush=True)
             pending = [] if args.dry_run or plan["replay"] is None else missing_noise(plan["replay"])
             if pending:
                 # Replaying an incomplete capture would pin nothing and quietly
                 # compare two independent sessions.
                 stages[name] = {
                     "stage": name,
-                    "mode": mode,
+                    "mode": MODE,
+                    "case": args.case,
                     "error": f"{plan['replay'].as_posix()} is missing {len(pending)} pinned noise files "
                     f"(first: {pending[0]}); replay not attempted",
                 }
-                print(f"[{mode}/{name}] skipped: {stages[name]['error']}", file=sys.stderr, flush=True)
+                print(f"[{MODE}/{name}] skipped: {stages[name]['error']}", file=sys.stderr, flush=True)
                 write_json(summary_path, summary)
                 continue
             try:
-                stages[name] = run_stage(plan, mode, checkout, args)
+                stages[name] = run_stage(plan, checkout, args)
             except Exception as error:  # keep the remaining stage runnable
-                stages[name] = {"stage": name, "mode": mode, "error": f"{type(error).__name__}: {error}"}
-                print(f"[{mode}/{name}] failed: {stages[name]['error']}", file=sys.stderr, flush=True)
+                stages[name] = {
+                    "stage": name,
+                    "mode": MODE,
+                    "case": args.case,
+                    "error": f"{type(error).__name__}: {error}",
+                }
+                print(f"[{MODE}/{name}] failed: {stages[name]['error']}", file=sys.stderr, flush=True)
             write_json(summary_path, summary)
     finally:
         if args.source is None:
@@ -775,7 +718,6 @@ def main() -> int:
             failures.append(f"{name}: {arm['error']}")
         elif not args.dry_run:
             for reason, satisfied in (
-                ("timing failed", name not in TIMED_STAGES or (arm.get("timing") or {}).get("passed")),
                 ("generation incomplete", arm.get("complete")),
                 ("device cleanup did not pass", arm.get("cleanup_passed")),
                 ("case output incomplete", arm.get("cases_complete")),

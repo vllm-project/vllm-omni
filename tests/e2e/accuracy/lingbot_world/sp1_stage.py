@@ -67,6 +67,7 @@ _RUNNER_OLD = """        super().load_model(
             load_format=load_format,
             custom_pipeline_name=custom_pipeline_name,
             initialize_lora=initialize_lora,
+            memory_pools=memory_pools,
         )
         if self.pipeline is None:
             return
@@ -77,6 +78,7 @@ _RUNNER_NEW = """        super().load_model(
             load_format=load_format,
             custom_pipeline_name=custom_pipeline_name,
             initialize_lora=initialize_lora,
+            memory_pools=memory_pools,
         )
         if self.pipeline is None:
             return
