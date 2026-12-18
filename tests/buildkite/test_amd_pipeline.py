@@ -4821,7 +4821,7 @@ def test_minicpmo_perf_collection_matches_enabled_rocm_cases() -> None:
     args = split(step["commands"][-1])
     assert args[args.index("-m") + 1] == "full_model and omni and rocm and MI325 and cards_2"
     config = Path(args[args.index("--test-config-file") + 1])
-    cases = []
+    cases: list[str] = []
     for entry in json.loads(config.read_text(encoding="utf-8")):
         marks = entry["mark"]
         hardware = next(m["hardware_marks"] for m in marks if isinstance(m, dict) and "hardware_marks" in m)
