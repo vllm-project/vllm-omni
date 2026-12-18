@@ -753,6 +753,7 @@ async def test_build_add_request_message_scopes_mm_uuids_to_distributed_stage0_r
     assert stage_pool.get_bound_replica_id("req-2") == 1
     assert await stage_pool.pick("req-1") == 0
     assert await stage_pool.pick("req-2") == 1
+    assert await stage_pool.pick("req-3") == 0
 
     # Replica 0 leaves the hub after req-1's keys were scoped to it: a submit pinned to
     # those keys fails instead of sending them to replica 1, while routing moves on.
