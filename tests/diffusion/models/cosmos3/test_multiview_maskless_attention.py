@@ -466,7 +466,7 @@ def test_ulysses_matches_dense_reference_over_real_all_to_all(
 
 
 @pytest.mark.nvidia_only
-@hardware_test(res={"cuda": ["L4", "H100"]}, num_cards=1)
+@hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and vLLM's bundled FlashAttention")
 @pytest.mark.parametrize("fa_version", [2, 3, 4])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -623,7 +623,7 @@ def test_sage_kernel_is_rejected_outside_multiview_attention() -> None:
         m.maskless_attention_streams(q, [k[0], k_und[0]], [v[0], v_und[0]], runtime.plan, runtime.num_passes, "sage")
 
 
-@hardware_test(res={"cuda": ["L4", "H100"]}, num_cards=1)
+@hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and vLLM's bundled FlashAttention")
 def test_cuda_sage_same_view_pass_is_close_to_dense() -> None:
     pytest.importorskip("sageattention")
