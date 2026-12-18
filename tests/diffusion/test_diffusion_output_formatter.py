@@ -96,6 +96,8 @@ def test_formatter_preserves_single_video_audio_actions_and_metadata(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(output_formatter, "supports_audio_output", lambda _: False)
+    monkeypatch.setattr(output_formatter, "get_diffusion_output_type", lambda _: "video")
+
     postprocess_output = normalize_diffusion_postprocess_output(
         {
             "payload": {
@@ -342,10 +344,10 @@ def test_formatter_preserves_audio_output_with_model_sample_rate_fallback(
     }
 
 
-def test_formatter_preserves_audio_model_video_audio_and_actions(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_formatter_preserves_audio_model_video_audio_and_actions(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(output_formatter, "supports_audio_output", lambda _: True)
+    monkeypatch.setattr(output_formatter, "get_diffusion_output_type", lambda _: "video")
+
     postprocess_output = normalize_diffusion_postprocess_output(
         {
             "video": ["frame-0"],
