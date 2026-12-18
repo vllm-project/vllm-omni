@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""CUDA: Hunyuan serving setup attaches runner and matches native tiles (RFC #10537 PR4)."""
+"""CUDA: Hunyuan serving setup attaches runner and matches native tiles."""
 
 from __future__ import annotations
 

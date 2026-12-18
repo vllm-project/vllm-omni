@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Worker hooks for the VAE tile runtime (RFC #10537 PR2).
+"""Worker hooks for the VAE tile runtime.
 
 The hooks must be inert when no tile runner is registered and must put the
 weight-lifecycle boundary around sleep/wake and weight-update sessions when one is.

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Serving wiring for Hunyuan VaeTileRunner (RFC #10537 PR3)."""
+"""Serving integration for image VAE tile runners."""
 
 from __future__ import annotations
 
@@ -28,7 +28,6 @@ from vllm_omni.diffusion.vae_tile_serving import (
     build_image_example_tiles,
     derive_vae_tile_budget,
     setup_vae_tile_runners,
-    vae_tile_runner_requested,
 )
 from vllm_omni.diffusion.worker.diffusion_worker import (
     CustomPipelineWorkerExtension,
@@ -65,9 +64,11 @@ class _HunyuanLike(DistributedAutoencoderKLHunyuan):  # type: ignore[misc]
 
 
 @pytest.mark.parametrize("graph", [False, True])
-def test_tiling_always_requests_auto_batch(graph):
-    assert vae_tile_runner_requested(OmniDiffusionConfig(model="x", vae_use_tiling=True, vae_tile_graph=graph))
-    assert not vae_tile_runner_requested(OmniDiffusionConfig(model="x", vae_use_tiling=False))
+def test_tiling_always_requests_auto_batch(image_vae, mocker, graph):
+    worker = _image_worker(image_vae, mocker)
+    worker.od_config.vae_tile_graph = graph
+    assert len(setup_vae_tile_runners(worker)["prepared"]) == 2
+    assert image_vae.vae_tile_runner.limits.batch_size == image_vae.vae_tile_encode_runner.limits.batch_size == "auto"
 
 
 def test_od_config_rejects_graph_without_tiling():
@@ -85,11 +86,11 @@ def test_derive_budget_subtracts_reserve(mocker: MockerFixture):
     assert headroom == 1024
 
 
-def test_setup_skips_when_not_requested(mocker: MockerFixture):
-    worker = DiffusionWorker.__new__(DiffusionWorker)
-    worker.od_config = OmniDiffusionConfig(model="x", vae_use_tiling=False)
-    worker.model_runner = mocker.Mock(pipeline=SimpleNamespace(vae=object()))
+def test_setup_skips_when_not_requested(image_vae, mocker):
+    worker = _image_worker(image_vae, mocker)
+    worker.od_config.vae_use_tiling = False
     assert setup_vae_tile_runners(worker) is None
+    assert image_vae.vae_tile_runner is image_vae.vae_tile_encode_runner is None
 
 
 def test_setup_skips_unsupported_vae(mocker: MockerFixture):

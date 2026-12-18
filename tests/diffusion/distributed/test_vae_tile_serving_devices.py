@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Image encode and decode with a real device backend (RFC #10537 PR4)."""
+"""Image encode and decode with a real device backend."""
 
 from __future__ import annotations
 

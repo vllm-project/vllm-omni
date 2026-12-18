@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Hunyuan decoder component checks for RFC #10537 PR1.
+"""Hunyuan decoder component checks.
 
 Uses the real Hunyuan decoder module with native tile split/merge. K=1 is
 checked against a sequential decode oracle. K>1 is checked against a manual

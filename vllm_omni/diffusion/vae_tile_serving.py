@@ -27,11 +27,6 @@ DEFAULT_BUDGET_RESERVE_BYTES = 1 * 1024 * 1024 * 1024
 DEFAULT_PEAK_HEADROOM_BYTES = 1 * 1024 * 1024 * 1024
 
 
-def vae_tile_runner_requested(od_config: OmniDiffusionConfig) -> bool:
-    """True when the shared runner should be attached for this stage."""
-    return bool(getattr(od_config, "vae_use_tiling", False))
-
-
 def _profile_hw(config: OmniDiffusionConfig) -> tuple[int, int]:
     profile = getattr(config, "additional_config", None)
     if isinstance(profile, dict):
@@ -101,7 +96,7 @@ _TileExamples = Callable[[], list[list[TileTask]]]
 def setup_vae_tile_runners(worker: DiffusionWorker) -> dict[str, Any] | None:
     """Resolve the loaded model's tile bindings only for opt-in stages."""
     config = getattr(worker, "od_config", None)
-    if config is None or not vae_tile_runner_requested(config):
+    if not getattr(config, "vae_use_tiling", False):
         return None
 
     pipeline = getattr(getattr(worker, "model_runner", None), "pipeline", None)
@@ -121,7 +116,9 @@ def setup_vae_tile_runners(worker: DiffusionWorker) -> dict[str, Any] | None:
         if not getattr(vae, f"supports_tile_batch_{operation}", False):
             continue
         module = getattr(vae, "decoder" if operation == "decode" else "encoder", None)
-        param = next(module.parameters(), None) if module is not None else None
+        if module is None:
+            continue
+        param = next(module.parameters(), None)
         if param is None or param.device.type == "meta" or (device is not None and param.device != device):
             continue
         device = param.device
