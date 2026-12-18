@@ -8,39 +8,12 @@ steps:
   - group: ":mag: L4 image VAE order bisect (DO NOT MERGE)"
     depends_on: upload-ready-pipeline
     steps:
-      - label: "L4 bisect I: flux3_transformer + file_backed_offload + VAE"
+      - label: "L4 bisect J: flux3+glm+file_backed"
         timeout_in_minutes: 25
         commands:
           - |
             cat > /tmp/shard.txt <<'SHARD'
             tests/diffusion/models/flux3/test_flux3_transformer.py
-            tests/diffusion/models/minimax_h3/test_file_backed_offload.py
-            tests/diffusion/models/minimax_h3/test_minimax_h3_image_vae_cuda.py
-            SHARD
-            export VLLM_OMNI_FILE_SHARD_LIST=/tmp/shard.txt
-            export PYTHONPATH="$$PWD/.buildkite/common/scripts:$${PYTHONPATH:-}"
-            pytest -p pytest_file_timings -sv tests/diffusion/models/ -m 'core_model and cuda and L4' --run-level core_model
-        mirror_hardwares: l4_1
-
-      - label: "L4 bisect I: flux3_transformer + minimax_h3_encode_prompt_failure + VAE"
-        timeout_in_minutes: 25
-        commands:
-          - |
-            cat > /tmp/shard.txt <<'SHARD'
-            tests/diffusion/models/flux3/test_flux3_transformer.py
-            tests/diffusion/models/minimax_h3/test_minimax_h3_encode_prompt_failure.py
-            tests/diffusion/models/minimax_h3/test_minimax_h3_image_vae_cuda.py
-            SHARD
-            export VLLM_OMNI_FILE_SHARD_LIST=/tmp/shard.txt
-            export PYTHONPATH="$$PWD/.buildkite/common/scripts:$${PYTHONPATH:-}"
-            pytest -p pytest_file_timings -sv tests/diffusion/models/ -m 'core_model and cuda and L4' --run-level core_model
-        mirror_hardwares: l4_1
-
-      - label: "L4 bisect I: glm_image_sp + file_backed_offload + VAE"
-        timeout_in_minutes: 25
-        commands:
-          - |
-            cat > /tmp/shard.txt <<'SHARD'
             tests/diffusion/models/glm_image/test_glm_image_sp.py
             tests/diffusion/models/minimax_h3/test_file_backed_offload.py
             tests/diffusion/models/minimax_h3/test_minimax_h3_image_vae_cuda.py
@@ -50,11 +23,12 @@ steps:
             pytest -p pytest_file_timings -sv tests/diffusion/models/ -m 'core_model and cuda and L4' --run-level core_model
         mirror_hardwares: l4_1
 
-      - label: "L4 bisect I: glm_image_sp + minimax_h3_encode_prompt_failure + VAE"
+      - label: "L4 bisect J: flux3+glm+encode_prompt_failure"
         timeout_in_minutes: 25
         commands:
           - |
             cat > /tmp/shard.txt <<'SHARD'
+            tests/diffusion/models/flux3/test_flux3_transformer.py
             tests/diffusion/models/glm_image/test_glm_image_sp.py
             tests/diffusion/models/minimax_h3/test_minimax_h3_encode_prompt_failure.py
             tests/diffusion/models/minimax_h3/test_minimax_h3_image_vae_cuda.py
@@ -64,11 +38,12 @@ steps:
             pytest -p pytest_file_timings -sv tests/diffusion/models/ -m 'core_model and cuda and L4' --run-level core_model
         mirror_hardwares: l4_1
 
-      - label: "L4 bisect I: attention_cuda + file_backed_offload + VAE"
+      - label: "L4 bisect J: flux3+hy+file_backed"
         timeout_in_minutes: 25
         commands:
           - |
             cat > /tmp/shard.txt <<'SHARD'
+            tests/diffusion/models/flux3/test_flux3_transformer.py
             tests/diffusion/models/hy_nomas/test_attention_cuda.py
             tests/diffusion/models/minimax_h3/test_file_backed_offload.py
             tests/diffusion/models/minimax_h3/test_minimax_h3_image_vae_cuda.py
@@ -78,11 +53,12 @@ steps:
             pytest -p pytest_file_timings -sv tests/diffusion/models/ -m 'core_model and cuda and L4' --run-level core_model
         mirror_hardwares: l4_1
 
-      - label: "L4 bisect I: attention_cuda + minimax_h3_encode_prompt_failure + VAE"
+      - label: "L4 bisect J: flux3+hy+encode_prompt_failure"
         timeout_in_minutes: 25
         commands:
           - |
             cat > /tmp/shard.txt <<'SHARD'
+            tests/diffusion/models/flux3/test_flux3_transformer.py
             tests/diffusion/models/hy_nomas/test_attention_cuda.py
             tests/diffusion/models/minimax_h3/test_minimax_h3_encode_prompt_failure.py
             tests/diffusion/models/minimax_h3/test_minimax_h3_image_vae_cuda.py
@@ -92,13 +68,71 @@ steps:
             pytest -p pytest_file_timings -sv tests/diffusion/models/ -m 'core_model and cuda and L4' --run-level core_model
         mirror_hardwares: l4_1
 
-      - label: "L4 bisect I-all: 3 + 2 + VAE"
+      - label: "L4 bisect J: flux3+file_backed+encode_prompt_failure"
         timeout_in_minutes: 25
         commands:
           - |
             cat > /tmp/shard.txt <<'SHARD'
             tests/diffusion/models/flux3/test_flux3_transformer.py
+            tests/diffusion/models/minimax_h3/test_file_backed_offload.py
+            tests/diffusion/models/minimax_h3/test_minimax_h3_encode_prompt_failure.py
+            tests/diffusion/models/minimax_h3/test_minimax_h3_image_vae_cuda.py
+            SHARD
+            export VLLM_OMNI_FILE_SHARD_LIST=/tmp/shard.txt
+            export PYTHONPATH="$$PWD/.buildkite/common/scripts:$${PYTHONPATH:-}"
+            pytest -p pytest_file_timings -sv tests/diffusion/models/ -m 'core_model and cuda and L4' --run-level core_model
+        mirror_hardwares: l4_1
+
+      - label: "L4 bisect J: glm+hy+file_backed"
+        timeout_in_minutes: 25
+        commands:
+          - |
+            cat > /tmp/shard.txt <<'SHARD'
             tests/diffusion/models/glm_image/test_glm_image_sp.py
+            tests/diffusion/models/hy_nomas/test_attention_cuda.py
+            tests/diffusion/models/minimax_h3/test_file_backed_offload.py
+            tests/diffusion/models/minimax_h3/test_minimax_h3_image_vae_cuda.py
+            SHARD
+            export VLLM_OMNI_FILE_SHARD_LIST=/tmp/shard.txt
+            export PYTHONPATH="$$PWD/.buildkite/common/scripts:$${PYTHONPATH:-}"
+            pytest -p pytest_file_timings -sv tests/diffusion/models/ -m 'core_model and cuda and L4' --run-level core_model
+        mirror_hardwares: l4_1
+
+      - label: "L4 bisect J: glm+hy+encode_prompt_failure"
+        timeout_in_minutes: 25
+        commands:
+          - |
+            cat > /tmp/shard.txt <<'SHARD'
+            tests/diffusion/models/glm_image/test_glm_image_sp.py
+            tests/diffusion/models/hy_nomas/test_attention_cuda.py
+            tests/diffusion/models/minimax_h3/test_minimax_h3_encode_prompt_failure.py
+            tests/diffusion/models/minimax_h3/test_minimax_h3_image_vae_cuda.py
+            SHARD
+            export VLLM_OMNI_FILE_SHARD_LIST=/tmp/shard.txt
+            export PYTHONPATH="$$PWD/.buildkite/common/scripts:$${PYTHONPATH:-}"
+            pytest -p pytest_file_timings -sv tests/diffusion/models/ -m 'core_model and cuda and L4' --run-level core_model
+        mirror_hardwares: l4_1
+
+      - label: "L4 bisect J: glm+file_backed+encode_prompt_failure"
+        timeout_in_minutes: 25
+        commands:
+          - |
+            cat > /tmp/shard.txt <<'SHARD'
+            tests/diffusion/models/glm_image/test_glm_image_sp.py
+            tests/diffusion/models/minimax_h3/test_file_backed_offload.py
+            tests/diffusion/models/minimax_h3/test_minimax_h3_encode_prompt_failure.py
+            tests/diffusion/models/minimax_h3/test_minimax_h3_image_vae_cuda.py
+            SHARD
+            export VLLM_OMNI_FILE_SHARD_LIST=/tmp/shard.txt
+            export PYTHONPATH="$$PWD/.buildkite/common/scripts:$${PYTHONPATH:-}"
+            pytest -p pytest_file_timings -sv tests/diffusion/models/ -m 'core_model and cuda and L4' --run-level core_model
+        mirror_hardwares: l4_1
+
+      - label: "L4 bisect J: hy+file_backed+encode_prompt_failure"
+        timeout_in_minutes: 25
+        commands:
+          - |
+            cat > /tmp/shard.txt <<'SHARD'
             tests/diffusion/models/hy_nomas/test_attention_cuda.py
             tests/diffusion/models/minimax_h3/test_file_backed_offload.py
             tests/diffusion/models/minimax_h3/test_minimax_h3_encode_prompt_failure.py
