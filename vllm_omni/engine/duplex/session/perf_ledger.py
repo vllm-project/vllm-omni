@@ -138,6 +138,8 @@ class SessionPerfLedger:
         self._dropped_chunks: set[tuple[int, int]] = set()
         self._next_retry_id = -1
         self._response_turns: dict[str, tuple[int, int]] = {}
+        # (epoch, model turn) -> submission time of the chunk whose stage-0 output first went to the next stage.
+        self._speak_open: dict[tuple[int, int], int | None] = {}
 
     def now_ns(self) -> int:
         return self._clock()
@@ -263,6 +265,19 @@ class SessionPerfLedger:
             )
         )
 
+    def record_speak_open(self, *, epoch: int, turn_id: int, chunk: tuple[int, int]) -> None:
+        """Stage 0 handed ``chunk``'s output to the next stage in model turn ``turn_id``.
+
+        The first such chunk of a turn is the append that made the model speak; later ones change nothing.
+        """
+        key = (int(epoch), int(turn_id))
+        if key in self._speak_open:
+            return
+        found = self._chunk(*chunk)
+        self._speak_open[key] = None if found is None else found[1].submitted_ns
+        if len(self._speak_open) > self.max_turns:
+            del self._speak_open[next(iter(self._speak_open))]
+
     def bind_response(self, *, epoch: int, turn_id: int, response_id: str) -> None:
         turn = self._turn(epoch, turn_id)
         if response_id not in turn.response_ids:
@@ -323,7 +338,7 @@ class SessionPerfLedger:
             "clock": {"source": "CLOCK_MONOTONIC", "unit": "ns", "origin": "session_opened"},
             "generated_at_ns": self._clock() - origin,
             "stages": [{"stage_id": stage_id, "name": name} for stage_id, name in self.stages],
-            "turns": [_turn_document(turn, origin) for turn in self._turns.values()],
+            "turns": [_turn_document(turn, origin, self._speak_open.get(turn.key)) for turn in self._turns.values()],
             "dropped_turns": self.dropped_turns,
             "dropped_spans": self.dropped_spans,
         }
@@ -383,7 +398,7 @@ def _merge_span(spans: list[list[int]], start_ns: int, end_ns: int) -> list[list
     return merged
 
 
-def _turn_document(turn: TurnPerfRecord, origin: int) -> dict[str, object]:
+def _turn_document(turn: TurnPerfRecord, origin: int, speak_open_ns: int | None) -> dict[str, object]:
     final = turn.final
     return {
         "epoch": turn.epoch,
@@ -392,6 +407,7 @@ def _turn_document(turn: TurnPerfRecord, origin: int) -> dict[str, object]:
         "status": turn.status,
         "final": final,
         "late_spans": turn.late_spans,
+        "speak_open_ns": None if speak_open_ns is None else speak_open_ns - origin,
         "chunks": [_chunk_document(chunk, origin, final=final) for chunk in turn.chunks.values()],
         "audio": [
             {

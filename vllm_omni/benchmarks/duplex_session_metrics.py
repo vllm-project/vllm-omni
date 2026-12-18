@@ -161,11 +161,14 @@ def session_stats_turn_metrics(
 
 
 def session_stats_speak_open_ttfp_ms(turn: Mapping[str, object], response_id: str) -> float | None:
-    """Milliseconds from the append that opened ``response_id`` to its first audio piece (RFC #8283, origin 2).
+    """Milliseconds from the append that made the model speak in ``turn`` to ``response_id``'s first audio piece.
 
-    The server records that append's time with the piece (``submitted_ns``). None when the response
-    emitted no audio or the server does not report it.
+    RFC #8283, origin 2. The server records that append's time as the turn's ``speak_open_ns``. None when the
+    response emitted no audio or the server does not report it.
     """
+    speak_open_ns = turn.get("speak_open_ns")
+    if not isinstance(speak_open_ns, int):
+        return None
     audio = turn.get("audio")
     pieces = [
         piece
@@ -175,9 +178,9 @@ def session_stats_speak_open_ttfp_ms(turn: Mapping[str, object], response_id: st
         and isinstance(piece.get("emitted_ns"), int)
     ]
     first = min(pieces, key=lambda piece: piece["emitted_ns"], default=None)
-    if first is None or not isinstance(first.get("submitted_ns"), int):
+    if first is None:
         return None
-    return round((first["emitted_ns"] - first["submitted_ns"]) / 1e6, 3)
+    return round((first["emitted_ns"] - speak_open_ns) / 1e6, 3)
 
 
 def apply_session_stats_to_request_metrics(

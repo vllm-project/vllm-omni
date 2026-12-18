@@ -587,6 +587,10 @@ class DuplexSessionRunner:
         consume = decision is not None or stage_id >= context.final_stage_id
         if stage_id == 0 and not consume:
             self._note_resident_stage0_end(request_id, context, forwarded=True)
+            if perf is not None and context.model_turn_id is not None and context.output_chunk is not None:
+                perf.record_speak_open(
+                    epoch=context.identity.fence.epoch, turn_id=context.model_turn_id, chunk=context.output_chunk
+                )
         project_intermediate = self.plugin.projects_intermediate_outputs and stage_id == 0
         project_output = consume or project or project_intermediate
         # Every capture-stage delivery must reach the mailbox: the ledger ingests
