@@ -1435,11 +1435,12 @@ class MiniMaxH3Pipeline(
         if single_file:
             incompatible = {
                 "the combined partition (pass --task-type t2va, fl2va or ref2va)": self.partition == "combined",
-                "--controlnet-model-path": od_config.controlnet_model_path,
-                "--revision (pass base_revision in --custom-pipeline-args)": od_config.revision,
+                "--controlnet-model-path": od_config.controlnet_model_path is not None,
+                "--revision (pass base_revision in --custom-pipeline-args)": od_config.revision is not None,
                 "--lora-path": od_config.lora_path is not None,
                 "--lora-backend distill": od_config.lora_backend == LoRABackend.DISTILL,
                 "transformer_checkpoint": additional_config.get("transformer_checkpoint") is not None,
+                "custom_pipeline_args.pipeline_class": "pipeline_class" in (od_config.custom_pipeline_args or {}),
                 "minimax_h3_file_backed_offload": file_backed,
                 "minimax_h3_adaln_online": additional_config.get("minimax_h3_adaln_online", False) is not False,
                 "DiT quantization": _resolve_component_quant_config(od_config.quantization_config, "transformer"),

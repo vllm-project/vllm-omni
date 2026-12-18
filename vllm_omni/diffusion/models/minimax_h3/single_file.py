@@ -22,7 +22,11 @@ def resolve_minimax_h3_base_source(custom_pipeline_args: Mapping[str, Any] | Non
     revision only when that default repository is used.
     """
     args = custom_pipeline_args or {}
-    model = args.get("base_model") or MINIMAX_H3_BASE_MODEL
+    model = args.get("base_model")
+    if model is None:
+        model = MINIMAX_H3_BASE_MODEL
+    elif not isinstance(model, str) or not model:
+        raise ValueError(f"base_model must be a Hub ID or a local directory, got {model!r}")
     revision = args.get("base_revision")
     if revision is not None and Path(model).is_dir():
         raise ValueError("base_revision does not apply to a local base_model directory")

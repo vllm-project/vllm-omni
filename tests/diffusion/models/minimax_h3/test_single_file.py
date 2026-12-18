@@ -431,8 +431,8 @@ def _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch, **op
 @pytest.mark.parametrize(
     ("option", "value", "name"),
     [
-        ("controlnet_model_path", "control.safetensors", "--controlnet-model-path"),
-        ("revision", "release-v2", "--revision"),
+        ("controlnet_model_path", "", "--controlnet-model-path"),
+        ("revision", "", "--revision"),
         ("lora_path", [], "--lora-path"),
         ("lora_backend", "distill", "--lora-backend distill"),
         ("quantization_config", "fp8", "DiT quantization"),
@@ -515,3 +515,24 @@ def test_base_source_pins_only_the_default_repository(args, expected):
 def test_base_source_rejects_revision_for_local_tree(tmp_path):
     with pytest.raises(ValueError, match="does not apply to a local base_model"):
         resolve_minimax_h3_base_source({"base_model": str(tmp_path), "base_revision": "main"})
+
+
+@pytest.mark.parametrize("base_model", ["", 7])
+def test_base_source_rejects_invalid_base_model(base_model):
+    with pytest.raises(ValueError, match="base_model must be a Hub ID or a local directory"):
+        resolve_minimax_h3_base_source({"base_model": base_model})
+
+
+def test_single_file_rejects_custom_dispatch_from_another_pipeline_class(tmp_path, checkpoint_tensors, monkeypatch):
+    path = tmp_path / "h3.safetensors"
+    save_file(checkpoint_tensors, path)
+    config = OmniDiffusionConfig(
+        model=str(path),
+        model_class_name="AnimaPipeline",
+        task_type="fl2va",
+        custom_pipeline_args={"pipeline_class": f"{pipeline_module.__name__}.MiniMaxH3Pipeline"},
+    )
+    config.enrich_config()
+    monkeypatch.setattr(pipeline_module, "_resolve_minimax_h3_model_root", pytest.fail)
+    with pytest.raises(ValueError, match="does not support custom_pipeline_args.pipeline_class"):
+        pipeline_module.MiniMaxH3Pipeline(od_config=config)

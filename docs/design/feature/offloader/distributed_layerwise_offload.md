@@ -146,7 +146,8 @@ Chunk packing applies only when the effective weight-sharding group has more
 than one rank; rank-local mmap retains its bounded staging path.
 
 Packing preserves each parameter and buffer's physical layout, including
-strides. Loader-provided transforms may change strides but must preserve shape.
+strides. Loader-provided transforms may change strides; the result must have the
+runtime target's shape.
 A transform that changes dtype is applied when the plan is realized, so that
 tensor is a materialized host copy rather than an mmap view and costs host
 memory for its full size; transforms that keep the dtype stay deferred to
