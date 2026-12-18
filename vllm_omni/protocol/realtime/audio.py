@@ -86,14 +86,15 @@ def decode_g711_alaw(raw: bytes) -> bytes:
 def encode_g711_ulaw(raw: bytes) -> bytes:
     if lin2ulaw is not None:
         return lin2ulaw(raw, 2)
-    pcm = np.clip(np.frombuffer(raw, dtype="<i2").astype(np.int32), -32635, 32635)
+    pcm = np.frombuffer(raw, dtype="<i2").astype(np.int32) >> 2
     sign = np.where(pcm < 0, 0x80, 0)
-    magnitude = np.abs(pcm) + 0x84
+    magnitude = np.abs(pcm) + 0x21
     exponent = np.zeros_like(magnitude)
     for exp in range(7):
-        exponent = np.where(magnitude > (0xFF << exp), exp + 1, exponent)
-    mantissa = (magnitude >> (exponent + 3)) & 0x0F
-    return (np.bitwise_not(sign | (exponent << 4) | mantissa) & 0xFF).astype(np.uint8).tobytes()
+        exponent = np.where(magnitude > (1 << (6 + exp)) - 1, exp + 1, exponent)
+    mantissa = (magnitude >> (exponent + 1)) & 0x0F
+    encoded = np.bitwise_not(sign | (exponent << 4) | mantissa) & 0xFF
+    return np.where(magnitude > 8191, np.where(pcm < 0, 0x00, 0x80), encoded).astype(np.uint8).tobytes()
 
 
 def encode_g711_alaw(raw: bytes) -> bytes:
@@ -101,7 +102,7 @@ def encode_g711_alaw(raw: bytes) -> bytes:
         return lin2alaw(raw, 2)
     pcm = np.frombuffer(raw, dtype="<i2").astype(np.int32)
     sign = np.where(pcm >= 0, 0x80, 0x00)
-    magnitude = np.abs(pcm)
+    magnitude = np.where(pcm < 0, -pcm - 1, pcm)
     exponent = np.zeros_like(magnitude)
     for exp in range(1, 8):
         exponent = np.where(magnitude >= (1 << (exp + 7)), exp, exponent)
