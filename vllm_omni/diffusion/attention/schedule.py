@@ -278,7 +278,7 @@ _SIGMA_FIELDS = frozenset({"low", "high", "profile"})
 _SIGMA_ROUNDING_TOLERANCE = 1e-6
 
 
-def _validate_window_bound(value: numbers.Real, name: str) -> float:
+def _validate_window_bound(value: float, name: str) -> float:
     """Check a user-given window bound is a real number in [0, 1] and return it as a float.
 
     Unlike checked_sigma, this takes any real (JSON ints, numpy scalars) and allows no rounding.
