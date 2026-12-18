@@ -655,12 +655,14 @@ vllm-omni serve /models/10eros-max/10Eros_Max_h3_TURBO-hybrid_beta5.safetensors 
   rejected at load time. The exact AdaLN sidecar cache (below) is disabled for
   single files; the runtime AdaLN cache still applies.
 - These options are rejected at startup with a single file: `--lora-path`,
-  `--controlnet-model-path`, DiT quantization, `transformer_checkpoint`,
-  file-backed DiT offload, `minimax_h3_adaln_online` and pre-sharded HSDP
-  weights. Request LoRA adapters are rejected per request. The
+  `--lora-backend distill`, `--controlnet-model-path`, DiT quantization,
+  `transformer_checkpoint`, file-backed DiT offload,
+  `minimax_h3_adaln_online`, pre-sharded HSDP weights and a
+  `--diffusion-load-format` other than `default`. Request LoRA adapters are
+  rejected per request. The
   [disaggregated deployments](MiniMax-H3-Disaggregated.md) need a component
   tree.
-- Use one replica (the default). Validated on NVIDIA L40S 46 GB with TP2 +
+- Validated with one replica on NVIDIA L40S 46 GB with TP2 +
   distributed layerwise offload (the command above) and with one GPU using
   `--num-gpus 1 --enforce-eager --diffusion-offload-config
   '{"mode":"layer","components":["dit","text_encoder"]}'`.

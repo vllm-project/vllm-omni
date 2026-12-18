@@ -89,6 +89,7 @@ from vllm_omni.diffusion.utils.media_utils import normalize_preencode_batch_fram
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError, client_error_from_metadata
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+from vllm_omni.lora.manager import LoRABackend
 from vllm_omni.lora.utils import filter_active_lora_adapters
 from vllm_omni.model_executor.model_loader.weight_utils import (
     download_weights_from_hf_specific,
@@ -1436,6 +1437,7 @@ class MiniMaxH3Pipeline(
                 "the combined partition (pass --task-type t2va, fl2va or ref2va)": self.partition == "combined",
                 "--controlnet-model-path": od_config.controlnet_model_path,
                 "--lora-path": od_config.lora_path,
+                "--lora-backend distill": od_config.lora_backend == LoRABackend.DISTILL,
                 "transformer_checkpoint": additional_config.get("transformer_checkpoint"),
                 "minimax_h3_file_backed_offload": file_backed,
                 "minimax_h3_adaln_online": additional_config.get("minimax_h3_adaln_online"),

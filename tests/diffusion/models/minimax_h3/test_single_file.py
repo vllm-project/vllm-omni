@@ -23,7 +23,7 @@ from vllm_omni.diffusion.model_loader.host_weight_plan import (
 from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
 from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_transformer as h3
 from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
-from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_decoder import resolve_minimax_h3_decoder_model_path
+from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_decoder as decoder_module
 from vllm_omni.diffusion.models.minimax_h3.single_file import (
     MINIMAX_H3_BASE_MODEL,
     MINIMAX_H3_BASE_REVISION,
@@ -32,8 +32,9 @@ from vllm_omni.diffusion.models.minimax_h3.single_file import (
 )
 from vllm_omni.diffusion.offloader.distributed_layerwise_backend import DistributedLayerwiseOffloadBackend
 from vllm_omni.diffusion.offloader.plan_resolver import ResolvedComponent
+from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
 from vllm_omni.errors import OmniClientError
-from vllm_omni.model_executor.models.minimax_h3.checkpoint import resolve_minimax_h3_encoder_model_root
+from vllm_omni.model_executor.models.minimax_h3 import checkpoint as checkpoint_module
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -50,7 +51,7 @@ def checkpoint_tensors():
         "audio_patch_proj.bias": (8,),
         "condition_proj.weight": (8, 5120),
         "condition_proj.bias": (8,),
-        "rope.inv_freq": (2,),
+        "rope.inv_freq": (1,),
         "token_refiner.final_norm.weight": (8,),
         "blocks.0.adaln_proj.linear.weight": (144, 2),
         "blocks.0.adaln_proj.linear.bias": (144,),
@@ -66,8 +67,8 @@ def checkpoint_tensors():
         for suffix, shape in {
             "norm1.weight": (8,),
             "norm2.weight": (8,),
-            "attn.q_norm.weight": (4,),
-            "attn.k_norm.weight": (4,),
+            "attn.q_norm.weight": (8,),
+            "attn.k_norm.weight": (8,),
             "attn.qkv_proj.weight": (24, 8),
             "attn.out_proj.weight": (8, 8),
             "mlp.fc1.weight": (32, 8),
@@ -84,8 +85,8 @@ def test_inspect_compressed_checkpoint_derives_native_architecture(tmp_path, che
     assert config["hidden_size"] == 8
     assert config["num_layers"] == 1
     assert config["token_refiner_num_layers"] == 1
-    assert config["num_attention_heads"] == 2
-    assert config["attention_head_dim"] == 4
+    assert config["num_attention_heads"] == 1
+    assert config["attention_head_dim"] == 8
     assert config["time_embed_dim"] == 2
     assert config["adaln_curve_grid"] == 3
     assert config["latents_dim"] == 24
@@ -116,6 +117,7 @@ def test_inspect_accepts_fp16_adaln_projections(tmp_path, checkpoint_tensors):
         ("incomplete_basis", "basis"),
         ("blob_without_suffix", "needs a .safetensors file"),
         ("narrow_audio", "audio_latents_dim=32, got 16"),
+        ("wide_rope", "RoPE"),
     ],
 )
 def test_inspect_rejects_incomplete_or_unsupported_files(tmp_path, checkpoint_tensors, change, message):
@@ -142,6 +144,8 @@ def test_inspect_rejects_incomplete_or_unsupported_files(tmp_path, checkpoint_te
         tensors["time_embedder.proj_in.weight"] = torch.ones(4, 4, dtype=torch.bfloat16)
     elif change == "incomplete_basis":
         del tensors["adaln_mean"]
+    elif change == "wide_rope":
+        tensors["rope.inv_freq"] = torch.zeros(2, dtype=torch.bfloat16)
     elif change == "narrow_audio":
         tensors["audio_patch_proj.weight"] = torch.zeros(8, 16, dtype=torch.bfloat16)
         tensors["final_layer.audio_out.weight"] = torch.zeros(16, 8, dtype=torch.bfloat16)
@@ -155,6 +159,10 @@ def test_inspect_rejects_incomplete_or_unsupported_files(tmp_path, checkpoint_te
 def test_single_file_config_preserves_h3_architecture_and_reference_inputs(tmp_path, checkpoint_tensors):
     path = tmp_path / "hybrid.safetensors"
     save_file(checkpoint_tensors, path)
+    with pytest.raises(ValueError, match="uses the default load format, got 'dummy'"):
+        OmniDiffusionConfig(
+            model=str(path), model_class_name="MiniMaxH3Pipeline", diffusion_load_format="dummy"
+        ).enrich_config()
     config = OmniDiffusionConfig(model=str(path), model_class_name="MiniMaxH3ModularPipeline")
     config.enrich_config()
     assert config.model_class_name == "MiniMaxH3Pipeline"
@@ -181,18 +189,24 @@ def test_single_file_resolves_serving_stage_without_hub_discovery(tmp_path, chec
         strategy_config_path=None,
     )
     assert len(resolved.stage_configs) == 1
+    engine = object.__new__(AsyncOmniEngine)
+    engine.model = str(path)
+    engine.pipeline_config = resolved.pipeline_config
+    engine._diffusion_od_config_view = None
+    assert engine.get_diffusion_od_config().model_class_name == "MiniMaxH3Pipeline"
 
 
 @pytest.mark.parametrize(
     "resolve_stage_model",
     [
-        resolve_minimax_h3_encoder_model_root,
+        checkpoint_module.resolve_minimax_h3_encoder_model_root,
         pipeline_module.resolve_minimax_h3_diffusion_model_path,
-        resolve_minimax_h3_decoder_model_path,
+        decoder_module.resolve_minimax_h3_decoder_model_path,
     ],
 )
 def test_disaggregated_stages_reject_single_file(tmp_path, monkeypatch, resolve_stage_model):
-    monkeypatch.setattr(pipeline_module, "download_weights_from_hf_specific", pytest.fail)
+    for module in (checkpoint_module, pipeline_module, decoder_module):
+        monkeypatch.setattr(module, "download_weights_from_hf_specific", pytest.fail)
     path = tmp_path / "hybrid.safetensors"
     path.touch()
     with pytest.raises(ValueError, match="need a component tree"):
@@ -399,6 +413,7 @@ def _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch, **op
     [
         ("controlnet_model_path", "control.safetensors", "--controlnet-model-path"),
         ("lora_path", "adapter.safetensors", "--lora-path"),
+        ("lora_backend", "distill", "--lora-backend distill"),
         ("quantization_config", "fp8", "DiT quantization"),
         ("hsdp_weight_load_strategy", "pre_sharded", "hsdp_weight_load_strategy=pre_sharded"),
         ("additional_config", {"transformer_checkpoint": "merged/transformer"}, "transformer_checkpoint"),

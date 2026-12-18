@@ -73,8 +73,8 @@ def single_file_transformer_config(path: str | Path) -> dict[str, Any]:
     head_dim = shape("blocks.0.attn.q_norm.weight", 1)[0]
     qkv_dim = shape("blocks.0.attn.qkv_proj.weight", 2)[0]
     ffn = shape("blocks.0.mlp.fc2.weight", 2)[1]
-    if video_dim % 4 or qkv_dim % (3 * head_dim):
-        raise ValueError("H3 tensor shapes do not match native patch/QKV dimensions")
+    if video_dim % 4 or qkv_dim % (3 * head_dim) or 6 * shape("rope.inv_freq", 1)[0] > head_dim:
+        raise ValueError("H3 tensor shapes do not match native patch/QKV/RoPE dimensions")
     config = {
         "_class_name": "MiniMaxH3DiTModel",
         "num_layers": block_count("blocks."),
