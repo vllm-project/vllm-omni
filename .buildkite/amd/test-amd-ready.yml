@@ -477,11 +477,16 @@ steps:
       # The step is 40 minutes. The command leaves ten minutes for preflight.
       timeout_in_minutes: 40
       commands:
+        # Restore the unmasked BF16 AITER module into a job-local directory.
+        # Compiling it in the first execute_model took 550-805 s in 99 runs and
+        # stalled past the 1200 s wave budget in 6 of 107, failing the test. A
+        # miss still compiles there. This consumer does not publish.
+        - eval "$$(python .buildkite/amd/scripts/aiter_mha_cache.py prepare)"
         - |
           timeout --signal=TERM --kill-after=1m 30m bash <<'PAUSE_KEEP_READY'
           set -euo pipefail
-          # Cold AITER JIT has exceeded 900 seconds before the first
-          # execute_model returns. Keep AITER enabled, give the compile a
+          # A cache miss compiles AITER JIT in the first execute_model, which
+          # has exceeded 900 seconds. Keep AITER enabled, give the compile a
           # 20-minute wave budget, and retain the 30-minute outer fail-close.
           export VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=1200
           nodes=(
