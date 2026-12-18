@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Unit coverage for the shared VAE tile runner: grouping and K batching (RFC #10537 PR1)."""
+"""Grouping and batch execution for image VAE tiles."""
 
 from __future__ import annotations
 

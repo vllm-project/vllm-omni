@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Worker preparation window and weight lifecycle (RFC #10537 PR2).
+"""Worker preparation window and weight lifecycle.
 
 Exercises exclusion of competing submissions, drain-before-invalidation and
 budget handoff with a controlled backend (no device).
