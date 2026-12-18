@@ -127,6 +127,11 @@ def test_adalayernorm_indexed_cpu_fires_hooks_and_matches_reference() -> None:
     assert len(hook_calls) == 1
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
+    neg_index = mod_index.clone()
+    neg_index[0] = -1
+    with pytest.raises(ValueError, match="mod_index values must be in"):
+        adaln(x, scale, shift, mod_index=neg_index, validate_mod_index=True)
+
 
 @pytest.mark.cpu
 def test_group_norm_silu_fusion_rejects_cpu_inputs() -> None:
@@ -332,6 +337,12 @@ def test_adalayernorm_indexed_dispatches_fires_hooks_and_guards_contracts(monkey
     assert len(calls) == 1
     strided_expected = adaln.layernorm(strided_x) * (1 + scale[:, mod_index]) + shift[:, mod_index]
     torch.testing.assert_close(strided_actual, strided_expected, rtol=0, atol=0)
+
+    neg_index = mod_index.clone()
+    neg_index[0] = -1
+    with torch.inference_mode(), pytest.raises(ValueError, match="mod_index values must be in"):
+        adaln(strided_x, scale, shift, mod_index=neg_index, validate_mod_index=True)
+    assert len(calls) == 1
 
 
 @hardware_test(res={"npu": "A3"}, num_cards=1)

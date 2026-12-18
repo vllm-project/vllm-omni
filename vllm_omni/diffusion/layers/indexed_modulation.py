@@ -772,6 +772,15 @@ def _mindiesd_indexed_adaln_module():
     return indexed_adaln
 
 
+def _validate_mod_index_range(mod_index: torch.Tensor, table_rows: int) -> None:
+    if mod_index.numel() == 0:
+        return
+    min_index = int(mod_index.min().item())
+    max_index = int(mod_index.max().item())
+    if min_index < 0 or max_index >= table_rows:
+        raise ValueError(f"mod_index values must be in [0, {table_rows}), got min={min_index}, max={max_index}.")
+
+
 def layernorm_scale_shift_indexed(
     layernorm: nn.LayerNorm,
     x: torch.Tensor,
@@ -787,10 +796,11 @@ def layernorm_scale_shift_indexed(
     On NPU, MindIE-SD selects the ``[B, K, C]`` table row inside the LayerNorm
     epilogue, so no ``[B, T, C]`` gather is materialized. Elsewhere (or for
     contracts MindIE-SD rejects) the rows are gathered and applied natively.
-    When ``validate_mod_index`` is True under ``torch.inference_mode()``, range
-    checks run locally before calling MindIE-SD so inference tensors never hit
-    MindIE-SD's ``_version`` lookup while preserving bounds safety.
+    When ``validate_mod_index`` is True, all paths enforce ``0 <= mod_index < K``
+    so negative indices are rejected consistently regardless of fusion eligibility.
     """
+    if validate_mod_index:
+        _validate_mod_index_range(mod_index, min(scale_table.shape[1], shift_table.shape[1]))
     if (
         fused
         and x.ndim == 3
@@ -826,17 +836,6 @@ def layernorm_scale_shift_indexed(
     ):
         indexed_adaln = _mindiesd_indexed_adaln_module()
         if indexed_adaln is not None:
-            if validate_mod_index and torch.is_inference_mode_enabled():
-                min_index = int(mod_index.min().item())
-                max_index = int(mod_index.max().item())
-                table_rows = scale_table.shape[1]
-                if min_index < 0 or max_index >= table_rows:
-                    raise ValueError(
-                        f"mod_index values must be in [0, {table_rows}), got min={min_index}, max={max_index}."
-                    )
-                mindiesd_validate = False
-            else:
-                mindiesd_validate = validate_mod_index
             return indexed_adaln.layernorm_scale_shift_indexed(
                 layernorm,
                 x,
@@ -844,7 +843,7 @@ def layernorm_scale_shift_indexed(
                 shift_table,
                 mod_index,
                 fused=True,
-                validate_mod_index=mindiesd_validate,
+                validate_mod_index=False,
             )
     scale = scale_table[:, mod_index]
     shift = shift_table[:, mod_index]
