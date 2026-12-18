@@ -1401,7 +1401,10 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             )
             if active:
                 prompt["_qwen_tool_turns_remaining"] = []
-                prompt["_qwen_tool_turns_inflight"] = active
+                kept = set(_call_ids_of(prompt["_qwen_tool_turns_inflight"]))
+                dropped = [call_id for call_id in _call_ids_of(active) if call_id not in kept]
+                if dropped:
+                    prompt["_qwen_dropped_tool_call_ids"] = dropped
             return DuplexAppendPlan(prompt=prompt)
         has_audio = bool(payload.get("audio"))
         if not has_audio and payload.get("type") != "conversation":

@@ -424,7 +424,12 @@ class QwenHistoryRuntime:
                 messages.extend(splice_tool_turns(history, visible))
             if runtime.get("initial_user_text"):
                 messages.append({"role": "user", "content": runtime["initial_user_text"]})
-            return self._render(messages, audio, images, tools=chat_template_tools(runtime.get("qwen_tools")))
+            prompt, count = self._render(messages, audio, images, tools=chat_template_tools(runtime.get("qwen_tools")))
+            if active:
+                prompt["_qwen_tool_turns_inflight"] = [
+                    turn for turn in active if turn.get("response_id") or turn["history_len"] - 1 in sources
+                ]
+            return prompt, count
 
         groups = [context.groups[-1]]
         summary = context.summary

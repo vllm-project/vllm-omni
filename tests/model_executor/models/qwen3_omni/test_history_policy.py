@@ -93,8 +93,8 @@ def seed_summary(state, text):
 
 
 @pytest.mark.parametrize("policy", ["incremental", "bounded_recent"])
-@pytest.mark.parametrize("clipped", [False, True])
-def test_active_tool_history_order(policy, clipped):
+@pytest.mark.parametrize("clipped,late", [(False, False), (True, False), (True, True)])
+def test_active_tool_history_order(policy, clipped, late):
     from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import _tool_turn
 
     plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
@@ -108,13 +108,20 @@ def test_active_tool_history_order(policy, clipped):
     sync_history(state, history)
     context = owner.foreground(state, {})
     assert len(context.groups) == (2 if clipped else 1)
-    first = dict(_tool_turn(1, "a", "weather", "{}", "sun"), response_id="first")
+    first = _tool_turn(1, "a", "weather", "{}", "sun")
+    if not late:
+        first["response_id"] = "first"
     second = _tool_turn(len(history), "b", "weather", "{}", "rain")
+    config = {
+        "qwen_tool_turns_inflight": [] if late else [first],
+        "qwen_tool_turns": [first, second] if late else [second],
+        "initial_user_text": "last",
+    }
     prompt = plugin.plan_append(
         request_id="test",
         fence=None,
         session_config={HISTORY_PROMPT: context},
-        runtime_config={"qwen_tool_turns_inflight": [first], "qwen_tool_turns": [second], "initial_user_text": "last"},
+        runtime_config=config,
         seq=1,
         turn_seq=1,
         payload={"type": "conversation"},
@@ -128,9 +135,15 @@ def test_active_tool_history_order(policy, clipped):
     if not clipped:
         assert rendered[2]["content"] == "sun"
     assert "_src" not in prompt["prompt"]
-    assert prompt["_qwen_tool_turns_inflight"] == [first, second]
     patch = plugin.runtime_patch_for_submitted_prompt(prompt)
-    bound = plugin.bind_inflight_response(patch, response_id="second")
+    submitted = plugin.reconcile_submitted_runtime(config, patch) or patch
+    assert not submitted.get("qwen_tool_turns")
+    assert submitted["qwen_tool_turns_inflight"] == ([second] if late else [first, second])
+    bound = plugin.bind_inflight_response(submitted, response_id="second")
+    if late:
+        settled = plugin.runtime_config_after_response(bound, committed=True, response_id="second")
+        assert [turn["messages"] for turn in settled["qwen_completed_tools"]] == [second["messages"]]
+        return
     settled = plugin.runtime_config_after_response(bound, committed=True, response_id="first")
     assert settled["qwen_tool_turns_inflight"] == [dict(second, response_id="second")]
 
