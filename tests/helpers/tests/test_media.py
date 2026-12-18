@@ -6,6 +6,7 @@ from concurrent.futures.process import BrokenProcessPool
 from contextlib import nullcontext
 from multiprocessing.context import BaseContext
 from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -21,29 +22,32 @@ FAKE_WHISPER_DEVICE = "fake_device:0"
 def _assert_whisper_worker_uses_parent_device_without_omni() -> None:
     """Ensure that the spawned child process doesn't need to import omni."""
     activated_devices: list[str] = []
-    # Patch the torch device module, avoid touching the real disk locks
+    # Fake device module, which we will patch to torch to keep things device agnostic
     device_module = SimpleNamespace(
         set_device=activated_devices.append,
         memory_reserved=lambda index: 2 * 1024**3 if index == 0 else 0,
     )
-    setattr(media.torch, "get_device_module", lambda *_args, **_kwargs: device_module)
-    media._serialize_whisper_model_download = lambda *_args, **_kwargs: nullcontext()
 
-    # Patch a fake model into the Whisper package to keep this small and atomic
+    # Define a fake model into the Whisper package to keep this small and atomic
     class FakeModel:
         def transcribe(self, *_args, **_kwargs):
             return {"text": "London"}
 
     whisper_module = ModuleType("whisper")
     setattr(whisper_module, "load_model", lambda _size, device=None: FakeModel())
-    sys.modules["whisper"] = whisper_module
 
     # Run the fake transcription and ensure we see the right patched info
-    result = media._whisper_transcribe_in_current_process("unused.wav")
+    # Note that we also patch the serialize download util to avoid touching the real disk lock
+    with (
+        patch.object(media.torch, "get_device_module", return_value=device_module),
+        patch.object(media, "_serialize_whisper_model_download", return_value=nullcontext()),
+        patch.dict(sys.modules, {"whisper": whisper_module}),
+    ):
+        result = media._whisper_transcribe_in_current_process("unused.wav")
     assert result == ("London", FAKE_WHISPER_DEVICE, 2.0)
     assert activated_devices == [FAKE_WHISPER_DEVICE]
 
-    # And also ensure that nothing from Omni is imported, since this is slow
+    # Ensure that nothing from Omni is imported, since this is slow
     omni_modules = sorted(name for name in sys.modules if name.partition(".")[0] == "vllm_omni")
     assert not omni_modules, "spawned worker imports vllm_omni modules"
 
