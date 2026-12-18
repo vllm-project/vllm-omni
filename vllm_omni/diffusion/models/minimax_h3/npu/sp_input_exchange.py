@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from __future__ import annotations
 
-from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 import torch
@@ -129,14 +128,16 @@ class InputExchange:
     def agree(
         cls,
         candidate: InputExchange | None,
-        layers: Iterable[MiniMaxH3Attention],
+        blocks: torch.nn.ModuleList,
         hidden: torch.Tensor,
         group: dist.ProcessGroup,
+        tp_group: dist.ProcessGroup | None,
     ) -> InputExchange | None:
         size = dist.get_world_size(group)
+        tp_size = dist.get_world_size(tp_group) if tp_group is not None else 1
         eligible = (
             candidate is not None
-            and size in (2, 4)
+            and (tp_size, size) in ((1, 2), (1, 4), (2, 2))
             and hidden.device.type == "npu"
             and hidden.dtype == torch.bfloat16
             and hidden.ndim == 2
@@ -144,15 +145,24 @@ class InputExchange:
             and candidate.local_rope.shape[0] == hidden.shape[0]
             and candidate.local_rope.dtype == torch.bfloat16
             and not torch.is_grad_enabled()
-            and all(cls._compatible(layer, hidden.shape[-1], group) for layer in layers)
+            and len(blocks) > 0
+            and all(
+                (layer := getattr(block, "attn", None)) is not None
+                and cls._compatible(layer, hidden.shape[-1], group)
+                and layer.num_heads * tp_size == 56
+                for block in blocks
+            )
         )
         if not eligible:
             candidate = None
-        signature = [*hidden.shape, candidate.local_rope.shape[1]] if candidate is not None else [0, 0, 0]
-        signatures = _gather_rows(hidden.new_tensor([signature], dtype=torch.int32), group).tolist()
+        signature = [len(blocks), *hidden.shape, candidate.local_rope.shape[1]] if candidate is not None else [0] * 4
+        votes = _gather_rows(hidden.new_tensor([signature], dtype=torch.int32), group)
+        if tp_group is not None and tp_size > 1:
+            votes = _gather_rows(votes, tp_group)
+        signatures = votes.tolist()
         if any(peer != signature for peer in signatures):
             raise RuntimeError(
-                f"MiniMax-H3 input exchange eligibility or layout differs across Ulysses ranks: {signatures}"
+                f"MiniMax-H3 input exchange eligibility or layout differs across TP/SP ranks: {signatures}"
             )
         if candidate is not None:
             candidate.group = group

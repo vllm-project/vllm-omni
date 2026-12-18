@@ -2075,6 +2075,8 @@ class MiniMaxH3DiTModel(nn.Module):
         last_block = len(self.blocks) - 1
         exchange = None
         if getattr(self, "_use_input_exchange", False):
+            from vllm.distributed.parallel_state import get_tp_group
+
             from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
 
             from .npu.sp_input_exchange import InputExchange
@@ -2088,7 +2090,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 has_vdn=vdn_window is not None,
             )
             exchange = InputExchange.agree(
-                exchange, (block.attn for block in self.blocks), hidden, get_sp_group().ulysses_group
+                exchange, self.blocks, hidden, get_sp_group().ulysses_group, get_tp_group().device_group
             )
         handover = {}
         for block_index, block in enumerate(self.blocks):

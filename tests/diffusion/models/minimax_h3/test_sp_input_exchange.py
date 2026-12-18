@@ -237,39 +237,83 @@ def _check_group_decisions(rank, group):
         shape=(2048, 4),
         new_tensor=torch.empty(0).new_tensor,
     )
-    layers = [_layer(group), _layer(group)]
-    last = layers[-1].attention
+    blocks = [SimpleNamespace(attn=_layer(group, heads=56)) for _ in range(2)]
+    last = blocks[-1].attn.attention
     candidate = InputExchange(torch.empty(2048, 96, dtype=torch.bfloat16))
-    assert InputExchange.agree(candidate, layers, hidden, group) is candidate
+    assert InputExchange.agree(candidate, blocks, hidden, group, None) is candidate
     assert candidate.group is group
-    assert InputExchange.agree(None, layers, hidden, group) is None
+    assert InputExchange.agree(None, blocks, hidden, group, None) is None
 
-    with pytest.raises(RuntimeError, match="differs across Ulysses ranks"):
-        InputExchange.agree(candidate if rank else None, layers, hidden, group)
+    with pytest.raises(RuntimeError, match="differs across TP/SP ranks"):
+        InputExchange.agree(candidate if rank else None, blocks, hidden, group, None)
     hidden.dtype = torch.float32 if rank else torch.bfloat16
-    with pytest.raises(RuntimeError, match="differs across Ulysses ranks"):
-        InputExchange.agree(candidate, layers, hidden, group)
+    with pytest.raises(RuntimeError, match="differs across TP/SP ranks"):
+        InputExchange.agree(candidate, blocks, hidden, group, None)
     hidden.dtype = torch.bfloat16
     rows = 2048 + 32 * rank
     hidden.shape = (rows, 4)
-    with pytest.raises(RuntimeError, match="differs across Ulysses ranks"):
-        InputExchange.agree(InputExchange(torch.empty(rows, 96, dtype=torch.bfloat16)), layers, hidden, group)
+    with pytest.raises(RuntimeError, match="differs across TP/SP ranks"):
+        InputExchange.agree(InputExchange(torch.empty(rows, 96, dtype=torch.bfloat16)), blocks, hidden, group, None)
     hidden.shape = (2048, 4)
     sp = SimpleNamespace(ulysses_group=group, ulysses_world_size=2, ring_world_size=1, ulysses_rank=rank)
     strategy = UlyssesParallelAttention(sp, 2, 1, False)
     last._get_active_parallel_strategy = lambda: strategy
     strategy._packed_qkv = bool(rank)
-    with pytest.raises(RuntimeError, match="differs across Ulysses ranks"):
-        InputExchange.agree(candidate, layers, hidden, group)
+    with pytest.raises(RuntimeError, match="differs across TP/SP ranks"):
+        InputExchange.agree(candidate, blocks, hidden, group, None)
     for packed in (False, True):
         strategy._packed_qkv = packed
-        assert InputExchange.agree(candidate if packed else None, layers, hidden, group) is None
+        assert InputExchange.agree(candidate if packed else None, blocks, hidden, group, None) is None
         q = torch.arange(48, dtype=torch.float32).reshape(1, 4, 4, 3) + rank * 100
         heads, k, v, _, ctx = strategy.pre_attention(q, q + 1, q + 2, None)
         assert ctx.use_packed_qkv == packed
         torch.testing.assert_close(k, heads + 1)
         torch.testing.assert_close(v, heads + 2)
         torch.testing.assert_close(strategy.post_attention(heads, ctx), q)
+
+
+@torch.no_grad()
+def _check_replica(rank, init_method):
+    from vllm_omni.diffusion.models.minimax_h3.quality_policy import MiniMaxH3QualityPolicy
+
+    dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=4, timeout=timedelta(seconds=60))
+    try:
+        sp = [dist.new_group(ranks) for ranks in ([0, 2], [1, 3])][rank % 2]
+        tp = [dist.new_group(ranks) for ranks in ([0, 1], [2, 3])][rank // 2]
+        hidden = SimpleNamespace(
+            device=SimpleNamespace(type="npu"),
+            dtype=torch.bfloat16,
+            ndim=2,
+            shape=(2048, 4),
+            new_tensor=torch.empty(0).new_tensor,
+        )
+        blocks = [SimpleNamespace(attn=_layer(sp))]
+        wrapped = [SimpleNamespace(transformer_blocks=blocks)]
+        policy = MiniMaxH3QualityPolicy(SimpleNamespace(cache_backend="none"))
+        candidate = InputExchange(torch.empty(2048, 96, dtype=torch.bfloat16))
+        for quality in ("lossless", "high", "lossless"):
+            plan = policy.resolve(quality=quality, num_inference_steps=50)
+            current = wrapped if plan.cache_dit is not None else blocks
+            decision = InputExchange.agree(candidate, current, hidden, sp, tp)
+            assert decision is (None if quality == "high" else candidate)
+
+        for current, width in (
+            (wrapped if rank == 0 else blocks, 96),
+            (wrapped if rank % 2 == 0 else blocks, 96),
+            (blocks, 96 + 32 * (rank % 2)),
+        ):
+            with pytest.raises(RuntimeError, match="differs across TP/SP ranks"):
+                InputExchange.agree(
+                    InputExchange(torch.empty(2048, width, dtype=torch.bfloat16)), current, hidden, sp, tp
+                )
+        assert InputExchange.agree(candidate, blocks, hidden, sp, tp) is candidate
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires the Gloo CPU backend")
+def test_tp2_sp2_replica_agreement(tmp_path):
+    torch.multiprocessing.spawn(_check_replica, ((tmp_path / "init").as_uri(),), nprocs=4)
 
 
 @pytest.mark.parametrize(
