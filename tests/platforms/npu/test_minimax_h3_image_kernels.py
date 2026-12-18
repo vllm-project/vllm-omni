@@ -53,7 +53,7 @@ def test_image_resize_matches_pillow():
 
     pixels = torch.randint(0, 256, (1, 3, 192, 256), dtype=torch.uint8, generator=torch.Generator().manual_seed(42))
     expected = minimax_h3_resize_image_output(pixels, 123, 85)
-    actual = minimax_h3_resize_image_output(pixels.to("npu"), 123, 85, resize_on_npu=True)
+    actual = minimax_h3_resize_image_output(pixels.to("npu"), 123, 85)
     assert torch.equal(actual.cpu(), expected)
 
 

@@ -11,7 +11,6 @@ import numpy as np
 import pytest
 import torch
 from PIL import Image
-from vllm import triton_utils
 
 from vllm_omni.diffusion.data import DiffusionOutput, DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
@@ -590,30 +589,57 @@ def test_retained_cores_reject_sleep_before_loading_weights(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize(
-    ("device_type", "device_name", "ulysses", "quantized", "offloaded", "has_triton", "expected"),
+    "device,ulysses,triton,settings,reuse,nz",
     [
-        ("npu", "Ascend910B1", 4, False, False, True, True),
-        ("npu", "Ascend910B1", 4, True, False, True, False),
-        ("npu", "Ascend910B1", 4, False, True, True, False),
-        ("npu", "Ascend910B1", 1, False, False, True, False),
-        ("npu", "Ascend910B1", 4, False, False, False, False),
-        ("npu", "Ascend910_9391", 4, False, False, True, False),
-        ("cuda", "NVIDIA H100", 4, False, False, True, False),
+        ("npu", 1, False, {}, True, True),
+        ("npu", 2, True, {"additional_config": {"npu_disable_internal_format": True}}, True, False),
+        ("npu", 4, True, {}, True, True),
+        ("npu", 8, True, {}, True, True),
+        ("npu", 2, False, {"enable_cpu_offload": True}, True, False),
+        ("npu", 1, True, {"enable_sleep_mode": True}, True, False),
+        ("npu", 1, True, {"quantization_config": {"transformer": {"method": "fp8"}}}, False, False),
+        ("cpu", 1, True, {}, False, False),
     ],
 )
-def test_ascend_image_fast_paths_are_selected_at_runtime(
-    monkeypatch, mocker, device_type, device_name, ulysses, quantized, offloaded, has_triton, expected
+def test_image_dispatch_is_independent_per_operation(
+    tmp_path, mocker, monkeypatch, device, ulysses, triton, settings, reuse, nz
 ):
-    config = OmniDiffusionConfig(
-        parallel_config=DiffusionParallelConfig(ulysses_degree=ulysses, data_parallel_size=1),
-        enable_cpu_offload=offloaded,
-    )
-    device = mocker.Mock(spec=torch.device, type=device_type)
-    npu = mocker.patch.object(torch, "npu", create=True)
-    npu.get_device_name.return_value = device_name
-    monkeypatch.setattr(triton_utils, "HAS_TRITON", has_triton)
+    from vllm_omni.platforms.npu.models import minimax_h3_image_kernels as kernels
 
-    assert h3i._can_use_ascend_image_fast_paths(device, config, quantized=quantized) is expected
+    release = {"partition": "image", "tasks": ["t2i"], "pdd_fused_heads": "heads"}
+    index = {"_class_name": "MiniMaxH3ImagePipeline", "_minimax_h3": release}
+    (tmp_path / "model_index.json").write_text(json.dumps(index))
+    (tmp_path / "pdd_config.json").write_text(json.dumps(_RELEASE_PDD))
+    config = OmniDiffusionConfig(
+        model=str(tmp_path),
+        dtype=torch.bfloat16,
+        parallel_config=DiffusionParallelConfig(ulysses_degree=ulysses, data_parallel_size=1),
+        **settings,
+    )
+    monkeypatch.setattr(h3i, "HAS_TRITON", triton)
+    mocker.patch.object(h3i, "get_local_device", return_value=mocker.Mock(spec=torch.device, type=device))
+    mocker.patch.object(h3i, "_dit_rank_world", return_value=(None, 0, ulysses))
+    mocker.patch.object(h3i, "set_torch_threads_for_runtime")
+    for name in ("_resolve_model_root", "_resolve_text_encoder_root", "_build_text_encoder_group"):
+        mocker.patch.object(h3i.MiniMaxH3ImagePipeline, name, return_value=tmp_path)
+    mocker.patch.object(h3i.MiniMaxH3ImagePipeline, "setup_diffusion_pipeline_profiler")
+    for name in ("Qwen2TokenizerFast", "Qwen3VLProcessor", "MiniMaxH3Qwen3VLEncoder", "MiniMaxH3ImageVAE"):
+        mocker.patch.object(h3i, name)
+    dit = mocker.patch.object(h3i, "MiniMaxH3DiTModel")
+    dit.return_value.arch.audio_enabled = False
+    dit.return_value.independently_managed_offload_paths.return_value = ()
+    dit.return_value.adaln_cache.online_checkpoint = False
+    vae = h3i.MiniMaxH3ImageVAE.from_pretrained.return_value.to.return_value
+    vae.assemble_tiles = image_vae._assemble_tiles
+    prepare = mocker.patch.object(kernels, "prepare_image_dit_weights")
+    pipe = h3i.MiniMaxH3ImagePipeline(od_config=config)
+    pipe.post_load_weights()
+
+    npu = device == "npu"
+    assert pipe._reuse_refined_text is reuse
+    assert (dit.call_args.kwargs.get("attention_cls") is kernels.MiniMaxH3ImageNPUAttention) is npu
+    assert (pipe.vae.assemble_tiles is not image_vae._assemble_tiles) is (npu and triton)
+    assert prepare.called is nz
 
 
 def test_offload_plan_streams_encoder_and_keeps_graph_replayed_vae_resident():
@@ -693,10 +719,10 @@ def test_offloaded_text_encoder_is_released_after_the_encode(monkeypatch, offloa
 def test_ascend_encoder_still_uses_rank_zero_broadcast(monkeypatch, mocker, rank, encoder_tp):
     pipe = h3i.MiniMaxH3ImagePipeline.__new__(h3i.MiniMaxH3ImagePipeline)
     torch.nn.Module.__init__(pipe)
-    pipe._use_ascend_image_fast_paths = True
+    pipe.od_config = OmniDiffusionConfig()
     pipe._dit_rank = rank
     pipe.text_encoder_tp_size = encoder_tp
-    pipe.device = torch.device("cpu")
+    pipe.device = mocker.Mock(spec=torch.device, type="npu")
     pipe.text_encoder = _RecordingEncoder()
     encode = mocker.spy(pipe.text_encoder, "encode_ids")
     monkeypatch.setattr(h3i.MiniMaxH3ImagePipeline, "_uses_manual_component_offload", lambda self, c: False)
@@ -843,7 +869,7 @@ def test_editing_refined_text_reuse_at_request_boundary(monkeypatch, ascend):
         torch.full((h * w // 4, h3i._LATENT_CHANNELS * 4), 0.25, dtype=torch.float32) for h, w in grids
     ]
 
-    pipe._use_ascend_image_fast_paths = ascend
+    monkeypatch.setattr(h3i.current_omni_platform, "is_npu", lambda: ascend)
     prepared_inputs = (torch.zeros(4), torch.ones(4), 4, dict[str, torch.Tensor]())
     pipe._prepare_text_inputs = lambda prompt, references: prepared_inputs
 

@@ -34,19 +34,15 @@ To keep AdaLN weights resident, pass
 does not disable the projection cache. Explicitly enabling it with quantization,
 DiT offload or HSDP remains an error.
 
-On Ascend 910B, automatic refined-text reuse requires Triton-Ascend,
-resident unquantized BF16 DiT weights, strict Ulysses with sequence parallel size 4,
-and DiT TP, DP and PP sizes of 1. Leave sleep mode and component or layer
-offload disabled. The default AdaLN staging is supported.
+On Ascend, `minimax_h3_reuse_refined_text` defaults to `true` for an
+unquantized BF16 DiT. Set it to `false` in `--additional-config` to disable
+reuse. A step or sigma attention schedule or a nonempty
+`--diffusion-kv-cache-skip-steps` selection disables reuse automatically.
 
-- Under these conditions, `minimax_h3_reuse_refined_text` defaults to `true`.
-  Set it to `false` in `--additional-config` to disable reuse. A step or sigma
-  attention schedule or a nonempty `--diffusion-kv-cache-skip-steps` selection
-  disables reuse automatically.
-- To use `--ulysses-a2a-backend copy_engine` with VAE graph replay, install
-  the native SHMEM runtime and place all four ranks in one HCCS domain.
-  Leave `--enforce-eager` unset. See the
-  [transport requirements](../../design/feature/sequence_parallel.md#npu-symmetric-memory-ulysses).
+To use `--ulysses-a2a-backend copy_engine` with VAE graph replay, install
+the native SHMEM runtime and place all four ranks in one HCCS domain.
+Leave `--enforce-eager` unset. See the
+[transport requirements](../../design/feature/sequence_parallel.md#npu-symmetric-memory-ulysses).
 
 ## VAE options
 
@@ -125,9 +121,7 @@ values on return or exception, including when determinism is opted out. Adapter
 setup does not change these process-wide settings, so failed initialization and
 inline engine teardown leave no adapter-owned global setting behind.
 
-Setting `npu_disable_internal_format=true` explicitly at startup also
-disables automatic refined-text reuse on Ascend 910B. To compare VAE graph
-replay in isolation, set `npu_disable_internal_format=true` and
+To compare VAE graph replay in isolation, set `npu_disable_internal_format=true` and
 `npu_disable_jit_compile=true` in both runs and vary only `npu_vae_tile_graph`.
 Measure complete HTTP response receipt, with the same warmup and repetition
 policy, separately from profiling.
