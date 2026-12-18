@@ -695,6 +695,7 @@ class Attention(nn.Module):
                 prefix=prefix,
                 role=role,
                 computation=self.computation,
+                skip_sequence_parallel=skip_sequence_parallel,
             )
             if isinstance(spec, BlockSparseAttentionSpec):
                 from vllm_omni.diffusion.attention.block_sparse import (
@@ -976,7 +977,7 @@ class Attention(nn.Module):
         global_dtype = getattr(config, "diffusion_kv_cache_dtype", None)
         if global_dtype == "auto":
             global_dtype = None
-        spec_precision = self._spec_quant_precision(self.attn_spec)
+        spec_precision, quantized_fallback = self._spec_quantization(self.attn_spec)
         dtype = spec_precision or global_dtype
         parallel_config = getattr(config, "parallel_config", None)
         ring_degree = getattr(parallel_config, "ring_degree", 1)
@@ -988,7 +989,7 @@ class Attention(nn.Module):
                     "factors. Use Ulysses SP instead."
                 )
             platform_key = current_omni_platform.device_name
-            if not self.attention.supports_kv_cache_dtype(dtype, platform_key):
+            if not quantized_fallback and not self.attention.supports_kv_cache_dtype(dtype, platform_key):
                 raise ValueError(
                     f"Attention backend {self.attn_backend.get_name()} does not support "
                     f"kv_cache_dtype={dtype!r} on {platform_key}. Select a compatible "
@@ -1000,7 +1001,7 @@ class Attention(nn.Module):
         if self._kv_cache_skip_layers and self.layer_idx is None and not self._disable_kv_quant:
             raise ValueError("Attention quantization skip_layers requires a parseable transformer block index.")
         self._has_spec_quantization = spec_precision is not None or any(
-            self._spec_quant_precision(candidate.spec) is not None for candidate in self._schedule_candidates.values()
+            self._spec_quantization(candidate.spec)[0] is not None for candidate in self._schedule_candidates.values()
         )
         if self._scheduler_paged_kv and self.paged_kv_cache_role is not None and self._has_spec_quantization:
             raise ValueError(
@@ -1011,9 +1012,12 @@ class Attention(nn.Module):
             )
 
     @staticmethod
-    def _spec_quant_precision(spec: "AttentionSpec | BlockSparseAttentionSpec | None") -> str | None:
-        """Read only the spec's explicit precision, independent of the global policy."""
-        return spec.quant.precision if isinstance(spec, AttentionSpec) and spec.quant is not None else None
+    def _spec_quantization(spec: AttentionSpec | BlockSparseAttentionSpec | None) -> tuple[str | None, bool]:
+        """Return the configured precision and whether it applies only to the dense fallback."""
+        if not isinstance(spec, AttentionSpec) or spec.dense_quant is None:
+            return None, False
+        precision = spec.dense_quant.precision
+        return precision, precision is not None and spec.block_sparse is not None
 
     def _should_apply_kv_cache_quant(self) -> bool:
         if self.attention_execution.strategy_enabled:
@@ -1032,19 +1036,21 @@ class Attention(nn.Module):
     def _effective_kv_cache_dtype(self) -> str | None:
         """The quantization policy this forward would run attention with.
 
-        None means dequantized (unset, "float" or "auto"); a policy disabled
+        None leaves precision to the backend, including RainFusion's dense fallback. A policy disabled
         by ``_disable_kv_quant`` or the skip rules reports "float". Mirrors
         what ``_with_kv_cache_dtype`` would inject, without touching metadata,
         so capability checks can gate on the same policy.
         """
         dtype = getattr(self, "_kv_cache_dtype", None)
+        quantized_fallback = False
         if self._has_spec_quantization:
-            dtype = self._spec_quant_precision(self.effective_attention()[2]) or dtype
+            spec_precision, quantized_fallback = self._spec_quantization(self.effective_attention()[2])
+            dtype = spec_precision or dtype
         if dtype in (None, "float", "auto"):
             return None
         if getattr(self, "_disable_kv_quant", False) or not self._should_apply_kv_cache_quant():
             return "float"
-        return dtype
+        return None if quantized_fallback else dtype
 
     def _with_kv_cache_dtype(self, attn_metadata: AttentionMetadata | None) -> AttentionMetadata | None:
         dtype = self._effective_kv_cache_dtype()
@@ -2201,7 +2207,7 @@ def validate_attention_schedule_candidates(model: nn.Module, od_config: "OmniDif
         for name in profiles:
             record = module._schedule_candidates[name]
             backend_name = record.backend_cls.get_name()
-            spec_precision = module._spec_quant_precision(record.spec)
+            spec_precision, quantized_fallback = module._spec_quantization(record.spec)
             kv_dtype = spec_precision or global_kv_dtype
             matches_baseline = (
                 _attention_identity(record.backend_cls, record.backend_explicit, record.spec) == baseline_identity
@@ -2259,7 +2265,12 @@ def validate_attention_schedule_candidates(model: nn.Module, od_config: "OmniDif
             kv_opted_out = module._disable_kv_quant or (
                 skip_layers is not None and module.layer_idx is not None and module.layer_idx in skip_layers
             )
-            if kv_dtype and not kv_opted_out and not record.impl.supports_kv_cache_dtype(kv_dtype, platform_key):
+            if (
+                kv_dtype
+                and not quantized_fallback
+                and not kv_opted_out
+                and not record.impl.supports_kv_cache_dtype(kv_dtype, platform_key)
+            ):
                 raise ValueError(
                     f"attention schedule profile {name!r} selects backend {backend_name} which does "
                     f"not support kv_cache_dtype={kv_dtype!r} on {platform_key} (layer {layer_name!r}). "

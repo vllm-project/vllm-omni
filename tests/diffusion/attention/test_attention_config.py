@@ -300,16 +300,17 @@ class TestAttentionSpec:
             AttentionSpec(backend="RAINFUSION_ATTN", block_sparse=block_sparse)
 
     def test_block_sparse_end_step_precision_forwarded(self):
-        spec = AttentionSpec(
-            backend="RAINFUSION_ATTN",
-            block_sparse={"sparsity": 0.9, "start_step": 5, "end_step": 3, "precision": "fp8"},
-        )
-        assert spec.backend_kwargs() == {
+        options = {
             "sparsity": 0.9,
             "start_step": 5,
             "end_step": 3,
             "precision": "fp8",
+            "fallback_quant": {"precision": "mxfp4", "mxfp4_scale_alg": 0},
         }
+        spec = AttentionSpec(backend="RAINFUSION_ATTN", block_sparse=options)
+        assert spec.backend_kwargs() == options
+        with pytest.raises(ValueError, match="diffusion_kv_cache_dtype conflicts"):
+            validate_kv_cache_dtype_vs_attention_specs("fp8", AttentionConfig(default=spec))
 
     @pytest.mark.parametrize("enabled", [False, True])
     def test_block_sparse_parallel_config_forwarded(self, enabled):
@@ -496,7 +497,7 @@ class TestAttentionConfig:
         default_quant = {"precision": "fp8", "fp8_fa_mode": "C8V16_TILING512"}
         role_quant = {"precision": "mxfp4", "mxfp4_scale_alg": 0, "mxfp4_dst_type_max": 6.0}
         role_spec = {"backend": "FLASH_ATTN", "quant": role_quant}
-        roles = {"minimax_h3": {"self": role_spec}} if nested else {"minimax_h3.self": role_spec}
+        roles: dict[str, Any] = {"minimax_h3": {"self": role_spec}} if nested else {"minimax_h3.self": role_spec}
         raw = {"default": {"backend": "FLASH_ATTN", "quant": default_quant}, "per_role": roles}
         config = parse_attention_config(json.loads(json.dumps(raw)) if json_roundtrip else raw)
         assert config.default.backend_kwargs() == {"quant": default_quant}
@@ -507,7 +508,7 @@ class TestAttentionConfig:
     @pytest.mark.parametrize("scheduled", [False, True])
     def test_mindie_precision_conflicts_with_global_dtype(self, dtype, per_role, scheduled):
         spec = {"backend": "FLASH_ATTN", "quant": {"precision": "fp8"}}
-        payload = {"per_role": {"self": spec}} if per_role else {"default": spec}
+        payload: dict[str, Any] = {"per_role": {"self": spec}} if per_role else {"default": spec}
         config = parse_attention_config(payload)
         schedule = AttentionScheduleConfig(profiles={"quantized": config}) if scheduled else None
         with pytest.raises(ValueError, match="diffusion_kv_cache_dtype conflicts"):
@@ -1486,6 +1487,31 @@ class TestDiffusionKvCacheQuantization:
         monkeypatch.setattr(layer_mod, "get_sp_group", lambda: SimpleNamespace(ring_group="ring-group"))
         monkeypatch.setattr(layer_mod, "RingParallelAttention", _FakeRingParallelAttention)
         monkeypatch.setattr(layer_mod, "is_forward_context_available", lambda: False)
+
+    @pytest.mark.parametrize("sparsity", [0, 0.8])
+    def test_rainfusion_fallback_checks_ring_per_layer(self, monkeypatch, sparsity):
+        from vllm_omni.diffusion.attention.backends.rainfusion_attn import RainFusionAttentionBackend
+
+        self._install_attention_init_stubs(monkeypatch)
+        spec = AttentionSpec(
+            backend="RAINFUSION_ATTN", block_sparse={"sparsity": sparsity, "fallback_quant": {"precision": "fp8"}}
+        )
+        monkeypatch.setattr(layer_mod, "get_attn_backend_for_role", lambda **kwargs: (RainFusionAttentionBackend, spec))
+        config = SimpleNamespace(
+            diffusion_attention_config=AttentionConfig(default=spec),
+            parallel_config=SimpleNamespace(ring_degree=2),
+        )
+        with set_current_diffusion_config(config):
+            local = Attention(
+                4, 128, False, 1.0, role="minimax_h3.token_refiner", qkv_layout="BSND", skip_sequence_parallel=True
+            )
+            assert local._get_active_parallel_strategy().name == "none"
+            assert local.attention.dense_fallback.quant_options["precision"] == "fp8"
+            assert local._with_kv_cache_dtype(None) is None
+            local._disable_kv_quant = True
+            assert local._with_kv_cache_dtype(None).extra["kv_cache_dtype"] == "float"
+            with pytest.raises(ValueError, match="ring"):
+                Attention(4, 128, False, 1.0, role="minimax_h3.dit", qkv_layout="BSND")
 
     def test_diffusion_kv_cache_dtype_none_does_not_trigger_ring_quantization_error(self, monkeypatch):
         self._install_attention_init_stubs(monkeypatch)

@@ -195,6 +195,9 @@ def test_platform_without_graphs_stays_eager(platform):
 _GATED_SKIP_SOFTMAX = AttentionSpec(
     backend="TRTLLM_ATTN", skip_softmax=SkipSoftmaxSpec(threshold=0.1, disabled_until_timestep=0.5)
 )
+_GATED_RAINFUSION = AttentionSpec(
+    backend="RAINFUSION_ATTN", block_sparse={"start_step": 1, "fallback_quant": {"precision": "fp8"}}
+)
 
 
 @pytest.mark.parametrize(
@@ -213,6 +216,7 @@ _GATED_SKIP_SOFTMAX = AttentionSpec(
         ({"parallel_config": SimpleNamespace(pipeline_parallel_size=1, data_parallel_size=2)}, None),
         ({"diffusion_kv_cache_dtype": "fp8", "diffusion_kv_cache_skip_step_indices": (1,)}, None),
         ({"diffusion_attention_config": AttentionConfig(default=_GATED_SKIP_SOFTMAX)}, None),
+        ({"diffusion_attention_config": AttentionConfig(default=_GATED_RAINFUSION)}, None),
         ({"diffusion_attention_config": AttentionConfig(per_role={"self": _GATED_SKIP_SOFTMAX})}, None),
         (
             {

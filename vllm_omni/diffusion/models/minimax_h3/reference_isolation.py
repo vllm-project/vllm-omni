@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from vllm_omni.diffusion.attention.backends.abstract import PackedPaddingMetadata
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION_METRICS
 
 if TYPE_CHECKING:
@@ -131,7 +132,13 @@ class MiniMaxH3ReferenceIsolation:
         for name in ("laser_input_scale", "kv_cache_dtype"):
             if name in metadata.extra:
                 extra[name] = metadata.extra[name]
-        return replace(metadata, attn_mask=None, packed_padding=None, video_layout=None, extra=extra)
+        return replace(
+            metadata,
+            attn_mask=None,
+            packed_padding=PackedPaddingMetadata(q_rows, kv_rows, lengths[0][:2], lengths[1][:2]),
+            video_layout=None,
+            extra=extra,
+        )
 
     def set_video_geometry(self, dynamic_layout: VideoTokenLayout | None, kv_layout: VideoTokenLayout | None) -> None:
         """Reuse H3's Q compaction/KV-prefix geometry builders once per request."""

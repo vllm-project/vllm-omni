@@ -2773,8 +2773,10 @@ class BlockSparseSpec:
     sparse_type: str = "rf_v2"
     bsa_backend: str | None = None
     parallel: dict | None = None
+    fallback_quant: AttnQuantSpec | None = None
 
     def __post_init__(self) -> None:
+        self.fallback_quant = AttentionSpec._coerce(self.fallback_quant, AttnQuantSpec, "block_sparse.fallback_quant")
         if self.sparse_type not in ("rf_v2", "rf_v3"):
             raise ValueError("block_sparse.sparse_type must be rf_v2 or rf_v3")
         if self.parallel is not None:
@@ -2828,14 +2830,14 @@ class AttentionSpec:
                 f"skip_softmax is only supported by the TRTLLM_ATTN backend, but backend={self.backend!r}. "
                 "Remove skip_softmax or set backend to TRTLLM_ATTN."
             )
-        if self.quant is not None:
-            q = self.quant
-            if self.backend.upper() not in ("TRTLLM_ATTN", "FLASHINFER_ATTN", "FLASH_ATTN"):
-                raise ValueError(
-                    f"quant is only supported by the TRTLLM_ATTN, FLASHINFER_ATTN and FLASH_ATTN backends, but "
-                    f"backend={self.backend!r}. Remove quant or set a supported backend."
-                )
-            if self.backend.upper() == "FLASH_ATTN":
+        if self.quant is not None and self.backend.upper() not in ("TRTLLM_ATTN", "FLASHINFER_ATTN", "FLASH_ATTN"):
+            raise ValueError(
+                f"quant is only supported by the TRTLLM_ATTN, FLASHINFER_ATTN and FLASH_ATTN backends, but "
+                f"backend={self.backend!r}. Remove quant or set a supported backend."
+            )
+        q = self.dense_quant
+        if q is not None:
+            if self.backend.upper() == "FLASH_ATTN" or self.block_sparse is not None:
                 if q.dtype_qk is not None or q.dtype_vo is not None or q.flashinfer_backend is not None:
                     raise ValueError(
                         "FLASH_ATTN quant supports only MindIE precision and execution options; "
@@ -2891,6 +2893,11 @@ class AttentionSpec:
             return cls(**dict(value))
         raise TypeError(f"Expected dict or {cls.__name__} for {field_name}, got {type(value)!r}")
 
+    @property
+    def dense_quant(self) -> AttnQuantSpec | None:
+        """Quantization for the dense backend, including RainFusion's FLASH_ATTN fallback."""
+        return self.block_sparse.fallback_quant if self.block_sparse is not None else self.quant
+
     def backend_kwargs(self) -> dict[str, Any] | None:
         """Serialize typed backend config into the kwargs dict the backend impl consumes."""
         kw: dict[str, Any] = {}
@@ -2908,8 +2915,8 @@ class AttentionSpec:
                 kw["target_sparsity"] = ss.target_sparsity
             if ss.disabled_until_timestep:
                 kw["disabled_until_timestep"] = ss.disabled_until_timestep
-        if self.quant is not None:
-            q = self.quant
+        q = self.dense_quant
+        if q is not None:
             quant_kw: dict[str, Any] = {}
             if q.dtype_qk is not None or q.dtype_vo is not None:
                 quant_kw["dtype_qk"] = q.dtype_qk
@@ -2924,7 +2931,7 @@ class AttentionSpec:
                 if value is not None:
                     quant_kw[name] = value
             if quant_kw:
-                kw["quant"] = quant_kw
+                kw["fallback_quant" if self.block_sparse is not None else "quant"] = quant_kw
         if self.fastvideo_vsa_topk is not None:
             kw["topk"] = self.fastvideo_vsa_topk
         if self.sparge is not None:
@@ -3369,18 +3376,19 @@ def validate_kv_cache_dtype_vs_attention_specs(
         for spec in (source_config.default, *source_config.per_role.values())
     ]
     for source, spec in specs:
-        if not isinstance(spec, AttentionSpec) or spec.quant is None:
+        if not isinstance(spec, AttentionSpec) or spec.dense_quant is None:
             continue
-        quant = spec.quant
+        quant = spec.dense_quant
+        field_name = "block_sparse.fallback_quant" if spec.block_sparse is not None else "quant"
         if global_dtype is not None and any(
             value is not None for value in (quant.dtype_qk, quant.dtype_vo, quant.precision)
         ):
             raise ValueError(
-                f"diffusion_kv_cache_dtype conflicts with a {source} quant spec: "
+                f"diffusion_kv_cache_dtype conflicts with a {source} {field_name} spec: "
                 "the unified knob already requests quantized attention. Remove the explicit "
                 "quant spec, or set diffusion_kv_cache_dtype to 'auto' and keep the spec."
             )
-        if spec.backend.upper() != "FLASH_ATTN":
+        if spec.backend.upper() != "FLASH_ATTN" and spec.block_sparse is None:
             continue
         precision = quant.precision or global_dtype
         for option, required_precision in (
@@ -3390,9 +3398,9 @@ def validate_kv_cache_dtype_vs_attention_specs(
         ):
             if getattr(quant, option) is not None and precision != required_precision:
                 raise ValueError(
-                    f"{source}: quant.{option} requires precision {required_precision!r}, "
+                    f"{source}: {field_name}.{option} requires precision {required_precision!r}, "
                     f"but resolved precision is {precision!r}. "
-                    "Set a matching quant.precision or diffusion_kv_cache_dtype, or remove the option."
+                    f"Set a matching {field_name}.precision or diffusion_kv_cache_dtype, or remove the option."
                 )
 
 

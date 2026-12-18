@@ -1329,6 +1329,10 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             value,
         )
 
+    def _npu_quant_method(self, metadata: AttentionMetadata | None) -> str | None:
+        method = metadata.extra.get("kv_cache_dtype") if metadata else None
+        return self.quant_options.get("precision") if method in (None, "auto") else method
+
     def forward_npu(
         self,
         query: torch.Tensor,
@@ -1338,9 +1342,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
     ) -> torch.Tensor:
         """NPU attention implementation using mindiesd."""
 
-        extra = attn_metadata.extra if attn_metadata else {}
-        method = extra.get("kv_cache_dtype")
-        if method not in (None, "float", "auto"):
+        if self._npu_quant_method(attn_metadata) not in (None, "float"):
             return self.forward_fa_quant_npu(query, key, value, attn_metadata)
         return self.forward_fa_npu(query, key, value, attn_metadata)
 
@@ -1407,14 +1409,15 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
-        extra = attn_metadata.extra if attn_metadata else {}
-        method = extra.get("kv_cache_dtype", "fp8")
+        method = self._npu_quant_method(attn_metadata) or "fp8"
         layout = self.qkv_layout or "BSND"
         self._validate_quant_request(method, query, key, value, attn_metadata)
         query_padding = None
         packed = attn_metadata.packed_padding if attn_metadata else None
         if packed is not None:
             q_length, kv_length = packed.q_length, packed.kv_length
+            if q_length == 0 and 0 < kv_length <= key.shape[1] and _packed_query_ranges(attn_metadata):
+                return query
             if not (0 < q_length <= query.shape[1] and 0 < kv_length <= key.shape[1]):
                 raise ValueError("NPU quantized attention packed padding lengths must be within the Q/KV sequences.")
             if q_length < query.shape[1]:

@@ -110,9 +110,9 @@ def _step_dependent_attention(od_config: Any) -> str | None:
     """
     from vllm_omni.diffusion.data import AttentionSpec
 
-    kv_cache_dtype = od_config.diffusion_kv_cache_dtype
+    global_quant = od_config.diffusion_kv_cache_dtype not in (None, "auto", "float")
     skip_steps = od_config.diffusion_kv_cache_skip_step_indices
-    if kv_cache_dtype not in (None, "auto", "float") and skip_steps:
+    if global_quant and skip_steps:
         return "diffusion_kv_cache_skip_steps makes KV quantization depend on the step index"
     # Checked even with an empty default: requests can bring their own ranges.
     if od_config.diffusion_attention_schedule is not None:
@@ -123,9 +123,13 @@ def _step_dependent_attention(od_config: Any) -> str | None:
         for spec in specs:
             if not isinstance(spec, AttentionSpec):
                 continue
-            quant = spec.quant
-            if quant is not None and quant.precision is not None and skip_steps:
+            quant = spec.dense_quant
+            local_quant = quant is not None and quant.precision is not None
+            if local_quant and skip_steps:
                 return "diffusion_kv_cache_skip_steps makes quant.precision depend on the step index"
+            bs = spec.block_sparse
+            if bs is not None and bs.sparsity and (bs.start_step or bs.end_step) and (local_quant or global_quant):
+                return "RainFusion start_step/end_step selects quantized dense fallback by step index"
             skip_softmax = spec.skip_softmax
             if skip_softmax is not None and skip_softmax.disabled_until_timestep > 0:
                 return "TRTLLM_ATTN skip_softmax.disabled_until_timestep makes attention depend on the timestep"

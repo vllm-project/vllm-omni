@@ -12,6 +12,7 @@ import torch
 from vllm_omni.diffusion.attention import layer as layer_mod
 from vllm_omni.diffusion.attention.backends import flash_attn, rainfusion_attn
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, PackedPaddingMetadata, VideoTokenLayout
+from vllm_omni.diffusion.attention.parallel.allgather_kv import AllGatherKVParallelAttention
 from vllm_omni.diffusion.data import AttentionSpec, BlockSparseAttentionSpec
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -576,16 +577,54 @@ def test_quantization_checks_layer_ring_eligibility(
         assert layer._effective_kv_cache_dtype() == "mxfp8"
 
 
-def test_sparse_tail_steps_and_dense_quant_dispatch(runtime, monkeypatch):
+@pytest.mark.parametrize("local", [False, True])
+def test_sparse_tail_steps_and_dense_quant_dispatch(runtime, monkeypatch, mocker, local):
     ctx = SimpleNamespace(denoise_step_idx=49, total_denoise_steps=50)
     monkeypatch.setattr(rainfusion_attn, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(rainfusion_attn, "get_forward_context", lambda: ctx)
-    impl = sparse(start_step=2, end_step=2)
-    metadata = video_metadata(kv_cache_dtype="fp8")
+    monkeypatch.setattr(rainfusion_attn, "_mindiesd_supports_precision", lambda: True)
+    fallback = {"precision": "fp8", "fp8_fa_mode": "HIGH_PRECISION"} if local else None
+    impl = sparse(start_step=2, end_step=2, precision="mix", fallback_quant=fallback)
+    metadata = video_metadata() if local else video_metadata(kv_cache_dtype="fp8")
     assert impl._resolve_plan(metadata) is None
     q = torch.randn(1, 4096, 2, 64, dtype=torch.bfloat16)
     impl.forward_npu(q, q, q, metadata)
-    assert runtime.quant_attention.call_args.kwargs["precision"] == "fp8"
+    options = runtime.quant_attention.call_args.kwargs
+    assert options["precision"] == "fp8"
+    assert options.get("fp8_fa_mode") == ("HIGH_PRECISION" if local else None)
+
+    ctx.denoise_step_idx = 2
+    runtime.sparse_attention = mocker.Mock(return_value=q)
+    impl.forward_npu(q, q, q, metadata)
+    assert runtime.sparse_attention.call_args.kwargs["precision"] == ("mix" if local else "fp8")
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_rainfusion_allgather_padding_only_rank_skips_quant_attention(runtime, rank):
+    impl = sparse(sparsity=0, fallback_quant={"precision": "fp8"})
+    q = torch.randn(1, 4, 2, 64, dtype=torch.bfloat16)
+    kv = torch.randn(1, 8, 2, 64, dtype=torch.bfloat16)
+    metadata = packed_metadata(4, 4, 8, 8, method=None)
+    group = SimpleNamespace(
+        allgather_group=object(), allgather_world_size=2, allgather_rank=rank, all_gather=Mock(return_value=kv)
+    )
+    local = kv[:, 4 * rank : 4 * (rank + 1)]
+    q, k, v, shard, _ = AllGatherKVParallelAttention(group).pre_attention(q, local, local, metadata)
+    output = impl.forward_npu(q, k, v, shard)
+    if rank == 1:
+        assert output is q
+        runtime.quant_attention.assert_not_called()
+    else:
+        runtime.quant_attention.assert_called_once()
+        assert [tensor.shape[1] for tensor in runtime.quant_attention.call_args.args] == [4, 4, 4]
+
+
+def test_rainfusion_quantized_fallback_disables_a2_hybrid(runtime, monkeypatch):
+    monkeypatch.setitem(sys.modules, "mindiesd.utils.get_platform", SimpleNamespace(is_a5_device=lambda: False))
+    q = SimpleNamespace(device=SimpleNamespace(type="npu"), ndim=4, shape=(1, 4, 2, 64))
+    metadata = AttentionMetadata(extra={"minimax_h3_compact_reference_rows": 2, "npu_attn_varlen": True})
+    assert sparse()._can_use_hybrid(q, metadata)
+    assert not sparse(fallback_quant={"precision": "fp8"})._can_use_hybrid(q, metadata)
 
 
 @pytest.mark.parametrize("method", ["fp8", "mxfp4"])

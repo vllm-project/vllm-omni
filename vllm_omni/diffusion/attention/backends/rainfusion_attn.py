@@ -24,6 +24,7 @@ from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 from vllm_omni.diffusion.data import MindIEParallelConfig, resolve_mindie_sparse_backend
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION_METRICS
+from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
 
@@ -159,6 +160,10 @@ class RainFusionAttentionBackend(AttentionBackend):
     supports_prefix_kv_slicing: bool = True
 
     @classmethod
+    def supports_packed_mask_free(cls) -> bool:
+        return current_omni_platform.is_npu()
+
+    @classmethod
     def validate_available(cls) -> None:
         from importlib.util import find_spec
 
@@ -210,6 +215,7 @@ class RainFusionAttentionImpl(AttentionImpl):
         prefix: str = "",
         qkv_layout: str | None = None,
         backend_kwargs: dict[str, Any] | None = None,
+        skip_sequence_parallel: bool = False,
         **extra_impl_args,
     ) -> None:
         self.num_heads = num_heads
@@ -220,7 +226,8 @@ class RainFusionAttentionImpl(AttentionImpl):
         self.layer_idx = _try_extract_layer_index(prefix)
 
         if self.rainfusion.enabled:
-            self._validate_parallel_config()
+            if not skip_sequence_parallel:
+                self._validate_parallel_config()
             if causal:
                 raise ValueError(
                     "RAINFUSION_ATTN does not support causal attention: rf_v2 selects key "
@@ -242,6 +249,7 @@ class RainFusionAttentionImpl(AttentionImpl):
             num_kv_heads=num_kv_heads,
             prefix=prefix,
             qkv_layout=qkv_layout,
+            backend_kwargs={"quant": (backend_kwargs or {}).get("fallback_quant")},
         )
 
     def _validate_parallel_config(self) -> None:
@@ -289,7 +297,7 @@ class RainFusionAttentionImpl(AttentionImpl):
         reference_rows = (
             int(attn_metadata.extra.get("minimax_h3_compact_reference_rows", 0)) if attn_metadata is not None else 0
         )
-        if reference_rows:
+        if reference_rows and attn_metadata is not None:
             if self.qkv_layout != _INPUT_LAYOUT:
                 raise ValueError("RainFusion reference-KV reuse requires BSND layout")
             if key.shape != value.shape or key.shape[1] != query.shape[1] + reference_rows:
@@ -361,6 +369,7 @@ class RainFusionAttentionImpl(AttentionImpl):
             or query.shape[0] != 1
             or self.qkv_layout != _INPUT_LAYOUT
             or self.rainfusion.precision != "bf16"
+            or self.dense_fallback.quant_options.get("precision") is not None
             or metadata.attn_mask is not None
             or metadata.extra.get("kv_cache_dtype", "bf16") not in ("float", "bf16")
             or not metadata.extra.get("npu_attn_varlen", False)

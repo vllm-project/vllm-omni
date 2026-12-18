@@ -23,12 +23,24 @@ globally.
 | `bsa_backend` | `"cann"`, `"eagle"`, optional | Sparse provider; the distributed executor resolves and validates it from algorithm and precision |
 | `parallel` | typed object, optional | MiniMax-H3 full MindIE-SD distributed executor controls |
 | `skip_layers` | selector such as `"0-3,38"` | DiT blocks kept dense |
+| `fallback_quant` | object | MindIE-SD quantization for dense fallback calls |
 
 ```bash
 vllm-omni serve MiniMaxAI/MiniMax-H3 \
-  --diffusion-attention-config '{"default":{"backend":"RAINFUSION_ATTN",\
-    "block_sparse":{"sparsity":0.8,"start_step":0}}}'
+  --diffusion-attention-config '{
+    "default": {"backend": "RAINFUSION_ATTN", "block_sparse": {
+      "sparsity": 0.8, "start_step": 10, "end_step": 5, "precision": "mix",
+      "fallback_quant": {"precision": "fp8", "fp8_fa_mode": "C8V16_TILING512"}
+    }}
+  }'
 ```
+
+Dense calls default to the input dtype (typically BF16). On Ascend 950PR/950DT,
+`fallback_quant` accepts the [MindIE-SD FlashAttention options](../../quantization/quantized_kvcache.md)
+for `fp8`, `mxfp8` or `mxfp4`. The example uses FP8 for the first 10 and last
+5 steps, and `mix` for eligible sparse calls. If `diffusion_kv_cache_dtype`
+selects quantization, omit `fallback_quant.precision`. Quantization skips
+still force floating point. Step-dependent quantization disables graph replay.
 
 ```python
 from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec, BlockSparseSpec
@@ -52,10 +64,10 @@ sensitive blocks.
 
 ## Requirements and compatibility
 
-RainFusion requires Ascend NPU and `mindiesd`. Selecting it on another
-platform raises. It is incompatible with ring sequence parallelism because
-the kernel needs the complete key sequence for ranking; use Ulysses sequence
-parallelism with `ring_degree=1`.
+RainFusion requires Ascend NPU and `mindiesd`. Layers that run Ring attention
+bypass the configured backend. Use Ulysses with `ring_degree=1` for those
+layers. Local layers such as MiniMax-H3's `minimax_h3.token_refiner` can use
+quantized dense fallback even when the main DiT uses Ring.
 
 The `precision` knob requires a MindIE-SD release whose `sparse_attention`
 accepts `precision=`; older releases accept it through `**kwargs` but
