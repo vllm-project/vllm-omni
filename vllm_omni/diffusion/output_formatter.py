@@ -108,6 +108,24 @@ def _infer_primary_payload_key(payload: DiffusionPayload) -> str | None:
     return next(iter(payload), None)
 
 
+def _infer_output_type(model_class_name: str, payload: DiffusionPayload) -> str:
+    # Analyse both the defined and inferred final output type for the request
+    # Favour the defined output type from the diffusion metadata registry
+    # If `get_diffusion_output_type` returns the fallback "image" response,
+    # compare against the inferred result for a more accurate description based off runtime info
+    defined_output_type = get_diffusion_output_type(model_class_name)
+
+    inferred_final_output_type = next(
+        (key for key in (*STRUCTURED_PAYLOAD_KEYS, "video", "image", "text", "audio", "output") if key in payload),
+        None,
+    )
+
+    if defined_output_type == "image" and inferred_final_output_type not in ["image", "output"]:
+        return inferred_final_output_type
+    else:
+        return defined_output_type
+
+
 def format_empty_diffusion_outputs(
     request: OmniDiffusionRequest,
     *,
@@ -155,18 +173,6 @@ def format_diffusion_outputs(
 
     is_audio_output = od_config.model_class_name is not None and supports_audio_output(od_config.model_class_name)
 
-    final_output_type = next(
-        (
-            key
-            for key in ("video", "image", "text", "audio", "output", *STRUCTURED_PAYLOAD_KEYS)
-            if key in postprocess_output.outputs
-        ),
-        None,
-    )
-
-    if final_output_type == "output":
-        final_output_type = get_diffusion_output_type(od_config.model_class_name)
-
     audio_sample_rate = _metadata_audio_sample_rate(postprocess_output.metadata)
     if is_audio_output and audio_sample_rate is None:
         model_cls = DiffusionModelRegistry._try_load_model_cls(od_config.model_class_name)
@@ -178,6 +184,8 @@ def format_diffusion_outputs(
         merged_stream = dict(existing_stream) if isinstance(existing_stream, Mapping) else {}
         merged_stream.update(stream_metadata)
         postprocess_output.metadata["stream"] = merged_stream
+
+    final_output_type = _infer_output_type(od_config.model_class_name, postprocess_output.outputs)
 
     return _format_single_prompt_output(
         request=request,
