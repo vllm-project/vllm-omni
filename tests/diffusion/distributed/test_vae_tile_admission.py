@@ -83,7 +83,7 @@ def test_replay_full_and_run_tail_eager_then_invalidate(count, mocker):
     tasks = tiles(count)
     pack = mocker.spy(runner, "pack")
     prepare(runner, tasks)
-    assert pack.call_count == runner.backend.measure_calls + 1  # Only the full capture packs again.
+    assert pack.call_count == runner.backend.measure_calls + 1
     assert len(runner.backend.graphs) == 1
     first = runner.run(tasks)
     assert runner.last_run["graph_batches"] == 2
@@ -176,7 +176,6 @@ def test_auto_screens_then_recovers_from_probe_oom_and_refines(count, initial):
         return SignatureCost(100 * len(x), 0)
 
     runner.backend.cost = cost
-    # For 14 tiles, size 5 + tail 4 fails the budget but size 6 + tail 2 fits.
     report = prepare(runner, tiles(count), 800)
     assert list(report.batch_sizes.values()) == [6]
     assert probes[:3] == [1, initial, initial // 2]

@@ -47,6 +47,10 @@ class DistributedOperator:
     planner: VaeTileRunner | None = None
 
 
+def is_image_tile(tensor: torch.Tensor) -> bool:
+    return tensor.ndim == 4 or (tensor.ndim == 5 and tensor.shape[2] == 1)
+
+
 def dispatch_tiles(
     tasks: list[TileTask],
     exec_one: Callable[[TileTask], torch.Tensor],
