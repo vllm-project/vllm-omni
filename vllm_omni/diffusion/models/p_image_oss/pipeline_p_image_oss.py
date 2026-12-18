@@ -26,6 +26,7 @@ from diffusers.image_processor import VaeImageProcessor
 from diffusers.schedulers.scheduling_minimax_h3 import MiniMaxH3Scheduler
 from torch import nn
 from transformers import Qwen2TokenizerFast
+from vllm.logger import init_logger
 from vllm.model_executor.models.utils import AutoWeightsLoader
 
 from vllm_omni.diffusion.cancellation import check_request_cancellation
@@ -53,6 +54,8 @@ from vllm_omni.platforms import current_omni_platform
 from .text_connector import PImageOSSTextConnector
 from .text_encoder import PImageOSSQwen3VLEncoder
 from .vae import PImageOSSVAE
+
+logger = init_logger(__name__)
 
 _LATENT_CHANNELS = 24
 _PATCH = (1, 2, 2)
@@ -180,6 +183,14 @@ class PImageOSSPipeline(nn.Module, ProgressBarMixin):
             out_channels=int(connector_config["out_channels"]),
         )
         self.vae = PImageOSSVAE.from_pretrained(root / "vae").to(self.device)
+
+    def setup_compile(self) -> None:
+        """Keep the DiT eager, as MiniMax-H3-Image does for the same DiT.
+
+        Each prompt length packs a new sequence shape; see that pipeline's
+        ``setup_compile`` for why regional compilation of these blocks is off.
+        """
+        logger.info("P-Image-OSS: the DiT stays eager")
 
     @staticmethod
     def _download_root(model: str, revision: str | None) -> Path:
