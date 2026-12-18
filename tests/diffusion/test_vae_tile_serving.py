@@ -660,7 +660,7 @@ def test_off_profile_requests_bypass_packing_and_return_to_prepared_shape(image_
     pack = mocker.spy(runner, "pack")
     torch.testing.assert_close(vae.decode(sample).sample, expected)
     pack.assert_not_called()
-    assert runner.last_run["mode"] == "native"
+    assert not runner.last_run
     vae.decode(torch.randn(1, 16, 1, 8, 8))
     assert runner.last_run["units"] == 4
 

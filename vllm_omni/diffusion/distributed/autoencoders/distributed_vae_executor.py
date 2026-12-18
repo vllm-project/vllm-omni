@@ -273,6 +273,13 @@ class DistributedVaeMixin:
         runner = self.vae_tile_encode_runner if encode else self.vae_tile_runner
         image = self.tile_batch_input(tensor, operation) if runner else None
         distributed = self.is_distributed_enabled()
+        profile = getattr(self, f"_tile_{operation}_profile", None)
+        if (
+            runner is not None
+            and profile is not None
+            and (runner.prepared_report is None or image is None or tuple(image.shape) != profile)
+        ):
+            image = None
         if image is None:
             if not distributed and native is not None:
                 return native(tensor)
