@@ -1,11 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Fish Audio Drama 3 pipeline topology (frozen).
+"""Fish Audio ``fish_omni`` pipeline topologies (Drama 3 TTS & Realtime1-Mini Thinker).
 
-Stage 0: fish_omni   — text + voice references → one sampled 10-codebook frame per
-         step (Qwen3.5 MoE backbone + codebook tower, Model Runner V2).
-Stage 1: dac_decoder — frames → 44.1 kHz audio; the same Fish DAC codec as S2 Pro.
+- **Drama 3** (``FISH_OMNI_PIPELINE``):
+  Stage 0: ``fish_omni`` — text + voice references -> 10-codebook frames (MRv2).
+  Stage 1: ``dac_decoder`` — frames -> 44.1 kHz audio.
+- **Realtime1-Mini-Thinker** (``FISH_OMNI_THINKER_PIPELINE``):
+  Stage 0: ``thinker`` — 16 kHz raw audio + chat history -> ``<think>`` + text/tool-call (MRv2).
 """
+
+from __future__ import annotations
+
+from transformers import PretrainedConfig
 
 from vllm_omni.config.endpoint_policy import speech_only_endpoint_restrictions
 from vllm_omni.config.stage_config import (
@@ -13,6 +19,12 @@ from vllm_omni.config.stage_config import (
     StageExecutionType,
     StagePipelineConfig,
 )
+from vllm_omni.model_executor.models.fish_realtime.pipeline import (
+    FISH_OMNI_THINKER_PIPELINE,
+    FISH_REALTIME_THINKER_PIPELINE,
+)
+
+from .configuration_fish_omni import FishOmniConfig
 
 _PROC = "vllm_omni.model_executor.stage_input_processors.fish_omni"
 
@@ -53,3 +65,25 @@ FISH_OMNI_PIPELINE = PipelineConfig(
         ),
     ),
 )
+
+
+def resolve_fish_omni_pipeline(hf_config: PretrainedConfig | None = None) -> PipelineConfig | None:
+    """Dispatch ``model_type="fish_omni"`` between Realtime1-Mini Thinker and Drama 3 TTS."""
+    if hf_config is None:
+        return FISH_OMNI_PIPELINE
+    if not isinstance(hf_config, FishOmniConfig) and getattr(hf_config, "model_type", None) != "fish_omni":
+        return None
+    if isinstance(hf_config, FishOmniConfig) and hf_config.is_thinker_only:
+        return FISH_REALTIME_THINKER_PIPELINE
+    archs = getattr(hf_config, "architectures", None) or ()
+    if "FishOmniModel" in archs and getattr(hf_config, "audio_decoder_config", None) is None:
+        return FISH_REALTIME_THINKER_PIPELINE
+    return FISH_OMNI_PIPELINE
+
+
+__all__ = [
+    "FISH_OMNI_PIPELINE",
+    "FISH_OMNI_THINKER_PIPELINE",
+    "FISH_REALTIME_THINKER_PIPELINE",
+    "resolve_fish_omni_pipeline",
+]
