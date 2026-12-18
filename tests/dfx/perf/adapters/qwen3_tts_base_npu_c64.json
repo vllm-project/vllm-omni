@@ -64,6 +64,11 @@
         128
       ],
       "reason": "Keep the prompt count paired with concurrency 64 in the source sweep."
+    },
+    "percentile-metrics": {
+      "expected": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
+      "value": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl",
+      "reason": "Match the upstream Qwen3-TTS Base C64 audio ICL metric introduced in vLLM-Omni PR 11778."
     }
   },
   "source_deploy": {

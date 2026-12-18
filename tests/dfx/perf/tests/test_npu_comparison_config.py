@@ -116,6 +116,7 @@ def test_adapter_keeps_source_workload(name):
         assert case["server_params"]["serve_args"]["config"].endswith("sgl_qwen3_omni_session_npu.yaml")
         assert params["result_metadata"]["inference_devices"] == 3
     elif name == "qwen3-tts":
+        assert "audio_icl" in params["percentile-metrics"].split(",")
         assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == ("seed-tts", [64], [128])
         assert params["dataset_path"] == "linyueqian/seed-tts-eval-subset"
         assert params.get("seed_tts_wer_eval") is not True
@@ -249,6 +250,7 @@ def test_h100_adapter_keeps_cuda_mark(name):
         assert [deploy["stages"][stage]["gpu"] for stage in ("thinker", "talker_ar", "code2wav")] == [0, 1, 1]
         assert "processes" not in deploy
     elif name == "qwen3-tts":
+        assert "audio_icl" in params["percentile-metrics"].split(",")
         assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == ("seed-tts", [64], [128])
         assert mark["num_cards"] == 2
     elif name == "hunyuan-ar-dit":
