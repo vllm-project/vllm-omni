@@ -72,10 +72,16 @@ You can use `vllm bench serve --omni --help=all` to get descriptions of all para
         "Use \"--percentile-metrics\" to select metrics.
 
 - `--percentile-metrics`
-        "Comma-separated list of selected metrics to report percentiles."
-                    "This argument specifies the metrics to report percentiles."
-                    'Allowed metric names are "ttft", "tpot", "itl", "ttfc", "tpoc", "icl", '
-                    '"tpop", "e2el", "audio_ttfp", "audio_rtf", "audio_duration". '
+  Select the metrics to report as a comma-separated list. Options include
+  `ttft`, `tpot`, `itl`, `ttfc`, `tpoc`, `icl`, `tpop`, `e2el`, `audio_ttfp`,
+  `audio_rtf`, `audio_duration`, and `audio_icl`.
+
+  `audio_icl` measures the time between successive audio arrivals within a successful request.
+  For `openai-audio-speech`, each non-empty PCM read counts as one arrival.
+  A read can combine or split server chunks, so compare runs using the same client and transport.
+  For `openai-chat-omni`, each audio event counts separately, even when events share a read.
+  Fewer than two arrivals yield no interval. If `num_audio_icl_samples` is zero, the benchmark
+  omits ICL latency statistics.
 
 - `--goodput`
   Specify request-level service objectives as space-separated `KEY:VALUE` pairs, with values in milliseconds.
@@ -444,6 +450,26 @@ when the track starts later, so the overlay keeps the original timestamps. Use
 or heard in the clip, such as the word-repetition prompts in
 `PR_post_event_reminder` and `RTD_Omni`; a clip without an audio track keeps the
 instruction alone. The standalone `generate` command accepts the same choice as `--mix`.
+
+For MiniCPM-o 4.5, add `--extra-body '{"clock":"input"}'` to the Realtime
+command above to measure native unit deadlines. Use realtime pacing, native
+turn detection and a fresh output directory. The client sends one second of
+audio per append with its frames, pads the final partial second and sends
+silence until the reply ends. Only the clip units count.
+`unit_lag_s` measures client send completion to receipt of
+`input_audio_buffer.processed` for each LISTEN or SPEAK unit (linear p50, p90,
+p99). A SPEAK receipt covers audio available at that boundary, subject to
+[vocoder lookahead](../../serving/realtime_duplex_api.md#input-clocked-sessions).
+`unit_miss_rate` is the fraction of expected units missing or taking longer
+than one unit period. `units_completed` includes late receipts. Only
+`units_on_time` counts units that met the deadline. For example, one on-time
+unit, one late unit and one missing unit give two completions and two misses.
+`sessions_failed` counts failed sessions with a recorded unit budget.
+Even if only the final drain fails, all units of that session count as misses
+and its lags are excluded from percentiles. Check setup failures separately.
+Compare runs using the same clock mode because the client controls model
+progress in this mode.
+
 The MiniCPM-o Omni-DuplexEval nightly (`tests/dfx/perf/tests/test_minicpmo_4_5_omni_duplex_eval.json`)
 runs with `question` on the same 120 `PR_correction` IDs as Qwen3-Omni; the
 Qwen3-Omni `server_vad` nightly also uses `question`. It points `--deploy-config` at
@@ -765,6 +791,17 @@ measure the full user-speech-end to first-output latency. Per-response `client_r
 through the last audio packet, divided by emitted audio duration, when an append send was recorded. The server start
 point differs between model plugins, so compare server keys only within one model; client append keys are only
 comparable within one adapter / chunk size.
+
+Omni-DuplexEval with `server_vad` also reports `real_time_factor`. For each reply, divide
+the time between receiving its first and last nonempty PCM packets by the audio duration
+**before** the last packet. This measures delivery after playback can start. A value above
+1 means delivery took longer than the preceding audio lasts. Check TTFP separately.
+The report pools replies across successful sessions (linear p50, p90 and p99).
+`real_time_factor_coverage` counts sessions and replies, including silent, single-packet
+and failed-session exclusions. Interrupted and unfinished replies are flagged separately
+and can contribute if their session succeeded and at least two packets arrived.
+With no measurable replies the percentiles are `null`.
+
 `duplex_busy_rtf` and `duplex_stall_ratio` are not substitutes for `duplex_client_rtf`. They come from
 `session.stats` (RFC #8325): OmniInteract and Omni-DuplexEval ask once before close; Seed-TTS asks per turn.
 The keys appear only when serve has `duplex_session.collect_stats: true` and the turn is final; otherwise the

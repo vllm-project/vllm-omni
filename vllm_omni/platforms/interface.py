@@ -82,6 +82,10 @@ class OmniPlatform(Platform):
     def is_cuda(self) -> bool:
         return self._omni_enum == OmniPlatformEnum.CUDA
 
+    @classmethod
+    def is_ppu(cls) -> bool:
+        return False
+
     def is_rocm(self) -> bool:
         return self._omni_enum == OmniPlatformEnum.ROCM
 
@@ -564,6 +568,10 @@ class UnspecifiedOmniPlatform(OmniPlatform):
     _omni_enum = OmniPlatformEnum.UNSPECIFIED
     _enum = PlatformEnum.UNSPECIFIED
     device_type = "cpu"
+
+    @classmethod
+    def empty_cache(cls) -> None:
+        """CPU execution has no accelerator allocator cache to release."""
 
     @classmethod
     def get_torch_device(cls, local_rank: int | None = None) -> torch.device:

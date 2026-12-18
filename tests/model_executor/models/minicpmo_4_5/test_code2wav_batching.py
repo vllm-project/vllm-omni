@@ -16,8 +16,12 @@ import torch.nn as nn
 import vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav as token2wav_module
 from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import (
     AttSlotPool,
+    PromptBackedAttCache,
+    SegmentedAttCache,
+    StreamingAttCache,
     WholeEulerCFMGraphWrapper,
     WholeEulerExecutionArena,
+    _materialize_att_rows,
     _pack_att_cache,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import (
@@ -278,7 +282,8 @@ def _config(minimum: int = 1, initial: int = 0, *, runtime_prompt_cache_size: in
 
 
 @pytest.mark.parametrize(
-    ("replica_id", "enabled", "expected"), [("0", True, False), ("1", False, False), ("1", True, True)]
+    ("replica_id", "enabled", "expected"),
+    [("0", True, False), ("1", False, False), ("1", None, False), ("1", True, True)],
 )
 def test_code2wav_tight_memory_is_configured_per_secondary_replica(monkeypatch, replica_id, enabled, expected):
     from tests.helpers.stage_config import get_deploy_config_path
@@ -290,7 +295,10 @@ def test_code2wav_tight_memory_is_configured_per_secondary_replica(monkeypatch, 
     deploy = load_deploy_config(get_deploy_config_path("minicpmo_4_5_2device.yaml"))
     resolved = _apply_platform_overrides(deploy, platform="npu")
     extra = dict(resolved.connectors["connector_of_shared_memory"]["extra"])
-    if not enabled:
+    if enabled is None:
+        extra.pop("secondary_vocoder_tight_memory", None)
+        monkeypatch.setenv("MINICPMO_CODE2WAV_SECONDARY_TIGHT_MEMORY", "1")
+    elif not enabled:
         extra["secondary_vocoder_tight_memory"] = False
     config = _config()
     config.model_config.stage_connector_config["extra"].update(extra)
@@ -300,6 +308,21 @@ def test_code2wav_tight_memory_is_configured_per_secondary_replica(monkeypatch, 
     assert extra["token2wav_setup_host_cache_size"] == (64 if expected else 512)
     assert extra["micro_batch_size"] == (4 if expected else 8)
     assert model._cfm_graph_config["att_copy_max_bytes"] == (64 * 2**20 if expected else 0)
+    assert model._cfm_graph_config["segmented_att_copy_max_bytes"] == (64 * 2**20 if expected else 0)
+
+
+@pytest.mark.parametrize(("npu", "limit", "expected"), [(True, 0, 0), (True, 2**24, 2**24), (False, 2**24, 0)])
+def test_code2wav_attention_copy_limit(monkeypatch, npu, limit, expected):
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: npu)
+    monkeypatch.setenv("VLLM_OMNI_REPLICA_ID", "1")
+    config = _config()
+    config.model_config.stage_connector_config["extra"].update(
+        secondary_vocoder_tight_memory=True, cfm_attention_copy_max_bytes=limit
+    )
+    graph = MiniCPMO45Code2Wav(vllm_config=config)._cfm_graph_config
+    assert graph["att_copy_max_bytes"] == graph["segmented_att_copy_max_bytes"] == expected
 
 
 @pytest.mark.parametrize(
@@ -2821,6 +2844,23 @@ def test_estimator_step_preserves_precomputed_time_embedding(monkeypatch):
     assert seen[0] is supplied
 
 
+@pytest.mark.parametrize(("keep_streaming", "keep_segmented"), [(False, False), (False, True), (True, True)])
+def test_attention_history_materialization(keep_streaming, keep_segmented):
+    dense = torch.arange(8).reshape(4, 2)
+    rows = [
+        PromptBackedAttCache(dense, (), 4),
+        StreamingAttCache(dense, (2, 2)),
+        SegmentedAttCache((dense[:1], dense[1:])),
+        dense,
+    ]
+    result = _materialize_att_rows(rows, keep_streaming=keep_streaming, keep_segmented=keep_segmented)
+    for source, actual, keep in zip(rows, result, (keep_streaming, keep_streaming, keep_segmented, True), strict=True):
+        if keep:
+            assert actual is source
+        else:
+            torch.testing.assert_close(actual, dense)
+
+
 def test_eager_per_request_history_matches_stacked_history():
     adapter = BatchedToken2Wav(_FakeToken2Wav())
     mu = torch.arange(8, dtype=torch.float32).reshape(2, 1, 4)
@@ -2840,6 +2880,9 @@ def test_eager_per_request_history_matches_stacked_history():
     assert torch.equal(actual_cnn, expected_cnn)
     trimmed = torch.cat((expected_att[..., :2, :], expected_att[..., -2:, :]), dim=-2)
     assert torch.equal(adapter._stack_estimator_att(actual_rows), trimmed)
+    wrapped = [PromptBackedAttCache(rows[0], (), 4), StreamingAttCache(rows[1], (2, 2))]
+    replay = adapter._decode_cfm(mu, speakers, cond, cnn_cache=cnn, att_cache=wrapped, att_keep=(2, 2))
+    torch.testing.assert_close(replay, (actual, actual_cnn, actual_rows))
     # New row caches are independently owned; updating one cannot corrupt a peer.
     peer = actual_rows[1].clone()
     actual_rows[0].zero_()

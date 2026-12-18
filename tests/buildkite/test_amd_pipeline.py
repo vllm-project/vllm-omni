@@ -29,7 +29,7 @@ AMD_WEEKLY_PIPELINE = Path(".buildkite/amd/test-amd-weekly.yml")
 AMD_READY_PIPELINE = Path(".buildkite/amd/test-amd-ready.yml")
 AMD_BOOTSTRAP = Path(".buildkite/amd/scripts/bootstrap-amd-omni.sh")
 AMD_COLLECTION_GUARD = Path(".buildkite/amd/scripts/assert-pytest-collection.sh")
-R2_01_EXPECTED_COUNT = 1556
+R2_01_EXPECTED_COUNT = 1558
 AMD_SOURCE_DEPENDENCIES = Path(".buildkite/common/ci_source_file_dependencies.yml")
 AMD_SUITE_COMBINER = Path(__file__).resolve().parents[2] / ".buildkite/amd/scripts/combine_test_suites.py"
 AMD_RUNNER = Path(".buildkite/amd/scripts/run-amd-test.sh")
@@ -58,9 +58,7 @@ DIFFUSION_SLOW_CPU_NODES = [
     "::test_omni_wan_vae_decode_override_is_bitwise_exact[dtype1]",
     "tests/diffusion/distributed/test_wan_decoder_fast_path.py::test_sharded_fast_path_on_every_rank[True-exact]",
     "tests/diffusion/models/lingbot_world/test_pipeline_lingbot_world.py"
-    "::test_condition_continues_real_causal_vae_beyond_initial_horizon[realtime]",
-    "tests/diffusion/models/lingbot_world/test_pipeline_lingbot_world.py"
-    "::test_condition_continues_real_causal_vae_beyond_initial_horizon[stepwise]",
+    "::test_condition_continues_real_causal_vae_beyond_initial_horizon",
     "tests/diffusion/models/lingbot_world/test_pipeline_lingbot_world.py"
     "::test_condition_encoder_stops_at_its_fixed_point_and_restarts_with_the_session",
 ]
@@ -903,7 +901,7 @@ _ROCM_MIGRATED_AMD_GPU_JOBS = (
         "Omni Model Test Qwen3-Omni",
         AMD_MERGE_PIPELINE,
         "Blocking",
-        11,
+        10,
         "advanced_model and rocm and MI325 and not nvidia_only",
     ),
     (
@@ -1533,11 +1531,12 @@ def test_cosyvoice_full_default_backend_suite_runs_nightly() -> None:
             "Blocking",
             [
                 "tests/e2e/offline_inference/test_qwen3_omni_colocate_async.py",
-                "13",
+                "14",
                 "omni",
                 "rocm-omni-full-model-additions",
                 "tests/e2e/online_serving/test_minicpmo_4_5_expansion.py",
                 "tests/e2e/online_serving/test_joyai_vl_interaction.py",
+                "tests/e2e/offline_inference/test_qwen3_omni.py",
             ],
         ),
         (
@@ -1661,6 +1660,14 @@ def test_distributed_ready_jobs_mirror_cuda_scopes(label: str, pool: str, expect
             "NonBlocking",
         ),
         (
+            "Diffusion X2I · Perf · Qwen-Image-2.1 Ulysses · 4-GPU",
+            "mi300_4",
+            "4 1 25m rocm-perf-qwen-image-21-4gpu",
+            "test_qwen_image_21_vllm_omni",
+            4,
+            "NonBlocking",
+        ),
+        (
             "Diffusion X2I · Perf · MiniMax-H3-Image · 4-GPU",
             "mi300_4",
             "4 2 165m rocm-perf-minimax-h3-image-4gpu",
@@ -1716,6 +1723,26 @@ def test_diffusion_perf_nightly_jobs_mirror_cuda_perf(
         f"--test-config-file tests/dfx/perf/tests/{config}.json{baseline_flag} "
         f"-m 'full_model and diffusion and rocm and MI325 and cards_{cards}'"
     ) in command
+
+
+def test_qwen_image_21_ulysses_nightly_shares_the_cuda_workload() -> None:
+    step = _find_step("Diffusion X2I · Perf · Qwen-Image-2.1 Ulysses · 4-GPU", AMD_NIGHTLY_PIPELINE)
+    assert step["timeout_in_minutes"] == 60
+    assert step["env"]["NCCL_DEBUG"] == "INFO"
+    assert step["env"]["NCCL_DEBUG_SUBSYS"] == "INIT,COLL"
+    assert step["env"]["DIFFUSION_ATTENTION_BACKEND"] == "TORCH_SDPA"
+    log = "$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-qwen-image-21-4gpu/rccl-%h-%p.log"
+    assert f'export NCCL_DEBUG_FILE="{log}"' in step["commands"]
+
+    config = Path("tests/dfx/perf/tests/test_qwen_image_21_vllm_omni.json")
+    cases = json.loads(config.read_text(encoding="utf-8"))
+    (case,) = [case for case in cases if case["test_name"] == "test_qwen_image_21_ulysses4"]
+    hardware = {"res": {"cuda": ["H100", "B200"], "rocm": "MI325"}, "num_cards": 4}
+    assert {"hardware_marks": hardware} in case["mark"]
+    assert "full_model" in case["mark"] and "diffusion" in case["mark"]
+    assert case["server_params"]["serve_args"]["ulysses-degree"] == 4
+    assert case["server_params"]["model"] == step["env"]["VLLM_CI_PREWARM_HF_MODELS"]
+    assert [p["name"] for p in case["benchmark_params"] if p.get("enabled", True)] == ["512x512_steps20"]
 
 
 def test_lingbot_world_accuracy_runs_the_cuda_tests_with_the_rocm_profile() -> None:
@@ -4510,6 +4537,25 @@ WAN22_2GPU_NODES = (
 )
 
 
+def test_wan22_ti2v_collects_the_single_gpu_cuda_workload_on_rocm() -> None:
+    step = _find_step("Diffusion X2V · Perf · Wan2.2 TI2V-5B · 1-GPU", AMD_NIGHTLY_PIPELINE)
+    assert (step["agent_pool"], step["grade"]) == ("mi300_1", "NonBlocking")
+    _assert_build_scoped_aiter_mha_cache(step, "run-rocm-diffusion-nightly.sh", publishes=False)
+    args = split(step["commands"][-1])
+    assert args[2:4] == ["1", "1"]
+    assert args[args.index("-m") + 1] == "full_model and diffusion and rocm and MI325 and cards_1"
+    config = Path(args[args.index("--test-config-file") + 1])
+    (case,) = [
+        c for c in json.loads(config.read_text(encoding="utf-8")) if c["test_name"] == "test_wan22_ti2v_single_device"
+    ]
+    hardware = case["mark"][0]["hardware_marks"]
+    assert hardware["res"]["cuda"] == "H100"
+    assert hardware["res"]["rocm"] == "MI325" and hardware["num_cards"] == 1
+    (params,) = [p for p in case["benchmark_params"] if p.get("enabled", True)]
+    body = params["extra_body"]
+    assert (body["width"], body["height"], body["num_frames"], body["num_inference_steps"]) == (1280, 704, 121, 50)
+
+
 def test_wan22_accuracy_has_one_blocking_comparison_job() -> None:
     two = _find_step("Wan2.2 I2V Accuracy 2 GPU", AMD_NIGHTLY_PIPELINE)
     group = _find_group(":full_moon: Wan2.2 Accuracy MI300 Nightly", AMD_NIGHTLY_PIPELINE)
@@ -4924,6 +4970,24 @@ def test_qwen_image_21_accuracy_nightly_splits_the_qualified_case(case: str, gra
         assert "Expected exactly $${#nodes[@]} Qwen-Image 2.1 accuracy nodes" in commands
     for pipeline_path in (AMD_READY_PIPELINE, AMD_MERGE_PIPELINE):
         assert f"Qwen-Image 2.1 {case} Accuracy" not in pipeline_path.read_text(encoding="utf-8")
+
+
+def test_omni_duplex_eval_c1_is_separate_from_the_completion_guard() -> None:
+    perf = _find_step("MiniCPM-o Omni-DuplexEval C1 Perf", AMD_NIGHTLY_PIPELINE)
+    guard = _find_step("MiniCPM-o Omni-DuplexEval CI Guard", AMD_NIGHTLY_PIPELINE)
+    assert (perf["agent_pool"], perf["grade"]) == ("mi300_2", "NonBlocking")
+    assert perf["artifact_paths"] == ["artifacts/rocm-omni-duplex-eval-c1/**/*"]
+    assert perf["env"]["BENCHMARK_DIR"] != guard["env"]["BENCHMARK_DIR"]
+    args = split(perf["commands"][-1])
+    guard_args = split(guard["commands"][-1])
+    assert args[2:4] == ["2", "1"]
+    assert args[args.index("-k") + 1] == "c1_perf"
+    assert guard_args[guard_args.index("-k") + 1] == "not c1_perf"
+    for key in ("-m", "--test-config-file"):
+        assert args[args.index(key) + 1] == guard_args[guard_args.index(key) + 1]
+    (entry,) = json.loads(Path(args[args.index("--test-config-file") + 1]).read_text(encoding="utf-8"))
+    (c1,) = [p for p in entry["benchmark_params"] if p.get("enabled", True) and p.get("name") == "c1_perf"]
+    assert (c1["max_concurrency"], c1["num_prompts"], c1["duplex_eval_evaluate"]) == ([1], [15], False)
 
 
 def test_omni_duplex_eval_is_one_blocking_nightly_completion_job() -> None:
@@ -5623,7 +5687,7 @@ def test_qwen3_omni_shm_leak_is_a_separate_blocking_merge_job() -> None:
 
     assert blocking_step["agent_pool"] == "mi300_2"
     assert blocking_step["grade"] == "Blocking"
-    assert "assert-pytest-collection.sh 11" in blocking_commands
+    assert "assert-pytest-collection.sh 10" in blocking_commands
     assert shm_path not in blocking_commands
     assert "test_qwen3_omni_colocate_async.py" not in blocking_commands
 
@@ -6847,7 +6911,7 @@ def test_weekly_final_diffusion_parity_qualifiers_are_blocking() -> None:
         "Bagel online · 2-GPU",
         "Bagel multi-replica · 4-GPU",
     }
-    assert len(steps) == 76
+    assert len(steps) == 77
     assert len(promoted_labels) == 13
     assert {step["label"] for step in steps if step["label"] in promoted_labels} == promoted_labels
     assert all(step["grade"] == "Blocking" for step in steps)
