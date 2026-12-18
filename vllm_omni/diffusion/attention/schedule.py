@@ -13,9 +13,21 @@ from vllm_omni.errors import OmniClientError
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.data import AttentionScheduleConfig
+    from vllm_omni.diffusion.forward_context import ForwardContext
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 _RANGE_FIELDS = frozenset({"start", "end", "profile"})
+
+
+def block_sparse_step_enabled(start_step: int, end_step: int, ctx: "ForwardContext | None") -> bool:
+    """Keep the first ``start_step`` and last ``end_step`` steps dense.
+
+    Fall back to dense attention when a configured boundary cannot be evaluated.
+    """
+    if ctx is None or ctx.denoise_step_idx is None:
+        return not start_step and not end_step
+    step, total = ctx.denoise_step_idx, ctx.total_denoise_steps
+    return step >= start_step and (not end_step or (total is not None and step < total - end_step))
 
 
 class InvalidAttentionScheduleError(OmniClientError):
@@ -266,7 +278,7 @@ _SIGMA_FIELDS = frozenset({"low", "high", "profile"})
 _SIGMA_ROUNDING_TOLERANCE = 1e-6
 
 
-def _validate_window_bound(value: numbers.Real, name: str) -> float:
+def _validate_window_bound(value: float, name: str) -> float:
     """Check a user-given window bound is a real number in [0, 1] and return it as a float.
 
     Unlike checked_sigma, this takes any real (JSON ints, numpy scalars) and allows no rounding.

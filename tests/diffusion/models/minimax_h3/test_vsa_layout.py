@@ -15,6 +15,7 @@ from vllm_omni.diffusion.attention.backends.abstract import (
     VideoTokenLayout,
     VideoTokenSpan,
 )
+from vllm_omni.diffusion.forward_context import ForwardContext, override_forward_context
 from vllm_omni.diffusion.models.minimax_h3.attention.fastvideo_h3 import (
     MiniMaxH3VSAImpl,
     _build_h3_region_block_map,
@@ -72,10 +73,10 @@ def _fake_block_sparse_kernel(monkeypatch, calls):
     monkeypatch.setitem(sys.modules, "fastvideo_kernel.block_sparse_attn", module)
 
 
-def _h3_impl(**backend_kwargs):
+def _h3_impl(*, prefix="", **backend_kwargs):
     kwargs = {"topk": 1, "min_seq_len": 1, "disable_when_sp_active": False}
     kwargs.update(backend_kwargs)
-    return MiniMaxH3VSAImpl(num_heads=2, head_size=8, softmax_scale=8**-0.5, backend_kwargs=kwargs)
+    return MiniMaxH3VSAImpl(num_heads=2, head_size=8, softmax_scale=8**-0.5, prefix=prefix, backend_kwargs=kwargs)
 
 
 def test_h3_forward_tiles_untiles_and_restores_the_original_row_order(monkeypatch):
@@ -639,6 +640,90 @@ def test_ascend_vsa_routes_checkpoint_geometry(monkeypatch, size, rate, precisio
     assert calls["mode"] == "dense"
     assert calls["sparsity"] is None
     assert calls["gate_compress"] is None
+
+
+@pytest.mark.parametrize("sparsity", [0.8, None, 0.0])
+def test_ascend_block_sparse_overrides_environment(monkeypatch, mocker, sparsity):
+    from vllm_omni.diffusion.attention.backends.fastvideo_vsa import current_omni_platform
+    from vllm_omni.diffusion.data import parse_attention_config
+
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "bsa")
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_PRECISION", "bf16")
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", "0.6")
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_BSA_BACKEND", "cann")
+    x = torch.ones(1, 67, 2, 8, dtype=torch.bfloat16)
+    attention = mocker.Mock(return_value=x)
+    monkeypatch.setitem(sys.modules, "mindiesd", types.SimpleNamespace(vsa_attention=attention))
+    options = {"sparsity": sparsity, "precision": "fp16", "bsa_backend": "eagle"}
+    spec = parse_attention_config({"default": {"backend": "FASTVIDEO_VSA", "block_sparse": options}}).default
+    impl = _h3_impl(**spec.backend_kwargs())
+    metadata = _h3_metadata((3,), (4, 4, 4), gate=x)
+    metadata.extra.update(vsa_h3_sparsity=0.9, vsa_h3_ref_keep_rate=0.1)
+    assert impl.forward_npu(x, x, x, metadata) is x
+    calls = attention.call_args.kwargs
+    assert calls["mode"] == "vsa"
+    expected = 0.9 if sparsity is None else sparsity
+    assert calls["sparsity"] == expected
+    assert calls["reference_keep_rate"] == 0.1
+    assert calls["precision"] == "fp16"
+    assert calls["bsa_backend"] == "eagle"
+    assert calls["gate_compress"] is not None
+
+
+@pytest.mark.parametrize("layer, active_steps", [(2, range(1, 6)), (3, ())])
+def test_ascend_block_sparse_schedule(monkeypatch, mocker, layer, active_steps):
+    from vllm_omni.diffusion.attention.backends.fastvideo_vsa import FastVideoVSABackend, current_omni_platform
+    from vllm_omni.diffusion.data import AttentionSpec
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3Attention
+
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
+    options = {"sparsity": 0.8, "start_step": 1, "end_step": 2, "skip_layers": [3]}
+    spec = AttentionSpec(backend="FASTVIDEO_VSA", block_sparse=options)
+    impl = _h3_impl(prefix=f"blocks.{layer}.attn", **spec.backend_kwargs())
+    q, k, v = torch.randn(3, 67, 2, 8, dtype=torch.bfloat16)
+    x = q.flatten(1)
+    gate = torch.ones_like(x)
+    layout = _h3_metadata((3,), (4, 4, 4)).video_layout
+    sparse = mocker.Mock(return_value=q.unsqueeze(0))
+    monkeypatch.setitem(sys.modules, "mindiesd", types.SimpleNamespace(vsa_attention=sparse))
+    flash = mocker.patch.object(impl.dense_fallback, "forward_npu", return_value=k.unsqueeze(0))
+
+    attn = MiniMaxH3Attention.__new__(MiniMaxH3Attention)
+    torch.nn.Module.__init__(attn)
+    attn.num_heads, attn.head_dim, attn.vdn = 2, 8, None
+    attn.attention = mocker.Mock(use_ring=False, side_effect=impl.forward_npu)
+    attn.attention.effective_attention.return_value = (impl, FastVideoVSABackend, None)
+    attn._project_qkv = mocker.Mock(return_value=(q, k, v, None, None))
+    attn.to_gate_compress = mocker.Mock(return_value=(gate, None))
+    attn.out_proj = mocker.Mock(side_effect=lambda t: (t, None))
+
+    for step in (None, *range(8)):
+        ctx = None if step is None else ForwardContext(denoise_step_idx=step, total_denoise_steps=8)
+        with override_forward_context(ctx):
+            out = attn(
+                x,
+                rope_table=None,
+                cu_seqlens=torch.tensor([0, 67]),
+                max_seqlen=67,
+                video_layout=layout,
+                vsa_prefix_segments=(3,),
+            )
+        if step in active_steps:
+            attn.to_gate_compress.assert_called_once_with(x)
+            sparse.assert_called_once()
+            assert sparse.call_args.kwargs["mode"] == "vsa"
+            torch.testing.assert_close(sparse.call_args.kwargs["gate_compress"], gate.view(1, 67, 2, 8))
+            torch.testing.assert_close(out, x)
+            flash.assert_not_called()
+        else:
+            attn.to_gate_compress.assert_not_called()
+            sparse.assert_not_called()
+            flash.assert_called_once_with(*attn.attention.call_args.args)
+            assert "gate_compress" not in flash.call_args.args[-1].extra
+            torch.testing.assert_close(out, k.flatten(1))
+        for fn in (attn.to_gate_compress, flash, sparse):
+            fn.reset_mock()
 
 
 def test_ascend_without_experiment_uses_default_sdpa(monkeypatch):

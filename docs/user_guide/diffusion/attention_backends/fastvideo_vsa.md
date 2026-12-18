@@ -58,7 +58,7 @@ vllm serve <model> --omni \
   --fastvideo-vsa-topk 64
 ```
 
-FastH3 V2 and Omni pin their sparsity policy in the checkpoint. For those
+FastH3 V2 and Omni supply their default sparsity policy in the checkpoint. For those
 releases, omit `--fastvideo-vsa-topk` and follow the
 [FastH3 recipes](https://github.com/vllm-project/vllm-omni/blob/main/recipes/FastVideo/README.md).
 
@@ -101,12 +101,29 @@ stages:
 
 ### FastH3 on Ascend
 
-With `FASTVIDEO_VSA` selected, set these environment variables before starting
-the server to choose how FastH3 video attention runs.
+FastH3 V2 and Omni require `FASTVIDEO_VSA` for DiT attention. Both checkpoints
+reject `RAINFUSION_ATTN`, even when you want to run BSA.
+
+To run MindIE SD VSA with the trained gate, set `block_sparse` as shown below.
+The only supported `block_sparse.sparse_type` is `vsa` (the default).
+Leave `block_sparse.image_sparsity` at zero. Only RainFusion supports nonzero values.
+
+```bash
+--diffusion-attention-config '{"default":{"backend":"FASTVIDEO_VSA","block_sparse":{"sparsity":0.8,"precision":"mix","start_step":1,"end_step":2}}}'
+```
+
+On an eight-step run, this uses VSA on steps 1–5 (zero-based). The first step,
+the last two steps and layers in `skip_layers` use FlashAttention. Omit
+`sparsity` to use the checkpoint value. Sparse attention `precision` defaults
+to `mix` and also accepts `bf16` or `fp16`.
+
+To run BSA or dense attention, keep `FASTVIDEO_VSA`, omit `block_sparse`, and
+use the startup settings below. An explicit `block_sparse` overrides all four
+environment variables described here.
 
 | Mode | Startup environment |
 | --- | --- |
-| Default NPU attention (SDPA) | Leave both variables unset. |
+| Default NPU attention (SDPA) | Leave all four variables unset. |
 | MindIE SD dense | `VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT=dense` |
 | VSA with trained gate | `VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT=vsa VLLM_OMNI_FASTH3_ASCEND_SPARSITY=0.9` |
 | BSA | `VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT=bsa VLLM_OMNI_FASTH3_ASCEND_SPARSITY=0.8` |
@@ -173,16 +190,18 @@ selecting VSA does not turn a native checkpoint into a distilled model.
 
 ## Verify routing and fallback
 
-VSA is a CUDA-only, explicitly selected backend. The FastVideo provider requires
-the `fastvideo-kernel` package and currently supports non-causal self-attention
-with equal query and key/value sequence lengths. Unsupported shapes, masks,
-dtypes, sequence-parallel execution, or kernel failures fall back to
-`TORCH_SDPA` and emit a warning with the reason. On the Wan route, an active
-sequence-parallel context is one of those fallbacks; the H3 route supports pure
-Ulysses and rejects ring or all-gather sequence parallelism at startup.
-H3 accelerator faults propagate instead of attempting dense recovery.
-FastH3 V2 and Omni also propagate layout and kernel errors: these checkpoints
-require their trained sparse policy and do not fall back to dense attention.
+Select `FASTVIDEO_VSA` explicitly. On [Ascend](#fasth3-on-ascend), FastH3 V2
+and Omni use MindIE SD for VSA. With `block_sparse`, FlashAttention handles
+steps and layers excluded by the schedule.
+
+The FastVideo CUDA kernel requires the `fastvideo-kernel` package and supports
+non-causal self-attention with equal query and key/value sequence lengths.
+On the Wan route, unsupported shapes, masks, dtypes, active sequence parallelism
+or kernel failures trigger a warning and a fallback to `TORCH_SDPA`.
+
+The H3 route supports pure Ulysses and rejects ring or all-gather sequence
+parallelism at startup. H3 propagates accelerator faults. FastH3 V2 and Omni
+also propagate layout and kernel errors without retrying with dense attention.
 
 On the Wan route, check the startup and first-forward logs:
 
