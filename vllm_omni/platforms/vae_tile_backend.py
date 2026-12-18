@@ -11,7 +11,7 @@ from typing import Any
 
 import torch
 
-from vllm_omni.diffusion.vae_tile_runner import EagerTileBackend, Forward, packed_signature
+from vllm_omni.diffusion.vae_tile_backend import EagerTileBackend, Forward, packed_signature
 from vllm_omni.diffusion.vae_tile_runtime import CaptureAuthorization
 
 

@@ -3,7 +3,7 @@
 """Deterministic CPU backend for lifecycle and memory tests."""
 
 from vllm_omni.diffusion.vae_tile_admission import SignatureCost
-from vllm_omni.diffusion.vae_tile_runner import EagerTileBackend, packed_signature
+from vllm_omni.diffusion.vae_tile_backend import EagerTileBackend, packed_signature
 
 
 class ControlledBackend(EagerTileBackend):

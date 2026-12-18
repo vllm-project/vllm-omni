@@ -8,13 +8,12 @@ from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from threading import Lock
-from typing import Any, Protocol
+from typing import Any
 
 import torch
 
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import (
     TileTask,
-    dispatch_tiles,
     is_image_tile,
 )
 from vllm_omni.diffusion.vae_tile_admission import (
@@ -25,8 +24,9 @@ from vllm_omni.diffusion.vae_tile_admission import (
     VaeTileBudget,
     batch_extents,
     check_probe_budget,
-    plan_batches,
+    select_batch_sizes,
 )
+from vllm_omni.diffusion.vae_tile_backend import EagerTileBackend, VaeTileBackend, packed_signature
 from vllm_omni.diffusion.vae_tile_runtime import CaptureAuthorization, DeviceSubmissionGate
 
 
@@ -50,62 +50,6 @@ class VaeTileLimits:
             raise ValueError("batch_size must be a positive integer or auto")
 
 
-def packed_signature(tensor: torch.Tensor) -> Hashable:
-    strides = tuple(0 if size == 1 else stride for size, stride in zip(tensor.shape, tensor.stride(), strict=True))
-    return tuple(tensor.shape), strides, tensor.dtype, tensor.device
-
-
-Forward = Callable[[torch.Tensor], torch.Tensor]
-
-
-class VaeTileBackend(Protocol):
-    enable_graph: bool
-
-    def measure(
-        self, example: torch.Tensor, execute: Forward, authorization: CaptureAuthorization
-    ) -> SignatureCost: ...
-    def capture(self, example: torch.Tensor, execute: Forward, authorization: CaptureAuthorization) -> int: ...
-    def replay(self, tensor: torch.Tensor) -> torch.Tensor: ...
-    def synchronize(self) -> None: ...
-    def release(self, reason: str) -> None: ...
-
-
-class EagerTileBackend:
-    enable_graph = False
-
-    def __init__(self, device: torch.device | str):
-        self.device = torch.device(device)
-
-    def measure(self, example: torch.Tensor, execute: Forward, authorization: CaptureAuthorization) -> SignatureCost:
-        authorization.require_active()
-        if self.device.type == "cpu":
-            raise VaeTileAdmissionError("CPU memory profiling unavailable")
-        api = torch.get_device_module(self.device)
-        self.synchronize()
-        api.reset_peak_memory_stats(self.device)
-        baseline = api.memory_allocated(self.device)
-        with torch.inference_mode():
-            packed = example.clone()
-            output = execute(packed)
-            owned = output.clone()
-            self.synchronize()
-            peak = api.max_memory_allocated(self.device) - baseline
-            return SignatureCost(peak, owned.nbytes, packed.nbytes + owned.nbytes)
-
-    def capture(self, example: torch.Tensor, execute: Forward, authorization: CaptureAuthorization) -> int:
-        raise NotImplementedError
-
-    def replay(self, tensor: torch.Tensor) -> torch.Tensor:
-        raise NotImplementedError
-
-    def synchronize(self) -> None:
-        if self.device.type != "cpu":
-            torch.accelerator.current_stream(self.device).synchronize()
-
-    def release(self, reason: str) -> None:
-        pass
-
-
 @dataclass(frozen=True)
 class _Prepared:
     replay: Mapping[Hashable, bool]
@@ -126,6 +70,7 @@ class VaeTileRunner:
         contract: VaeTileContract,
         limits: VaeTileLimits | None = None,
         backend: VaeTileBackend | None = None,
+        native_fallback: bool = False,
     ) -> None:
         if contract.operation not in ("decode", "encode"):
             raise ValueError(f"Unqualified operation {contract.operation!r}; image encode/decode only")
@@ -134,6 +79,7 @@ class VaeTileRunner:
         if not contract.resident_weights:
             raise ValueError("The runner requires resident weights")
 
+        self.native_fallback = native_fallback
         self.runner_id = runner_id
         self.device = torch.device(device)
         self.execute_fn = execute_fn
@@ -212,10 +158,7 @@ class VaeTileRunner:
                 k = sizes[key]
                 if not batch_extents({len(group)}, k).issubset(prepared.extents[key]):
                     raise VaeTileAdmissionError("Unmeasured tile batch extent")
-        for key, group in groups.items():
-            k = sizes.get(key, 1)
-            for start in range(0, len(group), k):
-                yield k, group[start : start + k]
+        return [(sizes.get(key, 1), group) for key, group in groups.items()]
 
     def pack(self, tasks: Sequence[TileTask]) -> torch.Tensor:
         tensors: list[torch.Tensor] = []
@@ -300,7 +243,7 @@ class VaeTileRunner:
                 torch.accelerator.empty_cache()
             return None
 
-        report = plan_batches(
+        report = select_batch_sizes(
             counts, measure, self.limits.batch_size, budget, self.contract.capture_safe, ratio, margin
         )
         extents = {key: batch_extents(lengths, report.batch_sizes[key]) for key, lengths in counts.items()}
@@ -335,28 +278,55 @@ class VaeTileRunner:
         return self._execute_tensor(packed)
 
     def run(self, tasks: list[TileTask]) -> list[tuple[int, torch.Tensor]]:
-        return dispatch_tiles(tasks, None, self.exec_many, self)
-
-    @contextmanager
-    def plan_batches(self, tasks: list[TileTask]) -> Iterator[Iterator[list[TileTask]]]:
         lease = self._gate.lease() if self._gate is not None else nullcontext()
         with lease, self._exclusive():
             self._check_live()
             if len({t.tile_id for t in tasks}) != len(tasks):
                 raise ValueError("Duplicate tile IDs")
             try:
-                yield self._planned_groups(tasks)
+                return self._run_local(tasks)
             finally:
                 self.backend.synchronize()
 
-    def _planned_groups(self, tasks: list[TileTask]) -> Iterator[list[TileTask]]:
+    def _exec_native(self, task: TileTask) -> torch.Tensor:
+        assert isinstance(task.tensor, torch.Tensor)
+        with torch.inference_mode():
+            output = self._execute_tensor(task.tensor)
+        with torch.inference_mode(False):
+            return output.detach().clone()
+
+    def _run_local(self, tasks: list[TileTask]) -> list[tuple[int, torch.Tensor]]:
+        # Validate every group before executing any tile. Never retry a failed forward.
         prepared = self._prepared
-        reason = None if prepared else "unprepared"
+        try:
+            plan = self._plan(tasks)
+        except VaeTileAdmissionError:
+            if not self.native_fallback:
+                raise
+            self.last_run = dict(
+                tiles=len(tasks),
+                units=len(tasks),
+                mode="native",
+                graph_batches=0,
+                fallback_reason="profile_miss" if prepared else "unprepared",
+            )
+            return [(task.tile_id, self._exec_native(task)) for task in tasks]
+
+        outputs = {}
         full = tail = self._replays = 0
-        for k, group in self._plan(tasks):
-            yield group
-            full += int(len(group) == k)
-            tail += int(len(group) < k)
+        for k, group in plan:
+            for start in range(0, len(group), k):
+                batch = group[start : start + k]
+                packed = self.pack(batch)
+                with torch.inference_mode():
+                    raw = self.exec_many(packed)
+                with torch.inference_mode(False):
+                    parts = self.unpack(raw, batch)
+                for task, value in zip(batch, parts, strict=True):
+                    outputs[task.tile_id] = value
+                del raw, packed
+                full += int(len(batch) == k)
+                tail += int(len(batch) < k)
         total = full + tail
         self.last_run = dict(
             tiles=len(tasks),
@@ -368,9 +338,10 @@ class VaeTileRunner:
             units=total,
             prepared=prepared is not None,
             generation=self.generation,
-            fallback_reason=reason,
+            fallback_reason=None if prepared else "unprepared",
             mode=("graph" if total == self._replays else "mixed") if self._replays else "eager",
         )
+        return [(task.tile_id, outputs[task.tile_id]) for task in tasks]
 
     def invalidate(self, reason: str = "manual", generation: int | None = None) -> None:
         """After the owner drains submissions, disable replay until the next authorized preparation."""
