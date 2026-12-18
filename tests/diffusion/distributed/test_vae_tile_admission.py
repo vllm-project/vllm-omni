@@ -136,7 +136,7 @@ def test_auto_reduces_k_on_nonlinear_cost_and_dispatches_tensors(monkeypatch):
 
     monkeypatch.setattr(runner, "exec_many", execute)
     runner.run(tasks)
-    assert sizes == [3, 3]
+    assert sizes == [3, 3, 1]
 
 
 def test_tail_reuses_another_groups_full_graph_and_keeps_original_batch():
