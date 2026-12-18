@@ -462,6 +462,7 @@ def test_build_add_request_message_scopes_mm_uuids_to_selected_stage0_replica(
     engine.supported_tasks = ("generate",)
     engine.stage_pools = [StagePool(0, [_FakeStageClient(), _FakeStageClient()])]
 
+    mocker.patch("vllm.multimodal.hasher.MultiModalHasher.hash_kwargs", return_value="image-hash")
     seen_uuids: list[str] = []
 
     def process_inputs(**kwargs):
@@ -487,14 +488,13 @@ def test_build_add_request_message_scopes_mm_uuids_to_selected_stage0_replica(
             final_stage_id=0,
         )
 
+    base_uuid = "user-image" if explicit_uuid else "image-hash"
+    # Round-robin: req-1 and req-3 land on replica 0, req-2 on replica 1.
+    assert seen_uuids == [f"stage0:rep0:{base_uuid}", f"stage0:rep1:{base_uuid}", f"stage0:rep0:{base_uuid}"]
     if explicit_uuid:
-        assert seen_uuids[:2] == ["stage0:rep0:user-image", "stage0:rep1:user-image"]
-    assert seen_uuids[0].startswith("stage0:rep0:")
-    assert seen_uuids[1].startswith("stage0:rep1:")
-    assert seen_uuids[0].removeprefix("stage0:rep0:") == seen_uuids[1].removeprefix("stage0:rep1:")
-    # Round-robin: req-1 and req-3 land on replica 0, so they share one scoped key.
-    assert seen_uuids[2] == seen_uuids[0]
-    assert caller_prompt.get("multi_modal_uuids") == ({"image": ["user-image"]} if explicit_uuid else None)
+        assert caller_prompt["multi_modal_uuids"] == {"image": ["user-image"]}
+    else:
+        assert "multi_modal_uuids" not in caller_prompt
 
 
 def test_explicit_replica_scopes_mm_uuids_without_frontend_reservation(mocker: MockerFixture):
@@ -615,8 +615,12 @@ def test_mm_uuid_scoping_keys_reused_prompt_by_its_own_media(mocker: MockerFixtu
     assert all(uuid.count("stage0:") == 1 for uuid in seen_uuids)
 
 
-def test_mm_uuid_scoping_leaves_reused_list_prompt_untouched(mocker: MockerFixture):
+def test_mm_uuid_scoping_preserves_caller_uuids_for_reused_list_prompt(mocker: MockerFixture):
     engine, _ = _two_replica_engine_recording_uuids(mocker)
+    mocker.patch(
+        "vllm.multimodal.hasher.MultiModalHasher.hash_kwargs",
+        side_effect=lambda _algorithm, **kwargs: f"hash-{kwargs['image']}",
+    )
     params = SamplingParams(max_tokens=8)
     prompts = [
         {"prompt": "describe", "multi_modal_data": {"image": "image-a"}},
@@ -639,11 +643,10 @@ def test_mm_uuid_scoping_leaves_reused_list_prompt_untouched(mocker: MockerFixtu
             request_id=request_id, prompt=prompts, sampling_params_list=[params], final_stage_id=0
         )
 
-    assert seen_uuids[0][0].startswith("stage0:rep0:")
-    assert seen_uuids[1][0].startswith("stage0:rep1:")
-    assert [uuids[1] for uuids in seen_uuids[:2]] == ["stage0:rep0:user-uuid", "stage0:rep1:user-uuid"]
-    # Round-robin: req-1 and req-3 land on replica 0, so they share the same scoped keys.
-    assert seen_uuids[2] == seen_uuids[0]
+    # Round-robin: req-1 and req-3 land on replica 0, req-2 on replica 1.
+    assert seen_uuids == [
+        [f"stage0:rep{replica}:hash-image-a", f"stage0:rep{replica}:user-uuid"] for replica in (0, 1, 0)
+    ]
     assert "multi_modal_uuids" not in prompts[0]
     assert prompts[1]["multi_modal_uuids"] == {"image": ["user-uuid"]}
 
@@ -735,6 +738,7 @@ async def test_build_add_request_message_scopes_mm_uuids_to_distributed_stage0_r
     stage_pool.attach_load_balancer(_RoundRobinLB())
     engine.stage_pools = [stage_pool]
 
+    mocker.patch("vllm.multimodal.hasher.MultiModalHasher.hash_kwargs", return_value="image-hash")
     seen_uuids: list[str] = []
 
     def process_inputs(**kwargs):
@@ -755,10 +759,8 @@ async def test_build_add_request_message_scopes_mm_uuids_to_distributed_stage0_r
             final_stage_id=0,
         )
 
-    assert seen_uuids[0].startswith("stage0:rep0:")
-    assert seen_uuids[1].startswith("stage0:rep1:")
-    # Round-robin: req-1 and req-3 land on replica 0, so they share one scoped key.
-    assert seen_uuids[2] == seen_uuids[0]
+    # Round-robin: req-1 and req-3 land on replica 0, req-2 on replica 1.
+    assert seen_uuids == ["stage0:rep0:image-hash", "stage0:rep1:image-hash", "stage0:rep0:image-hash"]
     assert "multi_modal_uuids" not in prompt
     assert stage_pool.get_bound_replica_id("req-1") == 0
     assert stage_pool.get_bound_replica_id("req-2") == 1
