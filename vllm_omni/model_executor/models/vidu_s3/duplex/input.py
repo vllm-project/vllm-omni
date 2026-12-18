@@ -85,9 +85,8 @@ class ViduS3VideoAppendBuffer(PcmAppendBuffer):
     A flush pads a short tail by repeating its last frame, so every unit the
     model receives is a whole chunk.
 
-    Only the first unit cut in a session is short. The buffer is not told when
-    a cancel restarts the rollout, so a later rollout opens with a whole unit
-    and the pipeline starts from that unit's newest frame.
+    Each new rollout starts with one frame. Clearing uncommitted input
+    within a running rollout must preserve its four-frame cadence.
     """
 
     model = "Vidu S3 Editing"
@@ -110,6 +109,18 @@ class ViduS3VideoAppendBuffer(PcmAppendBuffer):
 
     def has_reserved(self) -> bool:
         return any(reservation.active for reservation in self._reservations)
+
+    def restart(self) -> None:
+        self.clear()
+        self._unit_frames = EDITING_FIRST_UNIT_FRAMES
+
+    def cancel_switch(self) -> None:
+        self._unit_frames = EDITING_UNIT_FRAMES
+
+    def switch(self) -> None:
+        # A partially buffered group is still in camera order. Its first frame
+        # opens the new rollout and the remaining frames feed its next unit.
+        self._unit_frames = EDITING_FIRST_UNIT_FRAMES
 
     def clear_force_listen(self) -> None:
         return
@@ -197,6 +208,8 @@ class ViduS3VideoAppendBuffer(PcmAppendBuffer):
         # Later reservations were taken after this one: they go back too, in order.
         rolled_back = self._reservations[index:]
         restored = [frame for item in rolled_back if item.active for frame in item._frames]
+        if reservation.payload is not None:
+            self._unit_frames = len(reservation.payload["video_frames"])
         self._frames[:0] = restored
         for item in rolled_back:
             item._active = False

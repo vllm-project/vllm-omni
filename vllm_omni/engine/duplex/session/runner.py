@@ -402,6 +402,7 @@ class DuplexSessionRunner:
         #: Unit tracking of an input-clocked session (``extra_body.clock == "input"``,
         #: fixed at session creation); ``None`` for every other session.
         self._input_clock: InputClock | None = None
+        self._drain_close_reason: str | None = None
         if input_clocked(session.config.extra_body):
             self._input_clock = InputClock(
                 emit=self._emit_events,
@@ -1102,6 +1103,13 @@ class DuplexSessionRunner:
             item = await self._mailbox.get()
             try:
                 await self._handle_item(item)
+                if (
+                    self._drain_close_reason is not None
+                    and self._input_clock is not None
+                    and not self._input_clock.has_open_units()
+                ):
+                    reason, self._drain_close_reason = self._drain_close_reason, None
+                    self.manager.close_from_runner(self, reason)
                 if isinstance(item, (DuplexCommand, StageOutput)):
                     self.memory.maybe_start()
             except asyncio.CancelledError:
@@ -1224,7 +1232,17 @@ class DuplexSessionRunner:
             # keep their numbers and the rest read as cancelled.
             self._on_get_session_stats(command)
 
+    def post_condition_result(self, request_id: str, result: dict) -> None:
+        self._mailbox.put_nowait(_Internal("condition_result", {"request_id": request_id, "result": result}))
+
     async def _on_internal(self, item: _Internal) -> None:
+        if item.kind == "condition_result":
+            if item.payload["request_id"] == self.manager.stage_request_id(self.session.fence, stage_id=0):
+                result = item.payload["result"]
+                if isinstance(result, dict) and self.plugin.on_condition_result(self.model_state, result):
+                    # A single buffered frame may now be enough for a new head.
+                    await self._submit_buffered_media()
+            return
         if item.kind == "interruption_submit_failed":
             # A rejected predecessor can prevent the control from reaching
             # Stage 0. Its LISTEN will never arrive; retire the stream before
@@ -1464,6 +1482,12 @@ class DuplexSessionRunner:
         elif isinstance(command, CreateResponse):
             await self._on_commit(command.payload())
         elif isinstance(command, ClearInput):
+            if self.plugin.drain_audio_on_close and self._input_clock is not None:
+                await self._wait_for_append_tail()
+                request_id = self.manager.stage_request_id(self.session.fence, stage_id=0)
+                count = self.stage_port.discard_pending_input(request_id)
+                if count:
+                    self._input_clock.discard_unsent_tail(self.session.epoch, count)
             self._on_clear_input()
         elif isinstance(command, CancelResponse):
             control = resolve_cancel_response(projector, command)
@@ -1586,6 +1610,23 @@ class DuplexSessionRunner:
         With capture on, the manager drains the ledger before sealing, which the
         worker cannot await.
         """
+        if self.plugin.drain_audio_on_close and self._input_clock is not None:
+            if await self._wait_for_append_tail():
+                buffer = self.model_state.audio_buffer
+                while buffer.has_pending():
+                    reservation = buffer.prepare_commit(
+                        operation_id=uuid.uuid4().hex, chunk_period_ms=self.session.capabilities.chunk_period_ms or 1000
+                    )
+                    if reservation.payload is None:
+                        reservation.commit()
+                        break
+                    await self._start_append(reservation.payload, final=False, pcm_reservation=reservation)
+                    if not await self._wait_for_append_tail():
+                        break
+            # Let stage outputs and input-clock deadlines keep using the mailbox.
+            self.run.draining = True
+            self._drain_close_reason = reason
+            return
         if self.session.actions is not None and self.session.config.action_capture:
             self.run.draining = True
             self.manager.close_from_runner(self, reason)
@@ -1738,6 +1779,8 @@ class DuplexSessionRunner:
         new_epoch, old_playback = helpers.advance_barge_in_epoch(session)
         retired = True
         if new_epoch != old_epoch:
+            if self.plugin.restart_input(self.model_state):
+                session.release_buffered_input_bytes()
             self.run.pending_interruptions = 0
             self.run.interrupted_through_turn = None
             self._resident_stage0_segments = 0
@@ -3500,9 +3543,12 @@ class DuplexSessionRunner:
         if self.run.closing and session.actions is not None and session.actions.has_open_scope:
             session.actions.seal_for_close()
         new_epoch, old_playback, retired = self._advance_epoch()
-        self.manager.invalidate_output(session.session_id, old_response_id, through_epoch=old_epoch)
-        for response_id, _, _ in draining_cancels:
-            self.manager.invalidate_output(session.session_id, response_id, through_epoch=old_epoch)
+        # An orderly audio drain retires the request after rendering the last
+        # unit. Its queued deltas still belong to the client.
+        if not (self.plugin.drain_audio_on_close and self.run.draining and self.run.closing):
+            self.manager.invalidate_output(session.session_id, old_response_id, through_epoch=old_epoch)
+            for response_id, _, _ in draining_cancels:
+                self.manager.invalidate_output(session.session_id, response_id, through_epoch=old_epoch)
         if old_request_id is not None:
             # Release projector/parser cursors so cancelled epochs do not
             # accumulate until the whole session closes.

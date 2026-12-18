@@ -350,6 +350,46 @@ class ModelChannel:
     # Submitting an append                                               #
     # ------------------------------------------------------------------ #
 
+    async def prepare_conditions(self) -> None:
+        """Queue model preparation in wire order without opening a media unit."""
+        ctx = self._ctx
+        session = ctx.session
+        fence = session.fence
+        request_id = ctx.manager.stage_request_id(fence, stage_id=0)
+        prompt = ctx.plugin.plan_condition_update(
+            state=ctx.model_state,
+            fence=fence,
+            instructions=session.config.instructions,
+            conversation=list(session.history),
+            request_id=request_id,
+        )
+        if prompt is None:
+            return
+        try:
+            context = ctx.manager.ensure_stage_request(session, stage_id=0, fence=fence)
+            if context is None:
+                raise RuntimeError("No stage available for condition preparation")
+            submission = DuplexStageSubmission(
+                context=context,
+                prompt=prompt,
+                already_submitted=session.stage_request_submitted(0, request_id),
+                condition_only=True,
+            )
+            sync = ctx.manager.weight_sync_fence
+            sync.begin_submit(session.session_id)
+            submitted = False
+            try:
+                await ctx.stage_port.submit(submission)
+                submitted = True
+            finally:
+                sync.end_submit(session.session_id, submitted=submitted)
+            session.bind_stage_request(0, request_id, fence=fence)
+            ctx.plugin.commit_append_plan(request_id)
+            ctx.run.stream_request_id = request_id
+        except BaseException:
+            ctx.plugin.rollback_append_plan(request_id)
+            raise
+
     async def append_runtime_input(
         self,
         payload: object,

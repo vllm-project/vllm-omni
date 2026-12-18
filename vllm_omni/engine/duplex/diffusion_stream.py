@@ -15,7 +15,7 @@ import asyncio
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 from vllm.logger import init_logger
 
@@ -39,7 +39,7 @@ class _Stream:
     #: The worker accepts interactions only once the request was scheduled.
     started: bool = False
     num_appends: int = 1
-    pending: deque[OmniInteractionPrompt] = field(default_factory=deque)
+    pending: deque[tuple[bool, OmniInteractionPrompt]] = field(default_factory=deque)
     sender: asyncio.Task[None] | None = None
 
 
@@ -72,12 +72,20 @@ class DuplexDiffusionStreams:
             if replica_id is None:
                 raise RuntimeError(f"diffusion stream {request_id} lost its replica")
             stream.num_appends += 1
-            event: OmniInteractionEvent = {}
+            event: dict[str, object] = {}
             if "prompt" in submission.prompt:
                 event["prompt"] = submission.prompt["prompt"]
             if "multi_modal_data" in submission.prompt:
                 event["multi_modal_data"] = submission.prompt["multi_modal_data"]
-            stream.pending.append({"event_id": f"{request_id}-append{stream.num_appends}", "event": event})
+            stream.pending.append(
+                (
+                    submission.condition_only,
+                    {
+                        "event_id": f"{request_id}-append{stream.num_appends}",
+                        "event": cast(OmniInteractionEvent, event),
+                    },
+                )
+            )
             stamp_stage_submit(request_state, context.stage_id, refresh=True)
             self._send_pending(request_id, stream)
             return replica_id
@@ -108,17 +116,28 @@ class DuplexDiffusionStreams:
         for output in outputs:
             request_id = getattr(output, "request_id", None)
             stream = self._streams.get(request_id) if isinstance(request_id, str) else None
-            if stream is None:
+            if stream is None or not isinstance(request_id, str):
                 routed.append(output)
                 continue
             stream.started = True
             self._send_pending(request_id, stream)
-            if is_diffusion_request_started_output(output):
+            custom = getattr(output, "custom_output", None)
+            if is_diffusion_request_started_output(output) or (
+                isinstance(custom, dict) and custom.get("duplex_prepared") and not getattr(output, "error", None)
+            ):
                 continue
             if getattr(output, "error", None) is None:
                 output.is_segment_finished = True
             routed.append(output)
         return routed
+
+    def discard_pending_input(self, request_id: str) -> int:
+        stream = self._streams.get(request_id)
+        if stream is None:
+            return 0
+        count = len(stream.pending)
+        stream.pending = deque(item for item in stream.pending if item[0])
+        return count - len(stream.pending)
 
     async def release(self, request_ids: list[str]) -> None:
         """Abort the open streams among ``request_ids``; the runner then frees their KV."""
@@ -141,7 +160,8 @@ class DuplexDiffusionStreams:
         pool = self._stage_pools[stream.stage_id]
         try:
             while stream.pending:
-                await pool.submit_interaction(request_id, stream.pending.popleft())
+                _, interaction = stream.pending.popleft()
+                await pool.submit_interaction(request_id, interaction)
         except Exception as exc:
             logger.warning("Append to diffusion stream %s failed: %s", request_id, exc)
             await self._on_error(stream.stage_id, request_id, exc)

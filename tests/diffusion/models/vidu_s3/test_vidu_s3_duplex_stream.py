@@ -4,6 +4,7 @@
 """Vidu S3 duplex sessions: one held step-execution request, one chunk per unit."""
 
 import io
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -161,7 +162,7 @@ class _Stage:
         )
 
     def send(self, request_id: str, unit: dict, *, prompt: str | None = None) -> None:
-        event = {"multi_modal_data": {UNIT_KEY: unit}}
+        event: dict[str, object] = {"multi_modal_data": {UNIT_KEY: unit}}
         if prompt is not None:
             event["prompt"] = prompt
         # The interaction crosses the stage process boundary as msgpack.
@@ -171,7 +172,7 @@ class _Stage:
 
     def run(self) -> list[dict]:
         """Step until every request waits or ended; return the rendered payloads."""
-        chunks = []
+        chunks: list[dict] = []
         while True:
             scheduled = self.scheduler.schedule()
             if scheduled.is_empty:
@@ -183,6 +184,11 @@ class _Stage:
                 if result.error:
                     raise OmniClientError(result.error)
                 assert not result.finished
+                if (result.custom_output or {}).get("duplex_prepared"):
+                    if "duplex_condition" in result.custom_output:
+                        self.condition = result.custom_output["duplex_condition"]
+                    continue
+                self.metadata = result.output["metadata"]["vidu_s3"]
                 chunks.append(vidu.vidu_s3_post_process(result.output)["payload"])
 
     def abort(self, request_id: str) -> None:
@@ -302,17 +308,107 @@ def test_editing_units_take_one_then_four_frames_with_fixed_conditions(tmp_path,
         stage.run()
 
 
-def test_a_restarted_editing_rollout_opens_from_the_newest_frame(tmp_path, monkeypatch):
+def test_avatar_prefill_before_speech_and_nonblocking_update(tmp_path, monkeypatch):
+    from threading import Event
+
+    pipe, calls = _pipeline(tmp_path, monkeypatch, "avatar")
+    stage = _Stage(pipe)
+    stage.open("s", "hello", {"prepare": "hello", "revision": 1, UNIT_REFERENCES_KEY: [_png()]})
+    assert stage.run() == []
+    assert [req.mode for req in calls] == ["prefill"]
+    ready = Event()
+
+    def encode(text):
+        assert ready.wait(5)
+        if text == "fail":
+            raise ValueError("bad prompt")
+        return pipe._encode_text([text], None)
+
+    monkeypatch.setattr(pipe, "_encode_update", encode)
+    stage.send("s", {"prepare": "new words", "revision": 2})
+    assert stage.run() == []
+    stage.send("s", _speech_unit())
+    (chunk,) = stage.run()
+    assert chunk["video"].shape[0] == 13 and chunk["audio"].shape[0] == 26000
+    assert calls[-1].prompt is None
+    ready.set()
+    pipe._condition_executor.submit(lambda: None).result(timeout=5)
+    stage.send("s", _speech_unit())
+    stage.run()
+    assert stage.metadata["updates"] == [{"type": "prompt.applied", "revision": 2, "chunk_seq": 1}]
+    assert calls[-1].prompt is not None and calls[-1].prompt.shape[1] == 2
+    stage.send("s", {"prepare": "fail", "revision": 3})
+    assert not stage.run()
+    pipe._condition_executor.submit(lambda: None).result(timeout=5)
+    stage.send("s", _speech_unit())
+    stage.run()
+    assert stage.metadata["updates"][0]["fallback_revision"] == 2
+    assert calls[-1].prompt is None
+    assert [req.mode for req in calls] == ["prefill", "decode", "decode", "decode"]
+    stage.abort("s")
+
+
+def test_new_portrait_and_superseded_prompts_before_first_speech(tmp_path, monkeypatch):
+    pipe, calls = _pipeline(tmp_path, monkeypatch, "avatar")
+    monkeypatch.setattr(pipe, "_encode_update", lambda text: pipe._encode_text([text], None))
+    stage = _Stage(pipe)
+    free = stage.free_pages
+    stage.open("s", "a", {"prepare": "a", "revision": 1, UNIT_REFERENCES_KEY: [_png()]})
+    assert not stage.run()
+    after_head = stage.free_pages
+    stage.send("s", {"prepare": "a", "revision": 2, UNIT_REFERENCES_KEY: [_png((0, 0, 0))]})
+    stage.send("s", {"prepare": "old", "revision": 3})
+    stage.send("s", {"prepare": "new prompt", "revision": 4})
+    assert not stage.run() and stage.free_pages == after_head
+    pipe._condition_executor.submit(lambda: None).result(timeout=5)
+    stage.send("s", _speech_unit())
+    (first,) = stage.run()
+    assert first["video"].shape[0] == 13
+    assert [req.mode for req in calls] == ["prefill", "prefill", "decode"]
+    assert stage.metadata["updates"] == [
+        {"type": "prompt.failed", "revision": 3, "reason": "superseded"},
+        {"type": "prompt.applied", "revision": 4, "chunk_seq": 0},
+    ]
+    stage.abort("s")
+    stage.runner.execute_stepwise(stage.scheduler.schedule())
+    assert stage.free_pages == free and pipe._condition_executor is None
+
+
+def test_editing_prepares_and_switches_without_an_extra_frame(tmp_path, monkeypatch):
+    pipe, calls = _pipeline(tmp_path, monkeypatch, "editing")
+    monkeypatch.setattr(pipe, "_encode_update", lambda text: pipe._encode_text([text], None))
+    stage = _Stage(pipe)
+    unit = {UNIT_VIDEO_FRAMES_KEY: [_png()]}
+    stage.open("s", "a", {**unit, UNIT_REFERENCES_KEY: [_png()]})
+    stage.run()
+    after_head = stage.free_pages
+    stage.send("s", {UNIT_VIDEO_FRAMES_KEY: [_png()] * 4})
+    stage.send("s", {"prepare": "a", "revision": 1, UNIT_REFERENCES_KEY: [_png()] * 2})
+    stage.send("s", {"prepare": "make snow", "revision": 2, UNIT_REFERENCES_KEY: [_png()] * 2})
+    (old,) = stage.run()
+    assert old["video"].shape[0] == 4
+    pipe._condition_executor.submit(lambda: None).result(timeout=5)
+    with patch("vllm_omni.diffusion.sched.step_scheduler.time", monotonic=lambda: time.monotonic() + 1):
+        assert stage.run() == []
+    assert stage.condition == {"ready": True, "revision": 2}
+    stage.send("s", {**unit, "switch_revision": 2})
+    (new,) = stage.run()
+    assert stage.metadata["updates"] == [{"type": "editing.switched", "revision": 2, "chunk_seq": 2}]
+    assert new["video"].shape[0] == 1 and stage.free_pages == after_head
+    assert len(calls[-1].reference_latents) == 2
+    assert calls[-1].prompt.shape[1] == 2
+    stage.send("s", {UNIT_VIDEO_FRAMES_KEY: [_png()] * 4})
+    (next_chunk,) = stage.run()
+    assert next_chunk["video"].shape[0] == 4
+    assert [req.mode for req in calls] == ["prefill", "decode", "prefill", "decode"]
+    stage.abort("s")
+
+
+def test_editing_rejects_a_four_frame_head(tmp_path, monkeypatch):
     pipe, _ = _pipeline(tmp_path, monkeypatch, "editing")
     stage = _Stage(pipe)
-    frames = [_png((i * 60, 0, 0)) for i in range(4)]
-    stage.open("s/epoch0", "a talk", {UNIT_VIDEO_FRAMES_KEY: frames, UNIT_REFERENCES_KEY: [_png()]})
-    (chunk,) = stage.run()
-    assert chunk["video"].shape[0] == 1
-    (head,) = pipe.vae.source_chunks
-    assert head.size(2) == 1 and head[0, 0].max() == pytest.approx(180 / 127.5 - 1, abs=1e-2)
-    stage.send("s/epoch0", {UNIT_VIDEO_FRAMES_KEY: frames[:1]})
-    with pytest.raises(OmniClientError, match="needs 4 camera frames"):
+    stage.open("s/epoch0", "a talk", {UNIT_VIDEO_FRAMES_KEY: [_png()] * 4, UNIT_REFERENCES_KEY: [_png()]})
+    with pytest.raises(OmniClientError, match="opens with one"):
         stage.run()
 
 
@@ -413,3 +509,71 @@ def test_streaming_audio_encoder_keeps_the_token_grid_and_a_bounded_tail():
         assert speech_cond.shape == (1, 768, BODY_AUDIO) and stereo.shape == (2, 24000)
     assert [wave.shape[-1] for wave in dac_inputs] == [8000, 24000, 28800, 28800, 28800, 28800]
     assert max(wave.shape[-1] for wave in speech_inputs) == 72000
+
+
+def test_avatar_prompt_lru(tmp_path, monkeypatch):
+    pipe, _ = _pipeline(tmp_path, monkeypatch, "avatar")
+    encoded = []
+
+    def encode(text):
+        encoded.append(text)
+        return pipe._encode_text([text], None)
+
+    monkeypatch.setattr(pipe, "_encode_update", encode)
+    stage = _Stage(pipe)
+    stage.open("s", "a", {"prepare": "a", "revision": 1, UNIT_REFERENCES_KEY: [_png()]})
+    stage.run()
+    for revision, text in enumerate("bcdaeb", 2):
+        stage.send("s", {"prepare": text, "revision": revision})
+        stage.run()
+        pipe._condition_executor.submit(lambda: None).result(timeout=5)
+        stage.send("s", _speech_unit())
+        stage.run()
+        assert stage.metadata["updates"][0]["revision"] == revision
+    assert encoded == list("bcdeb")
+    stage.abort("s")
+
+
+def test_editing_slow_or_failed_prepare_keeps_decoding(tmp_path, monkeypatch):
+    from threading import Event
+
+    pipe, calls = _pipeline(tmp_path, monkeypatch, "editing")
+    ready = Event()
+
+    def fail(text):
+        assert ready.wait(5)
+        raise ValueError("bad prompt")
+
+    monkeypatch.setattr(pipe, "_encode_update", fail)
+    stage = _Stage(pipe)
+    stage.open("s", "a", {UNIT_VIDEO_FRAMES_KEY: [_png()], UNIT_REFERENCES_KEY: [_png()]})
+    stage.run()
+    stage.send("s", {"prepare": "replacement", "revision": 1})
+    body = {UNIT_VIDEO_FRAMES_KEY: [_png()] * 4}
+    stage.send("s", body)
+    assert len(stage.run()) == 1
+    assert not hasattr(stage, "condition")
+    ready.set()
+    pipe._condition_executor.submit(lambda: None).result(timeout=5)
+    stage.send("s", body)
+    assert len(stage.run()) == 1
+    assert stage.condition == {"revision": 1, "ready": False}
+    assert stage.metadata["updates"][0]["type"] == "editing.failed"
+    assert [req.mode for req in calls] == ["prefill", "decode", "decode"]
+    stage.abort("s")
+
+
+def test_editing_invalid_replacement_preserves_active_history(tmp_path, monkeypatch):
+    pipe, calls = _pipeline(tmp_path, monkeypatch, "editing")
+    monkeypatch.setattr(pipe, "_encode_update", lambda text: pipe._encode_text([text], None))
+    stage = _Stage(pipe)
+    stage.open("s", "a", {UNIT_VIDEO_FRAMES_KEY: [_png()], UNIT_REFERENCES_KEY: [_png()]})
+    stage.run()
+    stage.send("s", {"prepare": "b", "revision": 1, UNIT_REFERENCES_KEY: [b"invalid"]})
+    assert stage.run() == []
+    assert stage.condition == {"revision": 1, "ready": False}
+    stage.send("s", {UNIT_VIDEO_FRAMES_KEY: [_png()] * 4})
+    assert len(stage.run()) == 1
+    assert stage.metadata["updates"][0]["reason"] == "reference_encoding_failed"
+    assert [req.mode for req in calls] == ["prefill", "decode"]
+    stage.abort("s")

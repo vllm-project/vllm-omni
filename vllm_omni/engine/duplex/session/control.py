@@ -498,6 +498,11 @@ class SessionControl:
                 public = {"id": session.session_id}
             self._out.emit({"type": "session.updated", "session": public})
 
+        if self._ctx.plugin.prepares_conditions and (
+            "instructions" in payload or previous_config.instructions != session.config.instructions
+        ):
+            await self._model.prepare_conditions()
+
     async def _on_conversation_item_create(self, event: dict[str, object]) -> None:
         session = self._ctx.session
         payload = event.get("payload")
@@ -511,6 +516,11 @@ class SessionControl:
         parts: list[object] = [part for part in raw_parts] if isinstance(raw_parts, list) else []
         images = [p for p in parts if isinstance(p, dict) and p.get("type") == "input_image"]
         if images:
+            if self._ctx.plugin.prepares_conditions and not await self._wait_for_append_tail():
+                self._out.emit_error(
+                    "image_update_aborted", "The preceding append failed", event_id=event.get("realtime_event_id")
+                )
+                return
             if item_payload is None or item_payload.get("role") != "user":
                 self._out.emit_error("invalid_image", "input_image is supported only in user messages")
                 return
@@ -572,6 +582,9 @@ class SessionControl:
                 "created": message is not None,
             }
         )
+
+        if images and message is not None and self._ctx.plugin.prepares_conditions:
+            await self._model.prepare_conditions()
 
     async def _on_function_call_output(self, item: Mapping[str, object], *, event_id: object) -> None:
         """Admit one client tool result, or answer why it cannot be admitted.

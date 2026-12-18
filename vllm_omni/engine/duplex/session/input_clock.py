@@ -552,6 +552,18 @@ class InputClock:
         unit.ordinal = ordinal
         self._undecided[(unit.epoch, ordinal)] = unit
 
+    def discard_unsent_tail(self, epoch: int, count: int) -> None:
+        """Reclaim output ordinals for media dropped before reaching the worker."""
+        last = self._accepted.get(epoch, 0)
+        if last - count < self._segment_ends.get(epoch, 0):
+            raise RuntimeError("Cannot discard units already rendered")
+        self._accepted[epoch] = last - count
+        for ordinal in range(last - count + 1, last + 1):
+            unit = self._undecided.pop((epoch, ordinal), None)
+            if unit is not None:
+                self._settle(unit, DECISION_DROPPED, "input_cleared")
+        self.flush()
+
     def append_finished(self, unit: InputClockUnit) -> None:
         """The append task that carried ``unit`` ended (not cancelled).
 

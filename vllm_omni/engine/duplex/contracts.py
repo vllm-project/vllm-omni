@@ -96,6 +96,7 @@ class DuplexStageSubmission:
     # Distinct from DuplexCapabilities.supports_core_resumable_request.
     resumable: bool = True
     input_capacity: DuplexInputCapacity | None = None
+    condition_only: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "prompt", MappingProxyType(dict(self.prompt)))
@@ -139,6 +140,10 @@ class DuplexOutputContext:
 
 class DuplexStagePort(ABC):
     """Narrow stage-management surface the session runner/manager use (implemented by DuplexOrchestrator)."""
+
+    def discard_pending_input(self, request_id: str) -> int:
+        """Drop unsent media, preserving controls and in-flight units."""
+        return 0
 
     def check_session_availability(self, session_id: str) -> None:
         """Check for a live replica group without reserving a slot. Legacy ports do nothing."""

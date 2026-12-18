@@ -740,6 +740,9 @@ class ViduS3Pipeline(
         if self._active_session != session_id:
             return
         self._active_session = None
+        if self._condition_executor is not None:
+            self._condition_executor.shutdown(wait=True, cancel_futures=True)
+            self._condition_executor = None
         if self.backbone is not None:
             self.backbone.reset()
         if self.refiner is not None:
@@ -798,6 +801,14 @@ class ViduS3Pipeline(
         return DiffusionOutput(output=result, post_process_func=vidu_s3_post_process)
 
     # ── inference ────────────────────────────────────────────────────────────
+
+    def _encode_update(self, text: str):
+        # Only the unsharded encoder runs off the model thread. It returns
+        # CPU tensors and never touches the collective group or shared cache.
+        if is_gpu_device(self.text_encoder_device):
+            with torch.Stream(device=self.text_encoder_device):
+                return encode_prompts(self.tokenizer, self.text_encoder, [text])
+        return encode_prompts(self.tokenizer, self.text_encoder, [text])
 
     def _encode_text(self, prompts: list[str], group) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         if self.text_encoder_sharded:
@@ -1056,6 +1067,8 @@ class ViduS3Pipeline(
         *,
         audio: tuple[torch.Tensor, torch.Tensor] | None = None,
         head_audio: tuple[torch.Tensor, torch.Tensor] | None = None,
+        head_only: bool = False,
+        prepared_head: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Denoise backbone window ``index``.
 
@@ -1103,11 +1116,16 @@ class ViduS3Pipeline(
             prompt=prompt,
             prompt_mask=mask,
         )
+        if prepared_head is not None:
+            body = self.backbone.infer(replace(request, prompt=live_prompt, prompt_mask=None), ar_kv=self._bound_ar_kv)
+            return torch.cat((prepared_head, body), dim=2)
         if index == 0:
             head_request = replace(request, mode="prefill")
             if head_audio is not None:
                 head_request = replace(head_request, audio_ref=head_audio[0], speech_cond=head_audio[1])
             head = self.backbone.infer(head_request, ar_kv=self._bound_ar_kv)
+            if head_only:
+                return head
             body = self.backbone.infer(replace(request, prompt=None, prompt_mask=None), ar_kv=self._bound_ar_kv)
             return torch.cat((head, body), dim=2)
         return self.backbone.infer(request, ar_kv=self._bound_ar_kv)
@@ -1191,7 +1209,7 @@ class ViduS3Pipeline(
 
     def peek_chunk_media(self, state: StepRequestState) -> ChunkMediaSpec:
         rollout: ViduS3Rollout = state.extra["vidu_s3"]
-        first = state.chunk_index == 0
+        first = rollout.latent_start == 0 if DUPLEX_ROLLOUT_KEY in state.extra else state.chunk_index == 0
         latent_frames = BODY_FRAMES + int(first) if self.task == "avatar" else 1
         pixels = 4 * latent_frames - (3 if first else 0)
         return ChunkMediaSpec(
@@ -1237,6 +1255,11 @@ class ViduS3Pipeline(
     def post_decode(self, state: StepRequestState, **_kwargs) -> DiffusionOutput:
         rollout: ViduS3Rollout = state.extra["vidu_s3"]
         lr = rollout.pending_window
+        if lr is None and DUPLEX_ROLLOUT_KEY in state.extra:
+            # Retire the control step without advancing the media cursor or
+            # the input clock. The runner still applies the next queued unit.
+            if "prepare" in self._current_unit(state):
+                return DiffusionOutput(custom_output=self._control_result(state), finished=False)
         if lr is None:
             raise RuntimeError("Vidu S3 post_decode requires a denoised window")
         rollout.pending_window = None
@@ -1268,6 +1291,9 @@ class ViduS3Pipeline(
                 "num_frames": n,
             },
         }
+        if duplex is not None and duplex.updates:
+            metadata["vidu_s3"]["updates"] = duplex.updates
+            duplex.updates = []
         if soundtrack is not None:
             audio = soundtrack[:, audio_start : audio_start + n * SAMPLES_PER_FRAME].T.contiguous().numpy()
             payload["audio"] = audio

@@ -135,7 +135,10 @@ class ViduS3DataPlane(DuplexDataPlane):
         )
         state.chunk_index += 1
         state.frames = clock.frame_stop
-        audio = chunk_audio(multimodal_output(output, completion), frames.shape[0])
+        media = multimodal_output(output, completion)
+        audio = chunk_audio(media, frames.shape[0])
+        metadata = media.get("metadata", {}) if media else {}
+        outcomes = metadata.get("vidu_s3", {}).get("updates", [])
         encoded = self._encode_audio(audio, SAMPLE_RATE, context.response_format, context.speed) or ""
         return {
             "supported": True,
@@ -153,6 +156,7 @@ class ViduS3DataPlane(DuplexDataPlane):
                 "height": int(frames.shape[1]),
                 "frames": encode_jpeg_frames(frames),
                 **clock.to_wire(),
+                **({"updates": outcomes} if outcomes else {}),
             },
             "end_of_turn": False,
             "uses_model_runner_scheduler": True,

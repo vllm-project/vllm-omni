@@ -545,6 +545,13 @@ class DuplexModelPlugin(ABC):
     two halves is impossible by construction.
     """
 
+    prepares_conditions = False
+    drain_audio_on_close = False
+
+    def on_condition_result(self, state: DuplexModelSessionState, result: dict) -> bool:
+        """Apply a preparation acknowledgement and report whether to recheck buffered media."""
+        return False
+
     def history_calibrator(self, runtime_config: DuplexSessionRuntimeConfig) -> HistoryCalibrationPolicy | None:
         """Optional original-text offset policy, shared per plugin.
 
@@ -769,6 +776,22 @@ class DuplexModelPlugin(ABC):
         model-owned compression buffers. Summarization does not delete records.
         """
         return DEFAULT_IMAGE_HISTORY_MAX_ITEMS, DEFAULT_IMAGE_HISTORY_MAX_BYTES
+
+    def restart_input(self, state: DuplexModelSessionState) -> bool:
+        """Return whether an epoch change discarded the buffered input."""
+        return False
+
+    def plan_condition_update(
+        self,
+        *,
+        state: DuplexModelSessionState,
+        fence: DuplexFence,
+        instructions: str | None,
+        conversation: list,
+        request_id: str,
+    ) -> dict[str, object] | None:
+        """Optional ordered stage input that consumes no media or input-clock credit."""
+        return None
 
     def validate_instructions_update(self, *, state: DuplexModelSessionState, fence: DuplexFence) -> None:
         """Check a change of instructions before adopting the new session config."""

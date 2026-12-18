@@ -12,15 +12,17 @@ unit, and the incremental encoding of its speech and camera frames.
 from __future__ import annotations
 
 import io
+from collections import OrderedDict
 from collections.abc import Mapping
-from dataclasses import dataclass
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
 from typing import Literal
 
 import torch
 import torch.nn.functional as F
 from PIL import Image, ImageOps
 
-from vllm_omni.diffusion.interaction.types import InteractionPayload
+from vllm_omni.diffusion.interaction.types import MAX_PENDING_INTERACTION_EVENTS, InteractionPayload
 from vllm_omni.diffusion.worker.utils import StepRequestState, StepWait
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.models.vidu_s3.duplex.config import (
@@ -125,6 +127,16 @@ class ViduS3DuplexRollout:
     #: Conditions and soundtrack of the Avatar chunk being rendered.
     audio_ref: torch.Tensor | None = None
     soundtrack: torch.Tensor | None = None
+    head: torch.Tensor | None = None
+    prompt_cache: OrderedDict[str, tuple[list[torch.Tensor], list[torch.Tensor]]] = field(default_factory=OrderedDict)
+    pending_prompt: str = ""
+    prepared_text: tuple[list[torch.Tensor], list[torch.Tensor]] | None = None
+    condition_result: dict | None = None
+    pending_text: Future | None = None
+    pending_revision: int | None = None
+    prepared_refs: tuple[torch.Tensor, ...] | None = None
+    updates: list[dict] = field(default_factory=list)
+    revision: int = 0
 
 
 def decode_images(encoded: object) -> list[Image.Image]:
@@ -153,22 +165,30 @@ def opening_unit(prompt: object) -> InteractionPayload | None:
 class ViduS3DuplexMixin:
     """Duplex side of :class:`ViduS3Pipeline`, which owns the models and the window passes."""
 
+    _condition_executor: ThreadPoolExecutor | None = None
+
     def ar_diffusion_step_wait(self, state: StepRequestState) -> StepWait | None:
         """Hold a duplex request at the chunk boundary until its next unit arrives."""
         session = state.interaction_sessions.get(UNIT_KEY)
         if isinstance(session, ViduS3UnitSession) and session.current is None:
+            duplex = state.extra[DUPLEX_ROLLOUT_KEY]
+            if self.task == "editing" and duplex.pending_revision is not None and duplex.prepared_text is None:
+                return StepWait(timeout_seconds=0.02)
             return StepWait()
         return None
 
     def ar_diffusion_resume_step(self, state: StepRequestState, reason: Literal["interaction", "timeout"]) -> None:
         self.apply_interaction_at_chunk_boundary(state)
+        session = state.interaction_sessions[UNIT_KEY]
+        if reason == "timeout" and session.current is None:
+            session.current = {"prepare": "", "poll": True}
         if self.ar_diffusion_step_wait(state) is not None:
             raise RuntimeError(f"Vidu S3 was resumed by {reason} without a unit to render")
         self.prepare_next_chunk(state)
 
     def _open_duplex_rollout(self, state: StepRequestState, unit: InteractionPayload, group) -> ViduS3Rollout:
         """Build the open-ended rollout of a request from its first unit."""
-        text = state.prompt.get("prompt")
+        text = unit.get("prepare", state.prompt.get("prompt"))
         if not isinstance(text, str) or not text.strip():
             raise OmniClientError("A Vidu S3 duplex session needs a non-empty prompt")
         extra = state.sampling.extra_args or {}
@@ -197,15 +217,17 @@ class ViduS3DuplexMixin:
             )
         else:
             first = decode_images(unit.get(UNIT_VIDEO_FRAMES_KEY))
-            if not first:
-                raise OmniClientError("An Editing unit needs camera frames")
-            canvas = editing_canvas_size(side, *first[-1].size)
+            if len(first) != 1:
+                raise OmniClientError("An Editing rollout opens with one camera frame")
+            canvas = editing_canvas_size(side, *first[0].size)
             self._check_duplex_grid([canvas])
             references = self._encode_unit_references(images, side)
-            # A restarted rollout opens with a full unit. Only its newest frame drives prefill.
-            cond = self._encode_unit_source(first[-1:], canvas)
-        state.extra[DUPLEX_ROLLOUT_KEY] = ViduS3DuplexRollout(canvas=canvas)
-        state.interaction_sessions[UNIT_KEY] = ViduS3UnitSession(current=unit)
+            cond = self._encode_unit_source(first, canvas)
+        duplex = ViduS3DuplexRollout(canvas=canvas)
+        if self.task == "avatar":
+            duplex.prompt_cache[text] = (prompt_embeds, prompt_masks)
+        state.extra[DUPLEX_ROLLOUT_KEY] = duplex
+        state.interaction_sessions.setdefault(UNIT_KEY, ViduS3UnitSession(current=unit))
         return ViduS3Rollout(
             seed=state.sampling.seed if state.sampling.seed is not None else 42,
             num_frames=UNBOUNDED,
@@ -219,24 +241,217 @@ class ViduS3DuplexMixin:
             ref_latents=references,
         )
 
-    def _denoise_unit(
-        self, state: StepRequestState, rollout: ViduS3Rollout, live_prompt: torch.Tensor | None, group
-    ) -> torch.Tensor:
-        """Encode the current unit and denoise the chunk it drives."""
+    def _reset_duplex_history(self) -> None:
+        self._bound_ar_kv.retain(())
+        self.backbone.reset()
+        self.refiner.reset()
+        self.vae.reset_causal_state()
+
+    def _prefill_portrait(self, duplex: ViduS3DuplexRollout, rollout: ViduS3Rollout, group) -> None:
+        def encode():
+            duplex.audio_encoder = StreamingAvatarAudioEncoder(self.audio_vae, self.speech_encoder)
+            return self.run_audio_stage(lambda: tuple(x.cpu() for x in duplex.audio_encoder.encode_head(self.device)))
+
+        audio, speech = run_on_rank_zero(group, encode)
+        duplex.head = self._denoise_window(
+            rollout, 0, audio=(audio.to(self.device), speech.to(self.device)), head_only=True
+        )
+
+    def _prepare_update(
+        self, state: StepRequestState, unit: InteractionPayload, duplex: ViduS3DuplexRollout, group
+    ) -> None:
+        revision = unit.get("revision")
+        text = unit.get("prepare")
+        if not isinstance(revision, int) or not isinstance(text, str) or not text.strip():
+            raise OmniClientError("A condition update requires a revision and a non-empty prompt")
+        if duplex.pending_revision is not None:
+            # Consecutive Editing image and text controls form a single
+            # replacement. Only separately superseded Avatar prompts fail.
+            if self.task == "avatar":
+                if len(duplex.updates) >= MAX_PENDING_INTERACTION_EVENTS:
+                    duplex.updates.pop(0)
+                duplex.updates.append(
+                    {"type": "prompt.failed", "revision": duplex.pending_revision, "reason": "superseded"}
+                )
+            if duplex.pending_text is not None:
+                duplex.pending_text.cancel()
+        duplex.pending_revision = revision
+        duplex.prepared_text = None
+        duplex.pending_prompt = text
+        if text in duplex.prompt_cache:
+            duplex.prompt_cache.move_to_end(text)
+            duplex.pending_text = Future()
+            duplex.pending_text.set_result(duplex.prompt_cache[text])
+        elif self.text_encoder_sharded:
+            # TP uses the same collectives as denoising. Keep them ordered on
+            # the step thread, still ahead of the next media unit.
+            duplex.pending_text = Future()
+            duplex.pending_text.set_result(self._encode_text([text], group))
+        elif group.rank_in_group == 0:
+            if self._condition_executor is None:
+                self._condition_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vidu-text")
+            duplex.pending_text = self._condition_executor.submit(self._encode_update, text)
+        if self.task == "editing":
+            duplex.prepared_refs = None
+        if self.task == "editing" and UNIT_REFERENCES_KEY in unit:
+            side = RESOLUTION_PRESETS[str((state.sampling.extra_args or {}).get("backbone_resolution", "512"))]
+            try:
+                duplex.prepared_refs = self._encode_unit_references(decode_images(unit[UNIT_REFERENCES_KEY]), side)
+            except (OmniClientError, ValueError):
+                self._fail_update(duplex, "reference_encoding_failed")
+
+    def _fail_update(self, duplex: ViduS3DuplexRollout, reason: str) -> None:
+        revision = duplex.pending_revision
+        if len(duplex.updates) >= MAX_PENDING_INTERACTION_EVENTS:
+            duplex.updates.pop(0)
+        duplex.updates.append(
+            {
+                "type": "prompt.failed" if self.task == "avatar" else "editing.failed",
+                "revision": revision,
+                "fallback_revision": duplex.revision,
+                "reason": reason,
+            }
+        )
+        if self.task == "editing":
+            duplex.condition_result = {"revision": revision, "ready": False}
+        if duplex.pending_text is not None:
+            duplex.pending_text.cancel()
+        duplex.pending_text = duplex.pending_revision = duplex.prepared_refs = None
+
+    @staticmethod
+    def _control_result(state: StepRequestState) -> dict:
+        duplex = state.extra[DUPLEX_ROLLOUT_KEY]
+        result: dict[str, object] = {"duplex_prepared": True}
+        if duplex.condition_result is not None:
+            result["duplex_condition"] = duplex.condition_result
+            duplex.condition_result = None
+        return result
+
+    def _poll_update(
+        self, duplex: ViduS3DuplexRollout, rollout: ViduS3Rollout, group, index: int, *, switching: bool = False
+    ) -> torch.Tensor | None:
+        revision = duplex.pending_revision
+        if revision is None or (duplex.prepared_text is not None and not switching):
+            return None
+
+        def poll():
+            job = duplex.pending_text
+            assert job is not None
+            if not job.done():
+                return None
+            if job.exception() is not None:
+                return False
+            return job.result()
+
+        # Recover only a failed encode. A failed collective must propagate to
+        # the runner so no rank can continue with a different prompt.
+        encoded = duplex.prepared_text
+        if encoded is None:
+            encoded = poll() if self.text_encoder_sharded else run_on_rank_zero(group, poll)
+        if encoded is False:
+            self._fail_update(duplex, "prompt_encoding_failed")
+            return None
+        if encoded is None:
+            return None
+        if self.task == "editing" and not switching:
+            # Distribute the embeddings before acknowledging readiness so
+            # the switch itself needs no T5 work or prompt broadcast.
+            duplex.prepared_text = encoded
+            duplex.pending_text = None
+            duplex.condition_result = {"revision": revision, "ready": True}
+            return None
+        if self.task == "avatar":
+            duplex.prompt_cache[duplex.pending_prompt] = encoded
+            if len(duplex.prompt_cache) > 4:
+                duplex.prompt_cache.popitem(last=False)
+        duplex.prepared_text = None
+        rollout.prompt_embeds, rollout.prompt_masks = encoded
+        if duplex.prepared_refs is not None:
+            rollout.ref_latents = duplex.prepared_refs
+        duplex.revision = revision
+        duplex.pending_text = duplex.pending_revision = duplex.prepared_refs = None
+        kind = "prompt.applied" if self.task == "avatar" else "editing.switched"
+        duplex.updates.append({"type": kind, "revision": revision, "chunk_seq": index})
+        return rollout.prompt_embeds[0]
+
+    @staticmethod
+    def _current_unit(state: StepRequestState) -> InteractionPayload:
         session = state.interaction_sessions[UNIT_KEY]
         assert isinstance(session, ViduS3UnitSession)
         unit = session.current
         if unit is None:
             raise RuntimeError("Vidu S3 has no unit for this chunk")
+        return unit
+
+    def _denoise_unit(
+        self, state: StepRequestState, rollout: ViduS3Rollout, live_prompt: torch.Tensor | None, group
+    ) -> torch.Tensor | None:
+        """Encode the current unit and denoise the chunk it drives."""
+        unit = self._current_unit(state)
         duplex: ViduS3DuplexRollout = state.extra[DUPLEX_ROLLOUT_KEY]
         index = state.chunk_index
+        if "prepare" in unit:
+            if self.task == "avatar" and UNIT_REFERENCES_KEY in unit:
+                if index:
+                    raise OmniClientError("The Avatar portrait is fixed once speech was sent")
+                if duplex.head is not None:
+                    self._reset_duplex_history()
+                    # A new portrait before speech replaces only the warm head.
+                    if duplex.pending_text is not None:
+                        duplex.pending_text.cancel()
+                    rollout = self._open_duplex_rollout(state, unit, group)
+                    state.prompt_embeds = rollout.prompt_embeds[0]
+                    state.prompt_embeds_mask = rollout.prompt_masks[0]
+                    state.txt_seq_lens = [state.prompt_embeds.size(-2)]
+                    state.extra["vidu_s3"] = rollout
+                    duplex = state.extra[DUPLEX_ROLLOUT_KEY]
+                self._prefill_portrait(duplex, rollout, group)
+                revision = unit.get("revision")
+                if not isinstance(revision, int):
+                    raise OmniClientError("Avatar preparation requires a revision")
+                duplex.revision = revision
+            elif not unit.get("poll"):
+                self._prepare_update(state, unit, duplex, group)
+            if self.task == "editing":
+                self._poll_update(duplex, rollout, group, index)
+            return None
+        switching = self.task == "editing" and "switch_revision" in unit
+        if switching and (duplex.prepared_text is None or unit["switch_revision"] != duplex.pending_revision):
+            raise OmniClientError("Editing switch requires a prepared revision")
+        update = self._poll_update(duplex, rollout, group, index, switching=switching)
+        if duplex.condition_result is not None:
+            # A busy camera can keep the scheduler from ever timing out. Send
+            # the acknowledgement before consuming another old four-frame unit.
+            session = state.interaction_sessions[UNIT_KEY]
+            session.pending.appendleft(("editing-ready", {"prepare": "", "poll": True}))
+        if update is not None:
+            live_prompt = update
+            state.prompt_embeds = update
+            state.prompt_embeds_mask = rollout.prompt_masks[0]
+            state.txt_seq_lens = [update.size(-2)]
         if self.task == "avatar":
             if index and UNIT_REFERENCES_KEY in unit:
                 raise OmniClientError("The Avatar portrait is fixed for a session; start a new one to change it")
             duplex.audio_ref, speech_cond, head_audio = self._encode_unit_audio(unit, duplex, index, group)
-            return self._denoise_window(
-                rollout, index, live_prompt, audio=(duplex.audio_ref, speech_cond), head_audio=head_audio
+            result = self._denoise_window(
+                rollout,
+                index,
+                live_prompt,
+                audio=(duplex.audio_ref, speech_cond),
+                head_audio=head_audio,
+                prepared_head=duplex.head,
             )
+            duplex.head = None
+            return result
+        if switching:
+            frames = decode_images(unit.get(UNIT_VIDEO_FRAMES_KEY))
+            if len(frames) != 1:
+                raise OmniClientError("Editing switch requires one frame")
+            self._reset_duplex_history()
+            rollout.reference = None
+            rollout.latent_start = 0
+            rollout.cond = self._encode_unit_source(frames, duplex.canvas)
+            return self._denoise_window(rollout, 0)
         if index:
             if UNIT_REFERENCES_KEY in unit:
                 raise OmniClientError("Editing references are fixed until the rollout ends")
@@ -273,7 +488,7 @@ class ViduS3DuplexMixin:
 
         def encode_on_stage():
             head = None
-            if index == 0:
+            if index == 0 and duplex.head is None:
                 head = tuple(value.cpu() for value in duplex.audio_encoder.encode_head(self.device))
             audio_ref, speech_cond, stereo = duplex.audio_encoder.encode_chunk(wave, self.device)
             return audio_ref.cpu(), speech_cond.cpu(), stereo, head

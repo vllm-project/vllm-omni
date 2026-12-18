@@ -1046,9 +1046,20 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         )
 
     async def _handle_processed_outputs(self, stage_id: int, replica_id: int, outputs: list[Any]) -> None:
+        if self.plugin.prepares_conditions:
+            for output in outputs:
+                custom = getattr(output, "custom_output", None)
+                result = custom.get("duplex_condition") if isinstance(custom, dict) else None
+                if isinstance(result, dict) and not getattr(output, "error", None):
+                    runner = self.session_manager.runner_for_request_id(output.request_id)
+                    if runner is not None:
+                        runner.post_condition_result(output.request_id, result)
         routed = self._diffusion_streams.claim_outputs(outputs)
         if routed:
             await super()._handle_processed_outputs(stage_id, replica_id, routed)
+
+    def discard_pending_input(self, request_id: str) -> int:
+        return self._diffusion_streams.discard_pending_input(request_id)
 
     async def _handle_diffusion_stream_error(self, stage_id: int, request_id: str, error: Exception) -> None:
         await self._handle_stage_error(stage_id, None, error=str(error), request_id=request_id)
