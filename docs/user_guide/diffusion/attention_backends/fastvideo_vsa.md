@@ -279,10 +279,10 @@ which configurations work depends on what the deployment asks for:
   device.
 - `fastvideo_vsa_provider: auto` leaves the routing alone. A 128-token layout
   is admitted and runs on dense SDPA.
-- With `VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT` set, the MindIE SD route takes the
-  request and serves tile128 in the mode that variable selects: `vsa` and
-  `bsa` are sparse, while `dense` clears the sparsity and runs it dense. It
-  wins over a named `npu` provider, both at startup and on the first forward.
+- The experiment takes precedence over the named provider. MindIE SD supports
+  tile128 in the selected mode. Use `vsa` for checkpoint sparsity, `bsa` with
+  `VLLM_OMNI_FASTH3_ASCEND_SPARSITY` for an explicit sparsity, or `dense` for
+  dense attention.
 
 So FastH3 Omni is supported on Ascend through the MindIE SD route; what the
 in-tree 64-token operator cannot do is run its tile128 layout.
