@@ -16,6 +16,7 @@ from vllm_omni.diffusion.attention.backends.abstract import (
     VideoTokenLayout,
     VideoTokenSpan,
 )
+from vllm_omni.diffusion.forward_context import ForwardContext, override_forward_context
 from vllm_omni.diffusion.models.minimax_h3.attention.fastvideo_h3 import (
     MiniMaxH3VSAImpl,
     _build_h3_region_block_map,
@@ -682,18 +683,15 @@ def test_ascend_block_sparse_schedule(monkeypatch):
     metadata = _h3_metadata((3,), (4, 4, 4), gate=q)
     sparse = Mock(return_value=q)
     monkeypatch.setitem(sys.modules, "mindiesd", types.SimpleNamespace(vsa_attention=sparse))
-    monkeypatch.setattr(fastvideo_h3, "is_forward_context_available", lambda: False)
-    assert active.forward_npu(q, k, v, metadata) is flash.return_value
+    with override_forward_context(None):
+        assert active.forward_npu(q, k, v, metadata) is flash.return_value
     flash.assert_called_once_with(q, k, v, metadata)
 
-    ctx = types.SimpleNamespace(denoise_step_idx=0, total_denoise_steps=8)
-    monkeypatch.setattr(fastvideo_h3, "is_forward_context_available", lambda: True)
-    monkeypatch.setattr(fastvideo_h3, "get_forward_context", lambda: ctx)
     for step in range(8):
-        ctx.denoise_step_idx = step
         expected = q if 1 <= step < 6 else flash.return_value
-        assert active.forward_npu(q, k, v, metadata) is expected
-        assert skipped.forward_npu(q, k, v, metadata) is flash.return_value
+        with override_forward_context(ForwardContext(denoise_step_idx=step, total_denoise_steps=8)):
+            assert active.forward_npu(q, k, v, metadata) is expected
+            assert skipped.forward_npu(q, k, v, metadata) is flash.return_value
     assert sparse.call_count == 5
     assert sparse.call_args.kwargs["mode"] == "vsa"
 
@@ -707,9 +705,6 @@ def test_ascend_projects_gate_only_for_active_vsa(monkeypatch, mocker, layer, st
     from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3Attention
 
     monkeypatch.setattr(fastvideo_h3.current_omni_platform, "is_npu", lambda: True)
-    ctx = types.SimpleNamespace(denoise_step_idx=step, total_denoise_steps=8)
-    monkeypatch.setattr(fastvideo_h3, "is_forward_context_available", lambda: True)
-    monkeypatch.setattr(fastvideo_h3, "get_forward_context", lambda: ctx)
     options = {"start_step": 1, "end_step": 2, "skip_layers": [3]}
     impl = _h3_impl(prefix=f"blocks.{layer}.attn", block_sparse=options)
 
@@ -726,7 +721,8 @@ def test_ascend_projects_gate_only_for_active_vsa(monkeypatch, mocker, layer, st
     attn._run_packed_attention_eager = mocker.Mock(return_value=q)
     attn.out_proj = mocker.Mock(return_value=(x, None))
 
-    attn(x, rope_table=None, cu_seqlens=torch.tensor([0, 4]), max_seqlen=4)
+    with override_forward_context(ForwardContext(denoise_step_idx=step, total_denoise_steps=8)):
+        attn(x, rope_table=None, cu_seqlens=torch.tensor([0, 4]), max_seqlen=4)
     projected = attn._run_packed_attention_eager.call_args.kwargs["gate_compress"]
     if expect_gate:
         attn.to_gate_compress.assert_called_once_with(x)

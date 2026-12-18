@@ -2708,6 +2708,7 @@ _BLOCK_SPARSE_TYPES = {
     "FASTVIDEO_VSA": ("vsa",),
 }
 BLOCK_SPARSE_BACKENDS = frozenset(_BLOCK_SPARSE_TYPES)
+_BLOCK_SPARSE_UNSET: Any = object()
 
 
 class RainFusionPrecision(str, Enum):
@@ -2758,17 +2759,17 @@ class MindIEParallelConfig:
 class BlockSparseSpec:
     """User-facing controls shared by block-sparse attention backends.
 
-    ``sparsity`` is the nominal fraction of key blocks dropped per query block;
-    ``start_step`` keeps the first N denoise steps dense and ``skip_layers`` (an
-    index selector such as "0-3,38") exempts individual DiT blocks. Those two are
-    the accuracy knobs to trade back quality at a fixed ``sparsity``.
-    ``precision`` selects the kernel precision mode (see ``RainFusionPrecision``).
+    ``sparsity`` is the nominal fraction of key blocks dropped per query block.
+    VSA defaults to checkpoint sparsity and ``mix`` precision. RainFusion defaults
+    to 0.8 and ``bf16`` and treats an explicit ``sparsity=None`` as zero.
+    ``start_step`` and ``end_step`` keep the first and last N denoise steps dense.
+    ``skip_layers`` exempts individual DiT blocks by index (for example, "0-3,38").
     """
 
-    sparsity: float | None = 0.8
+    sparsity: float | None = _BLOCK_SPARSE_UNSET
     start_step: int = 0
     end_step: int = 0
-    precision: str = RainFusionPrecision.BF16.value
+    precision: str = _BLOCK_SPARSE_UNSET
     skip_layers: str | list[int] | None = None
     skip_layer_indices: set[int] | None = field(default=None, repr=False)
     sparse_type: str = "rf_v2"
@@ -2776,8 +2777,13 @@ class BlockSparseSpec:
     parallel: dict | None = None
 
     def __post_init__(self) -> None:
+        is_vsa = self.sparse_type in _BLOCK_SPARSE_TYPES["FASTVIDEO_VSA"]
+        if self.sparsity is _BLOCK_SPARSE_UNSET:
+            self.sparsity = None if is_vsa else 0.8
+        if self.precision is _BLOCK_SPARSE_UNSET:
+            self.precision = "mix" if is_vsa else RainFusionPrecision.BF16.value
         self.sparsity = _in_range(self.sparsity, "block_sparse.sparsity", 0.0, 1.0)
-        if self.sparse_type in _BLOCK_SPARSE_TYPES["FASTVIDEO_VSA"]:
+        if is_vsa:
             valid = {"bf16", "fp16", "mix"}
             if self.parallel is not None:
                 raise ValueError("FastH3 does not support block_sparse.parallel")
@@ -2828,7 +2834,7 @@ class AttentionSpec:
         self.sparge = self._coerce(self.sparge, SpargeAttnSpec, "sparge")
         backend = self.backend.upper()
         if backend == "FASTVIDEO_VSA" and isinstance(self.block_sparse, Mapping):
-            self.block_sparse = {"sparse_type": "vsa", "sparsity": None, "precision": "mix", **self.block_sparse}
+            self.block_sparse = {"sparse_type": "vsa", **self.block_sparse}
         self.block_sparse = self._coerce(self.block_sparse, BlockSparseSpec, "block_sparse")
         self.sla = self._coerce(self.sla, SLASpec, "sla")
         if self.backend.upper() == "SLA_ATTN":

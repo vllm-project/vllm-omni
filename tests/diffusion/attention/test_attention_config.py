@@ -40,6 +40,7 @@ from vllm_omni.diffusion.data import (
     AttentionConfig,
     AttentionScheduleConfig,
     AttentionSpec,
+    BlockSparseSpec,
     OmniDiffusionConfig,
     build_attention_config,
     parse_attention_config,
@@ -266,6 +267,7 @@ class TestAttentionSpec:
     def test_block_sparse_defaults_applied_when_backend_selected(self):
         spec = AttentionSpec(backend="RAINFUSION_ATTN")
         assert spec.block_sparse.sparsity == 0.8
+        assert AttentionSpec(backend="RAINFUSION_ATTN", block_sparse={"sparsity": None}).block_sparse.sparsity == 0.0
         assert spec.backend_kwargs() == {
             "sparsity": 0.8,
             "start_step": 0,
@@ -280,6 +282,14 @@ class TestAttentionSpec:
         assert spec.block_sparse.precision == "mix"
         assert "sparse_type" not in spec.backend_kwargs()["block_sparse"]
         assert AttentionSpec(**asdict(spec)).backend_kwargs() == spec.backend_kwargs()
+
+    @pytest.mark.parametrize("options", [{}, {"sparsity": 0.8, "precision": "bf16"}])
+    def test_fasth3_block_sparse_typed_and_mapping_agree(self, options):
+        typed = AttentionSpec(backend="FASTVIDEO_VSA", block_sparse=BlockSparseSpec(sparse_type="vsa", **options))
+        mapped = AttentionSpec(backend="FASTVIDEO_VSA", block_sparse=options)
+        assert typed.backend_kwargs() == mapped.backend_kwargs()
+        assert typed.block_sparse.sparsity == options.get("sparsity")
+        assert typed.block_sparse.precision == options.get("precision", "mix")
 
     @pytest.mark.parametrize(
         "options",
