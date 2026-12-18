@@ -214,6 +214,9 @@ head on the reviewer host.
   contract verification instead of dependency setup or pytest.
 - For hardware-dependent paths, run available static/CPU checks and name the
   exact GPU/NPU gap. Never simulate device evidence.
+- For [new user-facing performance optimizations](../../../docs/contributing/README.md#new-user-facing-performance-optimizations),
+  verify the documented default and fallback against the runtime path, check
+  opt-in guidance where applicable, and match the baseline to the claim.
 - For performance or accuracy claims, require comparable base/head runs with
   the same environment, workload, warmup, repetitions, and quality criteria.
 
