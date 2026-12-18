@@ -95,15 +95,31 @@ def test_turn_mode_keeps_silent_vision_follow_during_overlap() -> None:
     assert decision["force_listen"] is False
 
 
-def test_turn_mode_drops_sticky_frame_mic_silence_during_overlap() -> None:
-    """AURA --vad attaches a JPEG to every mic chunk; that is not vision-follow."""
+def test_turn_mode_keeps_explicit_silent_pcm_vision_follow_during_overlap() -> None:
+    """Legacy non-VAD: is_speech=false + silent PCM + JPEG is still vision-follow."""
     session = _session()
     session.capabilities = type(session.capabilities)(
         required_input_modalities=frozenset({"video"}),
         optional_input_modalities=frozenset({"audio"}),
     )
-    payload = {"format": "pcm16", "audio": _pcm16(0.0), "video_frames": ["frame"], "is_speech": False}
+    payload = {"format": "pcm16", "audio": _pcm16(0.0), "video_frames": ["frame"]}
     decision = overlap_policy.decide(session, {"is_speech": False}, payload, auto_responds=False)
+    assert decision["action"] == "listen"
+    assert decision["reason"] == "vision_follow"
+    assert decision["buffer_audio"] is True
+
+
+def test_turn_mode_drops_sticky_frame_mic_silence_during_overlap() -> None:
+    """AURA --vad stamps ``vad`` on each mic chunk; a sticky JPEG on that chunk is not vision-follow."""
+    session = _session()
+    session.capabilities = type(session.capabilities)(
+        required_input_modalities=frozenset({"video"}),
+        optional_input_modalities=frozenset({"audio"}),
+    )
+    payload = {"format": "pcm16", "audio": _pcm16(0.0), "video_frames": ["frame"]}
+    decision = overlap_policy.decide(
+        session, {"vad": {"is_speech": False, "backend": "silero"}}, payload, auto_responds=False
+    )
     assert decision["action"] == "drop"
     assert decision["reason"] == "silence_or_noise"
     assert decision["buffer_audio"] is False

@@ -38,7 +38,7 @@
     clientCommit: false,
     pushToTalk: !vad,
     stickyCamera: true,
-    requireVideoFrames: true,
+    requireVideoFrames: vad,
     autoCamera: vad,
     // OmniInteract / Native AURA clock: 2 fps. Other profiles omit this and stay at 1 s.
     cameraIntervalMs: 500,
