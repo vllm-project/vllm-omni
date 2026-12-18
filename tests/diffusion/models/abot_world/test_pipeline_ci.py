@@ -658,7 +658,7 @@ def test_relative_rope_prefills_one_frame_then_whole_blocks(num_frames: int, ok:
             _parse(pipeline, num_frames=num_frames, refs=None)
 
 
-@pytest.mark.parametrize("num_frames", [None, OmniDiffusionSamplingParams().num_frames])
+@pytest.mark.parametrize("num_frames", [None, 1])
 @pytest.mark.parametrize(("relative", "expected"), [(False, (9, 512, 832)), (True, (13, 704, 1280))])
 def test_default_frame_count_and_geometry_follow_the_checkpoint(
     num_frames: int | None, relative: bool, expected: tuple[int, int, int]

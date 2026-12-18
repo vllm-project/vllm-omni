@@ -332,7 +332,7 @@ def test_sana_video_i2v_omitted_num_frames_uses_model_default():
         extra_args={"use_resolution_binning": False},
     )
 
-    assert req.sampling_params.num_frames == 1
+    assert req.sampling_params.num_frames is None
     output = pipeline.forward(req)
 
     assert output.output.shape == (1, 3, 81, 2, 2)
@@ -605,7 +605,7 @@ def test_diffusers_adapter_t2v_omitted_num_frames_uses_sana_default():
         seed=42,
         generator_device="cpu",
     )
-    assert req.sampling_params.num_frames == 1
+    assert req.sampling_params.num_frames is None
 
     kwargs = adapter._build_call_kwargs(req)
 
@@ -629,7 +629,7 @@ def test_diffusers_adapter_i2v_omitted_num_frames_uses_sana_default():
         seed=42,
         generator_device="cpu",
     )
-    assert req.sampling_params.num_frames == 1
+    assert req.sampling_params.num_frames is None
 
     kwargs = adapter._build_call_kwargs(req)
 
@@ -899,7 +899,7 @@ def test_sana_video_t2v_omitted_num_frames_uses_model_default():
         generator_device="cpu",
     )
 
-    assert req.sampling_params.num_frames == 1
+    assert req.sampling_params.num_frames is None
     output = pipeline.forward(req)
 
     assert output.output.shape == (1, 3, 81, 2, 2)
