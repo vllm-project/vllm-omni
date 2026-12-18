@@ -429,6 +429,23 @@ def test_text_to_text_001(omni_server, openai_client) -> None:
     openai_client.send_omni_request(request_config, request_num=get_max_batch_size())
 
 
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize("platform", ["cuda", "rocm"])
+@pytest.mark.parametrize("server_params", talker_dspark_params)
+def test_talker_dspark_platform_config(server_params: OmniServerParams, platform: str) -> None:
+    from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
+
+    assert server_params.stage_config_path is not None
+    deploy = _apply_platform_overrides(load_deploy_config(server_params.stage_config_path), platform=platform)
+    talker = next(stage for stage in deploy.stages if stage.stage_id == 1)
+    draft = talker.engine_extras["speculative_config"]
+    assert draft["method"] == "dspark"
+    assert draft["model"] == str(_TALKER_DRAFT_DIR)
+    assert talker.async_scheduling is True
+    assert talker.default_sampling_params["stop_token_ids"] == []
+
+
 @pytest.mark.advanced_model
 @pytest.mark.omni
 @hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
