@@ -467,16 +467,23 @@ The default budget reserves 1 GiB for the pipeline and includes 1 GiB of peak
 headroom per operation. Preparation uses a 1024 x 1024 image unless both
 `diffusion_kv_profile_height` and `diffusion_kv_profile_width` are supplied.
 Each rank uses the same assignment as serving. Auto screens candidates using
-a singleton measurement and checks actual full and tail batch costs. Earlier
-groups keep their limits while later groups have space reserved for K=1.
+a singleton measurement before probing full and tail batches. If a full-batch
+probe runs out of memory, the runner releases temporary tensors, synchronizes,
+and clears unused accelerator cache before trying half the size. It then searches
+upward for the largest feasible batch. Tail costs can vary with the remainder,
+so a budget rejection alone does not rule out larger batches. Earlier groups
+keep their limits while later groups have space reserved for K=1.
 This is a conservative capacity estimate for prepared examples, not a latency
 search or a hard bound on larger requests. Capture costs are checked again
 and the larger estimate is charged before preparing another operation.
 
 The local planner groups tensors by shape, strides, dtype and device. It packs
 one batch at a time and preserves real edge shapes and original batch extents.
-All forwards use the caller stream. Each graph signature owns one static input
-and output. The runner copies outputs before reuse. Before packing, the runner
+All forwards use the caller stream. Only full batches create graphs, including
+groups whose full size is one. A measured tail reuses a matching full-batch
+graph or runs eagerly. The budget reserves room for the largest eager tail
+alongside resident graphs. Each graph owns one static input and output.
+The runner copies outputs before reuse. Before packing, the runner
 checks all local group counts and batch extents against the prepared profile.
 A profile miss routes the entire local request through single-tile eager execution
 without graph replay, profiling or capture.

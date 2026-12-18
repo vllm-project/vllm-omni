@@ -7,7 +7,7 @@ import torch
 
 from tests.helpers.vae_tile_controlled_backend import ControlledBackend
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import TileTask
-from vllm_omni.diffusion.vae_tile_admission import VaeTileAdmissionError, VaeTileBudget, parse_batch_size, select_k
+from vllm_omni.diffusion.vae_tile_admission import SignatureCost, VaeTileAdmissionError, VaeTileBudget
 from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
 from vllm_omni.diffusion.vae_tile_runtime import DeviceSubmissionGate
 
@@ -77,15 +77,20 @@ def test_no_probe_without_headroom():
     assert runner.backend.measure_calls == 0
 
 
-def test_replay_full_and_tail_then_invalidate():
+@pytest.mark.parametrize("count", [9, 10])
+def test_replay_full_and_run_tail_eager_then_invalidate(count, mocker):
     runner = make(True, 4)
-    tasks = tiles()
+    tasks = tiles(count)
+    pack = mocker.spy(runner, "pack")
     prepare(runner, tasks)
-    assert len(runner.backend.graphs) == 2
+    assert pack.call_count == runner.backend.measure_calls + 1  # Only the full capture packs again.
+    assert len(runner.backend.graphs) == 1
     first = runner.run(tasks)
-    assert runner.last_run["graph_batches"] == 3
+    assert runner.last_run["graph_batches"] == 2
+    assert runner.last_run["eager_batches"] == runner.last_run["tail_batches"] == 1
+    assert runner.last_run["mode"] == "mixed"
     with pytest.raises(VaeTileAdmissionError):
-        runner.run(tasks[:2])
+        runner.run(tasks[:3])
     runner.invalidate()
     assert not runner.backend.graphs
     assert torch.equal(first[-1][1], tasks[-1].tensor * 2)
@@ -103,19 +108,20 @@ def test_no_fit_and_actual_capture_overflow(monkeypatch):
     assert runner.prepared_report is None
 
 
-@pytest.mark.parametrize("value", [0, -1, True, 1.2, "bad"])
+@pytest.mark.parametrize("value", [0, -1, True, 1.2, "bad", "4"])
 def test_invalid_k(value):
     with pytest.raises(ValueError):
-        parse_batch_size(value)
+        VaeTileLimits(value)
 
 
 def test_fixed_batch_does_not_silently_shrink():
-    assert select_k(9, budget=3, estimate=lambda k: k, requested=4) == 0
+    runner = make(k=4)
+    with pytest.raises(VaeTileAdmissionError):
+        prepare(runner, tiles(), 300)
+    assert runner.backend.measure_calls == 1
 
 
 def test_auto_reduces_k_on_nonlinear_cost_and_dispatches_tensors(monkeypatch):
-    from vllm_omni.diffusion.vae_tile_admission import SignatureCost
-
     runner = make()
     runner.backend.cost = lambda x: SignatureCost(999 if len(x) > 3 else 100 * len(x), 0)
     tasks = tiles(7)
@@ -131,3 +137,89 @@ def test_auto_reduces_k_on_nonlinear_cost_and_dispatches_tensors(monkeypatch):
     monkeypatch.setattr(runner, "exec_many", execute)
     runner.run(tasks)
     assert sizes == [3, 3]
+
+
+def test_tail_reuses_another_groups_full_graph_and_keeps_original_batch():
+    runner = make(True, 4)
+    tasks = tiles(6) + [TileTask(6, (6,), torch.ones(2, 2, 1, 4, 4))]
+    prepare(runner, tasks)
+    assert len(runner.backend.graphs) == 2
+    results = runner.run(tasks)
+    assert runner.last_run["tail_batches"] == 1
+    assert runner.last_run["graph_batches"] == 3
+    assert all(torch.equal(value, tasks[i].tensor * 2) for i, value in results)
+
+
+def test_eager_tails_share_workspace_while_graph_is_resident(monkeypatch):
+    runner = make(True, 4)
+    with DeviceSubmissionGate().authorize_capture("test") as auth:
+        report = runner.prepare([tiles(9), tiles(10)], VaeTileBudget(600), auth, margin_ratio=0, margin_bytes=0)
+    assert report.predicted_peak_bytes == 400 + 200
+    assert runner.backend.measure_calls == 3
+    assert len(runner.backend.graphs) == 1
+    monkeypatch.setattr(runner.backend, "capture", lambda *args: 401)
+    with pytest.raises(VaeTileAdmissionError, match="Captured"):
+        prepare(runner, tiles(10), 600)
+    assert not runner.backend.graphs
+
+
+@pytest.mark.parametrize(("count", "initial"), [(24, 8), (14, 7)])
+def test_auto_screens_then_recovers_from_probe_oom_and_refines(count, initial):
+    runner = make(True)
+    probes = []
+
+    def cost(x):
+        probes.append(len(x))
+        if len(x) > 6:
+            runner.backend.events.append("oom")
+            raise torch.OutOfMemoryError("simulated")
+        return SignatureCost(100 * len(x), 0)
+
+    runner.backend.cost = cost
+    # For 14 tiles, size 5 + tail 4 fails the budget but size 6 + tail 2 fits.
+    report = prepare(runner, tiles(count), 800)
+    assert list(report.batch_sizes.values()) == [6]
+    assert probes[:3] == [1, initial, initial // 2]
+    assert max(probes) == initial
+    assert runner.backend.events[-2:] == ["oom", "sync"]
+    assert len(runner.backend.graphs) == 1
+
+
+def test_pack_oom_cleanup_failure_stops_search(mocker):
+    runner = make()
+    pack = mocker.patch.object(runner, "pack", side_effect=torch.OutOfMemoryError())
+    mocker.patch.object(runner.backend, "synchronize", side_effect=[None, RuntimeError("sync failed"), None])
+    with pytest.raises(RuntimeError, match="sync failed"):
+        prepare(runner, tiles())
+    pack.assert_called_once()
+    assert runner.backend.releases == ["prepare", "prepare_failed"]
+
+
+@pytest.mark.parametrize("size", ["auto", 4])
+def test_no_retry_below_one_or_below_fixed_batch(size):
+    runner = make(k=size)
+
+    def cost(x):
+        if size == "auto" or len(x) == size:
+            raise torch.OutOfMemoryError("simulated")
+        return SignatureCost(100, 0)
+
+    runner.backend.cost = cost
+    with pytest.raises(VaeTileAdmissionError):
+        prepare(runner, tiles())
+    assert runner.backend.measure_calls == (1 if size == "auto" else 2)
+    assert runner.prepared_report is None
+
+
+def test_non_oom_errors_and_capture_failures_are_not_retried(mocker):
+    runner = make(True)
+    runner.backend.cost = mocker.Mock(side_effect=RuntimeError("bad kernel"))
+    with pytest.raises(RuntimeError, match="bad kernel"):
+        prepare(runner, tiles())
+    runner.backend.cost.assert_called_once()
+    runner = make(True)
+    capture = mocker.patch.object(runner.backend, "capture", side_effect=torch.OutOfMemoryError())
+    with pytest.raises(torch.OutOfMemoryError):
+        prepare(runner, tiles())
+    capture.assert_called_once()
+    assert runner.prepared_report is None

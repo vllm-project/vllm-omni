@@ -36,7 +36,10 @@ def test_single_stream_replay_and_ownership(graph, k):
         if k == "auto":
             assert list(report.batch_sizes.values()) == [7]
         first = runner.run(tasks)
-        assert runner.last_run["graph_batches"] == (runner.last_run["units"] if runner.contract.capture_safe else 0)
+        stats = runner.last_run
+        assert stats["graph_batches"] == (stats["full_batches"] if runner.contract.capture_safe else 0)
+        if runner.contract.capture_safe and k == 3:
+            assert stats["tail_batches"] == stats["eager_batches"] == 1
         runner.run(list(reversed(tasks)))
         for i, out in first:
             torch.testing.assert_close(out, tasks[i].tensor * 2 + 1)
