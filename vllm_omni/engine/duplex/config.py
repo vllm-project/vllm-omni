@@ -1019,6 +1019,18 @@ class DuplexSessionConfig:
                     )
         if isinstance(payload.get("extra_body"), dict):
             extra = payload["extra_body"]
+            # A replacement reference clip must arrive with its own transcript in
+            # the same update. ``dict.update`` below would otherwise silently pair
+            # a new ``ref_audio`` with a stale ``ref_text`` from an earlier update
+            # (the staleness survives an explicit clear), and the Fish S2-Pro
+            # plugin would clone the new clip with the old words. Drop the stale
+            # transcript so the plugin rejects the update with
+            # ``invalid_ref_audio``; re-sending the current clip (an exact echo)
+            # and updates that carry a fresh ``ref_text`` are unaffected.
+            if isinstance(extra.get("ref_audio"), str) and "ref_text" not in extra:
+                current_ref = self.extra_body["ref_audio"] if "ref_audio" in self.extra_body else self.ref_audio
+                if extra["ref_audio"] != current_ref:
+                    self.extra_body.pop("ref_text", None)
             self.extra_body.update(
                 (k, v) for k, v in extra.items() if k not in ("realtime_audio", "realtime_output_audio_format")
             )
