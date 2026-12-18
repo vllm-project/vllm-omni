@@ -70,6 +70,14 @@ Closed-loop, audio-clocked interaction benchmark (`mpeval.unified.v3`) for spoke
 - **Dataset**: Pinned [`ChengqianMa/Duplex-MPE`](https://huggingface.co/datasets/ChengqianMa/Duplex-MPE) (`2,000` explicit/implicit pairs; `--mini` `20`-pair smoke subset)
 - **Key metrics**: target response rate (`TR`), conditional/unconditional answer accuracy (`AA`), bystander silence preservation (`SP`), answering-window yield (`AY`)
 
+### [Robot](robot/README.md) — Multi-Robot Policy Serving
+
+Model-agnostic benchmark for robot policies served over the OpenPI endpoint (`/v1/realtime/robot/openpi`): N simulated robots, one websocket each, swept over robot counts.
+
+- **Layout**: `robot/bench_robot.py` (driver), `robot/robot_workload.py` (observation profiles, pacing), `robot/robot_metrics.py`
+- **Pacing**: back-to-back, synchronous at a control rate, or asynchronous with prefetch
+- **Key metrics**: latency percentiles (first step vs. steady state), throughput, robot stall time, deadline misses, robots per server under a deadline, concurrent-vs-alone action parity
+
 ### Common serving metrics framework
 
 `vllm_omni/benchmarks/` extends `vllm bench serve --omni` with Omni-specific datasets, backends, and multimodal metrics. Key metrics include:
