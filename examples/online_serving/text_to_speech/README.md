@@ -19,7 +19,6 @@ For the full list of supported architectures across all modalities, see
 | Chatterbox Turbo / Original | `ResembleAI/chatterbox-turbo`, `ResembleAI/chatterbox` | ✓ (`ref_audio`, no transcript) | ✓ (PCM / WAV + WebSocket) | built-in `default` or uploaded audio | ✓ |
 | Confucius4-TTS | `netease-youdao/Confucius4-TTS` | ✓ (`ref_audio`, required) | — | uploaded audio voice supported; no presets | — |
 | CosyVoice3 | `FunAudioLLM/Fun-CosyVoice3-0.5B-2512` | ✓ (`ref_audio`+`ref_text`, required) | ✓ (PCM stream) | — | — |
-| Fish Audio Drama 3 | `fishaudio/drama-3` | ✓ (`ref_audio`+`ref_text`) | ✓ (PCM stream) | speaker and event tags in `input` | — |
 | Fish Speech S2 Pro | `fishaudio/s2-pro` | ✓ (`ref_audio`+`ref_text`) | ✓ (PCM stream) | — | ✓ |
 | Gepard-1.0 | `nineninesix/gepard-1.0` | — (zero-shot default voice) | ✓ (PCM / WAV stream) | `default` only | — |
 | GLM-TTS | `zai-org/GLM-TTS` | ✓ (`ref_audio`+`ref_text`, required) | ✓ (PCM stream) | — | ✓ |
@@ -34,6 +33,8 @@ For the full list of supported architectures across all modalities, see
 | Voxtral TTS | `mistralai/Voxtral-4B-TTS-2603` | ✓ (gated upstream) | ✓ | ✓ (presets) | ✓ |
 
 For CosyVoice3, use the [speech client](cosyvoice3/speech_client.py) or follow the [single-device Ascend 950PR recipe](../../../recipes/FunAudioLLM/CosyVoice3-Ascend950PR.md) to verify WAV and streaming PCM output.
+
+For the earlier Fish Audio deployment, see [Drama 3](#fish-audio-drama-3).
 
 ## Chatterbox Turbo and Original
 
@@ -496,6 +497,10 @@ rare sub-300 ms gap.
 ---
 
 ## Fish Audio Drama 3
+
+On vLLM 0.34, the default profile resolves both the AR and DAC stages to Model
+Runner V2. End-to-end speech generation with this profile is unvalidated.
+The following example documents the earlier deployment.
 
 35B-total / 3B-active MoE TTS at 44.1 kHz: a Qwen3.5 MoE backbone samples one
 semantic token per frame and a codebook tower predicts the other 9 codebooks.

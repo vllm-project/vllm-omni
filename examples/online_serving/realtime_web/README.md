@@ -14,11 +14,37 @@ This implements [RFC #7222](https://github.com/vllm-project/vllm-omni/issues/722
 | `joyai-turn` | Latest observation once per second while idle, or **Send observation**; waits for response completion and playback | Camera frames without audio input | Yes |
 | `joyai-turn --speech-input` | Hold to talk; release commits speech, then camera observations resume while idle | Latest frame with speech and camera-only observations | Yes |
 | `joyai-turn --speech-input --vad` | Server detects trailing silence; speech interrupts replies | Latest frame with each utterance; no automatic camera-only commits | Yes |
+| `personaplex-native` | Model-controlled conversation, continuous audio input | No | No |
 
 Qwen3 VAD uses an engine-owned duplex plugin: microphone upload continues
 while replies stream, and speech can interrupt generation and playback. The
 checkpoint still generates committed turns; this is not native streaming-input
 KV decoding.
+
+## PersonaPlex: native duplex with Assistant captions
+
+Start the PersonaPlex backend, then the shared WebUI in a second terminal:
+
+```bash
+vllm serve nvidia/personaplex-7b-v1 --omni --port 8091 \
+    --deploy-config vllm_omni/deploy/personaplex.yaml
+
+python -m examples.online_serving.realtime_web --profile personaplex-native \
+    --ws-backend ws://127.0.0.1:8091 --port 7862
+```
+
+Open `http://localhost:7862`, set the role prompt, and start a session. The
+profile uses the bundled `NATF2.pt` voice. Microphone upload continues while
+the assistant speaks. Muting silences any buffered samples and keeps sending
+80 ms frames of 24 kHz float32 PCM on schedule. Playback uses PCM16.
+
+Assistant captions come from the model's native text tokens. User speech is
+not transcribed, and no separate ASR is added. The WebUI does not save audio.
+PersonaPlex keeps a continuous response ID, so the UI starts another
+**Assistant** row after a caption gap of at least two seconds on the output
+audio timeline. This is a display heuristic: short replies may share a row,
+and long pauses within a reply may split it. It does not cancel generation or
+clear playback, and network delays alone do not create rows.
 
 ## MiniCPM: existing command stays valid
 
@@ -147,7 +173,7 @@ Create an overlay named `qwen3_vad.yaml`, replacing both paths with absolute pat
 on the backend host:
 
 ```yaml
-base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml
+base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex.yaml
 duplex_session:
   server_vad_model_path: /path/to/silero_vad.onnx
 ```
@@ -241,7 +267,7 @@ while serving. Pre-download it into the Hugging Face cache, or point the overlay
 local copy next to the Silero artifact:
 
 ```yaml
-base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml
+base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex.yaml
 duplex_session:
   server_vad_model_path: /path/to/silero_vad.onnx
   semantic_vad_model_path: /path/to/smart-turn-v3.2-cpu.onnx

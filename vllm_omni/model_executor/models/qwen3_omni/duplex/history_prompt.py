@@ -60,6 +60,7 @@ class PromptGroup:
     messages: tuple[dict, ...]
     audio: tuple[str, ...]
     images: tuple[str | EncodedVisualImage, ...] = ()
+    positions: tuple[int, ...] = ()
 
     @classmethod
     def from_history(
@@ -79,6 +80,7 @@ class PromptGroup:
         made a previously summarized or omitted image current again.
         """
         messages, audio, seen, images = [], [], set(), []
+        positions = []
         for index, message in enumerate(state.history[start:end], start):
             if not preserve_images and state.covered_camera(index):
                 continue
@@ -124,8 +126,9 @@ class PromptGroup:
                     parts.append({"type": "text", "text": transcript})
             if text and not contains_images:
                 parts.append({"type": "text", "text": text})
+            positions.append(index)
             messages.append({"role": message.get("role", "user"), "content": parts})
-        return cls(tuple(messages), tuple(audio), tuple(images))
+        return cls(tuple(messages), tuple(audio), tuple(images), tuple(positions))
 
     @classmethod
     def from_visual(
@@ -211,6 +214,7 @@ class HistoryPrompt:
     groups: tuple[PromptGroup, ...]
     summary: str
     visual_summaries: tuple[str, ...] = ()
+    source_ids: tuple[int, ...] = ()
 
     @classmethod
     def from_state(cls, state: QwenHistoryState, groups: Sequence[PromptGroup]) -> HistoryPrompt:
@@ -219,7 +223,7 @@ class HistoryPrompt:
             _visual_note(item, state.visual.inputs, state.history, label="Visual observations from source messages")
             for item in state.visual.summaries()
         )
-        return cls(tuple(groups), state.summary, notes)
+        return cls(tuple(groups), state.summary, notes, state.snapshot.source_ids if state.snapshot else ())
 
 
 def text_of(message: Message) -> str:
@@ -273,12 +277,20 @@ def format_qwen_history(messages: Sequence[dict]) -> list[dict]:
 
 
 def compose_foreground(
-    runtime: Mapping[str, object], groups: Sequence[PromptGroup], summary: str, visual: Sequence[str]
+    runtime: Mapping[str, object],
+    groups: Sequence[PromptGroup],
+    summary: str,
+    visual: Sequence[str],
+    *,
+    evidence: Sequence[dict] = (),
+    visible: Sequence[dict] | None = None,
 ) -> tuple[list[dict], list[str], list[str | EncodedVisualImage]]:
     """Compose system instructions, memory and selected whole turns."""
     messages = []
     if runtime.get("instructions"):
         messages.append({"role": "system", "content": runtime["instructions"]})
+    for turn in evidence:
+        messages.extend(turn["messages"])
     if summary:
         messages.append(
             {
@@ -293,10 +305,17 @@ def compose_foreground(
         messages.append({"role": "user", "content": "Earlier visual memory (reference data):\n" + item})
     history, audio, images = [], [], []
     for group in groups:
-        history.extend(group.messages)
+        if visible is None:
+            history.extend(group.messages)
+        else:
+            history.extend(dict(message, _src=i) for i, message in zip(group.positions, group.messages, strict=True))
         audio.extend(group.audio)
         images.extend(group.images)
+    if visible is not None:
+        from .tools_utils import splice_tool_turns
+
+        history = splice_tool_turns(history, visible)
     if runtime.get("initial_user_text"):
         history.append({"role": "user", "content": runtime["initial_user_text"]})
-    messages.extend(format_qwen_history(history))
+    messages.extend(format_qwen_history(history) if visible is None else history)
     return messages, audio, images

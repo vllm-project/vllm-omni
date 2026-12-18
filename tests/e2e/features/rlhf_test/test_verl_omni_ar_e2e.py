@@ -200,7 +200,7 @@ def init_server(request: pytest.FixtureRequest):
 
 @pytest.mark.core_model
 @pytest.mark.omni
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_ar_rollout_returns_tokens_and_logprobs(init_server):
     """Concurrent student rollouts: token ids, one finite logprob per token, verl stop reason."""
     text_config = _text_config(_resolve_model_path(MODEL))
@@ -228,7 +228,7 @@ def test_ar_rollout_returns_tokens_and_logprobs(init_server):
 
 @pytest.mark.core_model
 @pytest.mark.omni
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_ar_teacher_scores_prompt_logprobs(init_server):
     """Teacher logprob mode: ``max_tokens=1, prompt_logprobs=0`` scores the sequence it was given."""
     text_config = _text_config(_resolve_model_path(MODEL))
@@ -248,7 +248,7 @@ def test_ar_teacher_scores_prompt_logprobs(init_server):
 
 @pytest.mark.core_model
 @pytest.mark.omni
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_ar_teacher_hidden_states_match_the_forward_pass(init_server):
     """Teacher hidden-state mode: opted-in requests get their prefill rows once; plain ones get none.
 
@@ -293,7 +293,7 @@ def test_ar_teacher_hidden_states_match_the_forward_pass(init_server):
 
 @pytest.mark.core_model
 @pytest.mark.omni
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_ar_sleep_wake_keeps_serving_the_rollout(init_server):
     """RL loop phases on worker v2: rollout, sleep, wake, rollout again."""
     text_config = _text_config(_resolve_model_path(MODEL))
