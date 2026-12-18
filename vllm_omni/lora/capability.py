@@ -524,6 +524,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "OmniVoicePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "OvisImagePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "PAN2ModularPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
+    "PH3ImageModularPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "PhysisH3Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "PhysisLTXPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "PhysisWanPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),

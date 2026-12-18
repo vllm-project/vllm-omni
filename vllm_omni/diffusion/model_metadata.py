@@ -176,6 +176,12 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         final_output_type="image",
         attention_mask_free=True,
     ),
+    # P-Image-OSS: text-to-image on the MiniMax-H3 packed layout, whose
+    # alignment padding is a second packed document.
+    "PH3ImageModularPipeline": DiffusionModelMetadata(
+        final_output_type="image",
+        attention_mask_free=True,
+    ),
     # TaoMate-H3 is a text-prompted streaming model on the MiniMax-H3 packed
     # layout; alignment padding is a second packed document, as for H3.
     "TaoMateH3Pipeline": DiffusionModelMetadata(
