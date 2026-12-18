@@ -358,6 +358,15 @@ class QwenDataPlane(DuplexDataPlane):
 
             if suppress_audio and speakable:
                 yield _event(event_text=speakable, event_audio="", end_of_turn=False, audio_complete=False)
+            # The audio goes first so that it opens or joins the response the
+            # recovered call is published in.
+            if not suppress_audio:
+                yield _event(
+                    event_text=speakable if stage_id == 0 else (text or ""),
+                    event_audio=encoded or "",
+                    end_of_turn=finished and not calls,
+                    audio_complete=finished and stage_id == 2 and not calls,
+                )
             for call in calls:
                 yield _event(
                     event_text="",
@@ -366,14 +375,7 @@ class QwenDataPlane(DuplexDataPlane):
                     audio_complete=False,
                     function_call=call,
                 )
-            if not suppress_audio:
-                yield _event(
-                    event_text=speakable if stage_id == 0 else (text or ""),
-                    event_audio=encoded or "",
-                    end_of_turn=finished,
-                    audio_complete=finished and stage_id == 2,
-                )
-            elif finished:
+            if finished and (suppress_audio or calls):
                 yield _event(
                     event_text="",
                     event_audio="",

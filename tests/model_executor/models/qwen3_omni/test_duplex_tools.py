@@ -149,11 +149,13 @@ def test_unclosed_call_is_emitted_when_the_last_stage_finishes():
     held = list(plane.project(_output('<tool_call>\n{"name": "get_current_time", "arguments": {}}'), context=context))
     assert all("qwen_function_call" not in event and event["end_of_turn"] is False for event in held)
     last = list(plane.project(_output("", stage_id=2, finished=True, audio=True), context=context))
-    assert [event["end_of_turn"] for event in last] == [False, True]
-    assert last[0]["qwen_function_call"]["name"] == "get_current_time"
+    assert [event["end_of_turn"] for event in last] == [False, False, True]
+    assert [event["audio_complete"] for event in last] == [False, False, True]
+    assert last[0]["audio_data"] == "AAAA"
+    assert "qwen_function_call" not in last[0]
+    assert last[1]["qwen_function_call"]["name"] == "get_current_time"
+    assert last[-1]["audio_data"] == ""
     assert "qwen_function_call" not in last[-1]
-    assert last[-1]["audio_data"] == "AAAA"
-    assert last[-1]["audio_complete"] is True
 
 
 def test_plain_text_still_passes_through():
