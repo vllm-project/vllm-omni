@@ -42,7 +42,7 @@ from vllm_omni.diffusion.cache.cachedit import (
 from vllm_omni.diffusion.cache.prompt_embed_cache import PromptEmbedCache
 from vllm_omni.diffusion.cache.teacache.hook import TeaCacheHook
 from vllm_omni.diffusion.cancellation import check_request_cancellation
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig, uses_rank_local_dp_concurrency
 from vllm_omni.diffusion.distributed.parallel_state import get_world_group, init_world_group
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.forward_context import (
@@ -1335,9 +1335,14 @@ class MiniMaxH3Pipeline(
                 "attention_sigma_schedule and latent_refine would be rejected. Remove the default ranges or the "
                 "latent_refine default."
             )
-        self._latent_clip_cache = LatentClipCache(
-            latent_cache_clips(additional_config), directory=latent_cache_dir(additional_config)
-        )
+        latent_directory = latent_cache_dir(additional_config)
+        if latent_directory is not None and uses_rank_local_dp_concurrency(od_config):
+            raise ValueError(
+                "MiniMax H3 cannot combine latent_cache_dir with rank-local data parallelism (data_parallel_size > 1 "
+                "with hsdp_data_parallel or an allgather layerwise offload): each DP rank runs its own request and "
+                "only global rank 0 writes latents."
+            )
+        self._latent_clip_cache = LatentClipCache(latent_cache_clips(additional_config), directory=latent_directory)
         self.device = get_local_device()
         if file_backed:
             if (

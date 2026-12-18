@@ -8,7 +8,7 @@ import pytest
 import torch
 from PIL import Image
 
-from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.models.minimax_h3 import latent_cache as latent_cache_module
 from vllm_omni.diffusion.models.minimax_h3.continuation import (
     ContinuationWindow,
@@ -748,6 +748,42 @@ def test_pipeline_builds_its_latent_cache_before_loading_weights(tmp_path, monke
     for value, error in (("relative/latents", ValueError), (str(tmp_path / "file"), FileExistsError)):
         with pytest.raises(error):
             build({"latent_cache_dir": value})
+
+
+@pytest.mark.parametrize("data_parallel", ["hsdp", "allgather", "replicated"])
+def test_latent_cache_dir_refuses_rank_local_data_parallelism(tmp_path, monkeypatch, data_parallel):
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
+
+    class LoadingError(Exception):
+        pass
+
+    def loading():
+        raise LoadingError
+
+    options = {"parallel_config": DiffusionParallelConfig(data_parallel_size=2)}
+    if data_parallel == "hsdp":
+        options["parallel_config"] = DiffusionParallelConfig(use_hsdp=True, hsdp_shard_size=2, hsdp_data_parallel=True)
+    elif data_parallel == "allgather":
+        options["diffusion_offload_config"] = {
+            "mode": "layer",
+            "components": ["dit"],
+            "layer_options": {"dit": {"weight_transfer": "allgather"}},
+        }
+
+    def build(additional_config):
+        pipeline = object.__new__(pipeline_module.MiniMaxH3Pipeline)
+        od_config = OmniDiffusionConfig(additional_config=additional_config, **options)
+        pipeline_module.MiniMaxH3Pipeline.__init__(pipeline, od_config=od_config)
+
+    monkeypatch.setattr(pipeline_module, "get_local_device", loading)
+    with pytest.raises(LoadingError):
+        build(None)
+    rank_local = data_parallel != "replicated"
+    with pytest.raises(ValueError if rank_local else LoadingError) as error:
+        build({"latent_cache_dir": str(tmp_path / "latents")})
+    if rank_local:
+        assert "latent_cache_dir with rank-local data parallelism" in str(error.value)
+        assert not (tmp_path / "latents").exists()
 
 
 def test_continue_from_survives_a_restart_through_the_latent_directory(tmp_path):

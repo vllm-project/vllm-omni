@@ -570,7 +570,10 @@ curl -s http://localhost:8091/v1/videos \
   accepted as `continue_from` only when both files exist. The API server and
   every DiT rank must see the same directory. When storage expiration
   (`VLLM_OMNI_SERVER_STORAGE__FILE_TTL`) deletes a video, both files go with
-  it; nothing else prunes the directory.
+  it; nothing else prunes the directory. The server refuses to start with
+  `latent_cache_dir` under rank-local data parallelism (`data_parallel_size > 1`
+  with `hsdp_data_parallel` or an allgather layerwise offload), where each DP
+  rank runs its own request.
 
 ### MiniMax H3 Early-Only Video Conditioning (`keep_steps`)
 
