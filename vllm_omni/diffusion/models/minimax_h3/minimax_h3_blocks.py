@@ -205,6 +205,7 @@ def _norm(size: int, *, eps: float, dtype: torch.dtype = _BF16_DTYPE) -> RMSNorm
 
 
 class MiniMaxH3Attention(nn.Module):
+    laser_qk8: bool = False
     enrc_partitions: int = 1
     attention_impl_overrides: ClassVar[Mapping[str, type[AttentionImpl]]] = {}
     # Full sparse checkpoints pin a ratio; legacy adapters use backend top-k.
@@ -505,6 +506,8 @@ class MiniMaxH3Attention(nn.Module):
             "vsa_h3_ref_policy": self.vsa_ref_policy,
             "vsa_h3_ref_keep_rate": self.vsa_ref_keep_rate,
         }
+        if self.laser_qk8 and num_requests == 1 and not use_ring:
+            extra["laser_qk8"] = True
         if q.ndim == 4:
             extra["qkv_head_partitions"] = q.shape[0]
         else:

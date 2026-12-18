@@ -1804,7 +1804,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         resolved = self._resolve_packed_seq_npu(query, key, extra, query_ranges)
         if resolved is None:
             return None
-        _, seq_k = resolved
+        seq_q, seq_k = resolved
         used_k = seq_k[0]  # real document length (first cumulative end)
 
         from mindiesd import attention_forward
@@ -1818,6 +1818,28 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
 
         use_laser = os.environ.get("MINDIE_SD_FA_TYPE") == "ascend_laser_attention"
         input_scale_raw = extra.get("laser_input_scale") if use_laser else None
+        if (
+            extra.get("laser_qk8")
+            and input_scale_raw == 256
+            and self.softmax_scale == 128**-0.5
+            and query.dtype == key.dtype == value.dtype == torch.bfloat16
+            and query.shape[2:] == key.shape[2:] == (7, 128)
+            and key.shape == value.shape
+            and max(query.shape[1], used_k) <= 131072
+        ):
+            try:
+                from mindiesd.layers.flash_attn.laser_pack import forward as laser_pack_forward
+
+                _ = torch.ops.mindiesd.laser_pack, torch.ops.mindiesd.laser_tuned
+            except (ImportError, AttributeError, OSError) as exc:
+                raise RuntimeError(
+                    "MiniMax-H3 INT8 QK requires a MindIE-SD build with LaserPack and LaserTuned "
+                    "(Ascend/MindIE-SD !1200). Install the extension or unset "
+                    "VLLM_OMNI_MINIMAX_H3_LASER_QK8 and restart."
+                ) from exc
+
+            return laser_pack_forward(query.contiguous(), key.contiguous(), value.contiguous(), seq_q[0])
+
         if isinstance(input_scale_raw, (int, float)) and input_scale_raw > 1:
             input_scale = float(input_scale_raw)
         else:

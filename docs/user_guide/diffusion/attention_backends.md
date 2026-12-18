@@ -259,3 +259,47 @@ See [SageAttention](attention_backends/sage.md#sageattention3-installation).
 ## HuggingFace Kernels Hub Backends
 
 See [Hugging Face Hub Backends](attention_backends/huggingface_hub.md).
+
+## Experimental MiniMax-H3 INT8 QK on Ascend A2
+
+Install the framework's NPU dependencies first. This opt-in path also
+requires a compatible MindIE-SD wheel built with
+[LaserPack and LaserTuned](https://gitcode.com/Ascend/MindIE-SD/merge_requests/1200).
+The default path does not require these operators. In a separate environment
+with the matching CANN and PyTorch toolchain, build the companion source
+and verify the installed wheel outside its checkout:
+
+```bash
+# From a clean MindIE-SD checkout containing the companion change
+export ASCEND_COMPUTE_UNIT=ascend910b
+export ASCEND_OP_NAME='laser_attention;laser_pack;laser_tuned'
+python -m build --wheel --no-isolation
+python -m pip install --no-deps --force-reinstall dist/mindiesd*.whl
+cd ..
+python - <<'PY'
+import torch
+import torch_npu
+from mindiesd.layers.flash_attn.laser_pack import forward
+
+print(torch.ops.mindiesd.laser_pack, torch.ops.mindiesd.laser_tuned)
+PY
+```
+
+This targeted build is for testing these three operators. If your deployment
+uses other operators, include them in the build. Recheck the extension after
+reinstalling NPU dependencies. An eligible request raises a runtime error
+if the wrapper or either operator is missing. Unset the QK8 flag and restart
+to restore the original path.
+
+For a single request with `FLASH_ATTN`, USP 8 and ring size 1, set both
+`MINDIE_SD_FA_TYPE=ascend_laser_attention` and
+`VLLM_OMNI_MINIMAX_H3_LASER_QK8=1` before starting the server.
+The 50-layer DiT keeps zero-based blocks 45 and 49 on the original path.
+The other blocks use per-head INT8 Q/K in groups of 128 tokens, with
+floating-point PV. The operator handles the ignored query suffix, V scaling
+and output restoration internally.
+
+Only the packed BF16 Laser path with seven local heads, head size 128
+and at most 131072 rows per input is eligible. Leave the option unset
+for ordinary Laser attention. Validate generated media on your workload
+before enabling this experimental precision policy.

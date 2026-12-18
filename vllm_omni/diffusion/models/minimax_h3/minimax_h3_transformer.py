@@ -10,6 +10,7 @@ layout.
 from __future__ import annotations
 
 import math
+import os
 from bisect import bisect_left
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -1156,6 +1157,13 @@ class MiniMaxH3DiTModel(nn.Module):
                 for i in range(arch.num_layers)
             ]
         )
+        if (
+            os.environ.get("VLLM_OMNI_MINIMAX_H3_LASER_QK8") == "1"
+            and arch.num_layers == 50
+            and attention_cls is MiniMaxH3Attention
+        ):
+            for block in self.blocks:
+                block.attn.laser_qk8 = block.layer_index not in (45, 49)
         self.controlnet = None
         if getattr(od_config, "controlnet_model_path", None):
             self.controlnet = MiniMaxH3ControlNet(arch)
