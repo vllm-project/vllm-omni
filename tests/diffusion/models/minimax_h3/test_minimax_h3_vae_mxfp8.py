@@ -249,3 +249,137 @@ def test_video_vae_mxfp8_releases_replaced_linear_before_next_conversion(monkeyp
 
     assert original_qkv() is None
     assert isinstance(block.attn.to_qkv, nn.Identity)
+
+
+@pytest.mark.parametrize(
+    ("fused_ops", "load_device_type", "compiled", "cann_available", "expected"),
+    [
+        pytest.param(None, "npu", False, True, "native", id="default"),
+        pytest.param(False, "npu", False, True, "native", id="disabled"),
+        pytest.param(True, "npu", False, True, "quantmm-swiglu", id="fused"),
+        pytest.param(True, "npu", False, False, "split", id="cann-unavailable"),
+        pytest.param(True, "cpu", False, True, "split", id="cpu-staged"),
+        pytest.param(True, "npu", True, True, "native", id="checkpoint-compile"),
+    ],
+)
+def test_video_vae_quantmm_swiglu_uses_vae_fused_ops(
+    mocker, fused_ops, load_device_type, compiled, cann_available, expected
+):
+    from vllm_omni.diffusion.attention.backends import flash_attn
+    from vllm_omni.diffusion.config import set_current_diffusion_config
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3.ops import vae as vae_ops
+    from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
+
+    class Attention(nn.Module):
+        def perform_attention(self, query, key, value, pack_info):
+            return query
+
+    class FeedForward(nn.Module):
+        def _forward_impl(self, x):
+            return self.w2(native_swiglu(self.w1(x)))
+
+        def forward(self, x):
+            return self._forward_impl(x)
+
+    device = mocker.Mock(spec=torch.device, type="npu")
+    load_device = device if load_device_type == "npu" else torch.device("cpu")
+    x = mocker.Mock(spec=torch.Tensor, device=device, dtype=torch.float16, shape=(2, 64))
+    x.numel.return_value = 128
+    native_swiglu = mocker.Mock()
+    activation_only = nn.Identity()
+    swiglu = mocker.patch.object(activation_only, "forward")
+    mocker.patch.object(vae_ops, "SiluAndMul", return_value=activation_only)
+    mocker.patch.object(vae_ops, "is_a5", return_value=True)
+    mocker.patch.object(flash_attn, "FlashAttentionImpl")
+    mocker.patch.object(torch, "is_autocast_enabled", return_value=False)
+    hidden = (object(), object())
+    fused = mocker.patch.object(vae_mxfp8, "try_quantmm_swiglu", return_value=hidden if cann_available else None)
+
+    def quantize(linear, _config, _device, _load_device):
+        adapter = nn.Module()
+        adapter.weight = mocker.Mock(device=device)
+        adapter.weight_scale = mocker.Mock()
+        adapter.bias = None
+        adapter.out_features = linear.out_features
+        adapter._method = mocker.Mock()
+        adapter.forward = mocker.Mock()
+        return adapter
+
+    mocker.patch.object(vae_mxfp8, "_NPUMxfp8VideoVAELinear", side_effect=quantize)
+    block = nn.Module()
+    block.attn = Attention()
+    block.attn.heads = 1
+    block.attn.dim_head = 64
+    block.attn.to_qkv = nn.Linear(64, 192, bias=False)
+    block.attn.to_out = nn.Linear(64, 64, bias=False)
+    block.ff = FeedForward()
+    block.ff.w1 = nn.Linear(64, 128, bias=False)
+    block.ff.w2 = nn.Linear(64, 64, bias=False)
+    block.ff.use_gated = True
+    block.ff.act_fn = nn.SiLU()
+    block.ff._compile_forward_enabled = compiled
+    decoder = nn.Module()
+    decoder.transformer_blocks = nn.ModuleList([block])
+    decoder.eval()
+
+    additional_config = {} if fused_ops is None else {"video_vae_fused_ops": fused_ops}
+    with set_current_diffusion_config(OmniDiffusionConfig(additional_config=additional_config)):
+        vae_ops.install_h3_vae_optimizations(decoder, device=device)
+        vae_mxfp8.install_h3_vae_mxfp8(decoder, DiffusionMXFP8Config(), device=device, load_device=load_device)
+
+    result = block.ff(x)
+    w1, w2 = block.ff.w1, block.ff.w2
+    assert fused.called is (fused_ops is True and load_device_type == "npu" and not compiled)
+    if expected == "quantmm-swiglu":
+        w1.forward.assert_not_called()
+        w2.forward.assert_not_called()
+        native_swiglu.assert_not_called()
+        swiglu.assert_not_called()
+        w2._method._quant_matmul.assert_called_once_with(*hidden, w2, None, torch.float16)
+        assert result is w2._method._quant_matmul.return_value.reshape.return_value
+    else:
+        w1.forward.assert_called_once_with(x)
+        activation, skipped = (swiglu, native_swiglu) if expected == "split" else (native_swiglu, swiglu)
+        activation.assert_called_once_with(w1.forward.return_value)
+        skipped.assert_not_called()
+        w2.forward.assert_called_once_with(activation.return_value)
+        assert result is w2.forward.return_value
+
+
+@pytest.mark.parametrize("fused_available", [False, True])
+def test_video_vae_quantmm_swiglu_preserves_installed_fallback(mocker, fused_available):
+    device = mocker.Mock(spec=torch.device, type="npu")
+    x = mocker.Mock(spec=torch.Tensor, device=device, dtype=torch.float32, shape=(2, 3, 64))
+    x.numel.return_value = 384
+    feed_forward = nn.Module().eval()
+    feed_forward.w1, feed_forward.w2 = mocker.Mock(), mocker.Mock()
+    feed_forward.w2.weight.device = device
+    feed_forward.w2.out_features = 64
+    fallback = mocker.Mock()
+    hidden = (object(), object())
+    fused = mocker.patch.object(vae_mxfp8, "try_quantmm_swiglu", return_value=hidden if fused_available else None)
+    mocker.patch.object(torch, "is_autocast_enabled", return_value=True)
+    mocker.patch.object(torch, "get_autocast_dtype", return_value=torch.float16)
+
+    result = vae_mxfp8._forward_quantmm_swiglu(feed_forward, fallback, x)
+
+    fused.assert_called_once_with(
+        x,
+        feed_forward.w1.weight,
+        feed_forward.w1.weight_scale,
+        feed_forward.w1._method._quantize_activation,
+        feed_forward.w1.bias,
+        activation_dtype=torch.float16,
+    )
+    x.to.assert_not_called()
+    down = feed_forward.w2._method._quant_matmul
+    if fused_available:
+        fallback.assert_not_called()
+        down.assert_called_once_with(*hidden, feed_forward.w2, feed_forward.w2.bias, torch.float16)
+        down.return_value.reshape.assert_called_once_with(2, 3, 64)
+        assert result is down.return_value.reshape.return_value
+    else:
+        down.assert_not_called()
+        fallback.assert_called_once_with(x)
+        assert result is fallback.return_value
