@@ -237,6 +237,20 @@ TWO_STAGE_CASES = (
 WEEKLY_CASES = TWO_STAGE_CASES
 
 
+def _pin_rocm_miopen_find_mode(env: dict[str, str]) -> None:
+    """Make the official and Omni runs pick the same MIOpen convolution solvers.
+
+    The default Find mode times candidate solvers in each process. Two bf16
+    solvers for the audio VAE input convolution time within about 2% of each
+    other, so the pick is noise, and their rounding differs by ~1e-3. The audio
+    decoder and vocoder amplify that to >10% waveform error, so the audio check
+    fails whenever the two processes pick differently. FAST selects by heuristic
+    instead of timing.
+    """
+    if torch.version.hip is not None:
+        env.setdefault("MIOPEN_FIND_MODE", "FAST")
+
+
 def _run(command: list[str], *, env: dict[str, str], timeout: int = 1800) -> None:
     start = time.perf_counter()
     subprocess.run(command, env=env, timeout=timeout, check=True)
@@ -413,6 +427,20 @@ def _omni_model_with_pinned_artifacts(
     return overlay
 
 
+@pytest.mark.parametrize(
+    ("hip_version", "preset", "expected"),
+    [("6.3.0", None, "FAST"), ("6.3.0", "NORMAL", "NORMAL"), (None, None, None)],
+    ids=["rocm", "rocm-explicit", "cuda"],
+)
+def test_reference_runs_share_the_miopen_find_mode_on_rocm(
+    monkeypatch: pytest.MonkeyPatch, hip_version: str | None, preset: str | None, expected: str | None
+) -> None:
+    monkeypatch.setattr(torch.version, "hip", hip_version)
+    env = {} if preset is None else {"MIOPEN_FIND_MODE": preset}
+    _pin_rocm_miopen_find_mode(env)
+    assert env.get("MIOPEN_FIND_MODE") == expected
+
+
 def test_omni_model_overlay_pins_artifacts(tmp_path: Path) -> None:
     model = tmp_path / "model"
     model.mkdir()
@@ -575,6 +603,7 @@ def test_ltx_matches_official(case: LTXAccuracyCase, accuracy_artifact_root: Pat
     env = os.environ.copy()
     env["VLLM_TEST_LTX_OFFICIAL_REVISION"] = official_revision
     env["PYTHONUNBUFFERED"] = "1"
+    _pin_rocm_miopen_find_mode(env)
     repository_root = Path(__file__).resolve().parents[4]
     existing_pythonpath = env.get("PYTHONPATH")
     env["PYTHONPATH"] = (
