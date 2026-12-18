@@ -67,6 +67,8 @@ from vllm_omni.entrypoints.openai.video_api_utils import (
     _resolve_audio_sample_rate,
     create_streaming_video_encoder,
     decode_input_reference,
+    resolve_video_output_settings,
+    without_video_output_overrides,
 )
 from vllm_omni.entrypoints.websocket import WebSocketTransport, receive_text_with_timeout
 from vllm_omni.inputs.data import (
@@ -1132,11 +1134,17 @@ class OmniStreamingVideoOutputHandler:
         stop_event: asyncio.Event | None = None,
     ) -> AsyncGenerator[tuple[bytes, dict[str, Any]], None]:
         """Yield encoded video bytes from diffusion streaming outputs."""
+        if stop_event is not None and stop_event.is_set():
+            return
+        settings = resolve_video_output_settings(
+            self._engine_client,
+            request.extra_params,
+            low_latency=True,
+            force_output_format="mp4",
+        )
         if stop_event is None:
             prompt, gen_params, vp = await self._build_prompt_and_sampling_params(request)
         else:
-            if stop_event.is_set():
-                return
             prep_task = asyncio.create_task(self._build_prompt_and_sampling_params(request))
             stop_task = asyncio.create_task(stop_event.wait())
             try:
@@ -1154,15 +1162,13 @@ class OmniStreamingVideoOutputHandler:
             prompt["multi_modal_data"] = {**media, **proxy.bootstrap_media()}
             gen_params.fps = gen_params.frame_rate = proxy.spec.fps
             vp.fps = proxy.spec.fps
-        video_codec_options = {"preset": "ultrafast", "threads": "0", "tune": "zerolatency"}
-        if isinstance(request.extra_params, dict) and "video_codec_options" in request.extra_params:
-            video_codec_options = request.extra_params["video_codec_options"]
 
         output_fps = vp.fps or gen_params.resolved_frame_rate or 16
         encoder = create_streaming_video_encoder(
             output_format=output_format,
             fps=output_fps,
-            video_codec_options=video_codec_options,
+            video_codec=settings.codec,
+            video_codec_options=settings.codec_options,
         )
         pacing = request.streaming_pacing
         max_output_bytes = pacing.max_output_bytes if pacing is not None and pacing.enabled else None
@@ -1306,7 +1312,7 @@ class OmniStreamingVideoOutputHandler:
                     status_code=HTTPStatus.BAD_REQUEST.value,
                     detail="preencode_mp4 is not supported for streaming video sessions.",
                 )
-            gen_params.extra_args.update(request.extra_params)
+            gen_params.extra_args.update(without_video_output_overrides(request.extra_params))
 
         self._apply_lora(request.lora, gen_params)
         return prompt, gen_params, vp

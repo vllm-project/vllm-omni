@@ -29,7 +29,7 @@ import torch
 import uvloop
 import vllm.envs as envs
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, WebSocket
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from PIL import Image
 from starlette.datastructures import State
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -98,6 +98,7 @@ from vllm_omni.config.endpoint_policy import (
 )
 from vllm_omni.config.speech_cache import SpeechCacheConfig
 from vllm_omni.config.stage_config import load_deploy_config
+from vllm_omni.diffusion.utils.media_utils import media_type_for_format
 from vllm_omni.engine.stage_init_utils import set_death_signal
 from vllm_omni.engine.stage_runtime import OmniClientConfig
 from vllm_omni.entrypoints.async_omni import ABORT_TIMEOUT_S, AsyncOmni
@@ -182,6 +183,7 @@ from vllm_omni.entrypoints.openai.protocol.videos import (
     VideoDeleteResponse,
     VideoDepthResponse,
     VideoGenerationRequest,
+    VideoGenerationResponse,
     VideoGenerationStatus,
     VideoListResponse,
     VideoResponse,
@@ -204,6 +206,7 @@ from vllm_omni.entrypoints.openai.serving_video import (
     ReferenceAudio,
     ReferenceImage,
     ReferenceVideo,
+    _is_loopback_host,
 )
 from vllm_omni.entrypoints.openai.serving_video_output_stream import OmniStreamingVideoOutputHandler
 from vllm_omni.entrypoints.openai.serving_video_stream import create_streaming_video_handler
@@ -211,7 +214,7 @@ from vllm_omni.entrypoints.openai.stage_params import (
     get_default_sampling_params_list,
     resolve_diffusion_sampling_params,
 )
-from vllm_omni.entrypoints.openai.storage import STORAGE_MANAGER, FileStorageHandle
+from vllm_omni.entrypoints.openai.storage import STORAGE_MANAGER, FileStorageHandle, UrlStorageHandle
 from vllm_omni.entrypoints.openai.stores import VIDEO_STORE, VIDEO_TASKS
 from vllm_omni.entrypoints.openai.utils import get_stage_type
 from vllm_omni.entrypoints.openai.video.bodies.helpers import (
@@ -534,9 +537,14 @@ async def omni_run_server_worker(
         shutdown_unsupported_routes(app, run_endpoint_restrictions())
 
         # Start background processes
-        await STORAGE_MANAGER.start(on_expire=VIDEO_STORE.remove_many)
-        server_lifecycle.push_async_callback(STORAGE_MANAGER.stop)
+        async def _stop_storage_manager() -> None:
+            try:
+                await STORAGE_MANAGER.stop()
+            except Exception as exc:
+                logger.warning("Failed to stop the storage manager: %s", exc)
 
+        server_lifecycle.push_async_callback(_stop_storage_manager)
+        await STORAGE_MANAGER.start(on_expire=VIDEO_STORE.remove_many)
         # Conditionally register profiler endpoints based on stage YAML configs
         stage_configs = engine_client.stage_configs if hasattr(engine_client, "stage_configs") else None
         if _should_enable_profiler_endpoints(stage_configs):
@@ -1186,6 +1194,7 @@ async def omni_init_app_state(
                 diffusion_engine=engine_client,  # type: ignore
                 model_name=model_name,
                 stage_configs=diffusion_stage_configs,
+                allow_shared_memory=_is_loopback_host(getattr(args, "host", None)),
             )
             if "x2v" in supported_tasks
             else None
@@ -1550,6 +1559,7 @@ async def omni_init_app_state(
             model_name=served_model_names[0] if served_model_names else None,
             stage_configs=state.stage_configs,
             allowed_local_media_path=getattr(args, "allowed_local_media_path", "") or "",
+            allow_shared_memory=_is_loopback_host(getattr(args, "host", None)),
         )
         if "x2v" in supported_tasks
         else None
@@ -3459,10 +3469,18 @@ async def create_video(
         resources,
         latent_edit_input,
     ) = ctx
-
     task: asyncio.Task[None] | None = None
     ref = None
     try:
+        settings = handler._resolve_video_output_settings(request)
+        if settings.transport_mode != "bytes":
+            raise HTTPException(
+                status_code=HTTPStatus.BAD_REQUEST,
+                detail=(
+                    f"transport_mode={settings.transport_mode!r} returns an immediate response and is only "
+                    "supported by POST /v1/videos/sync"
+                ),
+            )
         continue_from = await validate_latent_continuation_source(handler, request)
         ref = video_response_from_request(effective_model_name, request, handler.resolve_video_params(request))
         ref.remixed_from_video_id = continue_from
@@ -3498,7 +3516,10 @@ async def create_video(
 @router.post(
     "/v1/videos/sync",
     responses={
-        HTTPStatus.OK.value: {"content": {"video/mp4": {}}},
+        HTTPStatus.OK.value: {
+            "model": VideoGenerationResponse,
+            "content": {"video/mp4": {}, "video/webm": {}, "application/json": {}},
+        },
         HTTPStatus.BAD_REQUEST.value: {"model": ErrorResponse},
         HTTPStatus.SERVICE_UNAVAILABLE.value: {"model": ErrorResponse},
         HTTPStatus.INTERNAL_SERVER_ERROR.value: {"model": ErrorResponse},
@@ -3520,8 +3541,8 @@ async def create_video_sync(
     """Synchronous video generation endpoint.
 
     Accepts the same form parameters as ``POST /v1/videos`` but blocks until
-    generation completes and returns raw video bytes (``video/mp4``) directly.
-    Designed for benchmark and testing scenarios.
+    generation completes. Bytes mode returns the encoded artifact; immediate
+    response modes return ``VideoGenerationResponse`` JSON.
 
     Metadata is returned via response headers ``X-Request-Id``,
     ``X-Model``, and ``X-Inference-Time-S``.
@@ -3539,20 +3560,41 @@ async def create_video_sync(
     request_id = f"video_sync-{random_uuid()}"
     raw_request.state.request_metadata = RequestResponseMetadata(request_id=request_id)
     started_at = time.perf_counter()
+    generated_response: VideoGenerationResponse | None = None
+    video_bytes: bytes | None = None
     try:
         handler.reject_async_only_outputs(request)
         await validate_latent_continuation_source(handler, request)
-        result = await asyncio.wait_for(
-            handler.generate_video_bytes(
-                request,
-                request_id,
-                reference_image=reference_image,
-                reference_video=reference_video,
-                reference_audio=reference_audio,
-                latent_edit_input=latent_edit_input,
-            ),
-            timeout=VIDEO_SYNC_TIMEOUT_S,
-        )
+        settings = handler._resolve_video_output_settings(request)
+        if settings.transport_mode == "bytes":
+            result = await asyncio.wait_for(
+                handler.generate_video_bytes(
+                    request,
+                    request_id,
+                    reference_image=reference_image,
+                    reference_video=reference_video,
+                    reference_audio=reference_audio,
+                    latent_edit_input=latent_edit_input,
+                ),
+                timeout=VIDEO_SYNC_TIMEOUT_S,
+            )
+            video_bytes = result.video_bytes
+            stage_durations = result.stage_durations
+            peak_memory_mb = result.peak_memory_mb
+        else:
+            generated_response = await asyncio.wait_for(
+                handler.generate_videos(
+                    request,
+                    request_id,
+                    reference_image=reference_image,
+                    reference_video=reference_video,
+                    reference_audio=reference_audio,
+                    latent_edit_input=latent_edit_input,
+                ),
+                timeout=VIDEO_SYNC_TIMEOUT_S,
+            )
+            stage_durations = generated_response.stage_durations
+            peak_memory_mb = generated_response.peak_memory_mb
     except asyncio.TimeoutError:
         raise HTTPException(
             status_code=HTTPStatus.GATEWAY_TIMEOUT.value,
@@ -3575,17 +3617,17 @@ async def create_video_sync(
         resources.cleanup()
     inference_time_s = time.perf_counter() - started_at
 
-    return Response(
-        content=result.video_bytes,
-        media_type="video/mp4",
-        headers={
-            "X-Request-Id": request_id,
-            "X-Model": effective_model_name,
-            "X-Inference-Time-S": f"{inference_time_s:.3f}",
-            "X-Stage-Durations": json.dumps(result.stage_durations, separators=(",", ":")),
-            "X-Peak-Memory-MB": f"{result.peak_memory_mb:.3f}",
-        },
-    )
+    response_headers = {
+        "X-Request-Id": request_id,
+        "X-Model": effective_model_name,
+        "X-Inference-Time-S": f"{inference_time_s:.3f}",
+        "X-Stage-Durations": json.dumps(stage_durations, separators=(",", ":")),
+        "X-Peak-Memory-MB": f"{peak_memory_mb:.3f}",
+    }
+    if generated_response is not None:
+        return JSONResponse(content=generated_response.model_dump(mode="json"), headers=response_headers)
+    assert video_bytes is not None
+    return Response(content=video_bytes, media_type=settings.media_type, headers=response_headers)
 
 
 @router.get("/v1/videos", response_model=VideoListResponse, dependencies=[Depends(_require_single_api_video_store)])
@@ -3708,7 +3750,9 @@ async def delete_video(video_id: str, raw_request: Request) -> VideoDeleteRespon
 
     if job.status is VideoGenerationStatus.FAILED:
         # Partial artifacts may exist before their descriptors are published.
-        await _cleanup_video(video_id)
+        await _cleanup_video(job.file_name or f"{video_id}.{job.file_extension}", video_id=video_id)
+        if job.file_name is None:
+            await _cleanup_video(video_id)
         await VIDEO_STORE.pop(video_id)
         return VideoDeleteResponse(id=job.id, deleted=True)
 
@@ -3717,7 +3761,7 @@ async def delete_video(video_id: str, raw_request: Request) -> VideoDeleteRespon
 
     if job.lidar is not None:
         await STORAGE_MANAGER.delete(_lidar_storage_key(video_id))
-    await STORAGE_MANAGER.delete(video_id)
+    await STORAGE_MANAGER.delete(job.file_name)
     await VIDEO_STORE.pop(video_id)
     return VideoDeleteResponse(id=job.id, deleted=True)
 
@@ -3753,17 +3797,42 @@ async def download_video(video_id: str, variant: Literal["video", "lidar"] = "vi
             raise HTTPException(status_code=404, detail="This job has no LiDAR output")
         storage_key, media_type, file_name = _lidar_storage_key(video_id), job.lidar.media_type, job.lidar.file_name
     else:
-        storage_key, media_type = video_id, job.media_type
+        storage_key, media_type = job.file_name or video_id, job.media_type
         file_name = job.file_name or f"{video_id}.{job.file_extension}"
 
     file_handle = await STORAGE_MANAGER.open(storage_key)
     if file_handle is None:
         raise HTTPException(status_code=404, detail=f"Generated {variant} file not found on disk")
-    if not isinstance(file_handle, FileStorageHandle):
-        raise HTTPException(
-            status_code=500, detail=f"Server generated an unsupported file storage handle for file id {video_id}"
-        )
-    return FileResponse(path=file_handle.path, media_type=media_type, filename=file_name)
+    if isinstance(file_handle, FileStorageHandle):
+        return FileResponse(path=file_handle.path, media_type=media_type, filename=file_name)
+    if isinstance(file_handle, UrlStorageHandle):
+        return RedirectResponse(url=file_handle.url, status_code=HTTPStatus.TEMPORARY_REDIRECT)
+    raise HTTPException(
+        status_code=500, detail=f"Server generated an unsupported file storage handle for file id {video_id}"
+    )
+
+
+@router.get("/v1/videos/artifacts/{storage_key}")
+async def download_video_artifact(storage_key: str) -> Response:
+    try:
+        handle = await STORAGE_MANAGER.open(storage_key)
+    except ValueError:
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail="Invalid artifact key") from None
+    if handle is None:
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail="Artifact not found")
+
+    if isinstance(handle, FileStorageHandle):
+        output_format = storage_key.rsplit(".", 1)[-1].lower() if "." in storage_key else ""
+        try:
+            media_type = media_type_for_format(output_format)
+        except ValueError:
+            raise HTTPException(
+                status_code=HTTPStatus.BAD_REQUEST, detail="Unsupported video artifact format"
+            ) from None
+        return FileResponse(path=handle.path, media_type=media_type, filename=storage_key)
+    if isinstance(handle, UrlStorageHandle):
+        return RedirectResponse(url=handle.url, status_code=HTTPStatus.TEMPORARY_REDIRECT)
+    raise HTTPException(status_code=HTTPStatus.INTERNAL_SERVER_ERROR, detail="Unsupported storage handle")
 
 
 @profiler_router.post("/start_profile")

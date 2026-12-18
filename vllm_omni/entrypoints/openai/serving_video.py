@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import math
 import time
+import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -30,6 +32,7 @@ from vllm_omni.entrypoints.openai.protocol.videos import (
     VideoGenerationRequest,
     VideoGenerationResponse,
     VideoParams,
+    VideoSharedMemoryHandle,
 )
 from vllm_omni.entrypoints.openai.stage_params import (
     build_stage_sampling_params_list,
@@ -37,11 +40,17 @@ from vllm_omni.entrypoints.openai.stage_params import (
     resolve_diffusion_sampling_params,
 )
 from vllm_omni.entrypoints.openai.utils import get_stage_type, is_video_generation_pipeline, parse_lora_requests
+from vllm_omni.entrypoints.openai.video.publication import drain_publication, run_rollback
 from vllm_omni.entrypoints.openai.video_api_utils import (
+    ResolvedVideoOutputSettings,
+    _coerce_video_to_uint8_frames,
     _encode_video_bytes,
     _PlanarFrameConverter,
     encode_video_base64,
+    resolve_video_output_settings,
+    without_video_output_overrides,
 )
+from vllm_omni.entrypoints.openai.video_output_shm import export_video_frames_to_shm, release_video_frames
 from vllm_omni.inputs.data import (
     OmniDiffusionSamplingParams,
     OmniTextPrompt,
@@ -61,6 +70,55 @@ from vllm_omni.outputs.output_metadata import (
 logger = init_logger(__name__)
 
 _VIDEO_RESPONSE_FRAME_CONVERSION_WORKERS = 8
+
+
+def _publish_shared_memory_video(video: object, ttl_seconds: int) -> VideoSharedMemoryHandle:
+    frames = _coerce_video_to_uint8_frames(video)
+    return export_video_frames_to_shm(frames, ttl_seconds=ttl_seconds)
+
+
+async def _release_published_video_handles(handles: list[VideoSharedMemoryHandle]) -> None:
+    if not handles:
+        return
+
+    async def _release() -> None:
+        results = await asyncio.gather(
+            *(asyncio.to_thread(release_video_frames, handle) for handle in handles),
+            return_exceptions=True,
+        )
+        for handle, result in zip(handles, results):
+            if isinstance(result, BaseException):
+                logger.warning("Failed to release video shared memory %s: %s", handle.name, result)
+
+    await run_rollback(_release())
+
+
+async def _delete_video_artifacts(storage_keys: list[str]) -> None:
+    if not storage_keys:
+        return
+    from vllm_omni.entrypoints.openai import storage
+
+    async def _delete() -> None:
+        results = await asyncio.gather(
+            *(storage.STORAGE_MANAGER.delete(storage_key) for storage_key in storage_keys),
+            return_exceptions=True,
+        )
+        for storage_key, result in zip(storage_keys, results):
+            if isinstance(result, BaseException):
+                logger.warning("Failed to delete partial video artifact %s: %s", storage_key, result)
+
+    await run_rollback(_delete())
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    if host is None:
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
 
 
 def _config_value(config: Any, key: str, default: Any = None) -> Any:
@@ -198,12 +256,14 @@ class OmniOpenAIServingVideo:
         model_name: str | None = None,
         stage_configs: list[Any] | None = None,
         allowed_local_media_path: str = "",
+        allow_shared_memory: bool = False,
     ) -> None:
         self._engine_client = engine_client
         self._model_name = model_name
         self._stage_configs = stage_configs
         # Contains client-named server files, such as multiview media paths.
         self.allowed_local_media_path = allowed_local_media_path
+        self._allow_shared_memory = allow_shared_memory
         self._video_frame_converter = _PlanarFrameConverter(max_workers=_VIDEO_RESPONSE_FRAME_CONVERSION_WORKERS)
         logger.info(
             "Video response frame conversion pool configured: workers=%d",
@@ -409,12 +469,14 @@ class OmniOpenAIServingVideo:
         model_name: str,
         stage_configs: list[Any] | None = None,
         allowed_local_media_path: str = "",
+        allow_shared_memory: bool = False,
     ) -> OmniOpenAIServingVideo:
         return cls(
             diffusion_engine,
             model_name=model_name,
             stage_configs=stage_configs,
             allowed_local_media_path=allowed_local_media_path,
+            allow_shared_memory=allow_shared_memory,
         )
 
     def shutdown(self) -> None:
@@ -431,6 +493,7 @@ class OmniOpenAIServingVideo:
         reference_image: ReferenceImage | None = None,
         reference_video: ReferenceVideo | None = None,
         reference_audio: ReferenceAudio | None = None,
+        output_settings: ResolvedVideoOutputSettings | None = None,
         on_started: Callable[[], Awaitable[None]] | None = None,
         latent_edit_input: LatentEditInput | None = None,
     ) -> VideoGenerationArtifacts:
@@ -611,8 +674,9 @@ class OmniOpenAIServingVideo:
                     status_code=HTTPStatus.BAD_REQUEST.value,
                     detail="extra_params must be a JSON object/dict.",
                 )
+            model_extra_params = without_video_output_overrides(request.extra_params)
             # Merge extra_params into extra_args
-            gen_params.extra_args.update(request.extra_params)
+            gen_params.extra_args.update(model_extra_params)
             try:
                 # The request value replaces a schedule the stage default sampling params carried.
                 absorb_attention_schedule_extra_args(gen_params, override=True)
@@ -657,11 +721,14 @@ class OmniOpenAIServingVideo:
                 detail=f"Unsupported video encoder backend: {video_encoder_backend}",
             )
 
+        resolved_settings = output_settings or self._resolve_video_output_settings(request)
         default_fps = self.preencode_mp4_default_fps
         if (
             default_fps is not None
             and "preencode_mp4" not in gen_params.extra_args
             and video_encoder_backend == "pyav"
+            and resolved_settings.output_format == "mp4"
+            and resolved_settings.transport_mode != "shared_memory"
             # The worker muxes at the model's native rate and never hands frames to interpolation.
             and not gen_params.enable_frame_interpolation
             and (not fps_provided or vp.fps == default_fps)
@@ -678,11 +745,23 @@ class OmniOpenAIServingVideo:
                     status_code=HTTPStatus.BAD_REQUEST.value,
                     detail="preencode_mp4 cannot be combined with enable_frame_interpolation.",
                 )
+            if resolved_settings.output_format != "mp4":
+                raise HTTPException(
+                    status_code=HTTPStatus.BAD_REQUEST.value,
+                    detail="preencode_mp4 requires output_format='mp4'",
+                )
+            if resolved_settings.transport_mode == "shared_memory":
+                raise HTTPException(
+                    status_code=HTTPStatus.BAD_REQUEST.value,
+                    detail="preencode_mp4 is not supported with transport_mode='shared_memory'",
+                )
             if "preencode_batch_frames" in gen_params.extra_args:
                 try:
                     normalize_preencode_batch_frames(gen_params.extra_args["preencode_batch_frames"])
                 except ValueError as exc:
                     raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail=str(exc)) from exc
+            gen_params.extra_args["video_codec"] = resolved_settings.codec
+            gen_params.extra_args["video_codec_options"] = dict(resolved_settings.codec_options)
 
         self._apply_lora(request.lora, gen_params)
 
@@ -704,7 +783,9 @@ class OmniOpenAIServingVideo:
         metadata = multimodal_output.get("metadata") if isinstance(multimodal_output, dict) else {}
         common_metadata = metadata.get("common") if isinstance(metadata, dict) else {}
         action_only = bool(isinstance(common_metadata, dict) and common_metadata.get("action_only_output"))
-        videos = [{"action_only_output": True}] if action_only else self._extract_video_outputs(result)
+        videos: list[DiffusionPayloadValue] = (
+            [{"action_only_output": True}] if action_only else self._extract_video_outputs(result)
+        )
         audios = self._extract_audio_outputs(result, expected_count=len(videos))
         actions = self._extract_action_outputs(result, expected_count=len(videos))
         audio_sample_rate = self._resolve_audio_sample_rate(result)
@@ -736,6 +817,84 @@ class OmniOpenAIServingVideo:
             video_encoder_backend=video_encoder_backend,
         )
 
+    def _resolve_video_output_settings(self, request: VideoGenerationRequest) -> ResolvedVideoOutputSettings:
+        try:
+            settings = resolve_video_output_settings(self._engine_client, request.extra_params)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail=str(exc)) from exc
+
+        preencode_mp4 = isinstance(request.extra_params, dict) and request.extra_params.get("preencode_mp4")
+        if preencode_mp4 and settings.output_format != "mp4":
+            raise HTTPException(
+                status_code=HTTPStatus.BAD_REQUEST,
+                detail="preencode_mp4 requires output_format='mp4'",
+            )
+        if preencode_mp4 and settings.transport_mode == "shared_memory":
+            raise HTTPException(
+                status_code=HTTPStatus.BAD_REQUEST,
+                detail="preencode_mp4 is not supported with transport_mode='shared_memory'",
+            )
+        return settings
+
+    def _validate_immediate_transport(
+        self,
+        settings: ResolvedVideoOutputSettings,
+        request: VideoGenerationRequest,
+    ) -> None:
+        if settings.transport_mode == "shared_memory":
+            if not self._allow_shared_memory:
+                raise HTTPException(
+                    status_code=HTTPStatus.FORBIDDEN,
+                    detail="transport_mode='shared_memory' requires the API server to bind to a loopback host",
+                )
+            if request.generate_sound:
+                raise HTTPException(
+                    status_code=HTTPStatus.BAD_REQUEST,
+                    detail="transport_mode='shared_memory' does not support audio-bearing video output",
+                )
+        if settings.transport_mode == "url":
+            from vllm_omni.entrypoints.openai import storage
+
+            if not storage.STORAGE_MANAGER.has_expiration_policy:
+                raise HTTPException(
+                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                    detail=(
+                        "transport_mode='url' requires storage expiration; configure "
+                        "VLLM_OMNI_SERVER_STORAGE__FILE_TTL for the file backend"
+                    ),
+                )
+
+    async def _store_video_artifact(self, video_bytes: bytes, output_format: str) -> tuple[str, str]:
+        from vllm_omni.entrypoints.openai import storage
+
+        if not storage.STORAGE_MANAGER.has_expiration_policy:
+            raise HTTPException(
+                status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                detail="transport_mode='url' requires storage expiration",
+            )
+        storage_key = f"{uuid.uuid4().hex}.{output_format}"
+        save_task = asyncio.create_task(storage.STORAGE_MANAGER.save(video_bytes, storage_key))
+        committed = False
+        try:
+            try:
+                await asyncio.shield(save_task)
+            except asyncio.CancelledError:
+                try:
+                    await drain_publication(save_task)
+                except Exception:
+                    logger.warning(
+                        "Video artifact publication %s failed during cancellation",
+                        storage_key,
+                        exc_info=True,
+                    )
+                raise
+            url = storage.STORAGE_MANAGER.public_url(storage_key) or f"/v1/videos/artifacts/{storage_key}"
+            committed = True
+            return storage_key, url
+        finally:
+            if not committed:
+                await _delete_video_artifacts([storage_key])
+
     async def generate_videos(
         self,
         request: VideoGenerationRequest,
@@ -747,52 +906,137 @@ class OmniOpenAIServingVideo:
         latent_edit_input: LatentEditInput | None = None,
     ) -> VideoGenerationResponse:
         self.reject_async_only_outputs(request)
+        settings = self._resolve_video_output_settings(request)
+        self._validate_immediate_transport(settings, request)
         artifacts = await self._run_and_extract(
             request,
             reference_id,
             reference_image=reference_image,
             reference_video=reference_video,
             reference_audio=reference_audio,
+            output_settings=settings,
             latent_edit_input=latent_edit_input,
         )
 
-        video_codec_options = {"preset": "ultrafast", "threads": "0"}
-        if request.extra_params is not None and isinstance(request.extra_params, dict):
-            if "video_codec_options" in request.extra_params:
-                video_codec_options = request.extra_params["video_codec_options"]
+        if artifacts.videos and all(
+            isinstance(video, Mapping) and video.get("action_only_output") is True for video in artifacts.videos
+        ):
+            return VideoGenerationResponse(
+                created=int(time.time()),
+                data=[VideoData(action=action) for action in artifacts.actions],
+                stage_durations=artifacts.stage_durations,
+                peak_memory_mb=artifacts.peak_memory_mb,
+            )
+
+        if settings.transport_mode == "shared_memory":
+            if any(audio is not None for audio in artifacts.audios):
+                raise HTTPException(
+                    status_code=HTTPStatus.BAD_REQUEST,
+                    detail="transport_mode='shared_memory' does not support audio-bearing video output",
+                )
+            handles: list[VideoSharedMemoryHandle] = []
+            committed = False
+            try:
+                video_data = []
+                for index, video in enumerate(artifacts.videos):
+                    publish_task = asyncio.create_task(
+                        asyncio.to_thread(
+                            _publish_shared_memory_video,
+                            video,
+                            settings.shared_memory_ttl_seconds,
+                        )
+                    )
+                    try:
+                        handle = await asyncio.shield(publish_task)
+                    except asyncio.CancelledError:
+                        # The thread can still create a segment after cancellation.
+                        # Keep its returned handle in the batch rollback set.
+                        try:
+                            handles.append(await drain_publication(publish_task))
+                        except Exception:
+                            logger.warning(
+                                "Video shared-memory publication %s failed during cancellation",
+                                index,
+                                exc_info=True,
+                            )
+                        raise
+                    handles.append(handle)
+                    video_data.append(VideoData(shm_handle=handle, action=artifacts.actions[index]))
+                response = VideoGenerationResponse(
+                    created=int(time.time()),
+                    data=video_data,
+                    stage_durations=artifacts.stage_durations,
+                    peak_memory_mb=artifacts.peak_memory_mb,
+                )
+                committed = True
+                return response
+            finally:
+                if not committed:
+                    await _release_published_video_handles(handles)
 
         encoding_options = self._video_encoding_options()
-
-        def encode_video_result(idx: int, video: Any) -> str:
-            if isinstance(video, bytes):
-                return base64.b64encode(video).decode("utf-8")
-            return encode_video_base64(
-                video,
-                fps=artifacts.output_fps,
-                audio=artifacts.audios[idx],
-                audio_sample_rate=artifacts.audio_sample_rate,
-                video_codec_options=video_codec_options,
-                frame_converter=self._video_frame_converter,
-                backend=artifacts.video_encoder_backend,
-                **encoding_options,
+        started_at = time.perf_counter()
+        video_data = []
+        storage_keys: list[str] = []
+        committed = False
+        try:
+            for index, video in enumerate(artifacts.videos):
+                audio = artifacts.audios[index]
+                if settings.transport_mode == "url":
+                    if isinstance(video, bytes):
+                        video_bytes = video
+                    else:
+                        video_bytes = await asyncio.to_thread(
+                            _encode_video_bytes,
+                            video,
+                            fps=artifacts.output_fps,
+                            audio=audio,
+                            audio_sample_rate=artifacts.audio_sample_rate if audio is not None else None,
+                            video_codec=settings.codec,
+                            video_codec_options=settings.codec_options,
+                            output_format=settings.output_format,
+                            frame_converter=self._video_frame_converter,
+                            backend=artifacts.video_encoder_backend,
+                            **encoding_options,
+                        )
+                    storage_key, url = await self._store_video_artifact(video_bytes, settings.output_format)
+                    storage_keys.append(storage_key)
+                    video_data.append(VideoData(url=url, action=artifacts.actions[index]))
+                else:
+                    if isinstance(video, bytes):
+                        encoded = (await asyncio.to_thread(base64.b64encode, video)).decode("ascii")
+                    else:
+                        encoded = await asyncio.to_thread(
+                            encode_video_base64,
+                            video,
+                            fps=artifacts.output_fps,
+                            audio=audio,
+                            audio_sample_rate=artifacts.audio_sample_rate if audio is not None else None,
+                            video_codec=settings.codec,
+                            video_codec_options=settings.codec_options,
+                            output_format=settings.output_format,
+                            frame_converter=self._video_frame_converter,
+                            backend=artifacts.video_encoder_backend,
+                            **encoding_options,
+                        )
+                    video_data.append(VideoData(b64_json=encoded, action=artifacts.actions[index]))
+            response = VideoGenerationResponse(
+                created=int(time.time()),
+                data=video_data,
+                stage_durations=artifacts.stage_durations,
+                peak_memory_mb=artifacts.peak_memory_mb,
             )
-
-        _t_encode_start = time.perf_counter()
-        video_data = [
-            VideoData(
-                b64_json=encode_video_result(idx, video),
-                action=artifacts.actions[idx],
+            logger.info(
+                "Video response encoding (%s, %s): %.2f ms",
+                settings.output_format,
+                settings.transport_mode,
+                (time.perf_counter() - started_at) * 1000,
             )
-            for idx, video in enumerate(artifacts.videos)
-        ]
-        _t_encode_ms = (time.perf_counter() - _t_encode_start) * 1000
-        logger.info("Video response encoding (MP4+base64): %.2f ms", _t_encode_ms)
-        return VideoGenerationResponse(
-            created=int(time.time()),
-            data=video_data,
-            stage_durations=artifacts.stage_durations,
-            peak_memory_mb=artifacts.peak_memory_mb,
-        )
+            committed = True
+            return response
+        finally:
+            if not committed:
+                await _delete_video_artifacts(storage_keys)
 
     async def generate_video_bytes(
         self,
@@ -805,13 +1049,15 @@ class OmniOpenAIServingVideo:
         on_started: Callable[[], Awaitable[None]] | None = None,
         latent_edit_input: LatentEditInput | None = None,
     ) -> EncodedVideoResult:
-        """Generate a video and return raw MP4 bytes, bypassing base64 encoding."""
+        """Generate a video and return encoded bytes without base64."""
+        settings = self._resolve_video_output_settings(request)
         artifacts = await self._run_and_extract(
             request,
             reference_id,
             reference_image=reference_image,
             reference_video=reference_video,
             reference_audio=reference_audio,
+            output_settings=settings,
             on_started=on_started,
             latent_edit_input=latent_edit_input,
         )
@@ -823,11 +1069,6 @@ class OmniOpenAIServingVideo:
             )
         audio = artifacts.audios[0]
 
-        video_codec_options = {"preset": "ultrafast", "threads": "0"}
-        if request.extra_params is not None and isinstance(request.extra_params, dict):
-            if "video_codec_options" in request.extra_params:
-                video_codec_options = request.extra_params["video_codec_options"]
-
         result = EncodedVideoResult(
             video_bytes=b"",
             stage_durations=artifacts.stage_durations,
@@ -838,28 +1079,36 @@ class OmniOpenAIServingVideo:
         if result.action is not None and isinstance(artifacts.videos[0], dict):
             if artifacts.lidar is not None:
                 raise ValueError("LiDAR output requires video; action-only output with LiDAR is unsupported.")
-            logger.info("Action-only video request %s completed; skipping MP4 encoding.", reference_id)
+            logger.info("Action-only video request %s completed; skipping video encoding.", reference_id)
             return result
 
-        encoding_options: dict[str, Any] = self._video_encoding_options()
-        if audio is not None:
-            encoding_options.update(audio=audio, audio_sample_rate=artifacts.audio_sample_rate)
-        _t_encode_start = time.perf_counter()
+        encoding_options = self._video_encoding_options()
+        started_at = time.perf_counter()
         if isinstance(artifacts.videos[0], bytes):
             result.video_bytes = artifacts.videos[0]
-            _t_encode_ms = (time.perf_counter() - _t_encode_start) * 1000
-            logger.info("Video response received pre-encoded MP4 bytes: %.2f ms", _t_encode_ms)
+            logger.info(
+                "Video response received pre-encoded MP4 bytes: %.2f ms",
+                (time.perf_counter() - started_at) * 1000,
+            )
         else:
-            result.video_bytes = _encode_video_bytes(
+            result.video_bytes = await asyncio.to_thread(
+                _encode_video_bytes,
                 artifacts.videos[0],
                 fps=artifacts.output_fps,
-                video_codec_options=video_codec_options,
+                audio=audio,
+                audio_sample_rate=artifacts.audio_sample_rate if audio is not None else None,
+                video_codec=settings.codec,
+                video_codec_options=settings.codec_options,
+                output_format=settings.output_format,
                 frame_converter=self._video_frame_converter,
                 backend=artifacts.video_encoder_backend,
                 **encoding_options,
             )
-            _t_encode_ms = (time.perf_counter() - _t_encode_start) * 1000
-            logger.info("Video response encoding (MP4 bytes): %.2f ms", _t_encode_ms)
+            logger.info(
+                "Video response encoding (%s bytes): %.2f ms",
+                settings.output_format,
+                (time.perf_counter() - started_at) * 1000,
+            )
         if artifacts.lidar is not None:
             result.lidar_bytes, result.lidar_metadata = await asyncio.to_thread(
                 serialize_lidar_output, artifacts.lidar, artifacts.lidar_metadata
@@ -909,7 +1158,8 @@ class OmniOpenAIServingVideo:
             return
 
         gen_params.lora_request = lora_requests
-        gen_params.lora_scale = lora_scales
+        if lora_scales is not None:
+            gen_params.lora_scale = lora_scales
 
     async def _run_generation(
         self,
@@ -970,8 +1220,9 @@ class OmniOpenAIServingVideo:
     def _normalize_video_outputs(videos: DiffusionPayloadValue | None) -> list[DiffusionPayloadValue]:
         if videos is None:
             return []
-        if hasattr(videos, "ndim") and videos.ndim == 5:
-            return [videos[i] for i in range(videos.shape[0])]
+        if getattr(videos, "ndim", None) == 5:
+            tensor_videos = cast(Any, videos)
+            return [tensor_videos[i] for i in range(tensor_videos.shape[0])]
         if isinstance(videos, list):
             if not videos:
                 return []
@@ -1130,26 +1381,27 @@ class OmniOpenAIServingVideo:
     @staticmethod
     def _index_action(action: DiffusionPayloadValue, index: int) -> DiffusionPayloadValue | None:
         try:
-            return action[index]
+            return cast(Any, action)[index]
         except (IndexError, KeyError, TypeError):
             return None
 
     @classmethod
     def _to_jsonable(cls, value: DiffusionPayloadValue) -> DiffusionPayloadValue:
-        if hasattr(value, "detach"):
-            value = value.detach()
-        if hasattr(value, "cpu"):
-            value = value.cpu()
-        if hasattr(value, "tolist"):
-            return cls._to_jsonable(value.tolist())
-        if isinstance(value, (list, tuple)):
-            return [cls._to_jsonable(item) for item in value]
-        if hasattr(value, "item"):
+        raw: Any = value
+        if hasattr(raw, "detach"):
+            raw = raw.detach()
+        if hasattr(raw, "cpu"):
+            raw = raw.cpu()
+        if hasattr(raw, "tolist"):
+            return cls._to_jsonable(raw.tolist())
+        if isinstance(raw, (list, tuple)):
+            return [cls._to_jsonable(item) for item in raw]
+        if hasattr(raw, "item"):
             try:
-                return value.item()
+                return raw.item()
             except (TypeError, ValueError):
                 pass
-        return value
+        return raw
 
     @classmethod
     def _shape_of(cls, value: DiffusionPayloadValue) -> list[int]:
@@ -1175,8 +1427,8 @@ class OmniOpenAIServingVideo:
         if value is None:
             return None
         try:
-            value = value.item() if hasattr(value, "item") else value
-            return int(value)
+            raw: Any = value.item() if hasattr(value, "item") else value
+            return int(raw)
         except (TypeError, ValueError):
             return None
 

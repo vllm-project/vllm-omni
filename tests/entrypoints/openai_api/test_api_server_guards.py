@@ -457,6 +457,7 @@ _EXPECTED_ROUTER_ROUTES = {
     ("GET", "/v1/videos/{video_id}"),
     ("DELETE", "/v1/videos/{video_id}"),
     ("GET", "/v1/videos/{video_id}/content"),
+    ("GET", "/v1/videos/artifacts/{storage_key}"),
     ("POST", "/v1/omni/sleep"),
     ("POST", "/v1/omni/wakeup"),
 }
@@ -969,7 +970,7 @@ def test_should_enable_profiler_endpoints_matches_stage_config(stage_configs, ex
 
 
 @pytest.mark.asyncio
-async def test_api_server_assembly_replaces_upstream_routes_and_mounts_omni_router(monkeypatch) -> None:
+async def test_api_server_assembly_replaces_upstream_routes_and_mounts_omni_router(monkeypatch, mocker) -> None:
     """Lock worker assembly: override, mount, storage, handlers, full census.
 
     Fails if assembly stops replacing upstream chat/batch/models/health/profiler,

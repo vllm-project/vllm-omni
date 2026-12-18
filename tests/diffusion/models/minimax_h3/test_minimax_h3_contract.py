@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import io
 import json
 import sys
 from contextlib import contextmanager, nullcontext
@@ -411,8 +412,12 @@ def test_request_video_codec_options_reach_the_preencoded_mp4_encoder(monkeypatc
     ],
 )
 @pytest.mark.parametrize("batch_extra, batch_frames", [({}, 17), ({"preencode_batch_frames": 5}, 5)])
-def test_preencode_request_preserves_serving_codec_defaults(codec_extra, expected, batch_extra, batch_frames):
+@pytest.mark.parametrize("upscale", [False, True], ids=["native", "upscaled"])
+def test_preencode_request_preserves_serving_codec_defaults(
+    monkeypatch, codec_extra, expected, batch_extra, batch_frames, upscale
+):
     from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
+    from vllm_omni.diffusion.models.minimax_h3.latent_upscaler import MiniMaxH3LatentUpscaleTarget
     from vllm_omni.diffusion.request import OmniDiffusionRequest
     from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -433,13 +438,23 @@ def test_preencode_request_preserves_serving_codec_defaults(codec_extra, expecte
     pipeline._cache_dit_runtime = Mock()
     pipeline.diffuse = Mock(return_value=(torch.zeros(1), torch.zeros(1)))
     pipeline.decode_to_mp4 = Mock(return_value=b"mp4")
+    target = MiniMaxH3LatentUpscaleTarget(latent_height=96, latent_width=168, scale=2.0) if upscale else None
+    monkeypatch.setattr(pipeline, "_resolve_latent_upscale", lambda *args, **kwargs: target)
+    monkeypatch.setattr(pipeline, "_upscaled_latent", lambda latent, target: latent)
     sampling = OmniDiffusionSamplingParams(
         width=1344,
         height=768,
         fps=24,
         num_frames=124,
         num_inference_steps=50,
-        extra_args={"task": "t2va", "aspect_ratio": "16:9", "preencode_mp4": True, **codec_extra, **batch_extra},
+        extra_args={
+            "task": "t2va",
+            "aspect_ratio": "16:9",
+            "preencode_mp4": True,
+            "video_codec": "libx264",
+            **codec_extra,
+            **batch_extra,
+        },
     )
     batch = DiffusionRequestBatch(
         [OmniDiffusionRequest(prompt=_encoder_prompt("test"), sampling_params=sampling, request_id="codec-defaults")]
@@ -447,6 +462,9 @@ def test_preencode_request_preserves_serving_codec_defaults(codec_extra, expecte
 
     pipeline.forward(batch)
 
+    assert pipeline.decode_to_mp4.call_args.kwargs["height"] == (1536 if upscale else 768)
+    assert pipeline.decode_to_mp4.call_args.kwargs["width"] == (2688 if upscale else 1344)
+    assert pipeline.decode_to_mp4.call_args.kwargs["video_codec"] == "libx264"
     assert pipeline.decode_to_mp4.call_args.kwargs["video_codec_options"] == expected
     assert pipeline.decode_to_mp4.call_args.kwargs["batch_frames"] == batch_frames
 
@@ -4396,6 +4414,52 @@ def test_peer_vae_rank_post_decode_reaches_post_processing(monkeypatch):
 
     assert output.output == (b"", None)
     assert mod._minimax_h3_post_process(output.output)["video"] == [b""]
+
+
+@pytest.mark.parametrize(("codec", "expected_codec"), [("libx264", "h264"), ("libx265", "hevc")])
+def test_resolved_video_codec_policy_reaches_the_preencoded_mp4_encoder(monkeypatch, mocker, codec, expected_codec):
+    """Use the real worker encoder: an accepted HEVC policy must not produce H.264."""
+    av = pytest.importorskip("av")
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as mod
+    from vllm_omni.diffusion.utils import chunked_video
+
+    class FakeAudioVAE:
+        def decode_latent(self, latent):
+            return torch.zeros(1, 1, 4800)
+
+    class FakeVideoVAE:
+        chunk_value_range = (0.0, 1.0)
+
+        def decode_with_chunks(self, latent, *, on_chunk):
+            on_chunk(torch.zeros(1, 3, 2, 32, 32))
+
+    pipeline = object.__new__(mod.MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.audio_vae = FakeAudioVAE()
+    pipeline.video_vae = FakeVideoVAE()
+    pipeline.device = torch.device("cpu")
+    monkeypatch.setattr(mod.MiniMaxH3Pipeline, "_uses_manual_component_offload", lambda self, component: False)
+    encoder = mocker.spy(chunked_video, "ChunkedMP4Encoder")
+    options = {"preset": "ultrafast", "threads": "1", "crf": "0"}
+    if codec == "libx265":
+        # Keep the two-frame codec-policy probe independent of B-frame reordering.
+        options["x265-params"] = "pools=none:frame-threads=1:bframes=0:log-level=error"
+
+    encoded = pipeline.decode_to_mp4(
+        torch.zeros(1),
+        torch.zeros(1),
+        height=32,
+        width=32,
+        video_codec=codec,
+        video_codec_options=options,
+    )
+
+    assert encoder.call_args.kwargs["video_codec"] == codec
+    assert encoder.call_args.kwargs["video_codec_options"] == options
+    with av.open(io.BytesIO(encoded)) as container:
+        assert container.streams.video[0].codec_context.name == expected_codec
+        assert container.streams.audio[0].codec_context.name == "aac"
+        assert len(list(container.decode(video=0))) == 2
 
 
 @pytest.mark.parametrize("duration", [60, 75])

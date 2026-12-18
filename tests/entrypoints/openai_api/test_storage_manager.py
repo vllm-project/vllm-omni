@@ -10,9 +10,16 @@ import time
 
 import pytest
 
+from vllm_omni.config.server_settings import FileBackend
 from vllm_omni.entrypoints.openai import storage as storage_module
 from vllm_omni.entrypoints.openai.protocol.videos import VideoResponse
-from vllm_omni.entrypoints.openai.storage import FileStorageHandle, LocalStorageManager, LocalStorageTTLManager
+from vllm_omni.entrypoints.openai.storage import (
+    FileStorageHandle,
+    LocalStorageManager,
+    LocalStorageTTLManager,
+    UrlStorageHandle,
+    get_storage_manager,
+)
 from vllm_omni.entrypoints.openai.stores import AsyncDictStore
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -87,6 +94,23 @@ def test_local_storage_ttl_sweeper_removes_expired_file(tmp_path):
     assert deleted == 1
     assert not os.path.exists(file_path)
     assert asyncio.run(storage.open(storage_key)) is None
+
+
+def test_local_storage_ttl_manager_stops_its_background_task(tmp_path):
+    storage = LocalStorageTTLManager(
+        storage_path=str(tmp_path / "storage"),
+        max_concurrency=1,
+        ttl_seconds=60,
+        sweep_interval_seconds=60,
+    )
+
+    async def run() -> None:
+        await storage.start()
+        assert storage._sweeper_task is not None
+        await storage.stop()
+        assert storage._sweeper_task is None
+
+    asyncio.run(run())
 
 
 def test_local_storage_ttl_sweeper_keeps_files_when_path_missing(tmp_path):
@@ -219,11 +243,56 @@ async def test_local_storage_ttl_start_stop_and_restart(tmp_path):
 async def test_async_dict_store_remove_many_preserves_unrelated_items():
     store: AsyncDictStore[VideoResponse] = AsyncDictStore()
     expired = VideoResponse(model="test-model", prompt="Expired video")
-    retained = VideoResponse(model="test-model", prompt="Retained video")
+    expired_by_file = VideoResponse(
+        model="test-model",
+        prompt="Expired by file name",
+        file_name="expired-video.mp4",
+    )
+    retained = VideoResponse(model="test-model", prompt="Retained video", file_name="retained-video.mp4")
     await store.upsert(expired.id, expired)
+    await store.upsert(expired_by_file.id, expired_by_file)
     await store.upsert(retained.id, retained)
 
-    await store.remove_many([expired.id, "missing-video", expired.id])
+    await store.remove_many([expired.id, "expired-video.mp4", "missing-video", expired.id])
 
     assert await store.get(expired.id) is None
+    assert await store.get(expired_by_file.id) is None
     assert await store.list_values() == [retained]
+
+
+def test_published_local_storage_returns_url_handle(tmp_path):
+    storage = LocalStorageManager(
+        storage_path=str(tmp_path / "storage"),
+        public_base_url="https://cdn.example.com/videos/",
+    )
+    asyncio.run(storage.save(b"video-bytes", "clip.mp4"))
+
+    handle = asyncio.run(storage.open("clip.mp4"))
+
+    assert isinstance(handle, UrlStorageHandle)
+    assert handle.url == "https://cdn.example.com/videos/clip.mp4"
+
+
+def test_public_url_rejects_path_escape(tmp_path):
+    storage = LocalStorageManager(
+        storage_path=str(tmp_path / "storage"),
+        public_base_url="https://cdn.example.com/videos",
+    )
+
+    with pytest.raises(ValueError, match="Illegal storage key"):
+        storage.public_url("../../etc/passwd")
+
+
+def test_file_backend_factory_preserves_ttl_and_public_url(tmp_path):
+    storage = get_storage_manager(
+        FileBackend(
+            path=str(tmp_path / "storage"),
+            file_ttl=60,
+            ttl_sweep_interval=10,
+            public_base_url="https://cdn.example.com/videos",
+        )
+    )
+
+    assert isinstance(storage, LocalStorageTTLManager)
+    assert storage.has_expiration_policy is True
+    assert storage.public_url("clip.webm") == "https://cdn.example.com/videos/clip.webm"
