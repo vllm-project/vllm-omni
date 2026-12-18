@@ -95,6 +95,7 @@ from vllm_omni.model_executor.model_loader.weight_utils import (
 )
 from vllm_omni.model_executor.models.minimax_h3.checkpoint import (
     is_minimax_h3_modular,
+    require_minimax_h3_component_tree,
     resolve_minimax_h3_partition,
 )
 from vllm_omni.model_executor.models.minimax_h3.conditioning import (
@@ -425,6 +426,7 @@ def resolve_minimax_h3_diffusion_model_path(
     task_type: str | None,
 ) -> str:
     """Resolve a repository root or Hub ID to its startup partition."""
+    require_minimax_h3_component_tree(model)
     partition = (
         "combined"
         if str(task_type or "").lower() == "combined"
@@ -931,6 +933,7 @@ class MiniMaxH3Pipeline(
     # Only distilled releases pin a schedule, so the default keeps the legacy
     # uniform path available to partially constructed pipelines.
     _base_schedule_by_partition: ClassVar[Mapping[str, DMD2SigmaSchedule | None]] = {}
+    _single_file: bool = False
     # Set from --lora-path during construction; absent means no FastH3 adapter.
     _fasth3: FastH3WeightFusion | None = None
     # Set from --lora-path when it names a VDN-H3 checkpoint directory.
@@ -995,6 +998,8 @@ class MiniMaxH3Pipeline(
 
     def _validate_diffusion_lora_load(self) -> None:
         """Reject adapters before file/tensor loading or adapter-state mutation."""
+        if self._single_file:
+            raise OmniClientError("a single-file MiniMax-H3 checkpoint does not support LoRA adapters")
         if getattr(self, "_transformer_checkpoint", None) is not None:
             raise OmniClientError("transformer_checkpoint contains merged adapters; remove runtime LoRA options")
         for name in ("transformer", "transformers_ref"):
@@ -1417,8 +1422,8 @@ class MiniMaxH3Pipeline(
             self._PROFILER_TARGETS.remove("encode_prompt")
         if not self.load_vae_encoder:
             self._PROFILER_TARGETS.remove("_encode_local_media")
-        single_file = Path(od_config.model).is_file()
-        modular = not single_file and is_minimax_h3_modular(str(od_config.model), od_config.revision)
+        single_file = self._single_file = Path(od_config.model).is_file()
+        modular = not single_file and is_minimax_h3_modular(od_config.model, od_config.revision)
         self.partition = _minimax_h3_partition_for_task(
             od_config.task_type,
             str(od_config.model),

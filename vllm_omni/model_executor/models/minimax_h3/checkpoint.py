@@ -90,14 +90,19 @@ def resolve_minimax_h3_partition(
     return "ref2va" if task == "ref2va" else "fl2va"
 
 
+def require_minimax_h3_component_tree(model: str) -> None:
+    """Reject a single-file checkpoint where a disaggregated stage resolves its components."""
+    if Path(model).is_file():
+        raise ValueError("disaggregated MiniMax-H3 deployments need a component tree, not a single-file checkpoint")
+
+
 def resolve_minimax_h3_encoder_model_root(
     model: str,
     revision: str | None,
     task_type: str | None,
 ) -> str:
+    require_minimax_h3_component_tree(model)
     path = Path(model)
-    if path.is_file():
-        raise ValueError("disaggregated MiniMax-H3 deployments need a component tree, not a single-file checkpoint")
     partition = resolve_minimax_h3_partition(model, task_type, auto_partition="fl2va")
     modular = is_minimax_h3_modular(model, revision)
     if modular:

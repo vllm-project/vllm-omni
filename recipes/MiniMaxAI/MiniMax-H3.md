@@ -657,11 +657,12 @@ vllm-omni serve /models/10eros-max/10Eros_Max_h3_TURBO-hybrid_beta5.safetensors 
 - These options are rejected at startup with a single file: `--lora-path`,
   `--controlnet-model-path`, DiT quantization, `transformer_checkpoint`,
   file-backed DiT offload, `minimax_h3_adaln_online` and pre-sharded HSDP
-  weights. The [disaggregated deployments](MiniMax-H3-Disaggregated.md) need
-  a component tree.
-- Validated with one replica on NVIDIA L40S 46 GB with TP2 + distributed
-  layerwise offload (the command above) and with one GPU using `--num-gpus 1
-  --enforce-eager --diffusion-offload-config
+  weights. Request LoRA adapters are rejected per request. The
+  [disaggregated deployments](MiniMax-H3-Disaggregated.md) need a component
+  tree.
+- Use one replica (the default). Validated on NVIDIA L40S 46 GB with TP2 +
+  distributed layerwise offload (the command above) and with one GPU using
+  `--num-gpus 1 --enforce-eager --diffusion-offload-config
   '{"mode":"layer","components":["dit","text_encoder"]}'`.
 
 ## AMD ROCm (gfx942 / gfx950)

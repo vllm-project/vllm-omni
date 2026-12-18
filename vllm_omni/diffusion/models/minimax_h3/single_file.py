@@ -8,6 +8,8 @@ from typing import Any
 
 from safetensors import safe_open
 
+from .minimax_h3_blocks import MiniMaxH3DiTArchConfig
+
 MINIMAX_H3_BASE_MODEL = "MiniMaxAI/MiniMax-H3"
 MINIMAX_H3_BASE_REVISION = "42ed227ee7df40d41602854ae760620d6eb651fe"
 
@@ -91,6 +93,10 @@ def single_file_transformer_config(path: str | Path) -> dict[str, Any]:
         "final_adaln_out_features": 2 * hidden,
         "rope_inv_freq_len": shape("rope.inv_freq", 1)[0],
     }
+    official = MiniMaxH3DiTArchConfig()
+    for key in ("latents_dim", "audio_latents_dim", "text_dim"):
+        if config[key] != getattr(official, key):
+            raise ValueError(f"H3 pipeline inputs need {key}={getattr(official, key)}, got {config[key]}")
     expected = {
         "adaln_t_table": (grid, width),
         "rope.inv_freq": (config["rope_inv_freq_len"],),

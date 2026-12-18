@@ -23,6 +23,7 @@ from vllm_omni.diffusion.model_loader.host_weight_plan import (
 from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
 from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_transformer as h3
 from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
+from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_decoder import resolve_minimax_h3_decoder_model_path
 from vllm_omni.diffusion.models.minimax_h3.single_file import (
     MINIMAX_H3_BASE_MODEL,
     MINIMAX_H3_BASE_REVISION,
@@ -31,6 +32,7 @@ from vllm_omni.diffusion.models.minimax_h3.single_file import (
 )
 from vllm_omni.diffusion.offloader.distributed_layerwise_backend import DistributedLayerwiseOffloadBackend
 from vllm_omni.diffusion.offloader.plan_resolver import ResolvedComponent
+from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.models.minimax_h3.checkpoint import resolve_minimax_h3_encoder_model_root
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -42,11 +44,11 @@ def checkpoint_tensors():
         "adaln_t_table": (3, 2),
         "adaln_basis": (2, 4),
         "adaln_mean": (4,),
-        "video_patch_proj.weight": (8, 8),
+        "video_patch_proj.weight": (8, 96),
         "video_patch_proj.bias": (8,),
-        "audio_patch_proj.weight": (8, 2),
+        "audio_patch_proj.weight": (8, 32),
         "audio_patch_proj.bias": (8,),
-        "condition_proj.weight": (8, 6),
+        "condition_proj.weight": (8, 5120),
         "condition_proj.bias": (8,),
         "rope.inv_freq": (2,),
         "token_refiner.final_norm.weight": (8,),
@@ -55,10 +57,10 @@ def checkpoint_tensors():
         "final_layer.adaln_proj.linear.weight": (16, 2),
         "final_layer.adaln_proj.linear.bias": (16,),
         "final_layer.norm.weight": (8,),
-        "final_layer.video_out.weight": (8, 8),
-        "final_layer.video_out.bias": (8,),
-        "final_layer.audio_out.weight": (2, 8),
-        "final_layer.audio_out.bias": (2,),
+        "final_layer.video_out.weight": (96, 8),
+        "final_layer.video_out.bias": (96,),
+        "final_layer.audio_out.weight": (32, 8),
+        "final_layer.audio_out.bias": (32,),
     }
     for prefix in ("blocks.0", "token_refiner.blocks.0"):
         for suffix, shape in {
@@ -86,9 +88,9 @@ def test_inspect_compressed_checkpoint_derives_native_architecture(tmp_path, che
     assert config["attention_head_dim"] == 4
     assert config["time_embed_dim"] == 2
     assert config["adaln_curve_grid"] == 3
-    assert config["latents_dim"] == 2
-    assert config["audio_latents_dim"] == 2
-    assert config["text_dim"] == 6
+    assert config["latents_dim"] == 24
+    assert config["audio_latents_dim"] == 32
+    assert config["text_dim"] == 5120
     assert config["ffn_hidden_size"] == 16
 
 
@@ -113,6 +115,7 @@ def test_inspect_accepts_fp16_adaln_projections(tmp_path, checkpoint_tensors):
         ("dense_embedder", "unsupported"),
         ("incomplete_basis", "basis"),
         ("blob_without_suffix", "needs a .safetensors file"),
+        ("narrow_audio", "audio_latents_dim=32, got 16"),
     ],
 )
 def test_inspect_rejects_incomplete_or_unsupported_files(tmp_path, checkpoint_tensors, change, message):
@@ -139,6 +142,10 @@ def test_inspect_rejects_incomplete_or_unsupported_files(tmp_path, checkpoint_te
         tensors["time_embedder.proj_in.weight"] = torch.ones(4, 4, dtype=torch.bfloat16)
     elif change == "incomplete_basis":
         del tensors["adaln_mean"]
+    elif change == "narrow_audio":
+        tensors["audio_patch_proj.weight"] = torch.zeros(8, 16, dtype=torch.bfloat16)
+        tensors["final_layer.audio_out.weight"] = torch.zeros(16, 8, dtype=torch.bfloat16)
+        tensors["final_layer.audio_out.bias"] = torch.zeros(16, dtype=torch.bfloat16)
     path = tmp_path / ("blob" if change == "blob_without_suffix" else "invalid.safetensors")
     save_file(tensors, path)
     with pytest.raises(ValueError, match=message):
@@ -176,11 +183,20 @@ def test_single_file_resolves_serving_stage_without_hub_discovery(tmp_path, chec
     assert len(resolved.stage_configs) == 1
 
 
-def test_disaggregated_encoder_stage_rejects_single_file(tmp_path):
+@pytest.mark.parametrize(
+    "resolve_stage_model",
+    [
+        resolve_minimax_h3_encoder_model_root,
+        pipeline_module.resolve_minimax_h3_diffusion_model_path,
+        resolve_minimax_h3_decoder_model_path,
+    ],
+)
+def test_disaggregated_stages_reject_single_file(tmp_path, monkeypatch, resolve_stage_model):
+    monkeypatch.setattr(pipeline_module, "download_weights_from_hf_specific", pytest.fail)
     path = tmp_path / "hybrid.safetensors"
     path.touch()
     with pytest.raises(ValueError, match="need a component tree"):
-        resolve_minimax_h3_encoder_model_root(str(path), None, "fl2va")
+        resolve_stage_model(str(path), None, "fl2va")
 
 
 @pytest.mark.parametrize(
@@ -249,7 +265,8 @@ def test_pipeline_loads_selected_file_for_each_task(
         blob.parent.mkdir()
         path.rename(blob)
         path.symlink_to(blob)
-    save_file(checkpoint_tensors, checkpoint_dir / "unrelated.safetensors")
+    decoy = checkpoint_tensors | {"adaln_t_table": torch.zeros(3, 2, dtype=torch.bfloat16)}
+    save_file(decoy, checkpoint_dir / "unrelated.safetensors")
     (checkpoint_dir / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": {key: "unrelated.safetensors" for key in checkpoint_tensors}})
     )
@@ -340,7 +357,7 @@ def test_pipeline_loads_selected_file_for_each_task(
     assert id(transformer.time_embedder.table) not in backend._mmap_transforms_by_tensor_id
 
 
-def _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch):
+def _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch, **options):
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0))
     monkeypatch.setattr(blocks, "build_attention", _FakeAttention)
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
@@ -371,6 +388,7 @@ def _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch):
         task_type="fl2va",
         model_loaded={"text_encoder": False, "vae_encoder": True},
         custom_pipeline_args={"base_model": str(base)},
+        **options,
     )
     config.enrich_config()
     return root, config
@@ -381,7 +399,7 @@ def _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch):
     [
         ("controlnet_model_path", "control.safetensors", "--controlnet-model-path"),
         ("lora_path", "adapter.safetensors", "--lora-path"),
-        ("quantization_config", {"transformer": "fp8"}, "DiT quantization"),
+        ("quantization_config", "fp8", "DiT quantization"),
         ("hsdp_weight_load_strategy", "pre_sharded", "hsdp_weight_load_strategy=pre_sharded"),
         ("additional_config", {"transformer_checkpoint": "merged/transformer"}, "transformer_checkpoint"),
         ("additional_config", {"minimax_h3_file_backed_offload": True}, "minimax_h3_file_backed_offload"),
@@ -391,10 +409,9 @@ def _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch):
 def test_single_file_rejects_incompatible_options_before_resolving_components(
     tmp_path, checkpoint_tensors, monkeypatch, option, value, name
 ):
-    _, config = _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch)
-    setattr(config, option, value)
-    config.num_gpus = 1
-    config.enforce_eager = True
+    _, config = _single_file_pipeline_inputs(
+        tmp_path, checkpoint_tensors, monkeypatch, num_gpus=1, enforce_eager=True, **{option: value}
+    )
     monkeypatch.setattr(pipeline_module, "get_local_device", lambda: torch.device("cuda"))
     monkeypatch.setattr(pipeline_module, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True))
     monkeypatch.setattr(pipeline_module, "_resolve_minimax_h3_model_root", pytest.fail)
@@ -403,7 +420,9 @@ def test_single_file_rejects_incompatible_options_before_resolving_components(
 
 
 def test_single_file_ignores_dit_metadata_in_base_tree(tmp_path, checkpoint_tensors, monkeypatch):
-    root, config = _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch)
+    root, config = _single_file_pipeline_inputs(
+        tmp_path, checkpoint_tensors, monkeypatch, quantization_config={"text_encoder": {"method": "fp8"}}
+    )
     (root / "transformer").mkdir()
     for name in ("nvfp4_weights.safetensors", "config.json"):
         (root / "transformer" / name).write_bytes(b"not read in single-file mode")
@@ -411,6 +430,10 @@ def test_single_file_ignores_dit_metadata_in_base_tree(tmp_path, checkpoint_tens
     assert [source.prefix for source in pipeline.weights_sources] == ["transformer."]
     assert pipeline.weights_sources[0].model_or_path == str(tmp_path)
     assert pipeline._base_schedule_for_task("fl2va") is None
+    with pytest.raises(OmniClientError, match="does not support LoRA adapters"):
+        pipeline._load_diffusion_lora_adapter(
+            lora_request=None, lora_path=tmp_path / "absent.safetensors", dtype=torch.bfloat16
+        )
 
 
 @pytest.mark.parametrize("partition", ["fl2va", "ref2va"])
