@@ -319,7 +319,7 @@ async def test_latest_frame_and_separate_question_take_priority_over_visual_note
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["complete", "truncated", "no_space"])
+@pytest.mark.parametrize("outcome", ["complete", "truncated", "empty", "metadata", "no_space"])
 async def test_oversized_visual_note_does_not_block_new_frames(outcome, monkeypatch):
     owner = runtime(
         max_model_len=6144,
@@ -345,7 +345,12 @@ async def test_oversized_visual_note_does_not_block_new_frames(outcome, monkeypa
 
         monkeypatch.setattr(owner.policy, "build_compression", large_merge_prompt)
     else:
-        for _ in range(MAX_COMPRESSION_ATTEMPTS):
+        rejected = {
+            "truncated": ("cut off", "length"),
+            "empty": ("", "stop"),
+            "metadata": ("Visual source message 1:", "stop"),
+        }
+        for attempt in range(1, MAX_COMPRESSION_ATTEMPTS + 1):
             request = await owner.prepare(state)
             assert request.model_source.source.kind == "long"
             assert len(request.model_source.source.covered_ids) == 1
@@ -356,7 +361,11 @@ async def test_oversized_visual_note_does_not_block_new_frames(outcome, monkeypa
                 expected = "Short scene."
                 assert owner.apply(state, request, completion(expected))
                 break
-            assert not owner.apply(state, request, completion("cut off", "length"))
+            assert not owner.apply(state, request, completion(*rejected[outcome]))
+            if attempt < MAX_COMPRESSION_ATTEMPTS:
+                assert state.visual_retry.attempts == attempt
+                assert not state.visual.memory.long_term
+        assert state.visual_retry is None
     request = await owner.prepare(state)
     assert [note.text for note in state.visual.summaries()] == [expected, "Next scene."]
     assert len(state.visual.memory.long_term) == 1
