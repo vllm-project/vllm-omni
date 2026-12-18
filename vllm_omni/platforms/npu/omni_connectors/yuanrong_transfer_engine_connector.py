@@ -72,7 +72,8 @@ def _visible_npu_device_count() -> int | None:
     to this process, which is the same numbering ``npu:<id>`` addresses and
     the same numbering the worker uses for its own device. On a host without
     torch_npu the count is unknown, and an unknown count skips the range check
-    instead of guessing one.
+    instead of guessing one. A reported 0 is a known count: the process can
+    address no NPU, so every ``npu:<id>`` is out of range.
     """
     npu = getattr(torch, "npu", None)
     if npu is None:
@@ -82,7 +83,7 @@ def _visible_npu_device_count() -> int | None:
     except RuntimeError as exc:
         logger.debug("Could not read the NPU device count: %s", exc)
         return None
-    return count if count > 0 else None
+    return count
 
 
 def _validate_npu_device_name(device_name: str, field_name: str) -> str:
@@ -114,10 +115,11 @@ def _validate_npu_device_name(device_name: str, field_name: str) -> str:
         )
     device_count = _visible_npu_device_count()
     if device_count is not None and int(device_id) >= device_count:
+        addressable = f"<id> must be in 0..{device_count - 1}" if device_count else "no <id> is addressable"
         raise ValueError(
             f"YuanrongTransferEngineConnector NPU device id {device_id} for {field_name} is out of range. "
             f"Got {field_name}={device_name!r}. This process can address {device_count} NPU(s), "
-            f"so <id> must be in 0..{device_count - 1}."
+            f"so {addressable}."
         )
     return name
 

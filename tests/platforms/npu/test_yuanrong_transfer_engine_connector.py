@@ -30,7 +30,10 @@ Nothing here needs an NPU, a Yuanrong runtime or a peer process:
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
+import torch
 
 # The NPU connector module imports the distributed connector package, and that
 # package re-exports this connector. Importing the package first keeps the
@@ -40,6 +43,7 @@ from vllm_omni.platforms.npu.omni_connectors.yuanrong_transfer_engine_connector 
     YuanrongTransferEngineConnector,
     _resolve_device_name,
     _resolve_pool_device,
+    _visible_npu_device_count,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -115,6 +119,36 @@ def test_device_id_range_is_skipped_when_the_count_is_unknown(local_rank: int, m
     """Without a device count the id is only checked for being a number."""
     monkeypatch.setattr(f"{_CONNECTOR_MODULE}._visible_npu_device_count", lambda: None)
     assert _resolve_device_name("npu:8", "ascend") == "npu:8"
+
+
+def test_a_reported_zero_device_count_is_a_known_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A runtime that reports zero visible NPUs answers the question; it is not "unknown"."""
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(device_count=lambda: 0), raising=False)
+    assert _visible_npu_device_count() == 0
+
+
+def test_every_device_id_is_out_of_range_when_no_npu_is_visible(
+    local_rank: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a host that can address no NPU, an id fails here instead of inside the engine.
+
+    The case goes through the real count helper with a runtime that reports 0,
+    so a helper that answers "unknown" for a known zero fails here. ``auto``
+    names this worker's own device and is rejected for the same reason; a name
+    without an id ("npu", the default pool) names no card, so the count does
+    not apply to it.
+    """
+    monkeypatch.setattr(f"{_CONNECTOR_MODULE}._visible_npu_device_count", _visible_npu_device_count)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(device_count=lambda: 0), raising=False)
+    for configured in ("npu:0", "npu:5"):
+        with pytest.raises(ValueError, match="NPU device id .* is out of range"):
+            _resolve_device_name(configured, "ascend")
+    with pytest.raises(ValueError, match="NPU device id .* is out of range"):
+        _resolve_pool_device("npu:5")
+    with pytest.raises(ValueError, match="NPU device id .* is out of range"):
+        _resolve_device_name("auto", "ascend")
+    assert _resolve_device_name("npu", "ascend") == "npu"
+    assert _resolve_pool_device(None) == "npu"
 
 
 def test_masked_logical_device_indices_use_the_visible_count(local_rank: int, monkeypatch: pytest.MonkeyPatch) -> None:
