@@ -26,6 +26,36 @@ below. It does not expand the qualification scope of the separate
 | Deployment | Four devices; TP=1, SP=4; BF16; `--enforce-eager` |
 | Refiner | The separate 1080p refiner is not included |
 
+## Optional Ascend optimizations
+
+Set the same environment variables on every worker before starting the server.
+All paths below default to off. Start with the resident BF16 eager profile
+above (TP1, DP1, CFG1, Ulysses SP4). Enable one path at a time and compare
+latency and generated video quality against the same revision with flags off.
+
+| Environment variable | Effect and prerequisites |
+| --- | --- |
+| `MAGI2_NPU_MHC_PRE=1` | Fuse four-stream projection and gating for single-modality BF16 layers. The transposed projection cache is allocated on first use. |
+| `MAGI2_NPU_MHC_SINKHORN=1` | Use the FP32 4×4 Sinkhorn operator with either PRE or ordinary gating. Inputs outside the numerical bounds below use eager normalization. |
+| `MAGI2_NPU_MHC_POST=1` | Fuse the four-stream residual mix independently of PRE and Sinkhorn. |
+| `MAGI2_NPU_ADD_RMS_NORM_CAST=1` | Fuse the single-modality BF16 MLP input when the runtime exposes the vendor operator. |
+| `MAGI2_NPU_RMS_NORM_BF16=1` | Use BF16 inputs for eligible BF16 RMSNorm outputs. The default uses FP32 inputs. |
+| `MAGI2_ULYSSES_OVERLAP_CHUNKS=2` | Overlap two QKV exchanges with attention. Each Q/K/V head count must be divisible by twice the Ulysses group size. |
+| `MAGI2_ULYSSES_OVERLAP_CHECK=1` | With overlap enabled, also run ordinary attention on the first call per layout. A mismatch on any rank selects ordinary attention for that layout. Allow memory for both outputs. |
+| `MAGI2_EP_CCU_SCHED=1` | Request CCU scheduling for overlapped exchanges only when Ulysses spans the full world. Subgroups use their original communicator. |
+
+The Sinkhorn operator uses zero damping. For finite configured epsilon in
+[0, 1e-9], the guard checks the first column sums after exponentiation and
+the first row sums after column normalization. Each must be at least
+`max(1e-7, epsilon * 2**25)` so damping stays below FP32 rounding scale.
+One failing matrix sends the batch to eager execution with the configured
+epsilon. The check synchronizes the device and can affect latency.
+
+If any rank cannot prepare CCU options, the group uses ordinary communication.
+If communicator creation fails, restart the replica after resolving the
+HCCL error or disabling CCU. The optional paths above are scoped to this
+resident profile. DP4 and DP2/SP2 AllGather offload are tested with flags off.
+
 ## References
 
 - [Official model card](https://huggingface.co/sand-ai/MAGI-2-preview)

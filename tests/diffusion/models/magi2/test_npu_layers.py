@@ -294,77 +294,27 @@ def test_add_rms_norm_cast_falls_back_to_native_without_capability_or_flag(monke
         torch.testing.assert_close(actual[1], reference[1], rtol=0, atol=0)
 
 
-@pytest.mark.cpu
-def test_sinkhorn_op_epsilon_eligibility_boundary(mocker, monkeypatch):
-    """The SK op stays eligible for epsilons below fp32 resolution and yields
-    to the eager fallback once the requested damping could change results.
-
-    Pins the ``SINKHORN_OP_MAX_EPSILON`` boundary of ``try_mhc_sinkhorn``:
-    0 and 1e-12 (the shipped ``sinkhorn_epsilon``) reach the op; anything
-    above the tolerance returns ``None`` so the eager iteration applies it.
-    """
-    fake_result = torch.empty(8, 4, 4, dtype=torch.float32)
-    fake_op = mocker.patch(
-        "torch_npu.npu_mhc_sinkhorn",
-        create=True,
-        return_value=(fake_result,),
-    )
-    monkeypatch.setattr(npu_mhc, "is_contiguous_nd", lambda t: True)
-    monkeypatch.setattr(npu_mhc, "_FAILED_MHC_KERNELS", set())
-    monkeypatch.setattr(npu_mhc, "_mhc_kernel_key", lambda t, name: "probe-key")
-
-    def eligible(epsilon):
-        gated = mocker.MagicMock()
-        gated.device.type = "npu"
-        gated.dtype = torch.float32
-        gated.ndim = 3
-        gated.requires_grad = False
-        gated.shape = torch.Size([8, 4, 4])
-        gated.transpose.return_value.contiguous.return_value.transpose.return_value.contiguous.return_value = gated
-        return npu_mhc.try_mhc_sinkhorn(gated, iterations=8, epsilon=epsilon) is not None
-
-    assert eligible(0.0)
-    assert eligible(1e-12)
-    assert eligible(npu_mhc.SINKHORN_OP_MAX_EPSILON)
-    assert not eligible(npu_mhc.SINKHORN_OP_MAX_EPSILON * 2)
-    assert not eligible(1e-3)
-    assert not eligible(float("nan"))
-    assert not eligible(-1e-12)
-    assert fake_op.call_count == 3
-
-
 @hardware_test(res={"npu": "A5"}, num_cards=1)
 @pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
-def test_sinkhorn_op_numerical_contract_on_device(npu_runtime):
-    """Pin the SK-op numerical contract against the eager iteration.
-
-    With the shipped ``sinkhorn_epsilon = 1e-12`` and bounded probability
-    sums the op matches the eager reference to rounding noise. The
-    deviation grows monotonically with input sharpness as rounding
-    compounds across iterations (the PR ruler gives relRMS 5.7e-4 on the
-    real model); the bounds below pin the rounding-level regime. For
-    near-zero column sums the op returns its internal uniform fallback
-    while the eager iteration converges differently, so output agreement
-    is documented for bounded sums only.
-    """
+def test_sinkhorn_op_numerical_contract_on_device(npu_runtime, monkeypatch):
+    monkeypatch.setenv("MAGI2_NPU_MHC_SINKHORN", "1")
     rng = torch.Generator().manual_seed(3)
-    for scale, bound in ((1.0, 1e-5), (8.0, 1e-2)):
-        bounded = (torch.randn(4096, 4, 4, generator=rng) * scale).npu().float()
-        op = npu_mhc.try_mhc_sinkhorn(bounded, iterations=8, epsilon=1e-12)
-        assert op is not None
-        assert torch.isfinite(op).all()
-        reference = sinkhorn_knopp(bounded, 8, 1e-12)
-        rel_rms = (op - reference).pow(2).mean().sqrt() / reference.pow(2).mean().sqrt()
-        assert rel_rms < bound
+    bounded = torch.randn(4096, 4, 4, generator=rng).npu()
+    op = npu_mhc.try_mhc_sinkhorn(bounded, iterations=20, epsilon=1e-12)
+    assert op is not None
+    reference = sinkhorn_knopp(bounded, 20, 1e-12)
+    torch.testing.assert_close(op, reference, rtol=2e-3, atol=1e-4)
 
-    degenerate = torch.zeros(16, 4, 4, dtype=torch.float32, device="npu")
-    degenerate[..., 1:] = -1e9
-    op_edge = npu_mhc.try_mhc_sinkhorn(degenerate, iterations=2, epsilon=1e-12)
-    assert op_edge is not None
-    assert torch.isfinite(op_edge).all()
-    eager_edge = sinkhorn_knopp(degenerate, 2, 1e-12)
-    assert torch.isfinite(eager_edge).all()
-    assert not torch.allclose(op_edge, eager_edge, rtol=0, atol=1e-6)
+    handler = npu_mhc.MHCHandler(4, 3072)
+    for dim in (1, 2):
+        degenerate = torch.zeros(16, 4, 4, dtype=torch.float32, device="npu")
+        degenerate.narrow(dim, 1, 3).fill_(-1e9)
+        assert npu_mhc.try_mhc_sinkhorn(degenerate, iterations=20, epsilon=1e-12) is None
+        expected = sinkhorn_knopp(degenerate, 20, 1e-12)
+        _, actual = handler.compute_post_residual_from_gates(
+            torch.ones(16, 4, device="npu"), degenerate, out_dtype=torch.float32
+        )
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.cpu

@@ -503,18 +503,8 @@ class Magi2TransformerLayer(nn.Module):
             sinkhorn_iterations=self.config.mhc.sinkhorn_iterations,
             sinkhorn_epsilon=self.config.mhc.sinkhorn_epsilon,
         )
-        self.register_buffer(
-            "mhc_phi_scaled_mlp",
-            torch.empty(0, dtype=torch.float32),
-            persistent=False,
-        )
-        self.register_buffer(
-            "mhc_ones",
-            torch.ones(streams * hidden, dtype=torch.bfloat16),
-            persistent=False,
-        )
-        self._phi_scaled_source_dtype: tuple[torch.dtype, torch.dtype] | None = None
-        self._phi_scaled_ready = False
+        self.register_buffer("mhc_phi_scaled_mlp", None, persistent=False)
+        self.register_buffer("mhc_ones", None, persistent=False)
         self._npu_add_rms_norm_cast = (
             current_omni_platform.is_npu()
             and _has_npu_add_rms_norm_cast()
@@ -527,33 +517,20 @@ class Magi2TransformerLayer(nn.Module):
     def _apply(self, fn, recurse: bool = True):
         """Invalidate derived buffers after any device/dtype move (e.g. offload)."""
 
-        module = super()._apply(fn, recurse)
-        self._phi_scaled_ready = False
+        self._clear_mhc_cache()
+        return super()._apply(fn, recurse)
+
+    def _clear_mhc_cache(self) -> None:
+        self.mhc_phi_scaled_mlp = None
+        self.mhc_ones = None
         self._mhc_pre_op_phi.clear()
-        return module
 
-    def _sync_phi_scaled(self, *, force: bool = False) -> None:
-        """Fold the norm gamma into ``phi_fused`` once after loading or a move.
-
-        Buffers are non-persistent (checkpoint contract); called outside the
-        compiled regions, the fused region only reads the result.
-        """
-
+    @torch.no_grad()
+    def _sync_phi_scaled(self) -> None:
         phi = self.mhc_phi_fused_mlp
-        source_dtype = (phi.dtype, self.mhc_norm.weight.dtype)
-        if (
-            not force
-            and self._phi_scaled_source_dtype == source_dtype
-            and self.mhc_phi_scaled_mlp.device == phi.device
-        ):
-            self._phi_scaled_ready = True
-            return
-        with torch.no_grad():
-            gamma = self.mhc_norm.weight.detach().to(dtype=torch.float32) + 1.0
-            scaled = phi.detach().to(dtype=torch.float32) * gamma.unsqueeze(-1)
-        self.mhc_phi_scaled_mlp = scaled.contiguous()
-        self._phi_scaled_source_dtype = source_dtype
-        self._phi_scaled_ready = True
+        gamma = self.mhc_norm.weight.float() + 1.0
+        self.mhc_phi_scaled_mlp = (phi.float() * gamma.unsqueeze(-1)).contiguous()
+        self.mhc_ones = torch.ones(phi.shape[0], dtype=torch.bfloat16, device=phi.device)
 
     def _phi_scaled(self, branch: str) -> torch.Tensor:
         """Return the precomputed ``phi_fused * (mhc_norm.weight + 1)``."""
@@ -566,7 +543,7 @@ class Magi2TransformerLayer(nn.Module):
         The op returns the pre-gated branch input plus the already-gated
         post/residual gates, skipping ``apply_pre`` and the gating stage.
         """
-        if not self._mhc_pre_op_ok:
+        if not self._mhc_pre_op_ok or not env_flag("MAGI2_NPU_MHC_PRE"):
             return None
         try_pre_op = getattr(self.mhc_handler, "try_pre_op", None)
         if try_pre_op is None:
@@ -714,7 +691,8 @@ class Magi2TransformerLayer(nn.Module):
             self._npu_add_rms_norm_cast
             and streams.device.type == "npu"
             and not torch.compiler.is_compiling()
-            and streams.dtype == self.mhc_ones.dtype == torch.bfloat16
+            and streams.dtype == torch.bfloat16
+            and self.mhc_ones is not None
             and self.mhc_norm.num_modality == 1
         ):
             mixed, branch = self._connect_pair(streams, attention_output, "attn", attention_logits)
@@ -776,7 +754,10 @@ class Magi2TransformerLayer(nn.Module):
             self.mhc_norm.num_modality == 1
             and self._npu_add_rms_norm_cast
             and hidden_states.dtype == torch.bfloat16
-            and not self._phi_scaled_ready
+            and hidden_states.device.type == "npu"
+            and self.mhc_phi_fused_mlp.device == hidden_states.device
+            and self.mhc_norm.weight.device == hidden_states.device
+            and self.mhc_phi_scaled_mlp is None
             and not torch.compiler.is_compiling()
         ):
             self._sync_phi_scaled()
@@ -975,10 +956,7 @@ class Magi2PreviewTransformer(nn.Module):
         if missing:
             raise ValueError(f"MAGI-2 preview checkpoint is missing {len(missing)} weights: {sorted(missing)[:8]}")
         for layer in self.block.layers:
-            if layer.mhc_norm.num_modality == 1:
-                layer._mhc_pre_op_phi.clear()
-                if layer._npu_add_rms_norm_cast:
-                    layer._sync_phi_scaled(force=True)
+            layer._clear_mhc_cache()
         return loaded
 
 

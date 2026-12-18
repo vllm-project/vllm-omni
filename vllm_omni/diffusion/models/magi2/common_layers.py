@@ -30,6 +30,13 @@ def env_flag(name: str, default: str = "0") -> bool:
     return os.environ.get(name, default).strip().lower() in ("1", "true", "yes", "on")
 
 
+SINKHORN_OP_MAX_EPSILON = 1e-9
+
+
+def sinkhorn_epsilon_supported(epsilon: float) -> bool:
+    return 0.0 <= epsilon <= SINKHORN_OP_MAX_EPSILON
+
+
 _swiglu7_op = SwiGLU7()
 
 

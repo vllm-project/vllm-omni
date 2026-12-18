@@ -11,10 +11,6 @@ import torch
 import torch_npu
 from vllm.triton_utils import HAS_TRITON, triton
 
-HAS_ADD_RMS_NORM_CAST = hasattr(torch_npu, "npu_add_rms_norm_cast")
-
-SINKHORN_OP_MAX_EPSILON = 1e-9
-
 from vllm_omni.diffusion.layers.mhc import (
     _FAILED_MHC_KERNELS,
     _cache_mhc_kernel_failure,
@@ -23,8 +19,11 @@ from vllm_omni.diffusion.layers.mhc import (
     sinkhorn_knopp,
 )
 
-from ...common_layers import MHCFusedPre, MHCTensorTuple, env_flag
+from ...common_layers import MHCFusedPre, MHCTensorTuple, env_flag, sinkhorn_epsilon_supported
 from ..native.mhc import MHCHandler as NativeMHCHandler
+
+HAS_ADD_RMS_NORM_CAST = hasattr(torch_npu, "npu_add_rms_norm_cast")
+
 
 @cache
 def triton_ascend_ready() -> bool:
@@ -105,18 +104,10 @@ def try_mhc_sinkhorn(
     iterations: int,
     epsilon: float,
 ) -> torch.Tensor | None:
-    """Run the Sinkhorn projection through ``torch_npu.npu_mhc_sinkhorn``.
-
-    The op is calibrated for ``epsilon == 0``; ``epsilon`` values up to
-    ``SINKHORN_OP_MAX_EPSILON`` are below fp32 resolution for the O(1)
-    probability sums the op consumes, so the op stays the faithful
-    evaluation of the requested iteration. Larger ``epsilon`` returns
-    ``None`` so callers fall back to the eager iteration, which applies
-    the requested value.
-    """
+    """Fall back when damping can affect the first row or column normalization."""
     if (
         gated.device.type != "npu"
-        or not 0.0 <= epsilon <= SINKHORN_OP_MAX_EPSILON
+        or not sinkhorn_epsilon_supported(epsilon)
         or torch.compiler.is_compiling()
         or torch.is_autocast_enabled(gated.device.type)
         or (torch.is_grad_enabled() and gated.requires_grad)
@@ -134,6 +125,12 @@ def try_mhc_sinkhorn(
         return None
 
     try:
+        weights = torch.exp(gated - gated.amax(dim=(-2, -1), keepdim=True))
+        columns = weights.sum(dim=-2, keepdim=True)
+        floor = max(1e-7, epsilon * 2**25)
+        rows = (weights / columns.clamp_min(floor)).sum(dim=-1)
+        if not ((columns.amin() >= floor) & (rows.amin() >= floor)).item():
+            return None
         gated_t = gated.transpose(-1, -2).contiguous()
         result_t = torch_npu.npu_mhc_sinkhorn(
             gated_t,

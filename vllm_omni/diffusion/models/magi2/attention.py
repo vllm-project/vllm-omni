@@ -35,32 +35,31 @@ _OVERLAP_VALIDATED: set = set()
 _OVERLAP_BAD_LAYOUTS: set = set()
 
 _CCU_SCHED_ENV = "MAGI2_EP_CCU_SCHED"
-_CCU_GROUPS: dict[tuple[int, ...], dist.ProcessGroup] = {}
-_CCU_DISABLED = False
+_CCU_GROUPS: dict[dist.ProcessGroup, dist.ProcessGroup] = {}
 _CCU_SUBGROUP_WARNED = False
 
 
-def _ccu_alltoall_group(group: Magi2ParallelGroup) -> dist.ProcessGroup:
-    """Return a CCU-scheduled HCCL group, or ``group.group`` when disabled,
-    unsupported, graph-capturing, or not the full world."""
+def _ccu_options():
+    from torch_npu._C._distributed_c10d import ProcessGroupHCCL
 
-    global _CCU_DISABLED, _CCU_SUBGROUP_WARNED
-    if _CCU_DISABLED or not env_flag(_CCU_SCHED_ENV):
-        return group.group
-    if group.group is None or group.world_size <= 1 or not (dist.is_available() and dist.is_initialized()):
-        return group.group
+    options = ProcessGroupHCCL.Options()
+    options.hccl_config = {**options.hccl_config, "hccl_op_expansion_mode": 5}
+    return options
+
+
+def _ccu_alltoall_group(group: Magi2ParallelGroup, device: torch.device) -> dist.ProcessGroup:
+    global _CCU_SUBGROUP_WARNED
+    original = group.group
+    if original is None or group.world_size <= 1 or not (dist.is_available() and dist.is_initialized()):
+        return original
     if torch.npu.is_current_stream_capturing():
-        return group.group
-    try:
-        from torch_npu._C._distributed_c10d import ProcessGroupHCCL
-    except Exception:
-        logger.warning("%s set but torch_npu ProcessGroupHCCL is unavailable; using default group.", _CCU_SCHED_ENV)
-        _CCU_DISABLED = True
-        return group.group
+        return original
+    if original in _CCU_GROUPS:
+        return _CCU_GROUPS[original]
     world = dist.get_world_size()
     ranks = tuple(dist.get_process_group_ranks(group.group))
     if set(ranks) != set(range(world)):
-        if not _CCU_SUBGROUP_WARNED:
+        if env_flag(_CCU_SCHED_ENV) and not _CCU_SUBGROUP_WARNED:
             logger.warning(
                 "%s ignored: group ranks %s are not the full world of %d (needs TP=1, DP=1, CFG=1).",
                 _CCU_SCHED_ENV,
@@ -69,18 +68,26 @@ def _ccu_alltoall_group(group: Magi2ParallelGroup) -> dist.ProcessGroup:
             )
             _CCU_SUBGROUP_WARNED = True
         return group.group
-    cached = _CCU_GROUPS.get(ranks)
-    if cached is None:
+    options = None
+    if env_flag(_CCU_SCHED_ENV):
         try:
-            options = ProcessGroupHCCL.Options()
-            options.hccl_config = {**options.hccl_config, "hccl_op_expansion_mode": 5}
-            cached = dist.new_group(ranks=list(ranks), backend="hccl", pg_options=options)
+            options = _ccu_options()
         except Exception as exc:
-            logger.warning("%s group creation failed (%s); using default group.", _CCU_SCHED_ENV, exc)
-            _CCU_DISABLED = True
-            return group.group
-        _CCU_GROUPS[ranks] = cached
-    return cached
+            logger.warning("CCU options unavailable: %s", exc)
+    if _overlap_mismatch_agreed(options is None, device, group):
+        _CCU_GROUPS[original] = original
+        return original
+
+    candidate = None
+    error = None
+    try:
+        candidate = dist.new_group(ranks=list(ranks), backend="hccl", pg_options=options)
+    except Exception as exc:
+        error = exc
+    if _overlap_mismatch_agreed(candidate is None, device, group):
+        raise RuntimeError("MAGI-2 CCU group creation failed on at least one rank") from error
+    _CCU_GROUPS[original] = candidate
+    return candidate
 
 
 @dataclass(frozen=True)
@@ -269,7 +276,7 @@ def _ulysses_packed_attention_overlap(
     compute = torch.npu.current_stream(device)
     side = _get_side_stream(device)
     side.wait_stream(compute)
-    comm_group = _ccu_alltoall_group(group)
+    comm_group = _ccu_alltoall_group(group, device)
 
     outs = [torch.empty((s_total, fused_hc, head_dim), dtype=q.dtype, device=device) for _ in range(chunks)]
     works: list = []
@@ -351,7 +358,6 @@ def ulysses_packed_attention_with_sink(
     )
 
     if _exactness_check_from_env() and layout not in _OVERLAP_VALIDATED:
-        _OVERLAP_VALIDATED.add(layout)
         reference = plain()
         mismatch = _overlap_mismatch_agreed(not torch.equal(output, reference), output.device, group)
         if mismatch:
@@ -363,6 +369,7 @@ def ulysses_packed_attention_with_sink(
                 _MAGI2_OVERLAP_CHUNKS_ENV,
             )
             return reference
+        _OVERLAP_VALIDATED.add(layout)
     return output
 
 
