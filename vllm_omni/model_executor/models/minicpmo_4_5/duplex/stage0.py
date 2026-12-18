@@ -1425,6 +1425,13 @@ class MiniCPMO45Stage0DuplexRuntime:
             sink_end = sink_blocks * block_size
 
         prefix_tokens = int(stage0_reanchor.get("prefix_tokens", 0) or len(state.context_token_ids))
+        if gaps := stage0_reanchor.get("span_gaps"):
+            from .dual_span import partition_units
+
+            units = state.window_units
+            state.window_units, dropped = partition_units(units, [len(u.token_ids) for u in units], prefix_tokens, gaps)
+            self._retain_evicted_history(state, dropped, stage0_reanchor)
+            return
         drop_start = max(0, int(sink_end) - prefix_tokens)
         drop_end = drop_start + delta
 

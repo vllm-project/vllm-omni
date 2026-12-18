@@ -102,10 +102,23 @@ only when executing a workload, keeping the server CLI import graph free of
 client code. Metrics consume the collected events directly without a replay
 copy.
 
+Omni-DuplexEval server VAD reports per-reply `real_time_factor` from client
+PCM arrival times. The interval starts at the first nonempty packet and ends
+at the last. Its denominator excludes the last packet. Percentiles pool
+measurable replies across successful sessions, with coverage reported alongside.
+
 The probe's PCM/video streaming uses the public client's native unit boundaries:
 the first frame accompanies the 1000 ms reservation, then each subsequent
 1000 ms reservation. MiniCPM-o supplies the first mel window's padding inside
 Stage 0; clients do not delay the first camera frame to 1030 ms.
+
+With `extra_body.clock=input`, Omni-DuplexEval sends one padded audio unit
+per append. The client times each unit from send completion to its processed
+receipt. Missing and late units count against the clip's expected unit count.
+Silence appended to drain the response is outside that count. If a session
+fails after its budget is known, the entire budget counts as missed once
+so that a dropped session cannot improve the rate. A late receipt counts
+as both completed and missed.
 
 The Realtime benchmark client treats `server_vad_unavailable` and
 `semantic_vad_unavailable` as terminal backend configuration errors. It stops
