@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from tests.helpers.mark import hardware_test
+from vllm_omni.model_executor.models.qwen3_tts import prompt_embeds_builder
 from vllm_omni.model_executor.models.qwen3_tts.configuration_qwen3_tts import (
     Qwen3TTSConfig,
     Qwen3TTSTalkerConfig,
@@ -105,6 +106,20 @@ def _prompt_builder() -> Qwen3TTSPromptEmbedsBuilder:
     )
     builder._text_tokenizer = _Tokenizer()
     return builder
+
+
+@pytest.mark.cpu
+def test_voice_design_stages_instruction_ids_without_host_sync(mocker):
+    builder = _prompt_builder()
+    copy = mocker.spy(prompt_embeds_builder, "to_device_nonblocking")
+    info = {"text": ["hello"], "instruct": ["Speak calmly"], PRECOMPUTED_TEXT_IDS_KEY: [list(range(12))]}
+
+    prompt, *_ = builder.build_prompt_embeds(task_type="VoiceDesign", info_dict=info)
+
+    ids, device = copy.call_args.args
+    assert ids.tolist() == [[2, 3, 4, 5]]
+    assert device == prompt.device
+    torch.testing.assert_close(prompt[:4], builder._project_text_ids(ids).squeeze(0))
 
 
 @pytest.mark.cpu

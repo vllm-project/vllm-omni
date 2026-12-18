@@ -1427,8 +1427,8 @@ class Qwen3TTSPromptEmbedsBuilder:
         instruct_embed = None
         if isinstance(instruct, str) and instruct.strip():
             tok = self.get_text_tokenizer()
-            instruct_ids = tok(build_instruct_text(instruct), return_tensors="pt", padding=False)["input_ids"].to(
-                device=input_ids.device
+            instruct_ids = to_device_nonblocking(
+                tok(build_instruct_text(instruct), return_tensors="pt", padding=False)["input_ids"], dev
             )
             instruct_embed = text_projection(text_embedding(instruct_ids))
 
