@@ -551,9 +551,14 @@ oldest turns and generates at most 512 summary tokens. About 5000 original
 tokens remain alongside the summary.
 
 ```yaml
-compression_trigger_tokens: 6000
-dialogue_input_tokens_per_summary: 2000
-max_dialogue_summary_tokens: 512
+base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml
+duplex_session:
+  model_custom_options:
+    history_policy: incremental
+    history_limits:
+      compression_trigger_tokens: 6000
+      dialogue_input_tokens_per_summary: 2000
+      max_dialogue_summary_tokens: 512
 ```
 
 `max_dialogue_summary_tokens` limits dialogue and audio summary output
