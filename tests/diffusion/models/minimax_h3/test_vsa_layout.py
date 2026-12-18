@@ -25,6 +25,22 @@ from vllm_omni.diffusion.models.minimax_h3.attention.fastvideo_h3 import (
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
+@pytest.fixture(autouse=True)
+def _clear_ascend_experiment(monkeypatch):
+    """Run every test in this file against an unset Ascend experiment.
+
+    ``forward_npu`` dispatches on ``VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT`` before it
+    looks at any layout, so a shell that exports it sends these cases down the
+    MindIE SD branch and they assert against a route they never took. Clearing
+    the sparsity variable alongside it is not optional: it is valid only with a
+    mode, so leaving it set turns the mode resolver's own validation into the
+    failure instead. Tests that want an experiment set it themselves, and a
+    ``monkeypatch`` set after this one wins.
+    """
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", raising=False)
+
+
 @pytest.mark.parametrize("topk", [0, -1])
 def test_h3_rejects_nonpositive_topk_at_construction(topk):
     with pytest.raises(ValueError, match="topk must be positive"):
