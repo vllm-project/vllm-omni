@@ -102,6 +102,29 @@ def test_h3_vae_qk_norm_rope_is_bit_exact(batch, sequence):
 
 
 @hardware_test(res=_CUDA_OPERATORS, num_cards=1)
+@pytest.mark.parametrize("heads", [7, 12])
+@pytest.mark.parametrize("scale", [1e-3, 1e2])
+def test_h3_vae_qk_norm_rope_edge_heads_and_scales_is_bit_exact(heads, scale):
+    device, operators = _selected_operators()
+
+    torch.manual_seed(23)
+    qkv = (torch.randn(1, 64, heads, 192, device=device, dtype=torch.float32) * scale).to(torch.float16)
+    q, k, _ = qkv.chunk(3, dim=-1)
+    cos = torch.randn(1, 64, 1, 48, device=device, dtype=torch.float16)
+    sin = torch.randn_like(cos)
+
+    expected_q = _qk_reference(q, cos, sin)
+    expected_k = _qk_reference(k, cos, sin)
+    with torch.inference_mode():
+        actual = operators.qk_norm_rope(q, k, (cos, sin), 1e-5)
+
+    assert actual is not None
+    actual_q, actual_k = actual
+    assert torch.equal(actual_q, expected_q)
+    assert torch.equal(actual_k, expected_k)
+
+
+@hardware_test(res=_CUDA_OPERATORS, num_cards=1)
 def test_h3_vae_scaled_residual_is_bit_exact():
     device, operators = _selected_operators()
 

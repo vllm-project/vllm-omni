@@ -36,10 +36,8 @@ if HAS_TRITON:
     @triton.jit
     def _fold_high_plus_low(values, half: tl.constexpr, heads_per_program: tl.constexpr):
         # Shuffle-down by half the active width adds the high lane into the low lane.
-        view = tl.reshape(values, [2, half, heads_per_program])
-        lane = tl.arange(0, 2)[:, None, None]
-        high = tl.sum(tl.where(lane == 1, view, 0.0), axis=0)
-        low = tl.sum(tl.where(lane == 0, view, 0.0), axis=0)
+        view = tl.permute(tl.reshape(values, [heads_per_program, 2, half]), (0, 2, 1))
+        low, high = tl.split(view)
         return _f32_add(high, low)
 
     @triton.jit
@@ -47,24 +45,23 @@ if HAS_TRITON:
         """Sum squares in PyTorch's N=64 vectorized RMSNorm order.
 
         Each group of four lanes is an ``fma.rn`` chain, matching one float4
-        thread. Groups then combine like a warp shuffle-down. ``tl.sum`` does
-        not keep that parenthesization.
+        thread. Groups then combine like a warp shuffle-down (strides 8, 4, 2, 1)
+        via ``tl.split`` so the exact parenthesization is preserved without
+        masked ``tl.sum`` reductions or layout-dependent ``tl.reduce`` ordering.
         """
 
-        dims = tl.arange(0, 64)[None, :]
-        chunk_ids = tl.arange(0, 16)[:, None]
-        chunks = tl.zeros([16, heads_per_program], dtype=tl.float32)
-        for group in tl.static_range(16):
-            acc = tl.zeros([heads_per_program], dtype=tl.float32)
-            for offset in tl.static_range(4):
-                val = tl.sum(tl.where(dims == group * 4 + offset, values, 0.0), axis=1)
-                acc = _f32_fma(val, val, acc)
-            chunks = tl.where(chunk_ids == group, acc[None, :], chunks)
-        stage = _fold_high_plus_low(chunks, 8, heads_per_program)
+        even, odd = tl.split(tl.reshape(values, [heads_per_program, 16, 2, 2]))
+        v0, v2 = tl.split(even)
+        v1, v3 = tl.split(odd)
+        acc = _f32_fma(v0, v0, tl.zeros([heads_per_program, 16], dtype=tl.float32))
+        acc = _f32_fma(v1, v1, acc)
+        acc = _f32_fma(v2, v2, acc)
+        acc = _f32_fma(v3, v3, acc)
+        stage = _fold_high_plus_low(acc, 8, heads_per_program)
         stage = _fold_high_plus_low(stage, 4, heads_per_program)
         stage = _fold_high_plus_low(stage, 2, heads_per_program)
-        stage = _fold_high_plus_low(stage, 1, heads_per_program)
-        return tl.reshape(stage, [heads_per_program])
+        low, high = tl.split(stage)
+        return _f32_add(high, low)
 
     @triton.jit
     def _qk_rms_norm_rope_exact_kernel(
@@ -94,17 +91,24 @@ if HAS_TRITON:
         eps: tl.constexpr,
         heads_per_program: tl.constexpr,
     ):
-        token = tl.program_id(0)
+        token = tl.program_id(0).to(tl.int64)
         head_group = tl.program_id(1)
-        qk_domain = tl.program_id(2)
+        is_q = tl.program_id(2) == 0
         heads = head_group * heads_per_program + tl.arange(0, heads_per_program)
         dims = tl.arange(0, head_dim)
         mask = heads[:, None] < num_heads
 
-        q_offsets = token * q_stride_token + heads[:, None] * q_stride_head + dims[None, :] * q_stride_dim
-        k_offsets = token * k_stride_token + heads[:, None] * k_stride_head + dims[None, :] * k_stride_dim
-        x_ptrs = tl.where(qk_domain == 0, q_ptr + q_offsets, k_ptr + k_offsets)
-        x = tl.load(x_ptrs, mask=mask, other=0.0).to(tl.float32)
+        in_ptr = tl.where(is_q, q_ptr, k_ptr)
+        in_stride_token = tl.where(is_q, q_stride_token, k_stride_token)
+        in_stride_head = tl.where(is_q, q_stride_head, k_stride_head)
+        in_stride_dim = tl.where(is_q, q_stride_dim, k_stride_dim)
+        out_ptr = tl.where(is_q, q_output_ptr, k_output_ptr)
+        out_stride_token = tl.where(is_q, q_output_stride_token, k_output_stride_token)
+        out_stride_head = tl.where(is_q, q_output_stride_head, k_output_stride_head)
+        out_stride_dim = tl.where(is_q, q_output_stride_dim, k_output_stride_dim)
+
+        token_head_offset = token * in_stride_token + heads[:, None] * in_stride_head
+        x = tl.load(in_ptr + token_head_offset + dims[None, :] * in_stride_dim, mask=mask, other=0.0).to(tl.float32)
         inv_rms = tl.rsqrt(_rms_sum_squares(x, heads_per_program) / head_dim + eps)
         normalized = (x * inv_rms[:, None]).to(tl.float16)
 
@@ -114,10 +118,11 @@ if HAS_TRITON:
             dims + rotary_half,
             tl.where(dims < rotary_dim, dims - rotary_half, dims),
         )
-        q_pair_offsets = token * q_stride_token + heads[:, None] * q_stride_head + pair_dims[None, :] * q_stride_dim
-        k_pair_offsets = token * k_stride_token + heads[:, None] * k_stride_head + pair_dims[None, :] * k_stride_dim
-        pair_x_ptrs = tl.where(qk_domain == 0, q_ptr + q_pair_offsets, k_ptr + k_pair_offsets)
-        pair_x = tl.load(pair_x_ptrs, mask=mask, other=0.0).to(tl.float32)
+        pair_x = tl.load(
+            in_ptr + token_head_offset + pair_dims[None, :] * in_stride_dim,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
         pair_normalized = (pair_x * inv_rms[:, None]).to(tl.float16)
 
         rope_mask = dims < rotary_dim
@@ -149,18 +154,8 @@ if HAS_TRITON:
         )
         output = tl.where(rope_mask[None, :], rotated, normalized)
 
-        q_output_offsets = (
-            token * q_output_stride_token + heads[:, None] * q_output_stride_head + dims[None, :] * q_output_stride_dim
-        )
-        k_output_offsets = (
-            token * k_output_stride_token + heads[:, None] * k_output_stride_head + dims[None, :] * k_output_stride_dim
-        )
-        output_ptrs = tl.where(
-            qk_domain == 0,
-            q_output_ptr + q_output_offsets,
-            k_output_ptr + k_output_offsets,
-        )
-        tl.store(output_ptrs, output, mask=mask)
+        output_offsets = token * out_stride_token + heads[:, None] * out_stride_head + dims[None, :] * out_stride_dim
+        tl.store(out_ptr + output_offsets, output, mask=mask)
 
 
 def _supported_inputs(
