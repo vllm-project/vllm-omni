@@ -1532,6 +1532,33 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
             timestep_projection = timestep_projection.unflatten(2, (6, self.dim))
         return timestep_embedding, timestep_projection
 
+    def _project_head(
+        self,
+        hidden_states: torch.Tensor,
+        timestep_embedding: torch.Tensor,
+        *,
+        sp_size: int,
+        tokens_per_frame: int,
+        global_tokens: int,
+    ) -> torch.Tensor:
+        """Use the full SP1 projection on Ascend, where projecting shorter shards can change FP32 results."""
+        batch_size = hidden_states.shape[0]
+        if sp_size > 1 and hidden_states.device.type == "npu":
+            hidden_states = self.sp_output_gather(hidden_states)
+            if hidden_states.shape != (batch_size, global_tokens, self.dim):
+                raise RuntimeError(
+                    "LingBot SP output hook did not gather the full token sequence before the head; "
+                    f"expected {global_tokens} tokens of width {self.dim}, got {tuple(hidden_states.shape)}."
+                )
+            return self.head(hidden_states, timestep_embedding, tokens_per_frame=None, token_offset=0)
+        hidden_states = self.head(
+            hidden_states,
+            timestep_embedding,
+            tokens_per_frame=tokens_per_frame if sp_size > 1 else None,
+            token_offset=get_sp_group().ulysses_rank * (global_tokens // sp_size) if sp_size > 1 else 0,
+        )
+        return self.sp_output_gather(hidden_states)
+
     def _unpatchify(
         self,
         hidden_states: torch.Tensor,
@@ -1790,14 +1817,13 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
             )
             cache.cross_attention[index] = cross_cache
 
-        # Phase 4: project local tokens before gathering the much narrower flow values.
-        hidden_states = self.head(
+        hidden_states = self._project_head(
             hidden_states,
             timestep_embedding,
-            tokens_per_frame=tokens_per_frame if sp_size > 1 else None,
-            token_offset=get_sp_group().ulysses_rank * (global_tokens // sp_size) if sp_size > 1 else 0,
+            sp_size=sp_size,
+            tokens_per_frame=tokens_per_frame,
+            global_tokens=global_tokens,
         )
-        hidden_states = self.sp_output_gather(hidden_states)
         projected_dim = self.config.out_channels * math.prod(self.config.patch_size)
         if sp_size > 1 and hidden_states.shape != (batch_size, global_tokens, projected_dim):
             raise RuntimeError("LingBot SP output hook did not gather the full projected token sequence.")

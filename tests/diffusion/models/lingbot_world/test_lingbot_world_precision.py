@@ -169,6 +169,91 @@ def test_head_keeps_fp32_projection_without_changing_bf16_parameters(input_dtype
     assert all(parameter.dtype == torch.bfloat16 for parameter in head.parameters())
 
 
+def _instrumented_head(module, *, sp_size, device_type, rank=0, gathered_tokens=None, monkeypatch):
+    """A tiny model whose head and SP gather record their call order and arguments."""
+    model = _tiny_model(module, num_layers=1)
+    order = []
+    head_calls = []
+    projected_dim = model.config.out_channels
+
+    class Head(nn.Module):
+        def forward(self, hidden_states, timestep_embedding, *, tokens_per_frame=None, token_offset=0):
+            order.append("head")
+            head_calls.append((hidden_states.shape[1], tokens_per_frame, token_offset))
+            return torch.zeros(hidden_states.shape[0], hidden_states.shape[1], projected_dim)
+
+    class Gather(nn.Module):
+        def forward(self, hidden_states):
+            order.append("gather")
+            if gathered_tokens is None:
+                return hidden_states
+            return torch.zeros(hidden_states.shape[0], gathered_tokens, hidden_states.shape[2])
+
+    model.head = Head()
+    model.sp_output_gather = Gather()
+    ranks = []
+
+    def get_sp_group():
+        ranks.append(rank)
+        return SimpleNamespace(ulysses_rank=rank)
+
+    monkeypatch.setattr(module, "get_sp_group", get_sp_group)
+    hidden = SimpleNamespace(shape=(1, 8 // sp_size, model.dim), device=SimpleNamespace(type=device_type))
+    return model, hidden, order, head_calls, ranks
+
+
+def test_sp4_npu_head_runs_on_gathered_sequence_with_sp1_arguments(monkeypatch):
+    module = attention_tests._load_module()
+    model, hidden, order, head_calls, ranks = _instrumented_head(
+        module, sp_size=4, device_type="npu", rank=2, gathered_tokens=8, monkeypatch=monkeypatch
+    )
+
+    output = model._project_head(hidden, torch.zeros(1, 2, model.dim), sp_size=4, tokens_per_frame=4, global_tokens=8)
+
+    assert order == ["gather", "head"]
+    assert head_calls == [(8, None, 0)]
+    assert ranks == []
+    assert output.shape == (1, 8, model.config.out_channels)
+
+
+def test_sp4_npu_head_rejects_a_partially_gathered_sequence(monkeypatch):
+    module = attention_tests._load_module()
+    model, hidden, order, head_calls, _ = _instrumented_head(
+        module, sp_size=4, device_type="npu", gathered_tokens=4, monkeypatch=monkeypatch
+    )
+
+    with pytest.raises(RuntimeError, match="gather the full token sequence"):
+        model._project_head(hidden, torch.zeros(1, 2, model.dim), sp_size=4, tokens_per_frame=4, global_tokens=8)
+    assert order == ["gather"]
+    assert head_calls == []
+
+
+def test_sp4_cuda_keeps_the_local_head_before_the_gather(monkeypatch):
+    module = attention_tests._load_module()
+    model, hidden, order, head_calls, ranks = _instrumented_head(
+        module, sp_size=4, device_type="cuda", rank=3, monkeypatch=monkeypatch
+    )
+
+    model._project_head(hidden, torch.zeros(1, 2, model.dim), sp_size=4, tokens_per_frame=4, global_tokens=8)
+
+    assert order == ["head", "gather"]
+    assert head_calls == [(2, 4, 6)]
+    assert ranks == [3]
+
+
+def test_npu_sp1_keeps_the_unsharded_head_and_arguments(monkeypatch):
+    module = attention_tests._load_module()
+    model, hidden, order, head_calls, ranks = _instrumented_head(
+        module, sp_size=1, device_type="npu", monkeypatch=monkeypatch
+    )
+
+    model._project_head(hidden, torch.zeros(1, 2, model.dim), sp_size=1, tokens_per_frame=4, global_tokens=8)
+
+    assert order == ["head", "gather"]
+    assert head_calls == [(8, None, 0)]
+    assert ranks == []
+
+
 def test_postload_promotion_preserves_native_stage_rounding_including_partial_reload():
     module = attention_tests._load_module()
     model = _tiny_model(module, num_layers=1).bfloat16()
