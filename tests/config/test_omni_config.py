@@ -65,10 +65,13 @@ from vllm_omni.config.stage_config import (
     resolve_deploy_yaml,
     update_deploy_config_async_chunk_enabled,
 )
-from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.engine.stage_engine_startup import _serialize_stage_config
-from vllm_omni.engine.stage_init_utils import build_legacy_engine_args_dict
+from vllm_omni.engine.stage_init_utils import (
+    build_engine_args_dict_from_omni_stage_config,
+    build_legacy_engine_args_dict,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -994,6 +997,41 @@ stages:
     assert all(stage.lora_config is None for stage in config.stage_configs if stage.stage_id != 0)
     if model_type == "bagel":
         assert config.stage_by_id(1).diffusion_config.max_cpu_loras == 1
+
+
+@pytest.mark.parametrize(
+    "stage_value,cli_value,expected",
+    [
+        (None, None, False),
+        (False, None, False),
+        (True, None, True),
+        (None, True, True),
+        (True, False, False),
+        (False, True, True),
+    ],
+)
+def test_diffusion_moe_lora_opt_in_precedence_and_transport(tmp_path, stage_value, cli_value, expected):
+    import yaml
+
+    from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
+
+    stage_deploy = {"stage_id": 0}
+    if stage_value is not None:
+        stage_deploy["enable_moe_lora"] = stage_value
+    deploy_path = tmp_path / "moe_lora.yaml"
+    deploy_path.write_text(yaml.safe_dump({"pipeline": "hunyuan_image3_dit", "stages": [stage_deploy]}))
+    cli = {} if cli_value is None else {"enable_moe_lora": cli_value}
+    stage = _from_pipeline_key(
+        "hunyuan_image3_dit",
+        deploy_config_path=str(deploy_path),
+        cli_overrides=cli,
+    ).stage_by_id(0)
+
+    assert stage.diffusion_config.enable_moe_lora is expected
+    assert _project_omni_stage_engine_args(stage)["enable_moe_lora"] is expected
+    serialized = _serialize_stage_config(stage)
+    restored = omni_config_module._DiffusionConfigProjection.from_kwargs(**serialized["diffusion_config"])
+    assert restored.enable_moe_lora is expected
 
 
 def test_global_llm_lora_fields_apply_to_single_stage_pipeline():
@@ -2557,8 +2595,6 @@ def test_structured_diffusion_torch_dtype_is_msgpack_transport_safe():
 
 
 def test_diffusion_parallel_config_fields_cover_legacy_surface():
-    from vllm_omni.diffusion.data import DiffusionParallelConfig
-
     legacy_fields = {f.name for f in fields(DiffusionParallelConfig)}
     structured_fields = {f.name for f in fields(OmniStageDiffusionParallelConfig)}
     expected_upstream_fields = {"mask_sp_padding"}
@@ -2566,6 +2602,26 @@ def test_diffusion_parallel_config_fields_cover_legacy_surface():
 
     assert legacy_fields | expected_upstream_fields <= structured_fields
     assert structured_fields - legacy_fields - expected_upstream_fields - vllm_parallel_fields == set()
+
+
+@pytest.mark.parametrize(
+    ("profile", "expected_tp", "expected_ulysses", "expected_vae_parallel"),
+    [
+        ("invoker_render_streaming", 1, 8, 1),
+        ("invoker_render_streaming_4gpu", 4, 1, 4),
+        ("invoker_render_streaming_4gpu_fp8", 4, 1, 4),
+    ],
+)
+def test_invoker_render_deploy_projects_parallelism(profile, expected_tp, expected_ulysses, expected_vae_parallel):
+    config = _from_pipeline_key("invoker_render", deploy_config_path=str(_DEPLOY_DIR / f"{profile}.yaml"))
+    stage = config.stage_by_id(0)
+    assert isinstance(stage, VllmOmniDiffusionStageConfig)
+
+    engine_args = build_engine_args_dict_from_omni_stage_config(stage, "test-model")
+    parallel = DiffusionParallelConfig.from_stage_overrides(engine_args)
+    assert parallel.tensor_parallel_size == expected_tp
+    assert parallel.ulysses_degree == expected_ulysses
+    assert parallel.vae_patch_parallel_size == expected_vae_parallel
 
 
 def test_diffusion_parallel_config_keeps_current_diffusion_parallel_surface():

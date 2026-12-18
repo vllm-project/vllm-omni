@@ -2086,6 +2086,11 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
     from tests.dfx.perf.scripts import run_benchmark as runner
     from vllm_omni.benchmarks.realtime_video.serving import build_serve_args
 
+    expected = [
+        ("cuda", "H100", 2, "bf16_sp2"),
+        ("npu", "A2", 4, "a2_sp4"),
+        ("rocm", "MI325", 2, "bf16_sp2"),
+    ]
     configs = load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json")))
     assert len(configs) == 3
     monkeypatch.setattr(runner, "BENCHMARK_CONFIGS", configs)
@@ -2108,14 +2113,12 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
         return _realtime_video_perf_record()
 
     monkeypatch.setattr(runner, "run_benchmark", benchmark)
-    expected = [
-        ("cuda", "H100", 2, "usp2_compiled.yaml"),
-        ("npu", "A2", 4, "npu_usp4_offload.yaml"),
-        ("rocm", "MI325", 2, "usp2_compiled.yaml"),
-    ]
-    for config, (platform, resource, cards, deploy) in zip(configs, expected, strict=True):
+    for config, (platform, resource, cards, profile) in zip(configs, expected, strict=True):
         assert config["mark"][0]["hardware_marks"] == {"res": {platform: resource}, "num_cards": cards}
-        assert config["server_params"]["serve_args"]["deploy-config"].endswith(deploy)
+        assert (
+            config["server_params"]["serve_args"]["deploy-config"] == "vllm_omni/deploy/lingbot_world_v2_stepwise.yaml"
+        )
+        assert config["server_params"]["stage_overrides"] == {"0": {"lingbot_profile": profile}}
         params = config["benchmark_params"][0]
         # ROCm collects MI300 numbers before any MI300 reference exists.
         assert set(params.get("baseline", {})) == (set() if platform == "rocm" else {resource})
@@ -2569,6 +2572,10 @@ def test_qwen3_omni_async_perf_uses_default_deploy_and_preserves_cold_start_time
 @pytest.mark.parametrize("extra", [("--revision", "a" * 40), (f"--revision={'a' * 40}",), ()])
 def test_offline_model_resolution_uses_the_pinned_revision(monkeypatch, extra):
     import huggingface_hub
+    from vllm import envs
+
+    envs.disable_envs_cache()
+    monkeypatch.setenv("VLLM_USE_MODELSCOPE", "false")
 
     from tests.dfx.perf.scripts import run_benchmark as runner
     from vllm_omni.transformers_utils import repo_utils
@@ -2587,23 +2594,119 @@ def test_offline_model_resolution_uses_the_pinned_revision(monkeypatch, extra):
     assert calls == [("org/model", {"revision": "a" * 40 if extra else None, "local_files_only": True})]
 
 
-@pytest.mark.parametrize("mode", ["duplex", "turn"])
-def test_minicpmo_cuda_nightly_seed_tts_shares_async_service(mode):
+@pytest.fixture
+def modelscope_snapshot(monkeypatch, mocker, tmp_path):
+    import sys
+    from types import ModuleType
+
+    from vllm import envs
+
+    envs.disable_envs_cache()
+    monkeypatch.setenv("VLLM_USE_MODELSCOPE", "true")
+    cached_model = tmp_path / "modelscope-cache" / "snapshot"
+    cached_model.mkdir(parents=True)
+    download = mocker.Mock(return_value=str(cached_model))
+    snapshot_module = ModuleType("modelscope.hub.snapshot_download")
+    setattr(snapshot_module, "snapshot_download", download)
+    hub_module = ModuleType("modelscope.hub")
+    setattr(hub_module, "snapshot_download", snapshot_module)
+    root_module = ModuleType("modelscope")
+    setattr(root_module, "hub", hub_module)
+    for name, module in (
+        ("modelscope", root_module),
+        ("modelscope.hub", hub_module),
+        ("modelscope.hub.snapshot_download", snapshot_module),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+    return download
+
+
+@pytest.mark.parametrize("offline", [False, True])
+@pytest.mark.parametrize("revision", [None, "a" * 40])
+@pytest.mark.parametrize("subfolder", [None, "FL2VA"])
+def test_offline_model_resolution_uses_modelscope_cache(
+    monkeypatch, mocker, modelscope_snapshot, offline, revision, subfolder
+):
+    import huggingface_hub
+
+    from tests.dfx.perf.scripts import run_benchmark as runner
+    from vllm_omni.transformers_utils import repo_utils
+
+    hf_download = mocker.Mock(side_effect=AssertionError("ModelScope resolution must not query the HF cache"))
+    monkeypatch.setattr(repo_utils, "hf_api", hf_download)
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", offline)
+    model = "Eco-Tech/Wan2.2-T2V-A14B-Diffusers-w8a8"
+    model_path = f"{model}/{subfolder}" if subfolder else model
+    resolved = runner._resolve_offline_model(model_path, revision=revision)
+    expected = Path(modelscope_snapshot.return_value)
+    if subfolder:
+        expected /= subfolder
+    assert resolved == str(expected)
+    modelscope_snapshot.assert_called_once_with(
+        model,
+        revision=revision,
+        local_files_only=offline,
+        allow_file_pattern=[f"{subfolder}/**"] if subfolder else None,
+    )
+    hf_download.assert_not_called()
+
+
+@pytest.mark.parametrize("value", [None, "0", "false", "off"])
+def test_offline_model_resolution_modelscope_opt_out(monkeypatch, modelscope_snapshot, value):
+    import huggingface_hub
+
+    from tests.dfx.perf.scripts import run_benchmark as runner
+
+    if value is None:
+        monkeypatch.delenv("VLLM_USE_MODELSCOPE", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_USE_MODELSCOPE", value)
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", False)
+    assert runner._resolve_offline_model("org/model") == "org/model"
+    modelscope_snapshot.assert_not_called()
+
+
+def test_offline_model_resolution_modelscope_cache_error_propagates(monkeypatch, modelscope_snapshot):
+    import huggingface_hub
+
+    from tests.dfx.perf.scripts import run_benchmark as runner
+
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", True)
+    modelscope_snapshot.side_effect = ValueError("ModelScope cache is missing")
+    with pytest.raises(ValueError, match="ModelScope cache is missing"):
+        runner._resolve_offline_model("org/model")
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_offline_model_resolution_keeps_local_paths(monkeypatch, modelscope_snapshot, tmp_path, local):
+    from tests.dfx.perf.scripts import run_benchmark as runner
+
+    model = str(tmp_path) if local else ""
+    assert runner._resolve_offline_model(model) == model
+    modelscope_snapshot.assert_not_called()
+
+
+def test_offline_model_resolution_keeps_explicit_model_override(monkeypatch, modelscope_snapshot, tmp_path):
+    from tests.dfx.perf.scripts import run_benchmark as runner
+
+    monkeypatch.setenv("VLLM_TEST_MINIMAX_H3_FL2VA_MODEL", str(tmp_path))
+    assert runner._resolve_offline_model("MiniMaxAI/MiniMax-H3/FL2VA") == str(tmp_path)
+    modelscope_snapshot.assert_not_called()
+
+
+def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
     from tests.dfx.conftest import create_paired_omni_benchmark_pytest_params
     from tests.dfx.perf.scripts.run_benchmark import DEPLOY_CONFIGS_DIR, _cli_flag_value
-    from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config, resolve_deploy_yaml
 
     configs = json.loads((Path(__file__).parent / "test_minicpmo_4_5.json").read_text())
-    cuda_seed_tts = {
-        case["test_name"]: case
+    (config,) = (
+        case
         for case in configs
         if "cuda" in case["mark"][0]["hardware_marks"]["res"]
         and any(params["dataset_name"] == "seed-tts" for params in case["benchmark_params"])
-    }
-    cases = {"duplex": "test_minicpmo_4_5_cuda_async_seed_tts", "turn": "test_minicpmo_4_5_cuda_turn_seed_tts"}
-    assert set(cuda_seed_tts) == set(cases.values())
+    )
+    assert config["test_name"] == "test_minicpmo_4_5_cuda_turn_seed_tts"
 
-    config = cuda_seed_tts[cases[mode]]
     c1, mid, c64 = config["benchmark_params"]
     assert (c1["max_concurrency"], c1["num_prompts"], c1["num_warmups"]) == ([1], [32], 4)
     assert (c64["max_concurrency"], c64["num_prompts"], c64["num_warmups"]) == ([64], [1088], 0)
@@ -2617,26 +2720,10 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_service(mode):
     pairs = create_paired_omni_benchmark_pytest_params([config], DEPLOY_CONFIGS_DIR)
     assert [pair.values[1][1] for pair in pairs] == [0, 1, 2]
     assert pairs[0].values[0] == pairs[1].values[0] == pairs[2].values[0]
-    cli_args = pairs[0].values[0][4]
+    _, _, stage_path, overrides, cli_args, _ = pairs[0].values[0]
+    assert stage_path is None and overrides is None
     assert "--no-async-chunk" not in cli_args
-    deploy_path = _cli_flag_value(cli_args, "--deploy-config")
-    assert deploy_path is not None
-    deploy = resolve_deploy_yaml(deploy_path)
-    assert deploy["session_mode"] == mode
-    if mode == "duplex":
-        assert deploy["duplex_session"]["max_sessions"] == 64
-    assert deploy["async_chunk"] is True
-    effective_deploy = _apply_platform_overrides(load_deploy_config(deploy_path), platform="cuda")
-    extra = effective_deploy.connectors["connector_of_shared_memory"]["extra"]
-    assert extra["micro_batch_size"] == 8
-    cuda_stages = {stage["stage_id"]: stage for stage in deploy["platforms"]["cuda"]["stages"]}
-    assert cuda_stages[0]["enable_prefix_caching"] is (mode == "turn")
-    assert cuda_stages[0]["kernel_config"] == {}
-    if mode == "duplex":
-        assert cuda_stages[0]["compilation_config"] == {"cudagraph_mode": "FULL"}
-    assert cuda_stages[0]["speculative_config"]["method"] == "ngram"
-    assert cuda_stages[0]["speculative_config"]["num_speculative_tokens"] == (15 if mode == "turn" else 7)
-    assert cuda_stages[1]["speculative_config"]["num_speculative_tokens"] == 24
+    assert _cli_flag_value(cli_args, "--deploy-config") == "vllm_omni/deploy/minicpmo_4_5_turn.yaml"
 
 
 def test_hunyuan_image3_a3_perf_requests_full_ar_graph():

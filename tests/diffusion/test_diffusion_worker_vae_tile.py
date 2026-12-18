@@ -33,6 +33,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 def _worker(mocker: MockerFixture) -> DiffusionWorker:
     worker = DiffusionWorker.__new__(DiffusionWorker)
     worker.rank = 0
+    worker.od_config = None
     worker._weight_update_active = False
     worker._weight_update_id = None
     worker._sleep_saved_buffers = {}
@@ -290,6 +291,8 @@ def test_shutdown_preserves_weights_and_retries_retirement(mocker):
     worker.lora_manager = lora = mocker.Mock()
     worker.weight_transfer_engine = transfer = mocker.Mock()
     model = worker.model_runner
+    mocker.patch.object(worker_module, "is_unified", return_value=True)
+    mocker.patch("vllm_omni.diffusion.weight_management.group.destroy_allgather_groups")
     model.kv_transfer_manager = kv = mocker.Mock()
     connector = mocker.patch.object(worker_module, "shutdown_kv_connector")
     destroy = mocker.patch.object(worker_module, "destroy_distributed_env")
@@ -301,11 +304,13 @@ def test_shutdown_preserves_weights_and_retries_retirement(mocker):
         worker.shutdown()
     assert worker.model_runner is model
     allocator.assert_not_called()
+    model.close_weight_stack.assert_not_called()
     destroy.assert_not_called()
     worker._owns_sleep_pool = False
     worker.shutdown()
     assert worker.model_runner is None
     destroy.assert_called_once()
+    model.close_weight_stack.assert_called_once()
     lora.close.assert_called_once()
     transfer.shutdown.assert_called_once()
     model.offload_backend.shutdown.assert_called_once()

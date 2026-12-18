@@ -413,8 +413,10 @@ def _install_bindings(
         return report
 
 
-def install_wan_vae_encoder_fastpath(vae: nn.Module, *, level: str = "lossless") -> WanVaeFastPathReport:
-    """Install on the residual, patchified Wan encoder used by Cosmos3.
+def install_wan_vae_encoder_fastpath(
+    vae: nn.Module, *, level: str = "lossless", allow_unpatched: bool = False
+) -> WanVaeFastPathReport:
+    """Install on the residual, patchified Wan encoder or an explicitly enabled unpatched Wan encoder.
 
     State and layouts are independent of the decoder installation. Spatial
     sharding only replaces decoder modules, so it does not exclude this path.
@@ -441,6 +443,16 @@ def install_wan_vae_encoder_fastpath(vae: nn.Module, *, level: str = "lossless")
     if family is not fam.WAN:
         return _install_family_encoder(vae, family, level, skip)
     config = vae.config
+    if (
+        allow_unpatched
+        and config.patch_size is None
+        and not config.is_residual
+        and config.in_channels == 3
+        and config.scale_factor_temporal == 4
+        and config.scale_factor_spatial == 8
+        and list(config.temperal_downsample) == [False, True, True]
+    ):
+        return _install_family_encoder(vae, family, level, skip)
     if not (
         config.is_residual
         and config.patch_size == 2
@@ -525,7 +537,7 @@ def install_wan_vae_encoder_fastpath(vae: nn.Module, *, level: str = "lossless")
 def _install_family_encoder(
     vae: nn.Module, family: fam.WanVaeFamily, level: str, skip: Callable[[str], WanVaeFastPathReport]
 ) -> WanVaeFastPathReport:
-    """The encoder fast path for a non-diffusers-Wan family: causal convs, residual blocks and norms.
+    """The encoder fast path for a non-patchified family: causal convs, residual blocks and norms.
 
     The Cosmos3-specific encoder forwards (patchified chunk assembly, residual down blocks) are not used; the encoder
     and its down blocks keep their reference forwards and call the bound modules.
