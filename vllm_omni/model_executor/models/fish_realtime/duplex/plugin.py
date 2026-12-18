@@ -14,9 +14,12 @@ Connects:
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import io
 import json
 import logging
 import math
+import wave
 from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -59,6 +62,7 @@ from vllm_omni.engine.duplex.plugin import (
     DefaultDuplexModelSessionState,
     DuplexDataPlane,
     DuplexModelPlugin,
+    DuplexRuntimeConfigError,
     EncodeAudio,
     PartialStageForward,
     PcmAppendBuffer,
@@ -99,6 +103,91 @@ def _estimate_spoken_duration_ms(text: str) -> float:
         else:
             total += 65.0
     return total
+
+
+_MAX_REF_AUDIO_BYTES = 16 * 1024 * 1024  # 16 MiB decoded WAV safety cap
+
+
+def _parse_session_ref_audio(
+    config: DuplexSessionConfig,
+    extra: object,
+) -> tuple[str, bytes, int, str] | None:
+    """Validate and decode ``ref_audio`` + ``ref_text`` into an immutable session-owned payload.
+
+    Resolution order: an ``extra_body.ref_audio`` key (present but ``None``/empty means an
+    explicit clear) overrides the typed top-level ``config.ref_audio``; without the key the
+    top-level value applies. Returns ``None`` when no reference is requested, and raises
+    :class:`DuplexRuntimeConfigError` (``invalid_ref_audio``) when ``ref_audio`` is provided
+    but malformed (including a truncated data chunk), oversized (decoded bytes > 16 MiB),
+    or missing its companion ``ref_text``. Raising from ``prepare_runtime_config`` /
+    ``runtime_config_for_update`` rejects the open / update atomically: nothing is
+    registered or adopted.
+    """
+    raw_audio = getattr(config, "ref_audio", None)
+    raw_text: object = None
+    if isinstance(extra, Mapping):
+        if "ref_audio" in extra:
+            raw_audio = extra.get("ref_audio")
+        raw_text = extra.get("ref_text")
+    if raw_audio is None or (isinstance(raw_audio, str) and not raw_audio.strip()):
+        return None
+    if not isinstance(raw_audio, str):
+        raise DuplexRuntimeConfigError(
+            "Fish Realtime ref_audio must be a base64-encoded WAV string or data URL",
+            code="invalid_ref_audio",
+        )
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        raise DuplexRuntimeConfigError(
+            "Fish Realtime ref_audio requires a non-empty extra_body.ref_text transcript",
+            code="invalid_ref_audio",
+        )
+    b64 = raw_audio.strip()
+    if "," in b64 and b64.startswith("data:"):
+        b64 = b64.split(",", 1)[1]
+    try:
+        wav_bytes = base64.b64decode(b64)
+    except Exception as exc:
+        raise DuplexRuntimeConfigError("Fish Realtime ref_audio is not valid base64", code="invalid_ref_audio") from exc
+    if len(wav_bytes) > _MAX_REF_AUDIO_BYTES:
+        raise DuplexRuntimeConfigError(
+            f"Fish Realtime ref_audio exceeds {_MAX_REF_AUDIO_BYTES} bytes",
+            code="invalid_ref_audio",
+        )
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wav_file:
+            sr = wav_file.getframerate()
+            ch = wav_file.getnchannels()
+            sw = wav_file.getsampwidth()
+            num_frames = wav_file.getnframes()
+            frames = wav_file.readframes(num_frames)
+    except Exception as exc:
+        raise DuplexRuntimeConfigError(
+            "Fish Realtime ref_audio must be a valid WAV file", code="invalid_ref_audio"
+        ) from exc
+    if sr <= 0:
+        raise DuplexRuntimeConfigError("Fish Realtime ref_audio contains no audio samples", code="invalid_ref_audio")
+    if len(frames) != num_frames * ch * sw:
+        # Python's WAV reader returns a short buffer instead of raising when the
+        # data chunk is truncated; converting it would either crash NumPy with a
+        # raw ValueError (odd byte count) or silently clone a shorter clip.
+        raise DuplexRuntimeConfigError("Fish Realtime ref_audio WAV data is truncated", code="invalid_ref_audio")
+    if sw == 2:
+        arr = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+    elif sw == 4:
+        arr = np.frombuffer(frames, dtype=np.int32).astype(np.float32) / 2147483648.0
+    else:
+        raise DuplexRuntimeConfigError(
+            f"Fish Realtime ref_audio unsupported WAV sample width: {sw}",
+            code="invalid_ref_audio",
+        )
+    if ch > 1:
+        arr = arr.reshape(-1, ch).mean(axis=1)
+    if arr.size == 0:
+        raise DuplexRuntimeConfigError("Fish Realtime ref_audio contains no audio samples", code="invalid_ref_audio")
+    ref_text = raw_text.strip()
+    digest = hashlib.sha256(wav_bytes + ref_text.encode("utf-8")).hexdigest()[:12]
+    voice_name = f"fish_ref_{digest}"
+    return voice_name, arr.astype(np.float32, copy=False).tobytes(), int(sr), ref_text
 
 
 THINKER_BLOCK_SAMPLES = 16000  # 1.0 s @ 16 kHz -> 100 mel frames -> 13 audio tokens
@@ -1161,6 +1250,9 @@ class FishRealtimeDataPlane(DuplexDataPlane):
             state._active_session = None
             state._active_stage_port = None
         self._pending_promoted_releases.pop(session_id, None)
+        from vllm_omni.model_executor.stage_input_processors.fish_realtime import release_session_ref_audio
+
+        release_session_ref_audio(session_id)
 
     @staticmethod
     def _ctx_get(context: object | None, key: str, default: Any = None) -> Any:
@@ -1554,6 +1646,7 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
 
     plugin_id = "fish_realtime_duplex"
     projects_intermediate_outputs = True
+    private_runtime_config_keys = frozenset({"_fish_ref_audio", "voice_name", "voice_created_at"})
 
     def __init__(self, encode_audio: EncodeAudio) -> None:
         super().__init__(encode_audio)
@@ -1715,6 +1808,13 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
         }
         if self._tts_model_path:
             cfg["tts_model"] = self._tts_model_path
+        parsed_ref = _parse_session_ref_audio(config, getattr(config, "extra_body", None))
+        if parsed_ref is not None:
+            voice_name, _, _, ref_text = parsed_ref
+            cfg["_fish_ref_audio"] = parsed_ref
+            cfg["voice_name"] = voice_name
+            cfg["ref_text"] = ref_text
+            cfg["voice_created_at"] = 1
         return cfg
 
     def runtime_config_for_update(
@@ -1727,6 +1827,18 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
             updated["voice"] = config.voice
         if getattr(config, "instructions", None) is not None:
             updated["instructions"] = config.instructions
+        parsed_ref = _parse_session_ref_audio(config, getattr(config, "extra_body", None))
+        if parsed_ref is not None:
+            voice_name, _, _, ref_text = parsed_ref
+            updated["_fish_ref_audio"] = parsed_ref
+            updated["voice_name"] = voice_name
+            updated["ref_text"] = ref_text
+            updated["voice_created_at"] = 1
+        else:
+            updated.pop("_fish_ref_audio", None)
+            updated.pop("voice_name", None)
+            updated.pop("ref_text", None)
+            updated.pop("voice_created_at", None)
         return updated
 
     async def step_control_plane_audio(
@@ -1870,6 +1982,30 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
         tts_model = runtime_config.get("tts_model") or self._tts_model_path
         if isinstance(tts_model, str) and tts_model.strip():
             addl["tts_model"] = tts_model.strip()
+        ref_payload = runtime_config.get("_fish_ref_audio")
+        if isinstance(ref_payload, tuple) and len(ref_payload) == 4:
+            voice_name, pcm_bytes, ref_sr, ref_text = ref_payload
+            if isinstance(voice_name, str) and isinstance(pcm_bytes, bytes) and isinstance(ref_text, str):
+                from vllm_omni.model_executor.stage_input_processors.fish_realtime import (
+                    is_session_ref_audio_registered,
+                    register_ref_audio,
+                )
+
+                if not is_session_ref_audio_registered(fence.session_id, voice_name):
+                    register_ref_audio(
+                        voice_name,
+                        np.frombuffer(pcm_bytes, dtype=np.float32).copy(),
+                        int(ref_sr),
+                        ref_text,
+                        session_id=fence.session_id,
+                    )
+                addl["voice_name"] = voice_name
+                addl["voice_created_at"] = int(runtime_config.get("voice_created_at") or 1)
+                addl["ref_text"] = ref_text
+        else:
+            from vllm_omni.model_executor.stage_input_processors.fish_realtime import release_session_ref_audio
+
+            release_session_ref_audio(fence.session_id)
         prompt_text = ""
         mm_audio: list[tuple[np.ndarray, int]] = []
         mm_advance_flags: list[bool] = []
