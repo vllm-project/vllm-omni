@@ -172,6 +172,7 @@ class ECAPASpeakerGraphRunner:
             not self.captured
             or self.encoder.training
             or torch.is_grad_enabled()
+            or (self.device.type == "cuda" and torch.cuda.is_current_stream_capturing())
             or mels.ndim != 3
             or mels.shape[0] != 1
             or mels.shape[2] != self.mel_dim

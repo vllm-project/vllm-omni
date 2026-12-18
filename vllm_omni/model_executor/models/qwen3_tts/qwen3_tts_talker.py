@@ -1629,11 +1629,11 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
                     num_quantizers=self._encoder_valid_num_quantizers,
                 )
                 runner.capture()
-                if runner._captured:
+                if runner.captured:
                     self.mimi_graph_runner = runner
                 else:
                     runner.close()
-            except Exception as exc:
+            except (ImportError, RuntimeError, AttributeError, TypeError, ValueError) as exc:
                 self.mimi_graph_runner = None
                 logger.warning("Mimi reference encoder graph capture failed; falling back to eager: %s", exc)
 
@@ -1648,9 +1648,9 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
                         self.speaker_encoder, device=device, dtype=spk_dtype, mel_dim=mel_dim
                     )
                     runner.capture()
-                    if runner._captured:
+                    if runner.captured:
                         self._prompt_builder.speaker_graph_runner = runner
-                except Exception as exc:
+                except (ImportError, RuntimeError, AttributeError, TypeError, ValueError) as exc:
                     self._prompt_builder.speaker_graph_runner = None
                     logger.warning("ECAPA speaker graph capture failed; falling back to eager: %s", exc)
 
