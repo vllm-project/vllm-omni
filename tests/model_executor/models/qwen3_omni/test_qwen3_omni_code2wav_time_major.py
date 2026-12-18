@@ -13,11 +13,12 @@ from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_code2wav import Qwen3
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def make_code2wav(monkeypatch, extra: dict, device: str = "cuda") -> Qwen3OmniMoeCode2Wav:
+def make_code2wav(monkeypatch, extra: dict, device: str = "cuda", platform: str = "cuda") -> Qwen3OmniMoeCode2Wav:
     """A small Code2Wav with the real upsample/decoder rates (1920 samples per frame)."""
     from vllm_omni.platforms import current_omni_platform
 
-    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: platform == "cuda")
+    monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: platform == "rocm")
     config = Qwen3OmniMoeCode2WavConfig(
         hidden_size=32,
         intermediate_size=64,
@@ -82,6 +83,20 @@ def test_time_major_stack_stays_off_without_cuda_device(monkeypatch):
     model.precompute_snake_caches()
     model.enable_time_major_conv()
     assert model._time_major_stack is None
+
+
+@torch.inference_mode()
+def test_time_major_stack_enabled_on_rocm(monkeypatch):
+    model = make_code2wav(
+        monkeypatch,
+        {"codec_fused_snake": True, "codec_time_major_conv": True},
+        platform="rocm",
+    )
+    model.precompute_snake_caches()
+    model.enable_time_major_conv()
+    assert model._time_major_stack is not None
+    hidden = torch.randn(1, 2, model.config.hidden_size)
+    torch.testing.assert_close(model._decode_waveform(hidden), reference_waveform(model, hidden), rtol=0, atol=2e-5)
 
 
 @pytest.mark.parametrize(

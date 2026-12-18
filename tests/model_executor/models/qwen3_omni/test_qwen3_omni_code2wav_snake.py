@@ -57,18 +57,22 @@ def test_fused_snake_blocks_match_hf_blocks():
 
 
 @pytest.mark.parametrize(
-    ("option", "device", "cuda", "fused"),
+    ("option", "device", "cuda", "rocm", "fused"),
     [
-        (False, "cuda", True, False),
-        (True, "cuda", True, True),
-        (True, "cpu", True, False),
-        (True, "cuda", False, False),
+        (False, "cuda", True, False, False),
+        (True, "cuda", True, False, True),
+        (True, "cuda", False, True, True),
+        (False, "cuda", False, True, False),
+        (True, "cpu", True, False, False),
+        (True, "cpu", False, True, False),
+        (True, "cuda", False, False, False),
     ],
 )
-def test_decoder_block_fusion_requires_cuda_opt_in(monkeypatch, option, device, cuda, fused):
+def test_decoder_block_fusion_requires_cuda_opt_in(monkeypatch, option, device, cuda, rocm, fused):
     from vllm_omni.platforms import current_omni_platform
 
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: cuda)
+    monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: rocm)
     config = Qwen3OmniMoeCode2WavConfig(
         hidden_size=32,
         intermediate_size=64,

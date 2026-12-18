@@ -102,7 +102,8 @@ request, so it uses the turn-mode data plane. Turn-mode measurements do not
 establish duplex latency or interruption behavior.
 
 First-frame delivery requires `talker_first_audio: true` in connector extra,
-a one-frame initial codec chunk, CUDA and Talker prefix caching disabled.
+a one-frame initial codec chunk, CUDA (or ROCm with `codec_fused_snake: true`
+and `codec_time_major_conv: true`) and Talker prefix caching disabled.
 The Talker and Code2Wav must each have one single-rank replica on the same local GPU.
 The launcher also checks that both stages share a weight source,
 download directory, Hugging Face configuration, dtype and codec kernel settings.
@@ -175,12 +176,12 @@ Snake kernels, set `codec_graph_batch_sizes: []` or set both
 `codec_time_major_conv: false` and `codec_fused_snake: false`, respectively, in
 the same connector settings. The Thinker prefix cache is configured on stage 0.
 
-`codec_time_major_conv` (requires `codec_fused_snake`, CUDA with Triton only;
+`codec_time_major_conv` (requires `codec_fused_snake`, CUDA or ROCm with Triton;
 enabled by default on CUDA in `qwen3_omni_moe.yaml` and inherited by
-`qwen3_omni_moe_h200.yaml`, off in `qwen3_omni_duplex.yaml`)
+`qwen3_omni_moe_h200.yaml`, opt-in on ROCm, off in `qwen3_omni_duplex.yaml`)
 runs Code2Wav's upsample and decoder convolutions through Qwen3-TTS's
 time-major conv stack (`tokenizer_12hz/time_major_stack.py`): one tensor-core
-GEMM per convolution on `[batch, time, channels]` activations. Off CUDA or
+GEMM per convolution on `[batch, time, channels]` activations. Off CUDA/ROCm or
 without Triton it falls back automatically to the reference decoder. Decoding
 semantics are unchanged; the stack applies Code2Wav's two-sided transposed-conv
 trim, and arithmetic is not bitwise-equivalent to the NCT path. It keeps
@@ -247,14 +248,40 @@ are not separated from run-to-run noise.
 
 The default `qwen3_omni_moe.yaml` selects MRv2 for Thinker, Talker and
 Code2Wav on ROCm. It preserves the ROCm stage-0 prefix-cache disable and keeps
-Code2Wav eager because its MIOpen transposed convolutions are not safe inside
-the outer graph capture. Async chunks, sampling defaults and the three-stage
-payload contract are unchanged.
+Code2Wav eager by default so existing MI300/MI325 CI baselines remain
+unchanged until multi-GPU ROCm qualification completes.
 
-This runner migration does not enable the H200 profile's CUDA graphs, fused
-sampling, cuDNN search, first-frame decoder or CUDA-only kernels on ROCm. It
-does not by itself establish ROCm performance or audio-quality qualification;
-the exact ROCm deployment remains subject to hardware CI.
+ROCm deployments can opt in to the streaming speech fast paths via a deploy
+overlay (`codec_fused_snake`, `codec_time_major_conv`, Stage 2
+`enforce_eager: false`, `code_predictor_kv_cache` paired with
+`code_predictor_short_kv`, `code_predictor_fused_sampling`, and optionally
+`talker_first_audio: true`). When `codec_time_major_conv: true` is active,
+Code2Wav and the Talker's first-frame decoder run upsample and decoder
+convolutions through `TimeMajorConvStack` (Triton + rocBLAS GEMMs) instead of
+MIOpen transposed convolutions, allowing inner HIP graphs to capture cleanly.
+Pair `code_predictor_kv_cache: true` with `code_predictor_short_kv: true`;
+enabling incremental KV without `short_kv_attention` regresses small-batch
+latency on ROCm. `codec_state_slots` (`CodecStream`),
+`code_predictor_fused_seeded_uniforms`, and `codec_cudnn_benchmark` remain
+CUDA-only because `CodecStream` calls MIOpen `F.conv_transpose1d` directly.
+
+```yaml
+base_config: qwen3_omni_moe.yaml
+platforms:
+  rocm:
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          codec_fused_snake: true
+          codec_time_major_conv: true
+          code_predictor_kv_cache: true
+          code_predictor_short_kv: true
+          code_predictor_fused_sampling: true
+          talker_first_audio: false
+    stages:
+      - stage_id: 2
+        enforce_eager: false
+```
 
 ## Ascend generation stage
 

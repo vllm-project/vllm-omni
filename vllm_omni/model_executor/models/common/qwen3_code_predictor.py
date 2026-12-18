@@ -881,8 +881,8 @@ class CodePredictorWrapper(nn.Module):
         # Incremental decoding (opt-in, CUDA): each AR step runs only its new
         # position against a static K/V buffer instead of re-prefilling the
         # whole prefix (at batch 64 the re-prefill runs 17x the positions).
-        self._kv_cache_enabled = (
-            self._parse_bool_config(prefix_graph_cfg.get("code_predictor_kv_cache")) and current_omni_platform.is_cuda()
+        self._kv_cache_enabled = self._parse_bool_config(prefix_graph_cfg.get("code_predictor_kv_cache")) and (
+            current_omni_platform.is_cuda() or current_omni_platform.is_rocm()
         )
         self._short_kv_requested = self._parse_bool_config(prefix_graph_cfg.get("code_predictor_short_kv"))
         self._short_kv_enabled = False
@@ -977,7 +977,7 @@ class CodePredictorWrapper(nn.Module):
                 cache_config = self._stage_connector_extra_config(self._vllm_config)
                 device = next(self.model.parameters()).device
                 self._kv_cache_enabled = (
-                    not current_omni_platform.is_cuda()
+                    not (current_omni_platform.is_cuda() or current_omni_platform.is_rocm())
                     and self._model_dtype != torch.float16
                     and self._parse_bool_config(cache_config.get("code_predictor_kv_cache", device.type == "mps"))
                 )
@@ -1000,7 +1000,7 @@ class CodePredictorWrapper(nn.Module):
         self._short_kv_enabled = (
             self._kv_cache_enabled
             and self._short_kv_requested
-            and current_omni_platform.is_cuda()
+            and (current_omni_platform.is_cuda() or current_omni_platform.is_rocm())
             and self._model_dtype == torch.bfloat16
         )
         for layer in self.model.layers:
@@ -1536,7 +1536,7 @@ class CodePredictorWrapper(nn.Module):
             # generator per seeded row.
             if stored_mode and not self._do_sample:
                 code = logits.argmax(dim=-1, keepdim=True)
-            elif stored_mode and self._fused_sampling_enabled and logits.is_cuda and torch.version.hip is None:
+            elif stored_mode and self._fused_sampling_enabled and logits.is_cuda:
                 from .fused_sampling import sample_top_k_top_p_gumbel
 
                 step_uniforms = sample_uniforms[:, step - 1, :] if sample_uniforms is not None else None

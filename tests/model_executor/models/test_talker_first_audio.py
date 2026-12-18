@@ -39,6 +39,7 @@ def test_talker_first_audio_default_and_conditions(monkeypatch, env, extra, asyn
     from vllm_omni.platforms import current_omni_platform
 
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: False)
     config = SimpleNamespace(
         model_config=SimpleNamespace(async_chunk=async_chunk, stage_connector_config={"extra": extra}),
         device_config=SimpleNamespace(device="cuda"),
@@ -59,10 +60,47 @@ def test_talker_first_audio_default_and_conditions(monkeypatch, env, extra, asyn
             patch.setattr(getattr(config, section), field, value)
             assert not talker_first_audio_enabled(config)
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: True)
+    assert not talker_first_audio_enabled(config)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            config,
+            "additional_config",
+            {"codec_fused_snake": True, "codec_time_major_conv": True},
+            raising=False,
+        )
+        assert not talker_first_audio_enabled(config)
+    with monkeypatch.context() as patch:
+        rocm_extra = {**extra, "codec_fused_snake": True, "codec_time_major_conv": True}
+        patch.setattr(config.model_config, "stage_connector_config", {"extra": rocm_extra})
+        assert talker_first_audio_enabled(config) is expected
+        import vllm.triton_utils as triton_utils
+
+        patch.setattr(triton_utils, "HAS_TRITON", False)
+        assert not talker_first_audio_enabled(config)
+    monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: False)
     assert not talker_first_audio_enabled(config)
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
     del config.model_config.stage_connector_config["extra"][FIRST_FRAME_DECODER_VERIFIED_KEY]
     assert not talker_first_audio_enabled(config)
+
+
+def test_tts_first_audio_stays_disabled_on_rocm(monkeypatch):
+    from vllm_omni.model_executor.models.common.talker_first_audio import supports_talker_first_audio
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: True)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(async_chunk=True),
+        device_config=SimpleNamespace(device="cuda"),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1, pipeline_parallel_size=1, distributed_executor_backend=None
+        ),
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
+    )
+    assert not supports_talker_first_audio(config)
+    assert supports_talker_first_audio(config, allow_rocm=True)
 
 
 @pytest.mark.parametrize("option", [False, True])

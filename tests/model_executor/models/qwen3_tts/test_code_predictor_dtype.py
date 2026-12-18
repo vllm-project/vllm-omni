@@ -364,6 +364,7 @@ class TestCodePredictorDtypeAlignment:
         common_mod = sys.modules["vllm_omni.model_executor.models.common.qwen3_code_predictor"]
         mocker.patch.object(common_mod.current_omni_platform, "is_npu", return_value=False)
         mocker.patch.object(common_mod.current_omni_platform, "is_cuda", return_value=False)
+        mocker.patch.object(common_mod.current_omni_platform, "is_rocm", return_value=False)
         predictor._setup_compile()
         assert predictor._model_dtype == torch.float16
         assert not predictor._kv_cache_enabled
@@ -382,6 +383,7 @@ class TestCodePredictorDtypeAlignment:
 
         common_mod = sys.modules["vllm_omni.model_executor.models.common.qwen3_code_predictor"]
         mocker.patch.object(common_mod.current_omni_platform, "is_cuda", return_value=False)
+        mocker.patch.object(common_mod.current_omni_platform, "is_rocm", return_value=False)
         mocker.patch.object(common_mod.current_omni_platform, "supports_torch_inductor", return_value=True)
         mocker.patch.object(common_mod.current_omni_platform, "is_xpu", return_value=True)
         compile_mock = mocker.patch.object(common_mod.torch, "compile")
@@ -755,6 +757,7 @@ def test_npu_setup_captures_frame_graph_after_warmup(mocker, loaded_target_class
         self._compiled_model_fwd = lambda: None
 
     mocker.patch.object(common_mod.current_omni_platform, "is_cuda", return_value=False)
+    mocker.patch.object(common_mod.current_omni_platform, "is_rocm", return_value=False)
     mocker.patch.object(common_mod.CodePredictorWrapper, "_setup_compile", prepare)
     predictor._capture_frame_graphs = mocker.Mock(side_effect=lambda: calls.append("capture"))
     predictor._setup_compile()
@@ -1511,6 +1514,7 @@ def test_eager_cache_reuses_positions_and_resets_frames(mocker, loaded_target_cl
     """The portable cache must survive batch changes without retaining prior frames."""
     common = sys.modules["vllm_omni.model_executor.models.common.qwen3_code_predictor"]
     mocker.patch.object(common.current_omni_platform, "is_cuda", return_value=False)
+    mocker.patch.object(common.current_omni_platform, "is_rocm", return_value=False)
     cp_config, talker_config = _make_tiny_config(loaded_target_classes)
     predictor_class = loaded_target_classes[2]
     cached_config = _make_vllm_config(mocker)
@@ -1547,6 +1551,8 @@ def test_eager_cache_reuses_positions_and_resets_frames(mocker, loaded_target_cl
     [
         ("cuda", None, True, False, "cuda"),
         ("cuda", True, True, True, None),
+        ("rocm", None, True, False, "cuda"),
+        ("rocm", True, True, True, None),
         ("npu", True, True, False, "npu"),
         ("npu", None, False, False, None),
         ("mps", None, False, True, None),
@@ -1556,11 +1562,16 @@ def test_eager_cache_reuses_positions_and_resets_frames(mocker, loaded_target_cl
 def test_eager_kv_preserves_graph_paths(mocker, loaded_target_classes, platform, option, graphs, cached, capture):
     common = sys.modules["vllm_omni.model_executor.models.common.qwen3_code_predictor"]
     mocker.patch.object(common.current_omni_platform, "is_cuda", return_value=platform == "cuda")
+    mocker.patch.object(common.current_omni_platform, "is_rocm", return_value=platform == "rocm")
     mocker.patch.object(common.current_omni_platform, "is_npu", return_value=platform == "npu")
-    mocker.patch.object(common.current_omni_platform, "supports_torch_inductor", return_value=platform == "cuda")
+    mocker.patch.object(
+        common.current_omni_platform, "supports_torch_inductor", return_value=platform in ("cuda", "rocm")
+    )
     cp_config, _ = _make_tiny_config(loaded_target_classes)
     config = _make_vllm_config(mocker)
-    config.additional_config = {} if option is None else {"code_predictor_kv_cache": option}
+    config.additional_config = (
+        {} if option is None else {"code_predictor_kv_cache": option, "code_predictor_short_kv": option}
+    )
     predictor = common.CodePredictorWrapper(
         vllm_config=config,
         cp_config=cp_config,
@@ -1578,9 +1589,10 @@ def test_eager_kv_preserves_graph_paths(mocker, loaded_target_classes, platform,
     predictor._setup_compile()
 
     assert predictor._kv_cache_enabled is cached
+    assert predictor._short_kv_enabled is (cached and platform in ("cuda", "rocm"))
     assert cuda.called is (capture == "cuda")
     assert npu.called is (capture == "npu")
-    assert compile_model.called is (platform == "cuda")
+    assert compile_model.called is (platform in ("cuda", "rocm"))
 
 
 @pytest.mark.parametrize("captured,shared_kv,warns", [(False, False, True), (True, False, False), (False, True, False)])
@@ -1596,6 +1608,7 @@ def test_npu_kv_warning_uses_completed_capture(mocker, loaded_target_classes, ca
     predictor._frame_graph_requested = True
     predictor._frame_graphs = {}
     mocker.patch.object(common.current_omni_platform, "is_cuda", return_value=False)
+    mocker.patch.object(common.current_omni_platform, "is_rocm", return_value=False)
     mocker.patch.object(common.current_omni_platform, "is_npu", return_value=True)
 
     def prepare(self):

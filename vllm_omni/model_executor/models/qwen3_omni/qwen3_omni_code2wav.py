@@ -230,14 +230,17 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
         # Keep existing V1 and non-CUDA decoder blocks unchanged.
         fused_snake = (
             kernel_options["codec_fused_snake"]
-            and current_omni_platform.is_cuda()
+            and (current_omni_platform.is_cuda() or current_omni_platform.is_rocm())
             and torch.device(vllm_config.device_config.device).type == "cuda"
         )
         if fused_snake:
             use_fused_snake(self.decoder)
         self._time_major_conv = time_major_conv and fused_snake
         if time_major_conv and not fused_snake:
-            logger.warning("codec_time_major_conv is CUDA-only; keeping the reference Code2Wav decoder")
+            logger.warning(
+                "codec_time_major_conv requires CUDA or ROCm with codec_fused_snake; "
+                "keeping the reference Code2Wav decoder"
+            )
 
         if cudnn_fp32_fallback:
             self._apply_cudnn_dtype_workaround(vllm_config)
@@ -313,7 +316,9 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
         from vllm.triton_utils import HAS_TRITON
 
         if not HAS_TRITON and next(self.parameters()).is_cuda:
-            logger.warning("codec_time_major_conv requires Triton on CUDA; keeping the reference Code2Wav decoder")
+            logger.warning(
+                "codec_time_major_conv requires Triton on CUDA or ROCm; keeping the reference Code2Wav decoder"
+            )
             return
         from vllm_omni.model_executor.models.qwen3_tts.tokenizer_12hz.time_major_stack import (
             TimeMajorConvStack,

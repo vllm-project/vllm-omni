@@ -15,6 +15,7 @@ from huggingface_hub.file_download import REGEX_COMMIT_HASH
 from vllm_omni.model_executor.models.common.qwen3_config import parse_bool_config, stage_options
 from vllm_omni.model_executor.models.common.talker_first_audio import supports_talker_first_audio
 from vllm_omni.model_executor.stage_input_processors.chunk_size_utils import parse_chunk_ramp
+from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -50,12 +51,21 @@ def talker_first_audio_enabled(vllm_config: VllmConfig) -> bool:
         or options.get(FIRST_FRAME_DECODER_VERIFIED_KEY) is not True
     ):
         return False
+    if not current_omni_platform.is_cuda() and current_omni_platform.is_rocm():
+        from vllm.triton_utils import HAS_TRITON
+
+        connector_cfg = getattr(vllm_config.model_config, "stage_connector_config", None) or {}
+        kernel_options = codec_kernel_options(connector_cfg.get("extra") or {})
+        if not (
+            HAS_TRITON and bool(kernel_options["codec_fused_snake"]) and kernel_options["codec_time_major_conv"] is True
+        ):
+            return False
     ramp = parse_chunk_ramp(options)
     initial_frames = ramp[0] if ramp else int(options.get("initial_codec_chunk_frames") or 0)
     return (
         initial_frames == 1
         and os.environ.get("VLLM_OMNI_TALKER_FIRST_AUDIO", "1") == "1"
-        and supports_talker_first_audio(vllm_config)
+        and supports_talker_first_audio(vllm_config, allow_rocm=True)
     )
 
 

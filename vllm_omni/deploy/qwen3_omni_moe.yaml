@@ -196,6 +196,11 @@ platforms:
   # vLLM's outer graph capture, so stage 2 runs eager to avoid MIOpen/HIP
   # graph-capture failures.
   rocm:
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          codec_fused_snake: false
+          talker_first_audio: false
     stages:
       - stage_id: 0
         enable_prefix_caching: false
