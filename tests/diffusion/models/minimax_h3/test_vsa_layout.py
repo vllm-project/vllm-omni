@@ -698,6 +698,44 @@ def test_ascend_block_sparse_schedule(monkeypatch):
     assert sparse.call_args.kwargs["mode"] == "vsa"
 
 
+@pytest.mark.parametrize(
+    "layer,step,expect_gate",
+    [(2, 0, False), (2, 1, True), (2, 5, True), (2, 6, False), (3, 1, False)],
+)
+def test_ascend_projects_gate_only_for_active_vsa(monkeypatch, mocker, layer, step, expect_gate):
+    from vllm_omni.diffusion.models.minimax_h3.attention import fastvideo_h3
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3Attention
+
+    monkeypatch.setattr(fastvideo_h3.current_omni_platform, "is_npu", lambda: True)
+    ctx = types.SimpleNamespace(denoise_step_idx=step, total_denoise_steps=8)
+    monkeypatch.setattr(fastvideo_h3, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(fastvideo_h3, "get_forward_context", lambda: ctx)
+    options = {"start_step": 1, "end_step": 2, "skip_layers": [3]}
+    impl = _h3_impl(prefix=f"blocks.{layer}.attn", block_sparse=options)
+
+    attn = MiniMaxH3Attention.__new__(MiniMaxH3Attention)
+    torch.nn.Module.__init__(attn)
+    attn.num_heads, attn.head_dim, attn.vdn = 2, 8, None
+    attn.attention = mocker.Mock()
+    attn.attention.effective_attention.return_value = (impl, None, None)
+    x = torch.zeros(4, 16)
+    q = x.view(4, 2, 8)
+    gate = torch.ones_like(x)
+    attn._project_qkv = mocker.Mock(return_value=(q, q, q, None, None))
+    attn.to_gate_compress = mocker.Mock(return_value=(gate, None))
+    attn._run_packed_attention_eager = mocker.Mock(return_value=q)
+    attn.out_proj = mocker.Mock(return_value=(x, None))
+
+    attn(x, rope_table=None, cu_seqlens=torch.tensor([0, 4]), max_seqlen=4)
+    projected = attn._run_packed_attention_eager.call_args.kwargs["gate_compress"]
+    if expect_gate:
+        attn.to_gate_compress.assert_called_once_with(x)
+        torch.testing.assert_close(projected, gate.view_as(q))
+    else:
+        attn.to_gate_compress.assert_not_called()
+        assert projected is None
+
+
 def test_ascend_without_experiment_uses_default_sdpa(monkeypatch):
     monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", raising=False)
     monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", raising=False)
