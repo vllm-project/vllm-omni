@@ -6,8 +6,8 @@ These tests load the real ``MammothModa2-Preview`` and ``MammothModa2-Dev``
 checkpoints and compare BF16 vs FP8 generation, scoped to the AR stage:
 
 * ``test_bf16_vs_fp8_generation_consistency`` — AR-only understanding: the
-  base head / understanding expert under FP8 (reported token agreement and
-  MAE; shared-prefix logprob similarity gate).
+  base head / understanding expert under FP8 (reported token agreement,
+  shared-prefix logprob cosine and MAE gates).
 * ``test_bf16_vs_fp8_t2i_image_consistency`` — t2i (AR→DiT): drives the AR
   stage to emit visual tokens, which exercises the generation experts
   (``gen_mlp``) and the extra vocabulary/head (``gen_embed_tokens`` /
@@ -60,6 +60,8 @@ MIN_SHARED_PREFIX = 5
 # Minimum cosine similarity between BF16 and quantized top-1 logprobs on the
 # shared greedy prefix. Steps from divergent continuations are not scored.
 MIN_LOGPROB_COSINE = 0.90
+# Roughly twice the larger observed MAE (Dev 0.0367, Preview 0.0519).
+MAX_LOGPROB_MAE = 0.10
 
 _PROMPT = "Explain multimodal generation in three sentences."
 _SEED = 42
@@ -164,7 +166,7 @@ def _mean_abs_diff(a: list[float], b: list[float]) -> float:
 @pytest.mark.omni
 @hardware_test(res={"cuda": "H100"})
 def test_bf16_vs_fp8_generation_consistency(model_path: str):
-    """Gate shared-prefix logprob cosine; report token agreement and MAE."""
+    """Check shared-prefix logprob cosine and MAE, and report token agreement."""
     bf16_ids, bf16_lp = _generate(model_path, None)
     fp8_ids, fp8_lp = _generate(model_path, "fp8")
 
@@ -204,6 +206,9 @@ def test_bf16_vs_fp8_generation_consistency(model_path: str):
     )
     assert logprob_cos >= MIN_LOGPROB_COSINE, (
         f"BF16/FP8 shared-prefix logprobs diverge too much: cosine={logprob_cos:.4f} < {MIN_LOGPROB_COSINE}"
+    )
+    assert logprob_mae <= MAX_LOGPROB_MAE, (
+        f"BF16/FP8 shared-prefix logprobs diverge too much: MAE={logprob_mae:.4f} > {MAX_LOGPROB_MAE}"
     )
 
 
