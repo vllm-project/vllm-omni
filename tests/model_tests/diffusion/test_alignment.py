@@ -109,6 +109,9 @@ EXCLUDED_MODELS = [
     # Requires converted MiniMax-H3 base weights plus a SparkStreamer adapter or
     # packed merged transformer; covered by tests/diffusion/models/sparkstreamer_h3.
     "SparkStreamerH3Pipeline",
+    # Ref2VA needs two LoRA banks and AR sessions. The dedicated CPU suite in
+    # tests/diffusion/models/taomate_r1 covers bank switching and chunk history.
+    "TaoMateR1Pipeline",
     "InvokerRenderPipeline",
     # The 270+ GiB multimodal checkpoint needs 4/8-way native sequence/head
     # parallel execution; covered by focused native contract and GPU tests.

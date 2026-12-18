@@ -1585,6 +1585,10 @@ class Attention(nn.Module):
             output = try_distributed_sparse_attention(self, query, key, value, attn_metadata)
             if output is not None:
                 return output
+        if attn_metadata is not None:
+            reference_kv = attn_metadata.extra.get("minimax_h3_reference_kv_post_parallel")
+            if reference_kv is not None and getattr(reference_kv[0], "packet_io", False):
+                raise ValueError("kv_packet_io requires the MindIE distributed sparse attention path")
         chunks = self._ulysses_ce_overlap_chunks(strategy, query, key, value, attn_metadata, use_paged_attention)
         if chunks:
             output = self._ulysses_ce_overlap_or_none(strategy, query, key, value, attn_metadata, chunks)
@@ -1617,7 +1621,8 @@ class Attention(nn.Module):
         post_parallel_ref = (
             attn_metadata.extra.get("minimax_h3_reference_kv_post_parallel") if attn_metadata is not None else None
         )
-        if post_parallel_ref is not None:
+        ref_output_order = None
+        if attn_metadata is not None and post_parallel_ref is not None:
             if not isinstance(post_parallel_ref, tuple) or len(post_parallel_ref) != 3:
                 raise TypeError("minimax_h3_reference_kv_post_parallel must be a (state, layer_index, compact) tuple")
             if self.use_ring:
@@ -1633,6 +1638,17 @@ class Attention(nn.Module):
                 compact=bool(compact),
                 parallel_strategy=strategy.name,
             )
+            layout = attn_metadata.video_layout
+            if layout is not None and layout.pre_rearranged:
+                q_order, kv_order, ref_output_order = state.attention_row_orders(
+                    layout.rf_permutation, bool(compact), query.shape[1] - layout.used_len
+                )
+                query = query.index_select(1, q_order)
+                key = key.index_select(1, kv_order)
+                value = value.index_select(1, kv_order)
+                attn_metadata = replace(
+                    attn_metadata, video_layout=replace(layout, pre_rearranged=False, rf_permutation=())
+                )
 
         # Strip synthetic sequence rows after the all-to-all. Restore them
         # before the reverse all-to-all so every rank has the same shard size.
@@ -1708,6 +1724,9 @@ class Attention(nn.Module):
                             self.attention.forward if self.attn_backend.get_name() == "RAINFUSION_ATTN" else None
                         ),
                     )
+
+        if ref_output_order is not None:
+            out = out.index_select(1, ref_output_order)
 
         if sp_padding:
             padding_start = padding_end - sp_padding

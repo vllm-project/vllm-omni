@@ -660,6 +660,40 @@ prefix is kept. Dropped input and earlier replies are no longer directly
 available to the Thinker. The retained time span depends on the input and
 generated speech; these limits are token counts, not a fixed number of seconds.
 
+To keep earlier observations, set
+`extra_body={"sliding_window_mode": "basic", "basic_dual_span": True}`
+when opening a session. At each trim the server can retain up to two runs
+of complete audio/video units (800 tokens total) alongside the recent tail.
+It scores frame changes and audio energy relative to recent observations.
+On the first trim, if a selected run starts at the second input unit and
+the opening unit fits with that run, the planner includes it and uses the
+original span plan's recent boundary. This can displace the other run.
+Subsequent trims align the recent tail to the unit boundary nearest the
+basic cut. A scene change may outrank quiet dialogue. Retained keys are repositioned
+without recomputing the original context, so answers can differ from replay.
+There is no question-time search or recovery of discarded units.
+
+This option targets MiniCPM-o CUDA deployments with unquantized packed KV rows,
+standard RoPE and an explicit FlashAttention or Triton attention backend.
+The session keeps its allocated pages for reuse until release. When the
+scheduler lacks the prefix length, cannot select spans or cannot establish
+exclusive ownership, ordinary basic trimming applies. The option is off by
+default.
+
+Aligning the tail to the basic cut can retain more recent context than the
+original span plan. An earlier tail start can also increase the number of KV
+rows moved per trim. If alignment would exceed the high watermark, the
+planner uses the original span plan.
+
+The planner compares each observation with up to 64 earlier observations.
+It considers runs of up to 400 or 800 tokens, splitting runs at gaps in
+the original stream. Each run scores the sum of its three strongest observations
+divided by three. Missing observations count as zero, so a one- or two-unit
+fragment has less weight. A second run contributes 55% of its score
+and must improve the best single-run score by more than 0.10. The worker
+moves retained runs in chronological order, using temporary storage for
+one layer so that overlapping writes cannot overwrite unread rows.
+
 Pass `extra_body={"sliding_window_mode": "off"}` to retain the full history.
 The `"context"` mode instead retains `context_max_units` (24) recent units
 plus up to `context_previous_max_tokens` (500) tokens of earlier model text.
@@ -1561,7 +1595,7 @@ Models that support input-clocked sessions, and how each maps onto units:
 
 | Model | Unit | Decision | A speaking unit is complete when | Input |
 | --- | --- | --- | --- | --- |
-| MiniCPM-o 4.5 | 1 s audio chunk (an append submits every whole chunk it completes) | Stage 0 `listen` ends the unit; any other Stage-0 segment end makes it a speaking unit | its Talker segment has ended and Code2Wav has emitted the chunk that flushes the unit's remaining codes (`tts_is_last_chunk`) | audio only |
+| MiniCPM-o 4.5 | 1 s audio chunk (an append submits every whole chunk it completes) | Stage 0 `listen` ends the unit; any other Stage-0 segment end makes it a speaking unit | its Talker segment has ended and Code2Wav has emitted the chunk that flushes the unit's remaining codes (`tts_is_last_chunk`) | audio, with optional frames in the same append |
 
 For a speaking MiniCPM-o 4.5 unit, the acknowledgement guarantees that the
 unit's text (unless the unit has 5 or fewer codec frames in all, whose text
@@ -1579,12 +1613,14 @@ open to `<|tts_bos|>`; a model change that allowed a listen mid-turn would
 let the tail wait across listen units. The unit that ends the turn is
 flushed completely before its acknowledgement.
 
-An input-clocked MiniCPM-o 4.5 session takes audio only: its capabilities
-list no `video` input modality, and an `input_audio_buffer.append` with
-`video_frames` is refused with `invalid_input_modality` and acknowledged as
-`rejected`. A committed turn with video frames is split into separate vision
-units, which the clock does not account for when the commit is deferred
-behind a response. Sessions without the clock are unchanged.
+With `auto_response=true`, an input-clocked MiniCPM-o 4.5 session accepts
+`video_frames` alongside audio in the same `input_audio_buffer.append`.
+Manual commits and deferred appends support audio only in this mode. Send at most one frame group per model unit, aligned with that unit's
+audio. The buffer queues frame groups in append order and attaches one group
+per unit; its acknowledgement waits for that unit's output.
+A frame-only append is refused with `invalid_input_modality` and acknowledged
+as `rejected`: independent vision units have no audio-clock boundary.
+Sessions without the clock retain their independent vision input support.
 
 An input-clocked session never overlaps turns: a commit during a response
 waits for that response, also on a model that otherwise runs concurrent turn

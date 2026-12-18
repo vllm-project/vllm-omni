@@ -344,6 +344,10 @@ _EXTRA_SPECS: dict[str, dict[str, Any]] = {
     "SparkStreamerH3Pipeline": {
         "transformer_config_subfolder_resolver": sparkstreamer_transformer_config_subfolder,
     },
+    # TaoMate-R1 resizes each ordered reference to a 2048-pixel short edge itself.
+    "TaoMateR1Pipeline": {
+        "reference_image_size_resolver": _always_preserve_reference_image_size,
+    },
     "RegenerateH3Pipeline": {
         "video_generation_defaults_builder": lambda _: VideoGenerationDefaults(
             width=1344,

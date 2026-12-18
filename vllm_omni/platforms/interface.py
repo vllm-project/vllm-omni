@@ -129,6 +129,11 @@ class OmniPlatform(Platform):
         return SharedMemoryConnector
 
     @classmethod
+    def create_diffusion_fused_moe(cls, **kwargs: Any) -> nn.Module | None:
+        """Return a platform runner, or use the upstream diffusion adapter."""
+        return None
+
+    @classmethod
     def prepare_diffusion_op_runtime(cls, op_name: str, **kwargs: Any) -> None:
         return None
 
@@ -568,6 +573,10 @@ class UnspecifiedOmniPlatform(OmniPlatform):
     _omni_enum = OmniPlatformEnum.UNSPECIFIED
     _enum = PlatformEnum.UNSPECIFIED
     device_type = "cpu"
+
+    @classmethod
+    def empty_cache(cls) -> None:
+        """CPU execution has no accelerator allocator cache to release."""
 
     @classmethod
     def get_torch_device(cls, local_rank: int | None = None) -> torch.device:
