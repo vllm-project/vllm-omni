@@ -72,6 +72,7 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         self._paged_pending: dict[str, ARDiffusionPagedForwardContext | None] = dict.fromkeys(expected)
         self._paged_tasks: dict[str, PagedKVTask] = {}
         self._closed = False
+        self.pinned = False
         self._segments: dict[str, ARDiffusionSegmentedKVState] = {}
         self._worldkv_memories: dict[str, WorldKV] = {}
         self.conditioning_kv = ConditioningKVScope(kv_cache, session_id, num_layers)
@@ -339,6 +340,75 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         if owner != self.session_id:
             raise ValueError("KV lifecycle owner does not match the bound session")
         self.close()
+
+    def fork(
+        self,
+        child_session_id: str,
+        request_ids: Mapping[str, str] | None = None,
+        *,
+        pinned: bool = True,
+    ) -> ARDiffusionKVState:
+        """Fork this session's paged self-attention KV state at its last committed chunk.
+
+        Forks every configured KV branch atomically (with rollback on partial
+        failure) via :meth:`ARDiffusionKVCache.fork_at_last_commit`. Copy-on-write
+        at the block table: full committed blocks are shared without moving KV
+        bytes, while a partially filled tail block (if any) is isolated per
+        branch. Raises if the session is closed, uses segmented KV or WorldKV,
+        or has an uncommitted paged context on any branch.
+
+        Cross-attention conditioning is session-scoped: the child receives a
+        fresh :class:`ConditioningKVScope` and does not share or disturb the
+        parent's cross-attention buffers. Forked sessions default to
+        ``pinned=True`` so runner LRU eviction does not silently drop an active
+        branch; higher-level session managers can unpin or close them directly.
+        """
+        if self._closed:
+            raise RuntimeError(f"AR-Diffusion session {self.session_id!r} is closed")
+        if not isinstance(child_session_id, str) or not child_session_id.strip():
+            raise ValueError("child_session_id must be a non-empty string")
+        if child_session_id == self.session_id:
+            raise ValueError(f"child_session_id must differ from parent session_id {self.session_id!r}")
+        if self.kv_cache.segmented_spec is not None or self._segments:
+            raise RuntimeError("AR-Diffusion fork is not supported for segmented KV sessions")
+        if self._worldkv_memories:
+            raise RuntimeError("AR-Diffusion fork is not supported for sessions with WorldKV memory")
+
+        for kv_branch, ctx in self._paged_pending.items():
+            if ctx is not None and ctx.commit_current and ctx._allocated_video and not ctx._committed:
+                raise RuntimeError(f"cannot fork mid-chunk: uncommitted paged context pending on {kv_branch!r}")
+
+        if request_ids is None:
+            branch_request_ids = {kv_branch: f"ar::{child_session_id}::{kv_branch}" for kv_branch in self.adapters}
+        else:
+            if set(request_ids) != set(self.adapters):
+                raise ValueError(
+                    "fork request_ids must match the configured KV branches; "
+                    f"expected {self.kv_branch_names}, got {tuple(request_ids)}"
+                )
+            branch_request_ids = {kv_branch: request_ids[kv_branch] for kv_branch in self.adapters}
+
+        child_adapters: dict[str, ARDiffusionRequestAdapter] = {}
+        try:
+            for kv_branch, adapter in self.adapters.items():
+                child_adapters[kv_branch] = self.kv_cache.fork_at_last_commit(
+                    adapter,
+                    branch_request_ids[kv_branch],
+                )
+        except BaseException:
+            for child_adapter in child_adapters.values():
+                self.kv_cache.release_history(child_adapter)
+            raise
+
+        child = ARDiffusionKVState(
+            self.kv_cache,
+            child_session_id,
+            child_adapters,
+            num_layers=self.num_layers,
+        )
+        child._committed = dict(self._committed)
+        child.pinned = bool(pinned)
+        return child
 
     def close(self) -> None:
         """Release all self- and cross-attention storage owned by this session."""
