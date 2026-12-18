@@ -214,7 +214,7 @@ async def _run_recall(
             try:
                 for index, (product, _, _) in enumerate(LOOKUPS):
                     if index:
-                        await client.stream_pcm(SILENCE * 2, is_speech=False)
+                        await client.stream_pcm(SILENCE * 4, is_speech=False)
                     active_product = product
                     start = len(collector.events)
                     await client.stream_pcm(lookup_audio[product], is_speech=True)
