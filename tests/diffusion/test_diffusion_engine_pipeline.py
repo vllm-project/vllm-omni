@@ -629,3 +629,90 @@ async def test_public_pause_and_resume_scheduler_for_step_pp():
         pp0_b.set_result(None)
         step_b.set_result(_step_output("b"))
         assert (await asyncio.wait_for(output_b.get(), timeout=1)).finished is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["paused", "rpc", "head_done"])
+async def test_async_pp_rechecks_gates_after_pre_schedule_abort_drain(reason: str):
+    events: list[str] = []
+    hook_fired = threading.Event()
+    rpc_fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+
+    with _running_engine(max_concurrent_batches=2) as engine:
+        orig_submit = engine.executor.submit_step
+        orig_rpc = engine.executor.collective_rpc
+        orig_update = engine.scheduler.update_from_output
+        orig_drain = engine._drain_abort_queue
+
+        def tracked_submit(sched_output):
+            events.extend(f"submit:{rid}" for rid in sched_output.scheduled_request_ids)
+            return orig_submit(sched_output)
+
+        def tracked_rpc(method: str, **kwargs):
+            events.append(f"rpc:{method}")
+            return orig_rpc(method, **kwargs)
+
+        def tracked_update(sched_output, runner_output):
+            finished = orig_update(sched_output, runner_output)
+            events.extend(f"retired:{rid}" for rid in sorted(finished))
+            return finished
+
+        engine.executor.submit_step = tracked_submit  # type: ignore[method-assign]
+        engine.executor.collective_rpc = tracked_rpc  # type: ignore[method-assign]
+        engine.scheduler.update_from_output = tracked_update  # type: ignore[method-assign]
+
+        output_a = _add_request(engine, "a")
+        await _wait_until(lambda: len(engine.executor.batches) == 1)
+        _, pp0_a, step_a = engine.executor.batches[0]
+
+        def hook_drain() -> None:
+            orig_drain()
+            if not hook_fired.is_set():
+                events.append("drain_hook")
+                if reason == "paused":
+                    engine._scheduling_paused = True
+                elif reason == "rpc":
+                    engine._rpc_queue.put(
+                        _RpcTask(
+                            method="ping",
+                            args=(),
+                            kwargs={},
+                            future=rpc_fut,
+                            unique_reply_rank=None,
+                            deadline=None,
+                        )
+                    )
+                elif reason == "head_done":
+                    step_a.set_result(_step_output("a"))
+                hook_fired.set()
+
+        engine._drain_abort_queue = hook_drain  # type: ignore[method-assign]
+        with engine._cv:
+            pp0_a.set_result(None)
+            output_b = _add_request(engine, "b")
+
+        await _wait_until(hook_fired.is_set)
+
+        if reason == "paused":
+            step_a.set_result(_step_output("a"))
+            assert (await asyncio.wait_for(output_a.get(), timeout=1)).finished is True
+            assert len(engine.executor.batches) == 1
+            assert await asyncio.wait_for(engine.async_collective_rpc("resume_scheduler"), timeout=1) is None
+        elif reason == "rpc":
+            assert len(engine.executor.batches) == 1
+            step_a.set_result(_step_output("a"))
+            assert await asyncio.wait_for(asyncio.wrap_future(rpc_fut), timeout=1) == [None]
+            assert (await asyncio.wait_for(output_a.get(), timeout=1)).finished is True
+        else:
+            assert (await asyncio.wait_for(output_a.get(), timeout=1)).finished is True
+
+        await _wait_until(lambda: len(engine.executor.batches) == 2)
+        _, pp0_b, step_b = engine.executor.batches[1]
+        pp0_b.set_result(None)
+        step_b.set_result(_step_output("b"))
+        assert (await asyncio.wait_for(output_b.get(), timeout=1)).finished is True
+
+        if reason == "rpc":
+            assert events.index("rpc:ping") < events.index("submit:b")
+        elif reason == "head_done":
+            assert events.index("retired:a") < events.index("submit:b")

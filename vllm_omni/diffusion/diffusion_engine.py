@@ -860,6 +860,15 @@ class DiffusionEngine:
                 # Phase 4: Scheduling (shared)
                 try:
                     self._drain_abort_queue()
+                    if self._pipeline_async_enabled and (
+                        self._shutting_down
+                        or self.stop_event.is_set()
+                        or self._pipeline_failure is not None
+                        or not self._rpc_queue.empty()
+                        or (self._pending_batches and self._pending_batches[0][1].step_done.done())
+                        or not self._can_submit_batch_locked()
+                    ):
+                        continue
                     sched_output = self.scheduler.schedule()
                     for request_id in sched_output.scheduled_request_ids:
                         playback = (self._streaming_playback or {}).get(request_id)

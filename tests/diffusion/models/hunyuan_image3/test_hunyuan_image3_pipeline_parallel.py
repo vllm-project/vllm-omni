@@ -63,15 +63,24 @@ def _model() -> HunyuanImage3Model:
     return model
 
 
-def test_hunyuan_decoder_consumes_intermediate_states_and_runs_only_local_layers(monkeypatch):
+@pytest.mark.parametrize("has_native_moe", [True, False])
+def test_hunyuan_decoder_consumes_intermediate_states_and_runs_only_local_layers(monkeypatch, has_native_moe):
+    reset_calls = 0
+
+    def _record_reset() -> None:
+        nonlocal reset_calls
+        reset_calls += 1
+
     monkeypatch.setattr(
-        transformer_module.current_omni_platform, "reset_diffusion_fused_moe_forward_context", lambda: None
+        transformer_module.current_omni_platform, "reset_diffusion_fused_moe_forward_context", _record_reset
     )
     monkeypatch.setattr(transformer_module, "get_sequence_parallel_world_size", lambda: 1)
     monkeypatch.setattr(transformer_module, "get_pp_group", lambda: _PPGroup())
 
+    model = _model()
+    model.has_native_moe = has_native_moe
     hidden_states = torch.zeros(1, 3, 2)
-    outputs = _model()(
+    outputs = model(
         input_ids=torch.ones(1, 3, dtype=torch.long),
         inputs_embeds=None,
         intermediate_tensors=IntermediateTensors({"hidden_states": hidden_states}),
@@ -83,6 +92,7 @@ def test_hunyuan_decoder_consumes_intermediate_states_and_runs_only_local_layers
         return_dict=True,
     )
 
+    assert reset_calls == int(has_native_moe)
     assert isinstance(outputs, IntermediateTensors)
     torch.testing.assert_close(outputs["hidden_states"], torch.full((1, 3, 2), 2.0))
 
