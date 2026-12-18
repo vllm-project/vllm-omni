@@ -114,7 +114,6 @@ from .utils import (
     ViduS3EditingBackboneRequest,
     ViduS3EditingRefinerRequest,
     ascend_avatar_acceleration,
-    is_a5_dac_oom,
     is_gpu_device,
     out_of_memory,
     parse_prompt_timeline,
@@ -492,9 +491,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if self.device.type == "npu":
             from vllm_omni.platforms.npu import is_a5
 
-            if self.ascend_avatar_fast:
-                device = self.text_encoder_device
-            elif self.enable_a5_dac and is_a5(self.device):
+            if self.ascend_avatar_fast or (self.enable_a5_dac and is_a5(self.device)):
                 device = self.text_encoder_device
                 speech_first = same_device(device, self.device)
         elif is_gpu_device(self.text_encoder_device) and not same_device(self.text_encoder_device, self.device):
@@ -506,7 +503,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 self.audio_vae = DacAudioVAE(path, device=device)
                 return
             except RuntimeError as exc:
-                if not is_a5_dac_oom(device, exc):
+                if device.type != "npu" or not out_of_memory(exc):
                     raise
                 logger.warning("Vidu S3 ran out of memory loading DAC on %s, loading on CPU", device)
             self.audio_vae = DacAudioVAE(path, device=torch.device("cpu"))

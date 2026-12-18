@@ -39,7 +39,7 @@ from vllm.logger import init_logger
 
 from vllm_omni.platforms import current_omni_platform
 
-from .utils import is_a5_dac_oom, resolve_gpu_device
+from .utils import out_of_memory, resolve_gpu_device
 
 logger = init_logger(__name__)
 
@@ -396,7 +396,7 @@ def build_avatar_audio(
     try:
         latents = encode_dac()
     except RuntimeError as exc:
-        if not is_a5_dac_oom(audio_vae.device, exc):
+        if audio_vae.device.type != "npu" or not out_of_memory(exc):
             raise
         logger.warning("Vidu S3 ran out of memory encoding DAC on %s, retrying on CPU", audio_vae.device)
         latents = None
