@@ -59,11 +59,17 @@ def add_omniinteract_cli_args(parser: argparse.ArgumentParser) -> None:
         OMNIINTERACT_SCENARIO_TAGS,
         OMNIINTERACT_SUBSETS,
     )
-    from vllm_omni.benchmarks.duplex_session_inputs import TURN_DETECTION_MODES, TURN_DETECTION_NONE
+    from vllm_omni.benchmarks.duplex_session_inputs import (
+        TURN_DETECTION_MODES,
+        TURN_DETECTION_NONE,
+    )
 
     group = parser.add_argument_group("OmniInteract Benchmark Options")
     group.add_argument(
-        "--omniinteract-subsets", nargs="+", choices=OMNIINTERACT_SUBSETS, default=list(OMNIINTERACT_SUBSETS)
+        "--omniinteract-subsets",
+        nargs="+",
+        choices=OMNIINTERACT_SUBSETS,
+        default=list(OMNIINTERACT_SUBSETS),
     )
     group.add_argument(
         "--omniinteract-scenario-tags",
@@ -95,7 +101,10 @@ def add_omniinteract_cli_args(parser: argparse.ArgumentParser) -> None:
         ),
     )
     group.add_argument(
-        "--omniinteract-timeout-s", type=_positive_finite_float, default=900.0, help="Complete session timeout."
+        "--omniinteract-timeout-s",
+        type=_positive_finite_float,
+        default=900.0,
+        help="Complete session timeout.",
     )
     group.add_argument(
         "--omniinteract-media-timeout-s",
@@ -129,7 +138,9 @@ def add_omniinteract_cli_args(parser: argparse.ArgumentParser) -> None:
         help="Session system prompt. Omitted by default, which keeps each model's own duplex prompt.",
     )
     group.add_argument(
-        "--omniinteract-require-response", action="store_true", help="Fail LISTEN-only functional E2E cases."
+        "--omniinteract-require-response",
+        action="store_true",
+        help="Fail LISTEN-only functional E2E cases.",
     )
     group.add_argument(
         "--omniinteract-output-dir",
@@ -184,9 +195,17 @@ def add_omniinteract_cli_args(parser: argparse.ArgumentParser) -> None:
 
 
 def add_duplex_eval_cli_args(parser: argparse.ArgumentParser) -> None:
-    from vllm_omni.benchmarks.duplex.omni_duplex_eval_eval import DEFAULT_JUDGE_FRAME_MAX_SIDE
-    from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import MIX_MODES, MIX_QUESTION
-    from vllm_omni.benchmarks.duplex_session_inputs import TURN_DETECTION_MODES, TURN_DETECTION_NONE
+    from vllm_omni.benchmarks.duplex.omni_duplex_eval_eval import (
+        DEFAULT_JUDGE_FRAME_MAX_SIDE,
+    )
+    from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import (
+        MIX_MODES,
+        MIX_QUESTION,
+    )
+    from vllm_omni.benchmarks.duplex_session_inputs import (
+        TURN_DETECTION_MODES,
+        TURN_DETECTION_NONE,
+    )
 
     group = parser.add_argument_group("Omni-DuplexEval Benchmark Options")
     group.add_argument("--duplex-eval-split", default="all")
@@ -198,7 +217,11 @@ def add_duplex_eval_cli_args(parser: argparse.ArgumentParser) -> None:
         type=_existing_file,
         help="Reference WAV for models that clone it (MiniCPM-o). Omit for Qwen3-Omni.",
     )
-    group.add_argument("--duplex-eval-turn-detection", choices=TURN_DETECTION_MODES, default=TURN_DETECTION_NONE)
+    group.add_argument(
+        "--duplex-eval-turn-detection",
+        choices=TURN_DETECTION_MODES,
+        default=TURN_DETECTION_NONE,
+    )
     group.add_argument(
         "--duplex-eval-instructions",
         help="Session system prompt. Defaults to the native-duplex prompt; pass '' to use the server default.",
@@ -229,7 +252,11 @@ def add_duplex_eval_cli_args(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--duplex-eval-judge-model", help="Model name exposed by the judge server.")
     group.add_argument("--duplex-eval-judge-api-key", default="EMPTY")
     group.add_argument("--duplex-eval-judge-timeout-s", type=_positive_finite_float, default=600.0)
-    group.add_argument("--duplex-eval-judge-video-mode", choices=("video_url", "frame-sample"), default="video_url")
+    group.add_argument(
+        "--duplex-eval-judge-video-mode",
+        choices=("video_url", "frame-sample"),
+        default="video_url",
+    )
     group.add_argument("--duplex-eval-judge-fps", type=_positive_int, default=2)
     group.add_argument(
         "--duplex-eval-judge-frame-max-side",
@@ -323,9 +350,14 @@ def add_diffusion_cli_args(parser: argparse.ArgumentParser) -> None:
 def add_long_video_cli_args(parser: argparse.ArgumentParser) -> None:
     group = parser.add_argument_group("Continuous visual-session QA")
     group.add_argument(
-        "--long-video-media-root", type=Path, help="Override the automatically resolved video directory."
+        "--long-video-media-root",
+        type=Path,
+        help="Override the automatically resolved video directory.",
     )
-    group.add_argument("--long-video-annotation-sha256", help="Require an exact annotation-file revision.")
+    group.add_argument(
+        "--long-video-annotation-sha256",
+        help="Require an exact annotation-file revision.",
+    )
     group.add_argument("--long-video-ids", nargs="+", help="Original question IDs (not video IDs).")
     group.add_argument("--long-video-fps", type=_positive_finite_float, default=1.0)
     group.add_argument("--long-video-max-edge", type=int, default=336)
@@ -562,6 +594,7 @@ _OMNI_BENCH_DATASET_CHOICES = (
     "omni-duplex-eval",
     "ovo-bench",
     "videomme-streaming",
+    "sovbench-o",
     "seed-tts",
     "seed-tts-text",
     "seed-tts-design",
@@ -588,7 +621,11 @@ def extend_omni_choices(parser: argparse.ArgumentParser) -> None:
             if action.dest == "backend" and action.choices is not None:
                 extra = [
                     choice
-                    for choice in ("openai-image-edits-omni", "openai-realtime-chat", "realtime-video")
+                    for choice in (
+                        "openai-image-edits-omni",
+                        "openai-realtime-chat",
+                        "realtime-video",
+                    )
                     if choice not in action.choices
                 ]
                 if extra:
@@ -666,16 +703,29 @@ def add_realtime_video_cli_args(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--realtime-video-chunk-slo-ms", type=_positive_finite_float)
     group.add_argument("--realtime-video-target-fps", type=_positive_finite_float)
     group.add_argument("--realtime-video-playback-buffer-chunks", type=_positive_int, default=1)
-    group.add_argument("--realtime-video-first-chunk-timeout", type=_positive_finite_float, default=900.0)
+    group.add_argument(
+        "--realtime-video-first-chunk-timeout",
+        type=_positive_finite_float,
+        default=900.0,
+    )
     group.add_argument("--realtime-video-chunk-timeout", type=_positive_finite_float, default=300.0)
     group.add_argument("--realtime-video-ping-interval", type=float, default=20.0)
-    group.add_argument("--realtime-video-save-video", help="Save the last measured rollout without re-encoding.")
+    group.add_argument(
+        "--realtime-video-save-video",
+        help="Save the last measured rollout without re-encoding.",
+    )
     group.add_argument("--realtime-video-print-chunks", action="store_true")
     group.add_argument("--realtime-video-evaluate", choices=("precision", "wbench", "vbench"))
     group.add_argument(
-        "--realtime-video-candidate", type=Path, help="Recorded candidate generation.json; no server is used."
+        "--realtime-video-candidate",
+        type=Path,
+        help="Recorded candidate generation.json; no server is used.",
     )
-    group.add_argument("--realtime-video-eval-output-dir", type=Path, default=Path("realtime-video-evaluation"))
+    group.add_argument(
+        "--realtime-video-eval-output-dir",
+        type=Path,
+        default=Path("realtime-video-evaluation"),
+    )
     group.add_argument("--realtime-video-evaluator-root", type=Path)
     group.add_argument("--realtime-video-evaluator-python", type=Path)
     group.add_argument("--realtime-video-evaluator-requirements", type=Path)
@@ -752,10 +802,73 @@ def _preprocess_realtime_video_args(args: argparse.Namespace) -> None:
             raise ValueError("Semantic evaluation requires evaluator root, Python and requirements lock")
 
 
+def add_sovbench_o_cli_args(parser: argparse.ArgumentParser) -> None:
+    """Add CLI arguments specific to the SOVBench-O dataset."""
+    group = parser.add_argument_group("SOVBench-O Dataset Options")
+    group.add_argument(
+        "--sovbench-jsonl",
+        type=str,
+        default=None,
+        help="Path to the SOVBench-O annotations file streamov_bench.jsonl "
+        "(172 sessions / 1739 turns), downloadable from the pinned file in the StreamOV "
+        "repository (see the SOVBench-O benchmark docs for the exact URL). "
+        "Alternatively set VLLM_SOVBENCH_O_JSONL, or point --dataset-path at the file or its directory.",
+    )
+    group.add_argument(
+        "--sovbench-video-dir",
+        type=str,
+        default=None,
+        help="Directory containing the SOVBench-O clips: benchvideos/<session_id>/<start>_<end>.mp4 "
+        "from the Hugging Face dataset PatrickyMing/StreamOV (benchvideos.tar, ~3 GB). Accepts either "
+        "the benchvideos directory itself or its parent. If omitted, the JSONL sibling directory is "
+        "tried, then benchvideos.tar is downloaded and extracted from the Hub on first use.",
+    )
+    group.add_argument(
+        "--sovbench-reference-mode",
+        type=str,
+        choices=["sample_level_multi_turn", "group_level_multi_turn"],
+        default="sample_level_multi_turn",
+        help="Dialogue accumulation mode: 'sample_level_multi_turn' (default) keeps the whole "
+        "session's prior dialogue as history; 'group_level_multi_turn' resets dialogue history at "
+        "each new group while earlier media stays available. Visual context always accumulates "
+        "from the session start through the current turn.",
+    )
+    group.add_argument(
+        "--sovbench-use-audio",
+        action="store_true",
+        default=False,
+        help="Also attach each accumulated clip's audio as a 16 kHz mono WAV audio part. "
+        "Default (off) matches the reference 1-FPS visual entries.",
+    )
+    group.add_argument(
+        "--sovbench-fps",
+        type=float,
+        default=1.0,
+        help="Frame rate of the session-relative sampling grid over the whole concatenated "
+        "clip prefix, not per clip (default 1.0, the documented reference setting).",
+    )
+    group.add_argument(
+        "--sovbench-max-frames",
+        type=int,
+        default=None,
+        help="Cap the session-relative frame grid per turn, uniformly subsampling the sampling "
+        "plan before decoding. Keeps very long sessions servable at the cost of replay "
+        "fidelity; leave unset for the faithful full-context protocol.",
+    )
+    group.add_argument(
+        "--sovbench-save-eval-items",
+        action="store_true",
+        default=False,
+        help="Include per-turn SOVBench-O prediction rows in the saved JSON under key "
+        "sovbench_o_eval_items. Or set SOVBENCH_O_SAVE_EVAL_ITEMS=1.",
+    )
+
+
 def add_omni_args(parser: argparse.ArgumentParser) -> None:
     """Register all vLLM-Omni serving benchmark arguments."""
     add_daily_omni_cli_args(parser)
     add_videomme_cli_args(parser)
+    add_sovbench_o_cli_args(parser)
     add_long_video_cli_args(parser)
     add_omniinteract_cli_args(parser)
     add_duplex_eval_cli_args(parser)
@@ -793,7 +906,12 @@ def preprocess_serve_args(args: argparse.Namespace) -> None:
             args.max_concurrency = 1
         elif args.max_concurrency <= 0:
             raise ValueError("--max-concurrency must be positive")
-        for name in ("ignore_eos", "profile", "skip_tokenizer_init", "probe_request_rate"):
+        for name in (
+            "ignore_eos",
+            "profile",
+            "skip_tokenizer_init",
+            "probe_request_rate",
+        ):
             if getattr(args, name, False):
                 raise ValueError(f"Visual-session QA does not support --{name.replace('_', '-')}")
     if getattr(args, "dataset_name", None) == "omni-duplex-eval":
@@ -820,7 +938,18 @@ def preprocess_serve_args(args: argparse.Namespace) -> None:
             args.max_concurrency = 1
         elif args.max_concurrency <= 0:
             raise ValueError("Omni-DuplexEval requires positive --max-concurrency")
-    if getattr(args, "dataset_name", None) == "omniinteract":
+    if getattr(args, "dataset_name", None) == "sovbench-o":
+        if getattr(args, "backend", None) not in ("openai-chat-omni", "sovbench-o"):
+            raise ValueError("SOVBench-O requires --backend openai-chat-omni")
+        # Route to the turn-chained request function; each turn is still an
+        # openai-chat-omni chat-completions request under the hood.
+        args.backend = "sovbench-o"
+        if "num_prompts" not in getattr(args, "explicit_keys", ()):
+            args.num_prompts = 3
+        if args.num_prompts < 0:
+            raise ValueError("SOVBench-O --num-prompts must be non-negative (0 selects all sessions)")
+        if getattr(args, "max_concurrency", None) is None:
+            args.max_concurrency = 1
         if getattr(args, "backend", None) != "openai-realtime-duplex":
             raise ValueError("OmniInteract requires --backend openai-realtime-duplex")
         if getattr(args, "endpoint", None) != "/v1/realtime":
