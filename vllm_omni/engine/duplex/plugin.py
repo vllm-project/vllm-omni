@@ -147,6 +147,8 @@ class PcmAppendReservation(ABC):
 
 
 class PcmAppendBuffer(ABC):
+    supports_silent_tail_padding = False
+
     def joint_frame_bytes(self, frames: object) -> int:
         """Bytes retained alongside PCM that must not advance the audio clock."""
         return 0
@@ -224,6 +226,14 @@ class PcmAppendBuffer(ABC):
         appends).
         """
         del operation_id, chunk_period_ms
+        return None
+
+    def can_pad_silent_tail(self, *, chunk_period_ms: int) -> bool:
+        """Whether pending input is a partial silence-only unit."""
+        return False
+
+    def prepare_silent_tail(self, *, operation_id: str, chunk_period_ms: int) -> PcmAppendReservation | None:
+        """Reserve a partial silent unit and pad it without changing its input charge."""
         return None
 
 

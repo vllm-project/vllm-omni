@@ -329,6 +329,7 @@ class DuplexSessionRunner:
         # continue_output). A real submission clears it.
         self._deferred_silence: _DeferredSilenceContinuation | None = None
         self._silence_defer_generation = 0
+        self._resuming_playback_for: tuple[int, str] | None = None
         self._worker: asyncio.Task[None] | None = None
         self._worker_stopped = False
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -400,6 +401,7 @@ class DuplexSessionRunner:
         )
         self._resident_stage0_segments = 0
         self._resident_tts_drained_at_turn: int | None = 0
+        self._last_buffered_pcm_at: float | None = None
         #: Unit tracking of an input-clocked session (``extra_body.clock == "input"``,
         #: fixed at session creation); ``None`` for every other session.
         self._input_clock: InputClock | None = None
@@ -2383,6 +2385,8 @@ class DuplexSessionRunner:
                 chunk_period_ms=session.capabilities.chunk_period_ms or 1000,
                 allow_emit=allow_emit,
             )
+            if raw_audio_bytes:
+                self._last_buffered_pcm_at = time.monotonic()
         except ValueError as exc:
             session.release_input_bytes(input_bytes)
             self._refuse_append("bad_event", str(exc), event, reset_detector=True)
@@ -2528,6 +2532,7 @@ class DuplexSessionRunner:
         silence_continuation: bool = False,
         on_append_accepted: Callable[[float], None] | None = None,
         before_append: Callable[[], bool] | None = None,
+        prepare_pcm_reservation: Callable[[], PcmAppendReservation | None] | None = None,
         input_audio_parts: dict[str, dict[str, object] | None] | None = None,
         unanswered_source_ids: tuple[int, ...] = (),
     ) -> asyncio.Task[bool]:
@@ -2538,6 +2543,7 @@ class DuplexSessionRunner:
             # This append is being admitted. Do not also replay a continuation
             # that was waiting to see whether the same audio would be dropped.
             self._deferred_silence = None
+            self._resuming_playback_for = None
             self._mark_pending_silence_superseded()
             if on_append_accepted is None:
                 # A real (non-silence) input re-anchors the silence pacing
@@ -2639,6 +2645,7 @@ class DuplexSessionRunner:
             on_append_accepted=on_append_accepted,
             on_append_prepared=self.memory.preempt_for_submission if interactive else None,
             before_append=before_append,
+            prepare_pcm_reservation=prepare_pcm_reservation,
         )
 
         self._reset_failed_append_tail()
@@ -2771,10 +2778,14 @@ class DuplexSessionRunner:
         append_tail: asyncio.Task[bool] | None,
         seen_generation: int,
     ) -> None:
-        """Remember a continuation blocked only by audio that is not decoded yet."""
+        """Retain playback resumes through partial input, and other continuations only during decode."""
         if self._deferred_silence_is_newer(seen_generation):
             return
-        if self._pending_input_appends <= 0:
+        resume_playback = expected_response_id is not None and self._resuming_playback_for == (
+            self.session.epoch,
+            expected_response_id,
+        )
+        if not resume_playback and self._pending_input_appends <= 0:
             # PCM is already buffered. Replaying when that audio drains would
             # put silence ahead of it. Only this continuation's own slot is
             # dropped; another owner may still be waiting on audio in flight.
@@ -2792,6 +2803,7 @@ class DuplexSessionRunner:
             expected_model_turn_id=expected_model_turn_id,
             append_tail=append_tail,
             defer_generation=self._silence_defer_generation,
+            playback_backpressured=resume_playback,
         )
 
     def _active_deferred_silence(self) -> _DeferredSilenceContinuation | None:
@@ -2826,7 +2838,7 @@ class DuplexSessionRunner:
         if deferred is None or self.run.closing:
             return
         if deferred.playback_backpressured:
-            if self._real_input_waiting() or self.model.silence_continuation_playback_backpressured():
+            if self.model.silence_continuation_playback_backpressured():
                 return
         elif self._pending_input_appends > 0:
             # The final queued append will rearm us. It may leave only partial
@@ -2838,9 +2850,21 @@ class DuplexSessionRunner:
         if deferred.expected_response_id is None and self.session.active_response_id is not None:
             self._deferred_silence = None
             return
-        self._deferred_silence = None
-        if self._real_input_waiting() or self.session.state != DuplexSessionState.OPEN:
+        waiting_for_input = self._client_input_blocks_continuation(
+            response_owned=deferred.expected_response_id is not None
+        )
+        if waiting_for_input and deferred.playback_backpressured:
             return
+        self._deferred_silence = None
+        if waiting_for_input or self.session.state != DuplexSessionState.OPEN:
+            return
+        if (
+            deferred.playback_backpressured
+            and deferred.expected_response_id is not None
+            and self._session_auto_responds()
+            and self.model_state.audio_buffer.supports_silent_tail_padding
+        ):
+            self._resuming_playback_for = (self.session.epoch, deferred.expected_response_id)
         await self.model.maybe_continue_response(
             expected_epoch=deferred.expected_epoch,
             expected_model_turn_id=deferred.expected_model_turn_id,
@@ -2848,10 +2872,17 @@ class DuplexSessionRunner:
         )
 
     def _maybe_rearm_playback_deferred_silence(self) -> None:
+        if self._resuming_playback_for is not None and (
+            self._resuming_playback_for != (self.session.epoch, self.session.active_response_id)
+            or not self._silence_continuation_enabled()
+        ):
+            self._resuming_playback_for = None
         deferred = self._active_deferred_silence()
         if deferred is None or not deferred.playback_backpressured:
             return
-        if self._real_input_waiting() or self.model.silence_continuation_playback_backpressured():
+        if self.model.silence_continuation_playback_backpressured() or self._client_input_blocks_continuation(
+            response_owned=deferred.expected_response_id is not None
+        ):
             return
         self.spawn(self._rearm_deferred_silence(), name="duplex-continue")
 
@@ -2882,9 +2913,26 @@ class DuplexSessionRunner:
             await asyncio.wait({append}, timeout=_INPUT_CLOCK_CHECK_INTERVAL_S)
         return True
 
+    def _client_input_blocks_continuation(self, *, response_owned: bool) -> bool:
+        return self._real_input_waiting() and not self._can_pad_silent_tail(response_owned=response_owned)
+
+    def _can_pad_silent_tail(self, *, response_owned: bool) -> bool:
+        return (
+            response_owned
+            and self.session.active_response_id is not None
+            and self._session_auto_responds()
+            and self.run.partial_input_continuation_turn != (self.session.epoch, self.session.active_response_turn_id)
+            and self._pending_input_appends == 0
+            and self._last_buffered_pcm_at is not None
+            and self._silence_continuation_enabled()
+            and self.model_state.audio_buffer.can_pad_silent_tail(
+                chunk_period_ms=self.session.capabilities.chunk_period_ms or 1000
+            )
+        )
+
     async def _schedule_silence_continuation(
         self,
-        payload: object,
+        payload: dict[str, object] | Callable[[], dict[str, object] | None],
         *,
         request_id: str,
         owner_id: str,
@@ -2893,6 +2941,7 @@ class DuplexSessionRunner:
         expected_epoch: int | None,
         expected_model_turn_id: int | None,
         fast_path: bool = False,
+        waited_for_tail: bool = False,
     ) -> bool:
         session = self.session
         model_state = self.model_state
@@ -2903,6 +2952,16 @@ class DuplexSessionRunner:
         ):
             return False
         config_generation = session.config_generation
+
+        def _owner_is_stale() -> bool:
+            return self.model.silence_continuation_is_stale(
+                request_id=request_id,
+                response_id=response_id,
+                response_owned=response_owned,
+                expected_epoch=expected_epoch,
+                expected_model_turn_id=expected_model_turn_id,
+            )
+
         # Captured before every await. A continuation that stores the slot
         # while this one waits is newer, even when both saw append_tail None
         # or the same already-finished task.
@@ -2943,7 +3002,21 @@ class DuplexSessionRunner:
         append_tail = self.tasks.append_tail
         if defer_if_playback_backpressured():
             return False
-        if not fast_path and (append_tail is None or append_tail.done()) and self._real_input_waiting():
+        count_on_acceptance = callable(payload)
+        if callable(payload):
+            if self.run.interruption_pending or _owner_is_stale() or not self._silence_continuation_enabled():
+                return False
+            resolved_payload = payload()
+            if resolved_payload is None:
+                return False
+        else:
+            resolved_payload = payload
+
+        if (
+            not fast_path
+            and (append_tail is None or append_tail.done())
+            and self._client_input_blocks_continuation(response_owned=response_owned)
+        ):
             self._defer_silence_continuation(
                 expected_epoch=expected_epoch,
                 expected_response_id=response_id,
@@ -2975,17 +3048,32 @@ class DuplexSessionRunner:
             )
         if delay_s > 0:
             await asyncio.sleep(delay_s)
+        while (
+            not fast_path
+            and not self.run.closing
+            and not self.run.interruption_pending
+            and self.tasks.append_tail is append_tail
+            and self._silence_continuation_enabled()
+            and (expected_epoch is None or session.epoch == expected_epoch)
+            and session.active_response_id == response_id
+            and self._can_pad_silent_tail(response_owned=response_owned)
+        ):
+            last_input = self._last_buffered_pcm_at
+            assert last_input is not None
+            idle_wait = last_input + chunk_period_s - time.monotonic()
+            if idle_wait <= 0:
+                break
+            waited_for_tail = True
+            await asyncio.sleep(idle_wait)
         # A session.update may have turned continuation off while this one waited.
         disabled = not self._silence_continuation_enabled()
-        waiting_for_input = not fast_path and (append_tail is None or append_tail.done()) and self._real_input_waiting()
-        tail_moved = self.tasks.append_tail is not append_tail
-        stale = self.model.silence_continuation_is_stale(
-            request_id=request_id,
-            response_id=response_id,
-            response_owned=response_owned,
-            expected_epoch=expected_epoch,
-            expected_model_turn_id=expected_model_turn_id,
+        waiting_for_input = (
+            not fast_path
+            and (append_tail is None or append_tail.done())
+            and self._client_input_blocks_continuation(response_owned=response_owned)
         )
+        tail_moved = self.tasks.append_tail is not append_tail
+        stale = _owner_is_stale()
         if disabled or tail_moved or waiting_for_input or stale:
             if waiting_for_input and not disabled and not tail_moved and not stale:
                 self._defer_silence_continuation(
@@ -3006,12 +3094,41 @@ class DuplexSessionRunner:
         if defer_if_playback_backpressured():
             return False
 
+        continuation_payload = dict(resolved_payload)
+        can_recheck_tail = (
+            not fast_path
+            and response_owned
+            and self._session_auto_responds()
+            and model_state.audio_buffer.supports_silent_tail_padding
+        )
+        pad_tail = (
+            can_recheck_tail
+            and (append_tail is None or append_tail.done())
+            and self._can_pad_silent_tail(response_owned=response_owned)
+        )
+
+        def _prepare_tail() -> PcmAppendReservation | None:
+            reservation = model_state.audio_buffer.prepare_silent_tail(
+                operation_id=uuid.uuid4().hex,
+                chunk_period_ms=session.capabilities.chunk_period_ms or 1000,
+            )
+            if reservation is not None and reservation.payload is not None:
+                for field in ("audio", "sample_rate_hz", "format", "first_audio_window"):
+                    if field in reservation.payload:
+                        continuation_payload[field] = reservation.payload[field]
+            return reservation
+
+        recheck_tail = False
+
         def _still_valid() -> bool:
+            nonlocal recheck_tail
             if fast_path and (not self.run.fast_path_active or session.config_generation != config_generation):
                 return False
             if not self._silence_continuation_enabled():
                 # Still allowed: a session.update may have turned continuation off
                 # while this unit waited behind the append in flight.
+                return False
+            if _owner_is_stale() or (count_on_acceptance and self.run.interruption_pending):
                 return False
             if not fast_path:
                 if defer_if_playback_backpressured():
@@ -3019,30 +3136,51 @@ class DuplexSessionRunner:
                 # The anchor changed (a real append was accepted) after this
                 # continuation was planned; the unit is outdated. A fast-path
                 # unit owns the frame, so its own append is the only claimant.
-                if model_state.last_native_submit_monotonic != anchor or self._real_input_waiting():
+                if model_state.last_native_submit_monotonic != anchor:
                     return False
-            return not self.model.silence_continuation_is_stale(
-                request_id=request_id,
-                response_id=response_id,
-                response_owned=response_owned,
-                expected_epoch=expected_epoch,
-                expected_model_turn_id=expected_model_turn_id,
-            )
+                waiting_for_input = self._real_input_waiting()
+                if not pad_tail and not waiting_for_input:
+                    return True
+                if not can_recheck_tail or self.tasks.append_tail is not asyncio.current_task():
+                    return False
+                can_pad = self._can_pad_silent_tail(response_owned=response_owned)
+                last_input = self._last_buffered_pcm_at
+                if pad_tail and can_pad and last_input is not None and time.monotonic() >= last_input + chunk_period_s:
+                    return True
+                if can_pad or not waiting_for_input:
+                    recheck_tail = True
+                    return False
+                self._defer_silence_continuation(
+                    expected_epoch=expected_epoch,
+                    expected_response_id=response_id,
+                    expected_model_turn_id=expected_model_turn_id,
+                    append_tail=self.tasks.append_tail,
+                    seen_generation=seen_generation,
+                )
+                return False
+            return True
 
         append_accepted = False
 
         def _on_append_accepted(submit_time: float) -> None:
             nonlocal append_accepted
             append_accepted = True
+            if self._resuming_playback_for == (session.epoch, response_id) and not _owner_is_stale():
+                self._resuming_playback_for = None
+                if self._deferred_silence is not None and self._deferred_silence.expected_response_id == response_id:
+                    self._deferred_silence = None
+            if count_on_acceptance and not self.run.interruption_pending and not _owner_is_stale():
+                if model_state.continuation_owner_id != owner_id:
+                    model_state.continuation_owner_id = owner_id
+                    model_state.continuation_units = 0
+                model_state.continuation_units += 1
             # Commit timing state once the runtime accepts the append.
             model_state.last_native_submit_monotonic = submit_time
             if not fast_path:
-                # If the submission is more than one chunk period past the
-                # planned deadline, the schedule is stale: restart from the
-                # actual submission. Small delays keep the planned cadence so
-                # ordinary jitter does not accumulate as drift.
                 model_state.silence_deadline_monotonic = (
-                    submit_time + chunk_period_s if submit_time > next_silence_deadline else next_silence_deadline
+                    submit_time + chunk_period_s
+                    if pad_tail or waited_for_tail or submit_time > next_silence_deadline
+                    else next_silence_deadline
                 )
             # This unit is encoded outside the PCM buffer, so the buffer would
             # otherwise still treat the next speech as the 1035 ms first window.
@@ -3052,13 +3190,35 @@ class DuplexSessionRunner:
 
         model_state.pending_silence_owner_id = owner_id
         task = await self._start_append(
-            dict(payload) if isinstance(payload, dict) else {},
+            continuation_payload,
             final=False,
+            prepare_pcm_reservation=_prepare_tail if pad_tail else None,
             silence_continuation=True,
             on_append_accepted=_on_append_accepted,
             before_append=_still_valid,
         )
-        if fast_path:
+        if can_recheck_tail:
+
+            async def _recheck_silent_tail() -> None:
+                if (
+                    self.tasks.append_tail is not task
+                    or model_state.last_native_submit_monotonic != anchor
+                    or _owner_is_stale()
+                ):
+                    return
+                await self.model.maybe_continue_response(
+                    expected_epoch=expected_epoch,
+                    expected_response_id=response_id,
+                    expected_model_turn_id=expected_model_turn_id,
+                    waited_for_tail=waited_for_tail,
+                )
+
+            def _recheck_after_skip(done: asyncio.Task[bool]) -> None:
+                if recheck_tail and not done.cancelled() and done.exception() is None:
+                    self.spawn(_recheck_silent_tail(), name="duplex-continue")
+
+            task.add_done_callback(_recheck_after_skip)
+        if fast_path or pad_tail:
             # Creating a wire-order task is not acceptance: its validity guard
             # or the preceding append can still refuse it. A refused fast unit
             # must release client input instead of leaving the session dropping.
@@ -3351,6 +3511,7 @@ class DuplexSessionRunner:
         self.run.pending_interruptions += 1
         self.model_state.clear_continuation()
         self._deferred_silence = None
+        self._resuming_playback_for = None
         self.memory.cancel_interaction()
         cancelled = await self._cancel_active_response(
             self.tasks.active_response_task, reason=reason, preserve_request=True
@@ -3409,6 +3570,7 @@ class DuplexSessionRunner:
         preserve_request: bool = False,
     ) -> bool:
         session = self.session
+        self._resuming_playback_for = None
         if self._deferred_silence is not None and self._deferred_silence.playback_backpressured:
             self._deferred_silence = None
         has_running_task = active_task is not None and not active_task.done()
