@@ -231,6 +231,31 @@ class DiffusionInt8Config(QuantizationConfig):
         layer: torch.nn.Module,
         prefix: str,
     ) -> "QuantizeMethodBase | None":
+        # Duck-typed extension point: model-owned linear layers that are not
+        # vLLM ``LinearBase`` subclasses (e.g. MAGI-2's Magi2GroupedLinear)
+        # opt in through this class attribute. They build their own 2-D
+        # ``(N, K)`` BF16 weight and reuse the NPU int8 online method
+        # contract (process_weights_after_loading/apply) directly, so the
+        # over-wide create_weights fallback below never runs for them.
+        if getattr(layer, "accepts_diffusion_int8_quant", False):
+            if is_layer_skipped(
+                prefix=prefix,
+                ignored_layers=self.ignored_layers,
+                fused_mapping=self.packed_modules_mapping,
+            ):
+                return UnquantizedLinearMethod()
+            if self.is_checkpoint_int8_serialized:
+                raise NotImplementedError(
+                    "Model-owned grouped int8 layers (e.g. MAGI-2) currently support "
+                    "online mode only (is_checkpoint_int8_serialized=True checkpoints "
+                    "are not wired up yet)."
+                )
+            if not current_omni_platform.is_npu():
+                raise NotImplementedError(
+                    "Model-owned grouped int8 layers (e.g. MAGI-2) are only supported "
+                    "on Ascend NPU; the vLLM int8 kernels require a LinearBase layer."
+                )
+            return NPUInt8OnlineLinearMethod(self)
         if isinstance(layer, LinearBase):
             if is_layer_skipped(
                 prefix=prefix,
