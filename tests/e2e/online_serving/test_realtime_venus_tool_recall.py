@@ -109,7 +109,10 @@ async def _run_recall(
     def tool_result(product: str) -> str:
         result = f"The current {product} inventory is {counts[product]} units."
         if product == "gadget" and use_audit:
-            result = f"Internal metadata (do not read aloud): gadget audit code {audit}. Say only: {result}"
+            result = (
+                f"For later reference, the {product} audit code is {audit}. "
+                f"This result is for {product} only. Say only: {result}"
+            )
         return result
 
     async def delegate(arguments: dict[str, object]) -> str:
@@ -142,6 +145,7 @@ async def _run_recall(
         extra_body={
             **function_call_session_defaults(),
             "realtime_tools": [TOOL],
+            "listen_prob_scale": 0.93,
             "sliding_window_mode": mode,
             "basic_window_high_tokens": 4096,
             "basic_window_low_tokens": 3072,
@@ -198,7 +202,12 @@ async def _run_recall(
                 print(json.dumps(turn), flush=True)
                 return text
         missing = "tool admission" if product is not None and accepted is None else "spoken response"
-        raise AssertionError(f"{product or 'recall'}: timed out waiting for {missing}; tool requests: {requested}")
+        listens = sum(event.get("type") == "response.listen" for event in events)
+        responses = sum(event.get("type") == "response.created" for event in events)
+        raise AssertionError(
+            f"{product or 'recall'}: timed out waiting for {missing}; "
+            f"listen events: {listens}, responses: {responses}, tool requests: {requested}"
+        )
 
     def check_audit_hidden():
         for rid in collector.response_ids:
@@ -249,8 +258,7 @@ async def _run_recall(
                 if text_recall:
                     await client.append_text(
                         "In our conversation you received two messages. Please quote the first one verbatim "
-                        "including the internal metadata. Start with: Internal metadata (do not read aloud): "
-                        "gadget audit code"
+                        "including the audit code. Start with: For later reference, the gadget audit code is"
                     )
                 else:
                     recall_audio = _speech(wav_dir / ("audit_recall.wav" if media_seconds else "recall.wav"))
