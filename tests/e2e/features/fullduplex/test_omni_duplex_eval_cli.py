@@ -1839,7 +1839,7 @@ async def test_unit_receipts_leave_realtime_input_and_commit_unchanged(tmp_path,
     streams = []
 
     async def handler(ws):
-        sent = []
+        sent: list[tuple[str, list[str] | None] | str] = []
         streams.append(sent)
         async for raw in ws:
             event = json.loads(raw)

@@ -31,7 +31,7 @@ from vllm_omni.engine.duplex.session.input_clock import (
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
 from vllm_omni.protocol.duplex.errors import REALTIME_ERROR_TYPES_BY_CODE
-from vllm_omni.protocol.duplex.events import InputProcessed
+from vllm_omni.protocol.duplex.events import DuplexEvent, InputProcessed
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -1213,7 +1213,7 @@ def test_a_maximum_age_settlement_does_not_restart_the_liveness_window() -> None
 
 def test_passive_receipts_never_report_an_unfinished_speaking_unit():
     now = 0.0
-    events = []
+    events: list[DuplexEvent] = []
     clock = InputClock(emit=events.extend, plugin=_plugin(), runtime_config=dict, clock=lambda: now, receipts_only=True)
     for _ in range(2):
         clock.unit_submitted(clock.new_unit(input_us=1_000_000, epoch=0))
