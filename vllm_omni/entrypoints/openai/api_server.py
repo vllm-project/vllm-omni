@@ -234,11 +234,13 @@ from vllm_omni.entrypoints.openai.video.generation.helpers import (
     VIDEO_SYNC_TIMEOUT_S,
     VideoRequestResources,
     _cleanup_video,
+    _forget_latent_source,
     _lidar_storage_key,
     _parse_video_form,
     _persist_uploaded_reference,
     _run_video_generation_job,
     _status_code_for_video_failure,
+    _video_expiry,
     validate_latent_continuation_source,
     video_response_from_request,
 )
@@ -534,7 +536,7 @@ async def omni_run_server_worker(
         shutdown_unsupported_routes(app, run_endpoint_restrictions())
 
         # Start background processes
-        await STORAGE_MANAGER.start(on_expire=VIDEO_STORE.remove_many)
+        await STORAGE_MANAGER.start(on_expire=_video_expiry(getattr(app.state, "openai_serving_video", None)))
         server_lifecycle.push_async_callback(STORAGE_MANAGER.stop)
 
         # Conditionally register profiler endpoints based on stage YAML configs
@@ -3550,6 +3552,7 @@ async def create_video_sync(
                 reference_video=reference_video,
                 reference_audio=reference_audio,
                 latent_edit_input=latent_edit_input,
+                cache_latents=False,
             ),
             timeout=VIDEO_SYNC_TIMEOUT_S,
         )
@@ -3672,6 +3675,8 @@ async def delete_video(video_id: str, raw_request: Request) -> VideoDeleteRespon
     """
     job = await VIDEO_STORE.get(video_id)
     if job is None:
+        if _forget_latent_source(raw_request.app.state.openai_serving_video, video_id, marked_only=True):
+            return VideoDeleteResponse(id=video_id, deleted=True)
         raise HTTPException(status_code=404, detail="Video not found")
 
     if job.status in (VideoGenerationStatus.QUEUED, VideoGenerationStatus.IN_PROGRESS):
@@ -3701,14 +3706,17 @@ async def delete_video(video_id: str, raw_request: Request) -> VideoDeleteRespon
 
         job = await VIDEO_STORE.get(video_id)
         if job is None:
+            _forget_latent_source(handler, video_id)
             return VideoDeleteResponse(id=video_id, deleted=True)
         if job.status in (VideoGenerationStatus.QUEUED, VideoGenerationStatus.IN_PROGRESS):
+            _forget_latent_source(handler, video_id)
             await VIDEO_STORE.pop(video_id)
             return VideoDeleteResponse(id=job.id, deleted=True)
 
     if job.status is VideoGenerationStatus.FAILED:
         # Partial artifacts may exist before their descriptors are published.
         await _cleanup_video(video_id)
+        _forget_latent_source(raw_request.app.state.openai_serving_video, video_id)
         await VIDEO_STORE.pop(video_id)
         return VideoDeleteResponse(id=job.id, deleted=True)
 
@@ -3718,6 +3726,7 @@ async def delete_video(video_id: str, raw_request: Request) -> VideoDeleteRespon
     if job.lidar is not None:
         await STORAGE_MANAGER.delete(_lidar_storage_key(video_id))
     await STORAGE_MANAGER.delete(video_id)
+    _forget_latent_source(raw_request.app.state.openai_serving_video, video_id)
     await VIDEO_STORE.pop(video_id)
     return VideoDeleteResponse(id=job.id, deleted=True)
 

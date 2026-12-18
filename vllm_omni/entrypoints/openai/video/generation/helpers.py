@@ -29,7 +29,7 @@ import math
 import os
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from http import HTTPStatus
 from numbers import Integral
@@ -80,10 +80,13 @@ from vllm_omni.entrypoints.openai.video_api_utils import (
     validate_control_media_file,
 )
 from vllm_omni.errors import OmniClientError
+from vllm_omni.model_executor.models.minimax_h3.continuation_request import persisted_clip_path
 from vllm_omni.model_extras import get_proxy_stream_spec_resolver
 from vllm_omni.model_extras.cosmos3 import admit_multiview_uploads, has_multiview_upload_indexes
 
 logger = init_logger(__name__)
+
+_LATENT_SOURCE_DONE = ".done"
 
 
 # These are model-specific upload limits and intentionally do not follow the
@@ -462,11 +465,13 @@ async def _run_video_generation_job(
         if save_context.expires_at is not None:
             updated_fields["expires_at"] = save_context.expires_at
 
+        _mark_latent_source(handler, video_id)
         await VIDEO_STORE.update_fields(video_id, updated_fields)
     except (EngineGenerateError, EngineDeadError) as exc:
         logger.exception("Video generation failed (engine error) for id=%s", video_id)
 
         await _cleanup_video(video_id)
+        _forget_latent_source(handler, video_id)
         await VIDEO_STORE.update_fields(
             video_id,
             {
@@ -487,6 +492,7 @@ async def _run_video_generation_job(
         logger.exception("Video generation failed for id=%s", video_id)
 
         await _cleanup_video(video_id)
+        _forget_latent_source(handler, video_id)
         await VIDEO_STORE.update_fields(
             video_id,
             {
@@ -498,6 +504,7 @@ async def _run_video_generation_job(
         )
     except asyncio.CancelledError:
         await _cleanup_video(video_id)
+        _forget_latent_source(handler, video_id)
         await VIDEO_STORE.pop(video_id)
         raise
     finally:
@@ -623,13 +630,60 @@ async def validate_latent_continuation_source(
             status_code=HTTPStatus.BAD_REQUEST.value,
             detail="continue_from must be a video id returned by POST /v1/videos.",
         )
-    job = await VIDEO_STORE.get(source)
-    if job is None or job.status != VideoGenerationStatus.COMPLETED:
+    if not await _latent_source_completed(handler, source):
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
             detail=f"continue_from video {source!r} is unknown or has not completed.",
         )
     return source
+
+
+async def _latent_source_completed(handler: OmniOpenAIServingVideo, source: str) -> bool:
+    job = await VIDEO_STORE.get(source)
+    if job is not None:
+        return job.status == VideoGenerationStatus.COMPLETED
+    directory = handler.latent_cache_dir
+    paths = [persisted_clip_path(directory, source, suffix) for suffix in (".pt", _LATENT_SOURCE_DONE)]
+    return all(path is not None and path.is_file() for path in paths)
+
+
+def _mark_latent_source(handler: OmniOpenAIServingVideo, video_id: str) -> None:
+    try:
+        directory = handler.latent_cache_dir if handler.supports_latent_continuation else None
+        path = persisted_clip_path(directory, video_id, _LATENT_SOURCE_DONE)
+        if path is not None:
+            path.touch()
+    except (OSError, ValueError) as exc:
+        logger.warning("Could not mark video %s as a continue_from source: %s", video_id, exc)
+
+
+def _forget_latent_source(handler: OmniOpenAIServingVideo | None, video_id: str, *, marked_only: bool = False) -> bool:
+    removed = False
+    try:
+        directory = handler.latent_cache_dir if handler is not None and handler.supports_latent_continuation else None
+        for suffix in (_LATENT_SOURCE_DONE, ".pt"):
+            path = persisted_clip_path(directory, video_id, suffix)
+            if path is not None:
+                with suppress(FileNotFoundError):
+                    path.unlink()
+                    removed = True
+            if marked_only and not removed:
+                break
+    except (OSError, ValueError) as exc:
+        logger.warning("Could not remove the persisted latents of video %s: %s", video_id, exc)
+    return removed
+
+
+def _video_expiry(handler: OmniOpenAIServingVideo | None) -> Callable[[list[str]], Awaitable[None]]:
+    if not getattr(handler, "supports_latent_continuation", False) or not getattr(handler, "latent_cache_dir", None):
+        return VIDEO_STORE.remove_many
+
+    async def expire(video_ids: list[str]) -> None:
+        for video_id in video_ids:
+            _forget_latent_source(handler, video_id)
+        await VIDEO_STORE.remove_many(video_ids)
+
+    return expire
 
 
 def _validate_latent_edit_inputs(

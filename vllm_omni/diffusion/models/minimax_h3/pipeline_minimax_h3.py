@@ -42,7 +42,7 @@ from vllm_omni.diffusion.cache.cachedit import (
 from vllm_omni.diffusion.cache.prompt_embed_cache import PromptEmbedCache
 from vllm_omni.diffusion.cache.teacache.hook import TeaCacheHook
 from vllm_omni.diffusion.cancellation import check_request_cancellation
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig, uses_rank_local_dp_concurrency
 from vllm_omni.diffusion.distributed.parallel_state import get_world_group, init_world_group
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.forward_context import (
@@ -101,6 +101,7 @@ from vllm_omni.model_executor.models.minimax_h3.conditioning import (
     MiniMaxH3TextConditioning,
 )
 from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
+    latent_cache_dir,
     resolve_continuation_request,
     window_frame_index,
 )
@@ -1336,6 +1337,14 @@ class MiniMaxH3Pipeline(
                 "attention_sigma_schedule and latent_refine would be rejected. Remove the default ranges or the "
                 "latent_refine default."
             )
+        latent_directory = latent_cache_dir(additional_config)
+        if latent_directory is not None and uses_rank_local_dp_concurrency(od_config):
+            raise ValueError(
+                "MiniMax H3 cannot combine latent_cache_dir with rank-local data parallelism (data_parallel_size > 1 "
+                "with hsdp_data_parallel or an allgather layerwise offload): each DP rank runs its own request and "
+                "only global rank 0 writes latents."
+            )
+        self._latent_clip_cache = LatentClipCache(latent_cache_clips(additional_config), directory=latent_directory)
         self.device = get_local_device()
         if file_backed:
             if (
@@ -1853,7 +1862,6 @@ class MiniMaxH3Pipeline(
 
         self._quality_policy = MiniMaxH3QualityPolicy(od_config)
         self._cache_dit_runtime = RequestScopedCacheDiTRuntime(self)
-        self._latent_clip_cache = LatentClipCache(latent_cache_clips(od_config.additional_config))
 
         if file_backed:
             self.prepare_file_backed_offload()
@@ -4980,6 +4988,15 @@ class MiniMaxH3Pipeline(
             "audio_edit_restore_mask_rows": None,
         }
 
+    def _shared_cached_clip(self, key: str) -> CachedClip | None:
+        clip = self._latent_clip_cache.get(key)
+        group, _, world_size = _dit_cpu_rank_world()
+        if world_size == 1 or self._latent_clip_cache.directory is None:
+            return clip
+        held = torch.tensor([clip is not None], dtype=torch.int32)
+        dist.all_reduce(held, op=dist.ReduceOp.MIN, group=group)
+        return clip if held.item() else None
+
     def _resolve_latent_continuation(
         self,
         extra: Mapping[str, Any],
@@ -4999,7 +5016,7 @@ class MiniMaxH3Pipeline(
         request = resolve_continuation_request(extra)
         if request is None:
             return conditioning, None
-        clip = self._latent_clip_cache.get(request.source)
+        clip = self._shared_cached_clip(request.source)
         if clip is None:
             raise OmniClientError(
                 f"MiniMax H3 has no cached latents for continue_from={request.source!r}; "
@@ -5304,6 +5321,7 @@ class MiniMaxH3Pipeline(
                 # A continued clip starts with the tail it repeats.
                 start_frame=continuation.prefix.start_frame if continuation is not None else 0,
                 num_frames=context["num_frames"],
+                overlap_frames=continuation.prefix.overlap_frames if continuation is not None else 0,
             ),
         )
 

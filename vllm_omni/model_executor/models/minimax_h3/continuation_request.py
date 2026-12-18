@@ -12,18 +12,24 @@ those output coordinates onto the window the model samples.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
+
+import regex as re
 
 from vllm_omni.errors import OmniClientError
 
 CONTINUE_FROM = "continue_from"
 CONTINUE_OVERLAP_FRAMES = "continue_overlap_frames"
 DEFAULT_CONTINUE_OVERLAP_FRAMES = 22
+LATENT_CACHE_DIR_CONFIG = "latent_cache_dir"
 # The hidden overlap sits on the 17n+5 grid, so the new frames after it come in
 # whole 17-frame groups of five latents each.
 _NEW_FRAME_GROUP = 17
+_PERSISTED_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
 
 @dataclass(frozen=True)
@@ -42,6 +48,25 @@ def resolve_continuation_request(extra: Mapping[str, Any]) -> ContinuationReques
     if isinstance(overlap, bool) or not isinstance(overlap, int) or overlap < 5 or overlap % 17 != 5:
         raise OmniClientError("MiniMax H3 continue_overlap_frames must be an integer on the 17n+5 frame grid")
     return ContinuationRequest(source, overlap)
+
+
+def latent_cache_dir(additional_config: Mapping[str, Any] | None) -> Path | None:
+    value = (additional_config or {}).get(LATENT_CACHE_DIR_CONFIG)
+    if not value:
+        return None
+    if not isinstance(value, str) or not os.path.isabs(value):
+        raise ValueError(f"{LATENT_CACHE_DIR_CONFIG} must be an absolute path, got {value!r}")
+    return Path(value)
+
+
+def persisted_clip_path(directory: Path | None, key: object, suffix: str = ".pt") -> Path | None:
+    if directory is None or not isinstance(key, str) or not _PERSISTED_KEY.fullmatch(key):
+        return None
+    root = os.path.realpath(directory)
+    path = os.path.realpath(os.path.join(root, key + suffix))
+    if not path.startswith(os.path.join(root, "")):
+        return None
+    return Path(path)
 
 
 def continuation_output_frames(requested_frames: int) -> int:
