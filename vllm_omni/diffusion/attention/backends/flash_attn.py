@@ -1804,7 +1804,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         resolved = self._resolve_packed_seq_npu(query, key, extra, query_ranges)
         if resolved is None:
             return None
-        _, seq_k = resolved
+        seq_q, seq_k = resolved
         used_k = seq_k[0]  # real document length (first cumulative end)
 
         from mindiesd import attention_forward
@@ -1815,6 +1815,22 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         layout = "BNSD"
         key = key[:, :used_k]
         value = value[:, :used_k]
+
+        # LaserPack consumes unscaled BSND and handles the ignored Q suffix
+        # before computing per-head, per-128-token scales. It also scales V
+        # and restores the output, so bypass the BF16 pre/post-scaling below.
+        if (
+            extra.get("laser_qk8")
+            and extra.get("laser_input_scale") == 256
+            and self.softmax_scale == 128**-0.5
+            and query.dtype == key.dtype == value.dtype == torch.bfloat16
+            and query.shape[2:] == key.shape[2:] == (7, 128)
+            and key.shape == value.shape
+            and max(query.shape[1], used_k) <= 131072
+        ):
+            from mindiesd.layers.flash_attn import laser_pack
+
+            return laser_pack.forward(query.contiguous(), key.contiguous(), value.contiguous(), seq_q[0])
 
         input_scale_raw = extra.get("laser_input_scale")
         if isinstance(input_scale_raw, (int, float)) and input_scale_raw > 1:
