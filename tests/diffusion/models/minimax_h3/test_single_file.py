@@ -69,8 +69,8 @@ def checkpoint_tensors():
             "norm2.weight": (8,),
             "attn.q_norm.weight": (8,),
             "attn.k_norm.weight": (8,),
-            "attn.qkv_proj.weight": (24, 8),
-            "attn.out_proj.weight": (8, 8),
+            "attn.qkv_proj.weight": (48, 8),
+            "attn.out_proj.weight": (8, 16),
             "mlp.fc1.weight": (32, 8),
             "mlp.fc2.weight": (8, 16),
         }.items():
@@ -85,7 +85,7 @@ def test_inspect_compressed_checkpoint_derives_native_architecture(tmp_path, che
     assert config["hidden_size"] == 8
     assert config["num_layers"] == 1
     assert config["token_refiner_num_layers"] == 1
-    assert config["num_attention_heads"] == 1
+    assert config["num_attention_heads"] == 2
     assert config["attention_head_dim"] == 8
     assert config["time_embed_dim"] == 2
     assert config["adaln_curve_grid"] == 3
@@ -191,7 +191,10 @@ def test_single_file_resolves_serving_stage_without_hub_discovery(tmp_path, chec
     assert len(resolved.stage_configs) == 1
     engine = object.__new__(AsyncOmniEngine)
     engine.model = str(path)
-    engine.pipeline_config = resolved.pipeline_config
+    engine.pipeline_config = StageConfigFactory.get_pipeline_config(
+        model=str(path), trust_remote_code=False, deploy_config_path=None, revision=None
+    )
+    engine._config_resolution = resolved
     engine._diffusion_od_config_view = None
     assert engine.get_diffusion_od_config().model_class_name == "MiniMaxH3Pipeline"
 
@@ -269,7 +272,7 @@ def test_pipeline_loads_selected_file_for_each_task(
 
     monkeypatch.setattr(pipeline_module, "download_weights_from_hf_specific", download_base)
     checkpoint_tensors["adaln_t_table"] = torch.tensor([[0, 4], [2, 8], [10, -4]], dtype=torch.bfloat16)
-    checkpoint_tensors["blocks.0.attn.qkv_proj.weight"] = torch.arange(192).reshape(24, 8).to(torch.bfloat16)
+    checkpoint_tensors["blocks.0.attn.qkv_proj.weight"] = (torch.arange(384) % 127).reshape(48, 8).to(torch.bfloat16)
     checkpoint_dir = tmp_path.joinpath(*folders)
     checkpoint_dir.mkdir(parents=True)
     path = checkpoint_dir / filename

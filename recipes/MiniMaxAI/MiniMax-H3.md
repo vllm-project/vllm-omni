@@ -639,7 +639,8 @@ vllm-omni serve /models/10eros-max/10Eros_Max_h3_TURBO-hybrid_beta5.safetensors 
   DiT, so the default combined partition is rejected at startup.
 - `base_model` / `base_revision` default to the pinned MiniMax-H3 release shown
   above; `base_model` may also be a local component tree (the directory that
-  contains `FL2VA/`). For these single-file checkpoints, the text encoder and
+  contains `FL2VA/`, plus `Ref2VA/model_index.json` for `--task-type ref2va`).
+  For these single-file checkpoints, the text encoder and
   VAEs are loaded from `FL2VA/`, including for Ref2VA. Only shared components
   are downloaded from the base model.
 - The file is executed as stored. Its QKV rows already use vLLM's packed
