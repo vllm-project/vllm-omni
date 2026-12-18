@@ -1809,9 +1809,6 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
 
         from mindiesd import attention_forward
 
-        # mindiesd always takes BSND input regardless of `layout`; the arg
-        # selects the op-internal layout and laser only supports BNSD, so do
-        # NOT forward the model's qkv_layout ("BSND" for MiniMax-H3) here.
         layout = "BNSD"
         key = key[:, :used_k]
         value = value[:, :used_k]
@@ -1821,6 +1818,12 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             input_scale = float(input_scale_raw)
         else:
             input_scale = 1.0
+        if input_scale == 256.0 and query_ranges is None:
+            from vllm_omni.platforms.npu.attention.scaled_layout import try_scaled_attention
+
+            out = try_scaled_attention(attention_forward, query, key, value, self.softmax_scale)
+            if out is not None:
+                return out
         preserve_input_range = input_scale > 1
         if preserve_input_range:
             query = query / input_scale
