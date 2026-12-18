@@ -264,6 +264,7 @@ class Harness:
             segment_token_ids=tuple(segment_token_ids),
             segment_output_metadata=dict(segment_output_metadata or {}),
             perf_chunks={(row[1], row[2]) for row in stage_work} | ({output_chunk} if output_chunk else set()),
+            output_chunk=output_chunk,
             model_turn_id=model_turn_id,
         )
         # The orchestrator hands spans over with the raw output, before the session output.
@@ -446,7 +447,7 @@ class _NoSpeakOpenStatsPlugin(AbortOnCancelPlugin):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("declared", [True, False], ids=["declared", "not_declared"])
 async def test_session_stats_open_a_turn_at_its_first_forwarded_stage0_output(declared) -> None:
-    """Chunk 1 listens; chunk 2's speech yields too few codec frames for audio, so chunk 3's step emits it.
+    """Chunk 2's speech yields too few codec frames for audio, so chunk 3's step emits the first piece.
 
     Only a plugin that declares ``supports_speak_open_stats`` gets a speak-open time.
     """
@@ -458,7 +459,6 @@ async def test_session_stats_open_a_turn_at_its_first_forwarded_stage0_output(de
         for _ in range(3):
             await h.run(append_audio())
         request_id = h.stage0_request_id()
-        assert h.deliver(listen_output(request_id), stage_id=0, model_turn_id=0, output_chunk=(0, 1))
         for seq in (2, 3):
             forwarded = not h.deliver(stage0_speech(request_id), stage_id=0, model_turn_id=0, output_chunk=(0, seq))
             assert forwarded

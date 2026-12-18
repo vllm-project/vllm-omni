@@ -801,37 +801,44 @@ def test_silence_lead_config_accepts_false_and_rejects_true_and_negative_limits(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("h", [{"stages": 3, "collect_stats": True}], indirect=True)
 async def test_session_stats_time_the_followup_from_the_first_append_of_its_model_turn(h):
-    """Chunk 2 was queued for the cancelled turn 0 ahead of the control (3); the follow-up's turn 1 opens on chunk 4."""
+    """Chunk 1 listens and chunk 2 speaks in turn 0. Chunk 3 was queued for turn 0 ahead of the control (4), so its
+    output still carries turn 0; the follow-up's turn 1 opens on chunk 5."""
     ledger = h.session.perf
     await h.run(append_audio())
     request_id = h.stage0_request_id()
-    assert not h.deliver(
-        _stage0(request_id, [SPEAK, A], "嗯，", stop=False), stage_id=0, model_turn_id=0, output_chunk=(0, 1)
+    listened = h.deliver(
+        _stage0(request_id, [LISTEN], "", stop=True),
+        stage_id=0,
+        segment_finished=True,
+        model_turn_id=0,
+        output_chunk=(0, 1),
     )
-    await h.deliver_and_settle(tts_output(request_id), stage_id=2, output_chunk=(0, 1))
+    assert listened
+    await h.settle()
+    await h.run(append_audio())
+    speech = _stage0(request_id, [LISTEN, SPEAK, A], "嗯，", stop=False)
+    assert not h.deliver(speech, stage_id=0, model_turn_id=0, output_chunk=(0, 2))
+    await h.deliver_and_settle(tts_output(request_id), stage_id=2, output_chunk=(0, 2))
     await h.run(append_audio())
     await h.run(commands.CancelResponse())
-    h.deliver(
-        _stage0(request_id, [SPEAK, A, B], "嗯，好", stop=False), stage_id=0, model_turn_id=0, output_chunk=(0, 2)
-    )
+    queued = _stage0(request_id, [LISTEN, SPEAK, A, B], "嗯，好", stop=False)
+    h.deliver(queued, stage_id=0, model_turn_id=0, output_chunk=(0, 3))
     await h.deliver_and_settle(
-        _control(request_id), stage_id=0, segment_finished=True, model_turn_id=0, output_chunk=(0, 3)
+        _control(request_id), stage_id=0, segment_finished=True, model_turn_id=0, output_chunk=(0, 4)
     )
     await h.run(append_audio())
-    assert not h.deliver(
-        _stage0(request_id, [SPEAK, B], "好", stop=False), stage_id=0, model_turn_id=1, output_chunk=(0, 4)
-    )
+    followup = _stage0(request_id, [SPEAK, B], "好", stop=False)
+    assert not h.deliver(followup, stage_id=0, model_turn_id=1, output_chunk=(0, 5))
     events = await h.deliver_and_settle(
-        tts_output(request_id, samples=48000, text="new", turn_id=1), stage_id=2, output_chunk=(0, 4)
+        tts_output(request_id, samples=48000, text="new", turn_id=1), stage_id=2, output_chunk=(0, 5)
     )
     response_id = find(events, "response.created").response_id
     turns = {turn["turn_id"]: turn for turn in ledger.snapshot()["turns"]}
     submitted = {chunk["seq"]: chunk["submitted_ns"] for turn in turns.values() for chunk in turn["chunks"]}
-    assert (turns[0]["speak_open_ns"], turns[1]["speak_open_ns"]) == (submitted[1], submitted[4])
+    assert (turns[0]["speak_open_ns"], turns[1]["speak_open_ns"]) == (submitted[2], submitted[5])
     (piece,) = [piece for piece in turns[1]["audio"] if piece["response_id"] == response_id]
-    assert session_stats_speak_open_ttfp_ms(turns[1], response_id) == round(
-        (piece["emitted_ns"] - submitted[4]) / 1e6, 3
-    )
+    expected_ms = round((piece["emitted_ns"] - submitted[5]) / 1e6, 3)
+    assert session_stats_speak_open_ttfp_ms(turns[1], response_id) == expected_ms
 
 
 @pytest.mark.asyncio
