@@ -28,9 +28,11 @@ from __future__ import annotations
 
 import json
 import os
+import weakref
 from collections.abc import Iterable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
+from functools import cached_property
 from itertools import groupby
 from math import sqrt
 from pathlib import Path
@@ -107,6 +109,11 @@ _TEXT_TAG = 1
 _VISUAL_TAG = 0
 _LATENT_CHANNELS = 24
 _PATCH = (1, 2, 2)
+
+
+def _report_text_failure(future: Future[Any]) -> None:
+    if not future.cancelled() and (error := future.exception()) is not None:
+        logger.error("Text preparation also failed during reference encoding", exc_info=error)
 
 
 # ---------------------------------------------------------------------------
@@ -413,7 +420,8 @@ class MiniMaxH3ImagePipeline(
         # pipeline does; the fused PDD heads stay FP32.
         from vllm_omni.quantization import resolve_component_quant_config
 
-        transformer_quant_config = resolve_component_quant_config(od_config.quantization_config, "transformer")
+        transformer_quant_config = resolve_component_quant_config(od_config.quantization_config or None, "transformer")
+        self._transformer_quantized = transformer_quant_config is not None
         if self.device.type == "npu":
             from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import MiniMaxH3ImageNPUAttention
 
@@ -424,35 +432,41 @@ class MiniMaxH3ImagePipeline(
             self.transformer = MiniMaxH3DiTModel(od_config, quant_config=transformer_quant_config)
         if self.transformer.arch.audio_enabled:
             raise ValueError("MiniMax-H3-Image requires an audio-free DiT (audio_enabled: false)")
-        npu_text_reuse = (
-            self.device.type == "npu" and transformer_quant_config is None and od_config.dtype == torch.bfloat16
+        npu = self.device.type == "npu"
+        can_reuse_text = (
+            not self._transformer_quantized
+            and not self.transformer._diffusers_weights
+            and od_config.diffusion_kv_cache_dtype in (None, "auto", "float")
+            and parallel.data_parallel_size == 1
         )
-        self._reuse_refined_text = additional.get("minimax_h3_reuse_refined_text", npu_text_reuse)
+        self._reuse_refined_text = additional.get(
+            "minimax_h3_reuse_refined_text", npu and can_reuse_text and od_config.dtype == torch.bfloat16
+        )
         if type(self._reuse_refined_text) is not bool:
             raise ValueError("minimax_h3_reuse_refined_text must be a bool")
-        if self._reuse_refined_text and not npu_text_reuse:
+        if self._reuse_refined_text and not can_reuse_text:
+            raise ValueError("Text reuse requires native unquantized DiT weights, auto or float KV cache and DP1")
+        if self._reuse_refined_text and npu:
+            if od_config.dtype != torch.bfloat16:
+                raise ValueError("Text reuse requires BF16 on NPU")
+            # Skipped KV steps can change the refiner's attention between denoise steps.
+            if od_config.diffusion_kv_cache_skip_step_indices:
+                self._reuse_refined_text = False
+        elif self._reuse_refined_text:
             from vllm_omni.diffusion.attention.backends.flash_attn import (
                 FlashAttentionBackend,
             )
 
-            parallel = od_config.parallel_config
             if (
                 not current_omni_platform.is_cuda()
-                or transformer_quant_config is not None
-                or self.transformer._diffusers_weights
-                or od_config.diffusion_kv_cache_dtype not in (None, "auto", "float")
                 or get_tensor_model_parallel_world_size() not in (1, 2, 4)
                 or parallel.sequence_parallel_size != 1
-                or parallel.data_parallel_size != 1
                 or any(
                     block.attn.attention.attn_backend is not FlashAttentionBackend
                     for block in self.transformer.token_refiner.blocks
                 )
             ):
-                raise ValueError(
-                    "Text reuse requires unquantized BF16 on NPU or native unquantized CUDA Flash "
-                    "TP1, TP2, or TP4 with USP1/DP1",
-                )
+                raise ValueError("Text reuse requires CUDA Flash TP1, TP2, or TP4 with USP1")
         self._online_adaln = self.transformer.adaln_cache.online_checkpoint
         independent = self.transformer.independently_managed_offload_paths()
         self._prefill_adaln = bool(independent) and get_tensor_model_parallel_world_size() == 1
@@ -631,7 +645,9 @@ class MiniMaxH3ImagePipeline(
         if (
             self.device.type == "npu"
             and self.od_config.dtype == torch.bfloat16
-            and self.od_config.quantization_config is None
+            and not self._transformer_quantized
+            and not self.od_config.lora_path
+            and self.od_config.lora_application == "runtime"
             and not self.od_config.enable_sleep_mode
             and not offload_enabled(self.od_config)
             and not (self.od_config.additional_config or {}).get("npu_disable_internal_format", False)
@@ -767,6 +783,12 @@ class MiniMaxH3ImagePipeline(
         )
         return minimax_h3_patchify_video_latent(noise.cpu(), patch_size=list(_PATCH))
 
+    @cached_property
+    def _text_executor(self) -> ThreadPoolExecutor:
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3-image-text")
+        weakref.finalize(self, executor.shutdown, wait=False, cancel_futures=True)
+        return executor
+
     def _prepare_text_inputs(
         self, prompt: str, references: list[Image.Image]
     ) -> tuple[torch.Tensor, torch.Tensor, int, dict[str, torch.Tensor]]:
@@ -864,9 +886,7 @@ class MiniMaxH3ImagePipeline(
                 for sigma in sigmas[:num_steps]
             )
         refined_text = None
-        if self._reuse_refined_text and not (
-            current_omni_platform.is_npu() and self.od_config.diffusion_kv_cache_skip_step_indices
-        ):
+        if self._reuse_refined_text:
             if self.training or torch.is_grad_enabled():
                 raise ValueError("Refined text reuse requires eval and no_grad")
             context = get_forward_context() if is_forward_context_available() else None
@@ -920,11 +940,15 @@ class MiniMaxH3ImagePipeline(
         grids = [minimax_h3_image_reference_grid(*image.size) for image in vae_refs]
         anchor_noise = [self._noise_rows(generator, h, w) for h, w in grids]
         prepared_text = None
-        if references and current_omni_platform.is_npu():
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                pending_text = executor.submit(self._prepare_text_inputs, parsed["prompt"], references)
+        if references and self.device.type == "npu":
+            pending_text = self._text_executor.submit(self._prepare_text_inputs, parsed["prompt"], references)
+            try:
                 clean_rows = self._encode_references(vae_refs, grids, generator)
-                prepared_text = pending_text.result()
+            except BaseException:
+                if not pending_text.cancel():
+                    pending_text.add_done_callback(_report_text_failure)
+                raise
+            prepared_text = pending_text.result()
         else:
             clean_rows = self._encode_references(vae_refs, grids, generator)
         cond_t = torch.tensor(MINIMAX_H3_IMGVID_COND_TIMESTEP, dtype=torch.float32)

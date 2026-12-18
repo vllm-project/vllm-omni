@@ -4,11 +4,13 @@
 
 import torch
 from torch import nn
+from vllm.logger import init_logger
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3Attention
 
+logger = init_logger(__name__)
 _FRACTAL_NZ = 29
 
 
@@ -25,8 +27,16 @@ class _MiniMaxH3ImageNPUSDPA(SDPAImpl):
             or (padding := attn_metadata.packed_padding) is None
             or self.causal
             or attn_metadata.attn_mask is not None
-            or query.dtype != torch.bfloat16
+            or query.ndim != 4
+            or key.ndim != 4
+            or value.ndim != 4
+            or query.device.type != "npu"
+            or key.device != query.device
+            or value.device != query.device
+            or not (query.dtype == key.dtype == value.dtype == torch.bfloat16)
             or query.shape[0] != 1
+            or key.shape[0] != 1
+            or not 0 < padding.kv_length <= key.shape[1]
             or query.shape[2:] != key.shape[2:]
             or key.shape != value.shape
             or not 4096 <= query.shape[1] <= 8192
@@ -51,19 +61,49 @@ class MiniMaxH3ImageNPUAttention(MiniMaxH3Attention):
     attention_impl_overrides = {"SDPA": _MiniMaxH3ImageNPUSDPA}
 
 
-@torch.no_grad()
-def prepare_image_dit_weights(blocks: nn.ModuleList) -> None:
+def _internal_format_enabled() -> bool | None:
+    """Read the effective setting without changing it. Some TorchNPU versions only expose a setter."""
     import torch_npu
 
-    previous = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") != b"disable"
+    try:
+        enabled = getattr(torch.npu.config, "allow_internal_format", None)
+        if isinstance(enabled, bool):
+            return enabled
+        getter = getattr(getattr(torch_npu, "_C", None), "_npu_getOption", None)
+        if getter is not None:
+            option = getter("ALLOW_INTERNAL_FORMAT")
+            if option in (b"enable", b""):
+                return True
+            if option == b"disable":
+                return False
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        logger.debug("Cannot read TorchNPU internal format setting", exc_info=True)
+    return None
+
+
+@torch.no_grad()
+def prepare_image_dit_weights(blocks: nn.ModuleList) -> None:
+    """Convert only resident, unwrapped BF16 projection weights to FRACTAL_NZ."""
+    import torch_npu
+
+    previous = _internal_format_enabled()
+    if previous is None:
+        logger.warning_once("Skipping MiniMax-H3-Image NZ conversion: unknown TorchNPU internal format setting")
+        return
     if not previous:
         torch.npu.config.allow_internal_format = True
     try:
         for block in blocks:
             for projection in (block.attn.qkv_proj, block.mlp.fc1, block.mlp.fc2):
-                weight = projection.weight
-                if weight.dtype != torch.bfloat16 or weight.device.type != "npu":
-                    raise ValueError("Ascend NZ layout requires resident BF16 DiT projection weights")
+                if hasattr(projection, "base_layer"):
+                    continue
+                weight = getattr(projection, "weight", None)
+                if (
+                    not isinstance(weight, nn.Parameter)
+                    or weight.dtype != torch.bfloat16
+                    or weight.device.type != "npu"
+                ):
+                    continue
                 if torch_npu.get_npu_format(weight) == _FRACTAL_NZ:
                     continue
                 weight.data = torch_npu.npu_format_cast(weight.detach(), _FRACTAL_NZ)

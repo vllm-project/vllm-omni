@@ -592,6 +592,9 @@ def test_retained_cores_reject_sleep_before_loading_weights(tmp_path, monkeypatc
     "device,ulysses,triton,settings,reuse,nz",
     [
         ("npu", 1, False, {}, True, True),
+        ("npu", 1, True, {"diffusion_kv_cache_dtype": "fp8"}, False, True),
+        ("npu", 1, True, {"diffusion_kv_cache_skip_steps": "0"}, False, True),
+        ("npu", 1, True, {"lora_path": "adapter"}, True, False),
         ("npu", 2, True, {"additional_config": {"npu_disable_internal_format": True}}, True, False),
         ("npu", 4, True, {}, True, True),
         ("npu", 8, True, {}, True, True),
@@ -627,6 +630,7 @@ def test_image_dispatch_is_independent_per_operation(
         mocker.patch.object(h3i, name)
     dit = mocker.patch.object(h3i, "MiniMaxH3DiTModel")
     dit.return_value.arch.audio_enabled = False
+    dit.return_value._diffusers_weights = False
     dit.return_value.independently_managed_offload_paths.return_value = ()
     dit.return_value.adaln_cache.online_checkpoint = False
     vae = h3i.MiniMaxH3ImageVAE.from_pretrained.return_value.to.return_value
@@ -640,6 +644,13 @@ def test_image_dispatch_is_independent_per_operation(
     assert (dit.call_args.kwargs.get("attention_cls") is kernels.MiniMaxH3ImageNPUAttention) is npu
     assert (pipe.vae.assemble_tiles is not image_vae._assemble_tiles) is (npu and triton)
     assert prepare.called is nz
+
+    if npu and not settings and ulysses == 1:
+        dit.return_value._diffusers_weights = True
+        assert not h3i.MiniMaxH3ImagePipeline(od_config=config)._reuse_refined_text
+        config.additional_config = {"minimax_h3_reuse_refined_text": True}
+        with pytest.raises(ValueError, match="native unquantized"):
+            h3i.MiniMaxH3ImagePipeline(od_config=config)
 
 
 def test_offload_plan_streams_encoder_and_keeps_graph_replayed_vae_resident():
@@ -869,7 +880,18 @@ def test_editing_refined_text_reuse_at_request_boundary(monkeypatch, ascend):
         torch.full((h * w // 4, h3i._LATENT_CHANNELS * 4), 0.25, dtype=torch.float32) for h, w in grids
     ]
 
-    monkeypatch.setattr(h3i.current_omni_platform, "is_npu", lambda: ascend)
+    if ascend:
+        # Exercise NPU edit dispatch but keep the tiny denoiser on CPU.
+        pipe.device = SimpleNamespace(type="npu")
+
+        @contextlib.contextmanager
+        def _cpu_denoise():
+            with monkeypatch.context() as patch:
+                patch.setattr(pipe, "device", torch.device("cpu"))
+                yield
+
+        pipe._resident_dit_layers_on_device = _cpu_denoise
+
     prepared_inputs = (torch.zeros(4), torch.ones(4), 4, dict[str, torch.Tensor]())
     pipe._prepare_text_inputs = lambda prompt, references: prepared_inputs
 
@@ -912,6 +934,8 @@ def test_editing_refined_text_reuse_at_request_boundary(monkeypatch, ascend):
     monkeypatch.setattr(h3i, "is_forward_context_available", lambda: False)
     req1 = _make_edit_req("turn the bike red", "edit-1")
     out_off, calls_off, slots_off = _run(req1, reuse=False)
+    executor = vars(pipe).get("_text_executor")
+    assert (executor is not None) is ascend
     out_on, calls_on, slots_on = _run(req1, reuse=True)
     assert calls_off == 3 and all(slot is None for slot in slots_off)
     assert calls_on == 1 and slots_on[0] is not None and all(slot is slots_on[0] for slot in slots_on)
@@ -938,11 +962,7 @@ def test_editing_refined_text_reuse_at_request_boundary(monkeypatch, ascend):
     assert torch.equal(out2_on, out2_off)
     assert not torch.equal(out2_on, out_on)
 
-    if ascend:
-        pipe.od_config = OmniDiffusionConfig(diffusion_kv_cache_skip_steps="0")
-        out_skip, calls_skip, slots_skip = _run(req1, reuse=True)
-        assert calls_skip == 3 and all(slot is None for slot in slots_skip)
-        assert torch.equal(out_skip, out_off)
+    assert vars(pipe).get("_text_executor") is executor
 
 
 def _make_stub_denoise_pipeline(transformer: Any) -> h3i.MiniMaxH3ImagePipeline:

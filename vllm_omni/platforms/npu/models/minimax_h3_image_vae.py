@@ -8,6 +8,8 @@ from collections.abc import Sequence
 import torch
 from vllm.triton_utils import tl, triton
 
+_MAX_TILE_WIDTH = 256  # One program handles at most 16 rows across the entire padded width.
+
 
 @triton.jit
 def _assemble(
@@ -51,8 +53,10 @@ def _assemble(
         item_stride: tl.constexpr = d * th * tw
         center = (tile * d + channel) * th * tw + y * tw + x
         raw = tl.load(tiles + center, mask=valid, other=0).to(tl.float32)
-        above = tl.load(tiles + center - nx * item_stride + (th - oy) * tw, mask=from_y, other=0).to(tl.float32)
-        left = tl.load(tiles + center - item_stride + tw - ox, mask=from_x, other=0).to(tl.float32)
+        above_offset = tl.where(from_y, center - nx * item_stride + (th - oy) * tw, 0)
+        left_offset = tl.where(from_x, center - item_stride + tw - ox, 0)
+        above = tl.load(tiles + above_offset, mask=from_y, other=0).to(tl.float32)
+        left = tl.load(tiles + left_offset, mask=from_x, other=0).to(tl.float32)
         awy = tl.load(weights_ay + yi * th + row, mask=row < th, other=0).to(tl.float32)[:, None]
         bwy = tl.load(weights_by + yi * th + row, mask=row < th, other=0).to(tl.float32)[:, None]
         awx = tl.load(weights_ax + xi * tw + col, mask=col < tw, other=0).to(tl.float32)[None, :]
@@ -97,6 +101,7 @@ def _axis_geometry(tile_size: int, overlaps: Sequence[int]) -> tuple[list[int], 
 def assemble_image_vae_tiles(
     rows: list[list[torch.Tensor]], y_overlap: Sequence[int], x_overlap: Sequence[int]
 ) -> torch.Tensor:
+    """Blend uniform tiles vertically then horizontally, preserving the reference dtype at each rounding step."""
     first = rows[0][0]
     th, tw = first.shape[-2:]
     dtype, device = first.dtype, first.device
@@ -105,7 +110,16 @@ def assemble_image_vae_tiles(
     if (
         device.type != "npu"
         or dtype not in (torch.bfloat16, torch.float32)
-        or any(tile.shape != first.shape for row in rows for tile in row)
+        or th <= 0
+        or not 0 < tw <= _MAX_TILE_WIDTH
+        or len(y_overlap) != len(rows) - 1
+        or len(x_overlap) != len(rows[0]) - 1
+        or any(not 0 <= overlap < th for overlap in y_overlap)
+        or any(not 0 <= overlap < tw for overlap in x_overlap)
+        or any(len(row) != len(rows[0]) for row in rows)
+        or any(
+            tile.shape != first.shape or tile.dtype != dtype or tile.device != device for row in rows for tile in row
+        )
     ):
         from vllm_omni.diffusion.models.minimax_h3.image_vae import _assemble_tiles
 

@@ -27,6 +27,44 @@ def test_vae_assembly_matches_unblended_neighbors(dtype, shape):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("width,oy,ox", [(384, 8, 8), (64, -1, 8), (64, 64, 8), (64, 8, -1), (64, 8, 65)])
+def test_vae_assembly_falls_back_for_unsupported_geometry(mocker, width, oy, ox):
+    from vllm_omni.diffusion.models.minimax_h3 import image_vae
+    from vllm_omni.platforms.npu.models.minimax_h3_image_vae import assemble_image_vae_tiles
+
+    tile = torch.empty(1, 3, 64, width, device="npu", dtype=torch.bfloat16)
+    rows = [[tile, tile], [tile, tile]]
+    fallback = mocker.patch.object(image_vae, "_assemble_tiles")
+    assert assemble_image_vae_tiles(rows, [oy], [ox]) is fallback.return_value
+    fallback.assert_called_once_with(rows, [oy], [ox])
+
+
+@pytest.mark.parametrize("case", ["cpu", "rank", "kv_batch", "key_dtype", "value_dtype", "empty", "too_long"])
+def test_packed_sdpa_rejects_unsupported_inputs(mocker, case):
+    from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, PackedPaddingMetadata
+    from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
+    from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import _MiniMaxH3ImageNPUSDPA
+
+    device = "cpu" if case == "cpu" else "npu"
+    q = torch.empty(1, 4096, 2, 128, device=device, dtype=torch.bfloat16)
+    k = v = q
+    if case == "rank":
+        q = k = v = q.flatten(2)
+    elif case == "kv_batch":
+        k = v = q.expand(2, -1, -1, -1)
+    elif case == "key_dtype":
+        k = k.float()
+    elif case == "value_dtype":
+        v = v.float()
+    length = {"empty": 0, "too_long": 4097}.get(case, 4096)
+    cu = torch.tensor([0, 4096], device=device, dtype=torch.int32)
+    metadata = AttentionMetadata(packed_padding=PackedPaddingMetadata(4096, length, cu, cu))
+    fallback = mocker.patch.object(SDPAImpl, "forward_npu")
+    impl = _MiniMaxH3ImageNPUSDPA(2, 128, 128**-0.5)
+    assert impl.forward_npu(q, k, v, metadata) is fallback.return_value
+    fallback.assert_called_once_with(q, k, v, metadata)
+
+
 def test_packed_sdpa_keeps_padded_queries_and_excludes_padded_keys(mocker):
     import torch_npu
 
