@@ -75,6 +75,24 @@ def test_a_failing_side_releases_the_other(failing):
             lane.take(window)
 
 
+def test_chunk_barrier_waits_for_backbone_launch_before_device_sync(monkeypatch):
+    calls: list[str] = []
+    window = Mock()
+    window.result.side_effect = lambda: calls.append("launch")
+    pipe = SimpleNamespace(device=torch.device("cuda"), _next_window=window)
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+
+    def fail_sync():
+        calls.append("sync")
+        raise RuntimeError("asynchronous device error")
+
+    monkeypatch.setattr(vidu.current_omni_platform, "synchronize", fail_sync)
+    with pytest.raises(RuntimeError, match="asynchronous device error"):
+        vidu.ViduS3Pipeline.synchronize_ar_diffusion_chunk(pipe)
+    assert calls == ["launch", "sync"]
+    assert pipe._next_window is window
+
+
 def test_lane_records_only_cuda_inputs_for_live_prompt(monkeypatch):
     lane = BackboneLane(torch.device("cpu"))
     lane.stream = Mock()

@@ -61,7 +61,7 @@ class _Codec:
         for overlap in (False, True)
         for task, abort in (("avatar", False), ("avatar", True), ("editing", False))
     ]
-    + [("avatar", False, True, index) for index in (0, 1)],
+    + [("avatar", False, True, failure) for failure in (0, 1, "device")],
 )
 def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch, task, abort, overlap, fail_window):
     monkeypatch.setattr(vidu, "get_local_device", lambda: torch.device("cpu"))
@@ -174,10 +174,21 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
             pages_at_drain.append(runner.kv_cache.manager.block_pool.get_num_free_blocks())
 
         monkeypatch.setattr(lane, "drain", observe_drain)
-        if fail_window == 1:
+        error = "backbone failed after KV append"
+        if fail_window == "device":
+            error = "asynchronous backbone kernel failed"
+
+            def fail_device_sync():
+                assert pipe._next_window.done()
+                raise RuntimeError(error)
+
+            monkeypatch.setattr(vidu.current_omni_platform, "synchronize", fail_device_sync)
+        with pytest.raises(RuntimeError, match=error):
             runner.execute_stepwise(scheduler_output())
-        with pytest.raises(RuntimeError, match="backbone failed after KV append"):
-            runner.execute_stepwise(scheduler_output())
+        assert state.request_id not in runner.state_cache
+        assert state.request_id not in runner._sessions
+        assert state.request_id not in runner._stepwise_chunk_started
+        assert not runner._perf_e2e_times
         assert len(pages_at_drain) == 1 and pages_at_drain[0] < free_pages
         assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free_pages
         assert pipe._next_window is None
