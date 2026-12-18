@@ -97,6 +97,7 @@ from vllm_omni.diffusion.weight_management.startup import (
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner, WorkerMemoryPools
 from vllm_omni.diffusion.worker.utils import BaseRunnerOutput, BatchRunnerOutput
 from vllm_omni.engine.stage_init_utils import set_death_signal
+from vllm_omni.errors import WeightUpdateConflictError
 from vllm_omni.inputs.data import OmniInteractionPrompt
 from vllm_omni.lora.request import LoRARequest
 from vllm_omni.platforms import current_omni_platform
@@ -123,6 +124,17 @@ _ASYNC_OUTPUT_DRAIN_TIMEOUT_S = 10.0
 
 # Worker entry points that release device memory. Background D2H/SHM packing
 # still reads model output tensors, so it must finish before these run.
+_WEIGHT_TRANSFER_METHODS = frozenset(
+    {
+        "init_weight_transfer_engine",
+        "start_weight_update",
+        "start_weight_update_with_id",
+        "update_weights",
+        "finish_weight_update",
+        "finish_weight_update_with_id",
+        "abort_weight_update",
+    }
+)
 _MEMORY_RELEASING_METHODS = frozenset({"sleep", "handle_sleep_task"})
 _REQUEST_CHUNK_EXECUTE_METHODS = frozenset({"execute_model", "execute_model_batch"})
 
@@ -1193,8 +1205,19 @@ class DiffusionWorker:
             init_info: Dictionary containing backend-specific initialization info
         """
         engine = self._get_weight_transfer_engine()
+        if hasattr(init_info, "init_info"):
+            init_info = init_info.init_info
         typed_init_info = engine.parse_init_info(init_info)
         engine.init_transfer_engine(typed_init_info)
+
+    def _supports_inplace_weight_reload(self, engine: WeightTransferEngine) -> bool:
+        """Packed transfers and merged adapters need their engine's full lifecycle."""
+        from vllm_omni.lora.weight_transfer import MergedLoRAIPCWeightTransferEngine
+
+        if isinstance(engine, MergedLoRAIPCWeightTransferEngine) or getattr(engine, "packed", False) is True:
+            return False
+        pipeline = getattr(getattr(self, "model_runner", None), "pipeline", None)
+        return getattr(pipeline, "supports_inplace_weight_reload", False) is True
 
     def start_weight_update(self, update_id: str | None = None) -> None:
         """Start a new weight update session for diffusion model."""
@@ -1205,16 +1228,18 @@ class DiffusionWorker:
             )
         if update_id is not None and (not isinstance(update_id, str) or not update_id.strip()):
             raise ValueError("update_id must be a non-empty string")
+        inplace = self._supports_inplace_weight_reload(engine)
         try:
-            if update_id is not None:
-                from vllm_omni.lora.weight_transfer import _accepts_update_id
+            if not inplace:
+                if update_id is not None:
+                    from vllm_omni.lora.weight_transfer import _accepts_update_id
 
-                if _accepts_update_id(engine.start_weight_update):
-                    engine.start_weight_update(update_id=update_id)
+                    if _accepts_update_id(engine.start_weight_update):
+                        engine.start_weight_update(update_id=update_id)
+                    else:
+                        engine.start_weight_update()
                 else:
                     engine.start_weight_update()
-            else:
-                engine.start_weight_update()
         except BaseException:
             try:
                 engine.reset_weight_update_target()
@@ -1267,8 +1292,10 @@ class DiffusionWorker:
         engine = self._get_weight_transfer_engine()
         if not self._weight_update_active:
             raise RuntimeError("finish_weight_update called without a matching start_weight_update.")
+        inplace = self._supports_inplace_weight_reload(engine)
         try:
-            engine.finish_weight_update()
+            if not inplace:
+                engine.finish_weight_update()
         finally:
             self._weight_update_active = False
             self._weight_update_id = None
@@ -1282,29 +1309,31 @@ class DiffusionWorker:
                     exc_info=True,
                 )
 
-    def abort_weight_update(self, update_id: str | None = None) -> bool:
-        """Abort an active weight update session without committing staged tensors."""
+    def finish_weight_update_with_id(self, update_id: str) -> None:
+        """Validate ownership before touching the worker's active session."""
+        if not isinstance(update_id, str) or not update_id.strip():
+            raise ValueError("update_id must be a non-empty string")
+        active = getattr(self, "_weight_update_id", None)
+        if not self._weight_update_active or active != update_id:
+            raise WeightUpdateConflictError("Weight update_id does not match the active session on this worker")
+        self.finish_weight_update()
+
+    def abort_weight_update(self, update_id: str | None = None) -> bool | None:
+        """Return False on ID conflict, True for untouched weights, None if uncertain."""
         engine = self._get_weight_transfer_engine()
         if update_id is not None and (not isinstance(update_id, str) or not update_id.strip()):
             raise ValueError("update_id must be a non-empty string")
         if not self._weight_update_active:
-            return False
-        if update_id is not None and getattr(self, "_weight_update_id", None) != update_id:
+            return None
+        if getattr(self, "_weight_update_id", None) != update_id:
             return False
         self._weight_update_active = False
         self._weight_update_id = None
         abort_fn = getattr(engine, "abort_weight_update", None)
-        try:
-            if callable(abort_fn):
-                abort_fn()
-            else:
-                engine.reset_weight_update_target()
-        except Exception:
-            logger.warning(
-                "Failed to clean up diffusion weight transfer engine during abort_weight_update.",
-                exc_info=True,
-            )
-        return True
+        if callable(abort_fn):
+            return True if abort_fn() is True else None
+        engine.reset_weight_update_target()
+        return None
 
     def _attention_strategy_runners(self):
         from vllm_omni.diffusion.attention.strategy import iter_attention_strategy_runners
@@ -2387,7 +2416,10 @@ class WorkerProc:
                 status[RANK_RESULTS_KEY] = result
             rank_statuses = self._gather_rpc_rank_statuses(status)
             if should_reply:
-                if method == CONTROL_METHOD:
+                if method in _WEIGHT_TRANSFER_METHODS:
+                    world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
+                    result = [item["bool_result"] for item in rank_statuses] if len(rank_statuses) == world_size else []
+                elif method == CONTROL_METHOD:
                     result = {RANK_RESULTS_KEY: [item[RANK_RESULTS_KEY] for item in rank_statuses]}
                 return (
                     {
@@ -2552,9 +2584,10 @@ class WorkerProc:
             return  # Parent sealed the sharing group before this worker started.
 
         # Register first, then catch a parent that exited before registration.
-        set_death_signal(signal.SIGKILL)
-        if sys.platform == "linux" and parent_pid is not None and os.getppid() != parent_pid:
-            os.kill(os.getpid(), signal.SIGKILL)
+        if sys.platform == "linux":
+            set_death_signal(signal.SIGKILL)
+            if parent_pid is not None and os.getppid() != parent_pid:
+                os.kill(os.getpid(), signal.SIGKILL)
 
         from vllm_omni.plugins import load_omni_general_plugins
 

@@ -147,7 +147,9 @@ def _spawn_ipc_exporter(source_tensors: list[tuple[str, torch.Tensor]]):
     return payload, proc
 
 
-async def _transfer_weights(engine: AsyncOmni, source_tensors: list[tuple[str, torch.Tensor]]) -> None:
+async def _transfer_weights(
+    engine: AsyncOmni, source_tensors: list[tuple[str, torch.Tensor]], *, update_id: str | None = None
+) -> None:
     """Run one full four-phase round with the given source tensors.
 
     The payload is built by a helper process that mirrors
@@ -157,9 +159,13 @@ async def _transfer_weights(engine: AsyncOmni, source_tensors: list[tuple[str, t
     """
     payload, exporter = _spawn_ipc_exporter(source_tensors)
     try:
-        await engine.start_weight_update()
+        await engine.start_weight_update(update_id=update_id)
+        if update_id is not None:
+            payload["update_id"] = update_id
         await engine.update_weights(payload)
-        await engine.finish_weight_update()
+        assert not engine.weight_transfer_status()["inference_ready"]
+        await engine.finish_weight_update(update_id=update_id)
+        assert engine.weight_transfer_status()["inference_ready"]
     finally:
         del payload
         exporter.terminate()
@@ -237,7 +243,8 @@ async def test_weight_transfer_changes_generation():
         await engine.init_weight_transfer_engine(dict(IPC_INIT_INFO))
 
         # Step 3: Ship perturbed weights -> image2 must differ
-        await _transfer_weights(engine, perturbed_tensors)
+        await _transfer_weights(engine, perturbed_tensors, update_id="perturb")
+        assert engine.get_weight_version() == "1"
 
         # Direct check that the shipped tensors actually landed in the live
         # parameters (separates "transfer delivered" from "output changed").
@@ -263,6 +270,7 @@ async def test_weight_transfer_changes_generation():
         # (near) image1.
         restored_tensors = [(name, tensor.clone()) for name, tensor in pristine_tensors]
         await _transfer_weights(engine, restored_tensors)
+        assert engine.get_weight_version() == "2"
 
         output3 = await _generate_once(
             engine, prompt, request_id=f"restored_{uuid.uuid4().hex[:8]}", sampling_params=sampling_params

@@ -249,24 +249,23 @@ same critical section as its gate check. An append that passed the gate before
 the fence armed is therefore counted when the arming call reads the fence, and
 one that arrives after is refused.
 
-A fenced call holds the per-call arm from entry to exit, whether it raised or
-not; overlapping calls hold it until the last one exits. A successful
-`start_weight_update` opens an update session that keeps input refused until a
-successful `finish_weight_update` closes it, including between chunks. When
-`update_weights` or `finish_weight_update` raises, the update session stays
-open and `dirty` is set because weights may be mixed; `start_weight_update` (a
-retry), `update_weights` and `finish_weight_update` proceed so recovery can
-complete (the base validates call order), and only a successful
-`finish_weight_update` closes the session and clears `dirty`. `add_lora` and
-`remove_lora` wait for `finish_weight_update`: they are refused while an update
-session is open or `dirty`. A failed `start_weight_update`, `add_lora` or
-`remove_lora` disarms and leaves the update session and `dirty` as they were.
+A fenced call holds the per-call arm from entry to exit. Overlapping calls
+hold it until the last one exits. A successful `start_weight_update` keeps
+input blocked between chunks. A successful finish or a confirmed clean abort
+reopens input. A rejected chunk ID or version conflict leaves the active
+session intact. LoRA changes wait until the session closes and the weights
+are safe to serve.
+
+After a failure, check `weight_transfer_status()`. If `requires_recovery`
+is true, the fence stays dirty. Recreate the rollout engine from a known
+checkpoint before retrying. The current engine refuses new updates and
+cannot recover through a retried finish.
 
 | Code | Class | Raised when |
 | --- | --- | --- |
 | `weight_sync_sessions_open` | `invalid_request_error` | A fenced entry point runs while a session is appending. `DuplexSessionError`, `retryable=True`, naming the sorted session ids. |
-| `weight_sync_dirty` | `invalid_request_error` | `add_lora` or `remove_lora` runs after an update failed and before `finish_weight_update` succeeds. `DuplexSessionError`, `retryable=True`, naming the remedy. |
-| `weight_sync_in_progress` | `rate_limit_error` | An audio or text append, a commit or `response.create` arrives while an update session is open, a fenced call is in flight, or an update failed (an `error` with `retryable=True`; the session stays open and the client sends the input again after `finish_weight_update`); or `add_lora` / `remove_lora` runs while an update session is open (`DuplexSessionError`, `retryable=True`). |
+| `weight_sync_dirty` | `invalid_request_error` | `add_lora` or `remove_lora` runs while the weight-sync fence is dirty. `DuplexSessionError`, `retryable=True`, naming the remedy. |
+| `weight_sync_in_progress` | `rate_limit_error` | An audio or text append, a commit or `response.create` arrives while an update session is open, a fenced call is in flight, or an update failed (an `error` with `retryable=True`; check recovery status before resending input); or `add_lora` / `remove_lora` runs while an update session is open (`DuplexSessionError`, `retryable=True`). |
 
 Input is refused at admission like `input_backpressure`, with the client's
 event id; an input-clocked session acknowledges it as `rejected` with that

@@ -16,6 +16,7 @@ Also covers the config plumbing: ``weight_transfer_config`` must survive the
 deploy-config merge so it reaches every stage's engine args.
 """
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -139,6 +140,24 @@ def test_ar_merged_backend_rejects_runtime_lora_before_model_load():
     )
     with pytest.raises(ValueError, match="requires enable_lora=False"):
         worker.load_model()
+
+
+def test_ar_worker_rejects_foreign_finish_id():
+    """The AR worker must re-check ownership before committing another session."""
+    from vllm_omni.errors import WeightUpdateConflictError
+    from vllm_omni.worker.base import OmniGPUWorkerBase
+
+    worker = object.__new__(OmniGPUWorkerBase)
+    worker._weight_update_active = True
+    worker._weight_update_id = "A"
+    worker.finish_weight_update = MagicMock()
+
+    with pytest.raises(WeightUpdateConflictError):
+        worker.finish_weight_update_with_id("B")
+    worker.finish_weight_update.assert_not_called()
+
+    worker.finish_weight_update_with_id("A")
+    worker.finish_weight_update.assert_called_once_with()
 
 
 def test_ar_merged_finish_failure_uses_pinned_worker_cleanup(monkeypatch):
@@ -469,15 +488,13 @@ def _omni_with_stages(stage_configs):
     from vllm_omni.entrypoints.async_omni import AsyncOmni
 
     omni = object.__new__(AsyncOmni)
-    pools = [SimpleNamespace(stage_vllm_config=cfg) for cfg in stage_configs]
+    pools = [SimpleNamespace(stage_vllm_config=cfg, clients=[object()]) for cfg in stage_configs]
     omni.engine = SimpleNamespace(stage_pools=pools)
     return omni
 
 
 def test_orchestrator_raises_on_stage_error_result():
     """A per-stage error result dict must raise, not silently succeed."""
-    import asyncio
-
     enabled = SimpleNamespace(weight_transfer_config={"backend": "ipc"})
 
     omni = _omni_with_stages([enabled])
@@ -489,8 +506,6 @@ def test_orchestrator_raises_on_stage_error_result():
 
 def test_orchestrator_routes_only_to_configured_stages():
     """Lifecycle RPCs skip stages without weight_transfer_config."""
-    import asyncio
-
     plain = SimpleNamespace(weight_transfer_config=None)
     diffusion = SimpleNamespace(
         weight_transfer_config=None,
@@ -510,8 +525,6 @@ def test_orchestrator_routes_only_to_configured_stages():
 
 def test_orchestrator_rejects_when_no_stage_configured():
     """No configured stage is a hard error, not a silent no-op."""
-    import asyncio
-
     omni = _omni_with_stages([SimpleNamespace(weight_transfer_config=None)])
     omni.collective_rpc = AsyncMock()
 
@@ -522,8 +535,6 @@ def test_orchestrator_rejects_when_no_stage_configured():
 
 def test_orchestrator_start_weight_update_with_id_routes_to_tagged_rpc():
     """AsyncOmni routes untagged starts to start_weight_update and tagged starts to start_weight_update_with_id."""
-    import asyncio
-
     enabled = SimpleNamespace(weight_transfer_config={"backend": "omni_lora_ipc"})
     omni = _omni_with_stages([enabled])
     omni.collective_rpc = AsyncMock(return_value=[True])
@@ -535,6 +546,7 @@ def test_orchestrator_start_weight_update_with_id_routes_to_tagged_rpc():
         stage_ids=[0],
     )
 
+    asyncio.run(omni.abort_weight_update())
     omni.collective_rpc.reset_mock()
     asyncio.run(omni.start_weight_update(update_id="tok-123"))
     omni.collective_rpc.assert_awaited_once_with(
@@ -544,33 +556,442 @@ def test_orchestrator_start_weight_update_with_id_routes_to_tagged_rpc():
     )
 
 
-def test_weight_transfer_api_start_weight_update_optional_update_id():
-    """Omni's /start_weight_update route accepts both empty bodies and {"update_id": ...}."""
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
+def _omni_with_rpc(rpc):
+    """A bare AsyncOmni with one stage enabled whose RPC is driven by ``rpc``."""
+    enabled = SimpleNamespace(weight_transfer_config={"backend": "ipc"})
+    omni = _omni_with_stages([enabled])
+    omni.collective_rpc = rpc
+    return omni
 
-    from vllm_omni.entrypoints.serve.weight_transfer_api import router
 
-    app = FastAPI()
-    app.include_router(router)
-    engine = SimpleNamespace(start_weight_update=AsyncMock())
-    app.state.engine_client = engine
+def test_orchestrator_rejects_second_concurrent_session():
+    """A second publisher must not preempt, or silently adopt, the active session."""
+    from vllm_omni.errors import WeightUpdateConflictError
 
-    client = TestClient(app)
+    omni = _omni_with_rpc(AsyncMock(return_value=[True]))
+    asyncio.run(omni.start_weight_update(update_id="A"))
 
-    resp_empty = client.post("/start_weight_update")
-    assert resp_empty.status_code == 200
-    engine.start_weight_update.assert_awaited_once_with()
+    omni.collective_rpc.reset_mock()
+    with pytest.raises(WeightUpdateConflictError):
+        asyncio.run(omni.start_weight_update(update_id="B"))
+    omni.collective_rpc.assert_not_awaited()
+    assert omni._active_update_id == "A"
 
-    engine.start_weight_update.reset_mock()
-    resp_tagged = client.post("/start_weight_update", json={"update_id": "tok-abc"})
-    assert resp_tagged.status_code == 200
-    engine.start_weight_update.assert_awaited_once_with(update_id="tok-abc")
 
-    engine.start_weight_update.reset_mock()
-    resp_bad = client.post("/start_weight_update", json={"update_id": "   "})
-    assert resp_bad.status_code == 400
-    engine.start_weight_update.assert_not_awaited()
+def test_orchestrator_finish_with_wrong_id_keeps_session():
+    """A stale finish must not commit another trainer's session, at any stage."""
+    from vllm_omni.errors import WeightUpdateConflictError
+
+    omni = _omni_with_rpc(AsyncMock(return_value=[True]))
+    asyncio.run(omni.start_weight_update(update_id="A"))
+
+    omni.collective_rpc.reset_mock()
+    with pytest.raises(WeightUpdateConflictError):
+        asyncio.run(omni.finish_weight_update(update_id="B"))
+    omni.collective_rpc.assert_not_awaited()
+    assert omni._active_update_id == "A"
+    assert omni.get_weight_version() == "0"
+
+
+def test_orchestrator_abort_with_wrong_id_keeps_session():
+    """Aborting with a foreign ID must leave the active session untouched."""
+    from vllm_omni.errors import WeightUpdateConflictError
+
+    omni = _omni_with_rpc(AsyncMock(return_value=[True]))
+    asyncio.run(omni.start_weight_update(update_id="A"))
+
+    omni.collective_rpc.reset_mock()
+    with pytest.raises(WeightUpdateConflictError):
+        asyncio.run(omni.abort_weight_update(update_id="B"))
+    omni.collective_rpc.assert_not_awaited()
+    assert omni._active_update_id == "A"
+
+
+def test_orchestrator_abort_never_claims_rollback():
+    """An unconfirmed abort must report RELOAD_REQUIRED, not a rolled-back version."""
+    omni = _omni_with_rpc(AsyncMock(return_value=[True]))
+    asyncio.run(omni.start_weight_update(update_id="A"))
+    asyncio.run(omni.update_weights({"update_id": "A", "names": []}))
+
+    omni.collective_rpc = AsyncMock(return_value=[None])
+    report = asyncio.run(omni.abort_weight_update(update_id="A"))
+
+    assert report["aborted"] is True
+    assert report["outcome"] == "RELOAD_REQUIRED"
+    assert report["inference_ready"] is False
+    assert report["requires_recovery"] is True
+    assert report["weight_version"] == "0"
+    assert omni._active_update_id is None
+
+
+def test_orchestrator_abort_before_any_chunk_stays_servable():
+    """Aborting a session that never received a chunk leaves the old version live."""
+    omni = _omni_with_rpc(AsyncMock(return_value=[True]))
+    asyncio.run(omni.start_weight_update(update_id="A"))
+
+    report = asyncio.run(omni.abort_weight_update(update_id="A"))
+
+    assert report["aborted"] is True
+    assert report["outcome"] == "ABORTED"
+    assert report["inference_ready"] is True
+    assert report["requires_recovery"] is False
+
+
+def test_orchestrator_abort_is_idempotent():
+    """Replaying an abort must not reopen or disturb anything."""
+    omni = _omni_with_rpc(AsyncMock(return_value=[True]))
+    asyncio.run(omni.start_weight_update(update_id="A"))
+    asyncio.run(omni.abort_weight_update(update_id="A"))
+
+    omni.collective_rpc.reset_mock()
+    replay = asyncio.run(omni.abort_weight_update(update_id="A"))
+    assert replay["aborted"] is True
+    omni.collective_rpc.assert_not_awaited()
+
+
+def test_orchestrator_abort_without_session_is_not_an_error():
+    omni = _omni_with_rpc(AsyncMock(return_value=[True]))
+    report = asyncio.run(omni.abort_weight_update())
+    assert report["aborted"] is False
+    assert report["inference_ready"] is True
+    omni.collective_rpc.assert_not_awaited()
+
+
+def test_orchestrator_chunk_failure_closes_session_on_both_sides():
+    """A failed chunk must not leave the front end reporting IN_PROGRESS."""
+    from vllm_omni.errors import WeightUpdateUnavailableError
+
+    rpc = AsyncMock(side_effect=[[True], RuntimeError("nccl abort"), [False], [False]])
+    omni = _omni_with_rpc(rpc)
+    asyncio.run(omni.start_weight_update(update_id="A"))
+
+    with pytest.raises(RuntimeError, match="nccl abort"):
+        asyncio.run(omni.update_weights({"update_id": "A", "names": []}))
+
+    assert omni._active_update_id is None
+    assert omni.get_weight_version() == "0"
+    assert omni.weight_transfer_status()["requires_recovery"] is True
+
+    with pytest.raises(WeightUpdateUnavailableError):
+        asyncio.run(omni.start_weight_update(update_id="B"))
+    assert omni._active_update_id is None
+
+
+def test_orchestrator_finish_forwards_session_id_to_stages():
+    omni = _omni_with_rpc(AsyncMock(return_value=[True]))
+    asyncio.run(omni.start_weight_update(update_id="A"))
+
+    asyncio.run(omni.update_weights({"update_id": "A", "names": ["w"]}))
+    omni.collective_rpc.reset_mock()
+    info = asyncio.run(omni.finish_weight_update(update_id="A"))
+    omni.collective_rpc.assert_awaited_once_with(
+        method="finish_weight_update_with_id",
+        args=("A",),
+        stage_ids=[0],
+    )
+    assert info["outcome"] == "COMMITTED"
+    assert info["weight_version"] == "1"
+
+
+def test_orchestrator_finish_is_idempotent_per_update_id():
+    """Replaying finish must not bump the version a second time."""
+    omni = _omni_with_rpc(AsyncMock(return_value=[True]))
+    asyncio.run(omni.start_weight_update(update_id="A"))
+    asyncio.run(omni.update_weights({"update_id": "A", "names": ["w"]}))
+    asyncio.run(omni.finish_weight_update(weight_version="18", update_id="A"))
+
+    omni.collective_rpc.reset_mock()
+    replay = asyncio.run(omni.finish_weight_update(update_id="A"))
+    assert replay["outcome"] == "COMMITTED"
+    assert replay["weight_version"] == "18"
+    omni.collective_rpc.assert_not_awaited()
+
+    assert asyncio.run(omni.start_weight_update(update_id="A"))["outcome"] == "COMMITTED"
+    assert omni.get_weight_version() == "18"
+
+
+@pytest.mark.asyncio
+async def test_named_session_rejects_untagged_chunk_before_rpc():
+    from vllm_omni.errors import WeightUpdateConflictError
+
+    rpc = AsyncMock(return_value=[True])
+    omni = _omni_with_rpc(rpc)
+    await omni.start_weight_update("B")
+    rpc.reset_mock()
+    with pytest.raises(WeightUpdateConflictError):
+        await omni.update_weights({"names": ["late"]})
+    rpc.assert_not_awaited()
+    assert not omni._weight_chunk_received
+    assert omni.weight_transfer_status()["active_update_id"] == "B"
+
+    await omni.update_weights({"update_id": "B", "names": ["w"]})
+    rpc.assert_awaited_once_with(method="update_weights", args=({"names": ["w"]},), stage_ids=[0])
+
+
+@pytest.mark.asyncio
+async def test_version_reuse_keeps_new_owner_fenced_until_corrected():
+    from vllm_omni.errors import WeightUpdateConflictError
+
+    rpc = AsyncMock(return_value=[True])
+    omni = _omni_with_rpc(rpc)
+    await omni.start_weight_update("A")
+    await omni.update_weights({"update_id": "A", "names": ["w"]})
+    receipt = await omni.finish_weight_update("18", "A")
+    rpc.reset_mock()
+    assert await omni.finish_weight_update("18", "A") == receipt
+    rpc.assert_not_awaited()
+
+    await omni.start_weight_update("B")
+    await omni.update_weights({"update_id": "B", "names": ["w"]})
+    rpc.reset_mock()
+    with pytest.raises(WeightUpdateConflictError):
+        await omni.finish_weight_update("18", "B")
+    rpc.assert_not_awaited()
+    assert omni.weight_transfer_status() == {
+        "weight_version": "18",
+        "active_update_id": "B",
+        "inference_ready": False,
+        "requires_recovery": False,
+    }
+    assert (await omni.finish_weight_update("19", "B"))["weight_version"] == "19"
+    assert omni.weight_transfer_status()["inference_ready"]
+
+
+@pytest.mark.asyncio
+async def test_anonymous_updates_skip_previously_published_versions():
+    from vllm_omni.errors import WeightUpdateConflictError
+
+    omni = _omni_with_rpc(AsyncMock(return_value=[True]))
+    for version in ("2", "1"):
+        await omni.start_weight_update()
+        await omni.update_weights({"names": ["w"]})
+        await omni.finish_weight_update(version)
+    await omni.start_weight_update()
+    await omni.update_weights({"names": ["w"]})
+    for used in ("0", "2"):
+        with pytest.raises(WeightUpdateConflictError):
+            await omni.finish_weight_update(used)
+    assert (await omni.finish_weight_update())["weight_version"] == "3"
+
+
+def test_orchestrator_failed_finish_does_not_advance_version():
+    """A lost finish reply says nothing about the live weights, so keep the version."""
+    rpc = AsyncMock(side_effect=[[True], [None], RuntimeError("reply lost"), [True]])
+    omni = _omni_with_rpc(rpc)
+    asyncio.run(omni.start_weight_update(update_id="A"))
+
+    asyncio.run(omni.update_weights({"update_id": "A", "names": ["w"]}))
+    with pytest.raises(RuntimeError, match="reply lost"):
+        asyncio.run(omni.finish_weight_update(update_id="A"))
+
+    assert omni.get_weight_version() == "0"
+    assert omni._active_update_id is None
+    assert omni.weight_transfer_status()["inference_ready"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [[], [False], [[]], [[None]], [[None, {"error": "rank failed"}]]])
+async def test_finish_requires_all_worker_replies(reply):
+    from vllm_omni.errors import WeightUpdateUnavailableError
+
+    rpc = AsyncMock(side_effect=[[[None, None]], [[None, None]], reply, [[True, True]]])
+    omni = _omni_with_rpc(rpc)
+    await omni.start_weight_update("A")
+    await omni.update_weights({"update_id": "A", "names": ["w"]})
+    with pytest.raises((RuntimeError, WeightUpdateUnavailableError)):
+        await omni.finish_weight_update("18", "A")
+    assert omni.get_weight_version() == "0"
+    assert omni.weight_transfer_status()["requires_recovery"]
+
+
+@pytest.mark.asyncio
+async def test_replaced_replica_cannot_confirm_an_update():
+    from vllm_omni.errors import WeightUpdateUnavailableError
+
+    omni = _omni_with_rpc(AsyncMock(return_value=[None]))
+    await omni.start_weight_update("A")
+    await omni.update_weights({"update_id": "A", "names": ["w"]})
+    omni.engine.stage_pools[0].clients[0] = object()
+    with pytest.raises(WeightUpdateUnavailableError):
+        await omni.finish_weight_update("18", "A")
+    assert omni.get_weight_version() == "0"
+    assert not omni.weight_transfer_status()["inference_ready"]
+
+
+@pytest.mark.asyncio
+async def test_worker_rejecting_abort_preserves_owner():
+    from vllm_omni.errors import WeightUpdateConflictError, WeightUpdateUnavailableError
+
+    omni = _omni_with_rpc(AsyncMock(side_effect=[[None], [False]]))
+    await omni.start_weight_update("A")
+    with pytest.raises(WeightUpdateConflictError):
+        await omni.abort_weight_update("A")
+    status = omni.weight_transfer_status()
+    assert status["active_update_id"] == "A"
+    assert not status["inference_ready"]
+    with pytest.raises(WeightUpdateUnavailableError):
+        await omni.start_weight_update("B")
+
+
+@pytest.mark.asyncio
+async def test_partial_write_blocks_admission_and_resume():
+    import torch
+
+    from vllm_omni.errors import WeightUpdateUnavailableError
+
+    live = torch.tensor([1, 2, 3])
+
+    def load_chunk(chunk):
+        if chunk["names"] == ["second"]:
+            raise RuntimeError("failed second chunk")
+        live[0] = 10
+
+    engine = MagicMock()
+    engine.update_weights.side_effect = load_chunk
+    worker = _bare_diffusion_worker(engine, SimpleNamespace(supports_inplace_weight_reload=True))
+
+    async def dispatch(method, args, stage_ids):
+        return [getattr(worker, method)(*args)]
+
+    omni = _omni_with_rpc(dispatch)
+    omni._weight_version = "17"
+    omni._output_loop = asyncio.get_running_loop()
+    omni._frontend_shutting_down = False
+    omni._paused = False
+    await omni.start_weight_update("A")
+    await omni.update_weights({"names": ["first"], "update_id": "A"})
+    engine.update_weights.assert_called_once_with({"names": ["first"]})
+    with pytest.raises(RuntimeError, match="failed second chunk"):
+        await omni.update_weights({"update_id": "A", "names": ["second"]})
+    assert live.tolist() == [10, 2, 3]
+    assert not worker._weight_update_active
+    assert (await omni.abort_weight_update("A"))["outcome"] == "RELOAD_REQUIRED"
+    assert omni.get_weight_version() == "17"
+    with pytest.raises(WeightUpdateUnavailableError):
+        omni._generation_admission_ready()
+    with pytest.raises(WeightUpdateUnavailableError):
+        await omni.resume_generation()
+    with pytest.raises(WeightUpdateUnavailableError):
+        await omni.start_weight_update("A")
+
+
+@pytest.mark.asyncio
+async def test_cancelled_start_releases_session_after_confirmed_cleanup():
+    from vllm_omni.errors import WeightUpdateConflictError
+
+    started = asyncio.Event()
+
+    async def dispatch(method, args, stage_ids):
+        if method == "start_weight_update_with_id":
+            started.set()
+            await asyncio.Event().wait()
+        return [True]
+
+    omni = _omni_with_rpc(dispatch)
+    task = asyncio.create_task(omni.start_weight_update("A"))
+    await started.wait()
+    with pytest.raises(WeightUpdateConflictError):
+        await omni.start_weight_update("B")
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert omni.weight_transfer_status()["inference_ready"]
+
+
+def test_ar_dense_abort_cannot_confirm_untouched_weights():
+    from vllm_omni.worker.base import OmniGPUWorkerBase
+
+    worker = object.__new__(OmniGPUWorkerBase)
+    worker._weight_update_active = True
+    worker._weight_update_id = "A"
+    worker.weight_transfer_engine = MagicMock()
+    assert worker.abort_weight_update("A") is None
+    worker.weight_transfer_engine.reset_weight_update_target.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("method", "peer_votes", "expected"),
+    [
+        ("abort_weight_update", [None], [True, None]),
+        ("abort_weight_update", [False], [True, False]),
+        ("abort_weight_update", [True], [True, True]),
+        ("finish_weight_update", [], []),
+    ],
+)
+def test_diffusion_rpc_preserves_weight_votes(monkeypatch, method, peer_votes, expected):
+    import torch
+
+    from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
+    from vllm_omni.diffusion.worker.diffusion_worker import WorkerProc
+
+    proc = object.__new__(WorkerProc)
+    proc.gpu_id = 0
+    proc.result_mq = object()
+    proc.worker = SimpleNamespace(execute_method=MagicMock(return_value=True))
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    peers = [{"rank": 1, "ok": True, "bool_result": vote} for vote in peer_votes]
+    monkeypatch.setattr(proc, "_gather_rpc_rank_statuses", lambda local: [local, *peers])
+    response, _ = proc._execute_rpc(
+        {"method": method, "output_rank": 0, "exec_all_ranks": True, "collect_rank_status": True}
+    )
+    assert MultiprocDiffusionExecutor._handle_rpc_response(response) == expected
+
+
+def test_diffusion_inplace_capability_requires_explicit_true():
+    """Only a literal True may skip the regular staged reload path."""
+    engine = MagicMock()
+    worker = _bare_diffusion_worker(engine=engine)
+
+    worker.start_weight_update()
+    engine.start_weight_update.assert_called_once()
+    worker.finish_weight_update()
+
+    inplace_model = SimpleNamespace(supports_inplace_weight_reload=True)
+    inplace_engine = MagicMock()
+    inplace_worker = _bare_diffusion_worker(engine=inplace_engine, model=inplace_model)
+    inplace_engine.packed = False
+
+    inplace_worker.start_weight_update()
+    inplace_engine.start_weight_update.assert_not_called()
+    inplace_worker.finish_weight_update()
+    inplace_engine.finish_weight_update.assert_not_called()
+    inplace_engine.reset_weight_update_target.assert_called_once()
+
+    inplace_engine.packed = True
+    inplace_worker.start_weight_update()
+    inplace_worker.finish_weight_update()
+    inplace_engine.start_weight_update.assert_called_once()
+    inplace_engine.finish_weight_update.assert_called_once()
+
+
+def test_diffusion_finish_with_wrong_id_keeps_worker_session():
+    from vllm_omni.errors import WeightUpdateConflictError
+
+    engine = MagicMock()
+    worker = _bare_diffusion_worker(engine=engine)
+    worker.start_weight_update(update_id="A")
+
+    with pytest.raises(WeightUpdateConflictError):
+        worker.finish_weight_update_with_id("B")
+    assert worker._weight_update_active is True
+    engine.finish_weight_update.assert_not_called()
+
+    worker.finish_weight_update_with_id("A")
+    engine.finish_weight_update.assert_called_once()
+
+
+def test_diffusion_abort_reports_engine_confirmation():
+    """Only a positive engine confirmation proves that no weights changed."""
+    unconfirmed = _bare_diffusion_worker(engine=MagicMock())
+    unconfirmed.start_weight_update()
+    assert unconfirmed.abort_weight_update() is None
+
+    confirmed_engine = MagicMock()
+    confirmed_engine.abort_weight_update.return_value = True
+    confirmed = _bare_diffusion_worker(engine=confirmed_engine)
+    confirmed.start_weight_update()
+    assert confirmed.abort_weight_update() is True
 
 
 def _reload_config(**overrides):

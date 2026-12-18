@@ -12,23 +12,100 @@ Payloads are backend-specific and are built by the trainer-side engine
 vLLM); callers should not hand-craft them. For the IPC backend the init
 handshake is ``{"init_info": {"packed": false}}`` and update payloads carry
 CUDA IPC handles (see ``IPCWeightTransferUpdateInfo``).
+
+Named sessions use update_id for ownership and weight_version for publication.
+Query /get_weight_version for the committed version and inference readiness.
 """
 
 import json
 from http import HTTPStatus
+from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from vllm.logger import init_logger
+
+from vllm_omni.errors import WeightUpdateConflictError, WeightUpdateUnavailableError
 
 logger = init_logger(__name__)
 
 router = APIRouter()
 
+RESERVED_UPDATE_ID = "__unnamed__"
+
+
+def register_routes(app: FastAPI, api_server_count: int) -> None:
+    """Weight versions and rollout admission are local to one frontend."""
+    if api_server_count != 1:
+        raise ValueError("Weight transfer requires a single API server. Set --api-server-count 1.")
+    logger.warning(
+        "SECURITY WARNING: weight transfer endpoints are enabled! "
+        "These mutate model weights and must not be exposed in "
+        "untrusted environments."
+    )
+    app.include_router(router)
+
 
 def _get_engine_client(request: Request):
     """Extract the AsyncOmni engine client from app state."""
     return request.app.state.engine_client
+
+
+async def _json_object_body(request: Request, *, required: bool) -> dict[str, Any] | None:
+    """Parse a JSON object body, allowing an empty body when ``required`` is False."""
+    raw_body = await request.body()
+    if not raw_body or not raw_body.strip():
+        if not required:
+            return None
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST,
+            detail="Request body must be a JSON object",
+        )
+    try:
+        body = json.loads(raw_body)
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail="Invalid JSON format") from e
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail="Request body must be a JSON object")
+    return body
+
+
+def _update_id_from_body(body: dict[str, Any] | None) -> str | None:
+    """Reject invalid IDs before dispatching an RPC."""
+    if body is None:
+        return None
+    value = body.get("update_id")
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip() or value == RESERVED_UPDATE_ID:
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail="'update_id' must be a non-empty string")
+    return value
+
+
+def _weight_version_from_body(body: dict[str, Any] | None) -> str | None:
+    if body is None:
+        return None
+    value = body.get("weight_version")
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (str, int)) or not str(value).strip():
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST,
+            detail="'weight_version' must be a non-empty string or an integer",
+        )
+    return str(value)
+
+
+def _engine_error(message: str, err: Exception) -> JSONResponse:
+    """Keep worker diagnostics, including IPC handles, in the server log."""
+    if isinstance(err, WeightUpdateConflictError):
+        return JSONResponse(content={"error": "Weight update conflict"}, status_code=HTTPStatus.CONFLICT)
+    if isinstance(err, WeightUpdateUnavailableError):
+        return JSONResponse(
+            content={"error": "Weight transfer unavailable"}, status_code=HTTPStatus.SERVICE_UNAVAILABLE
+        )
+    logger.exception(message)
+    return JSONResponse(content={"error": message}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
 
 
 @router.post("/init_weight_transfer_engine")
@@ -39,22 +116,11 @@ async def init_weight_transfer_engine(request: Request):
     ``{"init_info": {"packed": false}}`` for the IPC backend (the payload
     ``IPCTrainerWeightTransferEngine.trainer_init`` ships).
     """
-    try:
-        body = await request.json()
-    except json.JSONDecodeError as e:
-        raise HTTPException(
-            status_code=HTTPStatus.BAD_REQUEST,
-            detail="Invalid JSON format",
-        ) from e
-
-    if not isinstance(body, dict):
-        raise HTTPException(
-            status_code=HTTPStatus.BAD_REQUEST,
-            detail="Request body must be a JSON object",
-        )
+    body = await _json_object_body(request, required=True)
+    assert body is not None
 
     init_info = body.get("init_info")
-    if init_info is None:
+    if not isinstance(init_info, dict):
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST,
             detail="Missing 'init_info' in request body",
@@ -65,11 +131,7 @@ async def init_weight_transfer_engine(request: Request):
         await engine.init_weight_transfer_engine(init_info)
         return JSONResponse(content={"message": "Weight transfer initialized"})
     except Exception as err:
-        logger.exception("Failed to initialize weight transfer engine")
-        return JSONResponse(
-            content={"error": f"Failed to initialize: {err}"},
-            status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-        )
+        return _engine_error("Failed to initialize weight transfer engine", err)
 
 
 @router.post("/start_weight_update")
@@ -78,44 +140,22 @@ async def start_weight_update(request: Request):
 
     Accepts either an empty body (standard upstream ``HTTPVLLMWeightSyncClient``)
     or a JSON object ``{"update_id": "<token>"}`` for session-scoped abort recovery.
+    A second session is rejected with 409 while another one is active.
     """
-    update_id: str | None = None
-    raw_body = await request.body()
-    if raw_body and raw_body.strip():
-        try:
-            body = json.loads(raw_body)
-        except json.JSONDecodeError as e:
-            raise HTTPException(
-                status_code=HTTPStatus.BAD_REQUEST,
-                detail="Invalid JSON format",
-            ) from e
-        if not isinstance(body, dict):
-            raise HTTPException(
-                status_code=HTTPStatus.BAD_REQUEST,
-                detail="Request body must be a JSON object",
-            )
-        raw_update_id = body.get("update_id")
-        if raw_update_id is not None:
-            if not isinstance(raw_update_id, str) or not raw_update_id.strip():
-                raise HTTPException(
-                    status_code=HTTPStatus.BAD_REQUEST,
-                    detail="'update_id' must be a non-empty string",
-                )
-            update_id = raw_update_id
+    update_id = _update_id_from_body(await _json_object_body(request, required=False))
 
     try:
         engine = _get_engine_client(request)
         if update_id is not None:
-            await engine.start_weight_update(update_id=update_id)
+            info = await engine.start_weight_update(update_id=update_id)
         else:
-            await engine.start_weight_update()
-        return JSONResponse(content={"message": "Weight update started"})
+            info = await engine.start_weight_update()
+        resp = {"message": "Weight update started"}
+        if isinstance(info, dict):
+            resp.update(info)
+        return JSONResponse(content=resp)
     except Exception as err:
-        logger.exception("Failed to start weight update")
-        return JSONResponse(
-            content={"error": f"Failed to start weight update: {err}"},
-            status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-        )
+        return _engine_error("Failed to start weight update", err)
 
 
 @router.post("/update_weights")
@@ -127,19 +167,8 @@ async def update_weights(request: Request):
     fields for IPC: names, dtype_names, shapes, ipc_handles) — see upstream
     ``HTTPVLLMWeightSyncClient`` for the reference client.
     """
-    try:
-        body = await request.json()
-    except json.JSONDecodeError as e:
-        raise HTTPException(
-            status_code=HTTPStatus.BAD_REQUEST,
-            detail="Invalid JSON format",
-        ) from e
-
-    if not isinstance(body, dict):
-        raise HTTPException(
-            status_code=HTTPStatus.BAD_REQUEST,
-            detail="Request body must be a JSON object",
-        )
+    body = await _json_object_body(request, required=True)
+    assert body is not None
 
     update_info = body.get("update_info")
     if update_info is None:
@@ -148,28 +177,60 @@ async def update_weights(request: Request):
             detail="Missing 'update_info' in request body",
         )
 
+    if not isinstance(update_info, dict):
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail="'update_info' must be a JSON object")
+    _update_id_from_body(update_info)
     try:
         engine = _get_engine_client(request)
         await engine.update_weights(update_info)
         return JSONResponse(content={"message": "Weights updated"})
     except Exception as err:
-        logger.exception("Failed to update weights")
-        return JSONResponse(
-            content={"error": f"Failed to update weights: {err}"},
-            status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-        )
+        return _engine_error("Failed to update weights", err)
 
 
 @router.post("/finish_weight_update")
 async def finish_weight_update(request: Request):
-    """Finish the current weight update session across all stages."""
+    """Finish the current weight update session across all stages and echo committed weight_version."""
+    body = await _json_object_body(request, required=False)
+    weight_version = _weight_version_from_body(body)
+    update_id = _update_id_from_body(body)
+
     try:
         engine = _get_engine_client(request)
-        await engine.finish_weight_update()
-        return JSONResponse(content={"message": "Weight update finished"})
+        info = await engine.finish_weight_update(weight_version=weight_version, update_id=update_id)
+        resp = {"message": "Weight update finished"}
+        if isinstance(info, dict):
+            resp.update(info)
+        return JSONResponse(content=resp)
     except Exception as err:
-        logger.exception("Failed to finish weight update")
-        return JSONResponse(
-            content={"error": f"Failed to finish weight update: {err}"},
-            status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-        )
+        return _engine_error("Failed to finish weight update", err)
+
+
+@router.post("/abort_weight_update")
+async def abort_weight_update(request: Request):
+    """Abort an in-progress weight update session without advancing weight_version.
+
+    A mismatching ``update_id`` is rejected and leaves the active session intact;
+    an already aborted ID is reported idempotently.
+    """
+    update_id = _update_id_from_body(await _json_object_body(request, required=False))
+
+    try:
+        engine = _get_engine_client(request)
+        info = await engine.abort_weight_update(update_id=update_id)
+        resp = {"message": "Weight update aborted"}
+        if isinstance(info, dict):
+            resp.update(info)
+        return JSONResponse(content=resp)
+    except Exception as err:
+        return _engine_error("Failed to abort weight update", err)
+
+
+@router.get("/get_weight_version")
+async def get_weight_version(request: Request):
+    """Return the committed weight version plus whether rollouts may continue."""
+    try:
+        engine = _get_engine_client(request)
+        return JSONResponse(content=engine.weight_transfer_status())
+    except Exception as err:
+        return _engine_error("Failed to get weight version", err)

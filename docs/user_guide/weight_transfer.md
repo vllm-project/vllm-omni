@@ -73,14 +73,37 @@ In the upstream trainer API, `trainer_init` performs the HTTP init handshake (e.
 
 ### HTTP API (what the server exposes)
 
-The four endpoints mirror upstream vLLM's RLHF dev routes and are **mounted only when weight transfer is enabled** (with a security warning in the server log):
+The server mounts these routes only when weight transfer is enabled.
+Use a single API server (`--api-server-count 1`). Startup rejects multiple API
+servers because the session owner and committed version live in one frontend.
 
 ```text
 POST /init_weight_transfer_engine   {"init_info": <backend handshake>}
 POST /start_weight_update
 POST /update_weights                {"update_info": <backend payload>}
 POST /finish_weight_update
+POST /abort_weight_update
+GET  /get_weight_version
 ```
+
+Pause and drain generation before starting. For a named update, send
+`{"update_id": "A"}` to start. Include `"update_id": "A"` inside
+`update_info` on **every** chunk. Send
+`{"update_id": "A", "weight_version": "18"}` to finish. Use a fresh ID for
+each attempt. Use the same ID to abort. Anonymous clients can omit the ID
+throughout. Serialize chunks and avoid retrying an unacknowledged chunk.
+
+Choose a fresh version for each publication, including anonymous updates.
+The initial version and all previously published versions are reserved for
+the lifetime of the frontend. If finish returns HTTP 409 for a reused version,
+keep generation paused. Retry finish with a fresh version for the same active
+session or abort and check recovery status. Do not resend the chunks.
+
+After a lost HTTP response, query `GET /get_weight_version`. Check both the
+committed `weight_version` and `inference_ready` before resuming. A conflict
+returns HTTP 409. If `requires_recovery` is true, generation and new updates are
+blocked. Recreate the rollout from a known checkpoint and verify the version
+before dispatching more work. An abort cannot undo a partial dense write.
 
 The `init_info` / `update_info` bodies are opaque to the HTTP layer; their schema is defined by the chosen backend (see `IPCWeightTransferInitInfo` / `IPCWeightTransferUpdateInfo` in upstream vLLM for the IPC shapes). Use the trainer-side engines above to produce them.
 
@@ -154,10 +177,12 @@ and ID on every chunk. The native in-process representation is
 `vllm_omni.lora.request.TensorLoRARequest` (`lora_tensors`, `peft_config`).
 `add_lora` remains the runtime-adapter API; hot merged updates use the session.
 
-Pause generation before start and resume only after finish succeeds. A malformed
-adapter session leaves the previous policy live; retry with a new session. This
-guarantee covers ranks within a stage. Configure one trainable stage per session;
-there is no atomic transaction spanning multiple stage engines. A chunk without
+Pause generation before start and resume only after finish succeeds. After a
+malformed adapter update, check `GET /get_weight_version`. If `requires_recovery`
+is true, recreate the rollout engine from a known checkpoint. Retry with a
+new session only when the engine reports `inference_ready`. Configure one
+trainable stage per session. There is no atomic transaction spanning multiple
+stage engines. A chunk without
 `peft_config` starts a full-base session and discards the old adapter bank.
 
 The bank consumes an extra copy of targeted weights, with further temporary
