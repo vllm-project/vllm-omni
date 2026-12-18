@@ -91,16 +91,21 @@ VLLM_OMNI_TARGET_DEVICE=cpu uv pip install -e ./vllm-omni
 
 ### Start the server
 
+Download the tested checkpoint revision (about 2.5 GB), then start the server
+from that copy:
+
 ```bash
-VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 \
+hf download Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice --revision 85e237c12c027371202489a0ec509ded67b5e4b5
+HF_HUB_OFFLINE=1 VLLM_METAL_BACKEND=mps PYTORCH_ENABLE_MPS_FALLBACK=0 \
 vllm serve Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice --omni \
+  --revision 85e237c12c027371202489a0ec509ded67b5e4b5 \
   --deploy-config "$VIRTUAL_ENV/lib/python3.12/site-packages/vllm_metal/pytorch_backend/deploy/qwen3_tts_mps.yaml" \
   --host 127.0.0.1 --port 8091
 ```
 
-The first start downloads the checkpoint (about 2.5 GB). The server is ready when
-it logs `Application startup complete`. A normal start also logs three `[ERROR]`
-lines about an undocumented `past_key_values` argument. You can ignore them.
+The server is ready when it logs `Application startup complete`. A normal start
+also logs three `[ERROR]` lines about an undocumented `past_key_values` argument.
+You can ignore them.
 
 ## Verification
 
@@ -141,7 +146,9 @@ Play a WAV file with `afplay english.wav`.
 
 Measured on 2026-12-16 after the requests above, sending one request at a time
 from the same Mac. Each row covers five requests. RTF is the request time divided
-by the audio length.
+by the audio length. These runs used the same checkpoint revision, but the launch
+command did not yet set `HF_HUB_OFFLINE=1` and `--revision`. With them, the three
+requests above returned the same bytes.
 
 | Request | Audio length | Request time, median (range) | RTF |
 | --- | ---: | ---: | ---: |
@@ -158,10 +165,13 @@ by the audio length.
 - With the checkpoint already downloaded, startup took 88 s right after
   installation and 54-71 s on later starts. The first request after a start
   took 4.4-4.9 s.
-- When streaming, the first chunk (80 ms of audio) arrived 0.10-0.23 s after the
-  request, but the second chunk arrived only after 1.3-1.6 s (44 streams of
-  5-21 s). Wait for the second chunk before starting playback. Otherwise, the
-  audio stops for more than 1 s after the first chunk.
+- When streaming, the first 80 ms of audio arrived 0.10-0.23 s after the request
+  (44 streams of 5-21 s). Start playback once 2 s of audio (96,000 bytes of PCM)
+  has arrived, and count bytes rather than reads, because a client can receive
+  the stream in smaller or merged reads. In the 24 streams whose chunk arrival
+  times were all recorded, 2 s of audio had arrived 1.36-1.54 s after the
+  request. Playback from that point had no gaps, while playback from the first
+  80 ms stopped for 1.16-1.32 s.
 - Four short requests sent at once (about 16 s of audio) finished in 4.8-5.0 s.
   In the 12 clips checked, the length varied by up to 0.48 s for the same text, but
   the Whisper transcripts matched the input text.
@@ -182,6 +192,10 @@ observations, not a benchmark.
     - `VLLM_METAL_BACKEND=mps` selects PyTorch MPS. vLLM-Metal uses MLX by default.
     - `PYTORCH_ENABLE_MPS_FALLBACK=0` keeps PyTorch's CPU fallback off, so an
       operation that MPS does not support fails instead of running on the CPU.
+    - `HF_HUB_OFFLINE=1` with `--revision` loads every file from the downloaded
+      revision, even if the model repository changes later. With `--revision`
+      alone, vLLM-Omni v0.35.0rc1 still reads some `speech_tokenizer` files from
+      the latest revision.
     - `--deploy-config` selects the vLLM-Metal profile, which runs both stages in
       BF16 with eager execution, greedy decoding, and a 512 MiB Talker KV cache.
 
