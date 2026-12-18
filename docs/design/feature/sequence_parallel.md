@@ -72,8 +72,9 @@ The same topology remains available through the standard communication path.
 overlaps each group's exchange with attention on the compute stream. On CUDA
 this rides the copy-engine transport described above. Ascend has no copy
 engines, so on NPU the same pipeline uses asynchronous HCCL
-`all_to_all_single` collectives. The default (`auto`/`nccl`) exchange works
-without the symmetric-memory transport or `cann-shmem`.
+`all_to_all_single` collectives on a side stream. The default
+(`auto`/`nccl`) exchange works without the symmetric-memory transport or
+`cann-shmem`.
 
 Equal groups are the default. With explicit `ulysses_overlap_chunk_sizes`,
 each destination rank owns the same ordered chunk sizes. The runner uses their
@@ -548,7 +549,7 @@ _sp_plan = {
 | **Attention Backend Compatibility** | The attention backends must support `attention_mask`. Currently only `TORCH_SDPA` and `FLASH_ATTN` (default for diffusion models) are supported. |
 | **Ring Attention Limitation** | Ring attention does not support arbitrary `attention_mask` values, so `auto_pad=True` remains incompatible. Contiguous suffix padding is supported when the model publishes the global `valid_kv_length` prefix. |
 
-1. Enable `auto_pad=True` for all sequence-dimension inputs in `_sp_plan`:
+Enable `auto_pad=True` for all sequence-dimension inputs in `_sp_plan`:
 
 ```python
 _sp_plan = {
@@ -563,7 +564,7 @@ _sp_plan = {
 }
 ```
 
-1. Create attention mask dynamically when padding is applied:
+Create an attention mask dynamically when padding is applied:
 
 ```python
 from vllm_omni.diffusion.forward_context import get_forward_context

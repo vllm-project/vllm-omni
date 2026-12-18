@@ -275,9 +275,10 @@ DiT stage of your `vllm serve` command.
 ```
 
 Use identical settings on every rank. Set a positive chunk count and
-supply one positive head count per chunk in `ulysses_overlap_chunk_sizes`.
-If the chunk sizes do not sum to a layer's local head count, that layer
-uses the standard exchange.
+supply one positive integer per chunk in `ulysses_overlap_chunk_sizes`.
+Each value is the number of attention heads in that chunk. If their sum
+differs from a layer's local head count, that layer uses the standard
+exchange and logs a warning once.
 
 Without explicit chunk sizes, heads must divide evenly and each tensor slice
 per peer must reach 3 MiB. Explicit chunk sizes allow smaller slices, such as
