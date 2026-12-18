@@ -310,7 +310,7 @@ class VaeTileRuntime:
                 available = max(0, budget.limit_bytes - sum(reservations.values()))
                 try:
                     report = entry.runner.prepare(
-                        entry.examples(),
+                        entry.examples,
                         VaeTileBudget(available, budget.peak_headroom_bytes),
                         auth,
                         margin_ratio=self.margin_ratio,

@@ -47,14 +47,34 @@ def test_auto_uses_largest_feasible_batch(k):
     assert all(torch.equal(value, tasks[i].tensor * 2) for i, value in results)
 
 
-def test_two_shapes_have_independent_limits_and_unseen_groups_are_serial():
+def test_two_shapes_have_independent_limits_and_unseen_groups_are_rejected():
     runner = make()
     tasks = tiles()
     tasks += [TileTask(i, (i,), torch.ones(1, 2, 1, 3, 4)) for i in range(9, 12)]
     assert sorted(prepare(runner, tasks, 500).batch_sizes.values()) == [3, 5]
-    runner.run([TileTask(i, (i,), torch.ones(1, 2, 1, 2, 4)) for i in range(3)])
-    assert runner.last_run["units"] == 3
-    assert runner.last_run["fallback_reason"] == "signature_miss"
+    with pytest.raises(VaeTileAdmissionError):
+        runner.run([TileTask(i, (i,), torch.ones(1, 2, 1, 2, 4)) for i in range(3)])
+
+
+def test_reject_entire_request_before_packing(mocker):
+    runner = make(True, 4)
+    tasks = tiles(2)
+    with pytest.raises(VaeTileAdmissionError):
+        runner.run(tasks)
+    prepare(runner, tasks)
+    pack = mocker.spy(runner, "pack")
+    for request in (tiles(4), tasks[:1], tasks + [TileTask(2, (2,), torch.ones(1, 2, 1, 2, 4))]):
+        with pytest.raises(VaeTileAdmissionError):
+            runner.run(request)
+    pack.assert_not_called()
+    assert len(runner.run(tasks)) == 2
+
+
+def test_no_probe_without_headroom():
+    runner = make()
+    with pytest.raises(VaeTileAdmissionError):
+        prepare(runner, tiles(), 0)
+    assert runner.backend.measure_calls == 0
 
 
 def test_replay_full_and_tail_then_invalidate():
@@ -64,13 +84,13 @@ def test_replay_full_and_tail_then_invalidate():
     assert len(runner.backend.graphs) == 2
     first = runner.run(tasks)
     assert runner.last_run["graph_batches"] == 3
-    runner.run(tasks[:2])
-    assert runner.last_run["fallback_reason"] == "signature_miss"
+    with pytest.raises(VaeTileAdmissionError):
+        runner.run(tasks[:2])
     runner.invalidate()
     assert not runner.backend.graphs
     assert torch.equal(first[-1][1], tasks[-1].tensor * 2)
-    runner.run(tasks)
-    assert runner.last_run["graph_batches"] == 0
+    with pytest.raises(VaeTileAdmissionError):
+        runner.run(tasks)
 
 
 def test_no_fit_and_actual_capture_overflow(monkeypatch):
