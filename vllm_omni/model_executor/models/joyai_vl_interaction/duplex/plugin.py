@@ -85,6 +85,7 @@ from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.prompt import (
     visual_response_refs,
 )
 from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.prompts import (
+    DEFAULT_SYSTEM_PROMPT,
     LONG_TERM_COMPRESS_PROMPT,
     MID_TERM_SUMMARY_PROMPT,
     QA_QUERY_LABEL,
@@ -394,18 +395,14 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
 
     @staticmethod
     def _system_prompt(runtime_config: Mapping[str, object]) -> str:
-        """Session system prompt: persona, then the delegate action, then instructions.
-
-        The persona is the optional extra_body override, else the silence persona.
-        Session instructions come last, after the delegate action they may refer to.
-        """
+        delegation = JoyAIDuplexPlugin.delegation_enabled(runtime_config)
         override = runtime_config.get("joyai_system_prompt")
         if isinstance(override, str) and override.strip():
             system = override.strip()
+            if delegation:
+                system += "\n\n" + delegation_system_section()
         else:
-            system = SILENT_SYSTEM_PROMPT
-        if JoyAIDuplexPlugin.delegation_enabled(runtime_config):
-            system += "\n\n" + delegation_system_section()
+            system = DEFAULT_SYSTEM_PROMPT if delegation else SILENT_SYSTEM_PROMPT
         instructions = runtime_config.get("instructions")
         if instructions:
             system += "\n\n" + str(instructions)

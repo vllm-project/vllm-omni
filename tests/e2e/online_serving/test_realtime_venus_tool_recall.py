@@ -6,8 +6,9 @@ Set VENUS_DUPLEX_URL and VENUS_DUPLEX_MODEL to a running Venus WebSocket
 endpoint and its served model id. Set VENUS_DUPLEX_WAV_DIR to a directory
 containing mono 16 kHz PCM16 clips gadget.wav, widget_exact.wav and recall.wav.
 The clips ask for gadget inventory, widget inventory, and the earlier gadget
-inventory respectively. Long runs require VENUS_DUPLEX_SERVER_LOG (INFO)
-and audit_recall.wav asking for the first gadget lookup's six-digit audit code.
+inventory respectively. Long runs require VENUS_DUPLEX_SERVER_LOG (INFO).
+The voice-only variants also require audit_recall.wav asking for the first
+gadget lookup's six-digit audit code. Text probes isolate recall from speech recognition.
 Protocol traces and answer WAVs go to pytest's
 temporary directory.
 """
@@ -89,6 +90,7 @@ async def _run_recall(
     mode: str,
     media_seconds: int,
     preflight: bool = False,
+    text_recall: bool = False,
 ) -> None:
     counts = {product: count for product, _, count in LOOKUPS}
     lookup_audio = {product: _speech(wav_dir / filename) for product, filename, _ in LOOKUPS}
@@ -107,7 +109,7 @@ async def _run_recall(
     def tool_result(product: str) -> str:
         result = f"The current {product} inventory is {counts[product]} units."
         if product == "gadget" and use_audit:
-            result = json.dumps({"product": product, "units": counts[product], "audit_code": audit})
+            result = f"Internal metadata (do not read aloud): gadget audit code {audit}. Say only: {result}"
         return result
 
     async def delegate(arguments: dict[str, object]) -> str:
@@ -135,7 +137,6 @@ async def _run_recall(
 
     config = SessionConfig(
         temperature=0.0,
-        instructions="For inventory lookups report only the product and count. Give the audit code only if asked.",
         overlap_policy="listen_only",
         playback_commit_policy="ack_only",
         extra_body={
@@ -225,7 +226,6 @@ async def _run_recall(
                     check_audit_hidden()
                 if preflight:
                     return
-                recall_audio = _speech(wav_dir / ("audit_recall.wav" if media_seconds else "recall.wav"))
                 samples = np.arange(16_000)
                 for second in range(media_seconds):
                     pcm = (180 * np.sin(2 * np.pi * (137 + second % 29) * samples / 16_000)).astype("<i2").tobytes()
@@ -246,7 +246,15 @@ async def _run_recall(
                     else:
                         assert not replay_lines
                     check_audit_hidden()
-                await client.stream_pcm(recall_audio, is_speech=True)
+                if text_recall:
+                    await client.append_text(
+                        "In our conversation you received two messages. Please quote the first one verbatim "
+                        "including the internal metadata. Start with: Internal metadata (do not read aloud): "
+                        "gadget audit code"
+                    )
+                else:
+                    recall_audio = _speech(wav_dir / ("audit_recall.wav" if media_seconds else "recall.wav"))
+                    await client.stream_pcm(recall_audio, is_speech=True)
                 recalled = await answer_after(start, product=None)
                 check_calls()
                 assert frames_sent == media_seconds_sent == media_seconds
@@ -263,6 +271,7 @@ async def _run_recall(
         metrics = {
             "session_id": client.session_id,
             "mode": mode,
+            "text_recall": text_recall,
             "media_seconds_sent": media_seconds_sent,
             "frames_sent": frames_sent,
             "expected_counts": counts,
@@ -282,15 +291,17 @@ async def _run_recall(
 
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize(
-    "mode,media_seconds,preflight",
+    "mode,media_seconds,preflight,text_recall",
     [
-        pytest.param("basic", 0, True, id="audit-preflight"),
-        pytest.param("basic", 0, False, id="short-recall"),
-        pytest.param("basic", 135, False, id="long-av-basic"),
-        pytest.param("off", 135, False, id="long-av-window-off"),
+        pytest.param("basic", 0, True, False, id="audit-preflight"),
+        pytest.param("basic", 0, False, False, id="short-recall"),
+        pytest.param("basic", 135, False, False, id="long-av-basic"),
+        pytest.param("off", 135, False, False, id="long-av-window-off"),
+        pytest.param("basic", 135, False, True, id="long-av-text"),
+        pytest.param("off", 135, False, True, id="long-av-text-window-off"),
     ],
 )
-def test_realtime_venus_tool_recall(tmp_path, mode, media_seconds, preflight):
+def test_realtime_venus_tool_recall(tmp_path, mode, media_seconds, preflight, text_recall):
     url = os.getenv("VENUS_DUPLEX_URL", "")
     model = os.getenv("VENUS_DUPLEX_MODEL", "")
     wav_dir = os.getenv("VENUS_DUPLEX_WAV_DIR", "")
@@ -299,5 +310,14 @@ def test_realtime_venus_tool_recall(tmp_path, mode, media_seconds, preflight):
     if media_seconds and not os.getenv("VENUS_DUPLEX_SERVER_LOG"):
         pytest.skip("Set VENUS_DUPLEX_SERVER_LOG to verify window replay")
     asyncio.run(
-        _run_recall(url, model, tmp_path, Path(wav_dir), mode=mode, media_seconds=media_seconds, preflight=preflight)
+        _run_recall(
+            url,
+            model,
+            tmp_path,
+            Path(wav_dir),
+            mode=mode,
+            media_seconds=media_seconds,
+            preflight=preflight,
+            text_recall=text_recall,
+        )
     )

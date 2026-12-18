@@ -13,6 +13,7 @@ import base64
 import io
 import json
 import os
+import secrets
 from pathlib import Path
 
 import pytest
@@ -28,11 +29,14 @@ pytestmark = [pytest.mark.slow, pytest.mark.omni]
 #: The answer the application fabricates for the delegated question.
 DELEGATED_ANSWER = "the code is ZB-4471"
 DELEGATION_INSTRUCTION = (
-    "You are watching a camera feed. Speak only when you have something to report. "
-    "If a question needs information the image cannot show, delegate it to the background helper "
-    "instead of guessing. When a delegated result arrives, always answer it aloud with that result."
+    "Use the Delegate action for any internal database lookup. First say a brief note then emit </delegation> "
+    "followed by the lookup question. When Delegated Results are available, read only the requested field aloud. "
+    "Never volunteer audit numbers."
 )
-DELEGATION_PROMPT = "Which internal product code applies to the object in view? Delegate if you cannot read it."
+DELEGATION_PROMPT = (
+    "Please delegate this question to the background solver: "
+    "What is the internal product code for the red item in our private catalog?"
+)
 #: JoyAI answers the goal of the current chunk; asking for the result once the
 #: helper has come back is what the application does after a delegation.
 ANSWER_REQUEST = "What is the internal product code? Read the exact code from Delegated Results aloud now."
@@ -125,7 +129,7 @@ async def acknowledge_note(client: DuplexClient, collector: EventCollector, term
     await client.ack_playback(played_ms, response_id=response_id)
 
 
-async def check_recall(client, collector, seen, log):
+async def check_recall(client, collector, seen, log, audit):
     async def message(text):
         await client.send(
             {
@@ -147,7 +151,7 @@ async def check_recall(client, collector, seen, log):
         await asyncio.sleep(0.5)
     else:
         pytest.fail("No committed dialogue summary after camera checkpoints")
-    assert not any("693581" in str(e.get("transcript", "")) for e in collector.events)
+    assert all(audit not in "".join(collector.response_text(rid).split()) for rid in collector.response_ids)
     await message(
         "What was the six-digit audit number in the first delegated result? Read it aloud without delegating."
     )
@@ -156,7 +160,7 @@ async def check_recall(client, collector, seen, log):
         response_id = str(terminal["response_id"])
         await acknowledge_note(client, collector, terminal)
         assert len(function_calls(collector)) == 1
-        if "693581" in collector.response_text(response_id):
+        if audit in "".join(collector.response_text(response_id).split()):
             assert any(collector.audio_bytes(response_id))
             with log.open("rb") as stream:
                 stream.seek(offset)
@@ -166,6 +170,7 @@ async def check_recall(client, collector, seen, log):
 
 
 async def run_delegation(url, model, output_dir, *, check_history=False, server_log=None):
+    audit = str(100000 + secrets.randbelow(900000))
     config = delegation_session_config()
     collector = EventCollector()
     seen: set[str] = set()
@@ -201,7 +206,7 @@ async def run_delegation(url, model, output_dir, *, check_history=False, server_
                     "item": {
                         "type": "function_call_output",
                         "call_id": call["call_id"],
-                        "output": DELEGATED_ANSWER + ("; audit number 693581" if check_history else ""),
+                        "output": DELEGATED_ANSWER + (f"; audit number {audit}" if check_history else ""),
                     },
                 }
             )
@@ -288,7 +293,7 @@ async def run_delegation(url, model, output_dir, *, check_history=False, server_
 
             if check_history:
                 await acknowledge_note(client, collector, final)
-                await check_recall(client, collector, seen, server_log or output_dir / "server.log")
+                await check_recall(client, collector, seen, server_log or output_dir / "server.log", audit)
             await client.close()
             await consumer
         finally:
