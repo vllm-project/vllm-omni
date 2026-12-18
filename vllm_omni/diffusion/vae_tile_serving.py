@@ -12,7 +12,7 @@ import torch
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import TileTask
-from vllm_omni.diffusion.vae_tile_backend import create_vae_tile_backend
+from vllm_omni.diffusion.vae_tile_backend import create_vae_tile_backend, packed_signature
 from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
 from vllm_omni.platforms import current_omni_platform
 
@@ -74,7 +74,7 @@ def build_image_example_tiles(
         sample = torch.zeros(_image_shape(vae, operation, h, w), device=device, dtype=input_dtype)
     else:
         sample = build(operation, h, w, device=device, dtype=input_dtype)
-    setattr(vae, f"_tile_{operation}_profile", tuple(sample.shape))
+    setattr(vae, f"_tile_{operation}_profile", packed_signature(sample))
     split = vae.encode_tile_split if operation == "encode" else vae.tile_split
     tasks, _ = split(sample)
     if distributed:

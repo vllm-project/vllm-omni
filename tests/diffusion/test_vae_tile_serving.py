@@ -648,12 +648,16 @@ def test_custom_image_example_and_forward(mocker):
     torch.testing.assert_close(vae.execute_tiled_decode(x, native), vae.decode_tile_batch(x))
     assert vae.vae_tile_runner.last_run["units"] == 2
     native.assert_called_once_with(x)
+    changed = x.double()
+    assert vae.execute_tiled_decode(changed, native) is x
+    native.assert_called_with(changed)
     assert vae.execute_tiled_encode(x, native) is x
 
 
-def test_off_profile_requests_bypass_packing_and_return_to_prepared_shape(image_vae, mocker):
+@pytest.mark.parametrize("layout", ["larger", "transposed"])
+def test_off_profile_requests_bypass_packing_and_return_to_prepared_shape(image_vae, mocker, layout):
     vae = image_vae
-    sample = torch.randn(1, 16, 1, 12, 12)
+    sample = torch.randn(1, 16, 1, 12, 12) if layout == "larger" else torch.randn(1, 16, 1, 8, 8).transpose(-1, -2)
     expected = vae.decode(sample).sample
     setup_vae_tile_runners(_image_worker(vae, mocker))
     runner = vae.vae_tile_runner

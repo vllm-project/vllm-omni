@@ -13,6 +13,7 @@ from vllm.logger import init_logger
 
 from vllm_omni.diffusion.distributed.parallel_state import get_world_group
 from vllm_omni.diffusion.distributed.utils import sync_stage_errors
+from vllm_omni.diffusion.vae_tile_backend import packed_signature
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.vae_tile_runner import VaeTileRunner
@@ -277,7 +278,7 @@ class DistributedVaeMixin:
         if (
             runner is not None
             and profile is not None
-            and (runner.prepared_report is None or image is None or tuple(image.shape) != profile)
+            and (runner.prepared_report is None or image is None or packed_signature(image) != profile)
         ):
             image = None
         if image is None:
