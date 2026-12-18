@@ -476,8 +476,10 @@ and the larger estimate is charged before preparing another operation.
 The local planner groups tensors by shape, strides, dtype and device. It packs
 one batch at a time and preserves real edge shapes and original batch extents.
 All forwards use the caller stream. Each graph signature owns one static input
-and output. The runner copies outputs before reuse. Unknown groups in auto mode
-use K=1. Missing graph signatures run eagerly without new profiling or capture.
+and output. The runner copies outputs before reuse. Before packing, the runner
+checks all local group counts and batch extents against the prepared profile.
+A profile miss routes the entire local request through single-tile eager execution
+without graph replay, profiling or capture.
 Weight changes invalidate prepared resources. Until preparation runs again,
 replay is disabled. Failed preparation can fall back to native tiling only after
 successful cleanup. Errors during inference propagate to the caller.

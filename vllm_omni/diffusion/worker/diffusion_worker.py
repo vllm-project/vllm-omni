@@ -1841,30 +1841,15 @@ class DiffusionWorker:
             return allocator.use_memory_pool(tag=tag)
         return nullcontext()
 
-    def shutdown(self) -> None:
-        """Shutdown the worker and release process-global resources."""
-        clear_process_weight_stack(owner=self)
-        if getattr(self, "_shutdown_complete", False):
-            return
-        _close_vae_tile_runtime(self)
-        self._shutdown_complete = True
-
-        # Detach every model-owned reference before releasing the CuMem pools.
-        # Inline executors stay in the parent process, so relying on their
-        # wrapper becoming unreachable is not sufficient for deterministic
-        # teardown between sequential engine instances.
+    def _shutdown_services(self, owns_parallel: bool) -> None:
         model_runner = getattr(self, "model_runner", None)
         lora_manager = getattr(self, "lora_manager", None)
-        if lora_manager is not None:
-            lora_manager.close()
-        # The manager still references its pipeline after close. Drop this
-        # local before cleanup tracebacks or CuMem pool release can retain it.
-        del lora_manager
-        self.model_runner = None
         self.lora_manager = None
-        self.profiler = None
-        self._sleep_saved_buffers = {}
-        self._step_lora_state = {}
+        try:
+            if lora_manager is not None:
+                lora_manager.close()
+        except Exception:
+            logger.exception("Failed to close diffusion LoRA manager")
 
         # WTE retains the pipeline independently of model_runner. Close its
         # transport before distributed teardown and drop both references before
@@ -1895,12 +1880,31 @@ class DiffusionWorker:
             except Exception:
                 logger.exception("Failed to close diffusion KV transfer manager during shutdown")
 
-        owns_parallel = getattr(self, "_owns_parallel", True)
         try:
             if owns_parallel:
                 shutdown_kv_connector()
         except Exception:
             logger.exception("Failed to shutdown diffusion KV connector")
+
+    def shutdown(self) -> None:
+        """Shutdown the worker and release process-global resources."""
+        clear_process_weight_stack(owner=self)
+        if getattr(self, "_shutdown_complete", False):
+            return
+        owns_parallel = getattr(self, "_owns_parallel", True)
+        try:
+            _close_vae_tile_runtime(self)
+        finally:
+            if not getattr(self, "_services_stopped", False):
+                self._shutdown_services(owns_parallel)
+                self._services_stopped = True
+
+        self._shutdown_complete = True
+        model_runner = getattr(self, "model_runner", None)
+        self.model_runner = None
+        self.profiler = None
+        self._sleep_saved_buffers = {}
+        self._step_lora_state = {}
 
         try:
             a2a_permute = sys.modules.get("vllm_omni.diffusion.distributed.a2a_permute")

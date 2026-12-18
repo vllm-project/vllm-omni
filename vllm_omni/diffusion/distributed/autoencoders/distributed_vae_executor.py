@@ -60,6 +60,8 @@ def dispatch_tiles(
 
     outputs = {}
     with planner.plan_batches(tasks) as batches:
+        if batches is None:
+            return [(task.tile_id, planner.exec_native(task)) for task in tasks]
         for group in batches:
             packed = planner.pack(group)
             with torch.inference_mode():

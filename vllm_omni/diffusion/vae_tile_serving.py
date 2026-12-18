@@ -123,8 +123,7 @@ def _bindings(
             continue
         device = param.device
         backend = create_vae_tile_backend(device, enable_graph=config.vae_tile_graph)
-        graph = config.vae_tile_graph and backend.enable_graph
-        if config.vae_tile_graph and not graph:
+        if config.vae_tile_graph and not backend.enable_graph:
             logger.warning("VAE tile graphs unavailable for %s on %s", operation, device)
 
         runner = VaeTileRunner(
@@ -134,7 +133,7 @@ def _bindings(
             contract=VaeTileContract(
                 operation=operation,
                 batching_safe=True,
-                capture_safe=graph,
+                capture_safe=config.vae_tile_graph,
                 mutable_state="none",
                 resident_weights=True,
                 weight_generation=0,
@@ -142,6 +141,7 @@ def _bindings(
             ),
             limits=VaeTileLimits(batch_size="auto"),
             backend=backend,
+            native_fallback=True,
         )
         examples = partial(
             build_image_example_tiles,

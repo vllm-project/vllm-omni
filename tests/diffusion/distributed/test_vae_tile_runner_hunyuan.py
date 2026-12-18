@@ -17,6 +17,7 @@ import pytest
 import torch
 
 from tests.helpers.mark import hardware_test
+from tests.helpers.vae_tile_controlled_backend import prepare_tiles
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_hunyuan import (
     DistributedAutoencoderKLHunyuan,
 )
@@ -132,8 +133,8 @@ def test_hunyuan_eager_runner_matches_native_tiles_and_merge(batch_size: int):
     assert len({tuple(task.tensor.shape) for task in tasks}) > 1
 
     runner = _attach_runner(vae, batch_size=batch_size)
-    runner_tasks = _clone_tasks(tasks)
-    runner_outputs = dict(runner.run(runner_tasks))
+    prepare_tiles(runner, tasks)
+    runner_outputs = dict(runner.run(tasks))
     oracle_outputs = _oracle_run(
         _clone_tasks(tasks),
         execute_fn=vae.decoder,
@@ -169,6 +170,7 @@ def test_hunyuan_eager_runner_matches_native_tiles_and_merge(batch_size: int):
         assert runner.last_run["full_batches"] + runner.last_run["tail_batches"] >= 1
 
     saved = {tile_id: value.clone() for tile_id, value in runner_outputs.items()}
-    _ = runner.run(_clone_tasks(tasks))
+    fresh, _ = vae.tile_split(z.detach().clone())
+    runner.run(fresh)
     for tile_id, value in runner_outputs.items():
         assert torch.equal(value, saved[tile_id])

@@ -132,6 +132,7 @@ class VaeTileRunner:
         limits: VaeTileLimits | None = None,
         batch_axis: int = 0,
         backend: VaeTileBackend | None = None,
+        native_fallback: bool = False,
     ) -> None:
         if contract.operation not in ("decode", "encode"):
             raise ValueError(
@@ -145,6 +146,7 @@ class VaeTileRunner:
         if batch_axis != 0:
             raise ValueError("Concatenation packing only supports batch_axis=0")
 
+        self.native_fallback = native_fallback
         self.runner_id = runner_id
         self.device = torch.device(device)
         self.execute_fn = execute_fn
@@ -226,10 +228,12 @@ class VaeTileRunner:
                 k = sizes[key]
                 if not batch_extents({len(group)}, k).issubset(prepared.extents[key]):
                     raise VaeTileAdmissionError("Unmeasured tile batch extent")
-        for key, group in groups.items():
-            k = sizes.get(key, 1)
-            for start in range(0, len(group), k):
-                yield k, group[start : start + k]
+        return (
+            (k, group[start : start + k])
+            for key, group in groups.items()
+            for k in [sizes.get(key, 1)]
+            for start in range(0, len(group), k)
+        )
 
     def pack(self, tasks: Sequence[TileTask]) -> _PackedBatch:
         tensors = []
@@ -356,23 +360,46 @@ class VaeTileRunner:
     def run(self, tasks: list[TileTask]) -> list[tuple[int, torch.Tensor]]:
         return dispatch_tiles(tasks, self.exec, self.exec_many, self)
 
+    def exec_native(self, task: TileTask) -> torch.Tensor:
+        assert isinstance(task.tensor, torch.Tensor)
+        with torch.inference_mode():
+            output = self._execute_tensor(task.tensor)
+        with torch.inference_mode(False):
+            return output.detach().clone()
+
     @contextmanager
-    def plan_batches(self, tasks: list[TileTask]) -> Iterator[Iterator[list[TileTask]]]:
+    def plan_batches(self, tasks: list[TileTask]) -> Iterator[Iterator[list[TileTask]] | None]:
         lease = self._gate.lease() if self._gate is not None else nullcontext()
         with lease, self._exclusive():
             self._check_live()
             if len({t.tile_id for t in tasks}) != len(tasks):
                 raise ValueError("Duplicate tile IDs")
             try:
-                yield self._planned_groups(tasks)
+                try:
+                    plan = self._plan(tasks)
+                except VaeTileAdmissionError:
+                    if not self.native_fallback:
+                        raise
+                    self.last_run = dict(
+                        tiles=len(tasks),
+                        units=len(tasks),
+                        mode="native",
+                        graph_batches=0,
+                        fallback_reason="profile_miss" if self._prepared else "unprepared",
+                    )
+                    yield None
+                else:
+                    yield self._planned_groups(tasks, plan)
             finally:
                 self.backend.synchronize()
 
-    def _planned_groups(self, tasks: list[TileTask]) -> Iterator[list[TileTask]]:
+    def _planned_groups(
+        self, tasks: list[TileTask], plan: Iterator[tuple[int, list[TileTask]]]
+    ) -> Iterator[list[TileTask]]:
         prepared = self._prepared
         reason = None if prepared else "unprepared"
         full = tail = self._replays = 0
-        for k, group in self._plan(tasks):
+        for k, group in plan:
             yield group
             full += int(len(group) == k)
             tail += int(len(group) < k)

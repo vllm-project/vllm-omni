@@ -607,3 +607,17 @@ def test_generic_vae_auto_batch_without_model_registration(mocker):
         for tile_id, output in runner.run(tasks):
             torch.testing.assert_close(output, module(tasks[tile_id].tensor))
         assert runner.last_run["units"] == 1
+
+
+def test_off_profile_requests_bypass_packing_and_return_to_prepared_shape(image_vae, mocker):
+    vae = image_vae
+    sample = torch.randn(1, 16, 1, 12, 12)
+    expected = vae.decode(sample).sample
+    setup_vae_tile_runners(_image_worker(vae, mocker))
+    runner = vae.vae_tile_runner
+    pack = mocker.spy(runner, "pack")
+    torch.testing.assert_close(vae.decode(sample).sample, expected)
+    pack.assert_not_called()
+    assert runner.last_run["mode"] == "native"
+    vae.decode(torch.randn(1, 16, 1, 8, 8))
+    assert runner.last_run["units"] == 4

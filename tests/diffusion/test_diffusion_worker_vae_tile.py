@@ -282,3 +282,32 @@ def test_worker_retires_registered_runner(mocker, replace):
     assert not old.has_runners
     with pytest.raises(RuntimeError, match="closed"):
         runner.run(_tiles())
+
+
+def test_shutdown_preserves_weights_and_retries_retirement(mocker):
+    worker = _worker(mocker)
+    worker._owns_sleep_pool = True
+    worker.lora_manager = lora = mocker.Mock()
+    worker.weight_transfer_engine = transfer = mocker.Mock()
+    model = worker.model_runner
+    model.kv_transfer_manager = kv = mocker.Mock()
+    connector = mocker.patch.object(worker_module, "shutdown_kv_connector")
+    destroy = mocker.patch.object(worker_module, "destroy_distributed_env")
+    allocator = mocker.patch.object(worker_module, "_get_mem_allocator_instance")
+    runner = _runner()
+    worker.register_vae_tile_runner(runner, lambda: [_tiles()])
+    mocker.patch.object(runner.backend, "release", side_effect=[RuntimeError("graph retirement"), None])
+    with pytest.raises(RuntimeError, match="graph retirement"):
+        worker.shutdown()
+    assert worker.model_runner is model
+    allocator.assert_not_called()
+    destroy.assert_not_called()
+    worker._owns_sleep_pool = False
+    worker.shutdown()
+    assert worker.model_runner is None
+    destroy.assert_called_once()
+    lora.close.assert_called_once()
+    transfer.shutdown.assert_called_once()
+    model.offload_backend.shutdown.assert_called_once()
+    kv.close.assert_called_once()
+    connector.assert_called_once()

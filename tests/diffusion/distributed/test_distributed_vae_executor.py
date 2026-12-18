@@ -405,6 +405,7 @@ def test_execute_dispatches_packed_batches_and_single_tail(monkeypatch):
 
 @pytest.mark.parametrize("distributed", [False, True])
 def test_image_tiles_share_dispatch(monkeypatch, distributed):
+    from tests.helpers.vae_tile_controlled_backend import ControlledBackend, prepare_tiles
     from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
 
     calls = []
@@ -415,6 +416,7 @@ def test_image_tiles_share_dispatch(monkeypatch, distributed):
 
     runner = VaeTileRunner(
         runner_id="image",
+        backend=ControlledBackend(),
         device=torch.device("cpu"),
         execute_fn=forward,
         contract=VaeTileContract("decode", True, False, "none", True, 0),
@@ -432,6 +434,7 @@ def test_image_tiles_share_dispatch(monkeypatch, distributed):
     def merge(outputs, grid):
         return torch.cat([outputs[(i,)] for i in range(grid.grid_shape[0])], dim=4)
 
+    prepare_tiles(runner, split(inputs)[0])
     result = vae._execute_image_tiles(inputs, split, lambda _: pytest.fail("native fallback"), merge, runner)
     assert calls == [2, 1]
     torch.testing.assert_close(result, inputs + 1)
