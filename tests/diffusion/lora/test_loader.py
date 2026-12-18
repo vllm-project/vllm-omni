@@ -324,6 +324,25 @@ class TestLoraLoaderMixin:
         # validate the weights are restored
         assert_params_equal(pipeline.transformer, original_params)
 
+    def test_load_lora_into_module_later_shape_mismatch_leaves_earlier_layers_unchanged(self):
+        pipeline = DummyPipeline(2, HEAD_DIM)
+        original_params = {name: param.detach().clone() for name, param in pipeline.transformer.named_parameters()}
+        lora_state_dict = {
+            "transformer.blocks.0.attn.to_out.lora_A.weight": torch.randn(RANK, HEAD_DIM),
+            "transformer.blocks.0.attn.to_out.lora_B.weight": torch.randn(HEAD_DIM, RANK),
+            "transformer.blocks.1.attn.to_out.lora_A.weight": torch.randn(RANK, HEAD_DIM),
+            "transformer.blocks.1.attn.to_out.lora_B.weight": torch.randn(HEAD_DIM + 4, RANK),
+        }
+
+        with pytest.raises(
+            ValueError,
+            match=r"LoRA delta shape .* does not match parameter transformer\.blocks\.1\.attn\.to_out\.weight",
+        ):
+            pipeline.load_lora_into_module(lora_state_dict, pipeline.transformer)
+
+        for name, param in pipeline.transformer.named_parameters():
+            assert_close(param, original_params[name], rtol=0, atol=0)
+
 
 # ======================================================
 # Test QwenImageLoraLoaderMixin
@@ -675,6 +694,86 @@ def test_wan_load_lora_weights_invalid_second_file_leaves_first_unchanged(mocker
     assert_params_equal(pipeline.transformer, original_high)
     assert_params_equal(pipeline.transformer_2, original_low)
     assert "adapter_invalid" not in pipeline.lora_loaded
+
+
+def test_wan_load_lora_weights_shape_mismatch_in_second_transformer_leaves_both_unchanged(
+    mocker: MockerFixture,
+):
+    pipeline = DummyWanPipeline(2, HEAD_DIM)
+    original_high = {name: param.detach().clone() for name, param in pipeline.transformer.named_parameters()}
+    original_low = {name: param.detach().clone() for name, param in pipeline.transformer_2.named_parameters()}
+
+    high_sd = make_lora_state_dict_for_module(pipeline.transformer)
+    low_sd = {
+        "transformer.blocks.0.attn.to_out.0.lora_A.weight": torch.randn(RANK, HEAD_DIM),
+        "transformer.blocks.0.attn.to_out.0.lora_B.weight": torch.randn(HEAD_DIM, RANK),
+        "transformer.blocks.1.attn.to_out.0.lora_A.weight": torch.randn(RANK, HEAD_DIM),
+        "transformer.blocks.1.attn.to_out.0.lora_B.weight": torch.randn(HEAD_DIM + 4, RANK),
+    }
+    mocker.patch(
+        "vllm_omni.diffusion.lora.loader._load_lora_state_dict",
+        side_effect=[high_sd, low_sd],
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=r"LoRA delta shape .* does not match parameter transformer\.blocks\.1\.attn\.to_out\.weight",
+    ):
+        pipeline.load_lora_weights(["high.safetensors", "low.safetensors"], "adapter_mismatch")
+
+    for name, param in pipeline.transformer.named_parameters():
+        assert_close(param, original_high[name], rtol=0, atol=0)
+    for name, param in pipeline.transformer_2.named_parameters():
+        assert_close(param, original_low[name], rtol=0, atol=0)
+    assert "adapter_mismatch" not in pipeline.lora_loaded
+
+
+def test_wan_load_lora_weights_rolls_back_partial_writes_on_apply_error(mocker: MockerFixture):
+    pipeline = DummyWanPipeline(2, HEAD_DIM)
+    original_high = {name: param.detach().clone() for name, param in pipeline.transformer.named_parameters()}
+    original_low = {name: param.detach().clone() for name, param in pipeline.transformer_2.named_parameters()}
+
+    high_sd = make_lora_state_dict_for_module(pipeline.transformer)
+    low_block0_a = torch.randn(RANK, HEAD_DIM)
+    low_sd = {
+        "transformer.blocks.0.attn.to_out.0.lora_A.weight": low_block0_a,
+        "transformer.blocks.0.attn.to_out.0.lora_B.weight": torch.randn(HEAD_DIM, RANK),
+        "transformer.blocks.1.attn.to_out.0.lora_A.weight": torch.randn(RANK, HEAD_DIM),
+        "transformer.blocks.1.attn.to_out.0.lora_B.weight": torch.randn(HEAD_DIM, RANK),
+    }
+    mocker.patch(
+        "vllm_omni.diffusion.lora.loader._load_lora_state_dict",
+        side_effect=[high_sd, low_sd],
+    )
+
+    original_prepare = _prepare_lora_delta
+    saw_mutated_early_layer = False
+
+    def fail_on_second_block(state_dict, base_key, *args, **kwargs):
+        nonlocal saw_mutated_early_layer
+        if (
+            state_dict.get("transformer.blocks.0.attn.to_out.lora_A.weight") is low_block0_a
+            and base_key == "transformer.blocks.1.attn.to_out"
+        ):
+            saw_mutated_early_layer = not torch.equal(
+                pipeline.transformer_2.blocks[0].attn.to_out.weight,
+                original_low["blocks.0.attn.to_out.weight"],
+            )
+            raise RuntimeError("injected apply failure")
+        return original_prepare(state_dict, base_key, *args, **kwargs)
+
+    mocker.patch(
+        "vllm_omni.diffusion.lora.loader._prepare_lora_delta",
+        side_effect=fail_on_second_block,
+    )
+
+    with pytest.raises(RuntimeError, match="injected apply failure"):
+        pipeline.load_lora_weights(["high.safetensors", "low.safetensors"], "adapter_apply_err")
+
+    assert saw_mutated_early_layer
+    assert_params_equal(pipeline.transformer, original_high)
+    assert_params_equal(pipeline.transformer_2, original_low)
+    assert "adapter_apply_err" not in pipeline.lora_loaded
 
 
 def test_prepare_lora_delta_disambiguates_prefix_overlapping_stacked_names():
