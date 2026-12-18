@@ -81,12 +81,12 @@ def test_npu_gate_falls_back_during_graph_capture(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "splits,expected",
+    "chunk_sizes,expected",
     [((2, 10, 2), 3), ((5, 4, 5), 3), ((1, 12, 1), 3), ((2, 9, 2), 0), ((7, 7), 0), (None, 0)],
 )
-def test_npu_explicit_widths_must_cover_each_rank(splits, expected):
+def test_npu_explicit_chunk_sizes_must_cover_each_rank(chunk_sizes, expected):
     attention, strategy, tensor, metadata = _case(9440, heads=56, head_dim=128, world=4, chunks=3)
-    strategy.ce_overlap_head_splits = splits
+    strategy.ce_overlap_chunk_sizes = chunk_sizes
     assert _gate(attention, strategy, tensor, metadata) == expected
 
 
@@ -95,12 +95,12 @@ def test_explicit_head_count_mismatch_warns_once(monkeypatch):
     handle = Mock()
     monkeypatch.setattr(layer.logger, "handle", handle)
 
-    for splits in (None, (2, 10, 2)):
-        strategy.ce_overlap_head_splits = splits
+    for chunk_sizes in (None, (2, 10, 2)):
+        strategy.ce_overlap_chunk_sizes = chunk_sizes
         _gate(attention, strategy, tensor, metadata)
     handle.assert_not_called()
 
-    strategy.ce_overlap_head_splits = (3, 8, 2)
+    strategy.ce_overlap_chunk_sizes = (3, 8, 2)
     for _ in range(2):
         assert _gate(attention, strategy, tensor, metadata) == 0
     handle.assert_called_once()
@@ -109,33 +109,33 @@ def test_explicit_head_count_mismatch_warns_once(monkeypatch):
     assert "standard exchange" in message
 
 
-def test_small_equal_groups_require_explicit_widths():
+def test_small_equal_groups_require_explicit_chunk_sizes():
     attention, strategy, tensor, metadata = _case(4720, heads=56, head_dim=128, world=8, chunks=7)
     assert _gate(attention, strategy, tensor, metadata) == 0
-    strategy.ce_overlap_head_splits = (1,) * 7
+    strategy.ce_overlap_chunk_sizes = (1,) * 7
     assert _gate(attention, strategy, tensor, metadata) == 7
 
 
 def test_explicit_narrow_edge_groups_keep_other_guards(monkeypatch):
     attention, strategy, tensor, metadata = _case(4720, heads=56, head_dim=128, world=8, chunks=3)
-    strategy.ce_overlap_head_splits = (1, 5, 1)
+    strategy.ce_overlap_chunk_sizes = (1, 5, 1)
     assert _gate(attention, strategy, tensor, metadata) == 3
     monkeypatch.setattr(layer, "_stream_capture_active", lambda device_type: True)
     assert _gate(attention, strategy, tensor, metadata) == 0
 
 
-def test_layer_forwards_ordered_widths_to_npu_runner(monkeypatch):
+def test_layer_forwards_ordered_chunk_sizes_to_npu_runner(monkeypatch):
     attention, strategy, tensor, metadata = _case(8, heads=56, world=4, chunks=3)
     attention._with_kv_cache_dtype = lambda m: m
     strategy._ulysses_pg = object()
-    strategy.ce_overlap_head_splits = (2, 9, 3)
+    strategy.ce_overlap_chunk_sizes = (2, 9, 3)
     runner = Mock(return_value=tensor)
     monkeypatch.setattr(npu_overlap, "run_ulysses_overlap_npu", runner)
 
     chunks = _gate(attention, strategy, tensor, metadata)
     layer.Attention._forward_ulysses_ce_overlap(attention, strategy, tensor, tensor, tensor, metadata, chunks)
 
-    runner.assert_called_once_with(strategy._ulysses_pg, tensor, tensor, tensor, ANY, chunks=3, head_splits=(2, 9, 3))
+    runner.assert_called_once_with(strategy._ulysses_pg, tensor, tensor, tensor, ANY, chunks=3, chunk_sizes=(2, 9, 3))
 
 
 def _stub_npu(monkeypatch):
@@ -193,7 +193,7 @@ def test_runner_cache_reuses_one_instance_across_shape_changes(monkeypatch):
     assert npu_overlap._RUNNERS[(pg.group_name, torch.device("cpu"))] is fake
 
 
-def test_ordered_splits_control_buffers_and_wire_offsets(monkeypatch):
+def test_ordered_chunk_sizes_control_buffers_and_wire_offsets(monkeypatch):
     _stub_npu(monkeypatch)
     compute = object()
     active = compute
@@ -248,10 +248,10 @@ def test_ordered_splits_control_buffers_and_wire_offsets(monkeypatch):
     assert torch.equal(result, q + k * 2 + v * 3)
 
 
-@pytest.mark.parametrize("splits", [(2, 0, 4), (2, 3, 2), (3, 3), (True, 3, 2)])
-def test_invalid_layout_never_launches_an_exchange(monkeypatch, splits):
+@pytest.mark.parametrize("chunk_sizes", [(2, 0, 4), (2, 3, 2), (3, 3), (True, 3, 2)])
+def test_invalid_layout_never_launches_an_exchange(monkeypatch, chunk_sizes):
     _stub_npu(monkeypatch)
     runner = npu_overlap.NPUOverlapUlysses(SimpleNamespace(group_name="g"), device=torch.device("cpu"))
-    with pytest.raises(ValueError, match="positive widths"):
-        runner._configure(3, 12, 2, 3, torch.float32, splits)
+    with pytest.raises(ValueError, match="positive chunk sizes"):
+        runner._configure(3, 12, 2, 3, torch.float32, chunk_sizes)
     assert runner.layout is None

@@ -900,8 +900,8 @@ class OmniServeCommand(CLISubcommand):
             help=(
                 "Split each rank's attention heads into this many chunks and overlap their exchange with attention. "
                 "Equal chunks require the count to divide num_heads / ulysses_degree. On Ascend, set "
-                "ulysses_overlap_head_splits in --additional-config to specify one positive integer width per chunk. "
-                "Layers whose local head count differs from the sum of the widths use the standard exchange. "
+                "ulysses_overlap_chunk_sizes in --additional-config to specify a positive head count for each chunk. "
+                "Layers whose local head count differs from the sum of the chunk sizes use the standard exchange. "
                 "NPU uses chunked HCCL over the default transport. CUDA requires the copy-engine transport and "
                 "ignores this option when auto resolves to nccl. Requires strict pure Ulysses. 0 disables (default)."
             ),

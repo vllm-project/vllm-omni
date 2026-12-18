@@ -1389,17 +1389,17 @@ class Attention(nn.Module):
             return 0
         if query.dim() != 4 or query.shape[0] != 1 or key.shape != query.shape or value.shape != query.shape:
             return 0
-        splits = getattr(strategy, "ce_overlap_head_splits", None)
+        chunk_sizes = getattr(strategy, "ce_overlap_chunk_sizes", None)
         world = sp_group.ulysses_world_size
-        if splits is not None:
-            if query.device.type != "npu" or len(splits) != chunks:
+        if chunk_sizes is not None:
+            if query.device.type != "npu" or len(chunk_sizes) != chunks:
                 return 0
-            expected = sum(splits)
+            expected = sum(chunk_sizes)
             if expected * world != query.shape[2]:
                 logger.warning_once(
-                    "Ulysses head splits %s require %d heads per rank, but this layer has %g "
+                    "Ulysses chunk sizes %s require %d heads per rank, but this layer has %g "
                     "(%d heads across %d ranks). Falling back to the standard exchange.",
-                    splits,
+                    chunk_sizes,
                     expected,
                     query.shape[2] / world,
                     query.shape[2],
@@ -1409,7 +1409,7 @@ class Attention(nn.Module):
         elif query.shape[2] % (world * chunks):
             return 0
         if query.device.type == "npu":
-            if splits is None:
+            if chunk_sizes is None:
                 per_peer = query.shape[1] * (query.shape[2] // (world * chunks)) * query.shape[3]
                 if per_peer * query.element_size() < _NPU_OVERLAP_MIN_CHUNK_BYTES:
                     return 0
@@ -1460,7 +1460,7 @@ class Attention(nn.Module):
             tuple(query.shape),
             query.dtype,
             chunks,
-            getattr(strategy, "ce_overlap_head_splits", None),
+            getattr(strategy, "ce_overlap_chunk_sizes", None),
         )
         exact = VERDICTS.get(verdict_key)
         if exact is not None:
@@ -1507,7 +1507,7 @@ class Attention(nn.Module):
             value,
             lambda q, k, v: self._run_local_attention(q, k, v, attn_metadata),
             chunks=chunks,
-            head_splits=getattr(strategy, "ce_overlap_head_splits", None),
+            chunk_sizes=getattr(strategy, "ce_overlap_chunk_sizes", None),
         )
         # The runner reuses its output buffer on the next call, so model code gets its own copy.
         return output.clone()

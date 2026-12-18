@@ -115,8 +115,8 @@ def test_eligible_layer_runs_local_attention_per_chunk(monkeypatch):
 
     attention._run_local_attention = local_attention
 
-    def runner(pg, query, key, value, attn_fn, *, chunks, head_splits):
-        assert head_splits is None
+    def runner(pg, query, key, value, attn_fn, *, chunks, chunk_sizes):
+        assert chunk_sizes is None
         assert pg == "pg" and chunks == 2
         return attn_fn(query, key, value)
 
@@ -189,10 +189,10 @@ def test_overlap_is_verified_once_then_reused(monkeypatch, match):
         assert second is None and calls == []
 
 
-def test_verdict_is_keyed_by_ordered_widths(monkeypatch):
+def test_verdict_is_keyed_by_ordered_chunk_sizes(monkeypatch):
     attention, call, calls, _, verdicts = _verifying_layer(monkeypatch)
-    for widths in [(1, 3), (3, 1), (1, 3), None]:
-        attention.strategy.ce_overlap_head_splits = widths
+    for chunk_sizes in [(1, 3), (3, 1), (1, 3), None]:
+        attention.strategy.ce_overlap_chunk_sizes = chunk_sizes
         call()
     assert len(verdicts) == calls.count("all_reduce") == 3
 

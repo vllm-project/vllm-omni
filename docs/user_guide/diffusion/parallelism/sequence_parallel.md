@@ -271,16 +271,16 @@ DiT stage of your `vllm serve` command.
 
 ```bash
 --ulysses-overlap-chunks 3 \
---additional-config '{"ulysses_overlap_head_splits":[2,10,2]}'
+--additional-config '{"ulysses_overlap_chunk_sizes":[2,10,2]}'
 ```
 
 Use identical settings on every rank. Set a positive chunk count and
-supply one positive integer per chunk in `ulysses_overlap_head_splits`.
-If the widths do not sum to a layer's local head count, that layer
+supply one positive head count per chunk in `ulysses_overlap_chunk_sizes`.
+If the chunk sizes do not sum to a layer's local head count, that layer
 uses the standard exchange.
 
-Without explicit widths, heads must divide evenly and each tensor slice
-per peer must reach 3 MiB. Explicit widths allow smaller slices, such as
+Without explicit chunk sizes, heads must divide evenly and each tensor slice
+per peer must reach 3 MiB. Explicit chunk sizes allow smaller slices, such as
 `[1,12,1]` on four ranks or `[1,5,1]` on eight. Small transfers can cost
 more than they save. Measure the complete request on your hardware.
 

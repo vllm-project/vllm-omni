@@ -267,20 +267,20 @@ def run_ulysses_ce_overlap(
     attn_fn,
     *,
     chunks: int,
-    head_splits: tuple[int, ...] | None = None,
+    chunk_sizes: tuple[int, ...] | None = None,
 ) -> torch.Tensor:
     """Overlap QKV exchange with attn_fn and return the runner's reusable output.
 
-    CUDA workspace growth is collective across ranks. Explicit head_splits
+    CUDA workspace growth is collective across ranks. Explicit chunk_sizes
     select the ordered NPU layout and raise ValueError on other devices.
     """
     if query.device.type == "npu":
         # Ascend has no copy engines, so the same pipeline is built from asynchronous HCCL collectives.
         from vllm_omni.diffusion.attention.parallel.ulysses_overlap_npu import run_ulysses_overlap_npu
 
-        return run_ulysses_overlap_npu(pg, query, key, value, attn_fn, chunks=chunks, head_splits=head_splits)
-    if head_splits is not None:
-        raise ValueError("explicit head splits require NPU HCCL overlap")
+        return run_ulysses_overlap_npu(pg, query, key, value, attn_fn, chunks=chunks, chunk_sizes=chunk_sizes)
+    if chunk_sizes is not None:
+        raise ValueError("explicit chunk sizes require NPU HCCL overlap")
     _, s, h, d = query.shape
     cache_key = (pg.group_name, query.device)
     runner = _RUNNERS.get(cache_key)

@@ -83,34 +83,34 @@ def test_ce_overlap_chunks_are_forwarded_on_npu_over_the_default_transport(monke
     kwargs = strategy.call_args.kwargs
     assert kwargs["ulysses_a2a_permute"] is False
     assert kwargs["ce_overlap_chunks"] == 4
-    assert kwargs["ce_overlap_head_splits"] is None
+    assert kwargs["ce_overlap_chunk_sizes"] is None
 
 
-def test_explicit_npu_splits_are_immutable(monkeypatch, parallel_context):
+def test_explicit_npu_chunk_sizes_are_immutable(monkeypatch, parallel_context):
     monkeypatch.setattr(factory.current_omni_platform, "is_npu", lambda: True)
     parallel_context.ulysses_overlap_chunks = 3
-    widths = [2, 10, 2]
-    factory.get_forward_context().omni_diffusion_config.additional_config = {"ulysses_overlap_head_splits": widths}
+    chunk_sizes = [2, 10, 2]
+    factory.get_forward_context().omni_diffusion_config.additional_config = {"ulysses_overlap_chunk_sizes": chunk_sizes}
     strategy = factory.build_parallel_attention_strategy(scatter_idx=2, gather_idx=1, use_sync=False)
-    widths[0] = 1
-    assert strategy.ce_overlap_head_splits == (2, 10, 2)
+    chunk_sizes[0] = 1
+    assert strategy.ce_overlap_chunk_sizes == (2, 10, 2)
     assert strategy.ce_overlap_chunks == 3
 
 
-@pytest.mark.parametrize("widths", [[], [1], [True, 2], [0, 2], [1, -1], [1.0, 1], "2,3"])
-def test_invalid_npu_splits_rejected(monkeypatch, widths):
+@pytest.mark.parametrize("chunk_sizes", [[], [1], [True, 2], [0, 2], [1, -1], [1.0, 1], "2,3"])
+def test_invalid_npu_chunk_sizes_rejected(monkeypatch, chunk_sizes):
     monkeypatch.setattr(factory.current_omni_platform, "is_npu", lambda: True)
-    with pytest.raises(ValueError, match="ulysses_overlap_head_splits"):
-        factory._npu_head_splits(widths, 2, 4)
+    with pytest.raises(ValueError, match="ulysses_overlap_chunk_sizes"):
+        factory._npu_chunk_sizes(chunk_sizes, 2, 4)
 
 
-def test_npu_splits_require_enabled_npu_overlap(monkeypatch):
-    widths = [2, 12]
+def test_npu_chunk_sizes_require_enabled_npu_overlap(monkeypatch):
+    chunk_sizes = [2, 12]
     monkeypatch.setattr(factory.current_omni_platform, "is_npu", lambda: False)
     with pytest.raises(ValueError, match="NPU"):
-        factory._npu_head_splits(widths, 2, 4)
+        factory._npu_chunk_sizes(chunk_sizes, 2, 4)
     monkeypatch.setattr(factory.current_omni_platform, "is_npu", lambda: True)
     with pytest.raises(ValueError, match="ulysses_overlap_chunks"):
-        factory._npu_head_splits(widths, 0, 4)
+        factory._npu_chunk_sizes(chunk_sizes, 0, 4)
     with pytest.raises(ValueError, match="degree"):
-        factory._npu_head_splits(widths, 2, 1)
+        factory._npu_chunk_sizes(chunk_sizes, 2, 1)
