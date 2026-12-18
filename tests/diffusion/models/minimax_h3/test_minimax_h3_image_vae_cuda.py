@@ -202,6 +202,30 @@ def test_dropped_graphed_vae_releases_immediately_and_next_capture_succeeds(rele
     assert injected[0]() is None
 
 
+def test_decoder_dtype_conversion_resets_and_recaptures_live_cuda_graphs(release_vae):
+    """Converting decoder weights on a live graphed VAE must reset cached graphs and recapture cleanly."""
+    vae = release_vae(_make_small_vae())
+    latent = torch.randn(1, 24, 1, 10, 14, device="cuda")
+
+    vae.decode_latent(latent, use_cuda_graph=True)
+    first_graphs = vae._decode_graphs
+    assert first_graphs is not None and len(first_graphs.entries) == 1
+    dead_graphs = weakref.ref(first_graphs)
+
+    vae.prepare_decoder_weights(torch.float32)
+    assert vae._decode_graphs is None
+    assert first_graphs.entries == {}
+    del first_graphs
+    assert dead_graphs() is None
+
+    recaptured = vae.decode_latent(latent, use_cuda_graph=True)
+    again = vae.decode_latent(latent, use_cuda_graph=True)
+    eager = vae.decode_latent(latent)
+    assert vae._decode_graphs is not None and len(vae._decode_graphs.entries) == 1
+    assert torch.equal(recaptured, eager)
+    assert torch.equal(again, eager)
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_batched_tile_decode_matches_single_tile_and_bypasses_graphs(dtype):
     vae = _make_small_vae()
