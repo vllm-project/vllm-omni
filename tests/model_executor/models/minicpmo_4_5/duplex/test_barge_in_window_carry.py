@@ -2051,6 +2051,20 @@ def test_keep_cut_then_evict_replays_only_complete_backend_frames(rows, expected
     assert rebuilt == expected
 
 
+def _interrupt_and_admit(sched, old, request_id, mode, *, budget):
+    policy = sched._window_policy
+    old.num_computed_tokens = old.num_prompt_tokens
+    policy.observe_progress(old)
+    policy.before_finish(sched.requests, [old.request_id], aborted=True)
+    new = _new_request(request_id)
+    first = _first_input(new, mode)
+    first["runtime_config"]["duplex_window_config"].update(
+        context_max_units=0, basic_window_high_tokens=budget + 1, basic_window_low_tokens=budget
+    )
+    policy.prepare_admission(new, 4096)
+    return new, first
+
+
 @pytest.mark.parametrize("mode", ["basic", "context"])
 @pytest.mark.parametrize("unpacked", [False, True])
 def test_admission_eviction_replays_complete_result_from_cut(mode, unpacked):
@@ -2062,15 +2076,7 @@ def test_admission_eviction_replays_complete_result_from_cut(mode, unpacked):
     cfg["duplex_tool_frame_lengths"] = [2]
     policy.prepare_admission(old, 4096)
     _start(sched, old)
-    old.num_computed_tokens = old.num_prompt_tokens
-    policy.observe_progress(old)
-    policy.before_finish(sched.requests, [old.request_id], aborted=True)
-    new = _new_request(_stage0_id("archive", 1))
-    first = _first_input(new, mode)
-    first["runtime_config"]["duplex_window_config"].update(
-        context_max_units=0, basic_window_high_tokens=12, basic_window_low_tokens=11
-    )
-    policy.prepare_admission(new, 4096)
+    new, first = _interrupt_and_admit(sched, old, _stage0_id("archive", 1), mode, budget=11)
     plan = first["stage0_window"]
     assert plan["evicted_at_cut"] == 1 and plan["carried_units"] == 0
     assert new._duplex_archived_tool_lengths == [2]
@@ -2092,15 +2098,7 @@ def test_admission_eviction_replays_complete_result_from_cut(mode, unpacked):
     assert rebuilt == [1, 2, 3, 21, 22, *range(40, 46)]
 
     _start(sched, new)
-    new.num_computed_tokens = new.num_prompt_tokens
-    policy.observe_progress(new)
-    policy.before_finish(sched.requests, [new.request_id], aborted=True)
-    third = _new_request(_stage0_id("archive", 2))
-    incoming = _first_input(third, mode)
-    incoming["runtime_config"]["duplex_window_config"].update(
-        context_max_units=0, basic_window_high_tokens=12, basic_window_low_tokens=11
-    )
-    policy.prepare_admission(third, 4096)
+    third, incoming = _interrupt_and_admit(sched, new, _stage0_id("archive", 2), mode, budget=11)
     assert third.num_prompt_tokens == 11 and incoming["open_input_start"] == 5
     assert third._duplex_archived_tool_lengths == [2]
     ops = policy.on_schedule(
@@ -2125,15 +2123,7 @@ def test_admission_bounds_batched_results_individually(mode):
     policy.prepare_admission(old, 4096)
     _start(sched, old)
     old._duplex_archived_tool_lengths = [1] * 7
-    old.num_computed_tokens = old.num_prompt_tokens
-    policy.observe_progress(old)
-    policy.before_finish(sched.requests, [old.request_id], aborted=True)
-    new = _new_request(_stage0_id("batch", 1))
-    first = _first_input(new, mode)
-    first["runtime_config"]["duplex_window_config"].update(
-        context_max_units=0, basic_window_high_tokens=19, basic_window_low_tokens=18
-    )
-    policy.prepare_admission(new, 4096)
+    new, first = _interrupt_and_admit(sched, old, _stage0_id("batch", 1), mode, budget=18)
     assert new._duplex_archived_tool_lengths == [1] * 7 + [2]
     assert new.num_prompt_tokens == 18 and first["open_input_start"] == 12
     ops = policy.on_schedule(

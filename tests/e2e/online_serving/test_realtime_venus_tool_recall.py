@@ -199,14 +199,9 @@ async def _run_recall(
         missing = "tool admission" if product is not None and accepted is None else "spoken response"
         raise AssertionError(f"{product or 'recall'}: timed out waiting for {missing}; tool requests: {requested}")
 
-    async def stream_media(seconds: int) -> None:
-        nonlocal media_seconds_sent, frames_sent
-        samples = np.arange(16_000)
-        for second in range(media_seconds_sent, media_seconds_sent + seconds):
-            pcm = (180 * np.sin(2 * np.pi * (137 + second % 29) * samples / 16_000)).astype("<i2").tobytes()
-            frames_sent += await client.stream_pcm(pcm, is_speech=False, video_frames=[_camera_frame(second)])
-            media_seconds_sent += 1
-        print(f"streamed {media_seconds_sent}s and {frames_sent} camera frames", flush=True)
+    def check_audit_hidden():
+        for rid in collector.response_ids:
+            assert str(audit) not in "".join(collector.response_text(rid).split()), "audit code disclosed"
 
     try:
         async with client:
@@ -227,12 +222,15 @@ async def _run_recall(
                 active_product = None
                 check_calls()
                 if use_audit:
-                    for rid in collector.response_ids:
-                        assert str(audit) not in "".join(collector.response_text(rid).split()), "audit code disclosed"
+                    check_audit_hidden()
                 if preflight:
                     return
                 recall_audio = _speech(wav_dir / ("audit_recall.wav" if media_seconds else "recall.wav"))
-                await stream_media(media_seconds)
+                samples = np.arange(16_000)
+                for second in range(media_seconds):
+                    pcm = (180 * np.sin(2 * np.pi * (137 + second % 29) * samples / 16_000)).astype("<i2").tobytes()
+                    frames_sent += await client.stream_pcm(pcm, is_speech=False, video_frames=[_camera_frame(second)])
+                    media_seconds_sent += 1
                 await client.stream_pcm(SILENCE * 2, is_speech=False)
                 start = len(collector.events)
                 if log:
@@ -247,8 +245,7 @@ async def _run_recall(
                         assert any("tool_frames=2 " in line for line in replay_lines), replay_lines
                     else:
                         assert not replay_lines
-                    for rid in collector.response_ids:
-                        assert str(audit) not in "".join(collector.response_text(rid).split())
+                    check_audit_hidden()
                 await client.stream_pcm(recall_audio, is_speech=True)
                 recalled = await answer_after(start, product=None)
                 check_calls()
