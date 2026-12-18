@@ -1607,10 +1607,12 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
 
         if device.type == "npu":
             try:
-                from vllm_omni.platforms.npu.layers.mimi_graph import MimiGraphs
+                from vllm_omni.platforms.npu.layers.mimi_encoder_graph import (
+                    MimiEncoderGraphRunner as NPUMimiEncoderGraphRunner,
+                )
 
                 with torch.inference_mode():
-                    self.mimi_graph_runner = MimiGraphs.capture(self.encoder)
+                    self.mimi_graph_runner = NPUMimiEncoderGraphRunner.capture(self.encoder)
             except (ImportError, RuntimeError, AttributeError, TypeError, ValueError) as exc:
                 logger.warning("Mimi NPU graph capture failed. Using eager encoding: %s", exc)
         elif current_platform.is_cuda() and device.type == "cuda":

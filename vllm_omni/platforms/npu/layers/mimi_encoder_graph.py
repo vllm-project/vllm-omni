@@ -26,7 +26,7 @@ def layers(module, x, pos, mask):
     return x
 
 
-class MimiGraphs:
+class MimiEncoderGraphRunner:
     """Single-stream reference inference for a frozen causal SDPA encoder."""
 
     @classmethod

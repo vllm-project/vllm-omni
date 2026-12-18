@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_omni.platforms.npu.layers.mimi_graph import MimiGraphs
+from vllm_omni.platforms.npu.layers.mimi_encoder_graph import MimiEncoderGraphRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -37,7 +37,7 @@ def setup():
     def quantize(x, count):
         return x[:, :count].transpose(0, 1)
 
-    g = object.__new__(MimiGraphs)
+    g = object.__new__(MimiEncoderGraphRunner)
     g.model = SimpleNamespace(quantizer=SimpleNamespace(encode=quantize))
     g.stages = front, causal, down
     g.buffers = {}
@@ -68,7 +68,7 @@ def test_replay_clears_unused_rows_and_time():
 
 @pytest.mark.parametrize("tuple_output", [False, True])
 def test_transformer_prefix(tuple_output):
-    from vllm_omni.platforms.npu.layers.mimi_graph import layers
+    from vllm_omni.platforms.npu.layers.mimi_encoder_graph import layers
 
     def layer(x, *, attention_mask, position_ids, past_key_values, position_embeddings):
         assert past_key_values is None and position_ids is pos and position_embeddings is pos
@@ -129,4 +129,4 @@ def test_unsupported_encoder_falls_back(mode):
     tr.config = cfg
     tr.layers = [SimpleNamespace(self_attn=SimpleNamespace(is_causal=mode != "causal"))]
     model = SimpleNamespace(training=mode == "training", encoder_stages=lambda: (None, tr, object()))
-    assert MimiGraphs.capture(model) is None
+    assert MimiEncoderGraphRunner.capture(model) is None

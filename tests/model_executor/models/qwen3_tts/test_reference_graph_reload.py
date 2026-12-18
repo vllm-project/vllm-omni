@@ -137,11 +137,11 @@ def test_non_clone_models_skip_capture(model, model_type):
 
 
 def test_npu_reference_graph_lifetime(model, monkeypatch):
-    from vllm_omni.platforms.npu.layers.mimi_graph import MimiGraphs
+    from vllm_omni.platforms.npu.layers.mimi_encoder_graph import MimiEncoderGraphRunner
 
     model.vllm_config.device_config.device = SimpleNamespace(type="npu")
     capture = Mock()
-    monkeypatch.setattr(MimiGraphs, "capture", capture)
+    monkeypatch.setattr(MimiEncoderGraphRunner, "capture", capture)
     model.load_weights(weights())
     capture.assert_called_once_with(model.encoder)
     assert model.mimi_graph_runner is capture.return_value
