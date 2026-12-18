@@ -9,7 +9,8 @@ from __future__ import annotations
 import logging
 import os
 import threading
-from collections.abc import Callable
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -176,31 +177,25 @@ def _overlap_mismatch_agreed(mismatch: bool, device: torch.device, group: Magi2P
     return bool(flag.item())
 
 
-def _compare_overlap(
-    plain: Callable[[], torch.Tensor], output: torch.Tensor, group: Magi2ParallelGroup
-) -> tuple[torch.Tensor, bool]:
-    """Bound the reference collectives and vote together, including failed worker teardown.
-
-    Once ranks can be in different collectives, another vote on the same group
-    is unsafe. SystemExit leaves the worker loop and its supervisor retires
-    the replica. The deadline also covers a stalled backend or shutdown.
-    """
+@contextmanager
+def _overlap_check_deadline(group: Magi2ParallelGroup) -> Iterator[None]:
+    """Cover the first exchange, reference, vote and cache update with one deadline."""
     if group.world_size <= 1:
-        reference = plain()
-        return reference, not torch.equal(output, reference)
+        yield
+        return
 
     watchdog = threading.Timer(_OVERLAP_CHECK_TIMEOUT_S, os._exit, args=(124,))
     watchdog.daemon = True
-    watchdog.start()
     try:
-        reference = plain()
-        mismatch = _overlap_mismatch_agreed(not torch.equal(output, reference), output.device, group)
+        watchdog.start()
+        yield
     except Exception as exc:
-        logger.exception("MAGI-2 distributed overlap comparison failed on rank %d", group.rank)
+        # Peers may already be in another collective. Never attempt a recovery
+        # vote on this communicator. Keep the deadline armed through teardown.
+        logger.exception("MAGI-2 distributed overlap validation failed on rank %d", group.rank)
         raise SystemExit(70) from exc
     watchdog.cancel()
     watchdog.join()
-    return reference, mismatch
 
 
 def _get_side_stream(device: torch.device):
@@ -245,7 +240,7 @@ def _overlap_layout(
     for tensor in (q, k, v):
         if tensor.shape[1] % (world * chunks):
             return None
-    return (sum(split_sizes), q.shape[1], k.shape[1], v.shape[1], q.shape[2], q.dtype, chunks, tuple(split_sizes))
+    return (group.group, q.shape[1], k.shape[1], v.shape[1], q.shape[2], q.dtype, chunks, tuple(split_sizes))
 
 
 def _ulysses_packed_attention_plain(
@@ -383,12 +378,18 @@ def ulysses_packed_attention_with_sink(
     if layout is None or layout in _OVERLAP_BAD_LAYOUTS:
         return plain()
 
-    output = _ulysses_packed_attention_overlap(
-        q, k, v, varlen, split_sizes, softcap=softcap, sink=sink, group=group, chunks=chunks
-    )
+    def overlap() -> torch.Tensor:
+        return _ulysses_packed_attention_overlap(
+            q, k, v, varlen, split_sizes, softcap=softcap, sink=sink, group=group, chunks=chunks
+        )
 
-    if _exactness_check_from_env() and layout not in _OVERLAP_VALIDATED:
-        reference, mismatch = _compare_overlap(plain, output, group)
+    if not _exactness_check_from_env() or layout in _OVERLAP_VALIDATED:
+        return overlap()
+
+    with _overlap_check_deadline(group):
+        output = overlap()
+        reference = plain()
+        mismatch = _overlap_mismatch_agreed(not torch.equal(output, reference), output.device, group)
         if mismatch:
             _OVERLAP_BAD_LAYOUTS.add(layout)
             logger.warning(

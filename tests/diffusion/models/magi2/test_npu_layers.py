@@ -18,6 +18,8 @@ from vllm_omni.diffusion.models.magi2.layers.native.rope import apply_rotary_emb
 from vllm_omni.diffusion.models.magi2.layers.npu import mhc as npu_mhc
 from vllm_omni.diffusion.models.magi2.layers.npu import normalization as npu_normalization
 from vllm_omni.diffusion.models.magi2.layers.npu import rope as npu_rope
+from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup
+from vllm_omni.diffusion.models.magi2.sampler_magi2 import Magi2PreviewSampler
 from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
@@ -295,18 +297,48 @@ def test_sinkhorn_op_numerical_contract_on_device(npu_runtime, monkeypatch):
 @hardware_test(res={"npu": "A5"}, num_cards=1)
 @pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
 @pytest.mark.parametrize("dim", [1, 2])
-def test_sinkhorn_degenerate_sums_use_eager(npu_runtime, monkeypatch, mocker, dim):
+def test_sinkhorn_degenerate_sums_attempt_fusion(npu_runtime, monkeypatch, mocker, dim):
     monkeypatch.setenv("MAGI2_NPU_MHC_SINKHORN", "1")
     handler = npu_mhc.MHCHandler(4, 3072)
     logits = torch.zeros(16, 4, 4, dtype=torch.float32, device="npu")
     logits[-1].narrow(dim - 1, 1, 3).fill_(-1e9)
+    post = torch.ones(16, 4, device="npu")
+    raw = npu_runtime.npu_mhc_sinkhorn(
+        logits.transpose(-1, -2).contiguous(), eps=0.0, num_iters=20, out_flag=0
+    )[0].transpose(-1, -2)
     op = mocker.spy(npu_runtime, "npu_mhc_sinkhorn")
-    _, actual = handler.compute_post_residual_from_gates(
-        torch.ones(16, 4, device="npu"), logits, out_dtype=torch.float32
-    )
-    op.assert_not_called()
+    _, actual = handler.compute_post_residual_from_gates(post, logits, out_dtype=torch.float32)
+    op.assert_called_once()
+    expected = raw if torch.isfinite(raw).all() else sinkhorn_knopp(logits, 20, 1e-12)
     assert torch.isfinite(actual).all()
-    torch.testing.assert_close(actual, sinkhorn_knopp(logits, 20, 1e-12), rtol=0, atol=0)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@hardware_test(res={"npu": "A5"}, num_cards=1)
+@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), -float("inf")])
+def test_sampler_rejects_invalid_sinkhorn_before_unpack(npu_runtime, monkeypatch, mocker, invalid):
+    monkeypatch.setenv("MAGI2_NPU_MHC_SINKHORN", "1")
+    good = torch.full((16, 4, 4), 0.25, device="npu")
+    bad = good.clone()
+    bad[0, 0, 0] = invalid
+    op = mocker.patch.object(npu_runtime, "npu_mhc_sinkhorn", side_effect=[(bad,), (good,), (good,), (good,)])
+    proxy = mocker.Mock()
+    proxy.process_input.return_value.model_args = ()
+    group = Magi2ParallelGroup(None, 1, 0)
+
+    def forward():
+        for _ in range(2):
+            assert npu_mhc.try_mhc_sinkhorn(good, iterations=20, epsilon=1e-12) is not None
+        return good
+
+    sampler = Magi2PreviewSampler(forward, proxy, device="npu", sinkhorn_group=group)
+    with pytest.raises(FloatingPointError, match="non-finite"):
+        sampler.forward(None)
+    assert op.call_count == 2
+    proxy.process_output.assert_not_called()
+    sampler.forward(None)
+    proxy.process_output.assert_called_once()
 
 
 @hardware_test(res={"npu": "A5"}, num_cards=1)

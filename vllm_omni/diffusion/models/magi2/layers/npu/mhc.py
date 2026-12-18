@@ -18,6 +18,7 @@ from vllm_omni.diffusion.layers.mhc import (
 )
 
 from ...common_layers import MHCFusedPre, MHCTensorTuple, env_flag, sinkhorn_epsilon_supported
+from ...sinkhorn_check import sinkhorn_result_usable
 from ..native.mhc import MHCHandler as NativeMHCHandler
 
 HAS_ADD_RMS_NORM_CAST = hasattr(torch_npu, "npu_add_rms_norm_cast")
@@ -92,7 +93,7 @@ def try_mhc_sinkhorn(
     iterations: int,
     epsilon: float,
 ) -> torch.Tensor | None:
-    """Use eager normalization for near-zero sums or non-finite operator results."""
+    """Run transposed zero-damping Sinkhorn and check its output for NaN or infinity."""
     if (
         gated.device.type != "npu"
         or not sinkhorn_epsilon_supported(epsilon)
@@ -113,12 +114,6 @@ def try_mhc_sinkhorn(
         return None
 
     try:
-        weights = torch.exp(gated - gated.amax(dim=(-2, -1), keepdim=True))
-        columns = weights.sum(dim=-2, keepdim=True)
-        floor = max(1e-7, epsilon * 2**25)
-        rows = (weights / columns.clamp_min(floor)).sum(dim=-1)
-        if not ((columns.amin() >= floor) & (rows.amin() >= floor)).item():
-            return None
         gated_t = gated.transpose(-1, -2).contiguous()
         result_t = torch_npu.npu_mhc_sinkhorn(
             gated_t,
@@ -126,19 +121,20 @@ def try_mhc_sinkhorn(
             num_iters=int(iterations),
             out_flag=0,
         )[0]
-        if not torch.isfinite(result_t).all().item():
-            return None
-        return result_t.transpose(-1, -2).contiguous()
     except Exception as error:
         if _is_mhc_oom_error(error):
             raise
         _cache_mhc_kernel_failure(failure_key, error)
         return None
 
+    if not sinkhorn_result_usable(result_t):
+        return None
+    return result_t.transpose(-1, -2).contiguous()
+
 
 def _checked_eager_sinkhorn(gated: torch.Tensor, iterations: int, epsilon: float) -> torch.Tensor:
     result = sinkhorn_knopp(gated, iterations, epsilon)
-    if not torch.isfinite(result).all().item():
+    if not sinkhorn_result_usable(result):
         message = "MAGI-2 Sinkhorn produced non-finite values after eager fallback"
         if dist.is_initialized() and dist.get_world_size() > 1:
             raise SystemExit(message)

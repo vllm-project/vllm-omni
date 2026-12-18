@@ -51,19 +51,26 @@ finite epsilon in `[0, 1e-9]`, including the model default of `1e-12`.
 The operator runs with `eps=0` even when the configured epsilon is positive.
 Other epsilon values use the eager path.
 
-The fast path checks the first column sums after exponentiation and the
-first row sums after column normalization against
-`max(1e-7, epsilon * 2**25)`. If any sum falls below this threshold or
-the operator returns NaN or infinity, the local batch uses eager normalization.
-If that result is also non-finite, the request fails. In distributed serving
-the worker exits so the supervisor can retire the replica. These checks
-synchronize the device. Finite outputs may still differ from eager.
+Set the switch consistently on every participating rank. The sampler
+accumulates non-finite output flags on device during each transformer
+forward. All participating ranks vote once before consuming the prediction,
+including ranks that used eager fallback. A NaN or infinity fails the
+request on all ranks before the schedulers advance. Intermediate values
+can be affected within the forward. Standalone calls without a step check
+retry non-finite operator outputs eagerly and fail if the retry is invalid.
 
-**Overlap validation.** A numerical mismatch selects ordinary attention for
-that layout. During a distributed check, a reference or vote failure instead
-retires the worker because peers may still be inside a collective. A 60-second
-watchdog bounds the check and any stalled teardown. Restart the replica after
-a worker failure. Leave `MAGI2_ULYSSES_OVERLAP_CHECK` unset to skip validation.
+There is no near-zero denominator check. Finite outputs can differ
+substantially from eager on underflowing rows or columns. Leave the switch
+off if you require eager normalization.
+
+**Overlap validation.** The first check for each Ulysses group and layout
+starts a 60-second Python watchdog before the overlapped exchange. It covers
+the reference computation, group vote and cache update. A mismatch on any
+rank selects ordinary attention across the group. An exception during the
+distributed check retires the worker without starting a recovery collective.
+Restart the replica after a worker failure. The watchdog needs the Python
+GIL to run, so keep backend timeouts enabled. Validated layouts and runs
+with `MAGI2_ULYSSES_OVERLAP_CHECK` unset incur no watchdog or validation vote.
 
 If any rank cannot prepare CCU options, the group uses ordinary communication.
 If communicator creation fails, restart the replica after resolving the

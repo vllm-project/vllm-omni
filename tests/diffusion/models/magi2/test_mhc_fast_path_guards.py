@@ -15,6 +15,7 @@ from vllm_omni.diffusion.models.magi2.common_layers import SINKHORN_OP_MAX_EPSIL
 from vllm_omni.diffusion.models.magi2.configuration_magi2 import Magi2PreviewConfig
 from vllm_omni.diffusion.models.magi2.modeling_magi2 import Magi2TransformerLayer
 from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup
+from vllm_omni.diffusion.models.magi2.sinkhorn_check import check_sinkhorn_step, sinkhorn_result_usable
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.cpu, pytest.mark.core_model]
 
@@ -117,30 +118,50 @@ def test_overlap_reference_failure_retries(monkeypatch, mismatch):
     assert plain.call_count == (3 if mismatch else 2)
 
 
-def _overlap_failure_worker(rank, rendezvous, stall):
+def _overlap_failure_worker(rank, rendezvous, failure):
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
     group = Magi2ParallelGroup(dist.group.WORLD, world_size=2, rank=rank)
-    output = torch.ones(1)
+    output = torch.ones(1, 1, 1)
     attention._OVERLAP_CHECK_TIMEOUT_S = 3.0
-    assert attention._compare_overlap(lambda: output + rank, output, group)[1]
+    attention._exactness_check_from_env = lambda: True
+    attention._overlap_layout = lambda *args, **kwargs: "layout"
+    vote = attention._overlap_mismatch_agreed
 
-    def reference():
-        if rank == 1:
-            if stall:
+    def overlap(*args, **kwargs):
+        if failure == "exchange":
+            if rank == 1:
                 time.sleep(120)
-            raise torch.OutOfMemoryError("reference failed")
+            dist.barrier()
         return output
 
+    def reference(*args, **kwargs):
+        if rank == 1 and failure == "reference":
+            raise torch.OutOfMemoryError("reference failed")
+        return output + rank
+
+    def agree(*args):
+        if rank == 1 and failure == "vote":
+            raise RuntimeError("vote failed")
+        return vote(*args)
+
+    attention._ulysses_packed_attention_overlap = overlap
+    attention._ulysses_packed_attention_plain = reference
+    attention._overlap_mismatch_agreed = agree
     dist.barrier()
-    attention._compare_overlap(reference, output, group)
+    result = attention.ulysses_packed_attention_with_sink(output, output, output, None, [1, 1], group=group)
+    assert failure == "mismatch"
+    assert torch.equal(result, output + rank)
+    assert "layout" in attention._OVERLAP_BAD_LAYOUTS
+    assert "layout" not in attention._OVERLAP_VALIDATED
+    dist.destroy_process_group()
 
 
 @pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="requires Gloo")
-@pytest.mark.parametrize("stall", [False, True])
-def test_distributed_overlap_failure_retires_both_workers(tmp_path, stall):
+@pytest.mark.parametrize("failure", ["exchange", "reference", "vote", "mismatch"])
+def test_distributed_overlap_validation(tmp_path, failure):
     context = mp.get_context("spawn")
     workers = [
-        context.Process(target=_overlap_failure_worker, args=(rank, (tmp_path / "ovl").as_uri(), stall))
+        context.Process(target=_overlap_failure_worker, args=(rank, (tmp_path / "ovl").as_uri(), failure))
         for rank in range(2)
     ]
     for worker in workers:
@@ -148,10 +169,60 @@ def test_distributed_overlap_failure_retires_both_workers(tmp_path, stall):
     try:
         for worker in workers:
             worker.join(timeout=90)
-        assert workers[1].exitcode == (124 if stall else 70)
-        assert workers[0].exitcode in (70, 124)
+        if failure == "mismatch":
+            assert [worker.exitcode for worker in workers] == [0, 0]
+        else:
+            assert workers[1].exitcode == (124 if failure == "exchange" else 70)
+            assert workers[0].exitcode in (70, 124)
     finally:
         for worker in workers:
             if worker.is_alive():
                 worker.kill()
                 worker.join()
+
+
+def test_sinkhorn_pending_flag_has_one_host_read_and_resets_on_exception(monkeypatch):
+    group = Magi2ParallelGroup(None, 1, 0)
+    device = torch.device("cpu")
+    bad = torch.tensor([float("nan")])
+    good = torch.ones(1)
+    reads = []
+    item = torch.Tensor.item
+
+    def read(tensor):
+        reads.append(tensor.shape)
+        return item(tensor)
+
+    monkeypatch.setattr(torch.Tensor, "item", read)
+    with check_sinkhorn_step(device, group):
+        for _ in range(80):
+            assert sinkhorn_result_usable(good)
+        assert not reads
+    assert len(reads) == 1
+    with pytest.raises(ValueError, match="unrelated"):
+        with check_sinkhorn_step(device, group):
+            assert sinkhorn_result_usable(bad)
+            raise ValueError("unrelated")
+    assert not sinkhorn_result_usable(bad)
+
+
+def _sinkhorn_failure_worker(rank, rendezvous):
+    from datetime import timedelta
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
+    try:
+        group = Magi2ParallelGroup(dist.group.WORLD, 2, rank)
+        with pytest.raises(FloatingPointError, match="non-finite"):
+            with check_sinkhorn_step(torch.device("cpu"), group):
+                if rank == 1:
+                    assert sinkhorn_result_usable(torch.tensor([float("inf")]))
+                    assert sinkhorn_result_usable(torch.ones(1))
+        with check_sinkhorn_step(torch.device("cpu"), group):
+            assert sinkhorn_result_usable(torch.ones(1))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="requires Gloo")
+def test_one_invalid_sinkhorn_rank_rejects_step_on_both_ranks(tmp_path):
+    mp.spawn(_sinkhorn_failure_worker, args=((tmp_path / "sinkhorn").as_uri(),), nprocs=2)
