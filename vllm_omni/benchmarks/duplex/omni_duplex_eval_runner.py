@@ -1434,6 +1434,9 @@ async def generate_sample(
                 period_ms=period_ms,
                 success=response_done and not errors,
                 packet_ms=unit_ms if unit_receipts else None,
+                clip_end_us=len(pcm) * 1_000_000 // (PCM16_SAMPLE_RATE * PCM16_BYTES_PER_SAMPLE)
+                if unit_receipts
+                else None,
             )
         )
         meta["input_clock" if input_clock else "unit_receipts"] = True

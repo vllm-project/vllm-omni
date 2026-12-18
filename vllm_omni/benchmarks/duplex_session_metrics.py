@@ -474,7 +474,7 @@ def failed_unit_metrics(expected: int) -> dict[str, object]:
 
 
 def _wall_clock_lags(
-    collector: EventCollector, expected: int, period_ms: int, packet_ms: int
+    collector: EventCollector, expected: int, period_ms: int, packet_ms: int, clip_end_us: int
 ) -> tuple[list[float], int]:
     """Map client audio time to the last packet needed to run each model unit."""
     seen: set[int] = set()
@@ -487,6 +487,10 @@ def _wall_clock_lags(
         if not isinstance(end_us, int) or end_us <= 0:
             errors += 1
             continue
+        # Drain silence can land in the same unit as a discarded partial tail.
+        # Bound the receipt before indexing sends, which also include drain packets.
+        if end_us > clip_end_us:
+            continue
         number = (end_us - 1) // (period_ms * 1000)
         if number >= expected or number in seen:
             continue
@@ -497,7 +501,7 @@ def _wall_clock_lags(
             continue
         ready = collector.client_appends[packet]["sent_at_s"]
         if end_us % (period_ms * 1000):
-            if number != expected - 1 or collector.commit_sent_at_s is None:
+            if number != expected - 1 or end_us != clip_end_us or collector.commit_sent_at_s is None:
                 errors += 1
                 continue
             ready = max(ready, collector.commit_sent_at_s)
@@ -530,7 +534,13 @@ def _input_clock_lags(collector: EventCollector, expected: int, period_ms: int) 
 
 
 def collect_unit_metrics(
-    collector: EventCollector, *, expected: int, period_ms: int, success: bool, packet_ms: int | None = None
+    collector: EventCollector,
+    *,
+    expected: int,
+    period_ms: int,
+    success: bool,
+    packet_ms: int | None = None,
+    clip_end_us: int | None = None,
 ) -> dict[str, object]:
     """Measure from the last required send to unit completion on the same client clock."""
     if not success:
@@ -539,7 +549,9 @@ def collect_unit_metrics(
     if packet_ms is None:
         lags = _input_clock_lags(collector, expected, period_ms)
     else:
-        lags, timing_errors = _wall_clock_lags(collector, expected, period_ms, packet_ms)
+        if clip_end_us is None:
+            raise ValueError("Wall-clock unit metrics require the transmitted clip end")
+        lags, timing_errors = _wall_clock_lags(collector, expected, period_ms, packet_ms, clip_end_us)
     missed = expected - len(lags) + sum(lag > period_ms / 1000 for lag in lags)
     return {
         "unit_lags_s": lags,
