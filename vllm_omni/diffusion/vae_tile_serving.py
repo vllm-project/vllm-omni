@@ -96,7 +96,7 @@ _TileExamples = Callable[[], list[list[TileTask]]]
 def setup_vae_tile_runners(worker: DiffusionWorker) -> dict[str, Any] | None:
     """Resolve the loaded model's tile bindings only for opt-in stages."""
     config = getattr(worker, "od_config", None)
-    if not getattr(config, "vae_use_tiling", False):
+    if config is None or not getattr(config, "vae_use_tiling", False):
         return None
 
     pipeline = getattr(getattr(worker, "model_runner", None), "pipeline", None)
