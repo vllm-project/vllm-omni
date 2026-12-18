@@ -28,6 +28,19 @@ from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch, spli
 logger = logging.getLogger(__name__)
 
 
+def resolve_force_zeros_for_empty_prompt(model: str) -> bool:
+    """Read diffusers' ``force_zeros_for_empty_prompt`` from the pipeline's model_index.json.
+
+    diffusers defaults the flag to True, so a missing key, a missing file or a failed
+    lookup all resolve to True (correct for SDXL base) instead of failing the load.
+    """
+    try:
+        model_index = get_hf_file_to_dict("model_index.json", model) or {}
+    except (OSError, ValueError):
+        model_index = {}
+    return bool(model_index.get("force_zeros_for_empty_prompt", True))
+
+
 def get_sdxl_image_post_process_func(od_config: OmniDiffusionConfig):
     if od_config.output_type == "latent":
         return lambda x: x
@@ -81,9 +94,7 @@ class StableDiffusionXLPipeline(
         local_files_only = os.path.exists(model)
         dtype = od_config.dtype
 
-        # Pipeline-level config lives in model_index.json; diffusers defaults the flag to True.
-        model_index = get_hf_file_to_dict("model_index.json", model) or {}
-        self.force_zeros_for_empty_prompt = bool(model_index.get("force_zeros_for_empty_prompt", True))
+        self.force_zeros_for_empty_prompt = resolve_force_zeros_for_empty_prompt(model)
 
         sdxl_subfolders = [
             "scheduler",
@@ -341,7 +352,7 @@ class StableDiffusionXLPipeline(
         self,
         req: DiffusionRequestBatch,
         prompt: str | list[str] = "",
-        negative_prompt: str | list[str] = "",
+        negative_prompt: str | list[str | None] = "",
         height: int | None = None,
         width: int | None = None,
         num_inference_steps: int = 50,
