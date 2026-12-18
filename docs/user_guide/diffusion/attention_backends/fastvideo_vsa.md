@@ -106,6 +106,7 @@ reject `RAINFUSION_ATTN`, even when you want to run BSA.
 
 To run MindIE SD VSA with the trained gate, set `block_sparse` as shown below.
 The only supported `block_sparse.sparse_type` is `vsa` (the default).
+Leave `block_sparse.image_sparsity` at zero. Only RainFusion supports nonzero values.
 
 ```bash
 --diffusion-attention-config '{"default":{"backend":"FASTVIDEO_VSA","block_sparse":{"sparsity":0.8,"precision":"mix","start_step":1,"end_step":2}}}'
