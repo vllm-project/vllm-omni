@@ -356,7 +356,7 @@ def test_execute_releases_copied_buffers(monkeypatch, boundary: str, return_view
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
-def test_execute_dispatches_packed_batches_and_single_tail(monkeypatch):
+def test_execute_dispatches_single_tail_through_exec_many(monkeypatch):
     from tests.helpers.vae_tile_controlled_backend import ControlledBackend, prepare_tiles
     from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
 
@@ -399,7 +399,7 @@ def test_execute_dispatches_packed_batches_and_single_tail(monkeypatch):
     op = BatchOperator()
     prepare_tiles(op.planner, op.split(inputs)[0])
     result = executor.execute(inputs, op, broadcast_result=False)
-    assert calls == [("many", (5, 1, 1, 2, 2)), ("single", 5)]
+    assert calls == [("many", (5, 1, 1, 2, 2)), ("many", (1, 1, 1, 2, 2))]
     torch.testing.assert_close(result, inputs + 1)
 
 
@@ -437,6 +437,7 @@ def test_image_tiles_share_dispatch(monkeypatch, distributed):
     prepare_tiles(runner, split(inputs)[0])
     vae.attach_vae_tile_runner(runner)
     vae.tile_split = split
+    vae.tile_exec = lambda _: pytest.fail("packed input reached native exec")
     vae.tile_merge = merge
     result = vae.execute_tiled_decode(inputs, lambda _: pytest.fail("native fallback"))
     assert calls == [2, 1]

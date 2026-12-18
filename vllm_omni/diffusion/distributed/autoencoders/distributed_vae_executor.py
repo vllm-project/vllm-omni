@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
 import torch
@@ -53,11 +53,11 @@ def is_image_tile(tensor: torch.Tensor) -> bool:
 
 def dispatch_tiles(
     tasks: list[TileTask],
-    exec_one: Callable[[TileTask], torch.Tensor],
+    exec_one: Callable[[TileTask], torch.Tensor] | None,
     exec_many: Callable[[torch.Tensor], torch.Tensor] | None = None,
     planner: VaeTileRunner | None = None,
 ) -> list[tuple[int, torch.Tensor]]:
-    if planner is None and exec_many is None:
+    if planner is None and exec_many is None and exec_one is not None:
         return [(task.tile_id, exec_one(task)) for task in tasks]
     if planner is None or exec_many is None:
         raise ValueError("Tile batching requires both planner and exec_many")
@@ -69,7 +69,7 @@ def dispatch_tiles(
         for group in batches:
             packed = planner.pack(group)
             with torch.inference_mode():
-                raw = exec_one(replace(group[0], tensor=packed)) if len(group) == 1 else exec_many(packed)
+                raw = exec_many(packed)
             with torch.inference_mode(False):
                 parts = planner.unpack(raw, group)
             for task, value in zip(group, parts, strict=True):
@@ -297,9 +297,14 @@ class DistributedVaeMixin:
             tensor = image
 
         prefix = "encode_tile" if encode else "tile"
+        exec_one = getattr(self, f"{prefix}_exec", None)
+        if exec_one is None:
+            if runner is None:
+                raise ValueError(f"Native tiling requires {prefix}_exec")
+            exec_one = runner.exec_native
         op = DistributedOperator(
             split=getattr(self, f"{prefix}_split"),
-            exec=runner.exec if runner else getattr(self, f"{prefix}_exec"),
+            exec=exec_one,
             merge=getattr(self, f"{prefix}_merge"),
             exec_many=runner.exec_many if runner else None,
             planner=runner,

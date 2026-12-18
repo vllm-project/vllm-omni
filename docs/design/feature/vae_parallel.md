@@ -457,8 +457,8 @@ resident weights. The default layout is `[B, C, 1, H, W]`. Set
 Call `execute_tiled_decode(z, native)` or `execute_tiled_encode(x, native)`
 from the tiled path. Pass the original bound method as `native` for local
 fallback. The mixin reuses `tile_split`, `tile_exec`, `tile_merge` and their
-`encode_tile_*` counterparts. When a runner is attached, single and packed
-forwards use the decoder or encoder. Override `decode_tile_batch` or
+`encode_tile_*` counterparts. Native dispatch uses the model's single-tile callback. Every prepared batch,
+including a single tile or tail, enters the runner through `exec_many`. Override `decode_tile_batch` or
 `encode_tile_batch` for extra steps such as a post-quantization convolution.
 Override `tile_batch_input` to normalize image views or return `None` to
 preserve native processing for ineligible requests.
