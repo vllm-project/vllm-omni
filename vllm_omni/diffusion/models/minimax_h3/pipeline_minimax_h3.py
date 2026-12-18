@@ -1590,6 +1590,8 @@ class MiniMaxH3Pipeline(
         transformer_component = self._fasth3_checkpoint.transformer_component if modular else "transformer"
         if single_file:
             model_path = model_root / "FL2VA"
+            if not model_path.is_dir():
+                raise ValueError(f"a single-file MiniMax-H3 checkpoint takes its shared components from {model_path}")
             vae_model_path = model_path
             encoder_model_path = model_path
         transformer_path = (

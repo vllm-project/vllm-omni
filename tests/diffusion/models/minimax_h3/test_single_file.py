@@ -420,7 +420,7 @@ def _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch, **op
     config = OmniDiffusionConfig(
         model=str(path),
         model_class_name="MiniMaxH3Pipeline",
-        task_type="fl2va",
+        task_type=options.pop("task_type", "fl2va"),
         model_loaded={"text_encoder": False, "vae_encoder": True},
         custom_pipeline_args={"base_model": str(base)},
         **options,
@@ -532,6 +532,15 @@ def test_single_file_base_is_the_named_directory_even_when_called_like_a_partiti
         str(base), None, "fl2va", load_text_encoder=False, load_transformer=False
     )
     assert root == base
+
+
+def test_single_file_ref2va_needs_shared_components_before_building_the_dit(tmp_path, checkpoint_tensors, monkeypatch):
+    root, config = _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch, task_type="ref2va")
+    root.rename(root.with_name("Ref2VA"))
+    (root.with_name("Ref2VA") / "model_index.json").write_text(json.dumps({"_minimax_h3": {"partition": "ref2va"}}))
+    monkeypatch.setattr(pipeline_module.MiniMaxH3Pipeline, "_transformer_cls", pytest.fail)
+    with pytest.raises(ValueError, match="takes its shared components from"):
+        pipeline_module.MiniMaxH3Pipeline(od_config=config)
 
 
 def test_single_file_rejects_h3_pipeline_subclasses(tmp_path, checkpoint_tensors, monkeypatch):
