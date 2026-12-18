@@ -148,7 +148,9 @@ Without those checks a wrong recipe fails later, inside the Yuanrong
 TransferEngine, at pool registration time, with an error that does not name the
 field. The device count is read from `torch.npu.device_count()`, which honours
 `ASCEND_RT_VISIBLE_DEVICES`; a host that cannot report a count skips the range
-check and only rejects a malformed id.
+check and only rejects a malformed id. A host that reports zero visible NPUs
+does report a count: every `npu:<id>` is out of range there, so a recipe that
+names an id fails at startup.
 
 Two details follow from the ids being *logical*:
 
