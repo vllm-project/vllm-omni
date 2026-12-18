@@ -161,9 +161,11 @@ def test_sleep_and_wake_up_invalidate_registered_runners(mocker: MockerFixture, 
     worker.wake_up(tags=["kv_cache"])
     assert runner.prepared_report is None
     worker.wake_up(tags=["weights"])
-    assert runtime.generation == 3
-    assert runner.generation == 3
-    assert (runner.prepared_report is not None) == (level == 1)
+    report = runner.prepared_report
+    assert (report is not None) == (level == 1)
+    worker.wake_up(tags=["kv_cache"])
+    assert runtime.generation == runner.generation == 2
+    assert runner.prepared_report is report
     assert runtime.gate.closed_reason is None
 
 

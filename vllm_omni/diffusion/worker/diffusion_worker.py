@@ -447,6 +447,10 @@ def _get_mem_allocator_instance() -> Any:
     return get_mem_allocator_instance()
 
 
+def _vae_tile_drain_hooks(worker: Any) -> tuple[Callable[[float | None], None], ...]:
+    return (worker._drain_vae_tile_outputs, lambda timeout: worker.synchronize_device(timeout=timeout))
+
+
 def _vae_tile_runtime_of(worker: Any) -> VaeTileRuntime:
     """Lazily create the per-worker VAE tile runtime.
 
@@ -457,8 +461,8 @@ def _vae_tile_runtime_of(worker: Any) -> VaeTileRuntime:
     runtime = state.get("_vae_tile_runtime")
     if runtime is None:
         runtime = VaeTileRuntime()
-        runtime.add_drain_hook(lambda timeout: worker._drain_vae_tile_outputs(timeout))
-        runtime.add_drain_hook(lambda timeout: worker.synchronize_device(timeout=timeout))
+        for hook in _vae_tile_drain_hooks(worker):
+            runtime.add_drain_hook(hook)
         state["_vae_tile_runtime"] = runtime
     return runtime
 
@@ -1711,13 +1715,15 @@ class DiffusionWorker:
         return usage_before
 
     def wake_up(self, tags: list[str] | None = None) -> bool:
-        with _vae_tile_mutation(self, "wake_up") as mutation:
+        runtime = vars(self).get("_vae_tile_runtime")
+        if runtime is None or not runtime.has_runners:
+            return self._wake_up(tags)
+        if tags and set(tags) == {"kv_cache"}:
+            with runtime.gate.closed("wake_up", drain_hooks=_vae_tile_drain_hooks(self)):
+                return self._wake_up(tags)
+        with runtime.weight_mutation("wake_up"):
             restored = self._wake_up(tags)
-        if (
-            mutation is not None
-            and getattr(self, "_vae_tile_restore_pending", False)
-            and (tags is None or "weights" in tags)
-        ):
+        if getattr(self, "_vae_tile_restore_pending", False) and (tags is None or "weights" in tags):
             from vllm_omni.diffusion.vae_tile_serving import reprepare_vae_tile_runners
 
             self._vae_tile_restore_pending = False
