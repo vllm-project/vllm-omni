@@ -22,6 +22,9 @@ _MAX_1D_GRID_SIZE = 65535
 _GATE_BLOCK_N = 2048
 _EAGLE_INDEXED_GATE_SUPPORTED_SOC_PREFIXES = ("ascend910b", "ascend950")
 _EAGLE_INDEXED_GATE_MAX_HIDDEN_SIZE = 7168
+_MINDIESD_INDEXED_ADALN_MIN_TABLE_ELEMENTS = 1024
+_MINDIESD_INDEXED_ADALN_MAX_TABLE_ELEMENTS = 9216
+_MINDIESD_INDEXED_ADALN_MAX_HIDDEN_SIZE = 4096
 
 
 def _supports_eagle_indexed_gate_norm_modulate(device: torch.device, hidden_size: int) -> bool:
@@ -831,6 +834,12 @@ def layernorm_scale_shift_indexed(
         and shift_table.is_contiguous()
         and mod_index.is_contiguous()
         and (x.shape[-1] * x.element_size()) % 32 == 0
+        and x.shape[-1] <= _MINDIESD_INDEXED_ADALN_MAX_HIDDEN_SIZE
+        and (
+            _MINDIESD_INDEXED_ADALN_MIN_TABLE_ELEMENTS
+            <= scale_table.shape[1] * x.shape[-1]
+            <= _MINDIESD_INDEXED_ADALN_MAX_TABLE_ELEMENTS
+        )
         and not torch.is_grad_enabled()
         and not torch.compiler.is_compiling()
     ):

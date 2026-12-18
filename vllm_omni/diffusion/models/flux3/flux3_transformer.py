@@ -59,7 +59,9 @@ _FUSED_QK_NORM_ROPE_MIN_TOKENS = fused_qk_norm_rope_min_tokens(0)
 def _nvtx_range(name: str):
     # NVTX ranges inside block forwards only when eager: torch.compile cannot trace the
     # range context manager, and a graph break inside it makes the whole block eager.
-    if torch.compiler.is_compiling() or not current_omni_platform.is_cuda():
+    if torch.compiler.is_compiling() or not (
+        current_omni_platform.is_cuda() or current_omni_platform.is_rocm() or current_omni_platform.is_musa()
+    ):
         return contextlib.nullcontext()
     return torch.cuda.nvtx.range(name)
 
