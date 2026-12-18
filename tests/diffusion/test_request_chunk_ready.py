@@ -167,6 +167,27 @@ def test_engine_streaming_final_preserves_async_pack_error() -> None:
     engine.executor.wait_output_ready.assert_called_once_with("final-bad")
 
 
+def test_emit_finished_request_queues_resolved_stream_output(mocker) -> None:
+    engine, output_queue = _engine_for_chunks()
+    state = engine._request_chunk_states["req"]
+    state.next_chunk_index = 1
+    scheduler_state = SimpleNamespace(status=DiffusionRequestStatus.FINISHED_COMPLETED, error=None)
+    engine.scheduler.get_request_state.return_value = scheduler_state
+    engine.scheduler.pop_request_state.return_value = scheduler_state
+    resolved = DiffusionOutput(finished=True, chunk_index=0, total_chunks=1)
+    finish_stream = mocker.patch.object(
+        engine,
+        "_finish_request_stream",
+        return_value=resolved,
+    )
+    runner_output = RunnerOutput(request_id="req", finished=True)
+
+    engine._emit_finished_request("req", runner_output, "missing")
+
+    assert output_queue.get_nowait() is resolved
+    finish_stream.assert_called_once()
+
+
 def test_engine_chunk_error_suppresses_later_success() -> None:
     engine, output_queue = _engine_for_chunks()
     state = engine._request_chunk_states["req"]
