@@ -114,12 +114,17 @@ During each forward, the graph adapter disables NPU internal formats and JIT
 compilation for the worker, including the DiT. It restores their previous effective
 values on return or exception, including when determinism is opted out. Adapter
 setup does not change these process-wide settings, so failed initialization and
-inline engine teardown leave no adapter-owned global setting behind.
+inline engine teardown leave no adapter-owned global setting behind. A graph-off control must set `npu_disable_internal_format=true`
+and `npu_disable_jit_compile=true` to match those runtime settings before
+comparing VAE execution; toggling only the graph flag compares coupled runtime changes.
+Historical graph-on/off measurements without this match do not isolate the
+VAE's contribution.
 
-To compare VAE graph replay in isolation, set `npu_disable_internal_format=true` and
-`npu_disable_jit_compile=true` in both runs and vary only `npu_vae_tile_graph`.
-Measure complete HTTP response receipt, with the same warmup and repetition
-policy, separately from profiling.
+For a same-layout control, set `npu_vae_tile_graph=false` and
+`npu_disable_internal_format=true` and `npu_disable_jit_compile=true` while retaining the
+same parallelism, AdaLN offload and deterministic settings. Measure complete
+HTTP response receipt, with the same warmup and repetition policy, separately
+from profiling. No cross-hardware performance or quality guarantee is implied.
 
 ## DiT modulation kernel
 
