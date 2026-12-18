@@ -632,7 +632,7 @@ steps:
       - label: ":full_moon: Diffusion X2V · LingBot World Perf Test · A2 8-NPU"
         key: lingbot-npu-nightly-performance-a2-8npu
         if: build.pull_request.id == null || build.pull_request.labels includes "npu-test"
-        source_file_dependencies: lingbot_world_perf
+        source_file_dependencies: [lingbot_world_perf, ci_npu]
         timeout_in_minutes: 90
         depends_on: image-build-a2
         mirror_hardwares: a2b3_npu_8

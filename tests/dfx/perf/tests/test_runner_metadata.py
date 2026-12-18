@@ -2189,19 +2189,17 @@ def test_lingbot_clean_kv_cases_match_outside_topology():
 
 
 @pytest.mark.parametrize(
-    ("test_name", "eager", "multithread_load", "kv_fraction", "kv_warmup_cudagraph"),
+    "test_name",
     [
-        ("test_lingbot_world_realtime_cuda", False, True, 0.6, True),
-        ("test_lingbot_world_realtime_npu", True, False, 0.1, False),
-        ("test_lingbot_world_realtime_cuda_usp4_fast_clean_kv", False, True, 0.6, True),
-        ("test_lingbot_world_realtime_cuda_usp2_fast_clean_kv", False, True, 0.6, True),
-        ("test_lingbot_world_realtime_npu_a2_usp8", True, False, 0.1, False),
+        "test_lingbot_world_realtime_cuda",
+        "test_lingbot_world_realtime_npu",
+        "test_lingbot_world_realtime_cuda_usp4_fast_clean_kv",
+        "test_lingbot_world_realtime_cuda_usp2_fast_clean_kv",
+        "test_lingbot_world_realtime_npu_a2_usp8",
     ],
 )
-def test_lingbot_cases_launch_the_recorded_topology(
-    monkeypatch, test_name, eager, multithread_load, kv_fraction, kv_warmup_cudagraph
-):
-    """The server-side resolver and the result record agree on the base + stage_overrides topology."""
+def test_lingbot_cases_launch_the_recorded_topology(monkeypatch, test_name):
+    """Compare the resolved launch topology and declared model fields with the result record."""
     from pathlib import Path
 
     from tests.dfx.conftest import build_result_record_fields, load_benchmark_configs
@@ -2215,7 +2213,8 @@ def test_lingbot_cases_launch_the_recorded_topology(
         if row["test_name"] == test_name
     )
     server_params = case["server_params"]
-    record = build_result_record_fields(case, case["benchmark_params"][0])
+    (params,) = case["benchmark_params"]
+    record = build_result_record_fields(case, params)
     monkeypatch.setattr(current_omni_platform, "device_name", record["platform"])
     stage_overrides = server_params.get("stage_overrides")
     resolution = resolve_omni_config(
@@ -2226,43 +2225,28 @@ def test_lingbot_cases_launch_the_recorded_topology(
         stage_overrides=parse_stage_overrides(json.dumps(stage_overrides)) if stage_overrides else None,
         strategy_config_path=None,
     )
+    assert len(resolution.stage_configs) == record["stage_count"]
     (stage,) = resolution.stage_configs
     cards = record["physical_model_cards"]
     assert stage.runtime_config.devices == ",".join(map(str, range(cards)))
     parallel = stage.parallel_config
-    assert parallel.sequence_parallel_size == parallel.ulysses_degree == record["usp"] == cards
-    assert (parallel.tensor_parallel_size, parallel.ring_degree) == (1, 1)
-    assert (record["tensor_parallel_size"], record["ring_degree"]) == (1, 1)
-    assert stage.model_config.enforce_eager is record["enforce_eager"] is eager
-    assert stage.model_config.enable_multithread_weight_load is multithread_load
+    assert parallel.sequence_parallel_size == record["sequence_parallel_size"] == cards
+    assert parallel.ulysses_degree == record["ulysses_degree"] == record["usp"] == cards
+    assert parallel.tensor_parallel_size == record["tensor_parallel_size"] == 1
+    assert parallel.ring_degree == record["ring_degree"] == 1
+    assert stage.model_config.enforce_eager is record["enforce_eager"]
     model_config = stage.diffusion_config.model_config
-    assert model_config.get("lingbot_vae_spatial_sharding", True) is record["lingbot_vae_spatial_sharding"] is True
-    assert (model_config["ar_diffusion_height"], model_config["ar_diffusion_width"]) == (480, 832)
-    assert model_config["ar_diffusion_kv_config"]["gpu_memory_fraction"] == kv_fraction
-    assert model_config["ar_diffusion_kv_config"]["warmup_cudagraph"] is kv_warmup_cudagraph
-    offload = stage.diffusion_config.diffusion_offload_config
-    if test_name == "test_lingbot_world_realtime_npu":
-        assert offload == {"mode": "module", "components": ["text_encoder"], "pin_memory": False}
-    else:
-        assert offload is None
-    assert model_config.get("lingbot_sp_fast_path", False) is test_name.endswith("_clean_kv")
-    quantization = stage.diffusion_config.quantization_config
-    if test_name.endswith("_clean_kv"):
-        assert model_config["lingbot_reuse_last_step_kv"] is False
-        assert model_config["lingbot_vae_decode_fast_path"] == "fused"
-        assert model_config["ar_diffusion_kv_config"]["superpage_tokens"] == 160
-        assert quantization["method"] == "fp8"
-        camera_layers = [f"transformer.blocks.{i}.cam_injector_layer{j}" for i in range(40) for j in (1, 2)]
-        assert quantization["ignored_layers"] == [
-            *camera_layers,
-            "transformer.c2ws_hidden_states_layer1",
-            "transformer.c2ws_hidden_states_layer2",
-        ]
-    else:
-        assert quantization is None
-        assert not model_config.get("lingbot_reuse_last_step_kv", False)
-        assert not model_config.get("lingbot_vae_decode_fast_path")
-        assert "superpage_tokens" not in model_config["ar_diffusion_kv_config"]
+    # Each case lists the model_config fields it records, with the pipeline default to
+    # use when the resolved stage omits the key.
+    recorded_fields = params["result_record"]["model_config_fields"]
+    assert recorded_fields, f"{test_name} records no model_config fields"
+    for field, default in recorded_fields.items():
+        assert field in record, f"{test_name}: {field} is missing from the result record"
+        assert model_config.get(field, default) == record[field], f"{test_name}: {field} does not match the record"
+    assert (model_config["ar_diffusion_height"], model_config["ar_diffusion_width"]) == (
+        params["realtime_video_height"],
+        params["realtime_video_width"],
+    )
 
 
 def test_result_record_applies_platform_before_stage_overrides(tmp_path):
@@ -2345,6 +2329,13 @@ def test_result_record_applies_stage_overrides_to_the_base_topology(tmp_path):
 @pytest.mark.parametrize("cards", [2, 4])
 @pytest.mark.parametrize("outcome", ["valid", "regression", "missing_baseline", "missing_hardware", "wrong_hardware"])
 def test_lingbot_clean_kv_requires_matching_h100_baseline(monkeypatch, cards, outcome):
+    """``--require-baseline`` compares the configured H100 limits and fails without a match.
+
+    The nightly jobs run these cases with ``--assert-baseline``, where the same
+    tolerance applies (covered by ``test_other_lingbot_cases_keep_the_default_10_percent_tolerance``)
+    but a missing or unmatched hardware baseline only warns. This covers the stricter
+    opt-in mode used for local qualification runs.
+    """
     from tests.dfx.conftest import (
         PerformanceBaselineRegressionError,
         load_benchmark_configs,

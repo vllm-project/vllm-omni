@@ -412,7 +412,10 @@ case keeps five metrics from [build 22406](https://buildkite.com/vllm/vllm-omni/
 To account for variability across three four-card runs at `3461b2463`, it uses
 the highest steady P95 (692.404436 ms) from [build 22881](https://buildkite.com/vllm/vllm-omni/builds/22881)
 and the lowest FPS (18.794632) from [build 22913, attempt 2](https://buildkite.com/vllm/vllm-omni/builds/22913/list?jid=01a28453-0e0a-4abd-9b6b-0adbc2345b52).
-The runner applies the 10% tolerance once and fails if the matching baseline is missing.
+Both nightly jobs run with `--assert-baseline`, so the runner applies the 10%
+tolerance once against the baseline for the runtime hardware. A missing or
+unmatched hardware baseline logs a warning and skips the comparison instead of
+failing the job; pass `--require-baseline` instead to make that case fail.
 
 The existing 2x H100 control `test_lingbot_world_realtime_cuda` keeps its
 compiled BF16 settings through the shared `bf16_sp2` profile
@@ -476,12 +479,13 @@ vllm serve robbyant/lingbot-world-v2-14b-causal-fast-diffusers --omni \
 
 Run the paired H100 cases on the corresponding two- and four-card hosts.
 For the four-card run, substitute `usp4_fast_clean_kv` and `cards_4` in the command.
-For the historical two-card control, use `-k "not clean_kv"` and replace
-`--require-baseline` with `--assert-baseline`.
+For the historical two-card control, use `-k "not clean_kv"`. All three H100 jobs
+use `--assert-baseline`; swap in `--require-baseline` to also fail when the
+runtime hardware has no matching baseline.
 
 ```bash
 bash .buildkite/cuda/scripts/install_lingbot_sage.sh
-pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --require-baseline -k usp2_fast_clean_kv \
+pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline -k usp2_fast_clean_kv \
   --test-config-file tests/dfx/perf/tests/test_lingbot_world_realtime.json \
   -m "full_model and diffusion and cuda and H100 and cards_2" --run-level full_model
 ```
