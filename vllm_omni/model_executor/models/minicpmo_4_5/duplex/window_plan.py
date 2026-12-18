@@ -60,7 +60,6 @@ unit in the sink page.
 
 from __future__ import annotations
 
-from collections import OrderedDict, deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -161,14 +160,13 @@ class PositionReanchor:
     """A renumbering of the retained tail, and the rotation it implies.
 
     Attributes:
-        delta: Positions subtracted from every retained token at or after
-            ``moved_from``. A multiple of ``block_size``, which is what lets the
-            tail keep the physical slots it is already written in: the block
-            table loses its gap entries, so logical index ``j`` becomes
-            ``j - delta / block_size``, and ``block_table[j']`` still names the
-            page that holds the row.
-        moved_from: First absolute position that moves.
-        sink_blocks: Table prefix that stays where it is.
+        delta: Total tokens removed. Basic trimming removes whole blocks
+            by updating the block table. Dual-span trimming moves individual
+            KV rows without changing the table, so the count need not be
+            block-aligned.
+        moved_from: Start of the tail shifted by the full delta. Earlier
+            retained spans shift only by the gaps preceding them.
+        sink_blocks: Table prefix that stays in place for a basic trim.
     """
 
     delta: int
@@ -477,38 +475,40 @@ def basic_window_eviction(
 _Checkpoint = TypeVar("_Checkpoint")
 
 
-class EvictionCheckpoints(OrderedDict[int, _Checkpoint]):
+class EvictionCheckpoints(dict[int, _Checkpoint]):
     """Sampling or context history still reachable by a playback rollback."""
 
     def __init__(self) -> None:
         super().__init__()
-        self._idle: deque[tuple[int, int]] = deque()
-        self._last_evicted = 0
+        self._pending_idle: set[int] = set()
+        self._floor = 0
 
     def clear(self) -> None:
         super().clear()
-        self._idle.clear()
-        self._last_evicted = 0
+        self._pending_idle.clear()
+        self._floor = 0
 
     def prune(self, floor: int, idle_ranges: list[tuple[int, int]]) -> None:
-        while self and next(iter(self)) <= floor:
-            self.popitem(last=False)
-        while self._idle and self._idle[0][1] <= floor + 1:
-            self._idle.popleft()
+        # Dual-span trims can evict an older retained unit after newer ones.
+        if floor > self._floor:
+            for seq in list(self):
+                if seq <= floor:
+                    del self[seq]
+            self._pending_idle = {seq for seq in self._pending_idle if seq > floor}
+            self._floor = floor
+
         for start, stop in idle_ranges:
-            for seq in range(max(start, floor + 1), min(stop, self._last_evicted + 1)):
-                self.pop(seq, None)
-            start = max(start, self._last_evicted + 1, floor + 1)
-            if start < stop:
-                if self._idle and self._idle[-1][1] == start:
-                    start, _ = self._idle.pop()
-                self._idle.append((start, stop))
+            for seq in range(max(start, floor + 1), stop):
+                if seq in self:
+                    del self[seq]
+                else:
+                    # Idle decisions may arrive before the unit leaves the window.
+                    self._pending_idle.add(seq)
 
     def record(self, seq: int, value: _Checkpoint, floor: int) -> None:
-        self._last_evicted = seq
-        while self._idle and self._idle[0][1] <= seq:
-            self._idle.popleft()
-        if seq > floor and (not self._idle or seq < self._idle[0][0]):
+        if seq in self._pending_idle:
+            self._pending_idle.remove(seq)
+        elif seq > floor:
             self[seq] = value
 
 
@@ -633,6 +633,10 @@ def prepare_stage0_window(
     )
     if previous_tool_lengths:
         units[-1]["tool_lengths"] = previous_tool_lengths
+    if window.get("basic_dual_span"):
+        from .dual_span import score_unit
+
+        score_unit(session, units[-1])
     projected_len = base_len + len(update.prompt_token_ids)
     carried_units: list[dict[str, Any]] = []
     if carry is not None:

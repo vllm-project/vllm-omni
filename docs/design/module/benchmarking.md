@@ -48,6 +48,20 @@ outputs before using timings as performance evidence.
 Test workload parsing and metric calculations with deterministic fixtures. Do
 not compare materially different workloads or runtime settings.
 
+The DFX Omni runner resolves model IDs through ModelScope when vLLM's
+`VLLM_USE_MODELSCOPE` setting is enabled. It forwards the requested revision and
+`HF_HUB_OFFLINE` policy to ModelScope's snapshot resolver, so offline runs reuse
+that backend's cache instead of querying the Hugging Face cache. Subfolder model
+paths retain their suffix and filter the selected snapshot. Existing local model
+directories and explicit MiniMax model-path overrides take precedence. When
+ModelScope is disabled, the existing Hugging Face resolution behavior is retained.
+
+The WAN2.2 NPU job uses the image's ModelScope SDK and resolves the preloaded
+checkpoint offline. ModelScope 1.37.1 needs writable cache metadata even for an
+offline lookup. The custom dataset repeats SGLang's fixed text prompt and skips
+client tokenizer initialization, so the job needs no separate GPT-2 snapshot.
+The server still uses the checkpoint's own tokenizer.
+
 The DFX Omni runner validates the local Silero backend before model startup
 when an enabled workload requires `server_vad`. This CPU preflight uses the
 effective deploy configuration, including inherited VAD model paths. It does
@@ -88,10 +102,23 @@ only when executing a workload, keeping the server CLI import graph free of
 client code. Metrics consume the collected events directly without a replay
 copy.
 
+Omni-DuplexEval server VAD reports per-reply `real_time_factor` from client
+PCM arrival times. The interval starts at the first nonempty packet and ends
+at the last. Its denominator excludes the last packet. Percentiles pool
+measurable replies across successful sessions, with coverage reported alongside.
+
 The probe's PCM/video streaming uses the public client's native unit boundaries:
 the first frame accompanies the 1000 ms reservation, then each subsequent
 1000 ms reservation. MiniCPM-o supplies the first mel window's padding inside
 Stage 0; clients do not delay the first camera frame to 1030 ms.
+
+With `extra_body.clock=input`, Omni-DuplexEval sends one padded audio unit
+per append. The client times each unit from send completion to its processed
+receipt. Missing and late units count against the clip's expected unit count.
+Silence appended to drain the response is outside that count. If a session
+fails after its budget is known, the entire budget counts as missed once
+so that a dropped session cannot improve the rate. A late receipt counts
+as both completed and missed.
 
 The Realtime benchmark client treats `server_vad_unavailable` and
 `semantic_vad_unavailable` as terminal backend configuration errors. It stops
