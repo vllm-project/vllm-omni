@@ -591,8 +591,10 @@ rows can replay this graph once when it contains both tails and steady-width
 continuations. Every row needs a positive even history within the limit and
 at least two valid frames after accounting for lookahead. Tails must also
 fit the steady width. Otherwise, tails and continuations keep their separate
-routes. The `code2wav_encoder_padded_flow_continuations` setting controls
-padding of separate continuation groups only.
+routes. Separate padded continuation groups also require at least two valid
+frames per row. In the two-device profile, both Code2Wav replicas can reuse
+the tail graph for a mixed batch. Only replica 0 enables separate padded
+continuation groups via `code2wav_encoder_padded_flow_continuations`.
 
 ## NPU MRv2 Talker decode graphs
 

@@ -307,6 +307,8 @@ def test_code2wav_tight_memory_is_configured_per_secondary_replica(monkeypatch, 
     assert extra["token2wav_setup_cache_size"] == (2 if expected else 64)
     assert extra["token2wav_setup_host_cache_size"] == (64 if expected else 512)
     assert extra["micro_batch_size"] == (4 if expected else 8)
+    assert model._chunk_encoder_graph_config["padded_flow_history"] > 0
+    assert model._chunk_encoder_graph_config["padded_flow_continuations"] is (replica_id == "0")
     assert model._cfm_graph_config["att_copy_max_bytes"] == (64 * 2**20 if expected else 0)
     assert model._cfm_graph_config["segmented_att_copy_max_bytes"] == (64 * 2**20 if expected else 0)
 
@@ -2514,6 +2516,7 @@ def test_decode_ragged_batch_mixed_onset_and_continuation():
         ([3, 2], [False, True], [0, 1]),
         ([1, 3], [True, False], []),  # A one-token tail cannot use the padded CNN cache.
         ([2, 3, 3], [True, False, False], [0, 1, 2]),
+        ([2, 3, 3, 3], [True, False, False, False], [0, 1, 2, 3]),
         ([3, 2, 3, 3], [False, True, True, False], [0, 1, 2, 3]),
         ([3, 3], [False, False], []),
         ([2, 3], [True, True], [0, 1]),
@@ -2539,8 +2542,22 @@ def test_ragged_padded_flow_ineligible_continuation(monkeypatch, history, lookah
     _check_padded_flow_route(monkeypatch, [3, 2], [False, True], [1], history=history, lookahead=lookahead)
 
 
+@pytest.mark.parametrize(
+    "widths,finals,lookahead,padded_rows",
+    [
+        pytest.param([3, 3, 2], [False, False, True], 2, [2], id="one-valid-frame-tail-only"),
+        pytest.param([3, 3], [False, False], 2, [], id="one-valid-frame-no-padding"),
+        pytest.param([3, 3], [False, False], 1, [0, 1], id="two-valid-frames-allow-padding"),
+    ],
+)
+def test_ragged_padded_flow_continuation_fallback(monkeypatch, widths, finals, lookahead, padded_rows):
+    _check_padded_flow_route(monkeypatch, widths, finals, padded_rows, lookahead=lookahead, padded_continuations=True)
+
+
 @torch.inference_mode()
-def _check_padded_flow_route(monkeypatch, widths, finals, padded_rows, *, history=None, lookahead=1):
+def _check_padded_flow_route(
+    monkeypatch, widths, finals, padded_rows, *, history=None, lookahead=1, padded_continuations=False
+):
     adapter = BatchedToken2Wav(_FakeToken2Wav()).eval()
     _enable_fake_ragged_kernel(adapter)
     prompt = adapter.prepare_prompt("shared", "/fake/prompt.wav")
@@ -2556,6 +2573,7 @@ def _check_padded_flow_route(monkeypatch, widths, finals, padded_rows, *, histor
     adapter._chunk_encoder_steady_width = 3
     adapter._padded_flow_history = 4
     adapter._padded_flow_encoder = Mock()
+    adapter._padded_flow_continuations = padded_continuations
     adapter._tail_encoder_graph = Mock()
     calls = []
 

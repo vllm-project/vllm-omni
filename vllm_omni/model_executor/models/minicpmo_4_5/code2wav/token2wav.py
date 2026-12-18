@@ -3166,13 +3166,13 @@ class BatchedToken2Wav(nn.Module):
             terminal_rows = []
             continuation_rows = []
             width_cap = self._chunk_encoder_steady_width
-            # The padded CNN cache slices need two valid frames after removing lookahead.
-            mixed = batch_size <= 4 and any(last_chunks) and not all(last_chunks) and width_cap >= (lookahead or 0) + 2
+            mixed = batch_size <= 4 and any(last_chunks) and not all(last_chunks)
             exact_graphs = self._encoder_graphs
             for (_, att_shape, width, last_chunk), rows in encoder_groups.items():
                 history = att_shape[3]
                 fits_history = history > 0 and history <= self._padded_flow_history and history % 2 == 0
-                if not fits_history or not 2 <= width <= width_cap:
+                valid_frames = width if last_chunk else width - (lookahead or 0)
+                if not fits_history or valid_frames < 2 or width > width_cap:
                     mixed = False
                     continue
                 if last_chunk:

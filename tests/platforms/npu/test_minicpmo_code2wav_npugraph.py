@@ -814,6 +814,8 @@ def test_padded_flow_graph_matches_eager_across_continuations_and_tails():
             compare_chunks(initial[-rows:], initial[-rows:], [2, 7, 19][:rows], [True] * rows)
         # Exercise the shortest eligible tail at the history limit beside a live row.
         compare_chunks(initial[-2:], initial[-2:], [width, 2], [False, True])
+        actual, expected = compare_chunks(initial[:4], initial[:4], [7] + [width] * 3, [True] + [False] * 3)
+        compare_chunks(actual[1:], expected[1:], [width] * 3, [False] * 3)
         for rows in (2, 3, 4):
             flags = [False, True, False, True][:rows]
             widths = [width, 7, width, 19][:rows]
