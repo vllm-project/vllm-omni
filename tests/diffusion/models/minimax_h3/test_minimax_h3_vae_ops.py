@@ -331,8 +331,6 @@ def test_spatial_parallel_keeps_checkpoint_attention():
 
 
 @hardware_test(res=_ANY_GPU, num_cards=1)
-
-
 def test_h3_vae_install_keeps_eager_attention_without_qk_op(monkeypatch):
     from vllm_omni.diffusion.models.minimax_h3.ops import vae as vae_ops
     from vllm_omni.diffusion.models.minimax_h3.ops.vae.dispatch import H3VAEOperatorSet
