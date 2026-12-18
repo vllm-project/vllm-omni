@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import torch
+import torch.distributed as dist
 import torch_npu
 
 from vllm_omni.diffusion.layers.mhc import (
@@ -91,11 +92,7 @@ def try_mhc_sinkhorn(
     iterations: int,
     epsilon: float,
 ) -> torch.Tensor | None:
-    """Use the opt-in zero-damping operator without inspecting tensor values.
-
-    Epsilon gates dispatch only. Near-zero row or column sums can yield
-    large errors or non-finite outputs, which are returned unchanged.
-    """
+    """Use eager normalization for near-zero sums or non-finite operator results."""
     if (
         gated.device.type != "npu"
         or not sinkhorn_epsilon_supported(epsilon)
@@ -116,6 +113,12 @@ def try_mhc_sinkhorn(
         return None
 
     try:
+        weights = torch.exp(gated - gated.amax(dim=(-2, -1), keepdim=True))
+        columns = weights.sum(dim=-2, keepdim=True)
+        floor = max(1e-7, epsilon * 2**25)
+        rows = (weights / columns.clamp_min(floor)).sum(dim=-1)
+        if not ((columns.amin() >= floor) & (rows.amin() >= floor)).item():
+            return None
         gated_t = gated.transpose(-1, -2).contiguous()
         result_t = torch_npu.npu_mhc_sinkhorn(
             gated_t,
@@ -123,12 +126,24 @@ def try_mhc_sinkhorn(
             num_iters=int(iterations),
             out_flag=0,
         )[0]
+        if not torch.isfinite(result_t).all().item():
+            return None
         return result_t.transpose(-1, -2).contiguous()
     except Exception as error:
         if _is_mhc_oom_error(error):
             raise
         _cache_mhc_kernel_failure(failure_key, error)
         return None
+
+
+def _checked_eager_sinkhorn(gated: torch.Tensor, iterations: int, epsilon: float) -> torch.Tensor:
+    result = sinkhorn_knopp(gated, iterations, epsilon)
+    if not torch.isfinite(result).all().item():
+        message = "MAGI-2 Sinkhorn produced non-finite values after eager fallback"
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            raise SystemExit(message)
+        raise FloatingPointError(message)
+    return result
 
 
 def try_mhc_post_residual_split(
@@ -167,7 +182,7 @@ def try_mhc_post_residual_split(
     residual = try_mhc_sinkhorn(gated, iterations=iterations, epsilon=epsilon)
     if residual is not None:
         return post.to(out_dtype), residual.to(out_dtype)
-    return post.to(out_dtype), sinkhorn_knopp(gated, iterations, epsilon).to(out_dtype)
+    return post.to(out_dtype), _checked_eager_sinkhorn(gated, iterations, epsilon).to(out_dtype)
 
 
 def try_mhc_pre_op(
@@ -307,17 +322,13 @@ class MHCHandler(NativeMHCHandler):
         (gating already applied); honors ``MAGI2_NPU_MHC_SINKHORN`` like the
         split path.
         """
-        residual = None
-        if (
-            not torch.compiler.is_compiling()
-            and env_flag("MAGI2_NPU_MHC_SINKHORN")
-        ):
+        if not torch.compiler.is_compiling() and env_flag("MAGI2_NPU_MHC_SINKHORN"):
             residual = try_mhc_sinkhorn(
-                gated_residual,
-                iterations=self.sinkhorn_iterations,
-                epsilon=self.sinkhorn_epsilon,
+                gated_residual, iterations=self.sinkhorn_iterations, epsilon=self.sinkhorn_epsilon
             )
-        if residual is None:
+            if residual is None:
+                residual = _checked_eager_sinkhorn(gated_residual, self.sinkhorn_iterations, self.sinkhorn_epsilon)
+        else:
             residual = sinkhorn_knopp(gated_residual, self.sinkhorn_iterations, self.sinkhorn_epsilon)
         return post_coefficients.to(out_dtype), residual.to(out_dtype)
 

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -31,6 +33,7 @@ _MAGI2_OVERLAP_CHUNKS_ENV = "MAGI2_ULYSSES_OVERLAP_CHUNKS"
 _MAGI2_OVERLAP_CHECK_ENV = "MAGI2_ULYSSES_OVERLAP_CHECK"
 
 _SIDE_STREAMS: dict = {}
+_OVERLAP_CHECK_TIMEOUT_S = 60.0
 _OVERLAP_VALIDATED: set = set()
 _OVERLAP_BAD_LAYOUTS: set = set()
 
@@ -171,6 +174,33 @@ def _overlap_mismatch_agreed(mismatch: bool, device: torch.device, group: Magi2P
     flag = torch.tensor(int(mismatch), device=device)
     dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group.group)
     return bool(flag.item())
+
+
+def _compare_overlap(
+    plain: Callable[[], torch.Tensor], output: torch.Tensor, group: Magi2ParallelGroup
+) -> tuple[torch.Tensor, bool]:
+    """Bound the reference collectives and vote together, including failed worker teardown.
+
+    Once ranks can be in different collectives, another vote on the same group
+    is unsafe. SystemExit leaves the worker loop and its supervisor retires
+    the replica. The deadline also covers a stalled backend or shutdown.
+    """
+    if group.world_size <= 1:
+        reference = plain()
+        return reference, not torch.equal(output, reference)
+
+    watchdog = threading.Timer(_OVERLAP_CHECK_TIMEOUT_S, os._exit, args=(124,))
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        reference = plain()
+        mismatch = _overlap_mismatch_agreed(not torch.equal(output, reference), output.device, group)
+    except Exception as exc:
+        logger.exception("MAGI-2 distributed overlap comparison failed on rank %d", group.rank)
+        raise SystemExit(70) from exc
+    watchdog.cancel()
+    watchdog.join()
+    return reference, mismatch
 
 
 def _get_side_stream(device: torch.device):
@@ -358,8 +388,7 @@ def ulysses_packed_attention_with_sink(
     )
 
     if _exactness_check_from_env() and layout not in _OVERLAP_VALIDATED:
-        reference = plain()
-        mismatch = _overlap_mismatch_agreed(not torch.equal(output, reference), output.device, group)
+        reference, mismatch = _compare_overlap(plain, output, group)
         if mismatch:
             _OVERLAP_BAD_LAYOUTS.add(layout)
             logger.warning(

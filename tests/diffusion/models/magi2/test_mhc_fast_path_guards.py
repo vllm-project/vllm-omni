@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -114,3 +115,43 @@ def test_overlap_reference_failure_retries(monkeypatch, mismatch):
     assert ("layout" in attention._OVERLAP_VALIDATED) is not mismatch
     assert run() is reference
     assert plain.call_count == (3 if mismatch else 2)
+
+
+def _overlap_failure_worker(rank, rendezvous, stall):
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    group = Magi2ParallelGroup(dist.group.WORLD, world_size=2, rank=rank)
+    output = torch.ones(1)
+    attention._OVERLAP_CHECK_TIMEOUT_S = 3.0
+    assert attention._compare_overlap(lambda: output + rank, output, group)[1]
+
+    def reference():
+        if rank == 1:
+            if stall:
+                time.sleep(120)
+            raise torch.OutOfMemoryError("reference failed")
+        return output
+
+    dist.barrier()
+    attention._compare_overlap(reference, output, group)
+
+
+@pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="requires Gloo")
+@pytest.mark.parametrize("stall", [False, True])
+def test_distributed_overlap_failure_retires_both_workers(tmp_path, stall):
+    context = mp.get_context("spawn")
+    workers = [
+        context.Process(target=_overlap_failure_worker, args=(rank, (tmp_path / "ovl").as_uri(), stall))
+        for rank in range(2)
+    ]
+    for worker in workers:
+        worker.start()
+    try:
+        for worker in workers:
+            worker.join(timeout=90)
+        assert workers[1].exitcode == (124 if stall else 70)
+        assert workers[0].exitcode in (70, 124)
+    finally:
+        for worker in workers:
+            if worker.is_alive():
+                worker.kill()
+                worker.join()

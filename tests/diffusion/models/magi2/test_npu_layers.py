@@ -232,7 +232,6 @@ def test_real_npu_mhc_post_residual_split_matches_native(monkeypatch, mocker, np
     tokens = 37
     rng = torch.Generator().manual_seed(17)
     projection = torch.randn(tokens, 24, generator=rng)
-    projection[-1, -1] = float("nan")
     _, post_logits, residual_logits = projection.to("npu").split((4, 4, 16), dim=-1)
     bias_post = torch.randn(4, generator=rng).to("npu")
     bias_residual = torch.randn(4, 4, generator=rng).to("npu")
@@ -252,8 +251,8 @@ def test_real_npu_mhc_post_residual_split_matches_native(monkeypatch, mocker, np
         split.assert_called_once()
         sinkhorn.assert_called_once()
 
-    torch.testing.assert_close(actual[0], reference[0], rtol=0, atol=0, equal_nan=True)
-    torch.testing.assert_close(actual[1], reference[1], rtol=2e-3, atol=1e-4, equal_nan=True)
+    torch.testing.assert_close(actual[0], reference[0], rtol=0, atol=0)
+    torch.testing.assert_close(actual[1], reference[1], rtol=2e-3, atol=1e-4)
 
 
 
@@ -296,28 +295,53 @@ def test_sinkhorn_op_numerical_contract_on_device(npu_runtime, monkeypatch):
 @hardware_test(res={"npu": "A5"}, num_cards=1)
 @pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
 @pytest.mark.parametrize("dim", [1, 2])
-def test_sinkhorn_opt_in_preserves_vendor_output_for_degenerate_sums(npu_runtime, monkeypatch, mocker, dim):
+def test_sinkhorn_degenerate_sums_use_eager(npu_runtime, monkeypatch, mocker, dim):
+    monkeypatch.setenv("MAGI2_NPU_MHC_SINKHORN", "1")
     handler = npu_mhc.MHCHandler(4, 3072)
     logits = torch.zeros(16, 4, 4, dtype=torch.float32, device="npu")
-    logits[1:].narrow(dim, 1, 3).fill_(-1e9)
-    post = torch.ones(16, 4, device="npu")
-    eager = sinkhorn_knopp(logits, 20, 1e-12)
-    vendor = npu_runtime.npu_mhc_sinkhorn(
-        logits.transpose(-1, -2).contiguous(), eps=0.0, num_iters=20, out_flag=0
-    )[0].transpose(-1, -2)
+    logits[-1].narrow(dim - 1, 1, 3).fill_(-1e9)
     op = mocker.spy(npu_runtime, "npu_mhc_sinkhorn")
-
-    monkeypatch.delenv("MAGI2_NPU_MHC_SINKHORN", raising=False)
-    _, default = handler.compute_post_residual_from_gates(post, logits, out_dtype=torch.float32)
+    _, actual = handler.compute_post_residual_from_gates(
+        torch.ones(16, 4, device="npu"), logits, out_dtype=torch.float32
+    )
     op.assert_not_called()
-    assert torch.isfinite(default).all()
-    torch.testing.assert_close(default, eager, rtol=0, atol=0)
+    assert torch.isfinite(actual).all()
+    torch.testing.assert_close(actual, sinkhorn_knopp(logits, 20, 1e-12), rtol=0, atol=0)
 
+
+@hardware_test(res={"npu": "A5"}, num_cards=1)
+@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), -float("inf")])
+def test_sinkhorn_nonfinite_vendor_result_retries_eager(npu_runtime, monkeypatch, mocker, invalid):
     monkeypatch.setenv("MAGI2_NPU_MHC_SINKHORN", "1")
+    handler = npu_mhc.MHCHandler(4, 3072)
+    logits = torch.zeros(16, 4, 4, dtype=torch.float32, device="npu")
+    bad = torch.full_like(logits, 0.25)
+    bad[0, 0, 0] = invalid
+    op = mocker.patch.object(npu_runtime, "npu_mhc_sinkhorn", return_value=(bad,))
+    post = torch.ones(16, 4, device="npu")
     _, actual = handler.compute_post_residual_from_gates(post, logits, out_dtype=torch.float32)
     op.assert_called_once()
-    torch.testing.assert_close(actual, vendor, rtol=0, atol=0, equal_nan=True)
-    torch.testing.assert_close(actual[0], eager[0], rtol=2e-3, atol=1e-4)
+    torch.testing.assert_close(actual, sinkhorn_knopp(logits, 20, 1e-12), rtol=0, atol=0)
+    alpha = torch.ones(1, device="npu")
+    split = npu_mhc.try_mhc_post_residual_split(
+        (alpha, post[0], post),
+        (alpha, logits[0], logits),
+        scale=1.0,
+        iterations=20,
+        epsilon=1e-12,
+        out_dtype=torch.float32,
+    )
+    assert split is not None and op.call_count == 2
+    torch.testing.assert_close(split[1], actual, rtol=0, atol=0)
+    mocker.patch.object(npu_mhc, "sinkhorn_knopp", return_value=bad)
+    mocker.patch.object(npu_mhc.dist, "is_initialized", return_value=False)
+    with pytest.raises(FloatingPointError, match="non-finite"):
+        handler.compute_post_residual_from_gates(post, logits, out_dtype=torch.float32)
+    mocker.patch.object(npu_mhc.dist, "is_initialized", return_value=True)
+    mocker.patch.object(npu_mhc.dist, "get_world_size", return_value=2)
+    with pytest.raises(SystemExit, match="non-finite"):
+        handler.compute_post_residual_from_gates(post, logits, out_dtype=torch.float32)
 
 
 @pytest.mark.cpu

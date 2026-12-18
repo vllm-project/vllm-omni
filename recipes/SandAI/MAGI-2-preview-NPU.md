@@ -36,7 +36,7 @@ latency and generated video quality against the same revision with flags off.
 | Environment variable | Effect and prerequisites |
 | --- | --- |
 | `MAGI2_NPU_MHC_PRE=1` | Fuse four-stream projection and gating for single-modality BF16 layers. The transposed projection cache is allocated on first use. |
-| `MAGI2_NPU_MHC_SINKHORN=1` | Use the FP32 4×4 Sinkhorn operator with either PRE or ordinary gating. Accept the zero-damping behavior described below. |
+| `MAGI2_NPU_MHC_SINKHORN=1` | Use the FP32 4×4 Sinkhorn operator with either PRE or ordinary gating. See the numerical checks below. |
 | `MAGI2_NPU_MHC_POST=1` | Fuse the four-stream residual mix independently of PRE and Sinkhorn. |
 | `MAGI2_NPU_ADD_RMS_NORM_CAST=1` | Fuse the single-modality BF16 MLP input when the runtime exposes the vendor operator. |
 | `MAGI2_NPU_RMS_NORM_BF16=1` | Use BF16 inputs for eligible BF16 RMSNorm outputs. The default uses FP32 inputs. |
@@ -51,13 +51,19 @@ finite epsilon in `[0, 1e-9]`, including the model default of `1e-12`.
 The operator runs with `eps=0` even when the configured epsilon is positive.
 Other epsilon values use the eager path.
 
-The fast path skips per-batch reductions and host synchronization to check
-row and column sums. When a sum approaches zero, results can differ
-substantially from eager or contain NaNs even for finite logits. The model
-uses the operator output as returned, without retrying such inputs in eager
-mode. Small differences can also change BF16 rounding and the generated
-video. Keep this option off if you require eager numerical behavior.
-Validate representative prompts and seeds before enabling it in production.
+The fast path checks the first column sums after exponentiation and the
+first row sums after column normalization against
+`max(1e-7, epsilon * 2**25)`. If any sum falls below this threshold or
+the operator returns NaN or infinity, the local batch uses eager normalization.
+If that result is also non-finite, the request fails. In distributed serving
+the worker exits so the supervisor can retire the replica. These checks
+synchronize the device. Finite outputs may still differ from eager.
+
+**Overlap validation.** A numerical mismatch selects ordinary attention for
+that layout. During a distributed check, a reference or vote failure instead
+retires the worker because peers may still be inside a collective. A 60-second
+watchdog bounds the check and any stalled teardown. Restart the replica after
+a worker failure. Leave `MAGI2_ULYSSES_OVERLAP_CHECK` unset to skip validation.
 
 If any rank cannot prepare CCU options, the group uses ordinary communication.
 If communicator creation fails, restart the replica after resolving the
