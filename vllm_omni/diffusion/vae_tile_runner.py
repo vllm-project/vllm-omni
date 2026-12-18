@@ -324,7 +324,7 @@ class VaeTileRunner:
         self._prepared = _Prepared(replay, report, {key: max(ns) for key, ns in counts.items()}, extents)
         return report
 
-    def _run_tensor(self, packed: torch.Tensor) -> torch.Tensor:
+    def exec_many(self, packed: torch.Tensor) -> torch.Tensor:
         """Execute exactly one packed input. Never plan, profile or capture here."""
         replay = self._prepared.replay.get(packed_signature(packed)) if self._prepared else False
         if replay is None:
@@ -334,15 +334,8 @@ class VaeTileRunner:
             return self.backend.replay(packed)
         return self._execute_tensor(packed)
 
-    def exec_many(self, packed: torch.Tensor) -> torch.Tensor:
-        return self._run_tensor(packed)
-
-    def exec(self, task: TileTask) -> torch.Tensor:
-        assert isinstance(task.tensor, torch.Tensor)
-        return self._run_tensor(task.tensor)
-
     def run(self, tasks: list[TileTask]) -> list[tuple[int, torch.Tensor]]:
-        return dispatch_tiles(tasks, self.exec, self.exec_many, self)
+        return dispatch_tiles(tasks, None, self.exec_many, self)
 
     @contextmanager
     def plan_batches(self, tasks: list[TileTask]) -> Iterator[Iterator[list[TileTask]]]:
