@@ -40,6 +40,176 @@ POS = "positive"
 NEG = "negative"
 
 
+@pytest.mark.cpu
+@pytest.mark.parametrize("heads", [10, 20])
+def test_sp2_fused_slot_writes_preserve_cache_and_private_rows(monkeypatch, heads):
+    """Exercise dispatch and all pool mutations on CPU using an independent indexed-copy stand-in."""
+    from vllm import _custom_ops as ops
+
+    from vllm_omni.experimental.ar_diffusion.kv_cache import sage_sp2
+
+    class MockCudaPool(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    module = paged_attention_module
+    monkeypatch.setattr(module, "_SP2_WRITE_SCALES", {})
+    monkeypatch.setattr(module, "_SAGE_SEEN", set())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    calls: list[torch.Tensor] = []
+    num_tokens, block, private_count = 4680, 160, 480
+    shape = (34 * block, heads, 128)
+    generator = torch.Generator().manual_seed(42)
+    key_pool = torch.zeros(shape, dtype=torch.bfloat16).as_subclass(MockCudaPool)
+    value_pool = torch.zeros_like(key_pool)
+    reference = [torch.zeros(shape, dtype=torch.bfloat16) for _ in range(2)]
+    k = torch.empty(num_tokens, heads, 128, dtype=torch.bfloat16)
+    v = torch.empty(num_tokens, 3, heads, 128, dtype=torch.bfloat16)[:, 2]
+    assert v.stride() == (3 * heads * 128, 128, 1)
+
+    def fused(key, value, keys, values, mapping, mode, scale_k, scale_v):
+        assert mode == "auto" and scale_k is scale_v and scale_k.dtype == torch.float32 and scale_k == 1
+        assert keys.shape == values.shape == (34, block, heads, 128)
+        assert key is k and value is v and mapping is slots
+        calls.append(scale_k)
+        keys.flatten(0, 1).index_copy_(0, mapping, key)
+        values.flatten(0, 1).index_copy_(0, mapping, value)
+
+    attention_calls = []
+
+    def sage(query, keys, values, table, length, scale):
+        attention_calls.append(length)
+        return verify(query, keys, values)
+
+    def attend(query, keys, values, **kwargs):
+        assert kwargs["max_seq_len"] == 28960
+        attention_calls.append(None)
+        return verify(query, keys, values)
+
+    def verify(query, keys, values):
+        for actual, expected in zip((keys, values), reference, strict=True):
+            assert torch.equal(actual.flatten(0, 1).view(torch.int16), expected.view(torch.int16))
+        return query
+
+    monkeypatch.setattr(ops, "reshape_and_cache_flash", fused)
+    monkeypatch.setattr(module, "ar_diffusion_paged_attention", attend)
+    monkeypatch.setattr(sage_sp2, "attend", sage)
+    query = k.as_subclass(MockCudaPool)
+    for length, slot_dtype, expected_calls in (
+        (None, torch.long, 0),
+        (0, torch.long, 1),
+        (28088, torch.long, 2),
+        (28096, torch.long, 3),
+        (0, torch.int32, 3),
+    ):
+        slots = torch.randperm(30 * block, generator=generator, dtype=slot_dtype)[:num_tokens] + block
+        private = torch.zeros(private_count, dtype=torch.long)
+        private[:96] = slots[-96:]
+        for expected, current in zip(reference, (k, v), strict=True):
+            current.normal_(generator=generator)
+            expected[slots] = current
+            expected[-private_count:] = expected[private]
+        result = module._paged_write_attn_impl(
+            query=query,
+            k_curr=k,
+            v_curr=v,
+            k_act=None,
+            v_act=None,
+            key_pool=key_pool,
+            value_pool=value_pool,
+            block_size=block,
+            video_slots=slots,
+            action_slots=slots[:0],
+            block_table=torch.empty((1, 181), dtype=torch.int32),
+            query_start_loc=torch.tensor([0, num_tokens], dtype=torch.int32),
+            seq_lens=torch.tensor([length or num_tokens], dtype=torch.int32),
+            max_query_len=num_tokens,
+            max_seq_len=28960,
+            softmax_scale=128**-0.5,
+            private_slots=private,
+            sp2_length=length,
+        )
+        assert result is query and len(calls) == expected_calls
+    assert calls[0] is calls[1] is calls[2]
+    assert attention_calls == [None, None, 28088, 28096, None]
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("heads", [5, 10, 20])
+def test_sp2_fast_path_requires_explicit_opt_in_and_supported_geometry(heads):
+    class MockCudaPool(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    pool = torch.empty((160, heads, 128), dtype=torch.bfloat16).as_subclass(MockCudaPool)
+    cache = SimpleNamespace(block_size=160, superpage_size=160, history_staging=[], _k_pools=[pool], _v_pools=[pool])
+    ctx = paged_attention_module.ARDiffusionPagedForwardContext(
+        cache,
+        None,
+        POS,
+        [],
+        4680,
+        False,
+        28080,
+        query_len=4680,
+        max_query_len=4680,
+        max_seq_len=28960,
+        block_table=torch.empty((1, 181), dtype=torch.int32),
+        private_slots=torch.empty(480, dtype=torch.long),
+        _prepared=True,
+    )
+    ctx._prepare_history_staging(0)
+    layer = ARDiffusionPagedLayerContext(0, ctx)
+    for n, expected in ((4680, 0), (28080, 0), (28088, 28088), (28096, 28096)):
+        ctx.kv_len = n
+        assert layer.to_layer_inputs().sp2_length is None
+        inputs = layer.to_layer_inputs(sp2_fast_path=True)
+        assert inputs.sp2_length == (expected if heads in (10, 20) else None) and inputs.max_seq_len == 28960
+    ctx.private_slots = None
+    assert layer.to_layer_inputs(sp2_fast_path=True).sp2_length is None
+
+
+@pytest.mark.cpu
+def test_sp2_custom_op_specializes_visible_length_without_changing_capacity(monkeypatch):
+    calls = []
+    graphs = []
+
+    def record(query, *args, sp2_length=None):
+        calls.append((args[13], sp2_length))
+        return query.clone()
+
+    def backend(graph, examples):
+        graphs.append(graph)
+        return graph.forward
+
+    monkeypatch.setattr(paged_attention_module, "_paged_write_attn_impl", record)
+    x = torch.randn(4, 2, 32)
+    i = torch.tensor([0], dtype=torch.int32)
+    pool = torch.empty(160, 2, 32)
+    inputs = ARDiffusionPagedLayerInputs(i, pool, pool.clone(), 160, 4, i, i, i[None], i, i, 4, 28960)
+    torch._dynamo.reset()
+    try:
+        compiled = torch.compile(paged_write_attn, backend=backend, fullgraph=True, dynamic=True)
+        for n in (None, 0, 28088, 28096, 28088, 0, 28096, None):
+            output = compiled(inputs._replace(sp2_length=n), x, x, x, None, None, 0.125)
+            assert calls[-1] == (28960, n)
+            assert torch.equal(output, x)
+        assert len(graphs) == 4
+    finally:
+        torch._dynamo.reset()
+
+
+@pytest.mark.cpu
+def test_sp2_sage_missing_extension_has_actionable_error(monkeypatch):
+    from vllm_omni.experimental.ar_diffusion.kv_cache import sage_sp2
+
+    monkeypatch.setitem(sys.modules, "sageattention", None)
+    with pytest.raises(RuntimeError, match="SageAttention.*_fused.*_qattn_sm90"):
+        sage_sp2._sage_ops.__wrapped__()
+
+
 class _MockNPUQuery:
     """Expose a CPU tensor through the NPU dispatch in the attention wrapper."""
 

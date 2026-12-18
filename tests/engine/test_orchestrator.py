@@ -2278,6 +2278,29 @@ async def test_multi_replica_shutdown_all_replicas(orchestrator_factory) -> None
 
 
 @pytest.mark.asyncio
+async def test_worker_identity_covers_initial_update_abort_and_release(monkeypatch):
+    client = FakeStageClient(stage_type="llm", final_output=False)
+    processor = FakeOutputProcessor()
+    pool = StagePool(0, [client], output_processor=processor)
+    released: list[str] = []
+    monkeypatch.setattr(pool, "schedule_release_request_resources", released.extend)
+    state = OrchestratorRequestState(request_id="session", sampling_params_list=[_sampling_params()])
+    pool.bind_worker_request_id("session", "physical")
+    for submit in (pool.submit_initial, pool.submit_update):
+        request = SimpleNamespace(request_id="session", external_req_id="session", prompt_token_ids=[1])
+        await submit("session", state, request)
+        wire = client.add_request_calls[-1][0]
+        assert wire.request_id == wire.external_req_id == "physical"
+        assert processor.add_request_calls[-1][1]["request"].request_id == "session"
+    await pool.abort_requests(["session"])
+    assert processor.abort_calls == [["session"]]
+    assert client.abort_calls == [["physical"]]
+    pool.release_binding("session")
+    assert released == ["physical"]
+    assert pool._worker_request(request) is request
+
+
+@pytest.mark.asyncio
 async def test_stage_pool_submit_update_reuses_existing_binding() -> None:
     """A request admitted to one replica must keep using that replica on updates."""
     stage0_r0 = FakeStageClient(stage_type="llm", final_output=False)

@@ -18,6 +18,8 @@ import torch
 from torch import nn
 from transformers.cache_utils import DynamicCache, DynamicLayer, EncoderDecoderCache
 
+from vllm_omni.platforms.interface import pause_gc_during_capture
+
 if TYPE_CHECKING:
     from torch.cuda import CUDAGraph
 
@@ -500,7 +502,7 @@ class StreamingAudioGraphEncoder:
                     self._forward(*views, key[1])
             current_stream.wait_stream(warmup_stream)
             graph = torch.cuda.CUDAGraph()
-            with torch.inference_mode(), torch.cuda.graph(graph, pool=pool):
+            with pause_gc_during_capture(), torch.inference_mode(), torch.cuda.graph(graph, pool=pool):
                 self._graphs[key] = (graph, self._forward(*views, key[1]))
             if self.isolated_pool and pool is None:
                 pool = graph.pool()
