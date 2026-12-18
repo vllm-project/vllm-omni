@@ -11,6 +11,7 @@ import torch
 from torch import nn
 
 from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion.models.sdxl import pipeline_sdxl
 from vllm_omni.diffusion.models.sdxl.pipeline_sdxl import StableDiffusionXLPipeline
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
@@ -292,3 +293,28 @@ def test_no_negative_branch_without_cfg() -> None:
 
     assert recorder["encoded_prompts"] == [["a cat"]]
     assert recorder["diffuse_kwargs"]["negative_prompt_embeds"] is None
+
+
+@pytest.mark.parametrize(
+    ("model_index", "expected"),
+    [
+        ({"force_zeros_for_empty_prompt": False}, False),
+        ({"force_zeros_for_empty_prompt": True}, True),
+        ({}, True),
+        (None, True),
+    ],
+)
+def test_resolve_force_zeros_for_empty_prompt(monkeypatch, model_index, expected) -> None:
+    """A missing key or file defaults to True, as in diffusers; an explicit False is honored."""
+    monkeypatch.setattr(pipeline_sdxl, "get_hf_file_to_dict", lambda *_args, **_kwargs: model_index)
+
+    assert pipeline_sdxl.resolve_force_zeros_for_empty_prompt("stabilityai/stable-diffusion-xl-base-1.0") is expected
+
+
+def test_resolve_force_zeros_for_empty_prompt_survives_lookup_failure(monkeypatch) -> None:
+    def _raise(*_args, **_kwargs):
+        raise OSError("model_index.json not reachable")
+
+    monkeypatch.setattr(pipeline_sdxl, "get_hf_file_to_dict", _raise)
+
+    assert pipeline_sdxl.resolve_force_zeros_for_empty_prompt("/local/sdxl") is True
