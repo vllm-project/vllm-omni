@@ -149,6 +149,28 @@ def _upload_errors(rank, group):
                     raise RuntimeError("preparation failed")
 
 
+def _stream_prompt_errors(rank, group):
+    from vllm_omni.diffusion.models.vidu_s3.pro_offload import StreamingStage, StreamingWeights
+
+    encoder = nn.Linear(2, 2)
+    backbone = StreamingStage(nn.Identity(), backbone=True)
+    refiner = StreamingStage(nn.Identity(), backbone=False)
+    weights = StreamingWeights(encoder, torch.device("cpu"), backbone, refiner, group)
+
+    def offload():
+        if rank == 3:
+            raise RuntimeError("prompt cleanup failed")
+        return encoder
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(encoder, "cpu", offload)
+        with pytest.raises(RuntimeError, match="prompt cleanup failed" if rank == 3 else "another TP rank"):
+            with weights.encode():
+                dist.barrier(group=group)
+    with weights.encode():
+        dist.barrier(group=group)
+
+
 def _worker(rank, rendezvous):
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=rendezvous, world_size=4, rank=rank, timeout=timedelta(seconds=60))
@@ -157,6 +179,7 @@ def _worker(rank, rendezvous):
         _moe(rank, dist.group.WORLD)
         _avatar(rank, dist.group.WORLD)
         _upload_errors(rank, dist.group.WORLD)
+        _stream_prompt_errors(rank, dist.group.WORLD)
         with pytest.raises(RuntimeError, match="bad owner" if rank == 2 else "another TP rank"):
             with rank_local(dist.group.WORLD, "refiner audio"):
                 if rank == 2:

@@ -30,6 +30,46 @@ def test_retention_selects_whole_packed_expert_buffers():
         offload.select_experts(tensors.items(), 32)
 
 
+def test_realtime_reserve_uses_largest_outstanding_upload():
+    backbone = nn.Linear(8, 8, bias=False)
+    backbone.register_buffer("resident", torch.empty(2048, device="meta"))
+    refiner = nn.Linear(8, 9)
+    encoder = nn.Linear(10, 12, bias=False)
+    assert offload.pending_upload_bytes(backbone, refiner, encoder) == 10 * 12 * 4
+    assert offload.pending_upload_bytes(backbone, refiner) == (8 * 9 + 9) * 4
+
+
+def test_master_restored_on_stage_change_and_abort(monkeypatch):
+    monkeypatch.setattr(offload, "_MIN_STAGED_BYTES", 8)
+    monkeypatch.setattr(offload, "upload", lambda module, device: module.to("meta"))
+
+    def stage():
+        module = nn.Module()
+        layer = module.proj = nn.Module()
+        layer.register_buffer("weight", torch.arange(16))
+        return offload.StreamingStage(module, backbone=False)
+
+    backbone, refiner = stage(), stage()
+    master = backbone.module.proj.weight
+    monkeypatch.setattr(offload.dist, "all_reduce", lambda value, group: None)
+    weights = offload.StreamingWeights(nn.Identity(), torch.device("cpu"), backbone, refiner, object())
+    with weights.use(backbone):
+        assert backbone.module.proj.weight.is_meta
+    with weights.encode():
+        assert backbone.module.proj.weight is master
+        assert not backbone.masters
+    with weights.use(backbone):
+        pass
+    with pytest.raises(RuntimeError, match="abort"):
+        with weights.use(refiner):
+            assert backbone.module.proj.weight is master
+            assert refiner.module.proj.weight.is_meta
+            raise RuntimeError("abort")
+    weights.close_session()
+    assert weights.active is None and not refiner.masters
+    assert torch.equal(refiner.module.proj.weight, torch.arange(16))
+
+
 def test_uploader_waits_before_reusing_pinned_slot(monkeypatch):
     events = []
 
