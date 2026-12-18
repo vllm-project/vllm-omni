@@ -65,8 +65,6 @@ def test_valid_len_masking_matches_eager_fp32_at_non_multiple_lengths():
         batch_buckets=(1, 2),
         frame_buckets=(8,),
     )
-    # Randomly initialized Mimi can have all-zero codebooks. Check the
-    # downsampled features before quantization as well as the resulting codes.
     features = []
     hook = enc.encoder_stages()[2].register_forward_hook(lambda _module, _args, output: features.append(output))
     runner.install_mask_hooks()

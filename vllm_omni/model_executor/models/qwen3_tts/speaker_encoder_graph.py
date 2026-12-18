@@ -182,7 +182,6 @@ class ECAPASpeakerGraphRunner:
         ):
             return None
         length = int(mels.shape[1])
-        # Match PyTorch F.pad(mode="reflect"): padding must be strictly less than input length.
         if length <= self.max_pad:
             return None
         target = None

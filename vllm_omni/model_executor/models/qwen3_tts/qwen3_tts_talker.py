@@ -1504,15 +1504,11 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
             old_mimi_runner.close()
         self.mimi_graph_runner = None
         self._prompt_builder._ref_audio_artifact_cache.clear()
-        # Mimi caches normalized centroids outside named_buffers. Copying
-        # embed_sum and cluster_usage in place does not invalidate them.
         for module in self.encoder.modules():
             if isinstance(module, MimiEuclideanCodebook) and hasattr(module, "_embed"):
                 module._embed = None
 
     def validate_weight_reload(self) -> None:
-        # vLLM calls this before either reload format writes. Kernel-format
-        # copies bypass load_weights, so leave the eager path available.
         self.invalidate_reference_state()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

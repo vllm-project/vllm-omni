@@ -69,7 +69,6 @@ def test_runner_fallbacks_short_input_rocm_and_param_reallocation(monkeypatch):
     )
 
     with torch.inference_mode():
-        # Short input L <= max_pad (4) must fall back to eager so reflect-pad RuntimeError is preserved.
         for short_len in (1, 2, 3, 4):
             assert runner.maybe_encode(torch.randn(1, short_len, 16, dtype=torch.bfloat16)) is None
         o1 = runner.maybe_encode(torch.randn(1, 5, 16, dtype=torch.bfloat16))

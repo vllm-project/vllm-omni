@@ -55,8 +55,6 @@ class MimiGraphs:
         p = next(tr.parameters())
         self.device = p.device
         self.buffers = {}
-        # Keep graph inputs alive. Constructing the mask during capture
-        # synchronizes on the packed-sequence check in Transformers.
         self.constants = {}
         self.stream = torch.npu.current_stream(self.device)
         stream = torch.npu.Stream(device=self.device)
