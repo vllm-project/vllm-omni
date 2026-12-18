@@ -17,7 +17,7 @@ import torch
 
 from tests.helpers.vae_tile_controlled_backend import ControlledBackend
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import TileTask
-from vllm_omni.diffusion.vae_tile_admission import SignatureCost, VaeTileBudget
+from vllm_omni.diffusion.vae_tile_admission import SignatureCost, VaeTileAdmissionError, VaeTileBudget
 from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
 from vllm_omni.diffusion.vae_tile_runtime import (
     DeviceSubmissionGate,
@@ -236,7 +236,7 @@ def test_prepare_measures_only_inside_the_exclusive_authorized_window():
     assert backend.measure_calls == 1
 
 
-def test_prepare_reports_unadmittable_runner_without_blocking_others():
+def test_prepare_reports_unadmittable_runner_without_blocking_others(mocker):
     runtime = VaeTileRuntime(margin_ratio=0.0, margin_bytes=0)
     ok = _runner(ControlledBackend(), identity="ok")
     tight = _runner(ControlledBackend(cost=lambda x: SignatureCost(1400, 0)), identity="tight")
@@ -248,6 +248,13 @@ def test_prepare_reports_unadmittable_runner_without_blocking_others():
     assert set(report["failed"]) == {"tight"}
     assert report["failed"]["tight"]["report"]["limited_by"] == "memory"
     assert tight.prepared_report is None
+    forward = mocker.spy(tight, "execute_fn")
+    with pytest.raises(VaeTileAdmissionError, match="successful admission"):
+        tight.run(_tiles(2))
+    forward.assert_not_called()
+    runtime.set_budget(VaeTileBudget(10000))
+    runtime.prepare()
+    assert len(tight.run(_tiles(2))) == 2
     assert runtime.gate.closed_reason is None
 
 
@@ -547,3 +554,17 @@ def test_close_inside_nested_submission_does_not_wait_for_itself():
     with gate.closed("next", timeout=0):
         with pytest.raises(VaeTileGateClosedError), gate.lease():
             pytest.fail("outer lease leaked")
+
+
+def test_nested_submission_cannot_run_during_mutation(mocker):
+    runtime = VaeTileRuntime()
+    runner = _runner(ControlledBackend())
+    runtime.register(runner, lambda: [_tiles()])
+    runtime.set_budget(VaeTileBudget(10**9))
+    runtime.prepare()
+    forward = mocker.spy(runner, "execute_fn")
+    replay = mocker.spy(runner.backend, "replay")
+    with runtime.submission(), runtime.weight_mutation("reload"), pytest.raises(VaeTileGateClosedError):
+        runner.run(_tiles())
+    forward.assert_not_called()
+    replay.assert_not_called()
