@@ -5,11 +5,8 @@
 
 from __future__ import annotations
 
-from functools import cache
-
 import torch
 import torch_npu
-from vllm.triton_utils import HAS_TRITON, triton
 
 from vllm_omni.diffusion.layers.mhc import (
     _FAILED_MHC_KERNELS,
@@ -23,16 +20,6 @@ from ...common_layers import MHCFusedPre, MHCTensorTuple, env_flag, sinkhorn_eps
 from ..native.mhc import MHCHandler as NativeMHCHandler
 
 HAS_ADD_RMS_NORM_CAST = hasattr(torch_npu, "npu_add_rms_norm_cast")
-
-
-@cache
-def triton_ascend_ready() -> bool:
-    if not HAS_TRITON:
-        return False
-    try:
-        return triton.runtime.driver.active.get_current_target().backend in ("npu", "ascend")
-    except (AttributeError, ImportError, OSError, RuntimeError):
-        return False
 
 
 def is_contiguous_nd(tensor: torch.Tensor) -> bool:
@@ -295,7 +282,6 @@ class MHCHandler(NativeMHCHandler):
             return None
         alpha_pre, alpha_post, alpha_res = alphas
         bias_pre, bias_post, bias_res = biases
-        streams_dim = streams.shape[2]
         alpha_scaled = torch.cat([alpha_pre.reshape(1), alpha_post.reshape(1), alpha_res.reshape(1)])
         alpha_scaled = alpha_scaled * self.matmul_scale
         bias24 = torch.cat([bias_pre.reshape(-1), bias_post.reshape(-1), bias_res.reshape(-1)])

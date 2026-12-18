@@ -229,9 +229,6 @@ def test_npu_rope_cpu_inputs_use_native(mocker, interleaved):
 @pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
 @pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16])
 def test_real_npu_mhc_post_residual_split_matches_native(monkeypatch, mocker, npu_runtime, out_dtype):
-    if not npu_mhc.triton_ascend_ready():
-        pytest.skip("requires Triton Ascend")
-
     tokens = 37
     rng = torch.Generator().manual_seed(17)
     projection = torch.randn(tokens, 24, generator=rng)
@@ -260,38 +257,28 @@ def test_real_npu_mhc_post_residual_split_matches_native(monkeypatch, mocker, np
 
 
 
-@pytest.mark.cpu
-def test_add_rms_norm_cast_falls_back_to_native_without_capability_or_flag(monkeypatch):
-    """The vendor add+RMSNorm call must never be reached unprotected.
-
-    Covers the fallbacks of ``MHCHandler.compute_logits_fused``: the runtime
-    lacking ``npu_add_rms_norm_cast`` and the opt-in flag left unset. Both
-    must return the native eager result and never touch the vendor op.
-    """
-
+@hardware_test(res={"npu": "A5"}, num_cards=1)
+@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
+@pytest.mark.parametrize("enabled, available", [(False, True), (True, False)])
+def test_add_rms_norm_cast_falls_back_to_native_without_capability_or_flag(
+    monkeypatch, mocker, npu_runtime, enabled, available
+):
     tokens, streams, hidden = 5, 4, 32
     rng = torch.Generator().manual_seed(11)
-    x1 = torch.randn(tokens, streams, hidden, generator=rng)
-    x2 = torch.randn(tokens, streams, hidden, generator=rng)
-    phi = torch.randn(streams * hidden, streams * (streams + 2), generator=rng)
-    ones = torch.ones(streams * hidden, dtype=torch.bfloat16)
+    x1 = torch.randn(tokens, streams, hidden, generator=rng).to("npu", torch.bfloat16)
+    x2 = torch.randn(tokens, streams, hidden, generator=rng).to("npu", torch.bfloat16)
+    phi = torch.randn(streams * hidden, streams * (streams + 2), generator=rng).to("npu")
+    ones = torch.ones(streams * hidden, dtype=torch.bfloat16, device="npu")
     handler = npu_mhc.MHCHandler(streams, hidden)
-
+    native = npu_mhc.NativeMHCHandler(streams, hidden)
+    monkeypatch.setenv("MAGI2_NPU_ADD_RMS_NORM_CAST", "1" if enabled else "0")
+    monkeypatch.setattr(npu_mhc, "HAS_ADD_RMS_NORM_CAST", available)
+    vendor = mocker.patch.object(npu_runtime, "npu_add_rms_norm_cast", create=True)
     with torch.inference_mode():
-        monkeypatch.delenv("MAGI2_NPU_ADD_RMS_NORM_CAST", raising=False)
-        reference = handler.compute_logits_fused(x1, x2, phi, 1e-5, ones)
-
-        monkeypatch.setenv("MAGI2_NPU_ADD_RMS_NORM_CAST", "1")
-        monkeypatch.setattr(npu_mhc, "HAS_ADD_RMS_NORM_CAST", False)
-        without_op = handler.compute_logits_fused(x1, x2, phi, 1e-5, ones)
-
-        monkeypatch.setattr(npu_mhc, "HAS_ADD_RMS_NORM_CAST", True)
-        off_device = handler.compute_logits_fused(x1, x2, phi, 1e-5, ones)
-
-    for actual in (without_op, off_device):
-        for got, want in zip(actual[0], reference[0], strict=True):
-            torch.testing.assert_close(got, want, rtol=0, atol=0)
-        torch.testing.assert_close(actual[1], reference[1], rtol=0, atol=0)
+        reference = native.compute_logits_fused(x1, x2, phi, 1e-5, ones)
+        actual = handler.compute_logits_fused(x1, x2, phi, 1e-5, ones)
+    vendor.assert_not_called()
+    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
 @hardware_test(res={"npu": "A5"}, num_cards=1)
