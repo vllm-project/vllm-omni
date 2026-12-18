@@ -199,6 +199,7 @@ def test_nested_hybrid_dict_builds_the_hybrid_class():
     """A nested dict in FalconH1 names is used as-is, not replaced by defaults."""
     cfg = Audio8TTSConfig(
         slow_backbone="falcon_h1",
+        attention_qkv_bias=True,
         text_config={
             "hidden_size": 512,
             "num_hidden_layers": 24,
@@ -214,6 +215,28 @@ def test_nested_hybrid_dict_builds_the_hybrid_class():
     text_config = cfg.get_text_config()
     assert isinstance(text_config, Audio8TTSHybridSlowARConfig)
     assert text_config.hidden_size == 512
+    # The dict omits the flag, so the value reconciled from the outer fields must
+    # reach it -- a nested config that silently took FalconH1's default would
+    # build bias-free attention for a checkpoint that asked for the bias.
+    assert text_config.attention_bias is True
+
+
+def test_nested_hybrid_dict_may_declare_its_own_attention_bias():
+    cfg = Audio8TTSConfig(
+        slow_backbone="falcon_h1",
+        attention_qkv_bias=True,
+        text_config={"hidden_size": 512, "attention_bias": True},
+    )
+    assert cfg.get_text_config().attention_bias is True
+
+
+def test_nested_hybrid_dict_rejects_a_disagreeing_attention_bias():
+    with pytest.raises(ValueError, match="spellings of one flag"):
+        Audio8TTSConfig(
+            slow_backbone="falcon_h1",
+            attention_qkv_bias=True,
+            text_config={"hidden_size": 512, "attention_bias": False},
+        )
 
 
 def test_unknown_slow_backbone_is_rejected_by_the_resolver():

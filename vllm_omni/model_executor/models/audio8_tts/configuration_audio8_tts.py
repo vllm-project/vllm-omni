@@ -335,6 +335,21 @@ class Audio8TTSConfig(PretrainedConfig):
             # ``sub_configs`` routes a serialized ``text_config`` back to the dense
             # class, so pick by ``slow_backbone`` instead: a round-tripped 0.1b
             # config must not come back on the dense class.
+            if hybrid:
+                # The reconciled bias lives in a local, so a nested dict that omits
+                # ``attention_bias`` would otherwise take FalconH1's default instead
+                # of the value the outer fields asked for -- the same silent
+                # bias-free attention the flat rebuild avoids.
+                text_config = dict(text_config)
+                nested_bias = text_config.get("attention_bias", None)
+                if nested_bias is None:
+                    text_config["attention_bias"] = attention_bias
+                elif bool(nested_bias) != bool(attention_bias):
+                    raise ValueError(
+                        f"Audio8TTSConfig: text_config.attention_bias={nested_bias!r} disagrees with the "
+                        f"outer attention_qkv_bias/attention_bias={attention_bias!r}; they are the FalconH1 "
+                        "and arktts spellings of one flag -- fix the config."
+                    )
             text_cls = Audio8TTSHybridSlowARConfig if hybrid else Audio8TTSSlowARConfig
             text_config = text_cls(**text_config)
         if hybrid and not isinstance(text_config, Audio8TTSHybridSlowARConfig):
