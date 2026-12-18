@@ -123,3 +123,26 @@ def test_npu_chunk_sizes_require_enabled_npu_overlap(monkeypatch):
         factory._npu_chunk_sizes(chunk_sizes, 0, 4)
     with pytest.raises(ValueError, match="degree"):
         factory._npu_chunk_sizes(chunk_sizes, 2, 1)
+
+
+@pytest.mark.parametrize(
+    "option,value", [("allgather_degree", 2), ("ring_degree", 2), ("ulysses_mode", "advanced_uaa")]
+)
+def test_npu_chunk_sizes_reject_unsupported_topologies(monkeypatch, parallel_context, option, value):
+    monkeypatch.setattr(factory.current_omni_platform, "is_npu", lambda: True)
+    parallel_context.ulysses_overlap_chunks = 2
+    setattr(parallel_context, option, value)
+    factory.get_forward_context().omni_diffusion_config.additional_config = {"ulysses_overlap_chunk_sizes": [5, 9]}
+
+    with pytest.raises(ValueError, match="ulysses_overlap_chunk_sizes requires strict pure Ulysses"):
+        factory.build_parallel_attention_strategy(scatter_idx=2, gather_idx=1, use_sync=False)
+
+
+def test_ulysses_allgather_without_npu_chunk_sizes(monkeypatch, parallel_context):
+    monkeypatch.setattr(factory.current_omni_platform, "is_npu", lambda: True)
+    parallel_context.allgather_degree = 2
+    builder = Mock()
+    monkeypatch.setattr(factory, "UlyssesAllGatherKVParallelAttention", builder)
+
+    strategy = factory.build_parallel_attention_strategy(scatter_idx=2, gather_idx=1, use_sync=False)
+    assert strategy is builder.return_value

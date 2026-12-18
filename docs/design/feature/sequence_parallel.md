@@ -76,8 +76,10 @@ engines, so on NPU the same pipeline uses asynchronous HCCL
 (`auto`/`nccl`) exchange works without the symmetric-memory transport or
 `cann-shmem`.
 
-Equal groups are the default. With explicit `ulysses_overlap_chunk_sizes`,
-each destination rank owns the same ordered chunk sizes. The runner uses their
+Equal groups are the default. The strategy factory accepts explicit
+`ulysses_overlap_chunk_sizes` only for strict Ulysses without Ring or KV AllGather.
+With explicit sizes, MiniMax-H3 keeps Q/K/V in BSND layout. Each destination
+rank owns the same ordered chunk sizes. The runner uses their
 prefix sums to pack slices within each rank's head block and to restore
 the same slices on return. A layer with a different local head count
 keeps the standard exchange. Chunk sizes are part of the staging layout key.

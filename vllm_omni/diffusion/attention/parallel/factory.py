@@ -80,9 +80,17 @@ def build_parallel_attention_strategy(
     ulysses_degree = getattr(p, "ulysses_degree", 1)
     ring_degree = getattr(p, "ring_degree", 1)
     allgather_degree = getattr(p, "allgather_degree", 1)
+    ulysses_mode = getattr(p, "ulysses_mode", "strict")
     ulysses_overlap_chunks = int(getattr(p, "ulysses_overlap_chunks", 0) or 0)
     options = getattr(cfg, "additional_config", None) or {}
     chunk_sizes = _npu_chunk_sizes(options.get("ulysses_overlap_chunk_sizes"), ulysses_overlap_chunks, ulysses_degree)
+    strict_pure_ulysses = ulysses_mode == "strict" and ring_degree == 1 and allgather_degree == 1
+    if chunk_sizes is not None and not strict_pure_ulysses:
+        raise ValueError(
+            "ulysses_overlap_chunk_sizes requires strict pure Ulysses "
+            "(ulysses_mode='strict', ring_degree=1, allgather_degree=1)"
+        )
+
     ulysses_a2a_backend = getattr(p, "ulysses_a2a_backend", AUTO)
     ulysses_a2a_permute = ulysses_a2a_backend == COPY_ENGINE
     if ulysses_a2a_permute:
@@ -90,7 +98,7 @@ def build_parallel_attention_strategy(
 
         validate_a2a_permute_config(
             enforce_eager=getattr(cfg, "enforce_eager", False),
-            ulysses_mode=getattr(p, "ulysses_mode", "strict"),
+            ulysses_mode=ulysses_mode,
             ulysses_degree=ulysses_degree,
             ring_degree=ring_degree,
             allgather_degree=allgather_degree,
@@ -149,12 +157,7 @@ def build_parallel_attention_strategy(
     # Ulysses (or Hybrid Ulysses+Ring)
     if ulysses_degree > 1:
         logger.debug(f"Using UlyssesParallelAttention (ulysses_degree={ulysses_degree})")
-        strict_pure = (
-            ring_degree == 1
-            and getattr(p, "ulysses_mode", "strict") == "strict"
-            and (scatter_idx, gather_idx) == (2, 1)
-            and not causal
-        )
+        strict_pure = strict_pure_ulysses and (scatter_idx, gather_idx) == (2, 1) and not causal
         transport = select_transport(
             ulysses_a2a_backend,
             sp_group.ulysses_group,
