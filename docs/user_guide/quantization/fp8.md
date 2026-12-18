@@ -194,10 +194,10 @@ model-specific guide says otherwise.
 
 ### Multi-Stage Diffusion Model (BAGEL, GLM-Image, MammothModa2)
 
-| Model        | Scope                                    | Status               | Notes                                                                           |
-| ------------ | ---------------------------------------- | -------------------- | ------------------------------------------------------------------------------- |
-| BAGEL        | Stage-specific transformer or DiT module | Not validated        | Route FP8 to the intended stage before enabling                                 |
-| GLM-Image    | Stage-specific transformer or DiT module | Not validated        | Validate quality against BF16 baseline                                          |
+| Model        | Scope                                                 | Status                    | Notes                                                                                                        |
+| ------------ | ----------------------------------------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| BAGEL        | Stage-specific transformer or DiT module              | Not validated             | Route FP8 to the intended stage before enabling                                                              |
+| GLM-Image    | Stage-specific transformer or DiT module              | Not validated             | Validate quality against BF16 baseline                                                                       |
 | MammothModa2 | AR stage (`stage_id: 0`) or DiT stage (`stage_id: 1`) | Stage-specific online FP8 | Set `quantization: fp8` on the target stage; AR-stage A/B validation covers Dev and Preview with DiT in BF16 |
 
 ## Configuration
