@@ -87,9 +87,12 @@ The command ends with `Video has 2147 frames at 24.0 fps (89.5s)`. The MP4 is
 
 ## Notes
 
-- Long videos: the pipeline returns the whole video as float32. For the
-  26-segment sample (about 26.6 GB) handing it back, converting to uint8 and
-  muxing took about 13 min after 614 s of generation.
+- Long videos: the pipeline returns the whole video as float32, about 26.6 GB
+  for the 26-segment sample (2147 frames at 768x1344). Host memory for that
+  run peaked at about 52 GB while the weights loaded and at about 38 GB while
+  the video was handed back and converted to uint8; plan host RAM for the
+  larger of the two. The whole command took about 12 min, 643 s of it
+  generation.
 - Online serving (`/v1/videos`), streaming output, Ref2VA and RefA2VA are not supported.
 
 ## Supported features
