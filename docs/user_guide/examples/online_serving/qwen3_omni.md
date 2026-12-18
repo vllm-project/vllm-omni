@@ -14,15 +14,6 @@ Please refer to [README.md](https://github.com/vllm-project/vllm-omni/tree/main/
 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091
 ```
 
-On Ascend NPU, set `VLLM_OMNI_QWEN3_NPU_AUDIO_WARMUP=1` before starting the server to run one
-silent mel chunk through the Thinker audio encoder during model loading. This moves first-use
-convolution initialization out of the first audio request, which can otherwise stall ongoing
-text decoding. Warmup adds startup time and is disabled by default. Leave it disabled for
-deployments that never accept audio.
-
-If you enable strict environment validation (`fail_on_environ_validation=True`) in
-vLLM 0.35, leave `VLLM_OMNI_QWEN3_NPU_AUDIO_WARMUP` unset. Even `0` fails validation.
-
 The default two-GPU CUDA launch enables high-concurrency speech tuning.
 The Thinker and Code2Wav share GPU 0 through MPS. The Talker runs on GPU 1.
 The Thinker uses a 0.92 memory fraction. The decoder keeps 64 streams of
@@ -76,6 +67,23 @@ both stages on vLLM's Triton unquantized MoE path and avoids the unstable FlashI
 some GPUs.
 Asynchronous chunk streaming is **enabled by default** within the bundled configuration.
 On CUDA and NPU the same file selects model runner v2 for all three stages. The Thinker prefix cache is enabled on CUDA only; the Talker and Code2Wav keep prefix caching disabled.
+
+On Ascend NPU, the first audio request can stall ongoing text decoding while the Thinker
+initializes its audio convolutions. To move that work to startup, save this overlay as
+`audio-warmup.yaml`, adjust the base path and add `--deploy-config audio-warmup.yaml` to
+the launch command.
+
+```yaml
+base_config: /absolute/path/to/vllm_omni/deploy/qwen3_omni_moe.yaml
+stages:
+  - stage_id: 0
+    additional_config:
+      npu_audio_warmup: true
+```
+
+Each Thinker rank runs one silent mel chunk through its audio encoder after the worker's
+standard warmup and before the server accepts requests. This adds startup time and is
+disabled by default. Leave it disabled for deployments that never accept audio.
 
 The bundled NPU Thinker stage sets `prefer_hccl_aiv: true` in `additional_config_defaults`.
 The duplex profile inherits this preference. The worker sets `HCCL_OP_EXPANSION_MODE=AIV` before

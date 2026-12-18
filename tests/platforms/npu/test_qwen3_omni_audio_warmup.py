@@ -9,20 +9,16 @@ import torch
 
 pytest.importorskip("vllm_ascend")
 
+from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
 from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker import Qwen3OmniMoeAudioEncoder
-from vllm_omni.platforms.npu.worker import npu_omni_model_runner as runner
+from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms.npu.worker.base import OmniNPUWorkerBase
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-@pytest.mark.parametrize("case", ["enabled", "unset", "disabled", "talker", "other_model", "no_audio"])
-def test_audio_warmup_on_load(monkeypatch, case):
-    key = "VLLM_OMNI_QWEN3_NPU_AUDIO_WARMUP"
-    if case == "unset":
-        monkeypatch.delenv(key, raising=False)
-    else:
-        monkeypatch.setenv(key, "0" if case == "disabled" else "1")
-
+@pytest.mark.parametrize("case", ["enabled", "unset", "disabled", "talker", "non_npu", "no_audio"])
+def test_audio_warmup_before_serving(monkeypatch, case):
     tower = Qwen3OmniMoeAudioEncoder.__new__(Qwen3OmniMoeAudioEncoder)
     torch.nn.Module.__init__(tower)
     tower.n_window = 50
@@ -31,18 +27,18 @@ def test_audio_warmup_on_load(monkeypatch, case):
     tower.prepare_encoder_metadata = Mock(return_value={"chunk_lengths": [100]})
     tower.forward_with_encoder_metadata = Mock()
     sync = Mock()
-    monkeypatch.setattr(torch.npu, "synchronize", sync)
-    monkeypatch.setattr(runner.OmniGPUModelRunner, "load_model", Mock())
-    obj = SimpleNamespace(
-        model=torch.nn.Identity() if case == "no_audio" else torch.nn.Sequential(tower),
-        model_config=SimpleNamespace(
-            model_stage="talker" if case == "talker" else "thinker",
-            architectures=["Other" if case == "other_model" else "Qwen3OmniMoeForConditionalGeneration"],
-        ),
-        model_state=SimpleNamespace(uses_ascend_attn_metadata=True),
-    )
-    runner.NPUOmniARModelRunner.load_model(obj)
+    monkeypatch.setattr(current_omni_platform, "synchronize", sync)
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: case != "non_npu")
+    model = Qwen3OmniMoeForConditionalGeneration.__new__(Qwen3OmniMoeForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    model.model_stage = "talker" if case == "talker" else "thinker"
+    model.thinker = SimpleNamespace() if case == "no_audio" else SimpleNamespace(audio_tower=tower)
+    config = {} if case == "unset" else {"npu_audio_warmup": case != "disabled"}
+    model.vllm_config = SimpleNamespace(additional_config=config)
+    worker = SimpleNamespace(model_runner=SimpleNamespace(model=model))
+    OmniNPUWorkerBase._capture_auxiliary_graphs(worker)
     if case != "enabled":
+        tower.prepare_encoder_metadata.assert_not_called()
         tower.forward_with_encoder_metadata.assert_not_called()
         sync.assert_not_called()
         return

@@ -13,13 +13,10 @@ the same step.
 
 from __future__ import annotations
 
-import os
-import time
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import torch
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu import model_runner as gpu_runner
@@ -268,22 +265,6 @@ class NPUOmniV2RunnerMixin:
         """V1 aux-output streams are not used by this runner."""
 
 
-@torch.inference_mode()
-def _warm_up_qwen3_audio(model: torch.nn.Module) -> None:
-    """Run one full mel chunk so the first audio prefill does not stall live decode."""
-    from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker import Qwen3OmniMoeAudioEncoder
-
-    for tower in model.modules():
-        if isinstance(tower, Qwen3OmniMoeAudioEncoder):
-            started = time.monotonic()
-            frames = 2 * tower.n_window
-            mel = tower.conv2d1.weight.new_zeros((tower.num_mel_bins, frames))
-            metadata = tower.prepare_encoder_metadata([frames])
-            tower.forward_with_encoder_metadata(mel, metadata)
-            torch.npu.synchronize()
-            logger.info("Qwen3-Omni NPU audio warmup took %.2f s", time.monotonic() - started)
-
-
 class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunner):
     """NPU autoregressive models with Ascend attention metadata."""
 
@@ -349,12 +330,6 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
                 f"metadata; {type(self.model_state).__name__} does not. Provide "
                 "an NPU-compatible model state before enabling this stage."
             )
-        if (
-            os.environ.get("VLLM_OMNI_QWEN3_NPU_AUDIO_WARMUP") == "1"
-            and self.model_config.model_stage == "thinker"
-            and "Qwen3OmniMoeForConditionalGeneration" in self.model_config.architectures
-        ):
-            _warm_up_qwen3_audio(self.model)
         logger.info(
             "NPU Model Runner V2 loaded %s with Ascend attention metadata.",
             type(self.model).__name__,
