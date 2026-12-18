@@ -400,8 +400,18 @@ def _ascend_tile64_contract(tmp_path, monkeypatch, spec, *, scheduled=False):
     pins tile 128, so without this helper the tile the route actually serves is
     covered by inference rather than by a test.
     """
+    from vllm_omni.diffusion.attention.ops.block_sparse import resolve_block_sparse_provider
     from vllm_omni.diffusion.models.minimax_h3 import fasth3_checkpoint
 
+    # ``resolve_block_sparse_provider`` is lru_cached on its arguments, device
+    # included, and it calls ``require_npu_tile64_sparse`` INSIDE the cached
+    # body.  A cache hit therefore skips the guard entirely: calling it once
+    # with the operator present and again on the same device with the operator
+    # gone returns the warm answer and never re-checks.  A fresh Mock per call
+    # happens to miss, since Mocks hash by identity, but relying on that would
+    # leave the operator and SoC cases below passing because the positive
+    # control warmed the entry rather than because the guard ran.
+    resolve_block_sparse_provider.cache_clear()
     # torch.device("npu") is not constructible on a CPU build, so mirror the
     # stand-in test_fasth3_omni.py uses for an Ascend worker.
     device = Mock(spec=torch.device, type="npu", index=0)
@@ -431,14 +441,20 @@ def _ascend_tile64_contract(tmp_path, monkeypatch, spec, *, scheduled=False):
 
 def _stub_tile64_operator(monkeypatch, *, present=True, soc="A3"):
     """The torch_npu operator and SoC classifier that ``require_npu_tile64_sparse`` reads."""
-    module = types.ModuleType("torch_npu")
-    if present:
-        setattr(module, "npu_block_sparse_attention", lambda *a, **k: None)
-    monkeypatch.setitem(sys.modules, "torch_npu", module)
+    if present is None:
+        # sys.modules[name] = None makes ``import torch_npu`` raise ImportError,
+        # which is the absent-package branch rather than the absent-symbol one.
+        monkeypatch.setitem(sys.modules, "torch_npu", None)
+    else:
+        module = types.ModuleType("torch_npu")
+        if present:
+            setattr(module, "npu_block_sparse_attention", lambda *a, **k: None)
+        monkeypatch.setitem(sys.modules, "torch_npu", module)
     device_type = type("AscendDeviceType", (), {"A2": "A2", "A3": "A3", "A5": "A5"})
     utils = types.ModuleType("vllm_ascend.utils")
     setattr(utils, "AscendDeviceType", device_type)
-    setattr(utils, "get_ascend_device_type", lambda: soc)
+    if soc is not None:
+        setattr(utils, "get_ascend_device_type", lambda: soc)
     parent = types.ModuleType("vllm_ascend")
     setattr(parent, "utils", utils)
     monkeypatch.setitem(sys.modules, "vllm_ascend", parent)
@@ -493,9 +509,28 @@ def test_tile64_admission_admits_the_npu_provider_on_an_a3(tmp_path, monkeypatch
     run()
 
 
+def test_tile64_admission_admits_a_device_whose_soc_version_cannot_be_read(tmp_path, monkeypatch):
+    """An older ``vllm_ascend`` must not be what stops an A3 from starting.
+
+    ``require_npu_tile64_sparse`` has four outcomes, not two: it refuses a
+    missing package and a missing symbol, refuses an SoC it positively
+    identifies as something other than A3, and ADMITS a device it cannot
+    classify, logging a warning.  That last one is a deliberate policy with a
+    docstring defending it, and nothing pinned it at admission, so a future
+    tightening that turned the warning into a refusal would break exactly the
+    deployment the docstring protects while this suite stayed green.
+    """
+    _stub_tile64_operator(monkeypatch, soc=None)
+    run = _ascend_tile64_contract(
+        tmp_path, monkeypatch, AttentionSpec(backend="FASTVIDEO_VSA", fastvideo_vsa_provider="npu")
+    )
+    run()
+
+
 @pytest.mark.parametrize(
     "kwargs,message",
     [
+        ({"present": None}, "NPU VSA requires torch_npu"),
         ({"present": False}, "requires torch_npu.npu_block_sparse_attention"),
         ({"soc": "A5"}, "Atlas A3 only"),
     ],
