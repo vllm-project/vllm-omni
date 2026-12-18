@@ -551,8 +551,9 @@ Session creation. For example, an image registered after 2.5 seconds gets
 `<2.500000 seconds>`. Network and queueing delays affect this time. Mixed
 messages, client timestamps and stored Session records stay unchanged.
 
-For a paired video comparison, keep `history_camera_timestamps: true` in
-both the `full_history` and `incremental` deployments. The browser demo's
+To use ordinary uploads as the baseline, set `history_policy: full_history`
+and leave `history_camera_timestamps` disabled. The `incremental` overlay
+above enables timestamps for continuous video. The browser demo's
 `--server-camera-history` option separately controls whether the browser
 deletes old frames.
 
