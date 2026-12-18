@@ -35,6 +35,7 @@ from vllm_omni.diffusion.offloader.plan_resolver import ResolvedComponent
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.models.minimax_h3 import checkpoint as checkpoint_module
+from vllm_omni.model_extras.registry import should_preserve_reference_image_size
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -173,12 +174,13 @@ def test_single_file_config_preserves_h3_architecture_and_reference_inputs(tmp_p
     assert config.supports_mixed_reference_inputs
 
 
-def test_single_file_resolves_serving_stage_without_hub_discovery(tmp_path, checkpoint_tensors, monkeypatch):
+@pytest.mark.parametrize("filename", ["hybrid.safetensors", "glm_image.safetensors"])
+def test_single_file_resolves_serving_stage_without_hub_discovery(tmp_path, checkpoint_tensors, monkeypatch, filename):
     def unexpected_discovery(*args, **kwargs):
         pytest.fail("single-file H3 must not resolve its local filename as a Hub repository")
 
     monkeypatch.setattr(StageConfigFactory, "create_from_model", unexpected_discovery)
-    path = tmp_path / "hybrid.safetensors"
+    path = tmp_path / filename
     save_file(checkpoint_tensors, path)
     resolved = resolve_omni_config(
         str(path),
@@ -196,7 +198,9 @@ def test_single_file_resolves_serving_stage_without_hub_discovery(tmp_path, chec
     )
     engine._config_resolution = resolved
     engine._diffusion_od_config_view = None
-    assert engine.get_diffusion_od_config().model_class_name == "MiniMaxH3Pipeline"
+    od_config = engine.get_diffusion_od_config()
+    assert od_config.model_class_name == "MiniMaxH3Pipeline"
+    assert should_preserve_reference_image_size(od_config.model_class_name, model=str(path))
 
 
 @pytest.mark.parametrize(
@@ -492,3 +496,8 @@ def test_single_file_base_download_excludes_dense_dits(monkeypatch, tmp_path, pa
 )
 def test_base_source_pins_only_the_default_repository(args, expected):
     assert resolve_minimax_h3_base_source(args) == expected
+
+
+def test_base_source_rejects_revision_for_local_tree(tmp_path):
+    with pytest.raises(ValueError, match="does not apply to a local base_model"):
+        resolve_minimax_h3_base_source({"base_model": str(tmp_path), "base_revision": "main"})

@@ -24,6 +24,8 @@ def resolve_minimax_h3_base_source(custom_pipeline_args: Mapping[str, Any] | Non
     args = custom_pipeline_args or {}
     model = args.get("base_model") or MINIMAX_H3_BASE_MODEL
     revision = args.get("base_revision")
+    if revision is not None and Path(model).is_dir():
+        raise ValueError("base_revision does not apply to a local base_model directory")
     if revision is None and model == MINIMAX_H3_BASE_MODEL:
         revision = MINIMAX_H3_BASE_REVISION
     return model, revision
