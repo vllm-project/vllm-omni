@@ -307,6 +307,7 @@ _PrefillSteps = Generator[_MiniCPMO45AudioEncodeRequest, "torch.Tensor | None", 
 class MiniCPMO45Stage0DuplexRuntime:
     """Build scheduler-owned MiniCPM-o 4.5 Stage0 duplex inputs."""
 
+    _reuse_running_vision = False
     unit_token_id: int = -1
     unit_end_token_id: int = -1
     listen_token_id: int = -1
@@ -2346,7 +2347,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         if not callable(process_image):
             return None
         fast = getattr(self, "_bf16_vision_processor", None)
-        if fast is not None:
+        if fast is not None and self._colocated_npu_duplex:
             import torch
 
             encoder = next(self._vision_encoders(), None)
@@ -2385,7 +2386,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         return (session_id, _optional_int(duplex.get("epoch")), seq) if session_id and seq is not None else None
 
     def prefetch_vision_cpu(self, buffer: dict[str, Any]) -> None:
-        """Queue only CPU frame work when a native append reaches the stage socket."""
+        """Dispatch frame preparation without blocking the stage socket on encoding."""
         duplex = buffer.get("duplex")
         if not isinstance(duplex, dict) or duplex.get("data_plane") is not True:
             return
@@ -2405,7 +2406,7 @@ class MiniCPMO45Stage0DuplexRuntime:
                 completed = next((old for old, (_, work, _) in pending.items() if work.done()), None)
                 if completed is None:
                     return
-                del pending[completed]
+                pending.pop(completed)[2].set()
             if not self._early_vision_slots.acquire(blocking=False):
                 return
             inputs = tuple(frames)
@@ -2432,7 +2433,7 @@ class MiniCPMO45Stage0DuplexRuntime:
                 return None
             del self._early_vision_frames[key]
         _, future, discarded = pending
-        if not future.done():
+        if not (self._reuse_running_vision and future.running()) and not future.done():
             discarded.set()
             return None
         if future.cancelled():
