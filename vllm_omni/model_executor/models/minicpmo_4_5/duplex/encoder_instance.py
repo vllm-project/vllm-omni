@@ -20,8 +20,9 @@ import threading
 import time
 import traceback
 import weakref
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import prod
 from pathlib import Path
 from types import SimpleNamespace
@@ -260,7 +261,16 @@ def _ec_temp_dir():
         return tempfile.TemporaryDirectory(prefix="minicpmo-ec-")
 
 
+@dataclass
+class _PendingFrame:
+    frame: BatchFeature | dict
+    discarded: threading.Event
+    result: Future[list[torch.Tensor] | None] = field(default_factory=Future)
+
+
 class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
+    _reuse_running_vision = True
+
     def __init__(self, stage_model, **kwargs):
         from vllm.platforms import current_platform
 
@@ -272,6 +282,9 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
         self._directory = resources.enter_context(_ec_temp_dir())
         self._consumer = _connector(self._directory, "ec_consumer")
         self._ipc_buffer = None
+        self._vision_executor: ThreadPoolExecutor | None = None
+        self._vision_queue: list[_PendingFrame] = []
+        self._vision_queue_lock = threading.Lock()
         self._channel, child = socket.socketpair()
         with child:
             self._process = subprocess.Popen(
@@ -310,6 +323,14 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
                 if self._exchange(("open_ipc", handle)):
                     self._ipc_buffer = ipc_buffer
                     self._input_stream = torch.Stream(device=ipc_buffer.device)
+                    if mc.dtype == torch.bfloat16:
+                        from .vision_bf16 import BF16VisionFrameProcessor
+
+                        self._bf16_vision_processor = BF16VisionFrameProcessor.try_create(self.processor)
+                    if self._vision_prefetch_workers and getattr(self.thinker, "vision_packed_encode", False):
+                        self._vision_stream = torch.Stream(device=device)
+                        self._vision_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="minicpmo-vision")
+                        resources.callback(self._vision_executor.shutdown, wait=False)
                     logger.info("MiniCPM-o encoder using CUDA IPC for embedding batches")
                 else:
                     ipc_resources.close()
@@ -380,7 +401,71 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
     def _stage_ref_audio_embeddings(self, ref_audio, *, state=None):
         return self._call("reference", ref_audio)
 
+    def _prepare_early_vision_payload(self, frames, discarded):
+        """Overlap stateless vision with the Thinker, keeping audio history on the scheduled path."""
+        processed = super()._prepare_early_vision_payload(frames, discarded)
+        if not processed or discarded.is_set() or self._vision_executor is None:
+            return processed
+        with self._vision_queue_lock:
+            if len(self._vision_queue) + len(processed) > self._vision_prefetch_chunk_size():
+                return processed
+            if not self._vision_queue:
+                try:
+                    self._vision_executor.submit(self._encode_queued_frames)
+                except (RuntimeError, OSError):
+                    return processed
+            pending = [_PendingFrame(frame, discarded) for frame in processed]
+            self._vision_queue.extend(pending)
+            return pending
+
+    @torch.inference_mode()
+    def _encode_queued_frames(self):
+        with self._vision_queue_lock:
+            queued, self._vision_queue = self._vision_queue, []
+        active = [item for item in queued if not item.discarded.is_set() and item.result.set_running_or_notify_cancel()]
+        if not active:
+            return
+        try:
+            with self._vision_stream:
+                encoded = self._encode_frames([item.frame for item in active])
+                self._vision_stream.synchronize()
+            if encoded is not None and len(encoded) != len(active):
+                raise RuntimeError("MiniCPM-o encoder returned an incomplete vision batch")
+        except EncoderRequestError:
+            encoded = None
+        except Exception as exc:
+            for item in active:
+                item.result.set_exception(exc)
+            return
+        for item, blocks in zip(active, encoded or [None] * len(active), strict=True):
+            item.result.set_result(blocks)
+
     def _encode_processed_vision_batch(self, processed):
+        """Claim queued misses for this step and merge completed frames in append order."""
+        slots = []
+        missing = []
+        for item in processed:
+            blocks = None
+            if isinstance(item, _PendingFrame):
+                if not item.result.cancel():
+                    blocks = item.result.result()
+                item = item.frame
+            if blocks is None:
+                missing.append(item)
+            else:
+                logger.info_once("MiniCPM-o reused early vision embeddings")
+                for block in blocks:
+                    block.record_stream(torch.accelerator.current_stream(block.device))
+            slots.append(blocks)
+        if not missing:
+            return slots
+        encoded = self._encode_frames(missing)
+        if encoded is None:
+            return None
+        results = iter(encoded)
+        return [next(results) if blocks is None else blocks for blocks in slots]
+
+    def _encode_frames(self, processed):
         frames = [{k: frame[k] for k in ("pixel_values", "tgt_sizes")} for frame in processed]
         return self._call("vision", frames)
 

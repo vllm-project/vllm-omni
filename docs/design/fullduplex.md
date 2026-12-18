@@ -53,9 +53,24 @@ and serves sessions only. See [process runtime usage, ownership, and limits](../
 The optional `minicpmo_4_5_duplex_1e1pd.yaml` CUDA profile places the vision and audio towers
 in a child process on the single-rank Thinker's GPU. The child owns each
 session's streaming audio encoder cache. The Thinker owns the language KV cache
-for both prefill and decode. When the CPU budget allows, the Thinker can preprocess camera frames
-as appends arrive. The Thinker allocates a 16 MiB CUDA IPC buffer that the child
-maps once. For same-dtype CPU camera patches that fit, the Thinker copies the
+for both prefill and decode.
+
+When the CPU budget allows, the Thinker preprocesses camera frames as appends
+arrive. For BF16 models it can pack patches on the CPU after checking each
+layout against the checkpoint processor. With CUDA IPC and packed vision,
+a background thread can send frames to the encoder during Thinker execution.
+The padded path preserves scheduled batches because the padding depends on
+the other frames in the batch.
+
+The background thread batches up to `vision_batch_size` queued frames. The
+scheduler claims frames that have yet to start and reuses in-flight or
+completed work only for the same session, epoch, sequence and frame
+payload. It can retry failed vision
+batches because the vision tower holds no session state. Audio encoding stays
+in scheduled order.
+
+The Thinker allocates a 16 MiB CUDA IPC buffer that the child maps
+once. For same-dtype CPU camera patches that fit, the Thinker copies the
 pixels into the buffer and sends their layout and target sizes over a private
 socket. Other inputs travel over the socket. After encoding, the child can
 reuse the buffer for output. The Thinker copies the embeddings into local
