@@ -418,20 +418,22 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         policy_name = custom_options.pop("history_policy", DEFAULT_HISTORY_POLICY)
         history_limits = custom_options.pop("history_limits", {})
         summary_during_audio = custom_options.pop("history_summary_during_audio", False)
+        camera_timestamps = custom_options.pop("history_camera_timestamps", False)
         if (
             custom_options
             or not isinstance(policy_name, str)
             or not isinstance(history_limits, dict)
             or not isinstance(summary_during_audio, bool)
+            or not isinstance(camera_timestamps, bool)
         ):
             raise DuplexRuntimeConfigError("Invalid Qwen server model_custom_options")
-        configuration = (policy_name, history_limits, summary_during_audio)
+        configuration = (policy_name, dict(history_limits), summary_during_audio, camera_timestamps)
         if self._history_configuration == configuration:
             return
         self._history_runtime = QwenHistoryRuntime(
-            policy_name, history_limits, summary_during_audio=summary_during_audio
+            policy_name, history_limits, summary_during_audio=summary_during_audio, camera_timestamps=camera_timestamps
         )
-        self._history_configuration = (policy_name, dict(history_limits), summary_during_audio)
+        self._history_configuration = configuration
         self.supports_auxiliary_requests = self._history_runtime.uses_budgeted_renderer
 
     @property
@@ -441,7 +443,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
 
     @property
     def uses_history_context(self) -> bool:
-        return self._history_runtime.uses_budgeted_renderer or self._history_runtime.behavior.camera_timeline
+        return self._history_runtime.uses_budgeted_renderer or self._history_runtime.camera_timestamps
 
     def bind_history_context(
         self, *, state: QwenDuplexSessionState, snapshot: DuplexHistorySnapshot, ledger: DuplexContextLedger
@@ -1204,6 +1206,8 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         view = config.get("conversation_view")
         if not self._history_runtime.behavior.use_media_view or not isinstance(view, list) or len(view) != len(history):
             view = None
+        elif self._history_runtime.camera_timestamps:
+            view = state.history_policy_state.timed_history(view)
         current_turn_start = unanswered_turn_start(history)
         has_audio = bool(payload.get("audio"))
         retained = state.audio_history

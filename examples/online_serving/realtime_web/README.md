@@ -319,9 +319,11 @@ The browser then leaves frames in the Session. Compression reduces the model
 input while the server retains the original items. At 1 fps, ten minutes
 requires 600 image slots and enough bytes for all encoded URLs.
 
-Both `full_history` and `incremental` automatically label standalone images
-with Session-relative arrival times. This timing includes network delays
-and does not provide precise audio/video alignment.
+The overlay sets `duplex_session.model_custom_options.history_camera_timestamps: true`
+so Qwen adds Session-relative arrival times to image-only messages in the
+model prompt. This setting defaults to false and is independent of the
+browser's frame retention. Arrival times include network delays. Client
+timestamps and mixed image/text messages stay unchanged.
 
 ### Protocol compatibility boundary
 

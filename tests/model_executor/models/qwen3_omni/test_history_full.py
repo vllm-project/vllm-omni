@@ -34,11 +34,13 @@ from vllm_omni.protocol.duplex.events import ErrorEvent
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def plugin_for(policy=None, *, max_audio=8, max_images=12, history_limits=None):
+def plugin_for(policy=None, *, max_audio=8, max_images=12, history_limits=None, camera_timestamps=None):
     plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
     options = {} if policy is None else {"history_policy": policy}
     if policy == "incremental":
         history_limits = {"max_visual_summary_tokens": 512, **(history_limits or {})}
+    if camera_timestamps is not None:
+        options["history_camera_timestamps"] = camera_timestamps
     if history_limits is not None:
         options["history_limits"] = history_limits
     plugin.configure_server(DuplexSessionRuntimeConfig(model_custom_options=options))
@@ -831,7 +833,7 @@ def test_camera_question_uses_full_history_layout_before_compression(previous_an
 
 
 def test_compressed_memory_stays_separate_from_current_frame_and_question():
-    owner = runtime()
+    owner = runtime(camera_timestamps=True)
     state = owner.create_state()
     history = [image_message(), {"role": "user", "content": "What is the score?"}]
     bind_history(state, history)

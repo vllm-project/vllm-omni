@@ -286,7 +286,7 @@ class QwenHistoryState:
     visual_retry: CompressionRetry | None = None
     source_costs: SourceTokenCache = field(default_factory=SourceTokenCache)
     limits: HistoryLimits = field(kw_only=True)
-    camera_timeline: bool = field(default=False, kw_only=True)
+    camera_timestamps: bool = field(default=False, kw_only=True)
     visual: SessionVisualHistory = field(init=False)
 
     def __post_init__(self) -> None:
@@ -339,7 +339,7 @@ class QwenHistoryState:
         requests. Session item IDs and arrival times have independent lifetimes.
         """
         times = self.snapshot.source_times_s if self.snapshot is not None else ()
-        if not self.camera_timeline or not times:
+        if not self.camera_timestamps or not times:
             return tuple(history)
         result = []
         for message, offset in zip(history, times, strict=True):

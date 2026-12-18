@@ -316,7 +316,6 @@ class HistoryBehavior:
     audio_cache_bytes: int | None = None
     prompt_images: int | None = None
     use_media_view: bool = True
-    camera_timeline: bool = False
 
     def __post_init__(self) -> None:
         """Reject invalid custom retention choices before serving a request."""
@@ -421,7 +420,6 @@ class FullHistoryPolicy(NonCompressingHistoryPolicy):
         audio_cache_bytes=None,
         prompt_images=None,
         use_media_view=False,
-        camera_timeline=True,
     )
 
     def select(self, state: QwenHistoryState, limits: HistoryLimits) -> list[tuple[int, int]]:
@@ -494,8 +492,6 @@ def _dialogue_instructions(limits: HistoryLimits) -> str:
 
 class IncrementalHistoryPolicy(QwenHistoryPolicy):
     """Summarize old text or media approaching its configured retention limit."""
-
-    behavior = HistoryBehavior(camera_timeline=True)
 
     def select(self, state: QwenHistoryState, limits: HistoryLimits) -> list[tuple[int, int]]:
         """Offer the unsummarized suffix or the latest camera input for a response."""

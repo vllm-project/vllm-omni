@@ -48,9 +48,9 @@ class Processor:
         return {"input_ids": [list(range(count))]}
 
 
-def runtime(name="incremental", *, max_model_len=4096, **limits):
+def runtime(name="incremental", *, max_model_len=4096, camera_timestamps=False, **limits):
     limits.setdefault("max_visual_summary_tokens", limits.get("max_dialogue_summary_tokens", 512))
-    result = QwenHistoryRuntime(name, limits)
+    result = QwenHistoryRuntime(name, limits, camera_timestamps=camera_timestamps)
     media = MultiModalConfig(limit_per_prompt={"audio": 4, "image": 8})
     result.bind(Processor(), Mock(spec=ModelConfig, max_model_len=max_model_len, multimodal_config=media))
     return result

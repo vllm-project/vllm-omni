@@ -502,6 +502,7 @@ base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml
 duplex_session:
   model_custom_options:
     history_policy: incremental
+    history_camera_timestamps: true
     history_limits:
       compression_trigger_tokens: 15360
       keep_recent_dialogue_tokens: 8192
@@ -543,17 +544,22 @@ model capacity. Recent dialogue includes audio. The two retention targets
 are soft and their sum must be below the trigger. Output limits apply per
 generation. Summary tokens and new input still need room in the model context.
 
-Both `full_history` and `incremental` label standalone camera images in
-model input using elapsed time from Session creation to registration.
-Network and queueing delays affect this time. Mixed messages and client
-timestamps keep their original content. The stored conversation and
-client API stay unchanged. The browser demo's `--server-camera-history`
-option leaves old frames in the Session so the server can validate summaries.
+By default, Qwen leaves image-only uploads unchanged. This overlay enables
+`duplex_session.model_custom_options.history_camera_timestamps` to label
+each image-only user message in the model input with elapsed seconds since
+Session creation. For example, an image registered after 2.5 seconds gets
+`<2.500000 seconds>`. Network and queueing delays affect this time. Mixed
+messages, client timestamps and stored Session records stay unchanged.
+
+For a paired video comparison, keep `history_camera_timestamps: true` in
+both the `full_history` and `incremental` deployments. The browser demo's
+`--server-camera-history` option separately controls whether the browser
+deletes old frames.
 
 `keep_recent_image_tokens` only sets the desired size of the recent image
 window. When omitted, token-based compression uses the shared trigger as
-the image retention target. The event timeline, visual priority and removal
-of fully summarized observations also apply with the default message window.
+the image retention target. Visual priority and removal of fully summarized
+observations also apply with the default message window.
 A trigger at or above the Thinker's `max_model_len` produces a startup warning
 because a foreground request can lose older turns before compression starts.
 

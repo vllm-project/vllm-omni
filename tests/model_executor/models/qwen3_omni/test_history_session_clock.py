@@ -17,7 +17,9 @@ from tests.model_executor.models.qwen3_omni.test_history_policy import (
     text_history,
 )
 from tests.model_executor.models.qwen3_omni.test_history_visual_tail import camera
+from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.engine.duplex.config import DuplexSessionConfig
+from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
 from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession
 from vllm_omni.engine.duplex.session.visual_history import VisualWork
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import HistoryLimits
@@ -44,7 +46,12 @@ def test_timestamp_survives_deletion_and_does_not_change_protocol_or_pcm():
     session = DuplexEngineSession(
         session_id="clock", config=DuplexSessionConfig(model="test"), created_monotonic=10.0, _clock=clock
     )
-    owner = runtime(compression_trigger_tokens=1024, keep_recent_image_tokens=310, keep_recent_dialogue_tokens=300)
+    owner = runtime(
+        camera_timestamps=True,
+        compression_trigger_tokens=1024,
+        keep_recent_image_tokens=310,
+        keep_recent_dialogue_tokens=300,
+    )
     st = owner.create_state()
     session.register_history_item("first", image_message("green"))
     clock.return_value = 12.5
@@ -74,8 +81,14 @@ def test_timestamp_survives_deletion_and_does_not_change_protocol_or_pcm():
 
 
 @pytest.mark.asyncio
-async def test_bare_camera_stream_triggers_visual_first_without_text_or_client_clock():
-    owner = runtime(compression_trigger_tokens=1200, keep_recent_dialogue_tokens=350, keep_recent_image_tokens=350)
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_bare_camera_stream_triggers_visual_first_without_text_or_client_clock(enabled):
+    owner = runtime(
+        camera_timestamps=enabled,
+        compression_trigger_tokens=1200,
+        keep_recent_dialogue_tokens=350,
+        keep_recent_image_tokens=350,
+    )
     owner.max_images = 100
     state = owner.create_state()
     h = [*text_history(2), *[image_message("blue") for _ in range(10)]]
@@ -84,14 +97,14 @@ async def test_bare_camera_stream_triggers_visual_first_without_text_or_client_c
     assert req is not None and isinstance(req.model_source, VisualWork)
     assert "single short paragraph for each distinct scene" in req.prompt["prompt"]
     assert "tokens" not in req.prompt["prompt"]
-    assert "seconds>" in req.prompt["prompt"]
+    assert ("seconds>" in req.prompt["prompt"]) is enabled
     assert len(req.prompt["multi_modal_data"]["image"]) == 8
     assert owner.apply(state, req, completion("Blue tiles."))
     assert await owner.prepare(state) is None
     assert not state.summary
     sync_history(state, [*h, {"role": "user", "content": "Which tiles?"}])
     prompt = owner.build_foreground(owner.foreground(state, {}), {}, 64)
-    assert "Source video time range" in prompt["prompt"]
+    assert ("Source video time range" in prompt["prompt"]) is enabled
     assert "message 0" in prompt["prompt"] and "message 1" in prompt["prompt"]
     assert len(prompt["multi_modal_data"]["image"]) == 2
     assert "Original image" not in prompt["prompt"]
@@ -142,6 +155,37 @@ async def test_audio_pressure_and_unanswered_turn_take_priority():
     assert "Current question" not in req.prompt["prompt"]
 
 
+@pytest.mark.parametrize("policy", [None, "full_history", "incremental"])
+@pytest.mark.parametrize("enabled", [None, False, True])
+def test_server_camera_timestamps_are_opt_in(policy, enabled):
+    session = DuplexEngineSession(
+        session_id="upload", config=DuplexSessionConfig(model="test"), _clock=lambda: 12.5, created_monotonic=10.0
+    )
+    session.register_history_item("photo", image_message("red"))
+    session.register_history_item("stamped", camera(15))
+    session.register_history_item("question", {"role": "user", "content": "Describe the images."})
+    plugin = plugin_for(policy, camera_timestamps=enabled)
+    state = plugin.create_session_state()
+    if plugin.uses_history_context:
+        snapshot = session.history_snapshot()
+        session.context_ledger.refresh(snapshot)
+        plugin.bind_history_context(state=state, snapshot=snapshot, ledger=session.context_ledger)
+    prompt = plan(plugin, session.history, state=state)
+    assert prompt["prompt"].count("<2.500000 seconds>") == int(enabled is True)
+    assert prompt["prompt"].count("<15.000 seconds>") == 1
+    assert len(prompt["multi_modal_data"]["image"]) == 2
+    assert len(session.history[0]["content"]) == 1
+
+
+def test_camera_timestamps_reconfigure_without_changing_policy():
+    plugin = plugin_for()
+    for enabled in (True, False):
+        plugin.configure_server(DuplexSessionRuntimeConfig(model_custom_options={"history_camera_timestamps": enabled}))
+        assert plugin.uses_history_context is enabled
+    with pytest.raises(DuplexRuntimeConfigError, match="model_custom_options"):
+        plugin.configure_server(DuplexSessionRuntimeConfig(model_custom_options={"history_camera_timestamps": "false"}))
+
+
 @pytest.mark.parametrize(
     "options",
     [{}, {"compression_trigger_tokens": 1536}, {"compression_trigger_tokens": 1536, "keep_recent_image_tokens": 512}],
@@ -158,7 +202,7 @@ def test_timed_images_are_identical_before_compression_on_both_policies(options)
     session.context_ledger.refresh(snapshot)
     rendered = []
     for policy in ("full_history", "incremental"):
-        plugin = plugin_for(policy, history_limits=options)
+        plugin = plugin_for(policy, history_limits=options, camera_timestamps=True)
         state = plugin.create_session_state()
         assert plugin.uses_history_context
         plugin.bind_history_context(state=state, snapshot=snapshot, ledger=session.context_ledger)
@@ -172,6 +216,7 @@ def test_timed_images_are_identical_before_compression_on_both_policies(options)
 @pytest.mark.asyncio
 async def test_retention_makes_progress_after_repeated_camera_batches_and_merge():
     owner = runtime(
+        camera_timestamps=True,
         compression_trigger_tokens=1000,
         keep_recent_image_tokens=220,
         keep_recent_dialogue_tokens=300,
@@ -203,7 +248,7 @@ async def test_retention_makes_progress_after_repeated_camera_batches_and_merge(
     [{}, {"compression_trigger_tokens": 600}, {"compression_trigger_tokens": 600, "keep_recent_image_tokens": 200}],
 )
 async def test_camera_retention_changes_only_the_window(options):
-    owner = runtime(**options)
+    owner = runtime(camera_timestamps=True, **options)
     owner.max_images = 100
     state = owner.create_state()
     frames = [image_message("blue") for _ in range(12)]

@@ -76,9 +76,17 @@ class QwenHistoryRuntime:
     on immutable prompt snapshots in a worker and is joined on cancellation.
     """
 
-    def __init__(self, name: str, options: Mapping[str, object], *, summary_during_audio: bool = False) -> None:
+    def __init__(
+        self,
+        name: str,
+        options: Mapping[str, object],
+        *,
+        summary_during_audio: bool = False,
+        camera_timestamps: bool = False,
+    ) -> None:
         """Load the configured strategy and reject invalid resource limits."""
         self.summary_during_audio = summary_during_audio
+        self.camera_timestamps = camera_timestamps
         self.policy = load_history_policy(name)
         self.behavior = self.policy.behavior
         self.limits = HistoryLimits(**options)
@@ -160,7 +168,7 @@ class QwenHistoryRuntime:
 
     def create_state(self) -> QwenHistoryState:
         """Install deployment limits before any history admission or planning."""
-        return QwenHistoryState(limits=self.limits, camera_timeline=self.behavior.camera_timeline)
+        return QwenHistoryState(limits=self.limits, camera_timestamps=self.camera_timestamps)
 
     def foreground(
         self, state: QwenHistoryState, payload: Mapping[str, object], available_audio: Sequence[AudioEntry] = ()
