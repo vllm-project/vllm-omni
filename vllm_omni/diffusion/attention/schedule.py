@@ -20,6 +20,10 @@ _RANGE_FIELDS = frozenset({"start", "end", "profile"})
 
 
 def block_sparse_step_enabled(start_step: int, end_step: int, ctx: "ForwardContext | None") -> bool:
+    """Keep the first ``start_step`` and last ``end_step`` steps dense.
+
+    Fall back to dense attention when a configured boundary cannot be evaluated.
+    """
     if ctx is None or ctx.denoise_step_idx is None:
         return not start_step and not end_step
     step, total = ctx.denoise_step_idx, ctx.total_denoise_steps

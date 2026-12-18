@@ -101,8 +101,11 @@ stages:
 
 ### FastH3 on Ascend
 
-Set `block_sparse` on `FASTVIDEO_VSA` to run MindIE SD VSA with the trained gate.
-For BSA on supported models, select [`RAINFUSION_ATTN`](rainfusion.md).
+FastH3 V2 and Omni require `FASTVIDEO_VSA` for DiT attention. Both checkpoints
+reject `RAINFUSION_ATTN`, even when you want to run BSA.
+
+To run MindIE SD VSA with the trained gate, set `block_sparse` as shown below.
+The only supported `block_sparse.sparse_type` is `vsa` (the default).
 
 ```bash
 --diffusion-attention-config '{"default":{"backend":"FASTVIDEO_VSA","block_sparse":{"sparsity":0.8,"precision":"mix","start_step":1,"end_step":2}}}'
@@ -113,12 +116,13 @@ the last two steps and layers in `skip_layers` use FlashAttention. Omit
 `sparsity` to use the checkpoint value. Sparse attention `precision` defaults
 to `mix` and also accepts `bf16` or `fp16`.
 
-An explicit `block_sparse` overrides all four environment variables below.
-Without it, existing startup settings still apply.
+To run BSA or dense attention, keep `FASTVIDEO_VSA`, omit `block_sparse`, and
+use the startup settings below. An explicit `block_sparse` overrides all four
+environment variables described here.
 
 | Mode | Startup environment |
 | --- | --- |
-| Default NPU attention (SDPA) | Leave both variables unset. |
+| Default NPU attention (SDPA) | Leave all four variables unset. |
 | MindIE SD dense | `VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT=dense` |
 | VSA with trained gate | `VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT=vsa VLLM_OMNI_FASTH3_ASCEND_SPARSITY=0.9` |
 | BSA | `VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT=bsa VLLM_OMNI_FASTH3_ASCEND_SPARSITY=0.8` |

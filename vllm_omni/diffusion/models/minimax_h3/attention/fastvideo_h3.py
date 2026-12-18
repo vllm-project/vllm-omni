@@ -183,6 +183,7 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
         )
 
     def ascend_mode(self) -> str | None:
+        """Resolve the same mode for gate projection and attention dispatch."""
         bs = self.block_sparse
         if bs is None:
             return resolve_fasth3_ascend_attention()[0]
