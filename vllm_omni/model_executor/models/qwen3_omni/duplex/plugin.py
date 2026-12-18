@@ -16,7 +16,7 @@ import json
 import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pybase64 as base64
@@ -1356,28 +1356,15 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         return turns
 
     @staticmethod
-    def _splice_tool_turns(messages, turns):
-        """Insert each tool pair after the history it was accepted against.
-
-        Returns ``(messages, remaining_turns, inflight_turns)``. Turns whose
-        ``history_len`` is at or before the first kept message belonged to a
-        user turn that already left the window and are dropped. Spliced turns
-        leave ``remaining_turns``. A turn that already names a response keeps
-        that id so the playback ACK can still drop it.
-        """
-        waiting = Qwen3OmniDuplexPlugin._collect_tool_turns(turns)
-        if not waiting:
-            cleaned = [{key: value for key, value in message.items() if key != "_src"} for message in messages]
-            return cleaned, None, None
-        sources = [message.get("_src") for message in messages if isinstance(message.get("_src"), int)]
-        earliest = min(sources) if sources else None
-
-        def _kept(turn: dict[str, object]) -> bool:
-            history_len = turn.get("history_len")
-            return earliest is None or not isinstance(history_len, int) or history_len > earliest
-
-        waiting = [turn for turn in waiting if _kept(turn)]
-        return splice_tool_turns(messages, waiting), [], waiting
+    def _record_tool_turns(prompt, active):
+        """Stage tool ownership updates for a successful prompt submission."""
+        if not active:
+            return
+        prompt["_qwen_tool_turns_remaining"] = []
+        kept = set(_call_ids_of(prompt["_qwen_tool_turns_inflight"]))
+        dropped = [call_id for call_id in _call_ids_of(active) if call_id not in kept]
+        if dropped:
+            prompt["_qwen_dropped_tool_call_ids"] = dropped
 
     async def prepare_append_plan(self, **kwargs):
         # History mutation has already happened on the session loop. The worker
@@ -1399,12 +1386,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             prompt = self._history_runtime.build_foreground(
                 session_config[HISTORY_PROMPT], runtime_config, output_tokens
             )
-            if active:
-                prompt["_qwen_tool_turns_remaining"] = []
-                kept = set(_call_ids_of(prompt["_qwen_tool_turns_inflight"]))
-                dropped = [call_id for call_id in _call_ids_of(active) if call_id not in kept]
-                if dropped:
-                    prompt["_qwen_dropped_tool_call_ids"] = dropped
+            self._record_tool_turns(prompt, active)
             return DuplexAppendPlan(prompt=prompt)
         has_audio = bool(payload.get("audio"))
         if not has_audio and payload.get("type") != "conversation":
@@ -1431,7 +1413,10 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             *self._collect_tool_turns(runtime_config.get("qwen_tool_turns_inflight")),
             *self._collect_tool_turns(session_config.get("qwen_tool_turns")),
         ]
-        history, remaining_tool_turns, inflight_tool_turns = self._splice_tool_turns(list(history), folded)
+        history = list(history)
+        earliest = min((m["_src"] for m in history if isinstance(m.get("_src"), int)), default=None)
+        inflight = [turn for turn in folded if earliest is None or cast(int, turn["history_len"]) > earliest]
+        history = splice_tool_turns(history, inflight)
         if has_audio and runtime_config.get("initial_user_text"):
             history = [*history, {"role": "user", "content": runtime_config["initial_user_text"]}]
         audios = []
@@ -1513,15 +1498,9 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             except (OSError, ValueError):
                 logger.exception("Failed to capture Qwen visual input request=%s", request_id)
         prompt_payload: dict[str, object] = {"prompt": prompt, "multi_modal_data": mm}
-        if remaining_tool_turns is not None:
-            # Private write-back for the session after a successful submit.
-            prompt_payload["_qwen_tool_turns_remaining"] = remaining_tool_turns
-        if inflight_tool_turns is not None:
-            prompt_payload["_qwen_tool_turns_inflight"] = inflight_tool_turns
-        kept_call_ids = set(_call_ids_of(remaining_tool_turns)) | set(_call_ids_of(inflight_tool_turns))
-        dropped_call_ids = [call_id for call_id in _call_ids_of(folded) if call_id not in kept_call_ids]
-        if dropped_call_ids:
-            prompt_payload["_qwen_dropped_tool_call_ids"] = dropped_call_ids
+        if folded:
+            prompt_payload["_qwen_tool_turns_inflight"] = inflight
+            self._record_tool_turns(prompt_payload, folded)
         conversation = session_config.get("conversation")
         anchors = runtime_config.get("qwen_call_anchors")
         if isinstance(conversation, list) and isinstance(anchors, Mapping):

@@ -129,18 +129,19 @@ async def acknowledge_note(client: DuplexClient, collector: EventCollector, term
     await client.ack_playback(played_ms, response_id=response_id)
 
 
-async def check_recall(client, collector, seen, log, audit):
-    async def message(text):
-        await client.send(
-            {
-                "type": "conversation.item.create",
-                "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]},
-            }
-        )
+async def send_user_text(client: DuplexClient, text: str) -> None:
+    await client.send(
+        {
+            "type": "conversation.item.create",
+            "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]},
+        }
+    )
 
+
+async def check_recall(client, collector, seen, log, audit):
     offset = log.stat().st_size
     for i in range(12):
-        await message(f"Camera checkpoint {i}. No action required.")
+        await send_user_text(client, f"Camera checkpoint {i}. No action required.")
     terminal = await observe(client, collector, "blue", seen)
     await acknowledge_note(client, collector, terminal)
     for _ in range(120):
@@ -152,8 +153,8 @@ async def check_recall(client, collector, seen, log, audit):
     else:
         pytest.fail("No committed dialogue summary after camera checkpoints")
     assert all(audit not in "".join(collector.response_text(rid).split()) for rid in collector.response_ids)
-    await message(
-        "What was the six-digit audit number in the first delegated result? Read it aloud without delegating."
+    await send_user_text(
+        client, "What was the six-digit audit number in the first delegated result? Read it aloud without delegating."
     )
     for color in ("red", "blue", "red"):
         terminal = await observe(client, collector, color, seen)
@@ -179,16 +180,7 @@ async def run_delegation(url, model, output_dir, *, check_history=False, server_
         await asyncio.sleep(0)
         try:
             await declare_delegation_tool(client)
-            await client.send(
-                {
-                    "type": "conversation.item.create",
-                    "item": {
-                        "type": "message",
-                        "role": "user",
-                        "content": [{"type": "input_text", "text": DELEGATION_PROMPT}],
-                    },
-                }
-            )
+            await send_user_text(client, DELEGATION_PROMPT)
 
             # 1. The model delegates: a declared tool must never surface as an
             #    unsupported call, and the call must carry its own question.
@@ -247,16 +239,7 @@ async def run_delegation(url, model, output_dir, *, check_history=False, server_
             #    note's playback is acknowledged. The application also tells the
             #    model to answer, which is how a delegated goal gets spoken.
             await acknowledge_note(client, collector, first)
-            await client.send(
-                {
-                    "type": "conversation.item.create",
-                    "item": {
-                        "type": "message",
-                        "role": "user",
-                        "content": [{"type": "input_text", "text": ANSWER_REQUEST}],
-                    },
-                }
-            )
+            await send_user_text(client, ANSWER_REQUEST)
 
             # 5. A later observation speaks the delegated answer, with audio.
             needle = DELEGATED_ANSWER.split()[-1].lower()

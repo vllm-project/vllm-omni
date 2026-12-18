@@ -387,6 +387,7 @@ class QwenHistoryRuntime:
 
         from .tools_utils import chat_template_tools, splice_tool_turns
 
+        tools = chat_template_tools(runtime.get("qwen_tools"))
         active = [turn for key in ("qwen_tool_turns_inflight", "qwen_tool_turns") for turn in runtime.get(key, ())]
 
         def render(groups: Sequence[PromptGroup], summary: str, visual: Sequence[str]) -> tuple[dict, int]:
@@ -424,7 +425,7 @@ class QwenHistoryRuntime:
                 messages.extend(splice_tool_turns(history, visible))
             if runtime.get("initial_user_text"):
                 messages.append({"role": "user", "content": runtime["initial_user_text"]})
-            prompt, count = self._render(messages, audio, images, tools=chat_template_tools(runtime.get("qwen_tools")))
+            prompt, count = self._render(messages, audio, images, tools=tools)
             if active:
                 prompt["_qwen_tool_turns_inflight"] = [
                     turn for turn in active if turn.get("response_id") or turn["history_len"] - 1 in sources
