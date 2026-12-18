@@ -84,39 +84,13 @@ adjust its title because the directory defines its public documentation URL.
 
 ## Publishing Documentation
 
-### GitHub Pages (Recommended)
+Release documentation is built from `.readthedocs.yml` and published by Read the Docs at <https://vllm-omni.readthedocs.io/en/latest/>.
 
-The documentation is automatically deployed to GitHub Pages using GitHub Actions.
+### Documentation Checks in Pull Requests
 
-1. **Enable GitHub Pages**:
-   - Go to repository `Settings` → `Pages`
-   - Set `Source` to `GitHub Actions`
-   - Save settings
+Currently, doc builds in pull requests are triggered through GitHub Actions (`.github/workflows/docs-trigger.yml`) to avoid delaying builds due to concurrency limits when building through Read the Docs. Doc builds only run when the `ready` label is added to a pull request or a commit is pushed to a pull request that already has the `ready` label. The built documentation can be downloaded from the build artifacts.
 
-2. **Push changes**:
-   ```bash
-   git push origin main
-   ```
-
-3. **Documentation will be available at**:
-   - `https://vllm-omni.readthedocs.io`
-
-The GitHub Actions workflow (`.github/workflows/docs.yml`) will automatically:
-
-- Build the documentation when you push to `main` branch
-- Deploy it to GitHub Pages
-- Update the documentation whenever you make changes
-
-### Read the Docs (Alternative)
-
-You can also use Read the Docs for hosting:
-
-1. Sign up at <https://readthedocs.org/>
-2. Import the `vllm-project/vllm-omni` repository
-3. Read the Docs will automatically build using `.readthedocs.yml`
-4. Documentation will be available at: `https://vllm-omni.readthedocs.io/`
-
-Note that currently, PRs only build the docs if they have the `ready` label in order to limit the number of builds running at a time.
+You can run the same check locally in your local environment with `mkdocs build --strict`.
 
 ## Configuration
 
