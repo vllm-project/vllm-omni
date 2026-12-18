@@ -50,7 +50,7 @@ from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, OffloadStrategy,
 from vllm_omni.platforms import current_omni_platform
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache, projection_names
-from .adaln_curve import MiniMaxH3AdalnCurve, curve_runtime_key
+from .adaln_curve import InterpolatedEmbedding, curve_runtime_key
 from .controlnet import MiniMaxH3ControlNet
 from .fasth3 import _resolve_native_target
 from .minimax_h3_blocks import (
@@ -806,6 +806,8 @@ class MiniMaxH3DiTModel(nn.Module):
         implementation_id="minimax-h3-dit",
         version="1",
     )
+    _grouped_qkv_weights: bool = True
+    _interpolated_time_embedding: bool = False
 
     _cache_dit_adapter_config = CacheDiTAdapterConfig(
         block_forward_patterns={"blocks": ForwardPattern.Pattern_3},
@@ -968,7 +970,8 @@ class MiniMaxH3DiTModel(nn.Module):
         self._rope_theta = float(config_mapping.get("rope_theta", 10000.0))
         arch = MiniMaxH3DiTArchConfig.from_mapping(config_mapping)
         self.arch = arch
-        self._hsdp_preserve_parameter_dtypes = arch.adaln_curve_grid is not None
+        self._interpolated_time_embedding = arch.adaln_curve_grid is not None
+        self._hsdp_preserve_parameter_dtypes = self._interpolated_time_embedding
         cache_config = getattr(od_config, "cache_config", {})
         enabled = (
             cache_config.get("minimax_h3_adaln_cache", True)
@@ -1131,7 +1134,7 @@ class MiniMaxH3DiTModel(nn.Module):
         self.time_embedder = (
             MiniMaxH3TimeEmbedder(arch, prefix="time_embedder")
             if arch.adaln_curve_grid is None
-            else MiniMaxH3AdalnCurve(arch.adaln_curve_grid, arch.time_embed_dim)
+            else InterpolatedEmbedding(arch.adaln_curve_grid, arch.time_embed_dim)
         )
         self.rope = MiniMaxH3Rope(arch.rope_inv_freq_len)
         self.token_refiner = MiniMaxH3TokenRefiner(
@@ -1336,7 +1339,7 @@ class MiniMaxH3DiTModel(nn.Module):
         return super()._apply(fn, recurse=recurse)
 
     def post_load_weights(self) -> None:
-        curve_weights = isinstance(getattr(self, "time_embedder", None), MiniMaxH3AdalnCurve)
+        curve_weights = self._interpolated_time_embedding
         for name, param in self.named_parameters():
             curve_fp32 = curve_weights and (name == "time_embedder.table" or ".adaln_proj.linear." in name)
             if (name in MINIMAX_H3_FP32_PARAM_NAMES or curve_fp32) and param.dtype != _FP32_DTYPE:
@@ -1363,7 +1366,7 @@ class MiniMaxH3DiTModel(nn.Module):
         params.update(dict(self.named_buffers()))
         loaded: set[str] = set()
         diffusers_weights = getattr(self, "_diffusers_weights", False)
-        curve_weights = isinstance(getattr(self, "time_embedder", None), MiniMaxH3AdalnCurve)
+        curve_weights = self._interpolated_time_embedding
         qkv_parts: dict[str, set[str]] = {}
         source_names: set[str] = set()
         skipped_adaln = (
@@ -1434,9 +1437,12 @@ class MiniMaxH3DiTModel(nn.Module):
                 # parameter, including TP slicing and online quantization.
                 weight_loader(param, loaded_weight, layout)
                 qkv_parts.setdefault(name, set()).add(layout)
-            elif name.endswith(
-                (".attn.qkv_proj.weight", ".attn.qkv_proj.weight_scale", ".attn.qkv_proj.weight_dual_scale")
-            ) and getattr(self, "_grouped_qkv_weights", True):
+            elif (
+                name.endswith(
+                    (".attn.qkv_proj.weight", ".attn.qkv_proj.weight_scale", ".attn.qkv_proj.weight_dual_scale")
+                )
+                and self._grouped_qkv_weights
+            ):
                 # The native checkpoint groups Q/K/V per head for both the
                 # weight and its scale. Transform both before entering vLLM's
                 # loader so each scale stays aligned with its weight rows.

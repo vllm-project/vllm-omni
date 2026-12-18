@@ -11,7 +11,7 @@ from tests.diffusion.models.minimax_h3.test_minimax_h3_quantization import _Fake
 from vllm_omni.diffusion.distributed import hsdp
 from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
 from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_transformer as h3
-from vllm_omni.diffusion.models.minimax_h3.adaln_curve import MiniMaxH3AdalnCurve
+from vllm_omni.diffusion.models.minimax_h3.adaln_curve import InterpolatedEmbedding
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -22,7 +22,7 @@ def tp1(monkeypatch):
 
 
 def test_curve_interpolates_and_clamps_each_stream_timestep():
-    curve = MiniMaxH3AdalnCurve(3, 2)
+    curve = InterpolatedEmbedding(3, 2)
     curve.table.data.copy_(torch.tensor([[0.0, 4.0], [2.0, 8.0], [10.0, -4.0]]))
     times = torch.tensor([-0.1, 0.0, 0.25, 0.5, 0.75, 1.0, 1.1], dtype=torch.float64)
     expected = torch.tensor([[0, 4], [0, 4], [1, 6], [2, 8], [6, 2], [10, -4], [10, -4]], dtype=torch.float32)
@@ -31,8 +31,8 @@ def test_curve_interpolates_and_clamps_each_stream_timestep():
 
 @pytest.mark.parametrize("grid, width", [(0, 2), (1, 2), (3, 0), (3, -1)])
 def test_curve_rejects_invalid_table_dimensions(grid, width):
-    with pytest.raises(ValueError, match="curve"):
-        MiniMaxH3AdalnCurve(grid, width)
+    with pytest.raises(ValueError, match="interpolated embedding"):
+        InterpolatedEmbedding(grid, width)
 
 
 @pytest.mark.parametrize("expand, modalities", [(6, 3), (2, 1)])

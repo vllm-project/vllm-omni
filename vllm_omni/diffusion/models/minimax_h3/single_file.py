@@ -9,6 +9,8 @@ from typing import Any
 
 from safetensors import safe_open
 
+from vllm_omni.config.omni_config import VllmOmniConfig, VllmOmniDiffusionStageConfig
+
 MINIMAX_H3_BASE_MODEL = "MiniMaxAI/MiniMax-H3"
 MINIMAX_H3_BASE_REVISION = "42ed227ee7df40d41602854ae760620d6eb651fe"
 
@@ -158,10 +160,10 @@ def single_file_transformer_config(path: str | Path) -> dict[str, Any]:
     return MiniMaxH3SingleFileSpec.from_file(path).transformer_config
 
 
-def rewrite_single_file_stage_sources(structured_config: Any, custom_pipeline_args: Mapping[str, Any] | None) -> None:
+def rewrite_single_file_stage_sources(
+    structured_config: VllmOmniConfig, custom_pipeline_args: Mapping[str, Any] | None
+) -> None:
     """Registry hook: point disaggregated encoder and VAE-decode stages at the base components."""
-    from vllm_omni.config.omni_config import VllmOmniDiffusionStageConfig
-
     pipeline = structured_config.pipeline_config
     if pipeline is None or pipeline.model_type not in _DISAGGREGATED_MODEL_TYPES:
         return

@@ -95,16 +95,17 @@ class _MiniMaxH3DirectMmapAdapter:
                 fuse=_fuse_rows,
                 expected_shapes=gate_expected,
             )
+        from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import (
+            MiniMaxH3Attention,
+            MiniMaxH3DiTModel,
+            _reorder_grouped_qkv_to_qkv,
+        )
+
         transform: Callable[[torch.Tensor], torch.Tensor] | None = None
-        model = getattr(self.pipeline, runtime_name.split(".", 1)[0], None)
-        single_file = not getattr(model, "_grouped_qkv_weights", True)
+        component = self.pipeline.get_submodule(runtime_name.split(".", 1)[0])
+        single_file = isinstance(component, MiniMaxH3DiTModel) and not component._grouped_qkv_weights
         suffix = ".qkv_proj.weight"
         if runtime_name.endswith(suffix):
-            from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import (
-                MiniMaxH3Attention,
-                _reorder_grouped_qkv_to_qkv,
-            )
-
             attention_path = runtime_name[: -len(suffix)]
             attention = self.pipeline.get_submodule(attention_path)
             if not isinstance(attention, MiniMaxH3Attention):

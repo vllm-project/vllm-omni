@@ -459,11 +459,28 @@ def test_single_file_rejects_grouped_qkv_fusion_adapters(tmp_path, checkpoint_te
         pipeline_module.MiniMaxH3Pipeline(od_config=config)
 
 
-def test_single_file_rejects_transformer_checkpoint(tmp_path, checkpoint_tensors, monkeypatch):
+@pytest.mark.parametrize(
+    ("option", "message"),
+    [("controlnet_model_path", "full-width AdaLN"), ("transformer_checkpoint", "both supply the DiT")],
+)
+def test_single_file_rejects_other_dit_inputs_before_loading_components(
+    tmp_path, checkpoint_tensors, monkeypatch, option, message
+):
     _, config = _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch)
-    config.additional_config["transformer_checkpoint"] = str(tmp_path / "merged" / "transformer")
-    with pytest.raises(ValueError, match="both supply the DiT"):
+    if option == "controlnet_model_path":
+        config.controlnet_model_path = str(tmp_path / "control.safetensors")
+    else:
+        config.additional_config[option] = str(tmp_path / "merged" / "transformer")
+    resolve_root = SimpleNamespace(calls=0)
+
+    def record_root(*args, **kwargs):
+        resolve_root.calls += 1
+        raise AssertionError("components must not be resolved")
+
+    monkeypatch.setattr(pipeline_module, "_resolve_minimax_h3_model_root", record_root)
+    with pytest.raises(ValueError, match=message):
         pipeline_module.MiniMaxH3Pipeline(od_config=config)
+    assert resolve_root.calls == 0
 
 
 def test_single_file_ignores_packed_dit_in_base_tree(tmp_path, checkpoint_tensors, monkeypatch):

@@ -1419,12 +1419,19 @@ class MiniMaxH3Pipeline(
             self._PROFILER_TARGETS.remove("encode_prompt")
         if not self.load_vae_encoder:
             self._PROFILER_TARGETS.remove("_encode_local_media")
-        single_file = Path(str(od_config.model)).is_file()
-        component_model = str(od_config.model)
+        single_file = Path(od_config.model).is_file()
+        component_model = od_config.model
         component_revision = od_config.revision
         checkpoint_path = None
         if single_file:
-            checkpoint_path = Path(str(od_config.model)).absolute()
+            if od_config.controlnet_model_path:
+                raise ValueError(
+                    "H3 ControlNet needs the full-width AdaLN projections of an official checkpoint; "
+                    "a single-file checkpoint stores the compressed curve"
+                )
+            if additional_config.get("transformer_checkpoint"):
+                raise ValueError("transformer_checkpoint and a single-file checkpoint both supply the DiT; pass one")
+            checkpoint_path = Path(od_config.model).absolute()
             component_model, component_revision = resolve_minimax_h3_base_source(od_config.custom_pipeline_args)
         modular = not single_file and is_minimax_h3_modular(component_model, component_revision)
         self.partition = _minimax_h3_partition_for_task(
@@ -1526,8 +1533,6 @@ class MiniMaxH3Pipeline(
             validate_h3_transformer_offload,
         )
 
-        if single_file and additional_config.get("transformer_checkpoint"):
-            raise ValueError("transformer_checkpoint and a single-file checkpoint both supply the DiT; pass one")
         tf_config = od_config.tf_model_config
         self._transformer_checkpoint = resolve_h3_transformer_checkpoint(
             additional_config.get("transformer_checkpoint"),
