@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -16,6 +17,35 @@ if TYPE_CHECKING:
     from .vae import MiniMaxH3VideoVAE
 
 MiniMaxH3VideoChunkCallback = Callable[[torch.Tensor], None]
+
+
+def _decode_pair(model: torch.nn.Module, group: dist.ProcessGroup, clips: torch.Tensor) -> torch.Tensor:
+    """Split two clips across equal halves of the group and let the checkpoint stitch both grids."""
+    rank = dist.get_rank(group)
+    world = dist.get_world_size(group)
+    clip, offset = divmod(rank, world // 2)
+
+    def run_tiles(tiles, tile_indices, forward_fn, stack_tiling, cls_agg=None):
+        count = len(tiles) * 2 // world
+        start = offset * count
+        local = torch.cat([tile[clip : clip + 1] for tile in tiles[start : start + count]])
+        decoded = torch.cat([forward_fn(part) for part in local.split((count + 1) // 2)])
+        gathered = decoded.new_empty((world * count, *decoded.shape[1:]))
+        dist.all_gather_into_tensor(gathered, decoded, group=group)
+        return gathered.unflatten(0, (2, len(tiles))).unbind(1)
+
+    saved_runner = model.__dict__.get("_run_tile_tasks")
+    saved_parallel = model.parallel_tiling
+    model._run_tile_tasks = run_tiles
+    model.parallel_tiling = False
+    try:
+        return model._adaptive_decode(clips)
+    finally:
+        model.parallel_tiling = saved_parallel
+        if saved_runner is None:
+            del model._run_tile_tasks
+        else:
+            model._run_tile_tasks = saved_runner
 
 
 def decode_h3_chunks(
@@ -64,10 +94,14 @@ def decode_h3_chunks(
 
     # Peer ranks run the temporal loop without materializing a second video.
     sink = publish if owner else ((lambda _frames: None) if streaming else None)
+    pair = None
+    if streaming and group is not None and latent.device.type == "npu" and host.can_pair_decode_tiles(latent):
+        pair = partial(_decode_pair, host.model, group)
     result = decode_temporal_chunks(
         host.model,
         host._denormalize_latent(latent),
         sink,
+        decode_pair=pair,
     )
 
     if group is not None:

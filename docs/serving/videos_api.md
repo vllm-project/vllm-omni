@@ -681,6 +681,19 @@ curl -X POST http://localhost:8091/v1/videos/sync \
   -o output.mp4
 ```
 
+For MiniMax-H3 on Ascend, `--additional-config '{"video_vae_pair_tiles": true}'`
+opts into decoding two adjacent temporal clips together on the chunked MP4 path.
+On eight ranks with 28 equal-sized tiles per clip, each rank decodes four tiles
+then three. A single gather restores both grids before the normal overlap blend.
+The output owner uses four transfer slots within the existing 256 MiB byte limit.
+Pairing holds an extra clip on the device and can delay the first frames.
+Leave it disabled (the default) when device memory is tight.
+
+This requires the native video decoder, a single video, stacked tiles and an
+even number of VAE ranks. A clip must have at least one tile per rank, with
+exactly half the ranks receiving an extra tile. Other grids, isolated boundary
+frames, and a final unpaired clip use the original decode path.
+
 Set `preencode_batch_frames` in `extra_params` (or `extra_args` for offline
 sampling) to tune batching. The worker accumulates complete VAE chunks until
 it has at least this many frames, then transfers and encodes them together.
@@ -692,8 +705,8 @@ window and output frame count stay unchanged. Wan S2V keeps its existing
 per-clip behavior by default. Zero, negative, fractional, boolean, string, and
 null values are rejected when pre-encoding is enabled.
 
-The transfer ring applies backpressure before another D2H copy when both of
-its two slots are occupied or the combined pending uint8 payload would exceed
+The transfer ring uses two slots by default. It waits before another D2H copy
+when all slots are occupied or the combined pending uint8 payload would exceed
 256 MiB. This byte bound keeps large resolutions and uneven final chunks from
 turning a fixed item count into unexpectedly large memory growth. A native VAE
 chunk larger than 256 MiB is admitted only when the ring is otherwise empty,
