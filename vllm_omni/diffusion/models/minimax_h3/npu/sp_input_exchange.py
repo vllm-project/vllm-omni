@@ -17,15 +17,12 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.offloader.config import ResolvedOffload
 
 
-def supports_input_exchange(
-    config: OmniDiffusionConfig, offload: ResolvedOffload, quant_method: str | None, soc: str
-) -> bool:
+def supports_input_exchange(config: OmniDiffusionConfig, offload: ResolvedOffload, quant_method: str | None) -> bool:
     from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, OffloadStrategy
 
     parallel = config.parallel_config
     return (
-        soc.lower() == "ascend910_9392"
-        and quant_method == "int8"
+        quant_method == "int8"
         and config.model_class_name == "MiniMaxH3Pipeline"
         and not config.lora_path
         and config.enforce_eager
@@ -38,6 +35,7 @@ def supports_input_exchange(
         and parallel.ulysses_mode == "strict"
         and not parallel.use_hsdp
         and (offload.strategy is OffloadStrategy.NONE or not offload.offloads(DIT_COMPONENT))
+        and torch.npu.get_device_name(torch.npu.current_device()).lower() == "ascend910_9392"
     )
 
 

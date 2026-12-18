@@ -592,6 +592,8 @@ class MiniMaxH3TokenRefiner(nn.Module):
         num_requests: int = 1,
         attention_layout: int | None = None,
     ) -> torch.Tensor:
+        if x.shape[0] == 0:
+            return x
         for block in self.blocks:
             x = block(
                 x,
@@ -1057,9 +1059,7 @@ class MiniMaxH3DiTModel(nn.Module):
         if current_omni_platform.is_npu() and quant_config is not None:
             from .npu.sp_input_exchange import supports_input_exchange
 
-            self._use_input_exchange = supports_input_exchange(
-                od_config, offload, quant_config.get_name(), torch.npu.get_device_name(torch.npu.current_device())
-            )
+            self._use_input_exchange = supports_input_exchange(od_config, offload, quant_config.get_name())
         if reference_isolation_enabled(od_config) or getattr(od_config, "kv_offload_config", None) is not None:
             from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache_dit import MiniMaxH3CachedAdapter
 

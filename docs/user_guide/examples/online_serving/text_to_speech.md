@@ -255,6 +255,20 @@ they are not silently recovered in the same process. `ASCEND_LAUNCH_BLOCKING=1`
 is incompatible with this graph mode. The generic deploy YAML and non-NPU
 execution paths retain their defaults.
 
+### Optional BF16 attention in the TensorRT Flow estimator
+
+For the generic CUDA Code2Wav stage, opt in with a stage 1 HF override:
+
+```bash
+vllm serve FunAudioLLM/Fun-CosyVoice3-0.5B-2512 --omni --port 8091 \
+  --trust-remote-code --deploy-config cosyvoice3.yaml \
+  --stage-overrides '{"1": {"hf_overrides": {"cosyvoice3_trt_bf16_attention": true}}}'
+```
+
+The default is `false`. On NVIDIA GPUs with compute capability 8.0 or newer, this option rewrites mixed-precision attention in the autocast FP16 estimator ONNX before TensorRT builds its engine. BF16 keeps the exponent range needed by large attention scores and can enable TensorRT attention fusion. Existing FP16 attention and the estimator's FP16 input and output types stay unchanged. Fusion depends on the GPU, TensorRT version and graph. Check speech quality on your workload because rounding can change the waveform.
+
+The option requires `onnx` when building a new plan. BF16 plans use separate cache entries for each CFG profile. Unsupported GPUs and FP32 exports use the default TensorRT path. A failed rewrite, build or load retries the default plan. The existing PyTorch fallback still applies if TensorRT fails. The flag has no effect when TensorRT is disabled, packed Flow is selected, or `cosyvoice3_compile_dit` is enabled.
+
 ### Optional padded DiT compilation
 
 The generic CUDA Code2Wav path reads `cosyvoice3_compile_dit` from the HF overrides for stage 1.

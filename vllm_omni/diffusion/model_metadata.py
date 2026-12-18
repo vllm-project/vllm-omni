@@ -52,6 +52,7 @@ class DiffusionModelMetadata:
     preencode_mp4_default_fps: float | None = None
     # Leave seconds-to-frames conversion to the pipeline when FPS is omitted.
     uses_model_fps_for_video_duration: bool = False
+    native_transformer_config_path: str | None = None
 
     def default_attention_backend(self, capability_major: int | None) -> str | None:
         """This model's default attention backend for a CUDA ``capability_major``, or platform-wide for ``None``."""
@@ -179,6 +180,14 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     "TaoMateH3Pipeline": DiffusionModelMetadata(
         final_output_type="video",
         attention_mask_free=True,
+    ),
+    "InvokerRenderPipeline": DiffusionModelMetadata(
+        supports_multimodal_inputs=True,
+        max_multimodal_image_inputs=1,
+        supports_mixed_reference_inputs=True,
+        final_output_type="video",
+        attention_mask_free=True,
+        native_transformer_config_path="transformer/config.json",
     ),
     "Magi2Pipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,

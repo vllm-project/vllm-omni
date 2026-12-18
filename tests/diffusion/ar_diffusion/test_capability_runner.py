@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from contextlib import contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +15,7 @@ import torch
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.request import OmniDiffusionRequest
-from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput
+from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput, NewRequestData
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, RunnerOutput
 from vllm_omni.experimental.ar_diffusion.capability import (
@@ -197,6 +198,7 @@ def make_runner(
         enable=True,
         gpu_memory_fraction=gpu_memory_fraction,
     )
+    runner.od_config.ar_diffusion_kv_config = runner.ar_diffusion_kv_config
     runner.kv_cache = None
     runner.noisy_kv_cache = None
     runner._ar_diffusion_capability = None
@@ -757,6 +759,38 @@ def _use_main_runner_step_dispatch(runner: ARDiffusionModelRunner) -> None:
     runner.od_config.streaming_output = False
 
 
+def test_full_forward_in_step_mode_binds_and_closes_the_session_once(monkeypatch, platform_synchronize_calls):
+    pipeline = StepCapablePipeline(lingbot_like_spec())
+    runner = make_runner(pipeline, step_execution=True)
+    _use_main_runner_step_dispatch(runner)
+    request = OmniDiffusionRequest(
+        prompt={"prompt": "render"},
+        sampling_params=OmniDiffusionSamplingParams(
+            extra_args={"session_id": "file", "reset": True, "close_session": True}
+        ),
+        request_id="file",
+        use_step_execution=False,
+    )
+    scheduled = scheduler_output(request_ids=())
+    scheduled.scheduled_new_reqs.append(NewRequestData(request.request_id, request))
+    scheduled.num_running_reqs = 1
+    expected = DiffusionOutput()
+
+    def forward(self, req, **kwargs):
+        assert req is request
+        assert pipeline.bound_state is runner._sessions["file"]
+        return expected
+
+    monkeypatch.setattr(DiffusionModelRunner, "execute_model", forward)
+    output = runner.execute_stepwise(scheduled).get_request_output("file")
+
+    assert output.finished and output.result is expected
+    assert pipeline.binds == ["file"] and pipeline.closes == ["file"]
+    assert platform_synchronize_calls == [None]
+    assert len(runner._perf_e2e_times) == 1
+    assert not runner._sessions and not runner._stepwise_chunk_started
+
+
 @pytest.mark.parametrize("reason", ["interaction", "timeout"])
 def test_execute_stepwise_resumes_inside_bound_session_before_batch(monkeypatch, reason):
     from vllm_omni.diffusion.data import DiffusionOutput
@@ -770,6 +804,7 @@ def test_execute_stepwise_resumes_inside_bound_session_before_batch(monkeypatch,
 
     def resume(request_state, received_reason):
         assert request_state is state
+        assert not request_state.ready
         assert received_reason == reason
         assert pipeline.bound_state is not None
         request_state.ready = True
@@ -1274,3 +1309,14 @@ def test_a_kernel_that_advertises_nothing_is_an_error_not_a_guess():
 
     with pytest.raises(ValueError, match="no legal block size"):
         paging_block_size(1560, [])
+
+
+def test_reload_uses_replacement_pipeline_kv_window():
+    spec = lingbot_like_spec()
+    runner = make_runner(CapablePipeline(spec))
+    assert (runner.kv_cache.spec.window_chunks, runner.kv_cache.spec.sink_chunks) == (5, 1)
+    runner.close_weight_stack()
+
+    runner.pipeline = CapablePipeline(replace(spec, window_frames=6, sink_frames=0))
+    runner._preallocate_kv_cache(available_bytes=1 << 28)
+    assert (runner.kv_cache.spec.window_chunks, runner.kv_cache.spec.sink_chunks) == (6, 0)

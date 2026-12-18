@@ -22,6 +22,14 @@ from vllm_omni.diffusion.offloader.config import resolve_offload
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
 
+@pytest.fixture
+def npu(monkeypatch):
+    device = Mock()
+    device.get_device_name.return_value = "Ascend910_9392"
+    monkeypatch.setattr(torch, "npu", device, raising=False)
+    return device
+
+
 @pytest.mark.parametrize(
     ("change", "expected"),
     [
@@ -38,7 +46,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
         ({"use_hsdp": True}, False),
     ],
 )
-def test_strict_ulysses_policy(change, expected, tmp_path):
+def test_strict_ulysses_policy(change, expected, tmp_path, npu):
     config = OmniDiffusionConfig(
         model=str(tmp_path),
         model_class_name="MiniMaxH3Pipeline",
@@ -48,24 +56,25 @@ def test_strict_ulysses_policy(change, expected, tmp_path):
     )
     for name, value in change.items():
         setattr(config.parallel_config, name, value)
-    assert supports_input_exchange(config, resolve_offload(config), "int8", "Ascend910_9392") is expected
+    assert supports_input_exchange(config, resolve_offload(config), "int8") is expected
+    assert npu.current_device.called is expected
 
 
 @pytest.mark.parametrize(
     ("options", "quant", "soc"),
     [
-        ({}, None, "Ascend910_9392"),
-        ({}, "fp8", "Ascend910_9392"),
+        ({}, None, None),
+        ({}, "fp8", None),
         ({}, "int8", "Ascend910B4"),
-        ({"model_class_name": "MiniMaxH3ImagePipeline"}, "int8", "Ascend910_9392"),
-        ({"enforce_eager": False}, "int8", "Ascend910_9392"),
-        ({"lora_path": "adapter"}, "int8", "Ascend910_9392"),
-        ({"additional_config": {"minimax_h3_sp_input_exchange": False}}, "int8", "Ascend910_9392"),
-        ({"additional_config": {"minimax_h3_file_backed_offload": True}}, "int8", "Ascend910_9392"),
+        ({"model_class_name": "MiniMaxH3ImagePipeline"}, "int8", None),
+        ({"enforce_eager": False}, "int8", None),
+        ({"lora_path": "adapter"}, "int8", None),
+        ({"additional_config": {"minimax_h3_sp_input_exchange": False}}, "int8", None),
+        ({"additional_config": {"minimax_h3_file_backed_offload": True}}, "int8", None),
         (
             {"diffusion_offload_config": {"mode": "layer", "components": ["dit", "text_encoder"]}},
             "int8",
-            "Ascend910_9392",
+            None,
         ),
         (
             {
@@ -76,17 +85,20 @@ def test_strict_ulysses_policy(change, expected, tmp_path):
                 }
             },
             "int8",
-            "Ascend910_9392",
+            None,
         ),
     ],
 )
-def test_model_policy_falls_back(options, quant, soc, tmp_path):
+def test_model_policy_falls_back(options, quant, soc, tmp_path, npu):
     config = OmniDiffusionConfig(
         model=str(tmp_path),
         parallel_config=DiffusionParallelConfig(ulysses_degree=2),
         **({"model_class_name": "MiniMaxH3Pipeline", "enforce_eager": True} | options),
     )
-    assert not supports_input_exchange(config, resolve_offload(config), quant, soc)
+    if soc is not None:
+        npu.get_device_name.return_value = soc
+    assert not supports_input_exchange(config, resolve_offload(config), quant)
+    assert npu.current_device.called is (soc is not None)
 
 
 def _check_sp_exchange(rank, init_method):
