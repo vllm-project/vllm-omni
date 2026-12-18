@@ -12,7 +12,11 @@ from typing import Any, Protocol
 
 import torch
 
-from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import TileTask, dispatch_tiles
+from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import (
+    TileTask,
+    dispatch_tiles,
+    is_image_tile,
+)
 from vllm_omni.diffusion.vae_tile_admission import (
     AdmissionReport,
     BatchSize,
@@ -187,8 +191,8 @@ class VaeTileRunner:
     def batch_key(task: TileTask) -> Hashable:
         """Compatibility key for simple single-tensor image tiles."""
         tensor = task.tensor
-        if not isinstance(tensor, torch.Tensor) or tensor.ndim != 5 or tensor.shape[2] != 1:
-            raise ValueError("The runner accepts image tiles shaped [B, C, 1, H, W] only")
+        if not isinstance(tensor, torch.Tensor) or not is_image_tile(tensor):
+            raise ValueError("Expected image tiles shaped [B, C, H, W] or [B, C, 1, H, W]")
         return packed_signature(tensor)
 
     def _groups(self, tasks: Sequence[TileTask]) -> dict[Hashable, list[TileTask]]:
@@ -218,18 +222,15 @@ class VaeTileRunner:
         )
 
     def pack(self, tasks: Sequence[TileTask]) -> torch.Tensor:
-        tensors = []
+        tensors: list[torch.Tensor] = []
         for task in tasks:
-            tensor = task.tensor
-            assert isinstance(tensor, torch.Tensor)
-            if tensor.device != self.device:
-                raise ValueError("Tile device does not match runner")
-            tensors.append(tensor)
+            if not isinstance(task.tensor, torch.Tensor) or task.tensor.device != self.device:
+                raise ValueError("Expected a tensor on the runner device")
+            tensors.append(task.tensor)
         return tensors[0].contiguous() if len(tensors) == 1 else torch.cat(tensors)
 
     @staticmethod
     def unpack(output: torch.Tensor, tasks: Sequence[TileTask]) -> list[torch.Tensor]:
-        # The group key includes the original batch dimension. Replay buffers are reused.
         first = tasks[0].tensor
         assert isinstance(first, torch.Tensor)
         parts = output.split([first.shape[0]] * len(tasks))
@@ -298,7 +299,6 @@ class VaeTileRunner:
                 return measured
             except torch.OutOfMemoryError:
                 packed = None
-            # Leave the exception scope to drop traceback-held tensors before retrying.
             self.backend.synchronize()
             if self.device.type != "cpu":
                 torch.accelerator.empty_cache()

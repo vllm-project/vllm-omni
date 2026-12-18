@@ -87,7 +87,8 @@ def test_pack_only_on_dispatch(monkeypatch):
 
 @pytest.mark.core_model
 @pytest.mark.cpu
-def test_full_and_tail_batches_preserve_order_and_extents():
+@pytest.mark.parametrize("shape", [(1, 2, 1, 4, 4), (2, 2, 4, 4)])
+def test_full_and_tail_batches_preserve_order_and_extents(shape):
     seen: list[tuple[int, ...]] = []
 
     def execute_fn(x: torch.Tensor) -> torch.Tensor:
@@ -95,16 +96,36 @@ def test_full_and_tail_batches_preserve_order_and_extents():
         return x * 3
 
     runner = _runner(batch_size=4, execute_fn=execute_fn)
-    tasks = _tiles(10)
+    tasks = _tiles(10, shape=shape)
     prepare_tiles(runner, tasks)
     outputs = runner.run(tasks)
-    assert seen == [(4, 2, 1, 4, 4), (4, 2, 1, 4, 4), (2, 2, 1, 4, 4)]
+    assert seen == [(n * shape[0], *shape[1:]) for n in (4, 4, 2)]
     assert [tile_id for tile_id, _ in outputs] == list(range(10))
     for task, (_, value) in zip(tasks, outputs):
         assert value.shape == task.tensor.shape
         assert torch.equal(value, task.tensor * 3)
     assert runner.last_run["full_batches"] == 2
     assert runner.last_run["tail_batches"] == 1
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize("shape", [(1, 2, 4), (1, 2, 3, 4, 4), (1, 2, 1, 1, 4, 4)])
+def test_reject_non_image_tiles(shape):
+    with pytest.raises(ValueError, match="image tiles"):
+        _runner().run(_tiles(1, shape=shape))
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_image_layouts_use_separate_graphs():
+    runner = _runner(batch_size=2, capture_safe=True)
+    tasks = _tiles(2, shape=(1, 2, 4, 4)) + _tiles(2, start=2)
+    prepare_tiles(runner, tasks)
+    assert len(runner.backend.graphs) == 2
+    for tile_id, output in runner.run(tasks):
+        torch.testing.assert_close(output, tasks[tile_id].tensor * 2 + 1)
+    assert runner.last_run["graph_batches"] == 2
 
 
 @pytest.mark.core_model
