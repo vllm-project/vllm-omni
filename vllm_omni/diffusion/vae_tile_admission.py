@@ -97,7 +97,7 @@ def batch_extents(lengths: set[int], k: int) -> set[int]:
     return {k} | {length % k for length in lengths if length % k}
 
 
-def plan_batches(
+def select_batch_sizes(
     counts: Mapping[Hashable, set[int]],
     measure: Callable[[Hashable, int], SignatureCost | None],
     requested: BatchSize,
