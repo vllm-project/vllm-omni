@@ -585,7 +585,8 @@ memory derived from them. The visual preparation store has its own configurable
 image count, encoded PNG byte and decoded pixel byte bounds. These are not
 process RSS limits.
 
-`bounded_recent` and `incremental` accept text/audio/images and reject tools.
+`bounded_recent` and `incremental` accept text/audio/images and declared tools.
+See [tool result retention](#tool-result-retention) for the lifetime of settled calls.
 `full_history` and `recent` retain the original image/tool rendering path.
 
 ## Architecture
@@ -2313,3 +2314,28 @@ placeholder out of vocoder input; it does not close the resumable request.
 This filtering does not execute delegated work or supply the external Venus
 memory runtime. The [Realtime-Venus recipe](gh-file:recipes/inclusionAI/Realtime-Venus.md)
 defines the currently exposed serving scope and validation limitations.
+
+## Tool result retention
+
+Keep admission and recall separate. The call ledger validates an output once.
+Replaying accepted evidence must never create a pending call, run the tool,
+or emit another result event. History stays local to one session.
+
+| Path | When evidence becomes historical | How the next input is constructed |
+| --- | --- | --- |
+| Qwen incremental and bounded recent | A response commits a tool pair | Keep up to eight completed pairs outside the summary. Render the schema and active pairs on foreground requests. Drop optional summaries, visual memory and then oldest evidence if the current input plus reserved output would overflow. |
+| JoyAI delegation | The existing ledger has recorded an answer | On a query with dialogue memory, include the last eight answered records as reference data. Keep pending delivery and chunk reuse independent. |
+| Venus native window | The source unit leaves the window | Rebuild after the preserved prefix with at most eight whole result frames and 1024 tokens total. The scheduler accounts for the change in archive length. Stage 0 reconstructs embeddings from session-local token IDs. |
+
+Venus uses explicit replacement instead of page reanchoring to retain noncontiguous
+evidence. This trades additional prefill for exact replay. The low watermark
+is evaluated before adding newly archived frames. No cross-session storage or
+retrieval of evicted results is provided. MiniCPM-o shares window code but
+does not advertise native tools.
+
+Run `tests/engine/duplex/test_tool_result_after_history_compression.py` to
+verify that the first of two results survives a committed summary or window
+replacement. This verifies model input only. The online tests separately check
+what the model says. Use isolated servers and capture window replay or summary
+commit logs alongside transcripts. Elapsed streaming time alone cannot prove
+that compression ran.
