@@ -5,7 +5,7 @@ import sys
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import nullcontext
 from multiprocessing.context import BaseContext
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import numpy as np
 import pytest
@@ -16,6 +16,36 @@ from tests.helpers import media
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 FAKE_WHISPER_DEVICE = "fake_device:0"
+
+
+def _assert_whisper_worker_uses_parent_device_without_omni() -> None:
+    """Ensure that the spawned child process doesn't need to import omni."""
+    activated_devices: list[str] = []
+    # Patch the torch device module, avoid touching the real disk locks
+    device_module = SimpleNamespace(
+        set_device=activated_devices.append,
+        memory_reserved=lambda index: 2 * 1024**3 if index == 0 else 0,
+    )
+    setattr(media.torch, "get_device_module", lambda *_args, **_kwargs: device_module)
+    media._serialize_whisper_model_download = lambda *_args, **_kwargs: nullcontext()
+
+    # Patch a fake model into the Whisper package to keep this small and atomic
+    class FakeModel:
+        def transcribe(self, *_args, **_kwargs):
+            return {"text": "London"}
+
+    whisper_module = ModuleType("whisper")
+    setattr(whisper_module, "load_model", lambda _size, device=None: FakeModel())
+    sys.modules["whisper"] = whisper_module
+
+    # Run the fake transcription and ensure we see the right patched info
+    result = media._whisper_transcribe_in_current_process("unused.wav")
+    assert result == ("London", FAKE_WHISPER_DEVICE, 2.0)
+    assert activated_devices == [FAKE_WHISPER_DEVICE]
+
+    # And also ensure that nothing from Omni is imported, since this is slow
+    omni_modules = sorted(name for name in sys.modules if name.partition(".")[0] == "vllm_omni")
+    assert not omni_modules, "spawned worker imports vllm_omni modules"
 
 
 def test_preprocess_text_normalizes_spoken_kilohertz():
@@ -227,6 +257,17 @@ def test_parent_reuses_one_spawned_worker_across_calls(monkeypatch):
     mp_context = created[0].init_kwargs["mp_context"]
     assert isinstance(mp_context, BaseContext)
     assert mp_context.get_start_method() == "spawn"
+
+
+def test_spawned_whisper_worker_uses_parent_device_without_omni(monkeypatch):
+    """Ensure that _whisper_transcribe_in_current_process doesn't import omni."""
+    # Unset backend autoload since we use a fake device name to avoid confusion
+    monkeypatch.setattr(media, "_select_whisper_device", lambda: FAKE_WHISPER_DEVICE)
+    monkeypatch.delenv("TORCH_DEVICE_BACKEND_AUTOLOAD", raising=False)
+
+    # Run the patched wrapper around transcribe in proc that validates omni isn't needed
+    transcriber = media._get_transcriber()
+    transcriber.submit(_assert_whisper_worker_uses_parent_device_without_omni).result(timeout=60)
 
 
 def test_release_forces_a_new_process_pool(monkeypatch):

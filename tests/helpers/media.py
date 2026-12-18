@@ -837,11 +837,10 @@ def _get_whisper_model(model_size: str) -> Any:
 
 
 def _get_hf_whisper_model(model_id: str) -> tuple["WhisperForConditionalGeneration", "WhisperProcessor"]:
-    global _WHISPER_LOADED_DEVICE
+    from transformers import WhisperForConditionalGeneration, WhisperProcessor
+
     cached = _HF_WHISPER_MODELS.get(model_id)
     if cached is None:
-        from transformers import WhisperForConditionalGeneration, WhisperProcessor
-
         # The device is picked at worker start and the model stays on it for the
         # worker's lifetime: the current server or runner fixture instance, or
         # the test module for callers that transcribe without those fixtures.
@@ -869,8 +868,6 @@ def _load_audio_16k_mono(output_path: str) -> np.ndarray:
 
 
 def _hf_whisper_transcribe(output_path: str, model_id: str, language: str | None) -> str:
-    import torch
-
     model, processor = _get_hf_whisper_model(model_id)
     audio = _load_audio_16k_mono(output_path)
     inputs = processor(audio, sampling_rate=16000, return_tensors="pt")
@@ -917,7 +914,7 @@ def _whisper_transcribe_in_current_process(
             condition_on_previous_text=False,
             language=language,
         )["text"]
-    device = _WHISPER_LOADED_DEVICE or "cpu"
+    device = _WHISPER_LOADED_DEVICE
     reserved = _whisper_process_reserved_gib() if _accelerator_index_from_device(device) is not None else 0.0
     return text or "", device, reserved
 
