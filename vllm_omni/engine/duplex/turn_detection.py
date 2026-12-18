@@ -75,13 +75,28 @@ def configured_realtime_turn_detection(session_payload: Mapping[str, object]) ->
     return field, selected
 
 
+def realtime_turn_detection_policies(session_payload: Mapping[str, object]) -> set[str]:
+    """Return the overlap policies explicitly requested in either supported location."""
+    extra = session_payload.get("extra_body")
+    nested_policy = extra.get("overlap_policy") if isinstance(extra, dict) else None
+    return {
+        value.strip().lower()
+        for value in (session_payload.get("overlap_policy"), nested_policy)
+        if isinstance(value, str)
+    }
+
+
 def _valid_vad_number(value: object, *, minimum: float, maximum: float | None = None, strict: bool = False) -> bool:
+    if not isinstance(value, int | float) or isinstance(value, bool):
+        return False
+    try:
+        number = float(value)
+    except OverflowError:
+        return False
     return (
-        isinstance(value, int | float)
-        and not isinstance(value, bool)
-        and np.isfinite(float(value))
-        and (float(value) > minimum if strict else float(value) >= minimum)
-        and (maximum is None or float(value) <= maximum)
+        np.isfinite(number)
+        and (number > minimum if strict else number >= minimum)
+        and (maximum is None or number <= maximum)
     )
 
 
@@ -118,7 +133,9 @@ SEMANTIC_VAD_MAX_SILENCE_MS = {"high": 2000, "medium": 4000, "auto": 4000, "low"
 SEMANTIC_VAD_COMPLETION_THRESHOLD = 0.5
 
 
-def validate_realtime_turn_detection(session_payload: Mapping[str, object]) -> str | None:
+def validate_realtime_turn_detection(
+    session_payload: Mapping[str, object], *, allow_listen_only_with_detector: bool = False
+) -> str | None:
     """Validate the ``turn_detection`` object of a Realtime session payload (None when valid)."""
     field, turn_detection = configured_realtime_turn_detection(session_payload)
     if field is None:
@@ -154,9 +171,11 @@ def validate_realtime_turn_detection(session_payload: Mapping[str, object]) -> s
                 f"{field}.interrupt_response=false is unsupported; use turn_detection=null for model-owned listen/speak"
             )
     desired_policy = "barge_in_on_speech" if turn_detection is not None else "listen_only"
-    overlap_policy = session_payload.get("overlap_policy")
-    if isinstance(overlap_policy, str) and overlap_policy != desired_policy:
-        return f"overlap_policy={overlap_policy!r} conflicts with turn_detection; expected {desired_policy!r}"
+    policies = realtime_turn_detection_policies(session_payload)
+    if allow_listen_only_with_detector and policies == {"listen_only"} and turn_detection is not None:
+        return None
+    if policies - {desired_policy}:
+        return f"overlap_policy conflicts with turn_detection; expected {desired_policy!r}"
     return None
 
 
@@ -223,6 +242,7 @@ def normalize_turn_detection_session_payload(
     if field is None:
         return False, None
     if configured is None:
+        session_payload["turn_detection"] = None
         session_payload["overlap_policy"] = "listen_only"
         return True, None
     assert isinstance(configured, dict)
@@ -248,6 +268,44 @@ def normalize_turn_detection_session_payload(
     session_payload["turn_detection"] = dict(merged)
     session_payload["overlap_policy"] = config.overlap_policy
     return True, config
+
+
+def realtime_turn_detection_snapshot(value: object) -> dict[str, object] | None:
+    """Project the known Realtime fields, including for engine-side typed config."""
+    if not isinstance(value, dict) or value.get("type") not in ("server_vad", "semantic_vad"):
+        return None
+    try:
+        config = TurnDetectionConfig.from_realtime(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    public: dict[str, object] = {
+        "type": config.type,
+        "create_response": config.create_response,
+        "interrupt_response": config.interrupt_response,
+    }
+    if config.type == "semantic_vad":
+        public["eagerness"] = config.eagerness
+    else:
+        public.update(
+            threshold=config.threshold,
+            prefix_padding_ms=config.prefix_padding_ms,
+            silence_duration_ms=config.silence_duration_ms,
+            min_speech_duration_ms=config.min_speech_duration_ms,
+        )
+    return public if validate_realtime_turn_detection({"turn_detection": public}) is None else None
+
+
+def set_realtime_turn_detection_snapshot(payload: dict[str, object], value: object) -> None:
+    """Write the accepted detector to the flat field and any nested field."""
+    detector = realtime_turn_detection_snapshot(value)
+    payload["turn_detection"] = detector
+    audio = payload.get("audio")
+    if not isinstance(audio, dict):
+        return
+    audio_input = audio.get("input")
+    if isinstance(audio_input, dict) and "turn_detection" in audio_input:
+        nested_detector = dict(detector) if detector is not None else None
+        payload["audio"] = {**audio, "input": {**audio_input, "turn_detection": nested_detector}}
 
 
 SemanticDecision = Literal["smart_turn_complete", "smart_turn_incomplete", "smart_turn_error"]

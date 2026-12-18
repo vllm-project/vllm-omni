@@ -24,7 +24,7 @@ from copy import deepcopy
 from vllm.logger import init_logger
 
 from vllm_omni.engine.duplex.commands import CancelFunctionCall
-from vllm_omni.engine.duplex.config import DuplexConfigError, realtime_item_to_history_message
+from vllm_omni.engine.duplex.config import DuplexConfigError, DuplexSessionConfig, realtime_item_to_history_message
 from vllm_omni.engine.duplex.contracts import ToolCallAbandonReason
 from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError, validate_session_tools
 from vllm_omni.engine.duplex.session import helpers
@@ -44,6 +44,10 @@ from vllm_omni.engine.duplex.turn_detection import (
     TurnDetectionResult,
     TurnDetector,
     apply_turn_detection_result,
+    configured_realtime_turn_detection,
+    realtime_turn_detection_policies,
+    set_realtime_turn_detection_snapshot,
+    validate_realtime_turn_detection,
 )
 from vllm_omni.protocol.duplex.events import error_event
 
@@ -73,22 +77,25 @@ class SessionControl:
         self._detector: TurnDetector | None = None
 
     def init_turn_detection(self) -> None:
-        turn_detection = self._ctx.session.config.extra_body.get("realtime_turn_detection")
+        session = self._ctx.session
+        extra_body = session.config.extra_body
+        turn_detection = extra_body.get("realtime_turn_detection")
         if not isinstance(turn_detection, dict) or turn_detection.get("type") not in ("server_vad", "semantic_vad"):
             self._config = None
             self._detector = None
             return
         try:
             config = TurnDetectionConfig.from_realtime(turn_detection)
-            unsupported = self._semantic_vad_unsupported(config, self._ctx.session.config.extra_body)
+            unsupported = self._semantic_vad_unsupported(config, extra_body)
             if unsupported is not None:
                 raise ValueError(unsupported)
             self._config = config
             self._detector = config.build_detector(self._vad_backend_provider(), self._semantic_vad_backend_provider())
         except Exception as exc:
-            logger.warning("Duplex session %s: turn detection disabled: %s", self._ctx.session.session_id, exc)
+            logger.warning("Duplex session %s: turn detection disabled: %s", session.session_id, exc)
             self._config = None
             self._detector = None
+            session.config.extra_body = {**extra_body, "realtime_turn_detection": None}
 
     def _vad_backend_provider(self) -> SileroVADBackendProvider | None:
         """The engine-wide Silero backend, so one model serves every session.
@@ -280,6 +287,12 @@ class SessionControl:
     async def on_session_update(self, payload: dict[str, object], *, realtime_event_id: str | None) -> None:
         session = self._ctx.session
         model_state = self._ctx.model_state
+        policies = realtime_turn_detection_policies(payload)
+        if configured_realtime_turn_detection(payload)[0] is not None:
+            rejection = validate_realtime_turn_detection(payload, allow_listen_only_with_detector=True)
+            if rejection is not None:
+                self._out.emit_error("unsupported_turn_detection", rejection, event_id=realtime_event_id)
+                return
         # Staged detectors have not processed audio, so a rejected candidate
         # needs no cleanup. Upstream dropped PendingTurnDetectionUpdate.reject.
         pending_turn_detection: PendingTurnDetectionUpdate | None = None
@@ -300,6 +313,23 @@ class SessionControl:
                 event_id=realtime_event_id,
             )
             return
+        if (
+            policies == {"listen_only"}
+            and pending_turn_detection is not None
+            and pending_turn_detection.config is not None
+        ):
+            if (
+                session.config.overlap_policy != "listen_only"
+                or self._detector is None
+                or pending_turn_detection.config != self._config
+            ):
+                self._out.emit_error(
+                    "unsupported_turn_detection",
+                    "overlap_policy='listen_only' with turn_detection must match the current session settings",
+                    event_id=realtime_event_id,
+                )
+                return
+            payload["overlap_policy"] = "listen_only"
         if (
             pending_turn_detection is not None
             and (
@@ -411,26 +441,13 @@ class SessionControl:
 
         # Past this point the projector has the new wire defaults. Do not emit
         # a stamped error: serving would keep the old format and rate.
-        def adopted_session() -> dict[str, object]:
+        def fallback_session(accepted_config: DuplexSessionConfig, *, include_patch: bool) -> dict[str, object]:
             # The object serving applies. This is the patch apply_session_defaults
             # already accepted. Copy so a later mutation cannot rewrite the event.
-            public = dict(payload)
+            public = dict(payload) if include_patch else {}
             public["id"] = session.session_id
-            return public
-
-        def without_turn_detection(public: dict[str, object]) -> dict[str, object]:
-            # Shallow-copy the nested audio maps before dropping turn detection,
-            # so the live payload the projector already read stays intact.
-            public.pop("turn_detection", None)
-            audio = public.get("audio")
-            if isinstance(audio, dict):
-                audio = dict(audio)
-                audio_input = audio.get("input")
-                if isinstance(audio_input, dict):
-                    audio_input = dict(audio_input)
-                    audio_input.pop("turn_detection", None)
-                    audio["input"] = audio_input
-                public["audio"] = audio
+            public["overlap_policy"] = accepted_config.overlap_policy
+            set_realtime_turn_detection_snapshot(public, accepted_config.extra_body.get("realtime_turn_detection"))
             return public
 
         previous_config = session.config
@@ -454,7 +471,7 @@ class SessionControl:
                     "session.update %s was adopted but its public snapshot failed",
                     realtime_event_id,
                 )
-                public = adopted_session()
+                public = fallback_session(session.config, include_patch=True)
             self._out.emit({"type": "session.updated", "session": public})
         except Exception:
             logger.exception(
@@ -496,11 +513,10 @@ class SessionControl:
                             "session.update %s could not commit its turn detection",
                             realtime_event_id,
                         )
-                public = adopted_session()
-                if not turn_committed:
-                    public = without_turn_detection(public)
+                accepted_config = session.config if turn_committed else previous_config
+                public = fallback_session(accepted_config, include_patch=True)
             else:
-                public = {"id": session.session_id}
+                public = fallback_session(session.config, include_patch=False)
             self._out.emit({"type": "session.updated", "session": public})
 
     async def _on_conversation_item_create(self, event: dict[str, object]) -> None:
