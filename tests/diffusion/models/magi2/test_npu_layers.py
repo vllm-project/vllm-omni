@@ -251,7 +251,7 @@ def test_npu_fused_qkv_project(monkeypatch, npu_runtime, num_modality):
 
     monkeypatch.setattr(modeling_magi2, "try_fused_qkv", norm_rope.try_fused_qkv)
     with monkeypatch.context() as mp:
-        mp.setattr(norm_rope, "indexed_split_qkv_norm_rope", None)
+        mp.setattr(norm_rope, "extract_slice", None)
         torch.testing.assert_close(project(), expected, rtol=0, atol=0)
     assert norm_rope.try_fused_qkv(packed, rope[:, :48], dispatcher, *norms, packed.dtype) is None
     assert norm_rope.try_fused_qkv(packed, rope, dispatcher, *norms, torch.float32) is None
@@ -261,31 +261,12 @@ def test_npu_fused_qkv_project(monkeypatch, npu_runtime, num_modality):
         mp.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
         torch.testing.assert_close(project(), expected, rtol=0, atol=0)
 
-    def unsupported(*args, **kwargs):
-        raise NotImplementedError("missing backend")
-
-    with monkeypatch.context() as mp:
-        mp.setattr(norm_rope, "indexed_split_qkv_norm_rope", unsupported)
-        torch.testing.assert_close(project(), expected, rtol=0, atol=0)
-    sd_op = norm_rope.indexed_split_qkv_norm_rope
-    if sd_op is None:
-        pytest.skip("requires MindIE-SD with indexed_split_qkv_norm_rope")
-        return
-    try:
-        sd_op(
-            packed,
-            norms[0].weight,
-            norms[1].weight,
-            rope,
-            dispatcher.inv_permute_mapping,
-            dispatcher.modality_mapping,
-            eps=norms[0].eps,
-            validate_indices=False,
-        )
-    except NotImplementedError:
-        torch.testing.assert_close(project(), expected, rtol=0, atol=0)
-        pytest.skip("requires MindIE-SD with the Ascend Triton backend")
+    if not norm_rope._has_ascend_triton():
+        pytest.skip("requires Triton Ascend with CANN slice intrinsics")
     monkeypatch.setattr(dispatcher, "inverse_permute", lambda x: pytest.fail("unexpected native fallback"))
-    actual = project()
-    assert actual[3].shape == (5, 24, 1)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    # With a grid of two, output row 0 reads grouped row 3, and the last launch has one row.
+    for limit in (norm_rope._MAX_GRID, 2):
+        monkeypatch.setattr(norm_rope, "_MAX_GRID", limit)
+        actual = project()
+        assert actual[3].shape == (5, 24, 1)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
