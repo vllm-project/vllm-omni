@@ -647,24 +647,22 @@ vllm-omni serve /models/10eros-max/10Eros_Max_h3_TURBO-hybrid_beta5.safetensors 
   projections) is interpolated and projected in FP32 exactly as ComfyUI does,
   without reconstructing dense time embeddings. The optional `adaln_basis` /
   `adaln_mean` adapter tensors are ignored at inference.
-- Turbo files already contain the merged distillation deltas: do not add a
-  LightX2V adapter. Use 8 steps for Turbo files and 50 for the others, with
-  the same video/audio flow shifts as the official release.
+- Turbo files already contain the merged distillation deltas. Use 8 steps for
+  Turbo files and 50 for the others, with the same video/audio flow shifts as
+  the official release.
 - Supported tensor dtypes are BF16, FP16 and FP32 (Comfy-Org's pruned files
   store the AdaLN projections in FP16). INT8 and W4A8 single files are
   rejected at load time. The exact AdaLN sidecar cache (below) is disabled for
   single files; the runtime AdaLN cache still applies.
-- Validated on NVIDIA L40S 46 GB with TP2 + distributed layerwise offload (the
-  command above) and with one GPU using `--num-gpus 1 --enforce-eager
-  --diffusion-offload-config '{"mode":"layer","components":["dit","text_encoder"]}'`.
-  File-backed DiT offload is rejected at startup for single files.
-
-In the [disaggregated deployments](MiniMax-H3-Disaggregated.md), the DiT
-stage loads the file and the encoder and VAE-decode stages load the shared
-components from `base_model` / `base_revision`. These deployments currently
-fail at the first stage-0 to stage-1 shared-memory transfer, for official and
-single-file checkpoints alike; see
-[#11618](https://github.com/vllm-project/vllm-omni/pull/11618).
+- These options are rejected at startup with a single file: `--lora-path`,
+  `--controlnet-model-path`, DiT quantization, `transformer_checkpoint`,
+  file-backed DiT offload, `minimax_h3_adaln_online` and pre-sharded HSDP
+  weights. The [disaggregated deployments](MiniMax-H3-Disaggregated.md) need
+  a component tree.
+- Validated with one replica on NVIDIA L40S 46 GB with TP2 + distributed
+  layerwise offload (the command above) and with one GPU using `--num-gpus 1
+  --enforce-eager --diffusion-offload-config
+  '{"mode":"layer","components":["dit","text_encoder"]}'`.
 
 ## AMD ROCm (gfx942 / gfx950)
 

@@ -23,16 +23,14 @@ from vllm_omni.diffusion.model_loader.host_weight_plan import (
 from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
 from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_transformer as h3
 from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
-from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import resolve_minimax_h3_diffusion_model_path
 from vllm_omni.diffusion.models.minimax_h3.single_file import (
     MINIMAX_H3_BASE_MODEL,
     MINIMAX_H3_BASE_REVISION,
-    MiniMaxH3SingleFileSpec,
     resolve_minimax_h3_base_source,
+    single_file_transformer_config,
 )
 from vllm_omni.diffusion.offloader.distributed_layerwise_backend import DistributedLayerwiseOffloadBackend
 from vllm_omni.diffusion.offloader.plan_resolver import ResolvedComponent
-from vllm_omni.engine import stage_init_utils
 from vllm_omni.model_executor.models.minimax_h3.checkpoint import resolve_minimax_h3_encoder_model_root
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -80,8 +78,7 @@ def checkpoint_tensors():
 def test_inspect_compressed_checkpoint_derives_native_architecture(tmp_path, checkpoint_tensors):
     path = tmp_path / "hybrid.safetensors"
     save_file(checkpoint_tensors, path)
-    spec = MiniMaxH3SingleFileSpec.from_file(path)
-    config = spec.transformer_config
+    config = single_file_transformer_config(path)
     assert config["hidden_size"] == 8
     assert config["num_layers"] == 1
     assert config["token_refiner_num_layers"] == 1
@@ -101,7 +98,7 @@ def test_inspect_accepts_fp16_adaln_projections(tmp_path, checkpoint_tensors):
             checkpoint_tensors[name] = checkpoint_tensors[name].half()
     path = tmp_path / "comfy_org_pruned.safetensors"
     save_file(checkpoint_tensors, path)
-    assert MiniMaxH3SingleFileSpec.from_file(path).transformer_config["num_layers"] == 1
+    assert single_file_transformer_config(path)["num_layers"] == 1
 
 
 @pytest.mark.parametrize(
@@ -115,6 +112,7 @@ def test_inspect_accepts_fp16_adaln_projections(tmp_path, checkpoint_tensors):
         ("invalid_grid", "curve"),
         ("dense_embedder", "unsupported"),
         ("incomplete_basis", "basis"),
+        ("blob_without_suffix", "needs a .safetensors file"),
     ],
 )
 def test_inspect_rejects_incomplete_or_unsupported_files(tmp_path, checkpoint_tensors, change, message):
@@ -141,10 +139,10 @@ def test_inspect_rejects_incomplete_or_unsupported_files(tmp_path, checkpoint_te
         tensors["time_embedder.proj_in.weight"] = torch.ones(4, 4, dtype=torch.bfloat16)
     elif change == "incomplete_basis":
         del tensors["adaln_mean"]
-    path = tmp_path / "invalid.safetensors"
+    path = tmp_path / ("blob" if change == "blob_without_suffix" else "invalid.safetensors")
     save_file(tensors, path)
     with pytest.raises(ValueError, match=message):
-        MiniMaxH3SingleFileSpec.from_file(path)
+        single_file_transformer_config(path)
 
 
 def test_single_file_config_preserves_h3_architecture_and_reference_inputs(tmp_path, checkpoint_tensors):
@@ -178,66 +176,11 @@ def test_single_file_resolves_serving_stage_without_hub_discovery(tmp_path, chec
     assert len(resolved.stage_configs) == 1
 
 
-@pytest.mark.parametrize("task", ["fl2va", "ref2va"])
-@pytest.mark.parametrize("custom_base", [False, True])
-def test_single_file_disaggregated_uses_file_for_dit_and_base_for_encoder(tmp_path, monkeypatch, task, custom_base):
+def test_disaggregated_encoder_stage_rejects_single_file(tmp_path):
     path = tmp_path / "hybrid.safetensors"
     path.touch()
-    base = tmp_path / "base"
-    (base / "FL2VA" / "text_encoder").mkdir(parents=True)
-    args = {"base_model": str(base), "base_revision": "custom-revision"} if custom_base else {}
-    resolved = resolve_omni_config(
-        str(path),
-        trust_remote_code=False,
-        deploy_config_path="vllm_omni/deploy/minimax_h3_disaggregated.yaml",
-        cli_overrides={"model_class_name": "MiniMaxH3Pipeline", "task_type": task, "custom_pipeline_args": args},
-        stage_overrides=None,
-        strategy_config_path=None,
-    )
-    encoder, dit = resolved.stage_configs
-    assert encoder.model_config.model == (str(base) if custom_base else MINIMAX_H3_BASE_MODEL)
-    assert encoder.model_config.revision == ("custom-revision" if custom_base else MINIMAX_H3_BASE_REVISION)
-    assert encoder.model_config.task_type == "fl2va"
-    assert dit.model_config.model == str(path)
-    assert dit.diffusion_config.custom_pipeline_args == args
-    assert resolve_minimax_h3_diffusion_model_path(str(path), None, task) == str(path)
-    if custom_base:
-        assert resolve_minimax_h3_encoder_model_root(str(base), "custom-revision", "fl2va") == str(
-            base / "FL2VA" / "text_encoder"
-        )
-        monkeypatch.setattr(stage_init_utils, "resolve_worker_cls", lambda _args: None)
-        encoder_args = stage_init_utils.build_engine_args_dict_from_omni_stage_config(encoder, model=str(path))
-        dit_args = stage_init_utils.build_engine_args_dict_from_omni_stage_config(dit, model=str(path))
-        assert encoder_args["model"] == str(base / "FL2VA" / "text_encoder")
-        assert dit_args["model"] == str(path)
-
-
-def test_single_file_disaggregated_decoder_uses_base_components(tmp_path, monkeypatch):
-    path = tmp_path / "hybrid.safetensors"
-    path.touch()
-    base = str(tmp_path / "base")
-    (tmp_path / "base" / "FL2VA").mkdir(parents=True)
-    resolved = resolve_omni_config(
-        str(path),
-        trust_remote_code=False,
-        deploy_config_path="vllm_omni/deploy/minimax_h3_disaggregated_decode.yaml",
-        cli_overrides={
-            "model_class_name": "MiniMaxH3Pipeline",
-            "task_type": "ref2va",
-            "custom_pipeline_args": {"base_model": base, "base_revision": "revision"},
-        },
-        stage_overrides=None,
-        strategy_config_path=None,
-    )
-    encoder, dit, decoder = resolved.stage_configs
-    assert encoder.model_config.model == base
-    assert dit.model_config.model == str(path)
-    assert decoder.model_config.model == decoder.diffusion_config.model == base
-    assert decoder.model_config.revision == decoder.diffusion_config.revision == "revision"
-    assert decoder.model_config.task_type == decoder.diffusion_config.task_type == "fl2va"
-    monkeypatch.setattr(stage_init_utils, "resolve_worker_cls", lambda _args: None)
-    decoder_args = stage_init_utils.build_engine_args_dict_from_omni_stage_config(decoder, model=str(path))
-    assert decoder_args["model"] == str(tmp_path / "base" / "FL2VA")
+    with pytest.raises(ValueError, match="need a component tree"):
+        resolve_minimax_h3_encoder_model_root(str(path), None, "fl2va")
 
 
 @pytest.mark.parametrize(
@@ -324,7 +267,7 @@ def test_pipeline_loads_selected_file_for_each_task(
     )
     config.enrich_config()
     if task is None:
-        with pytest.raises(ValueError, match="holds one DiT"):
+        with pytest.raises(ValueError, match="does not support the combined partition"):
             pipeline_module.MiniMaxH3Pipeline(od_config=config)
         assert base_download_calls == []
         return
@@ -347,6 +290,12 @@ def test_pipeline_loads_selected_file_for_each_task(
         expected_model = "Contoso/H3-Components" if base_source == "custom-remote" else "MiniMaxAI/MiniMax-H3"
         assert base_download_calls[0]["model_name_or_path"] == expected_model
         assert base_download_calls[0]["revision"] == expected_revision
+        assert base_download_calls[0]["allow_patterns"] == [
+            "FL2VA/model_index.json",
+            "FL2VA/video_vae/**",
+            "FL2VA/audio_vae/**",
+            *(["Ref2VA/model_index.json"] if task == "ref2va" else []),
+        ]
     result = build_checkpoint_binding_plan(
         pipeline,
         dit_modules=tuple((name, getattr(pipeline, name)) for name in pipeline._dit_modules),
@@ -391,28 +340,6 @@ def test_pipeline_loads_selected_file_for_each_task(
     assert id(transformer.time_embedder.table) not in backend._mmap_transforms_by_tensor_id
 
 
-def test_single_file_rejects_file_backed_offload(tmp_path, checkpoint_tensors, monkeypatch):
-    monkeypatch.setattr(pipeline_module, "get_local_device", lambda: torch.device("cuda"))
-    monkeypatch.setattr(pipeline_module, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True))
-    root = tmp_path / "base" / "FL2VA"
-    root.mkdir(parents=True)
-    (root / "model_index.json").write_text(json.dumps({"_minimax_h3": {"partition": "fl2va"}}))
-    path = tmp_path / "h3.safetensors"
-    save_file(checkpoint_tensors, path)
-    config = OmniDiffusionConfig(
-        model=str(path),
-        model_class_name="MiniMaxH3Pipeline",
-        task_type="fl2va",
-        num_gpus=1,
-        enforce_eager=True,
-        custom_pipeline_args={"base_model": str(tmp_path / "base")},
-        additional_config={"minimax_h3_file_backed_offload": True},
-    )
-    config.enrich_config()
-    with pytest.raises(ValueError, match="file-backed offload requires native BF16 FL2VA"):
-        pipeline_module.MiniMaxH3Pipeline(od_config=config)
-
-
 def _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch):
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0))
     monkeypatch.setattr(blocks, "build_attention", _FakeAttention)
@@ -426,7 +353,15 @@ def _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch):
     root = base / "FL2VA"
     root.mkdir(parents=True)
     (root / "model_index.json").write_text(
-        json.dumps({"_minimax_h3": {"partition": "fl2va", "tasks": ["t2va", "fl2va"]}})
+        json.dumps(
+            {
+                "_minimax_h3": {
+                    "partition": "fl2va",
+                    "tasks": ["t2va", "fl2va"],
+                    "base_schedule": [0.99, 0.74, 0.5, 0.25, 0],
+                }
+            }
+        )
     )
     path = tmp_path / "h3.safetensors"
     save_file(checkpoint_tensors, path)
@@ -441,82 +376,41 @@ def _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch):
     return root, config
 
 
-@pytest.mark.parametrize("adapter", ["vdn", "regenerate", "fasth3"])
-def test_single_file_rejects_grouped_qkv_fusion_adapters(tmp_path, checkpoint_tensors, monkeypatch, adapter):
-    _, config = _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch)
-    if adapter == "vdn":
-        vdn = SimpleNamespace(check_serving_contract=lambda **_kwargs: None, config=None)
-        monkeypatch.setattr(pipeline_module.VDNCheckpoint, "from_od_config", staticmethod(lambda *_args: vdn))
-        monkeypatch.setattr(h3.MiniMaxH3DiTModel, "enable_vdn", lambda self, _config: None)
-    elif adapter == "regenerate":
-        regenerate = SimpleNamespace(check_serving_contract=lambda **_kwargs: None)
-        monkeypatch.setattr(pipeline_module, "resolve_regenerate_adapter", lambda *_args: regenerate)
-    else:
-        monkeypatch.setattr(
-            pipeline_module, "resolve_fasth3_fusion", lambda *_args: SimpleNamespace(requires_vsa=False)
-        )
-    with pytest.raises(ValueError, match="grouped QKV layout"):
-        pipeline_module.MiniMaxH3Pipeline(od_config=config)
-
-
 @pytest.mark.parametrize(
-    ("option", "message"),
-    [("controlnet_model_path", "full-width AdaLN"), ("transformer_checkpoint", "both supply the DiT")],
+    ("option", "value", "name"),
+    [
+        ("controlnet_model_path", "control.safetensors", "--controlnet-model-path"),
+        ("lora_path", "adapter.safetensors", "--lora-path"),
+        ("quantization_config", {"transformer": "fp8"}, "DiT quantization"),
+        ("hsdp_weight_load_strategy", "pre_sharded", "hsdp_weight_load_strategy=pre_sharded"),
+        ("additional_config", {"transformer_checkpoint": "merged/transformer"}, "transformer_checkpoint"),
+        ("additional_config", {"minimax_h3_file_backed_offload": True}, "minimax_h3_file_backed_offload"),
+        ("additional_config", {"minimax_h3_adaln_online": True}, "minimax_h3_adaln_online"),
+    ],
 )
-def test_single_file_rejects_other_dit_inputs_before_loading_components(
-    tmp_path, checkpoint_tensors, monkeypatch, option, message
+def test_single_file_rejects_incompatible_options_before_resolving_components(
+    tmp_path, checkpoint_tensors, monkeypatch, option, value, name
 ):
     _, config = _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch)
-    if option == "controlnet_model_path":
-        config.controlnet_model_path = str(tmp_path / "control.safetensors")
-    else:
-        config.additional_config[option] = str(tmp_path / "merged" / "transformer")
-    resolve_root = SimpleNamespace(calls=0)
-
-    def record_root(*args, **kwargs):
-        resolve_root.calls += 1
-        raise AssertionError("components must not be resolved")
-
-    monkeypatch.setattr(pipeline_module, "_resolve_minimax_h3_model_root", record_root)
-    with pytest.raises(ValueError, match=message):
+    setattr(config, option, value)
+    config.num_gpus = 1
+    config.enforce_eager = True
+    monkeypatch.setattr(pipeline_module, "get_local_device", lambda: torch.device("cuda"))
+    monkeypatch.setattr(pipeline_module, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True))
+    monkeypatch.setattr(pipeline_module, "_resolve_minimax_h3_model_root", pytest.fail)
+    with pytest.raises(ValueError, match=f"does not support {name}"):
         pipeline_module.MiniMaxH3Pipeline(od_config=config)
-    assert resolve_root.calls == 0
 
 
-def test_single_file_ignores_packed_dit_in_base_tree(tmp_path, checkpoint_tensors, monkeypatch):
+def test_single_file_ignores_dit_metadata_in_base_tree(tmp_path, checkpoint_tensors, monkeypatch):
     root, config = _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch)
     (root / "transformer").mkdir()
-    (root / "transformer" / "nvfp4_weights.safetensors").write_bytes(b"not read in single-file mode")
+    for name in ("nvfp4_weights.safetensors", "config.json"):
+        (root / "transformer" / name).write_bytes(b"not read in single-file mode")
     pipeline = pipeline_module.MiniMaxH3Pipeline(od_config=config)
     assert [source.prefix for source in pipeline.weights_sources] == ["transformer."]
     assert pipeline.weights_sources[0].model_or_path == str(tmp_path)
-
-
-def test_single_file_disaggregated_reads_base_from_dit_stage_args(tmp_path):
-    path = tmp_path / "hybrid.safetensors"
-    path.touch()
-    base = tmp_path / "yaml-base"
-    (base / "FL2VA").mkdir(parents=True)
-    deploy = open("vllm_omni/deploy/minimax_h3_disaggregated_decode.yaml", encoding="utf-8").read()
-    stage = "  - stage_id: 1\n"
-    assert deploy.count(stage) == 1
-    deploy = deploy.replace(
-        stage, f"{stage}    custom_pipeline_args:\n      base_model: {base}\n      base_revision: yaml-revision\n"
-    )
-    deploy_path = tmp_path / "deploy.yaml"
-    deploy_path.write_text(deploy, encoding="utf-8")
-    resolved = resolve_omni_config(
-        str(path),
-        trust_remote_code=False,
-        deploy_config_path=str(deploy_path),
-        cli_overrides={"model_class_name": "MiniMaxH3Pipeline", "task_type": "fl2va"},
-        stage_overrides=None,
-        strategy_config_path=None,
-    )
-    encoder, dit, decoder = resolved.stage_configs
-    assert dit.diffusion_config.custom_pipeline_args["base_model"] == str(base)
-    assert encoder.model_config.model == decoder.model_config.model == decoder.diffusion_config.model == str(base)
-    assert encoder.model_config.revision == decoder.diffusion_config.revision == "yaml-revision"
+    assert pipeline._base_schedule_for_task("fl2va") is None
 
 
 @pytest.mark.parametrize("partition", ["fl2va", "ref2va"])
@@ -550,7 +444,7 @@ def test_single_file_base_download_excludes_dense_dits(monkeypatch, tmp_path, pa
     [
         (None, (MINIMAX_H3_BASE_MODEL, MINIMAX_H3_BASE_REVISION)),
         ({"base_model": MINIMAX_H3_BASE_MODEL}, (MINIMAX_H3_BASE_MODEL, MINIMAX_H3_BASE_REVISION)),
-        ({"base_revision": "main"}, (MINIMAX_H3_BASE_MODEL, "main")),
+        ({"base_model": None, "base_revision": "main"}, (MINIMAX_H3_BASE_MODEL, "main")),
         ({"base_model": "/models/minimax-h3"}, ("/models/minimax-h3", None)),
         ({"base_model": "org/fork", "base_revision": "abc"}, ("org/fork", "abc")),
     ],

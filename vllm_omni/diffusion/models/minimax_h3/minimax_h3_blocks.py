@@ -766,7 +766,7 @@ class MiniMaxH3AdalnProj(nn.Module):
                     bias=True,
                     gather_output=True,
                     params_dtype=_FP32_DTYPE if self._use_adaln_curve else _BF16_DTYPE,
-                    quant_config=None if self._use_adaln_curve else quant_config,
+                    quant_config=quant_config,
                     prefix=f"{prefix}.linear",
                 )
 

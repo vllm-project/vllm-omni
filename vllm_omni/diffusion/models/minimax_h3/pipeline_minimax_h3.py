@@ -336,7 +336,7 @@ def _resolve_minimax_h3_model_root(
             components += ["text_encoder", "tokenizer", "processor"]
         allow_patterns = [f"{component_partition}/model_index.json"]
         allow_patterns += [f"{component_partition}/{component}/**" for component in components]
-        if partition in {"ref2va", "combined"}:
+        if partition == "ref2va":
             allow_patterns.append("Ref2VA/model_index.json")
     elif is_minimax_h3_modular(model, revision):
         from vllm_omni.model_executor.models.minimax_h3.checkpoint import minimax_h3_transformer_subfolder
@@ -425,8 +425,6 @@ def resolve_minimax_h3_diffusion_model_path(
     task_type: str | None,
 ) -> str:
     """Resolve a repository root or Hub ID to its startup partition."""
-    if Path(model).is_file():
-        return model
     partition = (
         "combined"
         if str(task_type or "").lower() == "combined"
@@ -1420,32 +1418,32 @@ class MiniMaxH3Pipeline(
         if not self.load_vae_encoder:
             self._PROFILER_TARGETS.remove("_encode_local_media")
         single_file = Path(od_config.model).is_file()
-        component_model = od_config.model
-        component_revision = od_config.revision
-        checkpoint_path = None
-        if single_file:
-            if od_config.controlnet_model_path:
-                raise ValueError(
-                    "H3 ControlNet needs the full-width AdaLN projections of an official checkpoint; "
-                    "a single-file checkpoint stores the compressed curve"
-                )
-            if additional_config.get("transformer_checkpoint"):
-                raise ValueError("transformer_checkpoint and a single-file checkpoint both supply the DiT; pass one")
-            checkpoint_path = Path(od_config.model).absolute()
-            component_model, component_revision = resolve_minimax_h3_base_source(od_config.custom_pipeline_args)
-        modular = not single_file and is_minimax_h3_modular(component_model, component_revision)
+        modular = not single_file and is_minimax_h3_modular(str(od_config.model), od_config.revision)
         self.partition = _minimax_h3_partition_for_task(
             od_config.task_type,
             str(od_config.model),
         )
-        if single_file and self.partition == "combined":
-            raise ValueError(
-                "a single-file MiniMax-H3 checkpoint holds one DiT; pass --task-type t2va, fl2va or ref2va"
-            )
+        component_model = od_config.model
+        component_revision = od_config.revision
+        checkpoint_path = None
+        if single_file:
+            incompatible = {
+                "the combined partition (pass --task-type t2va, fl2va or ref2va)": self.partition == "combined",
+                "--controlnet-model-path": od_config.controlnet_model_path,
+                "--lora-path": od_config.lora_path,
+                "transformer_checkpoint": additional_config.get("transformer_checkpoint"),
+                "minimax_h3_file_backed_offload": file_backed,
+                "minimax_h3_adaln_online": additional_config.get("minimax_h3_adaln_online"),
+                "DiT quantization": _resolve_component_quant_config(od_config.quantization_config, "transformer"),
+                "hsdp_weight_load_strategy=pre_sharded": od_config.hsdp_weight_load_strategy == "pre_sharded",
+            }
+            if rejected := [option for option, value in incompatible.items() if value]:
+                raise ValueError(f"a single-file MiniMax-H3 checkpoint does not support {', '.join(rejected)}")
+            checkpoint_path = Path(od_config.model).absolute()
+            component_model, component_revision = resolve_minimax_h3_base_source(od_config.custom_pipeline_args)
         control_path = od_config.controlnet_model_path
         if file_backed and (
             modular
-            or single_file
             or self.partition != "fl2va"
             or od_config.quantization_config is not None
             or od_config.lora_path
@@ -1569,7 +1567,7 @@ class MiniMaxH3Pipeline(
         # uniform schedule derived from num_inference_steps does not match what
         # such a checkpoint was trained on. Each partition carries its own
         # contract, so a distilled FL2VA must not drag Ref2VA onto its schedule.
-        self._base_schedule_by_partition = {expected_partition: _read_base_schedule(release)}
+        self._base_schedule_by_partition = {} if single_file else {expected_partition: _read_base_schedule(release)}
         if ref2va_model_path is not None:
             self._base_schedule_by_partition["ref2va"] = _read_base_schedule(ref2va_release)
 
@@ -1660,8 +1658,6 @@ class MiniMaxH3Pipeline(
         from vllm_omni.quantization.fp8_config import SerializedPerChannelFp8Config
 
         if isinstance(transformer_quant_config, SerializedPerChannelFp8Config):
-            if single_file:
-                raise ValueError("serialized FP8 DiT weights need a component tree; a single file holds BF16/FP16/FP32")
             from .checkpoint_quantization import fasth3_fp8_config
 
             transformer_quant_config = fasth3_fp8_config(model_path / transformer_component)
@@ -1739,11 +1735,6 @@ class MiniMaxH3Pipeline(
             if self._vdn is None and self._regenerate is None
             else None
         )
-        if single_file and (self._vdn is not None or self._regenerate is not None or self._fasth3 is not None):
-            raise ValueError(
-                "VDN-H3, Open-H3-Regenerate and FastH3 LoRAs fuse into the official grouped QKV layout; "
-                "a single-file checkpoint stores packed [Q; K; V] rows and cannot take them"
-            )
         if self._fasth3 is not None:
             self._fasth3.check_serving_contract(
                 partition=self.partition,
