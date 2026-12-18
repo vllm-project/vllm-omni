@@ -1776,6 +1776,115 @@ def test_prefix_kv_slice_no_scaling_without_factor(monkeypatch):
     torch.testing.assert_close(out, torch.ones(1, 8, 2, 4))
 
 
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("used_k", "orig_q_len", "expect_sliced"),
+    [
+        (3999, 4608, False),
+        (4000, 4511, False),
+        (4000, 4512, True),
+    ],
+)
+def test_prefix_kv_slice_query_thresholds_for_laser(monkeypatch, used_k, orig_q_len, expect_sliced):
+    monkeypatch.setenv("MINDIE_SD_FA_TYPE", "ascend_laser_attention")
+    captured: dict = {}
+
+    def fake_attention_forward(query, key, value, **kwargs):
+        captured["query"] = query
+        captured["key"] = key
+        captured["value"] = value
+        captured.update(kwargs)
+        return torch.ones_like(query)
+
+    _fake_mindiesd(monkeypatch, attention_forward=fake_attention_forward)
+    impl = _npu_impl()
+    q = torch.randn(1, orig_q_len, 2, 4)
+    cu = torch.tensor([0, used_k, orig_q_len], dtype=torch.int32)
+    extra = {
+        "cu_seqlens_q": cu,
+        "cu_seqlens_k": cu,
+        "max_seqlen_q": used_k,
+        "max_seqlen_k": used_k,
+        "laser_input_scale": 256.0,
+    }
+
+    out = impl._forward_prefix_kv_slice_npu(q, q, q, extra)
+
+    expected_q_len = used_k if expect_sliced else orig_q_len
+    assert captured["query"].shape == (1, expected_q_len, 2, 4)
+    assert captured["key"].shape == (1, used_k, 2, 4)
+    assert captured["value"].shape == (1, used_k, 2, 4)
+    assert captured["scale"] == pytest.approx(0.5 * 256.0**2)
+    torch.testing.assert_close(captured["query"], q[:, :expected_q_len] / 256.0)
+    assert out.shape == (1, orig_q_len, 2, 4)
+    torch.testing.assert_close(out[:, :used_k], torch.ones(1, used_k, 2, 4) * 256.0)
+    if expect_sliced:
+        torch.testing.assert_close(out[:, used_k:], torch.zeros(1, orig_q_len - used_k, 2, 4))
+    else:
+        torch.testing.assert_close(out[:, used_k:], torch.ones(1, orig_q_len - used_k, 2, 4) * 256.0)
+
+
+@pytest.mark.cpu
+def test_prefix_kv_slice_keeps_query_when_real_qk_lengths_differ(monkeypatch):
+    monkeypatch.setenv("MINDIE_SD_FA_TYPE", "ascend_laser_attention")
+    captured: dict = {}
+
+    def fake_attention_forward(query, key, value, **kwargs):
+        captured["query"] = query
+        captured["key"] = key
+        captured.update(kwargs)
+        return torch.ones_like(query)
+
+    _fake_mindiesd(monkeypatch, attention_forward=fake_attention_forward)
+    impl = _npu_impl()
+    q = torch.randn(1, 4608, 2, 4)
+    kv = torch.randn(1, 4608, 2, 4)
+    extra = {
+        "cu_seqlens_q": torch.tensor([0, 4096, 4608], dtype=torch.int32),
+        "cu_seqlens_k": torch.tensor([0, 4032, 4608], dtype=torch.int32),
+        "max_seqlen_q": 4096,
+        "max_seqlen_k": 4032,
+        "laser_input_scale": 256.0,
+    }
+
+    out = impl._forward_prefix_kv_slice_npu(q, kv, kv, extra)
+
+    assert captured["query"].shape == (1, 4608, 2, 4)
+    assert captured["key"].shape == (1, 4032, 2, 4)
+    assert captured["scale"] == pytest.approx(0.5 * 256.0**2)
+    assert out.shape == (1, 4608, 2, 4)
+
+
+@pytest.mark.cpu
+def test_prefix_kv_slice_keeps_query_when_query_ranges_set(monkeypatch):
+    monkeypatch.setenv("MINDIE_SD_FA_TYPE", "ascend_laser_attention")
+    captured: dict = {}
+
+    def fake_attention_forward(query, key, value, **kwargs):
+        captured["query"] = query
+        captured["key"] = key
+        return torch.ones_like(query)
+
+    _fake_mindiesd(monkeypatch, attention_forward=fake_attention_forward)
+    impl = _npu_impl()
+    local_q = torch.randn(1, 4608, 2, 4)
+    global_kv = torch.randn(1, 8704, 2, 4)
+    cu = torch.tensor([0, 4096, 8704], dtype=torch.int32)
+    extra = {
+        "cu_seqlens_q": cu,
+        "cu_seqlens_k": cu,
+        "max_seqlen_q": 4096,
+        "max_seqlen_k": 4096,
+    }
+    ranges = (QueryRange(local_start=0, local_end=4608, global_start=0),)
+
+    out = impl._forward_prefix_kv_slice_npu(local_q, global_kv, global_kv, extra, query_ranges=ranges)
+
+    assert captured["query"].shape == (1, 4608, 2, 4)
+    assert captured["key"].shape == (1, 4096, 2, 4)
+    assert out.shape == (1, 4608, 2, 4)
+
+
 # --- Test group E: NPU piecewise block-causal attention ----------------------
 #
 # ``forward_fa_npu`` must honour ``full_attn_spans`` the way ``forward_cuda``
