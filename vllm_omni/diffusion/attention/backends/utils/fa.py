@@ -107,9 +107,11 @@ IS_AITER = False
 if current_omni_platform.is_rocm():
     # ROCm: try Aiter first
     try:
-        from vllm._aiter_ops import is_aiter_found_and_supported
+        from vllm_omni.platforms.rocm.aiter_support import (
+            is_aiter_supported_for_diffusion,
+        )
 
-        if is_aiter_found_and_supported():
+        if is_aiter_supported_for_diffusion():
             from aiter import flash_attn_func as _fa_func
             from aiter import flash_attn_varlen_func as _fa_varlen
 

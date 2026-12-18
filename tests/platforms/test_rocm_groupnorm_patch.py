@@ -37,9 +37,9 @@ def test_import_does_not_load_diffusion_registry():
 @pytest.fixture(autouse=True)
 def aiter_available(monkeypatch):
     # Exercise replacement on CPU so a missing Hunyuan guard cannot pass silently.
-    aiter_ops = types.ModuleType("vllm._aiter_ops")
-    setattr(aiter_ops, "is_aiter_found_and_supported", lambda: True)
-    monkeypatch.setitem(sys.modules, "vllm._aiter_ops", aiter_ops)
+    aiter_support = types.ModuleType("vllm_omni.platforms.rocm.aiter_support")
+    setattr(aiter_support, "is_aiter_supported_for_diffusion", lambda: True)
+    monkeypatch.setitem(sys.modules, "vllm_omni.platforms.rocm.aiter_support", aiter_support)
 
 
 def test_patch_import_does_not_load_runtime_registry(monkeypatch):
