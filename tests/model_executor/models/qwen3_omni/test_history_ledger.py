@@ -298,3 +298,44 @@ async def test_repair_earlier_than_long_memory_limit_keeps_newer_note():
     (note,) = state.visual.summaries()
     assert note.text == "later blue cup"
     assert state.visual.covered == 2
+
+
+@pytest.mark.asyncio
+async def test_merge_spans_the_last_source_when_repair_is_inside_a_surviving_note():
+    owner = runtime(recent_messages=1, max_images_per_summary=2, visual_summaries_per_merge=2)
+    state, session = setup_history(
+        [image_message(), {"role": "system", "content": "update"}, image_message("blue"), *text_history(2)],
+        owner=owner,
+    )
+    assert owner.apply(state, await owner.prepare(state), completion("Red then blue."))
+    session.register_history_item("1", image_message("green"))
+    refresh(state, session)
+    repair = await owner.prepare(state)
+    assert len(repair.prompt["multi_modal_data"]["image"]) == 1
+    assert owner.apply(state, repair, completion("Green in between."))
+    merge = await owner.prepare(state)
+    assert merge.model_source.source.kind == "long"
+    assert owner.apply(state, merge, completion("Red, green, blue."))
+    assert "1–3" in owner.foreground(state, {}).visual_summaries[0]
+    session.register_history_item("3", image_message("yellow"))
+    refresh(state, session)
+    assert state.visual.covered == 3
+
+
+@pytest.mark.asyncio
+async def test_edit_preserves_unrelated_decode_failure_until_bad_source_is_replaced():
+    owner = runtime(recent_messages=1)
+    bad = image_message()
+    bad["content"][0]["image_url"]["url"] = "data:image/png;base64,YnJva2Vu"
+    state, session = setup_history([image_message(), bad, image_message("blue"), *text_history(2)], owner=owner)
+    assert owner.apply(state, await owner.prepare(state), completion("Red and blue."))
+    session.delete_history_item("0")
+    refresh(state, session)
+    prompt = owner.build_foreground(owner.foreground(state, {}), {}, 64)
+    assert "image decoding failed" in prompt["prompt"]
+    assert len(prompt["multi_modal_data"]["image"]) == 1
+    session.register_history_item("1", image_message("green"))
+    refresh(state, session)
+    prompt = owner.build_foreground(owner.foreground(state, {}), {}, 64)
+    assert "image decoding failed" not in prompt["prompt"]
+    assert len(prompt["multi_modal_data"]["image"]) == 2

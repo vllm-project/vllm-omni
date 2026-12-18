@@ -401,7 +401,11 @@ The summary lifecycle is:
 1. The Session owner supplies a current snapshot and refreshed ledger through
    `bind_history_context`. Qwen selects sources by position in that snapshot and
    captures their public `(source_id, revision)` references.
-2. Qwen's compression policy prepares one private Thinker request. The existing
+2. Scheduling and preparation share a plan for the same history and media
+   revisions. Known original token counts can rule out a compression request.
+   Unmeasured inputs and live audio still go through worker-side counting.
+   While fitting a visual batch, the worker decodes each retained frame once
+   and reuses those pixels for shorter prefixes. The existing
    `SessionMemoryRuntime` handles submission, cancellation, cleanup and retry.
 3. Before applying its result, the runtime supplies the current snapshot again.
    Qwen checks source references and its selection progress, validates the model
@@ -422,7 +426,11 @@ deleting one frame in the middle of three summarized batches restores the
 remaining images of that batch to the foreground. The first and third notes
 stay visible. Later compression skips the images those notes already cover.
 If the deleted frame contributed to a consolidated note, that note's remaining
-frames become eligible for compression again.
+frames become eligible for compression again. Merging an earlier repair
+preserves the full range of its sources, even when that repair sits inside
+an existing note. The long-term cap keeps the newest notes in source order.
+An unchanged image that failed decoding keeps its unavailable marker.
+
 Evicting a long-term visual summary also removes its ledger node. Visual writeback
 first stages batch/cursor changes using copies of the small metadata lists, sharing
 immutable encoded payloads. Only successful ledger publication adopts that state;

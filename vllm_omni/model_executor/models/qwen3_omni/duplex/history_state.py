@@ -493,8 +493,6 @@ class QwenHistoryState:
             assert self.ledger is not None and self.snapshot is not None
             node = self.ledger.replace_summary(
                 self.snapshot,
-                # A fully represented camera observation supplied no dialogue
-                # text. Its visual note owns that dependency independently.
                 sources=tuple(work.sources[i] for i in range(work.start, work.end) if not self.covered_camera(i)),
                 replaces=() if work.previous_node_id is None else (work.previous_node_id,),
                 message={"role": "system", "content": summary},

@@ -233,8 +233,6 @@ async def test_stalled_dialogue_allows_independent_visual_work(tokens):
     assert owner.apply(state, remaining, completion("More red frames."))
     assert state.visual.covered == admitted
     if tokens:
-        # Once pressure subsides the remaining originals still exceed the
-        # token trigger. Only the current camera input is protected here.
         followup = await owner.prepare(state)
         assert owner.apply(state, followup, completion("Last red frames."))
         assert state.visual.covered == len(state.visual.inputs) - 1

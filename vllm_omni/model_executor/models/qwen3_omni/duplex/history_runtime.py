@@ -710,7 +710,6 @@ class QwenHistoryRuntime:
                 return False
             limit -= count
             has_original = True
-        # An empty window still needs to retire the covered camera prefix.
         return has_original
 
     def _propose(self, state: QwenHistoryState) -> HistoryPlan | None:
@@ -727,8 +726,6 @@ class QwenHistoryRuntime:
         if visual is None and dialogue is not None and self._below_trigger(state, dialogue):
             return None
         if visual is None and dialogue is not None and self._retry_exhausted(state, dialogue):
-            # Unrelated appends never reset a stalled retry budget. A token
-            # trigger can still release older frames below the image limit.
             if self.limits.compression_trigger_tokens is None:
                 return None
             end = len(state.history) - int(is_camera_observation(state.history[-1]))
@@ -820,8 +817,6 @@ class QwenHistoryRuntime:
     def _render_visual(self, work: VisualWork, group: PromptGroup) -> tuple[dict, int, float, VisualWork] | None:
         """Fit a detached batch without rebuilding labels or touching Session history."""
         assert work.source is not None
-        # Fitting only shortens this prefix. Keep decoded pixels local to this
-        # joined worker, never in the Session, retry plan or source token cache.
         decoded = [self._decode_image(image) for image in group.images]
         while group.messages:
             prompt, count, temperature = self._render_compression(
@@ -970,8 +965,6 @@ class QwenHistoryRuntime:
             if window is None:
                 return None
             if stalled:
-                # Image pressure is independent of the token trigger. Both
-                # paths must still fit a batch and protect the latest camera.
                 visual_end = len(state.history) if window.triggered else 0
                 return await self._fit_visual(state, candidate, visual_end, None)
             audio_end = audio_pressure_cutoff(state, self.limits, self.max_audio)
@@ -1036,7 +1029,6 @@ class QwenHistoryRuntime:
                 return None
             work = await self._resolve(state, proposal, audio_provider)
             if work is None:
-                # An unchanged snapshot below the trigger needs no new worker.
                 if state.cached_plan is proposal:
                     state.cached_plan = None
                 return None

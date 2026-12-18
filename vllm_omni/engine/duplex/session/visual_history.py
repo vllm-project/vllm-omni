@@ -51,8 +51,6 @@ class SessionVisualHistory:
     admitted: int = 0
     covered: int = 0
     omitted: set[int] = field(default_factory=set)
-    # Outside an edit, coverage is a contiguous prefix. Keep only the positions
-    # of surviving notes beyond a gap until the prefix catches up with them.
     retained: set[int] = field(default_factory=set)
     # VisualMemory holds frame/batch metadata. Text is read
     # exclusively from these Session ledger nodes, keyed by last frame ID.
@@ -88,22 +86,25 @@ class SessionVisualHistory:
         """Drop stale work and remap surviving notes by source revision and image part."""
         positions = {(item.source, item.part_index): i for i, item in enumerate(inputs)}
 
+        def position(index: int) -> int | None:
+            item = self.inputs[index]
+            new = positions.get((item.source, item.part_index))
+            return new if new is not None and inputs[new].url == item.url else None
+
         def remap(note: VisualSummary) -> list[int]:
             node = ledger.get(self.nodes[note.last_id])
             if node is None:
                 return []
-            # Consolidated notes inherit the sources of the replaced notes.
-            # A message with several image parts can span multiple notes.
             refs = set(node.sources)
             result = []
             for i in range(int(note.first_source_id), int(note.last_source_id) + 1):
                 item = self.inputs[i]
                 if item.source not in refs or not self.is_covered(i):
                     continue
-                position = positions.get((item.source, item.part_index))
-                if position is None or inputs[position].url != item.url:
+                new = position(i)
+                if new is None:
                     return []
-                result.append(position)
+                result.append(new)
             return result
 
         retained = set()
@@ -119,8 +120,8 @@ class SessionVisualHistory:
             tier[:] = kept
         self.memory.generation += 1
         self.memory.pending.clear()
-        self.retained = retained
-        self.omitted.clear()
+        self.omitted = {new for i in self.omitted if (new := position(i)) is not None}
+        self.retained = retained | self.omitted
         self.covered = self.admitted = 0
         self.advance_retained()
 
@@ -159,6 +160,9 @@ class SessionVisualHistory:
         index = bisect_left(self.inputs, position, key=_IMAGE_POSITION)
         return self.is_covered(index) and _IMAGE_POSITION(self.inputs[index]) == position
 
+    def _merge_last_index(self, count: int) -> int:
+        return max(int(note.last_source_id) for note in self.memory.mid_term[:count])
+
     def plan(self, *, required_end: int, completed_end: int, max_images: int) -> VisualWork | None:
         memory = self.memory
         source = None
@@ -169,8 +173,7 @@ class SessionVisualHistory:
         if source is not None:
             end = self.admitted
             if source.kind == "long":
-                # Surviving notes may lie beyond an earlier unfilled gap.
-                end = max(end, *(int(note.last_source_id) + 1 for note in memory.mid_term[: memory.mid_group]))
+                end = max(end, self._merge_last_index(len(source.covered_ids)) + 1)
             return VisualWork(memory.generation, self.inputs[:end], source)
         eligible = self.admitted
         pressure = len(self.inputs) - self.covered - len(self.retained) >= max_images
@@ -232,8 +235,6 @@ class SessionVisualHistory:
             self.memory,
             pending=list(self.memory.pending),
             mid_term=list(self.memory.mid_term),
-            # An older repair can arrive after newer long-term notes.
-            # Apply the cap only once the staged note is in source order.
             long_term=[] if replaces else list(self.memory.long_term),
         )
         if not candidate.apply(work.source, text=text, token_count=token_count):
@@ -248,14 +249,14 @@ class SessionVisualHistory:
         # visual state. The original store remains intact on either rejection.
         target = candidate.long_term if replaces else candidate.mid_term
         published = target[-1]
-        target[-1] = replace(published, text="")
+        last = str(self._merge_last_index(count)) if replaces else published.last_source_id
+        target[-1] = replace(published, text="", last_source_id=last)
         if replaces:
             target.extend(self.memory.long_term)
         target.sort(key=lambda note: int(note.first_source_id))
         del candidate.long_term[: max(0, len(candidate.long_term) - candidate.max_long)]
         self.memory = candidate
         self.nodes[published.last_id] = node.node_id
-        # A repaired note may itself fall outside the retained window.
         live = {item.last_id for item in [*candidate.mid_term, *candidate.long_term]}
         self.ledger.remove(*(self.nodes.pop(last_id) for last_id in self.nodes.keys() - live))
         self.covered = covered
