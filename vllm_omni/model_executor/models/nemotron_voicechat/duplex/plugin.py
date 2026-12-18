@@ -715,6 +715,7 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         *,
         call_id: str,
         history_len: int,
+        source_id: int | None = None,
         name: str | None = None,
     ) -> dict[str, object] | None:
         """Queue the called tool's on-hold message and mark the call outstanding.
@@ -733,7 +734,7 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         this bookkeeping a slow tool can make the model answer before its result
         arrives.
         """
-        del history_len
+        del history_len, source_id
         updated = dict(runtime_config)
         outstanding = updated.get("nvc_outstanding_tool_calls")
         calls = [call for call in outstanding if isinstance(call, str)] if isinstance(outstanding, list) else []
