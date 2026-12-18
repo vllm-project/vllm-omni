@@ -173,7 +173,6 @@ class Qwen2_5_OmniAdaLayerNormZero_Final(nn.Module):
 
 
 def _cache_bf16_weight(layer: nn.Module) -> None:
-    # Derived from the loaded checkpoint. Refresh on every weight reload.
     weight = layer.weight
     cached = weight.detach().bfloat16() if weight.is_cuda and weight.dtype == torch.float32 else None
     layer.register_buffer("_dit_bf16_weight", cached, persistent=False)
@@ -193,7 +192,6 @@ def _project(layer: nn.Module, x: torch.Tensor) -> torch.Tensor:
     ):
         return layer(x)
 
-    # Keep the accumulator output and bias addition in FP32 for the solver.
     y = torch.mm(x.view(-1, x.shape[-1]).bfloat16(), weight.T, out_dtype=torch.float32)
     if layer.bias is not None:
         y.add_(layer.bias)
@@ -1296,7 +1294,6 @@ class Qwen2_5OmniToken2WavForConditionalGenerationVLLM(nn.Module, SupportsPP):
         loaded = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
         if self.use_bf16_projections:
             for block in self.token2wav.code2wav_dit_model.transformer_blocks:
-                # QKV is unsharded (disable_tp=True) and returns a single tensor.
                 for layer in (block.attn.qkv_proj, block.attn.to_out[0], block.ff.ff[0], block.ff.ff[3]):
                     _cache_bf16_weight(layer)
         # Log load summary

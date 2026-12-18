@@ -62,3 +62,34 @@ def test_bf16_projection_and_reload(bias):
             torch.testing.assert_close(wav._project(layer, other), layer(other), rtol=0, atol=0)
     wav._project(layer, x).sum().backward()
     assert layer.weight.grad is not None
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.parametrize("enabled", [False, True])
+def test_projection_cache_after_loading(monkeypatch, enabled):
+    if not current_platform.is_cuda() or not current_platform.has_device_capability(80):
+        pytest.skip("BF16 projections require NVIDIA SM80 or later")
+    block = torch.nn.Module()
+    block.attn = torch.nn.Module()
+    block.attn.qkv_proj = torch.nn.Linear(32, 96)
+    block.attn.to_out = torch.nn.ModuleList([torch.nn.Linear(32, 32)])
+    block.ff = wav.DiTMLP(32)
+    token2wav = torch.nn.Module()
+    token2wav.code2wav_dit_model = torch.nn.Module()
+    token2wav.code2wav_dit_model.transformer_blocks = torch.nn.ModuleList([block])
+    token2wav.to("cuda")
+    monkeypatch.setattr(wav, "_vllm_init_vllm_registered_model", lambda **kwargs: token2wav)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=None), additional_config={"qwen25_dit_bf16": enabled}
+    )
+    model = wav.Qwen2_5OmniToken2WavForConditionalGenerationVLLM(vllm_config=config)
+    for value in (1.0, 2.0):
+        weights = [(name, torch.full_like(p, value)) for name, p in model.named_parameters()]
+        model.load_weights_without_buffers(weights)
+        for layer in (block.attn.qkv_proj, block.attn.to_out[0], block.ff.ff[0], block.ff.ff[3]):
+            cached = getattr(layer, "_dit_bf16_weight", None)
+            if enabled:
+                torch.testing.assert_close(cached, torch.full_like(layer.weight, value, dtype=torch.bfloat16))
+            else:
+                assert cached is None
+        assert not any("_dit_bf16_weight" in name for name in model.state_dict())
