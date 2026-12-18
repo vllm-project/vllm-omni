@@ -217,6 +217,11 @@ The following tables show which models support each feature:
 
 ### VideoGen
 
+For offline Wan2.2-S2V generation, set `num_outputs_per_prompt` above 1 to draw
+successive noise samples for each clip. A fixed `seed` preserves the first
+noise sample from the single-output case. To control each output separately,
+leave `seed` unset and pass a list of generators, one per output.
+
 | Model                        | ⚡TeaCache | ⚡Cache-DiT | 🔀SP (Ulysses & Ring) | 🔀CFG-Parallel | 🔀Tensor-Parallel | Pipeline-Parallel | 🔀HSDP | 💾CPU Offload (Layerwise) | 💾VAE-Patch-Parallel | 💾Quantization | 🔄Step Execution |
 |------------------------------|:---------:|:----------:|:---------------------:|:--------------:|:-----------------:|:-----------------:|:------:|:-------------------------:|:--------------------:|:--------------:|:----------------:|
 | **Wan2.2**                   |     ❌     |     ✅      |           ✅           |       ✅        |         ✅         |         ✅         |   ✅    |             ✅             |  ✅ (encode/decode)   |       ❌        |        ❌         |
